@@ -35,7 +35,7 @@ the action, the proper fix, the files, the evidence and any shared fix it belong
 "Shared fixes". Recommendations favour the most proper design over the smallest change. The cells replace the
 earlier fix pass's `[blocked: ...]` tags, many of which only recorded that parallel agents had split the files.
 
-Status, recorded on 2026-11-28 after the implementation pass. **Fixed**: the change is in the tree, and `just check` and `just lint` pass; the `just test` run was not completed (its `pg-app` tests hang), so the change has no passing test run yet. **Partly fixed** and **Not fixed**: what is still missing is in the row's Needs cell. **Done**: the premise already held, so nothing changed. **Decide** rows are unchanged, waiting on the owner.
+Status, recorded on 2026-11-28 after the implementation pass. **Fixed**: the change is in the tree, and `just check` and `just lint` pass; the `just test` workspace run passes (1,815 tests, none failing) after the fixes recorded in the commit log. **Partly fixed** and **Not fixed**: what is still missing is in the row's Needs cell. **Done**: the premise already held, so nothing changed. **Decide** rows are unchanged, waiting on the owner.
 
 | Area                 | Findings |     Fix | Decide | Already done | Nothing to do |
 |----------------------|---------:|--------:|-------:|-------------:|--------------:|

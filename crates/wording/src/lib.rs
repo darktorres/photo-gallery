@@ -996,6 +996,7 @@ mod tests {
                 pair("Z", "real size"),
                 pair("L", "loupe"),
                 pair("B", "borders"),
+                pair("S", "similar pictures"),
                 pair("H", "hide"),
                 pair("Esc", "close"),
             ]

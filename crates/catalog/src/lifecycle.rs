@@ -1518,7 +1518,7 @@ mod tests {
         }
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         let why = rebuilt_why(&c).expect("moved aside");
-        assert!(why.contains("notes"), "{why}");
+        assert!(why.contains("not this file's owner's"), "{why}");
         let kept = raw::on_disk(&dir.join("catalog.sqlite.replaced"));
         assert_eq!(kept.query_row("SELECT x FROM notes", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
         drop(kept);
@@ -1555,7 +1555,7 @@ mod tests {
         drop(Catalog::prepare(&path, versions(), rules).unwrap());
         raw::on_disk(&path).pragma_update(None, "application_id", 7).unwrap();
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
-        assert_eq!(rebuilt_why(&c).as_deref(), Some("application id 7, not a catalog's"));
+        assert_eq!(rebuilt_why(&c).as_deref(), Some("application id 7, not this file's owner's"));
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

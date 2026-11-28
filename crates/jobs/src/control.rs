@@ -1131,8 +1131,9 @@ mod tests {
         let lane = root.lane();
         let (_, records) = pg_perf::capture(|| {
             let phase = lane.begin(PassPhase::Import, 1);
+            // One file done (`add` counts a file, whatever its bytes).
             lane.add(3, false);
-            assert_eq!(lane.snapshot().done, 3);
+            assert_eq!(lane.snapshot().done, 1);
             assert_eq!(root.snapshot().phase, PassPhase::Idle, "a lane's phase is not the root's");
             drop(phase);
         });

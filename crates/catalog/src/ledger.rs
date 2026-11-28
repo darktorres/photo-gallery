@@ -1130,10 +1130,14 @@ mod tests {
     /// on a `file_failures` statement.
     static TRACED_FAILURE_STATEMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    /// The trace callback: counts each statement that starts on a `file_failures` statement.
+    /// The trace callback: counts each statement that runs on `file_failures` that the code itself issues. SQLite reports
+    /// a trigger's body statements too, and `file_failures_stamp` runs two per inserted row (it names the row as `new.`):
+    /// those are the trigger's work, not a statement per failure from the code, so they are not counted.
     fn count_failure_statement(event: rusqlite::trace::TraceEvent<'_>) {
         if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
             && sql.contains("file_failures")
+            && !sql.contains("new.")
+            && !sql.starts_with("-- TRIGGER")
         {
             TRACED_FAILURE_STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }

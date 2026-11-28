@@ -255,15 +255,19 @@ mod tests {
         let (point, dir) = lane("point-stopped");
         let point = Arc::new(point);
         let (hold, held) = channel::<()>();
+        let (started, running) = channel::<()>();
         let (answer, replies) = channel();
         let first = answer.clone();
         point.query(
             move |_| {
+                // Says the request is running: a stop before this would answer it as waiting, not hold it.
+                let _ = started.send(());
                 let _ = held.recv();
                 Ok(7)
             },
             move |r: Result<i32>| first.send(r).unwrap(),
         );
+        running.recv_timeout(Duration::from_secs(20)).expect("the first request starts");
         for n in 1..=2 {
             let answer = answer.clone();
             point.query(move |_| Ok(n), move |r: Result<i32>| answer.send(r).unwrap());

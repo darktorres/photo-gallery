@@ -50,7 +50,7 @@ use std::path::Path;
 
 use pg_model::cache::ThumbCap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use pg_jobs::events::Bus;
 use pg_jobs::service::Service;
@@ -80,8 +80,9 @@ use std::path::PathBuf;
 pub struct ThumbCache {
     store: Option<Store>,
     suspended: AtomicBool,
-    /// The bus the cache's events go to (the reads' events here; the writer's on its own thread). `None` when disabled.
-    events: Option<Arc<Bus<Event>>>,
+    /// The bus the cache's events go to (the reads' events here; the writer's on its own thread). `None` when disabled,
+    /// and taken by [`ThumbCache::close`]: a cache that is closed holds no bus, so the bus's subscribers see it end.
+    events: Mutex<Option<Arc<Bus<Event>>>>,
     /// Whether the last read ([`ThumbCache::show_nearest_into`]) failed: its failure is told once, and the next good read
     /// says it is over.
     read_failing: AtomicBool,
@@ -134,7 +135,7 @@ impl ThumbCache {
         Ok(ThumbCache {
             store: Some(Store { readers: ReaderPool::new(path), inbox, writer, _live: live }),
             suspended: AtomicBool::new(false),
-            events: Some(read_events),
+            events: Mutex::new(Some(read_events)),
             read_failing: AtomicBool::new(false),
         })
     }
@@ -145,7 +146,7 @@ impl ThumbCache {
         ThumbCache {
             store: None,
             suspended: AtomicBool::new(false),
-            events: None,
+            events: Mutex::new(None),
             read_failing: AtomicBool::new(false),
         }
     }
@@ -276,7 +277,8 @@ impl ThumbCache {
     }
 
     fn publish(&self, event: Event) {
-        if let Some(events) = &self.events {
+        let events = self.events.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(events) = events {
             events.publish(event);
         }
     }
@@ -501,6 +503,9 @@ impl ThumbCache {
             store.writer.stop();
             store.readers.drain();
         }
+        // The writer's hold on the bus went when it returned; this one goes now, so the bus has no holder left and its
+        // subscribers (the app's event forwarder, which `App::shutdown` joins) see it end.
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -654,10 +659,12 @@ mod tests {
             cache.get_nearest(FileId::new(1), h(100), Source { mtime: 5, turns: Turns::new(1) }).unwrap().is_none()
         );
         assert!(cache.get_nearest(FileId::new(2), h(100), src(5)).unwrap().is_none());
-        // An entry whose JPEG is gone (another process deleting it right now) is a miss too.
+        // An entry whose JPEG is gone (another process deleting it right now) is not chosen: the nearest entry that has
+        // its JPEG is, so `nearest_height` and the read agree (both run `nearest_from!`).
         let c = Connection::open(cache_path(&dir)).unwrap();
         c.execute("DELETE FROM data WHERE id = (SELECT id FROM entries WHERE height = 100)", []).unwrap();
-        assert!(cache.get_nearest(FileId::new(1), h(90), src(5)).unwrap().is_none());
+        assert_eq!(cache.get_nearest(FileId::new(1), h(90), src(5)).unwrap().unwrap().0, h(300));
+        assert_eq!(cache.nearest_height(FileId::new(1), h(90), src(5)).unwrap(), Some(h(300)));
         assert_eq!(cache.get_nearest(FileId::new(1), h(300), src(5)).unwrap().unwrap().0, h(300));
     }
 
@@ -1386,6 +1393,9 @@ mod tests {
              PRAGMA user_version = 1;",
         )
         .unwrap();
+        // Ours, of an earlier layout: the file carries this cache's application id (without it, the file is another
+        // program's, and is left alone).
+        old.pragma_update(None, "application_id", APPLICATION_ID).unwrap();
         drop(old);
         let (cache, reason, _, why) = open_started_over(&dir, CATALOG_ID, None);
         assert!(why.contains("entries"), "{why}");
@@ -1407,6 +1417,7 @@ mod tests {
              PRAGMA user_version = 1;",
         )
         .unwrap();
+        old.pragma_update(None, "application_id", APPLICATION_ID).unwrap();
         drop(old);
         let (cache, reason, _, _) = open_started_over(&dir, CATALOG_ID, None);
         assert_eq!(reason, StartOverReason::OtherBuild);

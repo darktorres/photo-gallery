@@ -23,8 +23,6 @@ Still open:
 
 - **The manual validation runs** (see Verification): auto against the pins 1, 2, 4 and 8 on each drive, with the SSD baseline and a cold-cache run with decoding. The cold runs need the standby-cache purge, which is asked for first.
 - **The threshold measurements** (phase C5), which lock the `TunerConfig` constants.
-- **The "read-bound at N readers" line.** The fields are emitted, but `verdict` in `crates/perf/src/lib.rs` reads only `readers_busy_pct`.
-
 Decided 2026-11-28: an unknown drive kind starts at one reader, not two. The kind priors are two for a spinning disk and four for a flash disk (`Prior::of_kind`).
 
 ## Context
@@ -142,7 +140,7 @@ The memory governance design (a per-lane budget, a governor that splits a run's 
 
 ### Visibility
 
-- The `pg_perf` pipeline record gains `readers_chosen`, `readers_min`, `readers_max` and `readers_avg` (time-weighted), `tuner_reason`, `tuner_changes`, `tuner_probes` and `disk_ms_avg`. **Open:** the perf summary does not say "read-bound at N readers" yet. `verdict` in `crates/perf/src/lib.rs` reads only `readers_busy_pct`.
+- The `pg_perf` pipeline record gains `readers_chosen`, `readers_min`, `readers_max` and `readers_avg` (time-weighted), `tuner_reason`, `tuner_changes`, `tuner_probes` and `disk_ms_avg`. The perf summary's verdict says "read-bound at N readers" for a read-bound pass, where N is the pass's time-weighted reader count (`readers_avg`), so a fixed pass and a tuned one read the same way (`verdict` in `crates/perf/src/lib.rs`).
 - One log line per change, for the dev-mode log view. The hook is wired from the app (`crates/app/src/app.rs`, `on_tuning`), so the library needs no new dependency edge.
 - An optional `readers` detail on `LaneProgress`. No notice for normal adaptation.
 - `Headless` results include the decisions (`lane_readers`).

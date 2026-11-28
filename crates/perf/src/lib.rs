@@ -678,7 +678,11 @@ fn verdict(v: &Value) -> String {
     if f("workers_busy_pct") >= 60.0 {
         "CPU-bound: the workers are busy".to_string()
     } else if f("readers_busy_pct") >= 60.0 {
-        "read-bound: the readers are busy".to_string()
+        // The readers' time-weighted count: what the pass ran with, whether a fixed count or a tuned one.
+        match f("readers_avg").round() {
+            n if n >= 1.0 => format!("read-bound at {n:.0} readers: the readers are busy"),
+            _ => "read-bound: the readers are busy".to_string(),
+        }
     } else if f("sink_busy_pct").max(f("writer_busy_pct")) >= 60.0 {
         "writer-bound: the sink or the writer is busy".to_string()
     } else {
@@ -795,5 +799,16 @@ mod tests {
         assert!(out.contains("pass.import"), "{out}");
         assert!(out.contains("CPU-bound"), "{out}");
         assert!(out.contains("wall 2.0 s"), "{out}");
+    }
+
+    #[test]
+    fn a_read_bound_pass_says_how_many_readers_it_ran_with() {
+        let record = |fields: Value| json!({ "dur_ms": 1000.0, "fields": fields });
+        let with_count = record(json!({ "readers_busy_pct": 80.0, "readers_avg": 3.4 }));
+        assert_eq!(verdict(&with_count), "read-bound at 3 readers: the readers are busy");
+        let without = record(json!({ "readers_busy_pct": 80.0 }));
+        assert_eq!(verdict(&without), "read-bound: the readers are busy", "no count recorded, no number");
+        let idle = record(json!({ "readers_busy_pct": 80.0, "readers_avg": 0.2 }));
+        assert_eq!(verdict(&idle), "read-bound: the readers are busy", "under one reader is no count");
     }
 }

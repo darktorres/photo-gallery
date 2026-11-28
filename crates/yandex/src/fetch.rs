@@ -204,7 +204,8 @@ pub fn plausibly_image(content_type: &str) -> bool {
 mod tests {
     use std::io::Write as _;
     use std::net::TcpListener;
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
 
@@ -313,6 +314,92 @@ mod tests {
         let result = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(true));
         assert!(matches!(result, Err(YandexError::Transport(ref e)) if e.contains("cut short")), "{result:?}");
         assert_eq!(gate.in_flight(url.server()), 0, "the slot is given back");
+    }
+
+    /// What a test server saw: how many requests it served, and the slots the gate counted for its server as each arrived.
+    #[derive(Default)]
+    struct Seen {
+        requests: AtomicUsize,
+        in_flight: Mutex<Vec<usize>>,
+    }
+
+    /// A server whose `/hop/k` redirects to `/hop/k+1` while `k` is below `redirects` (with a five-byte body, which the
+    /// redirect's body is read through), and answers the picture after. It records what it saw in `seen`, and sets `cancel`
+    /// when the hop `cancel_at` is asked for.
+    fn redirecting(redirects: u32, gate: Arc<Gate>, seen: Arc<Seen>, cancel_at: Option<(u32, Arc<AtomicBool>)>) -> u16 {
+        serve(move |path, port| {
+            let hop: u32 = path.rsplit('/').next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let server = ResultUrl::parse(&format!("http://127.0.0.1:{port}/")).unwrap().server().clone();
+            seen.requests.fetch_add(1, Ordering::SeqCst);
+            seen.in_flight.lock().unwrap_or_else(|e| e.into_inner()).push(gate.in_flight(&server));
+            if let Some((at, flag)) = &cancel_at
+                && hop == *at
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if hop < redirects {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/hop/{}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nxxxxx",
+                    hop + 1
+                )
+            } else {
+                image("the picture")
+            }
+        })
+    }
+
+    /// Every hop of a same-server chain is made under the slot the download already has: the gate counts one slot throughout,
+    /// and the redirects' bodies are read on the way.
+    #[test]
+    fn a_same_server_redirect_keeps_the_slot_it_already_has() {
+        let gate = Gate::new(PER_SERVER);
+        let seen = Arc::new(Seen::default());
+        let port = redirecting(3, gate.clone(), seen.clone(), None);
+        let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/hop/0")).unwrap();
+        let download = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false)).unwrap();
+        assert_eq!(download.bytes, b"the picture");
+        assert_eq!(*seen.in_flight.lock().unwrap_or_else(|e| e.into_inner()), vec![1, 1, 1, 1]);
+        assert_eq!(seen.requests.load(Ordering::SeqCst), 4);
+        assert_eq!(gate.in_flight(url.server()), 0, "the slot is given back once the body is read");
+    }
+
+    /// A close that arrives during a redirect chain stops it at the next hop: no request is made after the close.
+    #[test]
+    fn a_close_during_a_redirect_chain_stops_it_before_the_next_hop() {
+        let gate = Gate::new(PER_SERVER);
+        let seen = Arc::new(Seen::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let port = redirecting(9, gate.clone(), seen.clone(), Some((1, cancel.clone())));
+        let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/hop/0")).unwrap();
+        let result = fetcher(gate.clone()).download(&url, slot(&gate, &url), &cancel);
+        assert!(matches!(result, Err(YandexError::Transport(ref e)) if e.contains("cut short")), "{result:?}");
+        assert_eq!(seen.requests.load(Ordering::SeqCst), 2, "the chain stops at the hop the close was seen on");
+        assert_eq!(gate.in_flight(url.server()), 0);
+    }
+
+    /// A redirect whose address has no host is an error, not a request.
+    #[test]
+    fn a_location_with_no_host_is_not_a_web_address() {
+        let port = serve(|_, _| "HTTP/1.1 302 Found\r\nLocation: http://\r\nContent-Length: 0\r\n\r\n".to_string());
+        let gate = Gate::new(PER_SERVER);
+        let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+        let result = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false));
+        assert!(
+            matches!(result, Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NotWebAddress))),
+            "{result:?}"
+        );
+        assert_eq!(gate.in_flight(url.server()), 0);
+    }
+
+    /// An error status gives the slot back too.
+    #[test]
+    fn an_error_status_gives_its_slot_back() {
+        let port = serve(|_, _| "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string());
+        let gate = Gate::new(PER_SERVER);
+        let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+        let result = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false));
+        assert!(matches!(result, Err(YandexError::Status(404))), "{result:?}");
+        assert_eq!(gate.in_flight(url.server()), 0);
     }
 
     #[test]

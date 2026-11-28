@@ -1170,4 +1170,59 @@ mod tests {
         drop(images);
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(()));
     }
+
+    /// A decode waiting for one of the decoding places ends with `Closed` when the images stop, not when a place frees up.
+    #[test]
+    fn a_decode_waiting_for_a_place_ends_when_the_images_stop() {
+        let images = images(counting(vec![]), accept);
+        let held: Vec<DecodeSlot<'_>> = (0..DECODERS).map(|_| images.decoders.enter(&images.cancel).unwrap()).collect();
+        let (tx, rx) = mpsc::channel();
+        let waiting = images.clone();
+        std::thread::spawn(move || {
+            let outcome = waiting.decoders.enter(&waiting.cancel).err();
+            let _ = tx.send(outcome);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        images.stop();
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Some(SourceError::Closed))));
+        drop(held);
+    }
+
+    /// Once stopped, nothing is started: no scheduler thread is made, and a request for a queued result gets `Closed`.
+    #[test]
+    fn nothing_starts_once_the_images_are_stopped() {
+        let fetch = counting(vec![]);
+        let images = images(fetch.clone(), accept);
+        images.stop();
+        images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
+        assert_eq!(lock(&images.table).scheduler, Scheduler::NotStarted);
+        assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Closed)));
+        assert_eq!(fetch.calls.load(Ordering::SeqCst), 0, "nothing was fetched");
+    }
+
+    /// A pass that unwinds after taking a job, before its thread starts, gives the job back: the result is queued again
+    /// and its slot is free.
+    #[test]
+    fn a_pass_that_unwinds_before_its_thread_starts_gives_the_job_back() {
+        let spawn: Spawner = Box::new(|kind: ThreadKind, _: &str, _: Box<dyn FnOnce() + Send>| match kind {
+            ThreadKind::Scheduler => Err(io::Error::other("no scheduler thread in this test")),
+            ThreadKind::Fetch => panic!("the spawn unwinds"),
+        });
+        let fetch = counting(vec![]);
+        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), spawn);
+        {
+            let mut t = lock(&images.table);
+            t.slots.insert(1, Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued });
+            t.queue.push_back(1);
+        }
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| images.pump(None)));
+        assert!(outcome.is_err());
+        {
+            let t = lock(&images.table);
+            assert!(matches!(t.slots.get(&1).map(|slot| &slot.state), Some(State::Queued)));
+            assert_eq!(t.queue.front(), Some(&1));
+        }
+        let server = ResultUrl::parse("https://a.example/1.jpg").unwrap().server().clone();
+        assert_eq!(fetch.gate.in_flight(&server), 0, "the slot is given back");
+    }
 }

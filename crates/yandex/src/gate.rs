@@ -259,10 +259,40 @@ impl Kick {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::AssertUnwindSafe;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use super::*;
+
+    /// A poisoned lock (a thread panicked holding it) does not stop a permit from giving its slot back.
+    #[test]
+    fn a_poisoned_lock_does_not_stop_a_permit_giving_its_slot_back() {
+        let gate = Gate::new(1);
+        let a = server(1);
+        let permit = gate.try_acquire(&a).unwrap();
+        let poisoner = gate.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.state.lock();
+            panic!("poisoning the gate's lock");
+        })
+        .join();
+        drop(permit);
+        assert!(gate.try_acquire(&a).is_some(), "the slot came back through the poisoned lock");
+    }
+
+    /// A permit dropped while its request unwinds gives its slot back.
+    #[test]
+    fn a_permit_dropped_while_unwinding_gives_its_slot_back() {
+        let gate = Gate::new(1);
+        let a = server(1);
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _permit = gate.try_acquire(&a).unwrap();
+            panic!("unwinding while the slot is held");
+        }));
+        assert!(outcome.is_err());
+        assert!(gate.try_acquire(&a).is_some(), "the slot came back while unwinding");
+    }
 
     const WAIT: Duration = Duration::from_secs(10);
 

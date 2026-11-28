@@ -257,4 +257,19 @@ mod tests {
         let factory = super::super::replay(&dir, Gate::new(pg_yandex::PER_SERVER));
         assert!(matches!(factory(), Err(SourceError::Recorded(_))));
     }
+
+    /// A recorded file is found by the address as the recording has it, though the address is requested normalised
+    /// (`https://a.example` is requested as `https://a.example/`).
+    #[test]
+    fn a_recorded_file_is_found_by_the_address_as_recorded() {
+        let url = ResultUrl::parse("https://a.example").unwrap();
+        let mut downloads = BTreeMap::new();
+        downloads.insert("https://a.example".to_string(), b"recorded".to_vec());
+        let recording =
+            Arc::new(Recording { upload: String::new(), other_sizes: String::new(), similar: Vec::new(), downloads });
+        let gate = Gate::new(pg_yandex::PER_SERVER);
+        let permit = gate.try_acquire(url.server()).unwrap();
+        let files = ReplayFiles::new(recording, gate.clone());
+        assert_eq!(files.fetch(&url, permit, &AtomicBool::new(false)).unwrap().bytes, b"recorded");
+    }
 }

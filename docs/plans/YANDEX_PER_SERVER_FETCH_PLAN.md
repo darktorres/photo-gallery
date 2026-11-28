@@ -4,8 +4,9 @@
 
 ## Status
 
-Implemented in the working tree (not yet committed): `crates/yandex/src/{gate,result_url,fetch}.rs`,
+Implemented and committed in `73fb4fe0`: `crates/yandex/src/{gate,result_url,fetch}.rs`,
 `crates/app/src/yandex/{images,replay,yandex}.rs`, `UnexpectedReason::NotWebAddress`, and the security plan §3 edits.
+Later commits changed `fetch.rs`: a redirect to an address that cannot be joined is `NotWebAddress`, not a transport error.
 
 Where the code departs from the design below:
 
@@ -14,12 +15,14 @@ Where the code departs from the design below:
 - **`ReplayFiles`** is the replay's file-serving half; `Replay` stays the `Source`. `Images::with_spawner` is the test seam.
 - **`Kick::pause`**, the decode backlog (`DECODE_BACKLOG = 8`), and the three-panics rule are as designed.
 
-Tests in place cover the gate (limit, waiters, kicks, cancel), the redirect loop over loopback servers (including the
-exact limit), the scheduler (per-server peak, cross-search handoff, decode backlog, panics, spawn failures, shutdown),
-and the factories sharing one gate.
+Tests in place cover the gate (limit, waiters, kicks, cancel, a poisoned lock, a permit dropped while unwinding), the
+redirect loop over loopback servers (the exact limit, the slot kept across a same-server chain, a close that stops a
+chain, a body read through, error statuses giving the slot back), the scheduler (per-server peak, cross-search handoff,
+decode backlog, panics, spawn failures, a decode waiting for a place ending on stop, nothing starting after stop, a pass
+that unwinds giving its job back, shutdown), the factories sharing one gate, and a recorded file found by its address as
+recorded.
 
-Not covered by a test: the backoff's timing after a fetch thread fails to start, and a panic inside `Permit::drop`
-(the poisoned-lock recovery is by design, not tested).
+Not covered by a test: the backoff's timing after a fetch thread fails to start.
 
 Open decisions for the user: redirects cut from 10 to 5, and a 3xx without `Location` now a status error.
 

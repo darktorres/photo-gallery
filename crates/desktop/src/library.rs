@@ -118,10 +118,23 @@ impl qobject::Library {
         self.set_roots(texts);
     }
 
-    /// The removals not finished, listed under the folders: each with its state (kept for an unfinished write, or still
-    /// removing). When they can't be read, the inbox says why and the list stays as it was.
+    /// The removals not finished are asked for on the point lane; the answer lands in `removals_read`.
     fn load_removals(mut self: Pin<&mut Self>) {
-        let pending = match app::get().library().pending_removals() {
+        let ticket = self.as_mut().rust_mut().removal_reads.issue();
+        let window = self.qt_thread();
+        app::get().point().removals(move |read| {
+            crate::pump::deliver(&window, move |window| window.removals_read(ticket, read));
+        });
+    }
+
+    /// The removals not finished, listed under the folders: each with its state (kept for an unfinished write, or still
+    /// removing). When they can't be read, the inbox says why and the list stays as it was; a read that arrives after a
+    /// newer one is dropped.
+    fn removals_read(mut self: Pin<&mut Self>, ticket: Ticket, read: pg_app::Result<Vec<(RulePath, u64)>>) {
+        if !self.rust().removal_reads.is_latest(ticket) {
+            return;
+        }
+        let pending = match read {
             Ok(pending) => pending,
             Err(e) => {
                 app::post(Notice::FoldersUnreadable { error: pg_model::notice::error_text(&e) });
@@ -163,16 +176,25 @@ impl qobject::Library {
         self.as_mut().discard_shown(shown);
     }
 
-    /// Gives up the kept removal with the exact path `shown`, if it still waits for unfinished writes.
-    fn discard_shown(mut self: Pin<&mut Self>, shown: RulePath) {
-        let library = app::get().library();
-        let pending = match library.pending_removals() {
+    /// Gives up the kept removal with the exact path `shown`, if it still waits for unfinished writes. The removals are
+    /// read on the point lane first; the discard is then made on the window's thread, as before.
+    fn discard_shown(self: Pin<&mut Self>, shown: RulePath) {
+        let window = self.qt_thread();
+        app::get().point().removals(move |read| {
+            crate::pump::deliver(&window, move |window| window.discard_checked(shown, read));
+        });
+    }
+
+    /// `discard_shown`, once the removals are read: discards `shown` if the read still has it.
+    fn discard_checked(mut self: Pin<&mut Self>, shown: RulePath, read: pg_app::Result<Vec<(RulePath, u64)>>) {
+        let pending = match read {
             Ok(pending) => pending,
             Err(e) => {
                 app::post(Notice::DiscardFailed { error: pg_model::notice::error_text(&e) });
                 return;
             }
         };
+        let library = app::get().library();
         if !pending.iter().any(|(path, _)| *path == shown) {
             // It is gone since the list was read (the job finished it, or it was discarded): nothing is discarded.
             self.as_mut().load_removals();
@@ -188,16 +210,33 @@ impl qobject::Library {
 
     /// Starts the library for this window's object: the library itself is started once per process, so a window made
     /// again (live reload) finds it running, and still lists its folders and takes its changes (`app::Library::start`
-    /// returns the one running).
+    /// returns the one running). The library's start (its catalog's open) runs off the window's thread; the window takes
+    /// its changes when it is ready (`library_started`).
     pub(crate) fn start(mut self: Pin<&mut Self>) {
         if self.started {
             return;
         }
         self.as_mut().load_roots();
+        let window = self.qt_thread();
+        crate::worker::run(move || {
+            let started = app::get().library().start().map(|_| ());
+            crate::pump::deliver(&window, move |window| window.library_started(started));
+        });
+    }
+
+    /// The library's start, as the worker made it: a failure is said, and the window takes the library's changes.
+    fn library_started(mut self: Pin<&mut Self>, started: pg_app::Result<()>) {
+        if let Err(e) = started {
+            // Nothing is scanned, imported or written: the inbox says so, not only the log.
+            app::post(Notice::LibraryUnavailable { error: pg_model::notice::error_text(&e) });
+            return;
+        }
+        if self.started {
+            return;
+        }
         let library = match app::get().library().start() {
             Ok(library) => library,
             Err(e) => {
-                // Nothing is scanned, imported or written: the inbox says so, not only the log.
                 app::post(Notice::LibraryUnavailable { error: pg_model::notice::error_text(&e) });
                 return;
             }

@@ -203,13 +203,12 @@ impl qobject::KeyMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qml_source::Qml;
 
-    /// The names of the enum `name` in a QML file, in order: `enum <name> { A, B, … }`.
+    /// The names of the enum `name` in a QML file, in order: `enum <name> { A, B, … }`, read from its syntax tree.
     fn qml_enum(source: &str, name: &str) -> Vec<String> {
-        let head = format!("enum {name} {{");
-        let (_, rest) = source.split_once(&head).expect("the enum is in the file");
-        let (body, _) = rest.split_once('}').expect("the enum closes");
-        body.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+        let members = Qml::parse(source).enum_members(name);
+        members.expect("the enum is in the file").into_iter().map(String::from).collect()
     }
 
     /// The codes are the QML enums' positions, so each action's code must name it in the QML list.

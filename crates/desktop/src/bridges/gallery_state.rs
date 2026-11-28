@@ -311,11 +311,3 @@ impl<R> Detail<R> {
         }
     }
 }
-
-/// A file's entry as the catalog has it now; `None` when it is gone or can't be read (the inbox says why).
-pub(crate) fn fresh_entry(id: FileId) -> Option<Entry> {
-    crate::app::observe(Op::Reload, crate::app::get().reading().entry(id), |e| Notice::ReloadFailed {
-        error: pg_model::notice::error_text(e),
-    })
-    .flatten()
-}

@@ -37,6 +37,8 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use crate::qml_source::Qml;
+
     /// The ids the QML asks the facade for: the first argument of each `words.text(` and `words.phrase(` call.
     fn ids_in_qml() -> BTreeSet<String> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("qml");
@@ -47,13 +49,9 @@ mod tests {
                 continue;
             }
             let source = fs::read_to_string(&path).expect("a readable QML file");
-            for call in ["words.text(\"", "words.phrase(\""] {
-                for (at, _) in source.match_indices(call) {
-                    // A match's end is a character boundary, so `get` is `Some`.
-                    let rest = source.get(at + call.len()..).unwrap_or_default();
-                    let id = rest.split('"').next().unwrap_or_default();
-                    ids.insert(id.to_string());
-                }
+            let qml = Qml::parse(&source);
+            for callee in ["words.text", "words.phrase"] {
+                ids.extend(qml.calls(callee).into_iter().flatten().map(String::from));
             }
         }
         ids

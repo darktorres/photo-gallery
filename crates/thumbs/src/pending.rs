@@ -127,11 +127,6 @@ mod tests {
     /// Where this module's tests write (`PG_TEST_DIR` when it is set).
     const SCRATCH: &str = "scratch_thumbs";
 
-    /// A height the cache holds, for a test's literal.
-    fn h(px: u32) -> ThumbHeight {
-        ThumbHeight::new(px).expect("a height the cache holds")
-    }
-
     /// The catalog in `dir`: four analyzed files, 1–3 present (3 turned once in the catalog), 4 missing.
     fn catalog_of_four(dir: &Path) -> Catalog {
         let c =
@@ -175,7 +170,7 @@ mod tests {
     fn thumb(file_id: i64, height: u32, mtime: i64, bytes: usize) -> Thumb {
         Thumb {
             file_id: FileId::new(file_id),
-            height: h(height),
+            height: ThumbHeight::new(height).expect("a height the cache holds"),
             source: Source { mtime, turns: Turns::new(0) },
             data: vec![file_id.to_le_bytes()[0]; bytes],
         }
@@ -205,11 +200,11 @@ mod tests {
         let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
         // File 1 is current at 100 px; file 3 was turned since its thumbnail; file 4 is missing.
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(3, 100, 5, 10)], None).unwrap();
-        let p = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        let p = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         // In on-disk order (file_ref).
         assert_eq!(ids(&p), vec![2, 3]);
         assert!(!p.snapshot.since_checked);
-        assert_eq!(work(&cache, &c, h(200), &VolumeSet::All).unwrap().work.len(), 3);
+        assert_eq!(work(&cache, &c, ThumbHeight::of::<200>(), &VolumeSet::All).unwrap().work.len(), 3);
     }
 
     /// Once a pass is complete, the next one lists only the files changed since its snapshot, and a catalog behind the
@@ -219,24 +214,26 @@ mod tests {
         let dir = run_folder(SCRATCH, "pending-watermark").unwrap();
         let c = catalog_of_four(&dir);
         let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
-        let first = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        let first = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         assert_eq!(ids(&first), vec![2, 3, 1]);
         // Done, but file 2 couldn't be made: it stays in the work.
-        assert!(cache.put_batch(&mut made(&first, |w| w.id != FileId::new(2), 10), Some(h(100))).unwrap());
+        assert!(
+            cache.put_batch(&mut made(&first, |w| w.id != FileId::new(2), 10), Some(ThumbHeight::of::<100>())).unwrap()
+        );
         let failed = first.work.items.iter().find(|w| w.id == FileId::new(2)).unwrap().seq;
         cache.checked(&first.snapshot, Some(failed)).unwrap();
-        let second = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        let second = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         assert!(second.snapshot.since_checked);
         assert_eq!(ids(&second), vec![2]);
         cache.checked(&second.snapshot, None).unwrap();
-        let third = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        let third = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         assert!(third.snapshot.since_checked && third.work.is_empty(), "{:?}", ids(&third));
         // A change in the catalog after it: only that file. (The analysis follows, as a metadata write's does.)
         state::change_mtime(&c, FileId::new(1), 6).unwrap();
-        assert_eq!(ids(&work(&cache, &c, h(100), &VolumeSet::All).unwrap()), vec![1]);
+        assert_eq!(ids(&work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap()), vec![1]);
         // A catalog behind the cache (restored from a copy): every file again.
         state::set_meta_seq(&c, 1).unwrap();
-        let behind = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        let behind = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         assert!(!behind.snapshot.since_checked);
         assert_eq!(ids(&behind), vec![2, 1]);
     }
@@ -248,13 +245,13 @@ mod tests {
         let dir = run_folder(SCRATCH, "pending-forget-height").unwrap();
         let c = catalog_of_four(&dir);
         let (cache, _quiet) = cache_of(&dir, &c, 1_000_000);
-        let pass = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
-        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(h(100))).unwrap());
+        let pass = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
+        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(ThumbHeight::of::<100>())).unwrap());
         cache.checked(&pass.snapshot, None).unwrap();
-        assert!(work(&cache, &c, h(100), &VolumeSet::All).unwrap().work.is_empty());
+        assert!(work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().work.is_empty());
         let file = pass.work.items[0].id;
-        cache.forget_height(file, h(100)).unwrap();
-        let after = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        cache.forget_height(file, ThumbHeight::of::<100>()).unwrap();
+        let after = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         assert!(!after.snapshot.since_checked, "the height is looked at whole");
         assert_eq!(ids(&after), vec![file.get()]);
     }
@@ -266,7 +263,7 @@ mod tests {
         let dir = run_folder(SCRATCH, "pending-thumbs-version").unwrap();
         let c = catalog_of_four(&dir);
         let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
-        let pass = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        let pass = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         cache.checked(&pass.snapshot, None).unwrap();
         drop(cache);
         let reopen = |version: i64| {
@@ -276,15 +273,18 @@ mod tests {
             (cache, watch)
         };
         let (same, _same_watch) = reopen(THUMBS_VERSION);
-        assert!(work(&same, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked);
+        assert!(work(&same, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked);
         drop(same);
         let (newer, _newer_watch) = reopen(THUMBS_VERSION + 1);
-        let after = work(&newer, &c, h(100), &VolumeSet::All).unwrap();
+        let after = work(&newer, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         assert!(!after.snapshot.since_checked);
         newer.checked(&after.snapshot, None).unwrap();
         drop(newer);
         let (again, _again_watch) = reopen(THUMBS_VERSION + 1);
-        assert!(work(&again, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked, "forgotten once");
+        assert!(
+            work(&again, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked,
+            "forgotten once"
+        );
     }
 
     /// Evicting entries of a height forgets how far it was checked, and a pass that was evicted under is not stored.
@@ -294,20 +294,20 @@ mod tests {
         let c = catalog_of_four(&dir);
         // Room for three of these.
         let (cache, _quiet) = cache_of(&dir, &c, 300);
-        let pass = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
-        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(h(100))).unwrap());
+        let pass = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
+        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(ThumbHeight::of::<100>())).unwrap());
         cache.checked(&pass.snapshot, None).unwrap();
-        assert!(work(&cache, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked);
+        assert!(work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked);
         // Another height's pass evicts from this one: it is looked at whole again.
-        assert!(cache.put_batch(&mut vec![thumb(1, 200, 5, 95)], Some(h(200))).unwrap());
-        let after = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(cache.put_batch(&mut vec![thumb(1, 200, 5, 95)], Some(ThumbHeight::of::<200>())).unwrap());
+        let after = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         assert!(!after.snapshot.since_checked);
         assert_eq!(after.work.len(), 1, "the evicted file");
         // Evicted while a pass ran: that pass's watermark isn't stored.
-        let during = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        let during = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
         cache.put(thumb(9, 300, 5, 290));
         cache.flush();
         cache.checked(&during.snapshot, None).unwrap();
-        assert!(!work(&cache, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked);
+        assert!(!work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked);
     }
 }

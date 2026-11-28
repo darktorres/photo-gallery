@@ -160,6 +160,16 @@ pub enum Arrival {
     Held,
     /// Show these entries, with the files edited while it loaded read again.
     Ready(Vec<Entry>),
+    /// The files edited while it loaded are read again first (on the point lane, not here): `Grid::reloaded` then gives
+    /// the list to show. The ids are the files to read.
+    Reloading(Vec<FileId>),
+}
+
+/// A list whose edited files are being read again (`Arrival::Reloading`): the list, until `Grid::reloaded` finishes it.
+#[derive(Default)]
+struct Reloading {
+    generation: u64,
+    entries: Vec<Entry>,
 }
 
 /// Where the selection goes once a list is shown (`Grid::selection_after`): the item current and the anchor, if any.
@@ -187,6 +197,8 @@ pub struct Grid {
     keep: bool,
     /// A list that arrived while the viewer was open (its generation, its entries).
     held: Option<(u64, Vec<Entry>)>,
+    /// A list waiting for its edited files to be read again (`Arrival::Reloading`).
+    reloading: Option<Reloading>,
     /// Files rated, turned or marked while the list was loading: its snapshot may predate them.
     edited: Vec<FileId>,
     /// Files were turned while the list was loading: the list may predate the turns, so turns are read again.
@@ -342,6 +354,7 @@ impl Grid {
         self.generation = generation;
         self.keep = keep && (self.keep || !loading);
         self.edited.clear();
+        self.reloading = None;
         self.turned = false;
     }
 
@@ -356,15 +369,9 @@ impl Grid {
     }
 
     /// A list came in. It is dropped if a newer one was asked for since; held while the viewer is open; otherwise
-    /// the files edited while it loaded are read again (`reload`: the file's entry now, `None` when it is gone or
-    /// unreadable) and it is ready to show.
-    pub fn arrive(
-        &mut self,
-        generation: u64,
-        mut entries: Vec<Entry>,
-        viewing: bool,
-        mut reload: impl FnMut(FileId) -> Option<Entry>,
-    ) -> Arrival {
+    /// the files edited while it loaded are read again first (`Arrival::Reloading`, then `Grid::reloaded` with their
+    /// entries) and it is ready to show. A list with none edited is ready at once.
+    pub fn arrive(&mut self, generation: u64, entries: Vec<Entry>, viewing: bool) -> Arrival {
         if generation != self.generation {
             return Arrival::Stale;
         }
@@ -373,17 +380,35 @@ impl Grid {
             return Arrival::Held;
         }
         let mut edited = core::mem::take(&mut self.edited);
-        if !edited.is_empty() {
-            // One pass over the list, each entry looked up among the sorted ids of the files edited.
-            edited.sort_unstable();
-            edited.dedup();
-            for slot in entries.iter_mut() {
-                if edited.binary_search(&slot.id).is_ok()
-                    && let Some(fresh) = reload(slot.id)
-                {
-                    *slot = fresh;
-                }
+        edited.sort_unstable();
+        edited.dedup();
+        // The edited files the list holds: one pass over the list, each entry looked up among the sorted ids.
+        let reads: Vec<FileId> =
+            entries.iter().map(|slot| slot.id).filter(|id| edited.binary_search(id).is_ok()).collect();
+        if reads.is_empty() {
+            return Arrival::Ready(entries);
+        }
+        self.reloading = Some(Reloading { generation, entries });
+        Arrival::Reloading(reads)
+    }
+
+    /// The edited files' entries as the catalog has them now (`fresh`: each one, `None` where it is gone or unreadable),
+    /// for the list `arrive` made waiting: the list is then ready, or held while the viewer is open (`viewing`). A list
+    /// that is no longer waiting (a newer one was asked for) is stale.
+    pub fn reloaded(&mut self, generation: u64, fresh: Vec<(FileId, Option<Entry>)>, viewing: bool) -> Arrival {
+        let Some(Reloading { generation: waiting, mut entries }) = self.reloading.take() else { return Arrival::Stale };
+        if waiting != generation || generation != self.generation {
+            return Arrival::Stale;
+        }
+        let fresh: BTreeMap<FileId, Entry> = fresh.into_iter().filter_map(|(id, entry)| Some((id, entry?))).collect();
+        for slot in entries.iter_mut() {
+            if let Some(entry) = fresh.get(&slot.id) {
+                *slot = *entry;
             }
+        }
+        if viewing {
+            self.held = Some((generation, entries));
+            return Arrival::Held;
         }
         Arrival::Ready(entries)
     }
@@ -646,12 +671,12 @@ mod tests {
         let (old, new) = (1, 2);
         g.request(false, false, old);
         g.request(false, false, new);
-        assert!(matches!(g.arrive(old, vec![entry(1, 1, 1)], false, |_| None), Arrival::Stale));
+        assert!(matches!(g.arrive(old, vec![entry(1, 1, 1)], false), Arrival::Stale));
         let list = vec![entry(2, 1, 1)];
-        assert!(matches!(g.arrive(new, list.clone(), true, |_| None), Arrival::Held));
+        assert!(matches!(g.arrive(new, list.clone(), true), Arrival::Held));
         assert_eq!(g.release_held(), Some((new, list.clone())));
         assert_eq!(g.release_held(), None);
-        assert!(matches!(g.arrive(new, list.clone(), false, |_| None), Arrival::Ready(l) if l == list));
+        assert!(matches!(g.arrive(new, list.clone(), false), Arrival::Ready(l) if l == list));
     }
 
     #[test]
@@ -660,13 +685,13 @@ mod tests {
         let first = 1;
         g.request(false, false, first);
         assert!(!g.is_held());
-        assert!(matches!(g.arrive(first, vec![entry(1, 1, 1)], true, |_| None), Arrival::Held));
+        assert!(matches!(g.arrive(first, vec![entry(1, 1, 1)], true), Arrival::Held));
         assert!(g.is_held());
         // A newer list is asked for: the held one is stale and the newer one is still loading.
         let second = 2;
         g.request(false, true, second);
         assert!(!g.is_held());
-        assert!(matches!(g.arrive(second, vec![entry(2, 1, 1)], false, |_| None), Arrival::Ready(_)));
+        assert!(matches!(g.arrive(second, vec![entry(2, 1, 1)], false), Arrival::Ready(_)));
         assert!(!g.is_held());
     }
 
@@ -679,14 +704,27 @@ mod tests {
         // Item 2 is rated while the list is still loading (loading is the desktop's flag).
         g.edit(1, true, |e| e.rating = Rating::new(5));
         let fresh = Entry { rating: Rating::new(3), ..entry(2, 1, 1) };
-        let Arrival::Ready(list) = g.arrive(generation, vec![entry(1, 1, 1), entry(2, 1, 1)], false, |id| {
-            assert_eq!(id, FileId::new(2));
-            Some(fresh)
-        }) else {
+        // Arrival asks for the one edited file's entry; the reload's answer finishes the list.
+        let Arrival::Reloading(reads) = g.arrive(generation, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
+            panic!("the list waits for the edited file");
+        };
+        assert_eq!(reads, [FileId::new(2)]);
+        let Arrival::Ready(list) = g.reloaded(generation, vec![(FileId::new(2), Some(fresh))], false) else {
             panic!("the list is ready");
         };
         assert_eq!(list[1], fresh);
         assert_eq!(list[0], entry(1, 1, 1));
+    }
+
+    #[test]
+    fn a_reload_that_a_newer_request_outdates_is_stale() {
+        let mut g = Grid::default();
+        g.request(false, false, 1);
+        g.swap_entries(vec![entry(1, 1, 1)]);
+        g.edit(0, true, |e| e.rating = Rating::new(5));
+        assert!(matches!(g.arrive(1, vec![entry(1, 1, 1)], false), Arrival::Reloading(_)));
+        g.request(false, false, 2);
+        assert!(matches!(g.reloaded(1, vec![(FileId::new(1), None)], false), Arrival::Stale));
     }
 
     #[test]

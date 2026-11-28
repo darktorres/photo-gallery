@@ -329,7 +329,8 @@ The new file then takes the name in one rename, so the path holds a catalog at e
 the rename leaves the old catalog there. Nothing is deleted. A catalog made under the other platform's path rules is refused, not moved: open it on the platform
 that made it.
 
-The ids of `files`, `folders` and `roots` are `AUTOINCREMENT`, so a deleted row's id is never given to a later one. The
+The ids of `files`, `folders`, `roots` and `scans` are `AUTOINCREMENT`, so a deleted row's id is never given to a later one (a
+scan's lease is matched by its id, so a reused id would let an old walk's lease pass for a new one). The
 catalog is created with incremental auto-vacuum, so a removal gives its free pages back; a file made without it is
 compacted by one `VACUUM` at its next start (`meta.vacuum_owed`).
 

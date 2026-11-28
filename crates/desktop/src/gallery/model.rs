@@ -12,6 +12,7 @@ use pg_model::details::Details;
 use pg_model::detection::Edge;
 use pg_model::grid::Entry;
 use pg_model::ids::FileId;
+use pg_model::notice::Notice;
 use pg_model::size::ThumbHeight;
 
 use super::qobject;
@@ -20,7 +21,7 @@ use super::roles::{
     ROLE_CONTENT_X, ROLE_CONTENT_Y, ROLE_COUNT, ROLE_FIRST, ROLE_HEIGHT, ROLE_IDS, ROLE_IMAGE_ASPECTS, ROLE_NAMES,
     ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_THUMB_URLS, ROLE_THUMBHASH_URLS, row_change_roles,
 };
-use crate::bridges::gallery_state::fresh_entry;
+use crate::app;
 use crate::rows::{qt_int, qt_int_exact};
 
 impl qobject::GalleryModel {
@@ -139,16 +140,61 @@ impl qobject::GalleryModel {
     }
 
     /// Show a list `open_listing` asked for, unless a newer one was asked for since; while the viewer is open, when
-    /// it closes.
+    /// it closes. The files edited while it loaded are read again first, on the point lane (`arrived`).
     pub(super) fn apply(mut self: Pin<&mut Self>, generation: u64, entries: Vec<Entry>) {
         let viewing = self.viewing >= 0;
-        let arrival = self.as_mut().rust_mut().grid.arrive(generation, entries, viewing, fresh_entry);
+        let arrival = self.as_mut().rust_mut().grid.arrive(generation, entries, viewing);
+        self.as_mut().arrived(generation, arrival);
+    }
+
+    /// What `Grid::arrive` or `Grid::reloaded` said of a list: shown when it is ready, its edited files read again when
+    /// they wait, and held or dropped otherwise.
+    fn arrived(mut self: Pin<&mut Self>, generation: u64, arrival: Arrival) {
         let holding = self.grid.is_held();
         self.as_mut().set_holding(holding);
-        let entries = match arrival {
-            Arrival::Ready(entries) => entries,
-            Arrival::Stale | Arrival::Held => return,
+        match arrival {
+            Arrival::Ready(entries) => self.as_mut().show_list(generation, entries),
+            Arrival::Reloading(reads) => {
+                let window = self.qt_thread();
+                app::get().point().entries(reads, move |read| {
+                    crate::pump::deliver(&window, move |window| window.reloaded(generation, read));
+                });
+            }
+            Arrival::Stale | Arrival::Held => {}
+        }
+    }
+
+    /// The edited files' entries as the catalog has them now: the list finishes with them. A file that can't be read is
+    /// shown with the entry it had, and the inbox says why (`Notice::ReloadFailed`).
+    fn reloaded(
+        mut self: Pin<&mut Self>,
+        generation: u64,
+        read: pg_app::Result<Vec<(FileId, pg_app::Result<Option<Entry>>)>>,
+    ) {
+        let read = match read {
+            Ok(read) => read,
+            Err(e) => {
+                app::post(Notice::ReloadFailed { error: pg_model::notice::error_text(&e) });
+                Vec::new()
+            }
         };
+        let fresh: Vec<(FileId, Option<Entry>)> = read
+            .into_iter()
+            .map(|(id, entry)| match entry {
+                Ok(entry) => (id, entry),
+                Err(e) => {
+                    app::post(Notice::ReloadFailed { error: pg_model::notice::error_text(&e) });
+                    (id, None)
+                }
+            })
+            .collect();
+        let viewing = self.viewing >= 0;
+        let arrival = self.as_mut().rust_mut().grid.reloaded(generation, fresh, viewing);
+        self.as_mut().arrived(generation, arrival);
+    }
+
+    /// Shows a list that is ready: its turns pressed on the files it reads count in it (`settle_turns`).
+    fn show_list(mut self: Pin<&mut Self>, generation: u64, entries: Vec<Entry>) {
         // The turns pressed on the files the list reads count in it (`settle_turns`), against the entries shown now.
         let displayed: BTreeMap<FileId, Entry> = self.grid.entries().iter().map(|e| (e.id, *e)).collect();
         let entries = self.as_mut().rust_mut().settle_turns(entries, |id| displayed.get(&id).copied());

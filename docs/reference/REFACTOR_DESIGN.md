@@ -15,7 +15,7 @@ These facts were checked against the tree at HEAD `898b709` on 2026-11-12, excep
 - **`#[qenum]`.** Three enums use it: `FacetChoices`, `Filters` and `GalleryModel`, the last holding `MediaKind` (`crates/desktop/src/bridges/gallery_bridge.rs:30`, `facet_choices_bridge.rs:24`, `filters_bridge.rs:15`).
 - **Lossy names.** Fixed. Names are `pg_model::name::Name` (exact bytes; WTF-8 on Windows, raw bytes on Unix). The scanner keeps a lone surrogate (`a_listed_name_is_kept_exactly`, `crates/scan/src/lib.rs`). The catalog stores folder paths and file names as BLOBs (`crates/catalog/src/schema.rs`), and `meta.path_rules` is checked on open.
 - **The CLI and native paths.** The import, thumbnail, border and crop readers and the lister take `pg_platform::native::NativePath`, not `Vec<u16>`.
-- **Reference keys.** `crates/model/tests/reference_keys.tsv` is committed (2059 rows, after its header line). Whether its rows were reviewed is not recorded.
+- **Reference keys.** `crates/model/tests/reference_keys.tsv` is committed (1934 rows, after its header line; the exact-duplicate rows were removed, RV-0285). Whether its rows were reviewed is not recorded.
 - **Screenshots.** `just shots` runs `tools/compare_shots.py` over `tools/shots/` with recorded references. The file `tools/compare-shots.ps1` in the old file does not exist.
 - **WSL.** Retired (commit `62b4540`). There is no `just wsl-check` recipe, and `tools/wsl-check.sh` and `tools/profiling/wsl-bench.sh` are gone. Linux checks run in the `pg-dev` container (`just check-linux`) and in CI's `linux` job. Ledger rows S-01.3 and S-17.8 describe WSL and are historical.
 - **Fuzzing.** `fuzz/` is outside the workspace and has seven targets (containers, metadata, edit, model keys and query JSON, codec transform).

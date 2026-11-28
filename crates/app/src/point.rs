@@ -19,8 +19,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use pg_catalog::Catalog;
+use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileStamp};
 use pg_model::root::Root;
+use pg_model::rules::Path as RulePath;
 
 use crate::catalogs::path_of;
 use crate::error::{Error, Result};
@@ -194,6 +196,28 @@ impl Point {
     pub fn roots(&self, reply: impl FnOnce(Result<Vec<Root>>) + Send + 'static) {
         self.query(|c| c.roots(), reply);
     }
+
+    /// The grid entries of `files` as the catalog has them now (`Catalog::grid_entry`), each with its own result: `None`
+    /// where the file is gone, and an error where it can't be read. One unreadable file doesn't fail the others.
+    pub fn entries(
+        &self,
+        files: Vec<FileId>,
+        reply: impl FnOnce(Result<Vec<(FileId, Result<Option<Entry>>)>>) + Send + 'static,
+    ) {
+        self.query(
+            move |c| Ok(files.into_iter().map(|id| (id, c.grid_entry(id).map_err(Error::from))).collect::<Vec<_>>()),
+            reply,
+        );
+    }
+
+    /// The removals not finished, each with its folder and how many of its changes are kept for an unfinished write (zero
+    /// when it is only still removing): `Catalog::removal_markers`.
+    pub fn removals(&self, reply: impl FnOnce(Result<Vec<(RulePath, u64)>>) + Send + 'static) {
+        self.query(
+            |c| c.removal_markers().map(|markers| markers.into_iter().map(|m| (m.path, m.deferred)).collect()),
+            reply,
+        );
+    }
 }
 
 impl Drop for Point {
@@ -285,6 +309,17 @@ mod tests {
         hold.send(()).unwrap();
         assert_eq!(got(&replies).unwrap(), 7, "the running request is answered as usual");
         stopper.join().unwrap();
+        point.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The removals not finished are read on the lane too: a catalog with none says so.
+    #[test]
+    fn the_removals_are_read_on_the_lane() {
+        let (point, dir) = lane("point-removals");
+        let (answer, replies) = channel();
+        point.removals(move |r| answer.send(r).unwrap());
+        assert!(got(&replies).unwrap().is_empty());
         point.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

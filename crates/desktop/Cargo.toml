@@ -38,6 +38,9 @@ serde_json.workspace = true
 # The tests' names that are no UTF-8 (`odd_name`), and the test folders (`run_folder`).
 pg-testkit = { path = "../testkit" }
 pg-platform = { path = "../platform", features = ["testing"] }
+# The QML grammar: the tests read the QML sources by their syntax tree (`qml_source`), not by a scan of their characters.
+tree-sitter.workspace = true
+tree-sitter-qmljs.workspace = true
 
 [build-dependencies]
 cxx-qt-build.workspace = true

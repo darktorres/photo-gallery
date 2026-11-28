@@ -1384,7 +1384,7 @@ Why: Save-crops and the Yandex save write into the folder they are given (librar
 Rejected: raw path strings; a listing that includes files.
 
 **Q: Library, scans and status.**
-Decision: GET /api/library/status (library.rs:72-84); PUT /api/library/paused; GET /api/library/roots; POST /api/library/roots {folder token}; DELETE /api/library/roots/{root}; POST /api/library/scans {roots: [RootId] or all}, mapped to paths by the server (library.rs:193 takes paths today); POST /api/library/scans/stop {root}; POST /api/library/rescan; GET /api/library/write-errors?limit. Status changes arrive as events that say only that something changed. A subscriber that sees a lag re-reads status and roots and does not trust events as state.
+Decision: GET /api/library/status (library.rs:72-84); PUT /api/library/paused; GET /api/folders; POST /api/folders {folder token}; DELETE /api/folders/{root} (the library's folders); POST /api/library/scans {roots: [RootId] or all}, mapped to paths by the server (library.rs:193 takes paths today); POST /api/library/scans/stop {root}; POST /api/library/rescan; GET /api/library/write-errors?limit. Status changes arrive as events that say only that something changed. A subscriber that sees a lag re-reads status and roots and does not trust events as state.
 Why: Change-only events cannot lose state if the client re-reads it. A phone may start scans and imports (decided) but must not name arbitrary paths.
 Rejected: treating events as state (lost on lag); polling for progress.
 
@@ -1404,7 +1404,7 @@ Why: Two devices saving one bookmark name currently overwrite each other (views.
 Rejected: a rev column (a migration for the same guard); last writer wins for views (silent loss); one session row for every client (schema.rs:149-151 CHECK id = 1).
 
 **Q: Inbox.**
-Decision: GET /api/inbox returns the Listing (entries and unread count). Each EntryId is structured: Row (id, uid, rev) or Ledger (kind, seen), with rev and seen as the version. POST /api/inbox/entries/read and /dismiss take lists of ids and report how many were not applied. POST /api/inbox/retries/{pass}. GET /api/inbox/ledgers/{kind}?limit=&seen_to=. PUT /api/inbox/viewing sets the viewing flag per session.
+Decision: GET /api/inbox returns the Listing (entries and unread count). Each EntryId is structured: Row (id, uid, rev) or Ledger (kind, seen), with rev and seen as the version. POST /api/inbox/entries/read and /dismiss take lists of ids and report how many were not applied. POST /api/inbox/retries/{pass}. GET /api/inbox/ledgers/{kind}?limit=&seen_to=. PUT /api/inbox/viewing {viewing} sets the viewing flag of the credential's device, so one device cannot set another's.
 Why: The inbox already versions entries by revision (catalog inbox/id.rs:8-22), and mark_read updates only where id, uid and rev match, so the wire follows it. The viewing flag is process-wide today (inbox.rs:431), so one phone would change what the desktop is told.
 Rejected: string ids; server-rendered notice text (duplicates the client text module); shipping the whole listing on each change.
 

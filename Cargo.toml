@@ -40,6 +40,9 @@ miniz_oxide = "0.9"
 parajpeg = { git = "https://github.com/darktorres/parajpeg", rev = "8e2c53a89d6681615478dbd52d7efdb18f136c01" }
 png = "0.18"
 proptest = "1"
+# The QML grammar, for the desktop's tests that read the QML sources (`crates/desktop/src/qml_source.rs`).
+tree-sitter = "0.26.13"
+tree-sitter-qmljs = "0.3.1"
 quick-xml = "0.42"
 rusqlite = { version = "0.43", features = ["array", "bundled", "collation", "fallible_uint", "functions", "hooks", "photo-gallery-defaults"] }
 serde = { version = "1", features = ["derive"] }

@@ -74,7 +74,7 @@ The rescan has its own costs:
   - One variant per process (`stmt_journal_probe <variant>`). Callgrind collects `timed_part` only
     (`target/scan-probe/stmt_journal.sh`).
   - It prints the variant's wall time and its connection's lookaside counters (`sqlite3_db_status`).
-  - `PG_PROBE_MEMSTAT=0` turns memory statistics off.
+  - `PG_PROBE_MEMSTAT=1` turns memory statistics on (the build has them off).
 - **Patched app:** `target/scan-probe/tree`, a copy of `crates/` with two changes. Your working tree is not touched.
   - `files_added` is removed from the baseline schema.
   - `ScanWriter` writes files its `known` lookup didn't find (and displaced ones) with a plain INSERT. That INSERT

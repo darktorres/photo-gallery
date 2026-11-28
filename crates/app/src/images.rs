@@ -395,10 +395,6 @@ impl Images {
 mod tests {
     use super::*;
 
-    /// The 100-pixel thumbnails the tests ask for.
-    fn hundred() -> ThumbHeight {
-        ThumbHeight::new(100).expect("a height in the cache's range")
-    }
     use crate::app::App;
     use crate::config::Config;
     use pg_catalog::fixture::{self, File};
@@ -429,7 +425,7 @@ mod tests {
             Ok(_) => panic!("an image of a file that isn't there"),
         }
         let key = ImageKey { file: FileId::new(1), version: None };
-        match app.images().thumbnail(key, hundred(), &mut Vec::new()) {
+        match app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()) {
             Err(Error::Original(_)) => {}
             Err(e) => panic!("not Error::Original: {e:?}"),
             Ok(_) => panic!("a thumbnail of a file that isn't there"),
@@ -474,7 +470,7 @@ mod tests {
             .unwrap();
         let key = ImageKey { file: FileId::new(1), version: None };
         for _ in 0..2 {
-            match app.images().thumbnail(key, hundred(), &mut Vec::new()) {
+            match app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()) {
                 Err(Error::Undecodable(_)) => {}
                 Err(e) => panic!("not Error::Undecodable: {e:?}"),
                 Ok(_) => panic!("a thumbnail of a file that doesn't decode"),
@@ -491,7 +487,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(app.images().thumbnail(key, hundred(), &mut Vec::new()).unwrap().made.is_some());
+        assert!(app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()).unwrap().made.is_some());
         assert!(ledger_until(&app, 0).is_empty());
         app.stop().unwrap();
         app.shutdown();
@@ -533,7 +529,7 @@ mod tests {
         let (app, images, dir) = app_with("thumb-not-recorded", 1, "gone.jpg");
         let thumb = |id| {
             let key = ImageKey { file: FileId::new(id), version: None };
-            app.images().thumbnail(key, hundred(), &mut Vec::new())
+            app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new())
         };
         assert!(matches!(thumb(1), Err(Error::Original(_))));
         assert!(matches!(thumb(2), Err(Error::UnknownFile(_))));
@@ -573,13 +569,48 @@ mod tests {
         let feed = pg_log::subscribe();
         for _ in 0..3 {
             let mut jpeg = Vec::new();
-            let shown = app.images().thumbnail(ImageKey { file, version: None }, hundred(), &mut jpeg).unwrap();
+            let shown =
+                app.images().thumbnail(ImageKey { file, version: None }, ThumbHeight::of::<100>(), &mut jpeg).unwrap();
             assert_eq!((shown.kept_at, jpeg.as_slice()), (Some(fifty), &b"a smaller thumbnail"[..]));
         }
         assert_eq!(ledger_now(&app), [file]);
         let logged =
             feed.new.try_iter().filter(|r| r.target == "thumbs" && r.message.starts_with("file 7301:")).count();
         assert_eq!(logged, 1);
+        app.stop().unwrap();
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A cache whose entries can't be read is a miss, not a failed request: the thumbnail is made from the file, and the
+    // cache's failure is posted once however often it is asked for (RV-0740).
+    #[test]
+    fn a_cache_that_cannot_be_read_falls_back_to_the_file_and_is_posted_once() {
+        const ID: i64 = 7410;
+        let (app, images, dir) = app_with("thumb-cache-unread", ID, "good.png");
+        let png = pg_codec::fixtures::png_rgb(8, 8, &[128; 192]).unwrap();
+        std::fs::write(images.join("good.png"), &png).unwrap();
+        app.catalogs()
+            .with_catalog(|c| {
+                fixture::set_state(c, FileId::new(ID), i64::try_from(png.len()).unwrap(), 1).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        // Every read of the cache fails from here: its `data` table is gone.
+        let cache = pg_library::layout::Layout::in_home(&dir).thumbs_path();
+        let breaker = rusqlite::Connection::open(&cache).unwrap();
+        breaker.busy_timeout(Duration::from_secs(5)).unwrap();
+        breaker.execute_batch("DROP TABLE data").unwrap();
+        let feed = pg_log::subscribe();
+        let key = ImageKey { file: FileId::new(ID), version: None };
+        for _ in 0..3 {
+            let shown = app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()).unwrap();
+            assert!(shown.made.is_some(), "the thumbnail is made from the file");
+        }
+        assert!(app.inbox().settle());
+        let seen: Vec<String> = feed.new.try_iter().map(|r| format!("{}: {}", r.target, r.message)).collect();
+        let posted = seen.iter().filter(|m| m.contains("\"kind\":\"cache-not-read\"")).count();
+        assert_eq!(posted, 1, "one failure, posted once; the log said {seen:#?}");
         app.stop().unwrap();
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

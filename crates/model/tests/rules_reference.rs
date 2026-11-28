@@ -96,11 +96,21 @@ fn the_corpus_has_its_rows() -> Fallible<()> {
     let rows = rows()?;
     assert_eq!(
         rows.len(),
-        2059,
-        "the corpus has 2059 rows: a change to the reference corpus changes what this test covers"
+        1934,
+        "the corpus has 1934 rows: a change to the reference corpus changes what this test covers"
     );
-    assert_eq!(rows.iter().filter(|r| r.kind == "folder").count(), 1023);
+    assert_eq!(rows.iter().filter(|r| r.kind == "folder").count(), 1008);
     Ok(())
+}
+
+/// A row repeated in the corpus adds no coverage: each row is distinct (RV-0285).
+#[test]
+fn the_corpus_rows_are_distinct() {
+    let mut lines: Vec<&str> = CORPUS.lines().skip(1).filter(|line| !line.is_empty()).collect();
+    let rows = lines.len();
+    lines.sort_unstable();
+    lines.dedup();
+    assert_eq!(lines.len(), rows, "a row of the corpus repeats another");
 }
 
 #[test]

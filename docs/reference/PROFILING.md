@@ -1105,7 +1105,9 @@ the lookup-free load as before.
 Its first build, timed by phase at 4 and 12 parts, was held up by something global: a connection's open took 8 - 10
 ms with 4 at once and 28 - 37 ms with 12, against 2 ms alone, and the parts' scans and the sets' read each took about
 twice as long as alone. The bundled SQLite kept its process-wide memory statistics, so every allocation took one
-global mutex. Without them (`.cargo/config.toml`, `SQLITE_DEFAULT_MEMSTATUS=0`, one of SQLite's recommended options):
+global mutex. Without them (measured at `bed9346`, when `.cargo/config.toml` set `SQLITE_DEFAULT_MEMSTATUS=0`, one of
+SQLite's recommended options; the setting is now the rusqlite fork's `photo-gallery-defaults` feature, see
+`vendor/README.md`, and the catalog's compile-options test pins it):
 
 | Parts |          Statistics on |                   Off |
 |-------|-----------------------:|----------------------:|

@@ -10,6 +10,9 @@ pub struct LibraryRust {
     /// The revision of the last folders' read asked for: a read that arrives after a newer one (or a change that asked for
     /// it) is dropped, so an older list never lands over a removal's.
     pub(crate) root_reads: Revisions,
+    /// The revision of the last removals' read asked for, as `root_reads` is for the folders: an older list never lands
+    /// over a newer one.
+    pub(crate) removal_reads: Revisions,
     pub(crate) roots: QStringList,
     pub(crate) kept_removals: QStringList,
     pub(crate) removing_removals: QStringList,

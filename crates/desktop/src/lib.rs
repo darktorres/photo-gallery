@@ -35,6 +35,8 @@ mod picker;
 mod providers;
 mod pump;
 #[cfg(test)]
+mod qml_source;
+#[cfg(test)]
 mod qml_text;
 mod rows;
 mod screenshot;

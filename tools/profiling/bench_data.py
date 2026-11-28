@@ -76,9 +76,16 @@ def read_only(path: Path) -> sqlite3.Connection:
 
 
 def slim_cache(source: Path, out: Path) -> None:
-    """The cache without its `data` rows: what the pending check reads, and the file state the app checks on open."""
+    """The cache without its `data` rows: what the pending check reads, and the file state the app checks on open. Every
+    table but `data` is copied, whatever the schema holds (RV-0967: a list of them here left `checkpoints` out)."""
     src = read_only(source)
     schema = src.execute("SELECT type, sql FROM sqlite_schema WHERE sql IS NOT NULL").fetchall()
+    tables = [
+        name
+        for (name,) in src.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'data'"
+        )
+    ]
     user_version = src.execute("PRAGMA user_version").fetchone()[0]
     application_id = src.execute("PRAGMA application_id").fetchone()[0]
     src.close()
@@ -90,7 +97,7 @@ def slim_cache(source: Path, out: Path) -> None:
     for kind in ("table", "data", "index", "trigger"):
         if kind == "data":
             dst.execute("ATTACH DATABASE ? AS src", (f"{source.resolve().as_uri()}?mode=ro",))
-            for table in ("entries", "totals", "limits", "meta", "checked"):
+            for table in tables:
                 dst.execute(f"INSERT INTO main.{table} SELECT * FROM src.{table}")  # noqa: S608 (fixed table names)
             dst.commit()
             dst.execute("DETACH DATABASE src")

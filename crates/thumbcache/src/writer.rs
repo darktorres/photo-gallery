@@ -271,6 +271,17 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
     }
 }
 
+/// Writes the touches in `tx`, inside a put's transaction. A write that fails is told as a flush's is
+/// (`Event::TouchesNotWritten`), so the failure is an event whether the touches went through a put or a flush; the put
+/// then fails with it, and the touches stay queued for the next flush.
+fn write_touches(tx: &Transaction, touches: &Touches, failing: &mut Failing, events: &Bus<Event>) -> Result<()> {
+    let written = touches.write(tx);
+    if let Err(e) = &written {
+        failing.touches(Err(Error::invalid(format!("{e:#}"))), events);
+    }
+    written
+}
+
 /// Does one op of the writer's queue.
 fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Failing, events: &Bus<Event>) {
     match op {
@@ -378,7 +389,7 @@ fn put(
         if total + incoming - cap_bytes <= EVICT_SLICE {
             break;
         }
-        touches.write(&tx)?;
+        write_touches(&tx, touches, failing, events)?;
         let freed = evict(&tx, EVICT_SLICE, keep_height)?;
         tx.commit()?;
         touches.clear();
@@ -399,7 +410,7 @@ fn put(
     let mut touched = false;
     if excess > 0 {
         // What was shown lately must count before choosing what to evict.
-        touches.write(&tx)?;
+        write_touches(&tx, touches, failing, events)?;
         touched = true;
         if evict(&tx, excess + (cap_bytes / 100).min(EVICT_SLACK_MAX), keep_height)? < excess {
             // No room: store nothing (the replaced and evicted entries come back), but write the touches. If that

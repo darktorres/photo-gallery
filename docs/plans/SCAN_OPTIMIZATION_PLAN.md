@@ -58,7 +58,9 @@ premises changed, and each is taken in below. This is one pass against the code,
   `analysis` only) and `TO_15_HASHES_OWED`. As of this reevaluation (2026-11-17), `MIGRATIONS` ended at 15, so this plan's migration was 16. The current build's schema is version 1 with no migrations (`crates/catalog/src/schema.rs`), so those steps are not in the code now; the numbers are kept as written. The MFT plan's
   "reaches version 13" was stale; its text is fixed.
 - **Memory statistics are off, by another route.** `bed9346` sets `LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0"` in
-  `.cargo/config.toml`. Phase 2 had rejected that route. See Phase 2.
+  `.cargo/config.toml`. Phase 2 had rejected that route. See Phase 2. `.cargo/config.toml` is gone: the setting is now the
+  rusqlite fork's `photo-gallery-defaults` feature (`vendor/README.md`), pinned by the catalog's compile-options test
+  (`crates/catalog/src/core.rs`).
 - **`rarray` is loaded on every catalog connection** (`core.rs:240`, `register`), and `rusqlite`'s `array` feature is on
   (the workspace's rusqlite entry). The precondition of Phase 5's items 6 and 8 holds for the catalog. The walk's workers don't have it.
 - **A read-only connection opener exists:** `read_only(file, cache_kib)` (`core.rs:247`), which `Catalog::reader`

@@ -165,11 +165,8 @@ fn pending_import(catalog: Catalog) -> (Catalog, WorkList<WorkItem>) {
 #[library_benchmark]
 #[bench::at_height(setup = copy_data)]
 fn pending_thumbs(run: PathBuf) -> Pending {
-    // The bench's height is a literal: one the thumbnail cache does not hold is a bug in the bench.
-    let height = or_stop(
-        ThumbHeight::new(THUMB_HEIGHT).ok_or("out of the cache's range"),
-        format!("the bench's height {THUMB_HEIGHT}"),
-    );
+    // The bench's height is a literal, checked when the bench is built: one the thumbnail cache does not hold does not compile.
+    let height = ThumbHeight::of::<THUMB_HEIGHT>();
     let catalog = or_stop(Catalog::open(&run.join("catalog.sqlite"), RULES), "the catalog");
     black_box(or_stop(
         pg_thumbs::pending_work(&run.join("thumbs.sqlite"), &catalog, height),

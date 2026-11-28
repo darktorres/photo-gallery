@@ -171,8 +171,8 @@ use. The non-Windows picker lists directories in `crates/desktop/src/picker.rs` 
 start-folder rule is in `crates/platform/src/picker.rs:44`. The listing is inside the Qt-bound desktop crate, so the
 reuse means moving the listing into `pg-platform` (or `pg-app`) as a typed function. Then:
 
-- `GET /api/folders/browse?path=` returns the child folders of a path the server can read, with the same normalisation
-  the desktop uses.
+- `GET /api/folders/browse` returns the roots, and `GET /api/folders/browse?at=<token>` the child folders of a folder the
+  server has issued a token for (the same listing and normalisation the desktop uses). Clients never send raw paths.
 - The web folder pickers, the desktop's non-Windows picker and the Yandex phone save all call that one listing.
 - The Yandex folder token (the server issues a token only for a folder it listed) is the single rule for choosing a
   save folder. Clients never send raw paths.

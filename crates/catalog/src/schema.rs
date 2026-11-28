@@ -7,7 +7,8 @@
 //! The layout is [`BASELINE`], a literal SQL file (`baseline.sql`): every table, index, view and trigger the catalog
 //! has, and the rows creation seeds in `meta`. Before the first release it is edited in place and the version stays
 //! [`BASELINE_SCHEMA`]; from the release on every change is a migration ([`MIGRATIONS`]) and the baseline is frozen.
-//! The ids of `files`, `folders` and `roots` are AUTOINCREMENT, so a removed id is never reissued; `notices` is bounded
+//! The ids of `files`, `folders`, `roots` and `scans` are AUTOINCREMENT, so a removed id is never reissued (a scan's lease
+//! is matched by its id); `notices` is bounded
 //! by its trigger; `file_failures` keeps an import row hidden while its file is pending or missing.
 //!
 //! A migration is a list of steps ([`Step`]): SQL that changes the layout, or a Rust conversion of rows, which finds the

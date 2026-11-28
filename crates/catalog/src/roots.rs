@@ -744,6 +744,25 @@ mod tests {
         removing_a_folder_ends_the_walks_under_it_posix
     );
 
+    // The removal deletes the newest scan, and the next walk must not be given its id: a lease is matched by id, so a
+    // reused id would let an old walk's lease pass for the new one (RV-0084). `scans` is AUTOINCREMENT.
+    fn a_removed_newest_scan_id_is_not_reissued(rules: PathRules) {
+        let mut c = rooted(rules);
+        let root = p(rules, r"D:\r");
+        let first = c.begin_scan(&root).unwrap().id().get();
+        let id = c.root_id(&root).unwrap().unwrap();
+        c.remove_root(id).unwrap();
+        assert!(c.add_root(&root).unwrap());
+        let next = c.begin_scan(&root).unwrap().id().get();
+        assert!(next > first, "the next walk has {next}, after the removed walk's {first}");
+    }
+
+    under_both_rules!(
+        a_removed_newest_scan_id_is_not_reissued,
+        a_removed_newest_scan_id_is_not_reissued_windows,
+        a_removed_newest_scan_id_is_not_reissued_posix
+    );
+
     // A folder refused before its walk began is a row of the ledger (one, however often refused); a walk already
     // running doesn't resolve it, the next complete walk does.
     fn a_refused_folder_is_resolved_by_its_next_complete_walk(rules: PathRules) {

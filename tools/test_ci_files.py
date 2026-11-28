@@ -60,58 +60,49 @@ class PathLine(unittest.TestCase):
         self.assertEqual(path_line(absolute, Path("/work/repo")), absolute + "\n")
 
 
-# The Pillow and numpy pins, written in the eval and tools groups of pyproject.toml (which the eval tests and the shots run
-# on): the two must agree.
-PACKAGES = ("pillow", "numpy")
+def project_groups() -> dict:
+    return tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
 
 
-def group_text(name: str) -> str:
-    """The requirement lines of a dependency group, with its PEP 735 `include-group` entries resolved (a `{include-group = X}`
-    entry is X's lines, recursively)."""
-    groups = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]
-
-    def expand(group: str):
-        for entry in groups[group]:
-            if isinstance(entry, str):
-                yield entry
-            else:
-                yield from expand(entry["include-group"])
-
-    return "\n".join(expand(name))
+def group_names(group: str, groups: dict) -> set[str]:
+    """The groups a group takes by `include-group` (recursively), itself included."""
+    names = {group}
+    for entry in groups[group]:
+        if not isinstance(entry, str):
+            names |= group_names(entry["include-group"], groups)
+    return names
 
 
-EVAL_GROUP = group_text("eval")
+class PinnedOnce(unittest.TestCase):
+    """Each package is written in one place in pyproject.toml's dependency groups, so a bump is one edit. The one
+    exception is a package in two groups that uv declares as conflicting (`[tool.uv] conflicts`): each environment writes
+    its own pin, and the two are separate environments by declaration (torch: eval and quant)."""
 
+    def test_a_package_written_twice_is_written_in_conflicting_groups_only(self):
+        project = project_groups()
+        conflicts = {frozenset(item["group"] for item in pair) for pair in project["tool"]["uv"]["conflicts"]}
+        groups = project["dependency-groups"]
+        where: dict[str, list[str]] = {}
+        for name, entries in groups.items():
+            for entry in entries:
+                if isinstance(entry, str):
+                    package = re.split(r"[=<>!~\[ ;@]", entry, maxsplit=1)[0].strip().lower().replace("_", "-")
+                    where.setdefault(package, []).append(name)
+        for package, names in where.items():
+            for i, first in enumerate(names):
+                for second in names[i + 1 :]:
+                    self.assertIn(
+                        frozenset({first, second}),
+                        conflicts,
+                        f"{package} is written in {first} and {second}, which uv does not declare as conflicting",
+                    )
 
-def pin(text: str, package: str) -> str | None:
-    """The `<package>==<version>` line of a requirements file, or None when it has none."""
-    match = re.search(rf"^{re.escape(package)}==\S+", text, re.IGNORECASE | re.MULTILINE)
-    return match.group(0) if match else None
-
-
-class EvalPins(unittest.TestCase):
-    def test_finds_each_pin_among_the_other_lines(self):
-        text = "torch==2.8.0\nnumpy==2.5.5\npillow==13.0.0\n"
-        self.assertEqual(pin(text, "numpy"), "numpy==2.5.5")
-        self.assertEqual(pin(text, "pillow"), "pillow==13.0.0")
-
-    def test_no_pin_is_none(self):
-        self.assertIsNone(pin("pillow==13.0.0\n", "numpy"))
-
-    def test_another_package_whose_name_starts_with_it_is_not_it(self):
-        self.assertIsNone(pin("numpy-typing==1.0\n", "numpy"))
-
-    def test_the_name_is_case_blind(self):
-        self.assertEqual(pin("Pillow==13.0.0\n", "pillow"), "Pillow==13.0.0")
-
-    def test_the_eval_group_pins_every_package_the_eval_tests_import(self):
-        for package in PACKAGES:
-            self.assertIsNotNone(pin(EVAL_GROUP, package), package)
-
-    def test_the_project_tools_group_agrees_with_the_eval_group(self):
-        text = group_text("tools")
-        for package in PACKAGES:
-            self.assertEqual(pin(text, package), pin(EVAL_GROUP, package), package)
+    def test_the_eval_and_tools_groups_take_the_image_pins_by_name(self):
+        groups = project_groups()["dependency-groups"]
+        for group in ("eval", "tools"):
+            self.assertIn("images", group_names(group, groups), group)
+        image_pins = [entry for entry in groups["images"] if isinstance(entry, str)]
+        self.assertEqual(sorted(re.split(r"[=<>!~ ]", entry, maxsplit=1)[0].lower() for entry in image_pins), ["numpy", "pillow"])
 
 
 class JustValue(unittest.TestCase):

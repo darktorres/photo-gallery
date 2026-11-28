@@ -518,10 +518,6 @@ impl Drop for ThumbCache {
 #[cfg(test)]
 mod tests {
 
-    /// A height the cache holds, for a test's literal.
-    fn h(px: u32) -> ThumbHeight {
-        ThumbHeight::new(px).expect("a height the cache holds")
-    }
     /// The cache's file in the folder `dir`, as the layout names it (`pg_library::layout::Layout::thumbs_path`).
     fn cache_path(dir: &Path) -> PathBuf {
         dir.join("thumbs.sqlite")
@@ -568,10 +564,90 @@ mod tests {
         assert_eq!(totals_and_sum(&dir).0, (30, 1));
     }
 
+    /// A merge a reader keeps from finishing is published when the cache closes (the writer's last act).
+    #[test]
+    fn a_merge_a_reader_keeps_from_finishing_is_published_on_close() {
+        let dir = run_folder(SCRATCH, "close-busy-wal").unwrap();
+        let bus = Arc::new(Bus::new(64));
+        let events = bus.subscribe();
+        let cache =
+            ThumbCache::open(&cache_path(&dir), CATALOG_ID, None, pg_model::versions::THUMBS_VERSION, bus).unwrap();
+        cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
+        // Another connection holds a read snapshot, so the log can't be merged into the file.
+        let reader = Connection::open(cache_path(&dir)).unwrap();
+        reader.execute_batch("BEGIN; SELECT count(*) FROM entries").unwrap();
+        cache.close();
+        let taken = events.take().items;
+        assert!(taken.iter().any(|e| matches!(e, Event::WalNotMerged { .. })), "{taken:?}");
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Touches that a trigger refuses are one `TouchesNotWritten` at the flush, and one `TouchesWritten` at the first
+    /// flush that goes through after the trigger is dropped.
+    #[test]
+    fn a_refused_touch_flush_is_one_event_and_its_recovery_one_more() {
+        let dir = run_folder(SCRATCH, "touch-flush-events").unwrap();
+        let bus = Arc::new(Bus::new(64));
+        let events = bus.subscribe();
+        let cache =
+            ThumbCache::open(&cache_path(&dir), CATALOG_ID, None, pg_model::versions::THUMBS_VERSION, bus).unwrap();
+        cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
+        // A hit queues a touch only for an entry last used long ago (set before the trigger refuses its writes).
+        Connection::open(cache_path(&dir)).unwrap().execute("UPDATE entries SET last_used = 0", []).unwrap();
+        let refuse = "CREATE TRIGGER refuse_touches BEFORE UPDATE OF last_used ON entries BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+        Connection::open(cache_path(&dir)).unwrap().execute_batch(refuse).unwrap();
+        let touched = || {
+            events
+                .take()
+                .items
+                .into_iter()
+                .filter(|e| matches!(e, Event::TouchesNotWritten { .. } | Event::TouchesWritten))
+                .collect::<Vec<_>>()
+        };
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
+        cache.flush();
+        assert_eq!(touched().len(), 1, "one refusal, one event");
+        Connection::open(cache_path(&dir)).unwrap().execute_batch("DROP TRIGGER refuse_touches").unwrap();
+        cache.flush();
+        assert_eq!(touched(), vec![Event::TouchesWritten]);
+        cache.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Touches a put meets while it makes room are reported as a flush's are, and the put fails with them: the touches
+    /// stay queued, and the first flush that goes through is their recovery.
+    #[test]
+    fn a_put_whose_touches_are_refused_fails_and_reports_them() {
+        let dir = run_folder(SCRATCH, "put-touch-events").unwrap();
+        let bus = Arc::new(Bus::new(64));
+        let events = bus.subscribe();
+        let cap = ThumbCap::from_bytes(100).expect("a cap");
+        let cache = ThumbCache::open(&cache_path(&dir), CATALOG_ID, Some(cap), pg_model::versions::THUMBS_VERSION, bus)
+            .unwrap();
+        cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
+        // A hit queues a touch only for an entry last used long ago.
+        Connection::open(cache_path(&dir)).unwrap().execute("UPDATE entries SET last_used = 0", []).unwrap();
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
+        let refuse = "CREATE TRIGGER refuse_touches BEFORE UPDATE OF last_used ON entries BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+        Connection::open(cache_path(&dir)).unwrap().execute_batch(refuse).unwrap();
+        // Over the cap: making room for this batch writes the queued touch first, and that write is refused.
+        assert!(cache.put_batch(&mut vec![thumb(2, 100, 5, 200)], None).is_err());
+        let taken = events.take().items;
+        assert!(taken.iter().any(|e| matches!(e, Event::TouchesNotWritten { .. })), "{taken:?}");
+        Connection::open(cache_path(&dir)).unwrap().execute_batch("DROP TRIGGER refuse_touches").unwrap();
+        cache.flush();
+        assert!(events.take().items.iter().any(|e| matches!(e, Event::TouchesWritten)));
+        cache.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn thumb(file_id: i64, height: u32, mtime: i64, bytes: usize) -> Thumb {
         Thumb {
             file_id: FileId::new(file_id),
-            height: h(height),
+            height: ThumbHeight::new(height).expect("a height the cache holds"),
             source: Source { mtime, turns: Turns::new(0) },
             data: vec![file_id.to_le_bytes()[0]; bytes],
         }
@@ -650,22 +726,43 @@ mod tests {
         let cache = open(&dir, 1 << 30);
         assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(1, 300, 5, 30)], None).unwrap());
         // The smallest at least as high, else the largest below.
-        assert_eq!(cache.get_nearest(FileId::new(1), h(200), src(5)).unwrap().unwrap().0, h(300));
-        assert_eq!(cache.get_nearest(FileId::new(1), h(90), src(5)).unwrap().unwrap().0, h(100));
-        assert_eq!(cache.get_nearest(FileId::new(1), h(400), src(5)).unwrap().unwrap().0, h(300));
-        // Made from another version of the file, or another rotation: a miss.
-        assert!(cache.get_nearest(FileId::new(1), h(100), src(6)).unwrap().is_none());
-        assert!(
-            cache.get_nearest(FileId::new(1), h(100), Source { mtime: 5, turns: Turns::new(1) }).unwrap().is_none()
+        assert_eq!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<200>(), src(5)).unwrap().unwrap().0,
+            ThumbHeight::of::<300>()
         );
-        assert!(cache.get_nearest(FileId::new(2), h(100), src(5)).unwrap().is_none());
+        assert_eq!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<90>(), src(5)).unwrap().unwrap().0,
+            ThumbHeight::of::<100>()
+        );
+        assert_eq!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<400>(), src(5)).unwrap().unwrap().0,
+            ThumbHeight::of::<300>()
+        );
+        // Made from another version of the file, or another rotation: a miss.
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(6)).unwrap().is_none());
+        assert!(
+            cache
+                .get_nearest(FileId::new(1), ThumbHeight::of::<100>(), Source { mtime: 5, turns: Turns::new(1) })
+                .unwrap()
+                .is_none()
+        );
+        assert!(cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_none());
         // An entry whose JPEG is gone (another process deleting it right now) is not chosen: the nearest entry that has
         // its JPEG is, so `nearest_height` and the read agree (both run `nearest_from!`).
         let c = Connection::open(cache_path(&dir)).unwrap();
         c.execute("DELETE FROM data WHERE id = (SELECT id FROM entries WHERE height = 100)", []).unwrap();
-        assert_eq!(cache.get_nearest(FileId::new(1), h(90), src(5)).unwrap().unwrap().0, h(300));
-        assert_eq!(cache.nearest_height(FileId::new(1), h(90), src(5)).unwrap(), Some(h(300)));
-        assert_eq!(cache.get_nearest(FileId::new(1), h(300), src(5)).unwrap().unwrap().0, h(300));
+        assert_eq!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<90>(), src(5)).unwrap().unwrap().0,
+            ThumbHeight::of::<300>()
+        );
+        assert_eq!(
+            cache.nearest_height(FileId::new(1), ThumbHeight::of::<90>(), src(5)).unwrap(),
+            Some(ThumbHeight::of::<300>())
+        );
+        assert_eq!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<300>(), src(5)).unwrap().unwrap().0,
+            ThumbHeight::of::<300>()
+        );
     }
 
     /// A batch comes back as it went, its thumbnails' buffers with it, for the next batch; one put alone is stored
@@ -683,10 +780,13 @@ mod tests {
         cache.put(thumb(3, 100, 5, 30));
         cache.flush();
         let mut jpeg = vec![9; 100];
-        assert_eq!(cache.get_nearest_into(FileId::new(3), h(100), src(5), &mut jpeg).unwrap(), Some(h(100)));
+        assert_eq!(
+            cache.get_nearest_into(FileId::new(3), ThumbHeight::of::<100>(), src(5), &mut jpeg).unwrap(),
+            Some(ThumbHeight::of::<100>())
+        );
         assert_eq!(jpeg, vec![3u8; 30]);
         // A miss leaves it as it was.
-        assert_eq!(cache.get_nearest_into(FileId::new(4), h(100), src(5), &mut jpeg).unwrap(), None);
+        assert_eq!(cache.get_nearest_into(FileId::new(4), ThumbHeight::of::<100>(), src(5), &mut jpeg).unwrap(), None);
         assert_eq!(jpeg, vec![3u8; 30]);
         assert_eq!(cache.totals().unwrap(), (60, 3));
     }
@@ -701,7 +801,7 @@ mod tests {
         assert!(cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 20)], None).unwrap());
         cache.set_suspended(true);
         assert!(cache.suspended());
-        assert!(cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().is_none());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_none());
         assert!(!cache.put_batch(&mut vec![thumb(3, 100, 5, 30)], None).unwrap());
         cache.put(thumb(4, 100, 5, 40));
         cache.flush();
@@ -711,7 +811,10 @@ mod tests {
         assert_eq!(cache.totals().unwrap(), (10, 1));
         cache.set_suspended(false);
         assert!(!cache.suspended());
-        assert_eq!(cache.get_nearest(FileId::new(1), h(100), src(6)).unwrap().unwrap().0, h(100));
+        assert_eq!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(6)).unwrap().unwrap().0,
+            ThumbHeight::of::<100>()
+        );
     }
 
     #[test]
@@ -723,8 +826,14 @@ mod tests {
         // Re-put file 1 after file 2 was inserted: an upsert that updates. With last_insert_rowid() this put file 1's
         // JPEG under file 2.
         cache.put_batch(&mut vec![thumb(1, 100, 6, 15)], None).unwrap();
-        assert_eq!(cache.get_nearest(FileId::new(1), h(100), src(6)).unwrap().unwrap().1, vec![1u8; 15]);
-        assert_eq!(cache.get_nearest(FileId::new(2), h(100), src(5)).unwrap().unwrap().1, vec![2u8; 20]);
+        assert_eq!(
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(6)).unwrap().unwrap().1,
+            vec![1u8; 15]
+        );
+        assert_eq!(
+            cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().unwrap().1,
+            vec![2u8; 20]
+        );
         assert_eq!(cache.totals().unwrap(), (35, 2));
         let (kept, actual) = totals_and_sum(&dir);
         assert_eq!(kept, actual);
@@ -736,22 +845,22 @@ mod tests {
         // Room for 10 thumbnails of 100 bytes (the slack is 1% of the cap: 10 bytes).
         let cache = open(&dir, 1000);
         for i in 0..10 {
-            assert!(cache.put_batch(&mut vec![thumb(i, 50, 1, 100)], Some(h(50))).unwrap());
+            assert!(cache.put_batch(&mut vec![thumb(i, 50, 1, 100)], Some(ThumbHeight::of::<50>())).unwrap());
         }
         // The task can't evict its own height: full.
-        assert!(!cache.put_batch(&mut vec![thumb(10, 50, 1, 100)], Some(h(50))).unwrap());
+        assert!(!cache.put_batch(&mut vec![thumb(10, 50, 1, 100)], Some(ThumbHeight::of::<50>())).unwrap());
         assert_eq!(cache.totals().unwrap(), (1000, 10));
         // At another height it may evict the 50 px ones, the least recently used first.
         let c = Connection::open(cache_path(&dir)).unwrap();
         c.execute("UPDATE entries SET last_used = last_used - 100 + file_id", []).unwrap();
-        assert!(cache.put_batch(&mut vec![thumb(20, 80, 1, 150)], Some(h(80))).unwrap());
-        assert!(cache.get_nearest(FileId::new(0), h(50), src(1)).unwrap().is_none());
-        assert!(cache.get_nearest(FileId::new(1), h(50), src(1)).unwrap().is_none());
-        assert!(cache.get_nearest(FileId::new(2), h(50), src(1)).unwrap().is_some());
+        assert!(cache.put_batch(&mut vec![thumb(20, 80, 1, 150)], Some(ThumbHeight::of::<80>())).unwrap());
+        assert!(cache.get_nearest(FileId::new(0), ThumbHeight::of::<50>(), src(1)).unwrap().is_none());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<50>(), src(1)).unwrap().is_none());
+        assert!(cache.get_nearest(FileId::new(2), ThumbHeight::of::<50>(), src(1)).unwrap().is_some());
         // On demand, any height goes; a batch bigger than the cap stores nothing.
         cache.put(thumb(21, 80, 1, 100));
         cache.flush();
-        assert!(cache.get_nearest(FileId::new(21), h(80), src(1)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(21), ThumbHeight::of::<80>(), src(1)).unwrap().is_some());
         assert!(!cache.put_batch(&mut vec![thumb(30, 80, 1, 2000)], None).unwrap());
         let (kept, actual) = totals_and_sum(&dir);
         assert_eq!(kept, actual);
@@ -768,12 +877,12 @@ mod tests {
         let cache = open(&dir, 500);
         cache.put(thumb(100, 80, 1, 100));
         cache.flush();
-        assert!(cache.get_nearest(FileId::new(100), h(80), src(1)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(100), ThumbHeight::of::<80>(), src(1)).unwrap().is_some());
         let (kept, actual) = totals_and_sum(&dir);
         assert_eq!(kept, actual);
         assert!(kept.0 <= 500, "{kept:?}");
         // The task's own height is spared: nothing else to evict, so no room.
-        assert!(!cache.put_batch(&mut vec![thumb(200, 80, 1, 2000)], Some(h(80))).unwrap());
+        assert!(!cache.put_batch(&mut vec![thumb(200, 80, 1, 2000)], Some(ThumbHeight::of::<80>())).unwrap());
     }
 
     #[test]
@@ -786,7 +895,7 @@ mod tests {
         // Another process sets a lower cap: the first one keeps to it at its next write.
         let second = open(&dir, 500);
         assert_eq!(first.cap().unwrap(), 500);
-        assert!(first.put_batch(&mut vec![thumb(20, 80, 1, 100)], Some(h(80))).unwrap());
+        assert!(first.put_batch(&mut vec![thumb(20, 80, 1, 100)], Some(ThumbHeight::of::<80>())).unwrap());
         assert!(first.totals().unwrap().0 <= 500);
         // Opened without one, the cap stays.
         drop(second);
@@ -823,18 +932,18 @@ mod tests {
         let last_used = || -> i64 { c.query_row("SELECT last_used FROM entries", [], |r| r.get(0)).unwrap() };
         // Shown an hour ago or more: touched (when the writer flushes); recently: left alone.
         c.execute("UPDATE entries SET last_used = 1000", []).unwrap();
-        cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().unwrap();
+        cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().unwrap();
         assert_eq!(last_used(), 1000, "a touch waits for the flush");
         cache.flush();
         let touched = last_used();
         assert!(touched > unix_now() - 5);
         c.execute("UPDATE entries SET last_used = ?1", [touched - 10]).unwrap();
-        cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().unwrap();
+        cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().unwrap();
         cache.flush();
         assert_eq!(last_used(), touched - 10);
         // Closing writes what's waiting.
         c.execute("UPDATE entries SET last_used = 1000", []).unwrap();
-        cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().unwrap();
+        cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().unwrap();
         cache.close();
         assert!(last_used() > 1000);
     }
@@ -845,12 +954,12 @@ mod tests {
         let cache = open(&dir, 1 << 30);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(1, 200, 5, 10), thumb(2, 100, 5, 10)], None).unwrap();
         cache.retag(FileId::new(1), 5, 9).unwrap();
-        assert!(cache.get_nearest(FileId::new(1), h(100), src(9)).unwrap().is_some());
-        assert!(cache.get_nearest(FileId::new(1), h(200), src(9)).unwrap().is_some());
-        assert!(cache.get_nearest(FileId::new(2), h(100), src(5)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(9)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<200>(), src(9)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
         // Only from the mtime it had.
         cache.retag(FileId::new(2), 4, 9).unwrap();
-        assert!(cache.get_nearest(FileId::new(2), h(100), src(5)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
     }
 
     #[test]
@@ -860,7 +969,7 @@ mod tests {
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
         drop(cache);
         let cache = open(&dir, 1 << 30);
-        assert!(cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
         assert_eq!(cache.totals().unwrap(), (10, 1));
     }
 
@@ -1050,7 +1159,7 @@ mod tests {
         assert_eq!(std::fs::read(bad_path(dir)).unwrap(), damaged, "the old bytes are kept");
         assert_eq!(cache.totals().unwrap(), (0, 0));
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
-        assert!(cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
         drop(cache);
         (reason, why)
     }
@@ -1216,7 +1325,12 @@ mod tests {
                         .unwrap();
                 }
                 1 => {
-                    cache.put_batch(&mut vec![thumb(file, height, 1, size)], Some(h(height))).unwrap();
+                    cache
+                        .put_batch(
+                            &mut vec![thumb(file, height, 1, size)],
+                            Some(ThumbHeight::new(height).expect("a height the cache holds")),
+                        )
+                        .unwrap();
                 }
                 2 => cache.put(thumb(file, height, 1, size)),
                 _ => cache.retag(FileId::new(file), 1, 1).unwrap(),
@@ -1320,7 +1434,7 @@ mod tests {
         let cache = open(&dir, 1 << 30);
         // Entries for three files, written out of id order: the stream is in id order all the same.
         let mut batch: Vec<Thumb> = [3, 1, 2].into_iter().map(|id| thumb(id, 100, 5, 95)).collect();
-        assert!(cache.put_batch(&mut batch, Some(h(100))).unwrap());
+        assert!(cache.put_batch(&mut batch, Some(ThumbHeight::of::<100>())).unwrap());
         let gone = FileId::new(2);
         let entries = || -> i64 {
             rusqlite::Connection::open(cache_path(&dir))
@@ -1367,7 +1481,10 @@ mod tests {
         let (reopened, reason, path, why) = open_started_over(&dir, "rebuilt", None);
         assert!(why.contains("another catalog"), "{why}");
         assert_eq!((reason, path), (StartOverReason::OtherCatalog, cache_path(&dir)));
-        assert!(reopened.get_nearest(FileId::new(1), h(100), src(5)).unwrap().is_none(), "file 1 is another file now");
+        assert!(
+            reopened.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_none(),
+            "file 1 is another file now"
+        );
         assert_eq!((reopened.totals().unwrap(), reopened.cap().unwrap()), ((0, 0), 12345));
         // Open elsewhere: it can't be deleted, so it isn't used.
         let e = ThumbCache::open(
@@ -1402,7 +1519,7 @@ mod tests {
         assert_eq!(reason, StartOverReason::OtherBuild);
         assert_eq!((cache.totals().unwrap(), cache.cap().unwrap()), ((0, 0), 777), "empty, its cap kept");
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
-        assert!(cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
     }
 
     /// An earlier layout whose `limits` has no `cap` column is started over with the default cap: there is no cap to
@@ -1431,7 +1548,7 @@ mod tests {
         let cache = ThumbCache::disabled();
         cache.put(thumb(1, 100, 5, 10));
         assert!(!cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
-        assert!(cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().is_none());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(5)).unwrap().is_none());
         assert_eq!(cache.totals().unwrap(), (0, 0));
         cache.flush();
         cache.close();

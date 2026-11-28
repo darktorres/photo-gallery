@@ -29,7 +29,7 @@ TEST_TREE = [
     "dups2/002/d.jpg",
     "dups2/003/e.jpg",  # a folder of one: not a group
     "dups2/loose.jpg",  # a loose file: unpaired
-    "similiar_but_not_dups/x.jpg",
+    "similar_but_not_dups/x.jpg",
 ]
 
 

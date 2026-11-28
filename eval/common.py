@@ -141,7 +141,7 @@ def load_rgb(
 # dups2/<file>: each file has a duplicate among the other loose files; not yet paired.
 GROUPS_DIR = "dups2"
 # Images that duplicate tools flagged as duplicates, but which aren't.
-NEGATIVES_DIR = "similiar_but_not_dups"
+NEGATIVES_DIR = "similar_but_not_dups"
 
 
 def vips_thumbnail(data: bytes, width: int, height: int) -> np.ndarray:

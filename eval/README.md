@@ -27,7 +27,7 @@ needs `target\release\pg-driver.exe` built (`cargo build --release -p pg-driver`
 - **Positives:** every pair inside `dups2/<NNN>/` (matched duplicate groups).
 - **Unpaired positives:** loose files directly in `dups2/`; each has its duplicate among the
   other loose files, not yet sorted into a subfolder.
-- **Hard negatives:** every pair inside `similiar_but_not_dups/` (images other duplicate tools
+- **Hard negatives:** every pair inside `similar_but_not_dups/` (images other duplicate tools
   flagged as duplicates, but which aren't). **Outdated since 2026-10-28:** variants now count
   as matches, and that folder is mostly variants (every pair above SSCD 0.4 aligns). Its
   "hard negatives flagged" numbers count matches, not errors.
@@ -111,7 +111,7 @@ Rerun `make_subset.py` after editing the labeled folders: `files.txt` is a cache
 
 ### Verifier
 
-`verify.py` checks every labeled duplicate pair plus every `similiar_but_not_dups` pair whose
+`verify.py` checks every labeled duplicate pair plus every `similar_but_not_dups` pair whose
 embedding similarity clears `--floor` (the non-duplicates a candidate stage would hand it). Per
 pair it matches DISK + LightGlue features (`--features aliked` for ALIKED, `sift` for SIFT; also against the
 mirrored image unless the first alignment is already strong), fits a MAGSAC homography, warps one image onto

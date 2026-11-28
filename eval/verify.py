@@ -5,7 +5,7 @@ Usage: python verify.py [--pairs labeled|cross_groups|knn|listed] [--list NAME] 
 
 Pair sets (only pairs whose embedding similarity from emb_<model>.npy clears --floor, i.e. the
 pairs a k-NN candidate stage would actually hand to this verifier; labeled duplicates always):
-  labeled      - every labeled duplicate pair (should match), and similiar_but_not_dups pairs
+  labeled      - every labeled duplicate pair (should match), and similar_but_not_dups pairs
                  (not scored: that folder is mostly variants, which count as matches, mixed with
                  different pictures). Writes verify_<model>.*
   cross_groups - pairs from two different dups2/<NNN> groups: different pictures, so they should

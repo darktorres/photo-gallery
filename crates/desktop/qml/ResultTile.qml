@@ -1,9 +1,9 @@
 // A result of the Yandex search, in YandexPanel's justified layout: its picture with its size, and a check badge when
 // it is picked. The tile is a delegate of the search's results model (YandexSearch), so its roles are what it shows,
 // its frame (where and how big it is in its group's block) included. A click toggles the pick, Shift-click gives every
-// result from the last one clicked to this one that one's state (`rangeTo`), and a double-click shows it at full size
-// (`previewRequested`). The keyboard does the same: Tab reaches a tile, Space picks it (Shift+Space range-picks, as
-// Shift-click does) and Enter shows it at full size.
+// result from the last one clicked to this one that one's state (`rangeTo`). A click picks at once; a double-click shows
+// it at full size (`previewRequested`) and takes back the pick its first click made. The keyboard does the same: Tab
+// reaches a tile, Space picks it (Shift+Space range-picks, as Shift-click does) and Enter shows it at full size.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -179,28 +179,36 @@ FocusScope {
             font.pixelSize: 11
         }
     }
-    // A click acts once the double-click time has passed without a second click: a double click (which opens the preview)
-    // must not also pick or range-pick on its first click, and its modifiers may differ from the second's.
+    // A plain click picks at once. Qt emits `clicked` for the first click of a double click only, so a double click (which
+    // opens the preview) takes back the pick that first click made, and `firstClick` marks the time in which the second
+    // click can come: the double-click time.
     Timer {
-        id: clickSettle
-        property bool shift: false
+        id: firstClick
         interval: Application.styleHints.mouseDoubleClickInterval
-        onTriggered: {
-            if (clickSettle.shift)
-                tile.rangeTo(tile.index);
-            else
-                tile.toggled(tile.index);
-        }
+    }
+    // A Shift-click range-picks, which a double click can't take back, so it waits out the double-click time; a double click
+    // (whose modifiers may differ from the first click's) cancels it.
+    Timer {
+        id: shiftSettle
+        interval: Application.styleHints.mouseDoubleClickInterval
+        onTriggered: tile.rangeTo(tile.index)
     }
     MouseArea {
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
         onClicked: mouse => {
-            clickSettle.shift = (mouse.modifiers & Qt.ShiftModifier) !== 0;
-            clickSettle.restart();
+            if ((mouse.modifiers & Qt.ShiftModifier) !== 0) {
+                shiftSettle.restart();
+            } else {
+                tile.toggled(tile.index);
+                firstClick.restart();
+            }
         }
         onDoubleClicked: mouse => {
-            clickSettle.stop();
+            if (firstClick.running)
+                tile.toggled(tile.index);
+            firstClick.stop();
+            shiftSettle.stop();
             tile.previewRequested(tile.index);
         }
     }

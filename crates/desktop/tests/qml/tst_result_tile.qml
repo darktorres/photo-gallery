@@ -73,4 +73,50 @@ TestCase {
         verify(t !== null);
         compare(t.playing, false);
     }
+
+    // The picks: a click picks at once, and a double click (the preview) leaves the pick as it was.
+    Component {
+        id: spyC
+        SignalSpy {}
+    }
+
+    function test_a_click_picks_at_once() {
+        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        verify(t !== null);
+        const toggled = createTemporaryObject(spyC, tc, { target: t, signalName: "toggled" });
+        mouseClick(t, 50, 50);
+        compare(toggled.count, 1);
+        compare(toggled.signalArguments[0][0], 0);
+    }
+
+    function test_a_double_click_opens_the_preview_and_takes_back_its_pick() {
+        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        verify(t !== null);
+        const toggled = createTemporaryObject(spyC, tc, { target: t, signalName: "toggled" });
+        const preview = createTemporaryObject(spyC, tc, { target: t, signalName: "previewRequested" });
+        mouseDoubleClickSequence(t, 50, 50);
+        compare(preview.count, 1);
+        // The first click's pick, and the double click's take-back of it: the pick ends as it began.
+        compare(toggled.count, 2);
+    }
+
+    function test_a_shift_click_range_picks_after_the_double_click_time() {
+        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        verify(t !== null);
+        const range = createTemporaryObject(spyC, tc, { target: t, signalName: "rangeTo" });
+        mouseClick(t, 50, 50, Qt.LeftButton, Qt.ShiftModifier);
+        compare(range.count, 0);
+        tryCompare(range, "count", 1);
+    }
+
+    function test_a_shift_double_click_cancels_the_range_pick() {
+        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        verify(t !== null);
+        const range = createTemporaryObject(spyC, tc, { target: t, signalName: "rangeTo" });
+        const preview = createTemporaryObject(spyC, tc, { target: t, signalName: "previewRequested" });
+        mouseDoubleClickSequence(t, 50, 50, Qt.LeftButton, Qt.ShiftModifier);
+        compare(preview.count, 1);
+        wait(Application.styleHints.mouseDoubleClickInterval + 50);
+        compare(range.count, 0);
+    }
 }

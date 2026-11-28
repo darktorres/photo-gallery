@@ -164,9 +164,7 @@ def _timm(name: str, **kwargs) -> Callable[[], nn.Module]:
         import weights
 
         file = weights.fetch_verified(pinned[name])
-        return timm.create_model(
-            name, pretrained=True, pretrained_cfg_overlay={"file": str(file)}, num_classes=0, **kwargs
-        )
+        return timm.create_model(name, pretrained=True, pretrained_cfg_overlay={"file": str(file)}, num_classes=0, **kwargs)
 
     return load
 

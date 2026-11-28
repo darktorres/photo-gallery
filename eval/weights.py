@@ -131,7 +131,7 @@ def _digest(path: Path) -> str:
     return h.hexdigest()
 
 
-def _dest(name: str) -> Path:
+def dest_of(name: str) -> Path:
     return WEIGHTS_DIR / name / SPECS[name].file
 
 
@@ -139,7 +139,7 @@ def fetch_verified(name: str) -> Path:
     """The local path of pinned weight `name`, downloaded if it is not there yet. Stops the run when the bytes don't match
     the pinned digest: the file is deleted, so the next run downloads it again."""
     spec = SPECS[name]
-    dest = _dest(name)
+    dest = dest_of(name)
     if dest.exists() and _digest(dest) == spec.sha256:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -151,7 +151,7 @@ def fetch_verified(name: str) -> Path:
     if digest != spec.sha256:
         partial.unlink()
         sys.exit(f"weights: {name}: SHA-256 {digest} does not match the pinned {spec.sha256}; nothing was loaded")
-    os.replace(partial, dest)
+    partial.replace(dest)
     return dest
 
 

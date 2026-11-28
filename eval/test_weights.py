@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import weights  # noqa: E402
+import weights
 
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HF_COMMIT = re.compile(r"^https://huggingface\.co/[^/]+/[^/]+/resolve/([0-9a-f]{40})/[^/]+$")
@@ -41,7 +41,7 @@ class Pins(unittest.TestCase):
                 self.assertIn(name, weights.SPECS)
 
     def test_each_spec_has_its_own_cache_file(self):
-        paths = [weights._dest(name) for name in weights.SPECS]
+        paths = [weights.dest_of(name) for name in weights.SPECS]
         self.assertEqual(len(set(paths)), len(paths))
 
 

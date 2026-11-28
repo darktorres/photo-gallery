@@ -12,4 +12,5 @@ docker/*
 !tools/lint/package.json
 !tools/lint/package-lock.json
 !tools/install_exiftool.py
+!tools/pgtools.py
 !rust-toolchain.toml

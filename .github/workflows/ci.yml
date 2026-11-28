@@ -169,6 +169,10 @@ jobs:
         shell: pwsh
         run: |
           "cache-hit: ${{ steps.cache.outputs.cache-hit }}"
+          "working directory: $((Get-Location).Path)"
+          "target exists: $(Test-Path target)"
+          "files under target: $(@(Get-ChildItem -Path target -Recurse -File -ErrorAction SilentlyContinue).Count)"
+          "top-level entries of target: $((Get-ChildItem -Path target -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
           foreach ($name in 'proptest', 'image', 'bindgen', 'zeroize', 'cxx_qt_gen', 'pg_desktop') {
             $rlibs = @(Get-ChildItem -Path target/debug/deps -Filter "lib$name-*.rlib" -ErrorAction SilentlyContinue)
             $rmetas = @(Get-ChildItem -Path target/debug/deps -Filter "lib$name-*.rmeta" -ErrorAction SilentlyContinue)

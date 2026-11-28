@@ -598,9 +598,7 @@ mod tests {
             .unwrap();
         // Every read of the cache fails from here: its `data` table is gone.
         let cache = pg_library::layout::Layout::in_home(&dir).thumbs_path();
-        let breaker = rusqlite::Connection::open(&cache).unwrap();
-        breaker.busy_timeout(Duration::from_secs(5)).unwrap();
-        breaker.execute_batch("DROP TABLE data").unwrap();
+        pg_thumbcache::fault::break_reads(&cache).unwrap();
         let feed = pg_log::subscribe();
         let key = ImageKey { file: FileId::new(ID), version: None };
         for _ in 0..3 {

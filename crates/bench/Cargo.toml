@@ -29,6 +29,8 @@ pg-platform = { path = "../platform" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gungraun.workspace = true
+# The catalog benches' thumbnail check (`benches/ir/catalog.rs`, `pg_thumbs::pending_work`). Linux-only like those benches.
+pg-thumbs = { path = "../thumbs" }
 
 # The viewer bench's PNG, made in its setup from the sample's pixels.
 [dev-dependencies]

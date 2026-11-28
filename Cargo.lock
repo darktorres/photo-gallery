@@ -1487,7 +1487,6 @@ dependencies = [
  "pg-writeback",
  "pg-yandex",
  "proptest",
- "rusqlite",
  "serde",
  "serde_json",
  "strum",
@@ -1513,6 +1512,7 @@ dependencies = [
  "pg-testkit",
  "pg-testrng",
  "pg-thumbcache",
+ "pg-thumbs",
 ]
 
 [[package]]

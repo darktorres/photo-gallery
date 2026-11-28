@@ -38,7 +38,8 @@ pg-testkit = { path = "../testkit" }
 # The test helpers of `pg_platform::testing`, which a test names directly.
 pg-platform = { path = "../platform", features = ["testing"] }
 proptest.workspace = true
-# A test breaks the thumbnail cache's file under the app (its `data` table), to see the read fall back.
-rusqlite.workspace = true
+# A test breaks the thumbnail cache's file under the app (its `data` table), to see the read fall back. The cache's own
+# test hook (`fault`) does the breaking: rusqlite is the owners' alone (deny.toml).
+pg-thumbcache = { path = "../thumbcache", features = ["fault"] }
 # `SortKey::iter`, so the listing laws cover every sort key.
 strum.workspace = true

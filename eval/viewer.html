@@ -145,14 +145,16 @@
 <div class="modal" id="modal"></div>
 
 <script>
+// The negatives folder's name, filled in by viewer.py from common.NEGATIVES_DIR.
+const NEGATIVES_DIR = "__NEGATIVES_DIR__";
 const TABS = [
   ["summary", "Summary", "All models side by side: labeled pairs, operating points, synthetic edits, and the verifier's decisions."],
   ["benchmarks", "Benchmarks", "Speed: JPEG decode pipelines (bench_decode.py) and HDD read order on E: (bench_hdd.py)."],
   ["misses", "Misses", "Labeled duplicate pairs (dups2/NNN) the model scores lowest: what it fails to see."],
-  ["hard_negatives", "Hardest negatives", "Pairs from similar_but_not_dups the model scores highest: what fools it."],
+  ["hard_negatives", "Hardest negatives", "Pairs from " + NEGATIVES_DIR + " the model scores highest: what fools it."],
   ["review", "Flagged unlabeled", "Unlabeled pairs above the model's 95%-recall threshold, spread over the score range: real duplicates or false positives?"],
   ["unpaired", "Loose dups2 pairings", "Best match for each loose dups2 file. “mutual” = each is the other's best match."],
-  ["verify", "Verifier", "verify.py: match (duplicate or variant) vs unrelated, for labeled duplicates and similar_but_not_dups pairs (not scored: that folder mixes variants and different pictures). Diagnostic: reference (other image's frame outlined) · other aligned + color-mapped · residual (changed regions outlined). Score = embedding similarity."],
+  ["verify", "Verifier", "verify.py: match (duplicate or variant) vs unrelated, for labeled duplicates and " + NEGATIVES_DIR + " pairs (not scored: that folder mixes variants and different pictures). Diagnostic: reference (other image's frame outlined) · other aligned + color-mapped · residual (changed regions outlined). Score = embedding similarity."],
   ["verify_cross", "Verifier: cross-group", "verify.py on pairs from two different dups2 groups (different pictures: should be unrelated). A “match” here is either a verifier false positive or a variant split across groups. Same diagnostic as the Verifier tab."],
   ["verify_knn", "Verifier: k-NN candidates", "verify.py on what the pipeline would really check: each image's 10 nearest neighbors above the floor. Mark pairs “same picture” (incl. edits: retouch, recolor, crop, overlay) or “different picture” (another photo, another frame of the same shoot). Fastest: click a pair, then S / D to mark and move on. Marks are saved per image pair (pair_marks.json), shared by all verifier tabs and kept across reruns. Diagnostic: cyan = changed, green = moved (optical flow)."],
 ];
@@ -267,7 +269,7 @@ async function renderSummary() {
   const first = data[models[0]].results;
   out.push(el("p", { class: "hint" },
     `${first.images.toLocaleString()} images · ${first.positive_pairs} labeled pairs in ${first.groups} groups · ` +
-    `${first.hard_negative_pairs.toLocaleString()} similar_but_not_dups pairs (mostly matches since 2026-10-28) · ` +
+    `${first.hard_negative_pairs.toLocaleString()} ${NEGATIVES_DIR} pairs (mostly matches since 2026-10-28) · ` +
     (first.cross_group_pairs != null ? `${first.cross_group_pairs.toLocaleString()} cross-group pairs (true negatives) · ` : "") +
     `${first.unpaired_files} loose dups2 files`));
   const rk = Object.keys(first).filter((k) => k.startsWith("recall_at_"));
@@ -281,7 +283,7 @@ async function renderSummary() {
   for (const target of [0.9, 0.95]) {
     out.push(el("h2", {}, `Threshold set for ${Math.round(target * 100)}% recall on labeled pairs`));
     out.push(table(["model", "threshold", "recall", "loose dups2 with a partner", "flagged unlabeled pairs",
-      "similar_but_not_dups flagged", "cross-group flagged (false positives)"],
+      NEGATIVES_DIR + " flagged", "cross-group flagged (false positives)"],
       bestRow(models, models.map((m) => {
         const r = data[m].results;
         const p = r.operating_points.find((o) => o.target_recall === target);
@@ -454,7 +456,7 @@ function card(r) {
   if (r.decision) {
     head.append(
       el("span", { class: "badge" }, "label: " + r.label.replaceAll("_", " ")),
-      // Pairs without ground truth (similar_but_not_dups) have an empty "correct".
+      // Pairs without ground truth (the negatives folder) have an empty "correct".
       el("span", { class: "badge" + (r.correct === "True" ? " ok" : r.correct === "False" ? " bad" : "") }, "→ " + r.decision),
       el("span", { class: "stats" }, verifyStats(r)));
     if (r.blob_frac) {

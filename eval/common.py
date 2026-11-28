@@ -144,6 +144,15 @@ GROUPS_DIR = "dups2"
 NEGATIVES_DIR = "similar_but_not_dups"
 
 
+def require_negatives_dir() -> None:
+    """Stop a run whose negatives folder is not on disk under NEGATIVES_DIR's name. `ground_truth` drops a file whose
+    folder it does not know, with no message, so a misspelled constant would run with no hard negatives (RV-0664).
+    Call it where the whole test set is used."""
+    folder = DATA_ROOT / TEST_SET / NEGATIVES_DIR
+    if not folder.is_dir():
+        raise SystemExit(f"{folder} is missing: NEGATIVES_DIR in eval/common.py must name the hard-negatives folder on disk")
+
+
 def vips_thumbnail(data: bytes, width: int, height: int) -> np.ndarray:
     """`data` fitted to width x height by libvips, as the 3-band sRGB array the other decoders give (the bench's `vips`
     pipeline: bench_decode.py and bench_thumbs.py both use this one)."""

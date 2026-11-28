@@ -443,7 +443,7 @@ Why: The four reasons are properties of the sequence, whichever side holds it. R
 
 **Q: Where does the frozen sequence live: a server-held snapshot or a client-held replica?**
 Decision: The client holds the frozen sequence as a replica. The server holds no per-listing state: no listing id, snapshot table, grace period, idle timer, cap or budget. The server answers stateless calls keyed by the listing value (Listing, view.rs:11-19, which is Serialize) plus a sequence number: Full (the sequence at S as FileIds and shapes in final order, with count and digests, in one read transaction); Delta(since S); record fetch by FileId. The replica lives in the layout worker, in memory only. Server-held snapshot with its full lifecycle is the fallback only if the owner rejects this.
-Why: Server-held state is what makes the lifecycle hard; every number in designs 1 and 2 is unmeasured. The catalog's change number (meta.seq; files.changed at schema.rs:523-524) already records what changed, so a delta is a query, not a server object. The replica is self-checking through digests.
+Why: Server-held state is what makes the lifecycle hard; every number in designs 1 and 2 is unmeasured. The catalog's change number (meta.seq; the `files.changed` column in `baseline.sql`) already records what changed, so a delta is a query, not a server object. The replica is self-checking through digests.
 Rejected: a server-held snapshot (fallback), keyset paging (decision 3), a fetch-whole-each-open client array with no delta (kept as the Full reply, not the only reply).
 
 **Q: Keyset paging on (sort key, order key, FileId) with a count: is it better?**
@@ -1254,7 +1254,7 @@ Rejected: one item-wide token (couples rating, mark and turn, causing false conf
 
 **Q: How is each guard field stamped: triggers or application code?**
 Decision: rating_seq: AFTER INSERT, AFTER UPDATE WHEN old.rating IS NOT new.rating, and AFTER DELETE triggers on ratings. ratings has two writers: set_rating (queue.rs:42-43) and the scanner's adoption path (writers.rs:280-281; sync_file_rating at 367-371). The WHEN form already exists (sql.rs:43). mark_seq: the border_marks insert and delete triggers (schema.rs:778-779), with borders.rs:25 changing from INSERT OR REPLACE to INSERT ... ON CONFLICT(file_id) DO NOTHING, so a same-value mark is a no-op with no fire (border_marks.file_id is the PRIMARY KEY, schema.rs:607-610). turn_seq: set in queue_rotation (queue.rs:103-127) in the same transaction; its only non-test caller is library.rs:338, the user's turn path.
-Why: SET_RATING is an upsert that always rewrites the row (types.rs:341-343), so an unconditional UPDATE trigger would stamp same-value sets. A REPLACE fires only the insert half of its triggers (schema.rs:741), which is why the mark path must use ON CONFLICT. Application-level stamping would miss the scanner's ratings path.
+Why: SET_RATING is an upsert that always rewrites the row (types.rs:341-343), so an unconditional UPDATE trigger would stamp same-value sets. A REPLACE fires only the insert half of its triggers (SQLite's rule), which is why the mark path must use ON CONFLICT. Application-level stamping would miss the scanner's ratings path.
 
 **Q: How is one mutation checked and applied?**
 Decision: Every mutation runs in one IMMEDIATE transaction (transaction.rs:13-14). The server reads the current value and field seq. If the value equals the requested value, the result is unchanged: no bump, but the ops row is still written. Otherwise, if the version equals the request's version, it applies, bumps the seq, writes the ops row and returns the new record. If the version differs and the value differs, it writes nothing, returns 409 version-mismatch with the current record, and writes the ops row with the conflict outcome so a retry gets the same answer.
@@ -1370,7 +1370,7 @@ Rejected: relying on the version alone (a snapshot can show another file under a
 
 **Q: Replacement keeps the rating and resets the marks.**
 Decision: The replace path (pair.rs:426-434) bumps rating_seq, mark_seq and turn_seq. The rating row is kept per the scanner's documented decision 7 (pair.rs:10); the mark is removed by a plain DELETE (pair.rs:429), which fires the trigger. The scanner's owner must confirm keeping the rating; flagged, not changed.
-Why: A stale request on the old file must conflict; the mark delete is a plain DELETE, so the REPLACE caveat (schema.rs:741) does not apply.
+Why: A stale request on the old file must conflict; the mark delete is a plain DELETE, so the REPLACE caveat (SQLite's rule, above) does not apply.
 Rejected: clearing the rating on replace (a scanner decision outside this area).
 
 **Q: Tree and folder identity.**
@@ -1423,7 +1423,7 @@ Why: The stored Query is read leniently (lenient_day, query.rs:211) and drops an
 
 **Q: Deletes and moves.**
 Decision: Deletes and moves are operations on a FileId with a request_id, not field sets. A delete is a Recycle Bin send and is in version 1 (quarantine is dropped, `WEB_CLIENT_TECH_DECISIONS.md:200`); whether a move is in version 1 is open (O40 in `WEB_CLIENT_RECONCILED.md`). They are not guarded by field seqs; the changed value is shown in the confirmation and is not a guard.
-Why: A delete concerns the file, not one field; guarding it with changed would refuse deletes because the writer stamps every step (schema.rs:780-782).
+Why: A delete concerns the file, not one field; guarding it with changed would refuse deletes because the writer stamps every step.
 
 **Q: Desktop cutover and the parallel array.**
 Decision: Entry stays at 56 bytes (grid.rs:41 assert). The desktop keeps rating_seq, turn_seq and mark_seq in a parallel array in its client data layer, filled from the same records: 24 bytes per item, about 4.5 MB at 189,518 items (arithmetic). After cutover every desktop write (rotate, edits.rs:20-48; set_rating, edits.rs:75-92; set_border_marked, edits.rs:95-113, whose guard at :98 stays as a UI check; save_cropped_copies_picked, edits.rs:115-127, which becomes the crop change) carries the same version and request_id as the phone's.
@@ -1438,7 +1438,7 @@ Rejected: designs depending on synchronous FULL (a cost not measured here); in-m
 Open:
 
 - Nothing built, run or measured. Byte sizes are arithmetic on field widths. Proposals and unmeasured: the miss queue, selection cap, body caps and view bound are the limits in `WEB_CLIENT.md` (Limits); chunk 500; conflict sample 100; four snapshots per device; ops retention 24 hours and 10,000 rows; batching window 100 to 200 ms.
-- Stamp completeness is asserted, not proven; a test should enumerate every wire-visible column against the trigger set. Analysis width, height, orientation and thumbhash are not in analysis_changed (schema.rs:755-758). The write_done swap (queue.rs:260-262) is stamped only by the same transaction's file_writes update.
+- Stamp completeness is asserted, not proven; a test should enumerate every wire-visible column against the trigger set. Analysis width, height, orientation and thumbhash are not in analysis_changed (`baseline.sql`). The write_done swap (queue.rs:260-262) is stamped only by the same transaction's file_writes update.
 - Whether scanner name and folder_id changes (writers.rs:114, pair.rs:357) always move a stamp in the cases the stream needs; a same-size, same-mtime rebind through take_identity was not traced.
 - Whether SQLite fires an AFTER UPDATE trigger on an upsert (INSERT ... ON CONFLICT DO UPDATE) with a WHEN comparing old and new values; expected, untested; the first implementation test should check it.
 - Whether analysis rows are updated in place or always replaced; if in place for width and height, the stamp set must include them.

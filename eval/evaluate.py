@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from atomic import atomic_text
-from common import NO_SIM, TEST_PREFIX, WORK_DIR, GroundTruth, ground_truth, image_list
+from common import NO_SIM, TEST_PREFIX, WORK_DIR, GroundTruth, ground_truth, image_list, require_negatives_dir
 from device import cuda_device
 
 TARGET_RECALLS = (0.80, 0.90, 0.95, 0.98)
@@ -119,6 +119,7 @@ def quantiles(x: np.ndarray) -> str:
 
 
 def main() -> None:
+    require_negatives_dir()
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--k", type=int, default=50)

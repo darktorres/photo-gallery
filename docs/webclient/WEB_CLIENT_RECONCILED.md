@@ -883,7 +883,7 @@ Full: one read transaction. Read seq, bulk_seq, tombstone_floor and catalog_id, 
 Delta(seq, catalog_id), one read transaction:
 
 1. Answer Full if catalog_id differs, seq > meta.seq (an older restored catalog), seq < tombstone_floor, or bulk_seq > seq.
-2. Let C be the files with changed > seq (the files_changed index, schema.rs:543).
+2. Let C be the files with changed > seq. The baseline has no index on `changed` (only `files_seq` on `seq`), so the change feed adds one; the scan is O(N) until it does.
 3. Make one ordered pass over the scope, evaluating the membership condition for every member, computing count, set_digest and order_digest, and recording the final index of each member in C.
 4. left = (C minus members) plus file_tombstones rows with seq > the request's seq and order_key in scope. changed = the members in C with final indexes, sorted by index.
 5. If |C| > 50,000 or |C| > 10 percent of count, answer Full (P). The bound counts all of C because left is also transfer.
@@ -904,10 +904,10 @@ Membership: scope AND query AND missing = 0 AND unpaired = 0. Scope is the folde
 
 ### 4.6 Stamps, tombstones and the bulk marker (migration 10)
 
-A membership, order or shape change sets `files.changed` (schema.rs:524) to the new seq. It never sets `files.seq`, the thumbnail stamp (schema.rs:514 comment; files_source_changed at schema.rs:728-734).
+A membership, order or shape change sets `files.changed` to the new seq. It never sets `files.seq`, the thumbnail stamp (`files_source_changed`, `baseline.sql`).
 
 - files_membership_changed: AFTER UPDATE OF created, folder_id, name, ext, order_key, unpaired, kind ON files, WHEN a value differs. Sets changed. When folder_id differs, also sets meta.move_seq. take_identity writes these with no stamp (pair.rs:352-363).
-- analysis_membership_changed: AFTER UPDATE OF width, height, orientation, taken, frames, duration_ms, error ON analysis. Sets changed for the file. analysis_changed (schema.rs:755-770) is untouched. The analysis INSERT stamp is unverified; the enumeration test decides, and an AFTER INSERT stamp is added if it fails.
+- analysis_membership_changed: AFTER UPDATE OF width, height, orientation, taken, frames, duration_ms, error ON analysis. Sets changed for the file. analysis_changed (`baseline.sql`) is untouched. The analysis INSERT stamp is unverified; the enumeration test decides, and an AFTER INSERT stamp is added if it fails.
 - ratings: AFTER INSERT, AFTER UPDATE OF rating, AFTER DELETE set changed (rating and rating_seq stamp). file_writes: AFTER INSERT, AFTER UPDATE OF value, AFTER DELETE set changed for the rotation/pending kind. border_marks: AFTER INSERT, AFTER UPDATE, AFTER DELETE set changed.
 - Deletes: AFTER DELETE ON files writes file_tombstones(file_id, seq, at, order_key). Pair merges (pair.rs:345, 434) are covered. A daily prune in a write transaction deletes rows older than 90 days (P) and sets tombstone_floor to the largest pruned seq. Nothing stamps a deleted row, so the tombstone is the only removal signal.
 - bulk_seq is set to the seq of any bulk change no row stamp carries: the AUTOINCREMENT rebuild and the taken-zone rewrite. It is named bulk_seq, not a layout epoch, so it is not read as a layout change under the decided hold rule. The Taken key reads localtime at query time (query lib.rs:362-366), so each listing read compares TAKEN_ZONE_QUERY (types.rs:233-236) with meta.taken_zone; a mismatch runs one ordinary write transaction (set_mark and the rewrite, lifecycle.rs:86-92, 164-171), sets bulk_seq, and then the read proceeds. No exclusive hold is taken.

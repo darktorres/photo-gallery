@@ -31,7 +31,7 @@ from collections import Counter, defaultdict, deque
 import numpy as np
 
 from atomic import atomic_text
-from common import DEFAULT_MODEL, TEST_PREFIX, WORK_DIR, ground_truth, image_list
+from common import DEFAULT_MODEL, TEST_PREFIX, WORK_DIR, ground_truth, image_list, require_negatives_dir
 
 PDQ_MIN_QUALITY = 50  # Meta: hashes below this quality are unreliable (flat or tiny images)
 MIN_EVIDENCE = 0.05  # weight of a verifier decision right at the noise threshold
@@ -168,6 +168,7 @@ def score(groups: list[list[str]], files: list[str]) -> dict:
 
 
 def main() -> None:
+    require_negatives_dir()
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--shortcut-pdq", type=int, default=SHORTCUT_PDQ, help="accept PDQ distance <= this (-1 = off)")

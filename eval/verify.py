@@ -76,7 +76,7 @@ import numpy as np
 import torch
 
 from checkpoint import Checkpoint, run_identity
-from common import DATA_ROOT, DEFAULT_MODEL, WORK_DIR, WORK_SIDE, ground_truth, image_list, load_rgb
+from common import DATA_ROOT, DEFAULT_MODEL, WORK_DIR, WORK_SIDE, ground_truth, image_list, load_rgb, require_negatives_dir
 from device import cuda_device
 from evaluate import labeled_members, pair_sims
 from group import SHORTCUT_PDQ, SHORTCUT_SIM, pdq_distances, shortcut
@@ -603,6 +603,7 @@ class PairRunner:
 
 
 def main() -> None:
+    require_negatives_dir()
     parser = argparse.ArgumentParser()
     parser.add_argument("--pairs", choices=tuple(PAIR_SETS), default="labeled")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="embedding used for similarities and candidate selection")

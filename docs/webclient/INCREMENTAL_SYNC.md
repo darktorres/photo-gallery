@@ -211,11 +211,11 @@ replica-equals-fresh-read check until the Rust model test exists (`WEB_CLIENT_DE
   `writers.rs:101` (created backfill), `pair.rs:609-616` (the take_identity statements). A stamp trigger on `UPDATE OF folder_id, name,
   ext, order_key, created` **must carry `WHEN old.x IS NOT new.x`** (the scanner's upsert sets these columns on every unchanged
   rescan, and an unconditional trigger would stamp every file on every rescan). The design's form at `WEB_CLIENT_DESIGN.md:466-468` has the WHEN. Test: rename through upsert reaches the replica (model S2).
-- **A3. Stamp kind.** `files_changed` (`schema.rs:766-773`) sets `pending` only. Add the stamp. Test: a kind change
+- **A3. Stamp kind.** `files_pending_changed` (`baseline.sql`) sets `pending` only. Add the stamp. Test: a kind change
   reaches the replica.
 - **A4. Stamp the bulk pending flip.** `lifecycle.rs:74-86` (`set_import_version`) and `lifecycle.rs:164-171`
   (`set_taken_zone`) change many rows with no stamp. Needs decision D-bulk below. Test: model S4 converges.
-- **A5. Stamp analysis shape.** `analysis_changed` (`schema.rs:802-817`) omits width, height, taken, orientation, frames
+- **A5. Stamp analysis shape.** `analysis_changed` (`baseline.sql`) omits width, height, taken, orientation, frames
   and duration_ms. `queue.rs:262` swaps width and height on a turn and is covered only by the same transaction's file
   trigger. Add them to the trigger. Test: a turn that changes shape reaches the replica.
 - **A6. Tombstone on every delete.** No `AFTER DELETE ON files` trigger exists. The deletes are `pair.rs:601` and
@@ -225,7 +225,7 @@ replica-equals-fresh-read check until the Rust model test exists (`WEB_CLIENT_DE
   of the Delta). Proposed rule: a tombstone removes the id from any replica holding it, with no scope test. A replica
   checks membership by id, so the scope test adds nothing. Test: model S3 passes.
 - **A8. Stale citations.** Fix the design citations: `roots.rs:58-74` should be `add_root`; `remove_root` is at
-  `roots.rs:89-100`; `schema.rs:719-726` and `755-758` should be `766-773` and `802-817`.
+  `roots.rs:89-100`; the trigger names are `files_source_changed` and `analysis_changed` (`baseline.sql`), not line numbers.
 
 ### Track B: sync architecture (follows decision 1)
 

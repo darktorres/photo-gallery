@@ -27,7 +27,7 @@ from urllib.parse import parse_qs, urlparse
 from PIL import Image
 
 from atomic import atomic_bytes, atomic_text
-from common import CACHE_DIR, DATA_ROOT, WORK_DIR, load_rgb
+from common import CACHE_DIR, DATA_ROOT, NEGATIVES_DIR, WORK_DIR, load_rgb
 from verify_common import EXPECTED
 
 RUNS_ROOT = WORK_DIR.parent
@@ -299,7 +299,9 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
             if url.path == "/":
-                self.reply(PAGE.read_bytes(), "text/html; charset=utf-8")
+                # The page names the negatives folder from the server's NEGATIVES_DIR, not from its own text (RV-0664).
+                page = PAGE.read_bytes().replace(b"__NEGATIVES_DIR__", NEGATIVES_DIR.encode())
+                self.reply(page, "text/html; charset=utf-8")
             elif url.path == "/api/runs":
                 self.reply_json(list_runs())
             elif url.path == "/api/summary":

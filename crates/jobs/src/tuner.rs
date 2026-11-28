@@ -31,7 +31,7 @@ use std::time::Duration;
 use pg_model::num::{count, size};
 use pg_platform::drive::Kind;
 
-/// The most reads in flight a tuned pass keeps: the bound of its readers, its slots and its budget.
+/// The most reads in flight a tuned pass keeps: the bound of its readers and of its slots.
 pub const MAX_READERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(15);
 
 /// One window of a pass, as the pipeline's meters saw it. Times are summed over the threads of their stage.
@@ -273,13 +273,15 @@ pub struct Prior {
 }
 
 impl Prior {
-    /// The prior of a drive kind, with no profile: 2 readers on a spinning disk, 4 on a flash disk. A drive whose kind is
-    /// unknown is taken as a spinning disk (the slower assumption), so it starts at 2 too.
+    /// The prior of a drive kind, with no profile: 2 readers on a spinning disk, 4 on a flash disk, and 1 when the kind is
+    /// unknown. The unknown kind starts at the minimum, so a drive that is not known to parallelise is not read in
+    /// parallel until the controller has measured it.
     pub fn of_kind(kind: Kind) -> Prior {
-        let start = NonZeroUsize::MIN.saturating_add(match kind {
-            Kind::Rotational | Kind::Unknown => 1,
-            Kind::Solid => 3,
-        });
+        let start = match kind {
+            Kind::Rotational => NonZeroUsize::MIN.saturating_add(1),
+            Kind::Solid => NonZeroUsize::MIN.saturating_add(3),
+            Kind::Unknown => NonZeroUsize::MIN,
+        };
         Prior { start, expected: None, fallback: start }
     }
 
@@ -940,10 +942,10 @@ mod tests {
     }
 
     #[test]
-    fn the_kind_priors_are_two_four_and_three() {
+    fn the_kind_priors_are_two_four_and_one() {
         assert_eq!(Prior::of_kind(Kind::Rotational).start.get(), 2);
         assert_eq!(Prior::of_kind(Kind::Solid).start.get(), 4);
-        assert_eq!(Prior::of_kind(Kind::Unknown).start.get(), 2, "an unknown kind is taken as a spinning disk");
+        assert_eq!(Prior::of_kind(Kind::Unknown).start.get(), 1, "an unknown kind starts at the minimum");
     }
 
     #[test]

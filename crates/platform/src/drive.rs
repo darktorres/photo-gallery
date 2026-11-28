@@ -8,8 +8,8 @@
 //! slaves to the whole disks, with each disk's `queue/rotational`. Anywhere else the answer is an error.
 //!
 //! A fact that can't be had is never guessed: a disk whose bus is unknown or hidden makes its volume
-//! [`DriveKey::Opaque`], and a disk whose kind can't be told is [`Kind::Unknown`]. The caller treats an unknown kind as
-//! a spinning disk, the slower assumption.
+//! [`DriveKey::Opaque`], and a disk whose kind can't be told is [`Kind::Unknown`]. The reader tuner starts an unknown
+//! kind at one reader, the conservative assumption.
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows volume and handle calls"))]
 

@@ -10,7 +10,6 @@
 | `catalog-rebuilt` | warning | catalog | event | — | — | — |
 | `catalog-not-closed` | warning | catalog | event | — | — | — |
 | `prefs-unreadable` | warning | prefs | event | — | — | — |
-| `prefs-not-read` | warning | prefs | event | — | — | — |
 | `prefs-not-saved` | warning | prefs | state | — | `next-save` | — |
 | `cache-totals-fixed` | info | cache | event | — | — | — |
 | `cache-touches-not-written` | warning | cache | state | — | `touches-recovered` | — |
@@ -66,3 +65,4 @@
 | `discard-failed` | error | folders | event | — | — | — |
 | `copied` | info | app | transient | — | — | — |
 | `write-copy-lost` | error | writeback | event | — | — | — |
+| `prefs-not-read` | warning | prefs | event | — | — | — |

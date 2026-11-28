@@ -60,12 +60,13 @@ def check_file(path: Path, root: Path) -> list[str]:
         if off:
             continue
         problems.extend(
-            f"{rel}:{number}: line-number citation {match.group(1)}; cite the symbol or the test instead"
+            f"{rel}:{number}: line-number citation {match.group(0)}; cite the symbol or the test instead"
             for match in LINE_CITE.finditer(line)
         )
         for match in PATH.finditer(line):
             token = match.group(1).rstrip("./,);")
-            if "*" in token or "{" in token:
+            # A glob or a brace pattern (`crates/*/src`, `docs/{A,B}.md`) names several paths: not one to check.
+            if line[match.end(1) : match.end(1) + 1] in ("*", "{") or "*" in token or "{" in token:
                 continue
             if not (root / token).exists():
                 problems.append(f"{rel}:{number}: path does not exist: {token}")

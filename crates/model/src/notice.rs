@@ -1892,7 +1892,6 @@ impl Notice {
                 kept: Some(r"D:\Gallery\gallery.json.bad".into()),
                 keep_error: None,
             },
-            Notice::PrefsNotRead { path: r"D:\Gallery\gallery.json".into(), error: "access is denied".into() },
             Notice::PrefsNotSaved { path: r"D:\Gallery\gallery.json".into(), error: error() },
             Notice::CacheTotalsFixed { kept_bytes: 10, kept_count: 1, bytes: 20, count: 2 },
             Notice::CacheTouchesNotWritten { error: error() },
@@ -1970,6 +1969,7 @@ impl Notice {
             Notice::DiscardFailed { error: error() },
             Notice::Copied,
             Notice::WriteCopyLost { file: r"D:\Photos\a.jpg".into() },
+            Notice::PrefsNotRead { path: r"D:\Gallery\gallery.json".into(), error: "access is denied".into() },
         ]
     }
 }
@@ -2080,7 +2080,7 @@ mod tests {
         }
     }
 
-    const KINDS: usize = 65;
+    const KINDS: usize = 66;
 
     #[test]
     fn the_thumbs_pass_literal_is_its_key() {

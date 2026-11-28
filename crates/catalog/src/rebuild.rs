@@ -205,6 +205,9 @@ pub(crate) const CARRIED: &[&str] = &[
     "mfolders",
     "folders",
     "files",
+    // The removals and renames by change number (`files_removed_log`): the rebuild keeps the file ids and the change number,
+    // so the log it carries means the same thing.
+    "files_log",
     // Keyed to `files` alone: its rows (each file's placeholder) are its own, and outlive a re-analysis.
     "placeholders",
     "analysis",

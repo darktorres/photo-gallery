@@ -38,7 +38,11 @@ class LiveDocs(unittest.TestCase):
             }
         )
         names = [p.relative_to(root).as_posix() for p in check_doc_refs.live_docs(root)]
-        self.assertEqual(names, ["README.md", "crates/app/README.md", "docs/plans/OPEN_ITEMS.md", "docs/reference/IO.md"])
+        # Compared as sets: the order of paths depends on the platform's case rules (Windows sorts them case-insensitively).
+        self.assertEqual(
+            sorted(names),
+            sorted(["README.md", "crates/app/README.md", "docs/plans/OPEN_ITEMS.md", "docs/reference/IO.md"]),
+        )
 
 
 class LineCitations(unittest.TestCase):

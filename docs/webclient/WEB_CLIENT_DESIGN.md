@@ -15,7 +15,7 @@ Output of the design workflow (`wf_85df27d2-77d`): twelve areas, each designed b
 - Decide whether revoking another device and changing write_back from a phone need step-up (password re-entry). Auth says yes for write_back and revoke; device says no (auth, device).
 - Confirm the device model: the desktop is device this_computer with a fixed random id, browsers are one device per profile, and devices are never auto-pruned (device, auth).
 - Confirm whether the last IP address is stored on the device record (auth: not in v1).
-- Confirm real_size is per device and that yandex_folder moves from per-device to owner-wide (realsize, device).
+- real_size is per device on every client (decided, RV-0559). Confirm that yandex_folder moves from per-device to owner-wide (realsize, device).
 - Confirm the 1:1 button is shown on the web viewer when a still is zoomable and differs from fit (realsize).
 - Confirm that a rating does not reorder the open list at once, and that a new file appears only when its scan's pairing ends (snapshot).
 - Approve the client-held listing replica and the server holding no per-listing state; this changes the decided listing stamp from (listing_id, generation) to (listing key, S) (snapshot).
@@ -243,7 +243,7 @@ Decision: POST /api/auth/elevate with {password}, verified through the queue; se
 Why: Rotation on elevation breaks in-flight requests. Per-action prompts are poor on a phone.
 
 **Q: Cache and response headers?**
-Decision: Auth responses no-store. Listings, JSON data and view endpoints private, no-store. Thumbnails private, max-age=604800, immutable (O11 option (a); changes WEB_CLIENT.md from public). Every LAN response: Content-Security-Policy default-src 'self', frame-ancestors 'none', base-uri 'none'; X-Content-Type-Options nosniff; Referrer-Policy no-referrer. No HSTS.
+Decision: Auth responses no-store. Listings and JSON data private, no-store. Image responses (thumbnails and views): an exact 200, whose key names its bytes, is private, max-age=31536000, immutable; every other image response is no-store (decided 2026-11-28, RV-0531; replaces O11 option (a) and the 7-day rule; changes WEB_CLIENT.md from public). Every LAN response: Content-Security-Policy default-src 'self', frame-ancestors 'none', base-uri 'none'; X-Content-Type-Options nosniff; Referrer-Policy no-referrer. No HSTS.
 Why: public would let a shared cache store authenticated responses. HSTS does nothing for an IP-literal host (not checked here).
 
 **Q: Owner notices and logging?**
@@ -341,7 +341,7 @@ Decision: The desktop has no cookie. Its credential is a 256-bit launch token fr
 Why: A squatter on a stale port never sees H or the token. The handshake key is H because the server holds only H (the earlier input's keyed_hash(token, nonce) would require storing the token, contradicting hash-only). An explicit DACL is needed because PG_HOME can point anywhere. Rejected: desktop logs in with the password, a cookie for loopback, a named pipe or Unix socket, the launch file pinned to the default home.
 
 **Q: Which preferences are per device, owner-wide, and where does real_size go?**
-Decision: Per device (device prefs column, serde defaults): row_height, dev_mode, real_size (proposal: real_size per device, owner to confirm). Owner-wide (settings row): write_back (server-wide, owner credential), show_borders, last_file, yandex_folder. The yandex_folder change from WEB_CLIENT P1 is deliberate: start_folder reads and checks it on the server host (yandex.rs:520-527) and save writes into it on the server (yandex.rs:533-550). The import at cutover seeds this_computer's row and the settings row once, in one transaction, with a marker in meta. The serde modules and validation in prefs.rs:46-96 are kept and moved.
+Decision: Per device (device prefs column, serde defaults): row_height, dev_mode, real_size (per device on every client, default off; RV-0559). Owner-wide (settings row): write_back (server-wide, owner credential), show_borders, last_file, yandex_folder. The yandex_folder change from WEB_CLIENT P1 is deliberate: start_folder reads and checks it on the server host (yandex.rs:520-527) and save writes into it on the server (yandex.rs:533-550). The import at cutover seeds this_computer's row and the settings row once, in one transaction, with a marker in meta. The serde modules and validation in prefs.rs:46-96 are kept and moved.
 Why: Display-dependent values are per device; a server path is per owner; the owner's intent is server-wide. Rejected: every preference per owner, everything per device, yandex_folder per device, a device-keyed map in gallery.json.
 
 **Q: Which key does the snapshot cap count against, and what releases a snapshot?**
@@ -390,13 +390,13 @@ Decision: Keep it. The client keys its thumbnail cache by catalog_id with the UR
 Why: Cache Storage outlives a rebuild and the thumbnail URL has no catalog id.
 
 **Q: Is real_size per device, and what is decided about the 1:1 button?**
-Decision: real_size is per device (a proposal the owner must confirm). The scope is decided; whether a 1:1 button is shown is not decided here (realsize decides it).
+Decision: real_size is per device on every client, default off (RV-0559, the review's recommendation accepted 2026-11-28). Whether a 1:1 button is shown is decided under the 1:1 questions below.
 Why: One-to-one depends on device pixel ratio.
 
 Open:
 
 - Numbers, all proposals except the sign-in lifetimes (idle 30 days, absolute 90 days, O2): last-used hourly; device cookie 400 days; 32 live browser devices; four listings per device; global budget; grace length (open); name length 64; ping interval; registry-lock hold time.
-- Owner confirmation of real_size per device and of yandex_folder moving to owner-wide.
+- Owner confirmation of yandex_folder moving to owner-wide (real_size per device is decided, RV-0559).
 - Whether a 1:1 button is shown (realsize's question).
 - Whether revoking a device should need the owner password (step-up); left open.
 - Hostname source for this_computer's default name: no hostname call exists in crates/ (grep); Windows API and feature flags unverified.
@@ -483,7 +483,7 @@ Decision: The listing condition excludes unpaired = 1. Today browse reads do not
 Why: A provisional row is not yet a file; listing it produces a membership change later undone, shown as a flicker.
 
 **Q: files.id must become AUTOINCREMENT before any delta ships.**
-Decision: Change files.id to INTEGER PRIMARY KEY AUTOINCREMENT in a layout change under the exclusive hold (lifecycle.rs:49-52). The baseline has no AUTOINCREMENT (schema.rs:502; no AUTOINCREMENT anywhere in crates/). Test: insert, delete the largest id, insert again; the ids differ.
+Decision: Keep files.id as INTEGER PRIMARY KEY AUTOINCREMENT, which the baseline declares (`baseline.sql`, with folders and roots). No layout change or exclusive hold is needed for it (decided 2026-11-28, RV-0528). Test: insert, delete the largest id, insert again; the ids differ (`a_deleted_row_id_is_never_reissued`).
 Why: SQLite can reuse a freed largest rowid, and pairing deletes fresh rows (pair.rs:345, 434); a replica still holding the id would show a different photo. Reasoned from SQLite's rowid rule, not reproduced. Rejected: keying by (FileId, volume, file_ref) (NTFS record numbers can be reused, general knowledge), a per-row generation column.
 
 **Q: Restart, sleep, reconnect and an interrupted apply?**
@@ -569,7 +569,7 @@ Validation notes:
 ### real_size scope and the 1:1 control on the web viewer
 
 **Q: What is the scope of real_size?**
-Decision: Per device. In v1 only the desktop holds a persisted real_size: a field of the desktop's device record keyed by the desktop's fixed identity, so it does not wait on the device-identity key. Until the device record exists it stays a desktop field in gallery.json (prefs.rs:28-29). Phones and browsers keep no persisted real_size in v1; a new device starts with it off and it is never copied.
+Decision: Per device, on every client (RV-0559). Each device keeps its own persisted real_size, a field of its device record, default off; a new device starts with it off and it is never copied. The desktop's record is keyed by its fixed identity, so it does not wait on the device-identity key. Until the device record exists it stays a desktop field in gallery.json (prefs.rs:28-29).
 Why: The cost lands on the device that opens: at 1:1 the original is fetched and decoded there (about 6 MB per original, ../reference/IO.md:32; 100 opens is about 600 MB, arithmetic). Meaning is screen-relative. Rejected: per user (a phone pays for a desktop keypress), per session (regresses the desktop), server-global like write_back, per device with per-user override.
 
 **Q: Should the web viewer show a 1:1 button, and what does it do?**
@@ -578,7 +578,7 @@ Why: 1:1 is the only way a phone user judges sharpness; on a phone the only rout
 Rejected: no button (touch users cannot discover it); single-tap toggle (collides with overlay tap); sticky 1:1 across images (fetches tiles per swipe); a per-device off switch for the pixel path (the phone gate is the place to decide that).
 
 **Q: Does Z exist on a phone, and what does it do in a browser?**
-Decision: Z stays in the shared key map (keys.rs:133). In a browser with a keyboard, Z toggles the transient 1:1 of the current image and writes no preference. The desktop's Z is unchanged (it toggles the persisted real_size, Viewer.qml:279). The web hint reads 'Z 1:1'. A touch-only phone has no Z.
+Decision: Z stays in the shared key map (keys.rs:133). Z has one meaning on every keyboard client: it toggles the device's persisted real_size (RV-0559; on the desktop, Viewer.qml:279). The 1:1 button stays a transient toggle. The web hint reads 'Z 1:1'. A touch-only phone has no Z.
 Why: The key map is shared; removing Z breaks keyboard use in browsers; a persisted browser Z would depend on the open device key.
 
 **Q: Which hint line does a touch client show?**
@@ -598,7 +598,7 @@ Decision: Keep the server's screen-scaled region render for parity with the desk
 Why: A browser resample looks different from the desktop; the cap closes the 16384 px lever (image.rs:134).
 
 **Q: What URL grammar do view images use on the web?**
-Decision: One key grammar and one parser with two policies. The key is the desktop's ImageKey text (items.rs:41-48): file id, mtime, rotation and pending turns; the shared parser is client image.rs:119-135. Web forms: /api/files/{key}/{w}x{h} for the fitted image; /api/files/{key}/tile/{col},{row} for a 1:1 tile; /api/files/{key}/region/{x},{y},{w},{h}/{pw}x{ph} for zoom below 1:1. Fit and tile responses: private, max-age=604800, immutable (O11 option (a)). Region responses: private, no-cache. The full form is refused on the web. Replaces the sketch endpoint at WEB_CLIENT.md:398.
+Decision: One key grammar and one parser with two policies. The key is the desktop's ImageKey text (items.rs:41-48) with the stored file's content hash in place of mtime, and pending turns; the shared parser is client image.rs:119-135. Web forms (decided 2026-11-28, RV-0533): /api/images/{catalog_id}/view/{VIEW_OUTPUT_VERSION}/{file_id}@{content}.{turns}.{pending}/fit/{w}x{h} for the fitted image; .../tile/{col},{row} for a 1:1 tile; .../region/{x},{y},{w},{h}/{pw}x{ph} for zoom below 1:1, in integer shown-image pixels. Cache policy is the one given for thumbnails in `WEB_CLIENT.md` (RV-0531): immutable only for an exact 200, no-store otherwise. The full form is refused on the web. Replaces the sketch endpoint at WEB_CLIENT.md:398.
 Why: One parser tested for both clients; the key carries the version so a rotated photo is never served under its old URL. Private, not public, because the bytes sit behind login.
 
 **Q: What does the server do when the requested version is not current?**
@@ -680,11 +680,11 @@ Decision: HTTP image URLs. Each thumbnail is a plain img requesting a versioned,
 Why: Per-URL HTTP semantics (caching, cancel by removing the element, flow control) are what a batch would rebuild. The source the doc cites for batching, multipreview (raw ImageController.php, dbf9f4e1, lines 139-229), has no WebSocket, no cancellation, no Cache-Control and silent failures, so the doc's 'with cancellation' claim (WEB_CLIENT.md:122-123, 322-323) is unsupported. Rejected: batch stream as default (duplicates HTTP caching and puts bytes on the event socket); both transports; HTTP batching (no per-item immutable header); a fetch-based page scheduler (fallback only); copying multipreview.
 
 **Q: What does the server answer on a request for a thumbnail that is not cached, and what does the client draw meanwhile?**
-Decision: Four answers decided from cache state at request time. (1) Exact cached for (file, mtime, rotation, thumbs_version, height): 200 image/jpeg, private, max-age=604800, immutable (O11 option (a), decided by default in this pass; `WEB_CLIENT_RECONCILED.md`). (2) Exact missing but a cached height in the served set S exists for that version: 307 to that height's exact URL, no-store; the requested height is queued; the nearest lookup is restricted to S. (3) Nothing cached for that version: 200 image/png, a fixed 1x1 transparent placeholder, no-store, X-Thumb-State: pending; queued. (4) Client over its queue cap, or global cap: 503 with Retry-After, no-store, nothing queued. The request never reads an original or waits on a fill. The client draws the listing's thumbhash under the transparent placeholder, keeps a per-cell pending record, and re-requests on the ready hint or a backoff (1 s doubling to 30 s, proposal), adding a nonce the server ignores. Only the exact-height 200 is immutable.
+Decision: Four answers decided from cache state at request time. (1) Exact cached for (file, content hash, turns, THUMB_OUTPUT_VERSION, height): 200 image/jpeg, private, max-age=31536000, immutable (RV-0531; replaces O11 option (a); `WEB_CLIENT_RECONCILED.md`). (2) Exact missing but a cached height in the served set S exists for that version: 307 to that height's exact URL, no-store; the requested height is queued; the nearest lookup is restricted to S. (3) Nothing cached for that version: 200 image/png, a fixed 1x1 transparent placeholder, no-store, X-Thumb-State: pending; queued. (4) Client over its queue cap, or global cap: 503 with Retry-After, no-store, nothing queued. The request never reads an original or waits on a fill. The client draws the listing's thumbhash under the transparent placeholder, keeps a per-cell pending record, and re-requests on the ready hint or a backoff (1 s doubling to 30 s, proposal), adding a nonce the server ignores. Only the exact-height 200 is immutable.
 Why: The decided rule is queue and placeholder (WEB_CLIENT.md:410-411); answer 3 keeps it with an image body so no broken-image icon shows. get_nearest_into returns the smallest height at least the request, else the largest below (lib.rs:138-172), so one URL's answer changes as the cache fills, which is why only exact-height responses may be immutable. Owner must confirm the 307, the transparent placeholder and 503.
 
 **Q: What is in the thumbnail URL, and which heights and versions are served?**
-Decision: /api/thumbs/{catalog_id}/t{THUMBS_VERSION}/{file_id}@{mtime}.{rotation}/{height} (the shape `WEB_CLIENT_RECONCILED.md` section 1.5 fixes). Turns are not in it: the client applies them in CSS, and the layout uses the turned aspect. The served height set S is a server setting published with the listing; geometric proposal 96 to 1024 with ratio about 1.25 (about 12 values, unmeasured). The client rounds row height times DPR up to a member of S. Heights outside S or outside 16..=2048 get 400 with no lookup; a missing file gets 404 no-store; a mismatched mtime, rotation or version gets 409 no-store and the client refetches the item. The desktop's unquantized heights stay in its cache but the web never serves them.
+Decision: /api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height}, where {content} is the stored file's BLAKE3 (RV-0532). Pending turns are not in it: the client applies them in CSS, and the layout uses the turned aspect. The served height set S is a server setting published with the listing; geometric proposal 96 to 1024 with ratio about 1.25 (about 12 values, unmeasured). The client rounds row height times DPR up to a member of S. Heights outside S or outside 16..=2048 get 400 with no lookup; a missing file gets 404 no-store; a mismatched content, turns or version gets 409 no-store and the client refetches the item. The desktop's unquantized heights stay in its cache but the web never serves them.
 Why: The key must name the bytes it describes; turns are not part of the bytes (images.rs:219 uses current.rotation; the cache is keyed by mtime and rotation, lib.rs:149-151). Quantisation bounds cache entries and fill work. Note: thumbs_version does not regenerate existing thumbnails (reader.rs:80-87 compares only mtime and rotation).
 
 **Q: How are cancellation and wasted work handled without a service worker?**
@@ -899,7 +899,7 @@ Open:
 - OWNER DECISION: per-item mutation version migration ships in its own release before optimistic edits need it, or after the phone.
 - OWNER DECISION: thumbnail height policy for several clients (largest height requested in a window, and the window length).
 - Logon start mechanism and restart policy are decided (O5); the open part is whether creating the task needs elevation.
-- OWNER DECISION: scope of real_size (WEB_CLIENT.md P1) must be settled before preferences move (C6).
+- real_size scope is decided (per device on every client, RV-0559); it is settled before preferences move (C6).
 - NOT VERIFIED: Windows DACL for launch.json; no DACL code exists in the repo.
 - NOT VERIFIED: breakaway from a job object for the spawned server if the desktop was launched in a kill-on-close job (installer or launcher).
 - NOT VERIFIED: Windows LockFileEx semantics between two handles of one process (the exclusive probe runs before the server opens its own handles).
@@ -938,7 +938,7 @@ Noted 2026-11-21 in this pass: quarantine is dropped (`WEB_CLIENT_TECH_DECISIONS
 
 **Q: Are file ids reused?**
 Decision: Migration 10 makes files AUTOINCREMENT through a table rebuild that keeps ids (copy_tables, rebuild.rs:181-210). Ids are never reused. Fallback if the rebuild cannot run with foreign keys on: a minimal tombstone row with volume and file_ref NULL, missing = 1, the cascade removed.
-Why: files.id has no AUTOINCREMENT (schema.rs:502), so a freed largest id can be reused. Clients identify items by FileId, so a reused id shows another photo. AUTOINCREMENT also fixes the existing pairing deletes (pair.rs:345, 434).
+Why: files.id is AUTOINCREMENT in the baseline, so a freed largest id is never reissued. Clients identify items by FileId, so a reused id would show another photo. AUTOINCREMENT also covers the pairing deletes (pair.rs:345, 434).
 Rejected: leaving reuse as it is; tombstone as the primary design (rows grow and need identity nulling).
 
 Open:
@@ -1042,13 +1042,13 @@ Decision: In this order, before any bridge is rewritten: (1) generate the member
 Why: Existing stubs return values, so unexpected reads pass silently (VideoSource.qml 5-13 and Shell.qml 5-11 are plain stubs; Shell has one property and one function against 56 members). The QML harness cannot see the FFI.
 
 **Q: The wire types: session and prefs writes.**
-Decision: Per-field versioned writes on the server (from migration 10; until then unversioned, O17), one record per scope: per user (show_borders, last_file, the session listing with its version); per device (row_height, dev_mode, yandex_folder); real_size open. The desktop never writes a whole Prefs after cutover, and the cutover moves reads and writes together, so the server is the only writer.
+Decision: Per-field versioned writes on the server, from the first web release (migration 10 is dropped; O17, amended), one record per scope: per user (show_borders, last_file, the session listing with its version); per device (row_height, dev_mode, yandex_folder); real_size per device on every client (RV-0559). The desktop never writes a whole Prefs after cutover, and the cutover moves reads and writes together, so the server is the only writer.
 Why: Whole-value writes from a stale copy revert another device's change (prefs.rs:147; store.rs:51-57). The session row uses INSERT OR REPLACE (catalog listing.rs:50), last-writer-wins, so compare-and-set needs a version.
 Rejected: whole-object writes serialised on the server; a per-device session (contradicts the decided per-user scope).
 
 **Q: FileId reuse under deletes.**
 Decision: Open for sequencing; the requirement is fixed. Before any delete or move ships, files.id must never be reused (AUTOINCREMENT or equivalent), and every mutation naming a file checks identity. A persisted FileId (last_file, current, scroll anchor, a Rate in flight) must not name a different file after a delete.
-Why: files.id has no AUTOINCREMENT (schema.rs:501-502) and pair merges delete rows (pair.rs:345, 434).
+Why: files.id is AUTOINCREMENT in the baseline, and pair merges delete rows (pair.rs:345, 434), so an id is never reused.
 
 **Q: Restarted desktop.**
 Decision: The desktop persists no ViewState. A restarted desktop rebuilds its Start from its reads (before cutover) or from the server (after), shows a connecting state until Start arrives, and does not fall back to defaults for a save.
@@ -1057,7 +1057,7 @@ Why: The server survives the desktop; a desktop-side cache could overwrite a new
 Open:
 
 - Whether phone and desktop share one session listing (WEB_CLIENT.md:188-198 says it follows the user); ViewState.listing and the session CAS depend on it.
-- Whether real_size is per device or per user (P1).
+- real_size scope: decided per device on every client (RV-0559); P1 is settled for it.
 - Whether the viewer is restored after reload (proposed no for version 1).
 - Whether modal panels should be restored after reload (proposed excluded; owner to confirm).
 - Whether a Start override may never reach the session. The owner must confirm the current behaviour (a --query saved on the next change) is not intended.
@@ -1166,7 +1166,7 @@ Why: Both processes are one binary, so equality is exact for a new server. The a
 Rejected: attaching on protocol match; killing the old server without a graceful stop (an in-flight set becomes unknown); a desktop-only in-process change signal.
 
 **Q: How are thumbnails named, cached and replaced when the cache misses?**
-Decision: The thumbnail URL names its pixels exactly: /api/thumbs/{catalog_id}/t{THUMBS_VERSION}/{file_id}@{mtime}.{rotation}/{height} (the shape `WEB_CLIENT_RECONCILED.md` section 1.5 fixes, as at line 691). Turns are not in it: the client applies them in CSS. THUMBS_VERSION is the render constant, bumped on any change to resampling, encoding or the cache schema. A rendered thumbnail is private, max-age=604800, immutable (O11 option (a), decided by default in this pass; the owner may change it). A miss queues the work and returns a placeholder with no-store, so it is never cached under the immutable key. The client learns a placeholder can be replaced from the thumbs scope and re-requests the images it showed as placeholders.
+Decision: The thumbnail URL names its pixels exactly: /api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height} (RV-0532; the shape `WEB_CLIENT_RECONCILED.md` section 1.5 fixes). Pending turns are not in it: the client applies them in CSS. THUMB_OUTPUT_VERSION is the render constant, bumped on any change to resampling, encoding or the cache schema. An exact 200 is private, max-age=31536000, immutable (RV-0531; replaces O11 option (a)). A miss queues the work and returns a placeholder with no-store, so it is never cached under the immutable key. The client learns a placeholder can be replaced from the thumbs scope and re-requests the images it showed as placeholders.
 Why: Only a complete key makes an immutable max-age correct: the URL names the source file's version (mtime and rotation) and the render version, and the cache keeps no record of the filter or version that made an entry (THUMBNAIL_RESAMPLING.md:290-292). The no-store placeholder prevents an immutable placeholder staying on the phone indefinitely.
 Rejected: a shorter max-age; a build id in the thumbnail URL (every release discards the thumbnail cache); polling each placeholder.
 
@@ -1339,7 +1339,7 @@ Superseded 2026-11-17 (commit 5fcff8bb): the hash is the `placeholders` row's (`
 Rejected: per-cell placeholder URLs; thumbhash in the header (about 4.7 MB for 189k); client recomputation of placeholder turns (needs analysis rotation the record does not carry).
 
 **Q: Thumbnail URL, what it names, and the cache rules.**
-Decision: GET /api/thumbs/{catalog_id}/t{THUMBS_VERSION}/{file_id}@{mtime}.{rotation}/{height}. No turns component. Exact, versioned key: 200 with Cache-Control private, max-age=604800, immutable. Nearest smaller kept size: 200, no-cache, with X-Thumb naming the smaller height. Miss: 200, no-store, X-Thumb: queued, with the nearest kept smaller size if any, otherwise a 1x1 transparent image (the client shows the thumbhash behind it). An unversioned key returns no-store. The client rotates the decoded image by pending with a CSS transform.
+Decision: GET /api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height} (RV-0532). Pending turns are not in the key. Exact, versioned key: 200 with Cache-Control private, max-age=31536000, immutable. Nearest smaller kept size: 200, no-store, with X-Thumb naming the smaller height (its answer changes as the cache fills, so it is never immutable). Miss: 200, no-store, X-Thumb: queued, with the nearest kept smaller size if any, otherwise a 1x1 transparent image (the client shows the thumbhash behind it). An unversioned key returns no-store. The client rotates the decoded image by pending with a CSS transform.
 Why: The cache is keyed by source (mtime and rotation); turns are returned separately (images.rs:227, 235) and applied per display (desktop providers.rs:50-59), so cached bytes do not depend on turns; a turns component would refetch identical bytes on every R press. catalog_id stops a rebuilt catalog's renumbered ids matching an old immutable URL. THUMBS_VERSION (render lib.rs:14) stops a renderer change leaving old bytes. no-store on a miss stops an immutable cache pinning the placeholder. A 202 with no body is not used because `<img>` handling of an empty 2xx is unverified.
 Rejected: turns in the key; the doc's sketch without version or catalog_id; a 202 for a miss; a placeholder under the final URL with immutable.
 Note: the immutable-private choice conflicts with ops and the thumbs design (see validation).
@@ -1350,7 +1350,7 @@ Why: thumbnail() calls consistent(), which sleeps 20 ms per try up to WRITE_WAIT
 Rejected: keeping the wait on the request path; an unbounded queue; reading originals on the request path (images.rs:214 today).
 
 **Q: Full view URL and bounds.**
-Decision: GET /api/items/{file}/view?fit=WxH or full or region=... Fit sides and the product are bounded by the limits in `WEB_CLIENT.md` (Limits). Above that the server returns 400 and the client asks for a smaller fit. The view is keyed by {mtime}.{rotation}.{pending}, which the server applies; the key includes pending. Unversioned keys return no-store.
+Decision: GET /api/images/{catalog_id}/view/{VIEW_OUTPUT_VERSION}/{file_id}@{content}.{turns}.{pending}/fit/{w}x{h} (also .../tile/{col},{row} and .../region/{x},{y},{w},{h}/{pw}x{ph}; RV-0533). No query strings and no full-image route. Fit sides and the product are bounded by the limits in `WEB_CLIENT.md` (Limits). Above that the server returns 400 and the client asks for a smaller fit. The view is keyed by {content}.{turns}.{pending}, which the server applies; the key includes pending. A stale key returns 409 no-store; an exact 200 is immutable (RV-0531).
 Why: full_image applies unwritten turns (images.rs:275-279), so the view's bytes depend on pending, unlike the thumbnail. Fit is parsed with no upper bound (client image.rs:122-124, 138-141), letting the client choose an allocation; a silent clamp would name a size that was not served, so the server rejects instead.
 Rejected: silent clamping; no bound; turns out of the view key.
 
@@ -1364,8 +1364,8 @@ Decision: Every mutation response carries the item's new record and the request_
 Why: The response removes a refetch; the request_id lets each device tell its own change from another's.
 
 **Q: Thumbnail and listing identity under id reuse and rebuild.**
-Decision: Migrate files.id to AUTOINCREMENT, through a table rebuild (SQLite cannot add AUTOINCREMENT to an existing table). Every mutation and listing request carries catalog_id (meta, schema.rs:701-702); a changed catalog_id resets the client. The born seq at insert keeps guards correct even if an id were reused.
-Why: files.id is INTEGER PRIMARY KEY with no AUTOINCREMENT (schema.rs:502); pairing deletes rows and displaced rows keep ids (schema.rs:503-504; pair.rs:345, 434), so a reused id under a stale snapshot shows the wrong file.
+Decision: files.id stays AUTOINCREMENT as the baseline declares it; no table rebuild is planned (decided 2026-11-28, RV-0528). Every mutation and listing request carries catalog_id (meta, schema.rs:701-702); a changed catalog_id resets the client. The born seq at insert keeps guards correct even if an id were reused.
+Why: files.id is AUTOINCREMENT in the baseline. Pairing deletes rows and displaced rows keep ids (pair.rs:345, 434), so an id reused under a stale snapshot would show the wrong file; AUTOINCREMENT rules that out.
 Rejected: relying on the version alone (a snapshot can show another file under a reused id until it reopens); tombstone rows.
 
 **Q: Replacement keeps the rating and resets the marks.**
@@ -1454,7 +1454,7 @@ Open:
 - The event envelope, resume, the handshake epoch and the sync cursor's clock belong to the sync design; this design assumes meta.seq as the event clock, which is not decided.
 - The Yandex generation starts at 0 in each process (yandex.rs:203-205; default not read); whether a generation can repeat across a restart within one process was not traced.
 - Views' If-Match content hash needs a specified canonical form of folder, recursive, query and sort.
-- The real_size scope (device or user) is open and is not on the settings routes.
+- The real_size scope is decided (per device, every client; RV-0559). Its settings route is in `WEB_CLIENT_RECONCILED.md` 4.12.
 - Auth details (password storage, lockout, device record, owner scope) are outside this area; only scope tags and listener binding are given.
 - Quarantine is dropped (`WEB_CLIENT_TECH_DECISIONS.md:200`); the delete and move rules are provisional on the row-kept assumption.
 - The rating-on-replace decision (pair.rs:10) is flagged for the scanner's owner.

@@ -193,7 +193,7 @@ Everything else in this section is *Proposed* unless it says otherwise; the open
 - Client controller: the current item, selection, panels, viewer, grid size, scroll, filter-bar UI state, and timers
   (time is an input, `now_ms`).
 - Preferences: per user, `show_borders`, the last file, the session listing and saved views (they follow you to a phone).
-  Per device, `row_height`, `dev_mode` and `yandex_folder`. `real_size` is removed: photos always open fitted, and the 1:1 button stays for when a user wants real size. `write_back` is a server-wide setting, changed
+  Per device, `row_height`, `dev_mode` and `yandex_folder`. `real_size` is per device on every client, default off (RV-0559, decided 2026-11-28): a photo opens fitted unless that device's setting is on, and the 1:1 button stays a transient toggle. `write_back` is a server-wide setting, changed
   from any client by the owner, on by default.
 - *Proposed:* a device record, created at login. The desktop is a device too, with a per-start loopback token. Device
   identity is open (below): the record's key, and the snapshot cap that counts per client, depend on it.
@@ -316,8 +316,11 @@ Everything else in this section is *Proposed* unless it says otherwise; the open
     thumbhash, both column-wise.
   - Everything else (path, rating, flags, details) by index range.
   - Compressed (PiGallery2 #437).
-- **Thumbnails:** served from the cache only, at `…/<file_id>@<mtime>.<rotation>/<height>`,
-  `Cache-Control: private, max-age=604800, immutable` (O11 option (a), decided by default in this pass; the owner may change it). A height the cache lacks gets the nearest
+- **Thumbnails:** served from the cache only, at `/api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height}`,
+  where `{content}` is the stored file's BLAKE3 (truncated) and pending turns are not in the key (the client rotates in CSS).
+  A 200 whose key names its exact bytes gets `Cache-Control: private, max-age=31536000, immutable`; every other response
+  (placeholder, 307, error, unhashed file) gets `no-store`. Decided 2026-11-28 (RV-0531, RV-0532), replacing O11 option (a).
+  Web image routes ship only after stored hashes are honest (the write path and external edits hash the file). A height the cache lacks gets the nearest
   (`ThumbCache::get_nearest`).
 - **Batching:** a `multipreview`-style stream, with requests in viewport-priority order and cancellation.
   - Carried on the one WebSocket, which also carries events, so plain HTTP on the LAN never runs out of sockets.
@@ -393,9 +396,8 @@ The LAN listener needs a connection cap, and thumbnail reads need a handoff from
 - `POST /api/listings`: a `Query` and `Sort`. Freezes the result under an id and returns the count.
 - `GET /api/listings/{id}/ratios`: the aspect ratios as one binary column, 2 to 4 bytes each.
 - `GET /api/listings/{id}/items?from=&to=`: the rest of each item as columnar JSON, gzip-compressed.
-- `GET /api/thumbs/{catalog_id}/t{THUMBS_VERSION}/{file_id}@{mtime}.{rotation}/{height}`: cache only, `Cache-Control: private, max-age=604800,
-  immutable` (O11 option (a)). A missing height gets the nearest one (`ThumbCache::get_nearest`). Turns are not in the key; the client applies them in CSS.
-- `GET /api/files/{id}/view?w=&h=`: a fitted image, or the original bytes with `Range` for video.
+- `GET /api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height}`: cache only; `Cache-Control: private, max-age=31536000, immutable` for a 200 whose key names its bytes, `no-store` otherwise (RV-0531, RV-0532). A missing height gets the nearest one (`ThumbCache::get_nearest`). Pending turns are not in the key; the client applies them in CSS.
+- `GET /api/images/{catalog_id}/view/{VIEW_OUTPUT_VERSION}/{file_id}@{content}.{turns}.{pending}/fit/{w}x{h}`, `…/tile/{col},{row}` and `…/region/{x},{y},{w},{h}/{pw}x{ph}`: the fitted image, a tile, or a region in integer shown-image pixels. No query strings and no full-image route; a stale key is 409, an out-of-bounds region 400 (RV-0533). Video gets its own route when it is designed.
 - `POST /api/login`: login, which sets the httpOnly cookie.
 - `POST /api/items/{file_id}/set`: `field`, `value`, `expected_version`. Returns the new version, or `version-mismatch`.
 - `POST /api/resume`: `seq`. Replays the missed events, or returns `resync-required`.

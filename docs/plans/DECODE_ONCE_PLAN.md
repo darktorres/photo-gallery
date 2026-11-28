@@ -902,7 +902,7 @@ pub fn compare_placed(a: &Placed, b: &Placed, descending: bool) -> Ordering
 
 `Grid::merge(delta)`:
 
-1. Sort the upserts by `compare_placed` (O(k log k)). Drop a removed id that is also upserted: an id removed and then reused (rowid reuse; `files.id` has no `AUTOINCREMENT`) appears in both lists, and the upsert is the live row.
+1. Sort the upserts by `compare_placed` (O(k log k)). Drop a removed id that is also upserted: an id removed and then reused would appear in both lists, and the upsert is the live row. `files.id` is AUTOINCREMENT in the baseline, so an id is never reissued and this case does not arise; the rule is kept as a defence.
 2. Find `p`, the first changed position: the smallest index of a removed id or an upserted id that is in the list (the id index, O(1) each), and, for each upsert, the position it sorts to (a binary search with `compare_placed` against the rows). Entries before `p` are unchanged and are not touched.
 3. From `p` on, drop the rows whose id is removed or upserted, then merge the rest with the sorted upserts by `compare_placed`, into new vectors, and splice them in place of the old suffix (`Vec::splice`, one memmove of the tail). Cost O(suffix + k).
 4. Rebuild the index from `p` on (O(suffix)).

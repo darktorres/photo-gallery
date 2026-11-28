@@ -2,6 +2,8 @@
 
 Output of the reconciliation workflow (`wf_f8d5054f-26c`). Each of five clusters was reconciled from two lenses and judged. The clusters were not reconciled with each other. The validators found the conflicts below, so this document is **not a consistent design yet**. Decisions in `WEB_CLIENT.md` govern. The owner questions still need answers before the next pass.
 
+**Superseded 2026-11-28 (review RV-0528 and RV-1406): there is no migration 10.** `files.id` is `AUTOINCREMENT` in the baseline and keeps its ids. Sync schema changes are edits to `baseline.sql` before the first release, so web writes are versioned from the first web release. Every "migration 10", "before migration 10" and "unversioned until migration 10" sentence below is withdrawn and reads as the first web release (O17, amended), and the rebuild in section 4.7 is withdrawn. The findings in the conflict lists are kept as the record of what was reconciled.
+
 ## Conflicts between clusters (validators)
 
 ### transport
@@ -119,7 +121,7 @@ Output of the reconciliation workflow (`wf_f8d5054f-26c`). Each of five clusters
 - (identity) The exclusive hold on the catalog is taken only for layout changes; ordinary SQLite writes share the catalog.
 - (identity) write_back is server-wide, changeable from any client by the owner, on by default.
 - (identity) Login works while the desktop is closed (WEB_CLIENT.md:276-278).
-- (identity) Photos always open fitted; no real_size setting for the web client.
+- (identity) Photos open fitted unless the device's real_size is on (RV-0559, decided 2026-11-28).
 - (identity) The server is the sole writer of the catalog; the desktop talks to it over loopback.
 - (identity) WEB_CLIENT.md:193 and P1: yandex_folder per device.
 - (identity) Login before any request other than login (WEB_CLIENT.md:274-275).
@@ -134,7 +136,7 @@ Output of the reconciliation workflow (`wf_f8d5054f-26c`). Each of five clusters
 - (writes) Only the server writes the catalog (WEB_CLIENT.md:26-27) and CLI writes go through the server while it runs (WEB_CLIENT.md:280-282)
 - (writes) Moves are in version 1 once quarantine exists (decided: deletes and moves are in version 1). Quarantine is dropped (`WEB_CLIENT_TECH_DECISIONS.md:200`); whether a move is in version 1 is open (O40).
 - (listing) WEB_CLIENT.md Status and State model: listings are stamped (listing_id, generation) and every listing message carries it (doc:26-28, 205-206)
-- (listing) Decided: real_size is not a setting for the web client (doc:193 and the State model Preferences sentence)
+- (listing) Superseded 2026-11-28 (RV-0559): real_size is a setting on every client. The earlier decision (doc:193 and the State model Preferences sentence) is withdrawn.
 - (listing) WEB_CLIENT.md:211-227 snapshot lifetime (grace, 10-minute idle, cap of four, release on disconnect)
 - (listing) WEB_CLIENT.md:224-226: a rating reorder is 'not a new behaviour'
 - (listing) Decided: scan-driven changes reach clients live
@@ -185,16 +187,16 @@ Access and devices
 - O8. Session listing and last_file: per user (follows the owner, version-checked) or per device. Recommendation: per user. Sources: transport 10, identity Q10, writes Q-SCOPE.
 - O9. Remembered listing save timing: at once (recommended, 250 ms floor) or debounced by 1 s. Source: transport 11.
 - O10. Accept up to 1 s of last-file and session changes lost when Android kills the page with no event (keepalive flush on hidden and pagehide). Recommendation: accept. Source: writes Q-KILL.
-- O11. Cache-Control for keyed image responses (thumbnails, fitted views, tiles, regions, Yandex images). Options: (a) private, max-age=604800, immutable; (b) private, max-age=31536000, immutable (transport's working value); (c) private, no-cache with ETag (lan Q3); (d) public (rejected: a shared cache could hold authenticated bytes). Recommendation: (a). The key includes mtime, which cannot detect a same-mtime, same-size replacement; the catalog already has that limit. Sources: transport 2, identity Q4, lan Q3, listing 4.6. Decided by default in this pass: option (a), private, max-age=604800, immutable (`WEB_CLIENT.md`, `WEB_CLIENT_DESIGN.md`); the owner may change it.
+- O11. Cache-Control for image responses (thumbnails, fitted views, tiles, regions, Yandex images). **Decided 2026-11-28 (RV-0531):** an exact 200, whose URL names its exact bytes (the stored file's content hash and the render version), is `private, max-age=31536000, immutable`. Every other image response (placeholder, 307, 409, 503, error, unhashed file, JSON) is `no-store`. Withdrawn: the 7-day rule on an mtime key (it cannot detect a same-mtime replacement), `no-cache` with ETag, and `public` (a shared cache could hold authenticated bytes). The cost is that a revoked device keeps already-cached images up to a year. Web image routes ship only after stored hashes are honest. Sources: transport 2, identity Q4, lan Q3, listing 4.6.
 - O12. Thumbnail miss answer. Working value: 307 to the nearest cached height in S, or a 1x1 placeholder; work queued only by the want list. Alternative: 200 nearest body with an X-Thumb header (wire). Recommendation: the working value; confirm the 307 and the placeholder on Chrome Android. Sources: transport 3, writes, identity.
 - O13. Desktop thumbnail heights: quantised to S for every client (recommended) or an unquantised desktop cache (a second cache writer). Sources: transport 4, writes Q-THUMBH.
-- O14. Turn form: (a) relative delta with turn_seq guard from migration 10 (recommended); (b) relative delta with request_id and no guard (the only form before migration 10); (c) absolute set with expected_version. Sources: transport 5, writes Q-T1, listing (viewstate).
-- O15. Ratings and border marks carry their version from migration 10. Options: versioned (recommended); last writer wins. Source: transport 6.
+- O14. Turn form: (a) relative delta with turn_seq guard, from the first web release (recommended; options (b) and (c) are withdrawn with migration 10). Sources: transport 5, writes Q-T1, listing (viewstate).
+- O15. Ratings and border marks carry their version from the first web release (migration 10 is dropped). Options: versioned (recommended); last writer wins. Source: transport 6.
 
 Catalog, schema and cutover
 
 - O16. Listing model. (A) client-held replica: stamp becomes (listing_key, seq), no server listing state, no cap or budget (listing cluster's recommendation). (B) server-held frozen membership: the decided stamp (listing_id, generation) stands, cap of 4 per device (transport and identity working value). Recommendation: A, which changes a decided item and needs approval; section 4 gives both. Sources: transport 7, identity Q13, listing 1, writes Q-LIST, lan Q17.
-- O17. Timing of migration 10 (AUTOINCREMENT rebuild, seq columns, stamps, tombstones, ops and job tables). Options: (a) with the cutover release (transport); (b) the release before cutover (listing Q7); (c) a release after cutover, before the first phone mutation (writes Q-T2; lan Q14). Recommendation: (c). The cutover release stays schema-neutral, the FileId reuse exposure exists today (pair.rs:345, 434), and the cost is stated: desktop writes stay unversioned until that release.
+- O17. Timing of migration 10 (AUTOINCREMENT rebuild, seq columns, stamps, tombstones, ops and job tables). **Amended 2026-11-28 (RV-0528, RV-1406): migration 10 is dropped.** Sync schema changes are edits to `baseline.sql` before the first release, and web writes are versioned from the first web release. The earlier options (a) to (c) are withdrawn. The FileId reuse exposure no longer exists, because `files.id` is AUTOINCREMENT in the baseline. The cost is that the cutover is not schema-neutral: the first web release carries the versioned columns.
 - O18. Binary rollback once migration 10 has shipped (a pre-migration build refuses the catalog, core.rs:75-80). Options: forward fix only; restore the pre-migration backup, losing later writes; or both. Recommendation: both, with the backup as last resort. Source: writes Q-T3.
 - O19. An unmodified pre-cutover build run beside a running server is not stopped by any lock. Options: accept and document (the rollback procedure stops the server first); or amend the decided rule with a momentary exclusive probe at server start only. Recommendation: accept and document. Source: writes Q-OLD.
 - O20. A CLI write while an in-process desktop holds server.lock shared (before the flip). Options: allow (ordinary writes share the catalog; SQLite serialises them); refuse with a message. Recommendation: allow. Sources: transport 13, lan Q10 (allow); identity Q12 and writes Q-CLI (refuse). The recommendations differ; the owner decides.
@@ -209,7 +211,7 @@ Catalog, schema and cutover
 
 Desktop and phone behaviour
 
-- O29. Desktop real_size and the Z mode. Options: keep both on the desktop in v1 (recommended by writes and listing); remove them so the desktop opens fitted as the web does. The web client has neither setting. Recommendation: keep. Identity Q7 recommended removal. Sources: transport 9, identity Q7, writes Q-REAL, listing Q5.
+- O29. Desktop real_size and the Z mode. **Decided 2026-11-28 (RV-0559): keep real_size on every client, per device, default off; Z toggles it on every keyboard client; the 1:1 button stays transient.** Withdrawn: removal (it loses stepping through images at 1:1, which the desktop does today), a desktop-only setting (a loopback-only route, a LAN 404 and two meanings of Z), and per-user scope. Sources: transport 9, identity Q7, writes Q-REAL, listing Q5.
 - O30. Yandex saves from a phone in v1. Options: (a) phone saves into the owner's configured folder, named only by a folder token (transport's recommendation); (b) no phone saves in v1 (writes and listing recommendation); (c) any library folder (rejected). Recommendation: (b) until a phone folder rule is designed. Sources: transport 12, writes Q-YANDEX.
 - O31. Yandex result folder: owner-wide (recommended: start and save act on the server host, yandex.rs:520-527, 533-550) or per device (rejected). Sources: identity Q6, transport decided-item conflict.
 - O32. Yandex 1:1 on the web. Options: hidden in v1 (recommended); host-URL source; server proxy of result images. Source: listing Q8.
@@ -243,7 +245,7 @@ Desktop and phone behaviour
 - Scan-driven changes reach clients live. A phone can start scans and imports.
 - Layout runs in a Web Worker. The phone target is Android Chrome only.
 - Yandex is in version 1.
-- Photos always open fitted. The web client has no real_size setting. The 1:1 button stays.
+- Photos open fitted unless the device's real_size is on (RV-0559). The 1:1 button stays.
 - Video is work in progress and is not designed here.
 - Login works while the desktop is closed (WEB_CLIENT.md:276-278); this needs the logon task (O5).
 - Mutations are versioned sets (WEB_CLIENT.md:27-28). Amended, as a recorded change: turns are guarded relative deltas (O14). Ratings and marks are versioned from migration 10, not in the cutover release (O15, O17).
@@ -317,16 +319,16 @@ Resolved in 1.2:
 
 ### 1.5 Thumbnails
 
-URL: `GET /api/thumbs/{catalog_id}/t{THUMBS_VERSION}/{file_id}@{mtime}.{rotation}/{height}`. THUMBS_VERSION is `pg_model::versions::THUMBS_VERSION`. No turns in the key (the client applies them in CSS). height must be in S, the server's served-height set (geometric, 96 to 1024 at about 1.25, P); outside S or 16..2048 is 400 bad-request. Unknown query parameters are ignored.
+URL: `GET /api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height}` (RV-0532). `{content}` is the stored file's BLAKE3, truncated. THUMB_OUTPUT_VERSION is the render constant (`pg_model::versions::THUMBS_VERSION` today). Pending turns are not in the key (the client applies them in CSS). height must be in S, the server's served-height set (geometric, 96 to 1024 at about 1.25, P); outside S or 16..2048 is 400 bad-request. Unknown query parameters are ignored.
 
 Responses (after gate steps 1, 2, 4, 6, 7; the request never reads an original, never waits and never queues):
 
 | Case                                                                  | Response                                                                                                     |
 |-----------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------|
-| Exact key cached (or in the recent-fill map)                          | 200 image/jpeg; Cache-Control per O11                                                                        |
+| Exact key cached (or in the recent-fill map)                          | 200 image/jpeg; `private, max-age=31536000, immutable` (O11)                                                 |
 | Exact missing; a height in S cached for this file, mtime and rotation | 307 to that height's exact URL; no-store (lookup `get_nearest_into`, thumbcache lib.rs:138, restricted to S) |
 | Nothing cached for this file                                          | 200 image/png, a 1x1 transparent image; no-store; X-Thumb-State: pending                                     |
-| Key not current (catalog_id, THUMBS_VERSION, mtime, rotation)         | 409 stale-key; no-store; the client re-reads the item                                                        |
+| Key not current (catalog_id, THUMB_OUTPUT_VERSION, content, turns)    | 409 stale-key; no-store; the client re-reads the item                                                        |
 | File missing                                                          | 404 not-found; no-store                                                                                      |
 
 Only the exact 200 is immutable, so non-exact bytes never enter a browser cache under the requested URL. The X-Thumb header is retired. `get_exact_into` is new.
@@ -335,7 +337,7 @@ The want list: `POST /api/thumbs/wants {viewport: [paths], background: [paths]}`
 
 Queue and decode:
 
-- One fill queue keyed by (catalog_id, file_id, mtime, rotation, THUMBS_VERSION, height); duplicates merge. The per-device and global queue caps are the limits stated once in `WEB_CLIENT.md` (Limits).
+- One fill queue keyed by (catalog_id, file_id, content, turns, THUMB_OUTPUT_VERSION, height); duplicates merge. The per-device and global queue caps are the limits stated once in `WEB_CLIENT.md` (Limits).
 - Priority: lane first (viewport before background), then the best list position across devices, ties LIFO.
 - One fixed decode pool of min(4, cores). Viewport entries are taken first. The background pass (thumbs lib.rs:173-179) and background entries run on the same workers. Lanes are priorities, not separate pools, so the decoder count stays bounded. Background CPU priority is open.
 - Each fill re-checks the cache before it decodes.
@@ -350,7 +352,7 @@ Fill, store and ready:
 
 Cache identity and maintenance:
 
-- A cache opened for another catalog_id, or with another THUMBS_VERSION, starts over. This is a required code change: today a version mismatch only forgets checked marks (thumbcache lib.rs:89-91).
+- A cache opened for another catalog_id, or with another THUMB_OUTPUT_VERSION, starts over. This is a required code change: today a version mismatch only forgets checked marks (thumbcache lib.rs:89-91).
 - Readers: a bounded pool of N read connections (4 to 8), checked out per read; web reads run in spawn_blocking under a semaphore of N. The thread-local READERS (reader.rs:92-108) is removed. close() drains the readers, then stops the writer (lib.rs:307-313).
 - Eviction spares heights wanted in the last 10 minutes and the pass height, with `height NOT IN (spared)`. On-demand puts record their height (writer.rs:255-257 keeps none today).
 - Desktop: heights quantised to S for every client (O13). The Loopback backend fetches bytes through the trait over loopback with the bearer and never writes the cache. The Direct backend keeps make-on-read until it is retired (a listed parity exception).
@@ -370,7 +372,7 @@ Routes (each carries request_id unless it is a set by value):
 
 - `PUT /api/items/{file_id}/rating {value: null or 1..5, version, request_id}`. Null deletes the rating; 0 is 400.
 - `PUT /api/items/{file_id}/mark {marked, version, request_id}`. Marking needs borders Found, checked in the transaction (grid.rs:57, 74-79); otherwise 422 not-applicable.
-- `POST /api/items/{file_id}/turns {delta: 0..3, version, request_id}`. Additive mod 4 in the same transaction, guarded by turn_seq. Delta 0 is unchanged. Before migration 10 the body has no version (section 3.6).
+- `POST /api/items/{file_id}/turns {delta: 0..3, version, request_id}`. Additive mod 4 in the same transaction, guarded by turn_seq. Delta 0 is unchanged. The body carries its version from the first web release (section 3.6).
 - A missing file is 410 gone. Responses: 200 `{result: applied|unchanged, record, affects_listing}`, plus `write` (queued, not_queued, not_possible) on ratings.
 
 Rule. Each mutation runs in one IMMEDIATE transaction on the mutation connection (FULL, section 5.13). Value equal: unchanged; no bump; the ops row is written. Version equal: apply; bump the guard and `changed`; write the ops row. Otherwise: 409 version-mismatch with the current record, and a conflict ops row so that a retry gets the same answer. Guards are the rating_seq, mark_seq and turn_seq columns of migration 10.
@@ -430,7 +432,7 @@ Resolved in 1.7: the 4,096 cap is the selection cap (ASSEMBLER; writes' 5,000 is
 
 Numbering follows TO_9 (schema.rs:36-44, 350). Migration 10 is the union of the cluster positions; its timing is O17.
 
-- Files rebuilt as `id INTEGER PRIMARY KEY AUTOINCREMENT`, ids kept. The procedure is in section 4.7. A reused id would show another photo under a stale snapshot and under an old thumbnail key. Pair merges already delete rows without AUTOINCREMENT (pair.rs:345, 434).
+- `files.id` is `INTEGER PRIMARY KEY AUTOINCREMENT` in the baseline, ids kept; no rebuild is planned (section 4.7 is withdrawn). A reused id would show another photo under a stale snapshot and under an old thumbnail key, so the id is not changed. Pair merges delete rows; AUTOINCREMENT is what keeps their ids from being reissued (pair.rs:345, 434).
 - `rating_seq`, `mark_seq`, `turn_seq` on files (INTEGER NOT NULL DEFAULT 0, seeded from the catalog's sequence). rating_seq: triggers on insert, on update of rating (with WHEN), and on delete. mark_seq: triggers on border_marks insert and delete; set_border_mark uses ON CONFLICT(file_id) DO NOTHING (borders.rs:22-31), so a same-value mark does not fire. turn_seq is set in queue_rotation (queue.rs:103-127) in the same transaction.
 - Stamp extensions to files.changed (never files.seq): membership and shape columns, file_writes, border_marks and analysis.error (section 4.6).
 - `file_tombstones`, meta rows `bulk_seq`, `tombstone_floor`, `move_seq`, and `taken_zone`.
@@ -628,7 +630,7 @@ The remembered table in server.db (section 3.4) holds everything below; the mirr
 
 - Server scope: write_back (default true, prefs.rs:101), lan.enabled (default false), lan adapter GUID, lan port, lan stable name, certificate paths (paths only; section 5.9), yandex_folder (O31), the cutover marker.
 - User scope: show_borders, the remembered listing, last_file (O8).
-- Device scope (this_computer): row_height, dev_mode, real_size (O29). Browser devices carry row_height and dev_mode only, never real_size.
+- Device scope (every device): row_height, dev_mode and real_size (O29, decided). Browser devices carry real_size too, default off (RV-0559).
 - The write_back lock: each rating write reads write_back under a settings read lock held from before its transaction to its commit; a write_back change takes the write lock while it writes and sets memory. That gives one total order without a catalog row.
 - Resolved: write_back in the catalog meta table (lens B) and in gallery.json (transport) are rejected; LAN settings in gallery.json (auth) are rejected, since a damaged store must read as LAN off.
 
@@ -661,7 +663,7 @@ The remembered table in server.db (section 3.4) holds everything below; the mirr
 - Pruning: narrow rule (2.10).
 - Rate limits persisted in server.db (2.11).
 - Session lifetime numbers are owner questions (O2), not decided.
-- The device's real_size row is this_computer only.
+- Each device has its own real_size row (RV-0559).
 - Notices: section 2.16.
 
 ### 2.18 Could not verify (cluster 2)
@@ -707,7 +709,7 @@ Resolved: "phase" is used for cutover steps (C1 to C9). Lens A's ambiguous phase
 
 ### 3.3 Migrations and rebuild
 
-Migration timing is O17; contents are section 1.9. The AUTOINCREMENT rebuild and the files-stamp migration run inside prepare, under the exclusive hold only when a layout change is needed (section 4.7). Migration backup removes its .partial on failure (rebuild.rs:43-47) and is refused below the catalog size plus the free-space floor (section 5.13). A pre-migration build refuses a newer catalog (core.rs:75-80). The schema-neutral rollback holds up to migration 10 (O17, O18).
+Sync schema timing is O17 (amended: no migration 10); contents are section 1.9. There is no AUTOINCREMENT rebuild (section 4.7 is withdrawn). Sync schema changes are baseline edits, and the exclusive hold applies only when a layout change is needed. Migration backup removes its .partial on failure (rebuild.rs:43-47) and is refused below the catalog size plus the free-space floor (section 5.13). A pre-migration build refuses a newer catalog (core.rs:75-80). The schema-neutral rollback holds up to migration 10 (O17, O18).
 
 ### 3.4 Stores after the flip
 
@@ -749,9 +751,9 @@ Inbox notices are produced by the server and carry no request_id.
 
 Resolved: the cutover's attached ledger in server.db and the quarantine request UNIQUE column are rejected; the catalog ops table (for catalog effects) and the server request_ledger (for the rest) replace them. The quarantine plan_id UNIQUE is an exact guard on the plan; it is not a second store.
 
-### 3.6 Turns and ratings before and after migration 10
+### 3.6 Turns and ratings (no unversioned window)
 
-- Before migration 10: `POST /api/items/{file}/turns {delta, request_id}` is at most once; a pending ledger row on replay is answered unknown and never re-applied. Ratings and marks are unconditional last-writer-wins sets in the cutover release (unversioned; the decided versioned-set rule is not met until 10, and that is stated).
+- There is no unversioned window (migration 10 is dropped, O17). The first web release carries the versioned forms, so ratings and marks are versioned sets from the start and the decided versioned-set rule holds without an amendment. The at-most-once `POST /api/items/{file}/turns {delta, request_id}` form, with its pending ledger row, is not needed for writes that never shipped unversioned.
 - From migration 10: the turn body is `{delta, version: turn_seq, request_id}`. The writer applies it only when files.turn_seq equals version, bumps turn_seq in the same transaction, and answers `{applied, record, version}`; a mismatch is 409 version-mismatch. The effective total is computed inside the writer from rotation and file_writes.value (queue.rs:103-120, grid.rs:26-29). Ratings and marks take version = rating_seq or mark_seq, applied only when they match. The owner question on this form is O14.
 - Attribution caveat (unverified): when two clients send the same version, the one not applied can show the other's turn as its own. The no-double-turn guarantee holds.
 
@@ -780,7 +782,7 @@ Fields and stores:
 | listing                                                   | remembered, user                 | remembered table; catalog session row copied on clean stop |
 | show_borders, last_file                                   | remembered, user                 | remembered table; mirrored                                 |
 | row_height, dev_mode                                      | remembered, device               | remembered table; mirrored                                 |
-| real_size (desktop only)                                  | remembered, device this_computer | remembered table; mirrored (O29)                           |
+| real_size (every device)                                  | remembered, device row           | remembered table; desktop mirrored to gallery.json (O29)   |
 | current, viewer_open, filters_open, scroll anchor, format | session                          | sessionStorage on the phone; memory on the desktop         |
 
 Not in ViewState: yandex_folder (a server setting); StartGate (start.rs:36-47); Deadlines (deadlines.rs:33-34); generation and reveal (controller.rs:204-208); grid_width (controller.rs:203); GridSize scale and shown_thumb (size.rs:40-44); saved_row; Input count; the listing id; modal panels (panels.rs:79-80) in v1; apply_view and StartOverrides (run-only); the filter bar's Counts.
@@ -914,11 +916,9 @@ A membership, order or shape change sets `files.changed` (schema.rs:524) to the 
 
 Resolved: stamping files.seq for membership wakes thumbnail work for no reason; a Rust-side touch called by writers misses unwired writers; extending analysis_changed needs a drop and recreate; the per-row membership evaluation is not used.
 
-### 4.7 AUTOINCREMENT rebuild (migration 10)
+### 4.7 AUTOINCREMENT rebuild (withdrawn)
 
-files becomes `id INTEGER PRIMARY KEY AUTOINCREMENT` (baseline schema.rs:502; no AUTOINCREMENT exists in crates/). The rebuild runs inside prepare before bring_to, on a connection with foreign_keys off: SETTINGS turns foreign keys on (schema.rs:128), child tables cascade on files delete (schema.rs:113, 204, 545, 591, 608), and a migration runs in one transaction (schema.rs:23-26), so the rebuild cannot run as an ordinary migration step. Steps: create files_new with the same columns and constraints (UNIQUE(volume, file_ref), schema.rs:528); copy every row with its id; drop files; rename files_new to files; recreate every index and trigger on files, captured from sqlite_master (including files_folder, files_ref, files_fresh, files_added, files_changed, files_source_changed, files_failures_stale, files_failures_hidden and the new stamp triggers); run foreign_key_check; commit; set bulk_seq. A test compares the files objects in sqlite_master before and after.
-
-The preferred single procedure is the existing rebuild path (rebuild.rs CARRIED copy, rebuild.rs:181-210; not read in this pass). If it carries ids and recreates triggers, use it; otherwise the steps above. A bare DROP with foreign keys on is rejected (it deletes every child row).
+Withdrawn 2026-11-28 (RV-0528 and RV-1406). `files.id` is already `INTEGER PRIMARY KEY AUTOINCREMENT` in `baseline.sql`, so a deleted id is never reissued, and no rebuild is planned to change it. The earlier steps (copy into `files_new`, drop, rename, recreate every trigger and index from sqlite_master) are removed. A bare DROP of `files` with foreign keys on is rejected for any future rebuild, because it deletes every child row.
 
 ### 4.8 Client replica and merge (option A)
 
@@ -964,11 +964,11 @@ Under option B the same moves are the listing scopes of section 1.1.
 
 real_size:
 
-- A bool in the this_computer device's prefs (remembered table), serde default false. Browser devices have none.
+- A bool in each device's prefs (remembered table), serde default false, on every client (RV-0559).
 - Before cutover it stays in gallery.json (prefs.rs:28-29). The cutover import copies it into the this_computer row once, with the marker in the same server.db transaction. After cutover nothing writes gallery.json; the import is its only reader.
-- `PUT /api/settings/real_size {value: bool}` is mounted on the loopback router only, accepted only from the this_computer principal. Absolute, last writer wins, no version (the desktop is the only writer). The LAN router omits the key from GET /api/settings and answers 404 to PUT. Writes are coalesced (one in flight, latest kept). Failure: 507 storage-full; the desktop keeps the value in memory and shows PrefsNotSaved (prefs.rs:147-154).
+- `PUT /api/settings/real_size {value: bool}` is mounted on every router and accepted from the device's own principal only. Absolute, last writer wins, no version (each device is the only writer of its own row). Writes are coalesced (one in flight, latest kept). Failure: 507 storage-full; the desktop keeps the value in memory and shows PrefsNotSaved (prefs.rs:147-154).
 - Startup gate: the control and Z are inert until the settings read returns. No default is written over the stored value.
-- Resolved: a browser column with defaults (device), per-user storage, server-global like write_back, keeping gallery.json authoritative after cutover, and the fixed 'desktop' key are rejected.
+- Resolved: per-user storage, server-global like write_back, keeping gallery.json authoritative after cutover, and the fixed 'desktop' key are rejected. A browser column with defaults (device) is the decided form (RV-0559).
 
 The 1:1 control:
 
@@ -979,24 +979,24 @@ The 1:1 control:
 
 Keys and hints:
 
-- Z stays in the shared key map (keys.rs:133; Hint::RealSize keys.rs:225). Desktop: Z toggles the persisted value (Viewer.qml:279). Web with a keyboard: Z toggles the transient 1:1 and writes nothing; the hint reads `Z 1:1` (new ui-hint-z-one-to-one).
+- Z stays in the shared key map (keys.rs:133; Hint::RealSize keys.rs:225). Desktop: Z toggles the persisted value (Viewer.qml:279). Web with a keyboard: Z toggles the device's real_size, as on the desktop (RV-0559); the hint reads `Z 1:1` (new ui-hint-z-one-to-one). The 1:1 button stays transient.
 - viewer_hint (keys.rs:294) takes an Input enum: Desktop | WebKeys | Touch. Desktop and WebKeys differ only in the Z label. The Touch line lists pinch zoom, drag to pan when zoomed, swipe to step or rate when fitted, double-tap 1:1 (new ui-hint-touch-one-to-one), the 1:1 button, and H to hide; it omits wheel zoom, Z, L, R and the rate keys.
 - Gestures: pinch around the centroid, clamped between minimum zoom and 32x (Viewer.qml:314-320; viewport.rs:6, 155-167); drag to pan when zoomed (Viewer.qml:332-352); swipe to step or rate when fitted, at 60 px (Viewer.qml:346-347); at 1:1 a horizontal swipe pans (Viewer.qml:340, 349-350). Overscroll and touch-action are checked at the phone gate.
 
 View URLs (option A and the web; cluster 1's key rules):
 
-- `GET /api/images/{catalog_id}/v{VIEW_VERSION}/{file_id}@{mtime}.{rotation}.{pending}/fit/{w}x{h}`
-- `GET /api/images/{catalog_id}/v{VIEW_VERSION}/{file_id}@{mtime}.{rotation}.{pending}/tile/{col},{row}`
-- `GET /api/images/{catalog_id}/v{VIEW_VERSION}/{file_id}@{mtime}.{rotation}.{pending}/region/{x},{y},{w},{h}/{pw}x{ph}`
+- `GET /api/images/{catalog_id}/view/{VIEW_OUTPUT_VERSION}/{file_id}@{content}.{turns}.{pending}/fit/{w}x{h}`
+- `GET /api/images/{catalog_id}/view/{VIEW_OUTPUT_VERSION}/{file_id}@{content}.{turns}.{pending}/tile/{col},{row}`
+- `GET /api/images/{catalog_id}/view/{VIEW_OUTPUT_VERSION}/{file_id}@{content}.{turns}.{pending}/region/{x},{y},{w},{h}/{pw}x{ph}`
 - The key segment is the desktop's ImageKey text (crates/desktop/src/gallery/items.rs:41-48), parsed by one shared parser (crates/client/src/image.rs:119-135) under two policies: the desktop parses leniently, the web strictly (region coordinates are decimal fractions with exactly four decimals in 0 to 1; anything else is 400, so each URL has one cache key).
-- catalog_id guards rebuilt catalogs; a key that is not current (catalog_id, VIEW_VERSION, mtime, rotation or pending) is 409 stale-key with no-store. VIEW_VERSION is a new constant beside THUMBS_VERSION, bumped on any change to decoding, resampling, encoding or the cache schema.
+- catalog_id guards rebuilt catalogs; a key that is not current (catalog_id, VIEW_OUTPUT_VERSION, content, turns or pending) is 409 stale-key with no-store. VIEW_OUTPUT_VERSION is a new constant beside THUMB_OUTPUT_VERSION, bumped on any change to decoding, resampling, encoding or the cache schema. One formatter and parser for both keys live in shared Rust, beside `ImageRequest` (RV-0532, RV-0533).
 - pending is part of the bytes: full_image applies unwritten turns (crates/app/src/images.rs:275-279, 290). The tile grid is laid out over the shown image (Entry::shown_size, which includes pending turns); decoded dimensions must equal it, or the reply is 409.
 - The full-image form is not a web route. Video gets 415.
 - Replaces: wire's /api/items/{file}/view (design:1475), realsize's /api/files/{key}, the doc sketch (doc:395), and /api/views (taken by saved views).
 
 Bounds: the fit and region limits stated once in `WEB_CLIENT.md` (Limits). A larger request is 400 bad-request; the server never clamps. The client parser stops clamping to 16384 (image.rs:134). A DPR-3 portrait phone window (3240 by 7200 device px) is inside the per-side bound and at 23.3 MP. A 64 MP RGBA decode is 256 MB, inside the 512 MiB codec cap (crates/codec/src/codecs/limits.rs:5-10). Transport's 16384 px bound is rejected.
 
-Cache: fit, tile and region 200s use O11's value. Errors and unversioned requests are no-store. Listing and record replies are private, no-store. Auth's no-store on view endpoints (auth:247) is replaced for versioned views. Images load through plain img tags, which need no header (1.2 step 8 exempts them), so the fetch-to-object-URL path is not used.
+Cache: an exact fit, tile or region 200 uses O11's value (`private, max-age=31536000, immutable`), and every other image response is no-store (RV-0531). Errors and unversioned requests are no-store. Listing and record replies are private, no-store. Auth's no-store on view endpoints (auth:247) is replaced for versioned views. Images load through plain img tags, which need no header (1.2 step 8 exempts them), so the fetch-to-object-URL path is not used.
 
 Cross-site: Sec-Fetch-Site cross-site on an image GET gets 403 before any decode; no cookie gets 401 before any decode (SameSite=Lax, section 2.4).
 
@@ -1219,6 +1219,6 @@ build_id is defined in section 1.3 (source-based, over the workspace sources, ma
 - Ops: the 16 KiB JSON cap and the 256 MB budget are superseded by section 1.10 and option A; the four-per-client cap is void under A.
 - Cutover: server.lock semantics are section 3.2; the startup exclusive probe is removed; the attach rule is envelope 1 plus build_id plus proof; migration 10 timing is O17; the logon task ships in C8 (O5); gallery.json is a mirror.
 - Thumbs: the cache-identity rule, the want-list queue, the 1x1 placeholder, and the lane-priority queue (1.5).
-- Realsize: real_size is this_computer only (4.12); the view URLs and bounds are section 4.12; the sign-in cookie is Lax.
+- Realsize: real_size is per device on every client (4.12, RV-0559); the view URLs and bounds are section 4.12; the sign-in cookie is Lax.
 - Snapshot: the replica is option A (O16); the budget follows the owner's choice.
 - Viewstate: ViewState.listing is the spec with no listing id or generation; the save rule and flush are section 3.9.

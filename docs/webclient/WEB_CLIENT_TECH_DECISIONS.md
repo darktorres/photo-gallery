@@ -5,8 +5,8 @@
 Recorded decisions for the open points that need no owner input (the B list), with the spike results (C list) that
 checked the premises they rest on. Checked on 2026-11-14 against this repo and the local toolchain. Where a decision
 supersedes text in `WEB_CLIENT.md`, `WEB_CLIENT_DESIGN.md` or `WEB_CLIENT_RECONCILED.md`, the text names it. The owner
-decisions (listing model, migration 10 timing, the frontend gate, and the rest of the owner list) are still open and are
-not changed here.
+decisions (listing model, the frontend gate, and the rest of the owner list) are still open and are not changed here.
+Migration 10 timing is no longer open: it was dropped on 2026-11-28 (see O17 below).
 
 ## Spike results (C)
 
@@ -62,7 +62,7 @@ Supersedes the reconciled doc's TLS premise and the native-tls "no ALPN" reason.
   The ThumbHash is drawn in CSS. This is transport's answer, and writes' "returns the ThumbHash placeholder" is dropped.
 - A miss at height h with a nearest cached height: `307` to the nearest height's URL, with `Cache-Control: no-store`.
   This is needed because a cached redirect for the requested URL would pin the wrong size.
-- Only a 200 for the exact keyed URL gets `Cache-Control: private, max-age=604800, immutable`.
+- Only a 200 for the exact keyed URL gets `Cache-Control: private, max-age=31536000, immutable`; every other image response gets `no-store` (RV-0531, decided 2026-11-28).
 - The batch stream is dropped with the WebSocket. Thumbnails are HTTP/2 image GETs (or HTTP/1.1 over the six connections,
   if HTTP/2 is not negotiated), and queueing is driven only by `POST /api/thumbs/wants` (the want list). A GET never
   queues work (ops rule 15).
@@ -100,18 +100,26 @@ third round), so this cap is not in force. The arithmetic fits: 5,000 × about 4
 
 **B13. Versioned remembered rows.** Settings and the session listing get a `version` column, and writes are
 `set(field, value, expected_version)`. This removes the last-writer-wins rule in transport (`PUT /api/settings/{key}`,
-`PUT /api/session/listing`). The `version` columns are part of migration 10, so they follow O17's timing: until that
-migration ships, these rows stay unversioned, and the pre-migration window is as O17 describes.
+`PUT /api/session/listing`). The `version` columns are part of the pre-release baseline (`baseline.sql`), not a later
+migration: web writes are versioned from the first web release (O17 below, as amended).
 
 **B14. Rebuild fixes (must land before any code).**
 
 - Set `PRAGMA foreign_keys = OFF` outside the transaction. Inside a transaction it is a no-op (`SETTINGS` sets it ON at
   `schema.rs:128`, and each migration runs in one transaction).
-- `DROP TABLE files` removes every trigger on `files`. The rebuild must recreate all of them: `files_added`,
-  `files_changed`, `files_source_changed`, `files_failures_stale`, `files_failures_hidden`, plus `files_folder`,
-  `files_ref` and `files_fresh`.
+- `DROP TABLE files` removes every trigger on `files`. No `files` rebuild is planned for the sync schema (migration 10 is
+  dropped). Any rebuild that happens later must recreate every trigger and index on `files`, taken from `baseline.sql`
+  (today's `files` triggers there include `files_pending_changed`, `files_source_changed`, `file_failures_stale` and
+  `file_failures_hidden`). Earlier lists of these names were stale.
 - Stamp the columns the listing reads but the stamp triggers miss: `ratings.rating`, `file_writes.value`,
   `border_marks` presence, and `analysis.error`.
+
+**Change feed (decided 2026-11-28, RV-0529 and RV-1158).** One change feed in `baseline.sql`, shared by the desktop grid
+(`BOUNDED_MEMORY_PLAN.md`) and the web. Its triggers stamp `files.changed` for every column the grid and the query SQL
+read; removals and renames go to `files_log`; a bulk rewrite bumps an epoch; an insert stamps itself. A behavioural
+schema test derives the read columns and fails on an unstamped write. The docs name triggers, never lines, and keep no
+trigger lists of their own. Rejected: a web-only tombstone table (a second log whose retention grows behind a sleeping
+device) and a writer-side `touch()` (it misses writers). The code (the stamps and the test) is still to do.
 
 **B15. Remembered saves.** Debounce 1,000 ms (the design's and the code's value; `deadlines.rs` asserts it). Flush on `visibilitychange` to hidden with `keepalive`. This replaces O9
 (timing) and reduces the loss in O10 to what a kill inside the debounce window can cost.
@@ -127,7 +135,7 @@ every reconnect, so no replay is needed. Ping interval and timeout are unmeasure
 
 ## Still open after B and C
 
-- **Owner decisions** (listing model, migration 10 timing, the frontend gate, logon task, write-back elevation, and the
+- **Owner decisions** (listing model, the frontend gate, logon task, write-back elevation, and the
   rest of O1–O45). Nothing here changes them.
 - **Chrome Android** is not tested. The cookie check (C5) ran in desktop Chrome, which applies the same rule, but phone
   trust of the private CA has to be tested on the phone.
@@ -140,8 +148,10 @@ Accepted as recommended, 2026-11-14:
 
 - **O16 listing model: client-held replica (option A).** This amends the decided listing stamp (`listing_id, generation`),
   so the decided-items text in `WEB_CLIENT.md` must be amended when the consolidated doc is written.
-- **O17 migration 10: after the cutover (option c).** Keeps the cutover schema-neutral. Desktop writes stay unversioned
-  until migration 10 ships.
+- **O17 migration 10: after the cutover (option c), amended 2026-11-28: dropped.** Sync schema changes are edits to
+  `baseline.sql` before the first release, so web writes are versioned from the first web release (review decision
+  RV-0528 and RV-1406, accepted with the doc pass). The cutover is no longer kept schema-neutral; the first web release
+  carries the versioned columns. The earlier rule (desktop writes unversioned until a later migration) is withdrawn.
 - **O4 frontend gate: time-boxed.** Run E1c (video) and the phone trust test before any bridge rewrite. If either
   fails, the separate browser frontend (the fallback) is the plan.
 - **O5 logon task: always on at logon, 3 restarts at 1 minute.** The only option that matches the decided "login works
@@ -201,7 +211,7 @@ open, and it has to be decided before phone saves are allowed.
 ## Owner decisions, third round
 
 - **Quarantine is dropped.** A user delete sends the file to the Windows Recycle Bin. Restore happens in Explorer; the
-  file returns on the next scan as a new row, with a new id (migration 10 adds AUTOINCREMENT, so ids are not reused).
+  file returns on the next scan as a new row, with a new id (`files.id` is AUTOINCREMENT in the baseline, so ids are not reused).
 - **No purge command, from anywhere.** Emptying the Recycle Bin is an Explorer action. This closes O7 and the purge
   questions in O41 and the design's quarantine section.
 - **Tombstones stay, and are explained.** Removed files are not displayed. The tombstone is the phone's replica

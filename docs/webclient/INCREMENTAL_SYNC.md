@@ -67,10 +67,11 @@ candidate under validation. The only full transfer is the first load and recover
 
 1. **Key-addressed deltas (approach 6).** Recommended yes. Owner to confirm.
 2. **Change history.** Does the owner need undo or an audit trail? If yes, approach 2 earns its cost.
-3. **Migration 10 vs the bounded-memory plan.** The plan's Phase 2 is one BASELINE schema edit, then a freeze (D1). After
-   the freeze, a `files` rebuild takes 5–9 h at 1B files (`docs/plans/BOUNDED_MEMORY_PLAN.md`, migration table). Options:
-   fold the sync schema into the Phase 2 BASELINE before the freeze (recommended), or accept an exclusive rebuild after
-   cutover. This changes the accepted O17 decision.
+3. **Migration 10: decided, dropped.** Before the first release every sync schema change is an edit to `baseline.sql`
+   (the versions rule), and it lands in the Phase 2 BASELINE before the freeze (D1, `docs/plans/BOUNDED_MEMORY_PLAN.md`).
+   No `files` rebuild is planned, so the 5–9 h rebuild at 1B files does not arise. Web writes are versioned from the
+   first web release. This replaces the accepted O17 ("after cutover"); a real migration applies only if a release
+   ships first.
 4. **Acknowledged-seq storage.** The server records each device's last applied seq. Write it on every poll, or
    batch it (hourly, as the device design does for last-used)?
 5. **Digest backstop cadence.** Periodic, after bulk events, or both? Which listings?
@@ -78,8 +79,9 @@ candidate under validation. The only full transfer is the first load and recover
 7. **Stamping coverage.** Gaps listed in `WEB_CLIENT_DESIGN.md` (around line 473) and `WEB_CLIENT_RECONCILED.md` (lines
    85–86): `ratings.rating`, `file_writes.value`, `border_marks`, `analysis.error`, and UPDATEs of `created`, `folder_id`,
    `name`, `ext`, `order_key`. Delete paths `pair.rs:601` (`rebind`) and `pair.rs:686` (`replace`) need a tombstone trigger.
-8. **FileId reuse.** `files.id` is `INTEGER PRIMARY KEY` with no AUTOINCREMENT (`crates/catalog/src/schema.rs`, around
-   line 549). A deleted id can be reused, which would confuse a replica. Migration 10 fixes it if approved.
+8. **FileId reuse: decided, keep AUTOINCREMENT.** The baseline declares `files.id` `INTEGER PRIMARY KEY AUTOINCREMENT`
+   (as it does for `folders` and `roots`), so a deleted id is never reissued (test `a_deleted_row_id_is_never_reissued`).
+   A reused id would show another photo in a replica, so the id is not changed.
 9. **`listing_key` build scope.** Derived from the serialised Listing, any serde change orphans every replica on upgrade.
 
 ## Next steps (superseded by the tasks section)
@@ -112,7 +114,7 @@ Measured on a 2M-row SQLite table, extrapolated linearly to 70M (in-cache, Pytho
 Findings that change the picture:
 
 - The current Delta is one O(N) server pass per sync (RECONCILED 4.4, line 958). "Cost scales with changes" is false.
-- Approach 7 forces Full in six ways: bulk_seq (including the AUTOINCREMENT rebuild), the 90-day floor, the global-change
+- Approach 7 forces Full in six ways: bulk_seq (bulk rewrites), the 90-day floor, the global-change
   bound (|C| over 50,000, or over 10% of the listing count, counting unrelated changes), digest mismatch, replica
   eviction, and the LAN budget (5M items per minute: 14 min for a first load at 70M, 200 min at 1B).
 - Retention cliff: a signed-out device still counts as non-revoked. The floor either pins forever or releases after 30
@@ -132,7 +134,7 @@ Findings that change the picture:
 
 Conflicts across the docs (the full list is in the validation report): the bounded plan caps reads at 2 s (D31); the design
 puts a 70M pass at 73-110 s; RECONCILED 4.9 still specifies POST polling where TECH O27 accepted WebSocket; the set digest
-is O(changed) in one place and O(N) in another; migration 10 "keeps ids so no resync" conflicts with bulk_seq.
+is O(changed) in one place and O(N) in another. The earlier migration 10 plan ("keeps ids so no resync") conflicted with bulk_seq; it is dropped (open question 3).
 
 ## Further findings (review, not yet recorded above)
 
@@ -158,10 +160,9 @@ is O(changed) in one place and O(N) in another; migration 10 "keeps ids so no re
 - **Model results.** `scratchpad\semantics\model.py` (Python model of RECONCILED 4.4, not the Rust code): S1 unpaired flip
   diverges; S2 unstamped rename diverges; S3 move-then-delete diverges; S4 bulk pending flip diverges; S0, S2b, S3b (in-scope
   delete) converge. The SQLite behaviour is in `scratchpad\semantics\sem.py` (REPLACE fires the insert half only, upserts
-  fire only when the WHEN holds, cascades fire child triggers, rowid is reused without AUTOINCREMENT).
+  fire only when the WHEN holds, cascades fire child triggers; without AUTOINCREMENT a rowid is reused, and the baseline has it).
 - **Open questions, by who answers them.** 1 (key-addressed): owner, with client memory from the arithmetic above (9 GB at
-  70M). 2 (history): owner only. 3 (migration 10): owner, plus the 5-9 h figure, which is the plan's estimate, not
-  measured. 4 (ack storage): owner, with a write-rate measurement not yet taken. 5 (digest cadence): owner, now bounded by
+  70M). 2 (history): owner only. 3 (migration 10): decided and dropped (open question 3 above); no owner question remains. 4 (ack storage): owner, with a write-rate measurement not yet taken. 5 (digest cadence): owner, now bounded by
   the measured 73-110 s pass at 70M. 6 (bulk): owner, measured Full cost of 1.12 GB at 70M. 7 (stamp coverage): code, the
   list above. 8 (FileId reuse): code, and already decided by the owner (TECH 197-198). 9 (`listing_key`): code and owner.
 
@@ -247,8 +248,8 @@ replica-equals-fresh-read check until the Rust model test exists (`WEB_CLIENT_DE
   below.
 - **B8. Notice channel.** `RECONCILED 4.9` still specifies POST polling. The owner accepted WebSocket (TECH O27). Update
   the doc.
-- **B9. Migration 10.** Keep `files.id` and `seq` (no `bulk_seq` for the AUTOINCREMENT rebuild), so an upgrade is not a
-  Full. Blocked on the owner's answer to open question 3 (fold into the Phase 2 BASELINE).
+- **B9. Migration 10: resolved, dropped.** Keep `files.id` and `seq`; there is no rebuild, so no `bulk_seq` is needed for
+  one and an upgrade is not a Full. Decided under open question 3 (the Phase 2 BASELINE).
 
 ### Owner decisions needed
 
@@ -259,7 +260,7 @@ replica-equals-fresh-read check until the Rust model test exists (`WEB_CLIENT_DE
   floor ignores devices unseen for N days, and a return forces a Full. Recommendation: (a), with a notice to the owner.
 - **D-shape.** Full array (1.12 GB per listing at 70M) or a window with checkpoints (B7). Recommendation: window, since
   the bounded plan requires it.
-- **Open question 3** (migration 10 in the Phase 2 BASELINE). Still open.
+- **Open question 3** (migration 10 in the Phase 2 BASELINE). Decided: dropped, the sync schema folds into the Phase 2 BASELINE.
 
 ## Next steps
 
@@ -558,8 +559,8 @@ Concrete failures:
 - Bulk: SQLite triggers are row-level. A bulk UPDATE (lifecycle.rs:77-81) writes one log row per row, not one bulk row.
 - Migration rename: SQLite rewrote a trigger body to the old table name on rename; after DROP the insert failed ("no such
   table"). The rebuild path is correct (rebuild.rs:182-189, 236-237: triggers dropped and recreated). The in-place migrations
-  (schema.rs:175-176, 242-243) are not. TECH:198 (migration 10, AUTOINCREMENT) is a rebuild, so "additive, no table rebuild"
-  in the v3 Migration line is wrong.
+  (schema.rs:175-176, 242-243) are not. TECH:198 planned a rebuild for migration 10; that is dropped (open question 3), so
+  the v3 Migration line's "additive, no table rebuild" holds for the sync schema.
 - Interleaving (item 2): file N at k0. W1 commits k0 to k1 (log 10, old k0). W2 commits k1 to k2 (log 11, old k1). Batch {10}
   re-derives N from the catalog (k2), deletes k0, inserts k2. Batch {11} deletes by old k1, finds nothing, and inserts k2
   again. N appears twice. The fault is the maintainer reading current catalog values.
@@ -583,7 +584,7 @@ Owner conflicts (not decidable by the design):
 - Notice content conflicts with O27 (TECH:186).
 - Desktop: REC:147 ("the desktop writes nothing"), REC:123, DES:522 (loopback).
 - Decided stamp (REC:115), snapshot lifetime (REC:138), layout in a Web Worker (REC:244) conflict with items 5 and 1.
-- TECH:198 (migration 10, AUTOINCREMENT rebuild) contradicts "additive, no table rebuild".
+- TECH:198 (migration 10 rebuild): dropped (open question 3), so no contradiction with "additive, no table rebuild" remains.
 - D31 (BMP:133): a 2 s read cap applies to every catalog read. v3 item 16 exempts the run build; that exemption is an owner call.
 - D34 (BMP:136, removal mask): not addressed.
 - Device floor: no conflict (TECH:209, not accepted). Still needs owner confirmation.

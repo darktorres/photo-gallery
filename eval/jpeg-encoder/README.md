@@ -91,7 +91,7 @@ optimized tables). PSNR and SSIMULACRA2 are measured against the source. Median 
 Criteria: size ratio median within 0.97 to 1.03, and the GPU's median PSNR no more than 0.5 dB below
 turbo's. A higher PSNR is reported, not failed.
 
-**Criterion change.** The first run used a symmetric band (|PSNR diff| <= 0.5 dB). At q90 the GPU's PSNR
+**Criterion change.** The first run used a symmetric band (|PSNR diff| <= 0.5 dB), committed with its result and labelled as set before the run (a label git cannot verify). At q90 the GPU's PSNR
 was 0.65 and 0.88 dB higher than turbo's, and that run failed both settings. The band was meant to catch
 implementation drift, not to judge quality, so a gain was never a defect. The criterion was made one-sided
 on 2026-11-18, after that result. The same images give the same numbers under both criteria; only the

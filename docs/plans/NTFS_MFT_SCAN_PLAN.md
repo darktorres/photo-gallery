@@ -1,5 +1,6 @@
 # Plan: scanning NTFS volumes from the MFT, kept current by the USN journal
 
+> Record: content as of commit `ae108879`, 2026-11-26.
 > **Journal passes moved (user decision, 2026-11-25).** The app has one journal pass: step 3.9 of
 > `docs/plans/BOUNDED_MEMORY_PLAN.md` (its Q-N1). It takes directory-index values as the truth (that plan's §1.3, value
 > truth), keeps a cursor per root (an MFT read stores its U0 as the cursor of every root it covered), and adopts three

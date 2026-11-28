@@ -1,5 +1,7 @@
 # Tracking values end to end: rationale
 
+> Record: content as of commit `360ddedb`, 2026-11-26.
+
 Status: rationale for `VALUE_PROVENANCE_PLAN.md` (the phased type work) and `SECURITY_HARDENING_FIXES.md` (the defects found on the way, which land first). Nothing here is built. Re-checked on 2026-11-26 in two research passes against the working tree, scratch probe crates outside the repo (the repo's toolchain, lints and SQLite build), and the tools' upstream sources. Each answer below is the most proper option, not the cheapest; churn is accepted. Cite by symbol; line numbers drift.
 
 ## The question

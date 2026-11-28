@@ -1,5 +1,7 @@
 # Plan: import-failure persistence (item 5)
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 <!-- markdownlint-disable-file MD060 -->
 
 ## Status

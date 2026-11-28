@@ -269,6 +269,9 @@ def disk_onnx_path(precision: str) -> Path:
         return path
     import kornia.feature as KF
 
+    import weights
+
+    weights.install_torch_hub(["disk_depth"])  # the pinned copy, where kornia's loader looks (weights.py)
     ONNX_DIR.mkdir(parents=True, exist_ok=True)
     dtype = {"fp32": torch.float32, "fp16": torch.float16}[precision]
     unet = KF.DISK.from_pretrained("depth").unet.eval().to(dtype)

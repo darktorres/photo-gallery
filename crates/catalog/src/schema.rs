@@ -439,6 +439,7 @@ mod tests {
         ("analysis_pairing_removed", "writers::the_pairing_epoch_moves_with_what_the_pairs_are_made_from"),
         ("analysis_pairing_changed", "writers::the_pairing_epoch_moves_with_what_the_pairs_are_made_from"),
         ("files_listing_changed", "schema::each_listed_column_stamps_its_file"),
+        ("files_removed_log", "schema::a_removal_and_a_rename_are_logged"),
         ("analysis_listing_changed", "schema::each_listed_column_stamps_its_file"),
     ];
 
@@ -757,6 +758,25 @@ mod tests {
         }
         c.conn.execute_batch("UPDATE files SET name = x'6E65772E6A7067' WHERE id = 1").unwrap();
         assert_eq!(changed_since(&c, now), (vec![], now), "a same-value update stamps nothing");
+    }
+
+    /// A file's removal and its rename are logged in `files_log` at the change number they made, and a change that is not
+    /// a rename (its kind) is not logged. The log is never pruned (RV-0529).
+    #[test]
+    fn a_removal_and_a_rename_are_logged() {
+        let c = library(PathRules::Windows);
+        c.conn.execute_batch("UPDATE files SET name = x'72656E616D6564' WHERE id = 1").unwrap();
+        c.conn.execute_batch("UPDATE files SET kind = 1 - kind WHERE id = 2").unwrap();
+        c.conn.execute_batch("DELETE FROM files WHERE id = 3").unwrap();
+        let rows: Vec<(i64, String)> = c
+            .conn
+            .prepare("SELECT file_id, kind FROM files_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, "renamed".to_string()), (3, "removed".to_string())]);
     }
 
     /// Every user-visible change stamps its file (`files.changed`), in the same statement as the change: the file

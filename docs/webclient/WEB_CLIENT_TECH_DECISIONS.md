@@ -1,5 +1,7 @@
 # Web client: technical decisions and spike results
 
+> Record: content as of commit `7bdfde57`, 2026-11-28.
+
 <!-- markdownlint-disable-file MD060 -->
 
 Recorded decisions for the open points that need no owner input (the B list), with the spike results (C list) that
@@ -116,7 +118,7 @@ migration: web writes are versioned from the first web release (O17 below, as am
 
 **Change feed (decided 2026-11-28, RV-0529 and RV-1158).** One change feed in `baseline.sql`, shared by the desktop grid
 (`BOUNDED_MEMORY_PLAN.md`) and the web. Its triggers stamp `files.changed` for every column the grid and the query SQL
-read; removals and renames go to `files_log`; a bulk rewrite bumps an epoch; an insert stamps itself. A behavioural
+read; removals and renames go to `files_log`, which is never pruned (decided 2026-11-29; the device-retention question it raises is open); a bulk rewrite bumps an epoch; an insert stamps itself. A behavioural
 schema test derives the read columns and fails on an unstamped write. The docs name triggers, never lines, and keep no
 trigger lists of their own. Rejected: a web-only tombstone table (a second log whose retention grows behind a sleeping
 device) and a writer-side `touch()` (it misses writers). The code (the stamps and the test) is still to do.

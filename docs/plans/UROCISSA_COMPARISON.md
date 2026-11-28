@@ -1,5 +1,7 @@
 # Urocissa comparison: what we can learn for a high-performance gallery
 
+> Record: content as of commit `22940ebc`, 2026-11-21.
+
 Date: 2026-11-03. Status: findings only; no code changed. Claims re-checked 2026-11-14.
 
 Urocissa (`github.com/hsa00000/urocissa`, cloned at HEAD `102025d`) is a self-hosted gallery

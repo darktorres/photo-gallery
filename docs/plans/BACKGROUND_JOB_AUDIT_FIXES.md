@@ -1,5 +1,6 @@
 # Plan: background job, reevaluated against the current code
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
 > **Status (2026-11-23).** This replaces the 2026-11-21 version, whose designs were written for a single-thread runner,
 > a migration slice and a lease table that the code no longer has. This is a record. The design was written unbuilt on this
 > date (no tests were run for this revision); the Built notes below say what was built afterwards, section 1 on

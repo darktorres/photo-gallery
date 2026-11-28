@@ -1,5 +1,7 @@
 # Plan: shrink the catalog (495 MiB -> about 200 MiB on this library)
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 ## Status (2026-11-26)
 
 **Phases 1 and 2 are built** (uncommitted when this was written), and the gates ran on a scratch copy of the owner's

@@ -1,5 +1,7 @@
 # Photo Gallery — Plan
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 Written 2026-10-28 from `photo gallery.txt`, the 25 papers in `Research/` (outside the repo; 12 excerpts are in `docs/research/papers/`), and lessons from `DuplicateFinder/`
 and `ImageRater/`. Status (checked against the code 2026-11-25): M0's benchmarks are done, its labels and thresholds
 are not; M1 and M2 are built (§8), with video, borders, cropping, lossless edits, rating write-back and reverse image

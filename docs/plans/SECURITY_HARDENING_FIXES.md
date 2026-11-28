@@ -1,5 +1,6 @@
 # Fix list: hardening found by the value provenance research
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
 > **Status (2026-11-26).** Nothing here is built. The items come from two research passes for `VALUE_PROVENANCE_IDEAS.md` (the rationale) and land before `VALUE_PROVENANCE_PLAN.md` (the type work), which does not block them. Each item is marked **read** (seen in the code, working tree of this date), **probed** (reproduced in a scratch crate outside the repo, against the repo's toolchain and SQLite build), or **to verify** (the check that settles it is named). Where `SECURITY_FLOW_REVIEW.md` already has the finding, its SEC id is given and this list adds only the fix design.
 >
 > Cite by symbol; line numbers drift.

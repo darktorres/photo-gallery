@@ -1,5 +1,7 @@
 # Evolution of a Web-Scale Near Duplicate Image Detection System
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Andrey Gusev and Jiajing Xu (Pinterest). The Web Conference (WWW '20), 2020. <https://doi.org/10.1145/3366423.3380031>. Published under CC BY 4.0.
 
 Excerpts taken on 2026-11-13 from the PDF `Evolution of a Web-Scale Near Duplicate Image Detection System.pdf` (7 pages), which is not kept: the whole paper except the acknowledgments and references; the three pseudo-code listings are replaced by notes. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

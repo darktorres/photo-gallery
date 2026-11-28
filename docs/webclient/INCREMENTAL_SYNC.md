@@ -1,5 +1,7 @@
 # Incremental sync for the web and phone client
 
+> Record: content as of commit `5054bb85`, 2026-11-28.
+
 Tracks the task of keeping clients in sync with the catalog incrementally. Full resyncs are allowed only for the first
 load and for a restored or rebuilt catalog. Nothing here is built. Decisions are recorded in
 `WEB_CLIENT_TECH_DECISIONS.md`; this file tracks the work and the open points.

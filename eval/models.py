@@ -155,10 +155,18 @@ def _accel(runtime: str, precision: str, size: int = 320) -> Callable[[], nn.Mod
 
 
 def _timm(name: str, **kwargs) -> Callable[[], nn.Module]:
+    # The pinned, verified copy (weights.py), read from disk: timm's own fetch would take the Hub's current commit.
+    pinned = {"vit_small_patch14_dinov2.lvd142m": "timm_dinov2_small", "vit_base_patch14_dinov2.lvd142m": "timm_dinov2_base"}
+
     def load() -> nn.Module:
         import timm
 
-        return timm.create_model(name, pretrained=True, num_classes=0, **kwargs)
+        import weights
+
+        file = weights.fetch_verified(pinned[name])
+        return timm.create_model(
+            name, pretrained=True, pretrained_cfg_overlay={"file": str(file)}, num_classes=0, **kwargs
+        )
 
     return load
 
@@ -176,7 +184,9 @@ def _open_clip(arch: str, pretrained: str) -> Callable[[], nn.Module]:
     def load() -> nn.Module:
         import open_clip
 
-        model, _, _ = open_clip.create_model_and_transforms(arch, pretrained=pretrained)
+        import weights
+
+        model, _, _ = open_clip.create_model_and_transforms(arch, pretrained=str(weights.open_clip_path(arch, pretrained)))
         return _ClipImageEncoder(model)
 
     return load

@@ -1,5 +1,7 @@
 # Clippy ledger: rules to enable
 
+> Record: content as of commit `94c4dec0`, 2026-11-26.
+
 Tracks which clippy lints the workspace should enable, the code that each one would flag, and where each change stands.
 Baseline recorded 2026-11-05 at commit `c988b9c`.
 

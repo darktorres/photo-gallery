@@ -1,5 +1,7 @@
 # Languages and translation support
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 <!-- markdownlint-disable-file MD060 -->
 
 > **Status, 2026-11-14 (HEAD 472eaf5).** The seam changes that sections 3 and 4 call uncommitted are in commit `56bd08c`, and this file is tracked. Read those sections as HEAD facts. Every decision, gap and open point is folded into the section it belongs to, and the open items are listed under Status.

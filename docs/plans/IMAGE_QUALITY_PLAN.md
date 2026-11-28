@@ -1,5 +1,7 @@
 # Plan: detect low-quality images (fake resolution, bad resampling, similar)
 
+> Record: content as of commit `ae108879`, 2026-11-26.
+
 ## Status
 
 Not started. Planning only; nothing has been measured yet. Every number and threshold below is a hypothesis to be

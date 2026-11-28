@@ -1,5 +1,7 @@
 # On the De-duplication of LAION-2B
 
+> Record: content as of commit `d4908be4`, 2026-11-23.
+
 Ryan Webster, Julien Rabin, Loic Simon, Frederic Jurie (Unicaen, ENSICAEN). arXiv:2303.12733, 2023. <https://arxiv.org/abs/2303.12733>
 
 Excerpts taken on 2026-11-13 from the PDF `On the De-duplication of LAION-2B.pdf` (7 pages), which is not kept: the abstract, §3 CLIP Feature Compression, §4 Image Similarity Search, §5 De-duplicating LAION 2B and §7 Conclusions. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

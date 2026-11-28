@@ -152,6 +152,11 @@ class Features:
     def __init__(self, kind: str = "disk", disk_runtime: str = "trt", rotations: tuple[int, ...] = ()) -> None:
         self.kind = kind
         self.rotations = rotations  # tried for a pair that doesn't match as is (retry_variants)
+        # kornia fetches its weights from `main`; the verified, pinned copies go where its loaders look (weights.py).
+        import weights
+
+        detector = {"disk": "disk_depth", "sift": None}.get(kind, "aliked_n16")
+        weights.install_torch_hub([f"lightglue_{kind}"] + ([detector] if detector else []))
         if kind == "disk":
             self.net = KF.DISK.from_pretrained("depth", device=DEVICE)
             if disk_runtime == "trt":  # the U-Net on TensorRT fp16 (accel.py); kornia's keypoint selection stays

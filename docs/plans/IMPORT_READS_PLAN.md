@@ -1,5 +1,7 @@
 # Import reads, round 3: measure what matters first, then act
 
+> Record: content as of commit `1b361db7`, 2026-11-21.
+
 ## Context
 
 d8039b54 (JPEG up to the end of its header) and 1b1544c8 (PNG at its two ends) made the import read 16-64 KiB per

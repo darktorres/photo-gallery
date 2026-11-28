@@ -1,5 +1,7 @@
 # Process library folders on different physical drives in parallel (lane per drive)
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 <!-- markdownlint-disable-file MD060 -->
 
 > **Note (plan phases A2 and B3).** The `gallery` command line is removed, and with it `--serial`; phase B3 removed the

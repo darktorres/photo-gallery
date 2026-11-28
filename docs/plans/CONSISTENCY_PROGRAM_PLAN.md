@@ -1,5 +1,7 @@
 # Consistency-audit program: open tasks
 
+> Record: content as of commit `9d167729`, 2026-11-23.
+
 The working rules and gates below apply to every task. Each task says what it needs. Items with a finding ID (for example E-017) come from the consistency audit; the audit's full text is in git.
 
 ## Working rules

@@ -1,5 +1,6 @@
 # Decode each new file once, feature toggles, incremental grid fill: phased plan
 
+> Record: content as of commit `7bdfde57`, 2026-11-28.
 > **Record, superseded by the pairing pass (`pg_import::pairs`, `pg_dedup::join`) from section 3.6 onward.** Recorded
 > 2026-11-28 against commit `0b01afaf`. Section 3.6 and everything after it name the `Pairer` and `PdqIndex`, which are
 > gone from the tree; they are kept as written, not renamed.

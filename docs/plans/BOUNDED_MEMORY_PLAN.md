@@ -1,5 +1,7 @@
 # Bounded-memory catalog at 1B files: plan
 
+> Record: content as of commit `ae108879`, 2026-11-26.
+
 This plan makes every library-wide pass, the grid and the Qt edge run in RAM that does not grow with the library. Results
 stay identical (pairs, grid order, filters, counts) except where a deviation is stated. It covers SQLite and the schema,
 the scanner and pairing, the work lists, write-back, thumbnails, borders, PDQ pairing, the Duplicates filter, the grid,

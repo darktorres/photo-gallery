@@ -1,5 +1,7 @@
 # Review ledger: the 2026-11-08 review of the plan work
 
+> Record: content as of commit `8561ca80`, 2026-11-27.
+
 <!-- markdownlint-disable-file MD060 -->
 
 A ledger of the findings from the review of commits `b700665..HEAD` against the plan

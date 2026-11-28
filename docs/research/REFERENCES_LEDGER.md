@@ -1,5 +1,7 @@
 # References ledger
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 <!-- markdownlint-disable-file MD060 -->
 
 Reference links saved for this repository. Recorded 2026-11-11; each row has a finding from a fetch on that date. The

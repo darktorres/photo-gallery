@@ -40,7 +40,11 @@ CANDIDATES = {
 def load(arch: str, pretrained: str):
     import open_clip
 
-    model, _, preprocess = open_clip.create_model_and_transforms(arch, pretrained=pretrained)
+    import weights
+
+    model, _, preprocess = open_clip.create_model_and_transforms(
+        arch, pretrained=str(weights.open_clip_path(arch, pretrained))
+    )
     visual = model.visual.eval()
     del model  # the text tower isn't needed
     return visual, preprocess

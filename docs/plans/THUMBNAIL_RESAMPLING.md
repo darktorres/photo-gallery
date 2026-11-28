@@ -1,5 +1,7 @@
 # Thumbnail resampling ledger: what is still open
 
+> Record: content as of commit `d4908be4`, 2026-11-23.
+
 The findings, measurements and decisions of the study (2026-11-06 to 2026-11-13) are in git history. The last full
 version is `git show a70d174:docs/temp/THUMBNAIL_RESAMPLING.md`.
 

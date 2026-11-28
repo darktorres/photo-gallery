@@ -25,7 +25,6 @@ import subprocess
 import sys
 import tarfile
 import time
-import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -39,7 +38,6 @@ from common import WORK_DIR
 KPRIMES = (10, 20, 40, 80)
 EFS = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
 TARGETS = (0.99, 0.995, 0.999)
-SIFT_URL = "ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz"
 # FAISS wiki "Indexing 1M vectors", benchs/bench_hnsw.py on SIFT1M: R@1 per efSearch / nprobe.
 SIFT_REF = {
     "HNSW32,Flat": {16: 0.8740, 32: 0.9492, 64: 0.9779, 128: 0.9887, 256: 0.9920},
@@ -231,10 +229,9 @@ def stage_validate(base: Base) -> None:
     sift = OUT / "sift"
     if not all((sift / f"sift_{name}.npy").exists() for name in ("base", "query", "learn", "gt")):
         sift.mkdir(parents=True, exist_ok=True)
-        tgz = sift / "sift.tar.gz"
-        if not tgz.exists():
-            print(f"downloading {SIFT_URL}", flush=True)
-            urllib.request.urlretrieve(SIFT_URL, tgz)  # noqa: S310 (SIFT_URL is a fixed ftp constant)
+        import weights
+
+        tgz = weights.fetch_verified("sift1m")  # the pinned, verified tarball (weights.py)
         with tarfile.open(tgz) as tf:
             tf.extractall(sift, filter="data")
         for name in ("base", "query", "learn"):

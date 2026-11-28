@@ -282,6 +282,15 @@ CREATE TABLE files(
     FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE
 );
 
+-- Each removal and rename of a file, at the change number it made (RV-0529). A client that kept its list as of an older
+-- number reads these to learn of a file that left its list. Never pruned: a retention floor was not chosen, so the table
+-- grows with every removal and rename.
+CREATE TABLE files_log(
+    seq      INTEGER PRIMARY KEY,
+    file_id  INTEGER NOT NULL,
+    kind     TEXT NOT NULL CHECK (kind IN ('removed', 'renamed'))
+);
+
 -- indexes
 -- The hash indexes hold only the hashed rows: a row with no hash (not hashed yet, a video's pixel hash) is never looked
 -- up by it, and an `x = ?` term implies `x IS NOT NULL`, so the lookups use them as they are.
@@ -523,6 +532,15 @@ WHEN old.name IS NOT new.name OR old.folder_id IS NOT new.folder_id OR old.mid I
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
     UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+    INSERT INTO files_log (seq, file_id, kind)
+        SELECT (SELECT value FROM meta WHERE key = 'seq'), new.id, 'renamed'
+        WHERE old.name IS NOT new.name OR old.folder_id IS NOT new.folder_id OR old.mid IS NOT new.mid;
+END;
+
+CREATE TRIGGER files_removed_log AFTER DELETE ON files
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    INSERT INTO files_log (seq, file_id, kind) VALUES ((SELECT value FROM meta WHERE key = 'seq'), old.id, 'removed');
 END;
 
 CREATE TRIGGER files_pending_changed AFTER UPDATE OF size, mtime, turns, kind ON files

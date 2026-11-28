@@ -1,5 +1,7 @@
 # Database
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 Whether the catalog should move off SQLite before the 70M library, and what should hold text search, vectors and
 the duplicate graph (2026-11-01; code and live-catalog figures refreshed 2026-11-13).
 

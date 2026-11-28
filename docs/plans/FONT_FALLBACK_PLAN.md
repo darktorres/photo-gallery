@@ -1,5 +1,7 @@
 # Font fallback: Qt's first-miss cost on Windows (2026-11-26, plan)
 
+> Record: content as of commit `1257c183`, 2026-11-26.
+
 The first time any text needs a glyph its font lacks, Qt on Windows loads every installed font family to build its
 fallback list: once per process, about 370 ms on the GUI thread, under the font database's lock. Until commit
 `48754c84` the startup window paid it before its first frame ("Views ▾": Segoe UI has no U+25BE). That commit gives our

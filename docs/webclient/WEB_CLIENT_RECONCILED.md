@@ -1,5 +1,7 @@
 # Web client: reconciled design (not yet converged)
 
+> Record: content as of commit `a655a828`, 2026-11-28.
+
 Output of the reconciliation workflow (`wf_f8d5054f-26c`). Each of five clusters was reconciled from two lenses and judged. The clusters were not reconciled with each other. The validators found the conflicts below, so this document is **not a consistent design yet**. Decisions in `WEB_CLIENT.md` govern. The owner questions still need answers before the next pass.
 
 **Superseded 2026-11-28 (review RV-0528 and RV-1406): there is no migration 10.** `files.id` is `AUTOINCREMENT` in the baseline and keeps its ids. Sync schema changes are edits to `baseline.sql` before the first release, so web writes are versioned from the first web release. Every "migration 10", "before migration 10" and "unversioned until migration 10" sentence below is withdrawn and reads as the first web release (O17, amended), and the rebuild in section 4.7 is withdrawn. The findings in the conflict lists are kept as the record of what was reconciled.

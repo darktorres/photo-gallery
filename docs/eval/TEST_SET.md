@@ -1,5 +1,7 @@
 # Test set and environment
 
+> Record: content as of commit `c21619b4`, 2026-11-28.
+
 Hardware, the test set and its labels, and the eval tooling. Measurements elsewhere use the quick-test subset (`eval/make_subset.py`: all labeled files plus 3,000 random others, ~9.3k images) unless they say otherwise. Raw outputs live in `D:\PhotoGallery\eval_smoke` (subset) and `D:\PhotoGallery\eval` (full set, not run yet). Browse them with `eval/viewer.py`.
 
 ## Environment

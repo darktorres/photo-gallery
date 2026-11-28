@@ -1,5 +1,7 @@
 # Lint and analysis tools: status and decisions
 
+> Record: content as of commit `8561ca80`, 2026-11-27.
+
 A ledger of the Rust checks the project runs, the ones it could run, and the ones it has not yet adopted. Recorded
 2026-11-05 on the Windows toolchain, and checked against the repository 2026-11-14. The project pins
 `nightly-2026-11-06` in `rust-toolchain.toml`, which is the active toolchain (the stable 1.99.1 of the first record is

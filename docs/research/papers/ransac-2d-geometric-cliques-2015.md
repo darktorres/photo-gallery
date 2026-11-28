@@ -1,5 +1,7 @@
 # RANSAC with 2D Geometric Cliques for Image Retrieval and Place Recognition
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Edward Johns and Guang-Zhong Yang (Imperial College London), 2015.
 
 Excerpts taken on 2026-11-13 from the PDF `RANSAC with 2D Geometric Cliques for Image Retrieval and Place Recognition.pdf` (9 pages), which is not kept: the abstract, §1 Introduction, §2 Pairwise feature geometries, §4 Experiments and §5 Conclusions. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

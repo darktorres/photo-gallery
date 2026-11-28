@@ -164,7 +164,7 @@ mod fs_type_tests {
         );
         assert_eq!(
             check_fs_type(0x6573_5546),
-            Err(RefusedReason::UnlistedFileSystem { file_system: "type 0x65735546".into() })
+            Err(RefusedReason::UnlistedFileSystem { file_system: "fuseblk".into() })
         );
     }
 

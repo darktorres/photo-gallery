@@ -1,5 +1,7 @@
 # Web client: area designs
 
+> Record: content as of commit `5054bb85`, 2026-11-28.
+
 Output of the design workflow (`wf_85df27d2-77d`): twelve areas, each designed by three lenses, judged, and checked by batched validators. This file is **not reconciled**: the validators found 82 contradictions across areas, and some contradict decided items. The contradictions are listed under each area's "Validation notes". Decisions in `WEB_CLIENT.md` govern until this file is reconciled.
 
 ## Decisions for the owner

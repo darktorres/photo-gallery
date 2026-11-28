@@ -1,5 +1,7 @@
 # Billion-scale similarity search with GPUs
 
+> Record: content as of commit `f0e4b0fa`, 2026-11-14.
+
 Jeff Johnson, Matthijs Douze, Hervé Jégou (Facebook AI Research). arXiv:1702.08734, 2017. <https://arxiv.org/abs/1702.08734>
 
 Excerpts taken on 2026-11-13 from the PDF `Billion-scale similarity search with GPUs.pdf` (12 pages), which is not kept: the abstract and §1 Introduction, §6.5 The k-NN graph, §6.6 Using the k-NN graph and §7 Conclusion. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

@@ -437,11 +437,12 @@ pub fn is_local_fs(f_type: i64) -> bool {
     LOCAL_FS_TYPES.iter().any(|(magic, _)| *magic == f_type)
 }
 
-/// The name of the file system with `f_type` for a message: its kind's name when the deny list has it, else its type
-/// number (a file system the allow list does not name has no name here).
+/// The name of the file system with `f_type` for a message: its kind's name when the deny list has it, `fuseblk` for a
+/// FUSE mount (ntfs-3g, which the scanner refuses on purpose: RV-0870), else its type number.
 pub fn fs_name(f_type: i64) -> String {
     match fs_kind(f_type) {
         Some(kind) => kind.name().to_string(),
+        None if f_type == 0x6573_5546 => "fuseblk".to_string(),
         None => format!("type 0x{f_type:X}"),
     }
 }

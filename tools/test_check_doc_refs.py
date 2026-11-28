@@ -52,9 +52,25 @@ class LineCitations(unittest.TestCase):
         root = repo({"crates/a.rs": "fn x() {}\n", "docs/reference/R.md": "See `x` in crates/a.rs.\n"})
         self.assertEqual(check_doc_refs.check(root), [])
 
-    def test_a_records_doc_is_not_checked(self):
-        root = repo({"crates/a.rs": "", "docs/plans/P.md": "Cites crates/a.rs:99 and crates/gone.rs.\n"})
+    def test_a_records_citations_are_not_checked(self):
+        header = "> Record: content as of commit `a655a828`, 2026-11-28.\n"
+        root = repo({"crates/a.rs": "", "docs/plans/P.md": header + "Cites crates/a.rs:99 and crates/gone.rs.\n"})
         self.assertEqual(check_doc_refs.check(root), [])
+
+    def test_a_record_without_its_header_is_a_violation(self):
+        root = repo({"docs/plans/P.md": "# Plan\n\nNo header here.\n"})
+        problems = check_doc_refs.check(root)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("docs/plans/P.md: no record header", problems[0])
+
+    def test_the_research_notes_and_the_eval_docs_are_records_too(self):
+        root = repo({"docs/research/papers/X.md": "# X\n", "docs/eval/E.md": "# E\n"})
+        names = sorted(p.relative_to(root).as_posix() for p in check_doc_refs.record_docs(root))
+        self.assertEqual(names, ["docs/eval/E.md", "docs/research/papers/X.md"])
+
+    def test_the_reference_docs_are_live_not_records(self):
+        root = repo({"docs/reference/R.md": "# R\n", "docs/plans/OPEN_ITEMS.md": "# O\n", "README.md": "# r\n"})
+        self.assertEqual(check_doc_refs.record_docs(root), [])
 
 
 class Paths(unittest.TestCase):

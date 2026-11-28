@@ -1,5 +1,7 @@
 # Web client
 
+> Record: content as of commit `7bdfde57`, 2026-11-28.
+
 <!-- markdownlint-disable-file MD060 -->
 
 How a browser client for the gallery should be built. Claims about other projects were checked against their source at the commits pinned below, and claims that could not be checked were removed. The rest was checked against this repo on 2026-11-12. It covers the frontend, how thumbnails get past the browser's connection limit, how video plays, what the server must send, and how state is split between client and server.

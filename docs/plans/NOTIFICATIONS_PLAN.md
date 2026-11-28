@@ -1,5 +1,7 @@
 # Notifications ledger: what is still open
 
+> Record: content as of commit `8561ca80`, 2026-11-27.
+
 <!-- markdownlint-disable-file MD060 -->
 
 The notifications plan was implemented at `e634c83`. This ledger lists what is still not done or incomplete.

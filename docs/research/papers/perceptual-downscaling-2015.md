@@ -1,5 +1,7 @@
 # Perceptually Based Downscaling of Images
 
+> Record: content as of commit `3e76fb5d`, 2026-11-19.
+
 A. Cengiz Öztireli and Markus Gross (ETH Zurich), 2015.
 
 Excerpts taken on 2026-11-13 from the PDF `Perceptually Based Downscaling of Images.pdf` (10 pages), which is not kept: the abstract and §1 Introduction, §4 Results (with the user study, performance and limitations), §5 Conclusions, and the pseudo-code of Appendix B. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

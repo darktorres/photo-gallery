@@ -1,5 +1,7 @@
 # Scan step: optimization plan
 
+> Record: content as of commit `bd496a41`, 2026-11-28.
+
 Date: 2026-11-15, at HEAD `a8a7eac`, with the working tree's uncommitted work. Reevaluated 2026-11-17 at HEAD `b4515c7`:
 see **Reevaluation** below, which says what changed and what it does to each phase.
 

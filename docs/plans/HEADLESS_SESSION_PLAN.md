@@ -1,5 +1,7 @@
 # Replace the command line with a headless driver
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 Part A of one plan that was split in phase 0. The combined text is in commit `a8efee20`. The other parts are `STORAGE_AND_CLEANUPS_PLAN.md` (Part B) and `ADAPTIVE_READERS_PLAN.md` (Part C).
 
 > **Naming (added when it shipped).** This plan calls the driver `pg-dev`, `crates/dev` and `pg_dev`. It shipped as `pg-driver`, `crates/driver` and `pg_driver`, with the type `Headless`. The Linux check container keeps the name `pg-dev` (`docker/`, `tools/linux.py`).

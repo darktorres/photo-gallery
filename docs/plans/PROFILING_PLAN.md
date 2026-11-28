@@ -1,5 +1,7 @@
 # Profiling ledger: what is still open
 
+> Record: content as of commit `8561ca80`, 2026-11-27.
+
 <!-- markdownlint-disable-file MD060 -->
 
 What the profiling reference ([PROFILING.md](../reference/PROFILING.md)) does not yet answer, and the leads measured

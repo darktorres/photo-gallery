@@ -1,5 +1,7 @@
 # GUI thread plan: the window's catalog work off the Qt thread
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 Status (2026-11-14): a plan, not started. It has changed no product code.
 
 It has been through fifteen adversarial reviews. The design was reworked around one writer per process after the fifth.

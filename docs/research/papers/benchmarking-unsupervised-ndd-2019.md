@@ -1,5 +1,7 @@
 # Benchmarking unsupervised near-duplicate image detection
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Lia Morra and Fabrizio Lamberti (Politecnico di Torino). Expert Systems with Applications, 2019 (accepted manuscript). <https://doi.org/10.1016/j.eswa.2019.05.002>. The manuscript is under CC BY-NC-ND 4.0.
 
 Excerpts taken on 2026-11-13 from the PDF `Benchmarking unsupervised near-duplicate image detection.pdf` (30 pages), which is not kept: the abstract and §1 Introduction, §4.1 ROC analysis, §4.3 Range query performance, §7 Discussion and §8 Conclusions. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

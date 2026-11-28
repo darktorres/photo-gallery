@@ -1,5 +1,7 @@
 # Squint Hard Enough: Evaluating Perceptual Hashing with Machine Learning
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Jonathan Prokos, Tushar M. Jois, Neil Fendley, Roei Schuster, Matthew Green, Eran Tromer, Yinzhi Cao (Johns Hopkins University, Vector Institute, Tel Aviv University, Columbia University), 2021.
 
 Excerpts taken on 2026-11-13 from the PDF `Squint Hard Enough - Evaluating Perceptual Hashing with Machine Learning.pdf` (46 pages), which is not kept: the abstract, §2.2 Case Studies: PhotoDNA and PDQ, §5.2–5.3 (baseline thresholds and attack results) and §7 Conclusion. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

@@ -1,5 +1,7 @@
 # Yandex result images: a per-server fetch limit instead of a global `FETCHERS = 4`
 
+> Record: content as of commit `73fb4fe0`, 2026-11-28.
+
 ## Status
 
 Implemented in the working tree (not yet committed): `crates/yandex/src/{gate,result_url,fetch}.rs`,

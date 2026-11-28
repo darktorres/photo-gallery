@@ -1,5 +1,7 @@
 # Batched GPU baseline JPEG encoder: plan
 
+> Record: content as of commit `7bdfde57`, 2026-11-28.
+
 Status: plan, 2026-11-17. Companion to `GPU_BATCH_FEASIBILITY.md`, which chose nvJPEG for decode and left encode open.
 
 ## Goal

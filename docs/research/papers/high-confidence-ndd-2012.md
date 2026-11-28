@@ -1,5 +1,7 @@
 # High-Confidence Near-Duplicate Image Detection
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Wei Dong, Zhe Wang, Moses Charikar, Kai Li (Princeton). ACM, 2012.
 
 Excerpts taken on 2026-11-13 from the PDF `High-Confidence Near-Duplicate Image Detection.pdf` (8 pages), which is not kept: the abstract, §1 Introduction, §2 System design and §7 Conclusion. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

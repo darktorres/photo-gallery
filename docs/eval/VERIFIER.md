@@ -1,5 +1,7 @@
 # Verifier
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 Measured results moved here from the former `FINDINGS.md` log. Each entry says where and when it was measured. Newest entries first within each section. The test set and the quick-test subset are defined in [TEST_SET.md](TEST_SET.md); the PDQ tier and the shortcut and grouping are in the "Pipeline" section below.
 
 ## Verifier after the resampling fix (262004b, re-pick, 2026-11-08, subset)

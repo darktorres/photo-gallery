@@ -1,5 +1,7 @@
 # Plan: AI upscaling, stacked with its source
 
+> Record: content as of commit `4c2ad227`, 2026-11-23.
+
 Status: **design, not built.** Nothing here is measured yet except the licence facts and the size arithmetic, which are
 marked. The choices the user still has to make are in §11. The stacking rules come from [MERGE_PLAN.md](MERGE_PLAN.md) §8.
 

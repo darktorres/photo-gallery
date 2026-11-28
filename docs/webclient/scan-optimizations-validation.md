@@ -1,5 +1,7 @@
 # Scan step: validation of the optimization list
 
+> Record: content as of commit `bd496a41`, 2026-11-28.
+
 Date: 2026-11-15. Scope: the scan step of import (`pg_scan::scan`) only. Pairing (`pg_catalog::pair`) is out of
 scope and is not assessed here, except where an index or a trigger it depends on is also paid by the scan's writes.
 

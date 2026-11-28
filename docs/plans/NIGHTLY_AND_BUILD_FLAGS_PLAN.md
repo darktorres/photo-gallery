@@ -1,5 +1,7 @@
 # Plan: nightly features, build flags and stable performance levers
 
+> Record: content as of commit `8561ca80`, 2026-11-27.
+
 <!-- markdownlint-disable-file MD060 -->
 
 ## Status

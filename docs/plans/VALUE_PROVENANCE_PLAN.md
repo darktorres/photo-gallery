@@ -1,5 +1,6 @@
 # Domain types at every boundary: phased plan
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
 > **Status (2026-11-26).** Nothing here is built. The rationale, the alternatives rejected and the probe results are in `VALUE_PROVENANCE_IDEAS.md`. The defects found on the way are in `SECURITY_HARDENING_FIXES.md`, which lands first and does not wait for this plan. Claims are marked **read** (in the working tree of this date), **probed** (scratch crate, repo toolchain), or **to verify** (the check is named).
 
 ## Goal

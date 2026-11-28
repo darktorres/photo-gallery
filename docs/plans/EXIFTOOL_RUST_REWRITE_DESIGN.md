@@ -1,5 +1,6 @@
 # A standalone Rust reimplementation of ExifTool
 
+> Record: content as of commit `94c4dec0`, 2026-11-26.
 > **Status (2026-11-26).** Design; the engine is not built. Reviewed adversarially five times; the first dump of
 > ExifTool's tables and the classifier census have run (appendix) and are committed in photo-gallery's
 > `eval/exiftool-dump/`, with the licence deferred (phase 0). The engine is a standalone crate in a repository of its

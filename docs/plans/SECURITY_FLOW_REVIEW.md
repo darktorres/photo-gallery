@@ -1,5 +1,7 @@
 # Security and data-integrity flow review
 
+> Record: content as of commit `310eb178`, 2026-11-25.
+
 This report lists the findings of a flow-based review of the photo-gallery repository. The review started from each untrusted input and each persistent or destructive write, then traced it end to end across the files it touches. It was run as a read-only workflow and produced 189 findings across 37 flows.
 
 **Status: validated.** Each finding was checked against the code it cites. Verdicts: 175 confirmed, 13 partial, 1 refuted. A confirmed verdict means the mechanism is in the cited code. Where a finding also claims a consequence that was not traced, the note says so. Duplicates are marked and point to the finding they repeat.

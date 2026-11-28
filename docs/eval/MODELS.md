@@ -1,5 +1,7 @@
 # Models and accelerators
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 Measured results for the models: their speed, their retrieval quality, and the accelerators they run on. Each entry says where and when it was measured. Newest entries first within each section. The test set and the quick-test subset are defined in [TEST_SET.md](TEST_SET.md). The PDQ tier and the shortcut and grouping are in [VERIFIER.md](VERIFIER.md).
 
 ## Model speed (RTX 2060, GPU only, synthetic input, batch 64)

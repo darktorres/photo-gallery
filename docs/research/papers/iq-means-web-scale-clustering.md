@@ -1,5 +1,7 @@
 # Web-scale image clustering revisited
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Yannis Avrithis, Yannis Kalantidis, Evangelos Anagnostopoulos, Ioannis Z. Emiris (University of Athens, Yahoo Labs). Code: <http://github.com/iavr/iqm>.
 
 Excerpts taken on 2026-11-13 from the PDF `Web-scale image clustering revisited.pdf` (9 pages), which is not kept: the abstract, §1 Introduction and §6 Discussion. The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

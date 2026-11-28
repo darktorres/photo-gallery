@@ -2,13 +2,18 @@
 """The live docs cite code by symbol or test name, never by line number, and the paths they name exist (RV-0386,
 RV-1431, RV-1432). `just lint` runs it (tools/lint.py).
 
-The live docs are the READMEs, docs/plans/OPEN_ITEMS.md and docs/reference/. Records (plans, reviews, ledgers, the webclient
-designs, perf and research notes) carry a date and are never re-cited, so they are not checked. Two rules for live docs:
+The live docs are the READMEs, docs/plans/OPEN_ITEMS.md and docs/reference/. Two rules for live docs:
 
 - no `path:line` or `path:line-line` citation of a repository file (a symbol or a test name stays true; a line does not);
 - every repository path a live doc names exists. A removed file is written `rev:path` (the rev is not a path, so it is not
   checked), and a block the doc closes with `<!-- check-doc-refs: off -->` ... `<!-- check-doc-refs: on -->` is not checked
   (the old-path table in crates/README.md).
+
+Records (every other doc under docs/: plans, reviews, ledgers, the webclient designs, eval, perf and research notes) are
+dated snapshots and are never re-cited, so their citations are not checked. Each record must say, in its first 15 lines,
+which content it records:
+
+    > Record: content as of commit `<hash>`, <YYYY-MM-DD>.
 """
 
 import re
@@ -23,6 +28,8 @@ PATH = re.compile(r"(?<![\w/.:-])((?:crates|docs|tools|eval|\.github|docker|vend
 OFF = "<!-- check-doc-refs: off -->"
 ON = "<!-- check-doc-refs: on -->"
 SKIP_DIRS = {"target", "node_modules", ".venv", ".git", "__pycache__", "research", "jpeg-decoders"}
+RECORD_HEADER = re.compile(r"^> Record: content as of commit `[0-9a-f]{7,40}`, \d{4}-\d{2}-\d{2}\.$", re.MULTILINE)
+HEADER_LINES = 15
 
 
 def live_docs(root: Path) -> list[Path]:
@@ -65,10 +72,35 @@ def check_file(path: Path, root: Path) -> list[str]:
     return problems
 
 
+def record_docs(root: Path) -> list[Path]:
+    """The records under docs/: every doc there that is not live (reference, OPEN_ITEMS.md, a README). The research notes
+    count (their captured pages are HTML and are not Markdown, so they are not among them)."""
+    found = []
+    for path in root.glob("docs/**/*.md"):
+        rel = path.relative_to(root)
+        if rel.parts[:2] == ("docs", "reference") or rel.as_posix() == "docs/plans/OPEN_ITEMS.md" or path.name == "README.md":
+            continue
+        if any(part in {"target", "node_modules", ".venv", "__pycache__"} for part in rel.parts):
+            continue
+        found.append(path)
+    return sorted(found)
+
+
+def check_record(path: Path, root: Path) -> list[str]:
+    """A record without its header in the first lines is a violation."""
+    head = "\n".join(path.read_text(encoding="utf-8").splitlines()[:HEADER_LINES])
+    if RECORD_HEADER.search(head):
+        return []
+    rel = path.relative_to(root).as_posix()
+    return [f"{rel}: no record header in its first {HEADER_LINES} lines (> Record: content as of commit `<hash>`, <date>.)"]
+
+
 def check(root: Path) -> list[str]:
     problems = []
     for path in live_docs(root):
         problems.extend(check_file(path, root))
+    for path in record_docs(root):
+        problems.extend(check_record(path, root))
     return problems
 
 

@@ -1,5 +1,7 @@
 # Tier 2 candidate retrieval bake-off: remaining work (exact vs tuned ANN, real embeddings, 50k scale)
 
+> Record: content as of commit `d4908be4`, 2026-11-23.
+
 ## Purpose and bounds
 
 The first ANN bake-off (`eval/bench_ann.py`, 41eaa1c) is invalid (see the last section). The redo runs on real SSCD

@@ -1,5 +1,7 @@
 # Adaptive reader tuning per drive
 
+> Record: content as of commit `23b121fc`, 2026-11-28.
+
 Part C of one plan that was split in phase 0. The combined text is in commit `a8efee20`. The other parts are `HEADLESS_SESSION_PLAN.md` (Part A) and `STORAGE_AND_CLEANUPS_PLAN.md` (Part B).
 
 **Global phase order:** A1, A2 (`HEADLESS_SESSION_PLAN.md`); B3, B4 (`STORAGE_AND_CLEANUPS_PLAN.md`); C5 to C10 (this document). Phases C5 to C7 do not depend on the CLI removal. Phases C8 to C10 wait for B3, because they change `Options`, and C9 also needs `RunnerConfig` from A1.

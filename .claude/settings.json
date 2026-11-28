@@ -9,6 +9,15 @@
             "command": "python D:/GitHub/photo-gallery/.claude/hooks/block_timeout.py"
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python D:/GitHub/photo-gallery/.claude/hooks/block_find.py"
+          }
+        ]
       }
     ]
   }

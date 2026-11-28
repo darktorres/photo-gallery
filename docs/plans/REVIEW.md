@@ -1,5 +1,7 @@
 # Review ledger: the crate refactor
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 <!-- markdownlint-disable-file MD060 -->
 
 Open findings from the review of the crate refactor's code. Each row gives the code, the problem and the next step.

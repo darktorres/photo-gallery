@@ -1,5 +1,7 @@
 # Video player: options (2026-11-14, not decided)
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 The viewer plays videos with Qt Multimedia today. That is a stopgap. The section "Videos and animations (M2)" below has the measurements and the web research behind it, and "Research (2026-11-25)" has the detail behind the corrections. In short:
 
 - On this RTX 2060, Qt's FFmpeg backend plays AV1 as 0 frames. Qt picks the decoder by device type and pixel

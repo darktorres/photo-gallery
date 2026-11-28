@@ -1,5 +1,7 @@
 # Type mismatch findings: open items
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 Six findings from the type-mismatch review are still open. The findings were first written at `489f3d31`. Item 1 was adversarially validated at `0e6e1fd9`, and its corrections are applied. Item 2 was checked at HEAD (`fd5e727a`), and its design is below. Item 4 was re-validated at `b621641e`, and item 6 at `b621641e`. The Qt sentinel sweep is no longer in item 1; it is its own plan, `docs/plans/QT_SENTINEL_SWEEP.md`. Item 6 is not reached at the 1B-file target. Items 1 and 6 overlap steps of Phase 7 in `docs/plans/BOUNDED_MEMORY_PLAN.md`. Each overlap is noted under its item. The design is not finalized. Each entry gives the current location, the defect, its impact, and the planned fix. Fixed and stale findings are not listed. Item 1 is open: its row-id defect is fixed, and its entry lists the defects that remain and their planned fixes. The Exif IFD pointer and Rating findings are complete and have been removed from this file.
 
 ## 1. The saved last file is lost after a rating, and a catalog error reads as no file (`crates/desktop/src/shell.rs:95`)

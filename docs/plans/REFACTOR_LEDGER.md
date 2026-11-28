@@ -1,5 +1,7 @@
 # Refactor ledger: what is still open
 
+> Record: content as of commit `3ee33730`, 2026-11-28.
+
 This ledger lists what the refactor plan asked for and the code does not yet do, or does with a different shape. The
 plan itself, `docs/temp/REFACTOR_PLAN.md`, was deleted in the commit that added this ledger; its last version is in git
 history. It was checked on 2026-11-14 at HEAD `9f94f8a` by reading the code, one reviewer per part of the plan. Nothing

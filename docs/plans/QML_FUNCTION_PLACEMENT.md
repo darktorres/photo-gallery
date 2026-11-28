@@ -1,5 +1,7 @@
 # QML function placement
 
+> Record: content as of commit `d4908be4`, 2026-11-23.
+
 Every `function` declaration under `crates/desktop/qml/` at commit `ec85b503`: 118 in total. Each is read in its body and given one verdict:
 
 - **R (move to Rust):** the function decides something the app state depends on, such as which list is shown, what a command does, or what the start order is. It moves into the controller (`pg-client`) or a Rust facade, and QML only forwards the call.

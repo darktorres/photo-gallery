@@ -1,5 +1,7 @@
 # Mining of Massive Datasets: §3.4 and §3.7.2–3.7.3
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Jure Leskovec, Anand Rajaraman, Jeffrey D. Ullman. Third edition, free from <https://www.mmds.org/>.
 
 Excerpts taken on 2026-11-13 from the PDF `Mining of Massive Datasets.pdf` (603 pages), which is not kept: §3.4 Locality-Sensitive Hashing for Documents (3.4.1–3.4.3, without the exercises) and §3.7.2–3.7.3 (random hyperplanes for the cosine distance, sketches). The text is the PDF's text layer as is, joined into paragraphs. Figures, table bodies and display equations are left out, except where marked *transcribed*: those were copied by hand from the rendered page. Exponents are written with `^` (s^r), and `*[p. N]*` marks the PDF page.

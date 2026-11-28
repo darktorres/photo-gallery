@@ -1,5 +1,7 @@
 # Speed-up Your Dataloaders by Image Processing on GPUs! (using NVIDIA DALI in Pytorch)
 
+> Record: content as of commit `e2bc8948`, 2026-11-13.
+
 Blog post on "NLP <3 CV" (practical.codes), published November 10, 2020; no author named on the page. Read from the
 Wayback Machine capture of 2 Dec 2023:
 <https://web.archive.org/web/20231202115739/https://practical.codes/posts/nvidia_dali.html>.

@@ -1,5 +1,7 @@
 # Merge split images into one file, with stacking
 
+> Record: content as of commit `d4908be4`, 2026-11-23.
+
 Status: **design, not built.** The decisions below are made. The few choices left to the user are in §12.
 Earlier drafts (with the full measurement log) are not in the repo.
 

@@ -99,6 +99,12 @@ pub enum RefusedReason {
         /// The file system's name.
         file_system: String,
     },
+    /// The file system (Linux) is not on the allow list of local file systems: its name, or its type number when the
+    /// scanner has no name for it (RV-0870).
+    UnlistedFileSystem {
+        /// The file system's name, or `type 0x…` for its type number.
+        file_system: String,
+    },
     /// The folder's volume is on a disk whose backing can't be seen (Windows): a virtual or file-backed disk (VHD, VHDX),
     /// Storage Spaces, a RAID controller, iSCSI, or an unknown bus. Only NTFS on plain physical disks is supported.
     OpaqueDisk,
@@ -155,6 +161,7 @@ impl RefusedReason {
             RefusedReason::RealNotLocal => "real-not-local",
             RefusedReason::RealOnOtherVolume => "real-on-other-volume",
             RefusedReason::NotNtfs { .. } => "not-ntfs",
+            RefusedReason::UnlistedFileSystem { .. } => "unlisted-file-system",
             RefusedReason::OpaqueDisk => "opaque-disk",
             RefusedReason::Nfs => "nfs",
             RefusedReason::Smb => "smb",
@@ -171,7 +178,9 @@ impl core::fmt::Display for RefusedReason {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             RefusedReason::Unreadable { error, .. } => write!(f, "{} ({error})", self.key()),
-            RefusedReason::NotNtfs { file_system } | RefusedReason::Pseudo { file_system } => {
+            RefusedReason::NotNtfs { file_system }
+            | RefusedReason::Pseudo { file_system }
+            | RefusedReason::UnlistedFileSystem { file_system } => {
                 write!(f, "{} ({file_system})", self.key())
             }
             _ => f.write_str(self.key()),

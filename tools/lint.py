@@ -18,7 +18,7 @@ from pgtools import fail, lint_tool, load_env_file, run
 # Each step is a command; `ruff` and `markdownlint` are resolved to the tool they name (see `resolved`).
 STEPS = [
     ["cargo", "fmt", "--all", "--check"],
-    ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--timings", "--", "-D", "warnings"],
+    ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
     # The features the workspace step does not turn on (tools/check_feature_coverage.py checks that every feature has one).
     ["cargo", "clippy", "-p", "pg-gallery", "--features", "dhat-heap", "--all-targets", "--locked", "--", "-D", "warnings"],
     ["cargo", "clippy", "-p", "pg-model", "--features", "specta", "--all-targets", "--locked", "--", "-D", "warnings"],
@@ -36,7 +36,7 @@ STEPS = [
     # fails here, not at the next install.
     ["uv", "lock", "--check"],
     ["npm", "ci", "--dry-run", "--prefix", "tools/lint", "--no-audit", "--no-fund"],
-    ["cargo", "doc", "--workspace", "--no-deps", "--document-private-items", "--locked", "--timings"],
+    ["cargo", "doc", "--workspace", "--no-deps", "--document-private-items", "--locked"],
     ["cargo", "machete", "crates"],
     ["ruff", "format", "--check", "."],
     ["ruff", "check", "."],
@@ -77,6 +77,8 @@ def main() -> None:
     run([sys.executable, str(Path(__file__).resolve().parent / "check_feature_coverage.py")])
     # The FFmpeg pin: a month-end build BtbN has not dropped, at the commit the static build uses (tools/check_ffmpeg_pin.py).
     run([sys.executable, str(Path(__file__).resolve().parent / "check_ffmpeg_pin.py")])
+    # The live docs cite no line numbers and name only paths that exist (tools/check_doc_refs.py).
+    run([sys.executable, str(Path(__file__).resolve().parent / "check_doc_refs.py")])
     print("lint: every step passed")
 
 

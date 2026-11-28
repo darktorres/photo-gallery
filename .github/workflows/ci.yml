@@ -159,10 +159,13 @@ jobs:
           # change starts a new entry, which is built once and saved.
           key: ${{ hashFiles('**/build.rs') }}
 
-      # Diagnostic (temporary): what the restored target/ holds before any build runs. Dev-dependencies (proptest, image,
-      # bindgen) and cxx-qt-lib's build output are compiled again by the Tests step on every run, so this shows whether
-      # their rlibs and build-script outputs came back from the cache. If they are absent, the saved cache lacks them.
-      - name: Restored target (diagnostic)
+      # Diagnostic, open question (RV-0019): what the restored target/ holds before any build runs. Dev-dependencies
+      # (proptest, image, bindgen) and cxx-qt-lib's build output are compiled again by the Tests step on every run, so this
+      # shows whether their rlibs and build-script outputs came back from the cache. The last run read (46033174556,
+      # 2026-11-27) reported cache-hit: true with no files under target/debug, so the restore does not put them back and
+      # the cause is not known yet. End condition: remove this step once a run shows non-zero counts here and the Tests step
+      # no longer compiles the dev-dependencies. Until then the step stays.
+      - name: Restored target (diagnostic, open)
         shell: pwsh
         run: |
           "cache-hit: ${{ steps.cache.outputs.cache-hit }}"
@@ -234,16 +237,6 @@ jobs:
           path: |
             target/shots/report.txt
             target/shots/diff/
-          if-no-files-found: ignore
-
-      # Diagnostic (temporary): one timeline per cargo --timings run (lint's clippy and doc, the tests, the shots' build),
-      # so this comes last. cargo writes each run to its own cargo-timing-<time>.html.
-      - name: Cargo timings report (diagnostic)
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cargo-timings
-          path: target/cargo-timings/
           if-no-files-found: ignore
 
   linux:

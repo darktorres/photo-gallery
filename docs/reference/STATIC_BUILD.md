@@ -306,7 +306,7 @@ Each of these was hit while building, and the recipes now handle it.
    and an image opens with no JPEG error.
 2. **The Qt recipe's build, install and install checks are not run.** See the Qt section. The first run of them will show
    whether the plugin-folder and qmake checks match the pilot's install.
-3. **The PowerShell originals** (`tools/build-static-ffmpeg.ps1`, `tools/build-jpeg-turbo.ps1`) were removed in the
+3. **The PowerShell originals** (`60644284:tools/build-static-ffmpeg.ps1`, `60644284:tools/build-jpeg-turbo.ps1`) were removed in the
    consistency program's Phase 0, once the Python ports had run on Windows (`tools/README.md`).
 4. **Codec lists are unverified.** The demuxer, decoder and parser lists are the pilot's guess. Check them against what
    pg-video needs.

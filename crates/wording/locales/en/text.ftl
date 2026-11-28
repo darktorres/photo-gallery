@@ -110,6 +110,7 @@ msg-refused-reason = { $code ->
     [real-not-local] its real location is not on a local drive
     [real-on-other-volume] its real location is on another volume
     [not-ntfs] its file system is { $file_system }, not NTFS
+    [unlisted-file-system] its file system is { $file_system }, which the scanner does not read (it reads local file systems only)
     [opaque-disk] its disk is virtual, part of Storage Spaces or a RAID, an iSCSI disk, or on a bus that can't be told: only plain physical disks are supported
     [nfs] it is on an NFS mount
     [smb] it is on an SMB or CIFS share
@@ -288,6 +289,8 @@ msg-notice-prefs-unreadable-body = { $path } didn't parse ({ $error }), so the d
     [none] It couldn't be kept aside: { $keep_error }
    *[other] It was kept as { $kept }.
 }
+msg-notice-prefs-not-read-title = The preferences couldn't be read
+msg-notice-prefs-not-read-body = { $path } couldn't be read ({ $error }), so the defaults are in use, write-back is off, and nothing is saved until the next start reads it. The file was not changed.
 msg-notice-prefs-not-saved-title = The preferences couldn't be saved
 msg-notice-prefs-not-saved-body = { $path }: { $error }. The change holds until the app closes.
 msg-notice-cache-totals-fixed-title = The thumbnail cache's totals were fixed

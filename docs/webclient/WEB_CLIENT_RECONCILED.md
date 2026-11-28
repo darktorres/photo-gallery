@@ -319,7 +319,7 @@ Resolved in 1.2:
 
 ### 1.5 Thumbnails
 
-URL: `GET /api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height}` (RV-0532). `{content}` is the stored file's BLAKE3, truncated. THUMB_OUTPUT_VERSION is the render constant (`pg_model::versions::THUMBS_VERSION` today). Pending turns are not in the key (the client applies them in CSS). height must be in S, the server's served-height set (geometric, 96 to 1024 at about 1.25, P); outside S or 16..2048 is 400 bad-request. Unknown query parameters are ignored.
+URL: `GET /api/images/{catalog_id}/thumb/{THUMB_OUTPUT_VERSION}/{file_id}@{content}.{turns}/{height}` (RV-0532). `{content}` is the stored file's BLAKE3, truncated. THUMB_OUTPUT_VERSION is the pixel version (`pg_model::versions::THUMB_OUTPUT_VERSION`; `THUMBS_VERSION` is the pass's retry mark, a different constant). Pending turns are not in the key (the client applies them in CSS). height must be in S, the server's served-height set (geometric, 96 to 1024 at about 1.25, P); outside S or 16..2048 is 400 bad-request. Unknown query parameters are ignored.
 
 Responses (after gate steps 1, 2, 4, 6, 7; the request never reads an original, never waits and never queues):
 

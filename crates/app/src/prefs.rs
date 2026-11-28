@@ -178,21 +178,33 @@ pub struct PrefStore {
 }
 
 impl PrefStore {
-    /// Read the preferences at `path`: the defaults where the file is missing or doesn't parse (a notice says why, and where
-    /// the unreadable file was kept).
+    /// Read the preferences at `path`: the defaults where the file is missing. A file that doesn't parse gets the defaults
+    /// and is kept aside (a notice says where). A file that can't be read gets the defaults and is left in place: a notice
+    /// says so, write-back is off until the next start reads it, and every save is refused (RV-0746).
     pub(crate) fn open(path: PathBuf, inbox: Arc<dyn NoticeSink>) -> PrefStore {
-        let (store, unreadable) = JsonStore::open(path.clone());
+        let (store, unreadable): (JsonStore<Prefs>, _) = JsonStore::open(path.clone());
         if let Some(u) = unreadable {
-            let (kept, keep_error) = match u.kept {
-                Ok(kept) => (Some(kept.display().to_string()), None),
-                Err(e) => (None, Some(tidy(&e, ERROR_CAP))),
-            };
-            inbox.post(Notice::PrefsUnreadable {
-                path: path.display().to_string(),
-                error: tidy(&u.error, ERROR_CAP),
-                kept,
-                keep_error,
-            });
+            match u.kept {
+                Some(kept) => {
+                    let (kept, keep_error) = match kept {
+                        Ok(kept) => (Some(kept.display().to_string()), None),
+                        Err(e) => (None, Some(tidy(&e, ERROR_CAP))),
+                    };
+                    inbox.post(Notice::PrefsUnreadable {
+                        path: path.display().to_string(),
+                        error: tidy(&u.error, ERROR_CAP),
+                        kept,
+                        keep_error,
+                    });
+                }
+                None => inbox
+                    .post(Notice::PrefsNotRead { path: path.display().to_string(), error: tidy(&u.error, ERROR_CAP) }),
+            }
+        }
+        if store.is_unread() {
+            // The user's choice is in the file, which is unknown, so write-back (on by default) is off in memory. The
+            // change is not saved: its save is dropped, and nothing writes it.
+            drop(store.change(|prefs| prefs.write_back = false));
         }
         PrefStore { store, path, inbox }
     }

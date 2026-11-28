@@ -438,6 +438,8 @@ mod tests {
         ("analysis_pairing_added", "writers::the_pairing_epoch_moves_with_what_the_pairs_are_made_from"),
         ("analysis_pairing_removed", "writers::the_pairing_epoch_moves_with_what_the_pairs_are_made_from"),
         ("analysis_pairing_changed", "writers::the_pairing_epoch_moves_with_what_the_pairs_are_made_from"),
+        ("files_listing_changed", "schema::each_listed_column_stamps_its_file"),
+        ("analysis_listing_changed", "schema::each_listed_column_stamps_its_file"),
     ];
 
     /// The schema's triggers are exactly the ones [`TRIGGER_TESTS`] names: a trigger added without a row there fails here.
@@ -724,6 +726,37 @@ mod tests {
         c.write_done(&job, crate::queue::WriteEffect::Nothing).unwrap();
         let (changed, _) = changed_since(&c, now);
         assert_eq!(changed, [FileId::new(3)], "a queued write's delete");
+    }
+
+    /// The listing's columns (a file's name, extension, creation time, kind and folder, and an analysis's orientation, taken
+    /// time, frame count and duration) move their file in the change feed when an update changes them, and an update that
+    /// writes the same value moves nothing (RV-0529).
+    #[test]
+    fn each_listed_column_stamps_its_file() {
+        let c = library(PathRules::Windows);
+        let (_, mut now) = changed_since(&c, 0);
+        let steps = [
+            ("a rename", "UPDATE files SET name = x'6E65772E6A7067' WHERE id = 1"),
+            ("an extension", "UPDATE files SET ext = ext + 1 WHERE id = 1"),
+            ("a creation time", "UPDATE files SET created = 7 WHERE id = 1"),
+            ("a kind", "UPDATE files SET kind = 1 - kind WHERE id = 1"),
+            (
+                "a move to another folder",
+                "UPDATE files SET folder_id = 3, mid = (SELECT mid FROM folders WHERE id = 3) WHERE id = 1",
+            ),
+            ("an analysis's orientation", "UPDATE analysis SET orientation = 6 WHERE file_id = 1"),
+            ("an analysis's taken time", "UPDATE analysis SET taken = 1700000000 WHERE file_id = 1"),
+            ("an analysis's frame count", "UPDATE analysis SET frames = 3 WHERE file_id = 1"),
+            ("an analysis's duration", "UPDATE analysis SET duration_ms = 500 WHERE file_id = 1"),
+        ];
+        for (what, sql) in steps {
+            c.conn.execute_batch(sql).unwrap();
+            let (changed, next) = changed_since(&c, now);
+            assert_eq!(changed, [FileId::new(1)], "{what} stamps its file");
+            now = next;
+        }
+        c.conn.execute_batch("UPDATE files SET name = x'6E65772E6A7067' WHERE id = 1").unwrap();
+        assert_eq!(changed_since(&c, now), (vec![], now), "a same-value update stamps nothing");
     }
 
     /// Every user-visible change stamps its file (`files.changed`), in the same statement as the change: the file

@@ -409,9 +409,41 @@ const FS_TYPES: &[(i64, FsKind)] = &[
     (0x6265_6570, FsKind::Pseudo("configfs")),
 ];
 
-/// The refused kind of the file system with `f_type`, `None` for every other type (`9p`, WSL's drvfs, is accepted).
+/// The refused kind of the file system with `f_type`, `None` for every other type.
 pub fn fs_kind(f_type: i64) -> Option<FsKind> {
     FS_TYPES.iter().find(|(magic, _)| *magic == f_type).map(|(_, kind)| *kind)
+}
+
+/// The local file systems the Linux scan accepts, by `f_type` and name. The check is an allow list, so a file system not
+/// here is refused by name, and a server or a FUSE file system (whose inode numbers can change per mount, and whose dead
+/// server can hang the walk) is never read by accident (RV-0870). Each has a stable inode number for a file on the volume.
+/// `ntfs3` (the kernel's NTFS driver) is the only NTFS accepted; `fuseblk` (ntfs-3g) is refused, because telling its
+/// device is NTFS needs a raw read this check does not make.
+const LOCAL_FS_TYPES: &[(i64, &str)] = &[
+    (0xEF53, "ext2/3/4"),
+    (0x9123_683E, "btrfs"),
+    (0x5846_5342, "XFS"),
+    (0xF2F5_2010, "F2FS"),
+    (0xCA45_1A4E, "bcachefs"),
+    (0x2FC1_2FC1, "ZFS"),
+    (0x5346_544E, "NTFS"),
+    (0x0102_1994, "tmpfs"),
+    (0x794C_7630, "overlayfs"),
+    (0x0102_1997, "9p"),
+];
+
+/// Whether the file system with `f_type` is on the allow list (`LOCAL_FS_TYPES`).
+pub fn is_local_fs(f_type: i64) -> bool {
+    LOCAL_FS_TYPES.iter().any(|(magic, _)| *magic == f_type)
+}
+
+/// The name of the file system with `f_type` for a message: its kind's name when the deny list has it, else its type
+/// number (a file system the allow list does not name has no name here).
+pub fn fs_name(f_type: i64) -> String {
+    match fs_kind(f_type) {
+        Some(kind) => kind.name().to_string(),
+        None => format!("type 0x{f_type:X}"),
+    }
 }
 
 /// The `f_type` of the file system holding `path` (`statfs`), the fact the Linux checks read ([`RootCheck::FsType`]).
@@ -996,6 +1028,17 @@ mod caution_tests {
         assert_eq!(fs_kind(0xEF53), None, "ext4 is accepted");
         assert_eq!(fs_kind(0x9FA0).map(FsKind::name), Some("proc"));
         assert_eq!(FsKind::ExFat.name(), "exFAT");
+    }
+
+    #[test]
+    fn the_allowed_local_types_are_distinct_and_not_refused() {
+        let magics: std::collections::BTreeSet<i64> = LOCAL_FS_TYPES.iter().map(|(magic, _)| *magic).collect();
+        assert_eq!(magics.len(), LOCAL_FS_TYPES.len());
+        for (magic, name) in LOCAL_FS_TYPES {
+            assert_eq!(fs_kind(*magic), None, "{name} is on the allow list, not the deny list");
+            assert!(is_local_fs(*magic));
+        }
+        assert!(!is_local_fs(0x6573_5546), "fuseblk (ntfs-3g) is not on the allow list");
     }
 
     // The table is keyed by its numbers: two rows with one number would make the first one win without a sign.

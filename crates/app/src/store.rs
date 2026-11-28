@@ -9,14 +9,17 @@ use pg_platform::file::beside;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// A file that didn't read. It was moved aside to `kept` (or couldn't be, with the reason as the `Err`), and the defaults
-/// are in use. The file is kept, not overwritten by the next save: its content can be copied back by hand.
+/// A file that didn't read, and the defaults are in use. A file that didn't parse was moved aside to `kept` (or couldn't
+/// be, with the reason as the `Err`): its content can be copied back by hand. A file that couldn't be read at all
+/// (locked, permission, I/O) is left where it is, with `kept` `None`, and the store refuses every save until the next start
+/// reads it (RV-0746): the user's choice in it is unknown, so no save may overwrite it.
 #[derive(Clone, Debug)]
 pub struct Unreadable {
     /// The error, as text.
     pub error: String,
-    /// Where the file was kept, or why it couldn't be.
-    pub kept: Result<PathBuf, String>,
+    /// Where a file that didn't parse was kept, or why it couldn't be; `None` when the file was not read and is left in
+    /// place.
+    pub kept: Option<Result<PathBuf, String>>,
 }
 
 /// The value a JSON file holds, with its path and the write order of its saves. See the module comment.
@@ -25,6 +28,8 @@ pub struct JsonStore<T> {
     current: Mutex<Current<T>>,
     /// The file's write order, shared by its saves (`Save::write`).
     order: Arc<Mutex<WriteOrder>>,
+    /// The file exists but couldn't be read: its saves are refused, so it is never overwritten (RV-0746).
+    unread: bool,
 }
 
 /// The value, and how many changes it has had since the file was read.
@@ -50,23 +55,30 @@ pub struct Save<T> {
     value: T,
     changes: u64,
     order: Arc<Mutex<WriteOrder>>,
+    unread: bool,
 }
 
 impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
-    /// Read the file. A missing file gives the defaults. One that can't be read or parsed is quarantined (moved to
-    /// `<name>.bad`, or the next free `<name>.bad.N`) and the defaults are used; the returned [`Unreadable`] says so.
+    /// Read the file. A missing file gives the defaults. A file that doesn't parse is quarantined (moved to `<name>.bad`,
+    /// or the next free `<name>.bad.N`) and the defaults are used. A file that can't be read is left in place, the defaults
+    /// are used, and the store is unread: its saves are refused (`is_unread`). The returned [`Unreadable`] says which.
     pub fn open(path: PathBuf) -> (JsonStore<T>, Option<Unreadable>) {
-        let (value, unreadable) = match std::fs::read(&path) {
+        let (value, unreadable, unread) = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
-                Ok(value) => (value, None),
-                Err(e) => (T::default(), Some(quarantine(&path, e.to_string()))),
+                Ok(value) => (value, None, false),
+                Err(e) => (T::default(), Some(quarantine(&path, e.to_string())), false),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (T::default(), None),
-            Err(e) => (T::default(), Some(quarantine(&path, e.to_string()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (T::default(), None, false),
+            Err(e) => (T::default(), Some(Unreadable { error: e.to_string(), kept: None }), true),
         };
         let current = Current { value, changes: 0 };
         let order = Arc::new(Mutex::new(WriteOrder::default()));
-        (JsonStore { path, current: Mutex::new(current), order }, unreadable)
+        (JsonStore { path, current: Mutex::new(current), order, unread }, unreadable)
+    }
+
+    /// Whether the file exists but couldn't be read: its saves are refused, so it is not overwritten.
+    pub fn is_unread(&self) -> bool {
+        self.unread
     }
 
     /// A copy of the value as it is now.
@@ -89,7 +101,7 @@ impl<T: Serialize + DeserializeOwned + Default> JsonStore<T> {
             current.changes += 1;
             (current.value.clone(), current.changes)
         };
-        Save { path: self.path.clone(), value, changes, order: self.order.clone() }
+        Save { path: self.path.clone(), value, changes, order: self.order.clone(), unread: self.unread }
     }
 
     /// Change the value and write the file. The change is kept in memory even when the write fails; the error says why
@@ -107,6 +119,11 @@ impl<T: Serialize> Save<T> {
     /// atomically (`write_atomically`). An overtaken save is not written: it is `Ok` when the later save went through,
     /// and an error when it did not, since the file then holds neither change.
     pub fn write(self) -> io::Result<()> {
+        if self.unread {
+            return Err(io::Error::other(
+                "the file exists but couldn't be read, so it is not overwritten until it can be",
+            ));
+        }
         let mut order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
         if self.changes < order.attempted {
             return if order.written >= order.attempted {
@@ -127,7 +144,7 @@ impl<T: Serialize> Save<T> {
 /// free `<name>.bad.N` when an earlier one is kept there (a rename never replaces it, `pg_platform::file::move_aside`).
 fn quarantine(path: &Path, error: String) -> Unreadable {
     let kept = pg_platform::file::move_aside(path, &[""], ".bad").map_err(|e| e.to_string());
-    Unreadable { error, kept }
+    Unreadable { error, kept: Some(kept) }
 }
 
 /// Write to `<name>.tmp` beside the file, flush it to disk, then rename it over the file: a crash leaves the old file or
@@ -223,7 +240,7 @@ mod tests {
         let (store, unreadable) = JsonStore::<Sample>::open(path.clone());
         let unreadable = unreadable.expect("the file didn't parse");
         let bad = dir.join("sample.json.bad");
-        assert_eq!(unreadable.kept.as_ref().ok(), Some(&bad));
+        assert_eq!(unreadable.kept.as_ref().and_then(|k| k.as_ref().ok()), Some(&bad));
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ not json", "the content is kept");
         assert!(!path.exists(), "the corrupt file was moved, not copied");
         assert_eq!(store.get(), Sample::default());
@@ -237,10 +254,28 @@ mod tests {
         for (content, kept) in [("{ first", "sample.json.bad"), ("{ second", "sample.json.bad.1")] {
             std::fs::write(&path, content).unwrap();
             let (_, unreadable) = JsonStore::<Sample>::open(path.clone());
-            assert_eq!(unreadable.unwrap().kept.ok(), Some(dir.join(kept)));
+            assert_eq!(unreadable.unwrap().kept.and_then(Result::ok), Some(dir.join(kept)));
         }
         assert_eq!(std::fs::read_to_string(dir.join("sample.json.bad")).unwrap(), "{ first", "the first is kept");
         assert_eq!(std::fs::read_to_string(dir.join("sample.json.bad.1")).unwrap(), "{ second");
+    }
+
+    /// A file that exists but can't be read (here a directory where the file should be) is left in place, not moved,
+    /// and its store refuses every save, so nothing overwrites it (RV-0746).
+    #[test]
+    fn an_unreadable_file_is_left_in_place_and_never_overwritten() {
+        let dir = scratch("unread");
+        let path = dir.join("sample.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let (store, unreadable) = JsonStore::<Sample>::open(path.clone());
+        let unreadable = unreadable.expect("the file couldn't be read");
+        assert!(unreadable.kept.is_none(), "the file is not moved aside");
+        assert!(store.is_unread());
+        assert_eq!(store.get(), Sample::default());
+        assert!(path.is_dir(), "the unreadable file is still where it was");
+        assert!(store.update(|s| s.count = 9).is_err(), "a save is refused");
+        assert!(path.is_dir(), "and nothing was written over it");
     }
 
     #[test]

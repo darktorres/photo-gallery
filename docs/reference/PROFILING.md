@@ -53,7 +53,7 @@ target/dhat/gallery.exe import --workers 1        # writes dhat-heap.json in the
 - **Checked** on `gallery import` of 305 small JPEGs (`D:\PhotoGallery\borders_sample\_preview`, 5.3 MB), 1.3 s:
   425.6 MB in 167,454 blocks, 33.2 MB at the peak, 1 kB at exit. Trimmed and untrimmed give the same totals.
   Untrimmed, the stacks are up to 55 frames deep and reach the thread's start. The largest site was `pdq::dct16`'s
-  zeroed buffer (105.7 MB in 305 blocks, at `pdq.rs:117` at the time); `crates/analysis/src/pdq.rs` now keeps the
+  zeroed buffer (105.7 MB in 305 blocks, in `dihedral` at the time); `crates/analysis/src/pdq.rs` now keeps the
   hasher's buffers between images.
 
 ## Tool: Pin call graph
@@ -281,7 +281,7 @@ the record. Under dhat and offscreen the stage times were not comparable to the 
 | Peak      |  17.2 MB in 2,125 blocks |        11.4 MB in 131 |   11.4 MB in 131 |  11.5 MB in 118 |
 | At exit   |      1.9 KB in 26 blocks |          2.1 KB in 26 |     2.1 KB in 26 |    1.2 KB in 15 |
 
-- **The list** is 189,518 entries of 56 bytes (`crates/model/src/grid.rs:16`), 10.6 MB. Before the fixes its `Vec` was
+- **The list** is 189,518 entries of 56 bytes (`struct Entry` in `crates/model/src/grid.rs`), 10.6 MB. Before the fixes its `Vec` was
   built without a size hint, so it doubled to 262,144 slots (14.7 MB, 4.1 MB unused) and was the peak. After the third
   fixes it is one block, sized to its exact count.
 - **The rest** after the third fixes: the rows (537 KB), the placeholders' RGBA (101 blocks, 290 KB, handed to Qt
@@ -460,7 +460,7 @@ The ThumbHash row includes its own resize, which is also in the resize row.
 | ↳ Lanczos weights (`precompute_coefficients`, mostly `sin`) |        3.2 M |  6.4% |
 | JPEG encode (`tj3Compress8`, q85 4:2:0)                     |        2.4 M |  4.8% |
 
-**The decode is at full scale.** `DECODE_MARGIN = 4` (now `crates/render/src/display.rs:24`) asks for ≥ 1024 px high,
+**The decode is at full scale.** `DECODE_MARGIN = 4` (now `DECODE_MARGIN` in `crates/render/src/display.rs`) asks for ≥ 1024 px high,
 and the image is 1017 high, so no DCT scaling is applied. That costs 28.5 M here against `analyze`'s 21.2 M. The margin
 is a quality decision (`THUMBNAILS.md`, "Thumbnails"): Lanczos3 from at least 4× the target per side is the thumbnail path, and
 this measures its price for images just under 4× the thumbnail height.

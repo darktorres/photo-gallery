@@ -87,7 +87,7 @@ tests (`just test-eval`).
 
 Removed, each after its Python port ran on Windows: `doctor.ps1` (`doctor.py`), `qmltest.ps1` (`qmltest.py`),
 `build-jpeg-turbo.ps1` (`build_jpeg_turbo.py`), `build-static-ffmpeg.ps1` (`build_static_ffmpeg.py`), and
-`eval/jpeg-decoders/win-build.cmd` and `win-env.cmd` (`win_build.py`, `win_env.py`). `compare-shots.ps1` was removed
+`60644284:eval/jpeg-decoders/win-build.cmd` and `win-env.cmd` (`win_build.py`, `win_env.py`). `compare-shots.ps1` was removed
 already: it had gone before this work, and `compare_shots.py` replaced it.
 
 Also removed: `profiling/callgraph/profile.ps1`, after `profile.py` ran against the debug app with a scratch catalog on

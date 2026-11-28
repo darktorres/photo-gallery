@@ -12,12 +12,12 @@ These facts were checked against the tree at HEAD `898b709` on 2026-11-12, excep
 - **Desktop tests.** The desktop sets `doctest = false` only, with no `test = false`. Its tests run in `just test` (`Justfile`).
 - **QML.** `crates/desktop/qml/Main.qml` is 898 lines. Its two `Timer`s are presentation only (the lane-row refresh at line 397 and the feature popup's close at line 727); the deadlines are not in QML. The policy is in Rust: `pg_client::controller` has `deadlines`, `input`, `listing`, `panels`, `replay`, `size` and `start` (`crates/client/src/controller/`). `Shell` is `crates/desktop/src/shell.rs`, a QObject created by id in `Main.qml`.
 - **The bridge.** Filter and facet queries are not JSON across the bridge. The bridge uses typed invokables (`Shell::save_view(name)`, `apply_view(name) -> bool`, `delete_view`). JSON is parsed only from the command line, in Rust.
-- **`#[qenum]`.** Three enums use it: `FacetChoices`, `Filters` and `GalleryModel`, the last holding `MediaKind` (`crates/desktop/src/bridges/gallery_bridge.rs:30`, `facet_choices_bridge.rs:24`, `filters_bridge.rs:15`).
+- **`#[qenum]`.** Three enums use it: `FacetChoices`, `Filters` and `GalleryModel`, the last holding `MediaKind` (`#[qenum(GalleryModel)]` in `crates/desktop/src/bridges/gallery_bridge.rs`, and `facet_choices_bridge.rs` and `filters_bridge.rs` in the same folder).
 - **Lossy names.** Fixed. Names are `pg_model::name::Name` (exact bytes; WTF-8 on Windows, raw bytes on Unix). The scanner keeps a lone surrogate (`a_listed_name_is_kept_exactly`, `crates/scan/src/lib.rs`). The catalog stores folder paths and file names as BLOBs (`crates/catalog/src/schema.rs`), and `meta.path_rules` is checked on open.
 - **The CLI and native paths.** The import, thumbnail, border and crop readers and the lister take `pg_platform::native::NativePath`, not `Vec<u16>`.
 - **Reference keys.** `crates/model/tests/reference_keys.tsv` is committed (1934 rows, after its header line; the exact-duplicate rows were removed, RV-0285). Whether its rows were reviewed is not recorded.
-- **Screenshots.** `just shots` runs `tools/compare_shots.py` over `tools/shots/` with recorded references. The file `tools/compare-shots.ps1` in the old file does not exist.
-- **WSL.** Retired (commit `62b4540`). There is no `just wsl-check` recipe, and `tools/wsl-check.sh` and `tools/profiling/wsl-bench.sh` are gone. Linux checks run in the `pg-dev` container (`just check-linux`) and in CI's `linux` job. Ledger rows S-01.3 and S-17.8 describe WSL and are historical.
+- **Screenshots.** `just shots` runs `tools/compare_shots.py` over `tools/shots/` with recorded references. The file `c3f0e6c5:tools/compare-shots.ps1` (before that commit) does not exist.
+- **WSL.** Retired (commit `62b4540`). There is no `just wsl-check` recipe, and `62b4540a:tools/wsl-check.sh` and `62b4540a:tools/profiling/wsl-bench.sh` are gone. Linux checks run in the `pg-dev` container (`just check-linux`) and in CI's `linux` job. Ledger rows S-01.3 and S-17.8 describe WSL and are historical.
 - **Fuzzing.** `fuzz/` is outside the workspace and has seven targets (containers, metadata, edit, model keys and query JSON, codec transform).
 
 ## 2. The design as built
@@ -43,7 +43,7 @@ The decisions from the old file, each with its status.
 - The controller's tests are split between `crates/client/tests/controller.rs` and the `crates/client/tests/controller/` folder (one file per sub-machine), not one file.
 - `Place` was the name in the session and views code until S-12.9 and is `Listing` now.
 - The session's last file is its own `session` key in the desktop's settings, not a field of `Place`.
-- `pg_catalog::query` does not exist. `from_json` and `to_json` are in `pg-query` (`crates/query/src/lib.rs:348,354`).
+- `pg_catalog::query` does not exist. `from_json` and `to_json` are in `pg-query` (`to_json` and `from_json` in `crates/query/src/lib.rs`).
 - The web client's verdict is not recorded in this file. See `WEB_CLIENT.md`.
 
 ## 4. Reuse (verified names)
@@ -62,7 +62,7 @@ The decisions from the old file, each with its status.
 - `catalog::rebuild`: `crates/catalog/src/rebuild.rs` (`pub(crate)`; there is no CLI command).
 - `tools/profiling/synthetic_library.py`, the screenshot harness in `tools/shots/`, `tools/perf_check.py`, `tools/lint_qml.py`, `tools/qmltest.py`.
 
-Not in the code, so not reusable: `command_line::value`, `Tree::row_of_path`, `tools/wsl-check.sh`, `tools/profiling/wsl-bench.sh`, and the key-check pattern cited at `catalog/src/lib.rs:1637-1643` (that file is 72 lines, so the cite is past its end).
+Not in the code, so not reusable: `command_line::value`, `Tree::row_of_path`, `62b4540a:tools/wsl-check.sh`, `62b4540a:tools/profiling/wsl-bench.sh`, and the key-check pattern once cited in `crates/catalog/src/lib.rs` (that file is 72 lines, so the old cite was past its end).
 
 ## 5. Verification
 

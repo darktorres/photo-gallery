@@ -180,7 +180,7 @@ These are the rules the crate layout is kept to. `tools/boundaries.py` and `just
 
 ### Review rules
 
-These two rules came out of the fourth modularity review (its full text is in git at `e428ab2`, `docs/temp/MODULARITY_REVIEW_4.md`).
+These two rules came out of the fourth modularity review (its full text is in git at `e428ab2`, as `e428ab2:docs/temp/MODULARITY_REVIEW_4.md`).
 
 - **R-1: an outcome a front end words is pg-model data.** `pg-client` depends on `pg-model` alone and cannot name a lower crate's type. So every outcome that is put into words is a plain data type in `pg-model`, built by the crate that has the outcome. `pg_client::text` words it, and both front ends render it.
 - **R-2: a stored path reaches the file system only through `disk_path`.** A catalog path (`RulePath`) becomes a plain `PathBuf` only through `pg_platform::names::disk_path(&PathRules, &RulePath)`, the verbatim form (on Windows, a plain path drops a trailing dot or space from a folder's name). `names::path_buf` is private to `pg-platform`. A shown path is `PathRules::display`, or `names::shown` for a path the system gave.
@@ -408,7 +408,7 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
     changes (a new mtime or rotation makes the entry stale), the cache is started over, or the entry is evicted. A
     shown entry is touched hourly, so it stays. Damage SQLite finds in the entries' pages is found only by the day's
     check, which runs at an open (up to a day late), and then the file is moved aside.
-- **Borders** (`crates/analysis/src/borders.rs`, a port of the Python prototype `tools/borders.py`, which is not in this repo; BORDERS.md
+- **Borders** (`crates/analysis/src/borders.rs`, a port of a Python prototype that is not in this repo; BORDERS.md
   "Border cleaning"): solid borders (black, white or any colour, JPEG noise included) and blurred padding bars, on
   the stored pixels at full size.
   A pass of its own after the import (`pg-driver run --passes borders`, or the background job after the thumbnails, the hashes and the

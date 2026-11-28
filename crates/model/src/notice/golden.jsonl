@@ -8,6 +8,7 @@
 {"kind":"catalog-rebuilt","kept":"D:\\Gallery\\catalog.sqlite.bad","why":"table files: column added","carried":{"carried":"rows","files":1200,"folders":2}}
 {"kind":"catalog-not-closed","error":"access is denied"}
 {"kind":"prefs-unreadable","path":"D:\\Gallery\\gallery.json","error":"expected value at line 1","kept":"D:\\Gallery\\gallery.json.bad","keep_error":null}
+{"kind":"prefs-not-read","path":"D:\\Gallery\\gallery.json","error":"access is denied"}
 {"kind":"prefs-not-saved","path":"D:\\Gallery\\gallery.json","error":"access is denied"}
 {"kind":"cache-totals-fixed","kept_bytes":10,"kept_count":1,"bytes":20,"count":2}
 {"kind":"cache-touches-not-written","error":"access is denied"}

@@ -12,9 +12,27 @@ use pg_model::query::{
     BorderFacet, Choice, DateFacet, DayEnd, End, ImportStatus, ListFacet, RangeFacet, RatingFilter, Shape,
 };
 
-/// A number as typed, with a comma or a point before the decimals; `None` when it doesn't parse or isn't finite.
+/// A number as typed, with a comma or a point before the decimals; `None` when it doesn't parse, isn't finite, or reads
+/// as thousands grouping (`is_thousands_grouped`).
 pub fn parse_number(text: &str) -> Option<f64> {
+    if is_thousands_grouped(text) {
+        return None;
+    }
     text.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Whether text reads as thousands grouping, "1,234" or "1,234,567": a comma followed by exactly three digits after a
+/// non-zero integer part. The app prints thousands with commas and also accepts a decimal comma, so either reading can be
+/// off by 1000, and such text is refused rather than guessed (RV-0779). "1,5" and "0,125" stay decimals.
+pub fn is_thousands_grouped(text: &str) -> bool {
+    let text = text.trim();
+    let Some((integer, rest)) = text.split_once(',') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(integer) || integer.starts_with('0') {
+        return false;
+    }
+    let head = rest.split('.').next().unwrap_or("");
+    head.split(',').all(|group| group.len() == 3 && digits(group))
 }
 
 /// A list facet's value from the key the bar sends (the key `key_of` gives it).
@@ -147,6 +165,17 @@ mod tests {
         assert_eq!(parse_number("inf"), None);
         assert_eq!(parse_number("1 MB"), None);
         assert_eq!(parse_number(""), None);
+    }
+
+    #[test]
+    fn thousands_grouping_is_refused_and_small_decimals_are_not() {
+        assert_eq!(parse_number("1,234"), None);
+        assert_eq!(parse_number("1,234,567"), None);
+        assert_eq!(parse_number("12,345.5"), None);
+        assert_eq!(parse_number("1,5"), Some(1.5));
+        assert_eq!(parse_number("0,125"), Some(0.125));
+        assert_eq!(parse_number("1,2345"), Some(1.2345));
+        assert!(!bound_is_valid(Field::Range(RangeFacet::SizeMb), "1,234"));
     }
 
     #[test]

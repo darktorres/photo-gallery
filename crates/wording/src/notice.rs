@@ -152,6 +152,10 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("kept", isolated_or_none(kept.as_deref(), isolate));
             a.set("keep_error", keep_error.clone().unwrap_or_default());
         }
+        Notice::PrefsNotRead { path, error } => {
+            a.set("path", isolated(path, isolate));
+            a.set("error", error.clone());
+        }
         Notice::PrefsNotSaved { path, error } => {
             a.set("path", isolated(path, isolate));
             a.set("error", error.clone());

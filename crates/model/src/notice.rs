@@ -720,6 +720,14 @@ pub enum Notice {
         /// Why it couldn't be kept aside, if it wasn't.
         keep_error: Option<String>,
     },
+    /// The preferences file exists but couldn't be read (locked, permission, I/O): it is left in place, the defaults are in
+    /// use with write-back off, and every save is refused until the next start reads it.
+    PrefsNotRead {
+        /// The preferences file.
+        path: String,
+        /// Why it couldn't be read.
+        error: String,
+    },
     /// The preferences changed in memory but couldn't be saved; the change holds until the app closes.
     PrefsNotSaved {
         /// The preferences file.
@@ -1432,6 +1440,11 @@ kinds! {
     source: Source::Prefs,
     lifecycle: Keeping::Event,
     root: None;
+    PrefsNotRead {} => "prefs-not-read",
+    level: Level::Warning,
+    source: Source::Prefs,
+    lifecycle: Keeping::Event,
+    root: None;
     PrefsNotSaved {} => "prefs-not-saved",
     level: Level::Warning,
     source: Source::Prefs,
@@ -1879,6 +1892,7 @@ impl Notice {
                 kept: Some(r"D:\Gallery\gallery.json.bad".into()),
                 keep_error: None,
             },
+            Notice::PrefsNotRead { path: r"D:\Gallery\gallery.json".into(), error: "access is denied".into() },
             Notice::PrefsNotSaved { path: r"D:\Gallery\gallery.json".into(), error: error() },
             Notice::CacheTotalsFixed { kept_bytes: 10, kept_count: 1, bytes: 20, count: 2 },
             Notice::CacheTouchesNotWritten { error: error() },
@@ -2008,6 +2022,7 @@ mod tests {
             Notice::CatalogNotClosed { .. } => 8,
             Notice::PrefsUnreadable { .. } => 9,
             Notice::PrefsNotSaved { .. } => 10,
+            Notice::PrefsNotRead { .. } => 65,
             Notice::CacheTotalsFixed { .. } => 11,
             Notice::CacheTouchesNotWritten { .. } => 12,
             Notice::CacheNotStored { .. } => 13,

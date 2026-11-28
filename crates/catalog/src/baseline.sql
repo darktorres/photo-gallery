@@ -507,6 +507,24 @@ BEGIN
     UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
 END;
 
+-- The listing's columns the grid and the query read (RV-0529): a change to one of them moves the file in the change feed
+-- (`files.changed`), with a change that writes the same value stamping nothing.
+CREATE TRIGGER analysis_listing_changed AFTER UPDATE OF orientation, taken, frames, duration_ms ON analysis
+WHEN old.orientation IS NOT new.orientation OR old.taken IS NOT new.taken OR old.frames IS NOT new.frames
+    OR old.duration_ms IS NOT new.duration_ms
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
+END;
+
+CREATE TRIGGER files_listing_changed AFTER UPDATE OF name, folder_id, mid, ext, created, kind ON files
+WHEN old.name IS NOT new.name OR old.folder_id IS NOT new.folder_id OR old.mid IS NOT new.mid
+    OR old.ext IS NOT new.ext OR old.created IS NOT new.created OR old.kind IS NOT new.kind
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+END;
+
 CREATE TRIGGER files_pending_changed AFTER UPDATE OF size, mtime, turns, kind ON files
 WHEN old.size IS NOT new.size OR old.mtime IS NOT new.mtime OR old.turns IS NOT new.turns
     OR old.kind IS NOT new.kind

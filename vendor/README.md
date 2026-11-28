@@ -26,8 +26,11 @@ in `qt_metatypes`, the helper it calls (both in `src/lib.rs`), and in `QtToolQml
   type of the module. That hides the real one: a `QString` property has no `length`, and a `QUrl` can't be assigned.
 - The QML files are copied beside the module's `qmldir`, which lists them by paths relative to itself. qmlcachegen
   finds the module's own components (`FilterBar` in `Main.qml`) through it.
+- The `.qrc` resource file is XML: the alias, path, prefix and language are XML-escaped (`xml_escape` in `src/qrc.rs`),
+  not written with Rust's `escape_default`, so a `&` or `<` in a path or alias no longer makes the file invalid
+  (photo-gallery, RV-0960; the commit `f2884366`, which the root `Cargo.toml` pins).
 
-To update: rebase the fork's commit onto the new release and keep the three changes, or drop them once upstream does
+To update: rebase the fork's commits onto the new release and keep the four changes, or drop them once upstream does
 them; then change the `rev` of `cxx-qt-build` and `qt-build-utils` in the root `Cargo.toml`.
 
 ## cxx-qt-build
@@ -35,7 +38,7 @@ them; then change the `rev` of `cxx-qt-build` and `qt-build-utils` in the root `
 `cxx-qt-build` 0.10.0 from the `darktorres/cxx-qt` fork, pinned by rev in the root `Cargo.toml` (with `qt-build-utils`,
 which the fork's first commit also changes). The pin is `ff48a9ba`, the head of two fork commits on upstream's
 `4d0065a2`: `7d5897ad` (the `qt-build-utils` pin described above) and `ff48a9ba`, which adds one change in
-`crates/cxx-qt-build/src/lib.rs`: `CxxQtBuilder::content_key_env`.
+`CxxQtBuilder::content_key_env` in the fork's cxx-qt build crate.
 
 A build script that lists its sources in `cargo::rerun-if-changed` reruns when any of them is newer than its last run,
 and a fresh checkout makes them all newer. pg-desktop's build script lists about 40 such lines (the bridge files, the QML,

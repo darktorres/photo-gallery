@@ -156,7 +156,7 @@ compared (see the S-16.1 entry above for the same-day reference).
 
 ## Refactor S-16.3: LTO and codegen units, by instruction count (2026-11-04)
 
-The callgrind benches at HEAD (`341e82f`, WSL, `tools/profiling/wsl-bench.sh`'s steps), under two release-profile
+The callgrind benches at HEAD (`341e82f`, WSL, `62b4540a:tools/profiling/wsl-bench.sh`'s steps), under two release-profile
 variants set by Cargo's environment (`CARGO_PROFILE_RELEASE_LTO`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS`), so the tree's
 `Cargo.toml` is unchanged. The default run reproduces `docs/perf/baseline.json` exactly.
 

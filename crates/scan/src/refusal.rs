@@ -7,7 +7,9 @@ use std::io;
 use std::path::Path;
 
 use pg_model::refusal::{Fact, RefusedReason};
-use pg_platform::dir::{DriveType, FsKind, ROOT_CHECK, RootCheck, RootFacts, SystemFacts, fs_kind};
+use pg_platform::dir::{
+    DriveType, FsKind, ROOT_CHECK, RootCheck, RootFacts, SystemFacts, fs_kind, fs_name, is_local_fs,
+};
 use pg_platform::drive::{DriveKey, Drives, SystemDrives};
 use pg_platform::native::{SEP, Unit, plain_of};
 
@@ -110,11 +112,18 @@ fn check_fs(path: &[Unit]) -> Result<(), RefusedReason> {
     check_fs_type(f_type)
 }
 
-/// Refuses the network, FAT and pseudo file systems by their `f_type` (the numbers are `pg_platform::dir`'s, and
-/// [`fs_kind`] reads them); every other type is accepted, including `9p` (WSL's drvfs).
+/// Refuses by `f_type` (the numbers are `pg_platform::dir`'s): the network, FAT and pseudo file systems by their kind
+/// ([`fs_kind`]), then every type not on the allow list of local file systems ([`is_local_fs`]), by its name. The check
+/// fails closed: a type neither list names is refused, so `9p` (WSL's drvfs) and the other local types are accepted by
+/// name, and FUSE's shares are not read by accident (RV-0870).
 fn check_fs_type(f_type: i64) -> Result<(), RefusedReason> {
-    let Some(kind) = fs_kind(f_type) else { return Ok(()) };
-    Err(refusal(kind))
+    if let Some(kind) = fs_kind(f_type) {
+        return Err(refusal(kind));
+    }
+    if is_local_fs(f_type) {
+        return Ok(());
+    }
+    Err(RefusedReason::UnlistedFileSystem { file_system: fs_name(f_type) })
 }
 
 /// The reason a folder on a file system of `kind` is refused: the policy, one reason for each kind.
@@ -144,12 +153,27 @@ mod fs_type_tests {
         assert_eq!(refusal(FsKind::Pseudo("proc")), RefusedReason::Pseudo { file_system: "proc".into() });
     }
 
-    /// A type the table does not list is accepted, which is every type but the refused ones. No file system has the
-    /// type -1 (the kernel's types are unsigned), so it stands for "not listed".
+    /// A type on neither list is refused by its type number: the check allows the local file systems it names and
+    /// nothing else. FUSE's `fuseblk` (0x65735546, ntfs-3g) is such a type, and so is no real file system with -1.
     #[test]
-    fn a_type_not_listed_is_accepted() {
-        assert_eq!(check_fs_type(-1), Ok(()));
+    fn a_type_not_on_the_allow_list_is_refused_by_name() {
         assert_eq!(fs_kind(-1), None);
+        assert_eq!(
+            check_fs_type(-1),
+            Err(RefusedReason::UnlistedFileSystem { file_system: "type 0xFFFFFFFFFFFFFFFF".into() })
+        );
+        assert_eq!(
+            check_fs_type(0x6573_5546),
+            Err(RefusedReason::UnlistedFileSystem { file_system: "type 0x65735546".into() })
+        );
+    }
+
+    /// The allowed local types are accepted, ext4 and 9p among them; the network kinds keep their own reasons.
+    #[test]
+    fn the_local_file_systems_are_accepted_and_the_network_ones_keep_their_reasons() {
+        assert_eq!(check_fs_type(0xEF53), Ok(()));
+        assert_eq!(check_fs_type(0x0102_1997), Ok(()));
+        assert_eq!(check_fs_type(0x6969), Err(RefusedReason::Nfs));
     }
 
     // Real calls, where the system checks the file system's type: `/` is a local file system; `/proc` is procfs.

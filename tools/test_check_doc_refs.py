@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import check_doc_refs  # noqa: E402
+import check_doc_refs
 
 
 def repo(files: dict[str, str]) -> Path:

@@ -52,8 +52,10 @@ def check_file(path: Path, root: Path) -> list[str]:
             continue
         if off:
             continue
-        for match in LINE_CITE.finditer(line):
-            problems.append(f"{rel}:{number}: line-number citation {match.group(1)}; cite the symbol or the test instead")
+        problems.extend(
+            f"{rel}:{number}: line-number citation {match.group(1)}; cite the symbol or the test instead"
+            for match in LINE_CITE.finditer(line)
+        )
         for match in PATH.finditer(line):
             token = match.group(1).rstrip("./,);")
             if "*" in token or "{" in token:

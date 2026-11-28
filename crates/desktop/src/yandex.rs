@@ -142,9 +142,14 @@ fn turn_after_removal(turn: i32, runs: &[std::ops::Range<usize>]) -> i32 {
 
 impl qobject::YandexSearch {
     /// Searches the catalog file `file_id`. Its path is read on the point lane; the search starts when it arrives, unless
-    /// another file was asked for since (`file_read`).
+    /// another file was asked for since (`file_read`). The panel is cleared now, as `search_photo` clears it: the read is
+    /// asynchronous, so the last photo's results would otherwise show for the time it takes.
     pub(crate) fn search_file(mut self: Pin<&mut Self>, file_id: f64) {
         let Some(file) = file_id_of(file_id) else { return };
+        self.as_mut().keep_picks();
+        self.as_mut().rust_mut().photo = None;
+        self.as_mut().show(Results::default());
+        self.as_mut().set_status(QString::from(&pg_wording::yandex_phase(YandexPhase::Starting)));
         let ticket = self.as_mut().rust_mut().file_reads.issue();
         let panel = self.qt_thread();
         crate::app::get().point().file_path(file, move |path| {

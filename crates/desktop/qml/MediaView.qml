@@ -88,6 +88,7 @@ Item {
         anchors.centerIn: parent
         TurnedVideoOutput {
             id: videoOut
+            objectName: "turnedOutput"
             anchors.fill: parent
             swapsAxes: media.swapsAxes
             turns: media.playerTurns

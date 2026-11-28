@@ -68,4 +68,18 @@ TestCase {
         p.imageUrl = "image://yandex/2/original";
         compare(p.framesShown, false);
     }
+
+    // A failed animation is said in the status line, and the still is left to show (the words are their ids here).
+    function test_a_failed_animation_is_said_and_the_still_stays() {
+        const p = createTemporaryObject(previewC, tc);
+        verify(p !== null);
+        const status = findChild(p, "stillStatus");
+        verify(status !== null);
+        // No still loading (its status is then the loading text, which comes first): the animation's error is the line.
+        p.imageUrl = "";
+        compare(status.text, "");
+        const player = findChild(p, "animation");
+        player.playerError = "the result's file is not kept";
+        compare(status.text, "ui-animation-error");
+    }
 }

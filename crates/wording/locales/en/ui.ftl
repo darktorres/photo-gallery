@@ -223,6 +223,7 @@ ui-other-size = Other size { $text } of { $other }
 ui-similar-image = Similar image { $text } of { $other }
 ui-loading-percent = Loading… { $text }%
 ui-cannot-decode = Can't load or decode it; saving may still work.
+ui-animation-error = The animation can't be played; the still is shown.
 ui-picked = Picked ✓
 ui-pick = Pick
 ui-fit = Fit

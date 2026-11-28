@@ -5,7 +5,8 @@
 //! - `image://thumbhash/<key>`
 //! - `image://full/<key>/<width>x<height>` (fitted), `…/full`, or `…/region/<x>,<y>,<w>,<h>/<width>x<height>` (the
 //!   part of the image on screen while zoomed between fit and 1:1, `x`…`h` as fractions of the upright image)
-//! - `image://yandex/<result id>` (its grid picture), or `…/original` (its file as the host gave it)
+//! - `image://yandex/<result id>` (its grid picture), or `…/original` (its file as the host gave it: the preview's still,
+//!   and the source an animated result plays from)
 
 use alloc::borrow::ToOwned;
 use alloc::format;
@@ -69,7 +70,8 @@ pub enum ImageRequest {
         /// The view of the image.
         view: View,
     },
-    /// A Yandex result's picture (`pg_app::yandex::Hit::id`): its grid picture, or the file as its host gave it.
+    /// A Yandex result's picture (`pg_app::yandex::Hit::id`): its grid picture, or the file as its host gave it (the
+    /// preview's still, and what an animated result plays).
     Yandex {
         /// The result's id.
         id: u64,

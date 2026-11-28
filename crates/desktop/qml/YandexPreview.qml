@@ -154,9 +154,12 @@ Rectangle {
             color: Theme.bodyText
         }
         Label {
+            objectName: "stillStatus"
             textFormat: Text.PlainText
-            text: full.status === Image.Loading ? words.phrase("ui-loading-percent", 0, words.count(Math.round(full.progress * 100)), "") : full.status === Image.Error ? words.text("ui-cannot-decode") : ""
-            color: full.status === Image.Error ? Theme.errorText : Theme.captionText
+            // A failed animation says so, and the still stays: the animation player's error (its file is not kept, or
+            // it decodes no frames) is shown where the still's loading and decode errors are.
+            text: full.status === Image.Loading ? words.phrase("ui-loading-percent", 0, words.count(Math.round(full.progress * 100)), "") : full.status === Image.Error ? words.text("ui-cannot-decode") : animation.playerError !== "" ? words.text("ui-animation-error") : ""
+            color: full.status === Image.Error || animation.playerError !== "" ? Theme.errorText : Theme.captionText
             Layout.fillWidth: true
             elide: Text.ElideRight
         }

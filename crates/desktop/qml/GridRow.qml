@@ -173,6 +173,9 @@ Item {
         rowItem.loadStarted = false;
     }
     ListView.onReused: rowItem.pooled = false
+    // A pooled row is out of the view: the view keeps its delegate but does not hide it, so it is hidden here (and is
+    // not a row on screen, with its values held back, until it is reused).
+    visible: !rowItem.pooled
 
     Row {
         spacing: rowItem.gap

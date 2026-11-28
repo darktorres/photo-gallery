@@ -813,6 +813,52 @@ mod tests {
         Ok(Picture { grid: b"grid".to_vec(), size: (810, 1080), animated: false, orientation: Orientation::UPRIGHT })
     }
 
+    /// A fetch that holds its download until `release` gives it: the download of a result a player waits for.
+    struct Blocked {
+        gate: Arc<Gate>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Fetch for Blocked {
+        fn gate(&self) -> &Arc<Gate> {
+            &self.gate
+        }
+
+        fn fetch(&self, _url: &ResultUrl, permit: Permit, _cancel: &AtomicBool) -> Result<Download, SourceError> {
+            drop(permit);
+            let _ = self.release.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            Ok(Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) })
+        }
+    }
+
+    // A player's loader reads what is kept, and never waits: while a download is under way, `kept` answers at once
+    // (None), and once the file is in it answers with it.
+    #[test]
+    fn kept_never_waits_for_a_download() {
+        let (release, held) = mpsc::channel();
+        let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
+        let images = images(fetch, accept);
+        let url = "https://a.example/1.jpg";
+        let fetching = {
+            let images = images.clone();
+            thread::spawn(move || images.get(1, url))
+        };
+        thread::sleep(Duration::from_millis(50));
+        let (answer, answered) = mpsc::channel();
+        {
+            let images = images.clone();
+            thread::spawn(move || answer.send(images.kept(1).is_none()));
+        }
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "kept answers at once, with nothing kept, while the download runs"
+        );
+        release.send(()).unwrap();
+        fetching.join().unwrap().unwrap();
+        assert!(images.kept(1).is_some(), "once the file is in, kept has it");
+    }
+
     fn reject(_: &[u8]) -> Result<Picture, &'static str> {
         Err("no")
     }

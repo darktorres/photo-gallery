@@ -101,6 +101,25 @@ TestCase {
         compare(box.height, 240);
     }
 
+    // An animation's turn and mirror (its file's orientation, the viewer's rule) reach the turned output that shows its
+    // frames, and a video's stay the catalog's turns alone (the mirror is only for animations).
+    function test_an_animations_turn_and_mirror_reach_its_frames() {
+        const m = createTemporaryObject(mediaC, tc, {
+            kind: GalleryModel.Animated,
+            playsVideo: false,
+            playsAnimation: true,
+            playerTurns: 3,
+            playerMirrored: true
+        });
+        verify(m !== null);
+        const out = findChild(m, "turnedOutput");
+        verify(out !== null);
+        compare(out.turns, 3);
+        compare(out.mirrored, true);
+        m.playerMirrored = false;
+        compare(out.mirrored, false);
+    }
+
     // A still image is not the players': the video's place stays hidden.
     function test_a_still_hides_the_video() {
         const m = createTemporaryObject(mediaC, tc, {

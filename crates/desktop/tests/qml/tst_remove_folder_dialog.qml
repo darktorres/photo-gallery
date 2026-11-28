@@ -42,9 +42,10 @@ TestCase {
     }
 
     // The question is laid out under the folder's name, not over it, and inside the dialog's height.
+    // The column lays the labels out on the next polish after the dialog opens, so the check waits for it.
     function test_the_question_sits_under_the_folder() {
         const d = shown("D:\\Photos\\Trips");
-        verify(d.questionLabel.y >= d.subjectLabelItem.y + d.subjectLabelItem.height);
+        tryVerify(() => d.subjectLabelItem.height > 0 && d.questionLabel.y >= d.subjectLabelItem.y + d.subjectLabelItem.height);
     }
 
     function test_cancel_has_the_focus_when_it_opens() {

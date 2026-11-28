@@ -96,7 +96,8 @@ pub(crate) fn kind_of(provider: Provider) -> ImageKind {
 }
 
 /// A Yandex result's picture, by its id: the grid picture (the JPEG the search made of its file), or the file as its
-/// host gave it (the preview's). Each is fetched now when the search doesn't keep it yet.
+/// host gave it, decoded as its first frame (the preview's still, under the preview's turn; an animation is played from
+/// the same file by `ResultAnimationPlayer`). Each is fetched now when the search doesn't keep it yet.
 fn yandex_picture(id: u64, original: bool) -> anyhow::Result<Pixels> {
     let picture = app::get().yandex().image(id)?;
     let bytes = if original { &picture.file.bytes } else { &picture.grid };

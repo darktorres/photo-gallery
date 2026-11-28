@@ -23,17 +23,17 @@ pub mod qobject {
         #[qobject]
         #[base = QAbstractListModel]
         #[qml_element]
-        /// The tree has been read at least once.
-        #[qproperty(bool, ready, READ, WRITE, NOTIFY, FINAL)]
+        /// The first tree read failed and no tree is shown: the window says so, and no row is highlighted.
+        #[qproperty(bool, failed, READ, WRITE, NOTIFY, FINAL)]
         type FolderModel = super::FolderRust;
     }
 
     impl cxx_qt::Threading for FolderModel {}
 
     unsafe extern "RustQt" {
-        /// The tree `reload` asked for is shown.
+        /// The tree `reload` asked for is shown, or its read failed (`failed`: no tree was shown, so the start is told it failed).
         #[qsignal]
-        fn loaded(self: Pin<&mut FolderModel>);
+        fn loaded(self: Pin<&mut FolderModel>, failed: bool);
 
         #[qinvokable]
         #[cxx_override]

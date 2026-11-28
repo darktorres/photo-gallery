@@ -27,6 +27,7 @@ ToolBar {
     required property int filterTotal
     // The folder's total is not counted yet (Filters.countsPending): the total reads as pending, not as 0 or the last folder's.
     required property bool filterCountsPending
+    required property bool filterCountsFailed
     required property bool filtersOpen
     // The grid's row height, which the size slider shows.
     required property real rowHeight
@@ -75,8 +76,8 @@ ToolBar {
         }
         Label {
             textFormat: Text.PlainText
-            color: "#999999"
-            text: bar.loading && bar.fileCount === 0 ? words.text("ui-loading") : bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.fileCount), bar.filterCountsPending ? words.text("ui-count-pending") : words.count(bar.filterTotal)) : words.phrase("ui-files", 0, words.count(bar.fileCount), "")
+            color: Theme.captionText
+            text: bar.loading && bar.fileCount === 0 ? words.text("ui-loading") : bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.fileCount), bar.filterCountsFailed ? words.text("ui-count-failed") : bar.filterCountsPending ? words.text("ui-count-pending") : words.count(bar.filterTotal)) : words.phrase("ui-files", 0, words.count(bar.fileCount), "")
         }
         BusyIndicator {
             running: bar.loading
@@ -90,7 +91,7 @@ ToolBar {
             onToggled: bar.recursiveToggled(checked)
         }
         Button {
-            text: (bar.filterActive > 0 ? words.phrase("ui-filters-count", 0, ("" + (bar.filterActive)), "") : words.text("ui-filters")) + (bar.filtersOpen ? " ▴" : " ▾")
+            text: (bar.filterActive > 0 ? words.phrase("ui-filters-count", 0, words.count(bar.filterActive), "") : words.text("ui-filters")) + (bar.filtersOpen ? " ▴" : " ▾")
             font.family: Theme.symbolFamily
             highlighted: bar.filterActive > 0
             onClicked: bar.filtersToggled()

@@ -85,24 +85,18 @@ impl Inner {
                 }
             }
             again = false;
-            // A held lane waits for its hold to end: a crop or a cut works on its volumes meanwhile. A request that stopped
-            // the lane while it waited is cleared below, with the requests' stops: each request queued its work.
-            self.ctl.wait_while_held(&|| waker.quitting());
-            // A removal parks the lanes on its folder's volumes until it has hidden the folder's files: a lane on one waits
-            // here, before any work (section 1, D5 and D6). A quit ends the lane.
-            if !self.shared.parks.wait_clear(&self.volume_set(), &|| waker.quitting()) {
+            // The round is admitted in one step under the lane's lock (`Control::begin_round`). A held lane waits for its
+            // hold to end (a crop or a cut works on its volumes meanwhile), and a removal parks the lanes on its folder's
+            // volumes until it has hidden the folder's files, so a lane on one waits here, before any work (section 1, D5
+            // and D6). The stop the last request set is cleared at admission, as each request queued its work. A quit ends
+            // the lane.
+            let blocked = || self.shared.parks.is_blocked(&self.volume_set());
+            let Some(round) = self.ctl.begin_round(&blocked, &|| waker.quitting()) else {
                 return;
-            }
-            // The stop the last request set is cleared here, then the quit is looked for: a quit asked after this check
-            // comes with a stop after the clear, so the round stops.
-            self.ctl.clear_stop();
-            if waker.quitting() {
-                return;
-            }
+            };
             self.requeue_busy();
-            self.set_active(true);
             let outcome = self.round_caught(&mut catalog);
-            self.set_active(false);
+            drop(round);
             let end = match outcome {
                 // A round that ran to its end is the end of a failed one's notice, and of the backoff.
                 Ok(Step::Done) => {
@@ -159,7 +153,7 @@ impl Inner {
         self.shared.hooks.at_round(&self.volume_set());
         let mut said = false;
         let step = {
-            let mut cx = Cx { inner: self, catalog: &mut catalog, said: &mut said };
+            let mut cx = Cx { inner: self, catalog: &mut catalog, said: &mut said, import_reads: None };
             // The passes this round runs: the set the job holds now (`Runner::set_passes`), in round order. A pass left out is
             // not run, and what it owes stays owed for the next round that runs it.
             let mask = self.shared.passes.get();

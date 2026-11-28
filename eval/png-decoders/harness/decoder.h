@@ -11,9 +11,14 @@
 
 #include "png_info.h"
 
-// The input piece a streaming reader feeds an inflater: the Rust reader's (fdeflate's) 16 KiB, so the C inflaters see the
-// same pieces (dec_wuffs.cpp and harness.cpp's inflate_streamed).
-inline constexpr size_t kStreamChunk = 16 << 10;
+// A stream's manifest, as the Rust dump writes it (NAME.stream.txt; the sizes are defined in src/main.rs): the scanline
+// bytes the inflate must produce, the interlace flag, and the streaming parameters: the input piece a reader feeds the
+// inflater, the output window, and the history a roll keeps. The C inflaters read these, so both see the Rust's sizes.
+struct StreamSpec {
+    size_t scanline_bytes = 0;
+    bool interlace = false;
+    size_t chunk = 0, window = 0, history = 0;
+};
 
 // Unsupported: the library cannot give the app's layout for this file, so its output is not compared. Failed: an error.
 enum class Status { Ok, Unsupported, Failed };
@@ -45,7 +50,7 @@ struct DecoderSpec {
 };
 
 // Wuffs' zlib decoder, streamed, for harness.cpp's inflate-wuffs (dec_wuffs.cpp): see its comment there.
-bool wuffs_inflate_stream(const std::vector<uint8_t>& stream, std::vector<uint8_t>& window, size_t raw, bool fresh);
+bool wuffs_inflate_stream(const std::vector<uint8_t>& stream, std::vector<uint8_t>& window, const StreamSpec& spec, bool fresh);
 bool wuffs_inflate_once(const std::vector<uint8_t>& stream, std::vector<uint8_t>& out, bool fresh);
 
 // Each dec_*.cpp adds its decoder.

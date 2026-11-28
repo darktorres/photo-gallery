@@ -18,12 +18,13 @@ import hashlib
 import io
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
+
+from pgtools import fail
 
 GZIP_MAGIC = b"\x1f\x8b"
 ZIP_MAGIC = b"PK\x03\x04"
@@ -43,7 +44,7 @@ def unpack(archive: bytes, url: str, work: Path) -> Path:
             package.extractall(work)  # noqa: S202 (the archive is the pinned one, its SHA-256 checked above)
         name = WINDOWS_PROGRAM
     else:
-        sys.exit(f"the ExifTool archive from {url} is neither a .tar.gz nor a .zip")
+        fail(f"the ExifTool archive from {url} is neither a .tar.gz nor a .zip")
     (source,) = [path for path in work.iterdir() if path.is_dir()]
     return source / name
 
@@ -53,7 +54,7 @@ def install(url: str, sha256: str, version: str, prefix: Path) -> None:
         archive = response.read()
     digest = hashlib.sha256(archive).hexdigest()
     if digest != sha256:
-        sys.exit(f"the ExifTool archive from {url} has SHA-256 {digest}; the Justfile pins {sha256}")
+        fail(f"the ExifTool archive from {url} has SHA-256 {digest}; the Justfile pins {sha256}")
     with tempfile.TemporaryDirectory() as work:
         source = unpack(archive, url, Path(work))
         if source.name == WINDOWS_PROGRAM:
@@ -72,7 +73,7 @@ def install(url: str, sha256: str, version: str, prefix: Path) -> None:
             # The program loads its modules when it starts, so this fails when the copy is incomplete.
             reported = subprocess.run([str(staged), "-ver"], capture_output=True, text=True, check=True).stdout.strip()
             if reported != version:
-                sys.exit(f"{staged} reports ExifTool {reported}; the Justfile pins {version}")
+                fail(f"{staged} reports ExifTool {reported}; the Justfile pins {version}")
             prefix.mkdir(parents=True, exist_ok=True)
             if (prefix / modules).exists():
                 shutil.rmtree(prefix / modules)

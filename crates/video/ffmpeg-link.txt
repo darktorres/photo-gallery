@@ -1,0 +1,14 @@
+# The FFmpeg libraries pg-video and the static desktop build use, and the Windows libraries the static link needs (FFmpeg's
+# .pc files list none). Read by crates/video/build.rs and crates/desktop/build.rs (cargo's build scripts), tools/build_static_ffmpeg.py
+# (the link line, the link check's DLL policy), tools/doctor.py (the pkg-config names) and tools/test_ci_files.py (the CI
+# packages). One entry per line; a `#` starts a comment:
+#   ffmpeg NAME   an FFmpeg library: its static archive is NAME.lib, its DLL NAME-<major>.dll, its pkg-config package lib<NAME>
+#   system NAME   a Windows library the static link uses: NAME.lib, and its DLL NAME.dll, which the link check accepts
+# The order is the link's: a static archive is searched once, so avformat (which uses avcodec) comes before it.
+ffmpeg avformat
+ffmpeg avcodec
+ffmpeg avutil
+ffmpeg swresample
+ffmpeg swscale
+system user32
+system bcrypt

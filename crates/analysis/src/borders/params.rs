@@ -1,7 +1,7 @@
 //! The detector's thresholds, and the version that marks what they detect.
 
-/// Bump when anything here changes what is detected; detections of an older version are redone.
-pub const BORDERS_VERSION: i64 = pg_model::versions::BORDERS_VERSION;
+// The detector's version is `pg_model::versions::BORDERS_VERSION`: bump it there when anything here changes what is
+// detected, and detections of an older version are redone.
 
 /// The thresholds the border detector judges a line by.
 #[derive(Clone, Copy, Debug)]

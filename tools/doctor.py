@@ -14,10 +14,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-from pgtools import QT_KIT, REPO, WINDOWS, just_value, load_env_file
+from pgtools import (
+    REPO,
+    WINDOWS,
+    docker_problem,
+    fail,
+    ffmpeg_link,
+    just_value,
+    load_env_file,
+    qt_problem,
+    windows_folder_or_none,
+)
 
 # The FFmpeg libraries pg-video uses, as pkg-config names them (crates/video/build.rs).
-FFMPEG_LIBS = ["libavcodec", "libavformat", "libavutil", "libswscale", "libswresample"]
+FFMPEG_LIBS = [f"lib{name}" for name in ffmpeg_link()[0]]  # the pkg-config packages (crates/video/ffmpeg-link.txt)
 
 
 class Doctor:
@@ -42,16 +52,11 @@ class Doctor:
             self.show("optional", name, fix)
 
 
-def qt_kit() -> str:
-    """The Qt kit this OS builds against: msvc2022_64 on Windows, gcc_64 elsewhere."""
-    return QT_KIT
-
-
 def ffmpeg_pin() -> str:
     """The FFmpeg release the Justfile pins, as major.minor: `ffmpeg_url` names it (ffmpeg-n9.0.2-39-g...)."""
     match = re.search(r"ffmpeg-n(\d+\.\d+)", just_value("ffmpeg_url"))
     if not match:
-        sys.exit("the Justfile's ffmpeg_url does not name an FFmpeg release")
+        fail("the Justfile's ffmpeg_url does not name an FFmpeg release")
     return match.group(1)
 
 
@@ -81,8 +86,9 @@ def libclang_dirs() -> list[Path]:
     if WINDOWS:
         if os.environ.get("PG_LLVM_DIR"):
             dirs.append(Path(os.environ["PG_LLVM_DIR"]) / "bin")
-        if os.environ.get("PROGRAMFILES"):
-            dirs.append(Path(os.environ["PROGRAMFILES"]) / "LLVM" / "bin")
+        programfiles = windows_folder_or_none("PROGRAMFILES")
+        if programfiles is not None:
+            dirs.append(programfiles / "LLVM" / "bin")
         dirs.extend(Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p)
     else:
         dirs.extend(sorted(Path("/usr/lib").glob("llvm-*/lib")))
@@ -113,15 +119,10 @@ def main() -> None:
     )
 
     # Qt: the kit's qmake is what cxx-qt-build runs.
+    # The same check as every tool that needs the kit (pgtools.qt_problem): the pinned version, asked of its qmake.
     qt = os.environ.get("PG_QT_DIR", "")
-    qmake = Path(qt) / "bin" / ("qmake.exe" if WINDOWS else "qmake") if qt else None
-    doctor.require(
-        qmake is not None and qmake.is_file(),
-        "Qt (PG_QT_DIR)",
-        qt,
-        f"set PG_QT_DIR in .env to the Qt {just_value('qt_version')} {qt_kit()} kit (the folder with bin/qmake), "
-        "from the Qt Online Installer",
-    )
+    problem = qt_problem(qt, just_value("qt_version"))
+    doctor.require(problem is None, "Qt (PG_QT_DIR)", qt, f"{problem}, from the Qt Online Installer" if problem else "")
 
     # FFmpeg: the headers are what the video build generates its bindings from; on Windows the DLLs are what the app loads.
     prefix = ffmpeg_prefix()
@@ -167,15 +168,12 @@ def main() -> None:
     )
 
     # Optional: Docker, which the Linux checks run in (`just check-linux`, `just perf`).
-    docker_up = False
-    if shutil.which("docker"):
-        probe = ["docker", "version", "--format", "{{.Server.Version}}"]
-        docker_up = subprocess.run(probe, capture_output=True, check=False).returncode == 0
+    docker = docker_problem()
     doctor.optional(
-        docker_up,
+        docker is None,
         "Docker",
         "running",
-        "the Linux checks, benches and fuzzer run in a container: start Docker Desktop, then `just linux-build`",
+        f"the Linux checks, benches and fuzzer run in a container; Docker is {docker}",
     )
 
     if doctor.missing_required:

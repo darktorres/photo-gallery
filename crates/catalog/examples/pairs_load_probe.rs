@@ -3,9 +3,9 @@
 //! and of its CPU cycles (the process's; the probe runs one thread), and the rows it read.
 //!
 //! The catalog is a copy of a real one, copied again into a scratch folder (nothing is written). Every variant but
-//! `cached` opens a fresh read-only connection with the pass's cache (`PG_PROBE_CACHE_KIB`, see `cache_kib`), as
-//! `Catalog::reader` does, so SQLite's cache starts empty and the pages come from the OS's file cache, as they do for a
-//! pass after an import:
+//! `cached` opens a fresh read-only connection through `pg_catalog::fixture::open_read_only`, which is the reader's own
+//! opener (the catalog's settings, and the pass's cache: `PG_PROBE_CACHE_KIB`), so SQLite's cache starts empty and the
+//! pages come from the OS's file cache, as they do for a pass after an import:
 //!
 //! - `today`: the pass's load as built (`Catalog::reader` and `Reader::pairing_work`), the reader's open and close
 //!   included;
@@ -25,47 +25,35 @@
 //! - `analysis-cached`: `analysis` on a warm connection, as `cached`;
 //! - `owed`: `pairs_owed`'s ids, in order.
 
+#[macro_use]
+#[path = "probe/bail.rs"]
+mod bail;
+#[path = "probe/context.rs"]
+mod context;
+#[path = "probe/kib.rs"]
+mod kib;
+#[path = "probe/result.rs"]
+mod result;
+#[path = "probe/stats.rs"]
+mod stats;
+#[path = "probe/variants.rs"]
+mod variants;
+#[path = "probe/wal.rs"]
+mod wal;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use context::Context;
+use kib::cache_kib;
 use pg_platform::native::PATH_RULES;
-use rusqlite::{Connection, OpenFlags};
-
-/// The probe's result: any error, its words kept as text (a probe has no caller that matches on its errors).
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// The words of a failure: `words: error` for a failed call, the words alone for a missing value.
-trait Context<T> {
-    fn context(self, words: &str) -> Result<T>;
-}
-
-impl<T, E: std::fmt::Display> Context<T> for std::result::Result<T, E> {
-    fn context(self, words: &str) -> Result<T> {
-        self.map_err(|e| format!("{words}: {e}").into())
-    }
-}
-
-impl<T> Context<T> for Option<T> {
-    fn context(self, words: &str) -> Result<T> {
-        self.ok_or_else(|| words.into())
-    }
-}
-
-macro_rules! bail {
-    ($($arg:tt)*) => {
-        return Err(format!($($arg)*).into())
-    };
-}
-
-macro_rules! ensure {
-    ($cond:expr, $($arg:tt)*) => {
-        if !($cond) {
-            bail!($($arg)*);
-        }
-    };
-}
+use result::Result;
+use rusqlite::Connection;
+use stats::median;
+use variants::chosen;
+use wal::wal_of;
 
 /// The load's one statement before the pairing plan's second round, step 8 (`work.rs` at `459c8e0`): each analysis
 /// joined to its file and its owed row.
@@ -102,32 +90,19 @@ const VARIANTS: [&str; 12] = [
 /// One run of a variant: its wall time, its cycles, the rows it read.
 type Run = (Duration, u64, usize);
 
-/// The pass's page cache in KiB, from `PG_PROBE_CACHE_KIB`: the pairing pass's `CACHE_KIB` (pg-import). The probe does not
-/// import it, since the catalog's dev graph cannot name pg-import. There is no default: a probe that guesses the value
-/// measures a different pass, so the variable must name the one the measurement used.
-fn cache_kib() -> Result<u32> {
-    std::env::var(pg_testkit::inputs::PROBE_CACHE_KIB)
-        .context("PG_PROBE_CACHE_KIB is unset: set it to the pairing pass's cache in KiB (pg-import's CACHE_KIB)")?
-        .parse()
-        .context("PG_PROBE_CACHE_KIB is not a number of KiB")
-}
-
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(source) = args.first() else { bail!("usage: pairs_load_probe <catalog.sqlite> [runs] [variant...]") };
     let runs: usize = args.get(1).map_or(Ok(6), |r| r.parse()).context("runs")?;
-    let chosen: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
-    let variants: Vec<&str> = if chosen.is_empty() { VARIANTS.to_vec() } else { chosen };
-    for v in &variants {
-        ensure!(VARIANTS.contains(v), "no variant {v}");
-    }
+    let named: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+    let variants: Vec<&str> = chosen(&named, &VARIANTS)?.into_iter().copied().collect();
     let dir = pg_testkit::run_folder("scratch_catalog", "pairs-load-probe")?;
     let db = dir.join("catalog.sqlite");
     std::fs::copy(source, &db).context("copy the catalog")?;
     // A WAL-mode catalog keeps its newest pages in its log until a checkpoint: the copy takes the log too.
-    let log = format!("{source}-wal");
-    if Path::new(&log).exists() {
-        std::fs::copy(&log, format!("{}-wal", db.display())).context("copy the catalog's log")?;
+    let log = wal_of(Path::new(source));
+    if log.exists() {
+        std::fs::copy(&log, wal_of(&db)).context("copy the catalog's log")?;
     }
     show_plans(&open(&db, cache_kib()?)?)?;
     // The pass opens it as the app's catalog: held open (untimed) while the variants run, as during a pass.
@@ -156,12 +131,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// A read-only connection with a cache of `kib` KiB, as `Catalog::reader` opens one.
+/// A read-only connection with a cache of `kib` KiB, as `Catalog::reader` opens one (`fixture::open_read_only`).
 fn open(db: &Path, kib: u32) -> Result<Connection> {
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    conn.pragma_update(None, "cache_size", -i64::from(kib))?;
-    Ok(conn)
+    let file = db.to_str().context("the copy's path is not UTF-8")?;
+    pg_catalog::fixture::open_read_only(file, PATH_RULES, kib).map_err(|e| format!("open the copy: {e}").into())
 }
 
 /// Each statement's plan.
@@ -198,9 +171,7 @@ fn timed(catalog: &pg_catalog::Catalog, db: &Path, variant: &str) -> Result<Run>
             work.ids.len() + usize::try_from(work.legacy).unwrap_or(usize::MAX)
         }
         "split" => {
-            let threads = std::env::var(pg_testkit::inputs::PROBE_WORKERS)
-                .ok()
-                .and_then(|w| w.parse().ok())
+            let threads = pg_testkit::inputs::number::<usize>(pg_testkit::inputs::PROBE_WORKERS)?
                 .or_else(|| std::thread::available_parallelism().ok().map(std::num::NonZero::get))
                 .unwrap_or(1);
             let work = catalog.reader(cache_kib()?)?.pairing_work_split(threads, &|| {})?;
@@ -257,13 +228,4 @@ fn read_rows(conn: &Connection, sql: &str, quality: bool, columns: bool) -> Resu
     drop(stmt);
     tx.commit()?;
     Ok(count)
-}
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    let n = v.len();
-    match (v.get((n.max(1) - 1) / 2), v.get(n / 2)) {
-        (Some(a), Some(b)) => (a + b) / 2.0,
-        _ => 0.0,
-    }
 }

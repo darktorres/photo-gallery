@@ -14,7 +14,7 @@ use pg_jobs::failure::{Class, Failed};
 use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
 use pg_model::ids::FileId;
 use pg_model::notice::FilePass;
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 
 #[cfg(feature = "fault")]
 pub mod fault;
@@ -66,6 +66,8 @@ pub struct Stats {
     /// The files whose result went into the catalog: those read (borders or none), and those that don't decode
     /// (stored as none). A file that couldn't be read stores nothing and stays due.
     pub stored: usize,
+    /// The files the full-size fallback decoded, as libjpeg-turbo refused their JPEG (the span's `jpeg_fallbacks`).
+    pub jpeg_fallbacks: usize,
     /// Every file due was looked at (the pass wasn't stopped).
     pub complete: bool,
 }
@@ -97,13 +99,13 @@ pub fn find_while(
     let work = catalog.pending_borders(volumes)?;
     drop(pending);
     let items = &work.items;
-    let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, complete: true };
+    let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: true };
     if items.is_empty() {
         return Ok(stats);
     }
     let known: BTreeSet<FileId> = catalog.recorded_failures(FilePass::Borders)?;
     // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(Phase::Borders, u64::try_from(items.len()).unwrap_or(u64::MAX));
+    let _phase = ctl.begin(PassPhase::Borders, u64::try_from(items.len()).unwrap_or(u64::MAX));
     let flush = |catalog: &mut Catalog,
                  batch: &mut Vec<Done<'_, pg_catalog::WorkItem, FileBorders, Error>>,
                  stats: &mut Stats|
@@ -123,6 +125,7 @@ pub fn find_while(
                 };
                 let (size, found) = match result {
                     Ok(b) => {
+                        done.jpeg_fallbacks += usize::from(b.jpeg_fallback);
                         if known.contains(&item.id) {
                             found_known.push(item.id);
                         }
@@ -188,7 +191,7 @@ pub fn find_while(
                 .borders(bytes, item.turns)
                 .map_err(|e| ItemError::File(Failed::new(Class::Data, Error::Analysis(e))))
         },
-        Batch { size: pg_catalog::WRITE_BATCH, every: None },
+        Batch { size: pg_catalog::PASS_BATCH, every: None },
         (catalog, stats),
         |(catalog, stats), batch| flush(catalog, batch, stats).map(|()| still_wanted()),
     );
@@ -196,6 +199,7 @@ pub fn find_while(
     let (_, mut stats) = state;
     stats.complete = stats.files == items.len();
     pass.items(u64::try_from(stats.stored).unwrap_or(u64::MAX));
+    pass.field("jpeg_fallbacks", pg_model::num::count_u64(stats.jpeg_fallbacks));
     pg_catalog::attach_tx(&mut pass, tx_at);
     Ok(stats)
 }

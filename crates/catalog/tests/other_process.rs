@@ -3,46 +3,35 @@
 //! run that way), so the holds are the operating system's, not one process's.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Versions};
+use pg_testkit::holder::{Holder, spawn};
 use rusqlite::Connection;
 
 /// This test binary, run as a holder of the catalog at `path`: `open` holds it by opening the catalog, `exclusive` as a
 /// rebuild does, `post` opens it and posts [`posted`] to its inbox. It makes `ready` once it has, and keeps the hold
 /// until `release` exists.
 fn spawn_holder(path: &Path, mode: &str, ready: &Path, release: &Path) -> std::io::Result<Child> {
-    Command::new(std::env::current_exe()?)
-        .args(["--exact", "holder"])
-        .stdout(Stdio::null())
-        .env(pg_testkit::inputs::HOLDER_PATH, path)
-        .env(pg_testkit::inputs::HOLDER_MODE, mode)
-        .env(pg_testkit::inputs::HOLDER_READY, ready)
-        .env(pg_testkit::inputs::HOLDER_RELEASE, release)
-        .spawn()
+    spawn(path, mode, ready, release)
 }
 
-/// Run only by `spawn_holder`: without `PG_HOLDER_PATH` it does nothing.
+/// Run only by `spawn_holder`: without the handshake in the environment it does nothing.
 #[test]
 fn holder() {
-    let Some(path) = std::env::var_os(pg_testkit::inputs::HOLDER_PATH) else { return };
-    let path = Path::new(&path);
-    let mode = std::env::var(pg_testkit::inputs::HOLDER_MODE).unwrap();
-    let _hold: Box<dyn std::any::Any> = if mode == "exclusive" {
+    let Some(holder) = Holder::from_env() else { return };
+    let path = holder.path.as_path();
+    let hold: Box<dyn std::any::Any> = if holder.mode == "exclusive" {
         Box::new(pg_dbfile::Live::exclusive(path).unwrap().expect("the holder gets the rebuild's hold"))
     } else {
         let c = Catalog::open(path, pg_platform::native::PATH_RULES).expect("the holder opens the catalog");
-        if mode == "post" {
+        if holder.mode == "post" {
             assert!(c.post_notice(&posted(), 10).unwrap());
         }
         Box::new(c)
     };
-    std::fs::write(std::env::var_os(pg_testkit::inputs::HOLDER_READY).unwrap(), b"").unwrap();
-    pg_testkit::wait_for_path(
-        Path::new(&std::env::var_os(pg_testkit::inputs::HOLDER_RELEASE).unwrap()),
-        Duration::from_secs(60),
-    );
+    holder.hold_until_released(hold).unwrap();
 }
 
 #[test]

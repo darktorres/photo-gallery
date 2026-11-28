@@ -1,5 +1,7 @@
 param(
-    # Default: the folder that holds the checkout, the user profile and System32.
+    # Default: the folder that holds the checkout, the user profile and System32. The folder above the checkout is deliberate
+    # (`..\..\..` from this script's folder, docs\probes): a wide, read-only sample of local NTFS trees, for the zero file IDs
+    # that the probe looks for. It is not a miscounted `..`; the checkout's own target folder is `..\..\target` (below).
     [string[]]$ScanRoots = @([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..')), $env:USERPROFILE, 'C:\Windows\System32'),
     [int]$MaxEntries = 400000,
     # Default: the checkout's target folder through the local administrative share.

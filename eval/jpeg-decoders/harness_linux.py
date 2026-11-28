@@ -21,7 +21,10 @@ from linux import EVAL, NAMES, RESTART, callgrind_instructions, marginal_million
 HARNESS = EVAL / "bin" / "harness"
 ORIGINALS = [f"{name}.orig.jpg" for name in NAMES]
 RESTARTS = [f"{name}.rstrow.jpg" for name in NAMES]
-FILES = [*ORIGINALS, "pin-prog420-1mp.base.jpg", *RESTARTS]
+# The progressive input (the name with "prog" in it), converted losslessly to baseline as <name>.base.jpg. A PG_JPEG_NAMES
+# subset without it has no such file.
+PROGRESSIVE = [f"{name}.base.jpg" for name in NAMES if "prog" in name]
+FILES = [*ORIGINALS, *PROGRESSIVE, *RESTARTS]
 # The decoders the harness runs, in order. The timing run takes them all; the instruction table leaves out parajpeg-t6, as
 # it always has.
 DECODERS = ["turbo", "turbo-yuv", "parajpeg-t1", "parajpeg-t6", "parajpeg-t12", "jpegli", "wuffs"]

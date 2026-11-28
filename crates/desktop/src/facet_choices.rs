@@ -14,6 +14,7 @@ use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
 use pg_client::facets::{Counts, choices};
 use pg_client::input::key_of;
+use pg_client::read::Read;
 use pg_model::query::{ListFacet, Query};
 
 use crate::controller;
@@ -24,6 +25,7 @@ const ROLE_LABEL: i32 = 257;
 const ROLE_COUNT: i32 = 258;
 const ROLE_CHOSEN: i32 = 259;
 const ROLE_PENDING: i32 = 260;
+const ROLE_FAILED: i32 = 261;
 
 /// Counts saturate: the properties are ints, as QML's are. (`Filters` shows its totals with the same function.)
 pub(crate) fn count(n: i64) -> i32 {
@@ -45,18 +47,20 @@ pub(crate) fn list_facet(kind: ChoiceFacet) -> Option<ListFacet> {
     .map(|(_, facet)| facet)
 }
 
-/// The rows of `facet` for a query and counts. With no counts yet (`None`: the folder's are being read), a count that is
-/// shown is pending, not zero.
-fn rows(facet: ListFacet, query: &Query, counts: Option<&Counts>) -> Vec<Row> {
+/// The rows of `facet` for a query and counts. A count that is not current (the folder's are pending, or kept from before a
+/// change) shows as pending, not as a number; one that failed shows as failed. Neither shows a count of the last read.
+fn rows(facet: ListFacet, query: &Query, counts: &Read<Counts, ()>) -> Vec<Row> {
     let empty = Counts::default();
-    let pending = counts.is_none();
-    choices(facet, counts.unwrap_or(&empty))
+    let pending = counts.is_pending();
+    let failed = counts.failure().is_some();
+    choices(facet, counts.value().unwrap_or(&empty))
         .into_iter()
         .map(|(choice, shown)| Row {
             chosen: query.has(&choice),
             label: pg_wording::choice_label(&choice),
             count: count(shown.unwrap_or(0)),
             pending: pending && shown.is_some(),
+            failed: failed && shown.is_some(),
             key: key_of(&choice),
         })
         .collect()
@@ -87,7 +91,7 @@ impl qobject::FacetChoices {
     pub(crate) fn refresh(mut self: Pin<&mut Self>) {
         let query = controller::listing().query;
         let counts = controller::counts();
-        let rows = rows(self.facet, &query, counts.as_ref());
+        let rows = rows(self.facet, &query, &counts);
         // A list whose rows are as they were is not reset: the chips it shows don't redraw for a count that didn't move.
         if rows == self.rows {
             return;
@@ -102,7 +106,7 @@ impl qobject::FacetChoices {
             if let Some(last) = last {
                 let root = QModelIndex::default();
                 let (top, bottom) = (self.index(0, 0, &root), self.index(qt_int(last), 0, &root));
-                let roles = [ROLE_COUNT, ROLE_CHOSEN, ROLE_PENDING];
+                let roles = [ROLE_COUNT, ROLE_CHOSEN, ROLE_PENDING, ROLE_FAILED];
                 self.as_mut().data_changed(&top, &bottom, &QList::from(roles.as_slice()));
             }
             return;
@@ -122,6 +126,7 @@ impl qobject::FacetChoices {
             ROLE_COUNT => QVariant::from(&row.count),
             ROLE_CHOSEN => QVariant::from(&row.chosen),
             ROLE_PENDING => QVariant::from(&row.pending),
+            ROLE_FAILED => QVariant::from(&row.failed),
             _ => QVariant::default(),
         }
     }
@@ -134,6 +139,7 @@ impl qobject::FacetChoices {
             (ROLE_COUNT, "count"),
             (ROLE_CHOSEN, "chosen"),
             (ROLE_PENDING, "pending"),
+            (ROLE_FAILED, "failed"),
         ] {
             roles.insert(role, QByteArray::from(name));
         }
@@ -141,6 +147,6 @@ impl qobject::FacetChoices {
     }
 
     pub(crate) fn row_count(&self, _parent: &QModelIndex) -> i32 {
-        i32::try_from(self.rows.len()).unwrap_or(i32::MAX)
+        qt_int(self.rows.len())
     }
 }

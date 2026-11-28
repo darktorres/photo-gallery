@@ -39,8 +39,6 @@ pub mod qobject {
         #[qproperty(i32, thumb_turn, cxx_name = "thumbTurn", READ, WRITE, NOTIFY, FINAL)]
         /// The width the results are laid out in: the panel sets it to its list's width, and they are laid out again.
         #[qproperty(f64, layout_width, cxx_name = "layoutWidth", READ, WRITE = set_layout_width, NOTIFY, FINAL)]
-        /// The space between the results: the gallery's gap, so the two agree.
-        #[qproperty(f64, gap, READ, WRITE = set_gap, NOTIFY, FINAL)]
         /// The height of each group's block of frames: the other sizes', and the similar images'.
         #[qproperty(f64, other_height, cxx_name = "otherHeight", READ, WRITE, NOTIFY, FINAL)]
         #[qproperty(f64, similar_height, cxx_name = "similarHeight", READ, WRITE, NOTIFY, FINAL)]
@@ -77,8 +75,6 @@ pub mod qobject {
         fn step_preview(self: Pin<&mut YandexSearch>, by: i32);
 
         fn set_layout_width(self: Pin<&mut YandexSearch>, value: f64);
-
-        fn set_gap(self: Pin<&mut YandexSearch>, value: f64);
 
         /// Upload the catalog's file `file_id` (a real, as QML holds file ids) and read its other sizes and similar images.
         #[qinvokable]

@@ -10,18 +10,35 @@ unlabeled duplicates too, so review_<model>.csv samples them for hand-labeling.
 import argparse
 import csv
 import json
+import sys
 
 import numpy as np
 import torch
 
-from common import NO_SIM, WORK_DIR, ground_truth, image_list
+from atomic import atomic_text
+from common import NO_SIM, TEST_PREFIX, WORK_DIR, GroundTruth, ground_truth, image_list
+from device import cuda_device
 
 TARGET_RECALLS = (0.80, 0.90, 0.95, 0.98)
+DEVICE = cuda_device()  # the eval's GPU; exits with this script's name when CUDA is absent (eval/README.md, Errors)
 
 
-def index_tensor(values: list[int]) -> torch.Tensor:
-    """An int64 CUDA tensor of indices or labels: an empty list would otherwise become float32, which can't index."""
-    return torch.tensor(values, dtype=torch.long, device="cuda")
+def index_tensor(values: np.ndarray) -> torch.Tensor:
+    """An int64 tensor on DEVICE of the given row indices or labels (the GroundTruth arrays are int64 already, empty ones too)."""
+    return torch.from_numpy(np.asarray(values, dtype=np.int64)).to(DEVICE)
+
+
+def labeled_members(gt: GroundTruth, ok: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The rows of every labeled group that embedded, and each one's group number (int64, both empty when none)."""
+    kept = [(gi, g[ok[g]]) for gi, g in enumerate(gt.groups)]
+    members = np.concatenate([m for _, m in kept] + [np.empty(0, np.int64)])
+    group = np.concatenate([np.full(len(m), gi, np.int64) for gi, m in kept] + [np.empty(0, np.int64)])
+    return members, group
+
+
+def share(mask: np.ndarray) -> float:
+    """The share of True in a mask; nan for an empty one, rather than a division by zero."""
+    return float(mask.mean()) if mask.size else float("nan")
 
 
 def knn(emb: torch.Tensor, k: int, chunk: int = 2048) -> tuple[np.ndarray, np.ndarray]:
@@ -111,35 +128,40 @@ def main() -> None:
     n = len(files)
     gt = ground_truth(files)
     ok = np.load(WORK_DIR / f"ok_{args.model}.npy")
-    emb = torch.from_numpy(np.load(WORK_DIR / f"emb_{args.model}.npy")).cuda()
+    emb = torch.from_numpy(np.load(WORK_DIR / f"emb_{args.model}.npy")).to(DEVICE)
 
     # Labeled images that failed to load can't be scored.
-    positives = [(a, b) for a, b in gt.positives if ok[a] and ok[b]]
-    negative_pool = [i for i in gt.negative_pool if ok[i]]
-    unpaired_pool = [i for i in gt.unpaired_pool if ok[i]]
+    positives = gt.positives[ok[gt.positives].all(axis=1)]
+    negative_pool = gt.negative_pool[ok[gt.negative_pool]]
+    unpaired_pool = gt.unpaired_pool[ok[gt.unpaired_pool]]
+    if not len(positives):
+        sys.exit(
+            f"evaluate: no labeled duplicate pairs with embeddings: each dups2 group under {TEST_PREFIX} needs two images "
+            f"that embedded (check PG_DATA_ROOT, and ok_{args.model}.npy in PG_WORK_DIR)"
+        )
 
-    pa = index_tensor([a for a, _ in positives])
-    pb = index_tensor([b for _, b in positives])
-    pos_sims = (emb[pa].float() * emb[pb].float()).sum(1).cpu().numpy()
+    pos_sims = (emb[index_tensor(positives[:, 0])].float() * emb[index_tensor(positives[:, 1])].float()).sum(1).cpu().numpy()
 
     pool = emb[index_tensor(negative_pool)].float()
     neg_rows, neg_cols, neg_sims = pair_sims(pool)
 
     # True negatives: pairs from two different labeled groups are different pictures.
-    members = [i for g in gt.groups for i in g if ok[i]]
-    member_group = index_tensor([gi for gi, g in enumerate(gt.groups) for i in g if ok[i]])
+    members, member_group = labeled_members(gt, ok)
     m = emb[index_tensor(members)].float()
-    _, _, cross_sims = pair_sims(m, groups=member_group)
+    _, _, cross_sims = pair_sims(m, groups=index_tensor(member_group))
 
-    # Each loose dups2 file's best match among the other loose files.
-    loose = emb[index_tensor(unpaired_pool)].float()
-    loose_sims = loose @ loose.T
-    loose_sims.fill_diagonal_(NO_SIM)
-    best_sims, best_idx = (t.cpu().numpy() for t in loose_sims.max(dim=1))
+    # Each loose dups2 file's best match among the other loose files (none when there are fewer than two).
+    if len(unpaired_pool) >= 2:
+        loose = emb[index_tensor(unpaired_pool)].float()
+        loose_sims = loose @ loose.T
+        loose_sims.fill_diagonal_(NO_SIM)
+        best_sims, best_idx = (t.cpu().numpy() for t in loose_sims.max(dim=1))
+    else:
+        best_sims, best_idx = np.empty(0, np.float32), np.empty(0, np.int64)
 
     sims, idx = knn(emb, args.k)
     pair_keys, pair_similarities = unique_pairs(sims, idx, n)
-    positive_keys = np.array([min(a, b) * n + max(a, b) for a, b in positives], dtype=np.int64)
+    positive_keys = np.minimum(positives[:, 0], positives[:, 1]) * n + np.maximum(positives[:, 0], positives[:, 1])
     outside = ~np.isin(pair_keys, positive_keys)
     flagged_keys, flagged_sims = pair_keys[outside], pair_similarities[outside]
 
@@ -159,7 +181,7 @@ def main() -> None:
                 "saturated_rows": int((sims[:, -1] >= t).sum()),
                 "hard_negative_pairs_flagged": int((neg_sims >= t).sum()),
                 "cross_group_pairs_flagged": int((cross_sims >= t).sum()),
-                "unpaired_with_partner": float((best_sims >= t).mean()),
+                "unpaired_with_partner": share(best_sims >= t),
             }
         )
 
@@ -178,7 +200,7 @@ def main() -> None:
         f"recall_at_{args.k}": float((ranks < args.k).mean()),
         "operating_points": operating_points,
     }
-    (WORK_DIR / f"results_{args.model}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_text(WORK_DIR / f"results_{args.model}.json", json.dumps(summary, indent=2))
 
     # The labeled pairs the model scores lowest: what kinds of edits does it miss?
     with (WORK_DIR / f"misses_{args.model}.csv").open("w", newline="", encoding="utf-8") as f:

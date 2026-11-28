@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use pg_model::media::MediaType;
-use pg_model::query::{BorderFacet, Choice, ListFacet, Query, RatingFilter, Shape, Status};
+use pg_model::query::{BorderFacet, Choice, ImportStatus, ListFacet, Query, RatingFilter, Shape};
 
 /// Every list facet, in the filter bar's order.
 pub const ALL: [ListFacet; 6] =
@@ -52,9 +52,9 @@ pub fn choices(facet: ListFacet, counts: &Counts) -> Vec<(Choice, Option<i64>)> 
         ListFacet::Shapes => {
             [Shape::Landscape, Shape::Portrait, Shape::Square].map(|s| (Choice::Shape(s), None)).to_vec()
         }
-        ListFacet::Status => {
-            [Status::Imported, Status::Pending, Status::Failed].map(|s| (Choice::Status(s), None)).to_vec()
-        }
+        ListFacet::Status => [ImportStatus::Imported, ImportStatus::Pending, ImportStatus::Failed]
+            .map(|s| (Choice::Status(s), None))
+            .to_vec(),
         ListFacet::Borders => {
             [BorderFacet::None, BorderFacet::Black, BorderFacet::White, BorderFacet::Color, BorderFacet::Blur]
                 .map(|b| (Choice::Border(b), Some(border(b))))

@@ -42,7 +42,7 @@ pub fn attach_tx(span: &mut pg_perf::Span, since: TxMark) {
 const RETRY_EVERY: Duration = Duration::from_millis(50);
 
 /// How long this thread's write transactions keep trying to begin while another connection holds the write lock, once
-/// the connection's own busy timeout (`crate::schema::BUSY_TIMEOUT_MS`, 5 s) has run out: until `until`, and not once `stop` is set. A thread
+/// the connection's own busy timeout (`pg_dbfile::BUSY_TIMEOUT`) has run out: until `until`, and not once `stop` is set. A thread
 /// that sets no patience keeps the timeout alone.
 #[derive(Clone)]
 pub struct Patience {
@@ -84,16 +84,14 @@ fn keep_waiting() -> bool {
     patient
 }
 
-/// Merges the whole write-ahead log of `conn` into its file and empties the log (`TRUNCATE`). SQLite reports a merge that
-/// a reader's pages kept from finishing as a result row, not an error, so the row is read: a merge that did not finish is
-/// [`Error::WalNotMerged`], and the file is whole regardless (its changes stay in the log).
+/// Merges the whole write-ahead log of `conn` into its file and empties the log (`pg_dbfile::merge_wal`, the one truncate
+/// checkpoint). A merge that did not finish is [`Error::WalNotMerged`], and the file is whole regardless (its changes stay
+/// in the log).
 pub(crate) fn checkpoint_truncate(conn: &Connection) -> Result<()> {
-    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-    if busy != 0 {
-        let path = conn.path().unwrap_or_default().to_string();
-        return Err(Error::WalNotMerged { path });
+    match pg_dbfile::merge_wal(conn)? {
+        pg_dbfile::Merge::Complete => Ok(()),
+        pg_dbfile::Merge::Busy => Err(Error::WalNotMerged { path: conn.path().unwrap_or_default().to_string() }),
     }
-    Ok(())
 }
 
 /// A transaction that writes: it takes the write lock when it begins, so a lock held by another connection is waited
@@ -101,17 +99,56 @@ pub(crate) fn checkpoint_truncate(conn: &Connection) -> Result<()> {
 /// then writes can instead fail at once when another connection has committed in between (SQLITE_BUSY_SNAPSHOT), which
 /// no wait fixes.
 pub(crate) fn write_transaction(conn: &Connection) -> rusqlite::Result<WriteTx<'_>> {
+    begin(conn, false)
+}
+
+/// [`write_transaction`] for a change that a rerun can't remake: its commit is synced to disk (`synchronous = FULL`), so
+/// a power loss after the commit returns keeps it. Under the catalog's `NORMAL` the last commits before a power loss can
+/// be lost, and what they were can be the only copy of an edit (a file write's temp record, `queue::record_write_temp`).
+/// Derived data and the thumbnail cache stay at `NORMAL`: a rerun makes them again.
+pub(crate) fn durable_transaction(conn: &Connection) -> rusqlite::Result<WriteTx<'_>> {
+    begin(conn, true)
+}
+
+fn begin(conn: &Connection, durable: bool) -> rusqlite::Result<WriteTx<'_>> {
+    // The sync level is set before the transaction begins (its commit is the one it governs), and restored when the
+    // transaction ends, however it ends: a failed begin drops the guard here.
+    let mut durable = durable.then(|| Durable::set(conn)).transpose()?;
     // The wait for the lock, the retries included: timed whether or not the transaction begins.
     let wait = TX_WAIT.timer();
     loop {
         match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
             Ok(inner) => {
                 drop(wait);
-                return Ok(WriteTx { inner, _hold: Hold::begin(), perf_hold: TX_HOLD.timer() });
+                return Ok(WriteTx {
+                    inner,
+                    _hold: Hold::begin(),
+                    perf_hold: TX_HOLD.timer(),
+                    _durable: durable.take(),
+                });
             }
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && keep_waiting() => {}
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// A connection held at `synchronous = FULL` (a durable transaction's commit), back at the catalog's `NORMAL` when dropped
+/// (`schema::SETTINGS`).
+struct Durable<'c>(&'c Connection);
+
+impl<'c> Durable<'c> {
+    fn set(conn: &'c Connection) -> rusqlite::Result<Durable<'c>> {
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Ok(Durable(conn))
+    }
+}
+
+impl Drop for Durable<'_> {
+    fn drop(&mut self) {
+        // Nothing to report from a drop. The next durable transaction sets the level again, and a failed restore leaves
+        // the connection at FULL, which only costs syncs.
+        let _ = self.0.pragma_update(None, "synchronous", "NORMAL");
     }
 }
 
@@ -123,6 +160,8 @@ pub(crate) struct WriteTx<'c> {
     _hold: Hold,
     /// The hold for the perf log (the same interval, timed whether or not the tests watch it).
     perf_hold: Timer<'static>,
+    /// The sync level a [`durable_transaction`] set, restored after the transaction ends.
+    _durable: Option<Durable<'c>>,
 }
 
 impl<'c> Deref for WriteTx<'c> {
@@ -134,9 +173,10 @@ impl<'c> Deref for WriteTx<'c> {
 }
 
 impl WriteTx<'_> {
-    /// Commit, and end the hold: `_hold` is dropped at the end of the body, after the commit it times.
+    /// Commit, and end the hold: `_hold` is dropped at the end of the body, after the commit it times. A durable
+    /// transaction's sync level is restored at the end too, after its commit.
     pub(crate) fn commit(self) -> rusqlite::Result<()> {
-        let WriteTx { inner, _hold, perf_hold } = self;
+        let WriteTx { inner, _hold, perf_hold, _durable } = self;
         let commit = TX_COMMIT.timer();
         let result = inner.commit();
         drop(commit);
@@ -269,5 +309,26 @@ mod tests {
         }
         assert!(PATIENCE.with_borrow(Option::is_none), "the guard restores the earlier patience");
         holder.execute_batch("COMMIT").unwrap();
+    }
+
+    /// A durable transaction commits at `synchronous = FULL` and the connection is back at `NORMAL` once it ends, committed
+    /// or not; an ordinary write transaction never changes the level.
+    #[test]
+    fn a_durable_transaction_syncs_its_commit_and_the_level_is_restored() {
+        let (_setup, _holder, mine) = two_connections("write-durable");
+        let level = |c: &Connection| -> i64 { c.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap() };
+        mine.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        let tx = durable_transaction(&mine).unwrap();
+        assert_eq!(level(&mine), 2, "FULL while the durable transaction runs");
+        tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(level(&mine), 1, "NORMAL again after the commit");
+        {
+            let _rolled_back = durable_transaction(&mine).unwrap();
+            assert_eq!(level(&mine), 2);
+        }
+        assert_eq!(level(&mine), 1, "NORMAL again after a rollback");
+        drop(write_transaction(&mine).unwrap());
+        assert_eq!(level(&mine), 1, "an ordinary transaction leaves the level as it is");
     }
 }

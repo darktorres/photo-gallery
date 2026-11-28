@@ -41,3 +41,5 @@ pg-platform = { path = "../platform", features = ["testing"] }
 
 [build-dependencies]
 cxx-qt-build.workspace = true
+# The build's variables are read through the registry (`pg_platform::env`), so an empty value is unset as everywhere else.
+pg-platform = { path = "../platform" }

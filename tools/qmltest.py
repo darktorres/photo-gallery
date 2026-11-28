@@ -20,9 +20,9 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
-from pgtools import QT_DIR_HOW, REPO, WINDOWS, load_env_file, not_set, run
+from pgtools import REPO, WINDOWS, fail, load_env_file, qt_kit, run
 
 QML = REPO / "crates" / "desktop" / "qml"
 STUBS = REPO / "crates" / "desktop" / "tests" / "qml" / "stubs" / "pg" / "gallery"
@@ -32,17 +32,6 @@ MASCOTS = REPO / "crates" / "desktop" / "resources" / "mascots"
 STAGED = REPO / "target" / "qmltest"
 HOST_BUILD = REPO / "target" / "qml_host"
 OUT = REPO / "target" / "qmltest.txt"
-
-
-def qt_kit() -> Path:
-    """The Qt kit: PG_QT_DIR (its bin and lib folders), from the environment or .env. Exits when it is not one."""
-    qt = os.environ.get("PG_QT_DIR", "")
-    if not qt:
-        not_set("PG_QT_DIR", QT_DIR_HOW)
-    qmake = Path(qt) / "bin" / ("qmake.exe" if WINDOWS else "qmake")
-    if not qmake.is_file():
-        sys.exit(f"qmltest: PG_QT_DIR ({qt}) has no bin/{qmake.name}: point it at the Qt kit folder.")
-    return Path(qt)
 
 
 def stage() -> None:
@@ -71,11 +60,11 @@ def mascot_bundle(qt: Path) -> Path:
     """
     rcc = next((p for p in (qt / "libexec" / "rcc", qt / "bin" / "rcc.exe", qt / "bin" / "rcc") if p.is_file()), None)
     if rcc is None:
-        sys.exit(f"qmltest: no rcc in {qt} (libexec or bin): the Qt kit has the resource compiler; reinstall its tools.")
+        fail(f"no rcc in {qt} (libexec or bin): the Qt kit has the resource compiler; reinstall its tools.")
     files = sorted(MASCOTS.glob("*.png"))
     if not files:
-        sys.exit(f"qmltest: no mascot images in {MASCOTS}")
-    entries = "\n".join(f'    <file alias="resources/mascots/{f.name}">{escape(str(f))}</file>' for f in files)
+        fail(f"no mascot images in {MASCOTS}")
+    entries = "\n".join(f"    <file alias={quoteattr(f'resources/mascots/{f.name}')}>{escape(str(f))}</file>" for f in files)
     qrc = STAGED / "mascots.qrc"
     bundle = STAGED / "mascots.rcc"
     qrc.write_text(f'<RCC>\n  <qresource prefix="/qt/qml/pg/gallery">\n{entries}\n  </qresource>\n</RCC>\n', encoding="utf-8")
@@ -105,7 +94,7 @@ def build_host(env: dict[str, str], qt: Path) -> Path:
     """Configures and builds the test host (CMake, against the Qt kit's packages). Returns its executable."""
     cmake = shutil.which("cmake")
     if cmake is None:
-        sys.exit("qmltest: cmake is not on PATH: install CMake (the QML test host is built with it)")
+        fail("cmake is not on PATH: install CMake (the QML test host is built with it)")
     run([cmake, "-S", str(HOST_SOURCE), "-B", str(HOST_BUILD), f"-DCMAKE_PREFIX_PATH={qt}"], env)
     run([cmake, "--build", str(HOST_BUILD), "--config", "Release"], env)
     return HOST_BUILD / ("Release" if WINDOWS else "") / ("qml_host.exe" if WINDOWS else "qml_host")
@@ -113,7 +102,7 @@ def build_host(env: dict[str, str], qt: Path) -> Path:
 
 def main() -> None:
     load_env_file()
-    qt = qt_kit()
+    qt = qt_kit().root
     stage()
     env = test_env(qt)
     env["PG_QML_RESOURCES"] = str(mascot_bundle(qt))

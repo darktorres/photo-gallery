@@ -12,10 +12,10 @@ Item {
     Words {
         id: words
     }
-    // The gallery model (made by Main, which also gives it the thumbnail height), the gap between cells, the selection
-    // and the borders.
+    // The gallery model (made by Main, which also gives it the thumbnail height), the selection and the borders. The gap
+    // between the cells is the model's constant (`GalleryModel.gap`).
     required property GalleryModel gallery
-    required property real gap
+    readonly property real gap: root.gallery.gap
     required property int current
     required property bool showBorders
     // The empty-list message: no library folders, a filter that matches nothing, or an import under way.
@@ -131,7 +131,7 @@ Item {
         visible: root.gallery.count === 0 && !root.gallery.loading
         text: root.gallery.listingFailed ? words.text("ui-listing-failed") : root.noFolders ? words.text("ui-no-folders") : root.filtering ? words.text("ui-nothing-matches") : root.importing ? words.text("ui-nothing-importing") : words.text("ui-no-images")
         horizontalAlignment: Text.AlignHCenter
-        color: root.gallery.listingFailed ? Theme.invalidText : "#888888"
+        color: root.gallery.listingFailed ? Theme.invalidText : Theme.hintText
     }
 
     // The grid's scrollbar, in its own lane to the right of the grid. It is a standalone bar, not the view's
@@ -158,7 +158,7 @@ Item {
         contentItem: Rectangle {
             implicitWidth: 12
             radius: width / 2
-            color: gridBar.pressed ? "#a0a0a0" : gridBar.hovered ? "#808080" : "#5a5a5a"
+            color: gridBar.pressed ? Theme.scrollbarPressed : gridBar.hovered ? Theme.scrollbarHover : Theme.scrollbarIdle
         }
     }
 
@@ -172,13 +172,13 @@ Item {
         // below is the logical position's.
         y: Math.max(0, Math.min(parent.height - height, gridBar.y + (gridBar.visualPosition + gridBar.visualSize / 2) * gridBar.height - height / 2))
         radius: 4
-        color: "#2a2a2a"
-        border.color: "#555555"
+        color: Theme.popupFill
+        border.color: Theme.popupBorder
         Label {
             id: readout
             textFormat: Text.PlainText
             anchors.centerIn: parent
-            color: "#dddddd"
+            color: Theme.popupText
             font.pixelSize: 12
             text: {
                 const f = gridBar.size < 1 ? Math.min(1, gridBar.position / (1 - gridBar.size)) : 0;

@@ -34,7 +34,7 @@ Fix:
 
 ## 3. Yandex result URLs are fetched from any host
 
-SEC-052, SEC-055, SEC-050/SEC-057 (`pos + 1`). **Read**; ureq APIs checked against the ureq 3.5.2 source.
+SEC-052, SEC-055. **Read**; ureq APIs checked against the ureq 3.5.2 source.
 
 `Fetcher::download` (`crates/yandex/src/fetch.rs`) GETs whatever URL the page returned, with no scheme, host or address check. Downloads start as results arrive, six at a time from each server (`crates/yandex/src/gate.rs`, `crates/app/src/yandex/images.rs`), up to 100 MB each, into the decoders. ureq's defaults: 10 redirects, and the `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` variables are read.
 
@@ -51,7 +51,6 @@ Fix:
 - **No host allowlist**: results are on third-party hosts.
 - **The address table**, written out (`IpAddr::is_global` is unstable), with a test for each row. IPv4: 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24, 203.0.113/24, 224/4, 240/4. IPv6: `::/128`, `::1`, `::/96`, `::ffff:0:0/96` (check the embedded v4 with `to_ipv4_mapped`), `64:ff9b::/96` and `64:ff9b:1::/48` (embedded v4), `100::/64`, `2001::/32` (refuse), `2001:db8::/32`, `2002::/16` (embedded v4), `fc00::/7`, `fe80::/10`, `fec0::/10`, `ff00::/8`.
 - The `unversioned` module is outside ureq's semver promise; re-check it on each ureq bump.
-- `s.pos + 1` in `crates/app/src/yandex.rs` becomes `checked_add` (the parser accepts `u32::MAX`).
 
 ## 4. FFmpeg can open nested inputs
 

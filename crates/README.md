@@ -51,7 +51,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   The pixel rewrites they make are `pg-codec`'s (`rewrite`).
 - `analysis` (`pg-analysis`): the import's analysis of a file, from its header and container alone (format, dimensions,
   orientation, frames, dates, rating; a video's probe), so no pixel is decoded. It also makes the duplicate hashes (BLAKE3,
-  XXH3, PDQ) when the Hashes pass asks, and holds the border detector (`BORDERS_VERSION`).
+  XXH3, PDQ) when the Hashes pass asks, and holds the border detector (`pg_model::versions::BORDERS_VERSION`).
 - `dedup` (`pg-dedup`): the tier-1 duplicates: the all-pairs join (`join`, which the pairing pass runs), and the
   union-find that groups pairs.
 - `render` (`pg-render`): the display images made from the files, upright (the one reader of the EXIF orientation for
@@ -191,7 +191,7 @@ The internal dependencies (normal ones, from `cargo metadata`) only point up the
 it. `tools/crate-layers.txt` lists each crate's internal dependencies exactly, bottom layer first, and
 `tools/boundaries.py` (in `just lint` and CI) fails on an edge the file does not list. It also checks that the
 dependencies including the dev and build ones have no cycle (a crate's tests never depend on a crate that depends on
-it: `pg-platform`'s own tests use its `testing` module directly, so `testkit` sits above `platform`), that a `pub use` names a child module, that a crate root's `pub use` never names a `pub mod` (one public path per item), and the platform
+it: `pg-platform`'s own tests use its `testing` module directly, so `testkit` sits above `platform`), that a re-export of any visibility (`pub use`, `pub(crate) use`, ...) names a child module or a `macro_rules!` of its own file, that a crate root's `pub use` never names a `pub mod` (one public path per item), and the platform
 and environment rules above. Module cycles inside a crate are `just modgraph`'s (the compiler's
 module graph and a text scan, `tools/modgraph`), with an empty allowlist; CI runs it on both targets.
 
@@ -323,8 +323,10 @@ on, every change is a migration (`MIGRATIONS` in `crates/catalog/src/schema.rs`)
 migration machinery is kept for that, and has no migration yet. A catalog at a version after this build's is refused,
 as made by another build. Each start checks the catalog's schema against this build's for its version (`pg-dbfile`),
 and a difference (a changed column, index or trigger, an extra object, another application id) is rebuilt before the
-release: a new catalog is made beside it, the rows are copied into it with their ids, and the old file is moved aside.
-Nothing is deleted. A catalog made under the other platform's path rules is refused, not moved: open it on the platform
+release: a new catalog is made beside it, the rows are copied into it with their ids, and the old file is kept beside
+the name (`catalog.sqlite.replaced`, with its sidecars; a hard link, or a flushed copy where the volume has no links).
+The new file then takes the name in one rename, so the path holds a catalog at every step: a failure or a crash before
+the rename leaves the old catalog there. Nothing is deleted. A catalog made under the other platform's path rules is refused, not moved: open it on the platform
 that made it.
 
 The ids of `files`, `folders` and `roots` are `AUTOINCREMENT`, so a deleted row's id is never given to a later one. The
@@ -413,7 +415,7 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
   decodes each still image the import analyzed at full size: the import's decode is reduced, and the detector
   is calibrated on every pixel. The import marks the file due (`analysis.borders_due`); a re-analysis drops its
   old borders. Every side found is kept (`border_sides`), the rejected candidates too with why; the cut is in
-  `analysis.cut_*`. The detector has its own version (`BORDERS_VERSION`): a new one makes every file due again,
+  `analysis.cut_*`. The detector has its own version (`pg_model::versions::BORDERS_VERSION`): a new one makes every file due again,
   without importing the files again.- **Library**: the folders added (`roots` table). None is inside another: adding a parent replaces
   its children, and adding a subfolder only rescans it. Removing one deletes it for good: its files, their analysis,
   ratings and thumbnails, and its folders (`Catalog::begin_removal`, then `removals::finish` in `pg-library`). The files
@@ -456,7 +458,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
 - **Placeholders** makes each file's ThumbHash after the thumbnails, for every file that owes one. It reads the cached
   thumbnail when the cache holds one at least 200 px high (about a millisecond), and otherwise decodes the original
   DCT-scaled (at least 200 px on its long side). The hash is encoded from at most 100 px and stored in the
-  `placeholders` table, with the file's identity (size, mtime, rotation) and `PLACEHOLDER_VERSION`: it is made again
+  `placeholders` table, with the file's identity (size, mtime, rotation) and `pg_model::versions::PLACEHOLDER_VERSION`: it is made again
   when the file changes or the definition does. It doesn't depend on the grid's height. It follows the thumbnail cache's
   setting: with the cache disabled it makes none (the stored ones still show), and it resumes when the cache is back on.
   A file whose original doesn't decode is recorded in the Thumbs ledger (`retry = false`), and tried again when

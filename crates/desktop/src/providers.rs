@@ -29,6 +29,7 @@ use pg_model::turns::Turns;
 use pg_render::display::Rgba;
 
 use crate::app;
+use crate::rows::qt_int_exact;
 
 thread_local! {
     /// The provider thread's buffer for cached thumbnails' bytes, kept from one to the next.
@@ -76,8 +77,8 @@ fn thumbnail(key: ImageKey, height: ThumbHeight) -> anyhow::Result<Pixels> {
 /// premultiplication rounds as Qt's own (`qPremultiply`). An error when a side is past what Qt's int sizes hold.
 fn upload(img: Rgba) -> anyhow::Result<Pixels> {
     Ok(Pixels {
-        width: i32::try_from(img.width).context("image too wide for Qt")?,
-        height: i32::try_from(img.height).context("image too high for Qt")?,
+        width: qt_int_exact(img.width).context("image too wide for Qt")?,
+        height: qt_int_exact(img.height).context("image too high for Qt")?,
         format: if img.opaque { PixelFormat::Rgbx8888 } else { PixelFormat::Rgba8888Premultiplied },
         data: img.pixels,
         image: QImage::default(),

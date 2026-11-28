@@ -15,7 +15,7 @@ use crate::core::{Catalog, ReadOnly, Reader};
 use crate::error::Result;
 use crate::transaction::{checkpoint_truncate, write_transaction};
 use crate::types::{FOLDER_PATH, PairingWork, PlaceholderWork, VolumeSet, WorkItem, folder_path, pairing_marks};
-use pg_model::analysis::PLACEHOLDER_VERSION;
+use pg_model::versions::PLACEHOLDER_VERSION;
 
 /// `Catalog::volumes`' query (`pg_query::volumes_sql!`): the thumbnail cache runs the same statement over the attached
 /// catalog.
@@ -68,7 +68,7 @@ impl Catalog {
 
     /// The files of `volumes` that can have a thumbnail, in file-id order, each given to `each` (section 10, D10; it
     /// returns `Break` to stop). With `since` (a checkpoint's change number) no later than the catalog's, only the files
-    /// changed after it; otherwise every one. The files that failed and haven't changed are left out (`thumb_failures`).
+    /// changed after it; otherwise every one. The files that failed and haven't changed are left out (`thumbs_not_failed!`).
     /// The change number and the candidates are one read's.
     pub fn thumb_candidates(
         &self,
@@ -451,7 +451,7 @@ fn pairing_work_on(
     let marks = pairing_marks(&tx)?;
     // Another build prepared the catalog's pairing (section 6): its rows may be in its layout, and its pairing owes the
     // pairs, so none is read. The pass sees the version and makes nothing.
-    if marks.version != pg_model::pdq::PAIRING_VERSION {
+    if marks.version != pg_model::versions::PAIRING_VERSION {
         tx.commit()?;
         return Ok(PairingWork {
             ids: Vec::new(),
@@ -732,8 +732,8 @@ impl Catalog {
     /// clears it, as any does (`analysis_added`). Missing files are left as they are. Returns how many it marked.
     pub fn mark_pending(&self, ids: &[FileId]) -> Result<usize> {
         let mut marked = 0;
-        // Each batch of `WRITE_BATCH` ids is a write transaction of its own, so the write lock is not held across all.
-        for batch in ids.chunks(crate::types::WRITE_BATCH) {
+        // Each batch of `SWEEP_BATCH` ids is a write transaction of its own, so the write lock is not held across all.
+        for batch in ids.chunks(crate::types::SWEEP_BATCH) {
             let tx = write_transaction(&self.conn)?;
             {
                 let mut mark = tx.prepare("UPDATE files SET pending = 1 WHERE id = ?1 AND missing = 0")?;

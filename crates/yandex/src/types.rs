@@ -2,6 +2,8 @@
 
 use pg_model::format::Format;
 
+use crate::result_url::ResultUrl;
+
 /// Why a Yandex request failed.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum YandexError {
@@ -48,8 +50,8 @@ pub struct Upload {
 pub struct OtherSize {
     /// The size group Yandex files the image under (its label for the resolution).
     pub group: String,
-    /// The address of the full-size file.
-    pub url: String,
+    /// The address of the full-size file: a web address, as the page gave it (see [`ResultUrl`]).
+    pub url: ResultUrl,
 }
 
 /// One visually similar image. `image_url` is the full-size file. Its size in Yandex's answer is not read, as an
@@ -58,8 +60,8 @@ pub struct OtherSize {
 pub struct SimilarItem {
     /// Its place in the similar list.
     pub pos: u32,
-    /// The address of the full-size file.
-    pub image_url: String,
+    /// The address of the full-size file: a web address, as the page gave it (see [`ResultUrl`]).
+    pub image_url: ResultUrl,
 }
 
 /// One result image downloaded with `Fetcher::download`.

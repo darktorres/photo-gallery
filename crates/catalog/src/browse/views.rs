@@ -23,19 +23,24 @@ impl Catalog {
         Ok(views)
     }
 
-    /// Save a view, replacing one of the same name.
+    /// Save a view, replacing one of the same name. Durable (`transaction::durable_transaction`): the user's view is not
+    /// something a rerun makes again.
     pub fn save_view(&self, v: &SavedView) -> Result<()> {
         let (folder, recursive, query, sort) = listing_values(self.rules(), &v.listing)?;
-        self.conn.execute(
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
+        tx.execute(
             "INSERT OR REPLACE INTO views(name, folder, recursive, query, sort) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![v.name, folder, recursive, query, sort],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Delete the view named `name`, if there is one.
+    /// Delete the view named `name`, if there is one. Durable, as [`Catalog::save_view`] is.
     pub fn delete_view(&self, name: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM views WHERE name = ?1", [name])?;
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
+        tx.execute("DELETE FROM views WHERE name = ?1", [name])?;
+        tx.commit()?;
         Ok(())
     }
 

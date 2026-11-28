@@ -56,7 +56,20 @@ use pg_model::rules::PathRules;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::ledger::{dismiss_ledger_on, ledger_entries_on, mark_ledger_read_on};
-use crate::transaction::write_transaction;
+use crate::transaction::{durable_transaction, write_transaction};
+
+/// A kept row as a resolution read it ([`Catalog::kept_resolvable`]): its id, and the columns a change to the row moves
+/// (its `uid`, `rev`, `count` and `updated`), with its kind and part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Seen {
+    id: i64,
+    uid: i64,
+    rev: i64,
+    count: i64,
+    updated: i64,
+    kind: String,
+    part: Option<String>,
+}
 use crate::types::covering_root;
 
 /// The most Events the inbox keeps (`notices_uid`): past it, each insert deletes the oldest, read ones first. States
@@ -157,27 +170,54 @@ impl Catalog {
     /// ([`Notice::resolvers_of`]); a scoped kind (a folder's notes) has no trigger and is left alone. Nothing is written
     /// when no kept row is cleared. Whether a row went.
     pub fn resolve_notices(&self, trigger: Trigger) -> Result<bool> {
-        let kept: Vec<(String, Option<String>)> = {
-            let mut stmt = self.conn.prepare_cached("SELECT DISTINCT kind, part FROM notices WHERE key IS NOT NULL")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        let cleared: Vec<(String, Option<String>)> = kept
-            .into_iter()
-            .filter(|(code, part)| {
-                Notice::resolvers_of(code, part.as_deref()).into_iter().any(|resolver| resolves(resolver, trigger))
-            })
-            .collect();
-        if cleared.is_empty() {
+        let seen = self.kept_resolvable(trigger)?;
+        if seen.is_empty() {
             return Ok(false);
         }
+        self.clear_seen(&seen)
+    }
+
+    /// The kept rows `trigger` clears, as they are now: each row's version (its id, and the columns a change to it moves),
+    /// so [`Catalog::clear_seen`] removes only the versions it was given. Read outside any transaction (the early out
+    /// above needs no lock).
+    pub(crate) fn kept_resolvable(&self, trigger: Trigger) -> Result<Vec<Seen>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, uid, rev, count, updated, kind, part FROM notices WHERE key IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Seen {
+                id: r.get(0)?,
+                uid: r.get(1)?,
+                rev: r.get(2)?,
+                count: r.get(3)?,
+                updated: r.get(4)?,
+                kind: r.get(5)?,
+                part: r.get(6)?,
+            })
+        })?;
+        let mut seen = Vec::new();
+        for row in rows {
+            let row = row?;
+            if Notice::resolvers_of(&row.kind, row.part.as_deref()).into_iter().any(|r| resolves(r, trigger)) {
+                seen.push(row);
+            }
+        }
+        Ok(seen)
+    }
+
+    /// Removes the rows of `seen` that are still the versions they were read as, in one write transaction: a row posted or
+    /// reposted since the read is news, and stays. Whether a row went.
+    pub(crate) fn clear_seen(&self, seen: &[Seen]) -> Result<bool> {
         let tx = write_transaction(&self.conn)?;
         let mut changed = false;
-        for (code, part) in &cleared {
-            changed |= tx.execute(
-                "DELETE FROM notices WHERE key IS NOT NULL AND kind = ?1 AND part IS ?2",
-                params![code, part.as_deref()],
-            )? > 0;
+        {
+            let mut delete = tx.prepare_cached(
+                "DELETE FROM notices WHERE id = ?1 AND uid = ?2 AND rev = ?3 AND count = ?4 AND updated = ?5
+                 AND key IS NOT NULL",
+            )?;
+            for s in seen {
+                changed |= delete.execute(params![s.id, s.uid, s.rev, s.count, s.updated])? > 0;
+            }
         }
         tx.commit()?;
         Ok(changed)
@@ -259,7 +299,7 @@ impl Catalog {
     /// Mark the entries `ids` read, as they were listed: a row at its revision (one since gone, or posted again with new
     /// data, is left), a ledger up to what was listed. Whether anything changed.
     pub fn mark_read(&self, ids: &[EntryId], now: i64) -> Result<bool> {
-        let tx = write_transaction(&self.conn)?;
+        let tx = durable_transaction(&self.conn)?;
         let mut changed = false;
         {
             let mut stmt = tx.prepare_cached(
@@ -276,12 +316,6 @@ impl Catalog {
         Ok(changed)
     }
 
-    /// "Mark all read": marks `ids` as [`Catalog::mark_read`] does. The caller passes the entries the window displays;
-    /// this does not check them against what was displayed (the catalog has no record of it).
-    pub fn mark_all_read(&self, ids: &[EntryId], now: i64) -> Result<bool> {
-        self.mark_read(ids, now)
-    }
-
     /// Dismiss the entry `id`, as listed: it is no longer listed. An event's row goes (nothing can bring it back); a
     /// state's row is kept, dismissed, so a repost that says the same stays dismissed, and it comes back when it says
     /// something new; a ledger comes back with its next row. Whether anything changed.
@@ -291,7 +325,7 @@ impl Catalog {
 
     /// "Clear all": dismiss the entries displayed, `ids` ([`Catalog::dismiss`]), and never one the window wasn't given.
     pub fn dismiss_all(&self, ids: &[EntryId], now: i64) -> Result<bool> {
-        let tx = write_transaction(&self.conn)?;
+        let tx = durable_transaction(&self.conn)?;
         let mut changed = false;
         {
             let mut event =
@@ -319,7 +353,7 @@ impl Catalog {
     /// their keys. An event's row goes, and a state's is kept dismissed, as [`Catalog::dismiss_all`] does. Whether anything
     /// changed.
     pub fn dismiss_all_listed(&self, now: i64) -> Result<bool> {
-        let tx = write_transaction(&self.conn)?;
+        let tx = durable_transaction(&self.conn)?;
         let mut changed = tx.execute("DELETE FROM notices WHERE dismissed IS NULL AND key IS NULL", [])? > 0;
         changed |= tx.execute(
             "UPDATE notices SET dismissed = ?1, read = coalesce(read, ?1) WHERE dismissed IS NULL AND key IS NOT NULL",
@@ -609,7 +643,7 @@ mod tests {
         c.post_notice(&event(1), 11).unwrap();
         let displayed: Vec<EntryId> = c.inbox_entries(10, false).unwrap().iter().map(|e| e.id).collect();
         c.post_notice(&event(2), 12).unwrap();
-        assert!(c.mark_all_read(&displayed, 13).unwrap());
+        assert!(c.mark_read(&displayed, 13).unwrap());
         assert_eq!(c.unread().unwrap(), 1, "the one posted since is unread");
         assert!(c.dismiss_all(&displayed, 14).unwrap());
         let left = c.inbox_entries(10, false).unwrap();
@@ -727,7 +761,7 @@ mod tests {
         assert_eq!(viewed[0].counts, Some(Counts { total: 1, new: 1, since_dismissed: 0 }));
         assert_eq!(c.unread().unwrap(), 2);
         let displayed: Vec<EntryId> = listed.iter().map(|e| e.id).collect();
-        assert!(c.mark_all_read(&displayed, 30).unwrap());
+        assert!(c.mark_read(&displayed, 30).unwrap());
         assert_eq!(c.unread().unwrap(), 0);
         let kind = LedgerKind::File(FilePass::Thumbs);
         assert_eq!(c.inbox_marks().unwrap()[0].id.entry(), EntryId::Ledger { kind, seen: 0 });
@@ -831,6 +865,24 @@ mod tests {
 
     // A dismissal sticks across connections: a state dismissed through one handle is still dismissed when the catalog is
     // reopened, and the same data posted again does not bring it back; data that says something new is news again.
+    /// A kept row posted or reposted between a resolution's read and its delete is news: the delete leaves it, and the
+    /// row the read saw is the one that goes.
+    #[test]
+    fn a_repost_after_a_resolutions_read_is_not_removed_by_it() {
+        let c = catalog(PathRules::Windows);
+        // A failed edit is kept until the next edit of its kind succeeds (its resolver).
+        let success = Trigger::Op(pg_model::notice::Op::Edit(EditOp::Rate));
+        c.post_notice(&failed("disk full"), 1).unwrap();
+        let seen = c.kept_resolvable(success).unwrap();
+        assert_eq!(seen.len(), 1);
+        c.post_notice(&failed("disk full"), 2).unwrap();
+        assert!(!c.clear_seen(&seen).unwrap(), "the row was reposted: the version read is gone, nothing is removed");
+        assert_eq!(c.kept_resolvable(success).unwrap().len(), 1, "the repost is kept");
+        let fresh = c.kept_resolvable(success).unwrap();
+        assert!(c.clear_seen(&fresh).unwrap(), "the version read now is removed");
+        assert!(c.kept_resolvable(success).unwrap().is_empty());
+    }
+
     #[test]
     fn a_dismissal_sticks_across_a_reopen() {
         let dir = pg_testkit::run_folder("scratch_catalog", "inbox-dismissal").unwrap();

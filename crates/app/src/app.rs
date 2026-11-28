@@ -4,8 +4,11 @@
 //! the keeper is the one that must close last. The front end holds one `App` for the process; nothing here is a `static`.
 //!
 //! The services are reached through the accessors: [`App::inbox`], [`App::catalogs`], [`App::prefs`], [`App::images`],
-//! [`App::reading`], [`App::views`], [`App::edit`], [`App::thumbs`], [`App::library`] and [`App::yandex`]. Each service
-//! holds `Arc` handles to the services below it, never to the `App`.
+//! [`App::reading`], [`App::point`], [`App::views`], [`App::edit`], [`App::thumbs`], [`App::library`] and [`App::yandex`].
+//! Each service holds `Arc` handles to the services below it, never to the `App`.
+//!
+//! The reads the window starts from (the session's listing, the remembered file) are made on the point lane when the app
+//! opens, and kept as [`StartReads`]; the saved views are read then too, and held by [`Views`].
 //!
 //! The library prints nothing (its crates deny printing); what happens that the user should hear about is a
 //! [`pg_model::notice::Notice`] posted to the inbox, which the front end words and shows.
@@ -25,11 +28,23 @@ use crate::images::Images;
 use crate::inbox::{Inbox, JOURNAL_FILE};
 use crate::library::LibraryService;
 use crate::makers::Makers;
+use crate::point::Point;
 use crate::prefs::PrefStore;
 use crate::reader::Reading;
 use crate::views::Views;
 use crate::yandex::Yandex;
-use pg_model::notice::{ERROR_CAP, Notice, tidy};
+use pg_model::notice::{Notice, error_text};
+use pg_model::view::Listing;
+
+/// What the window starts from, read on the point lane when the app opens (before any window exists): the session's
+/// listing, and the file the last session remembered, found in the catalog now. A read that failed is held as its text,
+/// for the window to say; it gives the window's default for that start, and nothing is written.
+pub struct StartReads {
+    /// Where the window was at the last save (the default listing when nothing was saved).
+    pub session: std::result::Result<Listing, String>,
+    /// The remembered file, if the catalog still has it (`None` when nothing is remembered, or the file is gone).
+    pub last_file: std::result::Result<Option<pg_model::ids::FileId>, String>,
+}
 
 /// The app's services, opened by [`App::open`].
 pub struct App {
@@ -43,6 +58,9 @@ pub struct App {
     prefs: Arc<PrefStore>,
     images: Images,
     reading: Reading,
+    /// The window's short catalog reads, on their own thread (`crate::point`). Stopped by [`App::stop`].
+    point: Point,
+    start_reads: StartReads,
     views: Views,
     edit: Edit,
     library: Arc<LibraryService>,
@@ -94,6 +112,7 @@ impl App {
         let catalog_id = keeper.catalog_id()?;
         let rebuilt = keeper.rebuilt().cloned();
         let catalogs = Arc::new(Catalogs::new(catalog_path.clone(), keeper));
+        let point = Point::start(catalog_path.clone())?;
         // The journal of the user's inbox writes is in the home, beside the preferences: it does not depend on the catalog,
         // which may be locked or on a drive that is not connected.
         let inbox = Inbox::start(catalog_path.clone(), config.layout.home().join(JOURNAL_FILE))?;
@@ -104,12 +123,26 @@ impl App {
         let forwarder = forward_thumb_events(thumb_events.clone(), inbox.clone())?;
         let thumbs =
             pg_library::open_thumbs(&layout, &catalog_id, config.thumb_cap, thumb_events).unwrap_or_else(|e| {
-                inbox.post(Notice::CacheDisabled { error: tidy(&format!("{e:#}"), ERROR_CAP) });
+                inbox.post(Notice::CacheDisabled { error: error_text(&e) });
                 ThumbCache::disabled()
             });
         let thumbs = Arc::new(thumbs);
         let prefs = Arc::new(PrefStore::open(config.layout.prefs().to_path_buf(), inbox.clone()));
         thumbs.set_suspended(!prefs.get().thumb_cache);
+        // The reads the window starts from, made now on the point lane: the saved views (held by `Views` from here on),
+        // the session's listing, and the remembered file. The lane answers each with its result or its error; a failure
+        // is kept as its text, for the window to say.
+        let saved = point.call(pg_catalog::Catalog::views).map_err(|e| error_text(&e));
+        let start_reads = StartReads {
+            session: point
+                .call(|c| c.session_listing())
+                .map(|listing| listing.unwrap_or_default())
+                .map_err(|e| error_text(&e)),
+            last_file: match prefs.get().last_file {
+                Some(stamp) => point.call(move |c| c.find_by_stamp(stamp)).map_err(|e| error_text(&e)),
+                None => Ok(None),
+            },
+        };
         let makers = Arc::new(Makers::new());
         let reading = Reading::start(catalog_path.clone(), catalogs.clone())?;
         let features = prefs.get().features();
@@ -139,11 +172,13 @@ impl App {
             forwarder: Mutex::new(Some(forwarder)),
             thumbs,
             images,
-            views: Views::new(catalogs.clone()),
+            views: Views::new(catalogs.clone(), saved),
             edit: Edit::new(catalogs.clone(), prefs.clone(), library.clone()),
             catalogs,
             prefs,
             reading,
+            point,
+            start_reads,
             library,
             yandex,
             shut: AtomicBool::new(false),
@@ -179,6 +214,16 @@ impl App {
         &self.reading
     }
 
+    /// The point lane: the window's short catalog reads, each answered on the lane's thread with its reply.
+    pub fn point(&self) -> &Point {
+        &self.point
+    }
+
+    /// What the window starts from, read when the app opened (see [`StartReads`]).
+    pub fn start_reads(&self) -> &StartReads {
+        &self.start_reads
+    }
+
     /// Where the grid looks (the listing), and the saved views.
     pub fn views(&self) -> &Views {
         &self.views
@@ -199,17 +244,19 @@ impl App {
         &self.yandex
     }
 
-    /// Stop the background work: the Yandex search, the catalog reader, then the library's writer and job. Waits for each
-    /// to end (a Yandex search request only a while: it is left to end with the process; a download is cut short between
-    /// its reads). After this
-    /// nothing runs on its own, so the front end can drop what borrows the app and then [`App::shutdown`]. An error says
-    /// the job was still running after its wait (its last changes are merged at the next open).
+    /// Stop the background work: the Yandex search, the catalog reader, then the library's writer and job, then the point
+    /// lane, which answers each request still waiting with an error. Waits for each to end (a Yandex search request only
+    /// a while: it is left to end with the process; a download is cut short between its reads). After this nothing runs
+    /// on its own, so the front end can drop what borrows the app and then [`App::shutdown`]. An error says the job was
+    /// still running after its wait (its last changes are merged at the next open).
     pub fn stop(&self) -> Result<()> {
         if !self.yandex.stop() {
             pg_log::warn("yandex", "a search, a save or a fetch was still running at the stop");
         }
         self.reading.stop();
-        self.library.stop()
+        let stopped = self.library.stop();
+        self.point.stop();
+        stopped
     }
 
     /// The end, after [`App::stop`] and once nothing borrows the app's images (so the front end may keep it in a `static`):
@@ -230,7 +277,7 @@ impl App {
         self.inbox.close();
         if let Some(e) = self.catalogs.close() {
             // The inbox has closed: the log is all that hears it.
-            let notice = Notice::CatalogNotClosed { error: tidy(&format!("{e:#}"), ERROR_CAP) };
+            let notice = Notice::CatalogNotClosed { error: error_text(&e) };
             pg_log::warn("catalog", &crate::inbox::log_line(&notice));
         }
     }
@@ -262,10 +309,7 @@ fn forward_thumb_events(events: Arc<Bus<pg_thumbcache::Event>>, inbox: Arc<Inbox
             while let Some(event) = sub.recv() {
                 match event.effect() {
                     Some(Effect::Post(notice)) => {
-                        // The notice's words are the user's; its technical account is the log's.
-                        if let Notice::CacheStartedOver { detail, .. } = &notice {
-                            pg_log::warn("thumbs", detail);
-                        }
+                        // The inbox logs every notice it posts, its technical account included (under the notice's source).
                         inbox.post(notice);
                     }
                     Some(Effect::Resolve(trigger)) => inbox.resolve(trigger),
@@ -314,10 +358,12 @@ mod tests {
             })
             .unwrap();
         let text: &[u8] = if cfg!(windows) { b"D:\\a\\x\xED\xA0\x80.jpg" } else { b"/a/x\xED\xA0\x80.jpg" };
-        assert_eq!(app.catalogs().file_path(FileId::new(1)).unwrap(), pg_platform::names::disk_path_of(text));
-        assert!(
-            matches!(app.catalogs().file_path(FileId::new(2)), Err(Error::UnknownFile(id)) if id == FileId::new(2))
-        );
+        let (answer, replies) = std::sync::mpsc::channel();
+        let by_id = answer.clone();
+        app.point().file_path(FileId::new(1), move |r| by_id.send(r).unwrap());
+        assert_eq!(replies.recv().unwrap().unwrap(), pg_platform::names::disk_path_of(text));
+        app.point().file_path(FileId::new(2), move |r| answer.send(r).unwrap());
+        assert!(matches!(replies.recv().unwrap(), Err(Error::UnknownFile(id)) if id == FileId::new(2)));
         app.shutdown();
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

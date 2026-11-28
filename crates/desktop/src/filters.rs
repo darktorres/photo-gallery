@@ -18,26 +18,29 @@ use pg_model::query::{ListFacet, Query};
 
 use pg_client::facets::Counts;
 use pg_client::input::{Edge, Field, bound_is_valid, choice, tri_index, tri_of_index};
+use pg_client::read::Read;
+use pg_client::revision::{Revisions, Ticket};
 
 use crate::controller;
 use crate::facet_choices::count;
-use crate::rows::{row_of, to_row};
+use crate::rows::{qt_int, row_of, to_row};
 
 impl Default for FiltersRust {
     /// The query the window starts with (the listing's).
     fn default() -> FiltersRust {
         let q = controller::listing().query;
         FiltersRust {
-            active: i32::try_from(q.active()).unwrap_or(i32::MAX),
+            active: qt_int(q.active()),
             name: QString::from(&q.name),
             duplicates_index: duplicates_index(q.duplicates),
             border_marked_index: review_index(q.border_marked),
             total: 0,
             matching: 0,
             counts_pending: true,
+            counts_failed: false,
             description: QString::from(&pg_wording::describe(&q)),
-            facets: Facets::default(),
-            generation: 0,
+            facets: Read::Pending,
+            revisions: Revisions::default(),
             bar_open: false,
         }
     }
@@ -62,17 +65,14 @@ impl qobject::Filters {
     /// After the query changed: the properties that show it, and the counts the choices show.
     fn sync(mut self: Pin<&mut Self>) {
         let q = controller::listing().query;
-        // While the counts of the folder shown are pending (`reload`), the facets' counts wait for the new ones
-        // (`apply_facets`), which are for the query then shown.
-        if !self.counts_pending {
-            publish_counts(&self.facets, &q);
-        }
+        // The choices' counts follow the folder's read and the query (`publish`).
+        self.as_mut().publish(&q);
         // The generated setters notify only on a change.
         self.as_mut().set_name(QString::from(&q.name));
         self.as_mut().set_duplicates_index(duplicates_index(q.duplicates));
         self.as_mut().set_border_marked_index(review_index(q.border_marked));
         let description = QString::from(&pg_wording::describe(&q));
-        self.as_mut().set_active(i32::try_from(q.active()).unwrap_or(i32::MAX));
+        self.as_mut().set_active(qt_int(q.active()));
         self.as_mut().set_description(description);
     }
 
@@ -90,19 +90,42 @@ impl qobject::Filters {
 
     fn set_query(mut self: Pin<&mut Self>, query: Query) {
         controller::query_changed(query);
+        // The counts of the query before are stale until a count for this one comes in (`apply_facets`).
+        self.as_mut().ask_facets();
         self.as_mut().sync();
+        self.as_mut().count_if_needed();
         self.edited();
     }
 
     pub(crate) fn reload(mut self: Pin<&mut Self>) {
         // The folder or the query may have changed: the counts shown are pending until the new ones are in, and a count
-        // asked for before this is dropped (its generation is older), so it can't stand for the new listing.
-        self.as_mut().rust_mut().generation += 1;
-        self.as_mut().set_counts_pending(true);
-        controller::set_counts(None);
+        // asked for before this is dropped (its revision is older), so it can't stand for the new listing.
+        self.as_mut().rust_mut().revisions.supersede();
+        self.as_mut().ask_facets();
         self.as_mut().sync();
         self.as_mut().loaded();
         self.as_mut().count_if_needed();
+    }
+
+    /// A newer count is asked for: the folder's counts kept are stale until it comes in (`Read::ask`).
+    fn ask_facets(mut self: Pin<&mut Self>) {
+        let mut this = self.as_mut().rust_mut();
+        let asked = std::mem::take(&mut this.facets).ask();
+        this.facets = asked;
+    }
+
+    /// Publishes the counts the choices show, from the folder's read and `q`: pending while the read is not current (kept
+    /// counts are not shown as current), failed when it failed, and the counts when it is current.
+    fn publish(mut self: Pin<&mut Self>, q: &Query) {
+        let counts = match &self.facets {
+            Read::Pending => Read::Pending,
+            Read::Ready(facets) => Read::Ready(counts_of(facets, q)),
+            Read::Stale(facets) => Read::Stale(counts_of(facets, q)),
+            Read::Failed(()) => Read::Failed(()),
+        };
+        self.as_mut().set_counts_pending(counts.is_pending());
+        self.as_mut().set_counts_failed(counts.failure().is_some());
+        controller::set_counts(counts);
     }
 
     pub(crate) fn edit_name(self: Pin<&mut Self>, value: &QString) {
@@ -172,7 +195,9 @@ impl qobject::Filters {
 
     pub(crate) fn clear(mut self: Pin<&mut Self>) {
         // A count in flight is for the query being cleared: it is not taken for the cleared one.
-        self.as_mut().rust_mut().generation += 1;
+        self.as_mut().rust_mut().revisions.supersede();
+        // The counts of the query cleared are not republished: they are pending until a count for the cleared query comes in.
+        self.as_mut().rust_mut().facets = Read::Pending;
         controller::query_changed(Query::default());
         self.as_mut().sync();
         self.as_mut().loaded();
@@ -198,45 +223,47 @@ impl qobject::Filters {
     }
 
     pub(crate) fn count_facets(mut self: Pin<&mut Self>) {
-        let generation = {
-            let mut this = self.as_mut().rust_mut();
-            this.generation += 1;
-            this.generation
-        };
+        let ticket = self.as_mut().rust_mut().revisions.issue();
         let listing = controller::listing();
         let filters = self.qt_thread();
         let shown = pg_platform::native::PATH_RULES.display_merged(&listing.folder);
         crate::app::session().facets(listing.folder, listing.recursive, listing.query, move |facets| {
-            // A count that couldn't be read is not shown as one: the bar keeps the counts it has (the inbox says why).
-            let Some(facets) = crate::app::observe(pg_model::notice::Op::Facets, facets, |e| {
-                pg_model::notice::Notice::FacetsFailed { error: crate::app::error_text(&format!("{shown}: {e:#}")) }
-            }) else {
-                return;
-            };
-            // Fails only when the filter bar is gone (the window closing).
-            let _ = filters.queue(move |filters| filters.apply_facets(generation, facets));
+            // A count that couldn't be read is said as failed (the choices show a failed mark), and the inbox says why.
+            let read: Read<Facets, ()> = crate::app::observe_result(pg_model::notice::Op::Facets, facets, |e| {
+                pg_model::notice::Notice::FacetsFailed {
+                    error: pg_model::notice::tidy(
+                        &format!("{shown}: {}", pg_model::error::chain(e)),
+                        pg_model::notice::ERROR_CAP,
+                    ),
+                }
+            })
+            .map_err(|_| ())
+            .into();
+            crate::pump::deliver(&filters, move |filters| filters.apply_facets(ticket, read));
         });
     }
 
-    /// The counts arrived: publish them and the totals. The query's own properties are unchanged, so they are not
-    /// set again (each set would notify the bar's bindings for nothing).
-    fn apply_facets(mut self: Pin<&mut Self>, generation: u64, facets: Facets) {
-        if generation != self.generation {
+    /// The counts arrived, for the newest read asked for (`ticket`): published, with the totals when they came in. A failed
+    /// read shows as failed, and the totals keep the last ones read (the bar shows its failed mark, not those).
+    fn apply_facets(mut self: Pin<&mut Self>, ticket: Ticket, read: Read<Facets, ()>) {
+        if !self.revisions.is_latest(ticket) {
             return;
         }
-        let (total, matching) = (count(facets.total), count(facets.matching));
-        publish_counts(&facets, &controller::listing().query);
-        self.as_mut().rust_mut().facets = facets;
-        self.as_mut().set_total(total);
-        self.as_mut().set_matching(matching);
-        self.as_mut().set_counts_pending(false);
+        let totals = read.value().map(|facets| (count(facets.total), count(facets.matching)));
+        self.as_mut().rust_mut().facets = read;
+        self.as_mut().publish(&controller::listing().query);
+        if let Some((total, matching)) = totals {
+            self.as_mut().set_total(total);
+            self.as_mut().set_matching(matching);
+        }
         self.counted();
     }
 }
 
-/// Publish what the list facets show (`Counts::new`): the catalog's counts for the query.
-fn publish_counts(facets: &Facets, q: &Query) {
-    controller::set_counts(Some(Counts::new(facets.types.clone(), facets.borders.clone(), &facets.exts, q)));
+/// The counts the choices show, from a folder's read and the query: the catalog's counts, with the query's extensions the
+/// folder lacks at 0 (`Counts::new`).
+fn counts_of(facets: &Facets, q: &Query) -> Counts {
+    Counts::new(facets.types.clone(), facets.borders.clone(), &facets.exts, q)
 }
 
 /// The `ListFacetKind` a QML `Filters.ListFacetKind` value names: the int of the enum's value, in declaration order.

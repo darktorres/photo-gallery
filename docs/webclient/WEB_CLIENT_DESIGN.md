@@ -886,7 +886,7 @@ Decision: On native Windows, then the Linux pass in the pg-dev container (the CI
 Why: Each item targets a failure named above. Budgets are set from measurements, not chosen first.
 
 **Q: Crate boundaries and the desktop's dependencies after the flip.**
-Decision: At C8 the desktop drops its pg-app dependency (desktop Cargo.toml); the boundary check and tools/crate-layers.txt change in the same commit (the desktop line is 'desktop: app client log model platform render trace', crate-layers.txt:48). The trait's types live in client or model, not pg-app. The CLI keeps library and catalog for the direct path under the singleton.
+Decision: At C8 the desktop drops its pg-app dependency (desktop Cargo.toml); the boundary check and tools/crate-layers.txt change in the same commit (the `desktop:` line of `tools/crate-layers.txt`). The trait's types live in client or model, not pg-app. The CLI keeps library and catalog for the direct path under the singleton.
 Why: A dead pg-app dependency would make the boundary check prove nothing.
 
 Open:
@@ -994,7 +994,7 @@ Why: Each is a request id, timer, device measurement, start-only value or a valu
 
 **Q: Where does the Listing spec sit, and is snapshot identity in ViewState?**
 Decision: Listing stays in pg_model::view (view.rs:11-19). ViewState.listing is the session listing, whose only persistence is the server's session row. ViewState carries no snapshot identity; the server issues a random listing_id per OpenList (never reused), and the controller's generation counter (controller.rs:204-205, 334-337) is the single request id the server echoes.
-Why: crate-layers.txt:12 has client depending only on model and app has no client dependency (:46), so Listing cannot move into pg_client. A persisted snapshot id can name an expired list, and a reused id could show a different one.
+Why: the `client:` line of `tools/crate-layers.txt` has client depending only on model, and the `app:` line has no client dependency, so Listing cannot move into pg_client. A persisted snapshot id can name an expired list, and a reused id could show a different one.
 
 **Q: Mid-start snapshots and resume.**
 Decision: No ViewState is captured or restored before Started. The start is redone from server prefs, session and StartOverrides (a pure function, desktop controller.rs:91-118). Session-only fields (current, viewer_open, filters_open, scroll) apply as an overlay after Started and after the list is shown for its generation: current selects its FileId if present, otherwise the selection moves per WEB_CLIENT.md:218-219; the scroll anchor is reapplied the same way. The overlay never touches the gate.
@@ -1379,7 +1379,7 @@ Why: The tree is small; hashing it avoids a second clock. Tree indexes change wh
 Rejected: tree indexes as identity; a change seq for the tree.
 
 **Q: Folder browser and write targets.**
-Decision: GET /api/fs/roots and GET /api/fs/folders?at=token list folders only, using folders_in (platform dir.rs:21-30) and applying the scanner's refusal rules (RootCheck, dir.rs:36-45) before offering a folder to add. Each folder the phone names as a target (add root, save crops, Yandex save) is an opaque token the server issued for an entry in its own browser listing, bound to the device and with an expiry. The phone never sends a free path.
+Decision: GET /api/folders/browse (the roots) and GET /api/folders/browse?at=token list folders only, using folders_in (platform dir.rs:21-30) and applying the scanner's refusal rules (RootCheck, dir.rs:36-45) before offering a folder to add. Each folder the phone names as a target (add root, save crops, Yandex save) is an opaque token the server issued for an entry in its own browser listing, bound to the device and with an expiry. The phone never sends a free path.
 Why: Save-crops and the Yandex save write into the folder they are given (library.rs:188, yandex.rs:144), so a free path lets a phone name any writable location.
 Rejected: raw path strings; a listing that includes files.
 

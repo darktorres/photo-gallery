@@ -49,10 +49,11 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from pgtools import QT_DIR_HOW, REPO, WINDOWS, load_env_file, not_set, run, sha256
+from pgtools import REPO, WINDOWS, fail, load_env_file, qt_kit, remove_tree, run, sha256
 
 HERE = Path(__file__).resolve().parent
 SHOTS = REPO / "target" / "shots"
@@ -164,7 +165,7 @@ def git_commit(commit: str) -> str:
         check=False,
     )
     if result.returncode != 0:
-        sys.exit(f"no commit {commit}")
+        fail(f"no commit {commit}")
     return result.stdout.strip()
 
 
@@ -201,7 +202,7 @@ def update_base_worktree(commit: str) -> tuple[Path, str]:
         run(["git", "-C", str(wt), "clean", "-fdq"])
     top = subprocess.run(["git", "-C", str(wt), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
     if top.returncode != 0 or Path(top.stdout.strip()).resolve() != wt.resolve():
-        sys.exit(f"{wt} is not its own git worktree")
+        fail(f"{wt} is not its own git worktree")
     return wt, sha
 
 
@@ -209,11 +210,11 @@ def restore_library() -> None:
     """Puts the library back as the fixture made it: the writeback pass changes the originals in place. Without the pristine
     copy there is nothing to restore from, and the extra-file pass below would delete the whole library: refuse."""
     if not PRISTINE.exists():
-        sys.exit(f"{PRISTINE} is missing; delete {LIBRARY} and run again")
+        fail(f"{PRISTINE} is missing; delete {LIBRARY} and run again")
     for file in sorted(path for path in PRISTINE.rglob("*") if path.is_file()):
         live = LIBRARY / file.relative_to(PRISTINE)
         if not live.exists():
-            sys.exit(f"library file {live} is gone; delete {LIBRARY} and run again")
+            fail(f"library file {live} is gone; delete {LIBRARY} and run again")
         same = live.stat().st_size == file.stat().st_size and sha256(live) == sha256(file)
         if not same:
             live.write_bytes(file.read_bytes())
@@ -275,7 +276,7 @@ def manifest_fixtures(manifest: dict) -> dict[str, str]:
 def fixture_step(*args: str) -> None:
     result = subprocess.run([sys.executable, str(FIXTURE_PY), *args], check=False)
     if result.returncode != 0:
-        sys.exit(f"fixture.py {args[0]} failed ({result.returncode})")
+        fail(f"fixture.py {args[0]} failed ({result.returncode})")
 
 
 def ensure_library() -> None:
@@ -319,13 +320,13 @@ def new_template(driver: Path, folder: Path, template: str) -> Path:
     elif template == BROKEN_TEMPLATE:
         base = folder.parent / DEFAULT
         if not (base / "catalog").is_dir():
-            sys.exit(f"the broken template is made from the default one, and {base} has none")
+            fail(f"the broken template is made from the default one, and {base} has none")
         folder.mkdir(parents=True)
         shutil.copytree(base / "catalog", catalog)
         place_broken()
         root = BROKEN
     else:
-        sys.exit(f"no template {template}")
+        fail(f"no template {template}")
     # The passes the app's rounds run, in their order, as the driver runs them: the scan and the import with the duplicates
     # (the import's own pass does not chain them any more), then the thumbnails and their placeholders at each height, then
     # the borders. The home folder is the template's folder, so its catalog is `folder / "catalog"`, as before.
@@ -339,7 +340,7 @@ def new_template(driver: Path, folder: Path, template: str) -> Path:
     for step in steps:
         result = subprocess.run([str(driver), *step], check=False)
         if result.returncode != 0:
-            sys.exit(f"pg-driver {' '.join(step)} failed ({result.returncode})")
+            fail(f"pg-driver {' '.join(step)} failed ({result.returncode})")
     if template == DEFAULT:
         fixture_step("views", str(catalog / "catalog.sqlite"))
     else:
@@ -423,15 +424,15 @@ def resolve_reference(base: str) -> Path:
     if base:
         folder = REF_ROOT / git_commit(base)[:10]
         if not (folder / "manifest.json").is_file():
-            sys.exit(f"no reference for {base}: record it with just shots --record {base}")
+            fail(f"no reference for {base}: record it with just shots --record {base}")
         return folder
     recorded = {path.name for path in REF_ROOT.iterdir() if (path / "manifest.json").is_file()} if REF_ROOT.exists() else set()
     if not recorded:
-        sys.exit("no reference recorded: run just shots --record <commit>")
+        fail("no reference recorded: run just shots --record <commit>")
     for commit in history():
         if commit[:10] in recorded:
             return REF_ROOT / commit[:10]
-    sys.exit(
+    return fail(
         f"no reference in this commit's history (recorded: {', '.join(sorted(recorded))}). A shallow checkout has only "
         "its own commit: git fetch --unshallow. Or pass --base <commit>."
     )
@@ -441,25 +442,41 @@ def save_reference(sha: str, results: list[Shot], wait: float, qmake: Path) -> P
     """Writes a reference from the base side's results. Every scenario must have settled and produced a screenshot."""
     for result in results:
         if result.png is None or result.timed_out():
-            sys.exit(f"cannot record {result.scenario}: {result.note} {result.settle}")
+            fail(f"cannot record {result.scenario}: {result.note} {result.settle}")
+    # The new reference is built beside the old one, and swapped in only when it is whole: a failed write leaves the old
+    # reference as it was (the old folder is renamed aside, and renamed back if the swap fails).
     folder = REF_ROOT / sha[:10]
+    REF_ROOT.mkdir(parents=True, exist_ok=True)
+    staging = REF_ROOT / f".{sha[:10]}-{uuid.uuid4().hex}.partial"
+    staging.mkdir()
+    try:
+        rows = []
+        for result in results:
+            if result.png is not None:
+                shutil.copy(result.png, staging / f"{result.scenario}.png")
+            rows.append({"scenario": result.scenario, "crops": result.crops, "settle": result.settle})
+        manifest = {
+            "commit": sha,
+            "recorded": time.strftime("%Y-%m-%d"),
+            "fixtures": fixture_hashes(),
+            "qt": str(qmake),
+            "wait": float(wait),
+            "scenarios": rows,
+        }
+        (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    except BaseException:
+        remove_tree(staging)
+        raise
+    retired = REF_ROOT / f".{sha[:10]}-{uuid.uuid4().hex}.retired"
     if folder.exists():
-        shutil.rmtree(folder)
-    folder.mkdir(parents=True)
-    rows = []
-    for result in results:
-        if result.png is not None:
-            shutil.copy(result.png, folder / f"{result.scenario}.png")
-        rows.append({"scenario": result.scenario, "crops": result.crops, "settle": result.settle})
-    manifest = {
-        "commit": sha,
-        "recorded": time.strftime("%Y-%m-%d"),
-        "fixtures": fixture_hashes(),
-        "qt": str(qmake),
-        "wait": float(wait),
-        "scenarios": rows,
-    }
-    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        folder.rename(retired)
+    try:
+        staging.rename(folder)
+    except OSError:
+        if retired.exists():
+            retired.rename(folder)
+        raise
+    remove_tree(retired)
     return folder
 
 
@@ -572,7 +589,7 @@ def compare(
     changed = changed_fixtures(manifest, scenarios) if manifest else []
     if manifest and changed:
         commit = manifest["commit"]
-        sys.exit(
+        fail(
             f"the fixture changed since {commit[:10]} was recorded, for {'; '.join(changed)}; "
             f"re-record it with just shots --record {commit}"
         )
@@ -628,7 +645,7 @@ def scenarios_matching(names: list[str]) -> tuple[dict[str, Scenario], dict[str,
     scenarios = {name: hooks for name, hooks in SCENARIOS.items() if name in names}
     pseudo = {name: hooks for name, hooks in PSEUDO.items() if name in names}
     if not scenarios and not pseudo:
-        sys.exit(f"no scenario matches --only ({','.join(names)})")
+        fail(f"no scenario matches --only ({','.join(names)})")
     return scenarios, pseudo
 
 
@@ -636,7 +653,7 @@ def require_packages() -> None:
     """Fails with the fix when the fixture's packages (Pillow and numpy, the `tools` group) are not importable here."""
     for module in ("numpy", "PIL"):
         if importlib.util.find_spec(module) is None:
-            sys.exit(f"{module} is not installed: run `just shots`, which runs this script under the repository's uv environment")
+            fail(f"{module} is not installed: run `just shots`, which runs this script under the repository's uv environment")
 
 
 def main() -> None:
@@ -651,17 +668,12 @@ def main() -> None:
     parser.add_argument("--expect", default="", help="comma-separated scenarios declared to differ: reported, not failures")
     args = parser.parse_args()
     if args.record and args.self:
-        sys.exit("--record and --self do not go together")
+        fail("--record and --self do not go together")
     if args.record and args.only:
-        sys.exit("--record and --only do not go together: a subset would replace the whole reference")
+        fail("--record and --only do not go together: a subset would replace the whole reference")
 
     load_env_file()
-    qt = os.environ.get("PG_QT_DIR")
-    if not qt:
-        not_set("PG_QT_DIR", QT_DIR_HOW)
-    qmake = Path(qt) / "bin" / ("qmake.exe" if WINDOWS else "qmake")
-    if not qmake.is_file():
-        sys.exit(f"PG_QT_DIR ({qt}) has no bin/qmake: point it at the Qt kit folder.")
+    qmake = qt_kit().tool("qmake")
     # The FFmpeg DLLs: FFMPEG_DIR's bin when it is set, else the pinned build's on Windows, else PATH is left alone (doctor.py
     # and crates/video/build.rs find FFmpeg the same way).
     path = [str(qmake.parent)]

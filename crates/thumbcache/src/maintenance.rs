@@ -1,10 +1,11 @@
 //! The cache file's upkeep, below the schema and the writer: the check of the totals against the entries (`heal`,
-//! and `heal_if_due` once a day at open), giving free pages back (`shrink`), and the Unix clock they use.
+//! and `heal_if_due` once a day at open), and giving free pages back (`shrink`).
 
 use crate::error::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::config::HEAL_INTERVAL;
+use pg_platform::clock::unix_now;
 
 /// Shrinking (after a pass, at idle) starts when this many pages are free, and frees this many per step, for at
 /// most this many steps; freed pages are otherwise reused by later writes.
@@ -26,8 +27,6 @@ pub struct Drift {
     /// The entries' own sums: bytes and entries.
     pub actual: (i64, i64),
 }
-
-pub(crate) use pg_platform::clock::unix_now;
 
 /// `heal`, unless it was done within `HEAL_INTERVAL` (`meta.healed`, the Unix second it last was): the open's check.
 pub(crate) fn heal_if_due(conn: &mut Connection) -> Result<Option<Drift>> {

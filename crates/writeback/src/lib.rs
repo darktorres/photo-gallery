@@ -9,12 +9,16 @@
 //!    as it was read; the temp is synced to disk;
 //! 2. the original is opened for the copy, denying other writers, and checked to be as it was read (another program's
 //!    save in between fails the attempt, and the next one reads the file again). Only then does the temp's path go in
-//!    the queue row: from there the original may be part-written. The temp is copied into it in place, the queue
-//!    records the write, and the temp is deleted.
+//!    the queue row, with the temp's BLAKE3 and the original's (size, mtime) as they were read (`TempRecord`), all made
+//!    durable: from there the original may be part-written. The temp is copied into it in place, the queue records the
+//!    write, and the temp is deleted.
 //!
-//! A crash or a failure during step 2 leaves the row with its temp set: the next attempt (and the next start)
-//! finishes the copy from it. A recorded temp is never deleted before the write is recorded, nor given up: while the
-//! original may be part-written, it is the only whole copy of the new content.
+//! A crash or a failure during step 2 leaves the row with its temp set: the next attempt (and the next start) finishes
+//! the copy from it when the temp is the content its record hashes to. Otherwise the original says what the copy left:
+//! the new content (the write is recorded as done), the content as it was read (the write is made again from the file),
+//! or neither, in which case the file is told as possibly incomplete (`Notice::WriteCopyLost`) and the write is dropped.
+//! A recorded temp is never deleted before the write is recorded, except on that last path, where no copy of the
+//! content is left that could be made into the file.
 //!
 //! What the user is told is posted here, where it changes, through the writer's [`NoticeSink`]: its latest failure
 //! (`write-failed`, kept until the next success or until the write it names is dropped; [`write_failed_notice`]), and
@@ -30,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use pg_catalog::queue::{Job, MAX_ATTEMPTS, Rewrite, WriteEffect};
+use pg_catalog::queue::{Job, MAX_ATTEMPTS, Rewrite, TempRecord, WriteEffect};
 use pg_catalog::{Catalog, WriteTarget};
 use pg_edit::rotate::{Outcome, rotate};
 use pg_exiftool::ExifTool;
@@ -130,12 +134,12 @@ struct Original<'a> {
 }
 
 /// The copy of a fresh job into its original, once its temp is recorded: the original, open for the copy; the new
-/// content; the file's (size, mtime) as it was read; and the BLAKE3 of the new bytes when only metadata changed.
+/// content; the file's (size, mtime) as it was read; and the BLAKE3 of the new bytes (the temp's record).
 struct CopyInto<'a> {
     file: File,
     data: &'a [u8],
     before: (u64, i64),
-    new_hash: Option<FileHash>,
+    hash: FileHash,
 }
 
 struct Inner {
@@ -576,7 +580,7 @@ impl Inner {
         let _ = std::fs::remove_file(&temp);
 
         // Step 1: the new content, complete, in the temp.
-        let (data, pixels_changed) = match job.write {
+        let data = match job.write {
             Write::Rating(rating) => {
                 let tool = ExifTool::running(exiftool, self.exiftool.as_os_str())?;
                 // Unrated is written as 0 stars, and reads back as no rating.
@@ -586,14 +590,14 @@ impl Inner {
                     let _ = std::fs::remove_file(&temp);
                     return Err(Error::invalid(format!("{shown}: the rating didn't read back after writing it")));
                 }
-                (written, false)
+                written
             }
             Write::Rotation(turns) => {
                 let write_temp = |new: Vec<u8>| -> Result<Vec<u8>> {
                     std::fs::write(&temp, &new).map_err(|e| Error::io(format!("writing {shown_temp}"), e))?;
                     Ok(new)
                 };
-                let new = match rotate(&bytes, format, turns)? {
+                match rotate(&bytes, format, turns)? {
                     Outcome::Rewritten(new) => write_temp(new)?,
                     Outcome::Orientation(o) => match patch_orientation(&bytes, format, o) {
                         Some(new) => write_temp(new)?,
@@ -619,11 +623,10 @@ impl Inner {
                         }
                     },
                     Outcome::Catalog => return self.keep_turn_in_catalog(catalog, job, turns),
-                };
-                (new, true)
+                }
             }
         };
-        let new_hash = if pixels_changed { None } else { Some(FileHash::of(&data)) };
+        let hash = FileHash::of(&data);
 
         // Step 2: the original, open for the copy and as it was read, with the temp durable. Until it is recorded, a
         // failure leaves the original untouched: the temp goes, and the next attempt starts from the file.
@@ -640,7 +643,8 @@ impl Inner {
         fault::before_record(self.fault, &self.fault_fired, job, &self.catalog_path)?;
         // Nothing is recorded (the error, or the job's row gone since it was read): the original is not touched, and the
         // temp goes. A row gone means the write was cancelled; the job is over.
-        let recorded = match catalog.record_write_temp(job, &temp_rule, job.write) {
+        let record = TempRecord { hash, before };
+        let recorded = match catalog.record_write_temp(job, &temp_rule, job.write, record) {
             Ok(recorded) => recorded,
             Err(e) => {
                 drop(file);
@@ -656,24 +660,11 @@ impl Inner {
         // From here until `done` records the write, readers know the file may be part-written
         // (pg_model::state::FileState::writing), and a failure leaves the temp for the next attempt to finish from.
         // Every failure from here on is one where the copy may have started, so it is given the temp (`CopyStarted`).
-        let copy = CopyInto { file, data: &data, before, new_hash };
-        let after = self
-            .copy_and_done(catalog, job, &path, copy)
-            .map_err(|e| Error::copy_started(rules.display(&temp_rule), e))?;
+        let copy = CopyInto { file, data: &data, before, hash };
+        self.copy_and_done(catalog, job, &path, copy).map_err(|e| Error::copy_started(rules.display(&temp_rule), e))?;
         // The write is recorded: the temp is a leftover now, and one that can't be removed is cleared by the next
         // write of the file.
         let _ = std::fs::remove_file(&temp);
-        if job.kind() == WriteKind::Rating {
-            // The pixels didn't change: the thumbnails still show the file. If they can't follow it (the cache
-            // busy or closing), they are only made again: the write is done all the same.
-            if let Err(e) = self.thumbs.retag(job.file_id, before.1, after.1) {
-                let lag = pg_model::notice::ThumbnailLag { file: job.file_id, error: pg_model::error::chain(&e) };
-                self.update_status(|s| s.thumbnail_error = Some(lag));
-            }
-        }
-        if pixels_changed {
-            self.pixels_changed(job.file_id);
-        }
         Ok(())
     }
 
@@ -692,21 +683,50 @@ impl Inner {
     }
 
     /// The copy into the original, then the write recorded as done: the steps after a fresh job's temp is recorded.
-    /// Every failure here is one where the copy may have started; the caller gives it `CopyStarted`. Returns the file's
-    /// (size, mtime) after the copy.
-    fn copy_and_done(&self, catalog: &Catalog, job: &Job, path: &Path, copy: CopyInto<'_>) -> Result<(u64, i64)> {
+    /// Every failure here is one where the copy may have started; the caller gives it `CopyStarted`.
+    fn copy_and_done(&self, catalog: &Catalog, job: &Job, path: &Path, copy: CopyInto<'_>) -> Result<()> {
         #[cfg(any(test, feature = "fault"))]
         fault::in_copy(self.fault, job.file_id).map_err(|e| Error::io("copying", e))?;
         write_into(copy.file, copy.data)?;
         let after = stat(path)?;
-        let rewrite = Rewrite { before: Some(copy.before), after, metadata_only: copy.new_hash };
-        catalog.write_done(job, Self::rewrote(job, rewrite, copy.data))?;
-        Ok(after)
+        self.complete_write(catalog, job, copy.before, &copy.hash, copy.data, after)
     }
 
-    /// Finish a copy that may have started (its temp recorded): copy the temp in, and record the write the temp
-    /// carries, so a change made since stays queued. What the file held before is unknown now, so its
-    /// analysis is redone rather than carried over. The original isn't compared: it may already be partly the temp's.
+    /// The tail of a write whose new content is in the original, which now has (size, mtime) `after`: the write is
+    /// recorded as done with what it changed (`before`, the state the copy read, and for a rating the BLAKE3 `hash` of
+    /// the new bytes, so the analysis follows the file), then the file's thumbnails follow it. A rating's pixels are the
+    /// same, so its thumbnails take the file's new mtime; a turn changed the pixels, which the app reloads. A fresh copy and
+    /// a recovered one both end here.
+    fn complete_write(
+        &self,
+        catalog: &Catalog,
+        job: &Job,
+        before: (u64, i64),
+        hash: &FileHash,
+        data: &[u8],
+        after: (u64, i64),
+    ) -> Result<()> {
+        let metadata_only = matches!(job.write, Write::Rating(_)).then_some(*hash);
+        let rewrite = Rewrite { before: Some(before), after, metadata_only };
+        catalog.write_done(job, Self::rewrote(job, rewrite, data))?;
+        match job.write {
+            Write::Rating(_) => {
+                // If the thumbnails can't follow the file (the cache busy or closing), they are only made again: the
+                // write is done all the same.
+                if let Err(e) = self.thumbs.retag(job.file_id, before.1, after.1) {
+                    let lag = pg_model::notice::ThumbnailLag { file: job.file_id, error: pg_model::error::chain(&e) };
+                    self.update_status(|s| s.thumbnail_error = Some(lag));
+                }
+            }
+            Write::Rotation(_) => self.pixels_changed(job.file_id),
+        }
+        Ok(())
+    }
+
+    /// Finish a copy that may have started (its temp recorded), from the record the temp was made with. The temp is copied
+    /// in only when it is the content its record hashes to, and then the write is recorded as a fresh copy's is, with the
+    /// value the temp carries, so a change made since stays queued. Otherwise the original tells what the copy left
+    /// (`lost_temp`). The original isn't compared with the temp before the copy: it may already be partly the temp's.
     /// The caller gives every failure here `CopyStarted`, since the copy may have started.
     fn finish_copy(
         &self,
@@ -721,31 +741,61 @@ impl Inner {
         let rules = catalog.rules();
         let written = Job { write: carried, ..job.clone() };
         let temp_path = disk_path(rules, temp);
-        let mut copied = None;
-        match std::fs::read(&temp_path) {
-            Ok(data) => {
-                let file = inplace::open_original(native, shown)?;
-                write_into(file, &data)?;
-                copied = Some(data);
-            }
-            // A recorded temp is deleted only once the write is recorded, so a missing one was deleted after its copy
-            // by an earlier build (which deleted it before recording the write), or by another program (which can't
-            // be told apart). The original is taken as holding it; the stat below fails if the drive is gone.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::io(format!("reading {}", rules.display(temp)), e)),
-        }
-        let after = stat(path)?;
-        // The bytes now in the file: the temp's, or the original's when the temp is gone.
-        let data = match copied {
-            Some(data) => data,
-            None => std::fs::read(path).map_err(|e| Error::io(format!("reading {shown}"), e))?,
+        let record = catalog.temp_record(job)?;
+        let copied = match (record, std::fs::read(&temp_path)) {
+            (Some(record), Ok(data)) if FileHash::of(&data) == record.hash => Some((record, data)),
+            (_, Ok(_)) => None,
+            // A temp that is gone is a copy that can't be made from; the original decides in `lost_temp`.
+            (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            (_, Err(e)) => return Err(Error::io(format!("reading {}", rules.display(temp)), e)),
         };
-        let rewrite = Rewrite { before: None, after, metadata_only: None };
-        catalog.write_done(&written, Self::rewrote(&written, rewrite, &data))?;
+        let Some((record, data)) = copied else {
+            return self.lost_temp(catalog, job, &written, record, (path, shown), &temp_path);
+        };
+        let file = inplace::open_original(native, shown)?;
+        write_into(file, &data)?;
+        let after = stat(path)?;
+        self.complete_write(catalog, &written, record.before, &record.hash, &data, after)?;
         let _ = std::fs::remove_file(&temp_path);
-        if job.kind() == WriteKind::Rotation {
-            self.pixels_changed(job.file_id);
+        Ok(())
+    }
+
+    /// Recovery when the temp can't be copied from (missing, torn, or recorded without its record): what the original holds
+    /// says what the copy left. Holding the new content (the record's hash), the copy was complete and only the record of
+    /// it was not: the write is recorded as done. Still as it was read (the record's before-state), the copy never changed
+    /// it: the record goes, and the write is made again from the file. Neither, or no record to say which, the copy's
+    /// content is lost (`copy_lost`).
+    fn lost_temp(
+        &self,
+        catalog: &Catalog,
+        job: &Job,
+        written: &Job,
+        record: Option<TempRecord>,
+        (path, shown): (&Path, &str),
+        temp_path: &Path,
+    ) -> Result<()> {
+        let Some(record) = record else { return self.copy_lost(catalog, job, shown, temp_path) };
+        let data = std::fs::read(path).map_err(|e| Error::io(format!("reading {shown}"), e))?;
+        if FileHash::of(&data) == record.hash {
+            let after = stat(path)?;
+            self.complete_write(catalog, written, record.before, &record.hash, &data, after)?;
+            let _ = std::fs::remove_file(temp_path);
+            return Ok(());
         }
+        if stat(path)? == record.before {
+            catalog.clear_temp(job)?;
+            let _ = std::fs::remove_file(temp_path);
+            return Ok(());
+        }
+        self.copy_lost(catalog, job, shown, temp_path)
+    }
+
+    /// The copy's content is lost: the file is told as possibly incomplete (a kept notice, `Notice::WriteCopyLost`), its
+    /// write dropped without recording the file's rating, and the temp that can't be copied from removed.
+    fn copy_lost(&self, catalog: &Catalog, job: &Job, shown: &str, temp_path: &Path) -> Result<()> {
+        self.notices.post(Notice::WriteCopyLost { file: shown.to_string() });
+        catalog.drop_gone_write(job)?;
+        let _ = std::fs::remove_file(temp_path);
         Ok(())
     }
 

@@ -13,6 +13,7 @@ workspace = true
 # metadata reads the orientation; this crate passes it between them.
 [dependencies]
 pg-codec = { path = "../codec" }
+pg-jobs = { path = "../jobs" }
 pg-metadata = { path = "../metadata" }
 pg-model = { path = "../model" }
 pg-perf = { path = "../perf" }

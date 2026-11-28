@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod holder;
 pub mod inputs;
 
 use std::fmt::Display;
@@ -157,6 +158,18 @@ pub fn letterboxed_rgb(w: u32, h: u32, bar: u32) -> Vec<u8> {
         let c = |shift: u32| u8::try_from(60 + (block >> shift) % 150 + noise).unwrap_or(u8::MAX);
         [c(0), c(8), c(16)]
     })
+}
+
+/// [`letterboxed_rgb`] with the pixel at its centre set to `pixel`, so two such pictures differ by their marks while a crop
+/// of either keeps the same bars.
+pub fn letterboxed_marked_rgb(w: u32, h: u32, bar: u32, pixel: [u8; 3]) -> Vec<u8> {
+    let mut rgb = letterboxed_rgb(w, h, bar);
+    // The centre's index in pixels (rows of `w`), which is also its index in the three-byte chunks.
+    let centre = usize::try_from((h / 2) * w + w / 2).unwrap_or(usize::MAX);
+    if let Some(at) = rgb.as_chunks_mut::<3>().0.get_mut(centre) {
+        *at = pixel;
+    }
+    rgb
 }
 
 /// Every file under `dir`, at any depth, as `dir.join`s of their names, so a path given in the verbatim form comes back in

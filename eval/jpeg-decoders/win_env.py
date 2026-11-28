@@ -76,7 +76,10 @@ def setup() -> Toolchain:
     if not cuda_arch:
         sys.exit("win_env: PG_CUDA_ARCH is not set and nvidia-smi reported no compute capability")
 
-    llvm_dir = Path(os.environ.setdefault("PG_LLVM_DIR", str(Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "LLVM")))
+    # An empty PG_LLVM_DIR is unset: the default applies, and a folder without clang-cl is a stop here, not a relative path.
+    llvm_dir = Path(os.environ.get("PG_LLVM_DIR") or Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "LLVM")
+    if not (llvm_dir / "bin" / "clang-cl.exe").is_file():
+        sys.exit(f"win_env: clang-cl was not found at {llvm_dir / 'bin' / 'clang-cl.exe'}; install LLVM or set PG_LLVM_DIR")
     jpeg_eval = os.environ.get("PG_JPEG_EVAL") or None
     if not jpeg_eval and os.environ.get("PG_ROOT"):
         jpeg_eval = str(Path(os.environ["PG_ROOT"]) / "tools" / "jpeg-eval")

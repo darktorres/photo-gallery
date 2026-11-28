@@ -10,11 +10,15 @@
 //!   `pg_dbfile::Lock` does: released by the OS when a process ends). A process that finds it taken skips the rotation
 //!   for this record; the holder is rotating.
 //! - **An aside file left over** (a crash between the renames) is unambiguous under the lock, and is finished first.
-//!   The reader reads it meanwhile, in its place between `.1` and the file.
+//!   The reader reads it meanwhile, in its place between `.1` and the file. When that finish keeps failing (a shift
+//!   can't be renamed), past twice the cap the older history is dropped instead (`LogFile::drop_history`), so the
+//!   file stays bounded.
 //! - **When the file can't be renamed** (another process has it open without sharing its deletion), the rotation is
 //!   skipped for this record and tried at the next: the file runs a few lines past its cap. Only once it has grown
 //!   past twice the cap (the rename fails persistently) is it copied aside and emptied in place, which can lose a line
 //!   another instance appends between the copy and the emptying: the one loss, documented in `src/lib.rs`.
+//! - **A torn tail** (a record a crash cut short, with no newline) is ended with a newline before the next record, in
+//!   the same write, so the next record is a line of its own.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
@@ -57,7 +61,14 @@ impl LogFile {
         if self.due(line_len) || aside(&self.path).exists() {
             self.rotate(line_len);
         }
-        OpenOptions::new().create(true).append(true).open(&self.path)?.write_all(line.as_bytes())
+        let mut file = OpenOptions::new().create(true).read(true).append(true).open(&self.path)?;
+        // A torn tail is ended first, so this record is a line of its own: the newline and the record are one write.
+        let mut record = String::with_capacity(line.len().saturating_add(1));
+        if ends_torn(&mut file)? {
+            record.push('\n');
+        }
+        record.push_str(line);
+        file.write_all(record.as_bytes())
     }
 
     /// The file's length now.
@@ -75,8 +86,12 @@ impl LogFile {
     /// at worst): a rotation is skipped, never waited for.
     fn rotate(&self, line_len: u64) {
         let Some(_lock) = self.lock() else { return };
-        // A rotation a crash left half done goes first: the aside file is the newest of the older ones.
+        // A rotation a crash left half done goes first: the aside file is the newest of the older ones. When it can't be
+        // finished (a shift keeps failing), the file would never rotate: past twice the cap, the older history goes instead.
         if aside(&self.path).exists() && self.finish().is_err() {
+            if self.len() > self.cap.saturating_mul(2) {
+                self.drop_history();
+            }
             return;
         }
         // Another process may have rotated since this one looked.
@@ -135,6 +150,29 @@ impl LogFile {
         }
         done
     }
+
+    /// The fallback when a rotation can't finish (a shift keeps failing) and the file is past twice its cap: the older
+    /// history goes, not the new lines. The file's text replaces the aside file's ([`LogFile::copy_aside`]) and the file is
+    /// emptied; when the aside file can't be written either, the file is emptied alone, which loses its own text. The cap
+    /// holds in both cases. Like the copy aside, a line another process appends between the copy and the emptying is lost.
+    fn drop_history(&self) {
+        if self.copy_aside().is_err() {
+            let _ = OpenOptions::new().write(true).truncate(true).open(&self.path);
+        }
+    }
+}
+
+/// Whether the file's last byte is not a newline: a record cut short by a crash, or a write that never finished. An empty
+/// file is not torn.
+fn ends_torn(file: &mut File) -> io::Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
 }
 
 /// A rename as the app does it: std's, which replaces its target.
@@ -312,5 +350,41 @@ mod tests {
         file.append(&line(3)).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), line(3));
         assert_eq!(std::fs::read_to_string(older(&path, 1)).unwrap(), format!("{}{}{}", line(0), line(1), line(2)));
+    }
+
+    // A shift that always fails (`.1` to `.2`, while `.1` is there) leaves every rotation unfinished. The file must stay
+    // bounded all the same: past twice the cap the older history goes, and the file holds the newest lines.
+    #[test]
+    fn a_shift_that_always_fails_still_keeps_the_file_bounded() {
+        let path = folder("shift-fails");
+        let first = older(&path, 1);
+        let rename: Rename = Box::new(move |from: &Path, to: &Path| {
+            if from == first.as_path() && from.exists() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "held by another process"));
+            }
+            std::fs::rename(from, to)
+        });
+        let file = LogFile { path: path.clone(), cap: 100, rename };
+        for i in 0..40 {
+            file.append(&line(i)).unwrap();
+            // Past twice the cap (200 bytes) the file is copied over the aside file and emptied before the next line, so it
+            // holds at most one line over that.
+            assert!(file.len() <= 2 * 100 + 41, "bounded after record {i}: {} bytes", file.len());
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with(&line(39)), "the file holds the newest line");
+        assert!(read_all(&path).ends_with(&line(39)), "the history ends with the newest line");
+        assert!(!older(&path, 2).exists(), "the shift never moved");
+    }
+
+    // A torn tail (a record cut short, with no newline) is ended before the next record, so both are lines of their own.
+    #[test]
+    fn a_torn_tail_is_ended_before_the_next_record() {
+        let path = folder("torn");
+        std::fs::write(&path, b"first\nsecon").unwrap();
+        let file = LogFile::new(path.clone(), 1000);
+        file.append("third\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecon\nthird\n");
+        let lines: Vec<String> = read_all(&path).lines().map(str::to_string).collect();
+        assert_eq!(lines, ["first", "secon", "third"]);
     }
 }

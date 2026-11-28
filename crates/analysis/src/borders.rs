@@ -28,7 +28,7 @@ use crate::{Result, side};
 use pg_codec::pixels::Rgb;
 use pg_model::detection::{Detection, Edge, MAX_SIDES, Reason, Side, Sides};
 
-pub use params::{BORDERS_VERSION, Params};
+pub use params::Params;
 use side::{detect_side, judge};
 use stats::median_f64;
 use view::View;

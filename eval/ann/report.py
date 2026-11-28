@@ -12,7 +12,9 @@ import json
 import numpy as np
 
 from ann import exact, metrics
-from ann.data import MAIN, MODEL, OUT, Base, read_jsonl
+from ann.data import MAIN, MODEL, OUT, Base
+from atomic import atomic_text
+from checkpoint import read_jsonl
 from common import WORK_DIR
 
 TARGETS = (0.99, 0.995, 0.999)
@@ -184,6 +186,6 @@ def write(base: Base) -> None:
         "```",
         "",
     ]
-    (OUT / "report.md").write_text("\n".join(md), encoding="utf-8")
-    (OUT / "report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    atomic_text(OUT / "report.md", "\n".join(md))
+    atomic_text(OUT / "report.json", json.dumps(report, indent=2, default=str))
     print("\n".join(md))

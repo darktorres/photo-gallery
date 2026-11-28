@@ -18,6 +18,7 @@ use pg_wording::FoundBorders;
 
 use super::qobject;
 use crate::bridges::gallery_state::Detail;
+use crate::rows::qt_int;
 
 /// What Qt's players add to show a file upright: the quarter turns clockwise, and whether the frames are mirrored first
 /// (`player_turns`).
@@ -48,8 +49,9 @@ impl qobject::GalleryModel {
         if h > 0 { f64::from(w) / f64::from(h) } else { 1.0 }
     }
 
+    /// The item's file id, 0 for none (ids start at 1), as the id role holds it.
     pub(crate) fn file_id(&self, item: i32) -> i64 {
-        self.file_at(item).map_or(-1, FileId::get)
+        self.file_at(item).map_or(0, FileId::get)
     }
 
     pub(crate) fn index_of(&self, file_id: i64) -> i32 {
@@ -116,11 +118,11 @@ impl qobject::GalleryModel {
 
     /// Upright size in pixels, as shown (pending turns included); 0 before the import.
     pub(super) fn full_width(&self, item: i32) -> i32 {
-        self.entry(item).map_or(0, |e| i32::try_from(e.shown_size().0).unwrap_or(i32::MAX))
+        self.entry(item).map_or(0, |e| qt_int(e.shown_size().0))
     }
 
     pub(super) fn full_height(&self, item: i32) -> i32 {
-        self.entry(item).map_or(0, |e| i32::try_from(e.shown_size().1).unwrap_or(i32::MAX))
+        self.entry(item).map_or(0, |e| qt_int(e.shown_size().1))
     }
 
     /// Quarter turns clockwise asked for but not yet written into the file (the images are served turned).
@@ -184,7 +186,7 @@ impl qobject::GalleryModel {
 
     /// How many of the listed files have borders found (and not marked): what `saveCroppedCopies` crops.
     pub(super) fn bordered_count(&self) -> i32 {
-        i32::try_from(self.grid.bordered()).unwrap_or(i32::MAX)
+        qt_int(self.grid.bordered())
     }
 
     /// What the viewer shows the item with (`viewedKind`): its media type, a still without an item.

@@ -102,7 +102,7 @@ use pg_model::ledger::{FailedFile, FailedFolder, FolderFailure};
 
 use crate::core::Catalog;
 use crate::error::{Error, Result};
-use crate::transaction::write_transaction;
+use crate::transaction::{durable_transaction, write_transaction};
 use crate::types::stored_path;
 use crate::writers::{clear_failures_on, failures_held, record_failures_on};
 
@@ -222,7 +222,7 @@ impl Catalog {
     /// (`IMPORT_RETRY`), and the next import pass analyzes them again. While they are pending the ledger's trigger hides
     /// their rows (`file_failures_hidden`); a file that fails again is listed again, and one that is made leaves it.
     pub fn retry_failures(&self, pass: FilePass) -> Result<()> {
-        let tx = write_transaction(&self.conn)?;
+        let tx = durable_transaction(&self.conn)?;
         if pass == FilePass::Import {
             tx.execute(IMPORT_RETRY, [])?;
             tx.commit()?;
@@ -1031,6 +1031,31 @@ mod tests {
 
     // The inbox's reads of a ledger seek its serial index: a file pass's the live rows' partial index, which a query
     // uses only with its condition spelled as the index's (`live_failures!`), and in order (no sort).
+    /// A ledger fault is scoped to its catalog's file: while it is held, the faulted catalog's writes fail and another
+    /// catalog of the process records normally; once it is dropped, the faulted one records again.
+    #[test]
+    fn a_ledger_fault_is_scoped_to_its_catalog_file() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "ledger-fault").unwrap();
+        let a = catalog_at(&dir.join("a.sqlite"), PathRules::Windows, 4);
+        let b = catalog_at(&dir.join("b.sqlite"), PathRules::Windows, 4);
+        let faulted = fixture::LedgerWritesFail::on(&a).unwrap();
+        assert!(a.record_failures(FilePass::Thumbs, &[failure(1, "a")], 10).is_err(), "the faulted catalog refuses");
+        assert!(b.record_failures(FilePass::Thumbs, &[failure(1, "b")], 10).unwrap(), "the other catalog records");
+        drop(faulted);
+        assert!(
+            a.record_failures(FilePass::Thumbs, &[failure(1, "a")], 11).unwrap(),
+            "recorded once the fault is gone"
+        );
+        drop((a, b));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A ledger in memory has no file to scope a fault to, so the fault is refused for it.
+    #[test]
+    fn a_ledger_fault_is_refused_for_a_catalog_in_memory() {
+        assert!(fixture::LedgerWritesFail::on(&catalog(PathRules::Windows)).is_err());
+    }
+
     #[test]
     fn the_ledgers_reads_seek_their_index() {
         let c = catalog(PathRules::Posix);
@@ -1101,38 +1126,45 @@ mod tests {
         assert_eq!(c.failed_files(FilePass::Thumbs, 10_000).unwrap().len(), usize::try_from(LIVE).unwrap());
     }
 
-    // At scale a record of 100k failures and their Retry are set-based statements (no per-row round trip): each well
-    // within a bound in a debug build. The bound is wide on purpose; it catches a per-row regression, not a slow host.
+    /// Statement executions the trace of [`a_record_and_a_retry_run_the_same_statements_for_any_number_of_failures`] saw
+    /// on a `file_failures` statement.
+    static TRACED_FAILURE_STATEMENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The trace callback: counts each statement that starts on a `file_failures` statement.
+    fn count_failure_statement(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+            && sql.contains("file_failures")
+        {
+            TRACED_FAILURE_STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A record and a retry of the failures are set-based: a statement per batch, not per failure. Counted by the
+    /// connection's trace (not timed, so a slow host can't fail it, and a per-row write can't pass it): the record and
+    /// the retry of 10 failures run the same number of statements as those of 1,000.
     #[test]
-    fn a_record_and_a_retry_of_100k_failures_are_set_based() {
-        const N: i64 = 100_000;
-        const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
-        let c = catalog_of(PathRules::Posix, 0);
-        c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (1)", []).unwrap();
-        c.conn
-            .execute(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-                 INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing, turns)
-                 SELECT i, (SELECT id FROM volumes WHERE serial = 1), i, 1, (SELECT mid FROM folders WHERE id = 1),
-                        CAST(i || '.jpg' AS BLOB), ?2, 0, 10, 100, 0, 0
-                 FROM n",
-                rusqlite::params![N, pg_model::media::Ext::of("jpg").unwrap().code()],
-            )
-            .unwrap();
-        let failures: Vec<Failure> = (1..=N).map(|i| failure(i, "no")).collect();
-        let started = std::time::Instant::now();
-        assert!(c.record_failures(FilePass::Thumbs, &failures, 1).unwrap());
-        let recorded = started.elapsed();
-        assert_eq!(c.recorded_failures(FilePass::Thumbs).unwrap().len(), 100_000);
-        let checkpoint = raw::meta_seq(&c);
-        let started = std::time::Instant::now();
-        c.retry_failures(FilePass::Thumbs).unwrap();
-        let retried = started.elapsed();
-        assert!(!c.any_failures(FilePass::Thumbs).unwrap());
-        let relisted =
-            raw::rows_of(&c, "SELECT count(*) FROM files WHERE seq > ?1", [checkpoint], |r| r.get::<_, i64>(0));
-        assert_eq!(relisted, [N]);
-        assert!(recorded < BOUND && retried < BOUND, "record {recorded:?}, retry {retried:?}");
+    fn a_record_and_a_retry_run_the_same_statements_for_any_number_of_failures() {
+        fn statements(n: i64) -> (usize, usize) {
+            let mut c = catalog_of(PathRules::Posix, n);
+            c.conn
+                .trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(count_failure_statement))
+                .unwrap();
+            TRACED_FAILURE_STATEMENTS.store(0, std::sync::atomic::Ordering::SeqCst);
+            let failures: Vec<Failure> = (1..=n).map(|i| failure(i, "no")).collect();
+            assert!(c.record_failures(FilePass::Thumbs, &failures, 1).unwrap());
+            assert_eq!(c.recorded_failures(FilePass::Thumbs).unwrap().len(), usize::try_from(n).unwrap());
+            let recorded = TRACED_FAILURE_STATEMENTS.swap(0, std::sync::atomic::Ordering::SeqCst);
+            c.retry_failures(FilePass::Thumbs).unwrap();
+            let retried = TRACED_FAILURE_STATEMENTS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(!c.any_failures(FilePass::Thumbs).unwrap());
+            c.conn
+                .trace_v2(rusqlite::trace::TraceEventCodes::empty(), None::<fn(rusqlite::trace::TraceEvent<'_>)>)
+                .unwrap();
+            (recorded, retried)
+        }
+        let (few, many) = (statements(10), statements(1_000));
+        assert_eq!(few, many, "10 failures and 1,000 run the same statements");
+        assert!(few.0 > 0 && few.1 > 0, "the trace saw the record and the retry");
     }
 
     #[test]

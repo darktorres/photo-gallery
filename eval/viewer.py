@@ -18,7 +18,6 @@ import mimetypes
 import re
 import socket
 import threading
-import uuid
 import webbrowser
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,11 +26,13 @@ from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 
+from atomic import atomic_bytes, atomic_text
 from common import CACHE_DIR, DATA_ROOT, WORK_DIR, load_rgb
 from verify_common import EXPECTED
 
 RUNS_ROOT = WORK_DIR.parent
 MAX_BODY = 8 << 20  # the largest POST body: a bulk save of one group's pairs is far below it
+MAX_SIZES = 500  # the most paths one /api/sizes request asks about: a page of cards is far below it
 
 
 def content_length(value: str) -> int:
@@ -129,12 +130,26 @@ def benchmarks(run: str) -> dict:
     }
 
 
-def image_size(rel: str) -> str:
+def image_size(path: Path) -> str:
     try:
-        with Image.open(DATA_ROOT / rel) as im:  # reads the header only
+        with Image.open(path) as im:  # reads the header only
             return f"{im.width}×{im.height}"
     except OSError:
         return "?"
+
+
+def sizes(paths: list[str]) -> dict[str, str]:
+    """The pixel size of each dataset image the page shows (/api/sizes). Read from the headers on each request, not
+    memoized; a path outside DATA_ROOT, or one that is missing, reads as "?"."""
+    if len(paths) > MAX_SIZES:
+        raise ValueError(f"at most {MAX_SIZES} paths per request")
+    out = {}
+    for rel in paths:
+        try:
+            out[rel] = image_size(dataset_file(rel))
+        except FileNotFoundError:
+            out[rel] = "?"
+    return out
 
 
 def pairs(run: str, model: str, kind: str) -> list[dict]:
@@ -146,8 +161,6 @@ def pairs(run: str, model: str, kind: str) -> list[dict]:
     with path.open(newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     for row in rows:
-        row["size_a"] = image_size(row["path_a"])
-        row["size_b"] = image_size(row["path_b"])
         row["key"] = pair_key(row["path_a"], row["path_b"])
         row["decision_mark"] = DECISION_MARK.get(row.get("decision", ""))
     return rows
@@ -168,7 +181,6 @@ def groups(run: str, model: str) -> dict | None:
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
     for g in data["groups"]:
-        g["sizes"] = [image_size(p) for p in g["members"]]
         g["labels"] = [label_of(p) for p in g["members"]]
         # Each pair of members as [i, j, key], in the order the page lists them.
         n = len(g["members"])
@@ -246,9 +258,7 @@ def set_marks(run: str, items: list) -> dict:
                 marks.pop(pair_key(a, b), None)
             else:
                 marks[pair_key(a, b)] = mark
-        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(marks, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(target)
+        atomic_text(target, json.dumps(marks, indent=2, ensure_ascii=False))
     return {"changed": len(items), "marked": len(marks)}
 
 
@@ -272,9 +282,7 @@ def thumbnail(path: Path, size: int) -> bytes:
     im.save(buf, "JPEG", quality=85)
     data = buf.getvalue()
     cached.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cached.with_name(f"{cached.name}.{uuid.uuid4().hex}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(cached)
+    atomic_bytes(cached, data)
     return data
 
 
@@ -304,6 +312,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply_json(pairs(q["run"], q["model"], q["kind"]))
             elif url.path == "/api/groups":
                 self.reply_json(groups(q["run"], q["model"]))
+            elif url.path == "/api/sizes":  # repeated: ?path=...&path=... (the page's images)
+                self.reply_json(sizes(parse_qs(url.query).get("path", [])))
             elif url.path == "/img":
                 path = dataset_file(q["path"])
                 size = int(q.get("size", "0"))

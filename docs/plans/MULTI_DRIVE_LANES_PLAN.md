@@ -7,7 +7,7 @@
 > Windows (`docs/reference/STORAGE.md`). The per-drive groups the CLI had are gone; the app's lanes are the only lanes. The `gallery <pass>` names below are
 > historical. See `docs/plans/HEADLESS_SESSION_PLAN.md` and `docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`.
 >
-> **Status (2026-11-18).** Phases 0–6 are built in the tree, with the gaps listed below; nothing is committed.
+> **Status (2026-11-18), a record.** Phases 0–6 are built in the tree, with the gaps listed below; nothing is committed. Tests named here that are not in the tree are labelled (planned), and tests that left with removed code are not kept.
 > The measurements the plan asks for (Phase 0 items 1–3 and 5, the keep-rule A/B, the two-drive run on E: and D:) are not
 > done, so the tuning constants are the ones the repo already had: 8 readers, 4 listing workers, a 240 MB buffer knee per
 > lane, and a quarter of physical memory as the cap.
@@ -17,9 +17,9 @@
 > | 0 Calibration | The drive spike (volume extents, bus type, seek penalty, zero-access handles) and the work-list plans (`EXPLAIN QUERY PLAN`), in `docs/reference/IO.md`.                                                                                                                                                                                                                                                                                     | The timed runs on the real drives: they tune the constants, and need the machine.                                                                      |
 > | 1 Drives      | `pg_platform::drive` (Windows extents, bus, seek penalty; Linux sysfs; union-find; `Opaque` for disks whose backing can't be seen; `Unknown` for buses that lie about seek penalty), and `pg_platform::memory` (physical RAM).                                                                                                                                                                                                               | Linux nested mounts (a root holding another device). `Options::for_drive` and listing workers by `Kind`: no measured values yet, so no table.          |
 > | 2 Catalog     | `VolumeSet`, volume-filtered work lists (`CROSS JOIN` join order; `+f.volume` for the checkpoint), the thumbs checkpoint per `(height, volume)`, busy retry at `BEGIN IMMEDIATE`, `remove_root` in batches, `Catalog::volumes()` (a loose index scan, not a range scan).                                                                                                                                                                     | None.                                                                                                                                                  |
-> | 3 Jobs        | Lane child controls (own stop, pause and progress; shared global pause; tagged events; a per-lane pause that `Runner::set_lane_paused` sets and reads), `CpuGate` (wired by `Lanes::start`), `Budget` and `Governor` (each lane's budget split under the cap, rebalanced when a lane retires), and the pool reads its budget live.                                                                                                           | Per-lane page-cache sizes: the connections keep their sizes. `Options::for_drive` and listing workers by kind: no measured values yet (R1).            |
+> | 3 Jobs        | Lane child controls (own stop, pause and progress; shared global pause; per-lane snapshots; a per-lane pause that `Runner::set_lane_paused` sets and reads), `CpuGate` (wired by `Lanes::start`), `Budget` and `Governor` (each lane's budget split under the cap, rebalanced when a lane retires), and the pool reads its budget live.                                                                                                           | Per-lane page-cache sizes: the connections keep their sizes. `Options::for_drive` and listing workers by kind: no measured values yet (R1).            |
 > | 4 Library     | `lanes::plan` (fail closed, unplugged roots get no lane, opaque drives share one), the coordinator (deadline probes, routing, retirement, crop parking, turned files routed to the lanes of their volumes through `Writer::take_turned`), per-lane stops, `LaneProgress` with drive labels, the serial escape hatch (`Features::serial_drives`, a pref), notices that name the drive (`UnreadableFiles.drives`), `tests/lanes.rs` (9 tests). | The pairing cooldown (its length is a measurement, R1). Linux nested mounts (Phase 1). The lane tests the tree lacks (L1, L2, L4, L6): see the ledger. |
-> | 5 CLI         | The command line ran one lane per drive through `pg_library::lanes` (`command_groups`, `run_each`) until phase A2 removed it; `pg-driver run` runs the app's lanes. C1's `--serial` comparison is void.                                                                                                                                                                                                                                      | `report.rs` per-lane tagged progress: a lane's lines follow a heading with its drive's label.                                                          |
+> | 5 CLI         | The command line ran one lane per drive through `pg_library::lanes` (`command_groups`, `run_each`) until phase A2 removed it; `pg-driver run` runs the app's lanes. C1's `--serial` comparison is void.                                                                                                                                                                                                                                      | `report.rs` per-lane progress from `Control::snapshots()`: a lane's lines follow a heading with its drive's label.                                                          |
 > | 6 Front ends  | Per-lane rows with their own bar and pause in `StatusBar.qml`, over a `LaneModel`; every working or paused lane has a row, and the shared bar is gone. `LaneProgress` serves; there is no separate `LaneInfo`.                                                                                                                                                                                                                               | Screenshots of the stacked rows (`just shots`, the `lanes` scenario).                                                                                  |
 > | 7 Docs        | This file, `docs/reference/IO.md` (spike results), `docs/reference/STORAGE.md` (the drive kinds as the job detects them), `crates/README.md` (the lanes), and the scan plan's Phase 4 note on the device query.                                                                                                                                                                                                                              | `docs/plans/PLAN.md` "1 reader per HDD" still holds (one lane per spindle), so it is unchanged.                                                        |
 >
@@ -194,11 +194,12 @@ that result goes to the user before any code is written.
 
 - `control.rs`: shared `Pause { paused, resumed }` behind an `Arc`; `Control::lane(&self) -> Control` is a child with its own
   `stop` (set under the same pause lock, so the "a stop can't be missed" invariant at `control.rs:118` holds), its own
-  `progress` and events forwarded to the root bus tagged by lane. The root keeps a registry of children: **`set_paused` updates
+  `progress`, read by `snapshot`. (The events this plan first named, forwarded to a root bus tagged by lane, were never
+  read by the app: they are removed, and the owner reads snapshots when its hook runs.) The root keeps a registry of children: **`set_paused` updates
   every child's `Running` clock** (today it updates only its own, `control.rs:176-184`, so each lane's elapsed time and rate
   would be wrong while paused). Children share the root's `on_change` and `on_ledger_change` hooks (both root-only
   `OnceLock`s today, `control.rs:187-204`). `request_stop` on a child stops that lane; the root's fans out to all children.
-  `PhaseGuard` of a child never idles a sibling. `Event::{Progress, Finished}` carry a `LaneId`; `Control::snapshots()`.
+  `PhaseGuard` of a child never idles a sibling. `Control::snapshots()` gives every lane's progress, tagged by `LaneId`.
   `snapshot()` stays for single-`Control` users.
 - **Pause is two-level**: the root's global pause and a per-lane pause (pause the HDD's import, keep working the SSD's); a
   lane is paused if either holds, and each lane's clock stops for either.
@@ -302,7 +303,7 @@ that result goes to the user before any code is written.
 
 - `pg_library::lanes::run_once(catalog_path, roots, opts, ctl, passes)` drives Topology + per-lane threads over `passes.rs`;
   the command line's `gallery scan | import | thumbs` used it, and its `--serial` forced one lane (today's path); both are removed (phases A2 and B3), and `pg-driver run` runs the app's lanes. `report.rs` `with_progress`
-  (`report.rs:75-81`) prints per-lane lines from the tagged events. The CLI can now measure exactly the app's parallel path.
+  (`report.rs:75-81`) prints per-lane lines from `Control::snapshots()`. The CLI can now measure exactly the app's parallel path.
 - Tests: driver tests with two scratch roots (`two_roots_on_one_volume_are_scanned_and_imported_together`). The with-and-without `--serial` comparison is void: `--serial` is removed.
 
 ## Phase 6: app and front ends
@@ -316,8 +317,8 @@ that result goes to the user before any code is written.
   progress bar and the global Pause are gone: each row has its own bar, Pause and failed count (`LaneRow.qml`), and
   `setLanePaused(number, paused)` names the lane by its number. The jobs' global pause is still in the library, with
   no button to set it.
-- Tests: `text` single and multi-lane; desktop `just qmltest` for one and two lines; the runner tests' `finished_order`
-  (`runner.rs:912-925`) adapted to the tagged `Event`; `just shots` refresh.
+- Tests: `text` single and multi-lane; desktop `just qmltest` for one and two lines; the runner tests' phase order
+  (`runner.rs`, from the phase spans of `pg_perf::capture`, in place of the tagged `Event`); `just shots` refresh.
 
 ## Phase 7: docs
 
@@ -386,7 +387,7 @@ its check passes, then `done` with the commit that closed it. Phase numbers refe
 | N7  | 4     | Pairing cooldown while other lanes are busy                                                                                                                               | a measurement of `pair()` cost (R1)    | open                                                                                                                                                                                 |
 | N8  | 4     | Notices name the drive: `UnreadableFiles { pass, count, drives }` as a `pg-model` change, worded by `pg_client::text`                                                     | none                                   | done (uncommitted; the notice's `drives` is stored only when set, so old notices read as before)                                                                                     |
 | N9  | 5     | `run_once(catalog, roots, opts, ctl, passes)` entry point, so the CLI and the job share one module                                                                        | none                                   | done as `lanes::command_groups` and `lanes::run_each` (uncommitted); the CLI calls them, and the CLI's import and thumbs passes still call the pass crates directly, not `passes.rs` |
-| N10 | 5     | `report.rs` prints per-lane lines from the tagged events (today a lane gets a heading only)                                                                               | none                                   | open                                                                                                                                                                                 |
+| N10 | 5     | `report.rs` prints per-lane lines from `Control::snapshots()` (today a lane gets a heading only)                                                                               | none                                   | open                                                                                                                                                                                 |
 | N11 | 6     | Per-lane rows and per-lane pause toggles in `Main.qml` (today one joined status line)                                                                                     | none                                   | done (uncommitted): the rows are a `LaneModel`, stacked in `StatusBar.qml`, each with its own bar and pause (`LaneRow.qml`); `qmltest` covers them; not yet seen on screen (N13)     |
 | N12 | 6     | `LaneInfo` in `pg-model` (decide: `LaneProgress` may serve; if so, close the item as not needed)                                                                          | decision                               | closed: not needed; `LaneProgress` serves the front ends                                                                                                                             |
 | N13 | 6     | Screenshots of the stacked rows (`just shots`: the `lanes` scenario, from `tools/shots/lanes.txt`)                                                                        | N11                                    | open: the scenario is added, its reference is recorded from the feature commit, and the screenshot read                                                                              |
@@ -401,7 +402,7 @@ its check passes, then `done` with the commit that closed it. Phase numbers refe
 | T3 | 2     | Work lists: result equality of `VolumeSet::All` with the union of per-volume lists, in `(volume, record)` order                                  | done (uncommitted; in `work.rs`, pass)                                                                                                                |
 | T4 | 2     | Work-list plan assertions: the import list has no sort; the volume-filtered borders, hashes and thumbs-since-checkpoint lists drive from `files` | done (uncommitted; pass). Caveat: the spike did not reproduce the pre-fix borders plan, so the test pins the `CROSS JOIN` form, not the cause         |
 | T5 | 2     | `remove_root` in batches keeps its guarantees (lease deleted first; the walk ends as `Removed`)                                                  | done (uncommitted; `roots.rs`, pass). Doc mismatch in `remove_root` (its doc names one transaction for the marks; the code batches them) is not fixed |
-| T6 | 2     | `volumes()` must not be a full range scan; an id above `i64::MAX` is refused                                                                     | done (uncommitted; the id refusal is the existing `a_volume_set_takes_only_ids_a_catalog_can_store`)                                                  |
+| T6 | 2     | `volumes()` must not be a full range scan; an id above `i64::MAX` is refused                                                                     | done (uncommitted; the id refusal is the existing `a_volume_set_takes_only_ids_a_catalog_can_store` (planned))                                                  |
 
 ### Lane tests the plan asked for and the tree lacks (`tests/lanes.rs`: 9 written, of 12)
 
@@ -423,7 +424,7 @@ per-lane pause reaches only its lane (L7, partly).
 
 | ID | Plan item                                                                                               | Status                                                                                                           |
 |----|---------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------|
-| C1 | CLI integration with two scratch roots, with `--serial` and without: `scan`, `import` and `thumbs` each | done (uncommitted): `two_roots_scan_import_and_thumbs_agree_with_and_without_serial` in `cli/src/lib.rs`, passes |
+| C1 | CLI integration with two scratch roots, with `--serial` and without: `scan`, `import` and `thumbs` each | done (uncommitted): `two_roots_scan_import_and_thumbs_agree_with_and_without_serial` (planned) in `cli/src/lib.rs`, passes |
 
 ### Verification not run
 

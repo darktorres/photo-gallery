@@ -12,9 +12,8 @@ import argparse
 import re
 import shutil
 import subprocess
-import sys
 
-from pgtools import LINT_DIR, lint_pins, lint_tool, load_env_file, run
+from pgtools import LINT_DIR, fail, lint_pins, lint_tool, load_env_file, run
 
 
 def version_of(exe: str) -> str | None:
@@ -32,11 +31,11 @@ def install() -> None:
     from its lockfile."""
     uv = shutil.which("uv")
     if uv is None:
-        sys.exit("uv is not on PATH: install it (https://docs.astral.sh/uv), then run this again")
+        fail("uv is not on PATH: install it (https://docs.astral.sh/uv), then run this again")
     run([uv, "sync", "--frozen"])
     npm = shutil.which("npm")
     if npm is None:
-        sys.exit("npm is not on PATH: install Node.js, which markdownlint runs on")
+        fail("npm is not on PATH: install Node.js, which markdownlint runs on")
     run([npm, "ci", "--prefix", str(LINT_DIR), "--quiet", "--no-audit", "--no-fund"])
 
 
@@ -52,7 +51,7 @@ def check(pins: dict[str, tuple[str, str]]) -> None:
         if have != want:
             problems.append(f"{name} is {have}, CI uses {want}: {fix}")
     if problems:
-        sys.exit("lint tools do not match CI's versions:\n  " + "\n  ".join(problems))
+        fail("lint tools do not match CI's versions:\n  " + "\n  ".join(problems))
     print("lint tools match CI: " + ", ".join(f"{name} {want}" for name, (want, _) in pins.items()))
 
 

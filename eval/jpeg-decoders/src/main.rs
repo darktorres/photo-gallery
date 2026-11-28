@@ -71,42 +71,71 @@ fn time(decoders: &mut Decoders, files: &[(String, Vec<u8>)], budget: Duration) 
     for mode in [Mode::Full, Mode::Analyze] {
         for (name, bytes) in files {
             print!("{}", header(files, name, bytes, mode)?);
+            let mut errors = Vec::new();
             for dec in Dec::ALL {
                 if mode != Mode::Full && !dec.scales() {
                     print!(" {:>19}", "—");
                     continue;
                 }
-                for _ in 0..2 {
-                    black_box(decoders.decode(dec, mode, bytes)?);
+                // A decoder that fails on this file shows "error" in its cell; the run goes on, as the C++ harness does.
+                match median_ms(decoders, dec, mode, bytes, budget) {
+                    Ok(ms) => print!(" {ms:>19.2}"),
+                    Err(e) => {
+                        print!(" {:>19}", "error");
+                        errors.push(format!("{}: {e:#}", dec.name()));
+                    }
                 }
-                let mut samples = Vec::new();
-                let start = Instant::now();
-                while samples.len() < 5 || start.elapsed() < budget {
-                    let t = Instant::now();
-                    black_box(decoders.decode(dec, mode, black_box(bytes))?);
-                    samples.push(t.elapsed().as_secs_f64() * 1e3);
-                }
-                samples.sort_by(f64::total_cmp);
-                print!(" {:>19.2}", samples[samples.len() / 2]);
             }
             println!();
+            for error in errors {
+                println!("    {error}");
+            }
         }
     }
     Ok(())
+}
+
+/// The median wall time of one decode of `bytes` in milliseconds, over at least five decodes and `budget` of them.
+fn median_ms(decoders: &mut Decoders, dec: Dec, mode: Mode, bytes: &[u8], budget: Duration) -> Result<f64> {
+    for _ in 0..2 {
+        black_box(decoders.decode(dec, mode, bytes)?);
+    }
+    let mut samples = Vec::new();
+    let start = Instant::now();
+    while samples.len() < 5 || start.elapsed() < budget {
+        let t = Instant::now();
+        black_box(decoders.decode(dec, mode, black_box(bytes))?);
+        samples.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    samples.sort_by(f64::total_cmp);
+    Ok(samples[samples.len() / 2])
 }
 
 fn compare(decoders: &mut Decoders, files: &[(String, Vec<u8>)]) -> Result<()> {
     println!("Against libjpeg-turbo (the app's decode): mean |difference| per channel value, the largest, and PSNR.");
     for mode in [Mode::Full, Mode::Analyze] {
         for (name, bytes) in files {
-            let reference = decoders.decode(Dec::Turbo, mode, bytes)?;
             print!("{}", header(files, name, bytes, mode)?);
-            for dec in Dec::ALL.into_iter().skip(1) {
+            // The reference is libjpeg-turbo as the app decodes it; a file it cannot decode is skipped with its reason.
+            let reference = match decoders.decode(Dec::Turbo, mode, bytes) {
+                Ok(reference) => reference,
+                Err(e) => {
+                    println!("  skipped: the reference (libjpeg-turbo) failed: {e:#}");
+                    continue;
+                }
+            };
+            for dec in Dec::ALL.into_iter().filter(|&d| d != Dec::Turbo) {
                 if mode != Mode::Full && !dec.scales() {
                     print!("  {}: —", dec.name());
                     continue;
                 }
-                let out = decoders.decode(dec, mode, bytes)?;
+                let out = match decoders.decode(dec, mode, bytes) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        print!("  {}: error: {e:#}", dec.name());
+                        continue;
+                    }
+                };
                 if (out.width, out.height) != (reference.width, reference.height) {
                     print!(
                         "  {}: {}x{} vs {}x{}",

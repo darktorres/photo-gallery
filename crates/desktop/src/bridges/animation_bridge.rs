@@ -24,8 +24,9 @@ pub mod qobject {
     extern "RustQt" {
         #[qobject]
         #[qml_element]
-        /// The catalog's file played (its id); 0 stops. The file's path is the catalog's (`Catalogs::file_path`).
-        #[qproperty(i64, file_id, cxx_name = "fileId", READ, WRITE = set_file_id_and_play, NOTIFY, FINAL)]
+        /// The catalog's file played (its id, a `real` as QML holds file ids); 0 stops. The file's path is the catalog's
+        /// (`Catalogs::file_path`).
+        #[qproperty(f64, file_id, cxx_name = "fileId", READ, WRITE = set_file_id_and_play, NOTIFY, FINAL)]
         /// False pauses.
         #[qproperty(bool, playing, READ, WRITE = set_playing_and_apply, NOTIFY, FINAL)]
         /// The height the frames are shown at, in pixels (a taller file is scaled to it); 0 for the file's own size. A
@@ -39,7 +40,7 @@ pub mod qobject {
     impl cxx_qt::Threading for AnimationPlayer {}
 
     unsafe extern "RustQt" {
-        fn set_file_id_and_play(self: Pin<&mut AnimationPlayer>, file_id: i64);
+        fn set_file_id_and_play(self: Pin<&mut AnimationPlayer>, file_id: f64);
         fn set_playing_and_apply(self: Pin<&mut AnimationPlayer>, playing: bool);
         fn set_height_and_restart(self: Pin<&mut AnimationPlayer>, height: i32);
 

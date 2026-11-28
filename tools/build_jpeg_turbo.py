@@ -18,7 +18,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 import tomllib
 from pathlib import Path
@@ -29,10 +28,11 @@ from pgtools import (
     REPO,
     WINDOWS,
     checked,
+    fail,
     import_msvc_environment,
     load_env_file,
-    not_set,
     sha256,
+    static_dir,
 )
 
 
@@ -62,10 +62,7 @@ def fetch_pinned(src: Path, log: Path) -> None:
 
 
 def default_work() -> Path:
-    home = os.environ.get("PG_HOME")
-    if not home:
-        not_set("PG_HOME", "pass --work, or set it in .env to the data folder (static/ goes under it)")
-    return Path(home) / "static" / "jpeg-turbo"
+    return static_dir("jpeg-turbo", "--work")
 
 
 def main() -> None:
@@ -75,7 +72,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     args = parser.parse_args()
     if not WINDOWS:
-        sys.exit("build_jpeg_turbo.py: Windows only (MSVC)")
+        fail("Windows only (MSVC)")
     load_env_file()
 
     work = (args.work or default_work()).resolve()
@@ -97,7 +94,7 @@ def main() -> None:
     checked("git checkout", ["git", "-C", str(src), "checkout", "-q", "-f", FORK_COMMIT])
     libjpeg = src / "turbojpeg-sys" / "libjpeg-turbo"
     if not (libjpeg / "CMakeLists.txt").is_file():
-        sys.exit(f"libjpeg-turbo sources not found in {libjpeg}")
+        fail(f"libjpeg-turbo sources not found in {libjpeg}")
 
     # Clean output folders, so each run starts empty. A folder that cannot be removed stops the run: its old files must not
     # be left in the new build.
@@ -126,7 +123,7 @@ def main() -> None:
     # The JPEG API version the headers say, checked: Qt's configure and the app both depend on it.
     jconfig = (prefix / "include" / "jconfig.h").read_text(encoding="utf-8")
     if not re.search(r"#define\s+JPEG_LIB_VERSION\s+80", jconfig):
-        sys.exit("jconfig.h does not have JPEG_LIB_VERSION 80")
+        fail("jconfig.h does not have JPEG_LIB_VERSION 80")
 
     # Every library the prefix installs (jpeg-static.lib as well as turbojpeg-static.lib, which is the one the process links).
     libraries = sorted((prefix / "lib").glob("*.lib"))

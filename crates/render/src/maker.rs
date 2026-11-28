@@ -6,6 +6,7 @@ use pg_model::analysis::{THUMBHASH_MAX, ThumbHash};
 use pg_model::image::View;
 use pg_model::turns::Turns;
 use std::path::Path;
+use std::time::Duration;
 
 use pg_codec::decode::{Decoder, MinSize, transform_into};
 use pg_codec::encode::{Chroma, JpegEncoder};
@@ -26,6 +27,16 @@ pub static RESIZE: pg_perf::Tally = pg_perf::Tally::new("render.resize");
 pub static ENCODE: pg_perf::Tally = pg_perf::Tally::new("render.encode");
 /// The ThumbHash step's tally (see [`DECODE`]).
 pub static THUMBHASH: pg_perf::Tally = pg_perf::Tally::new("render.thumbhash");
+/// The decodes of a thumbnail or a placeholder that libjpeg-turbo refused and the full-size fallback took (one item each,
+/// with no time of its own): the thumbnail and placeholder passes attach it, so their spans count the files that took it.
+pub static JPEG_FALLBACK: pg_perf::Tally = pg_perf::Tally::new("render.jpeg_fallback");
+
+/// Counts a thumbnail's or a placeholder's decode the full-size fallback took (`pg_codec::decode::Info::jpeg_fallback`).
+fn count_fallback(jpeg_fallback: bool) {
+    if jpeg_fallback {
+        JPEG_FALLBACK.add(Duration::ZERO, 1);
+    }
+}
 
 /// The image a placeholder is encoded from is fitted into this many px on its long side (the encoder's blur is at its
 /// 100 px).
@@ -34,18 +45,21 @@ pub const THUMBHASH_SIDE: usize = 100;
 /// is then a resize of a picture at least twice its size, not of a scaled-down one.
 pub const PLACEHOLDER_DECODE_SIDE: usize = 200;
 
-/// libjpeg-turbo q85, 4:2:0 (SSIMULACRA2 ~82). The cache format is still open:
-/// JPEG is the fastest to make on demand (~1 ms) and to show (~0.6 ms).
+/// libjpeg-turbo q85, 4:2:0 (SSIMULACRA2 ~82). The cache format is JPEG (decided, `docs/plans/PLAN.md` section 6): the
+/// fastest to make on demand (~1 ms) and to show (~0.6 ms).
 const JPEG_QUALITY: u8 = 85;
 /// What a worker keeps of each buffer: a thumbnail decode is DCT-scaled to 4× its height, so this holds a 2048 px
-/// high one of a 3:2 photo. A larger image (a PNG, decoded at full size) frees its buffers once it is done.
-pub const KEEP_BYTES: usize = 3072 * 2048 * 3;
+/// high one of a 3:2 photo. A larger image (a PNG, decoded at full size) frees its buffers once it is done. The
+/// analysis keeps more (`pg_analysis::analyze`'s full-size decodes, 96 MB): one value for both would over-retain in
+/// this pool or churn the analyzer.
+pub const MAKER_KEEP_BYTES: usize = 3072 * 2048 * 3;
 
 /// Why an image wasn't made of a file, by what to do about it: tried again later, or not until the file changes.
 #[derive(Debug, thiserror::Error)]
 pub enum MakeError {
     /// The file couldn't be read: an I/O failure (an offline drive, a file in use, a file gone), which the next try may
-    /// not have. Only a video's open is read here; an image's bytes are read before ([`Maker::make_of_file`]).
+    /// not have. A video's reads (its open, its seeks, its packets) are read here; an image's bytes are read before
+    /// ([`Maker::make_of_file`]).
     #[error(transparent)]
     Unreadable(ReadFailed),
     /// The file was read and doesn't decode (damaged, truncated, a format the decoder can't take), or the encoder failed:
@@ -55,10 +69,10 @@ pub enum MakeError {
 }
 
 impl MakeError {
-    /// A video's frame error: [`MakeError::Unreadable`] when its file couldn't be opened ([`pg_video::Error::Open`]).
+    /// A video's frame error: [`MakeError::Unreadable`] when its file couldn't be read ([`pg_video::Error::Unreadable`]).
     fn of_video(e: pg_video::Error) -> MakeError {
         match e {
-            pg_video::Error::Open { source, .. } => MakeError::Unreadable(ReadFailed::from(source.0)),
+            pg_video::Error::Unreadable { source, .. } => MakeError::Unreadable(source),
             other => MakeError::Undecodable(other.into()),
         }
     }
@@ -127,13 +141,13 @@ impl Maker {
 
     /// Read the file at `path` whole into the maker's buffer, as `std::fs::read` reads it (the same errors), for
     /// [`Maker::make_from_file`] or [`Maker::decode_file`]. The buffer is kept for the next file, up to
-    /// [`KEEP_BYTES`].
+    /// [`MAKER_KEEP_BYTES`].
     fn read_file(&mut self, path: &Path) -> std::io::Result<()> {
         use std::io::Read;
         self.file.clear();
         let result = std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut self.file)).map(drop);
         if result.is_err() {
-            release_over(&mut self.file, KEEP_BYTES);
+            release_over(&mut self.file, MAKER_KEEP_BYTES);
         }
         result
     }
@@ -201,6 +215,7 @@ impl Maker {
             let _decode = DECODE.timer();
             display::decode_stored_into(&mut self.decoder, bytes, min, turns, &mut self.image)?
         };
+        count_fallback(info.jpeg_fallback);
         // The decode's full size is the stored one (it is not oriented): a quarter turn swaps its sides.
         let upright = if info.orientation.swaps_axes() {
             (info.full_height, info.full_width)
@@ -220,7 +235,10 @@ impl Maker {
                 let _decode = DECODE.timer();
                 display::decode_into(&mut maker.decoder, bytes, min, turns, &mut maker.image, &mut maker.spare)
             };
-            decoded.and_then(|_| maker.thumbhash_of_image())
+            decoded.and_then(|info| {
+                count_fallback(info.jpeg_fallback);
+                maker.thumbhash_of_image()
+            })
         })
         .map_err(MakeError::Undecodable)
     }
@@ -240,7 +258,10 @@ impl Maker {
                     &mut maker.spare,
                 )
             };
-            decoded.and_then(|_| maker.thumbhash_of_image())
+            decoded.and_then(|info| {
+                count_fallback(info.jpeg_fallback);
+                maker.thumbhash_of_image()
+            })
         })
         .map_err(MakeError::Undecodable)
     }
@@ -334,13 +355,13 @@ impl Maker {
         result
     }
 
-    /// Free what one oversize image grew (see [`KEEP_BYTES`]).
+    /// Free what one oversize image grew (see [`MAKER_KEEP_BYTES`]).
     fn trim(&mut self) {
         for buf in [&mut self.image.pixels, &mut self.spare, &mut self.small.pixels, &mut self.file] {
-            release_over(buf, KEEP_BYTES);
+            release_over(buf, MAKER_KEEP_BYTES);
         }
-        self.encoder.trim(KEEP_BYTES);
-        self.decoder.trim(KEEP_BYTES);
+        self.encoder.trim(MAKER_KEEP_BYTES);
+        self.decoder.trim(MAKER_KEEP_BYTES);
     }
 }
 
@@ -397,7 +418,8 @@ mod tests {
                     summary(&kept.analyze(bytes, *turns).unwrap()),
                     summary(&new().analyze(bytes, *turns).unwrap())
                 );
-                let (a, b) = (kept.hash_image(bytes, *turns).unwrap(), new().hash_image(bytes, *turns).unwrap());
+                let (a, b) =
+                    (kept.hash_image(bytes, *turns).unwrap().hashes, new().hash_image(bytes, *turns).unwrap().hashes);
                 assert_eq!((a.file, a.pixels.pixel_hash), (b.file, b.pixels.pixel_hash));
                 let (a, b) = (kept.borders(bytes, *turns).unwrap(), new().borders(bytes, *turns).unwrap());
                 assert_eq!((a.width, a.height, a.borders), (b.width, b.height, b.borders));

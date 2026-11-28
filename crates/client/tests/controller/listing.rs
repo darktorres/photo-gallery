@@ -3,7 +3,7 @@
 use pg_client::controller::listing::{Command, Event, update};
 use pg_client::controller::{Command as Do, Controller, Event as Report};
 use pg_model::ids::FileId;
-use pg_model::query::{Query, Sort, SortKey, Status};
+use pg_model::query::{ImportStatus, Query, Sort, SortKey};
 use pg_model::rules::Merged;
 use pg_model::view::{Listing, SavedView};
 
@@ -113,7 +113,7 @@ fn a_reveal_lists_the_files_folder_and_selects_it_once_shown() {
     assert_eq!((listing.folder.clone(), listing.query.clone()), (folder(r"alpha\beta"), Query::default()));
     assert_eq!(update(&mut listing, Event::FailedImports), OPEN);
     assert!(listing.folder.is_empty() && listing.recursive);
-    assert_eq!(listing.query, Query { status: vec![Status::Failed], ..Query::default() });
+    assert_eq!(listing.query, Query { status: vec![ImportStatus::Failed], ..Query::default() });
 
     let mut c = controller(start());
     let out = c.update(0, Report::Reveal { file: FileId::new(7), folder: folder("beta") });

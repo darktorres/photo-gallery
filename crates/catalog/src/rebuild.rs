@@ -1,7 +1,7 @@
-//! The catalog's rebuild, both halves: the file side (the replacement made beside the catalog, the old file moved aside,
-//! the copy kept before a migration) and the row copy (`carry_rows`: every table's rows carried into the new layout, the
-//! old shapes converted by the migrations' own `Rust` steps). `Catalog::prepare` decides when; this does it. Uses
-//! `schema`, `convert`, `types` and `error`.
+//! The catalog's rebuild, both halves: the file side (the replacement made beside the catalog and swapped in, the old file
+//! kept beside the name, the copy kept before a migration) and the row copy (`carry_rows`: every table's rows carried into
+//! the new layout, the old shapes converted by the migrations' own `Rust` steps). `Catalog::prepare` decides when; this
+//! does it. Uses `schema`, `convert`, `types` and `error`.
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,7 @@ use rusqlite::Connection;
 
 use crate::convert::{Source, table_columns};
 use crate::error::{Error, Result};
+use crate::progress::{PreparePhase, PrepareProgress};
 use crate::schema::{Hooks, SchemaSet, Step, apply_settings, bring_to, version_in};
 use crate::transaction::checkpoint_truncate;
 use crate::types::{PREPARE_CACHE_KIB, Rebuilt};
@@ -28,23 +29,49 @@ pub(crate) fn backup_path(path: &Path, version: i64) -> PathBuf {
 
 /// Copy the catalog at `path`, at `version`, aside before it is migrated forward (the migrations can't be undone, and an
 /// older build refuses a catalog of a later version: going back to it is putting the copy back). Its `-wal` is merged
-/// into the file first, so the copy is whole; the caller holds the catalog exclusively. A copy already there (from an
-/// earlier try of the same migration) is kept: it is the older one.
-pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64) -> Result<()> {
+/// into the file first, so the copy is whole; the caller holds the catalog exclusively. The copy is flushed to disk before
+/// it takes its name. A copy already there (from an earlier try of the same migration) is kept: it is the older one.
+pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, progress: &dyn PrepareProgress) -> Result<()> {
     let backup = backup_path(path, version);
     if backup.exists() {
         return Ok(());
     }
+    progress.phase(PreparePhase::Checkpoint);
     checkpoint_truncate(conn)?;
     let partial = beside(&backup, ".partial");
-    std::fs::copy(db_file(path)?, &partial)
-        .and_then(|_| std::fs::rename(&partial, &backup))
+    copy_flushed(&db_file(path)?, &partial, progress)
+        .and_then(|()| std::fs::rename(&partial, &backup))
         .map_err(|e| Error::step(format!("copying the catalog to {} before it is migrated", backup.display()), e))?;
     Ok(())
 }
 
-/// Make the catalog `old` (at `path`) into a new one in this build's layout, carrying its rows ([`rebuild`]): the old file
-/// is moved aside, and the new one takes its name. `old` is the connection the change was found on; it is closed here.
+/// Copy the file `from` to `to` (created, or truncated when a copy of an earlier try is there), in chunks: each chunk's
+/// bytes are reported to `progress` as the copy goes. The copy is flushed to disk (`PreparePhase::Fsync`) before this
+/// returns, so a rename of it after is durable.
+fn copy_flushed(from: &Path, to: &Path, progress: &dyn PrepareProgress) -> std::io::Result<()> {
+    use std::io::Read as _;
+    const CHUNK: u64 = 1 << 20;
+    let mut src = std::fs::File::open(from)?;
+    let total = src.metadata()?.len();
+    let mut dst = std::fs::File::create(to)?;
+    let mut done: u64 = 0;
+    loop {
+        // Up to a chunk per call (std's copy loop does the reads and the writes, retrying an interrupted one).
+        let copied = std::io::copy(&mut (&mut src).take(CHUNK), &mut dst)?;
+        if copied == 0 {
+            break;
+        }
+        done = done.saturating_add(copied);
+        progress.bytes(done, total);
+    }
+    progress.phase(PreparePhase::Fsync);
+    dst.sync_all()
+}
+
+/// Make the catalog `old` (at `path`) into a new one in this build's layout, carrying its rows ([`rebuild`]): the new one
+/// takes the name, and the old file is kept under a free name beside it. `old` is the connection the change was found on;
+/// it is closed here. The name holds a catalog throughout: the old file keeps it until the replacement is renamed over it
+/// (`pg_dbfile::replace_database`), so a failure or a crash at any step leaves the old catalog at `path`.
 pub(crate) fn rebuild(
     old: Connection,
     path: &Path,
@@ -52,9 +79,11 @@ pub(crate) fn rebuild(
     rules: PathRules,
     why: String,
     readable: bool,
+    progress: &dyn PrepareProgress,
 ) -> Result<Rebuilt> {
     let source = if readable {
         // The changes still in the old file's `-wal` are checkpointed into it, so the copy reads all of them.
+        progress.phase(PreparePhase::Checkpoint);
         checkpoint_truncate(&old)?;
         // Paths stored under other rules don't read as paths under these, so none of them is carried; the reason
         // says why, for the note.
@@ -70,27 +99,31 @@ pub(crate) fn rebuild(
     let replacement = building_path(path);
     remove_database(&replacement)?;
     let carried = match source {
-        Ok(()) => match make_replacement(&replacement, set, rules, Some(path)) {
+        Ok(()) => match make_replacement(&replacement, set, rules, Some(path), progress) {
             Ok((files, folders)) => Carried::Rows { files, folders },
             Err(e) => {
                 // The copy is one transaction, so an error leaves no rows; the replacement is made again without them.
                 remove_database(&replacement)?;
-                make_replacement(&replacement, set, rules, None)?;
+                make_replacement(&replacement, set, rules, None, progress)?;
                 Carried::Nothing { reason: pg_model::error::chain(&e) }
             }
         },
         Err(reason) => {
-            make_replacement(&replacement, set, rules, None)?;
+            make_replacement(&replacement, set, rules, None, progress)?;
             Carried::Nothing { reason }
         }
     };
-    // To `catalog.sqlite.replaced`, then `.replaced.1`, and so on: kept whole, with its sidecars, for the user to
-    // remove.
-    let kept = pg_dbfile::move_aside(path, ".replaced")
-        .map_err(|e| Error::step(format!("catalog {}: moving it aside ({why})", path.display()), e))?;
-    std::fs::rename(&replacement, path).map_err(|e| {
+    // The old file is kept whole, with its sidecars, under the first free `.replaced` name (`.replaced.1`, and so on) for
+    // the user to remove; the replacement takes the name in the same step. A failure before the rename leaves the old
+    // catalog at `path`, and the replacement beside it for the next try.
+    progress.phase(PreparePhase::Swap);
+    let kept = pg_dbfile::replace_database(path, &replacement, ".replaced").map_err(|e| {
         Error::step(
-            format!("catalog {}: its new file {} can't take the name", path.display(), replacement.display()),
+            format!(
+                "catalog {}: its new file {} can't take the name, and the old catalog is still there ({why})",
+                path.display(),
+                replacement.display()
+            ),
             e,
         )
     })?;
@@ -105,8 +138,14 @@ pub(crate) fn db_file(path: &Path) -> Result<PathBuf> {
 
 /// Make the catalog file `path` in this build's layout, with the rows of `from` copied into it when given
 /// ([`carry_rows`]). Returns its file and library folder counts (zero without `from`). The file is closed, with its
-/// changes in the main file.
-fn make_replacement(path: &Path, set: &SchemaSet<'_>, rules: PathRules, from: Option<&Path>) -> Result<(u64, u64)> {
+/// changes in the main file, and flushed to disk before it is renamed into place.
+fn make_replacement(
+    path: &Path,
+    set: &SchemaSet<'_>,
+    rules: PathRules,
+    from: Option<&Path>,
+    progress: &dyn PrepareProgress,
+) -> Result<(u64, u64)> {
     let mut conn = Connection::open(db_file(path)?)
         .map_err(|e| Error::step(format!("catalog {}: making its replacement", path.display()), e))?;
     // An empty file takes incremental auto-vacuum at once; a catalog made here is then compacted in place, never as a whole.
@@ -119,6 +158,7 @@ fn make_replacement(path: &Path, set: &SchemaSet<'_>, rules: PathRules, from: Op
     })?;
     let counts = match from {
         Some(old) => {
+            progress.phase(PreparePhase::Carry);
             carry_rows(&mut conn, old, set, rules)?;
             // The copy fills the indexes by row (in id order, not key order), and the keys' recompute moves every file's
             // index entries: the pages are part full (21 MiB of 214 on the owner's catalog). The start compacts the file
@@ -134,8 +174,15 @@ fn make_replacement(path: &Path, set: &SchemaSet<'_>, rules: PathRules, from: Op
         }
         None => (0, 0),
     };
+    progress.phase(PreparePhase::Checkpoint);
     checkpoint_truncate(&conn)?;
     conn.close().map_err(|(_, e)| e)?;
+    progress.phase(PreparePhase::Fsync);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| Error::step(format!("catalog {}: flushing its replacement", path.display()), e))?;
     Ok(counts)
 }
 
@@ -385,17 +432,18 @@ fn copy_folder_rows(tx: &rusqlite::Transaction<'_>, table: &str, old: &[String],
     Ok(())
 }
 
-/// The ids' high-water marks of the old catalog (`sqlite_sequence`, of the `AUTOINCREMENT` tables) are carried over: the
-/// copy's sequence is its largest copied id, so an id the old catalog had freed above that would be handed out again.
-/// The sequence is raised to the old one's, and never lowered; a table without a row there (none freed yet) is given
-/// the old one's. A file with no `sqlite_sequence` (none of its tables is AUTOINCREMENT) has nothing to carry.
+/// The ids' high-water marks of the old catalog (`sqlite_sequence`, of the `AUTOINCREMENT` tables: `scans`, `files`,
+/// `folders` and `roots`) are carried over: the copy's sequence is its largest copied id, so an id the old catalog had
+/// freed above that would be handed out again. The sequence is raised to the old one's, and never lowered; a table
+/// without a row there (none freed yet) is given the old one's. A file with no `sqlite_sequence` (none of its tables is
+/// AUTOINCREMENT) has nothing to carry.
 fn carry_sequences(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     let old_has_sequences: i64 =
         tx.query_row("SELECT count(*) FROM carried.sqlite_schema WHERE name = 'sqlite_sequence'", [], |r| r.get(0))?;
     if old_has_sequences == 0 {
         return Ok(());
     }
-    for table in ["files", "folders", "roots"] {
+    for table in ["scans", "files", "folders", "roots"] {
         tx.execute(
             "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?1)) \
              WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?1)",
@@ -590,6 +638,19 @@ mod tests {
         let check: String = new.query_row("PRAGMA foreign_key_check", [], |r| r.get(0)).unwrap_or_else(|_| "ok".into());
         assert_eq!(check, "ok", "no row breaks a foreign key");
         drop(new);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy aside that is already there (an earlier try of the same migration) is kept, and nothing is copied again.
+    #[test]
+    fn a_copy_already_taken_is_kept() {
+        let dir = run_folder("scratch_catalog", "backup-kept").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let conn = made(&path, true);
+        std::fs::write(backup_path(&path, 1), b"earlier copy").unwrap();
+        back_up(&conn, &path, 1, &crate::progress::NO_PROGRESS).unwrap();
+        assert_eq!(std::fs::read(backup_path(&path, 1)).unwrap(), b"earlier copy");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,14 +15,13 @@
 //! copied rows (`crate::rebuild::carry_rows`).
 
 use pg_dbfile::{Damage, Expected, Schema};
-use std::time::Duration;
 
 use pg_model::rules::PathRules;
 use rusqlite::{Connection, Transaction};
 
 use crate::convert::Source;
 use crate::error::{Error, Result};
-use crate::progress::{NO_PROGRESS, Phase, Progress};
+use crate::progress::{NO_PROGRESS, PreparePhase, PrepareProgress};
 use crate::transaction::write_transaction;
 
 /// `PRAGMA auto_vacuum`'s value for incremental vacuum (0 none, 1 full, 2 incremental).
@@ -88,7 +87,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[];
 /// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault
 /// points come through this same parameter, so the signature of [`bring_to`] changes once.
 pub(crate) struct Hooks<'a> {
-    pub(crate) progress: &'a dyn Progress,
+    pub(crate) progress: &'a dyn PrepareProgress,
 }
 
 impl Hooks<'static> {
@@ -100,7 +99,7 @@ impl Hooks<'static> {
 
 impl<'a> Hooks<'a> {
     /// Reports to `progress`.
-    pub(crate) fn reporting(progress: &'a dyn Progress) -> Self {
+    pub(crate) fn reporting(progress: &'a dyn PrepareProgress) -> Self {
         Hooks { progress }
     }
 }
@@ -113,24 +112,23 @@ pub(crate) const APPLICATION_ID: i64 = 0x5047_4354;
 /// (its id, the marks it was made with), so only the keys are compared.
 const SEEDS: &[(&str, &str)] = &[("meta", "key")];
 
-/// How long a statement waits for another connection's lock, in ms. It is the one source of the wait: [`apply_settings`]
-/// sets it on every connection it prepares, and the read-only open (`core.rs`, `read_only`) sets the same.
-pub(crate) const BUSY_TIMEOUT_MS: u64 = 5000;
-
 /// Every connection's settings, run by [`apply_settings`]. The busy timeout is not in this batch: [`apply_settings`]
-/// sets it first, so a statement that finds the catalog locked by another connection (the background job's writer, a
-/// scan) waits up to [`BUSY_TIMEOUT_MS`] for it, including the journal-mode switch, instead of failing at once with
-/// "database is locked".
+/// sets it first (`pg_dbfile::BUSY_TIMEOUT`), so a statement that finds the catalog locked by another connection (the
+/// background job's writer, a scan) waits up to that for it, including the journal-mode switch, instead of failing at
+/// once with "database is locked".
 /// `cache_size` (8 MiB) is the writers' and the thumbs' cache: the writes touch a batch's rows and their index pages, and
 /// keep no more. The grid reader raises its own (`Catalog::set_cache_kib`), since its reads touch most of the catalog.
+/// `synchronous = NORMAL`: a commit is not synced, so a power loss can drop the last commits. The changes that a rerun
+/// can't remake are the exception: their transactions are durable (`transaction::durable_transaction`, FULL for their
+/// commit), and everything else (derived data) is remade.
 /// `wal_autocheckpoint = 0`: a commit never runs a checkpoint, so no writer's commit pays for one. The thread that wrote
 /// the WAL runs a PASSIVE checkpoint at the end of its work (`Catalog::checkpoint_passive`).
 pub(crate) const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
      PRAGMA cache_size = -8192; PRAGMA temp_store = MEMORY; PRAGMA wal_autocheckpoint = 0;";
 
-/// Give `conn` the busy timeout ([`BUSY_TIMEOUT_MS`]), then run [`SETTINGS`] on it.
+/// Give `conn` the busy timeout (`pg_dbfile::BUSY_TIMEOUT`), then run [`SETTINGS`] on it.
 pub(crate) fn apply_settings(conn: &Connection) -> rusqlite::Result<()> {
-    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     conn.execute_batch(SETTINGS)
 }
 
@@ -212,7 +210,7 @@ pub(crate) fn bring_to(
             }
             let context = || format!("migration to schema version {}", version + 1);
             for (step_index, step) in migration.steps.iter().enumerate() {
-                hooks.progress.phase(Phase::Migrate {
+                hooks.progress.phase(PreparePhase::Migrate {
                     from: version,
                     to: version + 1,
                     step: step_index,
@@ -315,15 +313,16 @@ fn current_layout(conn: &Connection) -> rusqlite::Result<()> {
 /// The current schema, made once per process.
 static CURRENT: Expected = Expected::new(current_layout, SEEDS);
 
-/// How a file differs from this build's catalog ([`mismatch`]). Its text is its `Display`, the one wording of each condition.
+/// How a file differs from this build's catalog ([`mismatch`]). Its text is its `Display`: the one wording of each condition
+/// (the owner's application id is `pg_dbfile`'s).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Mismatch {
     /// Not a database at all.
     NotADatabase,
     /// Its layout differs from the expected one: the first difference (`pg_dbfile`'s).
     Layout(pg_dbfile::Difference),
-    /// Its `application_id` is another program's.
-    ApplicationId(i64),
+    /// Its application id is not this build's catalog's (another program's, or none).
+    Foreign(pg_dbfile::Found),
 }
 
 impl std::fmt::Display for Mismatch {
@@ -331,32 +330,22 @@ impl std::fmt::Display for Mismatch {
         match self {
             Mismatch::NotADatabase => f.write_str("not a catalog"),
             Mismatch::Layout(difference) => std::fmt::Display::fmt(difference, f),
-            Mismatch::ApplicationId(id) => write!(f, "application id {id}, not a catalog's"),
+            Mismatch::Foreign(found) => std::fmt::Display::fmt(found, f),
         }
     }
 }
 
-/// Why the file at `conn` is not this build's catalog at `version`, given `want` (its [`expected_for`] schema): `None` when
-/// it is. It reads only. A file that is not a database is not a catalog, and neither is one whose `application_id` is
-/// another's, once it has objects or a version (a new file has neither, and no id yet).
+/// Why the file at `conn` is not this build's catalog, given `want` (its [`expected_for`] schema): `None` when it is. It
+/// reads only. A file that is not a database is not a catalog, and neither is one whose application id is not the
+/// catalog's, once it has objects (`pg_dbfile::judge_conn`: a new file has none, and no id yet).
 pub(crate) fn mismatch(conn: &Connection, want: &Schema) -> Result<Option<Mismatch>> {
-    let found = match Schema::read(conn, SEEDS) {
-        Ok(found) => found,
-        Err(e) if Damage::of(&e) == Some(Damage::NotADatabase) => return Ok(Some(Mismatch::NotADatabase)),
+    Ok(match pg_dbfile::judge_conn(conn, SEEDS, want, APPLICATION_ID) {
+        Ok(pg_dbfile::Found::New | pg_dbfile::Found::Usable) => None,
+        Ok(pg_dbfile::Found::Differs(difference)) => Some(Mismatch::Layout(difference)),
+        Ok(found @ pg_dbfile::Found::Foreign { .. }) => Some(Mismatch::Foreign(found)),
+        Err(e) if Damage::of(&e) == Some(Damage::NotADatabase) => Some(Mismatch::NotADatabase),
         Err(e) => return Err(e.into()),
-    };
-    if let Some(difference) = found.difference(want) {
-        return Ok(Some(Mismatch::Layout(difference)));
-    }
-    // The id is set with the version, in the transaction that creates the catalog. So a file with objects, or with a
-    // version, but without the id was not made here. A file with neither is new, and has no id yet.
-    if !found.is_empty() || pg_dbfile::user_version(conn)? > 0 {
-        let id = pg_dbfile::application_id(conn)?;
-        if id != APPLICATION_ID {
-            return Ok(Some(Mismatch::ApplicationId(id)));
-        }
-    }
-    Ok(None)
+    })
 }
 
 /// What every connection of a catalog has besides its settings: the SQL functions the queries call (the name key is the
@@ -861,6 +850,6 @@ mod tests {
         assert!(stored.contains(&format!("WHERE key IS NULL) - {}))", kept_events!())), "kept_events!() context");
         // The pairing version's seed is the baseline's literal, which the registry's value must equal (checked at compile
         // time, beside `BASELINE_SCHEMA`): the stored text carries it.
-        assert!(stored.contains(&format!("'pairing_version', {})", pg_model::pdq::PAIRING_VERSION)));
+        assert!(stored.contains(&format!("'pairing_version', {})", pg_model::versions::PAIRING_VERSION)));
     }
 }

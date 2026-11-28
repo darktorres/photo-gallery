@@ -20,7 +20,8 @@
 //!
 //! - its **code**, the stored tag and the root of its words' ids (`msg-notice-<code>-title`, `msg-notice-<code>-body`). Codes are
 //!   permanent: a stored row of a code this build doesn't know reads as `Notice::Unknown`, which is never written back.
-//!   The codes come from one table, the `ids!` macro, which also gives the words' ids; `Notice::RETIRED` lists the codes
+//!   The codes come from one table, the `kinds!` macro, which also gives the words' ids and each kind's level, source,
+//!   lifecycle and folder; `Notice::RETIRED` lists the codes
 //!   of kinds that were removed (`scan-unreadable`, `mount-refused`, `root-refused`, replaced by the folder ledger), which no kind
 //!   may take again and whose rows read as `Unknown`.
 //! - its **level** (info, warning, error) and its **source**, the inbox's category (`msg-source-<code>`).
@@ -40,7 +41,7 @@
 //! a field added later is `#[serde(default)]`.
 //! `Notice::samples()` holds one notice of each kind. Each sample's stored form is pinned in `crates/model/src/notice/golden.jsonl`
 //! (the test checks that each writes its golden line and reads back as the sample, and names the kind that differs), and
-//! the code is checked against the serde tag. The `ids!` table stays the one source of the codes: the tag is pinned by
+//! the code is checked against the serde tag. The `kinds!` table stays the one source of the codes: the tag is pinned by
 //! `the_code_is_the_stored_kind` and the golden test, and a derive (strum) would be a third mechanism.
 //!
 //! Text a notice carries is tidied (`notice::tidy`): control characters become spaces, and past its cap (`ERROR_CAP`, 2 KiB,
@@ -50,15 +51,15 @@
 //!
 //! ### Adding a kind
 //!
-//! 1. A variant of `Notice`, with its code in the `ids!` table, and its arms in `level`, `source`, `lifecycle` and `root`
-//!    (exhaustive matches: it doesn't compile without them). A state names its resolver there.
+//! 1. A variant of `Notice`, with its row in the `kinds!` table: its code, its level, source, lifecycle and folder (the
+//!    table expands to exhaustive matches, so it doesn't compile without them). A state names its resolver there.
 //! 2. A sample in `Notice::samples()`, its line in `notice/golden.jsonl`, and an arm in the test `ordinal`. A state's row
-//!    in `notice/resolver_table.golden`.
+//!    in `notice/resolver_table.golden`, and the kind's row in `notice/kinds.golden`.
 //! 3. Its words: the `msg-notice-<code>-title` and `-body` entries in `crates/wording/locales/en/text.ftl`, and its values in
 //!    `crates/wording/src/notice.rs` (`args`). The parity test checks the file's entries against the samples' ids.
 //! 4. The call that posts it, from the crate that has the outcome, and the call that clears it, where its resolver is.
 //!
-//! A removed kind's code moves to the `retired:` list of `ids!`. A new action is a variant of `Action`, the window's
+//! A removed kind's code moves to the `retired:` list of `kinds!`. A new action is a variant of `Action`, the window's
 //! handler for it, and the kinds that offer it in `Notice::actions`.
 //!
 //! ### What clears a kept notice
@@ -486,6 +487,15 @@ impl InboxAction {
     }
 }
 
+/// The thumbnail pass's key (`FilePass::key`) as a literal, for the SQL and the statements that name it (`concat!`, or a
+/// `params!` entry): the one spelling of it, which a test checks against `FilePass::Thumbs`.
+#[macro_export]
+macro_rules! pass_thumbs {
+    () => {
+        "thumbs"
+    };
+}
+
 /// A pass whose failed files the failure ledger holds (the import's are its failed analyses): one inbox entry each,
 /// built when the inbox is read, never stored as a notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -506,9 +516,18 @@ impl FilePass {
     /// The pass's code, as the catalog stores it.
     pub fn key(self) -> &'static str {
         match self {
-            FilePass::Thumbs => "thumbs",
+            FilePass::Thumbs => pass_thumbs!(),
             FilePass::Borders => "borders",
             FilePass::Import => "import",
+        }
+    }
+
+    /// The inbox's category for the pass's files: the pass's own (its ledger's entry and its unreadable files alike).
+    pub fn source(self) -> Source {
+        match self {
+            FilePass::Thumbs => Source::Thumbs,
+            FilePass::Borders => Source::Borders,
+            FilePass::Import => Source::Import,
         }
     }
 }
@@ -653,8 +672,6 @@ pub enum Notice {
         saved: u64,
         /// How many were skipped.
         skipped: u64,
-        /// How many were of a format that can't be cut.
-        unsupported: u64,
         /// How many failed.
         failed: u64,
         /// The first failures, each with its file.
@@ -792,6 +809,13 @@ pub enum Notice {
         write: WriteKind,
         /// How many writes were dropped.
         count: u64,
+    },
+    /// A file whose copy may have started can't be made right: the copy's temp can't be copied from, and the original
+    /// holds neither the new content nor what it held before. The file may be part-written, its copy is lost, and the
+    /// write is dropped. Kept once each time it is posted (an event).
+    WriteCopyLost {
+        /// The file, as its path is shown.
+        file: String,
     },
 
     // The library's folders.
@@ -1244,11 +1268,56 @@ pub enum Action {
     OpenInbox,
 }
 
-/// The ids of each kind, from one table: its code (the stored tag), and its words' ids, `msg-notice-<code>-title` and
-/// `-body`. A test checks the code against the serde tag. The retired codes are the kinds a build stored before they
-/// were removed: never used again, and a row of one reads as [`Notice::Unknown`] (it has no variant to read into).
-macro_rules! ids {
-    ($($variant:ident => $code:literal),* $(,)?; retired: $($retired:literal),* $(,)?) => {
+/// A kind's lifecycle as its row gives it: a [`Lifecycle`] whose state has no code yet. The table adds the kind's code
+/// ([`Keeping::under`]), so a row names a state's folder, part and resolver, and the code is written once, in the row.
+enum Keeping<'a> {
+    /// Kept once each time it is posted ([`Lifecycle::Event`]).
+    Event,
+    /// A toast and a log record only ([`Lifecycle::Transient`]).
+    Transient,
+    /// A ledger's entry, built when the inbox is read ([`Lifecycle::Ledger`]).
+    Ledger(LedgerKind),
+    /// Kept under the kind's code, the folder and part given here, and cleared by the resolver ([`Lifecycle::State`]).
+    State(Option<&'a RulePath>, Option<Part>, Resolver),
+}
+
+impl<'a> Keeping<'a> {
+    /// The lifecycle of a kind with `code`.
+    fn under(self, code: &'static str) -> Lifecycle<'a> {
+        match self {
+            Keeping::Event => Lifecycle::Event,
+            Keeping::Transient => Lifecycle::Transient,
+            Keeping::Ledger(kind) => Lifecycle::Ledger(kind),
+            Keeping::State(root, part, resolver) => Lifecycle::State(Key { code, root, part }, resolver),
+        }
+    }
+}
+
+/// What the table gives one kind: the accessors of [`Notice`] each read one of its fields.
+struct Facts<'a> {
+    code: &'static str,
+    level: Level,
+    source: Source,
+    lifecycle: Lifecycle<'a>,
+    root: Option<&'a RulePath>,
+}
+
+/// The kinds, one row each: the code (the stored tag, and the words' ids are built from it), the fields its cells read,
+/// and its cells, each an expression over those fields: its level, source, lifecycle and folder. The table expands to
+/// one exhaustive match (`Notice::facts`) and the id matches, so a kind without a row doesn't compile. `retired:` lists
+/// the codes of the kinds a build stored before they were removed: never used again, and a row of one reads as
+/// [`Notice::Unknown`] (it has no variant to read into).
+macro_rules! kinds {
+    (
+        retired: $($retired:literal),* ;
+        $(
+            $variant:ident { $($field:ident),* } => $code:literal,
+            level: $level:expr,
+            source: $source:expr,
+            lifecycle: $lifecycle:expr,
+            root: $root:expr;
+        )*
+    ) => {
         impl Notice {
             /// The codes of the kinds removed: never a kind's code again.
             pub const RETIRED: &'static [&'static str] = &[$($retired),*];
@@ -1256,10 +1325,16 @@ macro_rules! ids {
             /// The codes of the kinds this build has (each kind's [`Notice::code`]).
             pub const CODES: &'static [&'static str] = &[$($code),*];
 
-            /// The kind's code: the stored tag, permanent.
-            pub fn code(&self) -> &'static str {
+            /// Every cell of the kind's row, by one exhaustive match. A row names only the fields its cells read.
+            fn facts(&self) -> Facts<'_> {
                 match self {
-                    $(Notice::$variant { .. } => $code,)*
+                    $(Notice::$variant { $($field,)* .. } => Facts {
+                        code: $code,
+                        level: $level,
+                        source: $source,
+                        lifecycle: $lifecycle.under($code),
+                        root: $root,
+                    },)*
                 }
             }
 
@@ -1280,82 +1355,357 @@ macro_rules! ids {
     };
 }
 
-ids! {
-    ScanFailed => "scan-failed",
-    ScanNote => "scan-note",
-    RoundFailed => "round-failed",
-    RoundPanicked => "round-panicked",
-    CacheFull => "cache-full",
-    Cropped => "cropped",
-    CropFailed => "crop-failed",
-    BordersCut => "borders-cut",
-    CutFailed => "cut-failed",
-    NothingToDo => "nothing-to-do",
-    CatalogRebuilt => "catalog-rebuilt",
-    CatalogNotClosed => "catalog-not-closed",
-    PrefsUnreadable => "prefs-unreadable",
-    PrefsNotSaved => "prefs-not-saved",
-    CacheTotalsFixed => "cache-totals-fixed",
-    CacheTouchesNotWritten => "cache-touches-not-written",
-    CacheNotStored => "cache-not-stored",
-    CacheNotSwept => "cache-not-swept",
-    CacheNotRead => "cache-not-read",
-    CacheWalNotMerged => "cache-wal-not-merged",
-    CacheStartedOver => "cache-started-over",
-    CacheDisabled => "cache-disabled",
-    ThumbnailForgetFailed => "thumbnail-forget-failed",
-    WriteFailed => "write-failed",
-    WriteStopped => "write-stopped",
-    WriteDropped => "write-dropped",
-    FolderAlreadyAdded => "folder-already-added",
-    FolderRefused => "folder-refused",
-    FolderNotAdded => "folder-not-added",
-    FolderNotRemoved => "folder-not-removed",
-    DiscardFailed => "discard-failed",
-    FolderRemovalUnfinished => "folder-removal-unfinished",
-    TempLeftBehind => "temp-left-behind",
-    RevealRefusedRoot => "reveal-refused-root",
-    RescanFailed => "rescan-failed",
-    LibraryUnavailable => "library-unavailable",
-    ChangesUnseen => "changes-unseen",
-    FoldersUnreadable => "folders-unreadable",
-    PickerFailed => "picker-failed",
-    ListingFailed => "listing-failed",
-    RowReadFailed => "row-read-failed",
-    ReloadFailed => "reload-failed",
-    FacetsFailed => "facets-failed",
-    TreeFailed => "tree-failed",
-    ViewsFailed => "views-failed",
-    SessionNotSaved => "session-not-saved",
-    SessionNotRead => "session-not-read",
-    EditFailed => "edit-failed",
-    ThumbsFailed => "thumbs-failed",
-    BordersFailed => "borders-failed",
-    ImportFailed => "import-failed",
-    ScanFoldersFailed => "scan-folders-failed",
-    UnreadableFiles => "unreadable-files",
-    LedgerNotWritten => "ledger-not-written",
-    NoticesLost => "notices-lost",
-    FileNoLongerInLibrary => "file-no-longer-in-library",
-    UpdateAvailable => "update-available",
-    InboxWriteFailed => "inbox-write-failed",
-    YandexSaveUnfinished => "yandex-save-unfinished",
-    YandexResultsDropped => "yandex-results-dropped",
-    CopyTruncated => "copy-truncated",
-    Copied => "copied",
-    ToastFollowerFailed => "toast-follower-failed",
-    Unknown => "unknown";
-    // The scans' per-folder facts, now the catalog's folder ledger (`scan-folders-failed`).
-    retired: "scan-unreadable", "mount-refused", "root-refused",
+kinds! {
+    // The scans' per-folder facts are the catalog's folder ledger (`scan-folders-failed`): their codes are retired.
+    retired: "scan-unreadable", "mount-refused", "root-refused";
+    // A failed walk is a condition of its folder, as the scan notes are: a complete walk of the library folder replaces
+    // it. What follows a walk is an event.
+    ScanFailed { root, walk } => "scan-failed",
+    level: Level::Error,
+    source: Source::Scan,
+    lifecycle: if *walk { Keeping::State(Some(root), None, Resolver::RootWalk) } else { Keeping::Event },
+    root: Some(root);
+    ScanNote { root, note } => "scan-note",
+    level: if note.is_warning() { Level::Warning } else { Level::Info },
+    source: Source::Scan,
+    lifecycle: match note.lifecycle() {
+        NoteLifecycle::Condition => Keeping::State(Some(root), Some(Part::Code(note.key())), Resolver::RootWalk),
+        NoteLifecycle::Event => Keeping::Event,
+    },
+    root: Some(root);
+    // A lane's failed or panicked round is a state of the job, cleared by its next round that runs to its end.
+    RoundFailed {} => "round-failed",
+    level: Level::Error,
+    source: Source::Library,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Round)),
+    root: None;
+    RoundPanicked {} => "round-panicked",
+    level: Level::Error,
+    source: Source::Library,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Round)),
+    root: None;
+    CacheFull {} => "cache-full",
+    level: Level::Warning,
+    source: Source::Thumbs,
+    lifecycle: Keeping::State(None, None, Resolver::CompletePass(FilePass::Thumbs)),
+    root: None;
+    Cropped { failed } => "cropped",
+    level: if *failed == 0 { Level::Info } else { Level::Warning },
+    source: Source::Crop,
+    lifecycle: Keeping::Event,
+    root: None;
+    CropFailed {} => "crop-failed",
+    level: Level::Error,
+    source: Source::Crop,
+    lifecycle: Keeping::Event,
+    root: None;
+    BordersCut { failed } => "borders-cut",
+    level: if *failed == 0 { Level::Info } else { Level::Warning },
+    source: Source::Crop,
+    lifecycle: Keeping::Event,
+    root: None;
+    CutFailed {} => "cut-failed",
+    level: Level::Error,
+    source: Source::Crop,
+    lifecycle: Keeping::Event,
+    root: None;
+    NothingToDo { what } => "nothing-to-do",
+    level: Level::Info,
+    source: match what {
+        NothingKind::BorderMarkNoBorders => Source::Borders,
+        NothingKind::CropNoBorders | NothingKind::CropLibraryNotRunning => Source::Crop,
+    },
+    lifecycle: Keeping::Transient,
+    root: None;
+    CatalogRebuilt {} => "catalog-rebuilt",
+    level: Level::Warning,
+    source: Source::Catalog,
+    lifecycle: Keeping::Event,
+    root: None;
+    CatalogNotClosed {} => "catalog-not-closed",
+    level: Level::Warning,
+    source: Source::Catalog,
+    lifecycle: Keeping::Event,
+    root: None;
+    PrefsUnreadable {} => "prefs-unreadable",
+    level: Level::Warning,
+    source: Source::Prefs,
+    lifecycle: Keeping::Event,
+    root: None;
+    PrefsNotSaved {} => "prefs-not-saved",
+    level: Level::Warning,
+    source: Source::Prefs,
+    lifecycle: Keeping::State(None, None, Resolver::NextSave),
+    root: None;
+    CacheTotalsFixed {} => "cache-totals-fixed",
+    level: Level::Info,
+    source: Source::Cache,
+    lifecycle: Keeping::Event,
+    root: None;
+    CacheTouchesNotWritten {} => "cache-touches-not-written",
+    level: Level::Warning,
+    source: Source::Cache,
+    lifecycle: Keeping::State(None, None, Resolver::TouchesRecovered),
+    root: None;
+    CacheNotStored {} => "cache-not-stored",
+    level: Level::Warning,
+    source: Source::Cache,
+    lifecycle: Keeping::State(None, None, Resolver::StoreRecovered),
+    root: None;
+    CacheNotSwept {} => "cache-not-swept",
+    level: Level::Warning,
+    source: Source::Cache,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Sweep)),
+    root: None;
+    CacheNotRead {} => "cache-not-read",
+    level: Level::Warning,
+    source: Source::Cache,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::CacheRead)),
+    root: None;
+    CacheWalNotMerged {} => "cache-wal-not-merged",
+    level: Level::Warning,
+    source: Source::Cache,
+    lifecycle: Keeping::Event,
+    root: None;
+    CacheStartedOver {} => "cache-started-over",
+    level: Level::Warning,
+    source: Source::Cache,
+    lifecycle: Keeping::Event,
+    root: None;
+    CacheDisabled {} => "cache-disabled",
+    level: Level::Warning,
+    source: Source::Cache,
+    lifecycle: Keeping::Event,
+    root: None;
+    ThumbnailForgetFailed {} => "thumbnail-forget-failed",
+    level: Level::Warning,
+    source: Source::Thumbs,
+    lifecycle: Keeping::Event,
+    root: None;
+    WriteFailed {} => "write-failed",
+    level: Level::Error,
+    source: Source::Writeback,
+    lifecycle: Keeping::State(None, None, Resolver::StatusPoll),
+    root: None;
+    WriteStopped {} => "write-stopped",
+    level: Level::Error,
+    source: Source::Writeback,
+    lifecycle: Keeping::State(None, None, Resolver::StatusPoll),
+    root: None;
+    WriteDropped {} => "write-dropped",
+    level: Level::Error,
+    source: Source::Writeback,
+    lifecycle: Keeping::Event,
+    root: None;
+    WriteCopyLost {} => "write-copy-lost",
+    level: Level::Error,
+    source: Source::Writeback,
+    lifecycle: Keeping::Event,
+    root: None;
+    // The folder rows name no root: a folder being added, or one removed, is not yet or no longer one of the library's.
+    FolderAlreadyAdded {} => "folder-already-added",
+    level: Level::Info,
+    source: Source::Folders,
+    lifecycle: Keeping::Transient,
+    root: None;
+    FolderRefused {} => "folder-refused",
+    level: Level::Error,
+    source: Source::Folders,
+    lifecycle: Keeping::Event,
+    root: None;
+    FolderNotAdded {} => "folder-not-added",
+    level: Level::Error,
+    source: Source::Folders,
+    lifecycle: Keeping::Event,
+    root: None;
+    FolderNotRemoved {} => "folder-not-removed",
+    level: Level::Error,
+    source: Source::Folders,
+    lifecycle: Keeping::Event,
+    root: None;
+    DiscardFailed {} => "discard-failed",
+    level: Level::Error,
+    source: Source::Folders,
+    lifecycle: Keeping::Event,
+    root: None;
+    FolderRemovalUnfinished {} => "folder-removal-unfinished",
+    level: Level::Error,
+    source: Source::Folders,
+    lifecycle: Keeping::Event,
+    root: None;
+    TempLeftBehind {} => "temp-left-behind",
+    level: Level::Warning,
+    source: Source::Writeback,
+    lifecycle: Keeping::Event,
+    root: None;
+    RevealRefusedRoot {} => "reveal-refused-root",
+    level: Level::Warning,
+    source: Source::Folders,
+    lifecycle: Keeping::Transient,
+    root: None;
+    RescanFailed {} => "rescan-failed",
+    level: Level::Error,
+    source: Source::Library,
+    lifecycle: Keeping::Event,
+    root: None;
+    LibraryUnavailable {} => "library-unavailable",
+    level: Level::Error,
+    source: Source::Library,
+    lifecycle: Keeping::Event,
+    root: None;
+    ChangesUnseen {} => "changes-unseen",
+    level: Level::Error,
+    source: Source::Library,
+    lifecycle: Keeping::Event,
+    root: None;
+    FoldersUnreadable {} => "folders-unreadable",
+    level: Level::Error,
+    source: Source::Folders,
+    lifecycle: Keeping::Event,
+    root: None;
+    PickerFailed {} => "picker-failed",
+    level: Level::Error,
+    source: Source::Folders,
+    lifecycle: Keeping::Event,
+    root: None;
+    ListingFailed {} => "listing-failed",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Listing)),
+    root: None;
+    RowReadFailed {} => "row-read-failed",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::RowRead)),
+    root: None;
+    ReloadFailed {} => "reload-failed",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Reload)),
+    root: None;
+    FacetsFailed {} => "facets-failed",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Facets)),
+    root: None;
+    TreeFailed {} => "tree-failed",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Tree)),
+    root: None;
+    ViewsFailed { op } => "views-failed",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, Some(Part::Code(op.key())), Resolver::NextSuccess(Op::Views(*op))),
+    root: None;
+    // Either session row is resolved by the next session save that succeeds: it replaces the row that was read or
+    // not read.
+    SessionNotSaved {} => "session-not-saved",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Session)),
+    root: None;
+    SessionNotRead {} => "session-not-read",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Session)),
+    root: None;
+    EditFailed { op } => "edit-failed",
+    level: Level::Error,
+    source: Source::Edit,
+    lifecycle: Keeping::State(None, Some(Part::Code(op.key())), Resolver::NextSuccess(Op::Edit(*op))),
+    root: None;
+    ThumbsFailed {} => "thumbs-failed",
+    level: Level::Warning,
+    source: FilePass::Thumbs.source(),
+    lifecycle: Keeping::Ledger(LedgerKind::File(FilePass::Thumbs)),
+    root: None;
+    BordersFailed {} => "borders-failed",
+    level: Level::Warning,
+    source: FilePass::Borders.source(),
+    lifecycle: Keeping::Ledger(LedgerKind::File(FilePass::Borders)),
+    root: None;
+    ImportFailed {} => "import-failed",
+    level: Level::Warning,
+    source: FilePass::Import.source(),
+    lifecycle: Keeping::Ledger(LedgerKind::File(FilePass::Import)),
+    root: None;
+    // The folder ledger's entry is about every library folder, so it has no one root.
+    ScanFoldersFailed {} => "scan-folders-failed",
+    level: Level::Warning,
+    source: Source::Scan,
+    lifecycle: Keeping::Ledger(LedgerKind::ScanFolders),
+    root: None;
+    UnreadableFiles { pass } => "unreadable-files",
+    level: Level::Warning,
+    source: pass.source(),
+    lifecycle: Keeping::State(None, Some(Part::Code(pass.key())), Resolver::CompletePass(*pass)),
+    root: None;
+    LedgerNotWritten {} => "ledger-not-written",
+    level: Level::Warning,
+    source: Source::Thumbs,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::LedgerWrite(FilePass::Thumbs))),
+    root: None;
+    NoticesLost {} => "notices-lost",
+    level: Level::Warning,
+    source: Source::App,
+    lifecycle: Keeping::Event,
+    root: None;
+    FileNoLongerInLibrary {} => "file-no-longer-in-library",
+    level: Level::Info,
+    source: Source::App,
+    lifecycle: Keeping::Transient,
+    root: None;
+    UpdateAvailable {} => "update-available",
+    level: Level::Info,
+    source: Source::Update,
+    lifecycle: Keeping::Event,
+    root: None;
+    InboxWriteFailed {} => "inbox-write-failed",
+    level: Level::Error,
+    source: Source::Catalog,
+    lifecycle: Keeping::Transient,
+    root: None;
+    YandexSaveUnfinished {} => "yandex-save-unfinished",
+    level: Level::Warning,
+    source: Source::App,
+    lifecycle: Keeping::Event,
+    root: None;
+    YandexResultsDropped {} => "yandex-results-dropped",
+    level: Level::Warning,
+    source: Source::App,
+    lifecycle: Keeping::Event,
+    root: None;
+    CopyTruncated {} => "copy-truncated",
+    level: Level::Info,
+    source: Source::App,
+    lifecycle: Keeping::Transient,
+    root: None;
+    Copied {} => "copied",
+    level: Level::Info,
+    source: Source::App,
+    lifecycle: Keeping::Transient,
+    root: None;
+    ToastFollowerFailed {} => "toast-follower-failed",
+    level: Level::Error,
+    source: Source::App,
+    lifecycle: Keeping::Event,
+    root: None;
+    Unknown {} => "unknown",
+    level: Level::Warning,
+    source: Source::App,
+    lifecycle: Keeping::Transient,
+    root: None;
 }
 
 /// The most bytes of an error's text a notice keeps (its words add the rest).
 pub const ERROR_CAP: usize = 2048;
 
-/// An error's text as a notice keeps it: its causes after it (`{:#}`), on one line, capped at [`ERROR_CAP`]. Every notice
-/// that carries an error's text uses this, so the rule is one.
-pub fn error_text(error: &impl core::fmt::Display) -> String {
-    tidy(&format!("{error:#}"), ERROR_CAP)
+/// An error's text as a notice keeps it: the error and its causes after it (`error::chain`, which `{:#}` does not give for
+/// an error that is not an `anyhow` one), on one line, capped at [`ERROR_CAP`]. Every notice that carries an error's text
+/// uses this, so the rule is one. A text a caller has already worded goes through [`tidy`] with its own prefix.
+pub fn error_text(error: &(dyn core::error::Error + 'static)) -> String {
+    tidy(&crate::error::chain(error), ERROR_CAP)
 }
 
 /// The mark a cut text ends in.
@@ -1398,245 +1748,17 @@ impl Notice {
     /// the rest went through, or the app goes on in a reduced way (no thumbnail cache, a thumbnail not kept, a list left
     /// for the next pass). Info: nothing went wrong, but the user may want to know.
     pub fn level(&self) -> Level {
-        match self {
-            Notice::ScanNote { note, .. } => {
-                if note.is_warning() {
-                    Level::Warning
-                } else {
-                    Level::Info
-                }
-            }
-            Notice::Cropped { failed, .. } | Notice::BordersCut { failed, .. } => {
-                if *failed == 0 {
-                    Level::Info
-                } else {
-                    Level::Warning
-                }
-            }
-            Notice::CacheTotalsFixed { .. }
-            | Notice::FolderAlreadyAdded { .. }
-            | Notice::FileNoLongerInLibrary
-            | Notice::UpdateAvailable { .. }
-            | Notice::NothingToDo { .. }
-            | Notice::CopyTruncated { .. }
-            | Notice::Copied => Level::Info,
-            Notice::CacheFull { .. }
-            | Notice::CacheDisabled { .. }
-            | Notice::ThumbnailForgetFailed { .. }
-            | Notice::TempLeftBehind { .. }
-            | Notice::RevealRefusedRoot { .. }
-            | Notice::YandexSaveUnfinished { .. }
-            | Notice::YandexResultsDropped { .. }
-            | Notice::CatalogRebuilt { .. }
-            | Notice::CatalogNotClosed { .. }
-            | Notice::PrefsUnreadable { .. }
-            | Notice::PrefsNotSaved { .. }
-            | Notice::CacheTouchesNotWritten { .. }
-            | Notice::CacheNotStored { .. }
-            | Notice::CacheNotSwept { .. }
-            | Notice::CacheNotRead { .. }
-            | Notice::CacheWalNotMerged { .. }
-            | Notice::CacheStartedOver { .. }
-            | Notice::ThumbsFailed { .. }
-            | Notice::BordersFailed { .. }
-            | Notice::ImportFailed { .. }
-            | Notice::ScanFoldersFailed { .. }
-            | Notice::UnreadableFiles { .. }
-            | Notice::LedgerNotWritten { .. }
-            | Notice::NoticesLost { .. }
-            | Notice::Unknown { .. } => Level::Warning,
-            Notice::ScanFailed { .. }
-            | Notice::RoundFailed { .. }
-            | Notice::RoundPanicked { .. }
-            | Notice::CropFailed { .. }
-            | Notice::CutFailed { .. }
-            | Notice::WriteFailed { .. }
-            | Notice::WriteStopped
-            | Notice::WriteDropped { .. }
-            | Notice::FolderNotAdded { .. }
-            | Notice::FolderRefused { .. }
-            | Notice::FolderNotRemoved { .. }
-            | Notice::FolderRemovalUnfinished { .. }
-            | Notice::PickerFailed { .. }
-            | Notice::FoldersUnreadable { .. }
-            | Notice::RescanFailed { .. }
-            | Notice::LibraryUnavailable { .. }
-            | Notice::ChangesUnseen { .. }
-            | Notice::ListingFailed { .. }
-            | Notice::RowReadFailed { .. }
-            | Notice::ReloadFailed { .. }
-            | Notice::FacetsFailed { .. }
-            | Notice::TreeFailed { .. }
-            | Notice::ViewsFailed { .. }
-            | Notice::SessionNotSaved { .. }
-            | Notice::SessionNotRead { .. }
-            | Notice::EditFailed { .. }
-            | Notice::InboxWriteFailed { .. }
-            | Notice::DiscardFailed { .. }
-            | Notice::ToastFollowerFailed => Level::Error,
-        }
+        self.facts().level
     }
 
     /// Its category in the inbox.
     pub fn source(&self) -> Source {
-        match self {
-            Notice::ScanFailed { .. } | Notice::ScanNote { .. } | Notice::ScanFoldersFailed { .. } => Source::Scan,
-            Notice::RoundFailed { .. }
-            | Notice::RoundPanicked { .. }
-            | Notice::RescanFailed { .. }
-            | Notice::LibraryUnavailable { .. }
-            | Notice::ChangesUnseen { .. } => Source::Library,
-            Notice::CacheFull { .. } | Notice::ThumbsFailed { .. } | Notice::ThumbnailForgetFailed { .. } => {
-                Source::Thumbs
-            }
-            Notice::NothingToDo { what: NothingKind::BorderMarkNoBorders } => Source::Borders,
-            Notice::NothingToDo { .. }
-            | Notice::Cropped { .. }
-            | Notice::CropFailed { .. }
-            | Notice::BordersCut { .. }
-            | Notice::CutFailed { .. } => Source::Crop,
-            Notice::CatalogRebuilt { .. }
-            | Notice::CatalogNotClosed { .. }
-            | Notice::ListingFailed { .. }
-            | Notice::RowReadFailed { .. }
-            | Notice::ReloadFailed { .. }
-            | Notice::FacetsFailed { .. }
-            | Notice::TreeFailed { .. }
-            | Notice::ViewsFailed { .. }
-            | Notice::SessionNotSaved { .. }
-            | Notice::SessionNotRead { .. }
-            | Notice::InboxWriteFailed { .. } => Source::Catalog,
-            Notice::PrefsUnreadable { .. } | Notice::PrefsNotSaved { .. } => Source::Prefs,
-            Notice::CacheTotalsFixed { .. }
-            | Notice::CacheTouchesNotWritten { .. }
-            | Notice::CacheNotStored { .. }
-            | Notice::CacheNotSwept { .. }
-            | Notice::CacheNotRead { .. }
-            | Notice::CacheWalNotMerged { .. }
-            | Notice::CacheStartedOver { .. }
-            | Notice::CacheDisabled { .. } => Source::Cache,
-            Notice::WriteFailed { .. } | Notice::WriteStopped | Notice::WriteDropped { .. } => Source::Writeback,
-            Notice::FolderAlreadyAdded { .. }
-            | Notice::FolderRefused { .. }
-            | Notice::FolderNotAdded { .. }
-            | Notice::FolderNotRemoved { .. }
-            | Notice::FolderRemovalUnfinished { .. }
-            | Notice::FoldersUnreadable { .. }
-            | Notice::PickerFailed { .. }
-            | Notice::RevealRefusedRoot { .. }
-            | Notice::DiscardFailed { .. } => Source::Folders,
-            Notice::TempLeftBehind { .. } => Source::Writeback,
-            Notice::EditFailed { .. } => Source::Edit,
-            Notice::BordersFailed { .. } => Source::Borders,
-            Notice::ImportFailed { .. } => Source::Import,
-            Notice::LedgerNotWritten { .. } => Source::Thumbs,
-            Notice::UnreadableFiles { pass, .. } => match pass {
-                FilePass::Thumbs => Source::Thumbs,
-                FilePass::Borders => Source::Borders,
-                FilePass::Import => Source::Import,
-            },
-            Notice::UpdateAvailable { .. } => Source::Update,
-            Notice::YandexSaveUnfinished { .. }
-            | Notice::YandexResultsDropped { .. }
-            | Notice::CopyTruncated { .. }
-            | Notice::Copied
-            | Notice::ToastFollowerFailed
-            | Notice::NoticesLost { .. }
-            | Notice::FileNoLongerInLibrary
-            | Notice::Unknown { .. } => Source::App,
-        }
+        self.facts().source
     }
 
     /// How the inbox keeps it.
     pub fn lifecycle(&self) -> Lifecycle<'_> {
-        match self {
-            Notice::ScanNote { root, note, .. } => match note.lifecycle() {
-                NoteLifecycle::Condition => self.key(Some(root), Some(Part::Code(note.key())), Resolver::RootWalk),
-                NoteLifecycle::Event => Lifecycle::Event,
-            },
-            Notice::ViewsFailed { op, .. } => {
-                self.key(None, Some(Part::Code(op.key())), Resolver::NextSuccess(Op::Views(*op)))
-            }
-            Notice::EditFailed { op, .. } => {
-                self.key(None, Some(Part::Code(op.key())), Resolver::NextSuccess(Op::Edit(*op)))
-            }
-            Notice::UnreadableFiles { pass, .. } => {
-                self.key(None, Some(Part::Code(pass.key())), Resolver::CompletePass(*pass))
-            }
-            Notice::LedgerNotWritten { .. } => {
-                self.key(None, None, Resolver::NextSuccess(Op::LedgerWrite(FilePass::Thumbs)))
-            }
-            // A failed walk is a condition of its folder, as the scan notes are: a complete walk of the library folder
-            // replaces it. What follows a walk is an event.
-            Notice::ScanFailed { root, walk: true, .. } => self.key(Some(root), None, Resolver::RootWalk),
-            Notice::ScanFailed { walk: false, .. } => Lifecycle::Event,
-            // A lane's failed or panicked round is a state of the job, cleared by its next round that runs to its end.
-            Notice::RoundFailed { .. } | Notice::RoundPanicked { .. } => {
-                self.key(None, None, Resolver::NextSuccess(Op::Round))
-            }
-            Notice::CacheFull { .. } => self.key(None, None, Resolver::CompletePass(FilePass::Thumbs)),
-            Notice::PrefsNotSaved { .. } => self.key(None, None, Resolver::NextSave),
-            Notice::CacheTouchesNotWritten { .. } => self.key(None, None, Resolver::TouchesRecovered),
-            Notice::CacheNotStored { .. } => self.key(None, None, Resolver::StoreRecovered),
-            Notice::CacheNotSwept { .. } => self.key(None, None, Resolver::NextSuccess(Op::Sweep)),
-            Notice::CacheNotRead { .. } => self.key(None, None, Resolver::NextSuccess(Op::CacheRead)),
-            Notice::WriteFailed { .. } | Notice::WriteStopped => self.key(None, None, Resolver::StatusPoll),
-            Notice::ListingFailed { .. } => self.key(None, None, Resolver::NextSuccess(Op::Listing)),
-            Notice::RowReadFailed { .. } => self.key(None, None, Resolver::NextSuccess(Op::RowRead)),
-            Notice::ReloadFailed { .. } => self.key(None, None, Resolver::NextSuccess(Op::Reload)),
-            Notice::FacetsFailed { .. } => self.key(None, None, Resolver::NextSuccess(Op::Facets)),
-            Notice::TreeFailed { .. } => self.key(None, None, Resolver::NextSuccess(Op::Tree)),
-            // Either is resolved by the next session save that succeeds: it replaces the row that was read or not read.
-            Notice::SessionNotSaved { .. } | Notice::SessionNotRead { .. } => {
-                self.key(None, None, Resolver::NextSuccess(Op::Session))
-            }
-            Notice::ThumbsFailed { .. } => Lifecycle::Ledger(LedgerKind::File(FilePass::Thumbs)),
-            Notice::BordersFailed { .. } => Lifecycle::Ledger(LedgerKind::File(FilePass::Borders)),
-            Notice::ImportFailed { .. } => Lifecycle::Ledger(LedgerKind::File(FilePass::Import)),
-            Notice::ScanFoldersFailed { .. } => Lifecycle::Ledger(LedgerKind::ScanFolders),
-            Notice::FolderAlreadyAdded { .. }
-            | Notice::FileNoLongerInLibrary
-            | Notice::Unknown { .. }
-            | Notice::NothingToDo { .. }
-            | Notice::RevealRefusedRoot { .. }
-            | Notice::CopyTruncated { .. }
-            | Notice::Copied
-            | Notice::InboxWriteFailed { .. } => Lifecycle::Transient,
-            Notice::WriteDropped { .. }
-            | Notice::Cropped { .. }
-            | Notice::CropFailed { .. }
-            | Notice::BordersCut { .. }
-            | Notice::CutFailed { .. }
-            | Notice::CatalogRebuilt { .. }
-            | Notice::CatalogNotClosed { .. }
-            | Notice::PrefsUnreadable { .. }
-            | Notice::CacheTotalsFixed { .. }
-            | Notice::CacheWalNotMerged { .. }
-            | Notice::CacheStartedOver { .. }
-            | Notice::CacheDisabled { .. }
-            | Notice::FolderRefused { .. }
-            | Notice::FolderNotAdded { .. }
-            | Notice::FolderNotRemoved { .. }
-            | Notice::RescanFailed { .. }
-            | Notice::LibraryUnavailable { .. }
-            | Notice::ChangesUnseen { .. }
-            | Notice::FoldersUnreadable { .. }
-            | Notice::PickerFailed { .. }
-            | Notice::NoticesLost { .. }
-            | Notice::FolderRemovalUnfinished { .. }
-            | Notice::TempLeftBehind { .. }
-            | Notice::ThumbnailForgetFailed { .. }
-            | Notice::YandexSaveUnfinished { .. }
-            | Notice::YandexResultsDropped { .. }
-            | Notice::DiscardFailed { .. }
-            | Notice::ToastFollowerFailed
-            | Notice::UpdateAvailable { .. } => Lifecycle::Event,
-        }
-    }
-
-    /// A kept notice of this kind, under `root` and `part`, cleared by `resolver`.
-    fn key<'a>(&self, root: Option<&'a RulePath>, part: Option<Part>, resolver: Resolver) -> Lifecycle<'a> {
-        Lifecycle::State(Key { code: self.code(), root, part }, resolver)
+        self.facts().lifecycle
     }
 
     /// What clears it, for a kept notice: its resolver, then [`Resolver::RootRemoval`] when it is about a library
@@ -1695,73 +1817,12 @@ impl Notice {
     /// The library folder it is about, if any: the inbox ties it to the folder of the library that holds it, so it goes
     /// when that folder is removed, and a notice about a folder no longer in the library is not kept.
     pub fn root(&self) -> Option<&RulePath> {
-        match self {
-            Notice::ScanFailed { root, .. } | Notice::ScanNote { root, .. } => Some(root),
-            Notice::RoundFailed { .. }
-            | Notice::RoundPanicked { .. }
-            | Notice::CacheFull { .. }
-            | Notice::Cropped { .. }
-            | Notice::CropFailed { .. }
-            | Notice::BordersCut { .. }
-            | Notice::CutFailed { .. }
-            | Notice::CatalogRebuilt { .. }
-            | Notice::CatalogNotClosed { .. }
-            | Notice::PrefsUnreadable { .. }
-            | Notice::PrefsNotSaved { .. }
-            | Notice::CacheTotalsFixed { .. }
-            | Notice::CacheTouchesNotWritten { .. }
-            | Notice::CacheNotStored { .. }
-            | Notice::CacheNotSwept { .. }
-            | Notice::CacheNotRead { .. }
-            | Notice::CacheWalNotMerged { .. }
-            | Notice::CacheStartedOver { .. }
-            | Notice::CacheDisabled { .. }
-            | Notice::WriteFailed { .. }
-            | Notice::WriteStopped
-            | Notice::WriteDropped { .. }
-            // Not yet in the library (an added folder), or no longer (a removed one): not one of its folders.
-            | Notice::FolderRemovalUnfinished { .. }
-            | Notice::FolderAlreadyAdded { .. }
-            | Notice::FolderRefused { .. }
-            | Notice::FolderNotAdded { .. }
-            | Notice::FolderNotRemoved { .. }
-            | Notice::RescanFailed { .. }
-            | Notice::LibraryUnavailable { .. }
-            | Notice::ChangesUnseen { .. }
-            | Notice::FoldersUnreadable { .. }
-            | Notice::PickerFailed { .. }
-            | Notice::ListingFailed { .. }
-            | Notice::RowReadFailed { .. }
-            | Notice::ReloadFailed { .. }
-            | Notice::FacetsFailed { .. }
-            | Notice::TreeFailed { .. }
-            | Notice::ViewsFailed { .. }
-            | Notice::SessionNotSaved { .. }
-            | Notice::SessionNotRead { .. }
-            | Notice::EditFailed { .. }
-            | Notice::ThumbsFailed { .. }
-            | Notice::BordersFailed { .. }
-            | Notice::ImportFailed { .. }
-            // The folder ledger's entry is about every library folder.
-            | Notice::ScanFoldersFailed { .. }
-            | Notice::UnreadableFiles { .. }
-            | Notice::LedgerNotWritten { .. }
-            | Notice::NoticesLost { .. }
-            | Notice::FileNoLongerInLibrary
-            | Notice::UpdateAvailable { .. }
-            | Notice::NothingToDo { .. }
-            | Notice::TempLeftBehind { .. }
-            | Notice::RevealRefusedRoot { .. }
-            | Notice::ThumbnailForgetFailed { .. }
-            | Notice::InboxWriteFailed { .. }
-            | Notice::YandexSaveUnfinished { .. }
-            | Notice::YandexResultsDropped { .. }
-            | Notice::CopyTruncated { .. }
-            | Notice::Copied
-            | Notice::DiscardFailed { .. }
-            | Notice::ToastFollowerFailed
-            | Notice::Unknown { .. } => None,
-        }
+        self.facts().root
+    }
+
+    /// The kind's code: the stored tag, permanent (the table's `=>` code).
+    pub fn code(&self) -> &'static str {
+        self.facts().code
     }
 
     /// What the user can do from it, besides dismissing it. A ledger entry's rows also have [`Action::Reveal`] (a
@@ -1867,7 +1928,6 @@ impl Notice {
             Notice::BordersCut {
                 saved: 4,
                 skipped: 1,
-                unsupported: 1,
                 failed: 1,
                 failures: vec![FileFailure {
                     path: sample_path(&["Photos", "c.png"]),
@@ -1895,6 +1955,7 @@ impl Notice {
             Notice::ToastFollowerFailed,
             Notice::DiscardFailed { error: error() },
             Notice::Copied,
+            Notice::WriteCopyLost { file: r"D:\Photos\a.jpg".into() },
         ]
     }
 }
@@ -2000,10 +2061,16 @@ mod tests {
             Notice::ToastFollowerFailed => 61,
             Notice::DiscardFailed { .. } => 62,
             Notice::Copied => 63,
+            Notice::WriteCopyLost { .. } => 64,
         }
     }
 
-    const KINDS: usize = 64;
+    const KINDS: usize = 65;
+
+    #[test]
+    fn the_thumbs_pass_literal_is_its_key() {
+        assert_eq!(FilePass::Thumbs.key(), pass_thumbs!());
+    }
 
     #[test]
     fn the_samples_hold_every_kind_once_in_order() {
@@ -2323,6 +2390,87 @@ mod tests {
         let golden = include_str!("notice/resolver_table.golden").replace("\r\n", "\n");
         let table = Notice::resolver_markdown();
         assert_eq!(golden, table, "notice/resolver_table.golden is not the generated table");
+    }
+
+    /// Each kind's row of the table, for each sample: its level, source, lifecycle, the part its state is keyed by, what
+    /// clears the state, and whether it is about a library folder. `notice/kinds.golden` holds it.
+    fn kinds_markdown() -> String {
+        let mut text = String::from("| Kind | Level | Source | Lifecycle | Part | Cleared by | Folder |\n");
+        text.push_str("|---|---|---|---|---|---|---|\n");
+        for notice in Notice::samples() {
+            let (lifecycle, part) = match notice.lifecycle() {
+                Lifecycle::Event => ("event".to_string(), None),
+                Lifecycle::Transient => ("transient".to_string(), None),
+                Lifecycle::Ledger(kind) => (format!("ledger({})", kind.key()), None),
+                Lifecycle::State(key, _) => ("state".to_string(), key.part.map(|Part::Code(code)| code)),
+            };
+            let part = part.map_or_else(|| "—".to_string(), |part| format!("`{part}`"));
+            let cleared: Vec<String> = notice.resolvers().iter().map(|r| format!("`{}`", r.token())).collect();
+            let cleared = if cleared.is_empty() { "—".to_string() } else { cleared.join(", ") };
+            let level = match notice.level() {
+                Level::Info => "info",
+                Level::Warning => "warning",
+                Level::Error => "error",
+            };
+            let folder = if notice.root().is_some() { "yes" } else { "—" };
+            text.push_str(&format!(
+                "| `{}` | {level} | {} | {lifecycle} | {part} | {cleared} | {folder} |\n",
+                notice.code(),
+                notice.source().key(),
+            ));
+        }
+        text
+    }
+
+    /// The table of every kind, row by row, is the golden one: a kind's cells are pinned by its row, so a change to one
+    /// is a diff of the file.
+    #[test]
+    fn the_kinds_table_is_the_golden_one() {
+        // Embedded at build time: the shared model reads no files.
+        let golden = include_str!("notice/kinds.golden").replace("\r\n", "\n");
+        assert_eq!(golden, kinds_markdown(), "notice/kinds.golden is not the table of the samples");
+    }
+
+    /// The cells that read a field take each value. The samples hold one value of each, so the others are checked here.
+    #[test]
+    fn the_cells_that_read_a_field_follow_it() {
+        let root = sample_path(&["Photos"]);
+        let cropped = |failed| Notice::Cropped {
+            folder: "D:\\Crops".into(),
+            saved: 0,
+            skipped: 0,
+            failed,
+            failures: Vec::new(),
+            unfinished: 0,
+            changed: 0,
+            missing: 0,
+        };
+        assert_eq!(cropped(0).level(), Level::Info);
+        assert_eq!(cropped(1).level(), Level::Warning);
+        let cut = |failed| Notice::BordersCut { saved: 0, skipped: 0, failed, failures: Vec::new(), unfinished: 0 };
+        assert_eq!(cut(0).level(), Level::Info);
+        assert_eq!(cut(1).level(), Level::Warning);
+        let scan_note = |note| Notice::ScanNote { root: root.clone(), note, count: 1 };
+        assert_eq!(scan_note(ScanNote::Ambiguous).level(), Level::Warning);
+        assert_eq!(scan_note(ScanNote::Duplicates).level(), Level::Info);
+        for what in [NothingKind::CropNoBorders, NothingKind::CropLibraryNotRunning, NothingKind::BorderMarkNoBorders] {
+            let source = if what == NothingKind::BorderMarkNoBorders { Source::Borders } else { Source::Crop };
+            assert_eq!(Notice::NothingToDo { what }.source(), source, "{what:?}");
+        }
+        for pass in FilePass::ALL {
+            let notice = Notice::UnreadableFiles { pass, count: 1, drives: Vec::new() };
+            assert_eq!(notice.source(), pass.source());
+            let key = Key { code: "unreadable-files", root: None, part: Some(Part::Code(pass.key())) };
+            assert_eq!(notice.lifecycle(), Lifecycle::State(key, Resolver::CompletePass(pass)));
+        }
+    }
+
+    /// A pass's source is the source of its own name, as the inbox files its ledger's entry and its unreadable files.
+    #[test]
+    fn a_pass_is_the_source_of_its_own_name() {
+        for pass in FilePass::ALL {
+            assert_eq!(pass.source().key(), pass.key());
+        }
     }
 
     /// Every kept kind and part is in the resolver table once, with its resolver and, for one about a library folder,

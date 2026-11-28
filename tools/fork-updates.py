@@ -18,6 +18,7 @@ when given.
 """
 
 import argparse
+import http.client
 import json
 import time
 import tomllib
@@ -148,7 +149,8 @@ def check(rows_in, fetch) -> list[dict[str, str]]:
             requests_made += 1
             try:
                 fetched[crate] = fetch(crate)
-            except (OSError, KeyError, ValueError, NotPublishedError) as error:
+            except (OSError, KeyError, TypeError, ValueError, http.client.HTTPException, NotPublishedError) as error:
+                # Each is a read that failed or gave no version this script can judge: the row says so, and the run goes on.
                 fetched[crate] = error
         result = fetched[crate]
         if isinstance(result, NotPublishedError):

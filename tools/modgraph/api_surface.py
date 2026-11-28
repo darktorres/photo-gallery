@@ -5,17 +5,22 @@ For each item: production uses in the dependent crates' src/ (other crates), use
 that can name the defining crate (it, or a crate depending on it). Output: JSON plus a text table of the items no
 other crate's production code names.
 
-A report for a review (`just modgraph-report`), not a gate (see `testcut.py`).
+A report for a review (`just modgraph-report`), not a gate (see `rustsrc.py`).
 """
 
 import json
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
+# tools/, for rustsrc: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from compiler_graph import library_packages, normal_pg_deps
-from testcut import production_part
+
+from rustsrc import mask, split_tests
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target" / "modgraph" / "api.json"
@@ -28,18 +33,12 @@ def rs_files(d: Path, sub: str):
     return list(p.rglob("*.rs")) if p.exists() else []
 
 
-def strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return "\n".join(line.split("//")[0] for line in text.splitlines())
-
-
 def prod_text(path: Path) -> str:
-    return strip_comments(production_part(path.read_text(encoding="utf-8", errors="replace")))
+    return split_tests(path.read_text(encoding="utf-8", errors="replace")).production
 
 
 def test_text(path: Path) -> str:
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return strip_comments(text[len(production_part(text)) :])
+    return split_tests(path.read_text(encoding="utf-8", errors="replace")).tests
 
 
 def main() -> None:
@@ -59,7 +58,7 @@ def main() -> None:
             "prod": "\n".join(prod_text(p) for p in rs_files(d, "src")),
             "unit": "\n".join(test_text(p) for p in rs_files(d, "src")),
             "itest": "\n".join(
-                strip_comments(p.read_text(encoding="utf-8", errors="replace"))
+                mask(p.read_text(encoding="utf-8", errors="replace"))
                 for sub in ("tests", "benches", "examples")
                 for p in rs_files(d, sub)
             ),

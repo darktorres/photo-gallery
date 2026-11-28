@@ -1,5 +1,9 @@
 # Decode each new file once, feature toggles, incremental grid fill: phased plan
 
+> **Record, superseded by the pairing pass (`pg_import::pairs`, `pg_dedup::join`) from section 3.6 onward.** Recorded
+> 2026-11-28 against commit `0b01afaf`. Section 3.6 and everything after it name the `Pairer` and `PdqIndex`, which are
+> gone from the tree; they are kept as written, not renamed.
+
 ## Context
 
 A new file is read and decoded three times by three passes (`Inner::round` in `crates/library/src/runner.rs`: Crops, Scans, **Import**, **Borders**, **Thumbs**): import decodes DCT-scaled to >= 512x320 (`Analyzer::analyze_image`), borders decode full-size in stored orientation (`Analyzer::find_borders`), thumbs decode scaled to >= 4x grid height (`Maker::make_image`). `D:\wallhaven\downloads` (counted read-only on 2026-11-12, recursive): 85,073 files / 328.5 GB decimal (305.9 GiB), 67% JPEG (avg 3.1 MB; wallpapers: 1080p decodes at 1/2, 4K at 1/4 for the import), 33% PNG (avg 5.4 MB). Kingston NVMe, 12 logical cores, 64 GB RAM, so the work is **CPU-bound**. The user paused at borders, so the thumbs pass never ran and tiles were made on demand while scrolling (`crates/desktop/cpp/providers.cpp`: 8 threads, no explicit priority). Open item R-86 (`docs/plans/REVIEW.md:41`).
@@ -76,7 +80,7 @@ No `Default` derive: a derived default would be all off, and the prefs default i
 
 > Superseded 2026-11-16 (commit aeb7d2c): `FeatureCell` holds the value and wakes the job; there is no `Cx` snapshot. Each pass takes a `still_wanted` closure (`import_while`, `run_while`, `find_while`, `hashes::hash`) that reads the cell after each batch.
 
-`FeatureCell` lives in `pg_library` (`crates/library/src/runner.rs`), beside `HeightCell` (`:48-80`). The job's `Inner` and `Cx` need it, and `app` depends on `library` (`tools/crate-layers.txt:45-46`), so it cannot live in `app`.
+`FeatureCell` lives in `pg_library` (`crates/library/src/runner.rs`), beside `HeightCell` (`:48-80`). The job's `Inner` and `Cx` need it, and `app` depends on `library` (the `app:` line of `tools/crate-layers.txt`), so it cannot live in `app`.
 
 ```rust
 #[derive(Clone)]
@@ -313,7 +317,7 @@ let nice = match priority {
 
 Test, in `mod tests`: `above_normal_keeps_the_nice_value` (the nice value is the same before and after the call).
 
-- The GUI thread: `priority::set_current_thread(Priority::AboveNormal)` in `crates/desktop/src/lib.rs`, immediately before `app.exec()` (`:208`). `pg-platform` is already a desktop dependency (`crate-layers.txt:48`).
+- The GUI thread: `priority::set_current_thread(Priority::AboveNormal)` in `crates/desktop/src/lib.rs`, immediately before `app.exec()` (`:208`). `pg-platform` is already a desktop dependency (the `desktop:` line of `tools/crate-layers.txt`).
 - The render thread. The hook is per window, not inside the device branch. The existing `sceneGraphInitialized` connection (`desktop/cpp/gpu_device.cpp:157-160`) lives inside `if (gpu.device)` (`:150-161`) and is the device-loss handler, so it is not the hook. The new `raise_render_threads(QQmlApplicationEngine&)` (in `gpu_device.cpp`, declared in `gpu_device.h`) connects `QQmlApplicationEngine::objectCreated` (`qqmlapplicationengine.h:39`). For each window it connects `sceneGraphInitialized` with `Qt::DirectConnection`. The signal is emitted from `QSGRenderContext::initialized` (`qquickwindow.cpp:840`) on the render thread (`:1015-1016`). The slot calls the Rust `raise_current_thread()` (in `desktop/src/gpu_device.rs`, exposed through `gpu_device_bridge.rs`, the way `screenshot_bridge.rs` exposes `screenshot.rs`). `desktop/src/lib.rs` calls it before `engine.load` (`:189`).
 
 ```cpp

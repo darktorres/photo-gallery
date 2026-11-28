@@ -6,8 +6,7 @@ use std::collections::VecDeque;
 #[cfg(test)]
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pg_catalog::VolumeSet;
 use pg_jobs::control::Control;
@@ -16,12 +15,13 @@ use pg_jobs::tuner::{Decision, MAX_READERS, TunerConfig};
 use pg_model::notice::{FilePass, Notice};
 use pg_model::rules::Path as RulePath;
 use pg_model::size::ThumbHeight;
+use pg_platform::clock::unix_now;
 use pg_platform::drive::Drive;
 use pg_platform::priority::Priority;
 use pg_thumbs::LedgerOutcome;
 
 use crate::shared::{Pins, Shared};
-use crate::tuning::{Binding, LaneTuner, TunedPass, now_secs};
+use crate::tuning::{Binding, LaneTuner, TunedPass};
 
 /// A lane's state, shared by its thread and by whoever routes to it (the coordinator, the runner's requests).
 pub(crate) struct Inner {
@@ -43,9 +43,6 @@ pub(crate) struct Inner {
     busy: Mutex<Vec<RulePath>>,
     /// The folders whose walks lost their lease, each with the losses in a row (section 5): a complete walk ends the run.
     losses: Mutex<Vec<(RulePath, u32)>>,
-    /// Whether a round is running (`active`, with `idle` told when it ends): a holder waits for it to end.
-    active: Mutex<bool>,
-    idle: Condvar,
     /// The lane's tuners, one per pass kind, and its drive (`tuning`).
     tuning: Mutex<LaneTuner>,
     /// The reads in flight its last tuned pass let through (0: none yet), for the lane's progress.
@@ -75,8 +72,6 @@ impl Inner {
             scanning: Mutex::new(None),
             busy: Mutex::new(Vec::new()),
             losses: Mutex::new(Vec::new()),
-            active: Mutex::new(false),
-            idle: Condvar::new(),
             tuning: Mutex::new(LaneTuner::new(TunerConfig::default())),
             readers_now: Arc::new(AtomicUsize::new(0)),
         }
@@ -94,7 +89,7 @@ impl Inner {
         if self.shared.pinned {
             return opts;
         }
-        let tuner = self.tuning().tuner(pass, self.shared.profiles.as_deref(), now_secs());
+        let tuner = self.tuning().tuner(pass, self.shared.profiles.as_deref(), unix_now());
         let first = tuner.lock().unwrap_or_else(PoisonError::into_inner).target().get();
         self.readers_now.store(first, Ordering::Relaxed);
         let readers_now = self.readers_now.clone();
@@ -137,13 +132,8 @@ impl Inner {
             return;
         }
         if let Some(store) = &self.shared.profiles {
-            let _ = self.tuning().write(store.as_ref(), now_secs());
+            let _ = self.tuning().write(store.as_ref(), unix_now());
         }
-    }
-
-    /// Whether a round is running now.
-    pub(crate) fn is_active(&self) -> bool {
-        *self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The volumes this lane's passes read.
@@ -223,29 +213,6 @@ impl Inner {
         let mut all: Vec<RulePath> = self.scans().drain(..).collect();
         all.append(&mut self.busy());
         all
-    }
-
-    /// Whether the lane is running a round, and waits until it isn't, for at most as long as `stop` is not asked for.
-    /// `false` when `stop` was asked for first. A held lane's round ends after its batch, so this is brief.
-    pub(crate) fn wait_idle(&self, stop: &Control) -> bool {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        while *active {
-            if stop.stop_requested() {
-                return false;
-            }
-            active =
-                self.idle.wait_timeout(active, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
-        }
-        true
-    }
-
-    /// Marks a round as running (`running`) or ended; the end wakes the holders in `wait_idle`.
-    pub(crate) fn set_active(&self, running: bool) {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        *active = running;
-        if !running {
-            self.idle.notify_all();
-        }
     }
 
     pub(crate) fn notify(&self, notice: Notice) {

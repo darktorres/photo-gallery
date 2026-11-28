@@ -52,15 +52,29 @@ def main():
         base = median_s(3, lambda: run(exe, tiny, work))
         print(f"fixed cost (16x16 image): {base * 1e3:.0f} ms")
         for f in files:
-            ref = read_ppm(ref_dir / (f.stem + ".ppm"))
+            # Each file's problems are its own error line; the comparison goes on with the next file.
+            try:
+                ref = read_ppm(ref_dir / (f.stem + ".ppm"))
+            except (OSError, ValueError) as e:
+                print(f"{f.name:34} error: no reference ({e})")
+                continue
+            array = outdir / (f.stem + ".array")  # the program's output: the file name, extension replaced
+            array.unlink(missing_ok=True)  # a stale array from an earlier file must not be read as this file's output
             try:
                 wall = median_s(3, lambda f=f: run(exe, f, work))
             except subprocess.CalledProcessError as e:
                 print(f"{f.name:34} error: exit {e.returncode}")
                 continue
-            arr = (outdir / (f.stem + ".array")).read_text().split("\n")  # the file name, extension replaced
-            h, w = map(int, arr[0].split())
-            rgb = np.stack([np.array(arr[i + 1].split(), np.int32).reshape(h, w) for i in range(3)], -1)
+            except subprocess.TimeoutExpired:
+                print(f"{f.name:34} error: no result within 600 s")
+                continue
+            try:
+                arr = array.read_text().split("\n")
+                h, w = map(int, arr[0].split())
+                rgb = np.stack([np.array(arr[i + 1].split(), np.int32).reshape(h, w) for i in range(3)], -1)
+            except (OSError, ValueError, IndexError) as e:  # missing, short or unparsable output
+                print(f"{f.name:34} error: no usable output ({type(e).__name__}: {e})")
+                continue
             rgb = np.clip(rgb, 0, 255).astype(np.int16)
             if rgb.shape != ref.shape:
                 print(f"{f.name:34} {wall * 1e3:9.0f} ms   {w}x{h}")

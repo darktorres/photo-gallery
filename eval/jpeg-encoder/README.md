@@ -26,10 +26,10 @@ From a PowerShell prompt in this directory:
 The script checks that every required file exists, then runs `vcvars64.bat` and `nvcc` in one cmd
 session (`/Zc:preprocessor` is required by CCCL under MSVC). Defaults, each overridable by parameter:
 
-- CUDA 13.4 at `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4`, `-arch=sm_75` on the RTX 2060 measured below (the arch follows the GPU, see `build.ps1`), `-O2`, no fast-math.
+- CUDA toolkit from `CUDA_PATH` (NVIDIA's installer sets it, or set it in `.env`; the script stops with a message when it is unset). The measurements below used CUDA 13.4 with `-arch=sm_75` on the RTX 2060 (the arch follows the GPU, see `build.ps1`), `-O2`, no fast-math.
 - MSVC: the newest Visual Studio with the C++ tools, found with `vswhere` as `win_env.py` finds it.
-- libjpeg-turbo 3.1.0 headers from `PG_JPEG_EVAL\src\rust-turbojpeg\turbojpeg-sys\libjpeg-turbo` (the app's fork, as the
-  decoder build compiles it), with `jconfig.h` and the static libraries `jpeg-static.lib` and `turbojpeg-static.lib` from
+- libjpeg-turbo 3.1.0 headers from `PG_JPEG_EVAL\src\rust-turbojpeg\turbojpeg-sys\libjpeg-turbo\src` (the app's fork, as the
+  decoder build compiles it; `jpeglib.h`, `turbojpeg.h`, and the internal `jchuff.h` and `jpegint.h` that the test's oracle uses), with `jconfig.h` and the static libraries `jpeg-static.lib` and `turbojpeg-static.lib` from
   `PG_JPEG_EVAL\build\libjpeg-turbo`. `PG_JPEG_EVAL` is set in `.env`, or defaults to `PG_ROOT\tools\jpeg-eval`. These are
   reused, not rebuilt; `win_build.py` builds them.
 

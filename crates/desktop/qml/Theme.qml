@@ -1,6 +1,7 @@
 // The colours the components name, each written once: the Yandex panel and its parts, the filter bar, the status bar with
 // its lane rows, the grid's labels, the inbox and log rows, and the scrims over pictures. Each name says what the colour is
 // for; the values are the ones those components used as literals. And the fonts of the texts that show symbols and emoji.
+// This is the only file with a colour literal: the source test in qml_text.rs refuses one in any other QML file.
 pragma Singleton
 pragma ComponentBehavior: Bound
 import QtQuick
@@ -53,11 +54,51 @@ QtObject {
     // a warning toast, the failed files' count).
     readonly property color statusText: "#aaaaaa"
     readonly property color statusWarning: "#e0a050"
-    // The viewer's background behind its picture: black, so the bars of a letterboxed image read as part of it.
+    // The viewer's background behind its picture, and the loupe's: black, so the bars of a letterboxed image read as part of it.
     readonly property color viewerFill: "#000000"
     // The viewer's frame around a picture while its borders are shown: a magenta line, so black bars inside it stand out.
     readonly property color borderFrame: "#ff00ff"
     // The cut borders over a picture, and a grid cell's border mark: magenta, and grey where the borders are marked as not a border.
     readonly property color borderTint: "#ff00c8"
     readonly property color borderMarkedTint: "#a0a0a0"
+    // The window's fill, and its palette: the colours Qt's controls draw with. Main binds the palette to these.
+    readonly property color windowFill: "#181818"
+    readonly property color paletteWindow: "#202020"
+    readonly property color paletteText: "#dddddd"
+    readonly property color paletteBase: "#1c1c1c"
+    readonly property color paletteButton: "#2d2d2d"
+    readonly property color paletteHighlightedText: "#ffffff"
+    readonly property color paletteMid: "#3a3a3a"
+    readonly property color paletteDark: "#111111"
+    readonly property color paletteLight: "#4a4a4a"
+    readonly property color palettePlaceholderText: "#777777"
+    // A list's alternate row (every other one, and the palette's alternate base), and a log's current row, the keyboard's.
+    readonly property color alternateRow: "#242424"
+    readonly property color currentRow: "#3a3a3a"
+    // A text's outline over a picture: black, so the text reads over any picture.
+    readonly property color textOutline: "#000000"
+    // A folder's drive names, when the folder is merged from more than one drive.
+    readonly property color drivesText: "#6fbf8f"
+    // The inbox's info mark: the level's colour, as statusWarning and invalidText are for the other two levels.
+    readonly property color infoText: "#6a9fd8"
+    // A grid cell's badge over its scrim, and the white an animated image plays over (the still is flattened onto white).
+    readonly property color badgeText: "#ffffff"
+    readonly property color animatedBacking: "#ffffff"
+    // The cross on a thumbnail that failed, drawn over its red circle.
+    readonly property color errorMark: "#ffffff"
+    // The grid's scrollbar handle: idle, hovered, and dragged.
+    readonly property color scrollbarIdle: "#5a5a5a"
+    readonly property color scrollbarHover: "#808080"
+    readonly property color scrollbarPressed: "#a0a0a0"
+    // The grid's readout while the scrollbar is dragged: its fill, its border and its text.
+    readonly property color popupFill: "#2a2a2a"
+    readonly property color popupBorder: "#555555"
+    readonly property color popupText: "#dddddd"
+    // A rating star under the pointer, and the ring round the rating a picture has.
+    readonly property color starHover: "#40ffffff"
+    readonly property color starRing: "#ffd24a"
+    // The rejected candidates' lines across a picture: where a crop would have cut.
+    readonly property color rejectedBorder: "#ffd200"
+    // The loupe's border: a white line round the magnified box.
+    readonly property color loupeBorder: "#ffffff"
 }

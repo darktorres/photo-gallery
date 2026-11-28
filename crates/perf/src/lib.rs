@@ -20,10 +20,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -89,13 +89,46 @@ pub fn open(path: &Path, meta: Value) -> io::Result<()> {
     install(file, meta)
 }
 
+/// The perf log's file, as `PG_PERF_LOG` names it (none when it is unset).
+pub fn env_path() -> Option<PathBuf> {
+    pg_platform::env::read(pg_platform::env::Var::PerfLog).map(PathBuf::from)
+}
+
+/// Why the perf log could not be opened: the file, and the I/O failure under it. Its message is the one every caller
+/// shows: `perf log: can't open <path>: <cause>`.
+#[derive(Debug)]
+pub struct OpenError {
+    /// The file the log was to be written to.
+    pub path: PathBuf,
+    /// The I/O failure that stopped it.
+    pub source: io::Error,
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "perf log: can't open {}: {}", self.path.display(), self.source)
+    }
+}
+
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// [`open`] for a run of `command` (what the run is, for the meta): the meta names the program, this workspace's version
+/// and the command. Its failure is an [`OpenError`], which names the file.
+pub fn open_run(path: &Path, command: &str) -> Result<(), OpenError> {
+    let meta = json!({ "program": PROGRAM, "version": env!("CARGO_PKG_VERSION"), "command": command });
+    open(path, meta).map_err(|source| OpenError { path: path.to_path_buf(), source })
+}
+
 fn install(file: pg_log::LogFile, meta: Value) -> io::Result<()> {
     let _one = lock(&INSTALL);
     if SINK.get().is_some() {
         return Err(io::Error::other("the perf log is already open in this process"));
     }
-    let epoch =
-        u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX);
+    let epoch = pg_platform::clock::unix_now_ms();
     let pid = std::process::id();
     let line = json!({
         "session": epoch,
@@ -180,8 +213,10 @@ struct Live {
     fields: Map<String, Value>,
 }
 
-/// Opens a span named `name` (a dotted name: `scan.walk`, `phase.import`), nested under the span open on this thread.
-/// Inert when no sink is open: it reads no clock and allocates nothing.
+/// Opens a span named `name`, nested under the span open on this thread. Names are dotted, by one rule: a pass's
+/// own span is `pass.<name>` (`pass.scan`), and a step inside that pass is `<name>.<step>` with the same `<name>`
+/// (`pass.pair_after_scan` and `pair_after_scan.tier1`). Other spans name their phase or their step the same way
+/// (`phase.import`, `scan.walk`). Inert when no sink is open: it reads no clock and allocates nothing.
 pub fn span(name: &'static str) -> Span {
     if !enabled() {
         return Span { live: None, _not_send: PhantomData };
@@ -670,6 +705,19 @@ mod tests {
         drop(t);
         record("inert", Duration::from_millis(1), &[]);
         assert_eq!(TALLY.totals(), (0, 0), "a tally with no sink counts nothing");
+    }
+
+    #[test]
+    fn an_unopenable_perf_log_names_its_file_in_one_message() {
+        // A file where the log's folder should be: the log can't be created beneath it, so nothing is opened.
+        let dir = pg_testkit::run_folder("pg-perf", "open").unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        let path = blocker.join("perf.jsonl");
+        let err = open_run(&path, "test").unwrap_err();
+        let message = err.to_string();
+        assert!(message.starts_with(&format!("perf log: can't open {}: ", path.display())), "{message}");
+        assert_eq!(err.path, path);
     }
 
     #[test]

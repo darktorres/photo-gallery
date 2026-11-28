@@ -745,11 +745,11 @@ impl qobject::Notices {
                 Ok(failed) => Ok((failed.items, failed.counts.total)),
                 Err(e) => {
                     pg_log::warn("inbox", &format!("the failed files to copy couldn't be read: {e:#}"));
-                    Err(app::error_text(&e))
+                    Err(pg_model::notice::error_text(&e))
                 }
             };
-            // On the Qt thread, which the clipboard and the inbox's notices are; fails only when the window is gone.
-            let _ = notices.queue(move |mut notices| {
+            // On the Qt thread, which the clipboard and the inbox's notices are.
+            crate::pump::deliver(&notices, move |mut notices| {
                 let items = match items {
                     Ok(items) => Some(items),
                     Err(error) => {

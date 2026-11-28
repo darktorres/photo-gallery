@@ -44,7 +44,7 @@
 {"kind":"file-no-longer-in-library"}
 {"kind":"update-available","version":"1.2.0"}
 {"kind":"session-not-read","error":"access is denied"}
-{"kind":"borders-cut","saved":4,"skipped":1,"unsupported":1,"failed":1,"failures":[{"path":{"anchor":"D:","parts":["Photos","c.png"]},"error":"may be incomplete","panicked":false}],"unfinished":3}
+{"kind":"borders-cut","saved":4,"skipped":1,"failed":1,"failures":[{"path":{"anchor":"D:","parts":["Photos","c.png"]},"error":"may be incomplete","panicked":false}],"unfinished":3}
 {"kind":"cut-failed","error":"access is denied"}
 {"kind":"folder-removal-unfinished","folder":{"anchor":"D:","parts":["Photos"]},"temp":{"anchor":"D:","parts":["Photos",".a.jpg.rating.pg-write"]}}
 {"kind":"changes-unseen","error":"access is denied"}
@@ -61,3 +61,4 @@
 {"kind":"toast-follower-failed"}
 {"kind":"discard-failed","error":"access is denied"}
 {"kind":"copied"}
+{"kind":"write-copy-lost","file":"D:\\Photos\\a.jpg"}

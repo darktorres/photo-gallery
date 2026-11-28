@@ -66,13 +66,14 @@ impl Catalog {
 
     /// Mark a file's borders as not a border, or take the mark back (the review).
     pub fn set_border_mark(&self, file_id: FileId, marked: bool) -> Result<()> {
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
         if marked {
-            self.conn
-                .prepare_cached("INSERT OR REPLACE INTO border_marks(file_id, marked) VALUES (?1, unixepoch())")?
+            tx.prepare_cached("INSERT OR REPLACE INTO border_marks(file_id, marked) VALUES (?1, unixepoch())")?
                 .execute([file_id.get()])?;
         } else {
-            self.conn.prepare_cached("DELETE FROM border_marks WHERE file_id = ?1")?.execute([file_id.get()])?;
+            tx.prepare_cached("DELETE FROM border_marks WHERE file_id = ?1")?.execute([file_id.get()])?;
         }
+        tx.commit()?;
         Ok(())
     }
 }

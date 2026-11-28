@@ -27,8 +27,28 @@ serde_json.workspace = true
 strum.workspace = true
 
 [dev-dependencies]
+# The trace counts the statements a ledger write runs (`ledger` tests). The pinned rusqlite fork builds with it (unverified
+# until the build).
+rusqlite = { workspace = true, features = ["trace"] }
 pg-analysis = { path = "../analysis" }
 pg-render = { path = "../render" }
 pg-testkit = { path = "../testkit" }
 pg-testrng = { path = "../testrng" }
 thumbhash.workspace = true
+
+# The probes measure the catalog through its test fixture's openers (`fixture::open_raw`, `open_read_only`).
+[[example]]
+name = "pairs_write_probe"
+required-features = ["fixture"]
+
+[[example]]
+name = "pairs_load_probe"
+required-features = ["fixture"]
+
+[[example]]
+name = "stmt_journal_probe"
+required-features = ["fixture"]
+
+[[example]]
+name = "name_index_probe"
+required-features = ["fixture"]

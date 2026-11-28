@@ -2,7 +2,8 @@
 //! the writer does with it. A rating or a turn is queued here in the same transaction that changes the catalog
 //! (the producers: `set_rating`, `queue_rotation`). The writer takes the oldest settled job with `next_write`, records
 //! the temp file it made with `record_write_temp` once the original is open for the copy (a recorded temp means the copy
-//! into the original may have started), and ends the job with `write_done` (with what the write changed in the catalog, a
+//! into the original may have started; the record holds the temp's BLAKE3 and the original's size and mtime as they were,
+//! `TempRecord`, which recovery checks), and ends the job with `write_done` (with what the write changed in the catalog, a
 //! `WriteEffect`), `write_failed`, or `drop_gone_write`. A failure never discards a recorded temp: a copy that keeps failing
 //! stays recorded, and `retry_write_copies` lets each start of the writer try it again. `drop_gone_write` is the one
 //! exception: it removes the row of a write whose original is gone under a removal, temp included, and the temp file is
@@ -30,7 +31,7 @@ use pg_model::{write_rating, write_rotation};
 use crate::types::{DELETE_FILE_RATING, DELETE_RATING, SET_FILE_RATING, SET_RATING, bad_value};
 
 mod job;
-pub use job::{Job, Rewrite, WriteEffect};
+pub use job::{Job, Rewrite, TempRecord, WriteEffect};
 
 /// Failed writes are retried at most this many times (offline drives retry without counting).
 pub const MAX_ATTEMPTS: i64 = 5;
@@ -42,7 +43,7 @@ impl Catalog {
     /// clearing writes 0 only into a file that holds a rating.
     pub fn set_rating(&self, file_id: FileId, rating: Option<Rating>, write_back: bool) -> Result<()> {
         let conn = &self.conn;
-        let tx = crate::transaction::write_transaction(conn)?;
+        let tx = crate::transaction::durable_transaction(conn)?;
         let file_id = file_id.get();
         match rating {
             Some(rating) => tx.execute(SET_RATING, params![file_id, rating.get()])?,
@@ -109,7 +110,7 @@ impl Catalog {
     /// counts its own presses against it counts each press once, whenever it reads.
     pub fn queue_rotation(&self, file_id: FileId, turns: Turns) -> Result<(Turns, u64)> {
         let conn = &self.conn;
-        let tx = crate::transaction::write_transaction(conn)?;
+        let tx = crate::transaction::durable_transaction(conn)?;
         let file_id = file_id.get();
         // The sum is taken as a `Turns` here, not by SQL's modulus: the queued turns, with these added, and the write is
         // the one row of the file's queued turns.
@@ -176,12 +177,13 @@ impl Catalog {
                 let temp: Option<Vec<u8>> = r.get(3)?;
                 let temp_value = write_at(4, "file_writes.temp_value")?;
                 // The temp's path is the rules' bytes (`record_temp`); one that doesn't parse is a damaged row.
-                let temp = match temp {
-                    Some(bytes) => Some(self.rules().parse_bytes(&bytes).ok_or_else(|| {
-                        bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes))
-                    })?),
-                    None => None,
-                };
+                let temp =
+                    match temp {
+                        Some(bytes) => Some(self.rules().parse_stored(&bytes).map_err(|_| {
+                            bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes))
+                        })?),
+                        None => None,
+                    };
                 Ok(Job {
                     file_id: FileId::new(r.get(0)?),
                     write: write_at(2, "file_writes.value")?
@@ -244,19 +246,62 @@ impl Catalog {
     /// into it, which starts next: from here the original may be part-written. Until `done`, readers see the file as being
     /// written (`pg_model::state::FileState::writing`), and the writer finishes the copy from `temp` before anything else.
     ///
+    /// `record` is what the temp was made against: its content's hash, and the original's (size, mtime) before the copy.
+    /// It is durable (`durable_transaction`): the temp is what a power loss must not take.
+    ///
     /// `false` when the job's row is no longer there (it was removed after the writer read it, so nothing is recorded): the
     /// copy must not start then. The caller leaves the original as it is.
-    pub fn record_write_temp(&self, job: &Job, temp: &RulePath, write: Write) -> Result<bool> {
+    pub fn record_write_temp(&self, job: &Job, temp: &RulePath, write: Write, record: TempRecord) -> Result<bool> {
         let conn = &self.conn;
         let bytes = self.rules().join(temp);
+        let tx = crate::transaction::durable_transaction(conn)?;
         // Not for a file hidden since the job was picked (a removal is under way): its temp would then be the only copy
         // of the edit with nothing that finishes it.
-        let recorded = conn.execute(
-            "UPDATE file_writes SET temp = ?3, temp_value = ?4 WHERE file_id = ?1 AND kind = ?2 AND \
-             EXISTS (SELECT 1 FROM files WHERE id = ?1 AND missing = 0)",
-            params![job.file_id.get(), job.kind().key(), bytes, write.stored()],
+        let recorded = tx.execute(
+            "UPDATE file_writes SET temp = ?3, temp_value = ?4, temp_hash = ?5, before_size = ?6, before_mtime = ?7
+             WHERE file_id = ?1 AND kind = ?2 AND EXISTS (SELECT 1 FROM files WHERE id = ?1 AND missing = 0)",
+            params![
+                job.file_id.get(),
+                job.kind().key(),
+                bytes,
+                write.stored(),
+                &record.hash.0[..],
+                record.before.0,
+                record.before.1
+            ],
         )?;
+        tx.commit()?;
         Ok(recorded == 1)
+    }
+
+    /// The record of the job's recorded temp (`record_write_temp`). `None` when there is none: a job with no temp, or one
+    /// recorded before the record existed (its columns are NULL, and nothing can check it), or a record that doesn't read
+    /// as one.
+    pub fn temp_record(&self, job: &Job) -> Result<Option<TempRecord>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT temp_hash, before_size, before_mtime FROM file_writes WHERE file_id = ?1 AND kind = ?2",
+                params![job.file_id.get(), job.kind().key()],
+                |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?)),
+            )
+            .optional()?;
+        let Some((Some(hash), Some(size), Some(mtime))) = row else { return Ok(None) };
+        let (Ok(hash), Ok(size)) = (<[u8; 32]>::try_from(hash.as_slice()), u64::try_from(size)) else {
+            return Ok(None);
+        };
+        Ok(Some(TempRecord { hash: pg_model::analysis::FileHash(hash), before: (size, mtime) }))
+    }
+
+    /// Forgets the job's recorded temp, and so its record: the original is as it was read, so the write is made again from
+    /// the file (the writer's recovery does this when the copy never started). The temp file is the caller's to remove.
+    pub fn clear_temp(&self, job: &Job) -> Result<()> {
+        self.conn.execute(
+            "UPDATE file_writes SET temp = NULL, temp_value = NULL, temp_hash = NULL, before_size = NULL, before_mtime = NULL
+             WHERE file_id = ?1 AND kind = ?2",
+            params![job.file_id.get(), job.kind().key()],
+        )?;
+        Ok(())
     }
 
     /// The job is written: its value (a rating, or the turns) is now in the file or the catalog. `effect` changes the
@@ -267,7 +312,7 @@ impl Catalog {
         let (file_id, kind) = (job.file_id.get(), job.kind().key());
         // What the queue records as written: the job's rating, or its turns.
         let written = job.write.stored();
-        let tx = crate::transaction::write_transaction(conn)?;
+        let tx = crate::transaction::durable_transaction(conn)?;
         match effect {
             WriteEffect::FileRating { rewrite, rating } => {
                 file_rewritten(&tx, job.file_id, rewrite)?;
@@ -325,7 +370,8 @@ impl Catalog {
             }
         }
         tx.execute(
-            "UPDATE file_writes SET temp = NULL, temp_value = NULL, attempts = 0, error = NULL
+            "UPDATE file_writes SET temp = NULL, temp_value = NULL, temp_hash = NULL, before_size = NULL,
+                before_mtime = NULL, attempts = 0, error = NULL
              WHERE file_id = ?1 AND kind = ?2",
             params![file_id, kind],
         )?;
@@ -349,10 +395,12 @@ impl Catalog {
     /// in place (see the module doc). Used for a file that is gone, or whose original is gone under a removal.
     pub fn drop_gone_write(&self, job: &Job) -> Result<()> {
         let conn = &self.conn;
-        conn.execute(
+        let tx = crate::transaction::durable_transaction(conn)?;
+        tx.execute(
             "DELETE FROM file_writes WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -360,8 +408,11 @@ impl Catalog {
     /// so each start tries a stuck copy again. Its temp is the only whole copy of the new content while the original may be
     /// part-written, so it is never given up. The number of rows reset.
     pub fn retry_write_copies(&self) -> Result<u64> {
-        let conn = &self.conn;
-        Ok(count_u64(conn.execute("UPDATE file_writes SET attempts = 0 WHERE temp IS NOT NULL AND attempts > 0", [])?))
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
+        let retried =
+            count_u64(tx.execute("UPDATE file_writes SET attempts = 0 WHERE temp IS NOT NULL AND attempts > 0", [])?);
+        tx.commit()?;
+        Ok(retried)
     }
 }
 
@@ -448,6 +499,11 @@ mod tests {
     use crate::browse::fixtures::{library, under_both_rules};
     use crate::fixture::raw;
     use pg_model::rules::PathRules;
+
+    /// A temp's record as a test makes it: a hash, and the original's (size, mtime) before the copy.
+    fn recorded() -> TempRecord {
+        TempRecord { hash: pg_model::analysis::FileHash([9; 32]), before: (10, 1) }
+    }
 
     under_both_rules!(
         ratings_and_turns_queue_for_the_file,
@@ -626,7 +682,7 @@ mod tests {
         let job = c.next_write(0).unwrap().unwrap();
         let temp = PathRules::Windows.parse(r"D:\p\.b.jpg.rotation.pg-write").unwrap();
         let three = Write::Rotation(Turns::new(3));
-        c.record_write_temp(&job, &temp, three).unwrap();
+        c.record_write_temp(&job, &temp, three, recorded()).unwrap();
         c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap();
         assert_eq!(raw::queued(&c, 1, "rotation"), Some(0), "kept while its temp is recorded");
         let job = c.next_write(0).unwrap().unwrap();
@@ -656,7 +712,7 @@ mod tests {
         assert_eq!((job.file_id, job.kind()), (FileId::new(2), WriteKind::Rating));
         let temp = PathRules::Windows.parse(r"E:\p\.a.png.rating.pg-write").unwrap();
         let (three, five) = (Rating::new(3).unwrap(), Rating::new(5).unwrap());
-        c.record_write_temp(&job, &temp, Write::Rating(Some(three))).unwrap();
+        c.record_write_temp(&job, &temp, Write::Rating(Some(three)), recorded()).unwrap();
         c.set_rating(FileId::new(2), Some(five), true).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         assert_eq!(
@@ -684,7 +740,7 @@ mod tests {
         let job = c.next_write(0).unwrap().unwrap();
         let temp = PathRules::Windows.parse(r"E:\p\.a.png.rating.pg-write").unwrap();
         let three = Write::Rating(Rating::new(3));
-        c.record_write_temp(&job, &temp, three).unwrap();
+        c.record_write_temp(&job, &temp, three, recorded()).unwrap();
         let stuck = |c: &Catalog| {
             for _ in 0..MAX_ATTEMPTS {
                 c.write_failed(&job, "locked", false).unwrap();
@@ -730,6 +786,22 @@ mod tests {
         let c = library(PathRules::Windows);
         let plan = raw::query_plan(&c, NEXT_READY, params![MAX_ATTEMPTS, 0, Rc::new(Vec::<Value>::new())]);
         assert!(plan.contains("file_writes_next") && !plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    /// A recorded temp's record reads back as it was written, and goes with the temp when it is cleared: the write itself
+    /// stays queued.
+    #[test]
+    fn a_temp_record_reads_back_and_clears_with_its_temp() {
+        let c = library(PathRules::Windows);
+        c.set_rating(FileId::new(2), Rating::new(3), true).unwrap();
+        let job = c.next_write(0).unwrap().unwrap();
+        assert_eq!(c.temp_record(&job).unwrap(), None, "no temp, no record");
+        let temp = PathRules::Windows.parse(r"E:\p\.a.png.rating.pg-write").unwrap();
+        assert!(c.record_write_temp(&job, &temp, job.write, recorded()).unwrap());
+        assert_eq!(c.temp_record(&job).unwrap(), Some(recorded()));
+        c.clear_temp(&job).unwrap();
+        assert_eq!(c.temp_record(&job).unwrap(), None);
+        assert_eq!(raw::queued(&c, 2, "rating"), Some(3), "the write is still queued");
     }
 
     #[test]

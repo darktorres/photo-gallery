@@ -25,7 +25,7 @@ use crate::lifecycle::{
     take_lock, take_shared, try_exclusive, vacuum_if_owed,
 };
 use crate::pair::{Coverage, Pairing, PairingFailed};
-use crate::progress::{FreeSpace, NO_PROGRESS, Phase, Progress};
+use crate::progress::{FreeSpace, NO_PROGRESS, PreparePhase, PrepareProgress};
 use crate::rebuild::{back_up, backup_path, db_file, rebuild};
 use crate::schema::{
     Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, mismatch,
@@ -129,13 +129,13 @@ pub struct Prepare<'a> {
     rules: PathRules,
     /// The schema the catalog is brought to; the build's own when `None`.
     schemas: Option<&'a SchemaSet<'a>>,
-    progress: &'a dyn Progress,
+    progress: &'a dyn PrepareProgress,
     free_space: Option<&'a FreeSpace<'a>>,
 }
 
 impl<'a> Prepare<'a> {
-    /// Reports the preparation's progress to `progress` (report only: see [`Progress`]).
-    pub fn progress(mut self, progress: &'a dyn Progress) -> Self {
+    /// Reports the preparation's progress to `progress` (report only: see [`PrepareProgress`]).
+    pub fn progress(mut self, progress: &'a dyn PrepareProgress) -> Self {
         self.progress = progress;
         self
     }
@@ -158,7 +158,7 @@ impl<'a> Prepare<'a> {
     /// Prepares the catalog as [`Catalog::prepare`] describes.
     pub fn run(self) -> Result<Catalog> {
         let Prepare { path, versions, rules, schemas, progress, free_space } = self;
-        progress.phase(Phase::Check);
+        progress.phase(PreparePhase::Check);
         let set = schemas.unwrap_or(&SCHEMA);
         let memory = path == Path::new(":memory:");
         // A path too long for its files is refused before the lock file or the database is named: SQLite would fail on it
@@ -237,7 +237,7 @@ impl<'a> Prepare<'a> {
             // The replacement is written beside the catalog before the old file is moved aside: a volume without the room
             // for it is refused first, so the catalog is left as it is.
             ensure_room_to_migrate(path, free_space)?;
-            rebuilt = Some(rebuild(conn, path, set, rules, why, version.is_some())?);
+            rebuilt = Some(rebuild(conn, path, set, rules, why, version.is_some(), progress)?);
             conn = Connection::open(db_file(path)?)
                 .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;
             register(&conn, rules)?;
@@ -260,8 +260,8 @@ impl<'a> Prepare<'a> {
         };
         if let Some(found) = upgrade {
             ensure_room_to_migrate(path, free_space)?;
-            progress.phase(Phase::Backup);
-            back_up(&conn, path, found)?;
+            progress.phase(PreparePhase::Backup);
+            back_up(&conn, path, found, progress)?;
             pg_log::info("catalog", &upgrade_notice(found, current, &backup_path(path, found)));
             upgraded_from = Some(found);
         }
@@ -286,7 +286,7 @@ impl<'a> Prepare<'a> {
             .map_err(|e| Error::step(format!("catalog {}: its key version", path.display()), e))?;
         // The one-time compaction (incremental auto-vacuum's conversion) only under the exclusive hold: it writes the whole
         // file, and a start that holds it shared must not make every other process wait for it.
-        vacuum_if_owed(&conn, (!memory).then_some(path), exclusive.is_some() || memory)?;
+        vacuum_if_owed(&conn, (!memory).then_some(path), exclusive.is_some() || memory, progress)?;
         mark_unheld_missing(&conn)
             .map_err(|e| Error::step(format!("catalog {}: its missing files", path.display()), e))?;
         // The marks are this build's or older (a later build's were refused above, before anything was written).
@@ -396,7 +396,7 @@ impl Catalog {
     }
 
     /// How long a statement on this connection waits for a lock another connection holds before it fails with
-    /// `SQLITE_BUSY` ([`Error::is_busy`]). Every connection starts at 5 s (`crate::schema::BUSY_TIMEOUT_MS`); a writer
+    /// `SQLITE_BUSY` ([`Error::is_busy`]). Every connection starts at `pg_dbfile::BUSY_TIMEOUT`; a writer
     /// that retries on its own, and checks for a stop between tries, sets a shorter one.
     pub fn set_busy_timeout(&self, timeout: Duration) -> Result<()> {
         Ok(self.conn.busy_timeout(timeout)?)
@@ -441,7 +441,7 @@ pub(crate) fn read_only(file: &str, rules: PathRules, cache_kib: u32) -> Result<
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn =
         Connection::open_with_flags(file, flags).map_err(|e| Error::step(format!("catalog {file}: opening it"), e))?;
-    conn.busy_timeout(Duration::from_millis(crate::schema::BUSY_TIMEOUT_MS))?;
+    conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
     register(&conn, rules)?;
     Ok(conn)

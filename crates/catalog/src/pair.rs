@@ -20,7 +20,7 @@
 //! A candidate counts when it matches exactly one row, every row counted (missing or not); several bind nothing and
 //! are counted as ambiguous. A fresh row with children is never paired: pairing deletes it, and its children with it.
 //!
-//! Each tier runs over the fresh rows in batches of at most `WRITE_BATCH` by id, each in a short write transaction of
+//! Each tier runs over the fresh rows in batches of at most `SWEEP_BATCH` by id, each in a short write transaction of
 //! its own, which reads its batch and runs the tier's queries inside it, so a decision sees the rows as they are (an
 //! edit committed between two batches is part of that state), and no other writer waits behind the whole pass. The
 //! last tier's batches also clear the rows nothing paired. A batch is a seek on the set's unpaired index, so each pass
@@ -38,7 +38,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::error::{Error, Result};
 use crate::lease::HeldLease;
 use crate::transaction::write_transaction;
-use crate::types::{Subtree, WRITE_BATCH, skipped_folders, stored_path, under_params};
+use crate::types::{SWEEP_BATCH, Subtree, skipped_folders, stored_path, under_params};
 
 mod coverage;
 pub use coverage::Coverage;
@@ -138,7 +138,7 @@ impl PairScan<'_> {
     /// [`PairScan::pair_after_scan`], into `out`: each batch's counts and ids join it once the batch has committed.
     fn pair_into(&self, coverage: Coverage<'_>, out: &mut Pairing) -> Result<()> {
         // The pass's span in the perf log: its tiers are its children; the transaction time it caused goes on it too.
-        let mut pass = pg_perf::span("pair.after_scan");
+        let mut pass = pg_perf::span("pass.pair_after_scan");
         let tx_at = crate::transaction::tx_mark();
         let held = self.held;
         let rules = held.rules;
@@ -146,7 +146,7 @@ impl PairScan<'_> {
         let under = under_params(rules, held.root);
         // A row this scan saw was upserted in a folder it listed; one in a skipped folder is left out all the same.
         let skipped = {
-            let _setup = pg_perf::span("pair.setup");
+            let _setup = pg_perf::span("pair_after_scan.setup");
             let snapshot = conn.unchecked_transaction()?;
             let skipped = skipped_folders(&snapshot, rules, coverage.skipped)?;
             snapshot.commit()?;
@@ -160,7 +160,7 @@ impl PairScan<'_> {
         let steps1 = Steps::new();
         let mut found1 = 0u64;
         let (rebound1, tx1) = (out.rebound, crate::transaction::tx_mark());
-        let tier1 = pg_perf::span("pair.tier1");
+        let tier1 = pg_perf::span("pair_after_scan.tier1");
         in_batches(conn, held, &under, &skipped, &steps1, out, |tx, fresh, staged| {
             let mut same_name = tx.prepare_cached(SAME_NAME)?;
             for f in fresh {
@@ -203,7 +203,7 @@ impl PairScan<'_> {
             let volumes = pg_perf::Tally::new("volumes");
             let mut found2 = 0u64;
             let (rebound2, tx2) = (out.rebound, crate::transaction::tx_mark());
-            let mut tier2 = pg_perf::span("pair.tier2");
+            let mut tier2 = pg_perf::span("pair_after_scan.tier2");
             in_batches(conn, held, &under, &skipped, &steps2, out, |tx, fresh, staged| {
                 if seen.is_none() {
                     let _volumes = volumes.timer();
@@ -284,7 +284,7 @@ impl PairScan<'_> {
             let steps_r = Steps::new();
             let mut found_r = 0u64;
             let (replaced0, txr) = (out.replaced, crate::transaction::tx_mark());
-            let replace_clear = pg_perf::span("pair.replace_clear");
+            let replace_clear = pg_perf::span("pair_after_scan.replace_clear");
             in_batches(conn, held, &under, &skipped, &steps_r, out, |tx, fresh, staged| {
                 let mut replaced_by = tx.prepare_cached(REPLACED_BY)?;
                 // The fresh rows this batch leaves unpaired. A replaced row is gone (its row took the file), so it is
@@ -340,7 +340,7 @@ impl PairScan<'_> {
         // The ambiguous rows not counted as they were cleared: all of them on a scan that was not complete, which
         // clears nothing; on a complete one, those that stopped being fresh between the tiers (a rating given
         // meanwhile, say), still unpaired.
-        let mut tail = pg_perf::span("pair.ambiguous");
+        let mut tail = pg_perf::span("pair_after_scan.ambiguous");
         {
             let snapshot = conn.unchecked_transaction()?;
             let mut stmt = snapshot.prepare_cached("SELECT unpaired FROM files WHERE id = ?1")?;
@@ -356,7 +356,7 @@ impl PairScan<'_> {
         tail.items(count_u64(ambiguous.len()));
         drop(tail);
 
-        let close = pg_perf::span("pair.close");
+        let close = pg_perf::span("pair_after_scan.close");
         out.unpaired_with_data = conn.query_row(
             concat!(
                 "SELECT count(*) FROM files WHERE unpaired = 1 AND folder_id IN (",
@@ -418,7 +418,7 @@ impl Steps {
 }
 
 /// Run `tier` over the fresh rows of the root this scan saw ([`fresh_rows`]), outside the `skipped` folders, in
-/// batches of at most [`WRITE_BATCH`] by id: each batch is read in a write transaction of its own, which holds the
+/// batches of at most [`SWEEP_BATCH`] by id: each batch is read in a write transaction of its own, which holds the
 /// walk's lease first (`held`), which the tier's queries and writes run in (and `meta.held_exts` is stamped in), and
 /// which commits before the next. A row a batch bound or cleared is gone from the next one's read, and an id below the
 /// last read is never read again. A batch's tier writes what it did into a pairing of its own, which joins `out` only once
@@ -446,7 +446,7 @@ fn in_batches(
         held.hold(&tx)?;
         let batch = {
             let mut read = steps.read.timer();
-            let rows = fresh_rows(&tx, under, after, WRITE_BATCH)?;
+            let rows = fresh_rows(&tx, under, after, SWEEP_BATCH)?;
             read.items(count_u64(rows.len()));
             rows
         };
@@ -568,7 +568,7 @@ fn all_volumes(tx: &Transaction) -> Result<Vec<i64>> {
 }
 
 /// The fresh rows of the root that this scan saw (the walk's set, unpaired), with an identity and no children: the rows to
-/// pair, the next batch of them, at most [`WRITE_BATCH`] with an id after `after`, by id. A row with children is counted
+/// pair, the next batch of them, at most [`SWEEP_BATCH`] with an id after `after`, by id. A row with children is counted
 /// by [`crate::ScanLease::pair_after_scan`] and left alone. A fresh row the scan did not see may be in a folder it did not list,
 /// so it is not paired until a scan sees it.
 ///
@@ -801,6 +801,21 @@ mod tests {
             .unwrap()
     }
 
+    /// The pairing's spans follow the span rule (`pg_perf::span`): the pass is `pass.pair_after_scan`, and its steps are
+    /// `pair_after_scan.<step>`, as a capture of one pairing records them.
+    #[test]
+    fn the_pairing_spans_are_named_by_the_span_rule() {
+        let rules = PathRules::Windows;
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        let (_, records) = pg_perf::capture(|| pair(&mut c, first, true));
+        let names: Vec<&str> = records.iter().filter_map(|r| r.get("name")?.as_str()).collect();
+        assert!(names.contains(&"pass.pair_after_scan"), "{names:?}");
+        assert!(names.contains(&"pair_after_scan.tier1"), "{names:?}");
+        assert!(names.iter().all(|n| *n == "pass.pair_after_scan" || n.starts_with("pair_after_scan.")), "{names:?}");
+    }
+
     /// A pairing that fails after some batches committed returns what they did with its error (section 5): here tier 1's
     /// rebind (its batch committed, so its deleted fresh row is in the result, D14), and not the replacement, whose batch
     /// rolled back. The catalog agrees: the rebind is in, the old row was not replaced.
@@ -851,7 +866,7 @@ mod tests {
         assert_eq!(paired.deleted_ids, vec![FileId::new(fresh_a), FileId::new(fresh_b)]);
     }
 
-    // The pairing works in batches of at most `WRITE_BATCH` fresh rows, each a write transaction of its own, so no
+    // The pairing works in batches of at most `SWEEP_BATCH` fresh rows, each a write transaction of its own, so no
     // other writer waits for the whole pass: 2 500 new files take at least three.
     #[test]
     fn the_pairing_writes_in_short_batches() {

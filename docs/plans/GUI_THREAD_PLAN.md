@@ -41,7 +41,7 @@ The site lists come from grepping `crates/desktop/src` for `app::get()` and from
 | revision   | the catalog's revision of Part 1                                                                                                            |                                                                                                                                                                                                                         |
 | worker     | any thread that is not the GUI thread and not the writer                                                                                    |                                                                                                                                                                                                                         |
 | session    | always qualified: the `Reader`'s session, the saved session (the listing the window reopens with), or the operating system's session        |                                                                                                                                                                                                                         |
-| mark       | always qualified: a border mark on a picture, the pending mark of R4, one of the preparation's version marks, or Part 2b's "checkpoint due" |                                                                                                                                                                                                                         |
+| mark       | always qualified: a border mark on a picture, the pending mark of R4, or one of the preparation's version marks                             |                                                                                                                                                                                                                         |
 
 ## Why
 
@@ -49,11 +49,11 @@ Measured on a copy of the live catalog (see [Measurements](#measurements)):
 
 - **Writes wait on the write lock, up to the 5 s busy timeout** (`schema::SETTINGS`). A rating made during a 7 s hold
   failed after 5.3 s with "database is locked", and the edit was lost.
-- **An import holds the write lock for its pairing.** Each 500-file flush held the lock for 2.0 to 2.5 s in release and
-  12.4 s in debug. Pairing was 76 to 92% of that hold in release and 98% in debug. A GUI write during an import waits
-  for it, and fails if the import holds the lock longer than the timeout.
-- **A GUI turn can stall** for 0.51 to 0.84 s when its commit triggers SQLite's automatic checkpoint (the 1000-frame
-  default). Once, with the library idle, a turn took 737 ms.
+- **An import held the write lock for its pairing.** Each 500-file flush held the lock for 2.0 to 2.5 s in release and
+  12.4 s in debug, and pairing was 76 to 92% of that hold. The import computes no pairs now (Part 2a), so this is the
+  reason the pairing moved out of it, not a present behaviour.
+- **A GUI turn stalled** for 0.51 to 0.84 s when its commit triggered SQLite's automatic checkpoint (the 1000-frame
+  default). That is off now (`wal_autocheckpoint = 0`, Part 2b). Once, with the library idle, a turn took 737 ms.
 
 The first two have one cause: the process has several writers, each with its own connection, and they meet on SQLite's
 lock with a timeout. Today those are the job (scan, import, borders, thumbs), the write-back, the inbox and the GUI's
@@ -111,18 +111,18 @@ Change(...)          ◄───────────────  the chang
 By crate. `pg-catalog` may depend only on `dbfile`, `log`, `model`, `platform` and `query` (`tools/crate-layers.txt`),
 so it knows nothing of commands, the bus, the job or the write-back.
 
-| Component                                 | Crate             | What it is                                                                                                                                                                                                                                                                                 |
-|-------------------------------------------|-------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Database`                                | `pg-catalog`      | The one way the app, the command-line tool and the tests open a catalog file. It owns the file's shared hold, starts the writer and the watcher, and hands out read connections and the writer's handle. See [Opening the `Database`](#opening-the-database).                              |
-| The writer                                | `pg-catalog`      | One thread with the one writable connection. See [The writer](#the-writer).                                                                                                                                                                                                                |
-| Read connections                          | `pg-catalog`      | Every other connection, opened `query_only`.                                                                                                                                                                                                                                               |
-| The watcher                               | `pg-catalog`      | One thread with its own read connection, started only when the `Database` is given a function to report to. With the writer it notices another process's writes (R3a).                                                                                                                     |
-| The thread role, `Stop`, the panic marker | `pg-platform`     | Three small things `pg-catalog` must be able to use without `pg_jobs`.                                                                                                                                                                                                                     |
-| Command thread                            | `pg_app`          | One thread that owns the GUI's commands: it coalesces them (R6), runs each as an edit-class write, and does what follows a commit.                                                                                                                                                         |
-| Point lane                                | `pg_app`          | A FIFO executor with its own thread and read connection, opened at startup. It serves details, entry, `file_path`, views and roots. It never drops a request and never waits on the writer (a WAL read). It keeps its page cache. After stop it answers each queued request with an error. |
-| Listing lane                              | `pg_app`          | The existing `Reader`, unchanged in behaviour (`crates/app/src/reader.rs:209-238`: the newest request per Reader session and kind replaces the waiting one and cancels the running one). Its connection becomes a read connection.                                                         |
-| Providers                                 | `pg_app`, desktop | The image providers read through `Images` and the catalog pool on their own threads, as today (`crates/app/src/images.rs`). They do not use the point lane, so its one thread is not a bottleneck for them.                                                                                |
-| Probe threads, the control lane, the pool | `pg_app`          | Part 5's workers: see [Part 5](#part-5-the-worker-items).                                                                                                                                                                                                                                  |
+| Component                                 | Crate             | What it is                                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Database`                                | `pg-catalog`      | The one way the app, the command-line tool and the tests open a catalog file. It owns the file's shared hold, starts the writer and the watcher, and hands out read connections and the writer's handle. See [Opening the `Database`](#opening-the-database).                                                                                  |
+| The writer                                | `pg-catalog`      | One thread with the one writable connection. See [The writer](#the-writer).                                                                                                                                                                                                                                                                    |
+| Read connections                          | `pg-catalog`      | Every other connection, opened `query_only`.                                                                                                                                                                                                                                                                                                   |
+| The watcher                               | `pg-catalog`      | One thread with its own read connection, started only when the `Database` is given a function to report to. With the writer it notices another process's writes (R3a).                                                                                                                                                                         |
+| The thread role, `Stop`, the panic marker | `pg-platform`     | Three small things `pg-catalog` must be able to use without `pg_jobs`.                                                                                                                                                                                                                                                                         |
+| Command thread                            | `pg_app`          | One thread that owns the GUI's commands: it coalesces them (R6), runs each as an edit-class write, and does what follows a commit.                                                                                                                                                                                                             |
+| Point lane                                | `pg_app`          | A FIFO executor with its own thread and read connection, opened at startup. It serves `file_path`, `stamp_of`, `find_by_stamp` and roots, and details and entry once Part 3 moves them. It never drops a request and never waits on the writer (a WAL read). It keeps its page cache. After stop it answers each queued request with an error. |
+| Listing lane                              | `pg_app`          | The existing `Reader`, unchanged in behaviour (`crates/app/src/reader.rs:209-238`: the newest request per Reader session and kind replaces the waiting one and cancels the running one). Its connection becomes a read connection.                                                                                                             |
+| Providers                                 | `pg_app`, desktop | The image providers read through `Images` and the catalog pool on their own threads, as today (`crates/app/src/images.rs`). They do not use the point lane, so its one thread is not a bottleneck for them.                                                                                                                                    |
+| Probe threads, the control lane, the pool | `pg_app`          | Part 5's workers: see [Part 5](#part-5-the-worker-items).                                                                                                                                                                                                                                                                                      |
 
 **Read connections.** Every connection but the writer's is opened with `PRAGMA query_only = ON`, so SQLite refuses a
 write on it. `Catalog.conn` is `pub(crate)`, so nothing outside the crate can switch the pragma off. A read connection
@@ -139,7 +139,7 @@ to it, on a `query_only` connection that it opens and drops for each call (`crat
 **Two rules for every write.**
 
 - *A transaction holds only SQL.* Anything computed inside it keeps every other write waiting, so whatever a write needs
-  computed is computed by its caller first. Part 2a is the first case: the import's pairing.
+  computed is computed by its caller first. Part 2a is the first case: the pairing pass's join runs off the writer.
 - *A write decides inside its transaction.* A worker reads on one connection and writes on another, so what it read may
   be stale by the time its write runs. A closure re-reads, inside the transaction, whatever its write depends on, as
   `store_analysis` does with `IS_CURRENT`. The transaction type has only writers today (`core.rs:209-237`); it gains the
@@ -290,7 +290,7 @@ to 3 and 5 to 7 run on the opening thread.
 Everything that takes the catalog's path today takes the `Database`: `Runner::start` (`crates/library/src/runner.rs`),
 the write-back's `Writer::start` (`crates/writeback/src/lib.rs:222`, restarted in `tend`), `pg_thumbs::run`
 (`crates/thumbs/src/lib.rs:173`) and `Inbox::start` (`crates/app/src/app.rs:66`). It also gives what callers read from
-the prepared catalog today: whether it was rebuilt (`app.rs:64`, `crates/cli/src/report.rs:62`), and the file's path,
+the prepared catalog today: whether it was rebuilt (`app.rs:64`), and the file's path,
 which the thumbnail cache attaches by (`thumbs/src/lib.rs:180`).
 
 **Why this order.** When it is the sole opener, `prepare` holds the file exclusively until after its marks
@@ -493,9 +493,9 @@ item, so the harness's `findChildren` still finds the objects. The trace stages 
   - *It is spaced.* A full listing of the large root takes up to 430 ms (`crates/app/src/reader.rs:178-183`) and a full
     layout pass on the GUI thread. A refresh is not started while the last one is in flight, nor within 5 s of the last
     one's start; a cause that arrives meanwhile is kept, and one refresh follows. The 5 s is chosen, not measured.
-- **R3a, writes from another process.** The command-line tool writes the same catalog through its own `Database` and its
-  own writer: scan, import, remove, the marks that make files pending import, borders, thumbs and the write-back
-  (`crates/cli/src/lib.rs:218`, `:228`, `:248`, `:279`, `:324`). The screenshot fixtures
+- **R3a, writes from another process.** Another process writes the same catalog through its own `Database` and its own
+  writer, as the command-line tool did until it was removed: scan, import, remove, the marks that make files pending
+  import, borders, thumbs and the write-back. The screenshot fixtures
   (`tools/shots/fixture.py:82-102`) write rows directly with no revision; they run with no window open.
   - *The tool keeps writing the catalog itself.* The alternative is one process owning the file, with the tool sending
     its work to a running window. That would remove this rule and every wait on another process, at the cost of a
@@ -694,7 +694,7 @@ Parts are in dependency order: no part uses what a later one builds, and the app
 | Part | Builds                                                                                            | Why here                                                                                                                                                                          |
 |------|---------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 1    | the `Database`, the writer, read-only connections, the revision, the command thread               | Everything else stands on it: the revision is bumped in one place only once there is one writer. It makes the pool read-only, so the GUI's writes need the command thread at once |
-| 2    | the import's pairing outside its transaction; the checkpoint, if measured to be needed            | The pairing would otherwise hold the writer                                                                                                                                       |
+| 2    | the pairing pass's writes as short transactions; the end-of-job checkpoint, if needed             | The pairing pass would otherwise hold the writer for a whole run                                                                                                                  |
 | 3    | the read side: reads that return their revision, the point lane, R2, the change payloads, startup | A write whose result the GUI cannot read back consistently is worse than a write that waits                                                                                       |
 | 4    | the GUI stops waiting: the pending set, the mark, the close                                       | It needs Part 3's revisions                                                                                                                                                       |
 | 5    | the file, lock and log work that is still on the GUI thread                                       | Independent of the catalog                                                                                                                                                        |
@@ -740,7 +740,7 @@ blocked, so nothing can be posted to it).
   the `add_root` write.
 - Coalescing (R6) is in the command thread from the start but cannot happen yet: the GUI sends one command and waits.
 - So the GUI behaves as today after Part 1. The job does not: its writes now wait on another process instead of failing
-  after 5 s (Part 2a). Part 4 removes the GUI's wait, and Part 6's check then forbids it.
+  after 5 s (Part 2a keeps the pairing pass's transactions short). Part 4 removes the GUI's wait, and Part 6's check then forbids it.
 
 **Opening, until Part 3.** `app::open` still runs on the main thread, before Qt (`crates/desktop/src/lib.rs:164`).
 
@@ -780,8 +780,7 @@ caller sees it where it calls `write`, before the error is folded into the calle
   (`Ok(Step::Preempted)`), with no notice. Two places flatten or misroute an error today and must test for it first:
   - the scan's `ScanError::Failed`, which posts `ScanFailed` and calls `scanned()`;
   - the thumbnail pass, which turns the ledger's error into a `String` inside `pg_thumbs`
-    (`crates/thumbs/src/lib.rs:77-78`). `LedgerOutcome` gains a stopped case, which the command-line tool also reads
-    (`crates/cli/src/lib.rs:267`). In that case the pass still holds the files' change numbers back (`fold(first_failed,
+    (`crates/thumbs/src/lib.rs:77-78`). `LedgerOutcome` gains a stopped case, which every reader of it matches. In that case the pass still holds the files' change numbers back (`fold(first_failed,
     ...)`, `thumbs/src/lib.rs:159-163`), or the cache's check would pass over failures that were never recorded.
 - *In the write-back* a `write_done` that is stopped after the file was rewritten does not leave the catalog and the
   file apart: the temp is recorded (`crates/writeback/src/lib.rs:579`), and `finish_copy` (`:649`) completes it at the
@@ -809,7 +808,6 @@ These run on a bare connection today and are converted:
 - `set_mark` (`crates/catalog/src/lifecycle.rs:179`), which opens its own immediate transaction. It backs the
   preparation's marks, and rewrites `files.pending`, `seq` and `analysis.taken`;
 - the scan lease's direct renewal and release (`crates/catalog/src/core.rs:264-271`, `:302-308`);
-- the command-line tool's review import, which makes one bare write per row (`crates/cli/src/borders.rs:196`);
 - the catalog's own tests that write raw SQL through `c.conn` outside the fixtures (`ledger.rs:529`, `pair.rs:567`,
   `roots.rs:545`, `writers.rs:959-965`), which would fail on a `query_only` connection.
 
@@ -843,10 +841,11 @@ thread runs on the prepared connection before it moves it to the writer; and the
 
 | Transaction                                 | Size                                                                                | Hold                                                                                             |
 |---------------------------------------------|-------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------|
-| import flush                                | 500 files (`crates/import/src/lib.rs:18`)                                           | 0.19 to 0.56 s once Part 2a is in; 2.0 to 2.5 s before it (release)                              |
+| import batch                                | 500 files                                                                           | 0.19 to 0.56 s (release, the SQL alone: measured before the pairing left the import)             |
+| pairing pass, one slice's writes            | `WRITE`, 4,000 pictures per transaction (`pg_import::pairs`)                        | not measured on the writer ([Open](#open))                                                       |
 | scan batch                                  | 10,000 entries, and a larger folder is one batch (`crates/scan/src/lib.rs:136-138`) | not measured; the test's bound is 3 s in debug (`:1306`)                                         |
 | borders                                     | 500 (`crates/borders/src/lib.rs:22`)                                                | not measured                                                                                     |
-| pairing tiers, `mark_missing`               | 1,000 (`crates/catalog/src/types.rs:85`)                                            | not measured; tier 2's first batch runs a `SELECT DISTINCT volume` inside it (`pair.rs:128-131`) |
+| `mark_missing`                              | 1,000                                                                               | not measured                                                                                     |
 | thumbs ledger                               | 200, or every 2 s (`crates/thumbs/src/lib.rs:27`, `:30`)                            | small                                                                                            |
 | `remove_root`                               | one `UPDATE` over the folder                                                        | 2.3 to 3.6 s (debug, the larger root)                                                            |
 | the preparation's marks, in another process | every file row, twice                                                               | seconds; not measured                                                                            |
@@ -859,8 +858,8 @@ one `meta` row holding it (one `Step::Sql`; a migration already runs in one writ
 by the thumbnail cache. An older build refuses a newer schema (`crates/catalog/src/core.rs:75-81`, `:143-148`), so no
 process writes the file without bumping, apart from the screenshot fixtures (R3a).
 
-- *The bump is the writer's, at commit.* A transaction holds many writes (the import stores 500 analyses and their pairs
-  in one), so the writer bumps once, just before `COMMIT`, in the same transaction as the data.
+- *The bump is the writer's, at commit.* A transaction holds many writes (the import stores 500 analyses in one), so
+  the writer bumps once, just before `COMMIT`, in the same transaction as the data.
 - *Only when something changed.* The writer compares the connection's `total_changes` before and after the closure
   (rusqlite exposes it, `src/lib.rs:1064`). It counts rows changed by triggers and foreign-key actions too, and it never
   under-counts a data change; it over-counts an `UPDATE` to identical values, so a lease heartbeat bumps. A transaction
@@ -876,108 +875,44 @@ process writes the file without bumping, apart from the screenshot fixtures (R3a
 
 Part 1 only writes the revision. The reads that return it are built in Part 3, with the read side that uses it.
 
-### Part 2, the import's pairing and the checkpoints
+### Part 2, the pairing pass's writes and the checkpoint
 
-**2a, the pairing is computed outside the write transaction; the index changes only after commit.**
+**2a, the pairing pass's writes are short transactions through the one writer.**
 
-Today the import (`crates/import/src/lib.rs`) runs each 500-file batch as: open the transaction; `store_analysis`;
-`pair_and_insert` (query, then insert) inside it; `store_pdq_pair`; commit. With one writer, that transaction would run
-on the writer's thread, and its pairing (76 to 92% of the hold) would keep every other write waiting. The hold is the
-reason, not correctness: today's import already skips pairing for a rejected file and has no index rollback. The
-design replaces it:
+The import computes no pairs. Each 500-file batch stores its pictures' analyses and hashes and marks their pairs owed
+(`pairs_owed`), in one transaction (`crates/import/src/lib.rs`). The pairs come from the pairing pass
+(`pg_import::pairs`): it joins the owed pictures against every picture with stored hashes (`pg_dedup::join`), in slices,
+and writes each slice in transactions of at most `WRITE` (4,000) pictures: a pair with its guards (`PairsWriter`), then
+the picture marked done. Those transactions are job writes like any other. They go through the one writer, one at a
+time, and a stop lands between two of them: what was written stays, and what is still owed stays owed (`pairs.rs`).
 
-- **Scratch split.** `PdqIndex::best_matches` and `query` (`crates/dedup/src/pdq_index.rs:283-345`, both `&mut self`
-  today) take `&self` and a caller-owned `QueryScratch { seen: Vec<u32>, query_no: u32, found: Vec<(FileId, u32)> }`.
-  Today `seen` and `query_no` are fields of the index (`pdq_index.rs:53-54`, mutated at `:308-322`); `found` is already
-  a caller's buffer (`Pairer.found`, `crates/dedup/src/pairer.rs:13`) and moves into the scratch with `Pairer.best`
-  (`:15`). `QueryScratch::ensure(len)` sizes `seen` to the index. `Pairer` keeps the index only.
-  `Pairer::pairs_in_index(&self, scratch, id, orientations)` returns each neighbour's best (distance, orientation), self
-  excluded. `Pairer::insert(&mut self, id, orientations)` is the post-commit insert.
-- **Batch matching, on the job's thread, before the write.** The candidates are the batch's files with a usable dihedral
-  (today's `quality_ok` test, a local in `crates/import/src/lib.rs:61`), in the batch's own order. That is the order the
-  items reached the sink (`crates/jobs/src/pipeline.rs:259`), which is the order today's loop pairs them in. For
-  candidate k: its pairs against the index, plus its pairs against each earlier candidate j < k of the same batch. For
-  j, a distance `d` between an orientation `v` of k and an orientation of j within `MATCH_DISTANCE` gives j's best `(d,
-  v)`: the rule `best_matches` applies to stored entries.
-- **The write.** One job write. Store the analyses (`store_analysis`, `crates/catalog/src/writers.rs`, with its
-  `IS_CURRENT` test). Store a pair only when both of its files were stored. A rejected file's pairs are then dropped,
-  and no other pair changes, because a pair is a relation between two files. `store_analysis` deletes every pair naming
-  its file (and so does `store_failure`), so the batch's pairs are written after both files' analyses, in the same
-  transaction. The write returns which files were stored.
-- **After commit.** Insert the stored candidates' orientations (`Pairer::insert`). The room is checked before the write:
-  `u32::try_from` of the index's length plus the orientations must succeed, the u32 link limit. (`reserve()` only grows
-  capacity, `pdq_index.rs:199`.) So this insert cannot fail with `IndexFull` (`pdq_index.rs:213`, `:274`). The index
-  holds only files that are not pending import (`crates/catalog/src/work.rs:124-126`), so a file being imported is never
-  in it already: nothing needs removing and nothing is inserted twice.
-- **Equivalence.** Sequential query-then-insert pairs each new file with the earlier stored files. Batch matching gives
-  the same pairs for two reasons, and neither is the order test:
-  - the index is exact, not approximate (multi-index hashing with `MAX_RADIUS = 31 = MATCH_DISTANCE`, `pdq_index.rs:1`,
-    `crates/model/src/pdq.rs:7`), so a brute-force comparison inside the batch finds what a query of the index would.
-    `a_built_index_finds_exactly_the_brute_force_set` (`pdq_index.rs:452`) tests that;
-  - the later file is the query in both, so the stored orientation is the same. The variant is the query file's
-    orientation, ties keep the lowest (`d < b.1`, `pdq_index.rs:295`), and `store_pdq_pair` orders the ids but not the
-    variant (`crates/catalog/src/writers.rs`).
+- **Matching is off the writer.** The join runs on a thread of its own while the previous slice's pairs are written, so
+  no pairing work sits inside a transaction. A transaction holds the writer for its SQL alone.
+- **Hold.** The hold of one pairing transaction is not measured on the writer ([Open](#open)). The import's batch
+  transaction, which is its SQL alone, held the writer 0.19 to 0.56 s in release, measured before the pairing moved out
+  of the import.
+- **Tests (planned).** A stop between two pairing transactions keeps the pairs already written and leaves the rest owed;
+  the next run writes the rest and stores the same pairs as one uninterrupted run.
 
-  A rejected file's pairs are not stored in either: today a rejected file skips pairing (`import/src/lib.rs:57-60`).
-  `pairs_do_not_depend_on_import_order` (`pdq_index.rs:386-414`) does not cover this. It compares only the set of id
-  pairs across sequential orders, on `PdqIndex`, without distances or variants.
-- **A neighbour that changed.** "Both files stored" covers the batch's own files. A pair with a file already in the
-  index is stored even if that file changed between the matching and the commit. Whether today's import has the same
-  window, and whether the write should re-check the neighbour, is not traced ([Open](#open)).
-- **Failure.** A commit that fails leaves the index unchanged, because nothing was inserted. The run ends at that batch,
-  as today; today the index is simply dropped with the run.
-- **Busy.** The import has no busy policy of its own. Its write waits in the writer's queue, and the writer waits on
-  another process until the job's quit and its grace have passed (R5). Today a busy batch fails after the 5 s timeout
-  and ends the run (`pipeline.rs:262`).
-- **Cost.** Batch matching is in memory: about 125,000 pairs of 64 orientation comparisons per 500 files. Not measured.
-  The writer's hold is the SQL alone: flush minus pairing was 0.19 to 0.56 s per batch (second pass, release).
-- **Tests.** A failed commit leaves the index unchanged. A pair naming a rejected file is not stored. A new equivalence
-  test: the same files, imported one per batch and all in one batch, store the same pairs with the same distance and
-  variant, including two files of one batch that match each other. The order test still holds.
+**2b, the checkpoint at the end of a job.**
 
-**2b, the checkpoint yields to edits.**
+Automatic checkpoints are already off: the catalog's settings set `wal_autocheckpoint = 0` (`crates/catalog/src/schema.rs`),
+so a commit never runs one. The stall measured on 2026-11-13 (0.51 to 0.84 s on a commit at 1000 frames,
+[Measurements](#measurements)) was that automatic checkpoint, and it is gone. The writer's thread runs a PASSIVE checkpoint
+at the end of its work instead (`Catalog::checkpoint_passive`, and `checkpoint_if_wal_over` for the size bound).
 
-**Precondition.** In each measured run one turn stalled 100 ms or more, at the first 1000-frame checkpoint. Every turn
-was timed and no other stalled, so the about 20 checkpoints that should have followed in the same run cost under 100 ms
-each, if they ran ([Measurements](#measurements)). What is not known is whether they ran, what each cost, and what the
-first one paid for. Measure that first ([Open](#open)). If only the first one costs, SQLite's automatic checkpoint stays
-as it is and this part is not built.
+What is not known is whether that end-of-job checkpoint delays an edit queued behind it, and for how long, at the WAL
+size an import or a pairing run leaves ([Open](#open)). Only if it does: the writer runs the checkpoint when no edit is
+queued, not as the job's last act. No WAL hook is needed for that, since no commit runs a checkpoint.
 
-If they do stall, an automatic checkpoint runs on the writer's thread after a commit and delays whatever is queued
-behind it, an edit included. So the writer decides when, and runs it itself; the checkpoint gets no thread of its own:
-
-- The writer's connection registers a WAL hook (`Connection::wal_hook`, verified in the locked rusqlite revision
-  `9d76035` (since moved to `ac441bb`) behind the `hooks` feature, which the workspace's rusqlite entry enables; it takes `&mut Connection`). Registering a hook replaces
-  SQLite's default hook, which is the automatic checkpoint (`sqlite3_wal_autocheckpoint` is itself a `sqlite3_wal_hook`
-  call in the bundled `sqlite3.c`), so no pragma is needed. The hook runs only on a commit. It receives the frame count
-  and, at 1000 frames or more (SQLite's default), marks a checkpoint as due. It does no SQL and always returns `Ok(())`,
-  since an error becomes an SQLite error code.
-- Read connections never commit a write, so they never run an automatic checkpoint, and they are closed by drop
-  ([Design](#design)), so they never run the close's `TRUNCATE` either. The rebuild's connection has no hook; it ends
-  with `wal_checkpoint(TRUNCATE)` and a close (`crates/catalog/src/rebuild.rs:119-120`).
-- *When it runs.* A due checkpoint runs once, as `PRAGMA wal_checkpoint(PASSIVE)`, as soon as no edit is queued: ahead
-  of the next service or job write, or at once if the queue is empty. Running it clears the mark, whatever it achieved;
-  only a later commit can set the mark again. So an idle writer does not checkpoint in a loop, and a session of edits
-  alone still checkpoints when the edits pause. An edit that arrives during the checkpoint waits for it. A passive
-  checkpoint reports "busy" as a column of its result row, not as an error, so the writer reads the row.
-- *The bound is the automatic checkpoint's, no better.* The writer is the only one in this process that appends, and it
-  is not appending while it checkpoints. But a passive checkpoint cannot pass a frame that a reader's snapshot still
-  needs, and the WAL restarts only when no reader is in it. A reader that holds one snapshot for long pins it: the
-  thumbnail cache's pending query holds one read transaction over both files (`crates/thumbcache/src/reader.rs:29-62`),
-  and a pass that keeps a cursor open across its own writes would do the same. Another process appends too. All of that
-  is true of the automatic checkpoint today.
-- A file size is not used as the trigger, because the WAL file keeps its size after a checkpoint, so a size test would
-  fire on every commit.
-- The close still runs `TRUNCATE` (`crates/catalog/src/core.rs:52-53`), on the writer's connection, last
-  ([Shutdown](#shutdown)).
-- Measured (first observations; see [Measurements](#measurements)): with auto-checkpoint on, a commit at 1000 frames
-  stalled 0.51 to 0.84 s, in four runs. With it off, the slowest of 3,000 turns took 3 to 5 ms, and the WAL grew to 90
-  MB.
-- **Tests.** Both read the frame count the hook reports, not the file size, which never shrinks. Both run with no other
-  reader open.
-  - Commits of a few frames each cross 1,000 frames with the queue empty. The commit after the checkpoint reports a
-    frame count below 1,000 (the WAL restarted).
-  - An edit-class write is queued when the count crosses 1,000. It returns before the checkpoint runs.
+- *The bound is SQLite's.* A passive checkpoint cannot pass a frame that a reader's snapshot still needs, and the WAL
+  restarts only when no reader is in it. A reader that holds one snapshot for long pins it: the thumbnail cache's pending
+  query holds one read transaction over both files (`crates/thumbcache/src/reader.rs`), and a pass that keeps a cursor
+  open across its own writes would do the same. Another process appends too.
+- The close still runs `TRUNCATE` (`Catalog::close`, `crates/catalog/src/core.rs`), on the writer's connection, last
+  ([Shutdown](#shutdown)). Read connections are closed by drop, so they never run it.
+- **Test (planned).** An edit queued while an end-of-job checkpoint runs returns after it, and the test records how long
+  the wait is at the WAL size of a full import.
 
 ### Part 3, the read side
 
@@ -1435,19 +1370,21 @@ The Goal accepts a mutex that no thread holds across I/O or a wait.
 
 ### Catalog reads on the GUI thread → point lane
 
-| Site                              | Call                                                 | Reached from                                                                                                                                                                                | Target                                                                                                                                                |
-|-----------------------------------|------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `gallery/state.rs` `with_details` | `reading().details`                                  | `gallery/model.rs` `refresh_viewed` (from `set_viewing_holding` and `bump_revision`) and `refresh_derived` (`model.rs:264-272`); the `info` and `border_rejected` callers are Rust, not QML | point lane, into a details slot ([Qt-side values](#qt-side-values))                                                                                   |
-| `gallery/state.rs` `fresh_entry`  | `reading().entry`                                    | `Grid::arrive` (`crates/client/src/grid.rs:289`, for edited ids) and `refresh_turned` (`gallery/edits.rs`)                                                                                  | removed in Part 3. For `arrive`: the reply applied as an ack, and R2's notes (below). For `refresh_turned`: the point lane's re-read at `Turned`      |
-| `gallery/state.rs` memo           | two entries (`state.rs:129-130`)                     | `with_details`                                                                                                                                                                              | replaced by the details slots                                                                                                                         |
-| `animation.rs` `restart`          | `catalogs().file_path`                               | the viewer starting an animation                                                                                                                                                            | point lane                                                                                                                                            |
-| `video_source.rs` `play`          | `catalogs().file_path`                               | the viewer starting a video                                                                                                                                                                 | point lane                                                                                                                                            |
-| `yandex.rs` `search_file`         | `catalogs().file_path`                               | the Yandex panel's search of a file                                                                                                                                                         | point lane                                                                                                                                            |
-| `library.rs` `load_roots`         | `library().roots()`                                  | `start`, `add_path`, `remove_folder`                                                                                                                                                        | the startup worker's slot at start ([Startup](#startup)); the command's ack after an add or a removal (R4); the point lane on a refresh of everything |
-| `library.rs` `rescan`             | the roots read (`crates/app/src/library.rs:327-329`) | `rescan` (`library.rs:240`), before it queues the scans                                                                                                                                     | point lane, then the control lane queues the scans (R7)                                                                                               |
-| `shell.rs` `view_names`           | `views().all()`                                      | the saved views' list, after each save and delete, and at startup (`shell.rs:48`)                                                                                                           | the startup worker's slot at start; the command's ack after a save or delete (R4)                                                                     |
-| `shell.rs` `apply_view`           | `views().view`                                       | the views menu, called synchronously from QML                                                                                                                                               | an in-memory lookup in the saved views the GUI holds (R4)                                                                                             |
-| `controller.rs` `Core::new`       | `views().listing()`, `views().view`, `prefs().get()` | `Shell`'s construction during QML load, before the first frame                                                                                                                              | read on the startup worker and taken from the slot                                                                                                    |
+| Site                                  | Call                                                 | Reached from                                                                                                                                                                                | Target                                                                                                                                                                                   |
+|---------------------------------------|------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `gallery/state.rs` `with_details`     | `reading().details`                                  | `gallery/model.rs` `refresh_viewed` (from `set_viewing_holding` and `bump_revision`) and `refresh_derived` (`model.rs:264-272`); the `info` and `border_rejected` callers are Rust, not QML | point lane, into a details slot ([Qt-side values](#qt-side-values))                                                                                                                      |
+| `gallery/state.rs` `fresh_entry`      | `reading().entry`                                    | `Grid::arrive` (`crates/client/src/grid.rs:289`, for edited ids) and `refresh_turned` (`gallery/edits.rs`)                                                                                  | removed in Part 3. For `arrive`: the reply applied as an ack, and R2's notes (below). For `refresh_turned`: the point lane's re-read at `Turned`                                         |
+| `gallery/state.rs` memo               | two entries (`state.rs:129-130`)                     | `with_details`                                                                                                                                                                              | replaced by the details slots                                                                                                                                                            |
+| `animation.rs` `restart`              | `catalogs().file_path`                               | the viewer starting an animation                                                                                                                                                            | point lane                                                                                                                                                                               |
+| `video_source.rs` `play`              | `catalogs().file_path`                               | the viewer starting a video                                                                                                                                                                 | point lane                                                                                                                                                                               |
+| `yandex.rs` `search_file`             | `catalogs().file_path`                               | the Yandex panel's search of a file                                                                                                                                                         | point lane                                                                                                                                                                               |
+| `library.rs` `load_roots`             | `library().roots()`                                  | `start`, `add_path`, `remove_folder`                                                                                                                                                        | the startup worker's slot at start ([Startup](#startup)); the command's ack after an add or a removal (R4); the point lane on a refresh of everything                                    |
+| `library.rs` `rescan`                 | the roots read (`crates/app/src/library.rs:327-329`) | `rescan` (`library.rs:240`), before it queues the scans                                                                                                                                     | point lane for the folders, then the worker records and scans them (the control lane, R7, is Part 5)                                                                                     |
+| `shell.rs` `view_names`               | `views().all()`                                      | the saved views' list, after each save and delete, and at startup (`shell.rs:48`)                                                                                                           | held by `Views`, read when the app opens; a save or delete runs on the worker, and the names it leaves are applied on the Qt thread (R4)                                                 |
+| `shell.rs` `apply_view`               | `views().view`                                       | the views menu, called synchronously from QML                                                                                                                                               | an in-memory lookup in the saved views the app holds (`Views`, no read)                                                                                                                  |
+| `controller.rs` `Core::new`           | `views().listing()`, `views().view`, `prefs().get()` | `Shell`'s construction during QML load, before the first frame                                                                                                                              | read when the app opens, on the point lane (`App::start_reads`), and taken from there (the startup worker is Part 3)                                                                     |
+| `shell.rs` `persist` (`SaveLastFile`) | `catalogs().stamp_of` (`shell.rs:129`)               | the window's save of the shown file's stamp (the flush at close, and each save of the last file)                                                                                            | point lane: `Point::stamp_of`; its reply writes the preference on the worker. A failed read is a notice and changes nothing, since a failed read is not the file's absence               |
+| `shell.rs` `reveal_folder`            | `library().roots()` (`shell.rs:546`)                 | a failed folder's Reveal (the failed-files list's "show the folder")                                                                                                                        | point lane: `Point::roots`; the reply decides the Reveal. A library root is refused, a failed read is the Reveal's inline error, and the parent is shown only for a folder inside a root |
 
 **The listing's `arrive`.** `Grid::arrive` reloads the edited ids (`crates/client/src/grid.rs:282-292`) through the
 synchronous `fresh_entry`, for the ids the GUI has edited while the list loaded. The design needs no such reload. The
@@ -1518,10 +1455,6 @@ restored with `git checkout`: the import's flush was timed, and `wal_autocheckpo
 experiment. The library job and the write-back were never started, so no image file was written. Debug build unless
 marked release.
 
-The first pass's import flush table (one 500-file batch) is superseded by the second pass and is not kept. Its debug
-figures agree with the second pass; its release batch total (1,833.6 ms) is lower than the second pass's release flushes
-(2,066 to 2,386 ms), and the difference is not explained.
-
 ### Idle GUI-thread calls (debug, ms)
 
 | Call                             | p50   | p95   | max     | n   |
@@ -1547,7 +1480,7 @@ The first `details` call on a cold pool took 3.041 ms.
 | `edit().rate` during a 2 s hold                  | 2,090 ms, succeeded                          |
 | `edit().rate` during a 7 s hold                  | 5,327 ms, failed with "database is locked"   |
 
-### Turn stall (second pass; 3,000 turns on image files, debug)
+### Turn stall (second pass; 3,000 turns on image files, debug; before `wal_autocheckpoint = 0`)
 
 | Setting                         | Runs | Stalls of 100 ms or more       | Slowest (ms)               | WAL before the stall                   |
 |---------------------------------|------|--------------------------------|----------------------------|----------------------------------------|
@@ -1558,36 +1491,6 @@ Only one stall of 100 ms or more was seen per run, at the first 1000-frame check
 of the 21 in a 3,000-turn run, at roughly 7 frames per turn) were not timed separately. So the data show that this
 checkpoint stalled, and the stall disappears without it. They do not show that every checkpoint stalls ([Open](#open)).
 The typical turn took 0.16 to 0.22 ms (p50) in both settings.
-
-### Import flush, release (second pass; 2,000 pending files, four batches of 500)
-
-| Batch | Flush (ms) | Pairing inside the flush (ms) | Pairing share | SQL share (flush minus pairing, ms) |
-|-------|------------|-------------------------------|---------------|-------------------------------------|
-| 1     | 2,333.5    | 1,775.1                       | 76%           | 558.4                               |
-| 2     | 2,386.2    | 2,193.3                       | 92%           | 192.9                               |
-| 3     | 2,066.1    | 1,875.3                       | 91%           | 190.8                               |
-| 4     | 2,235.1    | 2,041.6                       | 91%           | 193.5                               |
-
-The import took 15.15 s, with 854 pairs and no failed file. With a rating loop during the import, the flushes were 2,035
-to 2,467 ms and the pairing 1,821 to 2,142 ms. Pairing is in-memory work (`crates/dedup/src/pairer.rs`), so the pairing
-share is matching time, not SQL time.
-
-### Import flush, debug (second pass; 500 pending files, one batch)
-
-Flush 12,363.4 ms; pairing 12,159.3 ms (98%). The import took 35.8 s.
-
-### Rating during the import (second pass)
-
-`set_rating` with write-back on, one call per loop iteration on a second connection. The loop slept 20 ms between calls.
-The run time divided by the count is about 52 ms (debug) and 66 ms (release), but that average includes the time the
-loop spent blocked on the import's lock (about 12 s of the debug run, the one 12.4 s flush, and about 9 s of the release
-run, its four flushes). An unblocked iteration took about 30 ms: the call plus a 20 ms sleep at the Windows timer's
-granularity.
-
-| Build                | Import | Ratings ok | Failed                                   | Wait p50 / p95 / max (ms) |
-|----------------------|--------|------------|------------------------------------------|---------------------------|
-| Debug, 500 files     | 35.8 s | 688        | 2, both "database is locked" after 5.3 s | 0.41 / 1.18 / 1,582       |
-| Release, 2,000 files | 15.1 s | 228        | 0                                        | 0.49 / 2.26 / 2,345       |
 
 ### Bulk writes (second pass; debug, three runs each, a fresh copy each time)
 
@@ -1615,9 +1518,6 @@ fresh-connection cost on each request. The point lane keeps its page cache, so t
 - Reads don't wait on a writer: the 200 reads during the 2 s hold had a maximum of 0.16 ms.
 - A GUI write waits for the whole hold. A 2 s hold made the rating wait 2.09 s. A 7 s hold made it fail at 5.3 s, so the
   edit was lost. That is the 5 s busy timeout.
-- Each import batch holds the write lock for its whole flush: 2.0 to 2.5 s per 500 files in release, and 12.4 s in
-  debug. In debug, two ratings failed with "database is locked" after 5.3 s. In release, none failed; the longest wait
-  was 2.35 s.
 - The start-state read (`Core::new`) runs before the first frame. It is a read, so it does not wait on a writer.
 
 ## Open
@@ -1627,12 +1527,13 @@ section is what is not settled, and what was checked.
 
 ### Measurements that gate a decision
 
-- **Checkpoints, counted. This gates Part 2b.** Count the checkpoints in a 3,000-turn run, and time each one. The turn
-  timings already show that none but the first cost 100 ms or more. Not known: whether the later ones ran, what each
-  cost, and what the first one pays for.
+- **The end-of-job checkpoint, timed. This gates Part 2b.** With `wal_autocheckpoint = 0`, time the PASSIVE checkpoint at
+  the end of an import and of a pairing run, at the WAL size each leaves, and whether an edit queued behind it waits.
+  The 2026-11-13 turn timings were taken with the automatic checkpoint on, so they say nothing about this.
 - **How long the job's transactions hold the writer.** The scan batch (10,000 entries, or a whole larger folder, with no
-  cap), the borders batch, the pairing tiers and `mark_missing`, and the preparation's marks run by another process are
-  not measured (Part 1). `remove_root` is measured in debug only. They decide how long an edit can stay pending.
+  cap), the borders batch, the pairing pass's transactions (`WRITE`, 4,000 pictures each, Part 2a), `mark_missing`, and
+  the preparation's marks run by another process are not measured (Part 1). `remove_root` is measured in debug only.
+  They decide how long an edit can stay pending.
 - **Startup with the `Loader`.** Today the QML load overlaps the GPU device's creation, and `gpu_thread` is joined after
   it (`crates/desktop/src/lib.rs:194-197`). With a trivial root, the heavy load runs later, with the placeholder
   showing. Whether startup gets slower, and by how much, is not measured ([Startup](#startup)).
@@ -1645,8 +1546,6 @@ section is what is not settled, and what was checked.
   0.12 ms today (Part 3).
 - **"Refresh everything" on the GUI thread.** A full layout pass follows each listing; its cost sets how far apart
   refreshes must be (R3).
-- **Batch matching** in the import (Part 2a). The pairing shares of the second pass also come from a deleted probe and
-  are not re-checked.
 - **Cold-cache reads.** Reading 2.9 GB did not evict the OS cache on this machine (64 GB of RAM, 21.7 GB free). Evicting
   it needs far more reads than a probe should do, or a reboot. Until then, the point lane's cost is the warm figure,
   about 0.02 to 0.05 ms for a `file_path` read.
@@ -1685,17 +1584,13 @@ are today's busy timeout, kept, not chosen.
 
 ### Not traced or checked
 
-- **A neighbour that changed during the import's matching.** Whether a pair with an already-indexed file that changed
-  between the matching and the commit should be re-checked inside the write, and whether today's import has the same
-  window (Part 2a).
 - **What a refused scan leaves.** `begin_scan` refuses a folder that is no longer a root (R7). What the job has already
   recorded for that scan before it begins is not traced.
 - **Session end.** Whether `commitDataRequest` reaches the app in practice, and how long the system allows the handler.
 - **Two `Database` values on one file in one process.** The tests of R3a and of the open rest on the file locks being
   held per handle. That is so on Windows; it is not checked for the Linux build.
 - **Sites.** How long the Yandex search's workers hold `shared`; whether the clipboard's `setText` can wait on another
-  process; `File::open`'s non-Windows variant; whether the import pipeline delivers a batch in item order (Part 2a needs
-  only the batch's own order, which it has).
+  process; `File::open`'s non-Windows variant.
 - **Measurement notes.** The first pass's release batch total is lower than the second's and is not explained. The
   catalog copy had "no pending files", yet the import runs had 500 and 2,000; how those were made pending is not
   recorded.

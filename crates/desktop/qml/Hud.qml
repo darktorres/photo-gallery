@@ -79,10 +79,10 @@ Item {
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.margins: 10
-        color: "#999999"
+        color: Theme.captionText
         style: Text.Outline
-        styleColor: "black"
-        text: words.count(hud.index + 1) + " / " + words.count(hud.count)
+        styleColor: Theme.textOutline
+        text: words.phrase("ui-viewer-counter", 0, words.count(hud.index + 1), words.count(hud.count))
     }
     // The viewer's key hint: a chip per key, its label beside it. The chips flow right to left, so they are indexed in
     // reverse to keep the line's reading order from left to right.
@@ -144,9 +144,9 @@ Item {
     // in the emoji font (Theme.emojiFamily); each other part keeps the window's font and takes no more than its width.
     component InfoText: Label {
         textFormat: Text.PlainText
-        color: "#cccccc"
+        color: Theme.bodyText
         style: Text.Outline
-        styleColor: "black"
+        styleColor: Theme.textOutline
         Layout.fillWidth: true
         Layout.maximumWidth: implicitWidth
     }

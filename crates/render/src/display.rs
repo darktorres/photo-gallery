@@ -18,9 +18,9 @@ use pg_model::num::count;
 use pg_model::orientation::Orientation;
 use pg_model::turns::Turns;
 
-/// The resize from a DCT-scaled decode keeping ≥ 4× the target matched a full decode with Lanczos3; not
-/// re-measured with MKS2021. The thumbnails' decode and
-/// the viewer's keep this margin.
+/// The margin a DCT-scaled decode keeps over its target, per side: a decode at least `DECODE_MARGIN` times the target's
+/// width and height has `DECODE_MARGIN²` (16) times its pixels. The resize from such a decode matched a full decode with
+/// Lanczos3; not re-measured with MKS2021. The thumbnails' decode and the viewer's keep this margin.
 pub(crate) const DECODE_MARGIN: usize = 4;
 
 /// Decode `bytes` upright at the smallest DCT scale that keeps `min` (full size if the image is smaller) into a
@@ -66,7 +66,8 @@ pub fn decode(decoder: &mut Decoder, bytes: &[u8], min: MinSize, turns: Turns) -
     Ok(Decoded { image, info })
 }
 
-/// The least the viewer decodes for `view`: enough that the image it shows keeps 4× its pixels (the margin the thumbnails keep too).
+/// The least the viewer decodes for `view`: each side at least `DECODE_MARGIN` (4×) the view's, so 16× its pixels (the
+/// margin the thumbnails keep too).
 pub fn min_size(view: View) -> MinSize {
     match view {
         View::Fit(w, h) => MinSize::Fit(w * DECODE_MARGIN, h * DECODE_MARGIN),
@@ -247,8 +248,22 @@ mod tests {
         let shown = |w, h| Shown { full: (4000, 3000), image: Rgb { width: w, height: h, pixels: Vec::new() } };
         assert!(shown(4000, 3000).covers(View::Full), "the full size covers everything");
         assert!(!shown(1000, 750).covers(View::Full));
-        // A 250×200 window asks for 4× that: 1000×800, which the 4000×3000 image fits into at 1000×750.
+        // A 250×200 window asks for 4× each side: 1000×800, which the 4000×3000 image fits into at 1000×750.
         assert!(shown(1000, 750).covers(View::Fit(250, 200)));
         assert!(!shown(500, 375).covers(View::Fit(250, 200)));
+    }
+
+    // The margin is per side: a fit view asks for each side 4 times its own, so 16 times its pixels.
+    #[test]
+    fn a_fit_view_asks_for_four_times_each_side() {
+        use super::{DECODE_MARGIN, MinSize, View, min_size};
+        assert_eq!(DECODE_MARGIN, 4);
+        for (w, h) in [(1, 1), (250, 200), (640, 400)] {
+            let asked = min_size(View::Fit(w, h));
+            assert!(
+                matches!(asked, MinSize::Fit(bw, bh) if (bw, bh) == (4 * w, 4 * h)),
+                "the view {w} x {h} asks for {asked:?}"
+            );
+        }
     }
 }

@@ -94,9 +94,25 @@ pub fn cropped(bytes: &[u8], format: Format, x: u32, y: u32, w: u32, h: u32) -> 
     }
     let img =
         image::load_from_memory_with_format(bytes, format).map_err(|e| Error::decode("can't decode the image", e))?;
+    // A rectangle past the image's edge is an error: `crop_imm` would cut it to what is there, a different picture.
+    let rect = [x, y, w, h].map(num::index);
+    crate::rewrite::op::within(rect, num::index(img.width()), num::index(img.height()))?;
     let mut out = Cursor::new(Vec::new());
     img.crop_imm(x, y, w, h).write_to(&mut out, format).map_err(|e| Error::encode("can't encode the image", e))?;
     Ok(out.into_inner())
+}
+
+/// The width and height of the BMP or TIFF `bytes` (the formats [`cropped`] takes), from the header alone: a re-encode's
+/// size is read back, so a copy of another size than the cut it was given is refused.
+pub fn size(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
+    let format = match format {
+        Format::Bmp => ImageFormat::Bmp,
+        Format::Tiff => ImageFormat::Tiff,
+        other => return Err(Error::invalid(format!("the size of {other:?} is not read here"))),
+    };
+    image::ImageReader::with_format(Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|e| Error::decode("can't read the image's size", e))
 }
 
 /// The quality a cut lossy WebP is encoded at, on libwebp's 0–100 scale. libwebp keeps no quantization tables to read
@@ -282,6 +298,12 @@ fn tiff_samples_cropped(bytes: &[u8], rect: [u32; 4]) -> Result<Option<Vec<u8>>>
 /// samples each, row after row.
 fn rows<T: Copy>(samples: &[T], width: u32, channels: usize, [x, y, w, h]: [u32; 4]) -> Result<Vec<T>> {
     let stride = num::index(width) * channels;
+    // The rectangle must lie in the rows the samples make: a cut past the bottom or the right is an error.
+    crate::rewrite::op::within(
+        [x, y, w, h].map(num::index),
+        num::index(width),
+        samples.len().checked_div(stride).unwrap_or(0),
+    )?;
     let (x, w) = (num::index(x) * channels, num::index(w) * channels);
     let (y, h) = (num::index(y), num::index(h));
     let mut out = Vec::with_capacity(w * h);
@@ -326,6 +348,18 @@ mod tests {
     fn samples(bytes: &[u8]) -> (tiff::ColorType, (u32, u32), tiff::decoder::DecodingResult) {
         let mut d = tiff::decoder::Decoder::new(Cursor::new(bytes)).unwrap();
         (d.colortype().unwrap(), d.dimensions().unwrap(), d.read_image().unwrap())
+    }
+
+    /// A cut past an edge of a BMP, or of a TIFF whose samples are cut in place, is an error, not a crop to what is there.
+    #[test]
+    fn a_cut_past_an_edge_is_an_error_in_bmp_and_tiff() {
+        let rgb: Vec<u8> = (0..4 * 3 * 3).collect();
+        let bmp = crate::fixtures::bmp_rgb(4, 3, &rgb).unwrap();
+        assert!(cropped(&bmp, Format::Bmp, 0, 0, 4, 3).is_ok(), "the whole picture");
+        assert!(cropped(&bmp, Format::Bmp, 3, 0, 2, 1).is_err(), "past the right edge");
+        assert!(cropped(&bmp, Format::Bmp, 0, 2, 1, 2).is_err(), "past the bottom edge");
+        let tiff = crate::fixtures::tiff_rgb(4, 3, &rgb).unwrap();
+        assert!(cropped(&tiff, Format::Tiff, 0, 0, 5, 3).is_err(), "past the right edge of a TIFF");
     }
 
     // A CMYK TIFF is cropped in its CMYK samples, at its depth and in its kind: no conversion to RGB, and a

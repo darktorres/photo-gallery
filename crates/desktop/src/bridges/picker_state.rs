@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use cxx_qt_lib::{QString, QStringList};
 
-/// What a chosen folder is for. The code is what QML passes (`pick`, `done`, `openInApp`): the position of the value in
-/// `PickerPurpose` (qml/PickerPurpose.qml), which must list these variants in this order.
+use crate::bridges::picker_bridge::qobject;
+
+/// What a chosen folder is for. QML names it through the bridge's enum (`FolderPicker.AddFolder`); this is the domain's own,
+/// and [`Purpose::to_qml`] and [`Purpose::from_qml`] map between the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
     /// A folder added to the library.
@@ -18,16 +20,21 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
-    pub(crate) fn code(self) -> i32 {
+    /// The bridge's value for this purpose, as the signals pass it to QML.
+    pub(crate) fn to_qml(self) -> qobject::Purpose {
         match self {
-            Purpose::AddFolder => 0,
-            Purpose::SaveCrops => 1,
-            Purpose::YandexSave => 2,
+            Purpose::AddFolder => qobject::Purpose::AddFolder,
+            Purpose::SaveCrops => qobject::Purpose::SaveCrops,
+            Purpose::YandexSave => qobject::Purpose::YandexSave,
         }
     }
 
-    pub(crate) fn from_code(code: i32) -> Option<Purpose> {
-        [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave].into_iter().find(|p| p.code() == code)
+    /// The purpose of the number QML passed (`pick`, `chooseCommandLine`: the `Purpose` value's number); `None` for a
+    /// number that names none.
+    pub(crate) fn from_qml(repr: i32) -> Option<Purpose> {
+        [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave]
+            .into_iter()
+            .find(|purpose| purpose.to_qml().repr == repr)
     }
 }
 
@@ -53,16 +60,12 @@ pub struct PickerRust {
 mod tests {
     use super::Purpose;
 
-    /// `PickerPurpose` (qml/PickerPurpose.qml) lists the variants in the order of their codes, which QML passes.
+    /// Every purpose goes to the bridge's value and comes back as itself: the mapping is one-to-one, so no purpose is lost
+    /// on its way to QML and back.
     #[test]
-    fn picker_purpose_lists_the_variants_in_code_order() {
-        let qml = include_str!("../../qml/PickerPurpose.qml");
-        let variants = [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave];
-        let mut at = Vec::new();
-        for (code, purpose) in variants.into_iter().enumerate() {
-            assert_eq!(purpose.code(), i32::try_from(code).unwrap());
-            at.push(qml.find(&format!("{purpose:?}")).unwrap_or_else(|| panic!("{purpose:?} is not in PickerPurpose")));
+    fn a_purpose_goes_to_qml_and_back() {
+        for purpose in [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave] {
+            assert_eq!(Purpose::from_qml(purpose.to_qml().repr), Some(purpose));
         }
-        assert!(at.windows(2).all(|w| w[0] < w[1]), "PickerPurpose's order is not the codes' order");
     }
 }

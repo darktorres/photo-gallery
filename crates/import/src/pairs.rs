@@ -20,7 +20,7 @@ use pg_dedup::join::{JoinTimes, Joined, Joiner, Pair, Tuning};
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
 use pg_model::num::{count_u64, index};
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 use pg_platform::priority;
 
 /// The owed pictures per slice of the join: bounds a slice's query side and pairs in memory, and makes the writes
@@ -142,7 +142,7 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     let mut pass = pg_perf::span("pass.pairing");
     let tx_at = pg_catalog::tx_mark();
     let paused_before = ctl.paused_total();
-    let probe = pg_perf::span("pair.probe");
+    let probe = pg_perf::span("pairing.probe");
     let owed = catalog.has_owed_pairs()?;
     drop(probe);
     if !owed {
@@ -164,7 +164,7 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     let mut stats = PairStats { legacy: work.legacy, complete: true, ..PairStats::default() };
     stats.timings.load = loading.elapsed();
     // Another build prepared the catalog since this one did: its pairing owes the pairs, and these would not be its.
-    if work.marks.version != pg_model::pdq::PAIRING_VERSION {
+    if work.marks.version != pg_model::versions::PAIRING_VERSION {
         stats.complete = false;
         return Ok(stats);
     }
@@ -190,7 +190,7 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     stats.timings.store = building.elapsed();
 
     // The phase ends when this is dropped, however the pass leaves. Its progress is the owed pictures paired so far.
-    let _phase = ctl.begin(Phase::Pairing, count_u64(owed.len()));
+    let _phase = ctl.begin(PassPhase::Pairing, count_u64(owed.len()));
     // The joins stop for the user's stop and pause, and for the pass's own stop (`AbortOnDrop`).
     let abort = AtomicBool::new(false);
     let control = || ctl.checkpoint_until(&abort);

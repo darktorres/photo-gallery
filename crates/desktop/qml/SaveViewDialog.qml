@@ -58,7 +58,7 @@ Dialog {
         Label {
             textFormat: Text.PlainText
             text: (dialog.folder.length ? dialog.folder : dialog.folderKind === 1 ? words.text("ui-drive-roots") : words.text("ui-all-folders")) + (dialog.recursive ? " " + words.text("ui-and-subfolders") : "") + " · " + dialog.filters + " · " + dialog.sortName + (dialog.descending ? " ↓" : " ↑")
-            color: "#999999"
+            color: Theme.captionText
         }
         TextField {
             id: viewName

@@ -998,6 +998,13 @@ mod caution_tests {
         assert_eq!(FsKind::ExFat.name(), "exFAT");
     }
 
+    // The table is keyed by its numbers: two rows with one number would make the first one win without a sign.
+    #[test]
+    fn the_refused_magic_numbers_are_distinct() {
+        let magics: std::collections::BTreeSet<i64> = FS_TYPES.iter().map(|(magic, _)| *magic).collect();
+        assert_eq!(magics.len(), FS_TYPES.len());
+    }
+
     // A folder under a sync client's root is named by its client, whatever the case of either and whichever separator.
     // Drive-letter paths are paths only on Windows: elsewhere `Path` reads `C:\Users\...` as one name, so this runs there.
     #[cfg(windows)]

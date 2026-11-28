@@ -11,7 +11,7 @@ use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
 
 use crate::error::{Error, Result};
-use crate::progress::FreeSpace;
+use crate::progress::{FreeSpace, PreparePhase, PrepareProgress};
 use crate::transaction::{checkpoint_truncate, write_transaction};
 use crate::types::{TAKEN_ZONE_QUERY, Versions, key_version_text, rules_name};
 use std::collections::BTreeMap;
@@ -439,8 +439,13 @@ const RETRY_AT_START: &str = "it is tried again at the next start";
 /// the WAL is merged again, then the mark is
 /// cleared. Not run without room for it ([`VACUUM_ROOM`]), and a `VACUUM` that fails (busy, the disk filled) fails
 /// nothing: the catalog is whole either way, so it is logged and the mark kept, for the next start. `path` is `None`
-/// for an in-memory catalog.
-pub(crate) fn vacuum_if_owed(conn: &Connection, path: Option<&Path>, exclusive: bool) -> Result<()> {
+/// for an in-memory catalog. The checkpoints and the `VACUUM` are reported to `progress` as they start.
+pub(crate) fn vacuum_if_owed(
+    conn: &Connection,
+    path: Option<&Path>,
+    exclusive: bool,
+    progress: &dyn PrepareProgress,
+) -> Result<()> {
     let owed: i64 = conn.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0))?;
     if owed == 0 {
         return Ok(());
@@ -461,8 +466,11 @@ pub(crate) fn vacuum_if_owed(conn: &Connection, path: Option<&Path>, exclusive: 
     // Incremental auto-vacuum: set first, a `VACUUM` is what makes it take effect on a file that has pages.
     let compacted = (|| -> Result<()> {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        progress.phase(PreparePhase::Checkpoint);
         checkpoint_truncate(conn)?;
+        progress.phase(PreparePhase::Vacuum);
         conn.execute_batch("VACUUM;")?;
+        progress.phase(PreparePhase::Checkpoint);
         checkpoint_truncate(conn)
     })();
     match compacted {
@@ -855,7 +863,7 @@ mod tests {
             "SELECT count(*) FROM files",
             "SELECT count(*) FROM thumb_sources",
             "SELECT count(*) FROM thumb_volumes",
-            "SELECT count(*) FROM thumb_failures",
+            "SELECT count(*) FROM file_failures",
             "SELECT seq FROM thumb_clock",
             "SELECT count(*) FROM files INDEXED BY files_mn WHERE mid = 1 AND missing = 0",
         ] {
@@ -1355,8 +1363,7 @@ mod tests {
         let dir = run_folder(SCRATCH, &format!("comment-edit-{}", rules_name(rules))).unwrap();
         let path = dir.join("catalog.sqlite");
         // A catalog whose `files` table was written with a comment in it: the same schema.
-        let commented =
-            BASELINE.replacen("CREATE TABLE \"files\"(", "CREATE TABLE \"files\"( -- an added comment\n", 1);
+        let commented = BASELINE.replacen("CREATE TABLE files(", "CREATE TABLE files( -- an added comment\n", 1);
         assert_ne!(commented, BASELINE);
         let conn = Connection::open(&path).unwrap();
         let set = SchemaSet { baseline: &commented, migrations: MIGRATIONS };
@@ -1718,13 +1725,13 @@ mod tests {
         conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
         let other = raw::on_disk(&path);
         other.execute_batch("PRAGMA busy_timeout = 0;").unwrap();
-        super::vacuum_if_owed(&other, Some(&path), true).unwrap();
+        super::vacuum_if_owed(&other, Some(&path), true, &crate::progress::NO_PROGRESS).unwrap();
         let owed: i64 = other.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap();
         assert_eq!(owed, 1, "kept for the next start");
         conn.execute_batch("COMMIT;").unwrap();
         reader.execute_batch("COMMIT;").unwrap();
         drop((conn, reader));
-        super::vacuum_if_owed(&other, Some(&path), true).unwrap();
+        super::vacuum_if_owed(&other, Some(&path), true, &crate::progress::NO_PROGRESS).unwrap();
         let owed: i64 = other.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap();
         assert_eq!(owed, 0, "done once nothing holds the file");
         drop(other);

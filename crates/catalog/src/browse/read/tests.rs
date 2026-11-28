@@ -21,7 +21,7 @@ use pg_model::ids::{FileId, FolderId};
 use pg_model::media::Ext;
 use pg_model::media::MediaType;
 use pg_model::name::Name;
-use pg_model::query::{BorderFacet, DateRange, Query, Range, RatingFilter, Shape, Sort, SortKey, Status};
+use pg_model::query::{BorderFacet, DateRange, ImportStatus, Query, Range, RatingFilter, Shape, Sort, SortKey};
 use pg_model::rules::{Merged, PathRules};
 use pg_model::state::FileState;
 use pg_model::tree::{FolderTree, TreeBuilder};
@@ -136,7 +136,8 @@ fn a_file_is_shown_turned_by_what_the_catalog_has_not_yet_put_in_its_pixels(rule
         attempts: 0,
     };
     let temp = rules.parse(&spelled(rules, r"D:\p\b.jpg.tmp")).unwrap();
-    c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(1))).unwrap();
+    let record = queue::TempRecord { hash: pg_model::analysis::FileHash([1; 32]), before: (10, 1) };
+    c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(1)), record).unwrap();
     assert!(state().writing);
     assert_eq!(c.file_state(FileId::new(99)).unwrap(), None);
     assert!(c.placeholder(FileId::new(99)).unwrap().is_none());
@@ -773,9 +774,9 @@ fn facets_filter(rules: PathRules) {
     assert_eq!(q(&|q| q.duration_s.min = Some(10.0)), [5]);
     assert_eq!(q(&|q| q.duplicates = Some(true)), [2, 1, 3, 4]);
     assert_eq!(q(&|q| q.duplicates = Some(false)), [6, 5]);
-    assert_eq!(q(&|q| q.status = vec![Status::Failed]), [7]);
-    assert_eq!(q(&|q| q.status = vec![Status::Pending]), [8]);
-    assert_eq!(q(&|q| q.status = vec![Status::Imported]), with_sub(&[2, 6, 1, 3]));
+    assert_eq!(q(&|q| q.status = vec![ImportStatus::Failed]), [7]);
+    assert_eq!(q(&|q| q.status = vec![ImportStatus::Pending]), [8]);
+    assert_eq!(q(&|q| q.status = vec![ImportStatus::Imported]), with_sub(&[2, 6, 1, 3]));
     let day = |from: &str, to: &str| DateRange { from: Day::parse(from), to: Day::parse(to) };
     assert_eq!(q(&|q| q.taken = day("2024-05-01", "2024-05-01")), [1]);
     assert!(q(&|q| q.taken.from = Day::parse("2024-05-02")).is_empty());

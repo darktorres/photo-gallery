@@ -28,6 +28,18 @@ impl Job {
     }
 }
 
+/// What a recorded temp was made against (`file_writes.temp_hash`, `before_size` and `before_mtime`): the BLAKE3 of the
+/// new content it holds, and the original's (size, mtime) as the copy's read saw them. Recovery checks the temp against
+/// the hash before it copies from it, and the original against the before-state, to tell what a copy that may have
+/// started left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TempRecord {
+    /// The BLAKE3 of the temp's bytes, as written.
+    pub hash: pg_model::analysis::FileHash,
+    /// The original's (size, mtime) before the copy, as it was read.
+    pub before: (u64, i64),
+}
+
 /// A file a write rewrote: its (size, mtime) on disk before (`None` when it isn't known) and after, and the BLAKE3 of
 /// the new bytes when only metadata changed (the analysis stays valid, and follows the file). `None` when the pixels
 /// did, so the analysis is redone.

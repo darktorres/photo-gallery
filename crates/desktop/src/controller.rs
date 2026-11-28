@@ -16,6 +16,7 @@ use pg_app::Prefs;
 use pg_client::controller::replay::{self, Record};
 use pg_client::controller::{Command, Controller, Event, Start};
 use pg_client::facets::Counts;
+use pg_client::read::Read;
 use pg_model::query::{Query, Sort};
 use pg_model::view::{Listing, SavedView};
 
@@ -25,7 +26,7 @@ use crate::{app, command_line, deadline};
 /// left out what it was given for border detection (`start_refused`).
 struct Core {
     controller: Controller,
-    counts: Option<Counts>,
+    counts: Read<Counts, ()>,
     recorder: Option<std::fs::File>,
     options_refused: bool,
 }
@@ -37,8 +38,10 @@ thread_local! {
 
 impl Core {
     fn new() -> Core {
-        // The reads are here; `start_state` decides from what they give.
+        // The reads are the app's, made when it opened (on the point lane); `start_state` decides from what they give. A
+        // read that failed is said, and the start goes on without what it gave.
         let options = command_line::start_options();
+        let reads = app::get().start_reads();
         let applied = options.apply_view.as_deref().and_then(|name| match app::get().views().view(name) {
             Ok(Some(view)) => Some(view),
             Ok(None) => {
@@ -47,22 +50,26 @@ impl Core {
             }
             Err(e) => {
                 pg_log::warn("start", &format!("--apply-view={name}: {e:#}; ignored"));
+                app::post(pg_model::notice::Notice::ViewsFailed {
+                    op: pg_model::notice::ViewOp::Read,
+                    error: pg_model::notice::error_text(&e),
+                });
                 None
             }
         });
         // A session that can't be read starts from the default listing, for this start only: the stored text stays.
-        let session = app::get().views().listing().unwrap_or_else(|e| {
-            app::post(pg_model::notice::Notice::SessionNotRead { error: app::error_text(&e) });
+        let session = reads.session.clone().unwrap_or_else(|error| {
+            app::post(pg_model::notice::Notice::SessionNotRead { error });
             Listing::default()
         });
         let options_refused = start_refused(&app::get().prefs().get(), &options, applied.as_ref());
         let mut start = start_state(&app::get().prefs().get(), &options, session, applied);
-        // The remembered file is found now, with the catalog open: its stamp names a row only while it is still that file.
-        start.last_file = app::get()
-            .prefs()
-            .get()
-            .last_file
-            .and_then(|stamp| app::get().catalogs().find_by_stamp(stamp).ok().flatten());
+        // The remembered file was found when the app opened: its stamp names a row only while it is still that file. A
+        // failed find is said, and the start has no file to restore.
+        start.last_file = reads.last_file.clone().unwrap_or_else(|error| {
+            app::post(pg_model::notice::Notice::SessionNotRead { error });
+            None
+        });
         let controller = Controller::new(start);
         let recorder =
             pg_platform::env::read(pg_platform::env::Var::Record).and_then(|path| match std::fs::File::create(&path) {
@@ -72,7 +79,7 @@ impl Core {
                     None
                 }
             });
-        let mut core = Core { controller, counts: None, recorder, options_refused };
+        let mut core = Core { controller, counts: Read::Pending, recorder, options_refused };
         let init = replay::init(&core.controller);
         core.write(&init);
         core
@@ -183,15 +190,14 @@ pub(crate) fn listing() -> Listing {
     with(|c| c.listing().clone())
 }
 
-/// The counts the filter bar's list facets show, as `Filters` last set them; `None` while the counts of the folder shown
-/// are not read (a folder change, and the start), so the facets show them as pending.
-pub(crate) fn counts() -> Option<Counts> {
+/// The counts the filter bar's list facets show, as `Filters` last published them: pending while the folder's are not read
+/// (a folder change, and the start), stale when a change has asked for new ones, current, or failed.
+pub(crate) fn counts() -> Read<Counts, ()> {
     CORE.with(|core| core.borrow().counts.clone())
 }
 
-/// The counts the list facets show (`Filters` sets them when they are in or the query changed; `None` while they are
-/// pending).
-pub(crate) fn set_counts(counts: Option<Counts>) {
+/// The counts the list facets show (`Filters` publishes them when the folder's read or the query changes).
+pub(crate) fn set_counts(counts: Read<Counts, ()>) {
     CORE.with(|core| core.borrow_mut().counts = counts);
 }
 

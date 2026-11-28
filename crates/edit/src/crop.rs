@@ -105,6 +105,11 @@ pub fn cut(bytes: &[u8], format: Format, width: u32, height: u32, cut: [u32; 4])
 /// Decoded, cropped and encoded again in the same format, without the metadata.
 fn reencoded(bytes: &[u8], format: Format, x: u32, y: u32, w: u32, h: u32, cut: [u32; 4]) -> Result<Cropped> {
     let bytes = pg_codec::encode::cropped(bytes, format, x, y, w, h)?;
+    // The copy is read back: it must be the size the cut was given, not the size the encoder happened to write.
+    let got = pg_codec::encode::size(&bytes, format)?;
+    if got != (w, h) {
+        return Err(Error::invalid(format!("the crop came out {}×{}, not {w}×{h}", got.0, got.1)));
+    }
     Ok(Cropped { bytes, cut, metadata: false })
 }
 

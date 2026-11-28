@@ -300,33 +300,33 @@ struct Stat {
     at: Duration,
 }
 
-/// The direction and step of an exploration phase.
+/// One step of the exploration: its direction and its size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
+enum ExploreStep {
     DownDouble,
     UpDouble,
     DownOne,
     UpOne,
 }
 
-impl Phase {
-    /// The phase after this one: halve, double, one down, one up, then none.
-    fn after(self) -> Option<Phase> {
+impl ExploreStep {
+    /// The step after this one: halve, double, one down, one up, then none.
+    fn after(self) -> Option<ExploreStep> {
         match self {
-            Phase::DownDouble => Some(Phase::UpDouble),
-            Phase::UpDouble => Some(Phase::DownOne),
-            Phase::DownOne => Some(Phase::UpOne),
-            Phase::UpOne => None,
+            ExploreStep::DownDouble => Some(ExploreStep::UpDouble),
+            ExploreStep::UpDouble => Some(ExploreStep::DownOne),
+            ExploreStep::DownOne => Some(ExploreStep::UpOne),
+            ExploreStep::UpOne => None,
         }
     }
 
-    /// The count after `from` in this phase's direction and step, if it is within `1..=max`.
+    /// The count after `from` in this step's direction and size, if it is within `1..=max`.
     fn step(self, from: usize, max: usize) -> Option<usize> {
         let next = match self {
-            Phase::DownDouble => from / 2,
-            Phase::UpDouble => from.saturating_mul(2).min(max),
-            Phase::DownOne => from.saturating_sub(1),
-            Phase::UpOne => from.saturating_add(1),
+            ExploreStep::DownDouble => from / 2,
+            ExploreStep::UpDouble => from.saturating_mul(2).min(max),
+            ExploreStep::DownOne => from.saturating_sub(1),
+            ExploreStep::UpOne => from.saturating_add(1),
         };
         (next >= 1 && next <= max && next != from).then_some(next)
     }
@@ -336,7 +336,7 @@ impl Phase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     /// Exploring in `phase`, the best count so far `best`.
-    Explore { phase: Phase, best: usize },
+    Explore { phase: ExploreStep, best: usize },
     /// At the best count, `windows` judged windows since the last probe.
     Stable { windows: u32 },
     /// Probing `to` from the stable count `from`.
@@ -401,7 +401,7 @@ impl Tuner {
             cfg,
             prior,
             target,
-            mode: Mode::Explore { phase: Phase::DownDouble, best: target },
+            mode: Mode::Explore { phase: ExploreStep::DownDouble, best: target },
             table: BTreeMap::new(),
             judged: Vec::new(),
             recent: VecDeque::new(),
@@ -512,7 +512,7 @@ impl Tuner {
         {
             self.table.clear();
             let start = self.prior.fallback.get().min(self.cfg.max.get());
-            self.mode = Mode::Explore { phase: Phase::DownDouble, best: start };
+            self.mode = Mode::Explore { phase: ExploreStep::DownDouble, best: start };
             self.move_to(start);
             return Reason::Distrusted;
         }
@@ -565,7 +565,7 @@ impl Tuner {
 
     /// Exploration's next step, after the current count was measured: compares it with the best so far, then walks the
     /// phases until a count needs measuring, or none does and the best is the stable count.
-    fn explore(&mut self, mut phase: Phase, mut best: usize) -> Reason {
+    fn explore(&mut self, mut phase: ExploreStep, mut best: usize) -> Reason {
         let max = self.cfg.max.get();
         // The count just measured, against the best before it.
         let current = self.target;
@@ -677,7 +677,7 @@ impl Tuner {
         };
         if kept {
             // Explore on from the probed count, in its direction first.
-            let phase = if probed < from { Phase::DownDouble } else { Phase::UpDouble };
+            let phase = if probed < from { ExploreStep::DownDouble } else { ExploreStep::UpDouble };
             self.mode = Mode::Explore { phase, best: probed };
             let reason = self.explore(phase, probed);
             return if reason == Reason::Settled { Reason::ProbeKept } else { reason };

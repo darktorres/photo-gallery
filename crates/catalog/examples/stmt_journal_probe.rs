@@ -1,12 +1,14 @@
 //! What the scan's per-file writes cost, and which get a statement journal: `stmt_journal_probe [variant]` runs one
 //! variant (or, with none, each in turn) and prints, per variant, its rows, its wall time, and its connection's lookaside
 //! counters. For callgrind, run one variant per process and collect its timed part only (`valgrind --tool=callgrind
-//! --toggle-collect='stmt_journal_probe::timed_part' target/release/examples/stmt_journal_probe a`). `PG_PROBE_MEMSTAT=0`
-//! turns SQLite's memory statistics off before any connection opens.
+//! --toggle-collect='stmt_journal_probe::timed_part' target/release/examples/stmt_journal_probe a`). The build turns
+//! SQLite's memory statistics off (the rusqlite fork's `photo-gallery-defaults`); `PG_PROBE_MEMSTAT=1` turns them on
+//! before any connection opens, to measure with them.
 //!
-//! Each variant makes a fresh catalog (`Catalog::prepare`, so the schema and its triggers are the app's), opens it raw
-//! with the catalog's connection settings except the page cache (256 MiB here, the catalog's 8 MiB) and the automatic
-//! checkpoint, which stays on here (the catalog turns it off), then adds the rows the writes need (two scans rows, 80 folders), changes the
+//! Each variant makes a fresh catalog (`Catalog::prepare`, so the schema and its triggers are the app's), opens it through
+//! `pg_catalog::fixture::open_raw` (the catalog's connection settings), sets only the page cache (256 MiB here, the
+//! catalog's 8 MiB) and the automatic checkpoint, which the probe leaves at SQLite's default (the catalog turns it off),
+//! then adds the rows the writes need (two scans rows, 80 folders), changes the
 //! schema or the settings as the variant says, then writes 4,000 files in one `BEGIN IMMEDIATE` transaction as
 //! `pg_scan::write_batch` does: with `ScanWriter`'s statements prepared and held, and its `known` lookup before each
 //! write. The rows are those of the scan probe's library (`folder-NN/IMG_NN_MMMM.jpg` under `/bench-lib`), in their
@@ -17,54 +19,36 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::time::Instant;
 
+#[macro_use]
+#[path = "probe/bail.rs"]
+mod bail;
+#[macro_use]
+#[path = "probe/ensure.rs"]
+mod ensure;
+#[path = "probe/context.rs"]
+mod context;
+#[path = "probe/result.rs"]
+mod result;
+#[path = "probe/variants.rs"]
+mod variants;
+
+use context::Context;
 use pg_catalog::{Catalog, Versions};
 use pg_model::media::Ext;
 use pg_platform::native::PATH_RULES;
+use result::Result;
 use rusqlite::types::ToSql;
 use rusqlite::{Connection, Statement, ffi, params};
+use variants::chosen;
 
-/// The probe's result: any error, its words kept as text (a probe has no caller that matches on its errors).
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// The words of a failure: `words: error` for a failed call, the words alone for a missing value.
-trait Context<T> {
-    fn context(self, words: &str) -> Result<T>;
-}
-
-impl<T, E: std::fmt::Display> Context<T> for std::result::Result<T, E> {
-    fn context(self, words: &str) -> Result<T> {
-        self.map_err(|e| format!("{words}: {e}").into())
-    }
-}
-
-impl<T> Context<T> for Option<T> {
-    fn context(self, words: &str) -> Result<T> {
-        self.ok_or_else(|| words.into())
-    }
-}
-
-macro_rules! bail {
-    ($($arg:tt)*) => {
-        return Err(format!($($arg)*).into())
-    };
-}
-
-macro_rules! ensure {
-    ($cond:expr, $($arg:tt)*) => {
-        if !($cond) {
-            bail!($($arg)*);
-        }
-    };
-}
+/// The page cache the probe gives each connection (`-262144` KiB, 256 MiB), in place of the catalog's 8 MiB.
+const PROBE_CACHE: &str = "PRAGMA cache_size = -262144";
 
 const FOLDERS: usize = 80;
 const PER_FOLDER: usize = 50;
 const ROOT: &str = "/bench-lib";
 /// The files' volume serial; the rows hold its interned id (`Ctx::volume`).
 const SERIAL: i64 = 2049;
-
-const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-     PRAGMA cache_size = -262144; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000;";
 
 const GUARD: &str = "NOT EXISTS(SELECT 1 FROM file_writes WHERE file_id = files.id AND temp IS NOT NULL)";
 /// The insert's columns: ten values (`?1`–`?10`), then `unpaired` and whatever a variant adds.
@@ -184,9 +168,16 @@ fn variants() -> Vec<Variant> {
         action,
     };
     let mut all = vec![
-        v("a", "upsert (the app's)", true, Removed::Nothing, false, Action::Upsert),
+        v("a", "upsert (the app's; the default lookaside, 1200 x 200)", true, Removed::Nothing, false, Action::Upsert),
         v("b", "plain insert, trigger kept", true, Removed::Kept, false, Action::Plain { folded: false }),
-        v("c", "plain insert, trigger folded", true, Removed::Added, false, Action::Plain { folded: true }),
+        v(
+            "c",
+            "plain insert, trigger folded (the default lookaside, 1200 x 200)",
+            true,
+            Removed::Added,
+            false,
+            Action::Plain { folded: true },
+        ),
         v("d", "upsert, files_added dropped", true, Removed::Added, false, Action::Upsert),
         v("f", "upsert, files_added dropped, foreign keys off", false, Removed::Added, false, Action::Upsert),
         v("g", "upsert, every files trigger dropped", true, Removed::AllOnFiles, false, Action::Upsert),
@@ -232,36 +223,38 @@ fn variants() -> Vec<Variant> {
 
 #[expect(unsafe_code, reason = "the SQLite C API's own configuration call, made before SQLite starts")]
 fn main() -> Result<()> {
-    if std::env::var(pg_testkit::inputs::PROBE_MEMSTAT).is_ok_and(|v| v == "0") {
+    // The build has the statistics off; an on spelling (`1`) turns them on, an unknown spelling is an error.
+    if pg_testkit::inputs::flag(pg_testkit::inputs::PROBE_MEMSTAT)? == Some(true) {
         // SAFETY: called before any connection opens or SQLite initializes (the first statement of main), with the
         // option's one int argument.
-        let rc = unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0) };
+        let rc = unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 1) };
         ensure!(rc == ffi::SQLITE_OK, "sqlite3_config(MEMSTATUS) returned {rc}");
     }
     let dir = pg_testkit::run_folder("scratch_catalog", "stmt-journal-probe")?;
     let files = library()?;
-    let only = std::env::args().nth(1);
-    let mut ran = 0;
-    for (i, variant) in variants().into_iter().enumerate() {
-        if only.as_ref().is_some_and(|key| *key != variant.key) {
+    let all = variants();
+    let keys: Vec<String> = all.iter().map(|v| v.key.clone()).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let named: Vec<&str> = args.iter().map(String::as_str).collect();
+    let wanted = chosen(&named, &keys)?;
+    for (i, variant) in all.into_iter().enumerate() {
+        if !wanted.contains(&&variant.key) {
             continue;
         }
-        ran += 1;
         run(&dir.join(format!("v{i}.sqlite")), &variant, &files)?;
     }
-    ensure!(ran > 0, "no variant {only:?}");
     Ok(())
 }
 
 #[expect(unsafe_code, reason = "the SQLite C API, called through the probe's own FFI declarations")]
 fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> {
     std::mem::drop(Catalog::prepare(path, Versions::current(), PATH_RULES)?);
-    let conn = Connection::open(path)?;
-    // The name index is on the catalog's function: every write of a file row calls it.
-    pg_query::register_functions(&conn, PATH_RULES)?;
+    // The catalog's own opener: its connection settings, and its functions (the name index is on one of them, which every
+    // write of a file row calls).
+    let conn = pg_catalog::fixture::open_raw(path, PATH_RULES)?;
     if let Some((size, count)) = variant.lookaside {
-        // SAFETY: the handle is this open connection's, used on this thread and not closed here; nothing has been
-        // allocated from its lookaside yet; the buffer argument is null, so SQLite allocates the slots itself.
+        // SAFETY: the handle is this open connection's, used on this thread and not closed here; no statement is
+        // outstanding, so no lookaside slot is in use; the buffer argument is null, so SQLite allocates the slots itself.
         let rc = unsafe {
             ffi::sqlite3_db_config(
                 conn.handle(),
@@ -273,7 +266,9 @@ fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> 
         };
         ensure!(rc == ffi::SQLITE_OK, "sqlite3_db_config(LOOKASIDE) returned {rc}");
     }
-    conn.execute_batch(SETTINGS)?;
+    // The probe's own page cache, and the automatic checkpoint at SQLite's default (1000 pages): the catalog turns it off.
+    conn.execute_batch(PROBE_CACHE)?;
+    conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
     let ctx = setup(&conn, files)?;
     if variant.prefill {
         timed_rows(&conn, &ctx, Action::Upsert)?;

@@ -25,6 +25,13 @@ impl<P: Default> Pending<P> {
     }
 }
 
+/// Queues `f` onto the Qt thread, to run on the object `thread` is for. The queue fails only when that object is gone (the
+/// window is closing), and then nothing is left to show the reply in, so the failure is ignored. This is the one place that
+/// rule is kept: every reply to the Qt thread goes through here.
+pub(crate) fn deliver<T: Threading + 'static>(thread: &CxxQtThread<T>, f: impl FnOnce(Pin<&mut T>) + Send + 'static) {
+    let _ = thread.queue(f);
+}
+
 pub(crate) fn lock<P>(shared: &Mutex<Pending<P>>) -> MutexGuard<'_, Pending<P>> {
     // A panic on the other side leaves the changes as they were: the next run handles them.
     shared.lock().unwrap_or_else(PoisonError::into_inner)

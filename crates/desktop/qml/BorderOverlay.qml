@@ -67,7 +67,7 @@ Item {
 
     // Rejected candidates: across the image, where they would have cut.
     component Rejected: Rectangle {
-        color: "#ffd200"
+        color: Theme.rejectedBorder
     }
     Rejected {
         visible: overlay.rejectedTop >= 0

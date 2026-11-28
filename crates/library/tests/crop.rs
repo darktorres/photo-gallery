@@ -7,14 +7,19 @@
 //!
 //! Files are made in a scratch folder (`PG_TEST_DIR`, or the temp folder's `scratch_rate`), never in a dataset.
 
+#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+mod common;
+mod crop_setup;
+
 use std::path::{Path, PathBuf};
 
+use common::opts;
+use crop_setup::{BAR, H, W, with_borders};
 use pg_catalog::Catalog;
 use pg_catalog::fixture::state;
 use pg_codec::decode::{Decoder, MinSize};
 use pg_codec::fixtures::Encoding;
 use pg_jobs::control::Control;
-use pg_jobs::pipeline::Options;
 use pg_model::format::Format;
 use pg_model::ids::FileId;
 use pg_model::path::PathArena;
@@ -23,11 +28,6 @@ use pg_model::turns::Turns;
 
 /// The tests' result: any error of the crates they use.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-const W: u32 = 320;
-const H: u32 = 240;
-/// The letterbox: black bars this deep at the top and bottom.
-const BAR: u32 = 40;
 
 fn make_files(dir: &Path) -> Result<Vec<String>> {
     // Photo-like content between two black bars, as the detector's own tests have it.
@@ -82,7 +82,7 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
     let root = pg_platform::names::normalize_path(&dir.join("images")).unwrap();
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &ctl).unwrap();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     pg_import::import(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
     for (id, _) in ids(&c).unwrap() {
         assert!(
@@ -176,14 +176,7 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
 /// The files of `make_files`' library folder, scanned, imported and looked at for borders: the catalog, and the files'
 /// ids and names as the catalog has them.
 fn library_with_borders(dir: &Path) -> Result<(Catalog, Vec<(i64, String)>)> {
-    let mut c = Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES)?;
-    let ctl = Control::new();
-    let root = pg_platform::names::normalize_path(&dir.join("images"))?;
-    c.add_root(&root)?;
-    pg_scan::scan(&mut c, &root, &ctl)?;
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
-    pg_import::import(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
-    pg_borders::find(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
+    let c = with_borders(dir, &[dir.join("images")])?;
     let found = ids(&c)?;
     Ok((c, found))
 }
@@ -224,7 +217,7 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
     tag(&dir.join("images").join("d.tif"), "pg cut test")?;
     let (mut c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let root = pg_platform::names::normalize_path(&dir.join("images")).unwrap();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
@@ -235,8 +228,8 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
         }
     }
 
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|_| true).unwrap();
-    assert_eq!((s.saved, s.skipped, s.unsupported, s.failed), (5, 0, 0, 0), "{:?}", s.failures);
+    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    assert_eq!((s.saved, s.skipped, s.failed), (5, 0, 0), "{:?}", s.failures);
     assert_eq!(s.cut.len(), 5);
     assert!(s.remaining.is_empty());
 
@@ -296,16 +289,16 @@ fn a_stop_during_a_cut_records_every_original_it_rewrote() -> Result<()> {
     let files = make_files(&dir).unwrap();
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
 
     let asked = std::sync::atomic::AtomicBool::new(false);
-    let present = |_: FileId| {
+    let present = |_: FileId| -> pg_catalog::Result<bool> {
         if !asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
             ctl.request_stop();
         }
-        true
+        Ok(true)
     };
     let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &present).unwrap();
 
@@ -326,11 +319,7 @@ fn a_stop_during_a_cut_records_every_original_it_rewrote() -> Result<()> {
     }
     assert_eq!(s.cut.len(), s.saved, "every saved original is recorded");
     assert!(s.remaining.iter().all(|id| !s.cut.contains(id)), "no file is both cut and remaining");
-    assert_eq!(
-        s.saved + s.skipped + s.unsupported + s.failed + s.remaining.len(),
-        all.len(),
-        "every file is accounted for"
-    );
+    assert_eq!(s.saved + s.skipped + s.failed + s.remaining.len(), all.len(), "every file is accounted for");
     Ok(())
 }
 
@@ -345,17 +334,51 @@ fn a_file_removed_before_its_cut_is_not_written() -> Result<()> {
     let files = make_files(&dir).unwrap();
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let (gone_id, gone_name) = found[0].clone();
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
 
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|id: FileId| id.get() != gone_id).unwrap();
+    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|id: FileId| Ok(id.get() != gone_id)).unwrap();
     assert_eq!((s.saved, s.skipped, s.failed), (all.len() - 1, 1, 0), "{:?}", s.failures);
     for (path, original) in files.iter().zip(&originals) {
         let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
         let unchanged = std::fs::read(path).unwrap() == *original;
         assert_eq!(unchanged, name == gone_name, "{name}: the removed file is left as it was, the others are cut");
+    }
+    Ok(())
+}
+
+/// A presence check that fails fails its file, and nothing is written for it: the pass counts it as failed, its original
+/// is left as it was and is not in the cut list (no replace was attempted), and the others are cut.
+#[test]
+fn a_failed_presence_check_fails_its_file_and_writes_nothing() -> Result<()> {
+    if !pg_testkit::require_exiftool() {
+        return Ok(());
+    }
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-check-fails", &["images/sub"]).unwrap();
+    let files = make_files(&dir).unwrap();
+    let (c, found) = library_with_borders(&dir)?;
+    let ctl = Control::new();
+    let opts = opts();
+    let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
+    let (failing_id, failing_name) = found[0].clone();
+    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+
+    let check = |id: FileId| -> pg_catalog::Result<bool> {
+        if id.get() == failing_id {
+            return Err(pg_catalog::Error::Io(std::io::Error::other("the presence check failed")));
+        }
+        Ok(true)
+    };
+    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &check).unwrap();
+    assert_eq!((s.saved, s.skipped, s.failed), (all.len() - 1, 0, 1), "{:?}", s.failures);
+    assert!(!s.cut.contains(&FileId::new(failing_id)), "no replace was attempted, so nothing is forgotten for it");
+    assert!(s.remaining.is_empty(), "the failed file is not left to do");
+    for (path, original) in files.iter().zip(&originals) {
+        let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+        let unchanged = std::fs::read(path).unwrap() == *original;
+        assert_eq!(unchanged, name == failing_name, "{name}: only the file whose check failed is left as it was");
     }
     Ok(())
 }
@@ -367,12 +390,12 @@ fn an_unconfirmed_cut_writes_nothing() -> Result<()> {
     let files = make_files(&dir).unwrap();
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
 
     assert!(
-        pg_crop::cut(&c, &all, false, &opts, &ctl, &|_| true).is_err(),
+        pg_crop::cut(&c, &all, false, &opts, &ctl, &|_| Ok(true)).is_err(),
         "a cut without the confirmation was not refused"
     );
     for (path, original) in files.iter().zip(&originals) {
@@ -396,13 +419,13 @@ fn a_tiff_is_cut_and_keeps_its_metadata() -> Result<()> {
     tag(Path::new(&files[3]), "pg tiff tag")?;
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let tiff = found.iter().find(|(_, n)| n == "d.tif").unwrap().0;
     let [_, top, _, bottom] = c.crop_source(FileId::new(tiff), &mut PathArena::default()).unwrap().unwrap().cut;
     let before = std::fs::read(&files[3]).unwrap();
 
-    let s = pg_crop::cut(&c, &[FileId::new(tiff)], true, &opts, &ctl, &|_| true).unwrap();
-    assert_eq!((s.saved, s.unsupported, s.failed), (1, 0, 0), "{:?}", s.failures);
+    let s = pg_crop::cut(&c, &[FileId::new(tiff)], true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    assert_eq!((s.saved, s.failed), (1, 0), "{:?}", s.failures);
     assert_eq!(s.cut, [FileId::new(tiff)]);
     let bytes = std::fs::read(&files[3]).unwrap();
     assert_ne!(bytes, before);
@@ -438,16 +461,16 @@ fn a_failure_mid_write_leaves_the_original_intact_and_the_rest_go_on() -> Result
     let files = make_files(&dir).unwrap();
     let (c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
 
     // FILE_SHARE_READ only: no other handle may write the file while this one is open.
     let holder = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&files[0]).unwrap();
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|_| true).unwrap();
+    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
     drop(holder);
 
-    assert_eq!((s.saved, s.unsupported, s.failed), (4, 0, 1), "{:?}", s.failures);
+    assert_eq!((s.saved, s.failed), (4, 1), "{:?}", s.failures);
     assert!(pg_platform::native::PATH_RULES.display(&s.failures[0].path).ends_with("a.jpg"), "{:?}", s.failures);
     assert_eq!(std::fs::read(&files[0]).unwrap(), originals[0], "the held original is intact");
     assert!(!dir.join("images").join(".a.jpg.cut.pg-write").exists(), "the temp is removed");

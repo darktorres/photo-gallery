@@ -3,7 +3,7 @@
 //! The results are the model's rows, as the grid's are (`GalleryModel`): the other sizes first (`otherCount` of them),
 //! then the similar images (`similarCount`). A row's `picked` role follows the picks to save. Each result's frame (its
 //! `frameX`, `frameY`, `frameWidth` and `frameHeight` roles) places it in the panel's justified layout: the panel sets
-//! `layoutWidth` and the gallery's `gap`; each group's block is `otherHeight` or `similarHeight` high. A result's size
+//! `layoutWidth`, and the spacing is the gallery's (`layout::GAP`); each group's block is `otherHeight` or `similarHeight` high. A result's size
 //! (its `imageWidth` and `imageHeight` roles, 0 until known) is its file's, as it decodes once fetched (`Poll::sized`):
 //! until then its frame is square, and the results are laid out again as their sizes come in. Yandex's stated sizes are
 //! never shown.
@@ -14,7 +14,7 @@ use crate::bridges::yandex_state::YandexSearchRust;
 
 use crate::bridges::yandex_bridge::qobject;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use crate::rows::{file_id_of, qt_int};
@@ -24,9 +24,11 @@ use pg_app::yandex::{Hit, Measured};
 use pg_client::image::ImageRequest;
 use pg_client::layout;
 use pg_client::results::Results;
+use pg_client::revision::Ticket;
+use pg_model::ids::FileId;
 use pg_model::notice::Notice;
 use pg_model::size::RowHeight;
-use pg_model::yandex::{Phase, YandexStatus};
+use pg_model::yandex::{YandexPhase, YandexStatus};
 use pg_platform::native::PATH_RULES;
 use pg_wording::{Message, notice_line, render};
 
@@ -139,9 +141,24 @@ fn turn_after_removal(turn: i32, runs: &[std::ops::Range<usize>]) -> i32 {
 }
 
 impl qobject::YandexSearch {
+    /// Searches the catalog file `file_id`. Its path is read on the point lane; the search starts when it arrives, unless
+    /// another file was asked for since (`file_read`).
     pub(crate) fn search_file(mut self: Pin<&mut Self>, file_id: f64) {
         let Some(file) = file_id_of(file_id) else { return };
-        match crate::app::get().catalogs().file_path(file) {
+        let ticket = self.as_mut().rust_mut().file_reads.issue();
+        let panel = self.qt_thread();
+        crate::app::get().point().file_path(file, move |path| {
+            crate::pump::deliver(&panel, move |panel| panel.file_read(ticket, file, path));
+        });
+    }
+
+    /// The path of a file to search, read: the search starts on it, or the panel says the photo can't be read. A request
+    /// for another file since then drops this one.
+    fn file_read(mut self: Pin<&mut Self>, ticket: Ticket, file: FileId, path: pg_app::Result<PathBuf>) {
+        if !self.rust().file_reads.is_latest(ticket) {
+            return;
+        }
+        match path {
             Ok(path) => self.search_photo(&path),
             Err(err) => {
                 pg_log::warn("yandex", &format!("file {}: {err:#}", file.get()));
@@ -182,7 +199,7 @@ impl qobject::YandexSearch {
         }
         // The pump's poll reads `busy` with the rest of the state; set it here too, so the panel doesn't wait for it.
         self.as_mut().set_busy(true);
-        self.as_mut().set_status(QString::from(&pg_wording::yandex_phase(Phase::Starting)));
+        self.as_mut().set_status(QString::from(&pg_wording::yandex_phase(YandexPhase::Starting)));
     }
 
     /// The picks of the photo the panel shows are kept for it, by its results' ids, before its results leave the panel.
@@ -293,16 +310,6 @@ impl qobject::YandexSearch {
         self.relayout();
     }
 
-    /// The gallery's gap changed: the results are laid out again.
-    pub(crate) fn set_gap(mut self: Pin<&mut Self>, value: f64) {
-        if self.gap == value {
-            return;
-        }
-        self.as_mut().rust_mut().gap = value;
-        self.as_mut().gap_changed();
-        self.relayout();
-    }
-
     /// The results whose files died come off the grid, one run of consecutive rows at a time (the model says which rows
     /// went). Each run goes highest first, so the rows below it keep their indices; the frames of the rows go with them,
     /// and the layout of the rest is made once all are gone. The picks of the others stay on their results. The preview
@@ -363,20 +370,20 @@ impl qobject::YandexSearch {
         self.results.get(i).map(|hit| hit.id)
     }
 
-    /// Lay the results out in the panel's width, at `RESULT_ROW_HEIGHT` and the gallery's gap, as the gallery lays its
-    /// rows out: each group's rows are justified (`layout::frames`), from the top of the group's block, and the blocks'
+    /// Lay the results out in the panel's width, at `RESULT_ROW_HEIGHT` and `layout::GAP`, as the gallery lays its rows
+    /// out: each group's rows are justified (`layout::frames`), from the top of the group's block, and the blocks'
     /// heights are set. Each result's frame is read again (its roles).
     fn relayout(mut self: Pin<&mut Self>) {
         self.as_mut().compute_layout();
         self.emit_frames();
     }
 
-    /// The frames of the results, and the two blocks' heights, from the results and the panel's width and gap. Inside a
-    /// model reset this is run before the reset ends, so `data()` reads the frames of the rows the reset makes.
+    /// The frames of the results, and the two blocks' heights, from the results and the panel's width. Inside a model
+    /// reset this is run before the reset ends, so `data()` reads the frames of the rows the reset makes.
     fn compute_layout(mut self: Pin<&mut Self>) {
         let other_aspects: Vec<f64> = self.results.first().iter().map(hit_aspect).collect();
         let similar_aspects: Vec<f64> = self.results.second().iter().map(hit_aspect).collect();
-        let (width, height, gap) = (self.layout_width, f64::from(RESULT_ROW_HEIGHT.get()), self.gap);
+        let (width, height, gap) = (self.layout_width, f64::from(RESULT_ROW_HEIGHT.get()), layout::GAP);
         let (mut frames, other_height) = layout::frames(&other_aspects, width, height, gap);
         let (similar, similar_height) = layout::frames(&similar_aspects, width, height, gap);
         frames.extend(similar);
@@ -611,7 +618,7 @@ impl qobject::YandexSearch {
             Err(e) => return self.not_started("save", &e),
         }
         self.as_mut().set_busy(true);
-        self.as_mut().set_status(QString::from(&status_text(&YandexStatus::Working(Phase::Saving { files }))));
+        self.as_mut().set_status(QString::from(&status_text(&YandexStatus::Working(YandexPhase::Saving { files }))));
     }
 
     /// A search or a save (`what`) the app refused because another is running: the status line says so, so the request

@@ -21,7 +21,10 @@ disallowed-types = [
 # A path as typed is not the catalog's spelling of a folder (real case and 8.3 names are not resolved), and a comparison
 # of a typed path with the catalog's paths fails for another spelling of the same folder. The catalog's spelling is
 # pg_platform::names::normalize_path; a call of the typed one says why it is the path it means (an #[expect] at the call).
+# The wall clock has one reader, pg_platform::clock (whose one read has an #[expect]). Elsewhere the time comes from
+# clock::unix_now or unix_now_ms; a Yandex client takes the time as an argument, so it needs no clock of its own.
 disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "the wall clock: use pg_platform::clock::unix_now or unix_now_ms" },
     { path = "std::env::temp_dir", reason = "test scratch goes through pg_testkit::run_folder, which owns its folders" },
     { path = "pg_platform::names::rule_path_in", reason = "the path as typed, not as the catalog spells it: use normalize_path" },
     { path = "pg_platform::names::rule_path_of", reason = "the path as typed, not as the catalog spells it: use normalize_path" },

@@ -7,6 +7,7 @@
 //! pg-client's.
 
 use crate::bridges::keymap_bridge::qobject;
+use crate::rows::{qt_int, to_row};
 
 use cxx_qt_lib::QString;
 use pg_client::controller::panels::PanelKind;
@@ -33,6 +34,8 @@ const KEY_A: i32 = 0x41;
 const KEY_Z: i32 = 0x5A;
 const MOD_SHIFT: i32 = 0x0200_0000;
 const MOD_CTRL: i32 = 0x0400_0000;
+const MOD_ALT: i32 = 0x0800_0000;
+const MOD_META: i32 = 0x1000_0000;
 
 /// The front end's key for a Qt key code, if the map has one.
 fn key_of(code: i32) -> Option<Key> {
@@ -55,8 +58,14 @@ fn key_of(code: i32) -> Option<Key> {
     })
 }
 
+/// The modifiers of a Qt modifier value (the `Qt::KeyboardModifier` flags the map reads: Shift, Ctrl, Alt and Meta).
 fn mods_of(modifiers: i32) -> Mods {
-    Mods { ctrl: modifiers & MOD_CTRL != 0, shift: modifiers & MOD_SHIFT != 0 }
+    Mods {
+        ctrl: modifiers & MOD_CTRL != 0,
+        shift: modifiers & MOD_SHIFT != 0,
+        alt: modifiers & MOD_ALT != 0,
+        meta: modifiers & MOD_META != 0,
+    }
 }
 
 /// The media a `GalleryModel.MediaKind` value is (QML passes the enum's value as an int): the bridge's enum read by its
@@ -127,7 +136,7 @@ pub(crate) fn panel_kind_of(code: i32) -> Option<PanelKind> {
 
 /// A modal panel's `PanelKind.Kind` code.
 pub(crate) fn panel_kind_code(kind: PanelKind) -> i32 {
-    PanelKind::ALL.iter().position(|k| *k == kind).and_then(|i| i32::try_from(i).ok()).unwrap_or(-1)
+    to_row(PanelKind::ALL.iter().position(|k| *k == kind))
 }
 
 /// The grid's action for a key press, as the key map decides it (`None` when the grid doesn't use the key).
@@ -167,13 +176,13 @@ impl qobject::KeyMap {
         QString::from(&pg_wording::hint(&keys::grid_hint(detection)))
     }
 
-    pub(crate) fn panel_action(&self, key: i32) -> i32 {
-        key_of(key).and_then(keys::panel).map_or(-1, panel_code)
+    pub(crate) fn panel_action(&self, key: i32, modifiers: i32) -> i32 {
+        key_of(key).and_then(|k| keys::panel(k, mods_of(modifiers))).map_or(-1, panel_code)
     }
 
     /// How many chips the viewer's hint line has; `viewer_hint_key` and `viewer_hint_label` take an index below it.
     pub(crate) fn viewer_hint_count(&self, kind: i32, has_borders: bool) -> i32 {
-        i32::try_from(viewer_chips(kind, has_borders).0.len()).unwrap_or(i32::MAX)
+        qt_int(viewer_chips(kind, has_borders).0.len())
     }
 
     /// The viewer's hint chip `index`: its key, in the line's order.
@@ -277,5 +286,17 @@ mod tests {
         assert_eq!(media_of(MediaKind::Image.repr), Media::Still);
         assert_eq!(media_of(MediaKind::Animated.repr), Media::Animated);
         assert_eq!(media_of(MediaKind::Video.repr), Media::Video);
+    }
+
+    /// Alt and Meta are read as modifiers, so an Alt or Meta chord on a letter does nothing (`Mods::plain`).
+    #[test]
+    fn alt_and_meta_chords_do_nothing_on_a_letter() {
+        assert_eq!(mods_of(MOD_ALT), Mods { alt: true, ..Mods::default() });
+        assert_eq!(mods_of(MOD_META), Mods { meta: true, ..Mods::default() });
+        assert_eq!(mods_of(MOD_SHIFT), Mods { shift: true, ..Mods::default() });
+        let r = i32::from(b'R');
+        assert_eq!(grid_key(r, MOD_ALT, true), None, "Alt+R turns nothing");
+        assert_eq!(grid_key(r, MOD_META, true), None, "Meta+R turns nothing");
+        assert_eq!(grid_key(r, MOD_SHIFT, true), Some(GridKey::Turn { forward: true }));
     }
 }

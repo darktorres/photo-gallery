@@ -174,7 +174,8 @@ impl Catalog {
         })?;
         for row in rows {
             let (id, stored_folder) = row?;
-            if self.rules.parse_bytes(&stored_folder).is_some_and(|f| self.rules.same(&f, &folder)) {
+            // A damaged folder row is an error, as `file_folder` makes it: a file that may be the one is not skipped.
+            if self.rules.same(&stored_path(self.rules, &stored_folder)?, &folder) {
                 return Ok(Some(FileId::new(id)));
             }
         }

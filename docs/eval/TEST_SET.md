@@ -18,7 +18,9 @@ Hardware, the test set and its labels, and the eval tooling. Measurements elsewh
 a copy of the Pinterest folder, copied to `D:\PhotoGallery\datasets\pinterest`.
 
 - 189,528 files, 30 GB, average 170 KB (p50 126 KB, p99 548 KB).
-- 98.9% images (187,614 `.jpg`), plus ~1.7k videos (excluded for now).
+- Counts, one definition (checked against `files.txt`, 187,806 rows, and the folder's extensions): **187,806 image files**
+  are the eval's images (every `files.txt` row); of them 187,614 are `.jpg` and 192 are `.png`, `.webp`, `.bmp` or `.gif`.
+  The other **1,722 files are videos** (189,528 − 187,806), excluded for now. Other docs cite these counts from here.
 - **98.4% of files are `.mozjpeg.jpg` re-encodes**, so byte-identical matching finds few
   duplicates. The decoded-pixel hash and the perceptual tiers matter more.
 

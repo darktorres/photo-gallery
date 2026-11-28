@@ -37,6 +37,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use pg_model::ids::{FileIdentity, RootId, ScanId};
 use pg_model::num::count_u64;
+use pg_model::root::Root;
 use pg_model::rules::{Path as RulePath, PathRules};
 
 use crate::convert::identity_to_sql;
@@ -44,9 +45,9 @@ use crate::core::{Catalog, ScanLease};
 use crate::error::{Error, Result};
 use crate::ledger::failure::kept_error;
 use crate::removal::overlapping_marker;
-use crate::transaction::write_transaction;
+use crate::transaction::{durable_transaction, write_transaction};
 use crate::types::{
-    FOLDER_FAILED, FolderRow, FolderRows, Prior, Root, SCAN_LEASE_SECS, Skip, SkipReason, Subtree, WRITE_BATCH,
+    FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, Skip, SkipReason, Subtree,
     covering_root, ext_at, folders_under, kind_at, roots_on, skipped_folders, stored_path, under_params,
 };
 use pg_model::ledger::FolderFailure;
@@ -104,8 +105,8 @@ impl Catalog {
     /// contains library folders replaces them (their notices and their folder ledger's rows go with them).
     pub fn add_root(&self, root: &RulePath) -> Result<bool> {
         // One transaction: the roots it replaces go only with the insert that replaces them (a crash between the two
-        // would lose them), and the check reads what the replacement will see.
-        let tx = write_transaction(&self.conn)?;
+        // would lose them), and the check reads what the replacement will see. Durable: the folder is what a rerun can't remake.
+        let tx = durable_transaction(&self.conn)?;
         // A folder whose removal is not finished can't come back until it is (its files are still going).
         if let Some(removing) = overlapping_marker(&tx, self.rules, root)? {
             return Err(Error::RemovalPending { path: self.rules.display(&removing) });
@@ -192,7 +193,7 @@ impl ScanLease<'_> {
     /// The end of a complete walk of the lease's folder. Files under it that the walk didn't see are marked missing;
     /// their rows stay (ratings, decisions). Files in `skipped` folders (and their subfolders) are left as they are: the
     /// walk didn't list them (it couldn't, they are mounts it refuses, or reparse folders it doesn't follow), so it saw
-    /// nothing there to compare with. The marks are batches of at most `WRITE_BATCH` (1 000) folders or files, each in a short
+    /// nothing there to compare with. The marks are batches of at most `SWEEP_BATCH` (1 000) folders or files, each in a short
     /// transaction of its own, so no other writer waits behind the whole pass.
     ///
     /// Then, in one last transaction, the folder ledger's rows under the folder that this walk didn't see (`walk`
@@ -209,7 +210,7 @@ impl ScanLease<'_> {
         let mut pass = pg_perf::span("pass.mark_missing");
         let tx_at = crate::transaction::tx_mark();
         // The present rows the walk did not see, read once outside any write transaction: the lease keeps any other walk
-        // of these folders out. Only the rows left are written, by id, in batches of `WRITE_BATCH`, and each write repeats
+        // of these folders out. Only the rows left are written, by id, in batches of `SWEEP_BATCH`, and each write repeats
         // the read's predicate, so a row that became seen or missing since is left alone.
         let read = pg_perf::span("mark_missing.read");
         let unseen: Vec<(i64, i64)> = {
@@ -235,7 +236,7 @@ impl ScanLease<'_> {
         drop(read);
         let mut write = pg_perf::span("mark_missing.write");
         let mut marked: u64 = 0;
-        for batch in unseen.chunks(WRITE_BATCH) {
+        for batch in unseen.chunks(SWEEP_BATCH) {
             let tx = write_transaction(&self.conn)?;
             held.hold(&tx)?;
             {
@@ -942,7 +943,7 @@ mod tests {
         a_walk_changes_a_row_only_as_it_listed_it_posix
     );
 
-    // The end of a walk marks in batches of at most `WRITE_BATCH` files or folders, each a write transaction of its
+    // The end of a walk marks in batches of at most `SWEEP_BATCH` files or folders, each a write transaction of its
     // own, so no other writer waits for the whole pass: 25 000 files, and 1 500 folders with nothing to mark.
     #[test]
     fn the_end_of_a_walk_writes_in_short_batches() {
@@ -1061,7 +1062,7 @@ mod tests {
     // leases of the walks under it go, and the other library folder's files and its walk's lease stay.
     #[test]
     fn removing_a_root_deletes_every_row_of_several_batches_and_leaves_the_others_alone() {
-        use crate::types::WRITE_BATCH;
+        use crate::types::SWEEP_BATCH;
         use pg_model::ids::{FileId, FolderId};
         let rules = PathRules::Posix;
         let mut c = rooted(rules);
@@ -1072,7 +1073,7 @@ mod tests {
         }
         // 2 500 files under D:\r (in it and in D:\r\sub): three batches. 30 under D:\s.
         let under: i64 = 2_500;
-        assert!(usize::try_from(under).unwrap() > WRITE_BATCH);
+        assert!(usize::try_from(under).unwrap() > SWEEP_BATCH);
         let mut files: Vec<fixture::File> = (1..=under)
             .map(|id| {
                 let folder = FolderId::new(if id % 5 == 0 { 2 } else { 1 });

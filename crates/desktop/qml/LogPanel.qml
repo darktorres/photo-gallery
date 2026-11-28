@@ -146,7 +146,7 @@ ModalOverlay {
                     readonly property bool current: row.ListView.isCurrentItem
                     width: list.width
                     height: 22
-                    color: row.chosen ? Theme.chosenRow : (row.current ? "#3a3a3a" : (row.index % 2 ? "#242424" : "transparent"))
+                    color: row.chosen ? Theme.chosenRow : (row.current ? Theme.currentRow : (row.index % 2 ? Theme.alternateRow : "transparent"))
                     Accessible.role: Accessible.ListItem
                     Accessible.name: row.message
                     Accessible.selected: row.chosen

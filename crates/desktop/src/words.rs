@@ -98,6 +98,18 @@ mod tests {
             .collect()
     }
 
+    /// The entries of `ui.ftl` that other entries reference (`{ ui-id }`): the front end asks for those through the
+    /// entry that references them, so they are not asked for by name.
+    fn references() -> BTreeSet<String> {
+        let source = include_str!("../../wording/locales/en/ui.ftl");
+        let mut ids = BTreeSet::new();
+        for (at, _) in source.match_indices("{ ui-") {
+            let rest = source.get(at + "{ ".len()..).unwrap_or_default();
+            ids.insert(rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>());
+        }
+        ids
+    }
+
     /// The QML stub cannot read `pg_wording::RATING_SYMBOLS`, so its literal list is read here and must equal the Rust list:
     /// a change to one without the other fails this test rather than drifting.
     #[test]
@@ -112,6 +124,18 @@ mod tests {
         assert_eq!(stub, pg_wording::RATING_SYMBOLS);
     }
 
+    /// The QML stub of the `Mascots` count is read here, and must equal the constant the build counted: a stub that drifts
+    /// from the files fails this test rather than the mascot tests passing on a wrong number.
+    #[test]
+    fn the_stub_mascot_count_is_the_build_count() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/qml/stubs/pg/gallery/Mascots.qml");
+        let source = fs::read_to_string(&path).expect("the Mascots stub");
+        let line = source.lines().find(|line| line.contains("readonly property int count:")).expect("the stub's count");
+        let stub: u32 =
+            line.split("count:").nth(1).unwrap_or_default().trim().trim_end_matches(';').parse().expect("a number");
+        assert_eq!(stub, crate::MASCOT_COUNT);
+    }
+
     /// Every id the QML asks for is an entry of `ui.ftl`, and every entry is asked for by some QML. The key hint keys and
     /// labels, their separator and the selection line are worded by Rust (`pg_wording::hint`, the status bar), which hands
     /// the front end their text, so their ids count as asked for too.
@@ -124,11 +148,37 @@ mod tests {
             used.extend(hint.label_id().map(str::to_string));
         }
         used.extend([pg_wording::HINT_SEPARATOR, pg_wording::SELECTION_LINE].map(str::to_string));
+        used.extend(references());
+        // The rating chips' and filter line's "Unrated" is worded by `pg_wording::choice_label`, which is not in the desktop's
+        // sources, so it is named here.
+        used.insert("ui-unrated".to_string());
         let known = entries();
         assert!(!used.is_empty(), "no words.text or words.phrase call found: is the QML folder right?");
         let missing: Vec<&String> = used.difference(&known).collect();
         let unused: Vec<&String> = known.difference(&used).collect();
         assert!(missing.is_empty(), "QML asks for ids that ui.ftl does not name: {missing:?}");
         assert!(unused.is_empty(), "ui.ftl names ids no QML asks for: {unused:?}");
+    }
+
+    /// A number reaches `words.phrase` through `words.count`, never as `"" + n`: the count is grouped there, and a raw
+    /// number is not. Each `words.phrase(` call is one line, and none of them may concatenate a number.
+    #[test]
+    fn a_number_reaches_a_phrase_through_words_count() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("qml");
+        for file in fs::read_dir(&dir).expect("the QML folder") {
+            let path = file.expect("a QML file").path();
+            if path.extension().is_none_or(|e| e != "qml") {
+                continue;
+            }
+            let source = fs::read_to_string(&path).expect("a readable QML file");
+            for (at, _) in source.match_indices("words.phrase(") {
+                let call = source.get(at..).unwrap_or_default().lines().next().unwrap_or_default();
+                assert!(
+                    !call.contains("\"\" +"),
+                    "{}: a number is passed as \"\" + n, not words.count(n): {call}",
+                    path.display()
+                );
+            }
+        }
     }
 }

@@ -108,7 +108,7 @@ FocusScope {
                 property bool drawn: false
                 Rectangle {
                     anchors.fill: parent
-                    color: "white"
+                    color: Theme.animatedBacking
                     visible: anim.drawn
                 }
                 TurnedVideoOutput {

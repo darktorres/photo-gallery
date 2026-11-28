@@ -407,7 +407,7 @@ CREATE INDEX files_seq ON files(seq);                               -- files_to_
   keys, and no longer re-keys `files` (no `order_key`).
 - **Pinned tests to re-pin:** `crates/model/tests/reference_keys.tsv` (2,034 rows, no rules column: add one; Windows and
   Posix), `rules_reference.rs`, `path_laws.rs`, the name-key tests in `name.rs`, the `rules.rs` inline tests, the browse
-  read tests, the ignored `real_names_sort_and_scope_as_before`.
+  read tests, the ignored `real_names_sort_and_scope_as_the_reference`.
 - **Tests that must exist:** a catalog of the earlier layout, with real rows, carried by the rebuild gives identical
   results (the carry test of D5, with at least one row in every table); the foreign-key and `mid` invariants hold after
   every writer; sequences restored exactly (strengthen `crates/catalog/tests/rehearsal.rs` from `seq >= max`); the key

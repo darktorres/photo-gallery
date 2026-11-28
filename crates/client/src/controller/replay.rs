@@ -9,13 +9,14 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use pg_model::versions::REPLAY_FORMAT_VERSION;
 use serde::{Deserialize, Serialize};
 
 use super::{Command, Controller, Event, Start};
 
-/// The recording's format: bumped whenever a record's shape changes, so a file of another format is refused with its
-/// version (`parse`), not with a parse error. A file with no `format` on its `Init` is refused too.
-pub const REPLAY_FORMAT_VERSION: i64 = pg_model::versions::REPLAY_FORMAT_VERSION;
+// The recording's format is `pg_model::versions::REPLAY_FORMAT_VERSION`: bumped whenever a record's shape changes, so a
+// file of another format is refused with its version (`parse`), not with a parse error. A file with no `format` on its
+// `Init` is refused too.
 
 /// One line of a recording.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

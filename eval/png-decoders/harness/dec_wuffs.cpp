@@ -165,18 +165,18 @@ void add_wuffs(std::vector<DecoderSpec>& v) {
     v.push_back({"wuffs", [] { return std::make_unique<Wuffs>(); }});
 }
 
-// Wuffs' zlib decoder (the inflater its PNG decoder uses) on a file's IDAT stream, streamed the way the zlib and fdeflate
-// measurements are: input in 16 KiB pieces, output in a 96 KiB window. Wuffs reads its history from the output buffer,
-// so the window's last 32 KiB are kept when it is rolled back, as fdeflate's are. `fresh` makes a new decoder for each
-// call (libpng's way); otherwise one decoder is kept and reset (initialized again) per call. False if the stream does not
-// end with `raw` bytes.
+// Wuffs' zlib decoder (the inflater its PNG decoder uses) on a file's stream, streamed the way the zlib and fdeflate
+// measurements are: input in the manifest's `chunk` pieces, output in its `window`. Wuffs reads its history from the
+// output buffer, so the window's last `history` bytes are kept when it is rolled back, as fdeflate's are; a roll happens
+// when less than a chunk of room is left. `fresh` makes a new decoder for each call (libpng's way); otherwise one decoder
+// is kept and reset (initialized again) per call. False if the stream does not end with the manifest's scanline bytes.
 namespace {
 std::vector<uint8_t> g_inflate_work;      // the decoder's work buffer, kept across calls
 wuffs_zlib__decoder g_inflate_kept;       // the decoder kept across calls when not `fresh`
 }  // namespace
 
-bool wuffs_inflate_stream(const std::vector<uint8_t>& stream, std::vector<uint8_t>& window, size_t raw, bool fresh) {
-    const size_t kHistory = 32 << 10, kMinRoom = 16 << 10;
+bool wuffs_inflate_stream(const std::vector<uint8_t>& stream, std::vector<uint8_t>& window, const StreamSpec& spec, bool fresh) {
+    const size_t raw = spec.scanline_bytes, chunk = spec.chunk, history = spec.history;
     std::unique_ptr<wuffs_zlib__decoder> own;
     wuffs_zlib__decoder* dec = &g_inflate_kept;
     if (fresh) {
@@ -192,15 +192,15 @@ bool wuffs_inflate_stream(const std::vector<uint8_t>& stream, std::vector<uint8_
 
     size_t at = 0, pos = 0, total = 0;
     while (true) {
-        const size_t end = std::min(at + kStreamChunk, stream.size());
+        const size_t end = std::min(at + chunk, stream.size());
         wuffs_base__io_buffer src{};
         src.data = wuffs_base__make_slice_u8(const_cast<uint8_t*>(stream.data()) + at, end - at);
         src.meta.wi = end - at;
         src.meta.ri = 0;
         src.meta.closed = end == stream.size();
-        if (window.size() - pos < kMinRoom) {  // roll: keep the last 32 KiB as history
-            std::memmove(window.data(), window.data() + pos - kHistory, kHistory);
-            pos = kHistory;
+        if (window.size() - pos < chunk) {  // roll: keep the last `history` bytes
+            std::memmove(window.data(), window.data() + pos - history, history);
+            pos = history;
         }
         wuffs_base__io_buffer dst{};
         dst.data = wuffs_base__make_slice_u8(window.data(), window.size());

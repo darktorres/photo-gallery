@@ -18,7 +18,8 @@
 
 /// The analysis pipeline's version (`pg_model::versions::IMPORT_VERSION`): an analysis made at another is redone. Bump
 /// it when the import computes a different value from the same file: the pixel or file hash, the decode bounds, the PDQ
-/// hash, the EXIF date and zone semantics.
+/// hash, the EXIF date and zone semantics. A header-only import, which reads the same facts without a decode, does not
+/// bump it: the stored facts are the same values.
 pub const IMPORT_VERSION: i64 = 1;
 
 /// The version of the borders pass (`pg_model::versions::BORDERS_VERSION`): the detection of a picture's borders.
@@ -40,11 +41,14 @@ pub const THUMBS_VERSION: i64 = 1;
 const _: () = assert!(THUMBS_VERSION > 0);
 
 /// The version of a placeholder's definition (`pg_model::versions::PLACEHOLDER_VERSION`): a placeholder made at another
-/// is owed again. Bump it when the ThumbHash of a picture changes for the same pixels.
+/// is owed again. Bump it when the ThumbHash of a picture changes for the same pixels. The fit into the placeholder's
+/// size is MKS2021 on the sRGB bytes, which is what changes the ThumbHash of a picture resized to fit.
 pub const PLACEHOLDER_VERSION: i64 = 1;
 
-/// The version of the thumbnail cache's layout (`pg_model::versions::CACHE_VERSION`). A cache at another starts over; a newer
-/// one is left alone.
+/// The version of the thumbnail cache's layout (`pg_model::versions::CACHE_VERSION`), which `PRAGMA user_version` holds;
+/// `make_layout` sets it when it makes a file. Before the first release, layout changes edit the cache's schema in place
+/// and the version stays put. A cache at another version, or whose schema differs from this build's, starts over (a
+/// `StartOverReason::OtherBuild`), and is never migrated: it holds derived data only. A newer one is left alone.
 pub const CACHE_VERSION: i64 = 1;
 
 /// The version of the replay format (`pg_model::versions::REPLAY_FORMAT_VERSION`): a dev recording's format.

@@ -11,7 +11,7 @@ datasets, outputs, caches, venvs and tools (there is no default). `.env.example`
 scripts load `.env` themselves; a variable already set in the environment wins over it. PowerShell does not read
 `.env`, so the snippets below expect `PG_ROOT` in the shell (`$env:PG_ROOT`), or run them through `just`.
 
-- Data: `$PG_ROOT\datasets\pinterest` (a copy of the source folder)
+- Data: `$PG_ROOT\datasets`, whose `pinterest` folder is the test set (a copy of the source folder); `PG_DATA_ROOT` is this datasets folder
 - Outputs: `$PG_ROOT\eval` (embeddings, results, CSVs)
 - Model and pip caches: `$PG_ROOT\cache` (keep it on a disk with room)
 - Environment: `$PG_ROOT\venv-eval` (CUDA PyTorch; the global Python has CPU-only torch). Its packages are the `eval` group
@@ -61,7 +61,12 @@ $py = "$env:PG_ROOT\venv-eval\Scripts\python.exe"
 & $py bench_models.py --models sscd_fp16 sscd_trt_fp16 sscd_trt_int8   # TensorRT / ONNX Runtime (accel.py)
 & $py bench_semantic.py               # CLIP / SigLIP 2 image encoders: torch fp16 vs TensorRT fp16 (a second model)
 & $py viewer.py                       # browse all results visually (local web page)
+& $py compare_embeddings.py WORK\emb_sscd_fp16.npy WORK\emb_sscd_trt_int8.npy   # cosine min / p1 / n of two runtimes (MODELS.md's method)
 ```
+
+Every run prints its worker count (the CPU pools use `common.CPU_WORKERS`, the GPU loaders `imgload.LOADER_WORKERS`, the
+verifier's threads `verify_common`'s). Every GPU script stops with one message when CUDA is unavailable (`device.py`).
+Resumable runs keep their rows in a JSON Lines checkpoint whose first line is the run's identity (`checkpoint.py`).
 
 Models: `sscd`, `sscd_fp16`, `sscd_288_fp16`, `sscd_ts`, `sscd_large`, `dinov2_s`, `dinov2_b`,
 `clip_b32` (see `models.py`), and `pdq` (hash stored as ±1/16 vectors: cosine = 1 − Hamming/128,
@@ -139,8 +144,10 @@ one image at a time in a shared box; Space (or a click on the image) swaps A and
 `pair_marks.json` in the run folder, keyed by the image pair, so they survive reruns; the Summary tab
 shows how often the verifier agrees with them.
 `--rescore` re-applies the thresholds to the stored measurements without redoing image work. Runs are
-resumable: each finished pair is appended to `<prefix>_<model>.partial.csv`, a restarted run skips those, and
-the file is removed when the run completes (delete it to start over, e.g. after changing options). Needs
+resumable: each finished pair is appended to `<prefix>_<model>.partial.jsonl`, a restarted run skips those, and
+the file is removed when the run completes. The file's first line is the run's identity (the ordered pairs and every
+option that changes a result); a restart under other options stops and names the file, which you delete to start
+over. A torn last line from an interrupted write is re-run. Needs
 `kornia` and `opencv-python-headless`; DISK and LightGlue weights download to the cache dir.
 
 ### Viewer

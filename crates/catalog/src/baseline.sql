@@ -4,8 +4,10 @@
 -- `vacuum_owed` is 0 here: `bring_to` sets it when the file has no incremental auto-vacuum.
 
 -- tables
+-- AUTOINCREMENT: an id is never handed out again, not even one freed by a removal of the newest scan. A lease is matched
+-- by its id (`scan_leases`), so a reused id would let a walk whose folder was removed pass for the next walk's lease.
 CREATE TABLE scans(
-    id       INTEGER PRIMARY KEY,
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
     root     BLOB NOT NULL,      -- the folder as stored (Name bytes, PathRules::join)
     started  INTEGER NOT NULL,   -- Unix seconds
     finished INTEGER
@@ -13,7 +15,7 @@ CREATE TABLE scans(
 
 CREATE TABLE analysis(
     file_id     INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
-    version     INTEGER NOT NULL,  -- analyze::IMPORT_VERSION
+    version     INTEGER NOT NULL,  -- pg_model::versions::IMPORT_VERSION
     size        INTEGER NOT NULL,  -- the file as analyzed
     mtime       INTEGER NOT NULL,
     rotation    INTEGER NOT NULL,  -- files.turns it was decoded with
@@ -112,37 +114,40 @@ CREATE TABLE notices(
     part      TEXT,
     root      INTEGER REFERENCES roots(id) ON DELETE CASCADE,
     level     INTEGER NOT NULL,   -- 0 info, 1 warning, 2 error
-    source    TEXT NOT NULL,      -- Source::code
+    source    TEXT NOT NULL,      -- Source::key
     kind      TEXT NOT NULL,      -- Notice::code
     data      TEXT NOT NULL,      -- the notice, JSON
     count     INTEGER NOT NULL DEFAULT 1,
     created   INTEGER NOT NULL,
     updated   INTEGER NOT NULL,
     read      INTEGER,
-    dismissed INTEGER
-, rev INTEGER NOT NULL DEFAULT 0);
+    dismissed INTEGER,
+    rev       INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE file_failures(
     id         INTEGER PRIMARY KEY,
     file_id    INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-    pass       TEXT NOT NULL,      -- FilePass::code: 'thumbs' | 'borders' | 'import'
+    pass       TEXT NOT NULL,      -- FilePass::key
     mtime      INTEGER NOT NULL,   -- the file as it failed
     size       INTEGER NOT NULL,
     rotation   INTEGER NOT NULL,
     error      TEXT NOT NULL,
     retry      INTEGER NOT NULL,
     serial     INTEGER NOT NULL DEFAULT 0,
-    first_seen INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0,   -- Unix seconds
+    first_seen INTEGER NOT NULL,   -- Unix seconds
+    hidden     INTEGER NOT NULL DEFAULT 0,
     UNIQUE(file_id, pass)
 );
 
 CREATE TABLE ledger_ack(
-    kind      TEXT PRIMARY KEY,   -- FilePass::code: 'thumbs' | 'borders' | 'import'
+    kind      TEXT PRIMARY KEY,   -- LedgerKind::key (a pass's key, or the scans' folders)
     seen_to   INTEGER NOT NULL,   -- a serial (the import's: files.seq)
     read      INTEGER,
-    dismissed_to INTEGER);
+    dismissed_to INTEGER
+);
 
-CREATE TABLE "session"(
+CREATE TABLE session(
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     folder    BLOB NOT NULL,     -- as views.folder
     recursive INTEGER NOT NULL,
@@ -150,7 +155,7 @@ CREATE TABLE "session"(
     sort      TEXT NOT NULL      -- query::Sort as JSON
 );
 
-CREATE TABLE "file_writes"(
+CREATE TABLE file_writes(
     file_id  INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     kind     TEXT NOT NULL CHECK (kind IN ('rating', 'rotation')),
     value    INTEGER NOT NULL,  -- write::Write::stored: a rating's stars, or quarter turns
@@ -159,6 +164,12 @@ CREATE TABLE "file_writes"(
     error    TEXT,
     temp       BLOB,
     temp_value INTEGER,
+    -- What the temp was made against (queue::TempRecord), set with `temp` and cleared with it: the BLAKE3 of its bytes,
+    -- and the original's size and mtime before the copy. NULL for a temp recorded without them (a carried row): recovery
+    -- can't check such a copy, so the file is told as possibly incomplete (`Notice::WriteCopyLost`).
+    temp_hash    BLOB,
+    before_size  INTEGER,
+    before_mtime INTEGER,
     PRIMARY KEY(file_id, kind),
     CHECK (CASE kind WHEN 'rating' THEN value BETWEEN 0 AND 5 AND coalesce(temp_value BETWEEN 0 AND 5, 1)
                 ELSE value BETWEEN 0 AND 3 AND coalesce(temp_value BETWEEN 0 AND 3, 1) END)
@@ -207,7 +218,11 @@ CREATE TABLE root_removals(
     deferred INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE "roots"(id INTEGER PRIMARY KEY AUTOINCREMENT, path BLOB NOT NULL UNIQUE, added INTEGER NOT NULL);
+CREATE TABLE roots(
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    path  BLOB NOT NULL UNIQUE,
+    added INTEGER NOT NULL
+);
 
 -- The library folders whose scan was asked for and is not yet complete (a folder added, or rescanned): a request made
 -- before the app quits is walked at the next start. A complete walk of the folder removes its row; a removed folder's row
@@ -231,14 +246,41 @@ CREATE TABLE mfolders(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE);
 -- One row per folder, found by path_key: the spelling under the path rules (case-folded on Windows, so one folder is one
 -- row whatever its case). path is the spelling last seen, for display. mid is its merged folder (mfolders). See
 -- pg_model::rules::PathRules::path_key.
-CREATE TABLE "folders"(id INTEGER PRIMARY KEY AUTOINCREMENT, path BLOB NOT NULL, path_key BLOB NOT NULL UNIQUE, mid INTEGER NOT NULL REFERENCES mfolders(id), UNIQUE(id, mid));
+CREATE TABLE folders(
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    path     BLOB NOT NULL,
+    path_key BLOB NOT NULL UNIQUE,
+    mid      INTEGER NOT NULL REFERENCES mfolders(id),
+    UNIQUE(id, mid)
+);
 
 -- A file: its identity (volume: volumes.id), its folder and merged folder (the composite key makes the database keep
 -- mid equal to its folder's, and a folder's re-key carries to its files: ON UPDATE CASCADE), its exact name, its
 -- extension and kind as codes (media::Ext::code, media::Kind::code). turns_queued counts the quarter turns queued for it in
 -- all: `queue_rotation` adds each press's turns in the same transaction that queues them, and no write lowers it. A grid
 -- read takes it with the file's pending turns, so the read says which queued turns it holds.
-CREATE TABLE "files"(id INTEGER PRIMARY KEY AUTOINCREMENT, volume INTEGER REFERENCES volumes(id), file_ref INTEGER, created INTEGER, folder_id INTEGER NOT NULL, mid INTEGER NOT NULL, name BLOB NOT NULL, ext INTEGER NOT NULL, kind INTEGER NOT NULL CHECK (kind IN (0, 1)), size INTEGER NOT NULL, mtime INTEGER NOT NULL, missing INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0, pending INTEGER NOT NULL DEFAULT 1, seq INTEGER NOT NULL DEFAULT 0, changed INTEGER NOT NULL DEFAULT 0, unpaired INTEGER NOT NULL DEFAULT 0, turns_queued INTEGER NOT NULL DEFAULT 0, UNIQUE(volume, file_ref), FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE);
+CREATE TABLE files(
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    volume        INTEGER REFERENCES volumes(id),
+    file_ref      INTEGER,
+    created       INTEGER,
+    folder_id     INTEGER NOT NULL,
+    mid           INTEGER NOT NULL,
+    name          BLOB NOT NULL,
+    ext           INTEGER NOT NULL,
+    kind          INTEGER NOT NULL CHECK (kind IN (0, 1)),
+    size          INTEGER NOT NULL,
+    mtime         INTEGER NOT NULL,
+    missing       INTEGER NOT NULL DEFAULT 0,
+    turns         INTEGER NOT NULL DEFAULT 0,
+    pending       INTEGER NOT NULL DEFAULT 1,
+    seq           INTEGER NOT NULL DEFAULT 0,
+    changed       INTEGER NOT NULL DEFAULT 0,
+    unpaired      INTEGER NOT NULL DEFAULT 0,
+    turns_queued  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(volume, file_ref),
+    FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE
+);
 
 -- indexes
 -- The hash indexes hold only the hashed rows: a row with no hash (not hashed yet, a video's pixel hash) is never looked
@@ -300,16 +342,14 @@ CREATE VIEW thumb_sources AS
       AND EXISTS (SELECT 1 FROM analysis WHERE file_id = f.id AND error IS NULL AND mtime = f.mtime);
 
 -- The thumbnail cache reads the catalog through these views only (`pg_thumbcache`'s reader, with `thumb_clock` and
--- `thumb_sources` above): the id high-water mark (the ids are never reissued), the ids that exist, the volumes the
--- catalog holds files on (their serials: one probe of the identity index a volume), and the thumbnail failures.
+-- `thumb_sources` above): the id high-water mark (the ids are never reissued), the ids that exist, and the volumes the
+-- catalog holds files on (their serials: one probe of the identity index a volume).
 CREATE VIEW thumb_high_water AS SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'files'), 0) AS high;
 
 CREATE VIEW thumb_file_ids AS SELECT id FROM files;
 
 CREATE VIEW thumb_volumes AS
     SELECT v.serial AS volume FROM volumes v WHERE EXISTS (SELECT 1 FROM files f WHERE f.volume = v.id);
-
-CREATE VIEW thumb_failures AS SELECT file_id, pass, mtime, size, rotation, retry FROM file_failures;
 
 CREATE VIEW present_pdq_pairs AS
     SELECT p.* FROM pdq_pairs p JOIN files fa ON fa.id = p.a JOIN files fb ON fb.id = p.b

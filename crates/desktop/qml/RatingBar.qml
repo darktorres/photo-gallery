@@ -91,11 +91,11 @@ Rectangle {
                 font.pixelSize: 22
                 focusPolicy: Qt.TabFocus
                 ToolTip.visible: hovered
-                ToolTip.text: words.phrase("ui-stars", index, ("" + (index)), "")
+                ToolTip.text: words.phrase("ui-stars", index, words.count(index), "")
                 background: Rectangle {
                     radius: width / 2
-                    color: star.hovered ? "#40ffffff" : "transparent"
-                    border.color: "#ffd24a"
+                    color: star.hovered ? Theme.starHover : "transparent"
+                    border.color: Theme.starRing
                     border.width: bar.rating === star.index ? 2 : 0
                 }
                 onClicked: {

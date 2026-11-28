@@ -14,6 +14,7 @@ use pg_model::media::{Ext, Kind};
 use pg_model::name::Name;
 use pg_model::notice::{Carried, ERROR_CAP, Notice, tidy};
 use pg_model::path::{FilePath, PathArena, PathRef};
+use pg_model::root::Root;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::turns::Turns;
 
@@ -119,9 +120,10 @@ pub(crate) fn covering_root(conn: &Connection, rules: PathRules, path: &RulePath
     Ok(roots_on(conn, rules)?.into_iter().find(|r| rules.is_under(path, &r.path)))
 }
 
-/// The most rows a pass over a walk's results (`ScanLease::mark_missing`, `ScanLease::pair_after_scan`) writes in one
-/// transaction: each batch commits at once, so another writer waits for one batch at most, never for the pass.
-pub(crate) const WRITE_BATCH: usize = 1000;
+/// The most cheap rows a sweep of a walk's results (`ScanLease::mark_missing`, `ScanLease::pair_after_scan`, the removal's
+/// deletes, the folder marks) writes in one transaction: each batch commits at once, so another writer waits for one batch
+/// at most, never for the pass.
+pub(crate) const SWEEP_BATCH: usize = 1000;
 
 /// The page cache of [`crate::core::Catalog::prepare`]'s own work and of a rebuild's copy, in KiB: the copy aside, a
 /// migration and its `VACUUM` read and write each page once or twice, so a larger cache would only hold the whole file.
@@ -164,15 +166,6 @@ pub(crate) const FOLDER_FAILED: &str =
      SELECT ?1, ?3, ?4, ?5, ?6, ?7, unixepoch() WHERE EXISTS (SELECT 1 FROM roots WHERE id = ?1 AND path = ?2)
      ON CONFLICT(path_key) DO UPDATE SET root = excluded.root, path = excluded.path, reason = excluded.reason,
          error = excluded.error, walk = excluded.walk";
-
-/// A library folder: the user added it, and a rescan walks it again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Root {
-    /// The root's id in the catalog.
-    pub id: RootId,
-    /// Absolute, with no trailing separator.
-    pub path: RulePath,
-}
 
 /// A catalog that `Catalog::prepare` moved aside, and why: its schema differed from this
 /// build's, or it was not a database. The new catalog is made from this build's schema and takes the old one's rows
@@ -221,12 +214,10 @@ pub(crate) fn bad_value(index: usize, ty: Type, column: &'static str, value: &st
     rusqlite::Error::FromSqlConversionFailure(index, ty, Box::new(BadValue { column, value: value.to_string() }))
 }
 
-/// The words of the error for a stored path that does not read under its rules: its bytes hold a NUL, so the row is damaged.
-pub(crate) const STORED_PATH_DAMAGED: &str = "a stored path has a NUL, so its row is damaged";
-
-/// A stored path's bytes read under `rules` (`PathRules::parse_bytes`), or the damaged-row error ([`STORED_PATH_DAMAGED`]).
+/// A stored path's bytes read under `rules` (`PathRules::parse_stored`), or the damaged-row error, worded by the model
+/// (`pg_model::rules::DAMAGED_PATH`). Every catalog read of a stored path that must succeed goes through here.
 pub(crate) fn stored_path(rules: PathRules, bytes: &[u8]) -> Result<RulePath> {
-    rules.parse_bytes(bytes).ok_or(Error::Stored { what: STORED_PATH_DAMAGED })
+    rules.parse_stored(bytes).map_err(|_| Error::Stored { what: pg_model::rules::DAMAGED_PATH })
 }
 
 /// The kind in column `i` (`files.kind`, a `Kind::code`): an error for one that doesn't read, as an unknown extension is.

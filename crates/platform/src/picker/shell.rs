@@ -1,6 +1,6 @@
 //! The folder dialog's pieces that make no system call: the two traits the dialog is behind ([`FolderDialog`], [`ShellItem`])
-//! and the path conversions the shell takes, in UTF-16 units. A leaf of `picker`: the Windows dialog (`picker::native`) imports
-//! these from here, and `picker` re-exports them, so the public paths do not change.
+//! and the path conversions the shell takes, in UTF-16 units. A leaf of `picker`: the Windows dialog (`picker::windows`)
+//! imports these from here, and `picker` re-exports them, so the public paths do not change.
 
 use std::io;
 #[cfg(windows)]
@@ -29,17 +29,12 @@ pub fn path_of_units(units: &[u16]) -> PathBuf {
 }
 
 /// A path in the form the shell takes: backslashes for forward slashes, and no `\\?\` verbatim prefix (the shell
-/// refuses both with "invalid parameter"). `\\?\UNC\server\share` is `\\server\share`.
+/// refuses both with "invalid parameter"). `\\?\UNC\server\share` is `\\server\share`, and the plain form is
+/// `native::plain_of`'s. A volume's GUID path has no plain form, so it keeps its prefix.
 #[cfg(windows)]
 pub fn shell_path(units: &[u16]) -> Vec<u16> {
-    use crate::native::{UNC_AFTER, VERBATIM};
     let units: Vec<u16> = units.iter().map(|&u| if u == 0x2F { 0x5C } else { u }).collect();
-    let Some(rest) = units.strip_prefix(VERBATIM) else { return units };
-    // `UNC_AFTER` starts at the `?` of the verbatim prefix, after the first two units, as `plain_in_place` reads it.
-    match units.get(2..).and_then(|after| after.strip_prefix(UNC_AFTER)) {
-        Some(share) => [0x5C, 0x5C].into_iter().chain(share.iter().copied()).collect(),
-        None => rest.to_vec(),
-    }
+    crate::native::plain_of(&units).into_owned()
 }
 
 #[cfg(all(test, windows))]

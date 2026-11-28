@@ -4,6 +4,7 @@
 
 use crate::command_line::Hooks;
 use crate::keymap::{KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP};
+use crate::rows::qt_int_exact;
 
 /// What one hook asks for.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,11 +81,11 @@ fn plain(kind: Kind, index: i32) -> Option<Hook> {
 /// The hooks that run once the first list is shown, in order. `find_similar` is whether `--find-similar` is given.
 pub(crate) fn before_list(hooks: &Hooks, find_similar: bool) -> Vec<Hook> {
     let mut steps = Vec::new();
-    if let Some(item) = hooks.select.and_then(|i| i32::try_from(i).ok()) {
+    if let Some(item) = hooks.select.and_then(qt_int_exact) {
         steps.push(Hook::Select(item));
     }
     steps.extend(hooks.grid_keys.iter().filter_map(|key| grid_key(key)));
-    if let Some(item) = hooks.view.and_then(|i| i32::try_from(i).ok()) {
+    if let Some(item) = hooks.view.and_then(qt_int_exact) {
         steps.push(window(Kind::ViewerShow, item, 0.0, ""));
         steps.extend(hooks.viewer_keys.iter().filter_map(|key| viewer_key(key)));
         // The zoom comes after the keys, so a `+` or `1` before it is overridden by the zoom given.

@@ -2,8 +2,9 @@
 
 The container is CI's Linux environment (`.github/workflows/ci.yml`): Ubuntu 26.04, the toolchain from
 `rust-toolchain.toml`, Qt (the Justfile's `qt_version`), FFmpeg, ExifTool, and the pinned `just`, `cargo-deny`, `cargo-machete`,
-`cargo-modules` (the module-graph check), ruff and markdownlint. It is the only Linux environment this repository uses:
-the checks, the callgrind benches, the fuzzer and the eval's Linux parts all run in it. Docker Desktop must be running.
+`cargo-modules` (the module-graph check), ruff and markdownlint. It is a developer's Linux environment: the checks, the callgrind
+benches, the fuzzer and the eval's Linux parts run in it. CI's Linux job runs the same steps natively on its runner, not in
+this container (`docker/check.py` is the list). Docker Desktop must be running.
 
 From the repository root, through the Justfile:
 
@@ -15,7 +16,7 @@ From the repository root, through the Justfile:
 | `just perf`                   | the callgrind benches of HEAD, gated against `docs/perf/baseline.json` (±1%); `just perf --update` after a change that should move the counts                                           |
 | `just fuzz-smoke 60`          | each fuzz target for 60 seconds (`fuzz/`); a crash leaves its input in `fuzz/artifacts/`                                                                                                |
 | `just linux-eval SCRIPT ARGS` | an eval script under `eval/` in `pg-eval`, on the working tree: the JPEG comparisons (`eval/jpeg-decoders/linux_build.py`, `linux.py`, `harness_linux.py`, `restart.py`, `encoders.py`) |
-| `just linux-gallery OUT`      | a headless Linux `gallery` (release, no Qt) of the working tree, copied into the host folder `OUT`: a binary to run elsewhere (WSL only runs binaries)                                  |
+| `just linux-driver OUT`       | a headless Linux `pg-driver` (release, no Qt) of the working tree, copied into the host folder `OUT`: a binary to run elsewhere (WSL only runs binaries)                                |
 | `just linux-shell`            | a shell in `pg-dev`, on the working tree                                                                                                                                                |
 
 `tools/linux.py` is what those recipes run. It builds an image when it is missing, passes the versions in, and mounts
@@ -62,7 +63,6 @@ device, so masked paths under `/proc` are correct, not a failure.
 - The ANN bake-off's CPU worker (`eval/ann/cpu_worker.py`) runs in `pg-eval` through `tools/linux.py ann-worker`, which
   `eval/ann/methods.py` calls with a job file: the folders the job names are mounted (its output folder read-write, its
   inputs read-only), and the worker reads a copy of the job with the container's paths.
-- CI sets `PG_LINUX_CACHE` to a folder it restores and saves (`actions/cache`), in place of the named volumes.
 - Every host folder mounted must be one Docker Desktop shares (Settings > Resources > File sharing, its
   `FilesharingDirectories`). For any other folder, `docker run` waits, printing nothing, until the "share this
   folder?" prompt in Docker Desktop's window is answered. `tools/linux.py` checks each host folder against that list

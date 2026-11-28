@@ -116,8 +116,9 @@ impl Service {
         self.shared.ready.notify_all();
     }
 
-    /// Quit, and wait for the thread to end, for at most `timeout`. `false` if it is still running then; it ends with
-    /// the process. Idempotent.
+    /// Quit, and wait for the thread to end, for at most `timeout`. `false` if it is still running then: the thread is
+    /// detached (its handle is given up), so [`Service::stop`] and the drop do not wait for it, and it ends with the
+    /// process. A later bounded stop still waits on the exit signal. Idempotent.
     pub fn stop_within(&self, timeout: Duration) -> bool {
         self.quit();
         let exited = self.shared.exited.lock().unwrap_or_else(PoisonError::into_inner);
@@ -128,13 +129,19 @@ impl Service {
             .unwrap_or_else(PoisonError::into_inner);
         let finished = *exited;
         drop(exited);
-        if finished && let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let _ = thread.join();
+        let handle = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if finished {
+            if let Some(thread) = handle {
+                let _ = thread.join();
+            }
+        } else {
+            drop(handle);
         }
         finished
     }
 
-    /// Quit, and wait for the thread to end. Idempotent; dropping the service does it too.
+    /// Quit, and wait for the thread to end. Idempotent; dropping the service does it too. A service whose bounded stop
+    /// ([`Service::stop_within`]) timed out is detached, and is not waited for.
     pub fn stop(&self) {
         self.quit();
         if let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
@@ -199,6 +206,28 @@ mod tests {
         release_tx.send(()).unwrap();
         // Released right before the second stop: the stop waits for the body to return, within its bound.
         assert!(service.stop_within(Duration::from_secs(5)));
+    }
+
+    /// A stuck body whose bounded stop timed out is detached: dropping the service returns at once, not when the body
+    /// returns. The body is released afterwards, so its thread ends.
+    #[test]
+    fn dropping_a_service_whose_bounded_stop_timed_out_does_not_wait_for_the_stuck_body() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let service = Service::start("test", move |_| {
+            let _ = release_rx.recv();
+        })
+        .unwrap();
+        assert!(!service.stop_within(Duration::from_millis(20)));
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(service);
+            dropped_tx.send(()).ok();
+        });
+        let returned = dropped_rx.recv_timeout(Duration::from_secs(5));
+        // Released whether or not the drop returned, so a failure does not leave the body blocked.
+        release_tx.send(()).ok();
+        assert!(returned.is_ok(), "the drop waited for a body that was stuck");
+        dropper.join().expect("the drop ended");
     }
 
     #[test]

@@ -202,8 +202,8 @@ name = "cupy-cuda12x"
 version = "14.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cuda-pathfinder" },
-    { name = "numpy" },
+    { name = "cuda-pathfinder", marker = "sys_platform == 'win32'" },
+    { name = "numpy", marker = "sys_platform == 'win32'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c9/02/520f7b9f92114b4df7d88aa77c36db0d556caf76a362537687e3a2e42833/cupy_cuda12x-14.2.0-cp313-cp313-manylinux2014_x86_64.whl", hash = "sha256:efc1da23505e88d9834a3ddd3c00352c34e58e301f512d9dd593cc4bfbbdf7dc", size = 135714387, upload-time = "2026-08-20T02:40:19.077Z" },
@@ -1055,6 +1055,10 @@ source = { virtual = "." }
 default-groups = ["lint", "tools"]
 
 [package.dev-dependencies]
+ann = [
+    { name = "faiss-cpu" },
+    { name = "usearch" },
+]
 eval = [
     { name = "annotated-doc" },
     { name = "anyio" },
@@ -1130,6 +1134,10 @@ eval-linux = [
     { name = "pillow" },
     { name = "usearch" },
 ]
+images = [
+    { name = "numpy" },
+    { name = "pillow" },
+]
 jpeg-decoders = [
     { name = "numpy" },
     { name = "nvidia-libnvcomp-cu13" },
@@ -1155,6 +1163,10 @@ tools = [
 [package.metadata]
 
 [package.metadata.requires-dev]
+ann = [
+    { name = "faiss-cpu", specifier = "==1.16.0" },
+    { name = "usearch", specifier = "==2.26.6" },
+]
 eval = [
     { name = "annotated-doc", specifier = "==0.0.7" },
     { name = "anyio", specifier = "==4.16.0" },
@@ -1229,6 +1241,10 @@ eval-linux = [
     { name = "numpy", specifier = "==2.5.5" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "usearch", specifier = "==2.26.6" },
+]
+images = [
+    { name = "numpy", specifier = "==2.5.5" },
+    { name = "pillow", specifier = "==13.0.0" },
 ]
 jpeg-decoders = [
     { name = "numpy", specifier = "==2.5.5" },

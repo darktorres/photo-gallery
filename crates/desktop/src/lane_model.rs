@@ -8,21 +8,20 @@
 //!
 //! With `--lane-rows=<file>` (the screenshots' fixed lanes) the rows come from the file, through the same `rows_of`, and
 //! the library is not asked.
-// The row types live with the model's state (which the bridge names): the module doesn't need this one back.
-pub(crate) use crate::bridges::lane_model_state::{LaneRow, RowKey};
-
 use crate::bridges::lane_model_bridge::qobject;
+// The row types live with the model's state (which the bridge names): this module names them there.
+use crate::bridges::lane_model_state::{LaneRow, RowKey};
 
 use core::pin::Pin;
 use std::time::Duration;
 
-use crate::rows::qt_int;
+use crate::rows::{qt_int, to_row};
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
 use pg_app::LaneLines;
 use pg_model::notice::{FilePass, LedgerKind};
 use pg_model::progress::LaneProgress;
-use pg_model::progress::{Mark, Phase, Progress};
+use pg_model::progress::{Mark, PassPhase, Progress};
 use pg_model::rules::PathRules;
 use pg_model::size::ThumbHeight;
 
@@ -50,19 +49,19 @@ const ROLE_FAILED_PASS: i32 = 265;
 fn number_of(key: RowKey) -> i32 {
     match key {
         RowKey::Crop => -1,
-        RowKey::Lane(number) => i32::try_from(number).unwrap_or(i32::MAX),
+        RowKey::Lane(number) => to_row(Some(number)),
     }
 }
 
 /// The ledger a pass's failed files are listed under: the thumbnails', the borders', the import's (a file that doesn't
 /// decode is recorded there: the placeholders' failures are the thumbnails', the hashes' the import's), or -1 for a pass
 /// with none (`ledgers::kind_code`).
-fn failed_pass_of(phase: &Phase) -> i32 {
+fn failed_pass_of(phase: &PassPhase) -> i32 {
     let pass = match phase {
-        Phase::Thumbs { .. } | Phase::Placeholders => Some(FilePass::Thumbs),
-        Phase::Borders => Some(FilePass::Borders),
-        Phase::Import | Phase::Hashes => Some(FilePass::Import),
-        Phase::Idle | Phase::Scan { .. } | Phase::Crop | Phase::Pairing | Phase::Removing => None,
+        PassPhase::Thumbs { .. } | PassPhase::Placeholders => Some(FilePass::Thumbs),
+        PassPhase::Borders => Some(FilePass::Borders),
+        PassPhase::Import | PassPhase::Hashes => Some(FilePass::Import),
+        PassPhase::Idle | PassPhase::Scan { .. } | PassPhase::Crop | PassPhase::Pairing | PassPhase::Removing => None,
     };
     kind_code(pass.map(LedgerKind::File))
 }
@@ -81,7 +80,7 @@ fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, rules: 
         failed: pg_wording::pass_failed(progress),
         failed_pass: failed_pass_of(&progress.phase),
         paused,
-        working: progress.phase != Phase::Idle,
+        working: progress.phase != PassPhase::Idle,
         progress: known.unwrap_or(0.0),
         indeterminate: known.is_none(),
     }
@@ -183,16 +182,16 @@ fn progress_of(phase: &str, done: &str, total: &str, elapsed: &str) -> Result<Pr
     })
 }
 
-fn phase_of(name: &str) -> Option<Phase> {
+fn phase_of(name: &str) -> Option<PassPhase> {
     Some(match name {
-        "idle" => Phase::Idle,
-        "import" => Phase::Import,
-        "hashes" => Phase::Hashes,
-        "pairing" => Phase::Pairing,
-        "borders" => Phase::Borders,
-        "thumbs" => Phase::Thumbs { height: ThumbHeight::new(256)? },
-        "placeholders" => Phase::Placeholders,
-        "crop" => Phase::Crop,
+        "idle" => PassPhase::Idle,
+        "import" => PassPhase::Import,
+        "hashes" => PassPhase::Hashes,
+        "pairing" => PassPhase::Pairing,
+        "borders" => PassPhase::Borders,
+        "thumbs" => PassPhase::Thumbs { height: ThumbHeight::new(256)? },
+        "placeholders" => PassPhase::Placeholders,
+        "crop" => PassPhase::Crop,
         _ => return None,
     })
 }
@@ -340,7 +339,7 @@ mod tests {
     const RULES: Rules = Rules::Windows;
 
     fn working(done: u64, total: u64) -> Progress {
-        Progress { phase: Phase::Import, done, total, ..Progress::idle() }
+        Progress { phase: PassPhase::Import, done, total, ..Progress::idle() }
     }
 
     fn lane(number: usize, progress: Progress, since_work: Option<Duration>, paused: bool) -> LaneProgress {
@@ -392,7 +391,7 @@ mod tests {
 
     #[test]
     fn the_crop_is_the_first_row_and_is_not_pausable() {
-        let crop = Progress { phase: Phase::Crop, done: 2, total: 5, ..Progress::idle() };
+        let crop = Progress { phase: PassPhase::Crop, done: 2, total: 5, ..Progress::idle() };
         let lines = LaneLines {
             crop,
             crop_since_work: Some(Duration::ZERO),
@@ -477,12 +476,12 @@ mod tests {
 
     #[test]
     fn a_row_carries_its_passes_failed_count_and_the_ledger_it_is_listed_under() {
-        let import = Progress { phase: Phase::Import, done: 1, total: 4, failed: 3, ..Progress::idle() };
+        let import = Progress { phase: PassPhase::Import, done: 1, total: 4, failed: 3, ..Progress::idle() };
         let rows = rows_of(&lines(None, vec![lane(1, import.clone(), Some(Duration::ZERO), false)]), RULES);
         assert_eq!(rows[0].failed, pg_wording::pass_failed(&import));
         assert!(!rows[0].failed.is_empty());
         assert_eq!(rows[0].failed_pass, kind_code(Some(LedgerKind::File(FilePass::Import))));
-        let crop = Progress { phase: Phase::Crop, done: 1, total: 4, failed: 2, ..Progress::idle() };
+        let crop = Progress { phase: PassPhase::Crop, done: 1, total: 4, failed: 2, ..Progress::idle() };
         let rows = rows_of(&LaneLines { crop, crop_since_work: Some(Duration::ZERO), lanes: vec![] }, RULES);
         assert_eq!(rows[0].failed_pass, -1, "the crop lists its failures under no ledger");
     }

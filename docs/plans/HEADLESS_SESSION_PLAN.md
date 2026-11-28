@@ -3,6 +3,8 @@
 Part A of one plan that was split in phase 0. The combined text is in commit `a8efee20`. The other parts are `STORAGE_AND_CLEANUPS_PLAN.md` (Part B) and `ADAPTIVE_READERS_PLAN.md` (Part C).
 
 > **Naming (added when it shipped).** This plan calls the driver `pg-dev`, `crates/dev` and `pg_dev`. It shipped as `pg-driver`, `crates/driver` and `pg_driver`, with the type `Headless`. The Linux check container keeps the name `pg-dev` (`docker/`, `tools/linux.py`).
+>
+> **Record.** The tests this plan names as deleted with the CLI are not in the tree. The tests it names as moving to the driver are labelled (planned) where they are not written.
 
 **Global phase order:** A1, A2 (this document); B3, B4 (`STORAGE_AND_CLEANUPS_PLAN.md`); C5 to C10 (`ADAPTIVE_READERS_PLAN.md`). Phase numbers are global, so references between the documents stay valid.
 
@@ -119,12 +121,12 @@ It does not become one full round, so the catalogs match what it built before. T
 
 - **Deleted with the CLI,** because they test the command line itself: `the_command_line_is_told_from_the_app_without_building_clap`, `the_catalog_flag_is_catalog_dir`, and `gallery_scan_prints_its_notes`. The last one's notices are tested where they are made (`scans.rs` `scan_notices`). Both tests in `borders.rs` go with the eval commands.
 - **Become driver tests** in `crates/dev/tests/`:
-  - `a_refused_folder_between_two_others_does_not_stop_the_scan`
-  - `gallery_remove_takes_the_folders_kept_notices`
-  - `a_missing_catalog_folder_is_refused_with_the_create_hint_unless_asked`, as `Headless::open` with and without create
-  - `gallery_write_returns_when_the_writer_ends` and `the_write_command_closes_its_cache_and_returns`, as `write_pending`, keeping the `Writer::start_with_fault` panic case
+  - `a_refused_folder_between_two_others_does_not_stop_the_scan` (planned)
+  - `gallery_remove_takes_the_folders_kept_notices` (planned)
+  - `a_missing_catalog_folder_is_refused_with_the_create_hint_unless_asked` (planned), as `Headless::open` with and without create
+  - `gallery_write_returns_when_the_writer_ends` and `the_write_command_closes_its_cache_and_returns` (planned), as `write_pending`, keeping the `Writer::start_with_fault` panic case
 - **Deleted with `add_folder_finishing`.** Its only production caller was the CLI (`cli/src/lib.rs:329`). The app calls `folders::add_folder` (`app/src/library.rs:388`). The tests are `gallery_scan_finishes_a_removal_over_the_folder_first`, `..._typed_with_dot_dot`, `..._typed_by_its_short_name`, and the two in `library/tests/writeback.rs:1171,1201`. Before deleting them, confirm that the app's `add_folder` refuses a folder under a pending removal, and keep or add a test of that.
-- **`two_roots_scan_import_and_thumbs_agree_with_and_without_serial`** becomes a test that two roots on two lanes give the same catalog as the same roots in one lane. It uses a pass filter on one lane, or `crates/library/tests/lanes.rs`.
+- **`two_roots_scan_import_and_thumbs_agree_with_and_without_serial`** (planned) becomes a test that two roots on two lanes give the same catalog as the same roots in one lane. It uses a pass filter on one lane, or `crates/library/tests/lanes.rs`.
 
 ## Removal list (phase A2)
 

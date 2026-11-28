@@ -6,17 +6,20 @@
 //! Every clip is 160 × 80 at 25 fps for 3 s: red on the left half and blue on the right for the first second, then
 //! all green.
 
+#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 
+use common::opts;
 use pg_analysis::analyze;
 use pg_catalog::Catalog;
 use pg_catalog::fixture::state;
 use pg_codec::animation;
 use pg_codec::pixels::Rgb;
 use pg_jobs::control::Control;
-use pg_jobs::pipeline::Options;
 use pg_jobs_testkit::Quiet;
 use pg_model::analysis::Taken;
 use pg_model::date::wall_clock_seconds;
@@ -218,7 +221,7 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     let root = pg_platform::names::normalize_path(&media).unwrap();
     catalog.add_root(&root).unwrap();
     pg_scan::scan(&mut catalog, &root, &ctl).unwrap();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let stats = pg_import::import(&mut catalog, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
     assert_eq!((stats.files, stats.failed), (6, 0));
     let rows = state::media_rows(&catalog).unwrap();

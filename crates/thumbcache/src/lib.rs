@@ -42,9 +42,8 @@ pub mod fault;
 
 pub use error::{Error, Result};
 
-pub use config::{CACHE_VERSION, MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
+pub use config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 pub use maintenance::Drift;
-pub use reader::pending_in;
 pub use types::{Effect, EntryRow, Event, FORMAT_JPEG, Pending, Snapshot, Source, Thumb, ThumbWork, Usage};
 
 use std::path::Path;
@@ -56,26 +55,21 @@ use std::sync::{Arc, mpsc};
 use pg_jobs::events::Bus;
 use pg_jobs::service::Service;
 use pg_model::ids::FileId;
-use pg_model::path::WorkList;
 use pg_model::size::ThumbHeight;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::config::TOUCH_AGE;
-use crate::maintenance::unix_now;
 use crate::reader::ReaderPool;
-use crate::schema::{BUSY_TIMEOUT, OpenedWriter, hold_shared, open_writer};
+use crate::schema::{OpenedWriter, hold_shared, open_writer};
 use crate::writer::{Inbox, Op, Store, write_loop};
 
 #[cfg(test)]
 use crate::maintenance::SHRINK_ABOVE_PAGES;
 #[cfg(test)]
-use crate::reader::pending_sql;
-#[cfg(test)]
 use crate::schema::APPLICATION_ID;
 #[cfg(test)]
 use pg_model::turns::Turns;
-#[cfg(test)]
-use pg_platform::sqlite::attach_bytes;
+use pg_platform::clock::unix_now;
 #[cfg(test)]
 use std::path::PathBuf;
 
@@ -86,6 +80,22 @@ use std::path::PathBuf;
 pub struct ThumbCache {
     store: Option<Store>,
     suspended: AtomicBool,
+    /// The bus the cache's events go to (the reads' events here; the writer's on its own thread). `None` when disabled.
+    events: Option<Arc<Bus<Event>>>,
+    /// Whether the last read ([`ThumbCache::show_nearest_into`]) failed: its failure is told once, and the next good read
+    /// says it is over.
+    read_failing: AtomicBool,
+}
+
+/// The part of the nearest-thumbnail query that picks the entry, which `get_nearest_into` and `nearest_height` share (each
+/// selects its own columns): the file's entries made from the source, with their JPEG (`EXISTS`: an entry without its
+/// JPEG is no entry), the one whose height is the smallest at least `?2`, else the largest below it.
+macro_rules! nearest_from {
+    () => {
+        "FROM entries e WHERE e.file_id = ?1 AND e.mtime = ?3 AND e.rotation = ?4
+         AND EXISTS (SELECT 1 FROM data WHERE id = e.id)
+         ORDER BY e.height < ?2, abs(e.height - ?2) LIMIT 1"
+    };
 }
 
 impl ThumbCache {
@@ -118,18 +128,26 @@ impl ThumbCache {
         }
         let inbox = Arc::new(Inbox::new());
         let body = inbox.clone();
+        let read_events = events.clone();
         let writer = Service::start("thumbnail cache", move |waker| write_loop(conn, &body, &events, waker))
             .map_err(|e| Error::step("start the thumbnail cache writer", e))?;
         Ok(ThumbCache {
-            store: Some(Store { path: path.to_path_buf(), readers: ReaderPool::new(path), inbox, writer, _live: live }),
+            store: Some(Store { readers: ReaderPool::new(path), inbox, writer, _live: live }),
             suspended: AtomicBool::new(false),
+            events: Some(read_events),
+            read_failing: AtomicBool::new(false),
         })
     }
 
     /// A cache that keeps nothing, for when the file can't be opened: a cache must never keep the app from
     /// starting.
     pub fn disabled() -> ThumbCache {
-        ThumbCache { store: None, suspended: AtomicBool::new(false) }
+        ThumbCache {
+            store: None,
+            suspended: AtomicBool::new(false),
+            events: None,
+            read_failing: AtomicBool::new(false),
+        }
     }
 
     /// Turn the cache off (`true`) or back on (`false`), live. While suspended, reads find nothing and writes store
@@ -175,11 +193,10 @@ impl ThumbCache {
         let Some(store) = &self.store else { return Ok(None) };
         let found = store.readers.with(|conn| {
             Ok(conn
-                .prepare_cached(
-                    "SELECT e.id, e.height, e.last_used, (SELECT jpeg FROM data WHERE id = e.id) FROM entries e
-                     WHERE e.file_id = ?1 AND e.mtime = ?3 AND e.rotation = ?4
-                     ORDER BY e.height < ?2, abs(e.height - ?2) LIMIT 1",
-                )?
+                .prepare_cached(concat!(
+                    "SELECT e.id, e.height, e.last_used, (SELECT jpeg FROM data WHERE id = e.id) ",
+                    nearest_from!()
+                ))?
                 .query_row(params![file_id.get(), height.get(), source.mtime, source.turns.get()], |r| {
                     // An entry without its JPEG (another process deleting it now) is a miss.
                     let Some(bytes) = r.get_ref(3)?.as_blob_or_null()? else { return Ok(None) };
@@ -212,6 +229,56 @@ impl ThumbCache {
             let _ = self.send(Op::Touch(id));
         }
         Ok(Some(h))
+    }
+
+    /// The height [`ThumbCache::get_nearest_into`] would return for the same request, read without the thumbnail's bytes and
+    /// without a touch: the placeholders' classifier asks this, and the worker that reads the bytes calls
+    /// `get_nearest_into`. Both run the same query (`nearest_from!`), so they agree.
+    pub fn nearest_height(&self, file_id: FileId, height: ThumbHeight, source: Source) -> Result<Option<ThumbHeight>> {
+        if self.suspended() {
+            return Ok(None);
+        }
+        let Some(store) = &self.store else { return Ok(None) };
+        let found: Option<u32> = store.readers.with(|conn| {
+            Ok(conn
+                .prepare_cached(concat!("SELECT e.height ", nearest_from!()))?
+                .query_row(params![file_id.get(), height.get(), source.mtime, source.turns.get()], |r| r.get(0))
+                .optional()?)
+        })?;
+        Ok(found.and_then(ThumbHeight::new))
+    }
+
+    /// The cached thumbnail nearest `height` for an on-demand read (what a grid or viewer shows while the file's own
+    /// thumbnail is not at hand): [`ThumbCache::get_nearest_into`], where a read that fails is a miss, so the caller shows
+    /// the file itself. The first failure is published as [`Event::NotRead`] and the next good read as [`Event::Read`]:
+    /// one notice for a run of failures, whichever way the reads go.
+    pub fn show_nearest_into(
+        &self,
+        file_id: FileId,
+        height: ThumbHeight,
+        source: Source,
+        jpeg: &mut Vec<u8>,
+    ) -> Option<ThumbHeight> {
+        match self.get_nearest_into(file_id, height, source, jpeg) {
+            Ok(found) => {
+                if self.read_failing.swap(false, Ordering::SeqCst) {
+                    self.publish(Event::Read);
+                }
+                found
+            }
+            Err(e) => {
+                if !self.read_failing.swap(true, Ordering::SeqCst) {
+                    self.publish(Event::NotRead { error: format!("{e:#}") });
+                }
+                None
+            }
+        }
+    }
+
+    fn publish(&self, event: Event) {
+        if let Some(events) = &self.events {
+            events.publish(event);
+        }
     }
 
     /// [`ThumbCache::get_nearest_into`] into a new buffer: its height and bytes.
@@ -295,7 +362,7 @@ impl ThumbCache {
         // Read-write, as the other connections are: a read-only one can't merge the WAL when it closes last, and
         // would leave the WAL and its index behind.
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
         Ok(Some(conn.query_row("SELECT t.bytes, t.count, l.cap FROM totals t, limits l", [], |r| {
             Ok(Usage { bytes: r.get(0)?, count: r.get(1)?, cap: r.get(2)? })
         })?))
@@ -378,32 +445,10 @@ impl ThumbCache {
         })
     }
 
-    /// Analyzed files without a current thumbnail at `height`, in on-disk order like the import: those changed
-    /// since the last complete pass at that height, or every one (`pending_in`). Reads on its own connection, with
-    /// the catalog (`catalog`) attached; it never waits for the writer, nor the writer for it.
-    pub fn pending(&self, catalog: &Path, height: ThumbHeight) -> Result<Pending> {
-        let Some(store) = &self.store else {
-            let snapshot = Snapshot { height, seq: 0, evictions: 0, since_checked: false, volumes: Vec::new() };
-            return Ok(Pending { work: WorkList::default(), snapshot });
-        };
-        pending_in(&store.path, catalog, height)
-    }
-
-    /// [`ThumbCache::pending`] over the given catalog volumes only: a lane reads and checks its own volumes' work.
-    pub fn pending_on(&self, catalog: &Path, height: ThumbHeight, volumes: &[u64]) -> Result<Pending> {
-        // A volume id is stored as the SQL integer of its bits, the catalog's identity edge (`convert::identity_to_sql`).
-        let volumes: Vec<i64> = volumes.iter().map(|&v| v.cast_signed()).collect();
-        let Some(store) = &self.store else {
-            let snapshot = Snapshot { height, seq: 0, evictions: 0, since_checked: false, volumes };
-            return Ok(Pending { work: WorkList::default(), snapshot });
-        };
-        reader::pending_on(&store.path, catalog, height, &volumes)
-    }
-
-    /// A pass went through all the work `pending` gave it: files changed after its snapshot are the next pass's
-    /// work. `first_failed`, the smallest `seq` among the files it couldn't thumbnail (a file changed or gone,
-    /// a drive offline), keeps those in it. Not stored if entries of that height were evicted meanwhile (they
-    /// may be among the files counted as done). Waits for it.
+    /// A pass went through all the work `pg-thumbs`' pending work (`pending::work`) gave it: files changed after its
+    /// snapshot are the next pass's work. `first_failed`, the smallest `seq` among the files it couldn't thumbnail (a
+    /// file changed or gone, a drive offline), keeps those in it. Not stored if entries of that height were evicted
+    /// meanwhile (they may be among the files counted as done). Waits for it.
     pub fn checked(&self, snapshot: &Snapshot, first_failed: Option<i64>) -> Result<()> {
         if self.store.is_none() {
             return Ok(());
@@ -478,8 +523,6 @@ mod tests {
     }
 
     use super::*;
-    use pg_catalog::fixture::state;
-    use pg_model::ids::FolderId;
     use pg_model::notice::StartOverReason;
 
     use pg_jobs_testkit::Quiet;
@@ -942,6 +985,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An earlier build's cache, with this cache's tables and no application id (0), is not ours to delete: only the
+    /// cache's own id makes a file ours. It is refused and its bytes are unchanged.
+    #[test]
+    fn a_cache_with_no_application_id_is_refused_and_left_as_it_was() {
+        let dir = run_folder(SCRATCH, "id-zero-cache").unwrap();
+        drop(open_quiet(&dir, CATALOG_ID, Some(999)));
+        Connection::open(cache_path(&dir)).unwrap().pragma_update(None, "application_id", 0).unwrap();
+        let before = std::fs::read(cache_path(&dir)).unwrap();
+        let e = ThumbCache::open(
+            &cache_path(&dir),
+            CATALOG_ID,
+            None,
+            pg_model::versions::THUMBS_VERSION,
+            Arc::new(Bus::new(1)),
+        )
+        .err()
+        .expect("refused");
+        assert!(format!("{e:#}").contains("application id 0"), "{e:#}");
+        assert_eq!(std::fs::read(cache_path(&dir)).unwrap(), before, "the file is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A database that is not a cache (tables of its own, no cache's application id) is refused and left as it was.
     #[test]
     fn a_database_that_is_not_a_cache_is_refused_and_left_as_it_was() {
@@ -1224,107 +1289,6 @@ mod tests {
         assert_eq!(file.query_row("SELECT count FROM totals", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
     }
 
-    /// A catalog in `dir` with four analyzed files: 1–3 present (3 turned once in the catalog), 4 missing.
-    fn catalog_of_four(dir: &Path) -> (PathBuf, pg_catalog::Catalog) {
-        let catalog = dir.join("catalog.sqlite");
-        let rules = pg_model::rules::PathRules::Windows;
-        let c = pg_catalog::Catalog::prepare(&catalog, pg_catalog::Versions::current(), rules).unwrap();
-        state::add_scan(&c, 1, "D:\\p").unwrap();
-        state::add_folder(&c, 1, "D:\\p").unwrap();
-        use pg_catalog::fixture::{File, insert};
-        insert(
-            &c,
-            &[
-                File { file_ref: 30, ..File::new(FileId::new(1), FolderId::new(1), "a.jpg", 1, 5) },
-                File { file_ref: 10, ..File::new(FileId::new(2), FolderId::new(1), "b.jpg", 1, 5) },
-                File {
-                    file_ref: 20,
-                    turns: Turns::new(1),
-                    ..File::new(FileId::new(3), FolderId::new(1), "c.jpg", 1, 5)
-                },
-                File { file_ref: 40, missing: true, ..File::new(FileId::new(4), FolderId::new(1), "d.jpg", 1, 5) },
-            ],
-        )
-        .unwrap();
-        state::stub_analysis_of_all(&c).unwrap();
-        (catalog, c)
-    }
-
-    fn ids(p: &Pending) -> Vec<i64> {
-        p.work.items.iter().map(|w| w.id.get()).collect()
-    }
-
-    /// Thumbnails of `bytes` bytes for the work `which` picks, as a pass makes them.
-    fn made(p: &Pending, which: impl Fn(&ThumbWork) -> bool, bytes: usize) -> Vec<Thumb> {
-        let height = p.snapshot.height;
-        p.work
-            .items
-            .iter()
-            .filter(|w| which(w))
-            .map(|w| Thumb { file_id: w.id, height, source: w.source, data: vec![0; bytes] })
-            .collect()
-    }
-
-    #[test]
-    fn pending_against_a_catalog() {
-        let dir = run_folder(SCRATCH, "pending").unwrap();
-        let (catalog, _c) = catalog_of_four(&dir);
-        let cache = open(&dir, 1 << 30);
-        // File 1 is current at 100 px; file 3 was turned since its thumbnail; file 4 is missing.
-        cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(3, 100, 5, 10)], None).unwrap();
-        let p = cache.pending(&catalog, h(100)).unwrap();
-        // In on-disk order (file_ref).
-        assert_eq!(ids(&p), vec![2, 3]);
-        assert!(!p.snapshot.since_checked);
-        assert_eq!(cache.pending(&catalog, h(200)).unwrap().work.len(), 3);
-    }
-
-    /// The pending query since a change number reads the catalog's change index: the catalog's view flattens into it
-    /// (`thumb_sources` is one table with lookups by key), so a pass after a few changes reads only those files.
-    #[test]
-    fn the_pending_query_since_a_change_reads_the_change_index() {
-        let dir = run_folder(SCRATCH, "pending-plan").unwrap();
-        let (catalog, _c) = catalog_of_four(&dir);
-        drop(open(&dir, 1 << 30));
-        let conn = Connection::open(cache_path(&dir)).unwrap();
-        conn.execute("ATTACH DATABASE ?1 AS cat", [pg_platform::sqlite::attach_bytes(&catalog).unwrap()]).unwrap();
-        let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", reader::pending_sql(true, &[1])))
-            .unwrap()
-            .query_map([100, -1], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(plan.iter().any(|p| p.contains("files_seq")), "{plan:?}");
-    }
-
-    #[test]
-    fn a_complete_pass_is_where_the_next_one_starts() {
-        let dir = run_folder(SCRATCH, "watermark").unwrap();
-        let (catalog, c) = catalog_of_four(&dir);
-        let cache = open(&dir, 1 << 30);
-        let first = cache.pending(&catalog, h(100)).unwrap();
-        assert_eq!(ids(&first), vec![2, 3, 1]);
-        // Done, but file 2 couldn't be made: it stays in the work.
-        assert!(cache.put_batch(&mut made(&first, |w| w.id != FileId::new(2), 10), Some(h(100))).unwrap());
-        let failed = first.work.items.iter().find(|w| w.id == FileId::new(2)).unwrap().seq;
-        cache.checked(&first.snapshot, Some(failed)).unwrap();
-        let second = cache.pending(&catalog, h(100)).unwrap();
-        assert!(second.snapshot.since_checked);
-        assert_eq!(ids(&second), vec![2]);
-        cache.checked(&second.snapshot, None).unwrap();
-        let third = cache.pending(&catalog, h(100)).unwrap();
-        assert!(third.snapshot.since_checked && third.work.is_empty(), "{:?}", ids(&third));
-        // A change in the catalog after it: only that file. (The analysis follows, as a metadata write's does.)
-        state::change_mtime(&c, FileId::new(1), 6).unwrap();
-        assert_eq!(ids(&cache.pending(&catalog, h(100)).unwrap()), vec![1]);
-        // A catalog behind the cache (restored from a copy): every file again.
-        state::set_meta_seq(&c, 1).unwrap();
-        let behind = cache.pending(&catalog, h(100)).unwrap();
-        assert!(!behind.snapshot.since_checked);
-        assert_eq!(ids(&behind), vec![2, 1]);
-    }
-
     /// On Windows, a cache in a folder whose name has no UTF-8 form is made, and opened again, through the alias its
     /// caller opens it by (`pg_platform::sqlite::openable_folder`): the file is in the folder itself.
     #[cfg(windows)]
@@ -1341,62 +1305,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_pass_after_a_complete_one_reads_the_changed_files() {
-        let dir = run_folder(SCRATCH, "seq-plan").unwrap();
-        let (catalog, _c) = catalog_of_four(&dir);
-        drop(open(&dir, 1 << 30));
-        let conn = Connection::open(cache_path(&dir)).unwrap();
-        conn.execute("ATTACH DATABASE ?1 AS cat", [attach_bytes(&catalog).unwrap()]).unwrap();
-        let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", pending_sql(true, &[1])))
-            .unwrap()
-            .query_map(params![100, 0], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        let plan = plan.join("\n");
-        assert!(plan.contains("USING INDEX files_seq"), "{plan}");
-    }
-
-    /// A height's entry dropped on its own (a thumbnail that doesn't decode): its file is pending at that height again,
-    /// with the height looked at whole, and the other files' entries stay.
-    #[test]
-    fn forgetting_a_height_makes_its_file_pending_again() {
-        let dir = run_folder(SCRATCH, "forget-height").unwrap();
-        let (catalog, _c) = catalog_of_four(&dir);
-        let cache = open(&dir, 1_000_000);
-        let pass = cache.pending(&catalog, h(100)).unwrap();
-        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(h(100))).unwrap());
-        cache.checked(&pass.snapshot, None).unwrap();
-        assert!(cache.pending(&catalog, h(100)).unwrap().work.is_empty());
-        let file = pass.work.items[0].id;
-        cache.forget_height(file, h(100)).unwrap();
-        let after = cache.pending(&catalog, h(100)).unwrap();
-        assert!(!after.snapshot.since_checked, "the height is looked at whole");
-        assert_eq!(ids(&after), vec![file.get()]);
-    }
-
     /// The cache's side of the sweep (section 10, D11): the files it has entries of, each once, in id order, up to the
     /// bound it is given. The merge with the catalog's ids is the library's (`pg_library::removals::sweep_orphans`).
     #[test]
     fn the_entry_ids_stream_each_file_once_in_order_up_to_the_bound() {
         let dir = run_folder(SCRATCH, "sweep").unwrap();
-        let (catalog, _c) = catalog_of_four(&dir);
         let cache = open(&dir, 1 << 30);
-        let pass = cache.pending(&catalog, h(100)).unwrap();
-        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(h(100))).unwrap());
-        let gone = pass.work.items[1].id;
+        // Entries for three files, written out of id order: the stream is in id order all the same.
+        let mut batch: Vec<Thumb> = [3, 1, 2].into_iter().map(|id| thumb(id, 100, 5, 95)).collect();
+        assert!(cache.put_batch(&mut batch, Some(h(100))).unwrap());
+        let gone = FileId::new(2);
         let entries = || -> i64 {
             rusqlite::Connection::open(cache_path(&dir))
                 .unwrap()
                 .query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
                 .unwrap()
         };
-        let stored = i64::try_from(pass.work.items.len()).unwrap();
-        assert_eq!(entries(), stored, "one entry for each file of the pass");
-        let mut ids: Vec<i64> = pass.work.items.iter().map(|item| item.id.get()).collect();
-        ids.sort_unstable();
+        assert_eq!(entries(), 3, "one entry for each file");
         let streamed = |upto: i64| -> Vec<i64> {
             cache
                 .with_entry_ids(upto, |next| {
@@ -1408,59 +1333,10 @@ mod tests {
                 })
                 .unwrap()
         };
-        assert_eq!(streamed(i64::MAX), ids, "every file once, in order");
-        assert_eq!(streamed(gone.get() - 1), ids.iter().copied().filter(|&id| id < gone.get()).collect::<Vec<_>>());
+        assert_eq!(streamed(i64::MAX), [1, 2, 3], "every file once, in order");
+        assert_eq!(streamed(gone.get() - 1), [1], "up to the bound, and no further");
         cache.forget_many(&[gone]).unwrap();
-        assert_eq!(entries(), stored - 1, "a forgotten file's entry goes");
-    }
-
-    /// A new thumbnailer (`thumbs_version`) looks at every file again, once: the files that failed under the old one are
-    /// behind the checkpoint. The same version again changes nothing.
-    #[test]
-    fn a_new_thumbnailer_forgets_how_far_each_height_was_checked() {
-        let dir = run_folder(SCRATCH, "thumbs-version").unwrap();
-        let (catalog, _c) = catalog_of_four(&dir);
-        let cache = open(&dir, 1 << 30);
-        let pass = cache.pending(&catalog, h(100)).unwrap();
-        cache.checked(&pass.snapshot, None).unwrap();
-        drop(cache);
-        let reopen = |version: i64| {
-            let (events, watch) = Quiet::bus();
-            Opened {
-                cache: ThumbCache::open(&cache_path(&dir), CATALOG_ID, None, version, events).unwrap(),
-                _events: watch,
-            }
-        };
-        assert!(reopen(1).pending(&catalog, h(100)).unwrap().snapshot.since_checked);
-        let newer = reopen(2);
-        let after = newer.pending(&catalog, h(100)).unwrap();
-        assert!(!after.snapshot.since_checked);
-        newer.checked(&after.snapshot, None).unwrap();
-        drop(newer);
-        assert!(reopen(2).pending(&catalog, h(100)).unwrap().snapshot.since_checked, "forgotten once");
-    }
-
-    #[test]
-    fn eviction_forgets_how_far_a_height_was_checked() {
-        let dir = run_folder(SCRATCH, "forget").unwrap();
-        let (catalog, _c) = catalog_of_four(&dir);
-        // Room for three of these.
-        let cache = open(&dir, 300);
-        let pass = cache.pending(&catalog, h(100)).unwrap();
-        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(h(100))).unwrap());
-        cache.checked(&pass.snapshot, None).unwrap();
-        assert!(cache.pending(&catalog, h(100)).unwrap().snapshot.since_checked);
-        // Another height's pass evicts from this one: it is looked at whole again.
-        assert!(cache.put_batch(&mut vec![thumb(1, 200, 5, 95)], Some(h(200))).unwrap());
-        let after = cache.pending(&catalog, h(100)).unwrap();
-        assert!(!after.snapshot.since_checked);
-        assert_eq!(after.work.len(), 1, "the evicted file");
-        // Evicted while a pass ran: that pass's watermark isn't stored.
-        let during = cache.pending(&catalog, h(100)).unwrap();
-        cache.put(thumb(9, 300, 5, 290));
-        cache.flush();
-        cache.checked(&during.snapshot, None).unwrap();
-        assert!(!cache.pending(&catalog, h(100)).unwrap().snapshot.since_checked);
+        assert_eq!(entries(), 2, "a forgotten file's entry goes");
     }
 
     /// The usage of a cache another process holds for a start over is not read (the read waits for the hold, and gives
@@ -1546,7 +1422,6 @@ mod tests {
         assert!(!cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap());
         assert!(cache.get_nearest(FileId::new(1), h(100), src(5)).unwrap().is_none());
         assert_eq!(cache.totals().unwrap(), (0, 0));
-        assert!(cache.pending(Path::new("nowhere"), h(100)).unwrap().work.is_empty());
         cache.flush();
         cache.close();
     }

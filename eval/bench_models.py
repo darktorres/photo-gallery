@@ -11,6 +11,7 @@ import time
 import torch
 
 from common import LIBRARY_SIZE
+from device import cuda_device
 from models import SPECS, load_model, run
 
 
@@ -21,7 +22,7 @@ def main() -> None:
     parser.add_argument("--iters", type=int, default=20)
     args = parser.parse_args()
 
-    device = torch.device("cuda")
+    device = cuda_device()
     print(f"GPU: {torch.cuda.get_device_name(0)}, batch {args.batch}")
     print("| model | input | dim | params (M) | img/s | days for 70M (GPU only) |")
     print("|---|---|---|---|---|---|")

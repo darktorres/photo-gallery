@@ -26,14 +26,15 @@ import sys
 import tarfile
 import time
 import urllib.request
-import uuid
 from pathlib import Path
 
 import numpy as np
 
 from ann import charact, exact, methods, metrics
-from ann.data import KMAX, MAIN, MODEL, OUT, SIZES, VALIDATE, Base, append_jsonl, load_base, read_jsonl, size_tag
-from common import WORK_DIR, save_atomic
+from ann.data import KMAX, MAIN, MODEL, OUT, SIZES, VALIDATE, Base, load_base, size_tag
+from atomic import atomic_text, atomic_write
+from checkpoint import append_jsonl, read_jsonl
+from common import WORK_DIR
 
 KPRIMES = (10, 20, 40, 80)
 EFS = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
@@ -135,14 +136,14 @@ def base_file(base: Base, size: int | None, pca_dim: int = 0) -> Path:
     path = OUT / f"base_{size_tag(size)}{f'_pca{pca_dim}' if pca_dim else ''}.npy"
     if not path.exists():
         x = base.x[base.subset(size)]
-        save_atomic(path, lambda f: np.save(f, methods.pca(x, pca_dim) if pca_dim else x.astype(np.float16)))
+        atomic_write(path, lambda f: np.save(f, methods.pca(x, pca_dim) if pca_dim else x.astype(np.float16)))
     return path
 
 
 def centroids_file(base: Base, size: int | None, nlist: int) -> Path:
     path = OUT / f"centroids_{size_tag(size)}_{nlist}.npy"
     if not path.exists():
-        save_atomic(path, lambda f: np.save(f, methods.kmeans(base.x[base.subset(size)], nlist)))
+        atomic_write(path, lambda f: np.save(f, methods.kmeans(base.x[base.subset(size)], nlist)))
     return path
 
 
@@ -238,9 +239,9 @@ def stage_validate(base: Base) -> None:
             tf.extractall(sift, filter="data")
         for name in ("base", "query", "learn"):
             vectors = fvecs(sift / "sift" / f"sift_{name}.fvecs")
-            save_atomic(sift / f"sift_{name}.npy", lambda f, a=vectors: np.save(f, a))
+            atomic_write(sift / f"sift_{name}.npy", lambda f, a=vectors: np.save(f, a))
         gt = np.fromfile(sift / "sift" / "sift_groundtruth.ivecs", dtype=np.int32).reshape(-1, 101)[:, 1:]
-        save_atomic(sift / "sift_gt.npy", lambda f: np.save(f, gt))
+        atomic_write(sift / "sift_gt.npy", lambda f: np.save(f, gt))
     gt1 = np.load(sift / "sift_gt.npy")[:, 0]
     common = {"queries": sift / "sift_query.npy", "metric": "l2"}
     gate1 = {}
@@ -299,7 +300,7 @@ def stage_validate(base: Base) -> None:
     out["gate3_fp64"] = exact.check_fp64(xa, gt["sims"], gt["ids"], rows)
     out["gate3_pass"] = not out["gate3_fp64"]["mismatched_rows"]
     out["pass"] = bool(all(v for k, v in gate1.items() if k.endswith(" pass")) and out["gate2_pass"] and out["gate3_pass"])
-    (OUT / "validate.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    atomic_text(OUT / "validate.json", json.dumps(out, indent=2))
     print(f"validation {'PASSED' if out['pass'] else 'FAILED'}: {OUT / 'validate.json'}", flush=True)
 
 
@@ -311,7 +312,7 @@ def require_validation() -> None:
 
 def stage_charact(base: Base) -> None:
     out = charact.characterize(base, exact.knn_truth)
-    (OUT / "charact.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    atomic_text(OUT / "charact.json", json.dumps(out, indent=2))
     print(json.dumps(out, indent=2), flush=True)
 
 
@@ -324,7 +325,7 @@ def stage_exact(base: Base) -> None:
         )
     x = base.x[base.subset(MAIN)]
     rate = exact.fp16_rate(x)
-    (OUT / "exact_speed.json").write_text(json.dumps({"fp16_pairs_per_s": rate}, indent=2), encoding="utf-8")
+    atomic_text(OUT / "exact_speed.json", json.dumps({"fp16_pairs_per_s": rate}, indent=2))
     print(f"exact fp16 join: {rate / 1e9:.1f} G pairs/s", flush=True)
 
 
@@ -487,7 +488,7 @@ def prepare_verify(base: Base) -> None:
         ids, sims = metrics.rescore(x, runs[0]["ids"])
         miss = metrics.missed(t, ids, sims, best["kprime"])
         # all of them: the report scales the verified sample up
-        save_atomic(OUT / f"misses_{fam}.npy", lambda f, miss=miss: np.save(f, miss))
+        atomic_write(OUT / f"misses_{fam}.npy", lambda f, miss=miss: np.save(f, miss))
         for key in rng.choice(miss, min(len(miss), VERIFY_MISSES), replace=False):
             chosen.setdefault(int(key), []).append(f"miss:{fam}")
         print(f"{fam}: {len(miss)} required pairs missed at its 0.999 setting", flush=True)
@@ -504,12 +505,10 @@ def prepare_verify(base: Base) -> None:
         {"key": int(k), "sources": chosen[int(k)], "kind": metrics.KINDS[int(pk[i])], "sim": float(sims_ab[i])}
         for i, k in enumerate(keys)
     ]
-    save_atomic(OUT / "verify_meta.json", lambda f: f.write(json.dumps(meta, indent=2).encode("utf-8")))
-    tmp = WORK_DIR / f"pairs_knn.csv.{uuid.uuid4().hex}.tmp"
-    with tmp.open("w", encoding="utf-8") as f:
-        f.write("a,b,label\n")
-        f.writelines(f"{ra},{rb},{lab}\n" for ra, rb, lab in zip(rows_a, rows_b, label, strict=True))
-    tmp.replace(WORK_DIR / "pairs_knn.csv")
+    atomic_write(OUT / "verify_meta.json", lambda f: f.write(json.dumps(meta, indent=2).encode("utf-8")))
+    # The pair list is written last: verify.py reads it, so it is the set's completion marker (after verify_meta.json).
+    pairs = "".join(f"{ra},{rb},{lab}\n" for ra, rb, lab in zip(rows_a, rows_b, label, strict=True))
+    atomic_text(WORK_DIR / "pairs_knn.csv", "a,b,label\n" + pairs)
     print(f"{len(keys)} pairs to verify -> {WORK_DIR / 'pairs_knn.csv'}", flush=True)
 
 

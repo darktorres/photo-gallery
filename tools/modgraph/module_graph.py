@@ -12,7 +12,8 @@ is cxx-qt's: a bridge must name its backing struct as `super::T` (cxx-qt-gen, fo
 `use state::XRust;` and the bridge's `super::XRust` is an edge to `x::state`, not back to `x`.
 
 Test-only code is excluded: whole files named tests.rs (or under a tests/ folder), and everything from a file's first
-line-start `#[cfg(test)]` (the rule `testcut` states, shared with the other modgraph tools), which is cut before scanning.
+`#[cfg(test)]` item (the rule `rustsrc.split_tests` states, shared with the other modgraph tools), which is blanked before
+scanning. Comments and literals are blanked too, so a `//` inside a string does not end a line's code.
 
 Usage: python tools/modgraph/module_graph.py [OUT_DIR]   (default: target/modgraph)
 Writes graph.json, summary.json, and one <crate>.dot per crate. Standard library only.
@@ -24,8 +25,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+# tools/, for rustsrc: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from allowlist import check_all
-from testcut import production_part
+
+from rustsrc import split_tests
 
 REPO = Path(__file__).resolve().parents[2]
 OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "target" / "modgraph"
@@ -60,8 +65,8 @@ def is_test_file(path):
 
 
 def production_text(text):
-    """The production code: cut at the test section, the first line-start `#[cfg(test)]` (see `testcut`)."""
-    return production_part(text)
+    """The production code: `text` with its test items blanked, and its comments and literals too (see `rustsrc`)."""
+    return split_tests(text).production
 
 
 def inline_mods(text):
@@ -155,8 +160,7 @@ def analyse_crate(crate_files):
             continue
         m = module_of(f)
         full_text = (REPO / f).read_text(encoding="utf-8", errors="replace")
-        # Strip line comments, so doc prose does not make edges.
-        text = re.sub(r"//[^\n]*", "", production_text(full_text))
+        text = production_text(full_text)
         ranges = inline_mods(text)
         nodes[m] = {"file": f, "lines": len(full_text.splitlines())}
         for start, end, name in ranges:

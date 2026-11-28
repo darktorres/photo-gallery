@@ -31,6 +31,7 @@ import torch
 from torch import nn
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 
+from atomic import atomic_bytes, atomic_path, atomic_write
 from common import (
     CACHE_DIR,
     DATA_ROOT,
@@ -41,9 +42,7 @@ from common import (
     WORK_SIDE,
     image_list,
     load_rgb,
-    partial_path,
     pg_path,
-    save_atomic,
 )
 from models import SPECS, SSCD, build_transform
 
@@ -111,18 +110,17 @@ def onnx_path(size: int, precision: str) -> Path:
     assert isinstance(sscd, SSCD)
     model = SSCDExport(sscd).eval().to(dtype)
     x = torch.zeros(2, 3, size, size, dtype=dtype)
-    tmp = partial_path(path)
-    torch.onnx.export(
-        model,
-        (x,),
-        str(tmp),
-        input_names=["x"],
-        output_names=["y"],
-        opset_version=17,
-        dynamic_axes={"x": {0: "batch"}, "y": {0: "batch"}},
-        dynamo=False,
-    )
-    tmp.replace(path)
+    with atomic_path(path) as tmp:
+        torch.onnx.export(
+            model,
+            (x,),
+            str(tmp),
+            input_names=["x"],
+            output_names=["y"],
+            opset_version=17,
+            dynamic_axes={"x": {0: "batch"}, "y": {0: "batch"}},
+            dynamo=False,
+        )
     return path
 
 
@@ -150,7 +148,7 @@ def calibration_batch(size: int) -> Path:
             break
     if len(batch) < CALIB_IMAGES:
         sys.exit(f"accel: only {len(batch)} calibration images outside files.txt: run on a subset work dir")
-    save_atomic(path, lambda f: np.save(f, np.stack(batch).astype(np.float32)))
+    atomic_write(path, lambda f: np.save(f, np.stack(batch).astype(np.float32)))
     return path
 
 
@@ -169,15 +167,16 @@ def _quantize_int8(src: Path, calib: Path, dst: Path, method: str = "entropy", e
     DLLs). method: "entropy" or "max" activation ranges; exclude: node-name regexes kept in fp16. ModelOpt gets a
     copy of the source graph: it rewrites its input file in place."""
     work = dst.with_suffix(".src.onnx")
-    out = partial_path(dst)
     shutil.copyfile(src, work)
     options = json.dumps({"calibration_method": method, "nodes_to_exclude": list(exclude) or None})
     env = {**os.environ, "PATH": str(Path(torch.__file__).parent / "lib") + os.pathsep + os.environ["PATH"]}
     try:
-        subprocess.run([str(QUANT_PYTHON), "-c", QUANTIZE_SCRIPT, str(work), str(calib), str(out), options], check=True, env=env)
+        with atomic_path(dst) as out:  # ModelOpt writes the temporary name; it replaces dst only when it exits cleanly
+            subprocess.run(
+                [str(QUANT_PYTHON), "-c", QUANTIZE_SCRIPT, str(work), str(calib), str(out), options], check=True, env=env
+            )
     finally:
         work.unlink(missing_ok=True)
-    out.replace(dst)
 
 
 # --- TensorRT (this venv's TensorRT 11) ---
@@ -217,9 +216,7 @@ def build_engine(onnx: Path, path: Path, shapes: tuple[tuple[int, ...], ...]) ->
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         sys.exit(f"accel: TensorRT build failed for {path.name} (the engine cannot be built here)")
-    tmp = partial_path(path)
-    tmp.write_bytes(bytes(plan))
-    tmp.replace(path)
+    atomic_bytes(path, bytes(plan))
 
 
 class TRTRunner(nn.Module):
@@ -276,18 +273,17 @@ def disk_onnx_path(precision: str) -> Path:
     dtype = {"fp32": torch.float32, "fp16": torch.float16}[precision]
     unet = KF.DISK.from_pretrained("depth").unet.eval().to(dtype)
     x = torch.zeros(1, 3, 256, 192, dtype=dtype)
-    tmp = partial_path(path)
-    torch.onnx.export(
-        unet,
-        (x,),
-        str(tmp),
-        input_names=["x"],
-        output_names=["y"],
-        opset_version=17,
-        dynamic_axes={"x": {2: "h", 3: "w"}, "y": {2: "h", 3: "w"}},
-        dynamo=False,
-    )
-    tmp.replace(path)
+    with atomic_path(path) as tmp:
+        torch.onnx.export(
+            unet,
+            (x,),
+            str(tmp),
+            input_names=["x"],
+            output_names=["y"],
+            opset_version=17,
+            dynamic_axes={"x": {2: "h", 3: "w"}, "y": {2: "h", 3: "w"}},
+            dynamo=False,
+        )
     return path
 
 

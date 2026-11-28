@@ -88,6 +88,9 @@ pub struct TreeBuilder {
     rows: Vec<TreeRow>,
     /// The anchors the rows name, interned in the order they came.
     interned: Vec<Name>,
+    /// Each drive letter's index in `interned` (`A` at 0), once a folder on that drive has named it. A fixed table, so
+    /// a folder's anchor is found without building its name.
+    letters: [Option<u32>; 26],
 }
 
 struct TreeRow {
@@ -111,7 +114,20 @@ impl TreeBuilder {
             anchor_names: Vec::new(),
             root_files: 0,
         };
-        TreeBuilder { tree, rows: Vec::with_capacity(rows), interned: Vec::new() }
+        TreeBuilder { tree, rows: Vec::with_capacity(rows), interned: Vec::new(), letters: [None; 26] }
+    }
+
+    /// The index in `interned` of drive `letter`'s anchor (`C:`), named the first time a folder on that drive is added.
+    /// `None` for a letter outside `A`..=`Z`, or when the index does not fit a `u32`.
+    fn anchor_index(&mut self, letter: u8) -> Option<u32> {
+        let slot = self.letters.get_mut(usize::from(letter.wrapping_sub(b'A')))?;
+        if let Some(index) = *slot {
+            return Some(index);
+        }
+        let index = u32::try_from(self.interned.len()).ok()?;
+        self.interned.push(Name::from(format!("{}:", char::from(letter)).as_str()));
+        *slot = Some(index);
+        Some(index)
     }
 
     /// A folder (`folders.id`, its path) holding `count` present files. A drive root (no parts) is in no node: its
@@ -127,17 +143,7 @@ impl TreeBuilder {
         }
         let rules = self.tree.rules;
         let anchor = match (rules, path.anchor.as_bytes()) {
-            (PathRules::Windows, &[d, b':']) if d.is_ascii_alphabetic() => {
-                let text = Name::from(format!("{}:", char::from(d.to_ascii_uppercase())).as_str());
-                let index = match self.interned.iter().position(|a| *a == text) {
-                    Some(index) => index,
-                    None => {
-                        self.interned.push(text);
-                        self.interned.len() - 1
-                    }
-                };
-                u32::try_from(index).ok()
-            }
+            (PathRules::Windows, &[d, b':']) if d.is_ascii_alphabetic() => self.anchor_index(d.to_ascii_uppercase()),
             _ => None,
         };
         let FolderTree { paths, keys, .. } = &mut self.tree;
@@ -158,7 +164,7 @@ impl TreeBuilder {
     /// parent's key is a prefix of its descendants', and a component's end (0x01) sorts below every other byte, so
     /// sorted keys are the tree's pre-order with children in key order: `p`, `p\sub`, `p-x`.
     pub fn build(self) -> FolderTree {
-        let TreeBuilder { mut tree, mut rows, interned } = self;
+        let TreeBuilder { mut tree, mut rows, interned, .. } = self;
         let sep = tree.rules.sep_byte();
         // Every row's range was cut from `keys` when it was added.
         let key = |k: (u32, u32)| tree.keys.get(num::index(k.0)..num::index(k.1)).unwrap_or_default();

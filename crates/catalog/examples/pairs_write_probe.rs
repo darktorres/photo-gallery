@@ -5,13 +5,13 @@
 //! The catalog is a copy of a real one (it is written to); `pairs.txt` is the pairs the pass makes on it, one
 //! `a b distance` per line (`a < b`, by file id). Before each run of a variant, every picture owes its pairs and no pair
 //! is stored (`pairs_owed` holds every analysis the pass pairs, `pdq_pairs` is empty), the WAL is checkpointed and
-//! truncated, and a fresh connection is opened with the catalog's settings and the pass's cache (`PG_PROBE_CACHE_KIB`).
-//! The pictures and their stored hashes are read as the pass's load reads them, untimed. Then the variant writes every
+//! truncated, and a fresh connection is opened through `pg_catalog::fixture::open_raw`: the catalog's own settings (the
+//! app's `wal_autocheckpoint = 0` included) and the pass's cache (`PG_PROBE_CACHE_KIB`), which the probe sets. The
+//! pictures and their stored hashes are read as the pass's load reads them, untimed. Then the variant writes every
 //! picture's pairs and marks it done, in transactions of `PG_PROBE_WRITE` owed pictures in file-id order, as `write_slice` does
 //! (every picture owed, so a pair's owner is its `b`):
 //!
 //! - `today`: `PairsWriter`'s statements (each pair and each done guarded by its analyses' stored hashes);
-//! - `today-nockpt`: the same with `wal_autocheckpoint = 0`: the WAL's whole size, and the commits without checkpoints;
 //! - `bare`: the same writes with no guard;
 //! - `reads`: the guards' reads alone (`SELECT pdq_dihedral IS ?2`), and no write;
 //! - `reads-cached`: the same, with a cache that holds the whole catalog and every `analysis` page read into it first
@@ -22,74 +22,40 @@
 //!   inserted unguarded, and one delete of the passing owners (`rarray`);
 //! - `set-read`, `set-delete`: that read alone, and that delete alone (every owner).
 
+#[macro_use]
+#[path = "probe/bail.rs"]
+mod bail;
+#[macro_use]
+#[path = "probe/ensure.rs"]
+mod ensure;
+#[path = "probe/context.rs"]
+mod context;
+#[path = "probe/kib.rs"]
+mod kib;
+#[path = "probe/result.rs"]
+mod result;
+#[path = "probe/stats.rs"]
+mod stats;
+#[path = "probe/variants.rs"]
+mod variants;
+#[path = "probe/wal.rs"]
+mod wal;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use context::Context;
+use kib::cache_kib;
+use result::Result;
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
+use stats::median;
+use variants::chosen;
+use wal::wal_of;
 
-/// The probe's result: any error, its words kept as text (a probe has no caller that matches on its errors).
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-/// The words of a failure: `words: error` for a failed call, the words alone for a missing value.
-trait Context<T> {
-    fn context(self, words: &str) -> Result<T>;
-}
-
-impl<T, E: std::fmt::Display> Context<T> for std::result::Result<T, E> {
-    fn context(self, words: &str) -> Result<T> {
-        self.map_err(|e| format!("{words}: {e}").into())
-    }
-}
-
-impl<T> Context<T> for Option<T> {
-    fn context(self, words: &str) -> Result<T> {
-        self.ok_or_else(|| words.into())
-    }
-}
-
-macro_rules! bail {
-    ($($arg:tt)*) => {
-        return Err(format!($($arg)*).into())
-    };
-}
-
-macro_rules! ensure {
-    ($cond:expr, $($arg:tt)*) => {
-        if !($cond) {
-            bail!($($arg)*);
-        }
-    };
-}
-
-/// The pass's page cache in KiB, from `PG_PROBE_CACHE_KIB`: the pairing pass's `CACHE_KIB` (pg-import). The probe does not
-/// import it, since the catalog's dev graph cannot name pg-import. There is no default: a probe that guesses the value
-/// measures a different pass, so the variable must name the one the measurement used.
-fn cache_kib() -> Result<u32> {
-    std::env::var(pg_testkit::inputs::PROBE_CACHE_KIB)
-        .context("PG_PROBE_CACHE_KIB is unset: set it to the pairing pass's cache in KiB (pg-import's CACHE_KIB)")?
-        .parse()
-        .context("PG_PROBE_CACHE_KIB is not a number of KiB")
-}
-
-/// The owed pictures per write transaction, from `PG_PROBE_WRITE` (the pass's `WRITE`, pg-import); no default, as with
-/// `cache_kib`.
-fn write_batch() -> Result<usize> {
-    std::env::var(pg_testkit::inputs::PROBE_WRITE)
-        .context(
-            "PG_PROBE_WRITE is unset: set it to the pairing pass's pictures per write transaction (pg-import's WRITE)",
-        )?
-        .parse()
-        .context("PG_PROBE_WRITE is not a number of pictures")
-}
-
-/// The catalog's connection settings: a copy of `schema::SETTINGS`, which is crate-private, without its cache. The
-/// pass's cache (`cache_kib`) is set in `open`, after these.
-const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-     PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000;";
 /// `PairsWriter`'s statements.
 const PAIR: &str = "INSERT INTO pdq_pairs(a, b, distance)
      SELECT ?1, ?2, ?3
@@ -105,8 +71,19 @@ const READ: &str = "SELECT pdq_dihedral IS ?2 FROM analysis WHERE file_id = ?1";
 const SET_READ: &str = "SELECT file_id, pdq_dihedral, pdq_quality FROM analysis WHERE file_id IN rarray(?1)";
 const SET_DELETE: &str = "DELETE FROM pairs_owed WHERE file_id IN rarray(?1)";
 
-const VARIANTS: [&str; 10] =
-    ["today", "today-nockpt", "bare", "reads", "reads-cached", "noop", "empty", "set", "set-read", "set-delete"];
+const VARIANTS: [&str; 9] =
+    ["today", "bare", "reads", "reads-cached", "noop", "empty", "set", "set-read", "set-delete"];
+
+/// The owed pictures per write transaction, from `PG_PROBE_WRITE` (the pass's `WRITE`, pg-import); no default, as with
+/// `cache_kib`.
+fn write_batch() -> Result<usize> {
+    std::env::var(pg_testkit::inputs::PROBE_WRITE)
+        .context(
+            "PG_PROBE_WRITE is unset: set it to the pairing pass's pictures per write transaction (pg-import's WRITE)",
+        )?
+        .parse()
+        .context("PG_PROBE_WRITE is not a number of pictures")
+}
 
 /// A picture as the pass holds it: its file id, its stored hashes and quality, and the pairs it owns (the partner's
 /// index, the distance).
@@ -123,11 +100,8 @@ fn main() -> Result<()> {
         bail!("usage: pairs_write_probe <catalog.sqlite> <pairs.txt> [runs] [variant...]");
     };
     let runs: usize = args.get(2).map_or(Ok(6), |r| r.parse()).context("runs")?;
-    let chosen: Vec<&str> = args.iter().skip(3).map(String::as_str).collect();
-    let variants: Vec<&str> = if chosen.is_empty() { VARIANTS.to_vec() } else { chosen };
-    for v in &variants {
-        ensure!(VARIANTS.contains(v), "no variant {v}");
-    }
+    let named: Vec<&str> = args.iter().skip(3).map(String::as_str).collect();
+    let variants: Vec<&str> = chosen(&named, &VARIANTS)?.into_iter().copied().collect();
     let dir = pg_testkit::run_folder("scratch_catalog", "pairs-write-probe")?;
     let db = dir.join("catalog.sqlite");
     std::fs::copy(source, &db).context("copy the catalog")?;
@@ -173,15 +147,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn wal_of(db: &Path) -> PathBuf {
-    let mut name = db.as_os_str().to_owned();
-    name.push("-wal");
-    PathBuf::from(name)
-}
-
+/// A connection to the copy, through the catalog's own opener, with the pass's page cache (the one thing this probe sets).
 fn open(db: &Path) -> Result<Connection> {
-    let conn = Connection::open(db)?;
-    conn.execute_batch(SETTINGS)?;
+    let conn = pg_catalog::fixture::open_raw(db, pg_platform::native::PATH_RULES)
+        .map_err(|e| format!("open the copy: {e}"))?;
     conn.pragma_update(None, "cache_size", -i64::from(cache_kib()?))?;
     rusqlite::vtab::array::load_module(&conn)?;
     Ok(conn)
@@ -198,7 +167,12 @@ fn reset(db: &Path) -> Result<()> {
         [pg_model::pdq::MIN_QUALITY],
     )?;
     conn.execute_batch("COMMIT;")?;
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    // The copy's log is merged into the file, so each variant starts from the same pages: a merge a reader kept from
+    // finishing would leave them otherwise, so it is the probe's failure.
+    ensure!(
+        pg_dbfile::merge_wal(&conn)? == pg_dbfile::Merge::Complete,
+        "the copy's WAL didn't merge: a reader holds it"
+    );
     Ok(())
 }
 
@@ -238,9 +212,6 @@ fn load(conn: &Connection, pairs: &str) -> Result<Vec<Picture>> {
 
 /// Runs `variant` over every picture: its statements' time and its commits' time.
 fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Duration, Duration)> {
-    if variant == "today-nockpt" {
-        conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")?;
-    }
     if variant == "reads-cached" {
         conn.execute_batch("PRAGMA cache_size = -1048576;")?;
         conn.query_row("SELECT sum(length(pdq_dihedral)) FROM analysis", [], |_| Ok(()))?;
@@ -250,7 +221,7 @@ fn timed(conn: &Connection, pictures: &[Picture], variant: &str) -> Result<(Dura
         let writing = Instant::now();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         match variant {
-            "today" | "today-nockpt" | "bare" => {
+            "today" | "bare" => {
                 let bare = variant == "bare";
                 let mut pair = conn.prepare(if bare { BARE_PAIR } else { PAIR })?;
                 let mut done = conn.prepare(if bare { BARE_DONE } else { DONE })?;
@@ -363,18 +334,9 @@ fn check(conn: &Connection, variant: &str, pictures: &[Picture]) -> Result<()> {
     let count = |sql: &str| -> Result<usize> { Ok(conn.query_row(sql, [], |r| r.get(0))?) };
     let (owed, pairs) = (count("SELECT count(*) FROM pairs_owed")?, count("SELECT count(*) FROM pdq_pairs")?);
     let expected_pairs: usize = pictures.iter().map(|p| p.owns.len()).sum();
-    let wrote = matches!(variant, "today" | "today-nockpt" | "bare" | "set");
+    let wrote = matches!(variant, "today" | "bare" | "set");
     let deleted = wrote || variant == "set-delete";
     let want = (if deleted { 0 } else { pictures.len() }, if wrote { expected_pairs } else { 0 });
     ensure!((owed, pairs) == want, "{variant}: {owed} owed and {pairs} pairs after it, not {want:?}");
     Ok(())
-}
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    let n = v.len();
-    match (v.get((n.max(1) - 1) / 2), v.get(n / 2)) {
-        (Some(a), Some(b)) => (a + b) / 2.0,
-        _ => 0.0,
-    }
 }

@@ -20,7 +20,9 @@ import numpy as np
 import torch
 
 import accel
+from atomic import atomic_path, atomic_text
 from common import CACHE_DIR, DATA_ROOT, LIBRARY_SIZE, WORK_DIR, image_list, load_rgb
+from device import cuda_device
 
 # The seed of the sampled real images. Dataset seed; changing it moves the sampled inputs.
 SAMPLE_SEED = 4
@@ -78,18 +80,20 @@ def engine(name: str, arch: str, pretrained: str, batch: int) -> tuple[accel.TRT
     if not plan.exists():
         if not onnx.exists():
             accel.ONNX_DIR.mkdir(parents=True, exist_ok=True)
-            visual = visual.half().cuda()
-            x = torch.zeros(2, 3, size, size, dtype=torch.float16, device="cuda")
-            torch.onnx.export(
-                visual,
-                (x,),
-                str(onnx),
-                input_names=["x"],
-                output_names=["y"],
-                opset_version=17,
-                dynamic_axes={"x": {0: "batch"}, "y": {0: "batch"}},
-                dynamo=False,
-            )
+            device = cuda_device()
+            visual = visual.half().to(device)
+            x = torch.zeros(2, 3, size, size, dtype=torch.float16, device=device)
+            with atomic_path(onnx) as tmp:  # the name appears only once the export is complete
+                torch.onnx.export(
+                    visual,
+                    (x,),
+                    str(tmp),
+                    input_names=["x"],
+                    output_names=["y"],
+                    opset_version=17,
+                    dynamic_axes={"x": {0: "batch"}, "y": {0: "batch"}},
+                    dynamo=False,
+                )
         del visual
         torch.cuda.empty_cache()  # the build needs the GPU memory
         accel.build_engine(onnx, plan, ((1, 3, size, size), (batch, 3, size, size), (batch, 3, size, size)))
@@ -112,9 +116,10 @@ def main() -> None:
         trt_model, size = engine(name, arch, pretrained, args.batch)  # first: building needs free GPU memory
         visual, preprocess = load(arch, pretrained)
         params = sum(p.numel() for p in visual.parameters()) / 1e6
-        visual = visual.cuda()
-        x = torch.stack([preprocess(load_rgb(DATA_ROOT / f)) for f in files]).cuda()
-        synthetic = torch.randn(args.batch, 3, size, size, device="cuda")
+        device = cuda_device()
+        visual = visual.to(device)
+        x = torch.stack([preprocess(load_rgb(DATA_ROOT / f)) for f in files]).to(device)
+        synthetic = torch.randn(args.batch, 3, size, size, device=device)
         torch_fp16 = autocast_fp16(visual)
 
         with torch.inference_mode():
@@ -138,7 +143,7 @@ def main() -> None:
             "img_s": {k: round(v) for k, v in rates.items()},
             "cos_vs_fp32": {k: {"min": float(c.min()), "p1": float(np.percentile(c, 1))} for k, c in cosine.items()},
         }
-        out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        atomic_text(out_path, json.dumps(report, indent=2))
         print(f"{name}: {report[name]}", flush=True)
         del visual, trt_model, x, synthetic
         torch.cuda.empty_cache()

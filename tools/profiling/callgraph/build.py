@@ -18,7 +18,7 @@ from pathlib import Path
 # pgtools is in tools/, two folders up: Python puts only this script's own folder on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pgtools import DEFAULT_MSYS, REPO, WINDOWS, default_llvm_dir, default_pin_root, load_env_file
+from pgtools import DEFAULT_MSYS, REPO, WINDOWS, default_llvm_dir, default_pin_root, fail, load_env_file
 
 
 def newest(pattern: Path) -> Path:
@@ -26,7 +26,7 @@ def newest(pattern: Path) -> Path:
     anchor = Path(pattern.anchor)
     matches = [str(match) for match in anchor.glob(str(pattern.relative_to(anchor)))]
     if not matches:
-        sys.exit(f"build.py: nothing matches {pattern}")
+        fail(f"nothing matches {pattern}")
     return Path(max(matches, key=lambda path: [int(n) for n in re.findall(r"\d+", path)]))
 
 
@@ -48,7 +48,7 @@ def windows_kit_root() -> Path:
     for root in roots:
         if (root / "Lib").is_dir():
             return root
-    sys.exit(f"build.py: no Windows SDK libraries under KitsRoot10 ({', '.join(map(str, roots)) or 'not in the registry'})")
+    return fail(f"no Windows SDK libraries under KitsRoot10 ({', '.join(map(str, roots)) or 'not in the registry'})")
 
 
 def tool(path: Path) -> list[str]:
@@ -61,21 +61,17 @@ def tool(path: Path) -> list[str]:
     if path.is_file():
         bash = DEFAULT_MSYS / "usr" / "bin" / "bash.exe"
         if not bash.is_file():
-            sys.exit(f"build.py: {path} is a shell script, and its bash is not there: {bash} (MSYS2, see the pins)")
+            fail(f"{path} is a shell script, and its bash is not there: {bash} (MSYS2, see the pins)")
         return [str(bash), str(path)]
-    sys.exit(f"build.py: {path} is not there: check the Pin kit (PIN_ROOT) and LLVM (PG_LLVM_DIR)")
+    return fail(f"{path} is not there: check the Pin kit (PIN_ROOT) and LLVM (PG_LLVM_DIR)")
 
 
 def main() -> None:
     if not WINDOWS:
-        sys.exit("build.py: Windows only (Intel Pin and clang-cl)")
+        fail("Windows only (Intel Pin and clang-cl)")
     load_env_file()
-    if os.environ.get("PG_LLVM_DIR"):
-        llvm = Path(os.environ["PG_LLVM_DIR"])
-    elif os.environ.get("PROGRAMFILES"):
-        llvm = default_llvm_dir()
-    else:
-        sys.exit("build.py: PG_LLVM_DIR is unset and ProgramFiles is unavailable: set PG_LLVM_DIR")
+    # PG_LLVM_DIR, else %ProgramFiles%\LLVM: when neither is set, default_llvm_dir ends the program and names the variable.
+    llvm = Path(os.environ["PG_LLVM_DIR"]) if os.environ.get("PG_LLVM_DIR") else default_llvm_dir()
     pin = Path(os.environ["PIN_ROOT"]) if os.environ.get("PIN_ROOT") else default_pin_root()
     here = Path(__file__).resolve().parent
     out = REPO / "target" / "pin"

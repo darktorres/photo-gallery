@@ -19,6 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from pgtools import fail
+
 REPO = Path(__file__).resolve().parent.parent
 BUDGETS = REPO / "docs" / "perf" / "budgets.json"
 
@@ -44,7 +46,7 @@ def main() -> None:
     for i, arg in enumerate(options):
         budgets = arg.split("=", 1)[1] if arg.startswith("--budgets=") else options[i + 1] if arg == "--budgets" else ""
         if budgets and not Path(budgets).is_file():
-            sys.exit(f"no budgets file at {budgets}")
+            fail(f"no budgets file at {budgets}")
     bench = [sys.executable, str(REPO / "tools" / "profiling" / "bench.py"), *bench_filter]
     result = subprocess.run(bench, cwd=REPO, check=False)
     if result.returncode != 0:

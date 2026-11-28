@@ -426,10 +426,17 @@ TestCase {
             verify(list !== null);
             wait(20);
             let s = seed;
+            // A linear congruential generator in 32-bit integers (`Math.imul`): the double product of the old version lost
+            // its low bits and cycled through a few values, so most operations never ran.
             const rnd = n => {
-                s = (s * 1103515245 + 12345) & 0x7fffffff;
-                return s % n;
+                s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
+                return (s >>> 16) % n;
             };
+            // Each kind of operation's count, the rows changed, and the swaps of two visible rows' files: a generator that
+            // stops reaching them fails below.
+            const ran = [0, 0, 0, 0, 0, 0];
+            const changed = new Set();
+            let swaps = 0;
             list.rows = Array.from({
                 length: 40
             }, (_, i) => ({
@@ -442,7 +449,9 @@ TestCase {
             for (let op = 0; op < 120; op++) {
                 const label = "seed " + seed + " op " + op;
                 const kind = rnd(6);
-                const r = rnd(40);
+                // Half the rows changed are on screen, so the cells that show them are the ones checked.
+                const vis = visibleRows(list).map(d => d.index);
+                const r = rnd(2) === 0 && vis.length > 0 ? vis[rnd(vis.length)] : rnd(40);
                 const rows = list.rows.slice();
                 const row = Object.assign({}, rows[r]);
                 if (kind === 0) {
@@ -456,10 +465,21 @@ TestCase {
                     list.positionViewAtIndex(rnd(40), ListView.Beginning);
                 } else if (kind === 4) {
                     list.rowSettling = !list.rowSettling;
+                } else {
+                    // Two visible rows swap their files, as a refresh that reorders the list does.
+                    const o = vis.length > 0 ? vis[rnd(vis.length)] : r;
+                    const other = Object.assign({}, rows[o]);
+                    row.file = other.file;
+                    other.file = rows[r].file;
+                    rows[o] = other;
+                    swaps++;
+                    changed.add(o);
                 }
-                if (kind < 3) {
+                ran[kind]++;
+                if (kind < 3 || kind === 5) {
                     rows[r] = row;
                     list.rows = rows;
+                    changed.add(r);
                 }
                 wait(10);
                 if (!list.rowSettling)
@@ -468,6 +488,10 @@ TestCase {
             list.rowSettling = false;
             wait(20);
             checkFuzzView(list, "seed " + seed + " end");
+            for (let k = 0; k < ran.length; k++)
+                verify(ran[k] > 0, "seed " + seed + ": operation kind " + k + " ran");
+            verify(changed.size >= 20, "seed " + seed + ": most rows were changed, " + changed.size + " of 40");
+            verify(swaps > 0, "seed " + seed + ": visible rows swapped");
         }
     }
 }

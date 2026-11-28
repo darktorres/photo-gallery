@@ -8,6 +8,7 @@ use cxx_qt::QObject;
 use cxx_qt::casting::Upcast;
 
 use crate::bridges::deadline_bridge::ffi;
+use crate::rows::qt_int;
 
 /// The shell's QObject, which the timer is a child of. The pointer lives as long as the shell, and only the shell's methods
 /// (on the GUI thread) use it.
@@ -25,11 +26,17 @@ pub(crate) fn now_ms() -> u64 {
     u64::try_from(ms).unwrap_or(0)
 }
 
+/// The delay Qt's timer takes for `ms`: an int, so a delay past it saturates. The shell re-arms when the timer fires, and
+/// only due deadlines run, so an early fire of a delay this long is harmless.
+fn timer_ms(ms: u64) -> i32 {
+    qt_int(ms)
+}
+
 /// Fire the shell's timer in `ms` milliseconds, replacing any pending arm.
 #[expect(unsafe_code, reason = "FFI: arms a Qt timer on the owner QObject, from the GUI thread")]
 pub(crate) fn arm(owner: *mut QObject, ms: u64) {
     // SAFETY: `owner` is the shell's QObject (see `owner`), alive while the shell's methods run.
-    unsafe { ffi::deadline_arm(owner, i64::try_from(ms).unwrap_or(i64::MAX)) }
+    unsafe { ffi::deadline_arm(owner, timer_ms(ms)) }
 }
 
 /// Cancel the shell's pending arm, if any.
@@ -41,6 +48,16 @@ pub(crate) fn disarm(owner: *mut QObject) {
 
 #[cfg(test)]
 mod tests {
+    use super::timer_ms;
+
+    #[test]
+    fn a_delay_is_an_int_and_a_longer_one_saturates() {
+        assert_eq!(timer_ms(0), 0);
+        assert_eq!(timer_ms(2_500), 2_500);
+        assert_eq!(timer_ms(u64::from(u32::MAX)), i32::MAX);
+        assert_eq!(timer_ms(u64::MAX), i32::MAX);
+    }
+
     /// The C++ side reaches the shell by name: cpp/deadline.cpp invokes `timeout`, and cpp/screenshot.cpp reads the window's
     /// `shellCore` and `ready` and invokes `pending`. Each name is checked against its Rust or QML definition here, so a
     /// rename on either side fails the tests rather than failing silently at run time.

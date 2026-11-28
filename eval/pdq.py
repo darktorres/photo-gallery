@@ -1,6 +1,7 @@
 """PDQ perceptual hash (Meta's tier-1 near-duplicate hash), scored like the embedding models.
 
-Usage: python pdq.py [--workers 6]          # hash every image -> emb_pdq.npy, then: evaluate.py --model pdq
+Usage: python pdq.py [--workers N]          # hash every image -> emb_pdq.npy (N defaults to common.CPU_WORKERS),
+                                            # then: evaluate.py --model pdq
        python pdq.py --synth [--count 300]  # synthetic robustness, same edits; same sample as synth.py when both ok masks match
 
 PDQ is a 256-bit hash compared by Hamming distance d. Each hash is stored as a +-1/16 vector, so
@@ -22,15 +23,13 @@ import numpy as np
 import pdqhash
 from PIL import Image
 
-from common import ANALYSIS_DRAFT_SIDES, DATA_ROOT, WORK_DIR, image_list, load_rgb
-from edits import TRANSFORMS, edit_seed
+from atomic import atomic_text, atomic_write
+from common import ANALYSIS_DRAFT_SIDES, CPU_WORKERS, DATA_ROOT, WORK_DIR, image_list, load_rgb
+from edits import SYNTH_COUNT, SYNTH_SEED, TRANSFORMS, edit_seed, synth_sample
 from linear_resize import FIT_SIDE, fit_within
 
 # Meta's recommended PDQ match threshold. Source: crates/model/src/pdq.rs MATCH_DISTANCE (keep the two in step).
 MEANINGFUL_D = 31
-# The default seed: the same as synth.py's default, so pdq's edits are synth.py's at the same seed. Dataset seed; changing
-# it moves the sampled inputs.
-DEFAULT_SEED = 0
 
 
 def prepare(im: Image.Image) -> np.ndarray:
@@ -68,6 +67,7 @@ def edited_hashes(job: tuple[str, str, int]) -> np.ndarray | None:
 def hash_all(workers: int) -> None:
     files = image_list()
     start = time.perf_counter()
+    print(f"pdq: {workers} processes (CPU_WORKERS is {CPU_WORKERS})", flush=True)
     with Pool(workers) as pool:
         results = pool.map(hash_file, files, chunksize=32)
     elapsed = time.perf_counter() - start
@@ -79,13 +79,29 @@ def hash_all(workers: int) -> None:
             bits[i], quality[i] = r
     emb = to_vector(bits)
     emb[~ok] = 0
-    np.save(WORK_DIR / "emb_pdq.npy", emb)
-    np.save(WORK_DIR / "ok_pdq.npy", ok)
-    np.save(WORK_DIR / "quality_pdq.npy", quality)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write(WORK_DIR / "emb_pdq.npy", lambda f: np.save(f, emb))
+    atomic_write(WORK_DIR / "quality_pdq.npy", lambda f: np.save(f, quality))
+    atomic_write(WORK_DIR / "ok_pdq.npy", lambda f: np.save(f, ok))  # last: the mask is what readers gate on
     print(
         f"pdq: {len(files)} images, {elapsed:.0f} s ({len(files) / elapsed:.0f} img/s, {workers} processes), "
         f"{int((~ok).sum())} failed; quality < 50 (unreliable hash): {int(((quality < 50) & ok).sum())}"
     )
+
+
+def top_k(sims: np.ndarray, k: int = 10) -> np.ndarray:
+    """Each row's k largest entries, best first, as column indices. Equal values are ordered by index, which is what a
+    stable full sort of -sims gives; the sort runs only over the candidates at the k-th value, not over each whole row.
+    PDQ distances tie often, so the synth record says so (see synth below)."""
+    neg = -sims
+    k = min(k, sims.shape[1])
+    out = np.empty((sims.shape[0], k), dtype=np.intp)
+    kth = np.partition(neg, k - 1, axis=1)[:, k - 1]
+    for r in range(sims.shape[0]):
+        cand = np.flatnonzero(neg[r] <= kth[r])
+        order = np.lexsort((cand, neg[r, cand]))  # primary: -sim; then the index
+        out[r] = cand[order[:k]]
+    return out
 
 
 def dihedral_sims(q: np.ndarray, db: np.ndarray) -> np.ndarray:
@@ -99,7 +115,7 @@ def dihedral_sims(q: np.ndarray, db: np.ndarray) -> np.ndarray:
 
 def synth_metrics(sims: np.ndarray, orig: np.ndarray, t95: float | None) -> dict:
     """Retrieval and distance metrics of one query form; sims is (queries, index) cosine similarity."""
-    top = np.argsort(-sims, axis=1)[:, :10]
+    top = top_k(sims, 10)
     hits = top == orig[:, None]
     d = np.rint((1 - sims[np.arange(len(orig)), orig]) * 128)
     return {
@@ -116,7 +132,7 @@ def synth(count: int, seed: int, workers: int) -> None:
     files = image_list()
     ok = np.load(WORK_DIR / "ok_pdq.npy")
     db = np.load(WORK_DIR / "emb_pdq.npy").astype(np.float32)
-    sample = sorted(random.Random(seed).sample(list(np.flatnonzero(ok)), count))
+    sample = synth_sample(ok, count, seed)  # the same sample as synth.py and verify_synth.py
     originals = np.array(sample)
 
     t95 = None
@@ -140,8 +156,11 @@ def synth(count: int, seed: int, workers: int) -> None:
             rows.append(row)
             print(f"  {name}: done", flush=True)
 
-    (WORK_DIR / "synth_pdq.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
-    print(f"## pdq: synthetic robustness, {count} images, retrieved from {len(files):,} (d = Hamming distance)")
+    atomic_text(WORK_DIR / "synth_pdq.json", json.dumps(rows, indent=2))
+    print(
+        f"## pdq: synthetic robustness, {count} images, retrieved from {len(files):,} (d = Hamming distance; "
+        "equal distances are ranked by index, the lower index first)"
+    )
     for variant in ("plain", "dihedral"):
         print(f"\n{variant} query{' (best of the 8 rotations/mirrors)' if variant == 'dihedral' else ''}:")
         extra = " | >= thr@95%recall" if t95 is not None else ""
@@ -163,9 +182,9 @@ def synth(count: int, seed: int, workers: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--synth", action="store_true")
-    parser.add_argument("--count", type=int, default=300)
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--count", type=int, default=SYNTH_COUNT)
+    parser.add_argument("--seed", type=int, default=SYNTH_SEED)
+    parser.add_argument("--workers", type=int, default=CPU_WORKERS)
     args = parser.parse_args()
     if args.synth:
         synth(args.count, args.seed, args.workers)

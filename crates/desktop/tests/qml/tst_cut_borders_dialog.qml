@@ -44,7 +44,7 @@ TestCase {
     function test_cancel_has_the_focus_when_it_opens() {
         const d = shown(12);
         tryVerify(() => d.cancelButton.activeFocus);
-        verify(!d.cutButton.activeFocus);
+        verify(!d.confirmButton.activeFocus);
     }
 
     function test_enter_does_not_confirm() {
@@ -89,8 +89,8 @@ TestCase {
             target: d,
             signalName: "confirmed"
         });
-        waitForRendering(d.cutButton);
-        mouseClick(d.cutButton);
+        waitForRendering(d.confirmButton);
+        mouseClick(d.confirmButton);
         tryVerify(() => !d.opened);
         compare(confirmed.count, 1);
     }

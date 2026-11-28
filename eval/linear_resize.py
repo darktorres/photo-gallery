@@ -108,11 +108,14 @@ def _check(inputs: Path, outputs: Path, height: int) -> int:
     """Compare against the app's outputs (the Rust probe's MKS 2021 images at `height`): differences in levels."""
     from PIL import Image
 
+    paths = sorted(outputs.iterdir())  # listed once: the loop and the summary count the same folder
+    if not paths:
+        sys.exit(f"linear_resize: no images in {outputs}, so there is nothing to compare: point it at the app's outputs folder")
     worst = 0
     total = 0
     over1 = 0
     over5 = 0
-    for out_path in sorted(outputs.iterdir()):
+    for out_path in paths:
         src = Image.open(inputs / out_path.name).convert("RGB")
         ref = np.asarray(Image.open(out_path).convert("RGB"), dtype=np.int16)
         # The probe's size rule is Rust's f64::round (half away from zero, crates/codec/src/resize.rs); Python's round() is
@@ -128,8 +131,7 @@ def _check(inputs: Path, outputs: Path, height: int) -> int:
         over1 += int((d >= 1).sum())
         over5 += int((d >= 5).sum())
     print(
-        f"{len(list(outputs.iterdir()))} images at height {height}: max {worst} levels; "
-        f"samples >= 1 level {over1 / total:.4%}; >= 5 levels {over5}"
+        f"{len(paths)} images at height {height}: max {worst} levels; samples >= 1 level {over1 / total:.4%}; >= 5 levels {over5}"
     )
     return 0 if worst <= 1 else 1
 

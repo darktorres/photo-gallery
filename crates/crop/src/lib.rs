@@ -18,10 +18,10 @@ use pg_model::rules::Path as RulePath;
 
 use pg_exiftool::{ExifTool, Program};
 use pg_jobs::control::Control;
-use pg_jobs::failure::{Class, FAILURES_KEPT, Failed, file_failure, stored_path};
+use pg_jobs::failure::{Class, FAILURES_KEPT, Failed, file_failure, shown_path};
 use pg_jobs::pipeline::{self, Options, Read};
 use pg_model::notice::FileFailure;
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 use pg_platform::file::TempFile;
 use pg_platform::names::disk_path_of;
 use pg_platform::names::{set_path, shown};
@@ -147,9 +147,7 @@ pub fn save_with(
             }
             continue;
         };
-        let path = rules
-            .parse_bytes(paths.get(source.path))
-            .ok_or_else(|| Error::Invalid("a stored path doesn't parse".into()))?;
+        let path = rules.parse_stored(paths.get(source.path)).map_err(|e| Error::Invalid(e.to_string()))?;
         // The deepest library folder holding it (library folders don't nest; a removed one can be inside another).
         let Some(root) = roots.iter().filter(|r| rules.is_under(&path, r)).max_by_key(|r| r.parts.len()) else {
             // Not in the library any more: missing.
@@ -185,7 +183,7 @@ pub fn save_with(
     }
 
     // The phase ends when this is dropped, however the pass leaves.
-    let phase = ctl.begin(Phase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
+    let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
@@ -212,7 +210,7 @@ pub fn save_with(
                     stats.failed += 1;
                     if stats.failures.len() < FAILURES_KEPT {
                         let failed = Failed::from(e);
-                        stats.failures.push(file_failure(stored_path(rules, paths.get(job.source.path)), &failed));
+                        stats.failures.push(file_failure(shown_path(rules, paths.get(job.source.path)), &failed));
                     }
                 }
             }
@@ -245,8 +243,6 @@ pub struct CutStats {
     pub saved: usize,
     /// Nothing to cut now (no borders, marked, changed since), or not in the catalog any more.
     pub skipped: usize,
-    /// A format that is not cut in place. Every still format is cut now, so this stays 0; it is kept for the report.
-    pub unsupported: usize,
     /// The files that failed, the first of them kept in `failures`.
     pub failed: usize,
     /// The first failures, each with its file, up to `FAILURES_KEPT`; `failed` counts them all.
@@ -269,6 +265,9 @@ enum CutWritten {
     },
     /// Changed since its borders were found.
     Skipped,
+    /// The replace was attempted and failed: the original may be part-written, so its thumbnail is forgotten too. A failure
+    /// before the replace is an `Err` of the write instead, and leaves the original as it was.
+    Failed(Error),
 }
 
 /// What a worker of `cut` keeps from one original to the next: its ExifTool, started for the first original that needs
@@ -287,14 +286,15 @@ struct CutWorker {
 /// catalog row can't be updated after its cut counts as failed, though its original is cut.
 ///
 /// `present` says whether a file is still in the library. It is asked before each original is written, since a folder
-/// can be removed while the pass runs: a file that is not is skipped, and its original is left as it is.
+/// can be removed while the pass runs: a file that is not is skipped, and its original is left as it is. A check that
+/// fails fails that file instead: it is counted with the reason, and its original is not written.
 pub fn cut(
     catalog: &Catalog,
     ids: &[FileId],
     confirmed: bool,
     opts: &Options,
     ctl: &Control,
-    present: &(dyn Fn(FileId) -> bool + Sync),
+    present: &(dyn Fn(FileId) -> pg_catalog::Result<bool> + Sync),
 ) -> Result<CutStats> {
     cut_with(Program::from_env().as_os_str(), catalog, ids, confirmed, opts, ctl, present)
 }
@@ -307,7 +307,7 @@ pub fn cut_with(
     confirmed: bool,
     opts: &Options,
     ctl: &Control,
-    present: &(dyn Fn(FileId) -> bool + Sync),
+    present: &(dyn Fn(FileId) -> pg_catalog::Result<bool> + Sync),
 ) -> Result<CutStats> {
     // The pass's span in the perf log: its phase is its child, and the phase records what it did.
     let _pass = pg_perf::span("pass.cut");
@@ -329,7 +329,7 @@ pub fn cut_with(
         return Ok(stats);
     }
 
-    let phase = ctl.begin(Phase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
+    let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
@@ -347,11 +347,6 @@ pub fn cut_with(
                 return Err(Failed::from(Error::Invalid("an item outside the pass".into())));
             };
             *job_done = true;
-            // A failed write may have part-written the original (an incomplete replace, which the message names): its
-            // thumbnail is forgotten too, as the cut's files are.
-            if result.is_err() {
-                stats.cut.push(job.id);
-            }
             let result = result.map_err(Error::Pass).and_then(|written| match written {
                 CutWritten::Saved { after } => {
                     // The original is cut whatever the catalog says after this, so its thumbnails are forgotten either way.
@@ -364,17 +359,24 @@ pub fn cut_with(
                     })?;
                     Ok(CutWritten::Saved { after })
                 }
-                other => Ok(other),
+                // The replace was attempted: the original may be part-written (the message names it), so its thumbnail is
+                // forgotten too, as the cut's files are.
+                CutWritten::Failed(e) => {
+                    stats.cut.push(job.id);
+                    Err(e)
+                }
+                CutWritten::Skipped => Ok(CutWritten::Skipped),
             });
             ctl.add(len, result.is_err());
             match result {
                 Ok(CutWritten::Saved { .. }) => stats.saved += 1,
                 Ok(CutWritten::Skipped) => stats.skipped += 1,
-                Err(e) => {
+                // `Failed` is turned into an error above; the arm is here because the variant is in the type.
+                Err(e) | Ok(CutWritten::Failed(e)) => {
                     stats.failed += 1;
                     if stats.failures.len() < FAILURES_KEPT {
                         let failed = Failed::from(e);
-                        stats.failures.push(file_failure(stored_path(rules, paths.get(job.source.path)), &failed));
+                        stats.failures.push(file_failure(shown_path(rules, paths.get(job.source.path)), &failed));
                     }
                 }
             }
@@ -394,10 +396,11 @@ fn cut_original(
     paths: &PathArena,
     bytes: &[u8],
     worker: &mut CutWorker,
-    present: &(dyn Fn(FileId) -> bool + Sync),
+    present: &(dyn Fn(FileId) -> pg_catalog::Result<bool> + Sync),
 ) -> Result<CutWritten> {
-    // Removed since the pass chose it: its original is not written (a removal's files are the user's to be rid of).
-    if !present(job.id) {
+    // Removed since the pass chose it: its original is not written (a removal's files are the user's to be rid of). A check
+    // that fails fails this file: its original is not written either.
+    if !present(job.id)? {
         return Ok(CutWritten::Skipped);
     }
     let s = &job.source;
@@ -416,15 +419,15 @@ fn cut_original(
     let temp = temp_beside(&path, ".cut.pg-write").ok_or_else(|| Error::Invalid("a file without a name".into()))?;
     match replace(&path, &native, &temp, &new, (s.size, s.mtime)) {
         Ok(after) => Ok(CutWritten::Saved { after }),
-        // Nothing was copied into it: the original is as it was.
-        Err(ReplaceError::Untouched(e)) => Err(Error::Writeback(e)),
+        // Nothing was copied into it: the original is as it was, but the replace was attempted.
+        Err(ReplaceError::Untouched(e)) => Ok(CutWritten::Failed(Error::Writeback(e))),
         // Part-written: the whole new content is in the temp, which the message names.
-        Err(ReplaceError::Incomplete { temp, error }) => Err(Error::Invalid(format!(
+        Err(ReplaceError::Incomplete { temp, error }) => Ok(CutWritten::Failed(Error::Invalid(format!(
             "{} may be incomplete: copying its cut into it failed ({}); the whole new content is in {}",
             shown(&path),
             pg_model::error::chain(&error),
             shown(&temp)
-        ))),
+        )))),
     }
 }
 

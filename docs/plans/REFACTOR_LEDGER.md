@@ -21,10 +21,10 @@ the plan. Rows numbered `F-nn` are new, from the check.
 | Model                                        |    6 | Keys, names and placement                    |
 | Client: grid and tree                        |    3 | The grid update protocol                     |
 | Desktop QML                                  |    7 | Controller logic still in QML                |
-| Order of work (S-12 to S-21)                 |    5 | Checks and review rows still open            |
+| Order of work (S-12 to S-16.4)               |    4 | Checks still open                            |
 | Deferred by the plan                         |    4 | Work the plan puts later                     |
 | Stale tool docs                              |    1 | A docstring and a row that name old files    |
-| Total                                        |   65 |                                              |
+| Total                                        |   64 |                                              |
 
 Kind legend: `missing` is a fix that is absent; `shortcut` is a fix that is present but is not the proper one; `decide`
 is a choice between building the plan and changing the plan; `verify` is a row this check could not settle by reading;
@@ -130,7 +130,7 @@ Rules 1 to 4 are checked by review and by the QML lint. The record of where each
 | F-50 | shortcut | `crates/desktop/qml/Theme.qml` and 16 other QML files | `Theme.qml` is a singleton, but hex colours are still hand-typed: `Main.qml` 14, `InboxPanel.qml` 13, and five each in `GalleryGrid` and `LogPanel` (`StatusBar`'s are in `Theme` now, `statusText` and `statusWarning`) | Move the colours into `Theme` | open |
 | F-51 | shortcut | `crates/desktop/qml/FilterBar.qml:41-46`, `FolderTree.qml:56-57`, `TopBar.qml:36-40`, `crates/desktop/src/folders.rs:37-39` | Facet kinds and folder kinds are hand-typed integers (`facetTypes: 0` to `5`, `node.kind === 0/1`). The sort names are a QML list aligned by index to `pg_client::sort::KEYS` | Export the Rust enums to QML | open |
 
-## Order of work (S-12 to S-21)
+## Order of work (S-12 to S-16.4)
 
 | ID     | Kind      | Where                                                                     | Problem                                                                                                                                                                                                                                                                                     | Proper fix                                                     | Status |
 |--------|-----------|---------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------|--------|
@@ -138,7 +138,6 @@ Rules 1 to 4 are checked by review and by the QML lint. The record of where each
 | S-14   | untested  | `crates/desktop/qml/tst_wheellistview.qml`, the shots matrix              | The wheel test calls `wheelBy()` directly, so the `WheelHandler` is not tested. The bordered fixture and the Yandex results panel are not in the shots matrix                                                                                                                               | Test through the `WheelHandler`; add both to the matrix        | open   |
 | S-15   | verify    | CI on `main` and HEAD                                                     | The latest completed CI run on `main` is `success` on `cffa7bf`. No run is recorded for the 78 commits after it. Branch protection was not checked                                                                                                                                          | Run CI on HEAD. The repository owner checks branch protection  | verify |
 | S-16.4 | stale-doc | `docs/perf/baseline.json`, `crates/bench/benches/ir/catalog.rs:40`        | The checkpoints are not run. The row says `baseline.json` has 11 results, the layout is v5, and the baseline was measured in WSL. The file has 23 results, the layout is `v7-windows-rules`, and the baseline was re-run in `1f26831`                                                       | Run the checkpoints, and correct the row                       | open   |
-| S-21   | missing   | `docs/plans/REVIEW.md`                                                    | Open review rows: R-66, R-76, R-77, R-80, R-112, R-113 and R-127. R-75, R-83 and R-101 are partly fixed. R-78 is closed, and the row still lists it                                                                                                                                         | Fix the open rows, and remove R-78 from S-21                   | open   |
 
 ## Deferred by the plan
 

@@ -6,17 +6,21 @@ for [docs/reference/PNG_DECODERS.md](../../docs/reference/PNG_DECODERS.md). It r
 - `src/`: the Rust harness. Its decoders are the app's `png` fork (the pin in the root `Cargo.toml`), the same crate
   from crates.io (`png` 0.18), and zune-png 0.5. It has a counting global allocator for the `allocs` command, and
   `inflate` and `inflate-stream`, which time fdeflate (the fork's inflater) on a file's IDAT stream alone: `inflate` in
-  one call, `inflate-stream` in 16 KiB input pieces into a 96 KiB window that is rolled back to its last 32 KiB.
+  one call, `inflate-stream` in input pieces of the chunk size into the window, which is rolled back to its history
+  when a piece would not fit. The sizes (`IN_CHUNK`, `WINDOW`, `HISTORY` in `main.rs`) are written into each stream's
+  manifest, so the C inflaters use the same ones.
   `PNG_INFLATE_NO_CHECKSUM=1` times the inflate without the zlib checksum, as the app's fork runs it (the C harness's
   zlib then reads raw deflate). Set it for all three inflate commands, or the figures are not comparable with the app.
+  `compare-dumps DIR` compares every decoder's dump in DIR with the app's: the one comparator of the dumps.
 - `harness/`: the C++ harness (MSVC, CMake + Ninja): libpng 1.6.59, libspng 0.7.4, Wuffs d28ecd4, all with zlib 1.4
   (static). `win_build.py` clones and builds them at their pinned commits under `$PG_ROOT\eval\png-decoders`. Its
-  commands are `time`, `compare`, `allocs`, `inflate` (zlib, one call), `inflate-stream` (zlib, streamed as the Rust
-  one is), `inflate-wuffs` (Wuffs' zlib decoder, streamed and in one call) and `dump` (each decoder's raw output, for
-  finding where it differs).
+  commands are `time`, `allocs`, `profile`, `inflate` (zlib, one call), `inflate-stream` (zlib, streamed as the Rust
+  one is), `inflate-wuffs` (Wuffs' zlib decoder, streamed and in one call) and `dump` (each decoder's output, for
+  `compare-dumps`). The inflate commands read the Rust dump's `NAME.zlib` and `NAME.stream.txt` from a folder; they do
+  not parse PNGs.
 - `pillow_bench.py`: Pillow's PNG reader (its own `zip` decoder over zlib-ng, not libpng), as a second opinion. It
-  skips 16-bit files, which Pillow reads at 8 bits. Run it with the Python that has Pillow and numpy
-  (`$PG_ROOT\venv-eval`, see [eval/README.md](../README.md)).
+  times the decode and dumps its output for `compare-dumps`. It does not dump 16-bit files, which Pillow reads at 8
+  bits. Run it with the Python that has Pillow and numpy (`$PG_ROOT\venv-eval`, see [eval/README.md](../README.md)).
 - `make_inputs.py`: writes the seven generated inputs (16-bit, Adam7, grayscale, APNG) under
   `$PG_ROOT\eval\png-decoders\inputs`, and with `--verify-dump DIR` checks the app's 16-bit output against its source.
 - `make_variants.py`: the tRNS variants (including 16-bit grey and the real photograph's key), the filter-0 variants and
@@ -38,18 +42,18 @@ From PowerShell, with `$env:PG_ROOT` set (PowerShell doesn't read `.env`):
     .\target\release\png-decoders.exe inflate --secs 2 FILE...
     .\target\release\png-decoders.exe inflate-stream --secs 5 FILE...
     .\target\release\png-decoders.exe dump DIR FILE...
+    .\target\release\png-decoders.exe compare-dumps DIR
 
-    # the C harness
+    # the C harness (its inflate commands read DIR, written by the Rust `dump`)
     python eval\png-decoders\win_build.py
-    $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe compare DIR FILE...
     $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe time --secs 2 FILE...
     $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe allocs FILE...
-    $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe inflate --secs 2 FILE...
-    $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe inflate-stream --secs 5 FILE...
+    $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe inflate --secs 2 DIR NAME...
+    $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe inflate-stream --secs 5 DIR NAME...
     $env:PG_ROOT\eval\png-decoders\build\harness\png-c-harness.exe dump DIR FILE...
 
     # Pillow
-    & "$env:PG_ROOT\venv-eval\Scripts\python.exe" pillow_bench.py --ref-dir DIR --secs 2 FILE...
+    & "$env:PG_ROOT\venv-eval\Scripts\python.exe" pillow_bench.py --dir DIR --secs 2 FILE...
 
     # inputs
     python eval\png-decoders\make_inputs.py
@@ -57,11 +61,13 @@ From PowerShell, with `$env:PG_ROOT` set (PowerShell doesn't read `.env`):
     python eval\png-decoders\make_variants.py
     python eval\png-decoders\make_real16.py --zip PATH\rgb16bit.zip
 
-The Rust `dump` writes the app's output for each file (DIR/NAME.raw, and DIR/NAME.txt with "width height channels
-bytes-per-sample"). The C `dump` writes each decoder's output instead, as DIR/NAME.DECODER.raw, with no .txt. The
-Pillow bench and the C `compare` check their output against the Rust dump's DIR; the reference is made from the same
-file stems, so the text-free library copies use the same reference as the originals. The inputs
-are library files and generated files, so they are read where they are and never copied into the repo.
+The Rust `dump` writes the app's output for each file: DIR/NAME.raw (the samples), DIR/NAME.txt, and DIR/NAME.zlib with
+DIR/NAME.stream.txt (the IDAT stream and its manifest). Every `.txt` is one `status=` line: `status=ok width= height=
+channels= bytes_per_sample=`, or `status=failed why=` / `status=unsupported why=`. The C `dump` and pillow_bench.py write
+each decoder's output the same way, as DIR/NAME.DECODER.raw and DIR/NAME.DECODER.txt. `compare-dumps DIR` checks them
+all against the app's; names have no dots, which is how the file names are told apart. The text-free library copies
+use the same reference as the originals, from the same file stems. The inputs are library files and generated files, so
+they are read where they are and never copied into the repo.
 
 Timings should be taken on a quiet machine. The harnesses run the decoders back to back on each file, so a file's
 ratios hold up under load better than its absolute times do. Absolute times still moved 20–40% between runs in the

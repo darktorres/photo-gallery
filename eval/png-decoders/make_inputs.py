@@ -22,7 +22,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common import DATA_ROOT, pg_path
+from common import DATA_ROOT, TEST_SET, pg_path
 
 # The library images behind the inputs, by the names the decoder comparison's table gives them.
 RGB_SOURCE = "pinterest_1141451468123671931"  # rgb-3mp
@@ -122,9 +122,9 @@ def encode_apng(frames: list[np.ndarray], delay_ms: int = 100) -> bytes:
 
 
 def load(name: str) -> np.ndarray:
-    path = next(DATA_ROOT.rglob(f"{name}.png"), None)
+    path = next((DATA_ROOT / TEST_SET).rglob(f"{name}.png"), None)
     if path is None:
-        raise SystemExit(f"{name}.png is not under {DATA_ROOT}")
+        raise SystemExit(f"{name}.png is not under {DATA_ROOT / TEST_SET}")
     mode = "RGBA" if name == RGBA_SOURCE else "RGB"
     return np.asarray(Image.open(path).convert(mode))
 
@@ -158,12 +158,14 @@ def check_pillow(name: str, data: bytes, want: np.ndarray) -> None:
 
 
 def verify_dump(dump: Path) -> None:
-    """The app's 16-bit output (NAME.raw: big-endian samples; NAME.txt: width height channels bytes-per-sample) must
-    be the library's 8-bit pixels times 257, as the 16-bit inputs were written."""
+    """The app's 16-bit output (NAME.raw: big-endian samples; NAME.txt: its `status=ok width= height= channels=
+    bytes_per_sample=` line, as `png-decoders dump` writes it) must be the library's 8-bit pixels times 257, as the 16-bit
+    inputs were written."""
     cases = {"rgb16-3mp": (RGB_SOURCE, 3), "rgba16-2mp": (RGBA_SOURCE, 4), "rgb16-interlaced-3mp": (RGB_SOURCE, 3)}
     for name, (source, channels) in cases.items():
         raw = (dump / f"{name}.raw").read_bytes()
-        w, h, ch, bytes_per_sample = (int(x) for x in (dump / f"{name}.txt").read_text().split())
+        fields = dict(f.split("=", 1) for f in (dump / f"{name}.txt").read_text().split() if "=" in f)
+        w, h, ch, bytes_per_sample = (int(fields[k]) for k in ("width", "height", "channels", "bytes_per_sample"))
         if ch != channels or bytes_per_sample != 2:
             raise SystemExit(f"{name}: the dump says {ch} channels, {bytes_per_sample} bytes a sample")
         want = load(source).astype(">u2") * 257

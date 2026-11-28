@@ -126,7 +126,7 @@ fn hide_window_for_100k_files() -> Result<()> {
         Some(other) => PathBuf::from(other),
         None => pg_testkit::run_folder("scratch_library", "hide-100k")?,
     };
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let stamp = pg_platform::clock::unix_now_ms();
     let dir = base.join(format!("pg-hide-100k-{}-{stamp}", std::process::id()));
     let folder = dir.join("a");
     std::fs::create_dir_all(&folder)?;
@@ -365,8 +365,7 @@ fn a_stop_while_the_removal_waits_keeps_the_folder_parked() -> Result<()> {
     runner.scan(vec![c.clone()]);
     std::thread::sleep(SETTLE);
     assert_eq!(runner.rounds(), before, "the park stands after the stop: the lane runs no round");
-    // The next try: the stop is cleared, and the removal runs to its end.
-    runner.lanes.removal_ctl.clear_stop();
+    // The next try: its round admits it with the stop cleared (`run_hides`), and the removal runs to its end.
     runner.wake_removals();
     pg_testkit::wait_until(WAIT, || "the removal finished", || markers(&catalog_path).is_ok_and(|n| n == 0));
     pg_testkit::wait_until(
@@ -547,7 +546,7 @@ fn a_park_on_one_volume_leaves_a_lane_on_another_running() -> Result<()> {
     };
     let (dir, catalog_path, a) = folder_with_pictures("other_volume", 5, false)?;
     // The second folder lives on the other volume. Both are catalogued, so each lane's volume is known.
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let stamp = pg_platform::clock::unix_now_ms();
     let elsewhere = other.join(format!("pg-park-{}-{stamp}", std::process::id()));
     let b_dir = elsewhere.join("b");
     std::fs::create_dir_all(&b_dir)?;

@@ -52,9 +52,10 @@ pub mod qobject {
         #[cxx_name = "globalSequence"]
         fn global_sequence(self: &KeyMap, code: i32) -> QString;
 
-        /// The Yandex panels' action for a key press: a `PanelAction` code, or -1 for none.
+        /// The Yandex panels' action for a key press and its modifiers (a Qt `modifiers` value): a `PanelAction` code, or -1
+        /// for none.
         #[qinvokable]
         #[cxx_name = "panelAction"]
-        fn panel_action(self: &KeyMap, key: i32) -> i32;
+        fn panel_action(self: &KeyMap, key: i32, modifiers: i32) -> i32;
     }
 }

@@ -15,6 +15,7 @@ use std::io::Cursor;
 
 use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_next as ffmpeg;
+use pg_model::analysis::{DECODE_MIN_LONG, DECODE_MIN_SHORT, jpeg_scale_denom};
 use turbojpeg::raw;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,25 +71,12 @@ pub struct Rgb {
     pub pixels: Vec<u8>,
 }
 
-/// The analyze minimum on the long side and on the short side, as crates/analysis/src/analyze.rs sets them
-/// (DECODE_MIN_LONG / DECODE_MIN_SHORT). This crate is its own workspace and cannot depend on the app's crates, so the
-/// copy is deliberate; `eval/common.py` (ANALYSIS_DRAFT_SIDES) holds the same pair, and a tools test checks the three.
-const ANALYZE_MIN_LONG: usize = 512;
-const ANALYZE_MIN_SHORT: usize = 320;
-
-/// The scale denominator `pg-codec` picks (crates/codec/src/decode.rs), under the analyze minimum above. libjpeg-turbo
-/// rounds scaled sizes up.
+/// The scale denominator `analyze` decodes at: pg-model's analysis rule (`jpeg_scale_denom`, with its DECODE_MIN_LONG and
+/// DECODE_MIN_SHORT), which the app's codec decodes by too. libjpeg-turbo rounds scaled sizes up.
 pub fn denom(mode: Mode, w: usize, h: usize) -> usize {
     match mode {
         Mode::Full => 1,
-        Mode::Analyze => {
-            let (min_w, min_h) = if w >= h {
-                (ANALYZE_MIN_LONG, ANALYZE_MIN_SHORT)
-            } else {
-                (ANALYZE_MIN_SHORT, ANALYZE_MIN_LONG)
-            };
-            [8, 4, 2].into_iter().find(|&d| w.div_ceil(d) >= min_w && h.div_ceil(d) >= min_h).unwrap_or(1)
-        }
+        Mode::Analyze => jpeg_scale_denom(w, h, DECODE_MIN_LONG, DECODE_MIN_SHORT),
     }
 }
 
@@ -243,20 +231,35 @@ fn zune(bytes: &[u8]) -> Result<Rgb> {
     let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     let pixels = d.decode().map_err(|e| anyhow::anyhow!("zune-jpeg: {e:?}"))?;
     let info = d.info().context("zune-jpeg: no image info")?;
-    Ok(Rgb { width: info.width as usize, height: info.height as usize, pixels })
+    let (width, height) = (info.width as usize, info.height as usize);
+    // A grayscale file can come back one byte a pixel even with RGB asked for: every decoder gives RGB, so replicate it.
+    let pixels = if pixels.len() == width * height { gray_to_rgb(&pixels) } else { pixels };
+    ensure!(pixels.len() == width * height * 3, "zune-jpeg: {} bytes for {width}x{height}", pixels.len());
+    Ok(Rgb { width, height, pixels })
 }
 
 fn jpeg_decoder(mode: Mode, bytes: &[u8]) -> Result<Rgb> {
     let mut d = jpeg_decoder::Decoder::new(Cursor::new(bytes));
     d.read_info()?;
     let info = d.info().context("jpeg-decoder: no image info")?;
-    ensure!(info.pixel_format == jpeg_decoder::PixelFormat::RGB24, "jpeg-decoder: {:?}", info.pixel_format);
+    // A grayscale file decodes to one byte a pixel; it is replicated to RGB below, as every decoder gives RGB.
+    let gray = match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => false,
+        jpeg_decoder::PixelFormat::L8 => true,
+        other => bail!("jpeg-decoder: {other:?}"),
+    };
     let (w, h) = (info.width as usize, info.height as usize);
     let dn = denom(mode, w, h);
     let (sw, sh) =
         if dn > 1 { d.scale(w.div_ceil(dn) as u16, h.div_ceil(dn) as u16)? } else { (info.width, info.height) };
     let pixels = d.decode()?;
+    let pixels = if gray { gray_to_rgb(&pixels) } else { pixels };
     Ok(Rgb { width: sw as usize, height: sh as usize, pixels })
+}
+
+/// One gray byte a pixel, as RGB: the value repeated in the three channels.
+fn gray_to_rgb(gray: &[u8]) -> Vec<u8> {
+    gray.iter().flat_map(|&g| [g, g, g]).collect()
 }
 
 fn open_mjpeg(lowres: usize) -> Result<ffmpeg::decoder::Video> {
@@ -382,9 +385,20 @@ mod vips {
             if mem.is_null() {
                 bail!("vips_image_write_to_memory: {}", error());
             }
-            let pixels = std::slice::from_raw_parts(mem as *const u8, size).to_vec();
+            let copied = std::slice::from_raw_parts(mem as *const u8, size).to_vec();
             g_free(mem);
-            ensure!(bands == 3 && size == iw * ih * 3, "libvips: {bands} bands, {size} bytes for {iw}x{ih}");
+            // A grayscale JPEG is one band: its gray is replicated to RGB, as every decoder gives RGB.
+            let pixels = match bands {
+                3 => {
+                    ensure!(size == iw * ih * 3, "libvips: {bands} bands, {size} bytes for {iw}x{ih}");
+                    copied
+                }
+                1 => {
+                    ensure!(size == iw * ih, "libvips: {bands} bands, {size} bytes for {iw}x{ih}");
+                    super::gray_to_rgb(&copied)
+                }
+                _ => bail!("libvips: {bands} bands for {iw}x{ih}"),
+            };
             Ok(Rgb { width: iw, height: ih, pixels })
         }
     }

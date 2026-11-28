@@ -34,11 +34,11 @@ trace: platform
 video: codec model platform
 analysis: codec metadata model video
 jobs-testkit: jobs model
-render: codec metadata model perf platform video
+render: codec jobs metadata model perf platform video
 
 # The passes, each its own crate.
 scan: catalog jobs model perf platform
-thumbcache: dbfile jobs model platform query
+thumbcache: dbfile jobs model platform
 bench: analysis catalog codec container dedup dbfile jobs model platform render scan thumbcache
 borders: analysis catalog jobs model perf platform
 import: analysis catalog container dedup jobs model perf platform

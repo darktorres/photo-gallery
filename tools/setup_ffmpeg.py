@@ -10,7 +10,6 @@ Windows only: Linux gets FFmpeg's development packages from apt, which crates/vi
 
 import argparse
 import shutil
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,7 +17,7 @@ import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from pgtools import REPO, sha256
+from pgtools import REPO, fail, sha256
 
 # A shared FFmpeg build has these headers; the check that the archive is one.
 HEADER = Path("include") / "libavcodec" / "avcodec.h"
@@ -32,14 +31,14 @@ def download(url: str, target: Path) -> None:
     partial = target.with_name(f"{target.name}.{uuid.uuid4().hex}.partial")
     print(f"Downloading {url}", flush=True)
     if not url.startswith("https://"):
-        sys.exit(f"the FFmpeg archive's URL is not https: {url}")
+        fail(f"the FFmpeg archive's URL is not https: {url}")
     try:
         # An https URL, checked above: the pinned one, from the Justfile.
         with urllib.request.urlopen(url, timeout=60) as response, partial.open("wb") as file:  # noqa: S310 (an https URL, checked above)
             shutil.copyfileobj(response, file, CHUNK)
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            sys.exit(
+            fail(
                 f"the FFmpeg archive is not at {url} (404). BtbN removes its autobuilds after 14 days, except the last "
                 "build of each month, which it keeps for two years: repin the Justfile to a month-end build."
             )
@@ -92,7 +91,7 @@ def main() -> None:
         and not (dest / PIN_FILE).is_file()
         and (not dest.is_dir() or any(dest.iterdir()))
     ):
-        sys.exit(f"refusing to replace {dest}: it is not an FFmpeg build (no {HEADER} and no {PIN_FILE}); name another folder")
+        fail(f"refusing to replace {dest}: it is not an FFmpeg build (no {HEADER} and no {PIN_FILE}); name another folder")
     wanted = args.sha256.lower()
     if is_installed(dest, wanted):
         print(f"FFmpeg is already in {dest} at this pin: nothing to do.")
@@ -112,7 +111,7 @@ def main() -> None:
         actual = sha256(zip_path).lower()
         if actual != wanted:
             zip_path.unlink()
-            sys.exit(
+            fail(
                 f"the FFmpeg archive has SHA-256 {actual}, but the pin is {args.sha256}: the download was deleted "
                 "(the Justfile holds the pin)"
             )
@@ -124,11 +123,11 @@ def main() -> None:
         names = archive.namelist()
         unsafe = [name for name in names if unsafe_name(name)]
         if unsafe:
-            sys.exit(f"the FFmpeg archive has an entry that leaves its folder: {unsafe[0]}")
+            fail(f"the FFmpeg archive has an entry that leaves its folder: {unsafe[0]}")
         try:
             top = top_folder(names)
         except ValueError as error:
-            sys.exit(str(error))
+            fail(str(error))
         archive.extractall(extract)
     # A partial build, or one at another pin, is replaced: the check above found no build here at this pin.
     if dest.exists():
@@ -138,7 +137,7 @@ def main() -> None:
     shutil.rmtree(extract)
 
     if not (dest / HEADER).is_file():
-        sys.exit("the archive has no include/libavcodec/avcodec.h: it is not a shared FFmpeg build")
+        fail("the archive has no include/libavcodec/avcodec.h: it is not a shared FFmpeg build")
     (dest / PIN_FILE).write_text(wanted + "\n", encoding="utf-8")
     print(f"FFmpeg is in {dest}, at the pin {wanted}.")
 

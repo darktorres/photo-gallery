@@ -37,6 +37,7 @@ use core::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use crate::pump::Pending;
+use crate::rows::{qt_int, to_row};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
@@ -89,7 +90,7 @@ impl qobject::LogModel {
     }
 
     pub(crate) fn row_count(&self, _parent: &QModelIndex) -> i32 {
-        i32::try_from(self.rows.len()).unwrap_or(i32::MAX)
+        qt_int(self.rows.len())
     }
 
     pub(crate) fn start(mut self: Pin<&mut Self>) {
@@ -102,7 +103,7 @@ impl qobject::LogModel {
             let path = path.to_path_buf();
             let reader = std::thread::Builder::new().name("log view".into()).spawn(move || {
                 let records = pg_log::read(&path, pg_log::RING_RECORDS);
-                let _ = thread.queue(move |model| model.show_all(records));
+                crate::pump::deliver(&thread, move |model| model.show_all(records));
             });
             if let Err(e) = reader {
                 reader_didnt_start(&e);
@@ -163,16 +164,12 @@ impl qobject::LogModel {
         let first = self.rows.len();
         let last = first + records.len() - 1;
         let root = QModelIndex::default();
-        self.as_mut().begin_insert_rows(
-            &root,
-            i32::try_from(first).unwrap_or(i32::MAX),
-            i32::try_from(last).unwrap_or(i32::MAX),
-        );
+        self.as_mut().begin_insert_rows(&root, to_row(Some(first)), to_row(Some(last)));
         self.as_mut().rust_mut().rows.extend(records);
         self.as_mut().end_insert_rows();
         let extra = self.over_cap();
         if extra > 0 {
-            self.as_mut().begin_remove_rows(&root, 0, i32::try_from(extra - 1).unwrap_or(i32::MAX));
+            self.as_mut().begin_remove_rows(&root, 0, qt_int(extra - 1));
             self.as_mut().rust_mut().drop_oldest(extra);
             self.as_mut().end_remove_rows();
         }
@@ -210,7 +207,7 @@ impl qobject::LogModel {
                     None => record.message.clone(),
                 };
                 let seq = self.selected.map_or(-1.0, pg_model::num::size);
-                (i32::try_from(at).unwrap_or(-1), seq, QString::from(&text))
+                (to_row(Some(at)), seq, QString::from(&text))
             }
             None => (-1, -1.0, QString::default()),
         };

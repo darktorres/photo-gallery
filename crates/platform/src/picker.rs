@@ -96,7 +96,7 @@ fn pick_with(
 }
 
 #[cfg(windows)]
-use ffi::Dialog;
+use self::windows::Dialog;
 
 /// The system's folder dialog, opened in `start` and owned by the window `owner` (its handle; None: unowned): the folder
 /// the user chose, exactly, or None when they cancelled. It runs its own message loop while it is open, so the caller
@@ -118,7 +118,7 @@ pub fn pick(_start: Option<&Path>, _owner: Option<usize>) -> io::Result<Option<P
 pub fn failed_call(error: &io::Error) -> Option<&'static str> {
     #[cfg(windows)]
     {
-        error.get_ref()?.downcast_ref::<ffi::CallError>().map(|e| e.call)
+        error.get_ref()?.downcast_ref::<self::windows::CallError>().map(|e| e.call)
     }
     #[cfg(not(windows))]
     {
@@ -127,19 +127,21 @@ pub fn failed_call(error: &io::Error) -> Option<&'static str> {
     }
 }
 
+/// The Windows dialog, named `windows` as the other Windows-only modules of pg-platform are. Its uses of the `windows`
+/// crate are `::windows::` paths, since this module's name is the crate's.
 #[cfg(windows)]
-mod ffi {
+mod windows {
     use std::ffi::c_void;
     use std::io;
 
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-    use windows::Win32::UI::Shell::{
+    use ::windows::Win32::Foundation::HWND;
+    use ::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use ::windows::Win32::UI::Shell::{
         FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
         SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, PostMessageW, WM_MOUSEMOVE};
-    use windows::core::{HRESULT, PCWSTR};
+    use ::windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, PostMessageW, WM_MOUSEMOVE};
+    use ::windows::core::{HRESULT, PCWSTR};
 
     use super::shell::{FolderDialog, ShellItem, shell_path};
 
@@ -151,7 +153,7 @@ mod ffi {
     #[derive(Debug)]
     pub(super) struct CallError {
         pub(super) call: &'static str,
-        error: windows::core::Error,
+        error: ::windows::core::Error,
     }
 
     impl std::fmt::Display for CallError {
@@ -166,7 +168,7 @@ mod ffi {
         }
     }
 
-    pub(super) fn step(call: &'static str, error: windows::core::Error) -> io::Error {
+    pub(super) fn step(call: &'static str, error: ::windows::core::Error) -> io::Error {
         io::Error::other(CallError { call, error })
     }
 
@@ -257,7 +259,7 @@ mod ffi {
     /// closes on a double click, and the stale move would read as the button still down (Qt's `eatMouseMove`, which
     /// does the same in its native file dialog).
     fn eat_mouse_move() {
-        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        let mut msg = ::windows::Win32::UI::WindowsAndMessaging::MSG::default();
         // SAFETY: the queue of this thread; the message is only read after PeekMessageW filled it.
         unsafe {
             while PeekMessageW(&mut msg, None, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE).as_bool() {}
@@ -281,8 +283,8 @@ mod tests {
     #[test]
     fn a_failed_call_is_named_for_the_log_and_not_in_the_message() {
         // ERROR_INVALID_PARAMETER (87), the "Parâmetro incorreto" of the dialog's failure: 0x80070057.
-        let system = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(87));
-        let error = super::ffi::step("SetFolder", system);
+        let system = ::windows::core::Error::from_hresult(::windows::core::HRESULT::from_win32(87));
+        let error = super::windows::step("SetFolder", system);
         assert_eq!(super::failed_call(&error), Some("SetFolder"));
         let message = error.to_string();
         assert!(message.contains("0x80070057"), "the system's error: {message}");

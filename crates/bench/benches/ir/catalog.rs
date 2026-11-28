@@ -10,8 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
-use pg_analysis::analyze::IMPORT_VERSION;
 use pg_model::facets::Facets;
+use pg_model::versions::IMPORT_VERSION;
 use pg_catalog::ledger::Summary;
 use pg_catalog::{Catalog, Driven, Versions, WorkItem};
 use pg_model::removal::Begun;
@@ -23,16 +23,23 @@ use pg_model::rules::Path as RulePath;
 use pg_model::size::ThumbHeight;
 use pg_model::tree::FolderTree;
 use pg_scan::ScanStats;
-use pg_scan::synthetic::SyntheticTree;
-use pg_thumbcache::{self as thumbs, Pending};
+use pg_scan::fake::TreeListing;
+use pg_scan::synthetic;
+use pg_thumbcache::Pending;
 
-// Unset at build time, the data is `/bench/data` in the container, inside the bench volume (tools/linux.py mounts it at
-// `/bench`), where tools/profiling/bench.py puts it and sets PG_BENCH_DATA to it. It was `/root/pg-bench`, a path nothing
-// mounts.
-const DATA: &str = match option_env!("PG_BENCH_DATA") {
-    Some(path) => path,
-    None => "/bench/data",
-};
+// The data is the folder `PG_BENCH_DATA` names when the benches are built (tools/profiling/bench.py sets it to the
+// container's bench volume). Without it, the benches that need the data stop with the message, and the data-free benches
+// still run. (`env!` would break a workspace clippy run that doesn't set the variable.)
+const DATA: Option<&str> = option_env!("PG_BENCH_DATA");
+
+/// The data folder. A bench that needs the data has nothing to measure without it: the run stops, with what to do.
+#[expect(clippy::panic, reason = "a bench that needs the data has nothing to measure without it: the run stops")]
+fn data_dir() -> PathBuf {
+    match DATA {
+        Some(path) => PathBuf::from(path),
+        None => panic!("PG_BENCH_DATA was not set when the benches were built: run `just perf`"),
+    }
+}
 // The layout: a catalog made on Windows by this build's CLI passes (scan, import, thumbs) from the synthetic library at
 // D:\PhotoGallery\synthetic\library. Its paths are Windows paths, as the folder literals below are. Its name carries the
 // layout's version and the path rules. The version stays `v1` before the first release (the rule is in
@@ -50,7 +57,7 @@ const RULES: pg_model::rules::PathRules = pg_model::rules::PathRules::Windows;
 const THUMB_HEIGHT: u32 = 256;
 
 fn run_dir() -> PathBuf {
-    Path::new(DATA).join("run")
+    data_dir().join("run")
 }
 
 // Fresh copies of the layout's files in run/, in WAL mode like the app's.
@@ -60,7 +67,7 @@ fn copy_data() -> PathBuf {
 
 // Fresh copies of `layout`'s files in run/.
 fn copy_layout(layout: &str) -> PathBuf {
-    let (from, run) = (Path::new(DATA).join(layout), run_dir());
+    let (from, run) = (data_dir().join(layout), run_dir());
     or_stop(std::fs::create_dir_all(&run), run.display());
     for name in ["catalog.sqlite", "thumbs.sqlite"] {
         for suffix in ["-wal", "-shm"] {
@@ -153,7 +160,8 @@ fn pending_import(catalog: Catalog) -> (Catalog, WorkList<WorkItem>) {
     (catalog, black_box(work))
 }
 
-// The thumbnail pass's check for work, on its own connection like the job's.
+// The thumbnail pass's check for work, on its own connections like the job's: the catalog's candidates merged with the
+// cache's entries (`pg_thumbs::pending_work`, which opens the cache).
 #[library_benchmark]
 #[bench::at_height(setup = copy_data)]
 fn pending_thumbs(run: PathBuf) -> Pending {
@@ -162,8 +170,9 @@ fn pending_thumbs(run: PathBuf) -> Pending {
         ThumbHeight::new(THUMB_HEIGHT).ok_or("out of the cache's range"),
         format!("the bench's height {THUMB_HEIGHT}"),
     );
+    let catalog = or_stop(Catalog::open(&run.join("catalog.sqlite"), RULES), "the catalog");
     black_box(or_stop(
-        thumbs::pending_in(&run.join("thumbs.sqlite"), &run.join("catalog.sqlite"), height),
+        pg_thumbs::pending_work(&run.join("thumbs.sqlite"), &catalog, height),
         "the thumbnail pass's check",
     ))
 }
@@ -171,7 +180,7 @@ fn pending_thumbs(run: PathBuf) -> Pending {
 // The files of one import batch (pg-import's 500), each made due again (`Catalog::mark_pending`, as `import --again`
 // does), and the analysis the batch stores for each: the sample's. On the large layout, so the import ledger's triggers
 // run over its 50,000 failures.
-const IMPORT_BATCH: usize = pg_catalog::WRITE_BATCH;
+const IMPORT_BATCH: usize = pg_catalog::PASS_BATCH;
 
 fn for_import_flush() -> (Catalog, Vec<WorkItem>, Analysis) {
     let catalog = open_layout(BENCH_LARGE_LAYOUT);
@@ -239,11 +248,11 @@ fn scan_root() -> RulePath {
     or_stop(RULES.parse(r"D:\bench\library").ok_or("the path does not parse"), "the synthetic library's folder")
 }
 
-fn synthetic_tree(root: &RulePath) -> SyntheticTree {
-    SyntheticTree::new(RULES, root, SCAN_FOLDERS, SCAN_FILES, SCAN_UNREADABLE)
+fn synthetic_tree(root: &RulePath) -> TreeListing {
+    synthetic::generate(RULES, root, SCAN_FOLDERS, SCAN_FILES, SCAN_UNREADABLE)
 }
 
-fn for_scan_walk(again: bool) -> (Catalog, RulePath, SyntheticTree, Control) {
+fn for_scan_walk(again: bool) -> (Catalog, RulePath, TreeListing, Control) {
     let mut catalog = or_stop(Catalog::prepare(Path::new(":memory:"), Versions::current(), RULES), "a catalog in memory");
     let root = scan_root();
     or_stop(catalog.add_root(&root), "the library folder");
@@ -257,7 +266,7 @@ fn for_scan_walk(again: bool) -> (Catalog, RulePath, SyntheticTree, Control) {
 #[library_benchmark]
 #[bench::first(args = (false), setup = for_scan_walk)]
 #[bench::again(args = (true), setup = for_scan_walk)]
-fn scan_walk((mut catalog, root, mut tree, ctl): (Catalog, RulePath, SyntheticTree, Control)) -> (Catalog, ScanStats) {
+fn scan_walk((mut catalog, root, mut tree, ctl): (Catalog, RulePath, TreeListing, Control)) -> (Catalog, ScanStats) {
     let stats = or_stop(pg_scan::scan_with(&mut catalog, &root, &ctl, &mut tree), "the walk");
     (catalog, black_box(stats))
 }

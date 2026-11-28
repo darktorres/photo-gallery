@@ -22,11 +22,14 @@ import env
 import numpy as np
 import pyvips
 import torch
+from nvjpeg_dll import load_nvjpeg, nvjpeg_version
 from PIL import Image
 from timing import blocking_sync, max_batch, timed_s
 from torchvision.io import ImageReadMode, decode_jpeg
 
 from common import analysis_denom
+from device import cuda_device
+from stdio import use_utf8_output
 
 pyvips.cache_set_max(0)  # otherwise decoding the same buffer again is a cache hit
 
@@ -50,10 +53,13 @@ def vips(data, d=1):
 
 
 def main():
+    use_utf8_output()
     blocking_sync()
-    assert torch.cuda.is_available(), "no CUDA device"
+    cuda_device()
     vips_version = ".".join(str(pyvips.version(i)) for i in range(3))
-    print(f"{torch.cuda.get_device_name()}, libvips {vips_version}")
+    # The nvJPEG that decode_jpeg runs on is torchvision's DLL, which nvjpeg.py also loads; its version is stamped here.
+    nvjpeg = nvjpeg_version(load_nvjpeg())
+    print(f"{torch.cuda.get_device_name()}, libvips {vips_version}, nvJPEG {nvjpeg} (torchvision's DLL)")
     print(env.line())
     for path in sys.argv[1:]:
         data = Path(path).read_bytes()

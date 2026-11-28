@@ -9,18 +9,19 @@ file-symlink handling on NTFS. Not tested against this code: exFAT, ReFS, and On
 
 The scanner (`crates/scan/src/lib.rs`; the listing is in `crates/platform/src/dir.rs`) lists folders with
 `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` and takes each entry's file ID as the file's identity:
-`files(volume, file_ref)` is `UNIQUE` (`crates/catalog/src/schema.rs`), and the scan upserts on it (`ON CONFLICT(volume,
+`files(volume, file_ref)` is `UNIQUE` (`crates/catalog/src/baseline.sql`), and the scan upserts on it (`ON CONFLICT(volume,
 file_ref)`), so a moved or renamed file keeps its row and its analysis. `volume` is the root's 64-bit `FileIdInfo`
 serial number, not the 32-bit `dwVolumeSerialNumber`: two volumes can share the low 32 bits (S-17.7 decision 1).
 
 The passes over the originals (import, thumbnails) read in on-disk order, `ORDER BY f.volume, f.file_ref &
-0xFFFFFFFFFFFF` (`crates/catalog/src/work.rs:29,93`, `crates/catalog/src/sql.rs:131`, `crates/thumbcache/src/reader.rs:83`): the low 48 bits of an NTFS file ID are its MFT record
-number. Reads go through `pipeline::run` with 8 readers (`crates/jobs/src/pipeline.rs:50`) using plain `std::fs::File` reads.
+0xFFFFFFFFFFFF` (`pg_catalog::work`, and the thumbnail cache's `pending_sql`): the low 48 bits of an NTFS file ID are its MFT record
+number. Reads go through `pipeline::run`, with `pg_jobs::pipeline::READERS` (8) as the default reader count; library lanes tune
+each pass up to `pg_jobs::tuner::MAX_READERS` (16) unless pinned. The reads are plain `std::fs::File` reads.
 
 A reparse point is not followed. A file with a row keeps it, and gets no content from the listing; a folder is not descended, so its files are kept and not marked missing. An entry with `FileId == 0` makes its folder unreadable, which is reported with the other unreadable folders (S-17.7 decisions 9 and 10).
 The unreadable folders, the refused mounts and a refused library folder are kept one row per folder in the catalog's
 folder ledger (`folder_failures`), which the inbox shows as one entry; the schema and its rules are in
-the module docs of `crates/catalog/src/roots.rs` (the folder ledger) and `crates/catalog/src/schema.rs` (storage).
+`crates/catalog/src/baseline.sql` (storage), and the folder ledger is described in the module docs of `crates/catalog/src/roots.rs`.
 
 ## Drive kinds (on NTFS)
 

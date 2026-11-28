@@ -1622,6 +1622,7 @@ name = "pg-dedup"
 version = "0.1.0-dev"
 dependencies = [
  "pg-model",
+ "pg-platform",
  "pg-testkit",
  "pg-testrng",
  "thiserror 2.0.21",
@@ -1716,6 +1717,7 @@ dependencies = [
  "pg-model",
  "pg-perf",
  "pg-platform",
+ "pg-testkit",
  "thiserror 2.0.21",
 ]
 
@@ -1763,6 +1765,7 @@ dependencies = [
  "pg-thumbs",
  "pg-video",
  "pg-writeback",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -1810,6 +1813,7 @@ dependencies = [
  "pg-log",
  "pg-model",
  "pg-platform",
+ "pg-testkit",
  "serde_json",
 ]
 
@@ -1841,6 +1845,7 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-analysis",
  "pg-codec",
+ "pg-jobs",
  "pg-metadata",
  "pg-model",
  "pg-perf",
@@ -1887,7 +1892,6 @@ dependencies = [
  "pg-jobs-testkit",
  "pg-model",
  "pg-platform",
- "pg-query",
  "pg-testkit",
  "pg-testrng",
  "rusqlite",

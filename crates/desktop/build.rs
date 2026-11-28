@@ -5,20 +5,22 @@ use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 
 /// A failure is an error (cargo prints it and the build stops).
 fn main() -> Result<(), String> {
-    // The mascots: resources/mascots/01.png to 40.png, in name order. The path line is for local builds: with the content key
-    // (CI sets PG_DESKTOP_CONTENT_KEY, see below), the build reruns on the key, and the folder's mtime does not count.
+    // The mascots: resources/mascots/01.png to NN.png, in name order, and their count is the desktop's (`MASCOT_COUNT`,
+    // from `PG_MASCOT_COUNT` below). The path line is for local builds: with the content key (CI sets
+    // PG_DESKTOP_CONTENT_KEY, see below), the build reruns on the key, and the folder's mtime does not count.
     if !has_content_key() {
         println!("cargo:rerun-if-changed=resources/mascots");
     }
     let mut resources = vec![String::from("resources/app-icon.png")];
     let entries = std::fs::read_dir("resources/mascots").map_err(|e| format!("reading resources/mascots: {e}"))?;
-    let mut mascots = entries
-        .map(|entry| {
-            entry
-                .map(|entry| format!("resources/mascots/{}", entry.file_name().to_string_lossy()))
-                .map_err(|e| format!("reading resources/mascots: {e}"))
-        })
-        .collect::<Result<Vec<String>, String>>()?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(|e| format!("reading resources/mascots: {e}"))?.file_name();
+        names.push(name.to_string_lossy().into_owned());
+    }
+    let count = mascot_count(&names)?;
+    println!("cargo:rustc-env=PG_MASCOT_COUNT={count}");
+    let mut mascots: Vec<String> = names.iter().map(|name| format!("resources/mascots/{name}")).collect();
     mascots.sort();
     resources.extend(mascots);
 
@@ -53,12 +55,14 @@ fn main() -> Result<(), String> {
                 "qml/LaneRow.qml",
                 "qml/FolderTree.qml",
                 "qml/FolderPickerDialog.qml",
+                "qml/FolderPicking.qml",
                 "qml/GalleryGrid.qml",
                 "qml/GridRow.qml",
                 "qml/GridCell.qml",
                 "qml/LibraryPanel.qml",
                 "qml/SaveViewDialog.qml",
                 "qml/DeleteViewDialog.qml",
+                "qml/ConfirmDialog.qml",
                 "qml/CutBordersDialog.qml",
                 "qml/RemoveFolderDialog.qml",
                 "qml/DiscardRemovalDialog.qml",
@@ -77,7 +81,6 @@ fn main() -> Result<(), String> {
                 "qml/InboxPanel.qml",
                 "qml/LogPanel.qml",
                 "qml/PanelKind.qml",
-                "qml/PickerPurpose.qml",
             ])
             .qml_file(QmlFile::from("qml/Ratings.qml").singleton(true))
             .qml_file(QmlFile::from("qml/Theme.qml").singleton(true))
@@ -106,6 +109,7 @@ fn main() -> Result<(), String> {
         "src/bridges/failed_files_bridge.rs",
         "src/bridges/library_bridge.rs",
         "src/bridges/log_model_bridge.rs",
+        "src/bridges/mascots_bridge.rs",
         "src/bridges/notices_bridge.rs",
         "src/bridges/providers_bridge.rs",
         "src/bridges/screenshot_bridge.rs",
@@ -141,7 +145,7 @@ fn main() -> Result<(), String> {
     // A static Qt (PG_QT_STATIC set): the modules the QML uses, the plugins' registration
     // (cpp/static_qt.cpp), and the libraries of the static link. Only that build sets the variable: the shared build is
     // unchanged.
-    if std::env::var_os("PG_QT_STATIC").is_some() {
+    if qt_static()? {
         builder = builder
             .qt_module("QuickControls2")
             .qt_module("QuickLayouts")
@@ -159,20 +163,24 @@ fn main() -> Result<(), String> {
 ///
 /// The libraries go out as `rustc-link-search` and `rustc-link-lib`, which reach the binary that depends on this crate.
 /// `rustc-link-arg` would not: it is for the crate's own link, so the plugins would be lost (the app would start without
-/// its platform plugin). The `pg_static_qt` cfg tells gui_app.rs to keep cpp/static_qt.cpp's registrations linked.
+/// its platform plugin). The `pg_static_qt` cfg tells gui_app.rs to call cpp/static_qt.cpp's `pg_static_qt_link`, which keeps
+/// the registrations linked and runs the Quick Controls resource initializers.
 fn static_qt_links() -> Result<(), String> {
+    // Read through pg-platform: an empty value is unset, as every variable's is.
     let qt = std::path::PathBuf::from(
-        std::env::var_os("PG_QT_DIR").ok_or("PG_QT_STATIC needs PG_QT_DIR, the static Qt's prefix")?,
+        pg_platform::env::read(pg_platform::env::Var::QtDir)
+            .ok_or("PG_QT_STATIC needs PG_QT_DIR, the static Qt's prefix")?,
     );
     let ffmpeg = std::path::PathBuf::from(
-        std::env::var_os("PG_FFMPEG_STATIC")
+        pg_platform::env::read(pg_platform::env::Var::FfmpegStatic)
             .ok_or("PG_QT_STATIC needs PG_FFMPEG_STATIC, the static FFmpeg's lib folder")?,
     );
     println!("cargo:rustc-cfg=pg_static_qt");
+    println!("cargo:rerun-if-changed=../video/ffmpeg-link.txt");
     for lib in STATIC_QT_LIBS {
         link_static(&qt.join(lib))?;
     }
-    for lib in STATIC_FFMPEG_LIBS {
+    for lib in static_ffmpeg_libs() {
         link_static(&ffmpeg.join(format!("{lib}.lib")))?;
     }
     for lib in STATIC_QT_SYSTEM_LIBS {
@@ -236,8 +244,22 @@ const STATIC_QT_LIBS: &[&str] = &[
     "qml/QtMultimedia/quickmultimediaplugin.lib",
 ];
 
-/// The FFmpeg libraries of the static build, in PG_FFMPEG_STATIC.
-const STATIC_FFMPEG_LIBS: &[&str] = &["avcodec", "avformat", "avutil", "swresample", "swscale"];
+/// The FFmpeg link list, shared with pg-video's build script and the Python tools (crates/video/ffmpeg-link.txt).
+const FFMPEG_LINK_LIST: &str = include_str!("../video/ffmpeg-link.txt");
+
+/// The FFmpeg libraries of the static build, in PG_FFMPEG_STATIC: the list's `ffmpeg` entries, in the file's order.
+fn static_ffmpeg_libs() -> Vec<&'static str> {
+    FFMPEG_LINK_LIST
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split('#').next()?.split_whitespace();
+            match (words.next(), words.next()) {
+                (Some("ffmpeg"), Some(name)) => Some(name),
+                _ => None,
+            }
+        })
+        .collect()
+}
 
 /// The Windows libraries the static Qt's libraries use (the manifest's non-Qt6 system entries).
 const STATIC_QT_SYSTEM_LIBS: &[&str] = &[
@@ -302,7 +324,43 @@ const STATIC_QT_SYSTEM_LIBS: &[&str] = &[
     "wtsapi32",
 ];
 
+/// The mascots' count: the files are `01.png` to `NN.png`, one for each number from 1 with no gap, so the count is the
+/// number of files. Any other name, a gap, or no file at all is a build error.
+fn mascot_count(names: &[String]) -> Result<u32, String> {
+    let mut numbers = Vec::with_capacity(names.len());
+    for name in names {
+        let number = name
+            .strip_suffix(".png")
+            .filter(|stem| stem.len() == 2 && stem.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|stem| stem.parse::<u32>().ok())
+            .ok_or_else(|| format!("resources/mascots/{name} is not named NN.png (01.png to NN.png, without gaps)"))?;
+        numbers.push(number);
+    }
+    numbers.sort_unstable();
+    for (expected, number) in (1u32..).zip(&numbers) {
+        if *number != expected {
+            return Err(format!(
+                "resources/mascots has no {expected:02}.png: the mascots are 01.png to NN.png, without gaps"
+            ));
+        }
+    }
+    if numbers.is_empty() {
+        return Err(String::from("resources/mascots holds no mascot: it needs 01.png and up"));
+    }
+    u32::try_from(numbers.len()).map_err(|e| format!("too many mascots: {e}"))
+}
+
 /// Whether the content key is set (non-empty), as CI sets it: the builder then emits no path lines for the sources.
 fn has_content_key() -> bool {
-    std::env::var("PG_DESKTOP_CONTENT_KEY").is_ok_and(|key| !key.is_empty())
+    pg_platform::env::read(pg_platform::env::Var::DesktopContentKey).is_some()
+}
+
+/// Whether the static Qt is asked for (`PG_QT_STATIC`, a flag: on or off, unset is off). Text that is neither is an error,
+/// so a typo does not build the shared Qt by mistake.
+fn qt_static() -> Result<bool, String> {
+    match pg_platform::env::flag(pg_platform::env::Var::QtStatic) {
+        pg_platform::env::Parsed::On => Ok(true),
+        pg_platform::env::Parsed::Off | pg_platform::env::Parsed::Unset => Ok(false),
+        pg_platform::env::Parsed::Invalid(text) => Err(format!("PG_QT_STATIC: {text:?} is not on or off")),
+    }
 }

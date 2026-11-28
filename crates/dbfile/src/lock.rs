@@ -8,9 +8,13 @@ use std::time::Duration;
 
 use pg_platform::file::{LOCK_SUFFIX, beside};
 
-/// How long [`Lock::take`] waits for another holder: about five seconds, as the connections' `busy_timeout`.
-const LOCK_TRIES: u32 = 100;
-const LOCK_WAIT: Duration = Duration::from_millis(50);
+use crate::BUSY_TIMEOUT;
+
+/// How long a file lock's retry waits between its tries, and how many tries there are: together they wait as long as a
+/// connection's busy timeout ([`BUSY_TIMEOUT`]), so a holder that waits for a file lock and a connection give up together.
+const LOCK_WAIT_MS: u64 = 50;
+const LOCK_WAIT: Duration = Duration::from_millis(LOCK_WAIT_MS);
+const LOCK_TRIES: u64 = BUSY_TIMEOUT.as_secs() * 1000 / LOCK_WAIT_MS;
 
 /// A lock on a database file, held by a process that is about to change the file's layout, so that two such processes
 /// go one after the other and the second finds the first's result. The lock is a file beside the database

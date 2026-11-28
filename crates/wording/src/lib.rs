@@ -18,8 +18,9 @@ use pg_model::detection::Class;
 use pg_model::media::MediaType;
 use pg_model::name::Name;
 use pg_model::notice::Notice;
-use pg_model::progress::{Phase, Progress};
-use pg_model::query::{BorderFacet, Choice, DateRange, ListFacet, Query, Range, RatingFilter, Shape, Status};
+use pg_model::player::PlayerError;
+use pg_model::progress::{PassPhase, Progress};
+use pg_model::query::{BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape};
 use pg_model::rules::PathRules;
 use pg_model::yandex::{RequestError, SaveFailure, Saved, SearchError, SimilarNote, YandexStatus};
 
@@ -36,6 +37,17 @@ pub fn anchors<'a>(names: impl IntoIterator<Item = &'a Name>) -> String {
 
 /// The rating symbols, by rating (0 unrated, 5 best).
 pub const RATING_SYMBOLS: [&str; 6] = ["☆", "❌", "❔", "🔨", "✔️", "⭐"];
+
+/// Why an animation stopped short, as the window words it (`msg-player-*`).
+pub fn player_error(error: &PlayerError) -> String {
+    render(&match error {
+        PlayerError::Unreadable { text } => Message::PlayerUnreadable { error: text.clone() },
+        PlayerError::Undecodable { text } => Message::PlayerUndecodable { error: text.clone() },
+        PlayerError::FrameUndecodable { text } => Message::PlayerFrameUndecodable { error: text.clone() },
+        PlayerError::ThreadNotStarted { text } => Message::PlayerThreadNotStarted { error: text.clone() },
+        PlayerError::Crashed => Message::PlayerCrashed,
+    })
+}
 
 /// The symbol of a rating; a rating past 5 is shown as 5.
 pub fn rating_symbol(rating: u8) -> &'static str {
@@ -68,11 +80,11 @@ pub fn shape_label(shape: Shape) -> String {
 }
 
 /// How the filter bar names an import status.
-pub fn status_label(status: Status) -> String {
+pub fn status_label(status: ImportStatus) -> String {
     render(&match status {
-        Status::Imported => Message::StatusImported,
-        Status::Pending => Message::StatusPending,
-        Status::Failed => Message::StatusFailed,
+        ImportStatus::Imported => Message::StatusImported,
+        ImportStatus::Pending => Message::StatusPending,
+        ImportStatus::Failed => Message::StatusFailed,
     })
 }
 
@@ -94,10 +106,19 @@ pub fn choice_label(choice: &Choice) -> String {
         Choice::Type(media) => type_label(*media),
         Choice::Ext(ext) if ext.is_empty() => render(&Message::ExtNone),
         Choice::Ext(ext) => ext.clone(),
-        Choice::Rating(rating) => u8::from(*rating).to_string(),
+        Choice::Rating(rating) => rating_label(*rating),
         Choice::Shape(shape) => shape_label(*shape),
         Choice::Status(status) => status_label(*status),
         Choice::Border(border) => border_label(*border),
+    }
+}
+
+/// A rating's label: its symbol, and for Unrated the entry `ui-unrated` after the symbol. The rating chips show this same
+/// label, so the symbol is never worded twice.
+fn rating_label(rating: RatingFilter) -> String {
+    match rating {
+        RatingFilter::Unrated => format!("{} {}", rating_symbol(0), ui("ui-unrated", 0.0, "", "")),
+        RatingFilter::Stars(stars) => rating_symbol(stars.get()).to_string(),
     }
 }
 
@@ -119,12 +140,7 @@ pub fn describe(q: &Query) -> String {
         parts.push(chosen(ListFacet::Exts));
     }
     if !q.ratings.is_empty() {
-        // A rating is its symbol, which no locale words, or the bundle's "unrated".
-        let ratings = q.ratings.iter().map(|&r| match r {
-            RatingFilter::Unrated => render(&Message::FilterUnrated),
-            RatingFilter::Stars(stars) => rating_symbol(stars.get()).to_string(),
-        });
-        parts.push(list(ratings.collect()));
+        parts.push(chosen(ListFacet::Ratings));
     }
     if ranged(&q.size_mb) {
         parts.push(render(&Message::FilterRangeMb { from: q.size_mb.min, to: q.size_mb.max }));
@@ -240,18 +256,18 @@ pub fn info(
 
 /// The name of the pass in `phase`, as the status line and the command line's progress say it ("Importing",
 /// "Scanning D:\Photos"); empty when idle. A scanned folder is shown under `rules`, the catalog's.
-pub fn pass_name(phase: &Phase, rules: PathRules) -> String {
+pub fn pass_name(phase: &PassPhase, rules: PathRules) -> String {
     match phase {
-        Phase::Idle => String::new(),
-        Phase::Scan { root } => render(&Message::PassScan { root: rules.display(root) }),
-        Phase::Import => render(&Message::PassImport),
-        Phase::Hashes => render(&Message::PassHashes),
-        Phase::Pairing => render(&Message::PassPairing),
-        Phase::Borders => render(&Message::PassBorders),
-        Phase::Crop => render(&Message::PassCrop),
-        Phase::Thumbs { height } => render(&Message::PassThumbs { height: height.to_string() }),
-        Phase::Placeholders => render(&Message::PassPlaceholders),
-        Phase::Removing => render(&Message::PassRemoving),
+        PassPhase::Idle => String::new(),
+        PassPhase::Scan { root } => render(&Message::PassScan { root: rules.display(root) }),
+        PassPhase::Import => render(&Message::PassImport),
+        PassPhase::Hashes => render(&Message::PassHashes),
+        PassPhase::Pairing => render(&Message::PassPairing),
+        PassPhase::Borders => render(&Message::PassBorders),
+        PassPhase::Crop => render(&Message::PassCrop),
+        PassPhase::Thumbs { height } => render(&Message::PassThumbs { height: height.to_string() }),
+        PassPhase::Placeholders => render(&Message::PassPlaceholders),
+        PassPhase::Removing => render(&Message::PassRemoving),
     }
 }
 
@@ -260,8 +276,8 @@ pub fn pass_name(phase: &Phase, rules: PathRules) -> String {
 pub fn pass_status(p: &Progress, rules: PathRules) -> String {
     let what = pass_name(&p.phase, rules);
     match p.phase {
-        Phase::Idle => what,
-        Phase::Scan { .. } => render(&Message::PassFound { what, count: group_digits(p.done) }),
+        PassPhase::Idle => what,
+        PassPhase::Scan { .. } => render(&Message::PassFound { what, count: group_digits(p.done) }),
         _ => render(&Message::PassWorking {
             what,
             done: group_digits(p.done),
@@ -277,8 +293,8 @@ pub fn pass_status(p: &Progress, rules: PathRules) -> String {
 pub fn lane_paused_status(p: &Progress, rules: PathRules) -> String {
     let what = pass_name(&p.phase, rules);
     match p.phase {
-        Phase::Idle => render(&Message::LanePaused),
-        Phase::Scan { .. } => render(&Message::LanePausedFound { what, count: group_digits(p.done) }),
+        PassPhase::Idle => render(&Message::LanePaused),
+        PassPhase::Scan { .. } => render(&Message::LanePausedFound { what, count: group_digits(p.done) }),
         // A pass whose total isn't known says its name only: "0 of 0" would read as a finished pass.
         _ if p.total == 0 => render(&Message::PausedPass { status: what }),
         _ => render(&Message::LanePausedPass { what, done: group_digits(p.done), total: group_digits(p.total) }),
@@ -289,7 +305,7 @@ pub fn lane_paused_status(p: &Progress, rules: PathRules) -> String {
 /// bar's link to its failed files; empty when none did, or for a scan (its folders' failures are a notice of their own).
 pub fn pass_failed(p: &Progress) -> String {
     match p.phase {
-        Phase::Idle | Phase::Scan { .. } => String::new(),
+        PassPhase::Idle | PassPhase::Scan { .. } => String::new(),
         _ if p.failed == 0 => String::new(),
         _ => render(&Message::PassFailed { count: group_digits(p.failed) }),
     }
@@ -417,27 +433,27 @@ pub fn yandex_request(e: &RequestError) -> String {
             pg_model::yandex::UnexpectedReason::SimilarNoResults => Message::YandexSimilarNoResults,
             pg_model::yandex::UnexpectedReason::NotAnImage => Message::YandexNotAnImage,
             pg_model::yandex::UnexpectedReason::TooLarge => Message::YandexTooLarge,
-            pg_model::yandex::UnexpectedReason::NoResult => Message::YandexNoResult,
-            pg_model::yandex::UnexpectedReason::NoSearch => Message::YandexNoSearch,
-            pg_model::yandex::UnexpectedReason::NoSearchOnScreen => Message::YandexNoSearchOnScreen,
-            pg_model::yandex::UnexpectedReason::NotCalled => Message::YandexNotCalled,
             pg_model::yandex::UnexpectedReason::NotWebAddress => Message::YandexNotWebAddress,
+            pg_model::yandex::UnexpectedReason::AddressRefused => Message::YandexAddressRefused,
         }),
         RequestError::Recorded(error) => render(&Message::YandexRecorded { error: error.clone() }),
         RequestError::Undecodable(reason) => render(&Message::YandexUndecodable { reason: reason.clone() }),
+        RequestError::NoSearch => render(&Message::YandexNoSearch),
     }
 }
 
 /// Where a Yandex search or save is.
-pub fn yandex_phase(phase: pg_model::yandex::Phase) -> String {
-    use pg_model::yandex::Phase;
+pub fn yandex_phase(phase: pg_model::yandex::YandexPhase) -> String {
+    use pg_model::yandex::YandexPhase;
     match phase {
-        Phase::Starting => render(&Message::YandexStarting),
-        Phase::Uploading => render(&Message::YandexUploading),
-        Phase::OtherSizes => render(&Message::YandexOtherSizes),
-        Phase::Similar => render(&Message::YandexSimilar),
-        Phase::Saving { files } => render(&Message::YandexSaving { count: files }),
-        Phase::SavingFile { n, of } => render(&Message::YandexSavingFile { n: n.to_string(), of: of.to_string() }),
+        YandexPhase::Starting => render(&Message::YandexStarting),
+        YandexPhase::Uploading => render(&Message::YandexUploading),
+        YandexPhase::OtherSizes => render(&Message::YandexOtherSizes),
+        YandexPhase::Similar => render(&Message::YandexSimilar),
+        YandexPhase::Saving { files } => render(&Message::YandexSaving { count: files }),
+        YandexPhase::SavingFile { n, of } => {
+            render(&Message::YandexSavingFile { n: n.to_string(), of: of.to_string() })
+        }
     }
 }
 
@@ -462,7 +478,7 @@ fn yandex_similar_note(note: &SimilarNote) -> String {
 
 fn yandex_failure(failure: &SaveFailure) -> String {
     match failure {
-        SaveFailure::Client(e) => yandex_request(e),
+        SaveFailure::NoSearch(e) => yandex_request(e),
         SaveFailure::Download { url, error } => {
             render(&Message::YandexDownloadFailed { url: url.clone(), error: yandex_request(error) })
         }
@@ -611,31 +627,31 @@ mod tests {
         let rules = PathRules::Windows;
         let elapsed = std::time::Duration::from_secs(15);
         let since = Default::default();
-        let p = Progress { phase: Phase::Import, done: 1500, total: 4000, failed: 2, bytes: 0, elapsed, since };
+        let p = Progress { phase: PassPhase::Import, done: 1500, total: 4000, failed: 2, bytes: 0, elapsed, since };
         assert_eq!(pass_status(&p, rules), "Importing 1,500 of 4,000 · 100/s · 25 s left");
         assert_eq!(pass_failed(&p), "2 failed");
         let height = pg_model::size::ThumbHeight::new(256).expect("a height in range");
-        let thumbs = Progress { phase: Phase::Thumbs { height }, failed: 0, ..p.clone() };
+        let thumbs = Progress { phase: PassPhase::Thumbs { height }, failed: 0, ..p.clone() };
         assert_eq!(pass_status(&thumbs, rules), "Thumbnails at 256 px 1,500 of 4,000 · 100/s · 25 s left");
         assert_eq!(pass_failed(&thumbs), "");
         let root = rules.parse(r"D:\Photos").unwrap();
-        let scan = Progress { phase: Phase::Scan { root }, done: 1234, total: 0, ..p.clone() };
+        let scan = Progress { phase: PassPhase::Scan { root }, done: 1234, total: 0, ..p.clone() };
         assert_eq!(pass_status(&scan, rules), "Scanning D:\\Photos · 1,234 images found");
         assert_eq!(pass_failed(&scan), "", "a scan's failures are its notice's");
         assert_eq!(pass_name(&scan.phase, rules), "Scanning D:\\Photos");
-        assert_eq!(pass_status(&Progress { phase: Phase::Idle, ..p }, rules), "");
+        assert_eq!(pass_status(&Progress { phase: PassPhase::Idle, ..p }, rules), "");
     }
 
     #[test]
     fn a_paused_lane_says_its_pass_with_its_count_and_no_rate_or_time_left() {
         let rules = PathRules::Windows;
         assert_eq!(lane_paused_status(&Progress::idle(), rules), "Paused");
-        let working = Progress { phase: Phase::Import, done: 10, total: 40, ..Progress::idle() };
+        let working = Progress { phase: PassPhase::Import, done: 10, total: 40, ..Progress::idle() };
         assert_eq!(lane_paused_status(&working, rules), "Paused · Importing 10 of 40");
-        let unknown = Progress { phase: Phase::Import, done: 10, total: 0, ..Progress::idle() };
+        let unknown = Progress { phase: PassPhase::Import, done: 10, total: 0, ..Progress::idle() };
         assert_eq!(lane_paused_status(&unknown, rules), "Paused · Importing", "an unknown total says its name only");
         let root = rules.parse(r"D:\Photos").unwrap();
-        let scan = Progress { phase: Phase::Scan { root }, done: 1234, total: 0, ..Progress::idle() };
+        let scan = Progress { phase: PassPhase::Scan { root }, done: 1234, total: 0, ..Progress::idle() };
         assert_eq!(lane_paused_status(&scan, rules), "Paused · Scanning D:\\Photos · 1,234 images found");
     }
 
@@ -803,10 +819,10 @@ mod tests {
     #[test]
     fn the_yandex_lines_are_worded() {
         assert_eq!(render(&Message::YandexStarting), "Starting…");
-        use pg_model::yandex::Phase;
-        assert_eq!(yandex_phase(Phase::Saving { files: 1 }), "Saving 1 file…");
-        assert_eq!(yandex_phase(Phase::Saving { files: 3 }), "Saving 3 files…");
-        assert_eq!(yandex_phase(Phase::SavingFile { n: 2, of: 5 }), "Saving 2 of 5…");
+        use pg_model::yandex::YandexPhase;
+        assert_eq!(yandex_phase(YandexPhase::Saving { files: 1 }), "Saving 1 file…");
+        assert_eq!(yandex_phase(YandexPhase::Saving { files: 3 }), "Saving 3 files…");
+        assert_eq!(yandex_phase(YandexPhase::SavingFile { n: 2, of: 5 }), "Saving 2 of 5…");
         let failed = Saved {
             folder: "D:/out".into(),
             written: 2,
@@ -1008,11 +1024,16 @@ mod tests {
         let q = Query {
             size_mb: Range { min: Some(1.5), max: None },
             shapes: vec![Shape::Landscape],
-            status: vec![Status::Imported, Status::Failed],
+            status: vec![ImportStatus::Imported, ImportStatus::Failed],
             borders: vec![BorderFacet::Black],
             ..Query::default()
         };
         assert_eq!(describe(&q), "1.5– MB · Landscape · Imported, Unreadable · borders: Black");
+        // A rating reads as its chip does: the symbol, and Unrated's word after its symbol (one entry, `ui-unrated`).
+        let rated =
+            Query { ratings: vec![RatingFilter::Unrated, RatingFilter::try_from(5).unwrap()], ..Query::default() };
+        assert_eq!(describe(&rated), format!("{} Unrated, {}", rating_symbol(0), rating_symbol(5)));
+        assert_eq!(choice_label(&Choice::Rating(RatingFilter::Unrated)), format!("{} Unrated", rating_symbol(0)));
         let classes = [Class::Black, Class::Black, Class::Color];
         let borders = FoundBorders { marked: true, cut: [1, 2, 3, 4], classes: &classes };
         assert_eq!(borders_info(Some(borders)), "   borders black, colored (L 1 T 2 R 3 B 4 px) — marked not a border");

@@ -301,7 +301,9 @@ pub fn queue_write(c: &Catalog, id: FileId, kind: &str, value: i64) -> Result<()
     Ok(())
 }
 
-/// Queues a write whose copy was finished when the app stopped: its temp file `temp` is beside the original.
+/// Queues a write whose copy was finished when the app stopped: its temp file `temp` is beside the original. The record
+/// the copy would have made (`queue::TempRecord`) is the temp's BLAKE3 when the temp is on disk (zeros when it is not),
+/// and the file's (size, mtime) as the catalog holds them, which are the original's as it was read.
 pub fn queue_finished_copy(
     c: &Catalog,
     id: FileId,
@@ -309,9 +311,16 @@ pub fn queue_finished_copy(
     value: i64,
     temp: &pg_model::rules::Path,
 ) -> Result<()> {
+    let (size, mtime): (i64, i64) =
+        c.conn.query_row("SELECT size, mtime FROM files WHERE id = ?1", [id.get()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let hash = match std::fs::read(pg_platform::names::disk_path(c.rules(), temp)) {
+        Ok(bytes) => pg_model::analysis::FileHash::of(&bytes).0,
+        Err(_) => [0; 32],
+    };
     c.conn.execute(
-        "INSERT INTO file_writes(file_id, kind, value, queued, temp, temp_value) VALUES (?1, ?2, ?3, 0, ?4, ?3)",
-        params![id.get(), kind, value, c.rules().join(temp)],
+        "INSERT INTO file_writes(file_id, kind, value, queued, temp, temp_value, temp_hash, before_size, before_mtime)
+         VALUES (?1, ?2, ?3, 0, ?4, ?3, ?5, ?6, ?7)",
+        params![id.get(), kind, value, c.rules().join(temp), &hash[..], size, mtime],
     )?;
     Ok(())
 }

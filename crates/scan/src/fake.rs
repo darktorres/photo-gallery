@@ -1,0 +1,189 @@
+//! The folder tree of the tests and the benches: a [`Listing`] with no file system under it. The tests spell its
+//! folders relative to a fake root (`path_of`) and build it with [`TreeListing::under`]; the benches' synthetic tree
+//! (`crate::synthetic::generate`) builds it from the folders' units directly. It exists only for tests and with the
+//! `bench` feature.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use pg_model::refusal::RefusedReason;
+use pg_model::rules::PathRules;
+use pg_platform::dir::Entry;
+use pg_platform::names::units_of;
+use pg_platform::native::Unit;
+
+use crate::Listing;
+
+/// One entry of a fake folder.
+#[derive(Clone)]
+pub struct TreeEntry {
+    /// The name as the system lists it.
+    pub name: Vec<Unit>,
+    /// Whether the entry is a folder.
+    pub folder: bool,
+    /// Whether the entry is a reparse point (a junction, a symlink, or a cloud placeholder).
+    pub reparse: bool,
+    /// The file ID, the identity the catalog keeps the entry's rows by (0 is none).
+    pub file_id: u64,
+    /// The size in bytes.
+    pub size: u64,
+    /// The modification time, in the catalog's units.
+    pub mtime: i64,
+    /// The device the entry is on, when it is not the folder's own (`Entry::device`).
+    pub device: Option<u64>,
+}
+
+/// What a hook runs: a test's closure, behind a lock, so that a listing and its forks (`fresh`) can run it from any
+/// thread.
+type Hook = Arc<Mutex<dyn FnMut() + Send>>;
+
+/// A folder tree to list. The folders are keyed by their units as the walk opens them, and each one that can be opened
+/// has its entries. A folder's mount may be refused. A folder's hooks run when it is listed: the `before` ones before
+/// its entries are given, the `after` ones once they all are. The fake's devices are its identities: every folder is
+/// on `root_volume`'s device, and an entry's device is its own. A fork lists the same tree with the same hooks.
+#[derive(Clone)]
+pub struct TreeListing {
+    /// How the folders' paths are spelled (and so compared) by the builder methods.
+    rules: PathRules,
+    root_volume: u64,
+    folders: Arc<BTreeMap<Vec<Unit>, Vec<TreeEntry>>>,
+    /// Folders whose mount is refused by the file system.
+    refused: Arc<BTreeSet<Vec<Unit>>>,
+    /// Run when the folder is listed, before its entries are given.
+    before: Arc<BTreeMap<Vec<Unit>, Vec<Hook>>>,
+    /// Run when the folder has been listed, after its entries are given.
+    after: Arc<BTreeMap<Vec<Unit>, Vec<Hook>>>,
+}
+
+impl TreeListing {
+    /// The tree of `folders` (each folder's entries, by its units as the walk opens it), its root on `root_volume`,
+    /// with no mount refused and no hook.
+    pub fn new(rules: PathRules, root_volume: u64, folders: BTreeMap<Vec<Unit>, Vec<TreeEntry>>) -> TreeListing {
+        TreeListing {
+            rules,
+            root_volume,
+            folders: Arc::new(folders),
+            refused: Arc::default(),
+            before: Arc::default(),
+            after: Arc::default(),
+        }
+    }
+
+    /// The tree of `tree`: each folder with its entries, by its path relative to the fake root (see [`path_of`]).
+    /// A folder named twice keeps its first entries.
+    pub fn under<S: AsRef<str>>(rules: PathRules, root_volume: u64, tree: &[(S, Vec<TreeEntry>)]) -> TreeListing {
+        let mut folders = BTreeMap::new();
+        for (rel, entries) in tree {
+            folders.entry(at(rules, rel.as_ref())).or_insert_with(|| entries.clone());
+        }
+        TreeListing::new(rules, root_volume, folders)
+    }
+
+    /// The same tree, with the mount of the folder at `rel` refused by its file system.
+    pub fn refusing(mut self, rel: &str) -> TreeListing {
+        let folder = at(self.rules, rel);
+        Arc::make_mut(&mut self.refused).insert(folder);
+        self
+    }
+
+    /// The same tree, running `hook` each time the folder at `rel` is listed, before its entries are given.
+    pub fn on_listing(mut self, rel: &str, hook: impl FnMut() + Send + 'static) -> TreeListing {
+        let folder = at(self.rules, rel);
+        let hook: Hook = Arc::new(Mutex::new(hook));
+        Arc::make_mut(&mut self.before).entry(folder).or_default().push(hook);
+        self
+    }
+
+    /// The same tree, running `hook` once the folder at `rel` has been listed (all its entries given).
+    pub fn after_listing(mut self, rel: &str, hook: impl FnMut() + Send + 'static) -> TreeListing {
+        let folder = at(self.rules, rel);
+        let hook: Hook = Arc::new(Mutex::new(hook));
+        Arc::make_mut(&mut self.after).entry(folder).or_default().push(hook);
+        self
+    }
+}
+
+impl Listing for TreeListing {
+    type Dir = Vec<Unit>;
+
+    fn open(&mut self, path: &[Unit]) -> io::Result<Self::Dir> {
+        self.folders.get_key_value(path).map(|(folder, _)| folder.clone()).ok_or_else(unopenable)
+    }
+
+    fn device(&self, _dir: &Self::Dir) -> Option<u64> {
+        Some(self.root_volume)
+    }
+
+    fn volume(&mut self, _dir: &Self::Dir) -> io::Result<u64> {
+        Ok(self.root_volume)
+    }
+
+    /// The fake's devices are its identities: a device is the volume it is.
+    fn volume_of_device(&mut self, device: u64, _probe: &[Unit]) -> u64 {
+        device
+    }
+
+    fn check_mount(&mut self, path: &[Unit]) -> Result<(), RefusedReason> {
+        if self.refused.contains(path) {
+            return Err(RefusedReason::Nfs);
+        }
+        Ok(())
+    }
+
+    fn fallback_volumes(&self) -> u64 {
+        0
+    }
+
+    fn fresh(&self) -> TreeListing {
+        self.clone()
+    }
+
+    fn each(&mut self, dir: &Self::Dir, mut each: impl FnMut(Entry<'_>)) -> io::Result<()> {
+        let entries = self.folders.get(dir).ok_or_else(|| io::Error::other("no such fake folder"))?;
+        run(self.before.get(dir));
+        for e in entries {
+            each(Entry {
+                name: &e.name,
+                folder: e.folder,
+                reparse: e.reparse,
+                file_id: e.file_id,
+                size: e.size,
+                mtime: e.mtime,
+                device: e.device,
+                created: None,
+            });
+        }
+        run(self.after.get(dir));
+        Ok(())
+    }
+}
+
+/// The error a fake listing gives for a folder it cannot open: one kind and text for every fake of the walk.
+fn unopenable() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "the folder can't be opened")
+}
+
+/// Runs each of `hooks`, in order, if there are any.
+fn run(hooks: Option<&Vec<Hook>>) {
+    for hook in hooks.into_iter().flatten() {
+        let mut call = hook.lock().unwrap_or_else(PoisonError::into_inner);
+        (*call)();
+    }
+}
+
+/// The units of the folder at `rel` under the fake root, as the walk opens it.
+fn at(rules: PathRules, rel: &str) -> Vec<Unit> {
+    units_of(path_of(rules, rel).as_bytes())
+}
+
+/// The text of the folder at `rel` in the fake tree under `rules`: `rel` is its path under the fake root (`""` is the
+/// root, its parts separated by `/`), spelled as the walk opens it.
+pub fn path_of(rules: PathRules, rel: &str) -> String {
+    match (rel.is_empty(), rules) {
+        (true, PathRules::Windows) => r"D:\x".to_string(),
+        (true, PathRules::Posix) => "/x".to_string(),
+        (false, PathRules::Windows) => format!(r"D:\x\{}", rel.replace('/', r"\")),
+        (false, PathRules::Posix) => format!("/x/{rel}"),
+    }
+}

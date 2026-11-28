@@ -10,6 +10,9 @@ QtObject {
         Video
     }
 
+    // The space between the cells, in pixels: the real one is the constant `pg_client::layout::GAP`.
+    readonly property real gap: 4
+
     property string viewedKey: ""
     property var viewedNeighbourKeys: []
     property int viewedTurns: 0
@@ -21,7 +24,7 @@ QtObject {
     // The item the viewer shows (-1: none, and the viewer is closed).
     property int viewing: -1
     property bool viewedPlayerMirrored: false
-    property int viewedFileId: 0
+    property real viewedFileId: 0
     property string viewedInfo: ""
     property rect viewedBorderBox: Qt.rect(0, 0, 0, 0)
     property real viewedRejectedTop: 0

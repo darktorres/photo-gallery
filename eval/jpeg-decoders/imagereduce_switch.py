@@ -14,7 +14,6 @@ Windows only, run from the eval's venv (pyvips installed). Settings come from th
 - PG_IMAGEREDUCE_VIPS_BIN: ImageReduce's vips-dev bin folder (libvips 8.18.x DLLs). Required.
 - PG_JPEGLI_BUILD: jpegli's build folder, with tools\\cjpegli.exe and tools\\ssimulacra2.exe, and lib\\ for their DLLs.
   Default PG_ROOT\\tools\\jpeg-eval\\build\\jpegli.
-  warning.
 - PG_DATA_ROOT: the datasets folder, as in `eval/common.py` (default PG_ROOT\\datasets). The Pinterest library is its
   `pinterest` folder. Its originals are the files without "mozjpeg" in the name: ImageReduce never reprocesses its own
   outputs.
@@ -23,16 +22,23 @@ Windows only, run from the eval's venv (pyvips installed). Settings come from th
 
 import argparse
 import csv
-import itertools
-import math
+import io
 import os
 import random
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # eval/: atomic, checkpoint, quality, stdio
+from atomic import atomic_text
+from checkpoint import Checkpoint, run_identity
+from quality import bytes_at_score
+from stdio import use_utf8_output
 
 GRID = [65, 70, 75, 76, 77, 78, 80, 85, 90]  # jpegli qualities; the libjpeg quality scale, which jpegli's -q follows
 REF_Q = 75  # ImageReduce's quality
@@ -111,51 +117,57 @@ def thumbnail_or_full(data: bytes, w: int, h: int) -> tuple[pyvips.Image, bool]:
     return pyvips.Image.new_from_buffer(data, "", access="random"), False
 
 
+def encoder_pixels(data: bytes) -> pyvips.Image | str:
+    """The pixels both encoders get, from one file's bytes: ImageReduce's thumbnail choice, 8-bit sRGB, and a fourth
+    (alpha) band dropped (libvips's JPEG save drops it too, and keeps RGB as stored). Returns the image, or the reason
+    the file is skipped: a band count other than 3 or 4 after the sRGB step. Both runs (run_one, imagereduce_timing) take
+    their pixels from here, so they measure the same ones."""
+    head = pyvips.Image.new_from_buffer(data, "", access="sequential")
+    base, _ = thumbnail_or_full(data, head.width, head.height)
+    px = base.colourspace("srgb") if base.interpretation != "srgb" else base
+    if px.format != "uchar":
+        px = px.cast("uchar")
+    if px.bands == 4:
+        px = px.extract_band(0, n=3)
+    if px.bands != 3:
+        return f"bands={px.bands}"
+    return px
+
+
 def run_one(path: Path, tmp_root: str) -> dict:
     rec: dict = {"path": str(path), "in_bytes": path.stat().st_size}
-    tmp = Path(tempfile.mkdtemp(dir=tmp_root))
-    try:
-        data = path.read_bytes()
-        img = pyvips.Image.new_from_buffer(data, "", access="sequential")
-        w, h = img.width, img.height
-        rec.update(w=w, h=h, bands=img.bands, alpha=int(img.hasalpha()))
-        base, thumb = thumbnail_or_full(data, w, h)
-        rec["thumb"] = int(thumb)
-        # ImageReduce's own encode: metadata kept, as libvips does by default.
-        vips_out = base.jpegsave_buffer(Q=REF_Q, subsample_mode="off", optimize_coding=True)
-        rec["vips_bytes"] = len(vips_out)
-        rec["vips_meta"] = segs_meta(vips_out)
-        # The pixels both encoders get: 8-bit sRGB. A fresh load, since the sequential one is spent.
-        base, _ = thumbnail_or_full(data, w, h)
-        px = base.colourspace("srgb") if base.interpretation != "srgb" else base
-        if px.format != "uchar":
-            px = px.cast("uchar")
-        if px.bands == 4:  # libvips's JPEG save drops the alpha band and keeps RGB as stored (checked)
-            px = px.extract_band(0, n=3)
-        if px.bands != 3:
-            rec["skip"] = f"bands={px.bands}"
-            return rec
-        ref = write_ppm(px, tmp / "ref.ppm")
-        rec["s_vips"] = score(ref, decode_out(vips_out, tmp, "vips"))
-        for q in GRID:
-            out = tmp / f"jpegli_{q}.jpg"
-            subprocess.run(
-                [str(CJPEGLI), str(ref), str(out), "-q", str(q), "-p", "0", "--chroma_subsampling=444"],
-                check=True,
-                capture_output=True,
-            )
-            jpg = out.read_bytes()
-            rec[f"jp_bytes_{q}"] = len(jpg)
-            rec[f"s_jp_{q}"] = score(ref, decode_out(jpg, tmp, f"jp{q}"))
-    except (pyvips.Error, subprocess.CalledProcessError, OSError, ValueError) as e:
-        rec["error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    with tempfile.TemporaryDirectory(dir=tmp_root) as scratch:
+        tmp = Path(scratch)
+        try:
+            data = path.read_bytes()
+            img = pyvips.Image.new_from_buffer(data, "", access="sequential")
+            w, h = img.width, img.height
+            rec.update(w=w, h=h, bands=img.bands, alpha=int(img.hasalpha()))
+            base, thumb = thumbnail_or_full(data, w, h)
+            rec["thumb"] = int(thumb)
+            # ImageReduce's own encode: metadata kept, as libvips does by default.
+            vips_out = base.jpegsave_buffer(Q=REF_Q, subsample_mode="off", optimize_coding=True)
+            rec["vips_bytes"] = len(vips_out)
+            rec["vips_meta"] = segs_meta(vips_out)
+            px = encoder_pixels(data)
+            if isinstance(px, str):
+                rec["skip"] = px
+                return rec
+            ref = write_ppm(px, tmp / "ref.ppm")
+            rec["s_vips"] = score(ref, decode_out(vips_out, tmp, "vips"))
+            for q in GRID:
+                out = tmp / f"jpegli_{q}.jpg"
+                subprocess.run(
+                    [str(CJPEGLI), str(ref), str(out), "-q", str(q), "-p", "0", "--chroma_subsampling=444"],
+                    check=True,
+                    capture_output=True,
+                )
+                jpg = out.read_bytes()
+                rec[f"jp_bytes_{q}"] = len(jpg)
+                rec[f"s_jp_{q}"] = score(ref, decode_out(jpg, tmp, f"jp{q}"))
+        except (pyvips.Error, subprocess.CalledProcessError, OSError, ValueError) as e:
+            rec["error"] = f"{type(e).__name__}: {str(e)[:200]}"
         return rec
-    else:
-        return rec
-    finally:
-        for f in tmp.glob("*"):
-            f.unlink()
-        tmp.rmdir()
 
 
 def population(which: str) -> list[Path]:
@@ -174,24 +186,46 @@ def population(which: str) -> list[Path]:
 
 
 def run(which: str, n: int, seed: int, workers: int, out: Path) -> None:
+    """Encodes and scores the files, appending each finished row to a checkpoint beside `out` (<out>.partial.jsonl). The
+    checkpoint's identity is the file list and the settings: a rerun with the same ones resumes, and a different one stops
+    and names the checkpoint to delete. The CSV `out` is written once every file has a row, atomically."""
     files = population(which)
     print(f"{which}: {len(files)} candidates", flush=True)
     if n and n < len(files):
         files = random.Random(seed).sample(files, n)
-    tmp_root = tempfile.mkdtemp(prefix="isw_")
-    rows = []
+    identity = run_identity([str(f) for f in files], which=which, n=n, seed=seed, grid=GRID, ref_q=REF_Q, big=[BIG_W, BIG_H])
+    ck = Checkpoint(out.with_name(out.name + ".partial.jsonl"), identity, key="path")
+    todo = [f for f in files if ck.done(str(f)) is None]
+    print(f"{len(files) - len(todo)} files already done, {len(todo)} to encode", flush=True)
     t0 = time.time()
-    with ProcessPoolExecutor(workers) as ex:
-        futs = [ex.submit(run_one, f, tmp_root) for f in files]
-        for k, fu in enumerate(as_completed(futs), 1):
-            rows.append(fu.result())
-            if k % 50 == 0 or k == len(files):
-                print(f"{k}/{len(files)} {time.time() - t0:.0f}s", flush=True)
+    with tempfile.TemporaryDirectory(prefix="isw_") as tmp_root:
+        try:
+            with ProcessPoolExecutor(workers) as ex:
+                futs = {ex.submit(run_one, f, tmp_root): f for f in todo}
+                for k, fu in enumerate(as_completed(futs), 1):
+                    try:
+                        row = fu.result()
+                    except BrokenProcessPool:
+                        raise
+                    except Exception as e:  # noqa: BLE001 (run_one takes the expected failures; any other is this file's error row)
+                        row = {"path": str(futs[fu]), "error": f"worker: {type(e).__name__}: {str(e)[:200]}"}
+                    ck.add(row)
+                    if k % 50 == 0 or k == len(todo):
+                        print(f"{k}/{len(todo)} {time.time() - t0:.0f}s", flush=True)
+        except BrokenProcessPool:
+            print(
+                f"the process pool broke; the rows finished so far are kept in {ck.path}: rerun the same command to resume",
+                flush=True,
+            )
+            return
+    rows = [ck.rows[str(f)] for f in files]
     keys = sorted({k for r in rows for k in r})
-    with out.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=keys)
-        writer.writeheader()
-        writer.writerows(rows)
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=keys)
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_text(out, buf.getvalue())
+    ck.finish()
     print("wrote", out, len(rows), flush=True)
 
 
@@ -199,19 +233,12 @@ def run(which: str, n: int, seed: int, workers: int, out: Path) -> None:
 
 
 def matched_bytes(r: dict) -> tuple[float, str]:
-    """jpegli's image bytes at the score vips got: log(bytes) interpolated linearly in score along the grid.
-    The flag is '>' when the grid's top scores below vips, '<' when its bottom scores above it."""
-    target = float(r["s_vips"])
-    pts = sorted((float(r[f"s_jp_{q}"]), math.log(float(r[f"jp_bytes_{q}"]))) for q in GRID)
-    if target > pts[-1][0]:
-        return math.exp(pts[-1][1]), ">"
-    if target < pts[0][0]:
-        return math.exp(pts[0][1]), "<"
-    for (s0, b0), (s1, b1) in itertools.pairwise(pts):
-        if s0 <= target <= s1:
-            t = 0.0 if s1 == s0 else (target - s0) / (s1 - s0)
-            return math.exp(b0 + t * (b1 - b0)), ""
-    raise AssertionError("grid is not monotone in score")
+    """jpegli's image bytes at the score vips got: log(bytes) interpolated linearly in score along the grid (quality.py).
+    The flag is '>' when the grid's top scores below vips, '<' when its bottom scores above it: a bound, not a match."""
+    points = [(float(r[f"s_jp_{q}"]), float(r[f"jp_bytes_{q}"])) for q in GRID]
+    by, flag = bytes_at_score(points, float(r["s_vips"]))
+    assert by is not None  # the grid has points
+    return by, flag
 
 
 def summarize(path: Path) -> None:
@@ -272,6 +299,7 @@ def summarize(path: Path) -> None:
 
 
 def main() -> None:
+    use_utf8_output()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="encode and score a set")

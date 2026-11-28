@@ -45,7 +45,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pgtools import register_catalog_functions
+from pgtools import fail, register_catalog_functions
 
 # The file in a layout's folder that names this making of its data (tools/profiling/bench.py reads it).
 STAMP = "stamp.txt"
@@ -169,7 +169,7 @@ def main() -> int:
     target = args.out / args.layout
     if target.exists():
         if not args.replace:
-            sys.exit(f"bench_data: {target} exists: a baseline may have been measured on it; --replace makes it again")
+            fail(f"{target} exists: a baseline may have been measured on it; --replace makes it again")
         shutil.rmtree(target)
     target.mkdir(parents=True)
 

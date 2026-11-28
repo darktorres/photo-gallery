@@ -5,6 +5,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+/// The space between the grid's rows and between its cells, in pixels. The gallery and the Yandex results both lay out
+/// with it, so they agree.
+pub const GAP: f64 = 4.0;
+
 /// One row: items `first..first + count`, all `height` px high.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Row {

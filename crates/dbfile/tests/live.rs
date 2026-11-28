@@ -3,10 +3,11 @@
 //! `holder` test below, which does nothing unless it is run that way), so the holds are the operating system's.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::time::{Duration, Instant};
 
 use pg_dbfile::Live;
+use pg_testkit::holder::{Holder, spawn};
 
 /// A folder for one test: a run folder of its own.
 fn scratch(name: &str) -> std::io::Result<PathBuf> {
@@ -16,31 +17,16 @@ fn scratch(name: &str) -> std::io::Result<PathBuf> {
 /// This test binary, run as a holder of the database `db`: it takes the hold `mode` names (`shared` or `exclusive`),
 /// makes `ready` once it has it, and keeps it until `release` exists.
 fn spawn_holder(db: &Path, mode: &str, ready: &Path, release: &Path) -> std::io::Result<Child> {
-    Command::new(std::env::current_exe()?)
-        .args(["--exact", "holder"])
-        .stdout(Stdio::null())
-        .env(pg_testkit::inputs::HOLDER_PATH, db)
-        .env(pg_testkit::inputs::HOLDER_MODE, mode)
-        .env(pg_testkit::inputs::HOLDER_READY, ready)
-        .env(pg_testkit::inputs::HOLDER_RELEASE, release)
-        .spawn()
+    spawn(db, mode, ready, release)
 }
 
-/// Run only by `spawn_holder`: without `PG_HOLDER_PATH` it does nothing.
+/// Run only by `spawn_holder`: without the handshake in the environment it does nothing.
 #[test]
 fn holder() {
-    let Some(db) = std::env::var_os(pg_testkit::inputs::HOLDER_PATH) else { return };
-    let hold = if std::env::var(pg_testkit::inputs::HOLDER_MODE).unwrap() == "shared" {
-        Live::shared(Path::new(&db)).unwrap()
-    } else {
-        Live::exclusive(Path::new(&db)).unwrap()
-    };
-    let _hold = hold.expect("the holder gets its hold");
-    std::fs::write(std::env::var_os(pg_testkit::inputs::HOLDER_READY).unwrap(), b"").unwrap();
-    pg_testkit::wait_for_path(
-        Path::new(&std::env::var_os(pg_testkit::inputs::HOLDER_RELEASE).unwrap()),
-        Duration::from_secs(60),
-    );
+    let Some(holder) = Holder::from_env() else { return };
+    let hold = if holder.mode == "shared" { Live::shared(&holder.path) } else { Live::exclusive(&holder.path) };
+    let hold = hold.unwrap().expect("the holder gets its hold");
+    holder.hold_until_released(hold).unwrap();
 }
 
 /// A shared hold in another process keeps the exclusive hold out, and shares with other shared holds.

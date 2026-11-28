@@ -43,7 +43,7 @@ class FileSource:
 
 # The gallery's border detector (crates/analysis/src/borders.rs), run on piped pixels by `pg-driver borders`
 # (crates/driver/src/borders.rs).
-DRIVER = Path(os.environ.get("PG_DRIVER", Path(__file__).resolve().parents[1] / "target" / "release" / exe_name("pg-driver")))
+DRIVER = Path(os.environ.get("PG_DRIVER") or Path(__file__).resolve().parents[1] / "target" / "release" / exe_name("pg-driver"))
 
 
 class DetectorError(RuntimeError):
@@ -123,10 +123,22 @@ class ImageDataset(Dataset):
             return torch.zeros(3, self.size, self.size), False
 
 
+# The image-loader processes of every GPU embedding run (embed.py, synth.py, check_groups.py): one default, printed by each run.
+# The CPU process pools use common.CPU_WORKERS; the verifier's threads use verify_common's.
+LOADER_WORKERS = 10
+
+
 def embed(
-    model: torch.nn.Module, spec: ModelSpec, dataset: ImageDataset, batch_size: int, workers: int, device: torch.device, desc: str
+    model: torch.nn.Module,
+    spec: ModelSpec,
+    dataset: ImageDataset,
+    batch_size: int,
+    device: torch.device,
+    desc: str,
+    workers: int = LOADER_WORKERS,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Returns (L2-normalized float16 embeddings, ok mask). Failed items get zero vectors."""
+    """Returns (L2-normalized float16 embeddings, ok mask). Failed items get zero vectors. `workers` loader processes."""
+    print(f"{desc}: {workers} loader workers (imgload.LOADER_WORKERS)", flush=True)
     loader = DataLoader(dataset, batch_size=batch_size, num_workers=workers, pin_memory=True)
     out: np.ndarray | None = None
     ok = np.zeros(len(dataset), dtype=bool)

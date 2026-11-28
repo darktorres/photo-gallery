@@ -1,5 +1,7 @@
 """Tests for tools/setup_ffmpeg.py: the checks that decide what an FFmpeg archive may unpack."""
 
+import contextlib
+import io
 import tempfile
 import unittest
 import urllib.error
@@ -10,8 +12,9 @@ from unittest import mock
 from pgtools import sha256
 from setup_ffmpeg import HEADER, PIN_FILE, download, installed_pin, is_installed, top_folder, unsafe_name
 
-PIN = "1d9823c35c7a7e2f54d1438cf61030d6efabe3278de01c191309d1e828bb74df"
-OTHER = "08f4d6542510d35710631e1475e72f1a2e731700f35a701c84d7479893a7aa96"
+# Synthetic SHA-256 values: the tests check the rules, not the Justfile's pin (its value is no input here).
+PIN = "a" * 64
+OTHER = "b" * 64
 
 
 def build_at(folder: Path, pin: str | None) -> Path:
@@ -46,13 +49,16 @@ class PinRecord(unittest.TestCase):
 class NotFound(unittest.TestCase):
     def test_a_404_names_the_pin_and_the_month_end_rule(self):
         error = urllib.error.HTTPError("https://example.invalid/x.zip", 404, "Not Found", Message(), None)
+        err = io.StringIO()
         with (
             tempfile.TemporaryDirectory() as folder,
             mock.patch("setup_ffmpeg.urllib.request.urlopen", side_effect=error),
+            contextlib.redirect_stderr(err),
             self.assertRaises(SystemExit) as caught,
         ):
             download("https://example.invalid/x.zip", Path(folder) / "x.zip")
-        message = str(caught.exception.code)
+        self.assertEqual(caught.exception.code, 1)  # the message goes to stderr (pgtools.fail), prefixed with the script's name
+        message = err.getvalue()
         self.assertIn("(404)", message)
         self.assertIn("month-end", message)
 

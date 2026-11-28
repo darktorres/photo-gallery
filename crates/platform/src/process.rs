@@ -215,7 +215,8 @@ mod tests {
             .find_map(|line| line.strip_prefix("pid="))
             .and_then(|pid| pid.trim().parse().ok())
             .expect("the helper prints its child's pid");
-        // The helper has exited; its child must end with it, within a few seconds.
+        // The helper has exited; its child must end with it, within a few seconds. This wait keeps its own loop, not
+        // `pg_testkit::wait_until`: pg-testkit depends on pg-platform, so this crate's tests cannot reach it.
         let deadline = Instant::now() + Duration::from_secs(5);
         while alive(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));

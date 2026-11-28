@@ -40,6 +40,9 @@ pub mod qobject {
         #[qml_element]
         /// How many files the list holds: its row count.
         #[qproperty(i32, count, READ, WRITE, NOTIFY, FINAL)]
+        /// The space between the cells and between the rows, in pixels (`pg_client::layout::GAP`): the grid's spacing and
+        /// margins. Fixed for the run.
+        #[qproperty(f64, gap, READ, CONSTANT, FINAL)]
         /// How many of the listed files have borders found and not marked: what `saveCroppedCopies` crops. Read again
         /// with the revision (`bump_revision`).
         #[qproperty(i32, croppable, READ, WRITE, NOTIFY, FINAL)]
@@ -85,7 +88,7 @@ pub mod qobject {
         /// Whether the viewer's animation is mirrored left-right before its turns (the file's EXIF orientation).
         #[qproperty(bool, viewed_player_mirrored, cxx_name = "viewedPlayerMirrored", READ, WRITE, NOTIFY, FINAL)]
         /// The viewer's item's file id in the catalog.
-        #[qproperty(i64, viewed_file_id, cxx_name = "viewedFileId", READ, WRITE, NOTIFY, FINAL)]
+        #[qproperty(f64, viewed_file_id, cxx_name = "viewedFileId", READ, WRITE, NOTIFY, FINAL)]
         /// The viewer's item's URL at full size.
         #[qproperty(QString, viewed_full_url, cxx_name = "viewedFullUrl", READ, WRITE, NOTIFY, FINAL)]
         /// The viewer's item's status-bar line.
@@ -184,7 +187,7 @@ pub mod qobject {
         /// Recompute the rows for a viewport width and a target row height (the runtime thumbnail size). Returns the item
         /// to keep in view: the current item, else `topItem` (the view's top item, read before the change), or -1.
         #[qinvokable]
-        fn relayout(self: Pin<&mut GalleryModel>, width: f64, row_height: f64, spacing: f64, top_item: i32) -> i32;
+        fn relayout(self: Pin<&mut GalleryModel>, width: f64, row_height: f64, top_item: i32) -> i32;
 
         /// The list is shown: where the view goes (`placeRequested`), given the item the list was anchored to (-1: none).
         #[qinvokable]
@@ -196,17 +199,8 @@ pub mod qobject {
         #[cxx_name = "placeRequested"]
         fn place_requested(self: Pin<&mut GalleryModel>, item: i32, contain: bool);
 
-        #[qinvokable]
-        #[cxx_name = "fileId"]
-        fn file_id(self: &GalleryModel, item: i32) -> i64;
-
-        /// The item showing a file, or -1.
-        #[qinvokable]
-        #[cxx_name = "indexOf"]
-        fn index_of(self: &GalleryModel, file_id: i64) -> i32;
-
         /// Save cropped copies of the listed files whose borders were found (and not marked) into the folder the picker
-        /// chose for them (`FolderPicker`, `PickerPurpose.SaveCrops`), in the background (the library's crop pass). Returns how many it
+        /// chose for them (`FolderPicker`, `FolderPicker.SaveCrops`), in the background (the library's crop pass). Returns how many it
         /// asked for.
         #[qinvokable]
         #[cxx_name = "saveCroppedCopiesPicked"]

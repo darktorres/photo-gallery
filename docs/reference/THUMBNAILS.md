@@ -16,7 +16,7 @@ resampler is now Magic Kernel Sharp 2021, as the bullet below says.
 | Pipeline                                                 | Score mean / p10 | ms   | Zone plate |
 |----------------------------------------------------------|------------------|------|------------|
 | Full decode + Lanczos3                                   | 96.6 / 95.9      | 19.0 | 94.6       |
-| **DCT-scaled decode keeping ≥ 4× the target + Lanczos3** | **96.6 / 95.9**  | 18.5 | 73.9       |
+| **DCT-scaled decode keeping ≥ 4× per side + Lanczos3**   | **96.6 / 95.9**  | 18.5 | 73.9       |
 | DCT-scaled decode keeping ≥ 2× + Lanczos3                | 95.7 / 94.7      | 16.4 | 58.8       |
 | libvips `thumbnail` (shrink-on-load + Lanczos3)          | 95.5 / 94.4      | 13.2 | 58.7       |
 | DCT-scaled decode keeping ≥ 1× + Lanczos3                | 87.5 / 75.5      | 7.7  | 36.7       |
@@ -29,7 +29,10 @@ resampler is now Magic Kernel Sharp 2021, as the bullet below says.
 - The embedder's input (DCT-scaled to just ≥ 320 px, "Decode benchmark") is fine for SSCD but not
   for thumbnails (p10 75). Bilinear is too soft. The ingest decodes once and makes both outputs.
 
-**Encode** at the same quality, 384 px (mean bytes per thumbnail; × 70M):
+**Encode** at the same quality, 384 px (mean bytes per thumbnail; × 70M). These bytes are **linear-interpolated** in bytes
+between the sweep's settings (the old `np.interp` on raw bytes). The eval now interpolates log(bytes) linearly in score
+(`eval/quality.py`); this table is to be recomputed from the stored per-setting means in `bench_thumbs.json`, which needs no
+re-run, and it is not yet recomputed:
 
 | Format                                     | Score 70         | Score 80          | Score 85          | Encode ms | Decode ms |
 |--------------------------------------------|------------------|-------------------|-------------------|-----------|-----------|

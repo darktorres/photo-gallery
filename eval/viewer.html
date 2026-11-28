@@ -440,17 +440,17 @@ function applyFilters() {
   else showMore();
 }
 
-function figure(path, size, thumb) {
+function figure(path, thumb) {
   const parts = path.split("/");
   return el("figure", {},
     el("img", { src: imgUrl(path, thumb), loading: "lazy", alt: parts.at(-1) }),
-    el("figcaption", {}, el("b", {}, parts.at(-1)), el("br"), parts.slice(0, -1).join("/") + " · " + size));
+    el("figcaption", {}, el("b", {}, parts.at(-1)), el("br"), parts.slice(0, -1).join("/") + " · ", sized(path)));
 }
 
 function card(r) {
   const head = el("div", { class: "card-head" }, el("span", { class: "score", style: heat(r.s) }, fmt(r.s)));
   if (r.mutual === "True") head.append(el("span", { class: "badge" }, "mutual"));
-  const body = [head, el("div", { class: "pair" }, figure(r.path_a, r.size_a, 480), figure(r.path_b, r.size_b, 480))];
+  const body = [head, el("div", { class: "pair" }, figure(r.path_a, 480), figure(r.path_b, 480))];
   if (r.decision) {
     head.append(
       el("span", { class: "badge" }, "label: " + r.label.replaceAll("_", " ")),
@@ -492,6 +492,30 @@ function paintMark(node, r) {
 
 // POSTs JSON. A dropped connection or a non-OK status shows `failure` with the reason and returns null, so the
 // caller doesn't update its marks (a rejected fetch would otherwise end the handler with no message).
+// ---------- image sizes ----------
+// The server reads an image's pixel size from its header only when a page asks (/api/sizes), so a list of pairs or
+// groups is not held up by opening every image. The page keeps the sizes it has been told and fills each caption.
+const sizeOf = new Map();
+function sized(path) { return el("span", { "data-size": path }, sizeOf.get(path) ?? "…"); }
+function refreshSizes() {
+  document.querySelectorAll("[data-size]").forEach((n) => { n.textContent = sizeOf.get(n.dataset.size) ?? "…"; });
+}
+async function loadSizes(paths) {
+  const missing = [...new Set(paths)].filter((p) => !sizeOf.has(p));
+  for (let i = 0; i < missing.length; i += 200) {
+    const chunk = missing.slice(i, i + 200);
+    try {
+      const r = await fetch("/api/sizes?" + new URLSearchParams(chunk.map((p) => ["path", p])));
+      if (!r.ok) throw new Error(await r.text());
+      for (const [p, s] of Object.entries(await r.json())) sizeOf.set(p, s);
+    } catch (e) {
+      console.error("sizes", e);
+      for (const p of chunk) sizeOf.set(p, "?");
+    }
+  }
+  refreshSizes();
+}
+
 async function postJson(url, body, failure) {
   let res;
   try {
@@ -553,8 +577,10 @@ function setSentinel(more) {
 }
 
 function showMore() {
-  $("grid").append(...state.view.slice(state.shown, state.shown + PAGE).map(card));
+  const batch = state.view.slice(state.shown, state.shown + PAGE);
+  $("grid").append(...batch.map(card));
   state.shown += PAGE;
+  loadSizes(batch.flatMap((r) => [r.path_a, r.path_b]));
   setSentinel(state.shown < state.view.length ? showMore : null);
 }
 
@@ -563,19 +589,19 @@ function showMore() {
 function openModal(r) {
   const m = $("modal");
   state.open = state.view.indexOf(r);
-  const sides = [[r.path_a, r.size_a], [r.path_b, r.size_b]];
-  const imgs = sides.map(([path]) => el("img", { src: imgUrl(path), alt: path }));
+  const paths = [r.path_a, r.path_b];
+  const imgs = paths.map((path) => el("img", { src: imgUrl(path), alt: path }));
   const caption = el("figcaption");
   const showSide = (i) => {
     state.side = i;
     imgs.forEach((img, k) => img.classList.toggle("off", k !== i));
-    const [path, size] = sides[i];
-    caption.replaceChildren(el("span", { class: "side " + "ab"[i] }, "AB"[i]), `${path} · ${size}`);
+    caption.replaceChildren(el("span", { class: "side " + "ab"[i] }, "AB"[i]), `${paths[i]} · `, sized(paths[i]));
   };
   state.swapSide = () => showSide(1 - state.side);
   const stack = el("div", { class: "stack", onclick: (e) => { e.stopPropagation(); state.swapSide(); } }, ...imgs);
   m.replaceChildren(el("figure", { class: "flip" }, stack, caption));
   showSide(0);
+  loadSizes(paths);
 
   const bar = r.decision ? markButtons(r) : el("div", { class: "marks" });
   bar.dataset.key = pairKey(r);
@@ -683,8 +709,10 @@ function applyGroupFilters() {
 }
 
 function showMoreGroups() {
-  $("ggrid").append(...gstate.view.slice(gstate.shown, gstate.shown + PAGE).map(groupCard));
+  const batch = gstate.view.slice(gstate.shown, gstate.shown + PAGE);
+  $("ggrid").append(...batch.map(groupCard));
   gstate.shown += PAGE;
+  loadSizes(batch.flatMap((g) => g.members));
   setSentinel(gstate.shown < gstate.view.length ? showMoreGroups : null);
 }
 
@@ -706,7 +734,7 @@ function groupCard(g) {
       title: "Which picture this is: images in one set are the same picture. Click: next set (the ones in use, then a " +
         "new one); Shift+click: previous",
       onclick: (e) => { cycleSet(g, i, e.shiftKey ? -1 : 1); } }, setName(g.sets[i])),
-    el("figcaption", { title: path }, `${g.labels[i] || "–"} · ${g.sizes[i]}`)));
+    el("figcaption", { title: path }, `${g.labels[i] || "–"} · `, sized(path))));
   const node = el("div", { class: "card gcard" + (st.done ? (savedSets === 1 ? " mark-same" : " mark-different") : "") },
     head, el("div", { class: "gthumbs" + (nsets > 1 ? " split" : "") }, tiles),
     el("div", { class: "marks" },
@@ -797,8 +825,10 @@ function updateGroupModal() {
   const g = gstate.view[gstate.open], i = gstate.member;
   const mine = g.edges.filter((e) => e[0] === i || e[1] === i);
   const pos = mine.filter((e) => e[2] > 0).length;
+  loadSizes(g.members);
   gstate.caption.replaceChildren(el("span", { class: "side set", style: setStyle(g.sets[i]) }, setName(g.sets[i])),
-    `${i + 1} / ${g.members.length} · ${g.members[i]} · ${g.sizes[i]} · matched ${pos}, aligned-but-different ${mine.length - pos}`);
+    `${i + 1} / ${g.members.length} · ${g.members[i]} · `, sized(g.members[i]),
+    ` · matched ${pos}, aligned-but-different ${mine.length - pos}`);
   const nsets = new Set(g.sets).size;
   gstate.bar.replaceChildren(el("span", { class: "hint" },
     `Group #${g.n} (${gstate.open + 1} / ${gstate.view.length}) · ← → image · Space previous image · A–Z (or 1–9) set this image · ` +

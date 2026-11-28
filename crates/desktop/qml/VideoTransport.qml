@@ -66,7 +66,7 @@ Rectangle {
         Label {
             textFormat: Text.PlainText
             text: transport.time(transport.position)
-            color: "#cccccc"
+            color: Theme.bodyText
         }
         Slider {
             id: seek
@@ -86,7 +86,7 @@ Rectangle {
         Label {
             textFormat: Text.PlainText
             text: transport.time(transport.duration)
-            color: "#cccccc"
+            color: Theme.bodyText
         }
         ToolButton {
             // Muted, or silent at zero volume: the mute flag decides the icon, so a mute at zero volume shows.

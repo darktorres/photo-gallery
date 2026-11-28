@@ -14,7 +14,7 @@ use crate::bridges::shell_state::ShellRust;
 use crate::bridges::shell_bridge::qobject;
 
 use core::pin::Pin;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
@@ -22,8 +22,9 @@ use pg_client::controller::listing::Event as ListingEvent;
 use pg_client::controller::panels;
 use pg_client::controller::size;
 use pg_client::controller::{Command, CurrentAct, Event};
+use pg_client::revision::{Revisions, Ticket};
 use pg_client::sort::choice_index;
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, FileStamp};
 use pg_model::notice::{Notice, Op, ViewOp};
 use pg_model::rating::Rating;
 use pg_model::rules::Path as RulePath;
@@ -33,7 +34,6 @@ use pg_model::view::SavedView;
 
 use crate::command_line::{hooks, path};
 use crate::rows::{file_id_of, qt_int};
-use crate::settings::save_prefs;
 use crate::test_hooks::{self, Hook};
 use crate::{app, controller, deadline, folders, gallery, keymap, library, worker};
 
@@ -66,10 +66,14 @@ impl Default for ShellRust {
 }
 
 thread_local! {
-    /// How many listing changes the window has dispatched (`Shell::dispatch`, on the Qt thread). A Reveal is asked for
-    /// with the count as it is; when its folder is delivered, a count that has moved on means the user chose a listing
-    /// since (a folder, a view, the failed imports), which replaces the Reveal, so it is dropped.
-    static LISTING_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// The listing's revisions, on the Qt thread. A listing change (`Shell::dispatch`) supersedes what was asked for, and a
+    /// Reveal takes its ticket here as it is asked for. When its folder is delivered, a ticket that has been superseded
+    /// means the user chose a listing since (a folder, a view, the failed imports), which replaces the Reveal, so it is
+    /// dropped. A newer Reveal supersedes an older one the same way.
+    static LISTING: RefCell<Revisions> = RefCell::new(Revisions::default());
+    /// The saved views' revisions, on the Qt thread. A change to them (a save, a delete) is carried out on the worker, and
+    /// the names it leaves are applied when they arrive, unless a later change was asked for since (`apply_saved_views`).
+    static SAVED_VIEWS: RefCell<Revisions> = RefCell::new(Revisions::default());
     /// How many Reveals are asked for and not yet delivered: `revealing` is on while there is one (each has its folder
     /// read off the window's thread).
     static REVEALS_OPEN: Cell<u32> = const { Cell::new(0) };
@@ -97,38 +101,84 @@ fn save_session(views: &pg_app::Views, listing: &pg_model::view::Listing) -> pg_
     views.save_listing(listing)
 }
 
-/// The preferences a command saves, carried out: the one place a save is made, so a test runs the same code the window
-/// does. A save that fails is the preferences' to report, and the value holds for this run either way.
-fn prefs_effect(command: &Command, prefs: &pg_app::PrefStore) {
+/// What a command persists, as the write it comes to: the one place a save is made, so a test runs the same code the window
+/// does. The change the command asks for is made now (a preference's value holds for this run at once), and its write is
+/// returned as a job for the worker, which runs it in the order asked. `None` for a command that persists nothing. A
+/// session that can't be saved is said in `app`'s inbox. `SaveLastFile` is not here: its file's stamp is read on the point
+/// lane (`remember_shown`).
+pub(crate) fn persist<'a>(command: &Command, app: &'a pg_app::App) -> Option<Box<dyn FnOnce() + Send + 'a>> {
     match command {
+        Command::SaveSession(listing) => {
+            let listing = listing.clone();
+            Some(Box::new(move || save_and_say(app.inbox(), || save_session(app.views(), &listing))))
+        }
         // Dev mode the user turned on or off (a start's value is not saved).
-        Command::SaveDevMode(on) => save_prefs(prefs, |p| p.dev_mode = *on),
+        Command::SaveDevMode(on) => {
+            let on = *on;
+            Some(prefs_write(app, move |p| p.dev_mode = on))
+        }
         // The borders the user toggled (a start's `--borders` is not saved).
-        Command::SaveShowBorders(on) => save_prefs(prefs, |p| p.show_borders = *on),
-        // The file the window shows now (none: none is remembered), once the start is over. Read here, on the window's
-        // thread, so a save at shutdown (`flush`, after its drain of the queued selection) sees the same file the window
-        // does.
-        // The stamp of the file, not its row id: the stamp names the file in a later run. Nothing is remembered when the
-        // catalog can't say what the file is.
-        Command::SaveLastFile => {
-            let stamp = gallery::shown_file().and_then(|file| app::get().catalogs().stamp_of(file).ok().flatten());
-            save_prefs(prefs, |p| p.last_file = stamp);
+        Command::SaveShowBorders(on) => {
+            let on = *on;
+            Some(prefs_write(app, move |p| p.show_borders = on))
         }
         // The row height, settled after a pause.
-        Command::Size(size::Change::SaveRowHeight(row)) => save_prefs(prefs, |p| p.row_height = *row),
-        _ => {}
+        Command::Size(size::Change::SaveRowHeight(row)) => {
+            let row = *row;
+            Some(prefs_write(app, move |p| p.row_height = row))
+        }
+        _ => None,
     }
 }
 
-/// The outcome of the change `op` to the saved views: a failure is posted, and a success clears what its failure kept.
-fn views_outcome<T, E: std::fmt::Display>(op: ViewOp, result: Result<T, E>) -> Option<T> {
-    app::observe(Op::Views(op), result, |e| Notice::ViewsFailed { op, error: app::error_text(e) })
+/// A preference's change, made now, and its write as the job: a save that fails is the preferences' to report, and the
+/// value holds for this run either way.
+fn prefs_write<'a>(app: &'a pg_app::App, change: impl FnOnce(&mut pg_app::Prefs)) -> Box<dyn FnOnce() + Send + 'a> {
+    let save = app.prefs().change(change);
+    Box::new(move || {
+        let _ = save.write();
+    })
 }
 
-/// The names of the saved views, sorted (`saved_views`); None when they can't be listed (the failure is posted).
-fn view_names_read() -> Option<QStringList> {
+/// Remembers `stamp` as the file the next start restores (`None`: none). The change holds for this run at once, and the write
+/// is carried out on the worker, in the order asked.
+fn remember(stamp: Option<FileStamp>) {
+    let save = app::get().prefs().change(move |p| p.last_file = stamp);
+    worker::run(move || {
+        let _ = save.write();
+    });
+}
+
+/// Remembers the file the window shows (`SaveLastFile`). Its stamp names it in a later run, and is read on the point lane:
+/// a file the catalog no longer has is no file, so nothing is remembered for it. A read that fails is said, and what was
+/// remembered is kept, since a failed read is not the file's absence.
+fn remember_shown(shown: Option<FileId>) {
+    let Some(file) = shown else { return remember(None) };
+    app::get().point().stamp_of(file, |read| match read {
+        Ok(stamp) => remember(stamp),
+        Err(e) => app::post(Notice::SessionNotSaved { error: pg_model::notice::error_text(&e) }),
+    });
+}
+
+/// A session save's outcome in `inbox`: a failure is said, and a success clears what a failure kept (`observe_in`).
+fn save_and_say(inbox: &pg_app::Inbox, save: impl FnOnce() -> pg_app::Result<()>) {
+    app::observe_in(inbox, Op::Session, save(), |e| Notice::SessionNotSaved { error: pg_model::notice::error_text(e) });
+}
+
+/// The outcome of the change `op` to the saved views: a failure is posted, and a success clears what its failure kept.
+fn views_outcome<T, E: core::error::Error + 'static>(op: ViewOp, result: Result<T, E>) -> Option<T> {
+    app::observe(Op::Views(op), result, |e| Notice::ViewsFailed { op, error: pg_model::notice::error_text(e) })
+}
+
+/// The names of the saved views, sorted, as the app holds them; None when they can't be listed (the failure is posted).
+fn view_name_texts() -> Option<Vec<String>> {
     let views = views_outcome(ViewOp::List, app::get().views().all())?;
-    Some(views.iter().map(|v| QString::from(&v.name)).collect())
+    Some(views.into_iter().map(|v| v.name).collect())
+}
+
+/// The names of the saved views (`saved_views`), sorted; None when they can't be listed (the failure is posted).
+fn view_names_read() -> Option<QStringList> {
+    Some(view_name_texts()?.iter().map(QString::from).collect())
 }
 
 /// The names of the saved views (`saved_views`), none when they can't be listed.
@@ -137,15 +187,15 @@ fn view_names() -> QStringList {
 }
 
 impl qobject::Shell {
-    /// The folder tree's read was applied (`FolderModel.treeLoaded`, called first). The listed folder is kept as the tree
-    /// spells it, when the tree shows it under another spelling (the controller remembers that). The start is told the
-    /// tree is in, or that its read failed (`TreeFailed`), as the folder model's last read says.
-    pub(crate) fn tree_loaded(mut self: Pin<&mut Self>) {
+    /// The folder tree's read was applied (`FolderModel.loaded`, which the QML passes on first): `failed` is whether its read
+    /// failed with no tree shown. The listed folder is kept as the tree spells it, when the tree shows it under another
+    /// spelling (the controller remembers that). The start is told the tree is in, or that its read failed (`TreeFailed`).
+    pub(crate) fn tree_loaded(mut self: Pin<&mut Self>, failed: bool) {
         let listing = controller::listing();
         if let Some(spelled) = folders::spelling_of(&listing.folder, listing.recursive) {
             self.as_mut().dispatch(Event::FolderSpelled(spelled));
         }
-        let event = if folders::tree_read_failed() { Event::TreeFailed } else { Event::TreeLoaded };
+        let event = if failed { Event::TreeFailed } else { Event::TreeLoaded };
         self.dispatch(event);
     }
 
@@ -435,21 +485,38 @@ impl qobject::Shell {
             return;
         }
         let view = SavedView { name, listing: controller::listing() };
-        views_outcome(ViewOp::Save, app::get().views().save(&view));
-        self.refresh_saved_views();
+        self.change_views(ViewOp::Save, move |views| views.save(&view));
     }
 
     pub(crate) fn delete_view(self: Pin<&mut Self>, name: &QString) {
-        views_outcome(ViewOp::Delete, app::get().views().delete(&name.to_string()));
-        self.refresh_saved_views();
+        let name = name.to_string();
+        self.change_views(ViewOp::Delete, move |views| views.delete(&name));
     }
 
-    /// The Views menu's names are read again after a change. A read that fails keeps the names the menu had: the views
-    /// are still in the catalog, and the failure is what the inbox says.
-    fn refresh_saved_views(mut self: Pin<&mut Self>) {
-        if let Some(names) = view_names_read() {
-            self.as_mut().set_saved_views(names);
+    /// A change to the saved views is carried out on the worker, in the order asked: the catalog's write, and the views the
+    /// app holds with it. The menu's names are then given back to the Qt thread, and applied there unless a later change
+    /// was asked for since. A failure is posted, and the names the menu had are kept (the views are as they were).
+    fn change_views(
+        self: Pin<&mut Self>,
+        op: ViewOp,
+        change: impl FnOnce(&pg_app::Views) -> pg_app::Result<()> + Send + 'static,
+    ) {
+        let shell = self.qt_thread();
+        let ticket = SAVED_VIEWS.with(|views| views.borrow_mut().issue());
+        crate::worker::run(move || {
+            views_outcome(op, change(app::get().views()));
+            if let Some(names) = view_name_texts() {
+                crate::pump::deliver(&shell, move |shell| shell.apply_saved_views(ticket, names));
+            }
+        });
+    }
+
+    /// The names a change to the saved views left, applied to the Views menu, if no later change was asked for.
+    fn apply_saved_views(mut self: Pin<&mut Self>, ticket: Ticket, names: Vec<String>) {
+        if !SAVED_VIEWS.with(|views| views.borrow().is_latest(ticket)) {
+            return;
         }
+        self.as_mut().set_saved_views(names.iter().map(QString::from).collect());
     }
 
     /// Show the file `file_id` in its folder, nothing filtered (an inbox entry's Reveal). Its folder is read off the
@@ -464,21 +531,20 @@ impl qobject::Shell {
         REVEALS_OPEN.with(|open| open.set(open.get() + 1));
         self.as_mut().set_revealing(true);
         let shell = self.qt_thread();
-        let listing = LISTING_SEQ.with(Cell::get);
+        let ticket = LISTING.with(|listing| listing.borrow_mut().issue());
         app::session().reveal_folder(file, move |folder| {
-            // Fails only when the window is gone: nothing left to reveal in.
-            let _ = shell.queue(move |shell| shell.revealed(file, folder, listing));
+            crate::pump::deliver(&shell, move |shell| shell.revealed(file, folder, ticket));
         });
     }
 
     /// A Reveal's folder, delivered on the Qt thread: listed, or a message inline in the panel when the file is no longer in
     /// the library or its folder can't be read. A Reveal the user has replaced with a listing since it was asked for
-    /// (`listing`, see `LISTING_SEQ`) is dropped, but it is no longer waited for either way.
-    fn revealed(mut self: Pin<&mut Self>, file: FileId, folder: pg_app::Result<Option<RulePath>>, listing: u64) {
+    /// (`ticket`, see `LISTING`) is dropped, but it is no longer waited for either way.
+    fn revealed(mut self: Pin<&mut Self>, file: FileId, folder: pg_app::Result<Option<RulePath>>, ticket: Ticket) {
         REVEALS_OPEN.with(|open| open.set(open.get().saturating_sub(1)));
         let open = REVEALS_OPEN.with(Cell::get) > 0;
         self.as_mut().set_revealing(open);
-        if listing != LISTING_SEQ.with(Cell::get) {
+        if !LISTING.with(|listing| listing.borrow().is_latest(ticket)) {
             return;
         }
         match folder {
@@ -491,7 +557,7 @@ impl qobject::Shell {
             // The folder couldn't be read: the panel says so inline, as a failed listing does (the window doesn't move).
             Err(e) => {
                 pg_log::warn("inbox", &format!("a file to reveal couldn't be read: {e:#}"));
-                self.as_mut().reveal_failed(&Notice::ListingFailed { error: app::error_text(&e) });
+                self.as_mut().reveal_failed(&Notice::ListingFailed { error: pg_model::notice::error_text(&e) });
             }
         }
     }
@@ -508,9 +574,37 @@ impl qobject::Shell {
     pub(crate) fn reveal_folder(mut self: Pin<&mut Self>, row: i32) {
         let Some(folder) = crate::rows::row_of(row).and_then(crate::failed_files::shown_folder) else { return };
         self.as_mut().set_reveal_error(QString::default());
-        // A library folder that was refused (a drive that can't be walked) is the failed folder itself: its parent is not
-        // in the library, so there is nothing to show there. The window stays where it is, and says why.
-        if app::get().library().roots().is_ok_and(|roots| roots.iter().any(|root| root.path == folder)) {
+        // The library's folders are read on the point lane, to tell a library folder that was refused (a drive that can't
+        // be walked) from one inside a folder. A newer listing or Reveal supersedes this one (`LISTING`).
+        let ticket = LISTING.with(|listing| listing.borrow_mut().issue());
+        let shell = self.qt_thread();
+        app::get().point().roots(move |read| {
+            crate::pump::deliver(&shell, move |shell| shell.reveal_above(ticket, folder, read));
+        });
+    }
+
+    /// The library's folders have been read for a failed folder (`reveal_folder`). A library folder that was refused is the
+    /// failed folder itself: its parent is not in the library, so there is nothing to show there, and the window says why.
+    /// A read that failed reveals nothing either (the window says it could not read the library), since the folder's
+    /// place in the library is then unknown; the parent is shown only for a folder inside one.
+    fn reveal_above(
+        mut self: Pin<&mut Self>,
+        ticket: Ticket,
+        folder: RulePath,
+        read: pg_app::Result<Vec<pg_model::root::Root>>,
+    ) {
+        if !LISTING.with(|listing| listing.borrow().is_latest(ticket)) {
+            return;
+        }
+        let roots = match read {
+            Ok(roots) => roots,
+            Err(e) => {
+                pg_log::warn("inbox", &format!("the library's folders couldn't be read for a Reveal: {e:#}"));
+                self.as_mut().reveal_failed(&Notice::ListingFailed { error: pg_model::notice::error_text(&e) });
+                return;
+            }
+        };
+        if roots.iter().any(|root| root.path == folder) {
             self.as_mut().reveal_failed(&Notice::RevealRefusedRoot { folder });
             return;
         }
@@ -555,7 +649,7 @@ impl qobject::Shell {
     /// `OpenPanel` for the inbox takes it.
     fn dispatch_expanding(mut self: Pin<&mut Self>, event: Event, pass: Option<i32>) {
         if matches!(event, Event::Listing(_)) {
-            LISTING_SEQ.with(|seq| seq.set(seq.get() + 1));
+            LISTING.with(|listing| listing.borrow_mut().supersede());
         }
         let commands = controller::update(event);
         self.as_mut().mirror();
@@ -592,7 +686,12 @@ impl qobject::Shell {
 
     /// Carry out one of the controller's commands.
     fn execute(mut self: Pin<&mut Self>, command: Command, pass: Option<i32>) {
-        prefs_effect(&command, app::get().prefs());
+        // What the command persists is carried out on the worker, in the order asked. The file the window shows is read here,
+        // on the window's thread, so a save at shutdown (`flush`, after its drain of the queued selection) sees the same file.
+        let shown = if matches!(command, Command::SaveLastFile) { gallery::shown_file() } else { None };
+        if let Some(job) = persist(&command, app::get()) {
+            worker::run(job);
+        }
         match command {
             // The selection is the model's, set on the model's lane. Select then asks the grid to show the item;
             // RestoreSelection only sets it (the grid is placed on the list when it is shown, `listShown`).
@@ -620,11 +719,11 @@ impl qobject::Shell {
                     let item = model.index_of(file.get());
                     if model.is_item(item) {
                         model.as_mut().set_current_item(item);
-                        let _ = shell.queue(move |s| s.select_requested(item));
+                        crate::pump::deliver(&shell, move |s| s.select_requested(item));
                     } else if !model.listing_failed {
                         // A list that could not be read is the failure the user was told (`ListingFailed`), not a file
                         // gone from the library. A file gone is the Reveal's message, inline in the panel that asked.
-                        let _ = shell.queue(|s| s.reveal_failed(&Notice::FileNoLongerInLibrary));
+                        crate::pump::deliver(&shell, |s| s.reveal_failed(&Notice::FileNoLongerInLibrary));
                     }
                 });
             }
@@ -637,7 +736,7 @@ impl qobject::Shell {
                     let item = model.index_of(file.get());
                     if model.is_item(item) {
                         model.as_mut().set_current_item(item);
-                        let _ = shell.queue(move |s| s.select_requested(item));
+                        crate::pump::deliver(&shell, move |s| s.select_requested(item));
                     }
                 });
             }
@@ -659,7 +758,7 @@ impl qobject::Shell {
                     let item = model.neighbor_of_selection(dx, dy);
                     if model.is_item(item) {
                         model.as_mut().set_current_item(item);
-                        let _ = shell.queue(move |s| s.select_requested(item));
+                        crate::pump::deliver(&shell, move |s| s.select_requested(item));
                     }
                 });
             }
@@ -690,15 +789,9 @@ impl qobject::Shell {
                 gallery::post(move |model| model.set_border_marked(item, marked));
             }
             Command::RefreshTurned => gallery::post(|model| model.refresh_turned()),
-            Command::SaveSession(listing) => {
-                worker::run(move || {
-                    app::observe(Op::Session, save_session(app::get().views(), &listing), |e| {
-                        Notice::SessionNotSaved { error: app::error_text(e) }
-                    });
-                });
-            }
-            // Saved by `prefs_effect`, above, from the file the window shows now.
-            Command::SaveLastFile => {}
+            // Saved by `persist`, above (the session on the worker, and the file the window shows now).
+            Command::SaveSession(_) => {}
+            Command::SaveLastFile => remember_shown(shown),
             Command::Relayout { .. } => self.as_mut().later(|shell| shell.relayout_due()),
             Command::Panel(change) => self.as_mut().panel(change),
             Command::OpenPanel(kind) => {
@@ -715,7 +808,7 @@ impl qobject::Shell {
                 self.as_mut().later(move |shell| shell.panel_close_requested(kind));
             }
             Command::CloseViewer => self.as_mut().later(|shell| shell.viewer_close_requested()),
-            // Saved by `prefs_effect`, above.
+            // Saved by `persist`, above.
             Command::SaveDevMode(_) | Command::SaveShowBorders(_) => {}
             Command::Size(change) => self.as_mut().size(change),
             // A grid key's act on the grid's current item, carried out on the model's lane after the commands queued before
@@ -740,7 +833,7 @@ impl qobject::Shell {
                             model.set_border_marked(item, marked);
                         }
                         CurrentAct::ShowViewer => {
-                            let _ = shell.queue(move |s| s.viewer_requested(item));
+                            crate::pump::deliver(&shell, move |s| s.viewer_requested(item));
                         }
                     }
                 });
@@ -787,7 +880,7 @@ impl qobject::Shell {
                 gallery::post(move |model| model.set_thumb_height(height));
                 library::set_thumb_height(height);
             }
-            // Saved by `prefs_effect`, above.
+            // Saved by `persist`, above.
             size::Change::SaveRowHeight(_) => {}
         }
     }
@@ -795,7 +888,7 @@ impl qobject::Shell {
     /// Emit a signal after this call. Its handler in Main.qml calls back into the shell (the list, the layout, the
     /// selection), which it cannot do inside the call that emitted the signal; so the emission waits for the event loop.
     fn later(self: Pin<&mut Self>, emit: impl FnOnce(Pin<&mut Self>) + Send + 'static) {
-        let _ = self.qt_thread().queue(emit);
+        crate::pump::deliver(&self.qt_thread(), emit);
     }
 
     /// Set the shell's timer to the next pause (or cancel it when none is pending). The timer is a child of this object,
@@ -838,11 +931,13 @@ mod tests {
             })
             .unwrap();
         let before = std::fs::read(&prefs_path).unwrap();
-        // The commands as the shell carries them out: `prefs_effect` is what writes the preferences.
+        // The commands as the shell carries them out: `persist` is what writes the preferences (its jobs run inline here).
         let run = |c: &mut Controller, event: Event| -> Vec<Command> {
             let commands = c.update(0, event);
             for command in &commands {
-                prefs_effect(command, app.prefs());
+                if let Some(job) = persist(command, &app) {
+                    job();
+                }
             }
             commands
         };
@@ -895,12 +990,12 @@ mod tests {
         };
         let start = crate::controller::start_state(&app.prefs().get(), &options, app.views().listing().unwrap(), None);
         let mut c = Controller::new(start);
-        // The commands as the shell carries them out: the preferences by `prefs_effect`, the session as `execute` saves it.
+        // The commands as the shell carries them out: each persisting command's job (`persist`), run inline.
         let mut carried = Vec::new();
+        // The persisting commands run as the window runs them, their jobs inline here (on the worker there).
         let carry = |command: &Command| {
-            prefs_effect(command, app.prefs());
-            if let Command::SaveSession(listing) = command {
-                save_session(app.views(), listing).unwrap();
+            if let Some(job) = persist(command, &app) {
+                job();
             }
         };
         let start_events = [
@@ -926,7 +1021,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// A row height the user settles on is saved by `prefs_effect` (the controller's `SaveRowHeight`, after its pause), and
+    /// A row height the user settles on is saved by `persist` (the controller's `SaveRowHeight`, after its pause), and
     /// one that is only shown (a start's `--size`) is not: the controller never names it to save.
     #[test]
     fn a_settled_row_height_is_saved_and_a_start_size_is_not() {
@@ -939,7 +1034,9 @@ mod tests {
         c.update(0, Event::Size(size::Event::Scale(pg_model::size::Scale::new(1.0).expect("a scale"))));
         let mut saves = Vec::new();
         for command in c.update(1, Event::Timeout).into_iter().chain(c.update(2, Event::Flush)) {
-            prefs_effect(&command, app.prefs());
+            if let Some(job) = persist(&command, &app) {
+                job();
+            }
             saves.push(command);
         }
         assert_eq!(app.prefs().get().row_height, saved, "the start size is not saved: {saves:?}");
@@ -948,9 +1045,33 @@ mod tests {
             user.contains(&Command::Size(size::Change::RowHeight(RowHeight::new(300).expect("a row height in range"))))
         );
         for command in c.update(400, Event::Timeout) {
-            prefs_effect(&command, app.prefs());
+            if let Some(job) = persist(&command, &app) {
+                job();
+            }
         }
         assert_eq!(app.prefs().get().row_height, RowHeight::new(300).expect("a row height in range"));
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A session save that fails is said in the app's own inbox (`save_and_say`, which a session's job runs), as the window
+    /// says it: the notice is `SessionNotSaved`, and the inbox lists it.
+    #[test]
+    fn a_failed_session_save_posts_session_not_saved_into_the_apps_inbox() {
+        let home = pg_testkit::run_folder("scratch_desktop", "session-not-saved").unwrap();
+        let app = pg_app::App::open(pg_app::Config::in_home(&home)).unwrap();
+        save_and_say(app.inbox(), || Err(pg_app::Error::Original("the session can't be written".to_string())));
+        pg_testkit::wait_until(
+            std::time::Duration::from_secs(10),
+            || "the inbox to list the session's failure",
+            || {
+                app.inbox()
+                    .listing()
+                    .entries
+                    .iter()
+                    .any(|e| matches!(e.notice, pg_model::notice::Notice::SessionNotSaved { .. }))
+            },
+        );
         app.shutdown();
         let _ = std::fs::remove_dir_all(&home);
     }

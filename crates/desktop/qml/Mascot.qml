@@ -1,14 +1,18 @@
 // A mascot for the empty space under the folder tree, anchored to the bottom. A different one each time it is made
-// (each time the window opens): resources/mascots/01.png to 40.png, registered by build.rs. A left click shows the next
+// (each time the window opens): the files in resources/mascots, registered by build.rs. A left click shows the next
 // one, a right click the previous one, both wrapping around.
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import pg.gallery
 
 Image {
     id: mascot
-    // How many mascots there are: the files 01.png to 40.png in resources/mascots.
-    readonly property int count: 40
+    // The number of mascots: counted by build.rs, and the same number the `--mascot` range takes.
+    Mascots {
+        id: mascots
+    }
+    readonly property int count: mascots.count
     // The mascot shown: 1 to count.
     property int number: 1
     // The mascot to show from the start, instead of a random one (the screenshots pin one with --mascot=<n>). -1, or a

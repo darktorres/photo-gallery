@@ -1,20 +1,24 @@
 //! `png-decoders time [--secs S] FILE...`: median wall time per decode, one thread, every decoder.
-//! `png-decoders compare FILE...`: each decoder's output against the app's fork, sample by sample.
+//! `png-decoders compare FILE...`: each Rust decoder's output against the app's fork, sample by sample.
 //! `png-decoders allocs FILE...`: each decoder's heap traffic per decode in steady state: allocation calls, bytes
 //! requested, and the peak above where the decode started.
-//! `png-decoders dump DIR FILE...`: the app's output as DIR/NAME.raw, and DIR/NAME.txt with "width height channels
-//! bytes-per-sample", for the Pillow bench (pillow_bench.py) and the C harness to check their output against.
+//! `png-decoders dump DIR FILE...`: the app's output as DIR/NAME.raw and DIR/NAME.txt, and the IDAT stream as
+//! DIR/NAME.zlib with DIR/NAME.stream.txt (the scanline size, the interlace flag and the streaming parameters). The C
+//! harness reads that stream and its manifest, and both write their own outputs (`status=...` lines, see `dump_line`).
+//! `png-decoders compare-dumps DIR`: every decoder's dump in DIR (NAME.DECODER.txt and .raw, by the C harness or by
+//! pillow_bench.py) against the app's (NAME.txt and NAME.raw): the one comparator of the dumps.
 //! `png-decoders profile [--secs S] FILE...`: the fork alone, decoding each file for S seconds, for a profiler.
 //! `png-decoders inflate [--secs S] FILE...`: fdeflate alone on each file's IDAT stream, into its scanlines.
 //! `png-decoders inflate-stream [--secs S] FILE...`: the same inflate, streamed in pieces into a rolled window.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::{BTreeMap, BTreeSet};
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use png_decoders::{Dec, Decoders, Dims};
 
 /// Counts every heap call of the process while the `allocs` command runs. Counting is off otherwise, so the timed
@@ -78,13 +82,16 @@ fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         bail!(
-            "usage: png-decoders time [--secs S] FILE... | compare FILE... | allocs FILE... | dump DIR FILE... | profile [--secs S] FILE... | inflate [--secs S] FILE... | inflate-stream [--secs S] FILE..."
+            "usage: png-decoders time [--secs S] FILE... | compare FILE... | allocs FILE... | dump DIR FILE... | compare-dumps DIR | profile [--secs S] FILE... | inflate [--secs S] FILE... | inflate-stream [--secs S] FILE..."
         );
     }
     let cmd = args.remove(0);
     COUNTING.store(cmd == "allocs", Relaxed);
     if cmd == "dump" {
         return dump(&args);
+    }
+    if cmd == "compare-dumps" {
+        return compare_dumps(&args);
     }
     let mut secs = 1.0;
     if args.first().map(String::as_str) == Some("--secs") {
@@ -116,30 +123,125 @@ fn read_files(paths: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
         .collect()
 }
 
-/// Bytes per sample of a decoded image: 1 for 8-bit, 2 for 16-bit (the output has no other size).
-fn bytes_per_sample(dims: Dims, out: &[u8]) -> usize {
-    out.len() / (dims.width * dims.height * dims.channels).max(1)
+/// The dump line of a decode that gave an image: `status=ok` and its layout. The C harness and pillow_bench.py write the
+/// same keys for their own outputs, and `compare_dumps` reads them.
+fn dump_line(d: Dims) -> String {
+    format!(
+        "status=ok width={} height={} channels={} bytes_per_sample={}\n",
+        d.width, d.height, d.channels, d.bytes_per_sample
+    )
 }
 
 fn dump(args: &[String]) -> Result<()> {
     let (dir, paths) = args.split_first().context("usage: dump DIR FILE...")?;
+    let dir = Path::new(dir);
     let mut decoders = Decoders::new();
     let mut out = Vec::new();
     for (name, bytes) in read_files(paths)? {
         let d = decoders.decode(Dec::Fork, &bytes, &mut out)?;
-        let bps = bytes_per_sample(d, &out);
-        std::fs::write(Path::new(dir).join(format!("{name}.raw")), &out)?;
+        std::fs::write(dir.join(format!("{name}.raw")), &out)?;
+        std::fs::write(dir.join(format!("{name}.txt")), dump_line(d))?;
+        // The IDAT stream the C inflate commands read, and its manifest: the scanline size and the interlace flag (IHDR's
+        // byte 12, at file offset 28), and the streaming parameters, which are defined here once.
+        let interlace = bytes.get(28) != Some(&0);
+        let scanline = if interlace { 0 } else { stored_scanline_bytes(&bytes)? };
+        std::fs::write(dir.join(format!("{name}.zlib")), idat_stream(&bytes))?;
         std::fs::write(
-            Path::new(dir).join(format!("{name}.txt")),
-            format!("{} {} {} {}\n", d.width, d.height, d.channels, bps),
+            dir.join(format!("{name}.stream.txt")),
+            format!(
+                "scanline_bytes={scanline} interlace={} chunk={IN_CHUNK} window={WINDOW} history={HISTORY}\n",
+                u8::from(interlace)
+            ),
         )?;
-        println!("{name}: {}x{} {} channels, {} bits", d.width, d.height, d.channels, bps * 8);
+        println!("{name}: {}x{} {} channels, {} bits", d.width, d.height, d.channels, d.bytes_per_sample * 8);
     }
     Ok(())
 }
 
-fn label(dims: Dims, bps: usize) -> String {
-    format!("{:>5.2} MP  {} ch  {:>2}-bit", (dims.width * dims.height) as f64 / 1e6, dims.channels, bps * 8)
+fn label(dims: Dims) -> String {
+    format!("{:>5.2} MP  {} ch  {:>2}-bit", (dims.width * dims.height) as f64 / 1e6, dims.channels, dims.bytes_per_sample * 8)
+}
+
+/// One decoder's dump of a file, as its `.txt` line says.
+enum Dumped {
+    Image(Dims),
+    Unsupported(String),
+    Failed(String),
+}
+
+fn parse_dump(text: &str) -> Result<Dumped> {
+    let line = text.lines().next().unwrap_or_default();
+    if let Some(why) = line.strip_prefix("status=failed why=") {
+        return Ok(Dumped::Failed(why.to_owned()));
+    }
+    if let Some(why) = line.strip_prefix("status=unsupported why=") {
+        return Ok(Dumped::Unsupported(why.to_owned()));
+    }
+    let field = |key: &str| -> Result<usize> {
+        line.split(' ')
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+            .with_context(|| format!("no {key} in {line:?}"))?
+            .parse()
+            .with_context(|| format!("{key} in {line:?}"))
+    };
+    ensure!(line.starts_with("status=ok "), "unknown status in {line:?}");
+    Ok(Dumped::Image(Dims {
+        width: field("width")?,
+        height: field("height")?,
+        channels: field("channels")?,
+        bytes_per_sample: field("bytes_per_sample")?,
+    }))
+}
+
+/// `compare-dumps DIR`: every decoder's dump in DIR against the app's (NAME.txt and NAME.raw). A decoder's output is
+/// NAME.DECODER.txt with NAME.DECODER.raw, written by the C harness's `dump` or by pillow_bench.py. Names have no dots.
+fn compare_dumps(args: &[String]) -> Result<()> {
+    let dir = Path::new(args.first().context("usage: compare-dumps DIR")?);
+    let mut references: BTreeSet<String> = BTreeSet::new();
+    let mut outputs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+        let file = entry?.file_name().to_string_lossy().into_owned();
+        let Some(stem) = file.strip_suffix(".txt") else { continue };
+        match stem.split('.').collect::<Vec<_>>()[..] {
+            [name] => {
+                references.insert(name.to_owned());
+            }
+            [name, decoder] => {
+                outputs.entry(name.to_owned()).or_default().insert(decoder.to_owned());
+            }
+            _ => {}
+        }
+    }
+    println!("Against the app's png fork (NAME.raw): identical samples, or how many samples differ and the largest difference.");
+    for name in &references {
+        let app = parse_dump(&std::fs::read_to_string(dir.join(format!("{name}.txt")))?)?;
+        let Dumped::Image(want) = app else {
+            println!("{name}: no reference image (the app's decode did not give one)");
+            continue;
+        };
+        let reference = std::fs::read(dir.join(format!("{name}.raw")))?;
+        print!("{name}  {}", label(want));
+        for decoder in outputs.get(name).into_iter().flatten() {
+            let text = std::fs::read_to_string(dir.join(format!("{name}.{decoder}.txt")))?;
+            match parse_dump(&text)? {
+                Dumped::Unsupported(why) => print!("  {decoder}: not comparable ({why})"),
+                Dumped::Failed(why) => print!("  {decoder}: failed ({why})"),
+                Dumped::Image(got) => {
+                    let out = std::fs::read(dir.join(format!("{name}.{decoder}.raw")))?;
+                    if got != want || out.len() != reference.len() {
+                        print!("  {decoder}: {}x{} {} ch", got.width, got.height, got.channels);
+                    } else if out == reference {
+                        print!("  {decoder}: identical");
+                    } else {
+                        let (differ, largest) = sample_diff(&out, &reference, want.bytes_per_sample);
+                        print!("  {decoder}: {differ} of {} samples differ, largest {largest}", out.len() / want.bytes_per_sample);
+                    }
+                }
+            }
+        }
+        println!();
+    }
+    Ok(())
 }
 
 /// `profile --secs S FILE...`: the fork alone, decoding each file in turn for S seconds, for a profiler to sample. It
@@ -168,24 +270,17 @@ fn time(decoders: &mut Decoders, files: &[(String, Vec<u8>)], budget: Duration) 
     let mut out = Vec::new();
     for (name, bytes) in files {
         let dims = decoders.decode(Dec::Fork, bytes, &mut out)?;
-        print!("{name:width$}  {}", label(dims, bytes_per_sample(dims, &out)));
+        print!("{name:width$}  {}", label(dims));
         for dec in Dec::ALL {
             if decoders.decode(dec, bytes, &mut out).is_err() {
                 print!(" {:>15}", "failed");
                 continue;
             }
-            for _ in 0..2 {
+            let ms = median_ms(budget, || {
                 black_box(decoders.decode(dec, black_box(bytes), &mut out)?);
-            }
-            let mut samples = Vec::new();
-            let start = Instant::now();
-            while samples.len() < 5 || start.elapsed() < budget {
-                let t = Instant::now();
-                black_box(decoders.decode(dec, black_box(bytes), &mut out)?);
-                samples.push(t.elapsed().as_secs_f64() * 1e3);
-            }
-            samples.sort_by(f64::total_cmp);
-            print!(" {:>15.2}", samples[samples.len() / 2]);
+                Ok(())
+            })?;
+            print!(" {ms:>15.2}");
         }
         println!();
     }
@@ -213,9 +308,9 @@ fn compare(decoders: &mut Decoders, files: &[(String, Vec<u8>)]) -> Result<()> {
     let (mut out, mut reference) = (Vec::new(), Vec::new());
     for (name, bytes) in files {
         let dims = decoders.decode(Dec::Fork, bytes, &mut reference)?;
-        let bps = bytes_per_sample(dims, &reference);
-        print!("{name}  {}", label(dims, bps));
-        for dec in Dec::ALL.into_iter().skip(1) {
+        let bps = dims.bytes_per_sample;
+        print!("{name}  {}", label(dims));
+        for dec in Dec::ALL.into_iter().filter(|&d| d != Dec::Fork) {
             let other = match decoders.decode(dec, bytes, &mut out) {
                 Ok(other) => other,
                 Err(err) => {
@@ -338,7 +433,11 @@ fn median_ms(budget: Duration, mut f: impl FnMut() -> Result<()>) -> Result<f64>
 /// way) and a new one each decode (png 0.18's). The output is checked against the stored scanline size. Interlaced
 /// files are skipped, as in `inflate`.
 fn inflate_stream(files: &[(String, Vec<u8>)], budget: Duration) -> Result<()> {
-    println!("Inflate, streamed (fdeflate, input in 16 KiB pieces, output in a 96 KiB rolled window), median ms per decode.");
+    println!(
+        "Inflate, streamed (fdeflate, input in {} KiB pieces, output in a {} KiB rolled window), median ms per decode.",
+        IN_CHUNK >> 10,
+        WINDOW >> 10
+    );
     let width = files.iter().map(|f| f.0.len()).max().unwrap_or(0);
     println!("{:width$}  {:>22}  {:>22}", "", "reset, reused", "new per decode");
     let mut window = vec![0u8; WINDOW];

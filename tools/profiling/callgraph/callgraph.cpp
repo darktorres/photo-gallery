@@ -5,7 +5,8 @@
 //
 // -start zeroes every thread's counts when any thread enters SYMBOL; -stop writes the profile and ends the process
 // when any thread enters it (pg_stage_ready and the other stages in crates/trace/src/lib.rs). Without -stop the
-// profile is written at exit. Outputs: PREFIX.<pid>-<thread> per thread, and PREFIX.<pid>.threads listing them.
+// profile is written at exit. Outputs: PREFIX.<pid>-<thread>.raw per thread (symbolize.py names them, into the file
+// without .raw, and never changes them), and PREFIX.<pid>.threads listing them.
 //
 // The cost model:
 // - Every basic block adds its instruction count to the thread's counter. In an image Pin has debug info for (a PDB
@@ -355,7 +356,7 @@ Thread closed(const Thread* t) {
 void write_thread(const Thread& c, const std::string& cmd) {
     const Thread* t = &c;
     char path[512];
-    snprintf(path, sizeof path, "%s.%d-%02u", knob_out.Value().c_str(), PIN_GetPid(), unsigned(t->tid));
+    snprintf(path, sizeof path, "%s.%d-%02u.raw", knob_out.Value().c_str(), PIN_GetPid(), unsigned(t->tid));
     FILE* f = fopen(path, "w");
     if (!f) {
         fprintf(stderr, "callgraph: can't write %s\n", path);

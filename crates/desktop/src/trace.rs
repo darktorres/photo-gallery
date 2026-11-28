@@ -41,10 +41,7 @@ pub(crate) fn install() -> Option<String> {
     }
     // The perf log, when `PG_PERF_LOG` names a file: the background job's rounds and their passes are appended to it as
     // they end (the app writes the file; `pg-driver perf` reads it).
-    let perf = pg_platform::env::read(pg_platform::env::Var::PerfLog).and_then(|file| {
-        let meta = serde_json::json!({ "program": pg_perf::PROGRAM, "version": env!("CARGO_PKG_VERSION") });
-        let path = std::path::Path::new(&file);
-        pg_perf::open(path, meta).err().map(|e| format!("perf log: can't open {}: {e}; not recording", path.display()))
-    });
+    let perf = pg_perf::env_path()
+        .and_then(|path| pg_perf::open_run(&path, "gallery").err().map(|e| format!("{e}; not recording")));
     problem.or(perf)
 }

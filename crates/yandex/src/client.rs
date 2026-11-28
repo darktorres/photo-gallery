@@ -1,6 +1,6 @@
 //! The search: a paced client that keeps Yandex's cookies, uploads a photo and reads the two result lists.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use ureq::typestate::WithoutBody;
 
@@ -34,10 +34,11 @@ pub struct Client {
 
 impl Client {
     /// A client with a cookie jar of its own, which starts with the screen metrics cookie (`yp`) for Yandex's origin.
-    pub fn new() -> Result<Self, YandexError> {
+    /// `now` is the Unix time in seconds, which the cookie's expiry is counted from; the caller reads the clock.
+    pub fn new(now: i64) -> Result<Self, YandexError> {
         let agent = agent();
         let uri = ureq::http::Uri::from_static(ORIGIN);
-        let cookie = ureq::Cookie::parse(yp_cookie(), &uri).map_err(|e| YandexError::Transport(e.to_string()))?;
+        let cookie = ureq::Cookie::parse(yp_cookie(now), &uri).map_err(|e| YandexError::Transport(e.to_string()))?;
         agent.cookie_jar_lock().insert(cookie, &uri).map_err(|e| YandexError::Transport(e.to_string()))?;
         Ok(Self { agent, last_request: None })
     }
@@ -107,9 +108,8 @@ impl Client {
 }
 
 /// Screen metrics in the shape the browser's own script writes. Expires in a year.
-fn yp_cookie() -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    format!("yp={}.szm.1:1920x1080:1920x937", now + 31_536_000)
+fn yp_cookie(now: i64) -> String {
+    format!("yp={}.szm.1:1920x1080:1920x937", now.saturating_add(31_536_000))
 }
 
 /// `host/path` of a URL, without the scheme and the query, as the crawler's `netloc + path`.

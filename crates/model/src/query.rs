@@ -46,7 +46,7 @@ impl Shape {
 #[serde(rename_all = "lowercase")]
 #[derive(strum::EnumString, strum::IntoStaticStr, strum::EnumIter)]
 #[strum(serialize_all = "snake_case")]
-pub enum Status {
+pub enum ImportStatus {
     /// Analyzed, and the analysis is current.
     Imported,
     /// Not analyzed yet, or changed since (the background job will get to it).
@@ -55,14 +55,14 @@ pub enum Status {
     Failed,
 }
 
-impl Status {
+impl ImportStatus {
     /// The name in JSON.
     pub fn key(self) -> &'static str {
         self.into()
     }
 
     /// The status the name stands for, if it is one.
-    pub fn from_key(key: &str) -> Option<Status> {
+    pub fn from_key(key: &str) -> Option<ImportStatus> {
         key.parse().ok()
     }
 }
@@ -278,7 +278,7 @@ pub struct Query {
     pub duplicates: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     /// The import statuses the query shows.
-    pub status: Vec<Status>,
+    pub status: Vec<ImportStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     /// The border facets the query shows.
     pub borders: Vec<BorderFacet>,
@@ -321,7 +321,7 @@ pub enum Choice {
     /// A shape.
     Shape(Shape),
     /// An import status.
-    Status(Status),
+    Status(ImportStatus),
     /// A border facet.
     Border(BorderFacet),
 }
@@ -537,7 +537,7 @@ mod tests {
         q.toggle(Choice::Rating(stars(5)));
         q.toggle(Choice::Ext("jpg".into()));
         q.toggle(Choice::Shape(Shape::Square));
-        q.toggle(Choice::Status(Status::Failed));
+        q.toggle(Choice::Status(ImportStatus::Failed));
         q.toggle(Choice::Border(BorderFacet::Blur));
         assert_eq!(q.borders, vec![BorderFacet::Blur]);
         q.toggle(Choice::Border(BorderFacet::Blur));

@@ -16,6 +16,8 @@ pub mod qobject {
         type VideoSource = super::VideoSourceRust;
     }
 
+    impl cxx_qt::Threading for VideoSource {}
+
     unsafe extern "RustQt" {
         /// The player the video plays on (QML's `MediaPlayer`). Called once, when the source is made.
         ///

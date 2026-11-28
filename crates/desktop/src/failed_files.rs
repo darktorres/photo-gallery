@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use pg_app::{Failed, FailedItems};
+use pg_client::revision::Ticket;
 use pg_model::rules::Path as RulePath;
 
 use crate::bridges::failed_files_state::Shown;
@@ -122,8 +123,7 @@ impl qobject::FailedFiles {
     /// ledger's (asked again because its newest failure changed) stay until the new read is delivered.
     pub(crate) fn show(mut self: Pin<&mut Self>, code: i32) {
         let kind = ledgers::kind_of(code);
-        let asked = self.asked + 1;
-        self.as_mut().rust_mut().asked = asked;
+        let ticket = self.as_mut().rust_mut().revisions.issue();
         if kind != self.kind {
             self.as_mut().rust_mut().kind = kind;
             self.as_mut().put(Vec::new(), 0);
@@ -137,14 +137,13 @@ impl qobject::FailedFiles {
         let list = self.qt_thread();
         let seen_to = crate::notices::seen_at_open(kind);
         app::session().failed_files(kind, SHOWN, seen_to, move |read| {
-            // Fails only when the window is gone: nothing left to show it in.
-            let _ = list.queue(move |list| list.delivered(asked, read));
+            crate::pump::deliver(&list, move |list| list.delivered(ticket, read));
         });
     }
 
     /// A read `show` asked for, on the Qt thread: shown, unless a later `show` asked for another since.
-    fn delivered(mut self: Pin<&mut Self>, asked: u64, read: pg_app::Result<Failed>) {
-        if asked != self.asked {
+    fn delivered(mut self: Pin<&mut Self>, ticket: Ticket, read: pg_app::Result<Failed>) {
+        if !self.revisions.is_latest(ticket) {
             return;
         }
         self.as_mut().put_loading(false);
@@ -160,7 +159,7 @@ impl qobject::FailedFiles {
                 // The error alone: the rows of an earlier read are not shown beneath it, as if they were current.
                 // InboxPanel words it (`ui-inbox-unreadable`).
                 self.as_mut().put(Vec::new(), 0);
-                self.put_error(QString::from(&app::error_text(&e)));
+                self.put_error(QString::from(&pg_model::notice::error_text(&e)));
             }
         }
     }

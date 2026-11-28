@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use pg_model::name::Name;
 use pg_model::rules::{Path as RulePath, PathRules};
 
-use crate::native::{NativePath, SEP, Unit, verbatim};
+use crate::native::{NativePath, SEP, Unit, plain_of, verbatim};
 
 /// A name the system holds, from its units (`scan`'s listing): exact.
 pub fn name_from_native(units: &[Unit]) -> Name {
@@ -126,18 +126,13 @@ pub fn shown(path: &Path) -> String {
 }
 
 /// A path's canonical bytes without the verbatim prefix: `\\?\UNC\server\share` to `\\server\share`, `\\?\D:\` to
-/// `D:\`. Other bytes (every path off Windows) as they are.
+/// `D:\`. A volume's GUID path (`\\?\Volume{…}\`) has no plain form and keeps its prefix (`native::plain_of`). Other
+/// bytes (every path off Windows) as they are.
 fn without_verbatim(bytes: Vec<u8>) -> Vec<u8> {
     if !cfg!(windows) {
         return bytes;
     }
-    if let Some(unc) = bytes.strip_prefix(br"\\?\UNC\") {
-        [br"\\", unc].concat()
-    } else if let Some(rest) = bytes.strip_prefix(br"\\?\") {
-        rest.to_vec()
-    } else {
-        bytes
-    }
+    plain_of(&bytes).into_owned()
 }
 
 /// Why a path the user gave isn't one the catalog can hold ([`normalize_path`]). Its words are the client's; the
@@ -343,6 +338,18 @@ mod tests {
             assert_eq!(rules.join(&rule), plain.as_bytes(), "{given}");
             assert_eq!(shown(Path::new(given)), plain, "{given}");
         }
+    }
+
+    // A volume with no drive letter is named by its GUID path. `shown`, `normalize_path` and `real_path` all strip the
+    // prefix through `without_verbatim`, and the stripped form (`Volume{..}\x`) is a relative path: the GUID path keeps
+    // its prefix (`native::plain_of`).
+    #[cfg(windows)]
+    #[test]
+    fn a_volume_guid_path_keeps_its_prefix() {
+        let guid = r"\\?\Volume{4ea5b958-f73e-44e2-81cb-64a4c313cb29}\photos\a.jpg";
+        assert_eq!(without_verbatim(guid.as_bytes().to_vec()), guid.as_bytes());
+        let drive = r"\\?\D:\photos\a.jpg";
+        assert_eq!(without_verbatim(drive.as_bytes().to_vec()), br"D:\photos\a.jpg");
     }
 
     // A stored path reaches the file in a folder whose name ends in a dot through `disk_path`, by its rule path and

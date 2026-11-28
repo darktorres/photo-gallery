@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use crate::result_url::ResultUrl;
 use crate::types::{OtherSize, Similar, SimilarItem, SimilarPage, Upload, YandexError};
 
 /// The ids in an upload's answer (JSON), which the result requests need.
@@ -101,8 +102,9 @@ fn decode_entity(name: &str) -> Option<char> {
 }
 
 /// Every group in `cbirOtherSizes`, in the order of their names (`large_dups`, `medium_dups`, `small_dups`), and each
-/// group's items in the page's order. Items without a URL are skipped. Their sizes (`text`, `714×320`) are not read
-/// ([`OtherSize`] says why), so nothing is sorted by them.
+/// group's items in the page's order. Items without a web address (a URL that [`ResultUrl`] does not take) are skipped,
+/// as those without a URL are. Their sizes (`text`, `714×320`) are not read ([`OtherSize`] says why), so nothing is
+/// sorted by them.
 pub fn parse_other_sizes(html: &str) -> Result<Vec<OtherSize>, YandexError> {
     let raw = extract_data_state(html)
         .ok_or(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::ResultsPageNoState))?;
@@ -114,10 +116,10 @@ pub fn parse_other_sizes(html: &str) -> Result<Vec<OtherSize>, YandexError> {
     let mut out = Vec::new();
     for (group, list) in groups {
         for item in list.as_array().into_iter().flatten() {
-            let Some(url) = item["url"].as_str() else {
+            let Some(url) = item["url"].as_str().and_then(ResultUrl::parse) else {
                 continue;
             };
-            out.push(OtherSize { group: group.clone(), url: url.to_string() });
+            out.push(OtherSize { group: group.clone(), url });
         }
     }
     Ok(out)
@@ -140,9 +142,10 @@ pub fn parse_similar_page(body: &str) -> Result<SimilarPage, YandexError> {
     Ok(SimilarPage { items, has_next })
 }
 
+/// One similar item, or `None` when it has no position or no web address for its image.
 fn similar_item(entity: &Value) -> Option<SimilarItem> {
     let pos = u32::try_from(entity["pos"].as_u64()?).ok()?;
-    let image_url = query_param(entity["url"].as_str()?, "img_url")?;
+    let image_url = ResultUrl::parse(&query_param(entity["url"].as_str()?, "img_url")?)?;
     Some(SimilarItem { pos, image_url })
 }
 
@@ -194,7 +197,7 @@ mod tests {
                "large_dups":[{"text":"4860×6480","url":"https://i.example/b.webp"},{"text":"2560×1150"}]"#,
         );
         let sizes = parse_other_sizes(&html).unwrap();
-        let read: Vec<(&str, &str)> = sizes.iter().map(|s| (s.group.as_str(), s.url.as_str())).collect();
+        let read: Vec<(&str, &str)> = sizes.iter().map(|s| (s.group.as_str(), s.url.original())).collect();
         assert_eq!(
             read,
             [
@@ -228,8 +231,47 @@ mod tests {
         assert!(page.has_next);
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.items[0].pos, 0, "sorted by position");
-        assert_eq!(page.items[0].image_url, "https://b.example/two.png?q=1");
-        assert_eq!(page.items[1].image_url, "https://a.example/one.jpg");
+        assert_eq!(page.items[0].image_url.original(), "https://b.example/two.png?q=1");
+        assert_eq!(page.items[1].image_url.original(), "https://a.example/one.jpg");
+    }
+
+    /// The number of other sizes kept for one item whose URL is `url`.
+    fn kept_other_sizes(url: &str) -> usize {
+        let html = results_html(&format!(r#""small_dups":[{{"url":"{url}"}}]"#));
+        parse_other_sizes(&html).unwrap().len()
+    }
+
+    #[test]
+    fn an_other_size_with_another_scheme_is_left_out() {
+        assert_eq!(kept_other_sizes("ftp://i.example/a.jpg"), 0);
+        assert_eq!(kept_other_sizes("file:///etc/passwd"), 0);
+        assert_eq!(kept_other_sizes("https://i.example/a.jpg"), 1);
+    }
+
+    #[test]
+    fn an_other_size_with_a_user_name_is_left_out() {
+        assert_eq!(kept_other_sizes("https://user@i.example/a.jpg"), 0);
+        assert_eq!(kept_other_sizes("https://user:pw@i.example/a.jpg"), 0);
+    }
+
+    #[test]
+    fn an_other_size_without_a_host_is_left_out() {
+        assert_eq!(kept_other_sizes("http://"), 0);
+        assert_eq!(kept_other_sizes("https://:443/a.jpg"), 0);
+    }
+
+    #[test]
+    fn a_similar_item_without_a_web_address_is_left_out() {
+        let body = r#"{"blocks":[{},{"params":{"adapterData":{"serpList":{
+            "items":{"entities":{
+                "a":{"pos":0,"url":"/images/search?img_url=ftp%3A%2F%2Fa.example%2Fone.jpg"},
+                "b":{"pos":1,"url":"/images/search?img_url=https%3A%2F%2Fu%3Ap%40b.example%2Ftwo.jpg"},
+                "c":{"pos":2,"url":"/images/search?img_url=https%3A%2F%2Fc.example%2Fthree.jpg"}
+            }},
+            "navi":{}}}}}]}"#;
+        let page = parse_similar_page(body).unwrap();
+        let urls: Vec<&str> = page.items.iter().map(|i| i.image_url.original()).collect();
+        assert_eq!(urls, ["https://c.example/three.jpg"]);
     }
 
     #[test]
@@ -260,7 +302,10 @@ mod tests {
 
     #[test]
     fn a_later_page_that_fails_stops_the_list_with_its_reason() {
-        let item = |pos: u32| SimilarItem { pos, image_url: format!("u{pos}") };
+        let item = |pos: u32| SimilarItem {
+            pos,
+            image_url: ResultUrl::parse(&format!("https://u{pos}.example/x.jpg")).unwrap(),
+        };
         let page = |n: u32, has_next: bool| -> Result<SimilarPage, YandexError> {
             Ok(SimilarPage { items: vec![item(n)], has_next })
         };

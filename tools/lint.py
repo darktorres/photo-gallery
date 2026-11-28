@@ -13,7 +13,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from pgtools import lint_tool, load_env_file, run
+from pgtools import fail, lint_tool, load_env_file, run
 
 # Each step is a command; `ruff` and `markdownlint` are resolved to the tool they name (see `resolved`).
 STEPS = [
@@ -27,7 +27,7 @@ STEPS = [
     ["cargo", "check", "-p", "pg-model", "-p", "pg-client", "--locked", "--target", "wasm32-unknown-unknown"],
     # The workspaces outside the root (fuzz and eval/*-decoders have their own lockfiles): their lock must not be stale.
     ["cargo", "metadata", "--locked", "--manifest-path", "fuzz/Cargo.toml", "--format-version", "1"],
-    # The fuzz targets ship as test code (the CI's fuzz-smoke job runs them), so they get the root's format and lint gates.
+    # The fuzz targets ship as test code (`just fuzz-smoke` runs them in the container): the root's format and lint gates.
     ["cargo", "fmt", "--manifest-path", "fuzz/Cargo.toml", "--check"],
     ["cargo", "clippy", "--manifest-path", "fuzz/Cargo.toml", "--all-targets", "--locked", "--", "-D", "warnings"],
     ["cargo", "metadata", "--locked", "--manifest-path", "eval/jpeg-decoders/Cargo.toml", "--format-version", "1"],
@@ -51,13 +51,13 @@ def resolved(cmd: list[str]) -> list[str]:
     if cmd[0] in ("npm", "uv"):
         exe = shutil.which(cmd[0])
         if exe is None:
-            sys.exit(f"{cmd[0]} is not on PATH: it is needed to check its lockfile")
+            fail(f"{cmd[0]} is not on PATH: it is needed to check its lockfile")
         return [exe, *cmd[1:]]
     if cmd[0] not in ("ruff", "markdownlint"):
         return cmd
     exe = lint_tool(cmd[0])
     if exe is None:
-        sys.exit(f"{cmd[0]} is not installed: run `just lint-tools-setup`")
+        fail(f"{cmd[0]} is not installed: run `just lint-tools-setup`")
     return [exe, *cmd[1:]]
 
 

@@ -1,77 +1,13 @@
-//! The read side: the pending query (the files a pass still has to thumbnail) and the cache file's read connections
-//! ([`ReaderPool`]), which serve lookups without waiting for the writer.
+//! The read side of the cache file: its read connections ([`ReaderPool`]), which serve lookups without waiting for the
+//! writer, and the checkpoint a pass's pending work starts from ([`checkpoint_since`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::error::Result;
-use pg_model::ids::FileId;
-use pg_model::path::WorkList;
-use pg_model::size::ThumbHeight;
-use pg_model::turns::Turns;
-use pg_platform::sqlite::attach_bytes;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::schema::{BUSY_TIMEOUT, CONNECTION_PRAGMAS};
-use crate::types::{Pending, Snapshot, Source, ThumbWork};
-
-/// `ThumbCache::pending` on the cache file `cache` (a free function: the bench calls it without a writer), over every
-/// volume of the catalog. See `pending_for`.
-pub fn pending_in(cache: &Path, catalog: &Path, height: ThumbHeight) -> Result<Pending> {
-    pending_for(cache, catalog, height, None)
-}
-
-/// [`pending_in`] over the given catalog volumes only: a lane reads and checks its own volumes' work, and the others' are
-/// another lane's to check.
-pub(crate) fn pending_on(cache: &Path, catalog: &Path, height: ThumbHeight, volumes: &[i64]) -> Result<Pending> {
-    pending_for(cache, catalog, height, Some(volumes))
-}
-
-/// One read transaction over both files: the catalog's change number, the volumes' checkpoints and the height's
-/// evictions are one moment's. The checkpoints give the change number every one of the volumes was checked up to (the
-/// least of them), when each has one. With that number no later than the catalog's (a catalog restored from a copy
-/// would be behind), only the files changed since are read, through `files_seq`; otherwise every file of the volumes.
-fn pending_for(cache: &Path, catalog: &Path, height: ThumbHeight, volumes: Option<&[i64]>) -> Result<Pending> {
-    // The whole entries table fits in the page cache (~40 bytes an entry); the sort stays in memory.
-    let conn = open_read(cache, "PRAGMA temp_store = MEMORY; PRAGMA cache_size = -131072;")?;
-    conn.execute("ATTACH DATABASE ?1 AS cat", [attach_bytes(catalog)?])?;
-    let tx = conn.unchecked_transaction()?;
-    let seq: i64 = tx.query_row("SELECT seq FROM cat.thumb_clock", [], |r| r.get(0))?;
-    let evictions: i64 = tx
-        .query_row("SELECT evictions FROM checked WHERE height = ?1", [height.get()], |r| r.get(0))
-        .optional()?
-        .unwrap_or(0);
-    let volumes = match volumes {
-        Some(volumes) => volumes.to_vec(),
-        None => catalog_volumes(&tx)?,
-    };
-    let since = checkpoint_since(&tx, i64::from(height.get()), &volumes)?.filter(|&c| c <= seq);
-    let values = match since {
-        Some(c) => vec![i64::from(height.get()), c],
-        None => vec![i64::from(height.get())],
-    };
-    // The items are not sized up front: counting them first would scan the view.
-    let mut work = WorkList::with_capacity(0);
-    {
-        let mut stmt = tx.prepare(&pending_sql(since.is_some(), &volumes))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
-        while let Some(r) = rows.next()? {
-            let name = r.get_ref(2)?.as_blob()?;
-            let path =
-                work.file(r.get(1)?, name, |arena| Ok::<_, rusqlite::Error>(arena.push(r.get_ref(7)?.as_blob()?)))?;
-            work.items.push(ThumbWork {
-                id: FileId::new(r.get(0)?),
-                path,
-                source: Source { mtime: r.get(3)?, turns: Turns::new(r.get(4)?) },
-                size: r.get(8)?,
-                poster_ms: r.get(5)?,
-                seq: r.get(6)?,
-            });
-        }
-    }
-    tx.commit()?;
-    Ok(Pending { work, snapshot: Snapshot { height, seq, evictions, since_checked: since.is_some(), volumes } })
-}
+use crate::schema::CONNECTION_PRAGMAS;
 
 /// The change number every one of `volumes` was checked up to at `height`: the least of their checkpoints, or `None`
 /// when one has none (the height is looked at whole), or there are no volumes.
@@ -88,34 +24,6 @@ pub(crate) fn checkpoint_since(tx: &Connection, height: i64, volumes: &[i64]) ->
         least = Some(least.map_or(seq, |l| l.min(seq)));
     }
     Ok(least)
-}
-
-/// The catalog's volumes (their serials), from its `thumb_volumes` view: a step per volume, not per file. A displaced row
-/// (no volume) is none.
-fn catalog_volumes(tx: &Connection) -> Result<Vec<i64>> {
-    let mut stmt = tx.prepare(pg_query::volumes_sql!("cat.thumb_volumes"))?;
-    Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
-}
-
-/// `pending_in`'s query over `volumes`, with the catalog attached as `cat`: ?1 the height, and with `since_checked` ?2
-/// the change number checked up to. Which files can have a thumbnail is the catalog's view's to say (`thumb_sources`):
-/// this only compares its rows with the cache's entries. A pass since a change number reads the few changed files by
-/// `files_seq`, and the volumes (the view's serials) are filtered as `+f.volume IN (…)` so the planner keeps that index:
-/// a plain `f.volume IN` makes it seek the volumes and scan every file of them by the `(volume, file_ref)` index, which
-/// is what the whole pass does.
-pub(crate) fn pending_sql(since_checked: bool, volumes: &[i64]) -> String {
-    let list: Vec<String> = volumes.iter().map(i64::to_string).collect();
-    let (changed, volume) = if since_checked { ("f.seq > ?2 AND ", "+f.volume") } else { ("", "f.volume") };
-    format!(
-        "SELECT f.id, f.folder_id, f.name, f.mtime, f.turns, f.poster_ms, f.seq, f.folder, f.size
-         FROM cat.thumb_sources f
-         LEFT JOIN entries t ON t.file_id = f.id AND t.height = ?1
-         WHERE {changed}{volume} IN ({}) AND (t.file_id IS NULL OR t.mtime != f.mtime OR t.rotation != f.turns)
-           AND NOT EXISTS (SELECT 1 FROM cat.thumb_failures x WHERE x.file_id = f.id AND x.pass = 'thumbs'
-                           AND x.retry = 0 AND x.mtime = f.mtime AND x.size = f.size AND x.rotation = f.turns)
-         ORDER BY {volume}, f.file_ref & 0xFFFFFFFFFFFF",
-        list.join(",")
-    )
 }
 
 /// The read connections of one cache file, shared by every reader of the cache (on any thread): the idle ones, and how many
@@ -231,7 +139,7 @@ const READ_ONLY: &str = "PRAGMA query_only = ON;";
 /// read connection is opened here, so the read-only setting has one definition.
 fn open_read(path: &Path, pragmas: &str) -> Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     conn.execute_batch(pragmas)?;
     conn.execute_batch(READ_ONLY)?;
     Ok(conn)
@@ -246,71 +154,24 @@ fn open_reader(path: &Path) -> Result<Connection> {
 mod checkpoint_tests {
     use super::*;
 
-    fn with_files() -> Connection {
+    /// A connection with the cache's checkpoints table, and nothing else.
+    fn checkpoints() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            // The catalog's shape: the files hold interned volume ids, and the view gives the serials of the volumes
-            // that have files (serial 9 has none now).
-            "CREATE TABLE checkpoints(height INTEGER, volume INTEGER, seq INTEGER, PRIMARY KEY (height, volume));
-             ATTACH DATABASE ':memory:' AS cat;
-             CREATE TABLE cat.volumes(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL UNIQUE);
-             CREATE TABLE cat.files(volume INTEGER, file_ref INTEGER);
-             CREATE INDEX cat.files_volume ON files(volume, file_ref);
-             CREATE VIEW cat.thumb_volumes AS
-                 SELECT v.serial AS volume FROM volumes v WHERE EXISTS (SELECT 1 FROM files f WHERE f.volume = v.id);
-             INSERT INTO cat.volumes VALUES (1, 1), (2, 3), (3, 7), (4, 9);
-             INSERT INTO cat.files VALUES (1, 1), (1, 2), (2, 1), (2, 2), (3, 9), (NULL, 4);",
+            "CREATE TABLE checkpoints(height INTEGER, volume INTEGER, seq INTEGER, PRIMARY KEY (height, volume));",
         )
         .unwrap();
         conn
     }
 
     #[test]
-    fn the_volumes_are_found_one_step_each_and_a_displaced_row_is_none() {
-        assert_eq!(catalog_volumes(&with_files()).unwrap(), vec![1, 3, 7]);
-    }
-
-    #[test]
     fn a_height_is_checked_up_to_the_least_of_its_volumes_checkpoints() {
-        let conn = with_files();
+        let conn = checkpoints();
         conn.execute_batch("INSERT INTO checkpoints VALUES (100, 1, 40), (100, 3, 25);").unwrap();
         assert_eq!(checkpoint_since(&conn, 100, &[1, 3]).unwrap(), Some(25), "the least");
         assert_eq!(checkpoint_since(&conn, 100, &[1]).unwrap(), Some(40), "one volume: its own");
         assert_eq!(checkpoint_since(&conn, 100, &[1, 7]).unwrap(), None, "a volume with none is looked at whole");
         assert_eq!(checkpoint_since(&conn, 100, &[]).unwrap(), None);
         assert_eq!(checkpoint_since(&conn, 200, &[1]).unwrap(), None, "another height has none");
-    }
-
-    /// The pass since a checkpoint, over a volume filter, still reads the change index: `+f.volume` keeps the planner on
-    /// `files_seq`, where a plain `f.volume IN` would switch it to the volume index and scan every file of the lane. A
-    /// real catalog, so the view is the one the pass reads.
-    #[test]
-    fn the_pass_since_a_checkpoint_with_a_volume_filter_reads_the_change_index() {
-        use pg_model::ids::FolderId;
-        let dir = pg_testkit::run_folder("scratch_thumbcache", "checkpoint-plan").unwrap();
-        let catalog = dir.join("catalog.sqlite");
-        let versions = pg_catalog::Versions::current();
-        let c = pg_catalog::Catalog::prepare(&catalog, versions, pg_model::rules::PathRules::Windows).unwrap();
-        pg_catalog::fixture::state::add_scan(&c, 1, "D:\\p").unwrap();
-        pg_catalog::fixture::state::add_folder(&c, 1, "D:\\p").unwrap();
-        let a = pg_catalog::fixture::File::new(FileId::new(1), FolderId::new(1), "a.jpg", 1, 5);
-        pg_catalog::fixture::insert(&c, &[a]).unwrap();
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute("ATTACH DATABASE ?1 AS cat", [attach_bytes(&catalog).unwrap()]).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE entries(file_id INTEGER, height INTEGER, mtime INTEGER, rotation INTEGER,
-                                  PRIMARY KEY (file_id, height));",
-        )
-        .unwrap();
-        let plan: Vec<String> = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", pending_sql(true, &[1])))
-            .unwrap()
-            .query_map(params![100, 0], |r| r.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        let plan = plan.join("\n");
-        assert!(plan.contains("USING INDEX files_seq"), "{plan}");
-        assert!(!plan.contains("sqlite_autoindex_files_1"), "the volume index is not the change index: {plan}");
     }
 }

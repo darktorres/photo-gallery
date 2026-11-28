@@ -12,24 +12,26 @@ one diagnostic per pair in verify_synth_<model>/<edit>_<i>.jpg.
 import argparse
 import random
 import time
+from dataclasses import asdict
 from functools import lru_cache, partial
 from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
+from checkpoint import Checkpoint, run_identity
 from common import DATA_ROOT, DEFAULT_MODEL, WORK_DIR, image_list, load_rgb
-from edits import TRANSFORMS, edit_seed
+from edits import SYNTH_COUNT, SYNTH_SEED, TRANSFORMS, edit_seed, synth_sample
 from verify import Features, PairRunner, Prepared, prepared
 from verify_common import Prefetcher, add_decision_args, params_from, score, work_image, write_outputs
-from verify_types import ROTATIONS, Checkpoint
+from verify_types import ROTATIONS, plain_row
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default=DEFAULT_MODEL, help="only selects the sample (its ok_<model>.npy mask)")
-    parser.add_argument("--count", type=int, default=300)
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--count", type=int, default=SYNTH_COUNT)
+    parser.add_argument("--seed", type=int, default=SYNTH_SEED)
     parser.add_argument("--edits", nargs="+", choices=list(TRANSFORMS), help="only these edits (default: all)")
     parser.add_argument("--prefix", default="verify_synth", help="output name (keeps runs of edit subsets apart)")
     add_decision_args(parser)
@@ -39,7 +41,7 @@ def main() -> None:
     files = image_list()
     ok = np.load(WORK_DIR / f"ok_{args.model}.npy")
     # Exactly synth.py's sample and per-image edit seeds.
-    sample = sorted(random.Random(args.seed).sample(list(np.flatnonzero(ok)), args.count))
+    sample = synth_sample(ok, args.count, args.seed)
     edits = args.edits or list(TRANSFORMS)
     seed_of = {name: args.seed + k for k, name in enumerate(TRANSFORMS)}  # an edit's seed doesn't depend on --edits
     print(f"{len(sample)} images x {len(edits)} edits = {len(sample) * len(edits)} pairs", flush=True)
@@ -49,7 +51,20 @@ def main() -> None:
     diag_dir.mkdir(exist_ok=True)
     total = len(sample) * len(edits)
     results: list = [None] * total
-    checkpoint = Checkpoint(args.prefix, args.model)
+    # The identity: the sampled originals (in order), the edits run, and every option that changes a result. A resume
+    # under other options stops, naming the checkpoint to delete.
+    identity = run_identity(
+        [files[i] for i in sample],
+        model=args.model,
+        count=args.count,
+        seed=args.seed,
+        edits=edits,
+        features=args.features,
+        disk_runtime=args.disk_runtime,
+        rotations=args.rotations,
+        params=asdict(params),
+    )
+    checkpoint = Checkpoint(WORK_DIR / f"{args.prefix}_{args.model}.partial.jsonl", identity)
     start, verified = time.time(), 0
 
     def done(row: dict, out: dict, diag) -> None:
@@ -59,7 +74,7 @@ def main() -> None:
         if diag is not None:
             cv2.imwrite(str(diag_dir / f"{row['id']}.jpg"), diag, [cv2.IMWRITE_JPEG_QUALITY, 85])
         results[row.pop("slot")] = row
-        checkpoint.add(row)
+        checkpoint.add(plain_row(row))
         verified += 1
         if verified % 260 == 0:
             print(f"  {verified}/{total}  {verified / (time.time() - start):.1f} pairs/s", flush=True)

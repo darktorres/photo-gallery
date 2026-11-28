@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use pg_catalog::Catalog;
-use pg_model::ids::{FileId, FileStamp};
 use pg_model::rules::Path as RulePath;
 
 use crate::error::{Error, Result};
@@ -35,29 +34,12 @@ impl Catalogs {
     }
 
     /// Run `f` with a catalog connection: an idle one, or one opened for it (and kept for the next borrower, up to a few).
-    /// The stamp of a file (its identity, size and mtime), for remembering the file across runs.
-    pub fn stamp_of(&self, file_id: FileId) -> Result<Option<FileStamp>> {
-        self.with_catalog(|c| c.stamp_of(file_id))
-    }
-
-    /// The file a remembered stamp names now, if it is still that file (see `Catalog::find_by_stamp`).
-    pub fn find_by_stamp(&self, stamp: FileStamp) -> Result<Option<FileId>> {
-        self.with_catalog(|c| c.find_by_stamp(stamp))
-    }
-
+    /// The window's reads do not come here: they go to the point lane (`Point`), which keeps its own connection.
     pub(crate) fn with_catalog<R>(&self, f: impl FnOnce(&Catalog) -> pg_catalog::Result<R>) -> Result<R> {
         self.pool.with(
             || Catalog::open(&self.path, pg_platform::native::PATH_RULES).map_err(Error::from),
             |c| f(c).map_err(Error::from),
         )
-    }
-
-    /// The path a file is opened by, for the programs that open it (std, FFmpeg, the animation and video players): its
-    /// `disk_path`, so a folder whose name ends in a dot or a space is the folder it names. Not for display (it has the
-    /// verbatim prefix on Windows). `UnknownFile` when the catalog has no such file.
-    pub fn file_path(&self, file_id: FileId) -> Result<PathBuf> {
-        let path = self.with_catalog(|c| c.file_path(file_id))?.ok_or(Error::UnknownFile(file_id))?;
-        Ok(path_of(&path))
     }
 
     /// Close the pooled connections, then the keeper, so the last connection to the file deletes its WAL. Returns the

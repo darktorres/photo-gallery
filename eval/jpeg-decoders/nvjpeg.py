@@ -23,7 +23,6 @@ Device memory and streams come from torch.
 import argparse
 import ctypes as C
 import io
-import os
 import sys
 from pathlib import Path
 
@@ -31,11 +30,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # eval/: common's 
 import env
 import numpy as np
 import torch
-import torchvision
+from nvjpeg_dll import NvjpegImage, load_nvjpeg, nvjpeg_version, ok
 from PIL import Image
 from timing import MAX_BATCH_BYTES, blocking_sync, max_batch, primary_ctx_flags, timed_s
 
 from common import analysis_denom
+from device import cuda_device
+from stdio import use_utf8_output
 
 BATCHES = (1, 8, 32, 64, 128)
 HYBRID, GPU_HYBRID = 1, 2  # nvjpegBackend_t
@@ -43,57 +44,7 @@ BACKENDS = {"HYBRID (CPU Huffman)": HYBRID, "GPU_HYBRID (GPU Huffman)": GPU_HYBR
 RGBI = 5  # nvjpegOutputFormat_t NVJPEG_OUTPUT_RGBI: interleaved RGB
 UPSAMPLING_WITH_INTERPOLATION = 1 << 5  # NVJPEG_FLAGS_*
 
-
-class NvjpegImage(C.Structure):  # nvjpegImage_t
-    _fields_ = [("channel", C.c_void_p * 4), ("pitch", C.c_size_t * 4)]
-
-
-def load_nvjpeg():
-    tv = Path(torchvision.__file__).parent
-    os.add_dll_directory(str(Path(torch.__file__).parent / "lib"))  # cudart64_13.dll
-    os.add_dll_directory(str(tv))
-    lib = C.CDLL(str(tv / "nvjpeg64_13.dll"))
-    v = C.c_void_p
-    sigs = {
-        "nvjpegCreateEx": [C.c_int, v, v, C.c_uint, C.POINTER(v)],
-        "nvjpegDestroy": [v],
-        "nvjpegJpegStateCreate": [v, C.POINTER(v)],
-        "nvjpegJpegStateDestroy": [v],
-        "nvjpegDecodeBatchedInitialize": [v, v, C.c_int, C.c_int, C.c_int],
-        "nvjpegDecodeBatched": [v, v, C.POINTER(v), C.POINTER(C.c_size_t), C.POINTER(NvjpegImage), v],
-        "nvjpegDecoderCreate": [v, C.c_int, C.POINTER(v)],
-        "nvjpegDecoderDestroy": [v],
-        "nvjpegDecoderStateCreate": [v, v, C.POINTER(v)],
-        "nvjpegDecoderJpegSupported": [v, v, v, C.POINTER(C.c_int)],
-        "nvjpegBufferPinnedCreate": [v, v, C.POINTER(v)],
-        "nvjpegBufferPinnedDestroy": [v],
-        "nvjpegBufferDeviceCreate": [v, v, C.POINTER(v)],
-        "nvjpegBufferDeviceDestroy": [v],
-        "nvjpegStateAttachPinnedBuffer": [v, v],
-        "nvjpegStateAttachDeviceBuffer": [v, v],
-        "nvjpegJpegStreamCreate": [v, C.POINTER(v)],
-        "nvjpegJpegStreamDestroy": [v],
-        "nvjpegJpegStreamParse": [v, v, C.c_size_t, C.c_int, C.c_int, v],
-        "nvjpegDecodeParamsCreate": [v, C.POINTER(v)],
-        "nvjpegDecodeParamsDestroy": [v],
-        "nvjpegDecodeParamsSetOutputFormat": [v, C.c_int],
-        "nvjpegDecodeJpegHost": [v, v, v, v, v],
-        "nvjpegDecodeJpegTransferToDevice": [v, v, v, v, v],
-        "nvjpegDecodeJpegDevice": [v, v, v, C.POINTER(NvjpegImage), v],
-        "nvjpegGetProperty": [C.c_int, C.POINTER(C.c_int)],
-    }
-    for name, args in sigs.items():
-        fn = getattr(lib, name)
-        fn.argtypes, fn.restype = args, C.c_int
-    return lib
-
-
 NV = load_nvjpeg()
-
-
-def ok(status, what):
-    if status != 0:
-        raise RuntimeError(f"{what}: returned an error (code {status})")
 
 
 # Waits on the GPU sleep instead of spin, so process CPU time counts work, not waiting (timing.blocking_sync). Before
@@ -105,15 +56,6 @@ def new(fn, *args):
     out = C.c_void_p()
     ok(getattr(NV, fn)(*args, C.byref(out)), fn)
     return out
-
-
-def nvjpeg_version():
-    parts = []
-    for prop in range(3):  # MAJOR_VERSION, MINOR_VERSION, PATCH_LEVEL
-        val = C.c_int()
-        ok(NV.nvjpegGetProperty(prop, C.byref(val)), "nvjpegGetProperty")
-        parts.append(str(val.value))
-    return ".".join(parts)
 
 
 def image_desc(t):
@@ -246,9 +188,10 @@ def main():
     args = ap.parse_args()
     hflags = UPSAMPLING_WITH_INTERPOLATION if args.interpolate else 0
     batches = [int(b) for b in args.batches.split(",")]
-    assert torch.cuda.is_available(), "no CUDA device"
+    use_utf8_output()
+    cuda_device()
     print(
-        f"{torch.cuda.get_device_name()}, nvJPEG {nvjpeg_version()} (torchvision's DLL),"
+        f"{torch.cuda.get_device_name()}, nvJPEG {nvjpeg_version(NV)} (torchvision's DLL),"
         f" chroma upsampling {'interpolated' if args.interpolate else 'default'}"
     )
     print(env.line())

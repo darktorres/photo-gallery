@@ -19,6 +19,7 @@
 //! player is given the file open (`file::player_handle`); and the shell's parse, so a folder dialog starts at the
 //! nearest folder whose names survive it ([`check_folder_names`], `picker::start_folder`).
 
+use std::borrow::Cow;
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -63,11 +64,8 @@ impl NativePath {
     /// code, so elsewhere it is dead.
     #[cfg(windows)]
     pub(crate) fn set_plain(&mut self, parts: &[&[Unit]]) {
-        self.0.clear();
-        for part in parts {
-            self.0.extend_from_slice(part);
-        }
-        plain_in_place(&mut self.0);
+        let joined: Vec<Unit> = parts.concat();
+        self.0 = plain_of(&joined).into_owned();
         self.0.push(0);
     }
 
@@ -181,21 +179,84 @@ fn set_units(out: &mut Vec<Unit>, parts: &[&[Unit]], _verbatim: bool) {
     }
 }
 
-/// The units of the verbatim prefix, and of a device path (`\\.\`), which is left as it is.
-#[cfg(windows)]
-pub(crate) const VERBATIM: &[Unit] = &[0x5C, 0x5C, 0x3F, 0x5C]; // \\?\
-/// What the verbatim form of a share puts after its leading `\\`: `\\server` becomes `\\?\UNC\server`.
-#[cfg(windows)]
-pub(crate) const UNC_AFTER: &[Unit] = &[
-    0x3F, // ?
-    0x5C, // \
-    0x55, // U
-    0x4E, // N
-    0x43, // C
-    0x5C, // \
-];
+/// The verbatim prefix, `\\?\`, in ASCII. The helpers below take it in either unit (a `u8` path's bytes, a `u16` path's
+/// UTF-16 units), so this module is the one place the prefix is written.
+const VERBATIM: &[u8] = br"\\?\";
+/// What a verbatim share has after the prefix: `\\?\UNC\server` is the verbatim form of `\\server`.
+const UNC: &[u8] = br"UNC\";
 #[cfg(windows)]
 const DEVICE: &[Unit] = &[0x5C, 0x5C, 0x2E, 0x5C]; // \\.\
+
+/// Whether `path` starts with the ASCII `prefix`, in its units.
+fn starts_with_ascii<U>(path: &[U], prefix: &[u8]) -> bool
+where
+    U: Copy + PartialEq + From<u8>,
+{
+    path.len() >= prefix.len() && path.iter().zip(prefix).all(|(&unit, &b)| unit == U::from(b))
+}
+
+/// `path` after the ASCII `prefix`, when it starts with it; `None` otherwise.
+fn strip_ascii<'a, U>(path: &'a [U], prefix: &[u8]) -> Option<&'a [U]>
+where
+    U: Copy + PartialEq + From<u8>,
+{
+    if starts_with_ascii(path, prefix) { path.get(prefix.len()..) } else { None }
+}
+
+/// The units of an ASCII string, in the unit type of the path it joins.
+fn ascii<U: From<u8>>(text: &[u8]) -> Vec<U> {
+    text.iter().map(|&b| U::from(b)).collect()
+}
+
+/// Whether `path` starts with a drive root, `X:\` (an ASCII letter, a colon, a separator).
+fn drive_root<U>(path: &[U]) -> bool
+where
+    U: Copy + PartialEq + From<u8>,
+    u8: TryFrom<U>,
+{
+    matches!(path, [letter, colon, sep, ..]
+        if *colon == U::from(b':')
+            && *sep == U::from(b'\\')
+            && u8::try_from(*letter).is_ok_and(|b| b.is_ascii_alphabetic()))
+}
+
+/// `path` without its verbatim prefix, where the plain form has one: `\\?\D:\…` is `D:\…`, and `\\?\UNC\server\…` is
+/// `\\server\…`. Any other path is as it is: a volume's GUID path (`\\?\Volume{…}\`) has no plain form, so it keeps its
+/// prefix. Generic over the unit, `u16` for the volume calls and the shell, `u8` for the catalog's paths.
+pub fn plain_of<U>(path: &[U]) -> Cow<'_, [U]>
+where
+    U: Copy + PartialEq + From<u8>,
+    u8: TryFrom<U>,
+{
+    let Some(rest) = strip_ascii(path, VERBATIM) else {
+        return Cow::Borrowed(path);
+    };
+    if drive_root(rest) {
+        return Cow::Borrowed(rest);
+    }
+    if let Some(share) = strip_ascii(rest, UNC) {
+        let mut plain: Vec<U> = ascii(br"\\");
+        plain.extend_from_slice(share);
+        return Cow::Owned(plain);
+    }
+    Cow::Borrowed(path)
+}
+
+/// `path` in the verbatim form of a drive path: `D:\…` becomes `\\?\D:\…`. Any other path is as it is. The inverse of
+/// [`plain_of`] for a drive.
+pub fn verbatim_drive<U>(path: &[U]) -> Vec<U>
+where
+    U: Copy + PartialEq + From<u8>,
+    u8: TryFrom<U>,
+{
+    if !drive_root(path) {
+        return path.to_vec();
+    }
+    let mut out: Vec<U> = ascii(VERBATIM);
+    out.extend_from_slice(path);
+    out
+}
+
 /// A `/`, which the verbatim form does not take as a separator.
 #[cfg(windows)]
 const SLASH: Unit = 0x2F;
@@ -223,7 +284,7 @@ enum Form {
 /// of which the plain form resolves, and the verbatim form would take literally) keep it plain.
 #[cfg(windows)]
 fn form_of(path: &[Unit]) -> Form {
-    if path.contains(&SLASH) || path.starts_with(VERBATIM) || path.starts_with(DEVICE) {
+    if path.contains(&SLASH) || starts_with_ascii(path, VERBATIM) || path.starts_with(DEVICE) {
         return Form::Plain;
     }
     let (form, rest) = if let Some(rest) = path.strip_prefix(&[SEP, SEP][..]) {
@@ -253,35 +314,15 @@ fn form_of(path: &[Unit]) -> Form {
 fn to_verbatim(path: &mut Vec<Unit>) {
     match form_of(path) {
         Form::Plain => {}
-        Form::Drive => {
-            path.extend_from_slice(VERBATIM);
-            path.rotate_right(VERBATIM.len());
-        }
+        Form::Drive => *path = verbatim_drive(path.as_slice()),
+        // `\\server\share` is `\\?\UNC\server\share`: the verbatim prefix and `UNC\`, then the path after its `\\`.
         Form::Unc => {
-            path.extend_from_slice(UNC_AFTER);
-            if let Some(after) = path.get_mut(2..) {
-                after.rotate_right(UNC_AFTER.len());
-            }
+            let mut out: Vec<Unit> = ascii(VERBATIM);
+            out.extend(ascii::<Unit>(UNC));
+            // The unit after the leading `\\` on: `form_of` takes a share only when a name follows it.
+            out.extend_from_slice(path.get(2..).unwrap_or_default());
+            *path = out;
         }
-    }
-}
-
-/// `path` (its units, no NUL) without its verbatim prefix, where the plain form has one: `\\?\D:\…` becomes `D:\…`, and
-/// `\\?\UNC\server\…` becomes `\\server\…`. Any other verbatim path (a volume's GUID path, a device) is as it is.
-#[cfg(windows)]
-fn plain_in_place(path: &mut Vec<Unit>) {
-    let plain: Option<Vec<Unit>> = match path.strip_prefix(VERBATIM) {
-        Some(rest) if matches!(rest, [letter, COLON, SEP, ..] if u8::try_from(*letter).is_ok_and(|b| b.is_ascii_alphabetic())) => {
-            Some(rest.to_vec())
-        }
-        Some(_) => path
-            .get(2..)
-            .and_then(|after| after.strip_prefix(UNC_AFTER))
-            .map(|share| [SEP, SEP].into_iter().chain(share.iter().copied()).collect()),
-        None => None,
-    };
-    if let Some(plain) = plain {
-        *path = plain;
     }
 }
 
@@ -416,5 +457,31 @@ mod tests {
         path.set(&[&b"/a/"[..], &[0xFF, b'b'][..]]);
         assert_eq!(path.units(), b"/a/\xFFb");
         assert_eq!(verbatim(Path::new("/a/b.")), Path::new("/a/b."));
+    }
+
+    /// The plain form and the drive's verbatim form, in bytes and in UTF-16 units: the one rule for both widths. A
+    /// volume's GUID path keeps its prefix, since it has no plain form.
+    #[test]
+    fn the_verbatim_rule_is_the_same_in_bytes_and_units() {
+        let bytes = |s: &str| s.as_bytes().to_vec();
+        let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        for (given, plain) in [
+            (r"\\?\D:\a", r"D:\a"),
+            (r"\\?\UNC\nas\photos", r"\\nas\photos"),
+            (
+                r"\\?\Volume{4ea5b958-f73e-44e2-81cb-64a4c313cb29}\a",
+                r"\\?\Volume{4ea5b958-f73e-44e2-81cb-64a4c313cb29}\a",
+            ),
+            (r"D:\a", r"D:\a"),
+            (r"\\nas\photos", r"\\nas\photos"),
+        ] {
+            assert_eq!(plain_of(&bytes(given)).into_owned(), bytes(plain), "{given}");
+            assert_eq!(plain_of(&units(given)).into_owned(), units(plain), "{given}");
+        }
+        assert_eq!(verbatim_drive(&bytes(r"D:\a")), bytes(r"\\?\D:\a"));
+        assert_eq!(verbatim_drive(&units(r"D:\a")), units(r"\\?\D:\a"));
+        // Not a drive root: as it is.
+        assert_eq!(verbatim_drive(&bytes(r"a\b")), bytes(r"a\b"));
+        assert_eq!(verbatim_drive(&bytes(r"D:a")), bytes(r"D:a"));
     }
 }

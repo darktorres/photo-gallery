@@ -279,4 +279,19 @@ mod tests {
         assert!(!Error::from(failure(rusqlite::ErrorCode::DatabaseLocked)).is_busy());
         assert!(!Error::Interrupted.is_busy());
     }
+
+    /// A step's error reaches a notice with the error under it: `{:#}` on a thiserror type drops that cause, so the notice
+    /// text is the chain (`pg_model::notice::error_text`).
+    #[test]
+    fn a_step_error_keeps_its_cause_in_a_notice() {
+        let cause = Error::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error { code: rusqlite::ErrorCode::DatabaseBusy, extended_code: 0 },
+            Some("locked".into()),
+        ));
+        let words = cause.to_string();
+        let step = Error::step("the inbox", cause);
+        let text = pg_model::notice::error_text(&step);
+        assert!(text.starts_with("the inbox: "), "{text}");
+        assert!(text.contains(&words), "the cause's words are in the notice: {text}");
+    }
 }

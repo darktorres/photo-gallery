@@ -2,20 +2,21 @@
 
 use std::path::PathBuf;
 
-use crate::unopened::Unopened;
+use pg_platform::file::ReadFailed;
 
-/// What a video couldn't be read, probed or shown for. A file that can't be opened is [`Error::Open`], which the render
-/// tells apart from a video that doesn't decode (the file may be readable later).
+/// What a video couldn't be read, probed or shown for. A file that can't be read is [`Error::Unreadable`], which the
+/// render and the import tell apart from a video that doesn't decode (the file may be readable later).
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The file couldn't be opened, or its size read: an I/O failure (an offline drive, a file in use, a file gone).
-    #[error("opening {}", path.display())]
-    Open {
-        /// The file that couldn't be opened.
+    /// The file couldn't be read: its open, its size, or a read or seek of it that failed (an offline drive, a file in
+    /// use, a file gone). FFmpeg's own report of such a failure is not kept: the read's error is.
+    #[error("reading {}", path.display())]
+    Unreadable {
+        /// The file that couldn't be read.
         path: PathBuf,
-        /// Why it couldn't be opened.
+        /// The I/O error of the read.
         #[source]
-        source: Unopened,
+        source: ReadFailed,
     },
     /// FFmpeg couldn't be loaded: the library is missing, or its message says what it looked for.
     #[error("{0}")]
@@ -32,6 +33,11 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Whether the file couldn't be read this time (not that its bytes don't decode): the file may be read again later.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Error::Unreadable { .. })
+    }
+
     /// A stream that can't be used, as `message`.
     pub(crate) fn stream(message: impl Into<String>) -> Error {
         Error::Stream(message.into())

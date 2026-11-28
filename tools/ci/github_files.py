@@ -17,7 +17,7 @@ from pathlib import Path
 # The Justfile's pins for CI come from pgtools (the Justfile's text, before `just` is installed).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pgtools import LINUX_QT_KIT, WINDOWS_QT_KIT
+from pgtools import LINUX_QT_KIT, WINDOWS_QT_KIT, fail
 
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -25,9 +25,9 @@ NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 def env_line(name: str, value: str) -> str:
     """The GITHUB_ENV line for NAME=VALUE. A value with a line break would write a second variable, so it is refused."""
     if not NAME.fullmatch(name):
-        sys.exit(f"not an environment variable name: {name!r}")
+        fail(f"not an environment variable name: {name!r}")
     if "\n" in value or "\r" in value:
-        sys.exit(f"the value of {name} has a line break")
+        fail(f"the value of {name} has a line break")
     return f"{name}={value}\n"
 
 
@@ -40,7 +40,7 @@ def path_line(directory: str, workspace: Path) -> str:
 def append(variable: str, text: str) -> None:
     target = os.environ.get(variable)
     if not target:
-        sys.exit(f"{variable} is not set: this runs in a GitHub Actions step")
+        fail(f"{variable} is not set: this runs in a GitHub Actions step")
     with Path(target).open("a", encoding="utf-8", newline="\n") as file:
         file.write(text)
 
@@ -59,7 +59,7 @@ def pin_values() -> list[tuple[str, str]]:
     else:
         temp = os.environ.get("RUNNER_TEMP")
         if not temp:
-            sys.exit("RUNNER_TEMP is not set: the pins for Linux are written in a GitHub Actions step")
+            fail("RUNNER_TEMP is not set: the pins for Linux are written in a GitHub Actions step")
         root, kit, arch = temp + "/", LINUX_QT_KIT, "linux_gcc_64"
         sep = "/"
     qt_dir = f"{root}Qt{sep}{qt}{sep}{kit}"
@@ -70,6 +70,9 @@ def pin_values() -> list[tuple[str, str]]:
         ("PG_QT_DIR", qt_dir),
         ("AQTINSTALL_COMMIT", just_value("aqtinstall_commit")),
         ("EXIFTOOL_VERSION", just_value("exiftool_version")),
+        # clang-cl 22 for the Windows job's parajpeg build (the install step checks the installer against LLVM_SHA256).
+        ("LLVM_VERSION", just_value("llvm_version")),
+        ("LLVM_SHA256", just_value("llvm_sha256")),
         # The ExifTool archive for this platform (tools/install_exiftool.py takes either).
         ("EXIFTOOL_URL", just_value("exiftool_windows_url" if sys.platform == "win32" else "exiftool_source_url")),
         ("EXIFTOOL_SHA256", just_value("exiftool_windows_sha256" if sys.platform == "win32" else "exiftool_source_sha256")),

@@ -692,7 +692,7 @@ impl Images {
         let known = lock(&self.table).slots.get(&id).map(|slot| slot.url.clone());
         match known {
             Some(url) => self.request(id, url),
-            None => Err(SourceError::Yandex(YandexError::Unexpected(UnexpectedReason::NoResult))),
+            None => Err(SourceError::NoSearch),
         }
     }
 
@@ -888,7 +888,7 @@ mod tests {
     fn a_result_asked_for_before_it_is_queued_is_fetched_by_its_url() {
         let fetch = counting(vec![]);
         let images = images(fetch.clone(), accept);
-        assert_eq!(images.get_known(9).unwrap_err().to_string(), "unexpected Yandex response: NoResult");
+        assert_eq!(images.get_known(9).unwrap_err().to_string(), "the search is no longer shown");
         assert_eq!(images.get(9, "https://a.example/9.jpg").unwrap().file.bytes, b"picture");
         assert_eq!(images.get_known(9).unwrap().file.bytes, b"picture");
         assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);

@@ -72,28 +72,41 @@ pub fn odd_name(text: &str) -> std::ffi::OsString {
 }
 
 /// Whether the external program `tool` runs here: `exe` starts and `version_arg` (its version flag, such as `-ver` or
-/// `-version`) exits with success. A test that needs the tool returns when this is false, after the call has said so: it
-/// prints that it skipped and passes, or, with `PG_REQUIRE_TOOLS` set to a true value (CI sets it), fails, so a missing
-/// tool can't pass silently.
-#[expect(clippy::print_stderr, reason = "a skipped test says so on stderr, where the test runner prints it")]
+/// `-version`) exits with success. A test that needs the tool returns when this is false, after the call has said so (see
+/// [`require`]): the tool missing is a skip, or, with `PG_REQUIRE_TOOLS` set to a true value (CI sets it), a failure.
 pub fn require_tool(tool: &str, exe: impl AsRef<OsStr>, version_arg: &str) -> bool {
-    if std::process::Command::new(exe).arg(version_arg).output().is_ok_and(|out| out.status.success()) {
+    let have = std::process::Command::new(exe).arg(version_arg).output().is_ok_and(|out| out.status.success());
+    require(have, tool)
+}
+
+/// Whether a capability a test needs is there (`have`). When it is not, the test says so and returns: the skip is
+/// written to the process's stderr, where the run shows it (libtest captures `eprintln!` for a passing test, so it would
+/// be hidden), and with `PG_REQUIRE_TOOLS` set to a true value (CI sets it) the test fails, so a missing capability can't
+/// pass silently in CI. `what` names the capability; the test returns `have`.
+pub fn require(have: bool, what: &str) -> bool {
+    if have {
         return true;
     }
     let required = crate::env::flag(crate::env::Var::RequireTools);
     if let crate::env::Parsed::Invalid(text) = &required {
-        eprintln!("PG_REQUIRE_TOOLS: {text} is not on or off, so the tests skip instead of failing");
+        say(&format!("PG_REQUIRE_TOOLS: {text} is not on or off, so the tests skip instead of failing"));
     }
-    assert!(required != crate::env::Parsed::On, "{tool} not found, and PG_REQUIRE_TOOLS is set");
-    skip(&format!("{tool} not found"));
+    assert!(required != crate::env::Parsed::On, "{what} (not available here), and PG_REQUIRE_TOOLS is set");
+    skip(&format!("{what} (not available here)"));
     false
 }
 
 /// A test that can't check what it is for in this environment (the reason says what) returns after this call: it
-/// passes, with the reason on stderr where the test runner prints it.
-#[expect(clippy::print_stderr, reason = "a skipped test says so on stderr, where the test runner prints it")]
+/// passes, with the reason written to the process's stderr (see [`require`]).
 pub fn skip(reason: &str) {
-    eprintln!("skipped: {reason}");
+    say(&format!("skipped: {reason}"));
+}
+
+/// One line to the process's stderr. Written to the stream itself: `eprintln!` goes through the test harness's capture,
+/// which hides the line from a test that passes.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// `path` spelled with the 8.3 short names its parts have on their volume (`GetShortPathNameW`): a spelling a path typed by

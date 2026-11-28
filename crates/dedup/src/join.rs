@@ -419,6 +419,11 @@ pub struct Joiner<'a> {
     /// The tests' check that every task runs on a thread that ran `start` ([`CHECK_START`] on the building thread).
     #[cfg(test)]
     checks_start: bool,
+    /// The tests' counts of the tasks begun, by kind: each task calls [`Joiner::fault`] as it begins.
+    #[cfg(test)]
+    sort_tasks: AtomicUsize,
+    #[cfg(test)]
+    scan_tasks: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -496,6 +501,10 @@ impl<'a> Joiner<'a> {
             fault: None,
             #[cfg(test)]
             checks_start,
+            #[cfg(test)]
+            sort_tasks: AtomicUsize::new(0),
+            #[cfg(test)]
+            scan_tasks: AtomicUsize::new(0),
         })
     }
 
@@ -644,15 +653,29 @@ impl<'a> Joiner<'a> {
     }
 
     /// The tests' injected panic: at the task of `kind` they name, counted over the join. Every task begins here, so
-    /// it also checks that its thread ran `start` (`checks_start`).
+    /// it also checks that its thread ran `start` (`checks_start`), and counts itself ([`Joiner::tasks_begun`]).
     #[cfg(test)]
     fn fault(&self, kind: Kind) {
         assert!(!self.checks_start || STARTED.get(), "a {kind:?} task on a thread that did not run start");
+        let begun = match kind {
+            Kind::Sort => &self.sort_tasks,
+            Kind::Scan => &self.scan_tasks,
+        };
+        begun.fetch_add(1, Relaxed);
         if let Some((at, nth)) = &self.fault
             && *at == kind
             && nth.fetch_sub(1, Relaxed) == 1
         {
             panic!("the injected fault, in a {kind:?} task");
+        }
+    }
+
+    /// The tests': the tasks of `kind` that this joiner's joins have begun.
+    #[cfg(test)]
+    fn tasks_begun(&self, kind: Kind) -> usize {
+        match kind {
+            Kind::Sort => self.sort_tasks.load(Relaxed),
+            Kind::Scan => self.scan_tasks.load(Relaxed),
         }
     }
 
@@ -2207,14 +2230,18 @@ mod tests {
         tunings
     }
 
+    /// The kernels to compare on this CPU. A kernel the CPU lacks is not compared, and says so visibly (a skip, or a
+    /// failure under `PG_REQUIRE_TOOLS`), so a shrunken comparison can't pass for a full one.
     fn kernels() -> Vec<Kernel> {
         let mut k = vec![Kernel::Scalar];
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("popcnt") {
+            let popcnt = std::arch::is_x86_feature_detected!("popcnt");
+            let avx2 = std::arch::is_x86_feature_detected!("avx2") && popcnt;
+            if pg_platform::testing::require(popcnt, "the popcnt kernel") {
                 k.push(Kernel::Popcnt);
             }
-            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("popcnt") {
+            if pg_platform::testing::require(avx2, "the AVX2 kernel") {
                 k.push(Kernel::Avx2);
             }
         }
@@ -2558,8 +2585,10 @@ mod tests {
     #[test]
     #[expect(unsafe_code, reason = "AVX2 intrinsics, run only where the test finds the CPU has AVX2")]
     fn the_vector_suffix_starts_where_the_walk_does() {
+        #[cfg(not(target_arch = "x86_64"))]
+        pg_platform::testing::require(false, "the AVX2 suffix (x86_64 only)");
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if pg_platform::testing::require(std::arch::is_x86_feature_detected!("avx2"), "the AVX2 suffix") {
             let mut rng = Rng::new(7);
             let code = |rng: &mut Rng, picture: u32| (picture << 4) | u32::try_from(rng.below(16)).unwrap();
             // Buckets of 0 - 40 queries in picture order (a picture repeats: several of its orientations share a
@@ -2772,42 +2801,52 @@ mod tests {
 
     // A panic in a task of either kind, in `start` or in `control` resumes on the caller once every thread is joined,
     // and a task's panic calls `abort`: no thread is left waiting for what the panicked one held. Also with another
-    // thread paused in `control` until `abort` wakes it.
+    // thread paused in `control` until `abort` wakes it. A clean join counts the tasks of each kind; the fault goes at
+    // the first, the middle and the last of them, and each must fire. One task past the last must not fire.
     #[test]
     fn a_panic_anywhere_resumes_on_the_caller() {
         let mut rng = Rng::new(31);
         let lib = corpus(&mut rng, 300, 5);
         for tuning in tunings() {
-            for (kind, nth) in [(Kind::Sort, 1), (Kind::Sort, 40), (Kind::Scan, 1), (Kind::Scan, 30)] {
-                // Paused only where the fault is sure to fire (every schedule has a first task of each kind): with
-                // no fault, nothing would wake the paused thread.
-                for paused in [false, nth == 1] {
-                    let aborted = AtomicBool::new(false);
-                    let asked = AtomicUsize::new(0);
-                    // The first ask blocks until `abort` is called: that thread holds nothing meanwhile.
-                    let control = || {
-                        if paused && asked.fetch_add(1, Relaxed) == 0 {
-                            while !aborted.load(Relaxed) {
-                                std::thread::sleep(Duration::from_millis(1));
+            let clean = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning);
+            assert!(clean.join(0..300, 4, &|| {}, &|| true, &|| {}).is_some(), "{tuning:?}: a clean join stopped");
+            for kind in [Kind::Sort, Kind::Scan] {
+                let count = clean.tasks_begun(kind);
+                assert!(count >= 1, "{tuning:?}: a clean join began no {kind:?} task");
+                for nth in [1, count.div_ceil(2), count] {
+                    for paused in [false, true] {
+                        let aborted = AtomicBool::new(false);
+                        let asked = AtomicUsize::new(0);
+                        // The first ask blocks until `abort` is called: that thread holds nothing meanwhile. The fault
+                        // fires on every run here, so the abort wakes the paused thread.
+                        let control = || {
+                            if paused && asked.fetch_add(1, Relaxed) == 0 {
+                                while !aborted.load(Relaxed) {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                return false;
                             }
-                            return false;
+                            true
+                        };
+                        let abort = || aborted.store(true, Relaxed);
+                        let joiner = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning).with_fault(kind, nth);
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            joiner.join(0..300, 4, &|| {}, &control, &abort)
+                        }));
+                        assert!(result.is_err(), "{tuning:?} {kind:?} {nth} of {count}, paused {paused}: no fault");
+                        if let Err(payload) = result {
+                            let message = payload.downcast_ref::<String>().cloned().unwrap_or_default();
+                            assert!(message.contains("injected fault"), "{tuning:?} {kind:?} {nth}: {message}");
+                            assert!(aborted.load(Relaxed), "{tuning:?} {kind:?} {nth}: abort was not called");
                         }
-                        true
-                    };
-                    let abort = || aborted.store(true, Relaxed);
-                    let joiner = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning).with_fault(kind, nth);
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        joiner.join(0..300, 4, &|| {}, &control, &abort)
-                    }));
-                    // A schedule with fewer tasks of the kind than `nth` finishes without the fault.
-                    if let Err(payload) = result {
-                        let message = payload.downcast_ref::<String>().cloned().unwrap_or_default();
-                        assert!(message.contains("injected fault"), "{tuning:?} {kind:?} {nth}: {message}");
-                        assert!(aborted.load(Relaxed), "{tuning:?} {kind:?} {nth}: abort was not called");
-                    } else {
-                        assert!(nth > 1, "{tuning:?} {kind:?} {nth}: the fault did not fire");
                     }
                 }
+                // One task past the last: the fault never fires, and the join finishes.
+                let joiner = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning).with_fault(kind, count + 1);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    joiner.join(0..300, 4, &|| {}, &|| true, &|| {})
+                }));
+                assert!(matches!(result, Ok(Some(_))), "{tuning:?} {kind:?}: a fault past the last task fired");
             }
             let joiner = Joiner::new(&lib.hashes, &lib.owed).unwrap().tuned(tuning);
             let started = AtomicUsize::new(0);
@@ -2930,9 +2969,8 @@ mod tests {
         }
         let n = lib.hashes.len();
         eprintln!("pictures {n}, owed {}", lib.owed.iter().filter(|&&o| o).count());
-        let threads: usize = std::env::var(pg_testkit::inputs::JOIN_THREADS)
-            .ok()
-            .and_then(|s| s.parse().ok())
+        let threads: usize = pg_testkit::inputs::number(pg_testkit::inputs::JOIN_THREADS)
+            .unwrap_or_else(|e| panic!("{e}"))
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |p| p.get()));
         for kernel in kernels() {
             let t = std::time::Instant::now();

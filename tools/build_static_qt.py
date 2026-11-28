@@ -20,7 +20,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 import urllib.request
 import zipfile
@@ -32,10 +31,11 @@ from pgtools import (
     MSVC_TOOLSET,
     WINDOWS,
     checked,
-    import_msvc_environment,
+    fail,
     load_env_file,
-    not_set,
     sha256,
+    static_build_environment,
+    static_dir,
 )
 
 # ---- Pins. Change them here, and note the reason beside each one. --------------------------------------
@@ -51,13 +51,6 @@ SUBMODULES = ["qtbase", "qtshadertools", "qtdeclarative", "qtmultimedia", "qtima
 # Each of these folders must hold static plugin libraries after the install, or the app's plugin list cannot be linked.
 PLUGIN_FOLDERS = ["platforms", "imageformats", "multimedia", "tls", "iconengines"]
 TOOLS = ["cmake", "ninja", "perl"]
-
-
-def pg_home_folder(name: str) -> Path:
-    home = os.environ.get("PG_HOME")
-    if not home:
-        not_set("PG_HOME", "pass --work and the prefixes, or set it in .env to the data folder")
-    return Path(home) / "static" / name
 
 
 def download(archive: Path) -> None:
@@ -78,12 +71,12 @@ def download(archive: Path) -> None:
         if problem is None:
             break
         if attempt == 3:
-            sys.exit(f"download of {SOURCE_URL} failed after 3 attempts: {problem}")
+            fail(f"download of {SOURCE_URL} failed after 3 attempts: {problem}")
         time.sleep(10 * attempt)
     size, actual = partial.stat().st_size, sha256(partial)
     if size != SOURCE_BYTES or actual != SOURCE_SHA256:
         partial.unlink()
-        sys.exit(f"the download is {size} bytes with SHA-256 {actual}, not the pins ({SOURCE_BYTES} bytes, {SOURCE_SHA256})")
+        fail(f"the download is {size} bytes with SHA-256 {actual}, not the pins ({SOURCE_BYTES} bytes, {SOURCE_SHA256})")
     partial.replace(archive)
 
 
@@ -101,7 +94,7 @@ def extract(archive: Path, work: Path) -> Path:
     with zipfile.ZipFile(archive) as zipped:
         zipped.extractall(staging)
     if not (staging / SOURCE_NAME / "configure.bat").is_file():
-        sys.exit(f"{archive} does not unpack to {SOURCE_NAME} with a configure.bat")
+        fail(f"{archive} does not unpack to {SOURCE_NAME} with a configure.bat")
     (staging / SOURCE_NAME).replace(source)
     shutil.rmtree(staging)
     return source
@@ -113,17 +106,17 @@ def check_prefixes(jpeg: Path, ffmpeg: Path) -> None:
     if not jconfig.is_file() or not re.search(
         r"#define\s+JPEG_LIB_VERSION\s+80\b", jconfig.read_text(encoding="utf-8", errors="replace")
     ):
-        sys.exit(f"{jpeg} is not the libjpeg-turbo prefix with the JPEG 8.0 API (run tools/build_jpeg_turbo.py)")
+        fail(f"{jpeg} is not the libjpeg-turbo prefix with the JPEG 8.0 API (run tools/build_jpeg_turbo.py)")
     if not (jpeg / "lib" / "turbojpeg-static.lib").is_file():
-        sys.exit(f"{jpeg}\\lib\\turbojpeg-static.lib is missing (run tools/build_jpeg_turbo.py)")
+        fail(f"{jpeg}\\lib\\turbojpeg-static.lib is missing (run tools/build_jpeg_turbo.py)")
     if not (ffmpeg / "include" / "libavcodec" / "avcodec.h").is_file() or not (ffmpeg / "lib" / "avcodec.lib").is_file():
-        sys.exit(f"{ffmpeg} is not the static FFmpeg prefix (run tools/build_static_ffmpeg.py)")
+        fail(f"{ffmpeg} is not the static FFmpeg prefix (run tools/build_static_ffmpeg.py)")
 
 
 def check_tools() -> None:
     missing = [tool for tool in TOOLS if shutil.which(tool) is None]
     if missing:
-        sys.exit(f"not on PATH: {', '.join(missing)} (Qt's configure and build need them)")
+        fail(f"not on PATH: {', '.join(missing)} (Qt's configure and build need them)")
 
 
 def configure(source: Path, build: Path, prefix: Path, jpeg: Path, ffmpeg: Path, log: Path) -> None:
@@ -148,15 +141,15 @@ def check_install(prefix: Path) -> dict[str, object]:
     """The install's checks: no DLLs (the libraries are static), the qmake version, and the plugin folders."""
     dlls = sorted(path.name for path in (prefix / "bin").glob("*.dll")) if (prefix / "bin").is_dir() else []
     if dlls:
-        sys.exit(f"the install has DLLs, so it is not a static build: {', '.join(dlls)}")
+        fail(f"the install has DLLs, so it is not a static build: {', '.join(dlls)}")
     qmake = subprocess.run([str(prefix / "bin" / "qmake.exe"), "-v"], capture_output=True, text=True, check=False)
     if qmake.returncode != 0 or f"Qt version {QT_VERSION}" not in qmake.stdout:
-        sys.exit(f"bin\\qmake.exe does not report Qt {QT_VERSION}: {qmake.stdout.strip()} {qmake.stderr.strip()}")
+        fail(f"bin\\qmake.exe does not report Qt {QT_VERSION}: {qmake.stdout.strip()} {qmake.stderr.strip()}")
     for folder in PLUGIN_FOLDERS:
         if not any((prefix / "plugins" / folder).glob("*.lib")):
-            sys.exit(f"plugins\\{folder} holds no static plugin library")
+            fail(f"plugins\\{folder} holds no static plugin library")
     if not (prefix / "lib" / "Qt6Core.lib").is_file():
-        sys.exit("lib\\Qt6Core.lib is missing")
+        fail("lib\\Qt6Core.lib is missing")
     return {"qmake": qmake.stdout.strip(), "dlls": dlls}
 
 
@@ -175,23 +168,21 @@ def main() -> None:
     parser.add_argument("--configure-only", action="store_true", help="stop after configure (the build takes about an hour)")
     args = parser.parse_args()
     if not WINDOWS:
-        sys.exit("build_static_qt.py: Windows only (MSVC)")
+        fail("Windows only (MSVC)")
     load_env_file()
 
     started = datetime.datetime.now(datetime.UTC)
-    work = (args.work or pg_home_folder("qt")).resolve()
-    jpeg = (args.jpeg or pg_home_folder("jpeg-turbo") / "prefix").resolve()
-    ffmpeg = (args.ffmpeg or pg_home_folder("ffmpeg") / "prefix").resolve()
+    work = (args.work or static_dir("qt", "--work")).resolve()
+    jpeg = (args.jpeg or static_dir("jpeg-turbo", "--jpeg") / "prefix").resolve()
+    ffmpeg = (args.ffmpeg or static_dir("ffmpeg", "--ffmpeg") / "prefix").resolve()
     for folder in (work, jpeg, ffmpeg):
         if " " in str(folder):
-            sys.exit(f"{folder} has a space: the configure's arguments are not quoted, so use a folder without one")
+            fail(f"{folder} has a space: the configure's arguments are not quoted, so use a folder without one")
     check_prefixes(jpeg, ffmpeg)
 
     logs, build, prefix = work / "logs", work / "build", work / "prefix"
     logs.mkdir(parents=True, exist_ok=True)
-    cl = import_msvc_environment(args.build_tools, MSVC_TOOLSET)
-    # MSYS2's usr\bin, for Perl, after MSVC's folder: MSYS2's own link (coreutils) would otherwise shadow MSVC's link.exe.
-    os.environ["PATH"] = os.pathsep.join([str(Path(cl).parent), str(args.msys / "usr" / "bin"), os.environ.get("PATH", "")])
+    cl = static_build_environment(args.build_tools, args.msys)
     check_tools()
     print(f"cl: {cl}")
 

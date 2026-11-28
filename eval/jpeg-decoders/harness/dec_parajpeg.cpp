@@ -1,4 +1,7 @@
 // parajpeg (github.com/anniigr/parajpeg): AVX2 + threads within one image, and its CUDA backend when built with it.
+// The build is the app's pin (sources.py reads it from the root Cargo.toml): darktorres/parajpeg at 8e2c53a, which adds
+// the Rust crate and its C shim over the upstream C++ at f45081d. The C++ this file calls is the same at both revs, so the
+// measured figures (docs/reference/JPEG_DECODERS.md) hold for the pinned build.
 #include "decoder.h"
 
 #ifdef HAVE_PARAJPEG

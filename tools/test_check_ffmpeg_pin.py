@@ -5,10 +5,12 @@ import unittest
 
 from check_ffmpeg_pin import check, expiry
 
-COMMIT = "7adfbe40dcde598f93a6963d2f7b22cd75202ccc"
+# Made-up commits: the static build's FFMPEG_COMMIT, and another one. A pin's asset names the first ten digits of its commit.
+COMMIT = "c" * 40
+OTHER = "d" * 40
 STATIC = f'FFMPEG_COMMIT = "{COMMIT}"  # the commit\n'
-MONTH_END = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-shared-9.0.zip"
-DAILY = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-19-12-39/ffmpeg-n9.0.2-58-g8c7ef49002-win64-gpl-shared-9.0.zip"
+MONTH_END = f"https://example.invalid/b/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g{COMMIT[:10]}-win64-gpl-shared-9.0.zip"
+DAILY = f"https://example.invalid/b/autobuild-2026-11-19-12-39/ffmpeg-n9.0.2-58-g{OTHER[:10]}-win64-gpl-shared-9.0.zip"
 TODAY = datetime.date(2026, 11, 19)
 
 
@@ -22,7 +24,7 @@ class Pin(unittest.TestCase):
         self.assertIn("last day of its month", errors[0])
 
     def test_a_commit_other_than_the_static_build_is_refused(self):
-        other = MONTH_END.replace("g7adfbe40dc", "g8c7ef49002")
+        other = MONTH_END.replace(COMMIT[:10], OTHER[:10])
         errors, _ = check(other, STATIC, TODAY)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("FFMPEG_COMMIT", errors[0])

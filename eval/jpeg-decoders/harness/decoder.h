@@ -9,7 +9,10 @@
 // A decoded image in host memory. `data` points at `own` for CPU decoders and at a pinned staging buffer (owned by
 // the decoder, valid until its next decode) for GPU decoders, which is where CPU code after the decode would read.
 struct Image {
-    enum Layout { RGB, RGBX, Planar } layout = RGB;  // Planar: Y, Cb, Cr planes back to back, unpadded, not upsampled
+    // RGB: 3 bytes a pixel. RGBX: 4 bytes a pixel, the fourth (padding) byte ignored by every consumer: a decoder's RGBA
+    // output (Wuffs writes RGBA with an opaque alpha) is read as RGBX. Planar: Y, Cb, Cr planes back to back, unpadded,
+    // not upsampled.
+    enum Layout { RGB, RGBX, Planar } layout = RGB;
     uint32_t width = 0, height = 0;
     int planes = 0;                                // Planar only: plane c is pw[c] x ph[c], tightly packed
     uint32_t pw[3] = {}, ph[3] = {};

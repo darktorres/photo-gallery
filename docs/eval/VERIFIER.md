@@ -36,9 +36,14 @@ Decision: `--max-noise` stays at 0.06 (the default in `eval/verify.py`). It is i
 duplicate, and gives 8 cross-group matches. The midpoint of the window (about 0.051) would be 0.05, which loses one
 duplicate (697 of 698) for one fewer cross-group match.
 
-Not run: the full 187,808-image k-NN set (hours per run); `verify_synth.py` after the fix.
+Not run: the full k-NN set of 187,806 eval images (hours per run; the counts are defined in [TEST_SET.md](TEST_SET.md)); `verify_synth.py` after the fix.
 
 ## Pipeline: PDQ tier, shortcut and grouping (subset, 2026-10-28 to 10-29)
+
+> **Predates the verifier fix (commit 262004b, 2026-11-07).** Each verifier count in this section names its verifier
+> configuration: the shortcut agreement is for the verifier after the 2026-10-29 fixes with the motion rule off (the
+> default); the disagreement count is for the earlier verifier that counted the candidate motion rule. Figures from the
+> verifier after 262004b are in "Verifier after the resampling fix" at the top of this file.
 
 ### PDQ (`eval/pdq.py`, Meta's 256-bit perceptual hash)
 
@@ -59,7 +64,7 @@ Not run: the full 187,808-image k-NN set (hours per run); `verify_synth.py` afte
 ### Shortcut and grouping (`eval/group.py`, k-NN set, subset, 2026-10-29)
 
 **Shortcut** (PDQ ≤ 22 with both hashes reliable, or SSCD ≥ 0.95): 2,896 of the 8,344 k-NN pairs (0.35), and
-the fixed verifier matched **every one** of them, so skipping it changes nothing. `verify.py --shortcut` now
+the verifier after the 2026-10-29 fixes, motion rule off, matched **every one** of them (before 262004b), so skipping it changes nothing. `verify.py --shortcut` now
 does that in pipeline mode (decision "match", `shortcut` = pdq / sscd, no image work).
 
 **Grouping.** Each candidate pair becomes a signed edge: +1 for the shortcut, the verifier's decision weighted
@@ -337,9 +342,10 @@ copy (all should match). 3,900 pairs, 39 min.
 | 32–60        | 0.033          | 0.953               |   | 0.88–0.95   | 0.071          | 0.998               |
 | > 60         | 0.625          | 0.152               |   | ≥ 0.95      | 0.327          | 1.00                |
 
-- **Shortcut: accept PDQ ≤ 22 or SSCD ≥ 0.95 without verifying.** 0.35 of pairs. The verifier (with the motion
-  rule) disagreed on 5 of 2,896, and by eye **the shortcut was right every time**: a heavy grade and a 236 px copy
-  the verifier can't handle yet, a FaceApp edit and two AI variants the motion rule flagged. After the shortcut,
+- **Shortcut: accept PDQ ≤ 22 or SSCD ≥ 0.95 without verifying.** 0.35 of pairs. The earlier verifier,
+  which counted the candidate motion rule, disagreed on 5 of 2,896 (two limits, 5172 and 6041, later fixed; three
+  motion flags), and by eye **the shortcut was right every time**: a heavy grade and a 236 px copy the verifier could
+  not handle yet, a FaceApp edit and two AI variants the motion rule flagged. After the shortcut,
   only 0.31 of images need local features at all.
 - **The low band is the cost sink:** SSCD 0.40–0.50 is half the pairs but 0.012 of them match; it can't be dropped
   (heavy crops live there). Rejecting on inlier count before the dense stage doesn't help: < 40 inliers removes
@@ -403,8 +409,9 @@ Changes in `eval/verify.py`, all four pair sets rerun:
 \* the GPU was likely shared during that run; ALIKED extraction alone is 42 ms vs DISK's 116 ms per image
 (LightGlue ~30 ms per pair for both; DISK under fp16 autocast is 6× slower, ALIKED fp16 only 0.08 faster).
 
-- **Both real k-NN misses are fixed:** 5172 (heavy grade) and 6041 (236 px copy) now match, so the shortcut
-  disagreements above were the verifier's limits, not the shortcut's.
+- **Both real k-NN misses are fixed in this run:** 5172 (heavy grade) and 6041 (236 px copy) now match. Those are the
+  two limits named in the shortcut bullet above, so the disagreements there were the verifier's, not the shortcut's
+  (this run is before 262004b).
 - **`similiar_but_not_dups`:** +3 matches with DISK, two of them only by noise moving 0.0603 → 0.0599 at the
   0.06 threshold.
 - **DISK stays the default.** ALIKED is faster and handles 90° rotations, but finds fewer inliers, so

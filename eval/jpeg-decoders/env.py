@@ -13,6 +13,9 @@ PACKAGES = (
     ("pillow", "Pillow"),
     ("torch", "torch"),
     ("nvidia-nvimgcodec-cu13", "nvImageCodec"),
+    # The wheel's nvJPEG: nvImageCodec loads it. torchvision's own DLL (gpu.py, nvjpeg.py) is a different file, stamped by
+    # those scripts with nvjpeg_dll.nvjpeg_version.
+    ("nvidia-nvjpeg", "nvidia-nvjpeg"),
 )
 
 

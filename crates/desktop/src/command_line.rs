@@ -19,6 +19,8 @@ use pg_model::query::{Query, Sort};
 use pg_model::size::RowHeight;
 use pg_platform::env::Parsed;
 
+use crate::rows::to_row;
+
 /// Every option the window reads, by name (without the `--`). Another `--name` is an error.
 pub(crate) const OPTIONS: &[&str] = &[
     // The start: the first list and the first state.
@@ -120,7 +122,7 @@ pub(crate) struct Hooks {
     pub view: Option<usize>,
     /// The viewer's zoom, in device pixels per image pixel (`--zoom`), positive.
     pub zoom: Option<f64>,
-    /// The mascot to show, 1 to 40 (`--mascot`); none is a random one.
+    /// The mascot to show, from 1 to `MASCOT_COUNT` (`--mascot`); none is a random one.
     pub mascot: Option<u32>,
     /// Open the views menu (`--menu=views`).
     pub menu_views: bool,
@@ -252,8 +254,8 @@ fn read_of(args: &[OsString], dev_env: Parsed) -> Read {
             t.trim()
                 .parse::<u32>()
                 .ok()
-                .filter(|m| (1..=40).contains(m))
-                .ok_or_else(|| "is not a mascot: 1 to 40".to_string())
+                .filter(|m| (1..=crate::MASCOT_COUNT).contains(m))
+                .ok_or_else(|| format!("is not a mascot: 1 to {}", crate::MASCOT_COUNT))
         }),
         menu_views: typed(&parsed, "menu", &mut bad, |t| {
             if t == "views" { Ok(()) } else { Err("is not a menu: views is the only one".to_string()) }
@@ -471,9 +473,10 @@ pub(crate) fn yandex_source() -> pg_app::yandex::YandexSource {
     }
 }
 
-/// An item index as QML takes it: `none` when it is not given. An index that doesn't fit an `i32` is the largest.
+/// An item index as QML takes it: `none` when it is not given. An index that doesn't fit an `i32` is none too, -1
+/// (`rows::to_row`, the one rule for an index).
 fn index_for_qml(index: Option<usize>, none: i32) -> i32 {
-    index.map_or(none, |i| i32::try_from(i).unwrap_or(i32::MAX))
+    index.map_or(none, |i| to_row(Some(i)))
 }
 
 /// The `CommandLine` object's typed properties that TestHooks.qml and the window still read: the mascot, the screenshot
@@ -482,7 +485,7 @@ fn index_for_qml(index: Option<usize>, none: i32) -> i32 {
 impl qobject::CommandLine {
     /// The mascot to show: `-1` for a random one.
     pub(crate) fn read_mascot(&self) -> i32 {
-        hooks().mascot.map_or(-1, |m| i32::try_from(m).unwrap_or(-1))
+        to_row(hooks().mascot)
     }
 
     /// The Yandex result to show at full size: `-1` when none.
@@ -607,12 +610,13 @@ mod tests {
     /// Every hook and start option reads to its type, and the QML's "not given" values are the defaults.
     #[test]
     fn the_hooks_read_typed() {
+        let last = format!("--mascot={}", crate::MASCOT_COUNT);
         let r = read(
             &[
                 "--select=5",
                 "--view=0",
                 "--zoom=2.5",
-                "--mascot=40",
+                last.as_str(),
                 "--menu=views",
                 "--library=1",
                 "--save-view=0",
@@ -627,7 +631,7 @@ mod tests {
         );
         assert!(r.bad.is_empty(), "{:?}", r.bad);
         let h = &r.hooks;
-        assert_eq!((h.select, h.view, h.zoom, h.mascot), (Some(5), Some(0), Some(2.5), Some(40)));
+        assert_eq!((h.select, h.view, h.zoom, h.mascot), (Some(5), Some(0), Some(2.5), Some(crate::MASCOT_COUNT)));
         assert!(h.menu_views && h.library && !h.save_view && !h.log && !h.inbox && h.pseudo);
         assert_eq!(h.inbox_expand, None, "the expansion needs the inbox hook, and this run has none");
         assert_eq!(h.viewer_keys, ["L", "B", "r3"]);
@@ -640,11 +644,12 @@ mod tests {
 
     #[test]
     fn a_bad_hook_value_is_named_and_reads_as_not_given() {
+        let past = format!("--mascot={}", crate::MASCOT_COUNT + 1);
         let r = read(
             &[
                 "--select=-1",
                 "--zoom=0",
-                "--mascot=41",
+                past.as_str(),
                 "--menu=tree",
                 "--viewer-keys=Q",
                 "--grid-keys=X",
@@ -662,7 +667,7 @@ mod tests {
             [
                 "--select=-1",
                 "--zoom=0",
-                "--mascot=41",
+                past.as_str(),
                 "--menu=tree",
                 "--viewer-keys=Q",
                 "--grid-keys=X",

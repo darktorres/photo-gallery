@@ -14,7 +14,7 @@ Label {
     font.family: popup.rating === 0 ? Theme.symbolFamily : Theme.emojiFamily
     font.pixelSize: 120
     style: Text.Outline
-    styleColor: "black"
+    styleColor: Theme.textOutline
 
     function show(r: int) {
         popup.rating = r;

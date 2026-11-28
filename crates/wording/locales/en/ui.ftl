@@ -44,9 +44,11 @@ ui-cut-borders-question = Cut the borders off { $text } { $count ->
 ui-contains = contains…
 ui-clear = Clear
 
-# The grid's empty state
+# The grid's empty state. The sentence is defined once, so the grid's message and any other
+# place that says it cannot drift apart. The library panel has its own short form (ui-no-folders-yet).
+ui-no-folders-in-library = No folders in the library yet.
 ui-no-folders =
-    No folders in the library yet.
+    { ui-no-folders-in-library }
     Add one with Library… (top right).
 ui-nothing-matches = Nothing here matches the filters.
 ui-nothing-importing = Nothing here yet: the library is being imported.
@@ -176,6 +178,10 @@ ui-files-of = { $text } of { $other } files
 ui-include-subfolders = Include subfolders
 ui-filters = Filters
 ui-filters-count = Filters ({ $text })
+# The viewer's counter: the item's place and the list's count, both as numbers (`words.count`).
+ui-viewer-counter = { $text } / { $other }
+# A Yandex group's header: its title and how many results it holds.
+ui-group-count = { $text } ({ $other })
 ui-filters-tooltip = Filter by type, extension, rating, size, date, duplicates… (F)
 ui-library = Library…
 ui-size = Size
@@ -264,12 +270,17 @@ ui-hint-real-size-key = Z
 ui-hint-real-size-label = real size
 ui-hint-loupe-key = L
 ui-hint-loupe-label = loupe
+ui-hint-find-similar-key = S
+ui-hint-find-similar-label = similar pictures
 ui-hint-hide-key = H
 ui-hint-hide-label = hide
 ui-hint-close-key = Esc
 ui-hint-close-label = close
 ui-details-unavailable = Details unavailable
 ui-count-pending = …
+# A count that could not be read: a failed mark where the number would be (the choices and the total).
+ui-count-failed = !
+ui-folders-unreadable = The folders couldn't be read
 ui-counting = counting…
 ui-dev-reload-failed = The QML did not load. Fix the file and save it, and the window loads again, or quit.
 ui-quit = Quit

@@ -40,6 +40,7 @@ pi/3 that of the mean, for normal errors).
 import argparse
 import csv
 import math
+import statistics
 from collections import defaultdict
 from pathlib import Path
 
@@ -73,8 +74,8 @@ def signed_rank_lower(n: int, alpha: float) -> int:
 def interval(d: list[float], alpha: float = 0.05) -> tuple[float, float, float]:
     """The Hodges-Lehmann estimate of d's centre and its signed-rank interval."""
     w = walsh(d)
+    mid = statistics.median(w)  # the middle Walsh average (the mean of the two middle ones for an even count)
     m = len(w)
-    mid = (w[(m - 1) // 2] + w[m // 2]) / 2
     k = signed_rank_lower(len(d), alpha)
     return mid, w[k - 1], w[m - k]
 
@@ -168,8 +169,7 @@ def main() -> None:
     if verdicts:
         print("all workloads kept" if all(verdicts) else "NOT kept on every workload")
     if a.rule in ("no-loss", "bounded") and estimates:
-        estimates.sort()
-        middle = (estimates[(len(estimates) - 1) // 2] + estimates[len(estimates) // 2]) / 2
+        middle = statistics.median(estimates)
         print(f"median estimate {pct(middle)}: " + ("better overall" if middle < 0 else "NOT better overall"))
 
 

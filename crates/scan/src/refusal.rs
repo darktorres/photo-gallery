@@ -2,14 +2,14 @@
 //! from the facts the platform reads (`pg_platform::dir`), with the reason as data (`pg_model::refusal`),
 //! which `pg_wording` words. A check that can't read a fact refuses: the checks fail closed.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::Path;
 
 use pg_model::refusal::{Fact, RefusedReason};
 use pg_platform::dir::{DriveType, FsKind, ROOT_CHECK, RootCheck, RootFacts, SystemFacts, fs_kind};
 use pg_platform::drive::{DriveKey, Drives, SystemDrives};
-use pg_platform::names::units_of;
-use pg_platform::native::{SEP, Unit};
+use pg_platform::native::{SEP, Unit, plain_of};
 
 /// Whether the folder at `path` (`folder` as a path the drive probe takes) may be scanned for its identities: the
 /// checks this system's folders take ([`ROOT_CHECK`]).
@@ -85,12 +85,14 @@ fn check_drive(drive: DriveType) -> Result<(), RefusedReason> {
     }
 }
 
-/// The path after `\\?\` when it names a drive letter (`\\?\D:\...`); `None` for anything else, including UNC.
+/// The path after `\\?\` when it names a local drive (`\\?\D:\...`); `None` for anything else: a share (UNC), a volume's
+/// GUID path, which keeps its prefix, and a path with no prefix. The rule is `native::plain_of`'s.
 fn local_drive_path(real: &[Unit]) -> Option<&[Unit]> {
-    let rest = real.strip_prefix(&units_of(br"\\?\")[..])?;
-    let letter = char::from_u32(u32::from(*rest.first()?))?;
-    let local = letter.is_ascii_alphabetic() && rest.get(1) == Some(&Unit::from(b':')) && rest.get(2) == Some(&SEP);
-    local.then_some(rest)
+    match plain_of(real) {
+        // Borrowed and shorter: the prefix of a drive path was stripped. A path with no prefix comes back whole.
+        Cow::Borrowed(plain) if plain.len() < real.len() => Some(plain),
+        _ => None,
+    }
 }
 
 /// Two volume roots are the same volume (Windows paths compare without case).
@@ -108,61 +110,46 @@ fn check_fs(path: &[Unit]) -> Result<(), RefusedReason> {
     check_fs_type(f_type)
 }
 
-/// Refuses the network, FAT and pseudo file systems by their `f_type`; every other type is accepted, including `9p`
-/// (WSL's drvfs).
+/// Refuses the network, FAT and pseudo file systems by their `f_type` (the numbers are `pg_platform::dir`'s, and
+/// [`fs_kind`] reads them); every other type is accepted, including `9p` (WSL's drvfs).
 fn check_fs_type(f_type: i64) -> Result<(), RefusedReason> {
     let Some(kind) = fs_kind(f_type) else { return Ok(()) };
-    Err(match kind {
+    Err(refusal(kind))
+}
+
+/// The reason a folder on a file system of `kind` is refused: the policy, one reason for each kind.
+fn refusal(kind: FsKind) -> RefusedReason {
+    match kind {
         FsKind::Nfs => RefusedReason::Nfs,
         FsKind::Smb => RefusedReason::Smb,
         FsKind::Fat => RefusedReason::Fat,
         FsKind::ExFat => RefusedReason::ExFat,
         FsKind::Pseudo(name) => RefusedReason::Pseudo { file_system: name.to_string() },
-    })
+    }
 }
 
 #[cfg(test)]
 mod fs_type_tests {
     use super::*;
+    use pg_platform::names::units_of;
 
+    /// The policy, once per kind: the numbers that name each kind are `pg_platform::dir`'s to test (its table, and that
+    /// each is distinct), so this test names no number.
     #[test]
-    fn network_file_systems_are_refused_and_local_ones_accepted() {
-        // The magic numbers of the kernel's magic.h: NFS, SMB (smbfs), CIFS and SMB2 are refused.
-        assert_eq!(check_fs_type(0x6969), Err(RefusedReason::Nfs));
-        for f_type in [0x517B, 0xFF53_4D42, 0xFE53_4D42] {
-            assert_eq!(check_fs_type(f_type), Err(RefusedReason::Smb), "{f_type:#x}");
-        }
-        // ext4, tmpfs, btrfs, and 9p (WSL's drvfs, the path to NTFS that the Linux tests use) are accepted.
-        for f_type in [0xEF53, 0x0102_1994, 0x9123_683E, 0x0102_1997] {
-            assert_eq!(check_fs_type(f_type), Ok(()), "{f_type:#x}");
-        }
+    fn each_refused_kind_has_its_reason() {
+        assert_eq!(refusal(FsKind::Nfs), RefusedReason::Nfs);
+        assert_eq!(refusal(FsKind::Smb), RefusedReason::Smb);
+        assert_eq!(refusal(FsKind::Fat), RefusedReason::Fat);
+        assert_eq!(refusal(FsKind::ExFat), RefusedReason::ExFat);
+        assert_eq!(refusal(FsKind::Pseudo("proc")), RefusedReason::Pseudo { file_system: "proc".into() });
     }
 
+    /// A type the table does not list is accepted, which is every type but the refused ones. No file system has the
+    /// type -1 (the kernel's types are unsigned), so it stands for "not listed".
     #[test]
-    fn fat_and_exfat_are_refused() {
-        // MSDOS_SUPER_MAGIC (vfat and msdos both report it) and EXFAT_SUPER_MAGIC, from the kernel's magic.h.
-        assert_eq!(check_fs_type(0x4D44), Err(RefusedReason::Fat));
-        assert_eq!(check_fs_type(0x2011_BAB0), Err(RefusedReason::ExFat));
-    }
-
-    #[test]
-    fn the_kernels_pseudo_file_systems_are_refused_by_name() {
-        // The magic numbers measured on the kernel this was built on (see `pg_platform::dir::fs_kind`).
-        let pseudo = [
-            (0x9FA0, "proc"),
-            (0x6265_6572, "sysfs"),
-            (0x1CD1, "devpts"),
-            (0x6367_7270, "cgroup2"),
-            (0x6462_6720, "debugfs"),
-            (0x7472_6163, "tracefs"),
-            (0x7363_6673, "securityfs"),
-            (0xCAFE_4A11, "bpf"),
-            (0x6165_676C, "pstore"),
-            (0x6265_6570, "configfs"),
-        ];
-        for (f_type, name) in pseudo {
-            assert_eq!(check_fs_type(f_type), Err(RefusedReason::Pseudo { file_system: name.into() }), "{f_type:#x}");
-        }
+    fn a_type_not_listed_is_accepted() {
+        assert_eq!(check_fs_type(-1), Ok(()));
+        assert_eq!(fs_kind(-1), None);
     }
 
     // Real calls, where the system checks the file system's type: `/` is a local file system; `/proc` is procfs.
@@ -185,6 +172,7 @@ mod ntfs_tests {
     use std::collections::BTreeSet;
 
     use pg_platform::drive::{Drive, Kind};
+    use pg_platform::names::units_of;
 
     use super::*;
 

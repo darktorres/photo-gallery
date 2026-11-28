@@ -2,6 +2,7 @@
 not a read failure, each crate is fetched once), and the report. No network: the fetch is a fake, and urlopen is mocked."""
 
 import email.message
+import http.client
 import importlib.util
 import os
 import tempfile
@@ -107,6 +108,21 @@ class ReleaseCheck(unittest.TestCase):
     def test_a_failed_read_is_unreadable(self):
         def fetch(_crate):
             raise OSError("no network")
+
+        rows = fork_updates.check(ROWS[:1], fetch)
+        self.assertTrue(rows[0]["status"].startswith("UNREADABLE"))
+
+    def test_a_null_version_from_crates_io_is_unreadable_and_the_run_goes_on(self):
+        # newest_release raises TypeError for a null `max_stable_version`: a row, not an exit.
+        def fetch(_crate):
+            raise TypeError("crates.io gives no stable version")
+
+        rows = fork_updates.check(ROWS[:1], fetch)
+        self.assertTrue(rows[0]["status"].startswith("UNREADABLE"))
+
+    def test_a_dropped_connection_mid_response_is_unreadable(self):
+        def fetch(_crate):
+            raise http.client.IncompleteRead(b"")
 
         rows = fork_updates.check(ROWS[:1], fetch)
         self.assertTrue(rows[0]["status"].startswith("UNREADABLE"))

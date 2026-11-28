@@ -61,6 +61,13 @@ pub fn open_read_random(path: &NativePath) -> io::Result<File> {
     open_read_with(path, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_RANDOM_ACCESS)
 }
 
+/// [`open_read`] for a file read from its start to its end, one read after another: the system reads ahead of each read
+/// (`FILE_FLAG_SEQUENTIAL_SCAN`).
+#[cfg(windows)]
+pub fn open_read_sequential(path: &NativePath) -> io::Result<File> {
+    open_read_with(path, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN)
+}
+
 #[cfg(windows)]
 fn open_read_with(path: &NativePath, flags: u32) -> io::Result<File> {
     use std::os::windows::io::FromRawHandle;
@@ -108,6 +115,39 @@ pub fn open_read_random(path: &NativePath) -> io::Result<File> {
         let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
     }
     Ok(file)
+}
+
+/// [`open_read`] for a file read from its start to its end: on Linux the kernel is told so (`POSIX_FADV_SEQUENTIAL`);
+/// elsewhere the plain open.
+#[cfg(unix)]
+pub fn open_read_sequential(path: &NativePath) -> io::Result<File> {
+    let file = open_read(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for the call; the advice is a hint, and its failure is not an error.
+        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+    }
+    Ok(file)
+}
+
+/// The read a file is opened for, which the system's read-ahead follows (see [`open_read_hinted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadHint {
+    /// Reads here and there in the file: the system reads no further ahead than each read asks.
+    Random,
+    /// The file read from its start to its end: the system reads ahead.
+    Sequential,
+}
+
+/// The file at `path` opened for reading with `hint` (`None`: the plain open, [`open_read`]). The one place a read's
+/// hint is turned into the system's open, so a bench and the pipeline open a file the same way.
+pub fn open_read_hinted(path: &NativePath, hint: Option<ReadHint>) -> io::Result<File> {
+    match hint {
+        None => open_read(path),
+        Some(ReadHint::Random) => open_read_random(path),
+        Some(ReadHint::Sequential) => open_read_sequential(path),
+    }
 }
 
 /// Open the file at `path` to write it in place (the writer's copy of a new content into the original), while denying
@@ -321,36 +361,116 @@ fn link_then_unlink(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Move `path` and each of its `parts` (suffixes beside it, such as `-wal`; `""` is `path` itself) aside together, to the
-/// first free name beside `path`: `<name><mark>`, then `<name><mark>.1`, and so on. Returns the new path of `path`. The
-/// parts move in the order given, so the sidecars go first. A part that isn't there is not moved. A name is taken when
-/// any part's name beside it exists. Each move never replaces a file (see [`rename_no_replace`]), so a file another
-/// program makes between that check and its move fails the move, and the error names the part. (A preferences file that
-/// can't be read is kept so for the user, and an earlier one kept is never lost.) When a move fails, the parts already
-/// moved go back to their names, so `path` is never left without the sidecars its changes are in.
-pub fn move_aside(path: &Path, parts: &[&str], mark: &str) -> io::Result<PathBuf> {
-    let base = (0..=u32::MAX)
+/// The first free `mark` name beside `path` for `parts` (suffixes beside it, such as `-wal`; `""` is `path` itself): `mark`,
+/// then `mark.1`, and so on. A name is taken when any part's name beside it exists. The name is returned as the suffix
+/// it adds beside `path` (`beside(path, &name)` is the file).
+pub fn free_mark(path: &Path, parts: &[&str], mark: &str) -> io::Result<String> {
+    (0..=u32::MAX)
         .map(|n| if n == 0 { mark.to_string() } else { format!("{mark}.{n}") })
-        .find(|base| parts.iter().all(|part| !beside(path, &format!("{base}{part}")).exists()))
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::AlreadyExists, format!("no free name beside {}", path.display()))
-        })?;
+        .find(|name| parts.iter().all(|part| !beside(path, &format!("{name}{part}")).exists()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, format!("no free name beside {}", path.display())))
+}
+
+/// Move each of `parts` of `path` that exists, from its name with `from` added to its name with `to` added (`""` is the
+/// name itself), in the order given: the sidecars go first. A part that isn't there is not moved. Each move never
+/// replaces a file (see [`rename_no_replace`]), so a file another program makes in between fails the move, and the error
+/// names the part. When a move fails, the parts already moved go back to their names, so nothing is left half moved.
+pub fn move_parts(path: &Path, parts: &[&str], from: &str, to: &str) -> io::Result<()> {
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for part in parts {
-        let from = beside(path, part);
-        if from.exists() {
-            let to = beside(path, &format!("{base}{part}"));
-            if let Err(e) = rename_no_replace(&from, &to) {
+        let src = beside(path, &format!("{from}{part}"));
+        if src.exists() {
+            let dst = beside(path, &format!("{to}{part}"));
+            if let Err(e) = rename_no_replace(&src, &dst) {
                 // Each name moved back is free (its file was just moved off it), so the move back never replaces.
                 for (back_from, back_to) in moved.iter().rev() {
                     let _ = rename_no_replace(back_to, back_from);
                 }
-                return Err(io::Error::new(e.kind(), format!("can't move {} aside: {e}", from.display())));
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("can't move {} to {}: {e}", src.display(), dst.display()),
+                ));
             }
-            moved.push((from, to));
+            moved.push((src, dst));
         }
     }
-    Ok(beside(path, &base))
+    Ok(())
+}
+
+/// Move `path` and each of its `parts` aside together, to the first free name beside `path` ([`free_mark`]):
+/// `<name><mark>`, then `<name><mark>.1`, and so on. Returns the new path of `path`. The parts move in the order given
+/// ([`move_parts`]), so the sidecars go first. A part that isn't there is not moved. A file another program makes between
+/// the check for a free name and its move fails the move, and the error names the part. (A preferences file that can't
+/// be read is kept so for the user, and an earlier one kept is never lost.) When a move fails, the parts already moved go
+/// back to their names, so `path` is never left without the sidecars its changes are in.
+pub fn move_aside(path: &Path, parts: &[&str], mark: &str) -> io::Result<PathBuf> {
+    let name = free_mark(path, parts, mark)?;
+    move_parts(path, parts, "", &name)?;
+    Ok(beside(path, &name))
+}
+
+/// Give `to` the bytes of `from`, as a second name for the same file where the volume has links: a hard link. Where the
+/// link is refused (a file system without links), the file is copied to `to` and the copy flushed to disk. `to` is made
+/// here, so it must not exist: neither makes an existing name over. A failed copy removes the `to` it made.
+pub fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            let mut src = File::open(from)?;
+            let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+            let copied = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all());
+            if copied.is_err() {
+                drop(dst);
+                let _ = std::fs::remove_file(to);
+            }
+            copied
+        }
+    }
+}
+
+/// Flush the entries of the folder `dir` to disk, so a rename into it is durable. On Unix this is a sync of the folder's
+/// handle. On Windows the folder is opened with backup semantics and its handle flushed (`FlushFileBuffers`).
+#[cfg(unix)]
+pub fn sync_folder(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Flush the entries of the folder `dir` to disk (see the Unix one): the folder's handle, opened with backup semantics, is
+/// flushed.
+#[cfg(windows)]
+pub fn sync_folder(dir: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FlushFileBuffers, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the null pointers are optional arguments.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a handle just opened, owned by nothing else; the `File` closes it when dropped.
+    let folder = unsafe { File::from_raw_handle(h) };
+    // SAFETY: the handle is open for the call (`folder` owns it until after it).
+    if unsafe { FlushFileBuffers(h) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(folder);
+    Ok(())
 }
 
 #[cfg(test)]

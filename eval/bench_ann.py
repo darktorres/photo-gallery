@@ -24,9 +24,12 @@ import numpy as np
 
 from ann.data import FLOOR, K
 from ann.metrics import BANDS
+from atomic import atomic_path, atomic_text, atomic_write
 from common import CACHE_DIR, LIBRARY_SIZE, NO_SIM, WORK_DIR, ground_truth, image_list
+from device import cuda_device
 
-DIM = 512
+# The vector width is the real embeddings' (real_embeddings), passed to every stage: the generator, the index builds and the
+# cache names all follow it, so a model with another width never reads these files.
 OUT = CACHE_DIR / "ann"
 THREADS = os.cpu_count() or 8
 CHUNK = 262_144
@@ -58,47 +61,52 @@ class Gen:
         self.rng = np.random.default_rng(seed)
 
     def __call__(self, n: int) -> np.ndarray:
-        z = self.rng.standard_normal((n, DIM), dtype=np.float32)
+        z = self.rng.standard_normal((n, self.proj.shape[0]), dtype=np.float32)
         return normalize(self.mean + z @ self.proj).astype(np.float32)
 
 
-def paths(n: int) -> dict:
-    tag = f"{n // 1_000_000}M" if n % 1_000_000 == 0 else str(n)
+def paths(n: int, dim: int) -> dict:
+    tag = (f"{n // 1_000_000}M" if n % 1_000_000 == 0 else str(n)) + f"_d{dim}"
     return {k: OUT / f"{tag}_{k}" for k in ("base.f16", "queries.npy", "partners.npy", "meta.json", "exact.npz")}
 
 
 def stage_gen(n: int, nq: int, p: dict) -> None:
-    if p["base.f16"].exists():
+    """Writes the base, queries and partners, then meta.json last: meta.json is the set's completion marker, so a run
+    interrupted in the base's writing is generated again."""
+    if p["meta.json"].exists():
         return
     real, dup_cos = real_embeddings()
+    dim = real.shape[1]
     gen = Gen(real, seed=1)
     rng = np.random.default_rng(2)
-    base = np.lib.format.open_memmap(p["base.f16"], mode="w+", dtype=np.float16, shape=(n, DIM))
     t = time.perf_counter()
-    for s in range(0, n, CHUNK):
-        base[s : s + CHUNK] = gen(min(CHUNK, n - s))
-    queries = gen(nq)
-    # Each query's partner: cosine c uniform in 0.3-0.99 (not the real duplicate pairs' distribution), along a fresh
-    # direction orthogonal to it.
-    c = rng.uniform(0.3, 0.99, nq).astype(np.float32)
-    u = gen(nq)
-    u = normalize(u - (u * queries).sum(1, keepdims=True) * queries)
-    partners = normalize(c[:, None] * queries + np.sqrt(1 - c[:, None] ** 2) * u)
-    where = rng.choice(n, nq, replace=False)
-    base[where] = partners.astype(np.float16)
-    base.flush()
-    del base
-    np.save(p["queries.npy"], queries.astype(np.float16))
-    np.save(p["partners.npy"], where)
+    with atomic_path(p["base.f16"]) as tmp:
+        base = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float16, shape=(n, dim))
+        for s in range(0, n, CHUNK):
+            base[s : s + CHUNK] = gen(min(CHUNK, n - s))
+        queries = gen(nq)
+        # Each query's partner: cosine c uniform in 0.3-0.99 (not the real duplicate pairs' distribution), along a fresh
+        # direction orthogonal to it.
+        c = rng.uniform(0.3, 0.99, nq).astype(np.float32)
+        u = gen(nq)
+        u = normalize(u - (u * queries).sum(1, keepdims=True) * queries)
+        partners = normalize(c[:, None] * queries + np.sqrt(1 - c[:, None] ** 2) * u)
+        where = rng.choice(n, nq, replace=False)
+        base[where] = partners.astype(np.float16)
+        base.flush()
+        del base
+    atomic_write(p["queries.npy"], lambda f: np.save(f, queries.astype(np.float16)))
+    atomic_write(p["partners.npy"], lambda f: np.save(f, where))
     meta = {
         "n": n,
         "nq": nq,
+        "dim": dim,
         "partner_cos": c.tolist(),
         "gen_s": time.perf_counter() - t,
         "real_dup_cos_pcts": np.percentile(dup_cos, [5, 25, 50, 75, 95]).round(3).tolist(),
         "real_dups": len(dup_cos),
     }
-    p["meta.json"].write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    atomic_text(p["meta.json"], json.dumps(meta, indent=2))
     print(
         f"gen: {n:,} vectors in {meta['gen_s']:.0f} s; real duplicate cosines p5/25/50/75/95 "
         f"{meta['real_dup_cos_pcts']} ({len(dup_cos)} pairs)",
@@ -141,14 +149,15 @@ def stage_check() -> dict:
 QBLOCK = 1024  # queries per GEMM: the (QBLOCK x CHUNK) similarity block must fit the 6 GB GPU (1 GB in fp32)
 
 
-def all_pairs_rate() -> float:
+def all_pairs_rate(dim: int) -> float:
     """Pairs/s of the step an exact all-pairs k-NN would repeat: an fp16 GEMM (tensor cores, fp32 accumulation) of a
     query block against a base chunk, then top-K, both resident on the GPU (streaming the base is not included)."""
     import torch
 
-    g = torch.Generator(device="cuda").manual_seed(0)
-    a = torch.randn(4096, DIM, device="cuda", dtype=torch.float16, generator=g)
-    b = torch.randn(CHUNK // 2, DIM, device="cuda", dtype=torch.float16, generator=g)
+    device = cuda_device()
+    g = torch.Generator(device=device).manual_seed(0)
+    a = torch.randn(4096, dim, device=device, dtype=torch.float16, generator=g)
+    b = torch.randn(CHUNK // 2, dim, device=device, dtype=torch.float16, generator=g)
     for _ in range(3):
         (a @ b.T).topk(K, dim=1)
     torch.cuda.synchronize()
@@ -159,21 +168,22 @@ def all_pairs_rate() -> float:
     return 10 * len(a) * len(b) / (time.perf_counter() - t)
 
 
-def stage_exact(p: dict) -> dict:
+def stage_exact(p: dict, dim: int) -> dict:
     """Top-K by brute force on the GPU, in fp32 so the ground truth carries no fp16 rounding."""
     import torch
 
     if p["exact.npz"].exists():
         d = np.load(p["exact.npz"])
         return {"ids": d["ids"], "sims": d["sims"], "rate": float(d["rate"])}
+    device = cuda_device()
     base = np.load(p["base.f16"], mmap_mode="r")
-    q = torch.from_numpy(np.load(p["queries.npy"])).cuda().float()
+    q = torch.from_numpy(np.load(p["queries.npy"])).to(device).float()
     n = len(base)
-    best_s = torch.full((len(q), K), NO_SIM, device="cuda")
-    best_i = torch.zeros((len(q), K), dtype=torch.long, device="cuda")
+    best_s = torch.full((len(q), K), NO_SIM, device=device)
+    best_i = torch.zeros((len(q), K), dtype=torch.long, device=device)
     t = time.perf_counter()
     for s in range(0, n, CHUNK):
-        chunk = torch.from_numpy(np.ascontiguousarray(base[s : s + CHUNK])).cuda().float()
+        chunk = torch.from_numpy(np.ascontiguousarray(base[s : s + CHUNK])).to(device).float()
         for r in range(0, len(q), QBLOCK):
             v, i = (q[r : r + QBLOCK] @ chunk.T).topk(K, dim=1)
             allv = torch.cat([best_s[r : r + QBLOCK], v], 1)
@@ -182,14 +192,14 @@ def stage_exact(p: dict) -> dict:
             best_i[r : r + QBLOCK] = alli.gather(1, o)
     torch.cuda.synchronize()
     wall = time.perf_counter() - t
-    rate = all_pairs_rate()
+    rate = all_pairs_rate(dim)
     print(
         f"exact: {len(q):,} queries x {n:,} in {wall:.0f} s (fp32); fp16 GEMM + top-{K}: {rate / 1e9:.1f} G pairs/s, "
         f"70M all-pairs ≈ {LIBRARY_SIZE**2 / rate / 3600:.0f} GPU hours",
         flush=True,
     )
     ids, sims = best_i.cpu().numpy(), best_s.cpu().numpy()
-    np.savez(p["exact.npz"], ids=ids, sims=sims, rate=rate)
+    atomic_write(p["exact.npz"], lambda f: np.savez(f, ids=ids, sims=sims, rate=rate))
     return {"ids": ids, "sims": sims, "rate": rate}
 
 
@@ -206,7 +216,7 @@ def score_search(found: np.ndarray, exact: dict, partners: np.ndarray, cos: np.n
     return {"recall_at_10": float(recall), "partners_found": float(hit[cos >= FLOOR].mean()), "bands": bands}
 
 
-def stage_usearch(p: dict, exact: dict, dtype: str) -> list[dict]:
+def stage_usearch(p: dict, exact: dict, dtype: str, dim: int) -> list[dict]:
     from usearch.index import Index
 
     base = np.load(p["base.f16"], mmap_mode="r")
@@ -214,7 +224,7 @@ def stage_usearch(p: dict, exact: dict, dtype: str) -> list[dict]:
     partners = np.load(p["partners.npy"])
     cos = partner_cos(p)
     n = len(base)
-    index = Index(ndim=DIM, metric="cos", dtype=dtype, connectivity=16, expansion_add=128)
+    index = Index(ndim=dim, metric="cos", dtype=dtype, connectivity=16, expansion_add=128)
     t = time.perf_counter()
     for s in range(0, n, CHUNK):
         x = np.asarray(base[s : s + CHUNK], dtype=np.float32)
@@ -266,7 +276,7 @@ def rerank(base, q: np.ndarray, cand: np.ndarray) -> np.ndarray:
     return out
 
 
-def stage_faiss(p: dict, exact: dict) -> list[dict]:
+def stage_faiss(p: dict, exact: dict, dim: int) -> list[dict]:
     import faiss
 
     faiss.omp_set_num_threads(THREADS)
@@ -280,7 +290,7 @@ def stage_faiss(p: dict, exact: dict) -> list[dict]:
     rng = np.random.default_rng(5)
     train = np.asarray(base[np.sort(rng.choice(n, 300_000, replace=False))], dtype=np.float32)
     for name, spec in (("IVF-PQ64", f"IVF{nlist},PQ64"), ("IVF-SQ8", f"IVF{nlist},SQ8")):
-        index = faiss.index_factory(DIM, spec, faiss.METRIC_INNER_PRODUCT)
+        index = faiss.index_factory(dim, spec, faiss.METRIC_INNER_PRODUCT)
         t = time.perf_counter()
         index.train(train)
         train_s = time.perf_counter() - t
@@ -290,7 +300,7 @@ def stage_faiss(p: dict, exact: dict) -> list[dict]:
         add_s = time.perf_counter() - t
         ivf = faiss.extract_index_ivf(index)
         # Codes + 8-byte ids per vector, plus the coarse centroids (RSS would also count the mapped base file).
-        ram = (n * (ivf.code_size + 8) + nlist * DIM * 4) / 2**30
+        ram = (n * (ivf.code_size + 8) + nlist * dim * 4) / 2**30
         print(
             f"faiss {name}: train {train_s:.0f} s, add {n:,} in {add_s:.0f} s ({n / add_s:,.0f} vectors/s); RAM ≈ {ram:.2f} GB",
             flush=True,
@@ -334,8 +344,10 @@ def main() -> None:
     ap.add_argument("--usearch-dtype", nargs="+", default=["i8"])
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
-    p = paths(args.n)
-    results_path = OUT / f"bench_ann_{p['base.f16'].name.split('_')[0]}.json"
+    dim = real_embeddings()[0].shape[1]  # the width of the embeddings every stage works in
+    print(f"bench_ann: vectors of dimension {dim} (the subset's SSCD embeddings)", flush=True)
+    p = paths(args.n, dim)
+    results_path = OUT / f"bench_ann_{p['base.f16'].name.split('_')[0]}_d{dim}.json"
     results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else {}
     if "gen" in args.stages:
         stage_gen(args.n, args.queries, p)
@@ -343,18 +355,18 @@ def main() -> None:
         results["check"] = stage_check()
     rows = [r for r in results.get("rows", []) if not any(r["index"].startswith(s) for s in args.stages)]
     if {"exact", "usearch", "faiss"} & set(args.stages):
-        exact = stage_exact(p)
+        exact = stage_exact(p, dim)
         partners = np.load(p["partners.npy"])
         sc = score_search(exact["ids"], exact, partners, partner_cos(p))
         results["exact"] = {"pairs_per_s": exact["rate"], "hours_70m_all_pairs": LIBRARY_SIZE**2 / exact["rate"] / 3600, **sc}
         print(f"exact: partners ≥ {FLOOR} in the top {K}: {sc['partners_found']:.4f} {sc['bands']}", flush=True)
         if "usearch" in args.stages:
             for dt in args.usearch_dtype:
-                rows += stage_usearch(p, exact, dt)
+                rows += stage_usearch(p, exact, dt, dim)
         if "faiss" in args.stages:
-            rows += stage_faiss(p, exact)
+            rows += stage_faiss(p, exact, dim)
     results["rows"] = rows
-    results_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    atomic_text(results_path, json.dumps(results, indent=2))
     print(f"wrote {results_path}")
 
 

@@ -33,10 +33,20 @@ pub enum Var {
     Record,
     /// The backtraces the heap profiler keeps untrimmed (the gallery binary).
     DhatUntrimmed,
-    /// Whether a test that needs an external tool fails when it is missing (`pg_platform::testing::require_tool`).
+    /// Whether a test that needs an external tool or a capability fails when it is missing (`pg_platform::testing::require`).
     RequireTools,
     /// The scratch folder the tests write under (`pg_platform::testing::base`).
     TestDir,
+    /// The Qt kit folder the desktop build links against (a build's variable, `Reader::Build`).
+    QtDir,
+    /// Whether the desktop build links Qt statically (a build's flag, `Reader::Build`).
+    QtStatic,
+    /// The static FFmpeg's lib folder, read by the static desktop and video builds (`Reader::Build`).
+    FfmpegStatic,
+    /// The desktop build's content key, which CI sets (`Reader::Build`).
+    DesktopContentKey,
+    /// The video build's content key, which CI sets (`Reader::Build`).
+    VideoContentKey,
 }
 
 impl Var {
@@ -55,6 +65,11 @@ impl Var {
             Var::DhatUntrimmed => "PG_DHAT_UNTRIMMED",
             Var::RequireTools => "PG_REQUIRE_TOOLS",
             Var::TestDir => "PG_TEST_DIR",
+            Var::QtDir => "PG_QT_DIR",
+            Var::QtStatic => "PG_QT_STATIC",
+            Var::FfmpegStatic => "PG_FFMPEG_STATIC",
+            Var::DesktopContentKey => "PG_DESKTOP_CONTENT_KEY",
+            Var::VideoContentKey => "PG_VIDEO_CONTENT_KEY",
         }
     }
 }
@@ -158,13 +173,13 @@ pub const VARS: &[Spec] = &[
         name: "PG_DHAT_UNTRIMMED",
         kind: Kind::Flag,
         reader: Reader::App,
-        doc: "Set to any value, the heap profiler keeps its backtraces whole (the `dhat-heap` build only).",
+        doc: "On: the heap profiler keeps its backtraces whole, not cut to ten frames (the `dhat-heap` build only).",
     },
     Spec {
         name: "PG_REQUIRE_TOOLS",
         kind: Kind::Flag,
         reader: Reader::App,
-        doc: "On (CI sets it): a test that needs a missing external tool fails instead of skipping.",
+        doc: "On (CI sets it): a test that needs a missing external tool or CPU feature fails instead of skipping.",
     },
     Spec {
         name: "PG_TEST_DIR",
@@ -203,6 +218,12 @@ pub const VARS: &[Spec] = &[
         doc: "The FFmpeg binaries folder the video crate's build emits for its loader; set by the build, not by an operator.",
     },
     Spec {
+        name: "PG_MASCOT_COUNT",
+        kind: Kind::Text,
+        reader: Reader::Build,
+        doc: "The number of mascot images the desktop build counts (`crates/desktop/build.rs`) and emits for `lib.rs`'s `env!`; set by the build, not by an operator.",
+    },
+    Spec {
         name: "PG_QT_DIR",
         kind: Kind::Path,
         reader: Reader::Build,
@@ -212,7 +233,7 @@ pub const VARS: &[Spec] = &[
         name: "PG_QT_STATIC",
         kind: Kind::Flag,
         reader: Reader::Build,
-        doc: "Set in the build's environment to link Qt statically from `PG_QT_DIR` (`crates/desktop/build.rs`); presence, not a value.",
+        doc: "On, in the build's environment, to link Qt statically from `PG_QT_DIR` (`crates/desktop/build.rs`); an empty value is unset, and other text is an error.",
     },
     Spec {
         name: "PG_FFMPEG_STATIC",
@@ -370,6 +391,11 @@ mod tests {
             Var::DhatUntrimmed,
             Var::RequireTools,
             Var::TestDir,
+            Var::QtDir,
+            Var::QtStatic,
+            Var::FfmpegStatic,
+            Var::DesktopContentKey,
+            Var::VideoContentKey,
         ];
         let names: BTreeSet<&str> = VARS.iter().map(|spec| spec.name).collect();
         assert_eq!(names.len(), VARS.len(), "a name is registered twice");

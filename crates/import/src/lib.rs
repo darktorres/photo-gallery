@@ -16,7 +16,8 @@ pub mod pairs;
 use pg_analysis::analyze::Analyzer;
 use pg_catalog::{Catalog, Tx, WorkItem};
 use pg_model::analysis::Analysis;
-use pg_model::media::Kind;
+use pg_model::format::Format;
+use pg_model::media::{Ext, Kind};
 use pg_model::num::count_u64;
 use pg_model::path::{FilePath, WorkList};
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ use std::path::PathBuf;
 use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed};
 use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 
 /// What the import couldn't do: the analysis of a file failed, the catalog failed, the pipeline failed, or the pass's own
 /// list didn't hold the item it was asked for.
@@ -51,11 +52,15 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl From<Error> for Failed {
-    /// A file whose analysis refuses it is a data failure, stored as failed; anything else of the pass is ordinary.
+    /// A file whose analysis refuses it is a data failure, stored as failed; a file that couldn't be read is a read
+    /// failure, left pending and recorded nowhere; anything else of the pass is ordinary.
     fn from(error: Error) -> Failed {
         match error {
             Error::Pass(failed) => failed,
-            Error::Analysis(_) => Failed::new(Class::Data, error),
+            Error::Analysis(analysis) => {
+                let class = if analysis.is_unreadable() { Class::Read } else { Class::Data };
+                Failed::new(class, Error::Analysis(analysis))
+            }
             Error::Catalog(_) | Error::Dedup(_) | Error::Invalid(_) => Failed::new(Class::Other, error),
         }
     }
@@ -85,6 +90,11 @@ pub struct ImportStats {
     pub failed: usize,
     /// Files changed while they were read (or being rewritten by the app): nothing stored, due again.
     pub changed: usize,
+    /// The files that couldn't be read this time (a locked file, an offline drive): nothing stored and nothing
+    /// recorded, so they stay pending and are due again at the next pass.
+    pub unreadable: usize,
+    /// Every pending file was looked at: the pass wasn't stopped before the last batch.
+    pub complete: bool,
 }
 
 /// What the writer has stored so far.
@@ -93,6 +103,7 @@ struct Counts {
     files: usize,
     failed: usize,
     changed: usize,
+    unreadable: usize,
 }
 
 /// The pending files analyzed, and never stopped but by `ctl`.
@@ -123,13 +134,14 @@ pub fn import_while(
     let stored_at = STORE.mark();
     let items = &work.items;
     let sep = catalog.rules().sep_byte();
-    let mut stats = ImportStats { pending: items.len(), files: 0, failed: 0, changed: 0 };
+    let mut stats =
+        ImportStats { pending: items.len(), files: 0, failed: 0, changed: 0, unreadable: 0, complete: true };
     if items.is_empty() {
         return Ok(stats);
     }
 
     // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(Phase::Import, count_u64(items.len()));
+    let _phase = ctl.begin(PassPhase::Import, count_u64(items.len()));
 
     let (state, result) = pipeline::batched(
         pipeline::Pass { items, opts, ctl },
@@ -143,19 +155,24 @@ pub fn import_while(
             let size = usize::try_from(item.size).unwrap_or(usize::MAX);
             // The gathers read through the pipeline's source (`pg_jobs::source::ReadSeek`), a trait object: the
             // container's readers take it by a reference to it, which is `Read + Seek` itself.
-            if size > JPEG_HINT && is_named(name, &[b".jpg", b".jpeg", b".jfif"]) {
+            // The gathers are for the JPEG and PNG names: the format the name's last extension is (`Ext`, case-blind). The
+            // read is chosen by name: another format under a JPEG's or a PNG's name is gathered as one too, and then read
+            // whole, as the gather finds no header of that format.
+            let format = Ext::of_name_bytes(name).and_then(Ext::format);
+            if size > JPEG_HINT && format == Some(Format::Jpeg) {
                 return Read::Gather { hint: JPEG_HINT, gather: |mut file| pg_container::jpeg_import_bytes(&mut file) };
             }
-            if size > PNG_GATHER_FROM && is_named(name, &[b".png"]) {
+            if size > PNG_GATHER_FROM && format == Some(Format::Png) {
                 return Read::Gather { hint: PNG_HINT, gather: |mut file| pg_container::png_import_bytes(&mut file) };
             }
             Read::File
         },
         || Analyzer::new().map_err(Error::Analysis),
         |analyzer, item, bytes| {
-            // An analysis that refuses the file is the file's failure (`Data`, recorded): the one contract of the
-            // pipeline's passes (section 10, D4).
-            let refused = |e| ItemError::File(Failed::new(Class::Data, Error::Analysis(e)));
+            // An analysis that refuses the file is the file's failure: `Data` (recorded) when its bytes don't decode,
+            // `Read` (left pending) when it couldn't be read. The one contract of the pipeline's passes (section 10, D4),
+            // which `Failed::from` keeps.
+            let refused = |e| ItemError::File(Failed::from(Error::Analysis(e)));
             if item.kind == Kind::Video {
                 let disk = video_disk_path(&work, item.path, sep);
                 analyzer.video(&disk, item.turns).map_err(refused)
@@ -163,7 +180,7 @@ pub fn import_while(
                 analyzer.analyze(bytes, item.turns).map_err(refused)
             }
         },
-        Batch { size: pg_catalog::WRITE_BATCH, every: None },
+        Batch { size: pg_catalog::PASS_BATCH, every: None },
         (catalog, Counts::default()),
         |(catalog, counts), batch| store(catalog, counts, batch, ctl).map(|()| still_wanted()),
     );
@@ -172,6 +189,10 @@ pub fn import_while(
     stats.files = counts.files;
     stats.failed = counts.failed;
     stats.changed = counts.changed;
+    stats.unreadable = counts.unreadable;
+    // Each file ended as one of the outcomes counted (a failure stored counts as a file); fewer means the pass was
+    // stopped before its last batch.
+    stats.complete = counts.files + counts.changed + counts.unreadable == items.len();
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
     pass.field("pending", stats.pending);
@@ -184,14 +205,6 @@ pub fn import_while(
 /// The analyses stored, batch by batch: each is one write transaction of the writer's thread.
 static STORE: pg_perf::Tally = pg_perf::Tally::new("import.store");
 
-/// Whether a file's name ends in one of `exts` (ASCII, in any case). The read is chosen by name: another format under a
-/// JPEG's or a PNG's name is gathered as one too, and then read whole, as the gather finds no header of that format.
-fn is_named(name: &[u8], exts: &[&[u8]]) -> bool {
-    exts.iter().any(|ext| {
-        name.len() >= ext.len() && name.get(name.len() - ext.len()..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
-    })
-}
-
 /// Stores a batch of analyses (or failures) in one transaction. It runs on the writer's thread (`pipeline::batched`),
 /// while the workers analyze the next files.
 fn store(
@@ -203,7 +216,7 @@ fn store(
     let mut store = STORE.timer();
     store.items(count_u64(batch.len()));
     in_batch_tx(catalog, ctl, |tx| {
-        let mut writer = tx.analysis_writer(pg_analysis::analyze::IMPORT_VERSION)?;
+        let mut writer = tx.analysis_writer(pg_model::versions::IMPORT_VERSION)?;
         for (item, result) in batch.drain(..) {
             let result = match result {
                 Ok(a) => Ok(a),
@@ -222,6 +235,12 @@ fn store(
                 // and the file stays pending (its next scan sees the new size and time as well).
                 Err(e) if e.is_changed() => {
                     counts.changed += 1;
+                    continue;
+                }
+                // A read that failed is not a result of the file: nothing is stored or recorded, and the file stays
+                // pending, due again at the next pass (any media; BACKGROUND_JOB_AUDIT_FIXES D7).
+                Err(e) if e.is_read() => {
+                    counts.unreadable += 1;
                     continue;
                 }
                 Err(e) => {

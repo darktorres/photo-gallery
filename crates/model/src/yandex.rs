@@ -19,6 +19,8 @@ pub enum RequestError {
     Recorded(String),
     /// A result's file that is not an image this app decodes: what failed.
     Undecodable(String),
+    /// The search that held the result (or the save's files) is no longer shown, so there is nothing to take it from.
+    NoSearch,
 }
 
 /// What an answer from Yandex lacked, or what the app's own state lacked, as a typed reason: the front ends word each one.
@@ -42,22 +44,16 @@ pub enum UnexpectedReason {
     NotAnImage,
     /// The picture is larger than the download limit.
     TooLarge,
-    /// The search has no result of that id.
-    NoResult,
-    /// There is no search to take a result from.
-    NoSearch,
-    /// Nothing is on screen to save.
-    NoSearchOnScreen,
-    /// The request was never made (the app's stand-in before a search).
-    NotCalled,
     /// A result's address is not a web address the app fetches: no host, a user name in it, or a scheme other than http
     /// and https.
     NotWebAddress,
+    /// The result's server resolves to an address the app does not fetch from: a local, private or reserved one.
+    AddressRefused,
 }
 
 /// Where a search or a save is, while it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
+pub enum YandexPhase {
     /// The search has begun.
     Starting,
     /// The photo is being uploaded.
@@ -110,8 +106,8 @@ pub enum SearchError {
 /// Why one save failed. The first one is kept in [`Saved`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveFailure {
-    /// The client could not be made, so nothing was downloaded.
-    Client(RequestError),
+    /// No search is on screen to take the files from, so nothing was downloaded.
+    NoSearch(RequestError),
     /// A file could not be downloaded.
     Download {
         /// The file's address.
@@ -149,7 +145,7 @@ pub struct Saved {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum YandexStatus {
     /// A step in progress.
-    Working(Phase),
+    Working(YandexPhase),
     /// The search ended. The note is there when the similar images stopped early or failed.
     Searched(Option<SimilarNote>),
     /// The search ended without results.

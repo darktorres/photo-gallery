@@ -16,21 +16,24 @@ in score) and reported as a ratio to the reference's bytes.
 """
 
 import csv
-import itertools
+import io
 import math
 import os
 import statistics
 import subprocess
 import sys
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # eval/: atomic, quality, stdio
 import env
 from timing import median_s, seconds_of
 
+from atomic import atomic_path, atomic_text
 from linux import ENCODES as W
 from linux import EVAL, INPUTS, NAMES
+from quality import bytes_at_score
+from stdio import use_utf8_output
 
 BIN = EVAL / "bin"
 QUALITIES = [50, 60, 70, 75, 80, 85, 90, 95]
@@ -45,15 +48,14 @@ def run(cmd, **kw):
 
 
 def png_of(ppm):  # guetzli reads PNG only
-    """The PNG of a PPM, written to a temp name of its own and renamed, so a concurrent caller never sees a half-written
-    file: the four guetzli jobs of one file may all miss the PNG at once."""
+    """The PNG of a PPM, written through a temp name of its own and renamed (atomic_path), so a concurrent caller never
+    sees a half-written file: the four guetzli jobs of one file may all miss the PNG at once."""
     png = ppm.with_suffix(".png")
     if not png.exists():
         from PIL import Image  # the eval image's venv
 
-        tmp = png.with_name(f"{png.name}.{uuid.uuid4().hex}.tmp")
-        Image.open(ppm).save(tmp, format="PNG", compress_level=1)
-        tmp.replace(png)
+        with atomic_path(png) as tmp:
+            Image.open(ppm).save(tmp, format="PNG", compress_level=1)
     return png
 
 
@@ -115,9 +117,8 @@ def encode():
         name, ppm, enc, q, cmd = job
         out = W / "out" / f"{name}.{enc}.q{q}.jpg"
         if not out.exists():
-            tmp = out.with_name(f"{out.name}.{uuid.uuid4().hex}.tmp")
-            run(expand(cmd, ppm, tmp))
-            tmp.rename(out)
+            with atomic_path(out) as tmp:  # the encoder writes the temp name; it replaces out only when the encode succeeds
+                run(expand(cmd, ppm, tmp))
         return out
 
     todo = sorted(jobs(), key=lambda j: j[2] == "guetzli", reverse=True)  # guetzli first: the longest
@@ -149,7 +150,7 @@ def speed():
         rows.append(line)
         print(*line, sep="\t", flush=True)
     lines = ["\t".join(["image", *ENCODERS])] + ["\t".join(r) for r in rows]
-    (W / "speed.tsv").write_text("\n".join(lines) + "\n")
+    atomic_text(W / "speed.tsv", "\n".join(lines) + "\n")
 
 
 def score_one(out):
@@ -170,7 +171,7 @@ def score():
     cache = W / "scores.csv"
     known = {}  # output name -> (bytes, mtime_ns, score)
     if cache.exists():
-        with cache.open(newline="") as f:
+        with cache.open(newline="", encoding="utf-8") as f:
             rows = csv.DictReader(f)
             if rows.fieldnames == CACHE_FIELDS:  # an older layout is scored again
                 known = {r["file"]: (int(r["bytes"]), int(r["mtime_ns"]), float(r["ssimulacra2"])) for r in rows}
@@ -185,12 +186,13 @@ def score():
     with ThreadPoolExecutor(os.cpu_count()) as ex:
         for p, s in zip(todo, ex.map(score_one, todo), strict=True):
             known[p.name] = (stats[p].st_size, stats[p].st_mtime_ns, s)
-    with cache.open("w", newline="") as f:
-        wr = csv.writer(f)
-        wr.writerow(CACHE_FIELDS)
-        for k in sorted(known):
-            size, mtime, s = known[k]
-            wr.writerow([k, size, mtime, f"{s:.3f}"])
+    buf = io.StringIO(newline="")
+    wr = csv.writer(buf)
+    wr.writerow(CACHE_FIELDS)
+    for k in sorted(known):
+        size, mtime, s = known[k]
+        wr.writerow([k, size, mtime, f"{s:.3f}"])
+    atomic_text(cache, buf.getvalue())
     # name -> enc -> [(q, bytes, score)]
     data = {}
     for p in outs:
@@ -211,23 +213,21 @@ def score():
         w, h = ppm_size(W / "src" / f"{name}.ppm")
         cells = []
         for e in encs[1:]:
-            pts = sorted(data[name].get(e, []), key=lambda r: r[2])
-            if not pts:
+            points = [(s, b) for _, b, s in data[name].get(e, [])]  # (score, bytes): the sweep quality.py interpolates
+            try:
+                by, flag = bytes_at_score(points, ref[2])
+            except ValueError as err:  # a sweep whose bytes fall as its score rises is not interpolated
+                cells.append("sweep?")
+                print(f"  {name}, {e}: {err}", file=sys.stderr)
+                continue
+            if by is None:
                 cells.append("—")
                 continue
-            if ref[2] < pts[0][2]:
-                cells.append("<" + f"{pts[0][1] / ref[1]:.3f}")
+            if flag:  # a bound: the sweep does not reach the reference score, so it stays out of the median
+                cells.append(flag + f"{by / ref[1]:.3f}")
                 continue
-            if ref[2] > pts[-1][2]:
-                cells.append(">" + f"{pts[-1][1] / ref[1]:.3f}")
-                continue
-            for a, b in itertools.pairwise(pts):
-                if a[2] <= ref[2] <= b[2]:
-                    t = 0 if b[2] == a[2] else (ref[2] - a[2]) / (b[2] - a[2])
-                    by = math.exp(math.log(a[1]) + t * (math.log(b[1]) - math.log(a[1])))
-                    ratios[e].append(by / ref[1])
-                    cells.append(f"{by / ref[1]:.3f}")
-                    break
+            ratios[e].append(by / ref[1])
+            cells.append(f"{by / ref[1]:.3f}")
         print(name.ljust(22), f"{ref[2]:9.2f}", f"{ref[1] * 8 / (w * h):8.3f}", *[c.rjust(13) for c in cells])
     print("median".ljust(40), *[(f"{statistics.median(ratios[e]):.3f}" if ratios[e] else "—").rjust(13) for e in encs[1:]])
     print("\nEvery point: image encoder quality bytes bpp ssimulacra2")
@@ -241,5 +241,6 @@ def score():
 
 
 if __name__ == "__main__":
+    use_utf8_output()
     print(env.line())
     {"prepare": prepare, "encode": encode, "speed": speed, "score": score}[sys.argv[1]]()

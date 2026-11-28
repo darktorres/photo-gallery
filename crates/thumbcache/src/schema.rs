@@ -2,15 +2,15 @@
 //! (kept, started over, or moved aside as damaged), and the writer's connection to it.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use pg_dbfile::{Damage, Expected, Schema};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use crate::config::{CACHE_VERSION, MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
+use crate::config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 use crate::error::{Error, Result};
 use crate::maintenance::{Drift, heal_if_due};
 use pg_model::notice::StartOverReason;
+use pg_model::versions::CACHE_VERSION;
 
 /// `PRAGMA auto_vacuum`'s value for incremental vacuum (0 none, 1 full, 2 incremental).
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
@@ -83,10 +83,6 @@ const SEEDS: &[(&str, &str)] = &[("limits", "one"), ("totals", "one")];
 /// (this code never replaces entries; anything else writing the file might).
 pub(crate) const CONNECTION_PRAGMAS: &str =
     "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA recursive_triggers = ON;";
-
-/// How long a statement waits for another connection's lock before it fails (`busy_timeout`, on every connection to
-/// the cache): the writer's transactions and the readers' pass both wait for each other, rather than failing at once.
-pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Why a file is started over, inside the cache: the reason, and the technical account of it ([`Event::StartedOver`](crate::Event::StartedOver)).
 pub(crate) struct Why {
@@ -192,16 +188,15 @@ fn output_version_text(output: Option<i64>) -> String {
 /// [`judge`]'s reads, on the file's connection `conn`: its schema compared with this build's (`expected`), its header
 /// fields and its owner.
 fn read_found(conn: &Connection, catalog_id: &str, expected: &Schema) -> rusqlite::Result<Found> {
+    // Whose the file is, and its shape, by the shared judgement: only the cache's own application id makes a file ours. A
+    // database with another id, or none (an earlier build's cache set none), is another program's: refused, and left alone.
+    let shape = match pg_dbfile::judge_conn(conn, SEEDS, expected, APPLICATION_ID)? {
+        pg_dbfile::Found::New => return Ok(Found::New),
+        found @ pg_dbfile::Found::Foreign { .. } => return Ok(Found::Foreign { why: found.to_string() }),
+        pg_dbfile::Found::Usable => None,
+        pg_dbfile::Found::Differs(difference) => Some(difference),
+    };
     let schema = Schema::read(conn, SEEDS)?;
-    if schema.is_empty() {
-        return Ok(Found::New);
-    }
-    let id = pg_dbfile::application_id(conn)?;
-    // A cache of an earlier build has no application id, but it has the two tables every cache has.
-    let ours = id == APPLICATION_ID || (id == 0 && schema.has_table("entries") && schema.has_table("limits"));
-    if !ours {
-        return Ok(Found::Foreign { why: "it is not a thumbnail cache".to_string() });
-    }
     // The cap a stale file had: none when an earlier layout's `limits` has no `cap` column (or no table, or no row).
     // Any other failure to read it (busy, no permission, damage) is an error, so the cap is never replaced by the
     // default because of one.
@@ -231,10 +226,8 @@ fn read_found(conn: &Connection, catalog_id: &str, expected: &Schema) -> rusqlit
     let other_build = |detail: String| Some(Why { reason: StartOverReason::OtherBuild, detail });
     let difference = if version != CACHE_VERSION {
         other_build(layout_version_text(version))
-    } else if let Some(difference) = schema.difference(expected) {
+    } else if let Some(difference) = shape {
         other_build(difference.to_string())
-    } else if id != APPLICATION_ID {
-        other_build(format!("application id {id}, not a cache's"))
     } else if auto_vacuum != AUTO_VACUUM_INCREMENTAL {
         other_build("auto_vacuum is not incremental, so its free pages can't be given back".to_string())
     } else if output != Some(pg_model::versions::THUMB_OUTPUT_VERSION) {
@@ -436,7 +429,9 @@ pub(crate) fn hold_shared(path: &Path) -> Result<pg_dbfile::Live> {
 /// is given and the file has the table for it. The file was judged by [`judge`] first, so only a new one is made here.
 fn open_file(path: &Path, catalog_id: &str, cap_bytes: Option<i64>) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
-    conn.busy_timeout(BUSY_TIMEOUT)?;
+    // Every connection to the cache waits this long for another's lock (`pg_dbfile::BUSY_TIMEOUT`): the writer's
+    // transactions and the readers' pass wait for each other, rather than failing at once.
+    conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     // auto_vacuum must be set before the first table exists. Setting it writes page 1 even when the file already has
     // it, so it is set only when it differs: a cache judged usable has it, and its open must write nothing before the
     // day's check (which may find the file damaged and move it aside as it was).

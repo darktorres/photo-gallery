@@ -176,7 +176,7 @@ fn a_batch_that_cant_be_written_stores_nothing_and_leaves_its_files_due() -> Res
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (a, good, mut c) = imported("borders-locked")?;
     damage(&a, good.len())?;
-    let failing = pg_catalog::fixture::LedgerWritesFail::start();
+    let failing = pg_catalog::fixture::LedgerWritesFail::on(&c)?;
     let found = pg_borders::find(&mut c, &opts(), &pg_catalog::VolumeSet::All, &Control::new());
     drop(failing);
     assert!(found.is_err(), "the batch couldn't be written");

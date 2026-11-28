@@ -1,4 +1,4 @@
-// Wuffs (github.com/google/wuffs) through wuffs_aux::DecodeImage, to 4-byte RGBX pixels (wuffs' RGBA_NONPREMUL layout, no alpha used): its AVX2 YCbCr path writes 4-byte pixels
+// Wuffs (github.com/google/wuffs) through wuffs_aux::DecodeImage, to 4-byte pixels read as RGBX (wuffs' RGBA_NONPREMUL layout, the alpha byte not used): its AVX2 YCbCr path writes 4-byte pixels
 // (3-byte formats take the generic per-pixel path). Pixel and work buffers are reused across decodes, as the other
 // decoders reuse theirs.
 #include "decoder.h"
@@ -54,7 +54,7 @@ struct Wuffs : Decoder {
 }  // namespace
 
 void add_wuffs(std::vector<DecoderSpec>& v) {
-    v.push_back({"wuffs", "Wuffs (wuffs_aux::DecodeImage), RGBA (opaque)", [] { return std::make_unique<Wuffs>(); }});
+    v.push_back({"wuffs", "Wuffs (wuffs_aux::DecodeImage), RGBX (its RGBA output, alpha ignored)", [] { return std::make_unique<Wuffs>(); }});
 }
 #else
 void add_wuffs(std::vector<DecoderSpec>&) {}

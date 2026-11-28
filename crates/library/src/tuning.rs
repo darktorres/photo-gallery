@@ -85,9 +85,6 @@ pub(crate) fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-// The time now, in Unix seconds: the platform's clock, which every crate reads the same way.
-pub(crate) use pg_platform::clock::unix_now as now_secs;
-
 /// A lane's tuners and its drive. See the module comment.
 pub(crate) struct LaneTuner {
     cfg: TunerConfig,

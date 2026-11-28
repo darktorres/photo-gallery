@@ -14,7 +14,11 @@ import numpy as np
 import torch
 
 from ann.data import FLOOR, OUT, Base, size_tag
-from common import NO_SIM, save_atomic
+from atomic import atomic_write
+from common import NO_SIM
+from device import cuda_device
+
+DEVICE = cuda_device()  # the exact search runs on CUDA only, the same as the rest of the bake-off (eval/README.md, Errors)
 
 TOP = 64
 BLOCK = 1024  # query rows per GEMM: a (BLOCK x n) fp32 block is ~0.8 GB at 206k rows
@@ -25,15 +29,15 @@ def topk(x: np.ndarray, k: int, fp16: bool = False) -> tuple[np.ndarray, np.ndar
     as a production exact join would run; the returned sims are then fp16-rounded."""
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     dt = torch.float16 if fp16 else torch.float32
-    xt = torch.from_numpy(x).cuda().to(dt)
+    xt = torch.from_numpy(x).to(DEVICE).to(dt)
     n = len(xt)
-    sims = torch.empty(n, k, device="cuda")
-    ids = torch.empty(n, k, dtype=torch.int32, device="cuda")
+    sims = torch.empty(n, k, device=DEVICE)
+    ids = torch.empty(n, k, dtype=torch.int32, device=DEVICE)
     torch.cuda.synchronize()
     t = time.perf_counter()
     for s in range(0, n, BLOCK):
         block = xt[s : s + BLOCK] @ xt.T
-        r = torch.arange(len(block), device="cuda")
+        r = torch.arange(len(block), device=DEVICE)
         block[r, r + s] = NO_SIM
         v, i = block.float().topk(k, dim=1)
         sims[s : s + BLOCK], ids[s : s + BLOCK] = v, i.int()
@@ -44,7 +48,7 @@ def topk(x: np.ndarray, k: int, fp16: bool = False) -> tuple[np.ndarray, np.ndar
 
 def radius(x: np.ndarray, rows: np.ndarray, floor: float) -> list[tuple[np.ndarray, np.ndarray]]:
     """For each of `rows`: (ids, sims) of every other row with similarity >= floor, most similar first."""
-    xt = torch.from_numpy(x).cuda()
+    xt = torch.from_numpy(x).to(DEVICE)
     out = []
     for r in rows:
         s = xt @ xt[int(r)]
@@ -106,5 +110,5 @@ def knn_truth(base: Base, size: int | None) -> dict:
         "hub_sims": hub_sims,
     }
     OUT.mkdir(parents=True, exist_ok=True)
-    save_atomic(path, lambda f: np.savez(f, **d))
+    atomic_write(path, lambda f: np.savez(f, **d))
     return d

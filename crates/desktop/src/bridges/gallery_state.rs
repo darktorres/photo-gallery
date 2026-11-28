@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use cxx_qt_lib::{QRectF, QString, QStringList};
 use pg_client::grid::{Grid, TurnCount};
+use pg_client::revision::{Revisions, Ticket};
 use pg_model::details::Details;
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::FileId;
@@ -17,11 +18,13 @@ use pg_model::turns::Turns;
 /// Hands a details read's answer to the model's thread: the generation the read was asked in, the file, and what the
 /// catalog had (`None`: gone, or unreadable). The model's `initialize` sets it (`gallery.rs`); the state holds it rather
 /// than calling into the module that holds the state.
-pub(crate) type DetailsDelivery = Arc<dyn Fn(u64, FileId, Option<Details>) + Send + Sync>;
+pub(crate) type DetailsDelivery = Arc<dyn Fn(Ticket, FileId, Option<Details>) + Send + Sync>;
 
 /// The model's properties, the list and the details read last.
 pub struct GalleryRust {
     pub(crate) count: i32,
+    /// The cells' and rows' space (`gap`, a constant): `pg_client::layout::GAP`.
+    pub(crate) gap: f64,
     pub(crate) revision: i32,
     pub(crate) croppable: i32,
     pub(crate) loading: bool,
@@ -47,7 +50,8 @@ pub struct GalleryRust {
     pub(crate) viewed_kind: MediaType,
     pub(crate) viewed_player_turns: i32,
     pub(crate) viewed_player_mirrored: bool,
-    pub(crate) viewed_file_id: i64,
+    /// The viewed item's file, as QML's `real` (0 for none).
+    pub(crate) viewed_file_id: f64,
     pub(crate) viewed_full_url: QString,
     /// The thumbnails' height, once the shell has one: the thumbnail URLs are made for it. None until then, and the rows
     /// show their thumbhashes.
@@ -70,8 +74,9 @@ pub struct GalleryRust {
     /// catalog had it (`None`: the file is gone). Read off the window's thread (`read_details`). Emptied whenever a
     /// list is shown or a file changes.
     pub(crate) details: Vec<(FileId, Option<Details>)>,
-    /// Counts the emptyings of `details`: a read asked for before the last one is dropped when it comes in.
-    pub(crate) details_generation: u64,
+    /// The details reads, by revision: an emptying of `details` supersedes the reads asked for before it, which are dropped
+    /// when they come in. A `Cell`, as `with_details` reads through `&self` and asks for a read.
+    pub(crate) details_revisions: Cell<Revisions>,
     /// Where a details read's answer goes; set when the model is made. A read asked before it is set is not carried out.
     pub(crate) details_delivery: Option<DetailsDelivery>,
     /// The file whose details read is asked for and not yet delivered. The reader keeps only its newest details read, so
@@ -91,6 +96,7 @@ impl Default for GalleryRust {
     fn default() -> Self {
         GalleryRust {
             count: 0,
+            gap: pg_client::layout::GAP,
             revision: 0,
             croppable: 0,
             loading: false,
@@ -110,7 +116,7 @@ impl Default for GalleryRust {
             viewed_kind: MediaType::Image,
             viewed_player_turns: 0,
             viewed_player_mirrored: false,
-            viewed_file_id: 0,
+            viewed_file_id: 0.0,
             viewed_full_url: QString::default(),
             thumb_height: None,
             viewed_info: QString::default(),
@@ -124,7 +130,7 @@ impl Default for GalleryRust {
             last_fit_error: None,
             grid: Grid::default(),
             details: Vec::new(),
-            details_generation: 0,
+            details_revisions: Cell::new(Revisions::default()),
             details_delivery: None,
             details_pending: Cell::new(None),
             mark_writes: BTreeMap::new(),
@@ -169,7 +175,9 @@ impl GalleryRust {
     /// Asks the reader for a file's details. The answer is delivered to the model, which keeps it (`details_read`)
     /// unless the details were emptied since the request.
     fn read_details(&self, file: FileId) {
-        let generation = self.details_generation;
+        let mut revisions = self.details_revisions.get();
+        let ticket = revisions.issue();
+        self.details_revisions.set(revisions);
         let Some(deliver) = self.details_delivery.clone() else {
             pg_log::warn("gallery", "a file's details were asked for before the grid model was made; not read");
             return;
@@ -178,17 +186,19 @@ impl GalleryRust {
         crate::app::session().details(file, move |read| {
             // No details when the read fails (the notice says why) or the file is gone.
             let details = crate::app::observe(Op::RowRead, read, |err| Notice::RowReadFailed {
-                error: crate::app::error_text(err),
+                error: pg_model::notice::error_text(err),
             })
             .flatten();
-            deliver(generation, file, details);
+            deliver(ticket, file, details);
         });
     }
 
     /// A file changed, or a list is shown: what was read of it may be stale.
     pub(crate) fn forget_details(&mut self) {
         self.details.clear();
-        self.details_generation += 1;
+        let mut revisions = self.details_revisions.get();
+        revisions.supersede();
+        self.details_revisions.set(revisions);
         self.details_pending.set(None);
     }
 
@@ -305,7 +315,7 @@ impl<R> Detail<R> {
 /// A file's entry as the catalog has it now; `None` when it is gone or can't be read (the inbox says why).
 pub(crate) fn fresh_entry(id: FileId) -> Option<Entry> {
     crate::app::observe(Op::Reload, crate::app::get().reading().entry(id), |e| Notice::ReloadFailed {
-        error: crate::app::error_text(e),
+        error: pg_model::notice::error_text(e),
     })
     .flatten()
 }

@@ -178,10 +178,11 @@ pub fn file_failure(path: Path, failed: &Failed) -> FileFailure {
     FileFailure { path, error, panicked }
 }
 
-/// The path of a file from the bytes it is stored as (`WorkList::path`, the rules' join), for a failure to name it. The
-/// stored bytes parse as the rules' path; bytes that don't (none is stored, as no name holds a NUL) are kept whole as
-/// one name under an empty anchor, so the failure still names the file.
-pub fn stored_path(rules: PathRules, bytes: &[u8]) -> Path {
+/// The path of a file, shown, from the bytes it is stored as (`WorkList::path`, the rules' join), for a failure to name it.
+/// The stored bytes parse as the rules' path; bytes that don't (none is stored, as no name holds a NUL) are kept whole as
+/// one name under an empty anchor, so the failure still names the file. A failure must name its file, so this never
+/// fails; a path that must read is [`pg_model::rules::PathRules::parse_stored`].
+pub fn shown_path(rules: PathRules, bytes: &[u8]) -> Path {
     rules.parse_bytes(bytes).unwrap_or_else(|| Path { anchor: Name::from_raw(&[]), parts: vec![Name::from_raw(bytes)] })
 }
 

@@ -7,7 +7,7 @@
 //!
 //! The thumbnails' work is tracked the same way: whatever a thumbnail depends on changing gives the file the next
 //! number of a change sequence (`files.seq`, from `meta.seq`), so the thumbnail pass looks only at files changed
-//! since it last looked (`pg_thumbcache::pending_in`).
+//! since it last looked (the thumbs pass's merge, `pg_thumbs`, over [`Catalog::thumb_candidates`]).
 //!
 //! A module the docs call a leaf (below `core`) is one whose types `Catalog`'s methods take or return. The compiler
 //! graph puts an inherent method in its type's module, so a type named in those signatures has to sit below `core` too.
@@ -19,8 +19,9 @@
 #[macro_use]
 mod sql;
 
-/// The rows a catalog write batch holds in the import and borders passes (one transaction per batch).
-pub const WRITE_BATCH: usize = 500;
+/// The rows a pass decodes and writes per commit (one transaction per batch): the import's, the borders', and the hashes'
+/// (`pg_import`, `pg_borders`), which the benches use too.
+pub const PASS_BATCH: usize = 500;
 
 pub mod browse;
 pub mod dups;
@@ -41,7 +42,7 @@ mod lifecycle;
 mod listing;
 mod lookup;
 mod progress;
-pub use progress::{FreeSpace, NoProgress, Phase, Progress};
+pub use progress::{FreeSpace, NoProgress, PreparePhase, PrepareProgress};
 mod rebuild;
 mod roots;
 mod transaction;
@@ -61,8 +62,7 @@ pub use roots::FolderRowReader;
 pub use transaction::{Patience, PatienceGuard, wait_for_writers};
 pub use types::{
     CatalogCounts, CropGap, CropSource, Folder, FolderRows, Listed, PairingMarks, PairingWork, PlaceholderWork, Prior,
-    Rebuilt, Recorded, Root, SCAN_LEASE_SECS, ScannedFile, Skip, SkipReason, Versions, VolumeSet, WorkItem,
-    WriteTarget,
+    Rebuilt, Recorded, SCAN_LEASE_SECS, ScannedFile, Skip, SkipReason, Versions, VolumeSet, WorkItem, WriteTarget,
 };
 pub use work::{CandidateRead, ThumbCandidate};
 // The writers are reached through `Tx`'s accessors, which name them in their signatures. Two of their argument types are

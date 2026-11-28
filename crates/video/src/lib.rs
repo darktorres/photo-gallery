@@ -6,9 +6,6 @@
 
 mod error;
 mod ffi;
-mod unopened;
-
-pub use unopened::Unopened;
 
 use pg_model::turns::Turns;
 use std::ffi::c_int;
@@ -195,7 +192,20 @@ pub fn frame_into(
     out: &mut Rgb,
     spare: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut input = open(path)?;
+    decode_frame(open(path)?, at_ms, turns, min, out, spare)
+}
+
+/// [`frame_into()`] of an opened input: the decode, and the frame it picks. A read of the input that failed is an error
+/// (`Error::Unreadable`), never a frame: FFmpeg can end a failed read as the end of the file, and the frame before the
+/// target would then pass for the frame at it.
+fn decode_frame(
+    mut input: Input,
+    at_ms: i64,
+    turns: Turns,
+    min: MinSize,
+    out: &mut Rgb,
+    spare: &mut Vec<u8>,
+) -> Result<()> {
     let stream = input.best_video().ok_or_else(|| Error::stream("no video stream"))?;
     let index = stream.index();
     let orientation = display_orientation(&stream).compose(turns);
@@ -204,13 +214,13 @@ pub fn frame_into(
     let mut decoder = Decoder::open(&stream)?;
     if at_ms > 0 {
         // To the keyframe at or before it (AV_TIME_BASE = µs); decoding goes on from there. A file that can't
-        // seek is decoded from the start.
-        let _ = input.seek(at_ms * 1000);
+        // seek (the seek says so) is decoded from the start.
+        input.seek(at_ms * 1000)?;
     }
 
     let mut picker = Picker { at_ms, start, time_base: tb, found: None, last: None };
     let mut packet = Packet::new()?;
-    'packets: while input.read_packet(&mut packet) {
+    'packets: while input.read_packet(&mut packet)? {
         if packet.stream_index() != index {
             continue;
         }
@@ -230,6 +240,9 @@ pub fn frame_into(
         decoder.send_eof();
         picker.take(&mut decoder)?;
     }
+    // Asked again before the frame is returned: a read that failed at the end of the packets is the file's, and the
+    // frame before the target is not the frame at it.
+    input.check_read()?;
     let f = picker.found.or(picker.last).ok_or_else(|| Error::stream("no frame decoded"))?;
     to_rgb(f, orientation, min, out)?;
     if orientation != Orientation::UPRIGHT {
@@ -338,6 +351,7 @@ fn to_rgb(mut src: Frame, orientation: Orientation, min: MinSize, out: &mut Rgb)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, Read, Seek};
     use std::path::PathBuf;
 
     // The eight matrices ffmpeg writes for `-display_rotation` and `-display_hflip`/`-display_vflip`, with the
@@ -405,5 +419,46 @@ mod tests {
         assert!(probe(&junk).is_err());
         assert!(probe(&dir.join("missing.mp4")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source that reads as a file does, until `fail_at` bytes: a read past them is an I/O error, as a drive that
+    /// drops out is.
+    struct FailsAfter {
+        bytes: io::Cursor<Vec<u8>>,
+        fail_at: u64,
+    }
+
+    impl Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let at = self.bytes.position();
+            if at >= self.fail_at {
+                return Err(io::Error::other("the drive dropped out"));
+            }
+            let room = usize::try_from(self.fail_at - at).unwrap_or(usize::MAX);
+            match buf.get_mut(..room.min(buf.len())) {
+                Some(part) => self.bytes.read(part),
+                None => Ok(0),
+            }
+        }
+    }
+
+    impl Seek for FailsAfter {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(to)
+        }
+    }
+
+    // A source that fails partway (RV-0873): the frame asked for is past the video's end, so the decode reads to the
+    // end and the failed read is reached, whatever FFmpeg makes of it. The failure is `Unreadable`; no frame comes back.
+    #[test]
+    fn a_source_that_fails_mid_stream_is_unreadable_and_gives_no_frame() {
+        let len = u64::try_from(SAMPLE.len()).unwrap();
+        for fail_at in [0, 16, len / 2] {
+            let source = FailsAfter { bytes: io::Cursor::new(SAMPLE.to_vec()), fail_at };
+            let result = Input::from_source(Path::new("sample.mp4"), source, len).and_then(|input| {
+                decode_frame(input, 10_000, Turns::NONE, MinSize::Full, &mut Rgb::default(), &mut Vec::new())
+            });
+            assert!(matches!(result, Err(Error::Unreadable { .. })), "failing after {fail_at} bytes: {result:?}");
+        }
     }
 }

@@ -18,6 +18,10 @@ import numpy as np
 import torch
 
 from ann.data import KMAX, OUT
+from atomic import atomic_text
+from device import cuda_device
+
+DEVICE = cuda_device()  # the GPU builds and searches run on CUDA (eval/README.md, Errors); the CPU indexes run in the container
 
 # The launcher that runs cpu_worker.py in the container, with the job's folders mounted (the worker's environment, the
 # BLAS and OpenMP thread settings, is the launcher's too).
@@ -30,15 +34,15 @@ MAX_SEARCH_S = 600
 def kmeans(x: np.ndarray, nlist: int, iters: int = 25, seed: int = 0) -> np.ndarray:
     """Spherical k-means on the GPU (unit centroids, cosine assignment); an empty list is reseeded with a random
     point."""
-    g = torch.Generator(device="cuda").manual_seed(seed)
-    xt = torch.from_numpy(x).cuda()
-    c = xt[torch.randperm(len(xt), generator=g, device="cuda")[:nlist]].clone()
+    g = torch.Generator(device=DEVICE).manual_seed(seed)
+    xt = torch.from_numpy(x).to(DEVICE)
+    c = xt[torch.randperm(len(xt), generator=g, device=DEVICE)[:nlist]].clone()
     for _ in range(iters):
         assign = torch.cat([(xt[s : s + 8192] @ c.T).argmax(1) for s in range(0, len(xt), 8192)])
         sums = torch.zeros_like(c).index_add_(0, assign, xt)
         counts = torch.bincount(assign, minlength=nlist)
         empty = counts == 0
-        sums[empty] = xt[torch.randint(len(xt), (int(empty.sum()),), generator=g, device="cuda")]
+        sums[empty] = xt[torch.randint(len(xt), (int(empty.sum()),), generator=g, device=DEVICE)]
         c = torch.nn.functional.normalize(sums, dim=1)
     return c.cpu().numpy()
 
@@ -54,14 +58,14 @@ def gpu_ivf(x: np.ndarray, nlist: int, r: int, nprobes: list[int], seed: int = 0
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     torch.cuda.synchronize()
     t = time.perf_counter()
-    c = torch.from_numpy(kmeans(x, nlist, seed=seed)).cuda()
-    xt = torch.from_numpy(x).cuda()
+    c = torch.from_numpy(kmeans(x, nlist, seed=seed)).to(DEVICE)
+    xt = torch.from_numpy(x).to(DEVICE)
     x16 = xt.half()
     member_list = nearest_lists(xt, c, r).flatten()
-    member_row = torch.arange(len(xt), device="cuda").repeat_interleave(r)
+    member_row = torch.arange(len(xt), device=DEVICE).repeat_interleave(r)
     order = torch.argsort(member_list, stable=True)
     member_row = member_row[order]
-    bounds = torch.searchsorted(member_list[order], torch.arange(nlist + 1, device="cuda")).cpu().tolist()
+    bounds = torch.searchsorted(member_list[order], torch.arange(nlist + 1, device=DEVICE)).cpu().tolist()
     torch.cuda.synchronize()
     build = {"build_s": time.perf_counter() - t, "index_bytes": int(len(member_row) * 4 + c.numel() * 4)}
 
@@ -71,12 +75,12 @@ def gpu_ivf(x: np.ndarray, nlist: int, r: int, nprobes: list[int], seed: int = 0
         torch.cuda.synchronize()
         t = time.perf_counter()
         probe_list = probes_all[:, :nprobe].flatten()
-        probe_row = torch.arange(len(xt), device="cuda").repeat_interleave(nprobe)
+        probe_row = torch.arange(len(xt), device=DEVICE).repeat_interleave(nprobe)
         po = torch.argsort(probe_list, stable=True)
         probe_row = probe_row[po]
-        pbounds = torch.searchsorted(probe_list[po], torch.arange(nlist + 1, device="cuda")).cpu().tolist()
-        best_s = torch.full((len(xt), KMAX), -float("inf"), device="cuda")
-        best_i = torch.full((len(xt), KMAX), -1, dtype=torch.int64, device="cuda")
+        pbounds = torch.searchsorted(probe_list[po], torch.arange(nlist + 1, device=DEVICE)).cpu().tolist()
+        best_s = torch.full((len(xt), KMAX), -float("inf"), device=DEVICE)
+        best_i = torch.full((len(xt), KMAX), -1, dtype=torch.int64, device=DEVICE)
         for li in range(nlist):
             q = probe_row[pbounds[li] : pbounds[li + 1]]
             m = member_row[bounds[li] : bounds[li + 1]]
@@ -122,7 +126,7 @@ def run_cpu(tag: str, base_file: Path, family: str, config: dict, params: list[d
         "max_search_s": MAX_SEARCH_S,
         **{k: (str(v.resolve()) if isinstance(v, Path) else v) for k, v in job.items()},
     }
-    (work / "job.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+    atomic_text(work / "job.json", json.dumps(spec, indent=2))
     proc = subprocess.run(
         [sys.executable, str(LAUNCHER), "ann-worker", str(work / "job.json")],
         capture_output=True,
@@ -141,7 +145,7 @@ def run_cpu(tag: str, base_file: Path, family: str, config: dict, params: list[d
 def pca(x: np.ndarray, dim: int) -> np.ndarray:
     """x projected on its top `dim` principal axes, not centred and not renormalized, so inner products of the
     projections approximate the cosines (centring would add mean terms to every product)."""
-    xt = torch.from_numpy(x).cuda().double()
+    xt = torch.from_numpy(x).to(DEVICE).double()
     mean = xt.mean(0)
     cov = (xt - mean).T @ (xt - mean) / len(xt)
     _, v = torch.linalg.eigh(cov)

@@ -21,13 +21,6 @@ use pg_model::analysis::{
 use pg_model::detection::{self, Detection};
 use pg_model::format::Format;
 
-/// The version of what the import computes, stored with each analysis; files analyzed by an older one are redone,
-/// in place, which keeps the library, ratings and views. Not a schema version (the catalog's schema is `pg_catalog`'s
-/// baseline and migrations). Bumped when what is stored changes: the rule, per input, is the registry's
-/// (`pg_model::versions`). Not bumped by the header-only import: the stored facts are the same values, read from the
-/// header instead of a decode.
-pub const IMPORT_VERSION: i64 = pg_model::versions::IMPORT_VERSION;
-
 /// The chunk a video's hash reads at a time: a stop waits for one chunk at most (a few milliseconds at a disk's rate),
 /// not for the whole file (section 7: about 6 s per GB on a hard disk).
 pub const HASH_CHUNK: usize = 1 << 20;
@@ -54,7 +47,7 @@ fn file_hash_of(path: &Path, stopped: &dyn Fn() -> bool) -> io::Result<Option<Fi
 }
 
 /// A worker's buffers for one file's decode, scaled copies and hashes, kept from file to file (a file larger than
-/// [`KEEP_BYTES`] frees them after it). Its methods are the import's analysis, the Hashes pass and the borders pass.
+/// `ANALYZER_KEEP_BYTES` frees them after it). Its methods are the import's analysis, the Hashes pass and the borders pass.
 pub struct Analyzer {
     decoder: Decoder,
     resizer: Resizer,
@@ -70,8 +63,10 @@ pub struct Analyzer {
     meta: MetaScratch,
 }
 
-/// What a worker keeps of each buffer: a 32 MP RGB image's pixels. A larger file's are freed once it is done.
-pub const KEEP_BYTES: usize = 32_000_000 * 3;
+/// What a worker keeps of each buffer: a 32 MP RGB image's pixels. A larger file's are freed once it is done. The analysis
+/// decodes full-size pictures, so its buffers are sized for those; the thumbnail makers decode DCT-scaled and keep far
+/// less (`pg_render::maker::MAKER_KEEP_BYTES`). One value for both would over-retain in the maker pool or churn this one.
+const ANALYZER_KEEP_BYTES: usize = 32_000_000 * 3;
 
 impl Analyzer {
     /// An analyzer with its own decoder and resizer, for one worker's files.
@@ -103,7 +98,7 @@ impl Analyzer {
 
     /// The duplicate hashes of an image, for the Hashes pass: decoded at the hashing size, and the same values whenever
     /// they are made.
-    pub fn hash_image(&mut self, bytes: &[u8], turns: Turns) -> Result<ImageHashes> {
+    pub fn hash_image(&mut self, bytes: &[u8], turns: Turns) -> Result<HashedImage> {
         let result = self.hash_decoded(bytes, turns);
         self.trim();
         result
@@ -120,7 +115,7 @@ impl Analyzer {
         let meta = Meta::read(bytes, format, &mut self.meta);
         let dims = self.decoder.dimensions(bytes, format, meta.orientation, turns)?;
         Ok(Analysis {
-            version: IMPORT_VERSION,
+            version: pg_model::versions::IMPORT_VERSION,
             orientation: dims.orientation,
             exif_orientation: meta.orientation,
             width: dims.width,
@@ -132,13 +127,16 @@ impl Analyzer {
     }
 
     /// Decodes an image for its duplicate hashes, at the hashing decode's size.
-    fn hash_decoded(&mut self, bytes: &[u8], turns: Turns) -> Result<ImageHashes> {
+    fn hash_decoded(&mut self, bytes: &[u8], turns: Turns) -> Result<HashedImage> {
         let format = Format::sniff(bytes).ok_or(Error::Invalid("unknown image format"))?;
         let meta = Meta::read(bytes, format, &mut self.meta);
         let min = MinSize::Sides(DECODE_MIN_LONG, DECODE_MIN_SHORT);
         let (image, spare) = (&mut self.image, &mut self.spare);
-        self.decoder.decode_into(bytes, Request { format, exif: meta.orientation, min, turns }, image, spare)?;
-        image_hashes(FileHash::of(bytes), &self.image, &mut self.resizer, &mut self.pdq_in, &mut self.hasher)
+        let info =
+            self.decoder.decode_into(bytes, Request { format, exif: meta.orientation, min, turns }, image, spare)?;
+        let hashes =
+            image_hashes(FileHash::of(bytes), &self.image, &mut self.resizer, &mut self.pdq_in, &mut self.hasher)?;
+        Ok(HashedImage { hashes, jpeg_fallback: info.jpeg_fallback })
     }
 
     /// The borders of a file ([`borders::detect`] on its stored pixels, at full size), looked for after the
@@ -164,17 +162,26 @@ impl Analyzer {
         let borders = (frames <= 1 && pg_model::num::index(width.min(height)) >= detection::MIN_SIDE)
             .then(|| self.detector.detect(&self.image, &borders::Params::default()))
             .transpose()?;
-        Ok(FileBorders { width, height, borders })
+        Ok(FileBorders { width, height, borders, jpeg_fallback: info.jpeg_fallback })
     }
 
-    /// Free what one oversize file grew (see [`KEEP_BYTES`]).
+    /// Free what one oversize file grew (see [`ANALYZER_KEEP_BYTES`]).
     pub(crate) fn trim(&mut self) {
         for buf in [&mut self.image.pixels, &mut self.spare, &mut self.pdq_in.pixels] {
-            release_over(buf, KEEP_BYTES);
+            release_over(buf, ANALYZER_KEEP_BYTES);
         }
-        self.decoder.trim(KEEP_BYTES);
-        self.detector.trim(KEEP_BYTES);
+        self.decoder.trim(ANALYZER_KEEP_BYTES);
+        self.detector.trim(ANALYZER_KEEP_BYTES);
     }
+}
+
+/// What [`Analyzer::hash_image`] made of an image: its duplicate hashes, and whether libjpeg-turbo refused its JPEG so the
+/// full-size fallback decoded it (`pg_codec::decode::Info::jpeg_fallback`), for the Hashes pass's count.
+pub struct HashedImage {
+    /// The duplicate hashes.
+    pub hashes: ImageHashes,
+    /// The decode took the full-size fallback.
+    pub jpeg_fallback: bool,
 }
 
 /// What [`Analyzer::borders`] found.
@@ -186,6 +193,8 @@ pub struct FileBorders {
     pub height: u32,
     /// `None`: not looked for (animated, tiny).
     pub borders: Option<Detection>,
+    /// The decode took the full-size fallback (`pg_codec::decode::Info::jpeg_fallback`), for the borders pass's count.
+    pub jpeg_fallback: bool,
 }
 
 /// The duplicate hashes of an upright decoded image and of its file's bytes (`file`): the one definition the Hashes pass
@@ -219,7 +228,7 @@ fn analyze_video(path: &Path, turns: Turns) -> Result<Analysis> {
     let poster = pg_video::poster_ms(p.duration_ms);
     let (width, height) = if turns.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
     Ok(Analysis {
-        version: IMPORT_VERSION,
+        version: pg_model::versions::IMPORT_VERSION,
         // The stills' orientation includes the catalog turn (`decode_into`); the video's must too, or its stored
         // size and its shown orientation disagree. `width`/`height` above already carry the display matrix.
         orientation: p.orientation.compose(turns),
@@ -273,8 +282,8 @@ mod tests {
         let bytes = pg_codec::fixtures::png_rgb(8, 8, &[128; 192]).unwrap();
         let mut analyzer = Analyzer::new().unwrap();
         let turns = pg_model::turns::Turns::NONE;
-        let first = analyzer.hash_image(&bytes, turns).unwrap();
-        let again = analyzer.hash_image(&bytes, turns).unwrap();
+        let first = analyzer.hash_image(&bytes, turns).unwrap().hashes;
+        let again = analyzer.hash_image(&bytes, turns).unwrap().hashes;
         assert_eq!(first.file, again.file);
         assert_eq!(first.pixels.pixel_hash, again.pixels.pixel_hash);
         assert_eq!(

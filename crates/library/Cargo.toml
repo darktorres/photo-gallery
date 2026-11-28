@@ -48,3 +48,5 @@ pg-writeback = { path = "../writeback", features = ["fault"] }
 pg-borders = { path = "../borders", features = ["fault"] }
 # The cache's refused stores, for the test that a cache error is said and the round goes on.
 pg-thumbcache = { path = "../thumbcache", features = ["fault"] }
+# The pairing probe's one-line JSON report (examples/pairs_probe.rs).
+serde_json.workspace = true

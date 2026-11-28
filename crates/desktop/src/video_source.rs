@@ -9,8 +9,11 @@ use crate::video_player;
 use crate::bridges::video_source_bridge::qobject;
 
 use core::pin::Pin;
+use std::path::PathBuf;
 
-use cxx_qt::CxxQtType;
+use cxx_qt::{CxxQtType, Threading};
+use pg_client::revision::Ticket;
+use pg_model::ids::FileId;
 
 /// The player, when one is attached.
 fn player_of(rust: &mut VideoSourceRust) -> Option<Pin<&mut VideoPlayer>> {
@@ -27,26 +30,41 @@ impl qobject::VideoSource {
         self.as_mut().rust_mut().get_mut().player = player;
     }
 
+    /// Plays the catalog file `file_id` (none clears the player). The file's path is read on the point lane, and the video
+    /// starts when it arrives, unless a newer play or a stop was asked for since.
     pub(crate) fn play(mut self: Pin<&mut Self>, file_id: f64) {
+        let ticket = self.as_mut().rust_mut().get_mut().plays.issue();
         let Some(file) = file_id_of(file_id) else {
             if let Some(player) = player_of(self.as_mut().rust_mut().get_mut()) {
                 player.clear();
             }
             return;
         };
-        let path = crate::app::get().catalogs().file_path(file);
+        let video = self.qt_thread();
+        crate::app::get().point().file_path(file, move |path| {
+            crate::pump::deliver(&video, move |video| video.played(ticket, file, path));
+        });
+    }
+
+    /// A play's path, read: the video plays from it. A failed read is the player's failure to play, as it is for a file it
+    /// can't open (the HUD shows that). A play that a newer one or a stop has superseded is dropped.
+    fn played(mut self: Pin<&mut Self>, ticket: Ticket, file: FileId, path: pg_app::Result<PathBuf>) {
+        if !self.rust().plays.is_latest(ticket) {
+            return;
+        }
         let Some(player) = player_of(self.as_mut().rust_mut().get_mut()) else { return };
         match path {
             Ok(path) => video_player::play_path(player, &path),
             Err(err) => {
                 pg_log::warn("video", &format!("file {}: {err:#}", file.get()));
-                // The player says it can't play it, as it does for a file it can't open (the HUD shows that).
                 video_player::play_missing(player);
             }
         }
     }
 
     pub(crate) fn stop(mut self: Pin<&mut Self>) {
+        // A play still reading its path is dropped: the player is cleared now.
+        self.as_mut().rust_mut().get_mut().plays.supersede();
         if let Some(player) = player_of(self.as_mut().rust_mut().get_mut()) {
             player.clear();
         }

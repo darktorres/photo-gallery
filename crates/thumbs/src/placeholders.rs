@@ -15,12 +15,13 @@ use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
 use pg_model::analysis::ThumbHash;
 use pg_model::media::Kind;
 use pg_model::notice::FilePass;
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 use pg_model::size::ThumbHeight;
 use pg_render::maker::{Maker, PLACEHOLDER_DECODE_SIDE};
 use pg_thumbcache::{Source, ThumbCache};
 
-use crate::{BATCH, Failed, MakerSource, Ran, file_failed, stopped, unix_now};
+use crate::{BATCH, Failed, MakerSource, Ran, file_failed, stopped};
+use pg_platform::clock::unix_now;
 
 /// The height of the cached thumbnail a placeholder is read from when there is one: the nearest the cache has to it
 /// (`ThumbCache::get_nearest_into`), and it is used only if it is at least [`PLACEHOLDER_DECODE_SIDE`] high: a shorter
@@ -69,7 +70,12 @@ pub fn run_while(
     let mut pass = pg_perf::span("pass.placeholders");
     let tx_at = pg_catalog::tx_mark();
     // The maker's steps the workers run for this pass (process-wide tallies, as the thumbnails pass attaches them).
-    let steps = [&pg_render::maker::DECODE, &pg_render::maker::RESIZE, &pg_render::maker::THUMBHASH];
+    let steps = [
+        &pg_render::maker::DECODE,
+        &pg_render::maker::RESIZE,
+        &pg_render::maker::THUMBHASH,
+        &pg_render::maker::JPEG_FALLBACK,
+    ];
     let step_marks = steps.map(|step| step.mark());
     let mut stats = PlaceholderStats {
         needed: 0,
@@ -91,13 +97,13 @@ pub fn run_while(
         return Ok(stats);
     }
     // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(Phase::Placeholders, u64::try_from(items.len()).unwrap_or(u64::MAX));
+    let _phase = ctl.begin(PassPhase::Placeholders, u64::try_from(items.len()).unwrap_or(u64::MAX));
     let (state, result) = pipeline::batched(
         pipeline::Pass { items, opts, ctl },
         |pw, wide| {
             let item = &pw.item;
             // A video's frame is read by FFmpeg from its path, and a file whose thumbnail is cached is not read at all.
-            if item.kind == Kind::Video || cached(cache, item, &mut Vec::new()).unwrap_or(false) {
+            if item.kind == Kind::Video || cached(cache, item).unwrap_or(false) {
                 return Read::Streamed { bytes: 0 };
             }
             let [folder, name] = work.parts(item.path);
@@ -117,8 +123,10 @@ pub fn run_while(
                 return Ok((hash, false));
             }
             // A cache that can't be read is the pass's (`CacheRead`, D7); one row that doesn't read is a miss (D8,
-            // `ThumbCache::get_nearest_into`).
-            if cached(cache, item, &mut worker.jpeg).map_err(ItemError::Pass)? {
+            // `ThumbCache::get_nearest_into`). The classifier asked for the height; the worker reads the bytes once.
+            if cached(cache, item).map_err(ItemError::Pass)?
+                && read_cached(cache, item, &mut worker.jpeg).map_err(ItemError::Pass)?
+            {
                 let hash =
                     worker.maker.placeholder_of_thumbnail(&worker.jpeg).map_err(|e| file_failed(Error::Make(e)))?;
                 return Ok((hash, true));
@@ -158,12 +166,24 @@ pub fn run_while(
     Ok(stats)
 }
 
-/// Whether the cache holds a thumbnail of `item` as it is, at least [`PLACEHOLDER_DECODE_SIDE`] high, and reads its bytes into
-/// `jpeg` if so. A row that doesn't read is a miss (the cache says so, D8); an error reading the cache is the pass's
-/// (`CacheRead`, D7), mapped here.
-fn cached(cache: &ThumbCache, item: &WorkItem, jpeg: &mut Vec<u8>) -> Result<bool> {
-    let source = Source { mtime: item.mtime, turns: item.turns };
-    let height = ThumbHeight::new(CACHED_HEIGHT).unwrap_or(ThumbHeight::DEFAULT);
+/// The height the placeholder's cached thumbnail is asked for at, and the source it must be made from.
+fn cached_request(item: &WorkItem) -> (ThumbHeight, Source) {
+    (ThumbHeight::new(CACHED_HEIGHT).unwrap_or(ThumbHeight::DEFAULT), Source { mtime: item.mtime, turns: item.turns })
+}
+
+/// Whether the cache holds a thumbnail of `item` as it is, at least [`PLACEHOLDER_DECODE_SIDE`] high. Asks for its height
+/// only (`ThumbCache::nearest_height`: no bytes, no touch), so the classifier reads nothing. A row that doesn't read is a
+/// miss (the cache says so, D8); an error reading the cache is the pass's (`CacheRead`, D7), mapped here.
+fn cached(cache: &ThumbCache, item: &WorkItem) -> Result<bool> {
+    let (height, source) = cached_request(item);
+    let nearest = cache.nearest_height(item.id, height, source).map_err(Error::CacheRead)?;
+    Ok(nearest.is_some_and(|h| pg_model::num::index(h.get()) >= PLACEHOLDER_DECODE_SIDE))
+}
+
+/// The bytes of the thumbnail [`cached`] found, read into `jpeg` by the worker that makes the placeholder from them. `false`
+/// when the cache holds none at that size now (it changed since the classifier asked), which makes the file's own read.
+fn read_cached(cache: &ThumbCache, item: &WorkItem, jpeg: &mut Vec<u8>) -> Result<bool> {
+    let (height, source) = cached_request(item);
     let nearest = cache.get_nearest_into(item.id, height, source, jpeg).map_err(Error::CacheRead)?;
     Ok(nearest.is_some_and(|h| pg_model::num::index(h.get()) >= PLACEHOLDER_DECODE_SIDE))
 }

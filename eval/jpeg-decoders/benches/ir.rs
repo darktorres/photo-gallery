@@ -14,18 +14,27 @@ mod linux {
         Some(d) => d,
         None => "/root/jpeg-inputs",
     };
-    pub const FILES: [&str; 7] = [
-        "pin-base444-1mp",
-        "pin-base444-3mp",
-        "pin-prog420-1mp",
-        "pin-base420-1mp",
-        "phone-base420-4mp",
-        "sony-base422-7mp",
-        "a6000-base422-24mp",
-    ];
+    // The inputs' names, in order: the one list (eval/jpeg-decoders/inputs.txt), which linux.py and table.py read too.
+    const INPUTS: &str = include_str!("../inputs.txt");
+    /// The names in `text`: one per line.
+    const fn count_names(text: &str) -> usize {
+        let bytes = text.as_bytes();
+        let mut count = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'\n' && (i == 0 || bytes[i - 1] == b'\n') {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+    /// The bench's index list (`args` below) names every input: this fails to compile when inputs.txt's count changes.
+    const _: () = assert!(count_names(INPUTS) == 7, "inputs.txt names seven inputs; the bench's index list must match");
 
     pub fn load(i: usize) -> (Vec<u8>, Decoders) {
-        let path = format!("{DIR}/{}.jpg", FILES[i]);
+        let name = INPUTS.lines().nth(i).expect("an index from the bench's list names an input");
+        let path = format!("{DIR}/{name}.jpg");
         (std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}")), Decoders::new().unwrap())
     }
 

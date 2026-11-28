@@ -17,21 +17,23 @@ unsafe extern "C" {
 /// The application, with `args` (`main`'s: the program's name first) as Qt's argc and argv. Call on the main thread,
 /// before any other Qt object.
 pub(crate) fn new(args: &[OsString]) -> cxx::UniquePtr<cxx_qt_lib::QGuiApplication> {
-    keep_static_qt_plugins();
+    link_static_qt();
     ffi::new_gui_application(&argv_bytes(args))
 }
 
-/// Calls the static build's registration object, so the linker keeps the plugins it registers (a static Qt loads none
-/// from disk). Does nothing in the shared build.
+/// Calls the static build's link object, which keeps the plugin registrations linked (a static Qt loads no plugin from
+/// disk) and runs the Quick Controls resource initializers (a static Qt runs none by itself). It runs on the main thread,
+/// before the application is made. Does nothing in the shared build.
 #[cfg(pg_static_qt)]
-#[expect(unsafe_code, reason = "calls the static build's registration object, which is an empty function")]
-fn keep_static_qt_plugins() {
-    // SAFETY: pg_static_qt_link is an empty function in cpp/static_qt.cpp, linked into this binary by build.rs.
+#[expect(unsafe_code, reason = "calls the static build's link object, which runs Qt's resource initializers")]
+fn link_static_qt() {
+    // SAFETY: pg_static_qt_link is defined in cpp/static_qt.cpp, linked into this binary by build.rs. It only runs
+    // Qt's resource initializers, so it has no preconditions beyond the main-thread call above.
     unsafe { pg_static_qt_link() }
 }
 
 #[cfg(not(pg_static_qt))]
-fn keep_static_qt_plugins() {}
+fn link_static_qt() {}
 
 /// The arguments as Qt's argv holds them: each one NUL-terminated, in order.
 fn argv_bytes(args: &[OsString]) -> Vec<u8> {

@@ -17,7 +17,7 @@ use pg_jobs_testkit::{Quiet, RecordingSink};
 use pg_library::runner::{Runner, RunnerConfig};
 use pg_library::shared::{FeatureCell, HeightCell};
 use pg_model::features::Features;
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 use pg_model::removal::Begun;
 use pg_model::rules::Path as RulePath;
 use pg_model::size::ThumbHeight;
@@ -203,7 +203,7 @@ fn a_lane_reports_its_time_since_work_with_its_phase() -> Result<()> {
         || runner.lane_progress().iter().any(|lane| lane.since_work.is_some()),
     );
     for lane in runner.lane_progress() {
-        if lane.progress.phase != Phase::Idle {
+        if lane.progress.phase != PassPhase::Idle {
             assert_eq!(lane.since_work, Some(Duration::ZERO), "a running phase has no time since work");
         }
     }

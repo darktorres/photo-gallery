@@ -4,10 +4,12 @@
 
 use pg_model::notice::LedgerKind;
 
+use crate::rows::to_row;
+
 /// A ledger's code in QML: its place in [`LedgerKind::ALL`], -1 for none. A pass's ledger has the pass's place in
 /// `FilePass::ALL`, which `LedgerKind::ALL` lists first.
 pub(crate) fn kind_code(kind: Option<LedgerKind>) -> i32 {
-    kind.and_then(|k| LedgerKind::ALL.iter().position(|&q| q == k)).and_then(|i| i32::try_from(i).ok()).unwrap_or(-1)
+    to_row(kind.and_then(|k| LedgerKind::ALL.iter().position(|&q| q == k)))
 }
 
 /// The ledger of a QML code ([`kind_code`]).

@@ -102,7 +102,7 @@ use pg_model::ids::FileId;
 use pg_model::inbox::{InboxEntry as Entry, InboxEntryId as EntryId, QueuedInboxWrite};
 use pg_model::notice::{FilePass, InboxAction, Key, KeyBuf, Level, Lifecycle, Notice, Trigger};
 use pg_model::num::count_u64;
-use pg_platform::clock::unix_now as now;
+use pg_platform::clock::unix_now;
 
 use crate::error::{Error, Result};
 use journal::Journal;
@@ -501,7 +501,7 @@ impl Inbox {
             Lifecycle::State(key, _) => Keeping::State(key.to_buf()),
             Lifecycle::Event => Keeping::Event,
         };
-        let at = now();
+        let at = unix_now();
         match keeping {
             Keeping::Toast => self.events.publish(InboxEvent::Toast(notice)),
             Keeping::Nothing => {}
@@ -525,7 +525,7 @@ impl Inbox {
         for notice in &notices {
             self.log(notice);
         }
-        let at = now();
+        let at = unix_now();
         self.push(|w| w.state(StateOp::Replace { scope, notices, at }));
     }
 
@@ -546,12 +546,6 @@ impl Inbox {
         if !ids.is_empty() {
             self.submit(Mutation::MarkRead(ids));
         }
-    }
-
-    /// "Mark all read": marks `ids`, which the caller takes from the entries the window displays. Nothing here checks
-    /// them against the display.
-    pub fn mark_all_read(&self, ids: Vec<EntryId>) {
-        self.mark_read(ids);
     }
 
     /// Dismiss the entry `id`, as it was displayed. Its write's sequence (see [`InboxListing::through`]), 0 when none
@@ -783,7 +777,7 @@ impl Store for Catalog {
     }
 
     fn mark(&self, ids: &[EntryId], now: i64) -> pg_catalog::Result<bool> {
-        self.mark_all_read(ids, now)
+        self.mark_read(ids, now)
     }
 
     fn dismiss(&self, ids: &[EntryId], now: i64) -> pg_catalog::Result<bool> {
@@ -994,7 +988,7 @@ impl Writer {
     /// Read the inbox (what it held when the app started is not news: listed, not toasted), then write what is queued
     /// until the inbox closes.
     fn serve(&mut self, store: &impl Store) {
-        if let Err(e) = store.prune(now()) {
+        if let Err(e) = store.prune(unix_now()) {
             pg_log::warn("inbox", &format!("the inbox couldn't be pruned: {e:#}"));
         }
         // Before the first read: the listing shows what the last run's queued writes leave.
@@ -1109,7 +1103,7 @@ impl Writer {
         };
         match journal {
             Some(id) => self.apply_journaled(store, step, id, deadline),
-            None => self.busy_retry(store, deadline, || apply(store, &mut *step, now())),
+            None => self.busy_retry(store, deadline, || apply(store, &mut *step, unix_now())),
         }
     }
 
@@ -1122,7 +1116,7 @@ impl Writer {
         id: u64,
         deadline: &mut Option<Instant>,
     ) -> std::result::Result<bool, Unwritten> {
-        let written = self.busy_retry(store, deadline, || apply(store, &mut *step, now()));
+        let written = self.busy_retry(store, deadline, || apply(store, &mut *step, unix_now()));
         if !matches!(written, Err(Unwritten::Abandoned)) {
             self.journal_applied(id);
         }
@@ -1209,7 +1203,7 @@ impl Writer {
         }
         let notice = Notice::NoticesLost { count: self.lost };
         write_log(&notice);
-        match store.post(&notice, 1, now()) {
+        match store.post(&notice, 1, unix_now()) {
             Ok(_) => {
                 self.lost = 0;
                 true
@@ -1392,7 +1386,7 @@ mod tests {
 
     fn post_op(notice: Notice) -> StateOp {
         let Lifecycle::State(key, _) = notice.lifecycle() else { panic!("a state") };
-        StateOp::Post { key: key.to_buf(), notice, repeats: 1, at: now() }
+        StateOp::Post { key: key.to_buf(), notice, repeats: 1, at: unix_now() }
     }
 
     /// A fault a test's store raises.
@@ -1439,7 +1433,7 @@ mod tests {
             self.write(|c| c.resolve_notices(trigger))
         }
         fn mark(&self, ids: &[EntryId], now: i64) -> pg_catalog::Result<bool> {
-            self.write(|c| c.mark_all_read(ids, now))
+            self.write(|c| c.mark_read(ids, now))
         }
         fn dismiss(&self, ids: &[EntryId], now: i64) -> pg_catalog::Result<bool> {
             self.write(|c| c.dismiss_all(ids, now))
@@ -1892,7 +1886,7 @@ mod tests {
         let sub = inbox.subscribe();
         next(&sub);
         let other = open(&path);
-        other.post_notice(&failed("elsewhere"), now()).unwrap();
+        other.post_notice(&failed("elsewhere"), unix_now()).unwrap();
         inbox.poke();
         let (toasts, listing) = next(&sub);
         assert_eq!(toasts, [failed("elsewhere")]);

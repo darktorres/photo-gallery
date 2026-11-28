@@ -80,7 +80,7 @@ fn native_dialog() -> bool {
 
 impl qobject::FolderPicker {
     pub(crate) fn pick(mut self: Pin<&mut Self>, purpose: i32) {
-        let Some(purpose) = Purpose::from_code(purpose) else { return };
+        let Some(purpose) = Purpose::from_qml(purpose) else { return };
         let start = start_for(purpose);
         if pg_platform::picker::NATIVE {
             // The system's dialog runs its own loop, which runs app code (the deadlines and the events): nothing of the
@@ -95,10 +95,10 @@ impl qobject::FolderPicker {
                         "picker",
                         &format!("{purpose:?}: {call}: {e:#} (start folder {start:?}, owner window {owner:?})"),
                     );
-                    crate::app::post(Notice::PickerFailed { error: crate::app::error_text(&e) });
+                    crate::app::post(Notice::PickerFailed { error: pg_model::notice::error_text(&e) });
                     let message =
                         QString::from(&pg_wording::render(&Message::FolderDialogFailed { error: e.to_string() }));
-                    self.as_mut().failed(purpose.code(), message);
+                    self.as_mut().failed(purpose.to_qml().repr, message);
                 }
             }
             return;
@@ -114,11 +114,11 @@ impl qobject::FolderPicker {
         self.as_mut().set_names(names);
         self.as_mut().set_list_error(QString::default());
         self.as_mut().rust_mut().listing = Some(Listing { purpose, here, folders });
-        self.open_in_app(purpose.code());
+        self.open_in_app(purpose.to_qml().repr);
     }
 
     pub(crate) fn choose_command_line(self: Pin<&mut Self>, purpose: i32) {
-        let Some(purpose) = Purpose::from_code(purpose) else { return };
+        let Some(purpose) = Purpose::from_qml(purpose) else { return };
         let name = match purpose {
             Purpose::AddFolder => "add-folder",
             Purpose::SaveCrops => "save-crops",
@@ -165,17 +165,23 @@ impl qobject::FolderPicker {
     /// The app's dialog can't list `folder` at its start (`error`): the inbox and the purpose's picker say so (`failed`).
     fn report_start_unlisted(self: Pin<&mut Self>, purpose: Purpose, folder: &Path, error: &std::io::Error) {
         crate::app::post(Notice::PickerFailed {
-            error: crate::app::error_text(&format!("{}: {error}", folder.display())),
+            error: pg_model::notice::tidy(
+                &format!("{}: {}", folder.display(), pg_model::error::chain(error)),
+                pg_model::notice::ERROR_CAP,
+            ),
         });
         let message = QString::from(&pg_wording::render(&Message::FolderUnreadable { error: error.to_string() }));
-        self.failed(purpose.code(), message);
+        self.failed(purpose.to_qml().repr, message);
     }
 
     /// The app's dialog was asked to show `folder`, which it can't list (`error`): the inbox says so, and the dialog says
     /// why inside itself (`listError`), keeping the folder it showed. The status line behind the dialog is not used.
     fn report_unlisted(mut self: Pin<&mut Self>, folder: &Path, error: &std::io::Error) {
         crate::app::post(Notice::PickerFailed {
-            error: crate::app::error_text(&format!("{}: {error}", folder.display())),
+            error: pg_model::notice::tidy(
+                &format!("{}: {}", folder.display(), pg_model::error::chain(error)),
+                pg_model::notice::ERROR_CAP,
+            ),
         });
         let message = QString::from(&pg_wording::render(&Message::FolderUnreadable { error: error.to_string() }));
         self.as_mut().set_list_error(message);
@@ -203,6 +209,6 @@ impl qobject::FolderPicker {
         CHOSEN.with(|slot| *slot.borrow_mut() = Some(chosen));
         self.as_mut().rust_mut().listing = None;
         self.as_mut().set_names(QStringList::default());
-        self.done(purpose.code());
+        self.done(purpose.to_qml().repr);
     }
 }

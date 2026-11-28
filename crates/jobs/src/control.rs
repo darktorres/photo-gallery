@@ -3,9 +3,12 @@
 //! The phase and the progress are the model's (`pg_model::progress`); the clock they are timed by is here.
 //!
 //! A run can have lanes (one per drive, `docs/plans/MULTI_DRIVE_LANES_PLAN.md`): [`Control::lane`] makes a child of the
-//! root that has its own stop, its own pause and its own progress, and shares the root's global pause, its stop, the
-//! hooks and a bus that tags every lane's events with its [`LaneId`] ([`Control::subscribe_all`]). The root's pause
-//! stops every lane's clock; a lane's pause stops that lane alone; the root's stop stops every lane.
+//! root that has its own stop, its own pause and its own progress, and shares the root's global pause, its stop and the
+//! hooks. The root's pause stops every lane's clock; a lane's pause stops that lane alone; the root's stop stops every
+//! lane. A lane's round is admitted by [`Control::begin_round`], which waits while the lane is held or blocked.
+//!
+//! What an owner learns of a run is read, not subscribed to: [`Control::snapshot`] gives the progress, and the hook of
+//! [`Control::on_change`] says when it changed. A pass's phases are in the perf log as spans (`phase.<name>`).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -13,9 +16,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use pg_model::num::count_u64;
-use pg_model::progress::{Mark, Phase, Progress};
+use pg_model::progress::{Mark, PassPhase, Progress};
 
-use crate::events::{Bus, Subscription, Watch};
+use crate::events::Watch;
 use crate::governor::{CpuGate, Permit};
 
 /// The rate and the time left are taken over this much of the phase's latest progress: a sliding window.
@@ -63,7 +66,7 @@ impl Running {
     /// The time since work last ran: `Some(0)` while a phase runs, the time since the last one ended, `None` before
     /// any phase has ended.
     fn since_work(&self, now: Instant) -> Option<Duration> {
-        if self.progress.phase != Phase::Idle {
+        if self.progress.phase != PassPhase::Idle {
             Some(Duration::ZERO)
         } else {
             self.ended.map(|at| now.saturating_duration_since(at))
@@ -115,15 +118,6 @@ impl Running {
     }
 }
 
-/// A progress report, or the end of a phase (with the progress it ended with).
-#[derive(Clone, Debug)]
-pub enum Event {
-    /// A progress report while the phase runs.
-    Progress(Progress),
-    /// The end of the phase, with the progress it ended with.
-    Finished(Progress),
-}
-
 /// A lane of a run: the root is [`LaneId::ROOT`], and each [`Control::lane`] takes the next number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LaneId(u32);
@@ -138,24 +132,14 @@ impl LaneId {
     }
 }
 
-/// An event of one lane ([`Control::subscribe_all`]).
-#[derive(Clone, Debug)]
-pub struct Tagged {
-    /// The lane the event is from.
-    pub lane: LaneId,
-    /// The event itself.
-    pub event: Event,
-}
-
-/// Progress events come at most this often while a phase runs.
-const EVENT_INTERVAL: Duration = Duration::from_secs(5);
+/// How often a lane waiting for another control's stop (`Control::wait_idle`) looks at it: a stop is not told to the
+/// lane's own waiters.
+const IDLE_POLL: Duration = Duration::from_millis(50);
 /// A change of the count reaches the hook at most this often, across the run's lanes (about 10 a second): a pass with
 /// fast files would otherwise call it for every file.
 const NOTICE_INTERVAL: Duration = Duration::from_millis(100);
-/// Events a subscriber can fall behind by before the oldest are dropped.
-const EVENT_CAP: usize = 64;
 
-/// What a run's controls share: the global pause, the root's stop, the hooks, the lanes, and the tagged bus.
+/// What a run's controls share: the global pause, the root's stop, the hooks, and the lanes.
 struct Family {
     /// The root's pause: every lane waits, and every lane's clock stops.
     global_paused: AtomicBool,
@@ -177,8 +161,6 @@ struct Family {
     cpu: OnceLock<Arc<CpuGate>>,
     /// The lanes made by [`Control::lane`], held weakly: a lane lasts while its owner holds it.
     lanes: Mutex<Vec<Weak<Control>>>,
-    /// Every lane's events, tagged with the lane (the root's included).
-    everything: Bus<Tagged>,
 }
 
 impl Family {
@@ -194,13 +176,12 @@ impl Family {
             next_lane: AtomicU32::new(0),
             cpu: OnceLock::new(),
             lanes: Mutex::new(Vec::new()),
-            everything: Bus::new(EVENT_CAP),
         }
     }
 }
 
-/// One lane's handle on its job (or the root's, for the job as a whole): its stop and pause, its progress and its
-/// events. The lanes of one job share a `Family`, which holds what they have in common.
+/// One lane's handle on its job (or the root's, for the job as a whole): its stop, pause and rounds, and its progress. The
+/// lanes of one job share a `Family`, which holds what they have in common.
 pub struct Control {
     lane: LaneId,
     family: Arc<Family>,
@@ -211,9 +192,6 @@ pub struct Control {
     paused: Mutex<Pausing>,
     resumed: Condvar,
     progress: Watch<Running>,
-    events: Bus<Event>,
-    /// When the last progress event went out.
-    last_event: Mutex<Instant>,
     /// The pauses since the job started, for the perf log's pass records (a pass's pauses outside its phases count too).
     pauses: Mutex<PauseClock>,
 }
@@ -245,26 +223,28 @@ impl PauseClock {
 }
 
 /// The perf log's name of a phase's span (`phase.scan`, `phase.import`, ...).
-fn span_name(phase: &Phase) -> &'static str {
+fn span_name(phase: &PassPhase) -> &'static str {
     match phase {
-        Phase::Idle => "phase.idle",
-        Phase::Crop => "phase.crop",
-        Phase::Scan { .. } => "phase.scan",
-        Phase::Import => "phase.import",
-        Phase::Hashes => "phase.hashes",
-        Phase::Pairing => "phase.pairing",
-        Phase::Borders => "phase.borders",
-        Phase::Thumbs { .. } => "phase.thumbs",
-        Phase::Placeholders => "phase.placeholders",
-        Phase::Removing => "phase.removing",
+        PassPhase::Idle => "phase.idle",
+        PassPhase::Crop => "phase.crop",
+        PassPhase::Scan { .. } => "phase.scan",
+        PassPhase::Import => "phase.import",
+        PassPhase::Hashes => "phase.hashes",
+        PassPhase::Pairing => "phase.pairing",
+        PassPhase::Borders => "phase.borders",
+        PassPhase::Thumbs { .. } => "phase.thumbs",
+        PassPhase::Placeholders => "phase.placeholders",
+        PassPhase::Removing => "phase.removing",
     }
 }
 
-/// A lane's own waits: the user's pause of it, and the holds on it ([`Control::hold`]), which count.
+/// A lane's own waits: the user's pause of it, the holds on it ([`Control::hold`]), which count, and whether the lane is
+/// in a round ([`Control::begin_round`]), which the holds keep from starting.
 #[derive(Default)]
 struct Pausing {
     own: bool,
     holds: u32,
+    running: bool,
 }
 
 /// What a bounded checkpoint ([`Control::checkpoint_within`]) found.
@@ -293,8 +273,6 @@ impl Control {
             paused: Mutex::new(Pausing::default()),
             resumed: Condvar::new(),
             progress: Watch::new(Running::idle()),
-            events: Bus::new(EVENT_CAP),
-            last_event: Mutex::new(Instant::now()),
             pauses: Mutex::new(PauseClock::default()),
         }
     }
@@ -343,23 +321,19 @@ impl Control {
         lanes.iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// Ask the running pass to stop at the next file; it commits what it has. On the root, every lane stops too.
+    /// Ask the running pass to stop at the next file; it commits what it has. On the root, every lane stops too. The stop
+    /// is set under the lane's pause lock, the one [`Control::begin_round`] reads, so a round admitted after this call
+    /// is told of it, and a round admitted before it is stopped by it.
     pub fn request_stop(&self) {
-        if self.is_root() {
-            self.family.root_stop.store(true, Ordering::SeqCst);
-        } else {
-            self.stop.store(true, Ordering::SeqCst);
+        {
+            let _own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_root() {
+                self.family.root_stop.store(true, Ordering::SeqCst);
+            } else {
+                self.stop.store(true, Ordering::SeqCst);
+            }
         }
         self.wake_family();
-    }
-
-    /// Clears the stop that [`Control::request_stop`] set: this lane's own, and on the root the family's too.
-    pub fn clear_stop(&self) {
-        let _own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
-        self.stop.store(false, Ordering::SeqCst);
-        if self.is_root() {
-            self.family.root_stop.store(false, Ordering::SeqCst);
-        }
     }
 
     /// Whether this lane must stop: its own stop, or the root's.
@@ -546,10 +520,11 @@ impl Control {
         }
     }
 
-    /// Holds this lane: it waits at its checkpoints, and [`Control::wait_while_held`] keeps it from starting a round, until
-    /// the hold is dropped. Unlike a pause a hold is not the user's: [`Control::is_paused`] says what the user set. Holds
+    /// Holds this lane: it waits at its checkpoints, and [`Control::begin_round`] keeps it from starting a round, until the
+    /// hold is dropped. Unlike a pause a hold is not the user's: [`Control::is_paused`] says what the user set. Holds
     /// count, and each guard gives back its own. A caller that needs the lane to have stopped asks it to stop as well
-    /// ([`Control::request_stop`]), and waits for its round to end.
+    /// ([`Control::request_stop`]), and waits for its round to end ([`Control::wait_idle`]): a hold placed before that
+    /// wait keeps the lane from starting another round.
     pub fn hold(self: &Arc<Self>) -> Hold {
         {
             let mut own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
@@ -560,20 +535,52 @@ impl Control {
         Hold { ctl: Arc::clone(self) }
     }
 
-    /// Waits while this lane is held. `quit` is asked each time the wait wakes: a quitting lane returns with the hold still
-    /// standing. A release and [`Control::wake`] wake the wait.
-    pub fn wait_while_held(&self, quit: &dyn Fn() -> bool) {
+    /// Admits a round of this lane, or `None` when `quit` is asked first. The lane waits, under its pause lock, while it
+    /// is held ([`Control::hold`]) or `blocked` says it is (a removal's park on its volumes). `blocked` runs under that
+    /// lock, so the check and the admission are one step: a hold placed before the check is seen by it, and one placed
+    /// after the admission waits for the round to end ([`Control::wait_idle`]). `blocked` must not call this lane's own
+    /// methods, which take the lock. The lane's own stop is cleared at admission: a stop asked before the round is the
+    /// round's own work, and a stop asked after it stops the round. The lane is in a round until the returned [`Round`]
+    /// drops. Whoever releases what `blocked` waits for wakes the lane ([`Control::wake`]).
+    pub fn begin_round(&self, blocked: &dyn Fn() -> bool, quit: &dyn Fn() -> bool) -> Option<Round<'_>> {
         let mut own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
-        while own.holds > 0 && !quit() {
+        loop {
+            if quit() {
+                return None;
+            }
+            if own.holds == 0 && !blocked() {
+                break;
+            }
             own = self.resumed.wait(own).unwrap_or_else(PoisonError::into_inner);
         }
+        self.stop.store(false, Ordering::SeqCst);
+        own.running = true;
+        Some(Round { ctl: self })
+    }
+
+    /// Whether the lane is in a round now: from [`Control::begin_round`] to the drop of its [`Round`].
+    pub fn in_round(&self) -> bool {
+        self.paused.lock().unwrap_or_else(PoisonError::into_inner).running
+    }
+
+    /// Waits until the lane is not in a round, for as long as `stop` (the caller's own control, not this lane's) is not
+    /// asked for: `false` when `stop` was asked first. A hold keeps the lane from starting another round, so the wait is
+    /// for the round in progress, which ends after its batch.
+    pub fn wait_idle(&self, stop: &Control) -> bool {
+        let mut own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        while own.running {
+            if stop.stop_requested() {
+                return false;
+            }
+            own = self.resumed.wait_timeout(own, IDLE_POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
     }
 
     /// A phase starts: its progress from 0 of `total`. It ends when the guard is dropped, however the pass leaves (a
-    /// return, an error, a panic): the final progress goes out as [`Event::Finished`], and the phase is idle.
-    pub fn begin(&self, phase: Phase, total: u64) -> PhaseGuard<'_> {
+    /// return, an error, a panic): the phase is idle then, and its perf-log span carries the progress it ended with.
+    pub fn begin(&self, phase: PassPhase, total: u64) -> PhaseGuard<'_> {
         let now = Instant::now();
-        *self.last_event.lock().unwrap_or_else(PoisonError::into_inner) = now;
         // The phase's span in the perf log: opened here, closed with the guard (inert without a perf sink).
         let span = pg_perf::span(span_name(&phase));
         let progress = Progress { phase, total, ..Progress::idle() };
@@ -603,27 +610,12 @@ impl Control {
     }
 
     fn update(&self, change: impl FnOnce(&mut Progress)) {
-        let mut last = self.last_event.lock().unwrap_or_else(PoisonError::into_inner);
-        let due = self.progress.update(|running| {
-            let now = Instant::now();
-            running.change(now, change);
-            (now.saturating_duration_since(*last) >= EVENT_INTERVAL).then(|| running.read(now))
-        });
-        if let Some(progress) = due {
-            *last = Instant::now();
-            self.publish(Event::Progress(progress));
-        }
+        self.progress.update(|running| running.change(Instant::now(), change));
         self.progress_changed();
     }
 
-    /// Sends an event to this lane's subscribers and to the run's tagged bus.
-    fn publish(&self, event: Event) {
-        self.family.everything.publish(Tagged { lane: self.lane, event: event.clone() });
-        self.events.publish(event);
-    }
-
-    /// The phase ended: its final progress goes out as an event, and the phase is idle. Called by [`PhaseGuard`]'s drop.
-    /// Returns that progress, and the time the phase was paused (its wall time less its working time).
+    /// The phase ended, and the phase is idle. Called by [`PhaseGuard`]'s drop. Returns the progress it ended with, and
+    /// the time the phase was paused (its wall time less its working time). The perf log's span carries both.
     fn finish(&self) -> (Progress, Duration) {
         let (ended, paused) = self.progress.update(|running| {
             let now = Instant::now();
@@ -632,7 +624,6 @@ impl Control {
             let paused = wall.saturating_sub(ended.elapsed);
             (ended, paused)
         });
-        self.publish(Event::Finished(ended.clone()));
         self.changed();
         (ended, paused)
     }
@@ -661,16 +652,6 @@ impl Control {
         out.sort_by_key(|(id, _)| *id);
         out
     }
-
-    /// Progress and phase-end events of this lane from now on.
-    pub fn subscribe(&self) -> Subscription<Event> {
-        self.events.subscribe()
-    }
-
-    /// Progress and phase-end events of every lane from now on, each tagged with its lane (the root's included).
-    pub fn subscribe_all(&self) -> Subscription<Tagged> {
-        self.family.everything.subscribe()
-    }
 }
 
 impl Default for Control {
@@ -693,6 +674,20 @@ impl Drop for Hold {
             self.ctl.stamp_clock(&own, Instant::now());
         }
         self.ctl.changed();
+    }
+}
+
+/// A round of a lane, admitted by [`Control::begin_round`]: the lane is in a round until this is dropped.
+#[must_use = "the lane is in a round until the guard drops: bind it (`let _round = ...`) for the round's length"]
+pub struct Round<'a> {
+    ctl: &'a Control,
+}
+
+impl Drop for Round<'_> {
+    fn drop(&mut self) {
+        let mut own = self.ctl.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        own.running = false;
+        self.ctl.resumed.notify_all();
     }
 }
 
@@ -728,7 +723,7 @@ mod tests {
     #[test]
     fn a_progress_read_has_the_time_its_phase_has_run() {
         let ctl = Control::new();
-        let _phase = ctl.begin(Phase::Import, 4);
+        let _phase = ctl.begin(PassPhase::Import, 4);
         std::thread::sleep(Duration::from_millis(20));
         let first = ctl.snapshot();
         assert!(first.elapsed >= Duration::from_millis(20), "{:?}", first.elapsed);
@@ -820,7 +815,7 @@ mod tests {
     fn a_phase_that_begins_while_paused_starts_its_clock_at_the_resume() {
         let ctl = Control::new();
         ctl.set_paused(true);
-        let _phase = ctl.begin(Phase::Import, 4);
+        let _phase = ctl.begin(PassPhase::Import, 4);
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(ctl.snapshot().elapsed, Duration::ZERO);
         ctl.set_paused(false);
@@ -857,15 +852,87 @@ mod tests {
     }
 
     #[test]
-    fn a_quit_ends_the_wait_for_a_hold_and_the_hold_still_stands() {
+    fn a_quit_ends_the_admission_wait_for_a_hold_and_the_hold_still_stands() {
         let root = Control::new();
         let lane = root.lane();
         let hold = lane.hold();
         let quit = AtomicBool::new(true);
-        lane.wait_while_held(&|| quit.load(Ordering::SeqCst));
+        assert!(lane.begin_round(&|| false, &|| quit.load(Ordering::SeqCst)).is_none(), "a quit admits no round");
         assert_eq!(lane.checkpoint_within(Duration::ZERO), Checkpoint::Paused, "the hold still stands");
         drop(hold);
         assert_eq!(lane.checkpoint_within(Duration::ZERO), Checkpoint::Go);
+    }
+
+    /// A round waits while the lane is blocked (a park), and a wake after the block clears admits it.
+    #[test]
+    fn a_blocked_round_is_admitted_by_the_wake_that_follows_the_release() {
+        let root = Control::new();
+        let lane = root.lane();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel();
+        let (waiting, flag) = (lane.clone(), blocked.clone());
+        std::thread::spawn(move || {
+            let admitted = waiting.begin_round(&|| flag.load(Ordering::SeqCst), &|| false).is_some();
+            tx.send(admitted).ok();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "a blocked round waits");
+        blocked.store(false, Ordering::SeqCst);
+        lane.wake();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "the wake after the release admits it");
+    }
+
+    /// A hold and a stop issued while a round is being admitted. The admission runs `blocked` under the lane's pause
+    /// lock, where a hold or a stop cannot be placed, so the holder's calls are made on a thread that the predicate
+    /// starts: they wait for the admission to end. The holder then waits for the round, and sees the lane idle only
+    /// after the round has ended; no round starts while its hold stands.
+    #[test]
+    fn a_hold_and_a_stop_issued_during_admission_are_seen_by_the_holder() {
+        let root = Control::new();
+        let lane = root.lane();
+        let (report_tx, report_rx) = mpsc::channel::<(bool, Hold)>();
+        let (holder, reporter) = (lane.clone(), report_tx.clone());
+        let round = lane.begin_round(
+            &|| {
+                let (holder, reporter) = (holder.clone(), reporter.clone());
+                std::thread::spawn(move || {
+                    let hold = holder.hold();
+                    holder.request_stop();
+                    let idle = holder.wait_idle(&Control::new());
+                    reporter.send((idle, hold)).ok();
+                });
+                false
+            },
+            &|| false,
+        );
+        assert!(round.is_some(), "the lane is admitted");
+        assert!(report_rx.recv_timeout(Duration::from_millis(100)).is_err(), "the holder waits while the round runs");
+        drop(round);
+        let (idle, hold) = report_rx.recv_timeout(Duration::from_secs(5)).expect("the holder's wait ends");
+        assert!(idle, "the holder's wait ends at idle, not at a stop");
+        assert!(!lane.in_round(), "the round ended");
+        let (tx, rx) = mpsc::channel();
+        let waiting = lane.clone();
+        std::thread::spawn(move || {
+            let admitted = waiting.begin_round(&|| false, &|| false).is_some();
+            tx.send(admitted).ok();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "no round starts under the hold");
+        drop(hold);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "the release admits the round");
+    }
+
+    /// A stop requested before a round is admitted is that round's own work: admission clears it. A stop after the
+    /// admission stops the round at its next checkpoint.
+    #[test]
+    fn admission_clears_an_earlier_stop_and_a_later_stop_reaches_the_round() {
+        let root = Control::new();
+        let lane = root.lane();
+        lane.request_stop();
+        let round = lane.begin_round(&|| false, &|| false).expect("admitted");
+        assert!(lane.checkpoint(), "the stop before admission was cleared");
+        lane.request_stop();
+        assert!(!lane.checkpoint(), "a stop during the round stops it");
+        drop(round);
     }
 
     #[test]
@@ -935,7 +1002,7 @@ mod tests {
         ctl.on_change(move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        let phase = ctl.begin(Phase::Import, 1000);
+        let phase = ctl.begin(PassPhase::Import, 1000);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the phase's begin always reaches the hook");
         for _ in 0..1000 {
             ctl.add(1, false);
@@ -946,57 +1013,59 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), during + 1, "the phase's end always reaches the hook");
     }
 
+    /// The progress is read from `snapshot` while the phase runs; the phase's perf-log span carries the progress it ended
+    /// with, and the phase is idle once its guard drops.
     #[test]
-    fn a_dropped_phase_guard_publishes_the_last_progress_and_goes_idle() {
+    fn a_dropped_phase_guard_ends_its_span_with_the_progress_and_goes_idle() {
         let ctl = Control::new();
-        let sub = ctl.subscribe();
-        let phase = ctl.begin(Phase::Import, 10);
-        ctl.add(5, false);
-        ctl.add(7, true);
-        assert_eq!(ctl.snapshot().phase, Phase::Import);
-        drop(phase);
-        let items = sub.take().items;
-        match items.as_slice() {
-            [Event::Finished(p)] => {
-                assert_eq!((p.phase.clone(), p.done, p.failed, p.bytes), (Phase::Import, 2, 1, 12));
-            }
-            other => panic!("expected one Finished event, got {} events", other.len()),
-        }
-        assert_eq!(ctl.snapshot().phase, Phase::Idle);
+        let (_, records) = pg_perf::capture(|| {
+            let phase = ctl.begin(PassPhase::Import, 10);
+            ctl.add(5, false);
+            ctl.add(7, true);
+            let during = ctl.snapshot();
+            assert_eq!((during.phase.clone(), during.done, during.failed, during.bytes), (PassPhase::Import, 2, 1, 12));
+            drop(phase);
+        });
+        assert_eq!(ctl.snapshot().phase, PassPhase::Idle);
+        let span = records.iter().find(|r| r["name"] == "phase.import").expect("the phase's span is recorded");
+        assert_eq!(span["items"], 2);
+        assert_eq!(span["failed"], 1);
+        assert_eq!(span["bytes"], 12);
+        assert_eq!(span["fields"]["total"], 10);
     }
 
     #[test]
     fn a_pass_that_fails_or_panics_still_ends_its_phase() {
         let ctl = Control::new();
         let pass = |fail: bool| -> Result<(), &'static str> {
-            let _phase = ctl.begin(Phase::Borders, 3);
+            let _phase = ctl.begin(PassPhase::Borders, 3);
             if fail {
                 return Err("the pass failed");
             }
             Ok(())
         };
         assert!(pass(true).is_err());
-        assert_eq!(ctl.snapshot().phase, Phase::Idle);
+        assert_eq!(ctl.snapshot().phase, PassPhase::Idle);
         let panicked = crate::panics::catch(std::panic::AssertUnwindSafe(|| {
-            let _phase = ctl.begin(Phase::Crop, 1);
+            let _phase = ctl.begin(PassPhase::Crop, 1);
             panic!("the pass panicked");
         }));
         assert!(panicked.is_err());
-        assert_eq!(ctl.snapshot().phase, Phase::Idle);
+        assert_eq!(ctl.snapshot().phase, PassPhase::Idle);
     }
 
     #[test]
     fn since_work_is_none_before_a_phase_ends_then_zero_while_one_runs_then_grows() {
         let ctl = Control::new();
         assert_eq!(ctl.snapshot_since().1, None, "no phase has ended yet");
-        let phase = ctl.begin(Phase::Import, 10);
+        let phase = ctl.begin(PassPhase::Import, 10);
         assert_eq!(ctl.snapshot_since().1, Some(Duration::ZERO), "a phase runs");
         drop(phase);
         std::thread::sleep(Duration::from_millis(20));
         let (p, since) = ctl.snapshot_since();
-        assert_eq!(p.phase, Phase::Idle);
+        assert_eq!(p.phase, PassPhase::Idle);
         assert!(since.is_some_and(|s| s >= Duration::from_millis(20)), "the time since the phase ended grows");
-        let _again = ctl.begin(Phase::Hashes, 1);
+        let _again = ctl.begin(PassPhase::Hashes, 1);
         assert_eq!(ctl.snapshot_since().1, Some(Duration::ZERO), "a new phase resets it");
     }
 
@@ -1005,7 +1074,7 @@ mod tests {
         let root = Control::new();
         let (a, b) = (root.lane(), root.lane());
         let panicked = crate::panics::catch(std::panic::AssertUnwindSafe(|| {
-            let _phase = a.begin(Phase::Import, 1);
+            let _phase = a.begin(PassPhase::Import, 1);
             panic!("the pass panicked");
         }));
         assert!(panicked.is_err());
@@ -1033,7 +1102,7 @@ mod tests {
     fn a_global_pause_reaches_every_lane_and_stops_their_clocks() {
         let root = Control::new();
         let lane = root.lane();
-        let _phase = lane.begin(Phase::Import, 4);
+        let _phase = lane.begin(PassPhase::Import, 4);
         root.set_paused(true);
         assert!(lane.is_paused(), "the lane waits for the global pause");
         let before = lane.snapshot().elapsed;
@@ -1055,18 +1124,42 @@ mod tests {
         assert!(!a.checkpoint(), "a stopped lane's checkpoint says stop");
     }
 
+    /// A lane's phase is its own: the root's progress does not move, and the lane's span is named for its phase.
     #[test]
-    fn subscribe_all_tags_each_lanes_events() {
+    fn a_lanes_phase_is_its_own_and_its_span_names_the_phase() {
         let root = Control::new();
-        let sub = root.subscribe_all();
         let lane = root.lane();
-        {
-            let _phase = lane.begin(Phase::Import, 1);
+        let (_, records) = pg_perf::capture(|| {
+            let phase = lane.begin(PassPhase::Import, 1);
             lane.add(3, false);
-        }
-        let items = sub.take().items;
-        assert!(items.iter().all(|t| t.lane == lane.lane_id()), "{items:?}");
-        assert!(matches!(items.last().map(|t| &t.event), Some(Event::Finished(_))));
+            assert_eq!(lane.snapshot().done, 3);
+            assert_eq!(root.snapshot().phase, PassPhase::Idle, "a lane's phase is not the root's");
+            drop(phase);
+        });
+        let spans = records.iter().filter(|r| r["name"] == "phase.import").count();
+        assert_eq!(spans, 1, "one phase, one span");
+    }
+
+    /// A change the throttle holds back reaches the hook by a trailing call, with no later change to carry it.
+    #[test]
+    fn a_held_change_reaches_the_hook_without_a_later_change() {
+        let ctl = Control::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        ctl.on_change(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let _phase = ctl.begin(PassPhase::Import, 1000);
+        // The phase's begin reaches the hook (1). The first change of the count does at once (2). The second falls within
+        // the notice interval, is held back, and no change follows it: its trailing call is the third (3).
+        ctl.add(1, false);
+        ctl.add(1, false);
+        assert_eq!(ctl.snapshot().done, 2, "both changes are in the progress");
+        pg_testkit::wait_until(
+            Duration::from_secs(5),
+            || "the held change reaches the hook",
+            || calls.load(Ordering::SeqCst) >= 3,
+        );
     }
 
     #[test]

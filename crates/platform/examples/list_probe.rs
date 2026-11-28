@@ -12,14 +12,23 @@ use std::time::{Duration, Instant};
 use pg_platform::dir::{Lister, folders_in};
 use pg_platform::native::Unit;
 
+/// A count argument: `default` when absent or empty, else its number. Text that is not a number is an error naming the
+/// argument and the text, not a default (`pg_testkit::inputs` does the same for the other probes; this crate is below it).
+fn count_arg(text: Option<String>, what: &str, default: usize) -> io::Result<usize> {
+    match text.as_deref() {
+        None | Some("") => Ok(default),
+        Some(text) => text.parse().map_err(|_| io::Error::other(format!("{what}: {text:?} is not a number"))),
+    }
+}
+
 fn main() -> io::Result<()> {
     let root = PathBuf::from(
         std::env::args_os()
             .nth(1)
             .ok_or_else(|| io::Error::other("usage: list_probe <library folder> [repeats] [first pass threads]"))?,
     );
-    let repeats: usize = std::env::args().nth(2).and_then(|r| r.parse().ok()).unwrap_or(7);
-    let first_threads: usize = std::env::args().nth(3).and_then(|t| t.parse().ok()).unwrap_or(1);
+    let repeats = count_arg(std::env::args().nth(2), "repeats", 7)?;
+    let first_threads = count_arg(std::env::args().nth(3), "first pass threads", 1)?;
     let folders = folders_in(&root)?;
     let first = timed(&folders, first_threads)?;
     let (files, _) = list(&folders)?;

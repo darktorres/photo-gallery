@@ -20,7 +20,7 @@ use strum::IntoEnumIterator;
 use pg_model::group_distance;
 use pg_model::media::{Ext, MediaType};
 use pg_model::name::Name;
-use pg_model::query::{BorderFacet, Query, Range, RatingFilter, Shape, Sort, SortKey, Status};
+use pg_model::query::{BorderFacet, ImportStatus, Query, Range, RatingFilter, Shape, Sort, SortKey};
 use pg_model::rules::PathRules;
 
 // SQL used in more than one place is a macro, so every piece is a constant (`concat!`).
@@ -132,12 +132,12 @@ fn shape_sql(shape: Shape) -> &'static str {
 
 /// The condition of a status's value. Every file is one of the three: pending (`files.pending`, what the import does
 /// next), else imported or failed by its current analysis.
-fn status_sql(status: Status) -> &'static str {
+fn status_sql(status: ImportStatus) -> &'static str {
     match status {
         // `a` is joined without an error (the module's aliases), so its presence is the analysis without one.
-        Status::Imported => "(f.pending = 0 AND a.file_id IS NOT NULL)",
-        Status::Pending => "f.pending = 1",
-        Status::Failed => {
+        ImportStatus::Imported => "(f.pending = 0 AND a.file_id IS NOT NULL)",
+        ImportStatus::Pending => "f.pending = 1",
+        ImportStatus::Failed => {
             "(f.pending = 0 AND EXISTS (SELECT 1 FROM analysis s WHERE s.file_id = f.id AND s.error IS NOT NULL))"
         }
     }
@@ -669,7 +669,7 @@ mod tests {
             size_mb: Range { min: Some(1.5), max: None },
             taken: DateRange { from: Day::parse("2024-01-01"), to: None },
             duplicates: Some(false),
-            status: vec![Status::Failed],
+            status: vec![ImportStatus::Failed],
             borders: vec![BorderFacet::None, BorderFacet::White],
             border_marked: Some(true),
             name: "cat".into(),
@@ -702,7 +702,7 @@ mod tests {
         // The names the catalog and the saved views store, in the order the lists show them.
         assert_eq!(MediaType::iter().map(MediaType::key).collect::<Vec<_>>(), ["image", "animated", "video"]);
         assert_eq!(Shape::iter().map(Shape::key).collect::<Vec<_>>(), ["landscape", "portrait", "square"]);
-        assert_eq!(Status::iter().map(Status::key).collect::<Vec<_>>(), ["imported", "pending", "failed"]);
+        assert_eq!(ImportStatus::iter().map(ImportStatus::key).collect::<Vec<_>>(), ["imported", "pending", "failed"]);
         assert_eq!(
             BorderFacet::iter().map(BorderFacet::key).collect::<Vec<_>>(),
             ["none", "black", "white", "color", "blur"],
@@ -733,9 +733,9 @@ mod tests {
             assert_eq!(json(&o), format!("\"{}\"", o.key()));
             assert_eq!(Shape::from_key(o.key()), Some(o));
         }
-        for s in Status::iter() {
+        for s in ImportStatus::iter() {
             assert_eq!(json(&s), format!("\"{}\"", s.key()));
-            assert_eq!(Status::from_key(s.key()), Some(s));
+            assert_eq!(ImportStatus::from_key(s.key()), Some(s));
         }
         for b in BorderFacet::iter() {
             assert_eq!(json(&b), format!("\"{}\"", b.key()));

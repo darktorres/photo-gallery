@@ -22,7 +22,6 @@ msg-ext-none = (none)
 
 # The filter line (`text::describe`)
 msg-filter-all = all files
-msg-filter-unrated = unrated
 msg-filter-with-duplicates = with duplicates
 msg-filter-without-duplicates = without duplicates
 msg-filter-taken = taken { $days }
@@ -179,13 +178,18 @@ msg-yandex-similar-not-json = Yandex's similar-images answer is not JSON
 msg-yandex-similar-no-results = Yandex's similar-images answer has no result list
 msg-yandex-not-an-image = Yandex's result is not an image
 msg-yandex-too-large = Yandex's picture is larger than the download limit
-msg-yandex-no-result = Yandex's search has no such result
-msg-yandex-no-search = There is no search to take a result from
-msg-yandex-no-search-on-screen = Nothing is on screen to save
-msg-yandex-not-called = The request was never made
+msg-yandex-no-search = That search is no longer shown
 msg-yandex-not-web-address = The result's address is not a web address the app can fetch
+msg-yandex-address-refused = The result's server is at a local or private address, so its file is not fetched
 msg-yandex-recorded = recorded Yandex session: { $error }
 msg-yandex-undecodable = a result's file is not an image this app can decode: { $reason }
+
+# An animation that stops short: its file, its decode, a frame, its player thread, or its player's failure (the HUD says it)
+msg-player-unreadable = the file couldn't be read: { $error }
+msg-player-undecodable = the animation couldn't be decoded: { $error }
+msg-player-frame-undecodable = a frame couldn't be decoded: { $error }
+msg-player-thread-not-started = the animation's thread couldn't start: { $error }
+msg-player-crashed = the animation stopped: its player failed
 
 # The boxes the app shows before it ends: the catalog that can't be opened, and a panic (`text::internal_error`: the
 # first line, the panic's message, then where its details are)
@@ -253,10 +257,7 @@ msg-notice-cropped-body = { $saved } saved in { $folder }; { $skipped } had noth
 msg-notice-crop-failed-title = Saving cropped copies failed
 msg-notice-crop-failed-body = { $error }
 msg-notice-borders-cut-title = Borders cut from the originals
-msg-notice-borders-cut-body = { $saved } cut in place; { $skipped } had nothing to cut; { $unsupported ->
-    [0] none skipped for their format;
-   *[other] { $unsupported } skipped, a format that is not cut in place;
-} { $failed ->
+msg-notice-borders-cut-body = { $saved } cut in place; { $skipped } had nothing to cut; { $failed ->
     [0] none failed
    *[other] { $failed } failed, the first: { $path }: { $error }
 }{ $unfinished ->
@@ -298,7 +299,7 @@ msg-notice-cache-not-stored-body = { $error }. It was shown all the same.
 msg-notice-cache-not-swept-title = The thumbnails of removed files couldn't be dropped
 msg-notice-cache-not-swept-body = { $error }. They are dropped at the next try.
 msg-notice-cache-not-read-title = The thumbnail cache couldn't be read
-msg-notice-cache-not-read-body = { $error }. Its thumbnails wait until it can be read.
+msg-notice-cache-not-read-body = { $error }. Thumbnails are made from their files until it can be read, on screen and in the background.
 msg-notice-thumbnail-forget-failed-title = Old thumbnails weren't forgotten
 msg-notice-thumbnail-forget-failed-body = { $count ->
     [one] The thumbnail of a changed file is still in the cache: the cache drops it at its next sweep. The cut itself went through.
@@ -322,6 +323,8 @@ msg-notice-write-failed-body = { $file ->
 }
 msg-notice-write-stopped-title = Writing into the files has stopped
 msg-notice-write-stopped-body = Writing changes into the files has stopped after repeated failures. The changes are kept, and are written when the app starts again.
+msg-notice-write-copy-lost-title = A file may be incomplete
+msg-notice-write-copy-lost-body = Writing a change into { $file } was interrupted, and neither its new content nor its old content is left in the file. The change is dropped and nothing of it is kept, so the file may be incomplete.
 msg-notice-write-dropped-title = Queued changes were dropped
 msg-notice-write-dropped-body = { $count ->
     [one] { $kind ->

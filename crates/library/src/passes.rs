@@ -9,7 +9,7 @@ use pg_catalog::Catalog;
 use pg_jobs::failure::Failed;
 use pg_jobs::schedule::{Pass, Step};
 use pg_model::ids::FileId;
-use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigger, tidy};
+use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigger, error_text, tidy};
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_scan::ScanError;
 
@@ -26,19 +26,21 @@ pub(crate) struct Cx<'a> {
     pub(crate) inner: &'a Inner,
     pub(crate) catalog: &'a mut Catalog,
     pub(crate) said: &'a mut bool,
+    /// The import pass's reads of this round, once it has run: the Hashes pass counts them with its own, under the one
+    /// Import notice (a lane's entry for a pass is replaced by each report, so two reports would not add up).
+    pub(crate) import_reads: Option<ImportReads>,
+}
+
+/// What the import pass read in a round: the files it couldn't read, and whether it ran to its end.
+#[derive(Clone, Copy)]
+pub(crate) struct ImportReads {
+    pub(crate) unreadable: usize,
+    pub(crate) complete: bool,
 }
 
 /// A file failure of a crop job, with its error capped as a notice holds it.
 pub(crate) fn cap_error(failure: FileFailure) -> FileFailure {
     FileFailure { error: tidy(&failure.error, ERROR_CAP), ..failure }
-}
-
-/// An error's text as a notice holds it (`pg_model::notice::error_text`).
-pub(crate) use pg_model::notice::error_text;
-
-/// An error's text as a notice holds it, with the causes under it (`pg_model::error::chain`).
-pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    error_text(&pg_model::error::chain(error))
 }
 
 /// Originals were cut in place: their thumbnails are forgotten (they show the uncut pixels), and the import that follows
@@ -66,7 +68,7 @@ pub(crate) const LOSSES_SAID: u32 = 3;
 pub(crate) fn after_pairing(inner: &Inner, rules: PathRules, path: &RulePath, pairing: &pg_catalog::pair::Pairing) {
     let stale: Vec<FileId> = pairing.replaced_ids.iter().chain(&pairing.deleted_ids).copied().collect();
     for (_, e) in scans::forget_replaced(&inner.shared.thumbs, &stale) {
-        inner.notify(Notice::ScanFailed { root: path.clone(), error: error_chain(&e), walk: false });
+        inner.notify(Notice::ScanFailed { root: path.clone(), error: error_text(&e), walk: false });
     }
     for (temp, e) in pg_writeback::discard_temps(rules, &pairing.temps) {
         inner.notify(Notice::ScanFailed {
@@ -162,7 +164,7 @@ impl Pass<Cx<'_>> for Scans {
                         if let Err(e) = cx.catalog.finish_scan_request(&path) {
                             cx.inner.notify(Notice::ScanFailed {
                                 root: path.clone(),
-                                error: error_chain(&e),
+                                error: error_text(&e),
                                 walk: false,
                             });
                         }
@@ -187,7 +189,7 @@ impl Pass<Cx<'_>> for Scans {
                     if cx.inner.lease_lost(&path) >= LOSSES_SAID {
                         cx.inner.notify(Notice::ScanFailed {
                             root: path.clone(),
-                            error: error_chain(&error),
+                            error: error_text(&error),
                             walk: true,
                         });
                     }
@@ -196,7 +198,7 @@ impl Pass<Cx<'_>> for Scans {
                     cx.inner.walk_busy(path);
                 }
                 Err(ScanError::Failed { error, .. }) => {
-                    cx.inner.notify(Notice::ScanFailed { root: path, error: error_chain(&error), walk: true });
+                    cx.inner.notify(Notice::ScanFailed { root: path, error: error_text(&error), walk: true });
                     // Its batches before the error are in.
                     cx.inner.scanned();
                 }
@@ -217,6 +219,9 @@ impl Pass<Cx<'_>> for Import {
         if s.files > 0 {
             cx.inner.imported();
         }
+        // The files it couldn't read are due again; the Hashes pass, after it, reports the sum with its own.
+        cx.import_reads = Some(ImportReads { unreadable: s.unreadable, complete: s.complete });
+        cx.inner.files_read(FilePass::Import, s.unreadable, s.complete);
         Ok(Step::Done)
     }
 }
@@ -228,9 +233,12 @@ pub(crate) struct Hashes;
 impl Pass<Cx<'_>> for Hashes {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
         let features = cx.inner.shared.features.clone();
+        // The import's reads of this round (none when it didn't run), which the Import notice counts with the hashes'.
+        let (imported, imported_complete) =
+            cx.import_reads.map_or((0, true), |reads| (reads.unreadable, reads.complete));
         if !features.get().duplicates {
-            // Nothing is hashed, so nothing is unreadable: a notice from an earlier round is no longer true.
-            cx.inner.files_read(FilePass::Import, 0, true);
+            // Nothing is hashed here, so the import's reads are the notice's alone.
+            cx.inner.files_read(FilePass::Import, imported, imported_complete);
             return Ok(Step::Done);
         }
         let volumes = cx.inner.volume_set();
@@ -245,9 +253,9 @@ impl Pass<Cx<'_>> for Hashes {
         if s.stored > 0 {
             cx.inner.imported();
         }
-        // A file that couldn't be read is said, as the borders' are; one that didn't decode is an import failure, which
-        // the import's ledger holds.
-        cx.inner.files_read(FilePass::Import, s.unreadable, s.complete);
+        // The files that couldn't be read, of the import and of the hashes, are said as one count; one that didn't
+        // decode is an import failure, which the import's ledger holds.
+        cx.inner.files_read(FilePass::Import, imported + s.unreadable, imported_complete && s.complete);
         Ok(Step::Done)
     }
 }
@@ -385,12 +393,12 @@ impl Pass<Cx<'_>> for Thumbs {
 fn cache_failure(cx: &mut Cx<'_>, error: pg_thumbs::Error) -> Result<Step, Failed> {
     match error {
         pg_thumbs::Error::CacheStore(e) => {
-            cx.inner.notify(Notice::CacheNotStored { error: error_chain(&e) });
+            cx.inner.notify(Notice::CacheNotStored { error: error_text(&e) });
             *cx.said = true;
             Ok(Step::Done)
         }
         pg_thumbs::Error::CacheRead(e) => {
-            cx.inner.notify(Notice::CacheNotRead { error: error_chain(&e) });
+            cx.inner.notify(Notice::CacheNotRead { error: error_text(&e) });
             *cx.said = true;
             Ok(Step::Done)
         }

@@ -10,8 +10,33 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// What Qt Multimedia loads; avdevice and avfilter are used by neither.
-const DLLS: &[&str] = &["avcodec", "avformat", "avutil", "swresample", "swscale"];
+/// The FFmpeg link list (`ffmpeg-link.txt`, shared with the static desktop build and the Python tools): what Qt Multimedia
+/// loads, and what the static link uses. avdevice and avfilter are used by neither.
+const LINK_LIST: &str = include_str!("ffmpeg-link.txt");
+
+/// The names of one kind of entry in the link list (`ffmpeg NAME` or `system NAME`), in the file's order.
+fn link_list(kind: &str) -> Vec<&'static str> {
+    LINK_LIST
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split('#').next()?.split_whitespace();
+            match (words.next(), words.next()) {
+                (Some(entry), Some(name)) if entry == kind => Some(name),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The FFmpeg libraries of the link list: their names without `lib` (the DLLs and the static archives use them).
+fn ffmpeg_libraries() -> Vec<&'static str> {
+    link_list("ffmpeg")
+}
+
+/// The FFmpeg libraries' pkg-config packages, `lib` and the name (`libavcodec`, ...).
+fn packages() -> Vec<String> {
+    ffmpeg_libraries().iter().map(|name| format!("lib{name}")).collect()
+}
 
 /// The C types pg-video uses. Enums come out as constants, so their values are the C ones. Bindgen also emits the types
 /// they reach (`AVPacketSideData` is one of those, a field type of two structs, and no source names it).
@@ -42,9 +67,6 @@ const PREFIXES: &[&str] = &["AVCOL_SPC_", "AVCOL_RANGE_"];
 /// The libraries whose major version pg-video reads (`crates/video/src/ffi/load.rs`), as `LIB<name>_VERSION_MAJOR`.
 const MAJORS: &[&str] = &["AVCODEC", "AVFORMAT", "AVUTIL", "SWSCALE"];
 
-/// The FFmpeg libraries whose headers and DLLs pg-video uses.
-const LIBRARIES: &[&str] = &["libavcodec", "libavformat", "libavutil", "libswscale", "libswresample"];
-
 /// The development packages that provide them on Debian and Ubuntu (docker/apt-packages.txt, CI's setup).
 const APT_PACKAGES: &str = "libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev";
 
@@ -63,12 +85,13 @@ fn main() -> Result<(), String> {
     // CI sets PG_VIDEO_CONTENT_KEY to a hash of the FFmpeg packages it installs (ci.yml). It installs them fresh on every
     // run, so the headers' mtimes are new every run; with the key, the build reruns on the key and not on the folder.
     println!("cargo:rerun-if-env-changed=PG_VIDEO_CONTENT_KEY");
+    println!("cargo:rerun-if-changed=ffmpeg-link.txt");
     let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let headers = headers(windows)?;
     // Local builds watch the library folders (a header change reruns the bindings). With the key set, the key is the trigger.
     if !has_content_key() {
         for include in &headers.include {
-            for lib in LIBRARIES {
+            for lib in packages() {
                 let folder = include.join(lib);
                 if folder.is_dir() {
                     println!("cargo:rerun-if-changed={}", folder.display());
@@ -82,7 +105,7 @@ fn main() -> Result<(), String> {
     // in, so there are no DLLs to copy or load. ffi/load.rs then points its functions at the linked ones (cfg pg_ffmpeg_static).
     println!("cargo:rerun-if-env-changed=PG_FFMPEG_STATIC");
     println!("cargo:rustc-check-cfg=cfg(pg_ffmpeg_static)");
-    if let Some(lib_dir) = std::env::var_os("PG_FFMPEG_STATIC") {
+    if let Some(lib_dir) = pg_platform::env::read(pg_platform::env::Var::FfmpegStatic) {
         if !windows {
             return Err("PG_FFMPEG_STATIC is for the Windows static build only".into());
         }
@@ -141,7 +164,7 @@ fn pkg_config_includes() -> Result<Vec<PathBuf>, String> {
     let hint = format!("install pkg-config and the FFmpeg development packages ({APT_PACKAGES}), or set FFMPEG_DIR");
     let output = std::process::Command::new("pkg-config")
         .arg("--cflags-only-I")
-        .args(LIBRARIES)
+        .args(packages())
         .output()
         .map_err(|e| format!("pkg-config can't run ({e}): {hint}"))?;
     if !output.status.success() {
@@ -164,10 +187,10 @@ fn pkg_config_includes() -> Result<Vec<PathBuf>, String> {
 /// Its link needs these Windows libraries: FFmpeg's .pc files don't list them.
 fn link_static(lib_dir: &Path) {
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    for lib in ["avcodec", "avformat", "avutil", "swresample", "swscale"] {
+    for lib in ffmpeg_libraries() {
         println!("cargo:rustc-link-lib=static={lib}");
     }
-    for lib in ["user32", "bcrypt"] {
+    for lib in link_list("system") {
         println!("cargo:rustc-link-lib={lib}");
     }
 }
@@ -321,14 +344,15 @@ fn copy_dlls_beside_app(bin: &Path) -> Result<(), String> {
         .and_then(Path::parent)
         .ok_or_else(|| format!("{} has no target profile folder", out.display()))?;
     let entries = std::fs::read_dir(bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    let wanted = ffmpeg_libraries();
     let dlls: Vec<(PathBuf, OsString)> = entries
         .filter_map(|e| e.ok().map(|e| (e.path(), e.file_name())))
         .filter(|(_, name)| {
             let name = name.to_str().unwrap_or_default();
-            name.ends_with(".dll") && DLLS.iter().any(|d| name.starts_with(&format!("{d}-")))
+            name.ends_with(".dll") && wanted.iter().any(|d| name.starts_with(&format!("{d}-")))
         })
         .collect();
-    if dlls.len() != DLLS.len() {
+    if dlls.len() != wanted.len() {
         return Err(format!(
             "the FFmpeg DLLs are missing from {}: FFMPEG_DIR must be an FFmpeg build with a bin folder",
             bin.display()
@@ -351,5 +375,5 @@ fn copy_dlls_beside_app(bin: &Path) -> Result<(), String> {
 
 /// Whether the content key is set (non-empty), as CI sets it: the build then doesn't watch the include folder.
 fn has_content_key() -> bool {
-    std::env::var("PG_VIDEO_CONTENT_KEY").is_ok_and(|key| !key.is_empty())
+    pg_platform::env::read(pg_platform::env::Var::VideoContentKey).is_some()
 }

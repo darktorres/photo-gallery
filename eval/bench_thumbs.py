@@ -34,7 +34,6 @@ import io
 import json
 import random
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -47,8 +46,10 @@ import imagecodecs
 import numpy as np
 from PIL import AvifImagePlugin, Image, ImageDraw
 
+from atomic import atomic_text
 from common import (
     CACHE_DIR,
+    CPU_WORKERS,
     DATA_ROOT,
     LIBRARY_SIZE,
     WORK_DIR,
@@ -59,6 +60,8 @@ from common import (
     quarter_turn,
     vips_thumbnail,
 )
+from device import cuda_device
+from quality import bytes_at_score
 
 TOOLS_DIR = pg_path("PG_TOOLS_DIR", "tools")
 SSIMULACRA2 = TOOLS_DIR / "libjxl-0.11.1" / exe_name("ssimulacra2")
@@ -299,12 +302,13 @@ def sscd_reuse(files: list[str], heights: tuple[int, ...]) -> dict:
     from models import SPECS, build_transform, load_model, run
 
     spec = SPECS["sscd_fp16"]
-    model = load_model(spec, torch.device("cuda"))
+    device = cuda_device()
+    model = load_model(spec, device)
     transform = build_transform(spec)
 
     def embed(images: list[Image.Image]) -> np.ndarray:
         with torch.inference_mode():
-            x = torch.stack([transform(im) for im in images]).cuda()
+            x = torch.stack([transform(im) for im in images]).to(device)
             return torch.nn.functional.normalize(run(model, spec, x), dim=1).cpu().numpy()
 
     to_jpeg = _pil_encode("JPEG", optimize=True, subsampling="4:2:0")
@@ -336,65 +340,66 @@ def sscd_reuse(files: list[str], heights: tuple[int, ...]) -> dict:
 
 
 def iso_quality(curve: list[tuple[float, float]], target: float) -> float | None:
-    """Mean bytes at a mean score, interpolated along a codec's (score, bytes) sweep."""
-    pts = sorted(curve)
-    scores = [s for s, _ in pts]
-    if not scores or target < scores[0] or target > scores[-1]:
-        return None
-    return float(np.interp(target, scores, [b for _, b in pts]))
+    """Mean bytes at a mean score, along a codec's (score, bytes) sweep: log(bytes) linear in score between the bracketing
+    settings (quality.bytes_at_score, the eval's one rule). None when the target lies outside the sweep's score range."""
+    value, flag = bytes_at_score(curve, target)
+    return None if flag else value
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--images", type=int, default=300)
     parser.add_argument("--heights", type=int, nargs="+", default=[256, 384, 512])
-    parser.add_argument("--workers", type=int, default=10)
+    parser.add_argument("--workers", type=int, default=CPU_WORKERS)
     parser.add_argument("--timing", type=int, default=60, help="images in the single-process timing pass")
     parser.add_argument("--no-sscd", action="store_true")
     args = parser.parse_args()
     heights = tuple(args.heights)
+    print(f"bench_thumbs: {args.workers} processes (CPU_WORKERS is {CPU_WORKERS})", flush=True)
 
     random.seed(0)
     files = random.sample(image_list(), args.images)
     start = time.perf_counter()
     (CACHE_DIR / "tmp").mkdir(parents=True, exist_ok=True)
-    run = Path(tempfile.mkdtemp(prefix="bench_thumbs_", dir=CACHE_DIR / "tmp"))
-    _start_run(run)
-    with Pool(args.workers, initializer=_start_run, initargs=(run,)) as pool:
-        results = [r for r in pool.imap(quality, [(f, heights) for f in files], chunksize=2) if r]
-    print(f"quality pass: {len(results)}/{len(files)} images, {time.perf_counter() - start:.0f} s", flush=True)
+    # The run's scratch folder is removed however the run ends (this process's and the workers' folders are inside it).
+    with tempfile.TemporaryDirectory(prefix="bench_thumbs_", dir=CACHE_DIR / "tmp") as run_name:
+        run = Path(run_name)
+        _start_run(run)
+        with Pool(args.workers, initializer=_start_run, initargs=(run,)) as pool:
+            results = [r for r in pool.imap(quality, [(f, heights) for f in files], chunksize=2) if r]
+        print(f"quality pass: {len(results)}/{len(files)} images, {time.perf_counter() - start:.0f} s", flush=True)
 
-    report: dict = {"images": len(results), "heights": heights, "resize": {}, "encode": {}, "iso_quality": {}}
-    for row in heights:
-        report["resize"][row] = {}
-        for m in RESIZE_METHODS:
-            v = np.array([r["resize"][row][m] for r in results])
-            report["resize"][row][m] = {"mean": float(v.mean()), "p10": float(np.percentile(v, 10))}
-        report["encode"][row] = {}
-        for codec, (settings, _, _) in CODECS.items():
-            report["encode"][row][codec] = {}
-            for s in settings:
-                b = np.array([r["encode"][row][codec][s][0] for r in results])
-                q = np.array([r["encode"][row][codec][s][1] for r in results])
-                report["encode"][row][codec][str(s)] = {
-                    "bytes_mean": float(b.mean()),
-                    "bytes_median": float(np.median(b)),
-                    "score_mean": float(q.mean()),
-                    "score_p10": float(np.percentile(q, 10)),
+        report: dict = {"images": len(results), "heights": heights, "resize": {}, "encode": {}, "iso_quality": {}}
+        for row in heights:
+            report["resize"][row] = {}
+            for m in RESIZE_METHODS:
+                v = np.array([r["resize"][row][m] for r in results])
+                report["resize"][row][m] = {"mean": float(v.mean()), "p10": float(np.percentile(v, 10))}
+            report["encode"][row] = {}
+            for codec, (settings, _, _) in CODECS.items():
+                report["encode"][row][codec] = {}
+                for s in settings:
+                    b = np.array([r["encode"][row][codec][s][0] for r in results])
+                    q = np.array([r["encode"][row][codec][s][1] for r in results])
+                    report["encode"][row][codec][str(s)] = {
+                        "bytes_mean": float(b.mean()),
+                        "bytes_median": float(np.median(b)),
+                        "score_mean": float(q.mean()),
+                        "score_p10": float(np.percentile(q, 10)),
+                    }
+            report["iso_quality"][row] = {
+                str(t): {
+                    c: iso_quality([(v["score_mean"], v["bytes_mean"]) for v in report["encode"][row][c].values()], t)
+                    for c in CODECS
                 }
-        report["iso_quality"][row] = {
-            str(t): {
-                c: iso_quality([(v["score_mean"], v["bytes_mean"]) for v in report["encode"][row][c].values()], t) for c in CODECS
+                for t in SCORE_TARGETS
             }
-            for t in SCORE_TARGETS
-        }
 
-    report["zone_plate"] = zone_plate_test()
-    report["timing_ms"] = timing(files[: args.timing], heights)
-    if not args.no_sscd:
-        report["sscd_cosine"] = sscd_reuse(files, heights)
-    (WORK_DIR / "bench_thumbs.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    shutil.rmtree(run, ignore_errors=True)  # this run's folders only: this process's and the workers'
+        report["zone_plate"] = zone_plate_test()
+        report["timing_ms"] = timing(files[: args.timing], heights)
+        if not args.no_sscd:
+            report["sscd_cosine"] = sscd_reuse(files, heights)
+        atomic_text(WORK_DIR / "bench_thumbs.json", json.dumps(report, indent=2))
 
     t = report["timing_ms"]
     print("\n## Resize (SSIMULACRA2 vs float Lanczos3: mean / p10; ms)")

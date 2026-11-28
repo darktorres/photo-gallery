@@ -79,23 +79,20 @@ use pg_jobs::control::{Checkpoint, Control};
 use pg_jobs::failure::{FAILURES_KEPT, keep_failure};
 use pg_jobs::panics;
 use pg_model::notice::FileFailure;
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 use pg_model::refusal::RefusedReason;
 use pg_platform::names::{name_from_native, units_of};
 use pg_platform::priority::{self, Priority};
 
+#[cfg(any(test, feature = "bench"))]
+pub mod fake;
 mod refusal;
 #[cfg(feature = "bench")]
 pub mod synthetic;
 
-/// The error a fake listing gives for a folder it cannot open: one kind and text for every fake of the walk.
-#[cfg(any(test, feature = "bench"))]
-fn unopenable() -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, "the folder can't be opened")
-}
-
-/// The folder listing a scan reads with: the platform's [`Lister`], or a fake in the tests. A listing runs on the walk's
-/// thread, and on the worker threads that list folders ahead of it, each with a lister of its own ([`Listing::fresh`]).
+/// The folder listing a scan reads with: the platform's [`Lister`], or a fake in the tests and the benches
+/// (`fake::TreeListing`). A listing runs on the walk's thread, and on the worker threads that list folders ahead of
+/// it, each with a lister of its own ([`Listing::fresh`]).
 pub trait Listing: Send {
     /// An open folder, as [`Listing::open`] gives it.
     type Dir;
@@ -486,7 +483,7 @@ pub fn scan(catalog: &mut Catalog, root: &RulePath, ctl: &Control) -> Result<Sca
 }
 
 /// [`scan`]'s walk over any listing, without the refusal check (which reads the folder itself): for the benches, which
-/// walk a synthetic tree ([`synthetic::SyntheticTree`]).
+/// walk a synthetic tree ([`synthetic::generate`]).
 #[cfg(feature = "bench")]
 pub fn scan_with<L: Listing>(
     catalog: &mut Catalog,
@@ -1097,7 +1094,7 @@ fn walk_leased<L: Listing>(
         let mut complete = true;
         let mut spawned = 0usize;
         // The phase ends when this is dropped, however the walk leaves.
-        let _phase = ctl.begin(Phase::Scan { root: root.clone() }, 0);
+        let _phase = ctl.begin(PassPhase::Scan { root: root.clone() }, 0);
         let root_job =
             Job { key: Vec::new(), path: root.clone(), device: root_device, volume: root_volume, chain: Vec::new() };
         let mut stack: Vec<Frame<L::Dir>> = vec![Frame { job: root_job, dir: Some(root_dir), pooled: false }];
@@ -1471,6 +1468,8 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    use crate::fake::{self, TreeEntry, TreeListing};
+
     #[test]
     fn a_listed_name_is_kept_exactly() {
         // An unpaired surrogate (NTFS) or a byte no UTF-8 sequence holds (Unix): the units come back as they were
@@ -1484,149 +1483,35 @@ mod tests {
         assert!(Ext::of_name_bytes(name.as_bytes()).is_none());
     }
 
-    /// One entry of a fake folder.
-    #[derive(Clone)]
-    struct FakeEntry {
-        name: String,
-        folder: bool,
-        reparse: bool,
-        file_id: u64,
-        size: u64,
-        mtime: i64,
-        volume: Option<u64>,
-    }
-
     /// A file entry, on the folder's volume.
-    fn file(name: &str, file_id: u64, size: u64) -> FakeEntry {
-        FakeEntry { name: name.to_string(), folder: false, reparse: false, file_id, size, mtime: 1, volume: None }
+    fn file(name: &str, file_id: u64, size: u64) -> TreeEntry {
+        TreeEntry {
+            name: units_of(name.as_bytes()),
+            folder: false,
+            reparse: false,
+            file_id,
+            size,
+            mtime: 1,
+            device: None,
+        }
     }
 
     /// A folder entry.
-    fn folder(name: &str, file_id: u64) -> FakeEntry {
-        FakeEntry { name: name.to_string(), folder: true, reparse: false, file_id, size: 0, mtime: 1, volume: None }
-    }
-
-    /// What a test runs when a folder is listed: on the thread that lists it, a worker's or the walk's.
-    type Hook = Arc<Mutex<dyn FnMut() + Send>>;
-
-    /// Folders by their units, as the walk opens them: each one's path under the fake root, and its entries. A clone lists
-    /// the same tree, with the same hooks: a worker's lister is one.
-    type Tree = Vec<(Vec<Unit>, String, Vec<FakeEntry>)>;
-
-    #[derive(Clone)]
-    struct FakeListing {
-        tree: Arc<Tree>,
-        root_volume: u64,
-        /// Folders (by their units) whose mount is refused.
-        refused: Vec<Vec<Unit>>,
-        /// Run when the folder at the path is listed, before its entries are given.
-        hooks: Vec<(String, Hook)>,
-        /// Run when the folder at the path has been listed, after its entries are given.
-        after: Vec<(String, Hook)>,
-    }
-
-    impl FakeListing {
-        fn new<S: AsRef<str>>(root_volume: u64, tree: &[(S, Vec<FakeEntry>)]) -> FakeListing {
-            FakeListing::under(pg_platform::native::PATH_RULES, root_volume, tree)
-        }
-
-        /// The fake tree with its folders spelled under `rules`.
-        fn under<S: AsRef<str>>(rules: PathRules, root_volume: u64, tree: &[(S, Vec<FakeEntry>)]) -> FakeListing {
-            let tree = tree
-                .iter()
-                .map(|(rel, entries)| {
-                    let rel = rel.as_ref();
-                    (units_of(fake_path(rules, rel).as_bytes()), rel.to_string(), entries.clone())
-                })
-                .collect();
-            FakeListing { tree: Arc::new(tree), root_volume, refused: Vec::new(), hooks: Vec::new(), after: Vec::new() }
-        }
-
-        /// The same tree, with the mount at `rel` (spelled under `rules`) refused by its file system.
-        fn refusing(mut self, rules: PathRules, rel: &str) -> FakeListing {
-            self.refused.push(units_of(fake_path(rules, rel).as_bytes()));
-            self
-        }
-
-        /// The same tree, running `hook` each time the folder at `rel` is listed.
-        fn on_listing(mut self, rel: &str, hook: impl FnMut() + Send + 'static) -> FakeListing {
-            let hook: Hook = Arc::new(Mutex::new(hook));
-            self.hooks.push((rel.to_string(), hook));
-            self
-        }
-
-        /// The same tree, running `hook` once the folder at `rel` has been listed (all its entries given).
-        fn after_listing(mut self, rel: &str, hook: impl FnMut() + Send + 'static) -> FakeListing {
-            let hook: Hook = Arc::new(Mutex::new(hook));
-            self.after.push((rel.to_string(), hook));
-            self
-        }
-
-        /// Runs the hooks registered at `rel` in `hooks`.
-        fn run_hooks(hooks: &[(String, Hook)], rel: &str) {
-            for (at, hook) in hooks {
-                if at == rel {
-                    let mut run = hook.lock().unwrap_or_else(PoisonError::into_inner);
-                    (*run)();
-                }
-            }
+    fn folder(name: &str, file_id: u64) -> TreeEntry {
+        TreeEntry {
+            name: units_of(name.as_bytes()),
+            folder: true,
+            reparse: false,
+            file_id,
+            size: 0,
+            mtime: 1,
+            device: None,
         }
     }
 
-    impl Listing for FakeListing {
-        type Dir = usize;
-
-        fn open(&mut self, path: &[Unit]) -> io::Result<usize> {
-            self.tree.iter().position(|(p, _, _)| p == path).ok_or_else(unopenable)
-        }
-
-        fn device(&self, _dir: &usize) -> Option<u64> {
-            Some(self.root_volume)
-        }
-
-        fn volume(&mut self, _dir: &usize) -> io::Result<u64> {
-            Ok(self.root_volume)
-        }
-
-        /// The fake's devices are its identities: an entry's `volume` is its device, and its identity.
-        fn volume_of_device(&mut self, device: u64, _probe: &[Unit]) -> u64 {
-            device
-        }
-
-        fn fallback_volumes(&self) -> u64 {
-            0
-        }
-
-        fn fresh(&self) -> FakeListing {
-            self.clone()
-        }
-
-        fn check_mount(&mut self, path: &[Unit]) -> Result<(), RefusedReason> {
-            if self.refused.iter().any(|p| p == path) {
-                return Err(RefusedReason::Nfs);
-            }
-            Ok(())
-        }
-
-        fn each(&mut self, dir: &usize, mut each: impl FnMut(Entry<'_>)) -> io::Result<()> {
-            let (_, rel, entries) = &self.tree[*dir];
-            Self::run_hooks(&self.hooks, rel);
-            for e in entries {
-                let units = units_of(e.name.as_bytes());
-                each(Entry {
-                    name: &units,
-                    folder: e.folder,
-                    reparse: e.reparse,
-                    file_id: e.file_id,
-                    size: e.size,
-                    mtime: e.mtime,
-                    device: e.volume,
-                    created: None,
-                });
-            }
-            Self::run_hooks(&self.after, rel);
-            Ok(())
-        }
+    /// The fake tree of `tree` on `root_volume`, its folders spelled under the rules the tests catalog uses.
+    fn fake_listing<S: AsRef<str>>(root_volume: u64, tree: &[(S, Vec<TreeEntry>)]) -> TreeListing {
+        TreeListing::under(PATH_RULES, root_volume, tree)
     }
 
     /// The root path of the fake tree, under the rules the tests catalog uses.
@@ -1636,26 +1521,15 @@ mod tests {
 
     /// The root path of the fake tree under `rules`.
     fn fake_root_under(rules: PathRules) -> RulePath {
-        rules.parse(&fake_path(rules, "")).unwrap()
-    }
-
-    /// The text of a folder of the fake tree under `rules`, `rel` under its root (`""` is the root; its parts are
-    /// separated by `/`), as the walk opens it.
-    fn fake_path(rules: PathRules, rel: &str) -> String {
-        match (rel.is_empty(), rules) {
-            (true, PathRules::Windows) => r"D:\x".to_string(),
-            (true, PathRules::Posix) => "/x".to_string(),
-            (false, PathRules::Windows) => format!(r"D:\x\{}", rel.replace('/', r"\")),
-            (false, PathRules::Posix) => format!("/x/{rel}"),
-        }
+        rules.parse(&fake::path_of(rules, "")).unwrap()
     }
 
     /// One scan of the fake tree into a catalog, under the catalog's rules.
-    fn scan_fake<S: AsRef<str>>(catalog: &mut Catalog, tree: &[(S, Vec<FakeEntry>)], root_volume: u64) -> ScanStats {
+    fn scan_fake<S: AsRef<str>>(catalog: &mut Catalog, tree: &[(S, Vec<TreeEntry>)], root_volume: u64) -> ScanStats {
         let rules = catalog.rules();
         let root = fake_root_under(rules);
         catalog.add_root(&root).unwrap();
-        let mut lister = FakeListing::under(rules, root_volume, tree);
+        let mut lister = TreeListing::under(rules, root_volume, tree);
         walk(catalog, &root, &Control::new(), &mut lister).unwrap()
     }
 
@@ -1667,14 +1541,16 @@ mod tests {
     #[test]
     fn an_entry_with_no_file_id_makes_its_folder_unreadable() {
         // The folder's other entries are not recorded either: the listing fails as a whole.
-        let mut lister = FakeListing::new(1, &[("", vec![file("a.jpg", 7, 1), file("b.jpg", 0, 1)])]);
-        assert!(list(&mut lister, &0, &mut || {}).is_err());
+        let mut lister = fake_listing(1, &[("", vec![file("a.jpg", 7, 1), file("b.jpg", 0, 1)])]);
+        let root = units_of(crate::fake::path_of(pg_platform::native::PATH_RULES, "").as_bytes());
+        assert!(list(&mut lister, &root, &mut || {}).is_err());
     }
 
     #[test]
     fn the_dot_entries_may_have_no_file_id() {
-        let mut lister = FakeListing::new(1, &[("", vec![file(".", 0, 1), file("..", 0, 1), file("a.jpg", 7, 1)])]);
-        assert_eq!(list(&mut lister, &0, &mut || {}).unwrap().len(), 1);
+        let mut lister = fake_listing(1, &[("", vec![file(".", 0, 1), file("..", 0, 1), file("a.jpg", 7, 1)])]);
+        let root = units_of(crate::fake::path_of(pg_platform::native::PATH_RULES, "").as_bytes());
+        assert_eq!(list(&mut lister, &root, &mut || {}).unwrap().len(), 1);
     }
 
     #[test]
@@ -1692,9 +1568,9 @@ mod tests {
         // placeholder: it gets no row at all.
         let mut c = catalog();
         scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1)])], 1);
-        let placeholder = FakeEntry { reparse: true, ..file("a.jpg", 7, 99) };
+        let placeholder = TreeEntry { reparse: true, ..file("a.jpg", 7, 99) };
         let stats =
-            scan_fake(&mut c, &[("", vec![placeholder, FakeEntry { reparse: true, ..file("b.jpg", 8, 5) }])], 1);
+            scan_fake(&mut c, &[("", vec![placeholder, TreeEntry { reparse: true, ..file("b.jpg", 8, 5) }])], 1);
         assert_eq!(stats.skipped_reparse, 2);
         assert_eq!(stats.missing, 0);
         let status = c.status().unwrap();
@@ -1707,7 +1583,7 @@ mod tests {
     fn a_reparse_folder_is_not_descended_and_its_rows_are_kept() {
         let mut c = catalog();
         scan_fake(&mut c, &[("", vec![folder("sub", 20)]), ("sub", vec![file("a.jpg", 9, 1)])], 1);
-        let link = FakeEntry { reparse: true, ..folder("sub", 20) };
+        let link = TreeEntry { reparse: true, ..folder("sub", 20) };
         let stats = scan_fake(&mut c, &[("", vec![link]), ("sub", vec![])], 1);
         assert_eq!(stats.skipped_reparse, 1);
         // The subtree was not listed, so its file is not missing.
@@ -1740,7 +1616,7 @@ mod tests {
         let mut c = catalog();
         let before = [("", vec![file("c.jpg", 5, 3), folder("sub", 20)]), ("sub", vec![file("a.jpg", 9, 1)])];
         scan_fake(&mut c, &before, 1);
-        let link = FakeEntry { reparse: true, ..folder("sub", 20) };
+        let link = TreeEntry { reparse: true, ..folder("sub", 20) };
         let stats = scan_fake(&mut c, &[("", vec![file("d.jpg", 5, 3), link]), ("sub", vec![])], 2);
         assert!(stats.complete);
         assert_eq!((stats.skipped_reparse, stats.pairing.rebound, stats.pairing.ambiguous), (1, 1, 0));
@@ -1777,7 +1653,7 @@ mod tests {
         let stats = scan_fake(&mut c, &tree, 1);
         assert_eq!((stats.files, stats.errors), (3, 0));
         let names = |rel: &str, recursive: bool| -> Vec<String> {
-            let folder = rules.merge(&rules.parse(&fake_path(rules, rel)).unwrap());
+            let folder = rules.merge(&rules.parse(&fake::path_of(rules, rel)).unwrap());
             let entries = c.list_grid(&folder, recursive, &Query::default(), Sort::default()).unwrap();
             entries
                 .iter()
@@ -1840,11 +1716,11 @@ mod tests {
         // then its file is neither walked nor marked missing (its folder was not seen, as an unreadable one is not).
         let mut c = catalog();
         c.add_root(&fake_root()).unwrap();
-        let mnt = FakeEntry { volume: Some(2), ..folder("mnt", 30) };
+        let mnt = TreeEntry { device: Some(2), ..folder("mnt", 30) };
         let tree = [("", vec![file("a.jpg", 7, 1), mnt]), ("mnt", vec![file("m.jpg", 8, 1)])];
-        let first = walk(&mut c, &fake_root(), &Control::new(), &mut FakeListing::new(1, &tree)).unwrap();
+        let first = walk(&mut c, &fake_root(), &Control::new(), &mut fake_listing(1, &tree)).unwrap();
         assert_eq!((first.refused_mounts, c.status().unwrap().files), (0, 2));
-        let mut refusing = FakeListing::new(1, &tree).refusing(pg_platform::native::PATH_RULES, "mnt");
+        let mut refusing = fake_listing(1, &tree).refusing("mnt");
         let second = walk(&mut c, &fake_root(), &Control::new(), &mut refusing).unwrap();
         assert_eq!(second.refused_mounts, 1);
         assert!(
@@ -1877,7 +1753,7 @@ mod tests {
     fn an_entry_with_no_file_id_in_the_walk_keeps_its_siblings_unchanged() {
         let mut c = catalog();
         scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1)])], 1);
-        let mut lister = FakeListing::new(1, &[("", vec![file("a.jpg", 7, 9), file("b.jpg", 0, 1)])]);
+        let mut lister = fake_listing(1, &[("", vec![file("a.jpg", 7, 9), file("b.jpg", 0, 1)])]);
         let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
         assert_eq!(stats.errors, 1, "the folder is unreadable");
         assert_eq!(stats.missing, 0);
@@ -1919,7 +1795,7 @@ mod tests {
     }
 
     /// A root with folders `a`, `b` and `c`, one file each. The walk pops them `c`, `b`, `a`.
-    fn three_folders() -> Vec<(&'static str, Vec<FakeEntry>)> {
+    fn three_folders() -> Vec<(&'static str, Vec<TreeEntry>)> {
         vec![
             ("", vec![folder("a", 20), folder("b", 21), folder("c", 22)]),
             ("a", vec![file("a.jpg", 1, 1)]),
@@ -1934,7 +1810,7 @@ mod tests {
         let ctl = Arc::new(Control::new());
         let (listed, at_b) = mpsc::channel();
         let pausing = ctl.clone();
-        let lister = FakeListing::new(1, &three_folders()).on_listing("b", move || {
+        let lister = fake_listing(1, &three_folders()).on_listing("b", move || {
             pausing.set_paused(true);
             let _ = listed.send(());
         });
@@ -1956,7 +1832,7 @@ mod tests {
     fn a_slow_listing_holds_no_write_lock() {
         let path = on_disk("scan-slow");
         let (listing, at_b) = mpsc::channel();
-        let lister = FakeListing::new(1, &three_folders()).on_listing("b", move || {
+        let lister = fake_listing(1, &three_folders()).on_listing("b", move || {
             let _ = listing.send(());
             std::thread::sleep(Duration::from_millis(1500));
         });
@@ -1984,7 +1860,7 @@ mod tests {
         tree[3].1.clear();
         let ctl = Arc::new(Control::new());
         let stopping = ctl.clone();
-        let mut lister = FakeListing::new(1, &tree).on_listing("b", move || stopping.request_stop());
+        let mut lister = fake_listing(1, &tree).on_listing("b", move || stopping.request_stop());
         let stopped = walk(&mut c, &fake_root(), &ctl, &mut lister).unwrap();
         assert!(!stopped.complete);
         assert_eq!((stopped.changed, stopped.missing), (1, 0), "b.jpg's change is in; nothing is marked missing");
@@ -1999,7 +1875,7 @@ mod tests {
     fn a_walk_that_panics_gives_its_lease_back() {
         let mut c = catalog();
         c.add_root(&fake_root()).unwrap();
-        let mut lister = FakeListing::new(1, &three_folders()).on_listing("b", || panic!("the listing panicked"));
+        let mut lister = fake_listing(1, &three_folders()).on_listing("b", || panic!("the listing panicked"));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             walk(&mut c, &fake_root(), &Control::new(), &mut lister).map(|_| ())
         }));
@@ -2014,7 +1890,7 @@ mod tests {
         let ctl = Arc::new(Control::new());
         let (listed, at_b) = mpsc::channel();
         let pausing = ctl.clone();
-        let lister = FakeListing::new(1, &three_folders()).on_listing("b", move || {
+        let lister = fake_listing(1, &three_folders()).on_listing("b", move || {
             pausing.set_paused(true);
             let _ = listed.send(());
         });
@@ -2027,12 +1903,12 @@ mod tests {
         // A walk of a folder inside the one walked is refused, with nothing written.
         let sub = fake_root().child(&Name::from("a"));
         let mut other = open(&path);
-        let refused = walk(&mut other, &sub, &Control::new(), &mut FakeListing::new(1, &three_folders()));
+        let refused = walk(&mut other, &sub, &Control::new(), &mut fake_listing(1, &three_folders()));
         assert!(matches!(refused, Err(ScanError::Busy { .. })), "{refused:?}");
         ctl.set_paused(false);
         assert!(walking.join().unwrap().unwrap().complete);
         // Once it ended, the refused walk runs, and no file that is there is marked missing.
-        let after = walk(&mut other, &sub, &Control::new(), &mut FakeListing::new(1, &three_folders())).unwrap();
+        let after = walk(&mut other, &sub, &Control::new(), &mut fake_listing(1, &three_folders())).unwrap();
         assert!(after.complete);
         assert_eq!((after.missing, other.status().unwrap().missing), (0, 0));
     }
@@ -2051,7 +1927,7 @@ mod tests {
         // The root (and f.jpg in it) is listed, then the app rewrites f.jpg's metadata as sub is listed: the batch,
         // written after, leaves the row the write-back made, and nothing is due.
         let hook_path = path.clone();
-        let mut lister = FakeListing::new(1, &tree).on_listing("sub", move || {
+        let mut lister = fake_listing(1, &tree).on_listing("sub", move || {
             state::change_mtime(&open(&hook_path), f, 999).unwrap();
         });
         let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
@@ -2064,7 +1940,7 @@ mod tests {
         let mut changed = tree.clone();
         changed[0].1[0].size = 5;
         let hook_path = path.clone();
-        let mut lister = FakeListing::new(1, &changed).on_listing("sub", move || {
+        let mut lister = fake_listing(1, &changed).on_listing("sub", move || {
             open(&hook_path).mark_pending(&[f]).unwrap();
         });
         let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
@@ -2083,7 +1959,7 @@ mod tests {
         scan_fake(&mut c, &tree, 1);
         let f = state::file_id(&c, "f.jpg").unwrap();
         let hook_path = path.clone();
-        let mut lister = FakeListing::new(1, &tree).after_listing("", move || {
+        let mut lister = fake_listing(1, &tree).after_listing("", move || {
             state::change_mtime(&open(&hook_path), f, 999).unwrap();
         });
         let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
@@ -2110,7 +1986,7 @@ mod tests {
             ("b", vec![file("q.jpg", 7, 1)]),
         ];
         let hook_path = path.clone();
-        let mut lister = FakeListing::new(1, &linked).after_listing("b", move || {
+        let mut lister = fake_listing(1, &linked).after_listing("b", move || {
             state::change_mtime(&open(&hook_path), f, 999).unwrap();
         });
         let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
@@ -2135,7 +2011,7 @@ mod tests {
         }
         let root = c.root_id(&fake_root()).unwrap().unwrap();
         let hook_path = path.clone();
-        let mut lister = FakeListing::new(1, &changed).after_listing("b", move || {
+        let mut lister = fake_listing(1, &changed).after_listing("b", move || {
             assert_eq!(open(&hook_path).remove_root(root).unwrap(), Some(3));
         });
         let walked = walk(&mut c, &fake_root(), &Control::new(), &mut lister);
@@ -2158,7 +2034,7 @@ mod tests {
 
         // The bump is made while sub is listed, so both batches are written after it.
         let hook_path = path.clone();
-        let mut lister = FakeListing::new(1, &tree).on_listing("sub", move || {
+        let mut lister = fake_listing(1, &tree).on_listing("sub", move || {
             // One newer than this build's: the import's version is bumped while the walk lists.
             let bumped = pg_catalog::Versions {
                 import: pg_model::versions::IMPORT_VERSION + 1,
@@ -2202,7 +2078,7 @@ mod tests {
         c.record_failures(FilePass::Thumbs, &[failure], 1).unwrap();
         assert!(c.any_failures(FilePass::Thumbs).unwrap());
         let hook_path = path.clone();
-        let mut lister = FakeListing::new(1, &tree).on_listing("sub", move || {
+        let mut lister = fake_listing(1, &tree).on_listing("sub", move || {
             open(&hook_path).retry_failures(FilePass::Thumbs).unwrap();
         });
         let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
@@ -2215,7 +2091,7 @@ mod tests {
     #[test]
     fn a_folder_of_25_000_entries_is_written_whole_across_the_batch_size() {
         let mut c = catalog();
-        let big: Vec<FakeEntry> = (0..25_000u64).map(|i| file(&format!("{i:05}.jpg"), 100 + i, 1)).collect();
+        let big: Vec<TreeEntry> = (0..25_000u64).map(|i| file(&format!("{i:05}.jpg"), 100 + i, 1)).collect();
         let tree = vec![
             ("", vec![folder("big", 20), folder("small", 21)]),
             ("big", big),
@@ -2234,10 +2110,10 @@ mod tests {
     fn a_pairing_across_the_batch_boundary_still_finds_its_rows() {
         let mut c = catalog();
         c.add_root(&fake_root()).unwrap();
-        let folders = |moved_into: &str| -> Vec<(String, Vec<FakeEntry>)> {
+        let folders = |moved_into: &str| -> Vec<(String, Vec<TreeEntry>)> {
             let mut tree = vec![(String::new(), (0..5u64).map(|f| folder(&format!("f{f}"), 100 + f)).collect())];
             for f in 0..5u64 {
-                let mut files: Vec<FakeEntry> =
+                let mut files: Vec<TreeEntry> =
                     (0..2u64).map(|i| file(&format!("{i}.jpg"), 10 + f * 2 + i, 1)).collect();
                 if format!("f{f}") == moved_into {
                     files.push(file("moved.jpg", 99, 3));
@@ -2246,12 +2122,12 @@ mod tests {
             }
             tree
         };
-        let mut first = FakeListing::new(1, &folders("f0"));
+        let mut first = fake_listing(1, &folders("f0"));
         let before = walk_in_batches(&mut c, &fake_root(), &Control::new(), &mut first, 2, RENEW_EVERY).unwrap();
         assert_eq!((before.files, c.status().unwrap().files), (11, 11));
         let mut tree = folders("f4");
-        tree[5].1.last_mut().unwrap().name = "renamed.jpg".to_string();
-        let mut second = FakeListing::new(2, &tree);
+        tree[5].1.last_mut().unwrap().name = units_of(b"renamed.jpg");
+        let mut second = fake_listing(2, &tree);
         let stats = walk_in_batches(&mut c, &fake_root(), &Control::new(), &mut second, 2, RENEW_EVERY).unwrap();
         assert_eq!((stats.pairing.rebound, stats.pairing.ambiguous, stats.missing), (11, 0, 0));
         assert_eq!((c.status().unwrap().files, c.status().unwrap().missing), (11, 0));
@@ -2268,14 +2144,14 @@ mod tests {
         c.add_root(&a).unwrap();
         c.add_root(&b).unwrap();
         let both = [("a", vec![file("p.jpg", 7, 1)]), ("b", vec![file("p.jpg", 7, 1)])];
-        walk(&mut c, &a, &Control::new(), &mut FakeListing::new(1, &both)).unwrap();
-        let linked = walk(&mut c, &b, &Control::new(), &mut FakeListing::new(1, &both)).unwrap();
+        walk(&mut c, &a, &Control::new(), &mut fake_listing(1, &both)).unwrap();
+        let linked = walk(&mut c, &b, &Control::new(), &mut fake_listing(1, &both)).unwrap();
         assert_eq!((linked.duplicates, c.status().unwrap().files), (1, 1), "a present row of a is a's");
 
         let moved = [("a", vec![]), ("b", vec![file("p.jpg", 7, 1)])];
-        let gone = walk(&mut c, &a, &Control::new(), &mut FakeListing::new(1, &moved)).unwrap();
+        let gone = walk(&mut c, &a, &Control::new(), &mut fake_listing(1, &moved)).unwrap();
         assert_eq!((gone.missing, c.status().unwrap().missing), (1, 1));
-        let found = walk(&mut c, &b, &Control::new(), &mut FakeListing::new(1, &moved)).unwrap();
+        let found = walk(&mut c, &b, &Control::new(), &mut fake_listing(1, &moved)).unwrap();
         assert_eq!((found.duplicates, found.changed), (0, 1));
         let status = c.status().unwrap();
         assert_eq!((status.files, status.missing), (1, 0), "the row moved to b; no second row");
@@ -2289,7 +2165,7 @@ mod tests {
         let path = on_disk("scan-long-listing");
         let tree = [("", vec![file("a.jpg", 1, 1), file("b.jpg", 2, 1), file("c.jpg", 3, 1)])];
         let (aging, checking) = (path.clone(), path.clone());
-        let mut lister = FakeListing::new(1, &tree)
+        let mut lister = fake_listing(1, &tree)
             .on_listing("", move || state::age_leases(&open(&aging), pg_catalog::SCAN_LEASE_SECS + 1).unwrap())
             .after_listing("", move || {
                 let mut other = open(&checking);
@@ -2308,18 +2184,18 @@ mod tests {
         let path = on_disk("scan-lease-taken");
         let tree = [("", vec![file("a.jpg", 1, 1), file("b.jpg", 2, 1)])];
         let (aging, taking) = (path.clone(), path.clone());
-        let mut lister = FakeListing::new(1, &tree).on_listing("", move || {
+        let mut lister = fake_listing(1, &tree).on_listing("", move || {
             state::age_leases(&open(&aging), pg_catalog::SCAN_LEASE_SECS + 1).unwrap();
             let other = [("", vec![file("z.jpg", 9, 1)])];
             let mut c = open(&taking);
-            let done = walk(&mut c, &fake_root(), &Control::new(), &mut FakeListing::new(1, &other));
+            let done = walk(&mut c, &fake_root(), &Control::new(), &mut fake_listing(1, &other));
             assert!(done.is_ok(), "the other walk takes the expired lease and completes");
         });
         let mut c = open(&path);
         let failed = walk_in_batches(&mut c, &fake_root(), &Control::new(), &mut lister, BATCH, Duration::ZERO);
         // Its own kind (section 5): the job walks the folder again after the busy retry, as it does for a busy lease.
         assert!(matches!(failed, Err(ScanError::LeaseLost { .. })), "{failed:?}");
-        let next = walk(&mut open(&path), &fake_root(), &Control::new(), &mut FakeListing::new(1, &tree)).unwrap();
+        let next = walk(&mut open(&path), &fake_root(), &Control::new(), &mut fake_listing(1, &tree)).unwrap();
         assert!(next.complete, "the next walk is not refused");
     }
 
@@ -2332,7 +2208,7 @@ mod tests {
     #[test]
     fn no_write_transaction_of_a_200_000_file_walk_holds_the_lock_long() {
         let mut c = catalog();
-        let mut tree: Vec<(String, Vec<FakeEntry>)> = Vec::with_capacity(2001);
+        let mut tree: Vec<(String, Vec<TreeEntry>)> = Vec::with_capacity(2001);
         let folders = 2000u64;
         tree.push((String::new(), (0..folders).map(|f| folder(&format!("f{f:04}"), 1_000_000 + f)).collect()));
         for f in 0..folders {
@@ -2370,8 +2246,8 @@ mod tests {
 
     /// A tree with what the walk has to judge: subfolders on the root's device, a reparse folder, a refused mount on
     /// another device, a loop back to an ancestor, a file seen twice, and a folder with more files than a batch.
-    fn judged_tree() -> Vec<(&'static str, Vec<FakeEntry>)> {
-        let mut deep: Vec<FakeEntry> = (0..9).map(|i| file(&format!("d{i}.jpg"), 100 + i, 1)).collect();
+    fn judged_tree() -> Vec<(&'static str, Vec<TreeEntry>)> {
+        let mut deep: Vec<TreeEntry> = (0..9).map(|i| file(&format!("d{i}.jpg"), 100 + i, 1)).collect();
         deep.push(folder("further", 60));
         vec![
             (
@@ -2379,8 +2255,8 @@ mod tests {
                 vec![
                     folder("a", 20),
                     folder("b", 21),
-                    FakeEntry { reparse: true, ..folder("rp", 22) },
-                    FakeEntry { volume: Some(2), ..folder("mnt", 30) },
+                    TreeEntry { reparse: true, ..folder("rp", 22) },
+                    TreeEntry { device: Some(2), ..folder("mnt", 30) },
                     file("top.jpg", 3, 1),
                 ],
             ),
@@ -2392,10 +2268,10 @@ mod tests {
     }
 
     /// The walk's stats and the catalog's file count and missing count after one walk of `tree` in a new catalog.
-    fn walk_of_tree(prefix: &str, tree: &[(&str, Vec<FakeEntry>)], workers: usize) -> (ScanStats, u64, u64) {
+    fn walk_of_tree(prefix: &str, tree: &[(&str, Vec<TreeEntry>)], workers: usize) -> (ScanStats, u64, u64) {
         let path = on_disk(prefix);
         let mut c = open(&path);
-        let mut lister = FakeListing::new(1, tree).refusing(pg_platform::native::PATH_RULES, "mnt");
+        let mut lister = fake_listing(1, tree).refusing("mnt");
         let stats = walk_paced(&mut c, &fake_root(), &Control::new(), &mut lister, paced(workers)).unwrap();
         let status = c.status().unwrap();
         (stats, status.files, status.missing)
@@ -2435,7 +2311,7 @@ mod tests {
     fn a_panic_in_a_listing_is_raised_by_the_walk_with_its_payload() {
         let path = on_disk("listing-panics");
         let mut c = open(&path);
-        let mut lister = FakeListing::new(1, &judged_tree()).on_listing("a", || panic!("a listing's own panic"));
+        let mut lister = fake_listing(1, &judged_tree()).on_listing("a", || panic!("a listing's own panic"));
         let ctl = Control::new();
         let raised = std::panic::catch_unwind(AssertUnwindSafe(|| {
             walk_paced(&mut c, &fake_root(), &ctl, &mut lister, paced(4))
@@ -2449,13 +2325,13 @@ mod tests {
         let mut tree = three_folders();
         let path = on_disk("stop-with-workers");
         let mut c = open(&path);
-        let mut first = FakeListing::new(1, &tree);
+        let mut first = fake_listing(1, &tree);
         assert!(walk_paced(&mut c, &fake_root(), &Control::new(), &mut first, paced(4)).unwrap().complete);
         // c.jpg is gone; the walk is stopped as it lists b, with the workers listing ahead of it.
         tree[3].1.clear();
         let ctl = Arc::new(Control::new());
         let stopping = ctl.clone();
-        let mut lister = FakeListing::new(1, &tree).on_listing("b", move || stopping.request_stop());
+        let mut lister = fake_listing(1, &tree).on_listing("b", move || stopping.request_stop());
         let stopped = walk_paced(&mut c, &fake_root(), &ctl, &mut lister, paced(4)).unwrap();
         assert!(!stopped.complete);
         assert_eq!(stopped.missing, 0, "a stopped walk marks nothing missing");
@@ -2486,12 +2362,10 @@ mod tests {
         let ctl = Arc::new(Control::new());
         let (listed, at_b) = mpsc::channel();
         let pausing = ctl.clone();
-        let mut lister = FakeListing::new(1, &judged_tree())
-            .refusing(pg_platform::native::PATH_RULES, "mnt")
-            .on_listing("b", move || {
-                pausing.set_paused(true);
-                let _ = listed.send(());
-            });
+        let mut lister = fake_listing(1, &judged_tree()).refusing("mnt").on_listing("b", move || {
+            pausing.set_paused(true);
+            let _ = listed.send(());
+        });
         let (walk_ctl, walk_path) = (ctl.clone(), path.clone());
         let walking = std::thread::spawn(move || {
             walk_paced(&mut open(&walk_path), &fake_root(), &walk_ctl, &mut lister, paced(4)).map_err(|e| e.to_string())
@@ -2515,7 +2389,7 @@ mod tests {
         let ctl = Arc::new(Control::new());
         let (listed, at_b) = mpsc::channel();
         let pausing = ctl.clone();
-        let mut lister = FakeListing::new(1, &judged_tree()).on_listing("b", move || {
+        let mut lister = fake_listing(1, &judged_tree()).on_listing("b", move || {
             pausing.set_paused(true);
             let _ = listed.send(());
         });
@@ -2534,8 +2408,8 @@ mod tests {
     #[test]
     fn a_full_bound_of_held_listings_still_lets_the_walk_take_its_next_folder() {
         // One folder whose listing alone reaches the bound (AHEAD entries held), then a folder the walk takes itself.
-        let wide: Vec<FakeEntry> = (0..50_001u64).map(|i| file(&format!("w{i}.jpg"), 1000 + i, 1)).collect();
-        let tree: Vec<(&str, Vec<FakeEntry>)> =
+        let wide: Vec<TreeEntry> = (0..50_001u64).map(|i| file(&format!("w{i}.jpg"), 1000 + i, 1)).collect();
+        let tree: Vec<(&str, Vec<TreeEntry>)> =
             vec![("", vec![folder("wide", 20), folder("b", 21)]), ("wide", wide), ("b", vec![file("b.jpg", 2, 1)])];
         let (stats, files, _) = walk_of_tree("bound-held", &tree, 4);
         assert!(stats.complete);

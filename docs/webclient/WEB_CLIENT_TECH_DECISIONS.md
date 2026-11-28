@@ -88,7 +88,7 @@ launch file is `launch.json` (port and token) (identity), not `server.token` and
 **B10. One route table and one error enum,** generated from one source, with the route-table test (lan:102, transport's
 body-cap table). The error body is `{"error": "<kebab-case code>"}`. Route names: `POST /api/server/stop` (build-exempt on
 loopback, so a stale build can be stopped; the writes cluster's `POST /api/stop` is renamed); `POST /api/jobs/{job}/cancel`;
-`PUT /api/inbox/viewing/{client}`; `POST /api/folders`.
+`PUT /api/inbox/viewing` (the device taken from the credential, so one device cannot set another's flag); `POST /api/folders`.
 
 **B11. Yandex folder: a server-issued folder token.** The desktop's native picker registers its chosen path through the
 server and gets a token back. Clients never send raw paths for Yandex saves. Desktop and phone use the same rule. Phone

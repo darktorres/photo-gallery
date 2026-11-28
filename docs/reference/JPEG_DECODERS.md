@@ -401,8 +401,9 @@ Per image, decoded pixels copied to pinned host memory. Batches are N copies of 
 ## nvImageCodec and debesheedas
 
 - **nvImageCodec 0.10.0.9** (`nvimgcodec_bench.py`; this run had 2.8–4.1 cores of other load, so read it as rough;
-  0.10.0.9 is the version the numbers were measured with, and the `jpeg-decoders` group of `pyproject.toml` pins it, with
-  nvJPEG 13.3.2.43 beside it; the 13.2.3 DLL of the `nvjpeg.py` and `gpu.py` figures is a different library):
+  0.10.0.9 is the version the numbers were measured with; the `jpeg-decoders` group of `pyproject.toml` now pins
+  0.10.1.12, which these numbers do not cover (unmeasured), with nvJPEG 13.3.2.43 beside it; the 13.2.3 DLL of the
+  `nvjpeg.py` and `gpu.py` figures is a different library, and `nvimgcodec_bench.py` loads the wheel's nvJPEG, not that one):
   - **One image per call** costs about what nvJPEG does with its default backend: 3.4–7.6 ms on the Pinterest files,
     20–53 ms on camera files. The CPU time equalled the wall time in the spinning run; with blocking sync
     (`blocking_sync()` in `nvimgcodec_bench.py`) the CPU time at batch 1 fell from 16.8 to 13.3 ms, so the spin
@@ -484,15 +485,15 @@ returns planes, with libjpeg-turbo's planes).
 The inputs are the seven files as they are, the progressive one converted losslessly to baseline, and each with a restart
 marker every MCU row (`restart.py`; jpegtran's output is baseline, so the row-marker progressive file is baseline too).
 
-| Decoder       | Version                                                                | Built                                  |
-|---------------|------------------------------------------------------------------------|----------------------------------------|
-| libjpeg-turbo | 3.1.0, the vendored copy                                               | Windows and WSL                        |
-| parajpeg      | f45081d (2026-10-21), with its CUDA backend                            | Windows (clang-cl, nvcc) and WSL (CPU) |
-| jpeggpu       | 3ae7ac0                                                                | Windows                                |
-| GPUJPEG       | 37ab481                                                                | Windows                                |
-| nvJPEG        | 13.2 (CUDA 13.4 toolkit)                                               | Windows                                |
-| jpegli        | 031a007 (2026-06-01)                                                   | WSL                                    |
-| Wuffs         | d28ecd4 (2026-10-31), `wuffs_aux::DecodeImage` to RGBA (its AVX2 path) | WSL                                    |
+| Decoder       | Version                                                                                                                              | Built                                  |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| libjpeg-turbo | 3.1.0, the vendored copy                                                                                                             | Windows and WSL                        |
+| parajpeg      | f45081d (2026-10-21), with its CUDA backend (measured; the app pins `darktorres/parajpeg` 8e2c53a, the same C++ plus the Rust crate) | Windows (clang-cl, nvcc) and WSL (CPU) |
+| jpeggpu       | 3ae7ac0                                                                                                                              | Windows                                |
+| GPUJPEG       | 37ab481                                                                                                                              | Windows                                |
+| nvJPEG        | 13.2 (CUDA 13.4 toolkit)                                                                                                             | Windows                                |
+| jpegli        | 031a007 (2026-06-01)                                                                                                                 | WSL                                    |
+| Wuffs         | d28ecd4 (2026-10-31), `wuffs_aux::DecodeImage` to RGBA (its AVX2 path), read as RGBX (the alpha byte ignored)                        | WSL                                    |
 
 The first Windows run was discarded: a VMware VM was taking 3.3 cores, which made single-thread decodes 30–50% slower
 whenever they shared a core with it. The run below had 0.3–0.6 cores of other load.
@@ -646,7 +647,8 @@ Mean |difference| / largest / PSNR, on the same inputs.
 
 As of 2026-10-31. First the links and claims for the decoders measured above:
 
-- **parajpeg** ([anniigr/parajpeg](https://github.com/anniigr/parajpeg), version 0.1.0): splits one image across threads
+- **parajpeg** ([anniigr/parajpeg](https://github.com/anniigr/parajpeg), version 0.1.0; the app builds the fork
+  `darktorres/parajpeg` at `8e2c53a`, whose C++ is the same as the `f45081d` measured here): splits one image across threads
   without restart markers, by speculative self-synchronising Huffman decoding. It claims 2.8–3.1× on an Apple M3 with 8
   threads; the i7-8700 with 12 measured 2.8–2.9× on camera files.
 - **jpeggpu** ([nolmoonen/jpeggpu](https://github.com/nolmoonen/jpeggpu)): GPU Huffman for one image without markers
@@ -722,7 +724,7 @@ otherwise idle. Cosine = SSCD fp16 embedding vs the same image through `pil_full
     13.4's `bin\x64` on PATH; `harness.exe list` names the decoders.
   - Linux, in the container: `just linux-eval eval/jpeg-decoders/harness_linux.py compare ir time throughput`.
   - nvImageCodec, in its own venv (`just jpeg-env`, the `jpeg-decoders` group, which pins
-    nvImageCodec 0.10.0.9 and nvJPEG 13.3.2.43; an unpinned `[all]` extra replaced the shared nvJPEG DLL):
+    nvImageCodec 0.10.1.12 and nvJPEG 13.3.2.43; the figures above were measured on 0.10.0.9, not 0.10.1.12; an unpinned `[all]` extra replaced the shared nvJPEG DLL):
     `nvimgcodec_bench.py --ref-dir DIR FILE...`, with references from `harness.exe dump turbo FILE DIR\NAME.ppm`.
     debesheedas: `debesheedas.py --exe DECODER.exe --ref-dir DIR FILE...`.
 

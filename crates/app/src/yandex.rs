@@ -22,12 +22,10 @@ use pg_model::format::Format;
 use pg_model::notice::Notice;
 use pg_model::orientation::Orientation;
 use pg_model::size::RowHeight;
-use pg_model::yandex::{Phase, SaveFailure, Saved, SearchError, SimilarNote, YandexStatus};
+use pg_model::yandex::{SaveFailure, Saved, SearchError, SimilarNote, YandexPhase, YandexStatus};
 use pg_platform::names::{disk_path, rule_path_of, shown};
 use pg_platform::native::PATH_RULES;
-use pg_yandex::{
-    Client, DEFAULT_MAX_SIMILAR_PAGES, Fetcher, Gate, OtherSize, PER_SERVER, Similar, Upload, YandexError,
-};
+use pg_yandex::{Client, DEFAULT_MAX_SIMILAR_PAGES, Fetcher, Gate, OtherSize, PER_SERVER, Similar, Upload};
 
 use crate::inbox::Inbox;
 use crate::makers::Makers;
@@ -85,7 +83,8 @@ pub type Factory = Arc<dyn Fn() -> Result<Connection, SourceError> + Send + Sync
 /// across every search (`Yandex::new`).
 pub fn client(gate: Arc<Gate>) -> Factory {
     Arc::new(move || -> Result<Connection, SourceError> {
-        Ok(Connection { source: Box::new(Client::new()?), fetch: Arc::new(Fetcher::new(gate.clone())) })
+        let client = Client::new(pg_platform::clock::unix_now())?;
+        Ok(Connection { source: Box::new(client), fetch: Arc::new(Fetcher::new(gate.clone())) })
     })
 }
 
@@ -341,11 +340,11 @@ fn find_similar<S: Source + ?Sized>(
     changes: &Bus<()>,
 ) -> Result<(Found, Option<SimilarNote>), SearchError> {
     let bytes = read_photo(photo)?;
-    set_status(shared, changes, YandexStatus::Working(Phase::Uploading));
+    set_status(shared, changes, YandexStatus::Working(YandexPhase::Uploading));
     let upload = source.upload(&bytes).map_err(request)?;
-    set_status(shared, changes, YandexStatus::Working(Phase::OtherSizes));
+    set_status(shared, changes, YandexStatus::Working(YandexPhase::OtherSizes));
     let other = source.other_sizes(&upload).map_err(request)?;
-    set_status(shared, changes, YandexStatus::Working(Phase::Similar));
+    set_status(shared, changes, YandexStatus::Working(YandexPhase::Similar));
     let (similar, note) = match source.similar(&upload, DEFAULT_MAX_SIMILAR_PAGES) {
         Ok(list) => {
             let shown = list.items.len();
@@ -360,7 +359,7 @@ fn find_similar<S: Source + ?Sized>(
             .into_iter()
             .map(|s| Hit {
                 id: 0,
-                url: s.url,
+                url: s.url.original().to_string(),
                 size: None,
                 animated: false,
                 orientation: Orientation::UPRIGHT,
@@ -371,7 +370,7 @@ fn find_similar<S: Source + ?Sized>(
             .into_iter()
             .map(|s| Hit {
                 id: 0,
-                url: s.image_url,
+                url: s.image_url.original().to_string(),
                 size: None,
                 animated: false,
                 orientation: Orientation::UPRIGHT,
@@ -416,7 +415,7 @@ fn search(photo: &Path, make: &Factory, shared: &Mutex<Shared>, changes: &Bus<()
 /// The outcome of a save with no search on screen to take its files from: nothing downloaded, every hit failed.
 fn save_refused(hits: &[Hit], folder: &Path, error: SourceError) -> Saved {
     let failed = hits.len();
-    Saved { folder: shown(folder), written: 0, failed, first_error: Some(SaveFailure::Client(error.into())) }
+    Saved { folder: shown(folder), written: 0, failed, first_error: Some(SaveFailure::NoSearch(error.into())) }
 }
 
 /// Writes every hit into `folder`, one at a time, from the search's images. Once the service is closed, the hits not yet
@@ -436,7 +435,7 @@ fn save_all(
         if lock(shared).closed {
             return (saved, left_after(i));
         }
-        set_status(shared, changes, YandexStatus::Working(Phase::SavingFile { n: i + 1, of: hits.len() }));
+        set_status(shared, changes, YandexStatus::Working(YandexPhase::SavingFile { n: i + 1, of: hits.len() }));
         match save_one(images, hit, stem, folder) {
             Ok(()) => saved.written += 1,
             Err(_) if lock(shared).closed => return (saved, left_after(i)),
@@ -495,7 +494,7 @@ impl Search {
             }
             s.busy = true;
             s.photo = photo.clone();
-            s.status = Some(YandexStatus::Working(Phase::Starting));
+            s.status = Some(YandexStatus::Working(YandexPhase::Starting));
         }
         self.changes.publish(());
         // The last search's results leave the screen as this one starts: their fetches stop now, not when this search ends.
@@ -566,9 +565,7 @@ impl Search {
 
     /// The grid picture of the result `id` of the search on screen: fetched now if it is not kept yet.
     pub fn image(&self, id: u64) -> Result<Arc<Fetched>, SourceError> {
-        self.pictures()
-            .ok_or(SourceError::Yandex(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NoSearch)))?
-            .get_known(id)
+        self.pictures().ok_or(SourceError::NoSearch)?.get_known(id)
     }
 
     /// The file of the result `id`, if it is kept; never waits (`Images::kept`).
@@ -624,7 +621,7 @@ impl Search {
                 return Ok(false);
             }
             s.busy = true;
-            s.status = Some(YandexStatus::Working(Phase::Saving { files: hits.len() }));
+            s.status = Some(YandexStatus::Working(YandexPhase::Saving { files: hits.len() }));
             stem_of(&s.photo)
         };
         self.changes.publish(());
@@ -647,14 +644,7 @@ impl Search {
             // A panic here is logged (the hook), and the save ends with a status, so `busy` is always cleared.
             let outcome = pg_jobs::panics::catch(AssertUnwindSafe(|| match pictures {
                 Some(pictures) => save_all(&hits, &stem, &folder, &pictures, &shared, &changes),
-                None => (
-                    save_refused(
-                        &hits,
-                        &folder,
-                        YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NoSearchOnScreen).into(),
-                    ),
-                    0,
-                ),
+                None => (save_refused(&hits, &folder, SourceError::NoSearch), 0),
             }));
             let status = match outcome {
                 Ok((saved, unfinished)) => {
@@ -686,7 +676,7 @@ mod tests {
         {
             let mut s = lock(&search.shared);
             s.busy = true;
-            s.status = Some(YandexStatus::Working(Phase::Starting));
+            s.status = Some(YandexStatus::Working(YandexPhase::Starting));
         }
         let refused = search.spawn_with(|| {}, |_work| Err(io::Error::other("no threads left")));
         assert!(matches!(refused, Err(ref e) if e.to_string() == "no threads left"));
@@ -702,8 +692,7 @@ mod tests {
         let check: Check = Arc::new(|_| {
             Ok(images::Picture { grid: Vec::new(), size: (1, 1), animated: false, orientation: Orientation::UPRIGHT })
         });
-        let make: Factory =
-            Arc::new(|| Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NotCalled).into()));
+        let make: Factory = Arc::new(|| Err(SourceError::Closed));
         assert!(matches!(search.start(Path::new("photo.jpg"), make, check), Ok(false)));
         assert!(!lock(&search.shared).busy);
     }

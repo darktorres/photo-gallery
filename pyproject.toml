@@ -43,10 +43,20 @@ tensorrt_cu13_bindings = { index = "nvidia" }
 tensorrt_cu13_libs = { index = "nvidia" }
 
 [dependency-groups]
-# The test and tool scripts (tools/shots, tools/profiling). Standard-library unittest needs nothing more.
-tools = [
+# Each package is pinned once, here; the groups below include these by name (PEP 735 include-group), so a bump is one edit.
+# The image libraries every Python tool and eval group uses.
+images = [
     "numpy==2.5.5",
     "pillow==13.0.0",
+]
+# The ANN libraries: the FAISS and USearch indexes of eval/ann.
+ann = [
+    "faiss-cpu==1.16.0",
+    "usearch==2.26.6",
+]
+# The test and tool scripts (tools/shots, tools/profiling). Standard-library unittest needs nothing more.
+tools = [
+    {include-group = "images"},
 ]
 # The lint's Python tools, at CI's pins (uv.lock holds their hashes).
 lint = [
@@ -56,10 +66,8 @@ lint = [
 # The eval image's Python packages (docker/Dockerfile, the eval stage): the ANN worker's numpy, FAISS and USearch, and Pillow
 # for the JPEG encoder comparison. The same pins as the eval group, which is the Windows GPU stack.
 eval-linux = [
-    "faiss-cpu==1.16.0",
-    "numpy==2.5.5",
-    "pillow==13.0.0",
-    "usearch==2.26.6",
+    {include-group = "images"},
+    {include-group = "ann"},
 ]
 # The ONNX quantization of eval/accel.py (NVIDIA ModelOpt, int8 Q/DQ). Its own environment: see `conflicts` above.
 quant = [
@@ -68,22 +76,22 @@ quant = [
 ]
 # The JPEG decoder harness (nvImageCodec and its nvJPEG wheel): its own environment, `just jpeg-env`.
 jpeg-decoders = [
-    "numpy==2.5.5",
+    {include-group = "images"},
     "nvidia-libnvcomp-cu13==6.0.0.12",
     "nvidia-nvimgcodec-cu13==0.10.1.12",
     "nvidia-nvjpeg==13.3.2.43",
     "nvidia-nvjpeg2k-cu13==0.12.0.58",
     "nvidia-nvtiff-cu13==0.9.0.86",
-    "pillow==13.0.0",
 ]
 # The GPU eval stack: torch, TensorRT, and the rest of the model and image libraries. Its environment: `just eval-env`.
 eval = [
+    {include-group = "images"},
+    {include-group = "ann"},
     "annotated-doc==0.0.7",
     "anyio==4.16.0",
     "cffi==2.1.1",
     "click==8.5.1",
     "colorama==0.4.6",
-    "faiss-cpu==1.16.0",
     "filelock==4.3.1",
     "flatbuffers==25.12.19",
     "fsspec==2026.9.0",
@@ -104,7 +112,6 @@ eval = [
     "ml-dtypes==0.7.0",
     "mpmath==1.3.0",
     "networkx==3.7",
-    "numpy==2.5.5",
     "onnx==1.23.2",
     "onnxruntime-gpu==1.32.0",
     "open-clip-torch==4.2.2",
@@ -112,7 +119,6 @@ eval = [
     "packaging==26.4",
     "pandas==3.1.1",
     "pdqhash==0.2.8",
-    "pillow==13.0.0",
     "protobuf==7.36.2",
     "py-spy==0.4.4",
     "pycparser==3.12",
@@ -143,6 +149,5 @@ eval = [
     "typer==0.29.3",
     "typing_extensions==4.16.0",
     "tzdata==2026.6",
-    "usearch==2.26.6",
     "wcwidth==0.9.5",
 ]

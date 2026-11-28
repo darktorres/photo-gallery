@@ -98,7 +98,7 @@ Rectangle {
     visible: false
     color: Theme.previewFill
     Keys.onPressed: e => {
-        const action = keymap.panelAction(e.key);
+        const action = keymap.panelAction(e.key, e.modifiers);
         if (action < 0)
             return;
         // A held key repeats the steps; the pick and the rest act once per press (a held Space would flip the pick).
@@ -143,7 +143,7 @@ Rectangle {
 
         Label {
             textFormat: Text.PlainText
-            text: preview.item < 0 ? "" : preview.item < preview.otherCount ? words.phrase("ui-other-size", 0, ("" + (preview.item + 1)), ("" + (preview.otherCount))) : words.phrase("ui-similar-image", 0, ("" + (preview.item - preview.otherCount + 1)), ("" + (preview.similarCount)))
+            text: preview.item < 0 ? "" : preview.item < preview.otherCount ? words.phrase("ui-other-size", 0, words.count(preview.item + 1), words.count(preview.otherCount)) : words.phrase("ui-similar-image", 0, words.count(preview.item - preview.otherCount + 1), words.count(preview.similarCount))
             font.bold: true
         }
         // The file's own size, upright, as the search decoded it (the tiles' size); Qt's of the loaded picture in the
@@ -155,7 +155,7 @@ Rectangle {
         }
         Label {
             textFormat: Text.PlainText
-            text: full.status === Image.Loading ? words.phrase("ui-loading-percent", 0, ("" + Math.round(full.progress * 100)), "") : full.status === Image.Error ? words.text("ui-cannot-decode") : ""
+            text: full.status === Image.Loading ? words.phrase("ui-loading-percent", 0, words.count(Math.round(full.progress * 100)), "") : full.status === Image.Error ? words.text("ui-cannot-decode") : ""
             color: full.status === Image.Error ? Theme.errorText : Theme.captionText
             Layout.fillWidth: true
             elide: Text.ElideRight

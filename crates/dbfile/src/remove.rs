@@ -1,5 +1,6 @@
-//! Moving a database file aside and deleting it, each with its sidecars (`-wal`, `-shm`, `-journal`). The renames never
-//! replace a file (`pg_platform::file::move_aside` moves the parts, each by `rename_no_replace`).
+//! Moving a database file aside, replacing it and deleting it, each with its sidecars (`-wal`, `-shm`, `-journal`). The
+//! renames never replace a file, except the replacement's rename over the path, which is the one step that changes what
+//! the path holds (`pg_platform::file::move_parts` moves the parts, each by `rename_no_replace`).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,9 @@ use pg_platform::file::beside;
 /// A database file's parts, the sidecars first: a `-wal` left beside a main file that moved would be replayed into
 /// whatever takes the name next.
 const PARTS: [&str; 4] = ["-wal", "-shm", "-journal", ""];
+
+/// A database file's sidecars: [`PARTS`] without the main file.
+const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 
 /// Move the database at `path`, with its `-wal`, `-shm` and `-journal` files, aside to the first free name beside it:
 /// `<name><mark>`, then `<name><mark>.1`, and so on (a catalog that is replaced, `.replaced`; a thumbnail cache that is
@@ -20,6 +24,52 @@ const PARTS: [&str; 4] = ["-wal", "-shm", "-journal", ""];
 /// (`pg_platform::file::rename_no_replace`): one another program made in between fails the move, and is kept.
 pub fn move_aside(path: &Path, mark: &str) -> io::Result<PathBuf> {
     pg_platform::file::move_aside(path, &PARTS, mark)
+}
+
+/// Replace the database at `path` with the one at `replacement` (a file made beside it, flushed to disk), keeping the old
+/// one. `path` holds a database at every point: first the old main file gets a second name, the first free `mark` name
+/// beside `path` (as [`move_aside`] names it), by a hard link, or by a flushed copy where the volume has no links
+/// (`pg_platform::file::link_or_copy`); then the old sidecars move beside that name; then the replacement is renamed over
+/// `path`, and the folder is flushed. Returns the path of the kept old main file. Its sidecars are kept beside it with the
+/// same suffixes.
+///
+/// Until the rename the old file is the one at `path`, so a failure before it puts the sidecars back and removes the
+/// second name: `path` is as it was. A failed rename is an error and `path` still holds the old database. The caller has merged
+/// the old file's `-wal` into it (so the sidecars it moves hold nothing the file lacks), and holds the exclusive
+/// [`crate::Live`] with no connection open. The sidecars are moved, never deleted.
+pub fn replace_database(path: &Path, replacement: &Path, mark: &str) -> io::Result<PathBuf> {
+    replace_with(path, replacement, mark, |from, to| std::fs::rename(from, to))
+}
+
+/// [`replace_database`], with the rename of the replacement over `path` made by `rename` (a test injects a failure).
+fn replace_with(
+    path: &Path,
+    replacement: &Path,
+    mark: &str,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    let name = pg_platform::file::free_mark(path, PARTS.as_slice(), mark)?;
+    let kept = beside(path, &name);
+    pg_platform::file::link_or_copy(path, &kept)?;
+    if let Err(e) = pg_platform::file::move_parts(path, SIDECARS, "", &name) {
+        // `move_parts` has put back the sidecars it moved; the second name goes, and `path` is as it was.
+        let _ = std::fs::remove_file(&kept);
+        return Err(e);
+    }
+    if let Err(e) = rename(replacement, path) {
+        // The old file is at `path` again once its sidecars are back beside it, and the second name is gone.
+        let _ = pg_platform::file::move_parts(path, SIDECARS, &name, "");
+        let _ = std::fs::remove_file(&kept);
+        return Err(e);
+    }
+    // The replacement is the catalog now. A folder that can't be flushed does not undo the rename, so its error is not
+    // reported as the swap's failure; the old file is kept under `kept` either way.
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let _ = pg_platform::file::sync_folder(dir);
+    Ok(kept)
 }
 
 /// Delete the database at `path` with its sidecars, the sidecars first: a `-wal` left beside a new file of the name would
@@ -68,6 +118,53 @@ mod tests {
         remove_database(&path).unwrap();
         assert!(!path.exists() && !dir.join("db.sqlite-wal").exists());
         remove_database(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The replacement takes the name; the old file and its sidecars are kept under the first free name, and an earlier
+    /// kept file is left alone.
+    #[test]
+    fn replacing_keeps_the_old_file_and_its_sidecars_under_a_free_name() {
+        let dir = pg_testkit::run_folder("scratch_dbfile", "dbfile-replace").unwrap();
+        let path = dir.join("db.sqlite");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(dir.join("db.sqlite-wal"), b"old wal").unwrap();
+        std::fs::write(dir.join("db.sqlite.replaced"), b"earlier").unwrap();
+        let replacement = dir.join("db.sqlite.building");
+        std::fs::write(&replacement, b"new").unwrap();
+        let kept = replace_database(&path, &replacement, ".replaced").unwrap();
+        assert_eq!(kept, dir.join("db.sqlite.replaced.1"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new", "the replacement takes the name");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old", "the old file is kept whole");
+        assert_eq!(std::fs::read(dir.join("db.sqlite.replaced.1-wal")).unwrap(), b"old wal", "with its sidecar");
+        assert_eq!(std::fs::read(dir.join("db.sqlite.replaced")).unwrap(), b"earlier", "an earlier kept file stays");
+        assert!(!dir.join("db.sqlite-wal").exists() && !replacement.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failure at the final rename leaves the old database at the path, with its sidecars back beside it, and no kept
+    /// name: the path never holds nothing, so no empty catalog can be made there. The injected rename sees the old file
+    /// at the path, with no sidecar beside it, when it fails.
+    #[test]
+    fn a_failure_at_the_final_rename_leaves_the_old_database_in_place() {
+        let dir = pg_testkit::run_folder("scratch_dbfile", "dbfile-replace-fails").unwrap();
+        let path = dir.join("db.sqlite");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(dir.join("db.sqlite-wal"), b"old wal").unwrap();
+        let replacement = dir.join("db.sqlite.building");
+        std::fs::write(&replacement, b"new").unwrap();
+        let injected = |_from: &Path, to: &Path| -> io::Result<()> {
+            assert_eq!(std::fs::read(to).unwrap(), b"old", "the path holds the old database at the rename");
+            assert!(!dir.join("db.sqlite-wal").exists(), "its sidecar has moved beside the kept name");
+            Err(io::Error::other("injected failure at the rename"))
+        };
+        let error = replace_with(&path, &replacement, ".replaced", injected).unwrap_err();
+        assert!(error.to_string().contains("injected"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old", "the old database holds the path");
+        assert_eq!(std::fs::read(dir.join("db.sqlite-wal")).unwrap(), b"old wal", "its sidecar is back");
+        assert!(!dir.join("db.sqlite.replaced").exists(), "the kept name is removed");
+        assert!(!dir.join("db.sqlite.replaced-wal").exists(), "the kept sidecar is removed");
+        assert!(replacement.exists(), "the replacement is kept for another try");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

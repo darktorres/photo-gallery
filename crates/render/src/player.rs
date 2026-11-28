@@ -2,12 +2,14 @@
 //! [`Sink`] when its delay is over. Looping forever, as most viewers do in practice: a GIF's loop count isn't honoured.
 //! The sink is the caller's (the viewer's video sink, in the desktop); this module knows nothing of it.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_codec::animation::{self, Frame};
 use pg_model::format::Format;
+use pg_model::player::PlayerError;
 
 /// Whether the file's bytes hold an animation: more than one frame, read from the container (`pg_metadata::frames`).
 pub fn animated(bytes: &[u8], format: Format) -> bool {
@@ -23,9 +25,10 @@ const FRAME_BUDGET: usize = 128 << 20;
 pub trait Sink: Send + Sync + 'static {
     /// A frame of `width` by `height` pixels, as RGBA bytes, to show.
     fn present(&self, width: u32, height: u32, rgba: &[u8]);
-    /// The animation could not be played as far as it goes: its file couldn't be read, its frames couldn't be decoded, or
-    /// the player's thread couldn't start. `error` says why. What was shown stays, and the player goes on as far as it can.
-    fn failed(&self, _error: &str) {}
+    /// The animation could not be played as far as it goes: its file couldn't be read, its frames couldn't be decoded, the
+    /// player's thread couldn't start, or the player failed (a panic). `error` says why, as a typed reason. What was shown
+    /// stays, and the player goes on as far as it can.
+    fn failed(&self, _error: PlayerError) {}
     /// The player has stopped: nothing more is presented.
     fn close(&self) {}
 }
@@ -66,11 +69,17 @@ impl<S: Sink> Player<S> {
         let control: Shared = Arc::new((Mutex::new(Control { stop: false, paused }), Condvar::new()));
         let spawned = std::thread::Builder::new().name("animation".into()).spawn({
             let (control, sink) = (control.clone(), sink.clone());
-            move || play(load, &*sink, &control, size)
+            move || {
+                // A panic in the loop (a decoder's, or the sink's `present`) ends the playback and is reported as a crash.
+                // `catch` keeps the panic hook from raising its box on this thread.
+                if pg_jobs::panics::catch(AssertUnwindSafe(|| play(load, &*sink, &control, size))).is_err() {
+                    sink.failed(PlayerError::Crashed);
+                }
+            }
         });
         // The thread is detached: its handle is not kept, and it holds what it plays (`sink`, the bytes) until it ends.
         if let Err(e) = spawned {
-            sink.failed(&format!("the animation's thread couldn't start: {e}"));
+            sink.failed(PlayerError::ThreadNotStarted { text: e.to_string() });
         }
         Player { control, sink }
     }
@@ -155,8 +164,8 @@ fn fit(frame: Frame, size: Size, resizer: &mut pg_codec::resize::Resizer) -> pg_
 fn play(load: impl FnOnce() -> Result<animation::Bytes, String>, sink: &impl Sink, control: &Shared, size: Size) {
     let bytes = match load() {
         Ok(bytes) => bytes,
-        Err(e) => {
-            sink.failed(&e);
+        Err(text) => {
+            sink.failed(PlayerError::Unreadable { text });
             return;
         }
     };
@@ -168,20 +177,16 @@ fn play(load: impl FnOnce() -> Result<animation::Bytes, String>, sink: &impl Sin
     loop {
         if let Some(frames) = kept.as_ref().filter(|frames| !frames.is_empty()) {
             for frame in frames {
-                if !wait_until(control, &mut due) {
+                if !show(control, sink, frame, &mut due) {
                     return;
                 }
-                if !present(control, sink, frame.width, frame.height, &frame.rgba) {
-                    return;
-                }
-                due = next_due(due, frame);
             }
             continue;
         }
         let pass = match animation::frames(bytes.clone()) {
             Ok(pass) => pass,
             Err(e) => {
-                sink.failed(&format!("the animation couldn't be decoded: {e}"));
+                sink.failed(PlayerError::Undecodable { text: e.to_string() });
                 return;
             }
         };
@@ -191,18 +196,14 @@ fn play(load: impl FnOnce() -> Result<animation::Bytes, String>, sink: &impl Sin
             let frame = match item.and_then(|frame| fit(frame, size, &mut resizer)) {
                 Ok(frame) => frame,
                 Err(e) => {
-                    sink.failed(&format!("a frame couldn't be decoded: {e}"));
+                    sink.failed(PlayerError::FrameUndecodable { text: e.to_string() });
                     break;
                 }
             };
-            if !wait_until(control, &mut due) {
-                return;
-            }
-            if !present(control, sink, frame.width, frame.height, &frame.rgba) {
+            if !show(control, sink, &frame, &mut due) {
                 return;
             }
             shown = true;
-            due = next_due(due, &frame);
             if kept_bytes + frame.rgba.len() > FRAME_BUDGET {
                 kept = None;
             }
@@ -221,6 +222,19 @@ fn play(load: impl FnOnce() -> Result<animation::Bytes, String>, sink: &impl Sin
 /// slow decode, a busy machine), so the playback carries on from now rather than rushing to catch up.
 fn next_due(due: Instant, frame: &Frame) -> Instant {
     (due + Duration::from_millis(frame.delay_ms.into())).max(Instant::now())
+}
+
+/// Shows `frame` when it is due: waits for `due`, presents it, and moves `due` on to the next frame's. False once the
+/// player is stopped, when nothing more is shown. Both loops (the first pass's frames and the cached ones) show through here.
+fn show(control: &Shared, sink: &impl Sink, frame: &Frame, due: &mut Instant) -> bool {
+    if !wait_until(control, due) {
+        return false;
+    }
+    if !present(control, sink, frame.width, frame.height, &frame.rgba) {
+        return false;
+    }
+    *due = next_due(*due, frame);
+    true
 }
 
 /// Waits for `due`, and while paused; false once stopped. After a pause the next frame is due at once.
@@ -254,7 +268,7 @@ mod tests {
     #[derive(Default)]
     struct Record {
         presented: Mutex<Vec<(u32, u32)>>,
-        failed: Mutex<Vec<String>>,
+        failed: Mutex<Vec<PlayerError>>,
         closed: Mutex<bool>,
     }
 
@@ -262,8 +276,8 @@ mod tests {
         fn present(&self, width: u32, height: u32, _rgba: &[u8]) {
             self.presented.lock().unwrap().push((width, height));
         }
-        fn failed(&self, error: &str) {
-            self.failed.lock().unwrap().push(error.to_string());
+        fn failed(&self, error: PlayerError) {
+            self.failed.lock().unwrap().push(error);
         }
         fn close(&self) {
             *self.closed.lock().unwrap() = true;
@@ -308,7 +322,7 @@ mod tests {
     #[test]
     fn a_loader_that_fails_shows_nothing_and_says_why() {
         let sink = Arc::new(Record::default());
-        let player = Player::start(|| Err("the file couldn't be read: gone".to_string()), sink.clone(), false);
+        let player = Player::start(|| Err("gone".to_string()), sink.clone(), false);
         // The loader runs on the player's thread: its failure is reported there, after the start.
         pg_testkit::wait_until(
             Duration::from_secs(10),
@@ -317,8 +331,38 @@ mod tests {
         );
         drop(player);
         assert!(sink.presented.lock().unwrap().is_empty());
-        assert_eq!(*sink.failed.lock().unwrap(), ["the file couldn't be read: gone"]);
+        assert_eq!(*sink.failed.lock().unwrap(), [PlayerError::Unreadable { text: "gone".into() }]);
         assert!(*sink.closed.lock().unwrap());
+    }
+
+    /// A sink whose `present` panics: the loop's panic ends the playback, and it is reported as a crash, not left to the
+    /// panic hook (the thread would otherwise end with no word to the sink).
+    #[derive(Default)]
+    struct Panicking {
+        failed: Mutex<Vec<PlayerError>>,
+    }
+
+    impl Sink for Panicking {
+        fn present(&self, _width: u32, _height: u32, _rgba: &[u8]) {
+            panic!("the sink's present panicked");
+        }
+        fn failed(&self, error: PlayerError) {
+            self.failed.lock().unwrap().push(error);
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_loop_is_reported_as_a_crash() {
+        let sink = Arc::new(Panicking::default());
+        let player =
+            Player::start(|| Ok(animation::Bytes::from(pg_codec::fixtures::gif(3).unwrap())), sink.clone(), false);
+        pg_testkit::wait_until(
+            Duration::from_secs(10),
+            || "the player to report the crash",
+            || !sink.failed.lock().unwrap().is_empty(),
+        );
+        drop(player);
+        assert_eq!(*sink.failed.lock().unwrap(), [PlayerError::Crashed]);
     }
 
     // A tile's animation: frames taller than the height are scaled to it (the width from the ratio), and never enlarged.

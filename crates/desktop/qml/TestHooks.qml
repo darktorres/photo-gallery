@@ -8,7 +8,7 @@
 //   --menu=views  open the views menu   --apply-view=<name>  open a saved view (read by the start, in Rust)
 //   --query=<json>  filter by a query::Query   --sort=<json>  order by a query::Sort (both read by the start, in Rust)
 //   --filters=1  open the bar
-//   --mascot=<n>  show this mascot (1 to 40) instead of a random one: the screenshots pin one
+//   --mascot=<n>  show this mascot (1 to the count of mascots) instead of a random one: the screenshots pin one
 //   --library=1  open the library folders   --save-view=1  open the save-view dialog
 //   --find-similar=<path>  search Yandex for the file (it is uploaded: a path that isn't a still image only shows
 //                          the panel with its error)

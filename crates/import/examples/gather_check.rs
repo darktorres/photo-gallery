@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use pg_analysis::analyze::Analyzer;
 use pg_model::analysis::{Analysis, Media};
+use pg_model::format::Format;
+use pg_model::media::Ext;
 use pg_model::turns::Turns;
 
 /// The probe's result: any error, its words kept as text (a probe has no caller that matches on its errors).
@@ -39,18 +41,17 @@ fn facts(result: &pg_analysis::Result<Analysis>) -> String {
     }
 }
 
-fn has_extension(path: &Path, exts: &[&str]) -> bool {
-    path.extension().is_some_and(|ext| exts.iter().any(|x| ext.eq_ignore_ascii_case(x)))
+/// The format a file's name says it is, by its last extension (`Ext`: JPEG's three names, PNG's one, in any case).
+fn format_of(path: &Path) -> Option<Format> {
+    path.file_name().and_then(|name| name.to_str()).and_then(Ext::of_name).and_then(Ext::format)
 }
 
-const JPEG: &[&str] = &["jpg", "jpeg", "jfif"];
-
-fn collect(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect(dir: &Path, formats: &[Format], out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            collect(&path, exts, out)?;
-        } else if has_extension(&path, exts) {
+            collect(&path, formats, out)?;
+        } else if format_of(&path).is_some_and(|format| formats.contains(&format)) {
             out.push(path);
         }
     }
@@ -59,14 +60,15 @@ fn collect(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) -> Result<()> {
 
 fn main() -> Result<()> {
     let root = std::env::args().nth(1).ok_or("the folder to check")?;
-    let every: usize = std::env::args().nth(2).and_then(|n| n.parse().ok()).unwrap_or(1).max(1);
-    let exts: Vec<&str> = match std::env::args().nth(3).as_deref() {
-        Some("jpeg") => JPEG.to_vec(),
-        Some("png") => vec!["png"],
-        _ => [JPEG, &["png"]].concat(),
+    let every: usize = pg_testkit::inputs::argument("every", std::env::args().nth(2).as_deref())?.unwrap_or(1).max(1);
+    let formats: &[Format] = match std::env::args().nth(3).as_deref() {
+        Some("jpeg") => &[Format::Jpeg],
+        Some("png") => &[Format::Png],
+        None => &[Format::Jpeg, Format::Png],
+        Some(other) => return Err(format!("{other}: the format is jpeg or png, or none for both").into()),
     };
     let mut files = Vec::new();
-    collect(Path::new(&root), &exts, &mut files)?;
+    collect(Path::new(&root), formats, &mut files)?;
     files.sort();
     let files: Vec<PathBuf> = files.into_iter().step_by(every).collect();
     let mut analyzer = Analyzer::new()?;
@@ -75,8 +77,12 @@ fn main() -> Result<()> {
     for path in &files {
         let all = std::fs::read(path)?;
         let from_whole = analyzer.analyze(&all, Turns::NONE);
+        // Every file counts here, whether it is read whole below or gathered.
+        if from_whole.is_err() {
+            failing += 1;
+        }
         let mut file = std::fs::File::open(path)?;
-        let read = if has_extension(path, &["png"]) {
+        let read = if format_of(path) == Some(Format::Png) {
             pg_container::png_import_bytes(&mut file)?
         } else {
             pg_container::jpeg_import_bytes(&mut file)?
@@ -87,9 +93,6 @@ fn main() -> Result<()> {
         };
         gathered += 1;
         let from_gathered = analyzer.analyze(&bytes, Turns::NONE);
-        if from_whole.is_err() {
-            failing += 1;
-        }
         let (a, b) = (facts(&from_whole), facts(&from_gathered));
         if a != b {
             mismatched += 1;

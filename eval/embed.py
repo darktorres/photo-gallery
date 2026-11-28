@@ -10,10 +10,11 @@ import argparse
 import time
 
 import numpy as np
-import torch
 
+from atomic import atomic_write
 from common import ANALYSIS_DRAFT_SIDES, DATA_ROOT, WORK_DIR, embedding_name, image_list
-from imgload import FileSource, ImageDataset, TrimmedSource, embed, first_failures
+from device import cuda_device
+from imgload import LOADER_WORKERS, FileSource, ImageDataset, TrimmedSource, embed, first_failures
 from models import SPECS, build_transform, load_model
 
 
@@ -21,12 +22,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True, choices=sorted(SPECS))
     parser.add_argument("--batch", type=int, default=64)
-    parser.add_argument("--workers", type=int, default=10)
+    parser.add_argument("--workers", type=int, default=LOADER_WORKERS)
     parser.add_argument("--trim", action="store_true", help="cut borders before embedding")
     parser.add_argument("--draft", action="store_true", help="DCT-scaled JPEG decode, as the Rust import does")
     args = parser.parse_args()
 
-    device = torch.device("cuda")
+    device = cuda_device()
     files = image_list()
     spec = SPECS[args.model]
     model = load_model(spec, device)
@@ -35,11 +36,12 @@ def main() -> None:
     dataset = ImageDataset(TrimmedSource(source) if args.trim else source, build_transform(spec), spec.size)
     name = embedding_name(args.model, args.trim, args.draft)
     start = time.perf_counter()
-    emb, ok = embed(model, spec, dataset, args.batch, args.workers, device, args.model)
+    emb, ok = embed(model, spec, dataset, args.batch, device, args.model, args.workers)
     elapsed = time.perf_counter() - start
 
-    np.save(WORK_DIR / f"emb_{name}.npy", emb)
-    np.save(WORK_DIR / f"ok_{name}.npy", ok)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write(WORK_DIR / f"emb_{name}.npy", lambda f: np.save(f, emb))
+    atomic_write(WORK_DIR / f"ok_{name}.npy", lambda f: np.save(f, ok))  # last: readers take the pair as complete
     print(
         f"{name}: {len(files)} images, dim {emb.shape[1]}, {elapsed:.0f} s "
         f"({len(files) / elapsed:.0f} img/s), {int((~ok).sum())} failed"

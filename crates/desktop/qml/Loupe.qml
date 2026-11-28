@@ -52,7 +52,7 @@ Rectangle {
     height: 400
     x: px - width / 2
     y: py - height / 2
-    color: "black"
+    color: Theme.viewerFill
     clip: true
 
     Image {
@@ -68,7 +68,7 @@ Rectangle {
     Rectangle {
         anchors.fill: parent
         color: "transparent"
-        border.color: "white"
+        border.color: Theme.loupeBorder
         border.width: 1
     }
 }

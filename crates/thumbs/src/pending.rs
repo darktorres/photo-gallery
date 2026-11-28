@@ -108,3 +108,206 @@ fn owed(work: &mut WorkList<ThumbWork>, c: &ThumbCandidate<'_>) -> (i64, i64, Th
     };
     (c.volume, c.file_ref & 0xFFFF_FFFF_FFFF, item)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use pg_catalog::fixture::{File, insert, state};
+    use pg_jobs_testkit::Quiet;
+    use pg_model::cache::ThumbCap;
+    use pg_model::ids::FolderId;
+    use pg_model::rules::PathRules;
+    use pg_model::versions::THUMBS_VERSION;
+    use pg_testkit::run_folder;
+    use pg_thumbcache::{Event, Thumb};
+
+    use super::*;
+
+    /// Where this module's tests write (`PG_TEST_DIR` when it is set).
+    const SCRATCH: &str = "scratch_thumbs";
+
+    /// A height the cache holds, for a test's literal.
+    fn h(px: u32) -> ThumbHeight {
+        ThumbHeight::new(px).expect("a height the cache holds")
+    }
+
+    /// The catalog in `dir`: four analyzed files, 1–3 present (3 turned once in the catalog), 4 missing.
+    fn catalog_of_four(dir: &Path) -> Catalog {
+        let c =
+            Catalog::prepare(&dir.join("catalog.sqlite"), pg_catalog::Versions::current(), PathRules::Windows).unwrap();
+        state::add_scan(&c, 1, "D:\\p").unwrap();
+        state::add_folder(&c, 1, "D:\\p").unwrap();
+        insert(
+            &c,
+            &[
+                File { file_ref: 30, ..File::new(FileId::new(1), FolderId::new(1), "a.jpg", 1, 5) },
+                File { file_ref: 10, ..File::new(FileId::new(2), FolderId::new(1), "b.jpg", 1, 5) },
+                File {
+                    file_ref: 20,
+                    turns: Turns::new(1),
+                    ..File::new(FileId::new(3), FolderId::new(1), "c.jpg", 1, 5)
+                },
+                File { file_ref: 40, missing: true, ..File::new(FileId::new(4), FolderId::new(1), "d.jpg", 1, 5) },
+            ],
+        )
+        .unwrap();
+        state::stub_analysis_of_all(&c).unwrap();
+        c
+    }
+
+    /// The cache of `c` in `dir` (`thumbs.sqlite`), of `cap` bytes, with its events watched: an event the test doesn't
+    /// expect fails it.
+    fn cache_of(dir: &Path, c: &Catalog, cap: i64) -> (ThumbCache, Quiet<Event>) {
+        let (events, watch) = Quiet::bus();
+        let cache = ThumbCache::open(
+            &dir.join("thumbs.sqlite"),
+            &c.catalog_id().unwrap(),
+            ThumbCap::from_bytes(cap),
+            THUMBS_VERSION,
+            events,
+        )
+        .unwrap();
+        (cache, watch)
+    }
+
+    /// A thumbnail of `bytes` bytes for file `file_id` at `height` px, as of `mtime`.
+    fn thumb(file_id: i64, height: u32, mtime: i64, bytes: usize) -> Thumb {
+        Thumb {
+            file_id: FileId::new(file_id),
+            height: h(height),
+            source: Source { mtime, turns: Turns::new(0) },
+            data: vec![file_id.to_le_bytes()[0]; bytes],
+        }
+    }
+
+    /// The ids of the files the work lists, in its order.
+    fn ids(p: &Pending) -> Vec<i64> {
+        p.work.items.iter().map(|w| w.id.get()).collect()
+    }
+
+    /// Thumbnails of `bytes` bytes for the work `which` picks, as a pass makes them.
+    fn made(p: &Pending, which: impl Fn(&ThumbWork) -> bool, bytes: usize) -> Vec<Thumb> {
+        let height = p.snapshot.height;
+        p.work
+            .items
+            .iter()
+            .filter(|w| which(w))
+            .map(|w| Thumb { file_id: w.id, height, source: w.source, data: vec![0; bytes] })
+            .collect()
+    }
+
+    /// A made thumbnail is not listed, a changed one is, and a missing file is not listed at all.
+    #[test]
+    fn a_made_thumbnail_is_not_listed_and_a_missing_file_is_not_listed_at_all() {
+        let dir = run_folder(SCRATCH, "pending-made").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        // File 1 is current at 100 px; file 3 was turned since its thumbnail; file 4 is missing.
+        cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(3, 100, 5, 10)], None).unwrap();
+        let p = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        // In on-disk order (file_ref).
+        assert_eq!(ids(&p), vec![2, 3]);
+        assert!(!p.snapshot.since_checked);
+        assert_eq!(work(&cache, &c, h(200), &VolumeSet::All).unwrap().work.len(), 3);
+    }
+
+    /// Once a pass is complete, the next one lists only the files changed since its snapshot, and a catalog behind the
+    /// cache (restored from a copy) lists every file again.
+    #[test]
+    fn a_complete_pass_is_where_the_next_one_starts() {
+        let dir = run_folder(SCRATCH, "pending-watermark").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let first = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert_eq!(ids(&first), vec![2, 3, 1]);
+        // Done, but file 2 couldn't be made: it stays in the work.
+        assert!(cache.put_batch(&mut made(&first, |w| w.id != FileId::new(2), 10), Some(h(100))).unwrap());
+        let failed = first.work.items.iter().find(|w| w.id == FileId::new(2)).unwrap().seq;
+        cache.checked(&first.snapshot, Some(failed)).unwrap();
+        let second = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(second.snapshot.since_checked);
+        assert_eq!(ids(&second), vec![2]);
+        cache.checked(&second.snapshot, None).unwrap();
+        let third = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(third.snapshot.since_checked && third.work.is_empty(), "{:?}", ids(&third));
+        // A change in the catalog after it: only that file. (The analysis follows, as a metadata write's does.)
+        state::change_mtime(&c, FileId::new(1), 6).unwrap();
+        assert_eq!(ids(&work(&cache, &c, h(100), &VolumeSet::All).unwrap()), vec![1]);
+        // A catalog behind the cache (restored from a copy): every file again.
+        state::set_meta_seq(&c, 1).unwrap();
+        let behind = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(!behind.snapshot.since_checked);
+        assert_eq!(ids(&behind), vec![2, 1]);
+    }
+
+    /// A height's entry dropped on its own (a thumbnail that doesn't decode): its file is listed again, with the height
+    /// looked at whole, and the other files' entries stay.
+    #[test]
+    fn forgetting_a_height_makes_its_file_pending_again() {
+        let dir = run_folder(SCRATCH, "pending-forget-height").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 1_000_000);
+        let pass = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(h(100))).unwrap());
+        cache.checked(&pass.snapshot, None).unwrap();
+        assert!(work(&cache, &c, h(100), &VolumeSet::All).unwrap().work.is_empty());
+        let file = pass.work.items[0].id;
+        cache.forget_height(file, h(100)).unwrap();
+        let after = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(!after.snapshot.since_checked, "the height is looked at whole");
+        assert_eq!(ids(&after), vec![file.get()]);
+    }
+
+    /// A new thumbnailer (`thumbs_version`) looks at every file again, once: the files that failed under the old one are
+    /// behind the checkpoint. The same version again changes nothing.
+    #[test]
+    fn a_new_thumbnailer_forgets_how_far_each_height_was_checked() {
+        let dir = run_folder(SCRATCH, "pending-thumbs-version").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let pass = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        cache.checked(&pass.snapshot, None).unwrap();
+        drop(cache);
+        let reopen = |version: i64| {
+            let (events, watch) = Quiet::bus();
+            let cache =
+                ThumbCache::open(&dir.join("thumbs.sqlite"), &c.catalog_id().unwrap(), None, version, events).unwrap();
+            (cache, watch)
+        };
+        let (same, _same_watch) = reopen(THUMBS_VERSION);
+        assert!(work(&same, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked);
+        drop(same);
+        let (newer, _newer_watch) = reopen(THUMBS_VERSION + 1);
+        let after = work(&newer, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(!after.snapshot.since_checked);
+        newer.checked(&after.snapshot, None).unwrap();
+        drop(newer);
+        let (again, _again_watch) = reopen(THUMBS_VERSION + 1);
+        assert!(work(&again, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked, "forgotten once");
+    }
+
+    /// Evicting entries of a height forgets how far it was checked, and a pass that was evicted under is not stored.
+    #[test]
+    fn eviction_forgets_how_far_a_height_was_checked() {
+        let dir = run_folder(SCRATCH, "pending-evict").unwrap();
+        let c = catalog_of_four(&dir);
+        // Room for three of these.
+        let (cache, _quiet) = cache_of(&dir, &c, 300);
+        let pass = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(h(100))).unwrap());
+        cache.checked(&pass.snapshot, None).unwrap();
+        assert!(work(&cache, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked);
+        // Another height's pass evicts from this one: it is looked at whole again.
+        assert!(cache.put_batch(&mut vec![thumb(1, 200, 5, 95)], Some(h(200))).unwrap());
+        let after = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        assert!(!after.snapshot.since_checked);
+        assert_eq!(after.work.len(), 1, "the evicted file");
+        // Evicted while a pass ran: that pass's watermark isn't stored.
+        let during = work(&cache, &c, h(100), &VolumeSet::All).unwrap();
+        cache.put(thumb(9, 300, 5, 290));
+        cache.flush();
+        cache.checked(&during.snapshot, None).unwrap();
+        assert!(!work(&cache, &c, h(100), &VolumeSet::All).unwrap().snapshot.since_checked);
+    }
+}

@@ -12,10 +12,10 @@ pictures unrelated to each other. The default link sits above the hard negatives
 import argparse
 
 import numpy as np
-import torch
 
-from common import DATA_ROOT, DEFAULT_MODEL, GROUPS_DIR, IMAGE_EXTS, NO_SIM
-from imgload import FileSource, ImageDataset, embed
+from common import DATA_ROOT, DEFAULT_MODEL, GROUPS_DIR, IMAGE_EXTS, NO_SIM, TEST_PREFIX, TEST_SET
+from device import cuda_device
+from imgload import LOADER_WORKERS, FileSource, ImageDataset, embed
 from models import SPECS, build_transform, load_model
 
 
@@ -44,15 +44,18 @@ def main() -> None:
     parser.add_argument("--link", type=float, default=0.35)
     args = parser.parse_args()
 
-    root = DATA_ROOT / GROUPS_DIR
+    # The group folders live in the test set (TEST_SET/dups2), and file paths are DATA_ROOT-relative as everywhere else.
+    root = DATA_ROOT / TEST_SET / GROUPS_DIR
+    if not root.is_dir():
+        raise SystemExit(f"{root} not found: set PG_DATA_ROOT to the datasets folder that holds {TEST_SET}/")
     folders = sorted(p for p in root.iterdir() if p.is_dir())
     members = {f.name: sorted(p.name for p in f.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS) for f in folders}
-    files = [f"{GROUPS_DIR}/{g}/{name}" for g, names in members.items() for name in names]
+    files = [f"{TEST_PREFIX}{GROUPS_DIR}/{g}/{name}" for g, names in members.items() for name in names]
 
-    device = torch.device("cuda")
+    device = cuda_device()
     spec = SPECS[args.model]
     dataset = ImageDataset(FileSource(DATA_ROOT, files), build_transform(spec), spec.size)
-    emb, ok = embed(load_model(spec, device), spec, dataset, 64, 4, device, args.model)
+    emb, ok = embed(load_model(spec, device), spec, dataset, 64, device, args.model, LOADER_WORKERS)
     emb = emb.astype(np.float32)
 
     mixed, singles, weak = [], [], []

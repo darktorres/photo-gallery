@@ -68,8 +68,8 @@ fn for_poster() -> std::path::PathBuf {
     path
 }
 
-/// The viewer's window, in device pixels: the image is fitted into it. Its decode keeps 4× the window (the viewer's
-/// margin), so the sample decodes at full size.
+/// The viewer's window, in device pixels: the image is fitted into it. Its decode keeps 4× each side of the window (the
+/// viewer's margin), so the sample decodes at full size.
 const WINDOW: View = View::Fit(640, 400);
 
 fn for_viewer_jpeg() -> (Vec<u8>, Decoder) {

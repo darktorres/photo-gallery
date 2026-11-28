@@ -39,12 +39,17 @@ impl Arg for Option<f64> {
     }
 }
 
-/// A count, for a plural entry: its number selects the form, and its digits are the text (`text`), so no thousands
-/// separator is added.
+/// A plural entry's count under `key`: Fluent selects the form by the number, and `text` holds its digits, with no
+/// thousands separator. Every plural count of the lines and of the notices goes through here.
+pub(crate) fn plural_args<'a>(a: &mut FluentArgs<'a>, key: &'static str, count: u64) {
+    a.set(key, count);
+    a.set("text", count.to_string());
+}
+
+/// A count, for a plural entry (see [`plural_args`]).
 impl Arg for usize {
     fn set<'a>(&'a self, key: &'static str, a: &mut FluentArgs<'a>) {
-        a.set(key, pg_model::num::count(*self));
-        a.set("text", self.to_string());
+        plural_args(a, key, pg_model::num::count_u64(*self));
     }
     #[cfg(test)]
     fn sample() -> Self {
@@ -52,11 +57,10 @@ impl Arg for usize {
     }
 }
 
-/// A count held as a `u64` (a catalog's, a notice's): the same form as a `usize`, through the same helper the notices use.
+/// A count held as a `u64` (a catalog's, a notice's): the same plural entry as a `usize`.
 impl Arg for u64 {
     fn set<'a>(&'a self, key: &'static str, a: &mut FluentArgs<'a>) {
-        a.set(key, pg_model::num::size(*self));
-        a.set("text", self.to_string());
+        plural_args(a, key, *self);
     }
     #[cfg(test)]
     fn sample() -> Self {
@@ -178,8 +182,6 @@ messages! {
     ExtNone => "msg-ext-none",
     /// The filter that shows every file.
     FilterAll => "msg-filter-all",
-    /// The filter that shows the unrated files.
-    FilterUnrated => "msg-filter-unrated",
     /// The filter that shows the files with duplicates.
     FilterWithDuplicates => "msg-filter-with-duplicates",
     /// The filter that shows the files without duplicates.
@@ -579,16 +581,12 @@ messages! {
     YandexNotAnImage => "msg-yandex-not-an-image",
     /// The image is too large for Yandex.
     YandexTooLarge => "msg-yandex-too-large",
-    /// Yandex found no result.
-    YandexNoResult => "msg-yandex-no-result",
-    /// There was no search to show.
+    /// The search that held a result, or the save's files, is no longer shown.
     YandexNoSearch => "msg-yandex-no-search",
-    /// The search is not on the screen.
-    YandexNoSearchOnScreen => "msg-yandex-no-search-on-screen",
-    /// Yandex was not called: the search did not run.
-    YandexNotCalled => "msg-yandex-not-called",
     /// A result's address is not an http or https address with a host and no user name.
     YandexNotWebAddress => "msg-yandex-not-web-address",
+    /// The result's server is at an address the app does not fetch from: a local, private or reserved one.
+    YandexAddressRefused => "msg-yandex-address-refused",
     /// A recorded Yandex session (the screenshot fixture's) that can't answer, for `error`.
     YandexRecorded {
         /// The error, as text.
@@ -599,6 +597,28 @@ messages! {
         /// Why, as text.
         reason: String
     } => "msg-yandex-undecodable",
+    /// An animation's file could not be read or given, for `error`.
+    PlayerUnreadable {
+        /// The cause, as text.
+        error: String
+    } => "msg-player-unreadable",
+    /// An animation's frames could not be decoded, for `error`.
+    PlayerUndecodable {
+        /// The cause, as text.
+        error: String
+    } => "msg-player-undecodable",
+    /// A frame of an animation could not be decoded, for `error` (the frames before it still play).
+    PlayerFrameUndecodable {
+        /// The cause, as text.
+        error: String
+    } => "msg-player-frame-undecodable",
+    /// An animation's player thread could not start, for `error`.
+    PlayerThreadNotStarted {
+        /// The cause, as text.
+        error: String
+    } => "msg-player-thread-not-started",
+    /// An animation's player stopped on a failure, so it is no longer played.
+    PlayerCrashed => "msg-player-crashed",
     /// The catalog couldn't be opened at start, for `error`: the app ends after the box.
     CatalogUnopened {
         /// The error, as text.

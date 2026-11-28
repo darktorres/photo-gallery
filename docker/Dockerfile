@@ -1,5 +1,6 @@
-# The Linux environment of CI's Linux job (.github/workflows/ci.yml), for building, checking, benchmarking and fuzzing this
-# repository. Built and run by tools/linux.py, which passes the versions below from the Justfile, so
+# The Linux environment for building, checking, benchmarking and fuzzing this repository on a developer's machine. CI's
+# Linux job (.github/workflows/ci.yml) runs the same steps natively on its runner, not in this image. Built and run by
+# tools/linux.py, which passes the versions below from the Justfile, so
 # each version is written once. Three targets: `base` runs the checks (docker/check.py); `tools` adds the callgrind
 # benches and the fuzzer on top of it; `eval` adds the eval's Linux parts (eval/ann's CPU worker, the JPEG comparisons).
 # The base image is pinned by digest (the index: `docker buildx imagetools inspect ubuntu:26.04`), so a rebuild does not
@@ -55,7 +56,8 @@ RUN apt-get update \
 
 # ExifTool at the Justfile's pinned release (the source archive, checked by SHA-256; tools/install_exiftool.py), in /opt, which
 # every user reads. Not an apt package: apt would give whatever release the image carries, not the one the tests are pinned to.
-COPY tools/install_exiftool.py /opt/pg/install_exiftool.py
+COPY tools/install_exiftool.py tools/pgtools.py /opt/pg/
+
 RUN python3 /opt/pg/install_exiftool.py --url "${EXIFTOOL_SOURCE_URL}" --sha256 "${EXIFTOOL_SOURCE_SHA256}" \
       --version "${EXIFTOOL_VERSION}" --prefix /opt/exiftool
 

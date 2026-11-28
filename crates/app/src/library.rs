@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use pg_catalog::Root;
 use pg_jobs::NoticeSink;
 use pg_jobs::events::Bus;
 use pg_library::folders::AddError;
@@ -38,9 +37,10 @@ use crate::retry_wake::RetryWake;
 const JOB_STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// A panic outside a writer job ends the writer's thread (`Writer::is_running`). The writer is started again after a
-/// wait that doubles with each restart in a row, and at most `MAX_RESTARTS` times in a row: after that it is given up,
-/// and the status says so. A writer that has run for `RESTART_RESET` is healthy again, so its count starts over. A
-/// panic that repeats at every start is thereby stopped after a few seconds, not spun on.
+/// wait that doubles with each restart in a row (`RESTART_WAIT` times 2^restarts: 5, 10 and 20 s, 35 s in all), and at
+/// most `MAX_RESTARTS` times in a row: after that it is given up, and the status says so. A writer that has run for
+/// `RESTART_RESET` is healthy again, so its count starts over. A panic that repeats at every start is thereby stopped
+/// after those 35 s of waits, not spun on.
 const MAX_RESTARTS: u32 = 3;
 const RESTART_WAIT: Duration = Duration::from_secs(5);
 const RESTART_RESET: Duration = Duration::from_secs(60);
@@ -460,9 +460,7 @@ impl LibraryService {
         match self.catalogs.with_catalog(|c| c.pending_scans()) {
             Ok(roots) if roots.is_empty() => {}
             Ok(roots) => library.scan(roots),
-            Err(e) => self
-                .inbox
-                .post(Notice::RescanFailed { error: pg_model::notice::error_text(&pg_model::error::chain(&e)) }),
+            Err(e) => self.inbox.post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
         }
         // A queued Retry the inbox replayed has marked its files: the job is woken for them, now or as soon as the replay
         // finishes (`RetryWake` takes whichever comes second).
@@ -505,11 +503,6 @@ impl LibraryService {
         }
     }
 
-    /// The library's folders, each with its id and its path (under the catalog's rules), as the catalog has them.
-    pub fn roots(&self) -> Result<Vec<Root>> {
-        self.catalogs.with_catalog(|c| c.roots())
-    }
-
     /// Add a folder to the library, at the path given (exact): normalized, and scanned. Returns the normalized folder
     /// and whether it was new; a folder already in the library is rescanned.
     pub fn add_folder(&self, path: &std::path::Path) -> Result<(RulePath, bool)> {
@@ -532,7 +525,7 @@ impl LibraryService {
         // The scan is asked for in the catalog before the job is asked: a scan the app quits before it finishes is walked at
         // the next start. A request that can't be kept is said, and the scan still runs now.
         if let Err(e) = self.record_scans(std::slice::from_ref(&root)) {
-            self.inbox.post(Notice::RescanFailed { error: pg_model::notice::error_text(&pg_model::error::chain(&e)) });
+            self.inbox.post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) });
         }
         match self.running() {
             Some(library) => {
@@ -603,7 +596,7 @@ impl LibraryService {
         }
     }
 
-    /// Remove a folder from the library for good, by its id (from [`LibraryService::roots`]): its files, their analyses,
+    /// Remove a folder from the library for good, by its id (from the roots `Point::roots` reads): its files, their analyses,
     /// ratings and thumbnails, and its folders. `expected` is the folder the caller showed (`RulePath`, as the roots have
     /// it). The folder leaves the library at once (`Catalog::begin_removal`), and a scan of it in progress stops. Then the
     /// library's removal job parks the folder's lanes, hides its files and publishes `Change::Scanned` (the grid and the
@@ -625,7 +618,7 @@ impl LibraryService {
                     // The removal is committed, so the folder has left the library whatever the finish comes to: a failure
                     // is said, and the caller still reads the list as it is now.
                     if let Err(e) = self.finish_removals_here() {
-                        let error = pg_model::notice::error_text(&pg_model::error::chain(&e));
+                        let error = pg_model::notice::error_text(&e);
                         self.inbox.post(Notice::FolderNotRemoved { error });
                     }
                 }
@@ -676,7 +669,7 @@ impl LibraryService {
         match self.catalogs.with_catalog(|c| Ok(pg_library::removals::sweep_orphans(&self.thumbs, c))) {
             Ok(swept) => self.swept(&swept),
             Err(e) => {
-                let error = pg_model::notice::error_text(&pg_model::error::chain(&e));
+                let error = pg_model::notice::error_text(&e);
                 self.inbox.post(Notice::CacheNotSwept { error });
             }
         }
@@ -688,17 +681,22 @@ impl LibraryService {
     fn swept(&self, outcome: &pg_library::Result<usize>) {
         match outcome {
             Ok(_) => self.inbox.resolve(Trigger::Op(Op::Sweep)),
-            Err(e) => self
-                .inbox
-                .post(Notice::CacheNotSwept { error: pg_model::notice::error_text(&pg_model::error::chain(e)) }),
+            Err(e) => self.inbox.post(Notice::CacheNotSwept { error: pg_model::notice::error_text(e) }),
         }
     }
 
-    /// Scan every library folder again (new, changed, moved and deleted files). An error when the library is not running,
-    /// since nothing is scanned then: the caller says so.
+    /// Scan every library folder again (new, changed, moved and deleted files). The folders are read here, on the caller's
+    /// thread; the window reads them on the point lane and calls `scan_roots` itself.
     pub fn rescan(&self) -> Result<()> {
         let roots: Vec<RulePath> =
             self.catalogs.with_catalog(|c| Ok(c.roots()?.into_iter().map(|r| r.path).collect()))?;
+        self.scan_roots(roots)
+    }
+
+    /// Scan the library's folders `roots` again (new, changed, moved and deleted files); the caller reads them from the
+    /// catalog. The scans are recorded in the catalog, a write, so the window calls this off its own thread.
+    /// An error when the library is not running, since nothing is scanned then: the caller says so.
+    pub fn scan_roots(&self, roots: Vec<RulePath>) -> Result<()> {
         match self.running() {
             Some(library) => {
                 self.record_scans(&roots)?;

@@ -21,6 +21,11 @@ import sys
 import uuid
 from pathlib import Path
 
+# tools/, for pgtools: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pgtools import fail, pkg_modversion, remove_tree
+
 REPO = Path(__file__).resolve().parent.parent.parent
 TREE = Path("/head")
 DATA = Path("/bench/data")
@@ -36,9 +41,7 @@ def refuse_ambiguous(args: list[str]) -> bool:
     bare = ""
     for arg in args:
         if bare and not arg.startswith("-"):
-            sys.exit(
-                f"bench.py: '{bare} {arg}' is ambiguous: write a value as {bare}=VALUE, or put the bench name before the options"
-            )
+            fail(f"'{bare} {arg}' is ambiguous: write a value as {bare}=VALUE, or put the bench name before the options")
         bare = ""
         if arg.startswith("-"):
             if "=" not in arg:
@@ -70,8 +73,7 @@ def copy_bench_data() -> None:
             continue
         partial = DATA / f"{layout.name}.{uuid.uuid4().hex}.partial"
         shutil.copytree(layout, partial)
-        if dest.is_dir():
-            shutil.rmtree(dest)
+        remove_tree(dest)
         partial.rename(dest)
 
 
@@ -86,7 +88,7 @@ def main() -> None:
     filtered = refuse_ambiguous(sys.argv[1:])
     sha = os.environ.get("PG_HEAD_SHA")
     if not sha:
-        sys.exit("bench.py: PG_HEAD_SHA is unset: run it through tools/linux.py perf, which passes the commit")
+        fail("PG_HEAD_SHA is unset: run it through tools/linux.py perf, which passes the commit")
     os.environ["PG_BENCH_DATA"] = str(DATA)
     os.environ["CARGO_TARGET_DIR"] = str(TARGET)
     copy_bench_data()
@@ -94,7 +96,7 @@ def main() -> None:
     print(f"bench at {sha}")
     # The tools the counts depend on, printed with every run: the callgrind baseline changes with them (docker/apt-packages.txt
     # is not pinned to a snapshot; see docker/Dockerfile).
-    pkg = subprocess.run(["pkg-config", "--modversion", "libavcodec"], capture_output=True, text=True, check=False).stdout.strip()
+    pkg = pkg_modversion("libavcodec")
     print(
         f"valgrind {tool_line(['valgrind', '--version'])}, {tool_line(['ldd', '--version'])}, libavcodec {pkg}, "
         f"{tool_line(['rustc', '--version'])}"
@@ -102,7 +104,7 @@ def main() -> None:
     # Cleared first: gungraun writes into target/gungraun and nothing else removes older results, so a directory from an
     # earlier layout (ir/…, pg-core/…) would be read as a bench of this run by perf-compare.py.
     gungraun = TARGET / "gungraun"
-    shutil.rmtree(gungraun, ignore_errors=True)
+    remove_tree(gungraun)
     extra = sys.argv[1:]
     for command in (
         ["cargo", "clippy", "-p", "pg-bench", "--benches", "--", "-D", "warnings"],
@@ -120,7 +122,7 @@ def main() -> None:
     # target's layout (pg-bench/ir/...).
     outputs = sorted(p.relative_to(gungraun).as_posix() for p in gungraun.rglob("callgrind.*.out"))
     if not outputs:
-        sys.exit("no callgrind outputs to archive")
+        fail("no callgrind outputs to archive")
     archive = REPO / "docs" / "perf" / "callgrind" / f"{sha}.tar.zst"
     archive.parent.mkdir(parents=True, exist_ok=True)
     # Written beside the archive and moved over it only once it is whole, so a failed write keeps the commit's previous one.
@@ -137,11 +139,11 @@ def main() -> None:
         listing.unlink(missing_ok=True)
     if packed.returncode != 0:
         partial.unlink(missing_ok=True)
-        sys.exit(f"bench.py: tar could not write {archive} (exit {packed.returncode})")
+        fail(f"tar could not write {archive} (exit {packed.returncode})")
     count = subprocess.run(["tar", "--zstd", "-tf", str(partial)], capture_output=True, text=True, check=False)
     if count.returncode != 0:
         partial.unlink(missing_ok=True)
-        sys.exit(f"bench.py: tar could not list {archive} (exit {count.returncode})")
+        fail(f"tar could not list {archive} (exit {count.returncode})")
     partial.replace(archive)
     size = archive.stat().st_size / (1024 * 1024)
     print(f"profiles: {len(count.stdout.splitlines())} files in {archive.relative_to(REPO)} ({size:.1f} MiB)")

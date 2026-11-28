@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QStringList, QVariant};
 use pg_client::grid::{Arrival, Changed, Plan, Shape};
+use pg_client::revision::Ticket;
 use pg_model::details::Details;
 use pg_model::detection::Edge;
 use pg_model::grid::Entry;
@@ -20,7 +21,7 @@ use super::roles::{
     ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_THUMB_URLS, ROLE_THUMBHASH_URLS, row_change_roles,
 };
 use crate::bridges::gallery_state::fresh_entry;
-use crate::rows::qt_int;
+use crate::rows::{qt_int, qt_int_exact};
 
 impl qobject::GalleryModel {
     pub(crate) fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
@@ -39,7 +40,7 @@ impl qobject::GalleryModel {
     /// role. The items' ints are Qt's, which the item getters take.
     fn row_field(&self, at: usize, role: i32) -> Option<QVariant> {
         let row = self.grid.rows().get(at)?;
-        let (Ok(first), Ok(end)) = (i32::try_from(row.first), i32::try_from(row.first + row.count)) else {
+        let (Some(first), Some(end)) = (qt_int_exact(row.first), qt_int_exact(row.first + row.count)) else {
             return None;
         };
         let items = first..end;
@@ -109,13 +110,17 @@ impl qobject::GalleryModel {
         let label = if shown.is_empty() { String::new() } else { format!("{shown}: ") };
         crate::app::session().grid(folder, recursive, query, sort, move |entries| {
             let read = crate::app::observe_result(pg_model::notice::Op::Listing, entries, |e| {
-                pg_model::notice::Notice::ListingFailed { error: crate::app::error_text(&format!("{label}{e:#}")) }
+                pg_model::notice::Notice::ListingFailed {
+                    error: pg_model::notice::tidy(
+                        &format!("{label}{}", pg_model::error::chain(e)),
+                        pg_model::notice::ERROR_CAP,
+                    ),
+                }
             });
-            // Fails only when the model is gone (the window closing): nothing left to show it in.
-            let _ = match read {
-                Ok(entries) => model.queue(move |model| model.apply(generation, entries)),
-                Err(_) => model.queue(move |model| model.apply_failed(generation)),
-            };
+            match read {
+                Ok(entries) => crate::pump::deliver(&model, move |model| model.apply(generation, entries)),
+                Err(_) => crate::pump::deliver(&model, move |model| model.apply_failed(generation)),
+            }
         });
     }
 
@@ -188,12 +193,13 @@ impl qobject::GalleryModel {
     }
 
     /// Lays the list out at `width`, and returns the item to keep in view across it: the current item, else `top_item`
-    /// (the one at the top of the view, read before the change), or -1 for none.
-    pub(crate) fn relayout(mut self: Pin<&mut Self>, width: f64, row_height: f64, spacing: f64, top_item: i32) -> i32 {
+    /// (the one at the top of the view, read before the change), or -1 for none. The cells are spaced by
+    /// [`pg_client::layout::GAP`].
+    pub(crate) fn relayout(mut self: Pin<&mut Self>, width: f64, row_height: f64, top_item: i32) -> i32 {
         let anchor = if self.current >= 0 { self.current } else { top_item };
         let plan = {
             let mut this = self.as_mut().rust_mut();
-            this.grid.set_size(width, row_height, spacing);
+            this.grid.set_size(width, row_height, pg_client::layout::GAP);
             this.grid.plan(Changed::Nothing)
         };
         self.show(plan);
@@ -299,10 +305,10 @@ impl qobject::GalleryModel {
 
     /// A file's details came in (`GalleryRust::read_details`): kept, and the values that show them are read again. A
     /// read asked for before the details were emptied is dropped.
-    pub(super) fn details_read(mut self: Pin<&mut Self>, generation: u64, file: FileId, details: Option<Details>) {
+    pub(super) fn details_read(mut self: Pin<&mut Self>, ticket: Ticket, file: FileId, details: Option<Details>) {
         {
             let mut this = self.as_mut().rust_mut();
-            if generation != this.details_generation {
+            if !this.details_revisions.get().is_latest(ticket) {
                 return;
             }
             if this.details_pending.get() == Some(file) {
@@ -364,8 +370,8 @@ impl qobject::GalleryModel {
         let player = self.player_turns(item);
         self.as_mut().set_viewed_player_turns(player.turns);
         self.as_mut().set_viewed_player_mirrored(player.mirrored);
-        let file_id = self.file_id(item);
-        self.as_mut().set_viewed_file_id(file_id);
+        let file = crate::rows::file_real(self.file_at(item));
+        self.as_mut().set_viewed_file_id(file);
         let info = self.info(item);
         self.as_mut().set_viewed_info(info);
         let border_box = self.border_box(item);

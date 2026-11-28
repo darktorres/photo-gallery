@@ -67,14 +67,16 @@ python tools/profiling/callgraph/build.py      # target/pin/callgraph.dll, a few
 just deploy release pdb                          # once: Qt's PDBs beside its DLLs (Qt's "Debug Information Files")
 $env:PG_CATALOG_DIR = 'D:\…\scratch\catalog'; $env:PG_PREFS = 'D:\…\scratch\gallery.json'
 python tools/profiling/callgraph/profile.py --out D:\…\profiles\ready   # to pg_stage_ready; --stop/--start take any stage
-python tools/profiling/cgtab.py table D:\…\profiles\ready.<pid>-<thread> --sort incl
+python tools/profiling/cgtab.py table D:\…\profiles\ready.<pid>-<thread> --sort incl   # the named profile (not the .raw)
 ```
 
 - **Stages:** see [Startup](#startup). `-stop STAGE` stops every thread when one enters it, writes the profile and ends
   the process, so nothing after it is counted. SDE's `-control stop:…` didn't do that: threads started later kept
   counting. `-start STAGE` zeroes the counts.
 - **Threads** are named from `SetThreadDescription` (Rust's and Qt's thread names) in `PREFIX.<pid>.threads`, with
-  each thread's total and every image loaded.
+  each thread's total and every image loaded. Pin writes each thread's measurement as `PREFIX.<pid>-<thread>.raw`, and
+  `symbolize.py` writes the named profile beside it as `PREFIX.<pid>-<thread>` (the same name without `.raw`). The raw
+  files are never changed, so `symbolize.py` can run again with other `--path` folders; `profile.py` names the newest run.
 - **Symbols:** Pin reads a PDB only from beside its DLL or from where it was built; it ignores `_NT_SYMBOL_PATH` and
   DIA's registry path. Where it has one (our exe, Qt with `just deploy release pdb`) a function is Pin's routine.
   Elsewhere Pin's routines are the exports, each spanning to the next (SDE's wrong names), so the tool names a
@@ -460,7 +462,7 @@ The ThumbHash row includes its own resize, which is also in the resize row.
 
 **The decode is at full scale.** `DECODE_MARGIN = 4` (now `crates/render/src/display.rs:24`) asks for ≥ 1024 px high,
 and the image is 1017 high, so no DCT scaling is applied. That costs 28.5 M here against `analyze`'s 21.2 M. The margin
-is a quality decision (`THUMBNAILS.md`, "Thumbnails"): Lanczos3 from at least 4× the target is the thumbnail path, and
+is a quality decision (`THUMBNAILS.md`, "Thumbnails"): Lanczos3 from at least 4× the target per side is the thumbnail path, and
 this measures its price for images just under 4× the thumbnail height.
 
 **The PDQ box filter's cost.** `pdq::box_1d` is 21% of `analyze`, and the cache misses are concentrated there. It has
@@ -519,14 +521,20 @@ makes (`gallery --catalog-dir <copy> pair --again`, then `present_pdq_pairs` dum
 5,277 pairs, which every change to the pass must reproduce exactly.
 
 **The machine is shared.** The CPU load before runs varied from 24% to 82%. So every figure is a median of interleaved
-runs, and `sweep.ps1` flags and leaves out the runs that start above 30%.
+runs, and `probe.py sweep` flags and leaves out the runs that start above 30%.
 
-| Script (`tools/profiling/pairing/`)                                                       | Measures                                                                                  |
-|-------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
-| `sweep.ps1 -Catalog <src> -Workers 1,2,4,6,12 -Reps 4 [-Owed N] [-Slice N] [-CacheKib N]` | `pairs_probe`'s wall clock and its parts (`PairStats::timings`) per worker count; medians |
-| `peak_mem.ps1 -Catalog <src> -Owed 0,1,30000,187804 [-Slice N] [-CacheKib N]`             | peak working set and peak commit (MiB, as the script prints them), sampled every 15 ms    |
-| `set_owed.py <catalog> <N>`                                                               | makes N pictures owe their pairs, spread over the ids (either layout)                     |
-| `dhat_top.py <dhat-heap.json>`                                                            | the heap sites live at the peak (`target/dhat/gallery.exe --catalog-dir <copy> pair`)     |
+The probe prints one JSON object (`pairs_probe`'s report: every setting, the counts, the wall clock, the cycles and each
+timing), and `probe.py` decodes it into a typed record, so a key the probe stops printing is an error, not a zero.
+
+| Command (`python tools/profiling/pairing/probe.py ...`)                                      | Measures                                                                                  |
+|----------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
+| `sweep --catalog <src> --workers 1,2,4,6,12 --reps 4 [--owed N] [--slice N] [--cache-kib N]` | `pairs_probe`'s wall clock and its parts (`PairStats::timings`) per worker count; medians |
+| `peak-mem --catalog <src> --owed 0,1,30000,187804 [--slice N] [--cache-kib N]`               | peak working set and peak commit (MiB, as the script prints them), sampled every 15 ms    |
+| `few-sweep --catalog <src> --owed 1000,2000 [--workers 1,12]`                                | the few-owed path against the sorted path, by owed count: median join and cycles          |
+| `oracle --catalog <src> --oracle <pairs.txt>`                                                | every path of the pass against the reference pairs, line by line                          |
+| `keep --a <probe A> --b <probe B> --catalog <src> --out <csv>`                               | paired runs of two builds, then `keep.py` judges the CSV (the keep rule)                  |
+| `set_owed.py <catalog> <N>`                                                                  | makes N pictures owe their pairs, spread over the ids (either layout)                     |
+| `dhat_top.py <dhat-heap.json>`                                                               | the heap sites live at the peak (`target/dhat/gallery.exe --catalog-dir <copy> pair`)     |
 
 **Callgrind, one join at a time** (pg-dev container, `pairs_probe` built there, `PG_PROBE_WORKERS=1`):
 `valgrind --tool=callgrind --zero-before=<join entry point> --dump-after=<join entry point> pairs_probe <copy>`.
@@ -653,7 +661,7 @@ The plan's targets: at 12 workers 5x or better, met (5.2x). On one worker 3.5x, 
 timed with turbo, the results without: "Both rounds against the pass before them" times both alike): what is left there is
 the scan itself, 3.9 s on one thread. A pass for a few files, 0.35 s, met (below).
 
-**Correctness on the real data** (`oracle_d.ps1` in the scratch folder, now `tools/profiling/pairing/oracle.ps1`;
+**Correctness on the real data** (`oracle_d.ps1` in the scratch folder, now `probe.py oracle`;
 every case gives the oracle's 5,277 pairs
 exactly, nothing left owed): all owed in one slice at 12 workers and at 1; all owed in four slices of 50,000, with the
 write overlap; and 300, 3,000 and 30,000 owed, with those pictures' pairs deleted first (14, 143 and 1,553 of them), on
@@ -1170,7 +1178,7 @@ one-worker 300 owed, whose code is unchanged, kept at its third run after two wi
 
 The one-worker workloads are level, as their code is.
 
-**The few-owed threshold: a line through the crossovers.** `few_sweep.ps1` times the join with each path forced at
+**The few-owed threshold: a line through the crossovers.** `few_sweep.ps1` (now `probe.py few-sweep`) times the join with each path forced at
 owed counts around the crossover, alternately, 6 runs each (medians; the background CPU 9 - 36%, one point at 48%):
 
 | Threads                                   |   1 |   2 |   4 |   6 |     8 |    12 |
@@ -1339,10 +1347,12 @@ Sort times at 12 workers are the team's thread time. The oracle's pairs are iden
 
 `PG_PERF_LOG` turns on the perf log (`crates/perf`, `pg-perf`). Unset, nothing is recorded and a span costs one flag test.
 
-- `PG_PERF_LOG=<file>`: the command line appends each run's records to the file and prints the run's table when the command ends. The app (`gallery`'s window) appends its background job's rounds to the same kind of file as they end. The file is rotated at 16 MiB, keeping two older files beside it (`pg_log::LogFile`).
+- `PG_PERF_LOG=<file>`: `pg-driver` appends each run's records to the file and prints the run's table when the command ends. The app (`gallery`'s window) appends its background job's rounds to the same kind of file as they end. The file is rotated at 16 MiB, keeping two older files beside it (`pg_log::LogFile`).
 - `pg-driver perf <file>`: prints the table for every run in a file (the app's too). Lines that aren't records are skipped.
 
-Each record is one JSON line: `session` (the epoch milliseconds the log was opened at, and `pid`), `t_ms` (the time the span opened, in milliseconds from the origin the session record's `t_origin` names: the process's creation on Windows, the first clock read elsewhere), `name` (`cmd.import`, `round`, `pass.scan`, `phase.scan`, `pipeline`, `scan.walk`, `pending.import`, `pair.tier1`, `mark_missing.write`, ...), `parent`, `dur_ms` (wall), `self_ms` (wall less the time of the spans inside it on the same thread), `items`, `bytes`, `failed`, `paused_ms` where it applies, and `fields`. A tally in `fields` (`scan.write_batch`, `catalog.tx.wait`, `catalog.tx.hold`, `catalog.tx.commit`) is thread time: the sum over the threads that ran the step, so it can exceed the wall time of the step it is on.
+Each record is one JSON line: `session` (the epoch milliseconds the log was opened at, and `pid`), `t_ms` (the time the span opened, in milliseconds from the origin the session record's `t_origin` names: the process's creation on Windows, the first clock read elsewhere), `name` (`cmd.import`, `round`, `pass.scan`, `phase.scan`, `pipeline`, `scan.walk`, `pending.import`, `pass.pair_after_scan`, `pair_after_scan.tier1`, `mark_missing.write`, ...), `parent`, `dur_ms` (wall), `self_ms` (wall less the time of the spans inside it on the same thread), `items`, `bytes`, `failed`, `paused_ms` where it applies, and `fields`. A tally in `fields` (`scan.write_batch`, `catalog.tx.wait`, `catalog.tx.hold`, `catalog.tx.commit`) is thread time: the sum over the threads that ran the step, so it can exceed the wall time of the step it is on. Names follow one rule: a pass's own span is `pass.<name>`, and a step
+inside it is `<name>.<step>`, with the same `<name>` (`pass.pair_after_scan` and `pair_after_scan.tier1`;
+`pass.pairing` and `pairing.probe`). `pg_perf::span` states the rule.
 
 The table has, per session: the steps by name (count, total and self seconds, share of the top-level time, items and items per second, bytes per second), the scan's post-walk time (its phase less its walk loop), and a verdict for each pipeline:
 

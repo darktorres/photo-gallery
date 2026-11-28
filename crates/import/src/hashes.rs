@@ -7,11 +7,15 @@ use crate::{Error, Result, in_batch_tx, video_disk_path};
 use pg_analysis::analyze::Analyzer;
 use pg_catalog::{Catalog, OwedHashes, WorkItem};
 use pg_jobs::control::Control;
-use pg_jobs::failure::{Class, Failed};
+use pg_jobs::failure::Failed;
 use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
 use pg_model::media::Kind;
 use pg_model::num::count_u64;
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
+
+/// One file the pass has decoded: the hashes it owes (with whether its decode took the full-size fallback), or the
+/// failure that stops it.
+type Decoded<'a> = Done<'a, WorkItem, Option<(OwedHashes, bool)>, Error>;
 
 /// What the hashes pass did over its files: the counts its report states.
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +29,8 @@ pub struct Stats {
     pub unreadable: usize,
     /// The files whose hashes went into the catalog.
     pub stored: usize,
+    /// The files the full-size fallback decoded, as libjpeg-turbo refused their JPEG (the span's `jpeg_fallbacks`).
+    pub jpeg_fallbacks: usize,
     /// Every file owed was looked at (the pass wasn't stopped).
     pub complete: bool,
 }
@@ -44,13 +50,13 @@ pub fn hash(
     let work = catalog.pending_hashes(volumes)?;
     drop(pending);
     let items = &work.items;
-    let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, complete: true };
+    let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: true };
     if items.is_empty() {
         return Ok(stats);
     }
     let sep = catalog.rules().sep_byte();
     // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(Phase::Hashes, count_u64(items.len()));
+    let _phase = ctl.begin(PassPhase::Hashes, count_u64(items.len()));
     let (state, result) = pipeline::batched(
         pipeline::Pass { items, opts, ctl },
         |item, wide| {
@@ -64,19 +70,26 @@ pub fn hash(
         },
         || Analyzer::new().map_err(Error::Analysis),
         |analyzer, item, bytes| {
-            // A hash the analysis refuses is the file's failure (`Data`), as the import's (section 10, D4).
-            let refused = |e| ItemError::File(Failed::new(Class::Data, Error::Analysis(e)));
+            // A hash the analysis refuses is the file's failure, classed as the import classes it (`Failed::from`):
+            // `Data` when it doesn't decode, `Read` when it couldn't be read (section 10, D4).
+            let refused = |e| ItemError::File(Failed::from(Error::Analysis(e)));
             if item.kind == Kind::Video {
                 // The hash opens the file by its disk path, as the import does. It is read in chunks, the stop looked for
                 // between them (section 7): a stop is "not hashed yet", not a failure.
                 let disk = video_disk_path(&work, item.path, sep);
                 let stopped = || ctl.stop_requested();
-                analyzer.video_file_hash(&disk, &stopped).map(|h| h.map(OwedHashes::Video)).map_err(refused)
+                analyzer
+                    .video_file_hash(&disk, &stopped)
+                    .map(|h| h.map(|hash| (OwedHashes::Video(hash), false)))
+                    .map_err(refused)
             } else {
-                analyzer.hash_image(bytes, item.turns).map(|h| Some(OwedHashes::Image(h))).map_err(refused)
+                analyzer
+                    .hash_image(bytes, item.turns)
+                    .map(|h| Some((OwedHashes::Image(h.hashes), h.jpeg_fallback)))
+                    .map_err(refused)
             }
         },
-        Batch { size: pg_catalog::WRITE_BATCH, every: None },
+        Batch { size: pg_catalog::PASS_BATCH, every: None },
         (catalog, stats),
         |(catalog, stats), batch| flush(catalog, batch, stats, ctl).map(|()| still_wanted()),
     );
@@ -85,21 +98,18 @@ pub fn hash(
     stats.complete = stats.files == items.len();
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
+    pass.field("jpeg_fallbacks", count_u64(stats.jpeg_fallbacks));
     pg_catalog::attach_tx(&mut pass, tx_at);
     Ok(stats)
 }
 
-/// Stores a batch: the hashes made, the failures as the import stores them, in one transaction. A file that couldn't be
-/// read stays owed; one that changed since it was listed is left as it is (the writer's guard).
-fn flush(
-    catalog: &mut Catalog,
-    batch: &mut Vec<Done<'_, WorkItem, Option<OwedHashes>, Error>>,
-    stats: &mut Stats,
-    ctl: &Control,
-) -> Result<()> {
+/// Stores a batch: the hashes made (with whether their decode took the full-size fallback), the failures as the import
+/// stores them, in one transaction. A file that couldn't be read stays owed; one that changed since it was listed is left
+/// as it is (the writer's guard).
+fn flush(catalog: &mut Catalog, batch: &mut Vec<Decoded<'_>>, stats: &mut Stats, ctl: &Control) -> Result<()> {
     let mut done = *stats;
     in_batch_tx(catalog, ctl, |tx| {
-        let mut writer = tx.analysis_writer(pg_analysis::analyze::IMPORT_VERSION)?;
+        let mut writer = tx.analysis_writer(pg_model::versions::IMPORT_VERSION)?;
         for (item, result) in batch.drain(..) {
             done.files += 1;
             let result = match result {
@@ -109,7 +119,8 @@ fn flush(
                 Err(ItemError::Pass(e)) => return Err(e),
             };
             match result {
-                Ok(Some(hashes)) => {
+                Ok(Some((hashes, jpeg_fallback))) => {
+                    done.jpeg_fallbacks += usize::from(jpeg_fallback);
                     if writer.store_hashes(item, &hashes)? {
                         done.stored += 1;
                     }

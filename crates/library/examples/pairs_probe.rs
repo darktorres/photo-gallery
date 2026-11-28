@@ -13,10 +13,13 @@
 //! - `PG_PROBE_GUARD` set: every write reads its pictures' analyses (`Settings::guard`), as after a change since the
 //!   load; `guarded` in the line counts the writes that did.
 //!
-//! One line: what was owed, what was paired, the wall clock, where it went (`PairStats::timings`: `store` building the
-//! join's store, `join` the joins after it, `prepare` on one thread; `sort`, `scan`, `starved` and `paused` the join's
-//! threads' time, summed), and the pass's CPU cycles over all its threads (`cycles`, millions; 0 where the platform
-//! does not count them).
+//! One line of JSON on stdout, and nothing else: the owed count, the files paired and the pairs stored, `complete` and
+//! `guarded` (the writes that read their pictures' analyses), the wall clock in `seconds`, the pass's CPU cycles over all
+//! its threads (`cycles`, a count; 0 where the platform does not count them), the settings the pass ran with (`settings`,
+//! the join's few-owed threshold resolved for the workers), and every part of `PairStats::timings` in milliseconds
+//! (`timings_ms`: `store` builds the join's store, `join` is the joins after it, `prepare` runs on one thread, `sort`,
+//! `scan`, `starved` and `paused` are the join's threads' time summed). The pairing scripts decode it
+//! (tools/profiling/pairing/probe.py), where a missing key is an error.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -30,22 +33,20 @@ use pg_jobs::pipeline::Options;
 use pg_model::rules::PathRules;
 use pg_platform::priority::Priority;
 
-/// The environment variable `name` parsed, when it is set and parses.
-fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
-}
-
 fn main() -> Result<()> {
     let folder = PathBuf::from(std::env::args().nth(1).ok_or("usage: pairs_probe <folder with catalog.sqlite>")?);
-    let workers: std::num::NonZeroUsize = env(pg_testkit::inputs::PROBE_WORKERS).unwrap_or(std::num::NonZeroUsize::MIN);
+    // Each numeric input is unset (the default), a number, or an error naming it (`pg_testkit::inputs::number`).
+    let workers: std::num::NonZeroUsize =
+        pg_testkit::inputs::number(pg_testkit::inputs::PROBE_WORKERS)?.unwrap_or(std::num::NonZeroUsize::MIN);
     let keep = std::env::var_os(pg_testkit::inputs::PROBE_KEEP_OWED).is_some();
     let mut settings = pg_import::pairs::Settings::default();
-    settings.slice = env(pg_testkit::inputs::PROBE_SLICE).unwrap_or(settings.slice);
-    settings.cache_kib = env(pg_testkit::inputs::PROBE_CACHE_KIB).unwrap_or(settings.cache_kib);
-    settings.write = env(pg_testkit::inputs::PROBE_WRITE).unwrap_or(settings.write);
-    settings.load_parts = env(pg_testkit::inputs::PROBE_LOAD_PARTS).or(settings.load_parts);
-    settings.join.few_entries = env(pg_testkit::inputs::PROBE_FEW).or(settings.join.few_entries);
-    settings.join.block = env(pg_testkit::inputs::PROBE_BLOCK).or(settings.join.block);
+    settings.slice = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_SLICE)?.unwrap_or(settings.slice);
+    settings.cache_kib = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_CACHE_KIB)?.unwrap_or(settings.cache_kib);
+    settings.write = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_WRITE)?.unwrap_or(settings.write);
+    settings.load_parts = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_LOAD_PARTS)?.or(settings.load_parts);
+    settings.join.few_entries =
+        pg_testkit::inputs::number(pg_testkit::inputs::PROBE_FEW)?.or(settings.join.few_entries);
+    settings.join.block = pg_testkit::inputs::number(pg_testkit::inputs::PROBE_BLOCK)?.or(settings.join.block);
     settings.guard = std::env::var_os(pg_testkit::inputs::PROBE_GUARD).is_some();
     // Each stage's head words, as 16 comma-separated counts.
     if let Ok(list) = std::env::var(pg_testkit::inputs::PROBE_WIDTHS) {
@@ -78,33 +79,40 @@ fn main() -> Result<()> {
         (Some(a), Some(b)) => b.saturating_sub(a),
         _ => 0,
     };
-    let cycles = pg_model::num::millions(pg_model::num::size(cycles));
     let t = stats.timings;
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     // What the join ran with: its tuning resolved for the pass's threads, as the join resolves it.
     let few = settings.join.few_entries_on(workers.get());
-    writeln!(
-        std::io::stdout(),
-        "owed {owed} analyses; paired {} files, {} pairs in {seconds:.3} s (workers {workers}, slice {}, cache {} KiB, \
-         few {}, complete {}, guarded {}) | load {:.0} store {:.0} join {:.0} prepare {:.0} sort {:.0} scan {:.0} \
-         starved {:.0} paused {:.0} write {:.0} commit {:.0} ms | cycles {cycles}",
-        stats.files,
-        stats.pairs,
-        settings.slice,
-        settings.cache_kib,
-        few,
-        stats.complete,
-        stats.guarded,
-        ms(t.load),
-        ms(t.store),
-        ms(t.join),
-        ms(t.joins.prepare),
-        ms(t.joins.sort),
-        ms(t.joins.scan),
-        ms(t.joins.starved),
-        ms(t.joins.paused),
-        ms(t.write),
-        ms(t.commit),
-    )?;
+    let report = serde_json::json!({
+        "owed": owed,
+        "files": stats.files,
+        "pairs": stats.pairs,
+        "complete": stats.complete,
+        "guarded": stats.guarded,
+        "seconds": seconds,
+        "cycles": cycles,
+        "settings": {
+            "workers": workers.get(),
+            "slice": settings.slice,
+            "cache_kib": settings.cache_kib,
+            "write": settings.write,
+            "load_parts": settings.load_parts,
+            "few": few,
+            "guard": settings.guard,
+        },
+        "timings_ms": {
+            "load": ms(t.load),
+            "store": ms(t.store),
+            "join": ms(t.join),
+            "prepare": ms(t.joins.prepare),
+            "sort": ms(t.joins.sort),
+            "scan": ms(t.joins.scan),
+            "starved": ms(t.joins.starved),
+            "paused": ms(t.joins.paused),
+            "write": ms(t.write),
+            "commit": ms(t.commit),
+        },
+    });
+    writeln!(std::io::stdout(), "{report}")?;
     Ok(())
 }

@@ -13,6 +13,11 @@ anyhow = "1"
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "software-scaling"] }
 # Without rayon, so every decoder runs on one thread.
 jpeg-decoder = { version = "0.3", default-features = false }
+# The app's analysis rule (DECODE_MIN_LONG, DECODE_MIN_SHORT and jpeg_scale_denom), by path: it is the same code the
+# codec decodes by, not a copy. It inherits its fields from the root workspace (linux.py copies that manifest and the
+# crate, and crates/testrng for its dev-dependencies, into the clone). Its workspace is the app's; this crate's own
+# [workspace] above is only for the decoders' dependencies.
+pg-model = { path = "../../crates/model" }
 turbojpeg = { version = "1", features = ["cmake"] }
 # The app's zune fork at the app's rev (the root Cargo.toml's [patch.crates-io] pins), the decoder the app uses.
 zune-core = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }

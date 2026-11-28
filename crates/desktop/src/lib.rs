@@ -49,6 +49,13 @@ mod words;
 mod worker;
 mod yandex;
 
+/// The mascots the window has: the files `01.png` to `NN.png` in resources/mascots, counted by build.rs (`PG_MASCOT_COUNT`).
+/// The `--mascot` range, its error text and the `Mascots` object QML reads all take this one number.
+pub(crate) const MASCOT_COUNT: u32 = match u32::from_str_radix(env!("PG_MASCOT_COUNT"), 10) {
+    Ok(count) => count,
+    Err(_) => panic!("build.rs sets PG_MASCOT_COUNT to the number of mascots"),
+};
+
 use std::ffi::OsString;
 use std::io::Write;
 

@@ -10,7 +10,8 @@ import argparse
 import random
 from pathlib import Path
 
-from common import DATA_ROOT, GROUPS_DIR, IMAGE_EXTS, NEGATIVES_DIR, pg_path
+from atomic import atomic_text
+from common import DATA_ROOT, GROUPS_DIR, IMAGE_EXTS, NEGATIVES_DIR, TEST_PREFIX, TEST_SET, pg_path
 
 # The seed of the random "others" in the subset. Dataset seed; changing it moves the sampled inputs.
 SUBSET_SEED = 1
@@ -23,15 +24,19 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=SUBSET_SEED)
     args = parser.parse_args()
 
+    # The test set only (TEST_SET under DATA_ROOT), with the rows in image_list's form: DATA_ROOT-relative, TEST_PREFIX first.
+    root = DATA_ROOT / TEST_SET
+    if not root.is_dir():
+        raise SystemExit(f"{root} not found: set PG_DATA_ROOT to the datasets folder that holds {TEST_SET}/")
     files = sorted(
-        p.relative_to(DATA_ROOT).as_posix() for p in DATA_ROOT.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+        TEST_PREFIX + p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS
     )
-    labeled = [f for f in files if f.startswith((f"{GROUPS_DIR}/", f"{NEGATIVES_DIR}/"))]
+    labeled = [f for f in files if f.startswith((f"{TEST_PREFIX}{GROUPS_DIR}/", f"{TEST_PREFIX}{NEGATIVES_DIR}/"))]
     rest = sorted(set(files) - set(labeled))
     others = random.Random(args.seed).sample(rest, min(args.others, len(rest)))
 
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "files.txt").write_text("\n".join(sorted(labeled + others)), encoding="utf-8")
+    atomic_text(args.out / "files.txt", "\n".join(sorted(labeled + others)))
     print(f"{args.out / 'files.txt'}: {len(labeled)} labeled + {len(others)} others (of {len(files)} images)")
 
 

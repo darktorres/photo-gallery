@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Turns callgraph.dll's raw profiles into ones with names and source lines, in place, from PDBs.
+"""Turns callgraph.dll's raw profiles into ones with names and source lines, from PDBs.
+
+A raw profile is PREFIX.<pid>-<thread>.raw, as callgraph.dll writes it. Its named profile is written beside it, as
+PREFIX.<pid>-<thread> (the same name without .raw), and the raw file is never changed: the measurement stays as it was
+measured, and a run can be repeated with other --path folders. The named file is replaced whole (atomic_path).
 
 callgraph.dll writes instruction addresses as positions ("positions: instr"), with the address range of every image
 in the file's header, and names a function by address ("ntdll.dll+0x1a2b0") where Pin had no PDB for its image:
@@ -15,7 +19,7 @@ PhotoGallery/symbols folder under LOCALAPPDATA).
 - Rust's mangled names (the v0 scheme: "_RNvNtCs..._10pg_catalog6browse7details", as the PDB has some of them) are
   demangled with LLVM's llvm-cxxfilt ("pg_catalog::browse::details"), without LTO's ".llvm.NNNN" suffix.
 
-    symbolize.py [--path DIR]... [--cache DIR] FILE...
+    symbolize.py [--path DIR]... [--cache DIR] RAW_FILE.raw...
 
 Needs the Windows SDK's x64 debugging tools (dbghelp.dll with symsrv.dll beside it, for the symbol server), and LLVM
 for the Rust names. The debugging tools are found through the SDK's KitsRoot10 registry value; LLVM is PG_LLVM_DIR
@@ -34,6 +38,11 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import ClassVar
 
+# tools/, for pgtools: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from pgtools import atomic_path, default_llvm_dir, fail, load_env_file, windows_folder
+
 MANGLED = re.compile(r"^(c?fn=\(\d+\) )(_R[0-9A-Za-z_$.]+)$")
 LTO_SUFFIX = re.compile(r"\.llvm\.\d+$")
 SERVER = "https://msdl.microsoft.com/download/symbols"
@@ -47,17 +56,6 @@ SYMOPT_FAIL_CRITICAL_ERRORS = 0x200
 SYMOPT_NO_PROMPTS = 0x80000
 
 
-def _load_dotenv() -> None:
-    """Load the repo's .env, as the other tools do (`pgtools.load_env_file`: quotes stripped, variables already set win)."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # tools/, for pgtools
-    from pgtools import load_env_file
-
-    load_env_file()
-
-
-_load_dotenv()
-
-
 def debuggers_dir() -> Path:
     """The Windows SDK's x64 debugging tools: KitsRoot10 from the registry, then Debuggers\\x64."""
     import winreg  # Windows only: imported here so that this module imports elsewhere
@@ -66,14 +64,12 @@ def debuggers_dir() -> Path:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows Kits\Installed Roots") as key:
             kits_root, _ = winreg.QueryValueEx(key, "KitsRoot10")
     except OSError as e:
-        sys.exit(f"no Windows SDK in the registry (Installed Roots, KitsRoot10: {e}); install the SDK's Debugging Tools")
+        fail(f"no Windows SDK in the registry (Installed Roots, KitsRoot10: {e}); install the SDK's Debugging Tools")
     return Path(kits_root) / "Debuggers" / "x64"
 
 
 def llvm_dir() -> Path:
     """PG_LLVM_DIR, else %ProgramFiles%\\LLVM (pgtools.default_llvm_dir, the default build.py uses too)."""
-    from pgtools import default_llvm_dir  # tools/ is on the path: _load_dotenv put it there at import
-
     return Path(os.environ["PG_LLVM_DIR"]) if os.environ.get("PG_LLVM_DIR") else default_llvm_dir()
 
 
@@ -82,10 +78,7 @@ def symbol_cache() -> str:
     cache = os.environ.get("PG_SYMBOL_CACHE")
     if cache:
         return cache
-    local = os.environ.get("LOCALAPPDATA")
-    if not local:
-        sys.exit("symbolize.py: LOCALAPPDATA is not set: set PG_SYMBOL_CACHE to the symbol folder")
-    return str(Path(local) / "PhotoGallery" / "symbols")
+    return str(windows_folder("LOCALAPPDATA") / "PhotoGallery" / "symbols")
 
 
 class SymbolInfo(ctypes.Structure):
@@ -144,7 +137,7 @@ class Symbols:
         self.handle = wintypes.HANDLE(0x5EB0)
         d.SymSetOptions(SYMOPT_UNDNAME | SYMOPT_LOAD_LINES | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS)
         if not d.SymInitializeW(self.handle, search_path, False):
-            sys.exit(f"SymInitialize failed: {ctypes.GetLastError()}")
+            fail(f"SymInitialize failed: {ctypes.GetLastError()}")
         self.images = []  # (low, high, path), sorted by low
         self.lows = []
         self.loaded = {}  # (path, base) -> loaded: a DLL loaded again at another base is a new load
@@ -244,12 +237,20 @@ def address(token):
     return int(token, 16) if token.startswith("0x") else int(token)
 
 
+def named_path(raw):
+    """The named profile of a raw one: its name without .raw (PREFIX.<pid>-<thread>.raw gives PREFIX.<pid>-<thread>)."""
+    return raw.with_name(raw.name.removesuffix(".raw"))
+
+
 def symbolize(path, symbols, demangler):
-    """Rewrites PATH. Returns (functions named, functions left by address, positions without a line)."""
+    """Writes the named profile of the raw PATH (named_path), and leaves PATH as it is. Returns (functions named, functions
+    left by address, positions without a line), or None when PATH is not a raw callgraph.dll profile (a .raw file)."""
+    if not Path(path).name.endswith(".raw"):
+        return None  # a named profile is written from its raw one, never over it
     with Path(path).open(encoding="utf-8", errors="replace") as f:
         lines = f.read().split("\n")
     if "positions: instr" not in lines:
-        return None  # already done, or not callgraph.dll's
+        return None  # not callgraph.dll's
     for line in lines:
         m = IMAGE.match(line)
         if m:
@@ -337,14 +338,15 @@ def symbolize(path, symbols, demangler):
         m = MANGLED.match(line)
         if m:
             out[i] = m.group(1) + plain[m.group(2)]
-    with Path(path).open("w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(out))
+    with atomic_path(named_path(Path(path))) as temporary:
+        temporary.write_text("\n".join(out), encoding="utf-8", newline="\n")
     return named, left, unknown
 
 
 def main():
     if os.name != "nt":
-        sys.exit("symbolize.py: Windows only (dbghelp and the Windows SDK's symbol server)")
+        fail("Windows only (dbghelp and the Windows SDK's symbol server)")
+    load_env_file()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+")
     ap.add_argument("--path", action="append", default=[], help="another directory of PDBs (repeatable)")
@@ -358,9 +360,10 @@ def main():
         for p in args.files:
             r = symbolize(p, symbols, demangler)
             if r is None:
-                print(f"{p}: skipped (not a raw callgraph.dll profile)")
+                print(f"{p}: skipped (not a raw callgraph.dll profile: a .raw file with positions: instr)")
             else:
-                print(f"{p}: {r[0]} functions named, {r[1]} left by address, {r[2]} positions without a line")
+                named = named_path(Path(p))
+                print(f"{p} -> {named.name}: {r[0]} functions named, {r[1]} left by address, {r[2]} positions without a line")
     finally:
         symbols.close()
 

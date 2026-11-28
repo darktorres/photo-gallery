@@ -140,7 +140,7 @@ Item {
                 property bool drawn: false
                 Rectangle {
                     anchors.fill: parent
-                    color: "white"
+                    color: Theme.animatedBacking
                     visible: anim.drawn
                 }
                 TurnedVideoOutput {
@@ -212,7 +212,7 @@ Item {
             width: parent.width * 0.5
             height: Math.max(2, parent.width * 0.12)
             radius: height / 2
-            color: "white"
+            color: Theme.errorMark
             rotation: 45
         }
         Rectangle {
@@ -220,7 +220,7 @@ Item {
             width: parent.width * 0.5
             height: Math.max(2, parent.width * 0.12)
             radius: height / 2
-            color: "white"
+            color: Theme.errorMark
             rotation: -45
         }
     }
@@ -278,7 +278,7 @@ Item {
         text: cell.rating > 0 ? Ratings.symbol(cell.rating) : ""
         font.family: Theme.emojiFamily
         style: Text.Outline
-        styleColor: "black"
+        styleColor: Theme.textOutline
         font.pixelSize: 16
     }
     // Animated images (and, later, videos) say so.
@@ -291,7 +291,7 @@ Item {
         text: cell.badge
         font.pixelSize: 11
         font.bold: true
-        color: "white"
+        color: Theme.badgeText
         padding: 2
         leftPadding: 4
         rightPadding: 4

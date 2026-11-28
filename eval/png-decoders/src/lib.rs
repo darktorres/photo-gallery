@@ -1,5 +1,5 @@
-//! PNG decoders behind one interface, each decoding to packed 8-bit samples on one thread, for the speed and output
-//! comparison.
+//! PNG decoders behind one interface, each decoding to packed samples on one thread, for the speed and output
+//! comparison. The samples are 8 bits or 16 bits each (16-bit kept, big-endian, as the fork gives them).
 //!
 //! - The app's `png`, the fork `pg-codec` decodes with (`Codecs::png`): its scratch kept per decoder, text and ICC
 //!   chunks skipped, EXPAND, the app's 512 MiB limit.
@@ -43,12 +43,19 @@ pub struct Decoders {
     fork: png::Scratch,
 }
 
-/// Width, height and channels of a decoded image; the samples are in the output buffer.
+/// Width, height, channels and bytes per sample (1 for 8-bit, 2 for 16-bit, as the decoder's output depth) of a decoded
+/// image; the samples are in the output buffer, packed row by row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dims {
     pub width: usize,
     pub height: usize,
     pub channels: usize,
+    pub bytes_per_sample: usize,
+}
+
+/// The bytes a sample takes at a decoder's output depth.
+fn sample_bytes(sixteen: bool) -> usize {
+    if sixteen { 2 } else { 1 }
 }
 
 impl Decoders {
@@ -56,7 +63,7 @@ impl Decoders {
         Self::default()
     }
 
-    /// Decode `bytes` into `out` (resized to the image), as 8-bit samples.
+    /// Decode `bytes` into `out` (resized to the image), as packed samples at the image's output depth.
     pub fn decode(&mut self, dec: Dec, bytes: &[u8], out: &mut Vec<u8>) -> Result<Dims> {
         match dec {
             Dec::Fork => self.fork(bytes, out),
@@ -92,11 +99,17 @@ impl Decoders {
 }
 
 fn fork_frame(reader: &mut png::Reader<Cursor<&[u8]>>, out: &mut Vec<u8>) -> Result<Dims> {
-    let (color, _depth) = reader.output_color_type();
+    let (color, depth) = reader.output_color_type();
     let (w, h) = reader.info().size();
     out.resize(output_size(reader.output_buffer_size())?, 0);
     reader.next_frame(out).map_err(|e| anyhow!("{e}"))?;
-    Ok(Dims { width: w as usize, height: h as usize, channels: color.samples() })
+    let sixteen = depth == png::BitDepth::Sixteen;
+    Ok(Dims {
+        width: w as usize,
+        height: h as usize,
+        channels: color.samples(),
+        bytes_per_sample: sample_bytes(sixteen),
+    })
 }
 
 fn output_size(size: Option<usize>) -> Result<usize> {
@@ -111,11 +124,17 @@ fn upstream(bytes: &[u8], out: &mut Vec<u8>) -> Result<Dims> {
     decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(png_upstream::Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(|e| anyhow!("{e}"))?;
-    let (color, _depth) = reader.output_color_type();
+    let (color, depth) = reader.output_color_type();
     let (w, h) = reader.info().size();
     out.resize(output_size(reader.output_buffer_size())?, 0);
     reader.next_frame(out).map_err(|e| anyhow!("{e}"))?;
-    Ok(Dims { width: w as usize, height: h as usize, channels: color.samples() })
+    let sixteen = depth == png_upstream::BitDepth::Sixteen;
+    Ok(Dims {
+        width: w as usize,
+        height: h as usize,
+        channels: color.samples(),
+        bytes_per_sample: sample_bytes(sixteen),
+    })
 }
 
 /// zune-png hands back its own buffer, so each decode allocates it; the output buffer takes that buffer.
@@ -126,6 +145,7 @@ fn zune(bytes: &[u8], out: &mut Vec<u8>) -> Result<Dims> {
     decoder.decode_headers().map_err(|e| anyhow!("{e:?}"))?;
     let (w, h) = decoder.dimensions().ok_or_else(|| anyhow!("no dimensions"))?;
     let channels = decoder.colorspace().ok_or_else(|| anyhow!("no colourspace"))?.num_components();
+    let sixteen = matches!(decoder.depth(), Some(zune_core::bit_depth::BitDepth::Sixteen));
     *out = decoder.decode_raw().map_err(|e| anyhow!("{e:?}"))?;
-    Ok(Dims { width: w, height: h, channels })
+    Ok(Dims { width: w, height: h, channels, bytes_per_sample: sample_bytes(sixteen) })
 }

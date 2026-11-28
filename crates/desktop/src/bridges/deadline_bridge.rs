@@ -7,7 +7,7 @@ pub mod ffi {
         include!("pg-desktop/cpp/deadline.h");
         type QObject = cxx_qt::QObject;
         #[namespace = "pg"]
-        unsafe fn deadline_arm(owner: *mut QObject, ms: i64);
+        unsafe fn deadline_arm(owner: *mut QObject, ms: i32);
         #[namespace = "pg"]
         unsafe fn deadline_disarm(owner: *mut QObject);
         #[namespace = "pg"]

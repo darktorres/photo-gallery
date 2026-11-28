@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pg_catalog::VolumeSet;
 use pg_jobs::NoticeSink;
@@ -130,12 +129,12 @@ pub struct Generation {
     pub imports: u64,
 }
 
-/// The volumes a removal has parked (section 1, D5 and D6). A lane whose volumes include one of them waits at the start of
-/// its round, until the removal releases them. Each removal parks under its folder's display path, and releases that key.
+/// The volumes a removal has parked (section 1, D5 and D6). A lane whose volumes include one of them does not start its
+/// round until the removal releases them: `Control::begin_round` asks `is_blocked`, and the release wakes the lanes.
+/// Each removal parks under its folder's display path, and releases that key.
 #[derive(Default)]
 pub(crate) struct Parks {
     parked: Mutex<BTreeMap<String, Volumes>>,
-    changed: Condvar,
 }
 
 /// Whether a lane on `set` is parked by `parked`: every lane is, when `parked.all` is set, else a lane on one of its volumes.
@@ -147,13 +146,12 @@ impl Parks {
     /// Parks the lanes of `volumes` under `key`. Parking again under the same key replaces the volumes.
     pub(crate) fn park(&self, key: &str, volumes: Volumes) {
         self.parked.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_owned(), volumes);
-        self.changed.notify_all();
     }
 
-    /// Releases `key`'s parks: the lanes waiting for them may start their rounds.
+    /// Releases `key`'s parks. The lanes waiting for them are woken by the caller after this (`Lanes::release_parks`),
+    /// and then may start their rounds.
     pub(crate) fn release(&self, key: &str) {
         self.parked.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
-        self.changed.notify_all();
     }
 
     /// The volumes parked under `key`, if any (the coordinator's own parks, for the lanes it parks itself).
@@ -162,17 +160,9 @@ impl Parks {
         self.parked.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned()
     }
 
-    /// Waits while a lane on `set` is parked, for as long as `quit` is not asked. `false` when `quit` came first.
-    pub(crate) fn wait_clear(&self, set: &VolumeSet, quit: &dyn Fn() -> bool) -> bool {
-        let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
-        while parked.values().any(|volumes| blocks(volumes, set)) {
-            if quit() {
-                return false;
-            }
-            parked =
-                self.changed.wait_timeout(parked, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
-        }
-        true
+    /// Whether a lane on `set` is parked now (by any removal, or by the startup parks).
+    pub(crate) fn is_blocked(&self, set: &VolumeSet) -> bool {
+        self.parked.lock().unwrap_or_else(PoisonError::into_inner).values().any(|volumes| blocks(volumes, set))
     }
 }
 
@@ -397,28 +387,25 @@ mod parks_tests {
     }
 
     /// A parked volume blocks only the lanes that read it (D2): a lane on another volume runs, one on it does not, and a
-    /// lane that reads every volume does not run either. Quit asked (`|| true`) ends a blocked wait with `false`.
+    /// lane that reads every volume does not run either.
     #[test]
     fn a_parked_volume_blocks_only_the_lanes_that_read_it() {
         let parks = Parks::default();
         parks.park("folder", volumes(&[7]));
         assert_eq!(parks.parked("folder"), Some(volumes(&[7])));
-        assert!(parks.wait_clear(&VolumeSet::Only(vec![3]), &|| true), "a lane on another volume runs");
-        assert!(!parks.wait_clear(&VolumeSet::Only(vec![7]), &|| true), "a lane on the parked volume waits");
-        assert!(!parks.wait_clear(&VolumeSet::All, &|| true), "a lane that reads every volume waits");
+        assert!(!parks.is_blocked(&VolumeSet::Only(vec![3])), "a lane on another volume runs");
+        assert!(parks.is_blocked(&VolumeSet::Only(vec![7])), "a lane on the parked volume waits");
+        assert!(parks.is_blocked(&VolumeSet::All), "a lane that reads every volume waits");
     }
 
-    /// Releasing the key lets a lane that waits for it run.
+    /// Releasing the key clears the block for the lanes that waited on it.
     #[test]
-    fn releasing_the_key_lets_the_waiting_lane_run() {
-        let parks = Arc::new(Parks::default());
+    fn releasing_the_key_clears_the_block_on_its_lanes() {
+        let parks = Parks::default();
         parks.park("folder", volumes(&[7]));
-        let waiting = {
-            let parks = parks.clone();
-            std::thread::spawn(move || parks.wait_clear(&VolumeSet::Only(vec![7]), &|| false))
-        };
+        assert!(parks.is_blocked(&VolumeSet::Only(vec![7])));
         parks.release("folder");
-        assert!(waiting.join().expect("the lane's wait ends"));
+        assert!(!parks.is_blocked(&VolumeSet::Only(vec![7])), "the released lane may run");
         assert_eq!(parks.parked("folder"), None);
     }
 
@@ -427,8 +414,8 @@ mod parks_tests {
     fn an_all_park_blocks_every_lane_until_the_key_is_parked_again_without_it() {
         let parks = Parks::default();
         parks.park("startup removals", Volumes { volumes: BTreeSet::new(), all: true });
-        assert!(!parks.wait_clear(&VolumeSet::Only(vec![1]), &|| true), "every lane waits");
+        assert!(parks.is_blocked(&VolumeSet::Only(vec![1])), "every lane waits");
         parks.park("startup removals", volumes(&[]));
-        assert!(parks.wait_clear(&VolumeSet::Only(vec![1]), &|| true), "replaced: no volume is parked");
+        assert!(!parks.is_blocked(&VolumeSet::Only(vec![1])), "replaced: no volume is parked");
     }
 }

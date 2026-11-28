@@ -20,6 +20,9 @@ pub enum SourceError {
     /// The app is closing: a result file is not waited for, and none is fetched any more.
     #[error("the app is closing")]
     Closed,
+    /// The search that held the result, or the save's files, is no longer shown.
+    #[error("the search is no longer shown")]
+    NoSearch,
 }
 
 impl From<SourceError> for RequestError {
@@ -31,6 +34,7 @@ impl From<SourceError> for RequestError {
             SourceError::Recorded(error) => RequestError::Recorded(error),
             // A transfer cut short by the close: the transport's failure, as the request was ended.
             SourceError::Closed => RequestError::Transport("the app is closing".to_string()),
+            SourceError::NoSearch => RequestError::NoSearch,
         }
     }
 }

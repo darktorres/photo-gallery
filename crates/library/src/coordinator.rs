@@ -25,10 +25,10 @@ use pg_jobs::pipeline::Options;
 use pg_jobs::service::{Service, Waker, Woke};
 use pg_model::ids::FileId;
 use pg_model::job::Change;
-use pg_model::notice::{ERROR_CAP, Notice, Op, Trigger, tidy};
+use pg_model::notice::{ERROR_CAP, Notice, Op, Trigger, error_text, tidy};
 use pg_model::num::count_u64;
 use pg_model::progress::LaneProgress;
-use pg_model::progress::{Phase, Progress};
+use pg_model::progress::{PassPhase, Progress};
 use pg_model::removal::Volumes;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::drive::Drives;
@@ -37,7 +37,7 @@ use pg_platform::priority::Priority;
 
 use crate::inner::Inner;
 use crate::lanes::{self, Place, probe_place};
-use crate::passes::{cap_error, cut_done, error_text};
+use crate::passes::{cap_error, cut_done};
 use crate::removals;
 use crate::shared::Shared;
 use crate::tally::RoundEnd;
@@ -663,7 +663,7 @@ impl Lanes {
             })
             .collect();
         for lane in &owners {
-            if !lane.inner.wait_idle(stop) {
+            if !lane.inner.ctl.wait_idle(stop) {
                 return None;
             }
         }
@@ -726,7 +726,12 @@ impl Lanes {
                 .map(Mutex::new)
                 .map_err(Error::from)
                 .and_then(|checker| {
-                    let present = |id: FileId| checker.lock().is_ok_and(|c| c.is_present(id).unwrap_or(false));
+                    // A failed check fails its file (the cut counts it), never reads as "gone". A poisoned lock is taken as it
+                    // is: the checker only reads a row, so a panic that poisoned it left nothing half done.
+                    let present = |id: FileId| {
+                        let guard = checker.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.is_present(id)
+                    };
                     pg_crop::cut(&catalog, &ids, true, &opts, &self.crop_ctl, &present).map_err(Error::from)
                 }) {
                 Ok(s) => {
@@ -737,7 +742,6 @@ impl Lanes {
                     self.shared.notices.post(Notice::BordersCut {
                         saved: count_u64(s.saved),
                         skipped: count_u64(s.skipped),
-                        unsupported: count_u64(s.unsupported),
                         failed: count_u64(s.failed),
                         failures: s.failures.into_iter().map(cap_error).collect(),
                         unfinished: count_u64(s.remaining.len()),
@@ -972,17 +976,29 @@ impl Lanes {
         self.hidden.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Releases `key`'s parks, and wakes every lane: a lane that waits on the parks is admitted to its round by the wake
+    /// (`Control::begin_round`), once the park is gone.
+    fn release_parks(&self, key: &str) {
+        self.shared.parks.release(key);
+        for lane in self.all() {
+            lane.inner.ctl.wake();
+        }
+    }
+
     /// The hide job's pass, on its connection: the removals not hidden yet are hidden (`hide_markers`). The removals an earlier
     /// run left are unknown until their markers are read, so [`STARTUP_KEY`] holds the lanes until every one is hidden.
     fn run_hides(&self, conn: &mut Option<Catalog>, adopted: &mut bool) -> std::result::Result<(), String> {
+        // The try is a round of the removal job's control: a stop the last try was asked (a stop during its hide, which
+        // leaves the marker parked) is cleared at this admission, as a lane's is (`Control::begin_round`). Nothing holds
+        // or parks the removal job, so the admission does not wait.
+        let _try = self.removal_ctl.begin_round(&|| false, &|| false);
         let catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES)
-                .map_err(|e| error_text(&pg_model::error::chain(&e)))?,
+            None => Catalog::open(&self.shared.catalog_path, PATH_RULES).map_err(|e| error_text(&e))?,
         };
         let result = self.hide_markers(&catalog, adopted);
         if matches!(result, Ok(true)) {
-            self.shared.parks.release(STARTUP_KEY);
+            self.release_parks(STARTUP_KEY);
         }
         *conn = Some(catalog);
         result.map(|_| ())
@@ -994,10 +1010,10 @@ impl Lanes {
     /// try. The hidden folders no marker covers are given one, once (`adopt_hidden_folders`).
     fn hide_markers(&self, catalog: &Catalog, adopted: &mut bool) -> std::result::Result<bool, String> {
         if !*adopted {
-            catalog.adopt_hidden_folders().map_err(|e| error_text(&pg_model::error::chain(&e)))?;
+            catalog.adopt_hidden_folders().map_err(|e| error_text(&e))?;
             *adopted = true;
         }
-        let markers = catalog.removal_markers().map_err(|e| error_text(&pg_model::error::chain(&e)))?;
+        let markers = catalog.removal_markers().map_err(|e| error_text(&e))?;
         let pending: Vec<RulePath> = {
             let hidden = self.hidden_set();
             markers.into_iter().map(|marker| marker.path).filter(|path| !hidden.contains(&park_key(path))).collect()
@@ -1022,8 +1038,7 @@ impl Lanes {
     fn run_deletes(&self, conn: &mut Option<Catalog>) -> std::result::Result<(), String> {
         let catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES)
-                .map_err(|e| error_text(&pg_model::error::chain(&e)))?,
+            None => Catalog::open(&self.shared.catalog_path, PATH_RULES).map_err(|e| error_text(&e))?,
         };
         let result = self.delete_hidden(&catalog);
         *conn = Some(catalog);
@@ -1035,7 +1050,7 @@ impl Lanes {
     /// hidden yet is left alone: its files are the hide job's until its hide is done. No lane is parked for the deletes: the
     /// hidden files are invisible to every pass. The error text when a removal could not be finished.
     fn delete_hidden(&self, catalog: &Catalog) -> std::result::Result<(), String> {
-        let markers = catalog.removal_markers().map_err(|e| error_text(&pg_model::error::chain(&e)))?;
+        let markers = catalog.removal_markers().map_err(|e| error_text(&e))?;
         let hidden = self.hidden_set().clone();
         let ready: Vec<RulePath> =
             markers.into_iter().map(|marker| marker.path).filter(|path| hidden.contains(&park_key(path))).collect();
@@ -1043,7 +1058,7 @@ impl Lanes {
             return Ok(());
         }
         let total = catalog.removal_files_of(&ready).unwrap_or(0);
-        let _phase = self.removal_ctl.begin(Phase::Removing, total);
+        let _phase = self.removal_ctl.begin(PassPhase::Removing, total);
         let mut done = 0u64;
         let finished = removals::drive(catalog, &self.shared.thumbs, &ready, &mut |files| {
             #[cfg(test)]
@@ -1083,7 +1098,7 @@ impl Lanes {
     fn swept(&self, outcome: &Result<usize>) {
         match outcome {
             Ok(_) => self.shared.notices.resolve(Trigger::Op(Op::Sweep)),
-            Err(e) => self.shared.notices.post(Notice::CacheNotSwept { error: error_text(&pg_model::error::chain(e)) }),
+            Err(e) => self.shared.notices.post(Notice::CacheNotSwept { error: error_text(e) }),
         }
     }
 
@@ -1095,7 +1110,7 @@ impl Lanes {
         #[cfg(test)]
         self.shared.hooks.at_hide(path);
         let key = park_key(path);
-        let volumes = catalog.removal_volumes(path).map_err(|e| error_text(&pg_model::error::chain(&e)))?;
+        let volumes = catalog.removal_volumes(path).map_err(|e| error_text(&e))?;
         self.shared.parks.park(&key, volumes.clone());
         let Some(holds) = self.park_owners(&volumes, &self.removal_ctl) else {
             return Ok(false);
@@ -1107,8 +1122,8 @@ impl Lanes {
         let hidden = catalog.hide_pages(path);
         self.shared.changes.publish(Change::Scanned);
         drop(holds);
-        hidden.map_err(|e| error_text(&pg_model::error::chain(&e)))?;
-        self.shared.parks.release(&key);
+        hidden.map_err(|e| error_text(&e))?;
+        self.release_parks(&key);
         Ok(true)
     }
 }

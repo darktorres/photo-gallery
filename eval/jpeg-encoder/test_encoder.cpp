@@ -15,6 +15,10 @@
 extern "C" {
 #include <jpeglib.h>
 #include <turbojpeg.h>
+// libjpeg's own internals, from the same source tree (the -I of src/): the oracle takes its zigzag order and its Huffman
+// codes from libjpeg rather than hand-copying them. The encoder under test keeps its own tables.
+#include <jchuff.h>   // jpeg_make_c_derived_tbl
+#include <jpegint.h>  // jpeg_natural_order
 }
 
 #include <algorithm>
@@ -361,23 +365,18 @@ struct Codes {
     uint32_t len[256] = {};
 };
 
-static void make_codes(const JHUFF_TBL* t, Codes& c) {
-    uint32_t code = 0;
-    int k = 0;
-    for (int l = 1; l <= 16; ++l) {
-        for (int j = 0; j < t->bits[l]; ++j) {
-            const uint8_t sym = t->huffval[k++];
-            c.code[sym] = code++;
-            c.len[sym] = (uint32_t)l;
-        }
-        code <<= 1;
+// The codes of table `tbl` of the given kind, as libjpeg derives them for the compressor (jpeg_make_c_derived_tbl, T.81 C.2).
+static void make_codes(j_compress_ptr c, bool dc, int tbl, Codes& out) {
+    c_derived_tbl* derived = nullptr;
+    jpeg_make_c_derived_tbl(c, dc ? TRUE : FALSE, tbl, &derived);
+    for (int s = 0; s < 256; ++s) {
+        out.code[s] = derived->ehufco[s];
+        out.len[s] = (uint32_t)derived->ehufsi[s];  // 0 when the table has no code for the symbol
     }
 }
 
-static const int kZig[64] = {0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,
-                             12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,  7,  14, 21, 28,
-                             35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-                             58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+// Zigzag index to natural (row-major) index: libjpeg's jpeg_natural_order, which has 16 extra entries past 63 (unused here).
+static const int* const kZig = jpeg_natural_order;
 
 static int nbits(int v) {
     int a = v < 0 ? -v : v, s = 0;
@@ -510,10 +509,10 @@ static bool libjpeg_from_coefs(const Layout& L, const uint16_t ql[64], const uin
         c.quant_tbl_ptrs[1]->quantval[i] = qc[i];
     }
     if (codes) {
-        make_codes(c.dc_huff_tbl_ptrs[0], codes[0]);
-        make_codes(c.ac_huff_tbl_ptrs[0], codes[1]);
-        make_codes(c.dc_huff_tbl_ptrs[1], codes[2]);
-        make_codes(c.ac_huff_tbl_ptrs[1], codes[3]);
+        make_codes(&c, true, 0, codes[0]);
+        make_codes(&c, false, 0, codes[1]);
+        make_codes(&c, true, 1, codes[2]);
+        make_codes(&c, false, 1, codes[3]);
     }
     jvirt_barray_ptr arrays[3];
     for (int comp = 0; comp < 3; ++comp) {
@@ -893,12 +892,12 @@ static bool test5_edges() {
         detail += (c420 ? "4:2:0: " : "4:4:4: ") + d + "; ";
     }
     // Invalid descriptors must return errors, not crash.
-    struct BadCase { int w, h; uint64_t extra_bytes; int expect; const char* name; };
+    struct BadCase { int w, h; int expect; const char* name; };
     const std::vector<BadCase> bad = {
-        {0, 5, 0, EGPU_ERR_SIZE, "0 x N"},
-        {5, 0, 0, EGPU_ERR_SIZE, "N x 0"},
-        {65501, 1, 0, EGPU_ERR_SIZE, "65501 x 1"},
-        {1, 65501, 0, EGPU_ERR_SIZE, "1 x 65501"},
+        {0, 5, EGPU_ERR_SIZE, "0 x N"},
+        {5, 0, EGPU_ERR_SIZE, "N x 0"},
+        {65501, 1, EGPU_ERR_SIZE, "65501 x 1"},
+        {1, 65501, EGPU_ERR_SIZE, "1 x 65501"},
     };
     std::string errs;
     for (const BadCase& b : bad) {
@@ -911,7 +910,48 @@ static bool test5_edges() {
         pass = pass && ok;
         errs += fmt(" %s -> %s;", b.name, ok ? "error as expected" : "UNEXPECTED");
     }
-    detail += "invalid sizes:" + errs;
+    // The statuses the size loop cannot reach, called directly on one 16 x 16 image: a device buffer one byte short, an
+    // image whose offset lies past the buffer's end (EGPU_ERR_RANGE), and a null descriptor list or an empty batch
+    // (EGPU_ERR_ARG).
+    {
+        EgpuOptions o;
+        o.quality = 75;
+        o.chroma_420 = 1;
+        o.device = 0;
+        o.pixel_budget = 0;
+        o.keep_coefficients = 0;
+        EgpuContext* ctx = nullptr;
+        if (egpu_create(&o, &ctx) != EGPU_OK) {
+            pass = false;
+            errs += std::string(" context failed (") + egpu_last_error() + ");";
+        } else {
+            Rgb im = make_image(16, 16, 0, 7);
+            const uint64_t need = im.px.size();
+            DeviceBatch b;
+            if (!upload_batch({&im}, b)) {
+                pass = false;
+                errs += " cudaMalloc failed;";
+            } else {
+                struct Direct { const char* name; uint64_t bytes; uint64_t offset; uint32_t count; bool null_images; int expect; };
+                const std::vector<Direct> direct = {
+                    {"buffer one byte short", need - 1, 0, 1, false, EGPU_ERR_RANGE},
+                    {"offset past buffer end", need, need + 1, 1, false, EGPU_ERR_RANGE},
+                    {"null descriptors", need, 0, 1, true, EGPU_ERR_ARG},
+                    {"empty batch", need, 0, 0, false, EGPU_ERR_ARG},
+                };
+                for (const Direct& d : direct) {
+                    const EgpuImage desc{d.offset, 16u, 16u};
+                    const int rc = egpu_encode_batch(ctx, b.d, d.bytes, d.null_images ? nullptr : &desc, d.count);
+                    const bool ok = rc == d.expect;
+                    pass = pass && ok;
+                    errs += fmt(" %s -> %s;", d.name, ok ? "error as expected" : "UNEXPECTED");
+                }
+                cuda_ok(cudaFree(b.d), "cudaFree");
+            }
+            egpu_destroy(ctx);
+        }
+    }
+    detail += "invalid sizes and arguments:" + errs;
     report("5 edge sizes", pass, detail);
     return pass;
 }

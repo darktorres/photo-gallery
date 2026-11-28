@@ -32,8 +32,8 @@ QTimer* timer_of(QObject* owner) {
 
 }  // namespace
 
-void deadline_arm(QObject* owner, int64_t ms) {
-    timer_of(owner)->start(static_cast<int>(ms < 0 ? 0 : ms));
+void deadline_arm(QObject* owner, int32_t ms) {
+    timer_of(owner)->start(ms < 0 ? 0 : ms);
 }
 
 void deadline_disarm(QObject* owner) {

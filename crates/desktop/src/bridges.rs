@@ -34,6 +34,8 @@ pub(crate) mod library_state;
 pub(crate) mod live_reload;
 pub(crate) mod log_model_bridge;
 pub(crate) mod log_model_state;
+pub(crate) mod mascots_bridge;
+pub(crate) mod mascots_state;
 pub(crate) mod notices_bridge;
 pub(crate) mod notices_state;
 pub(crate) mod picker_bridge;

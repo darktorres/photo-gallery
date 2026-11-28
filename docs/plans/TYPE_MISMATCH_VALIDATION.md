@@ -51,7 +51,7 @@ Six findings from the type-mismatch review are still open. The findings were fir
 - a fresh catalog that holds the saved file under other row ids restores it, by identity and `created`; a fresh catalog that does not hold it selects nothing. The test `a_stamp_finds_its_file_by_identity_whatever_its_row_id` (`lookup.rs`) is named for the row id, but it changes `file_ref`, so it is renamed or replaced by these two cases. The first case is the design's intent: a rebuild of the same library keeps the selection;
 - a file rewritten in place by another program keeps its stamp (the known trade-off above), so the test documents it rather than refuses it;
 - a save whose lookup fails writes nothing and posts `LastFileNotKept` (desktop, needs a seam to inject the failure);
-- a grid rating changes no shown file and arms no save, and the stamp still restores the file after it (`crates/client/tests/controller_laws.rs`, beside `a_pending_session_save_is_made_at_the_close_with_the_last_file`, plus the size-and-mtime case above);
+- a grid rating changes no shown file and arms no save, and the stamp still restores the file after it (`crates/client/tests/controller_laws.rs`, beside `a_pending_selection_save_is_made_at_the_close_with_the_last_file`, plus the size-and-mtime case above);
 - a selected file removed by a re-list keeps its index, nothing is armed, and the flush saves the file on screen (`controller_laws.rs`);
 - a new file with no creation time rebinds a row and leaves its creation time NULL, as a replace does (`take_identity`, `crates/catalog/src/pair.rs:498-500`);
 - a lookup that finds no row is a success for the notice's resolver, and only a failed lookup posts `LastFileNotKept`;

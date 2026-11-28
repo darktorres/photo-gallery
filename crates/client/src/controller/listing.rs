@@ -5,7 +5,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use pg_model::query::{Query, Status};
+use pg_model::query::{ImportStatus, Query};
 use pg_model::rules::Merged;
 use pg_model::view::{Listing, SavedView};
 use serde::{Deserialize, Serialize};
@@ -68,7 +68,7 @@ pub fn update(listing: &mut Listing, event: Event) -> Vec<Command> {
         Event::FailedImports => {
             listing.folder = Merged::default();
             listing.recursive = true;
-            listing.query = Query { status: vec![Status::Failed], ..Query::default() };
+            listing.query = Query { status: vec![ImportStatus::Failed], ..Query::default() };
         }
         Event::BordersTurnedOff => {
             if !crate::features::uses_borders(listing) {

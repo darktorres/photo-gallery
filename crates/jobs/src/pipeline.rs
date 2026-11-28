@@ -2176,13 +2176,11 @@ mod batched_tests {
             Batch { size: 100, every: None },
             (),
             |_, batch| {
-                let started = Instant::now();
-                while ctl.snapshot().done < 150 {
-                    if started.elapsed() > Duration::from_secs(20) {
-                        return Err(Failed::other("the count stopped behind a write".to_string()));
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+                pg_testkit::wait_until(
+                    Duration::from_secs(20),
+                    || "the count to reach 150 behind the write",
+                    || ctl.snapshot().done >= 150,
+                );
                 batch.clear();
                 Ok(true)
             },

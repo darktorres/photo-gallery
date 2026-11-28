@@ -6,7 +6,7 @@ use pg_render::maker::Maker;
 use crate::error::{Result, failed};
 use crate::pool::Pool;
 
-/// Idle thumbnail makers kept (each holds at most `pg_render::maker::KEEP_BYTES` of buffers).
+/// Idle thumbnail makers kept (each holds at most `pg_render::maker::MAKER_KEEP_BYTES` of buffers).
 const KEEP_MAKERS: usize = 8;
 
 /// The thumbnail makers of the app.

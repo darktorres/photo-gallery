@@ -6,11 +6,15 @@
 pub(crate) mod raw;
 pub mod state;
 
+use std::path::Path;
+
 use crate::core::Catalog;
 use crate::error::{Error, Result};
+use crate::schema::{apply_settings, register};
 use pg_model::ids::{FileId, FolderId};
+use pg_model::rules::PathRules;
 use pg_model::turns::Turns;
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 /// A file row; `folder` must exist in `folders`.
 pub struct File {
@@ -46,21 +50,30 @@ impl File {
     }
 }
 
-/// While held, every ledger write (record or clear, on any connection of this process) fails: a ledger that can't be
-/// written, as an aborted statement would leave it. One at a time: the tests that hold it run one by one.
-pub struct LedgerWritesFail(());
+/// While held, every ledger write (record or clear) on the connections of one catalog file fails: a ledger that can't be
+/// written, as an aborted statement would leave it. The fault is scoped to that file, so the other catalogs of the process,
+/// and the tests that use them, are unaffected.
+pub struct LedgerWritesFail(String);
 
 impl LedgerWritesFail {
-    /// Makes the ledger's writes fail until the fault is dropped.
-    pub fn start() -> LedgerWritesFail {
-        crate::writers::LEDGER_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
-        LedgerWritesFail(())
+    /// Makes the ledger writes of `catalog`'s file fail until the fault is dropped. A catalog in memory has no file to
+    /// name, so it is refused.
+    pub fn on(catalog: &Catalog) -> Result<LedgerWritesFail> {
+        let file = catalog
+            .file()
+            .ok_or_else(|| Error::Invalid("a catalog in memory has no file for a ledger fault".into()))?
+            .to_string();
+        crate::writers::LEDGER_FAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file.clone());
+        Ok(LedgerWritesFail(file))
     }
 }
 
 impl Drop for LedgerWritesFail {
     fn drop(&mut self) {
-        crate::writers::LEDGER_FAULT.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut faulted = crate::writers::LEDGER_FAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = faulted.iter().position(|f| *f == self.0) {
+            faulted.remove(at);
+        }
     }
 }
 
@@ -156,4 +169,20 @@ pub fn set_state(catalog: &Catalog, id: FileId, size: i64, mtime: i64) -> Result
         .execute("UPDATE files SET size = ?2, mtime = ?3 WHERE id = ?1", params![id.get(), size, mtime])
         .map_err(|e| Error::step(format!("set the state of file {}", id.get()), e))?;
     Ok(())
+}
+
+/// A read-write connection to the catalog file at `path`, with the catalog's own settings (`apply_settings`: the busy
+/// timeout, the connection pragmas, `wal_autocheckpoint = 0`) and its functions registered for `rules`: what a catalog
+/// connection is. A probe opens through this and sets only what it varies, and says so.
+pub fn open_raw(path: &Path, rules: PathRules) -> Result<Connection> {
+    let conn = Connection::open(path).map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+    apply_settings(&conn)?;
+    register(&conn, rules)?;
+    Ok(conn)
+}
+
+/// A read-only connection to the catalog file `file`, with `cache_kib` KiB of page cache, as the catalog's readers open
+/// it (`core::read_only`). A probe that measures a read opens through this.
+pub fn open_read_only(file: &str, rules: PathRules, cache_kib: u32) -> Result<Connection> {
+    crate::core::read_only(file, rules, cache_kib)
 }

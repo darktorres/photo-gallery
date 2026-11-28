@@ -11,24 +11,22 @@ import argparse
 import os
 import re
 import subprocess
-import uuid
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # eval/: atomic, stdio
 import env
 from encoders import QUALITIES
 from nvidia import nvimgcodec as nv
 from reference_io import read_ppm
 from timing import timed_s
 
+from atomic import atomic_bytes, atomic_path
+from stdio import use_utf8_output
+
 if not os.environ.get("PG_JPEG_ENC_DIR"):
     raise SystemExit("set PG_JPEG_ENC_DIR (.env) to encoders.py's work folder, the one the container mounts")
 W = Path(os.environ["PG_JPEG_ENC_DIR"])
-
-
-def tmp_of(out):
-    """A unique temp name beside `out`: an encode writes here and is renamed to `out` only when it has finished,
-    so an interrupted run never leaves a truncated file under the name a later run takes as done."""
-    return out.with_name(f"{out.name}.{uuid.uuid4().hex}.tmp")
 
 
 def nv_params(q):
@@ -43,6 +41,7 @@ def nv_params(q):
 
 
 def main():
+    use_utf8_output()
     ap = argparse.ArgumentParser()
     ap.add_argument("--gpujpeg", required=True, help="gpujpegtool.exe")
     a = ap.parse_args()
@@ -54,20 +53,19 @@ def main():
         img = read_ppm(ppm)
         mp = img.shape[0] * img.shape[1] / 1e6
         for q in QUALITIES:
+            # Each output is written under a temp name and replaces its final name only when the encode has finished, so an
+            # interrupted run never leaves a truncated file under the name a later run takes as done.
             out = W / "out" / f"{name}.nvjpeg.q{q}.jpg"
             if not out.exists():
-                tmp = tmp_of(out)
-                tmp.write_bytes(enc.encode(img, "jpeg", params=nv_params(q)))
-                tmp.replace(out)
+                atomic_bytes(out, enc.encode(img, "jpeg", params=nv_params(q)))
             out = W / "out" / f"{name}.gpujpeg.q{q}.jpg"
             if not out.exists():
-                tmp = tmp_of(out)
-                subprocess.run(
-                    [a.gpujpeg, "-e", "-q", str(q), "--subsampled=4:4:4", "-i", str(ppm), str(tmp)],
-                    check=True,
-                    capture_output=True,
-                )
-                tmp.replace(out)
+                with atomic_path(out) as tmp:
+                    subprocess.run(
+                        [a.gpujpeg, "-e", "-q", str(q), "--subsampled=4:4:4", "-i", str(ppm), str(tmp)],
+                        check=True,
+                        capture_output=True,
+                    )
         p = nv_params(75)
         secs, _ = timed_s(lambda img=img, p=p: enc.encode(img, "jpeg", params=p))
         nvms = secs * 1e3 / mp

@@ -17,6 +17,19 @@ pub mod qobject {
         fn main_window_handle() -> usize;
     }
 
+    /// What a chosen folder is for. A `FolderPicker` takes it and passes it back on its signals, and QML names it
+    /// (`FolderPicker.AddFolder`), so no number is written by hand. The domain's `Purpose` is the picker state's, and maps to
+    /// and from this one there.
+    #[qenum(FolderPicker)]
+    enum Purpose {
+        /// A folder added to the library.
+        AddFolder,
+        /// The folder the cropped copies are saved into.
+        SaveCrops,
+        /// The folder the Yandex pictures are saved into.
+        YandexSave,
+    }
+
     extern "RustQt" {
         #[qobject]
         #[qml_element]
@@ -33,7 +46,9 @@ pub mod qobject {
     }
 
     unsafe extern "RustQt" {
-        /// A folder was chosen for `purpose` (see `Purpose`): the action takes it.
+        /// A folder was chosen for `purpose` (the `Purpose` value's number, `FolderPicker.Purpose`): the action takes it. The
+        /// signals carry the number: cxx-qt declares a signal's handler at file scope, before the enum's alias exists, so a
+        /// qenum parameter does not compile there (the invokables, inside the class, take the enum).
         #[qsignal]
         fn done(self: Pin<&mut FolderPicker>, purpose: i32);
 
@@ -51,8 +66,8 @@ pub mod qobject {
         #[qinvokable]
         fn pick(self: Pin<&mut FolderPicker>, purpose: i32);
 
-        /// The folder from the command line for `purpose` (`--add-folder=…` for `AddFolder`, `--save-crops=…` for `SaveCrops`), chosen as the
-        /// dialog would choose it (`done`), with no dialog.
+        /// The folder from the command line for `purpose` (`--add-folder=…` for `AddFolder`, `--save-crops=…` for
+        /// `SaveCrops`), chosen as the dialog would choose it (`done`), with no dialog.
         #[qinvokable]
         #[cxx_name = "chooseCommandLine"]
         fn choose_command_line(self: Pin<&mut FolderPicker>, purpose: i32);

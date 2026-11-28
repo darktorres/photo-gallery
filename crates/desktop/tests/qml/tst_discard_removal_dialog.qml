@@ -38,13 +38,13 @@ TestCase {
 
     function test_the_folder_is_named() {
         const d = shown("E:\\Archive");
-        compare(d.folderText, "E:\\Archive");
+        compare(d.subjectText, "E:\\Archive");
     }
 
     function test_cancel_has_the_focus_when_it_opens() {
         const d = shown("E:\\Archive");
         tryVerify(() => d.cancelButton.activeFocus);
-        verify(!d.discardButton.activeFocus);
+        verify(!d.confirmButton.activeFocus);
     }
 
     function test_enter_does_not_confirm() {
@@ -89,8 +89,8 @@ TestCase {
             target: d,
             signalName: "confirmed"
         });
-        waitForRendering(d.discardButton);
-        mouseClick(d.discardButton);
+        waitForRendering(d.confirmButton);
+        mouseClick(d.confirmButton);
         tryVerify(() => !d.opened);
         compare(confirmed.count, 1);
     }

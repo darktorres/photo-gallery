@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pg_model::format::Format;
+use ureq::unversioned::transport::DefaultConnector;
 
 use crate::gate::{Cancelled, Gate, PER_SERVER, Permit};
-use crate::http::{USER_AGENT, agent_config, transfer_timeouts};
+use crate::http::{PublicOnly, RefusedAddress, USER_AGENT, agent_config, transfer_timeouts};
 use crate::result_url::ResultUrl;
 use crate::types::{Download, YandexError};
 
@@ -36,10 +37,18 @@ pub struct Fetcher {
 }
 
 impl Fetcher {
-    /// A fetcher with an HTTP agent of its own, whose requests are counted by `gate`.
+    /// A fetcher with an HTTP agent of its own, whose requests are counted by `gate`. The agent uses no proxy (one would
+    /// resolve the target itself, past `PublicOnly`), and it resolves only public addresses: a host at any other is
+    /// refused before it is connected to, so a file never comes from a local or private address.
     pub fn new(gate: Arc<Gate>) -> Self {
-        let config = agent_config().max_idle_connections_per_host(PER_SERVER).max_idle_connections(IDLE_TOTAL).build();
-        Self { agent: ureq::Agent::new_with_config(config), gate }
+        let config = agent_config()
+            .proxy(None)
+            .max_redirects(MAX_REDIRECTS)
+            .max_idle_connections_per_host(PER_SERVER)
+            .max_idle_connections(IDLE_TOTAL)
+            .build();
+        let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly);
+        Self { agent, gate }
     }
 
     /// The gate that counts this fetcher's requests.
@@ -75,7 +84,7 @@ impl Fetcher {
             redirects += 1;
             let next = current
                 .join(&location)
-                .ok_or_else(|| YandexError::Transport("a redirect to an address that is not a web one".to_string()))?;
+                .ok_or(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NotWebAddress))?;
             // The redirect's response is read on and dropped first: its connection is still open until then.
             drain_small(resp, cancel)?;
             if next.server() != current.server() {
@@ -125,7 +134,17 @@ impl Fetcher {
             .max_redirects(0)
             .build()
             .call()
-            .map_err(|e| YandexError::Transport(e.to_string()))
+            .map_err(request_error)
+    }
+}
+
+/// A request's failure. The address refusal of [`PublicOnly`] is its own reason; any other failure is a transport one.
+fn request_error(e: ureq::Error) -> YandexError {
+    match e {
+        ureq::Error::Other(inner) if inner.is::<RefusedAddress>() => {
+            YandexError::Unexpected(pg_model::yandex::UnexpectedReason::AddressRefused)
+        }
+        e => YandexError::Transport(e.to_string()),
     }
 }
 
@@ -220,7 +239,8 @@ mod tests {
         )
     }
 
-    /// A fetcher whose agent has no proxy, so loopback is reached directly.
+    /// A fetcher whose agent has no proxy and no public-address check, so loopback is reached directly. The fetcher
+    /// `Fetcher::new` builds refuses loopback: the test `a_host_at_a_private_address_is_refused_before_connecting` checks it.
     fn fetcher(gate: Arc<Gate>) -> Fetcher {
         let config = agent_config().proxy(None).max_idle_connections_per_host(PER_SERVER).build();
         Fetcher { agent: ureq::Agent::new_with_config(config), gate }
@@ -310,6 +330,36 @@ mod tests {
         let no_location = ResultUrl::parse(&format!("http://127.0.0.1:{port}/302")).unwrap();
         let result = fetcher(gate.clone()).download(&no_location, slot(&gate, &no_location), &AtomicBool::new(false));
         assert!(matches!(result, Err(YandexError::Status(302))), "{result:?}");
+    }
+
+    /// A host at a private address is refused by the fetcher's resolver, before any connection: nothing listens on port 9
+    /// of loopback, and the failure is the address's, not a refused connection's.
+    #[test]
+    fn a_host_at_a_private_address_is_refused_before_connecting() {
+        let gate = Gate::new(PER_SERVER);
+        let url = ResultUrl::parse("http://127.0.0.1:9/x.jpg").unwrap();
+        let result = Fetcher::new(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false));
+        assert!(
+            matches!(result, Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::AddressRefused))),
+            "{result:?}"
+        );
+        assert_eq!(gate.in_flight(url.server()), 0, "the slot is given back on failure");
+    }
+
+    /// A redirect to an address that is not a web one (here an ftp one) is refused as not a web address.
+    #[test]
+    fn a_redirect_to_a_non_web_address_is_refused() {
+        let port = serve(|_, _| {
+            "HTTP/1.1 302 Found\r\nLocation: ftp://127.0.0.1/x.jpg\r\nContent-Length: 0\r\n\r\n".to_string()
+        });
+        let gate = Gate::new(PER_SERVER);
+        let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/start")).unwrap();
+        let result = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false));
+        assert!(
+            matches!(result, Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NotWebAddress))),
+            "{result:?}"
+        );
+        assert_eq!(gate.in_flight(url.server()), 0, "the slot is given back on failure");
     }
 
     #[test]

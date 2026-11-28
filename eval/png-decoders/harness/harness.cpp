@@ -2,15 +2,18 @@
 // (src/main.rs) measures the app's fork.
 //
 //   png-c-harness time [--secs S] FILE...     median ms per decode, one thread, full size; counting off
-//   png-c-harness compare DIR FILE...         each decoder's output against DIR/NAME.raw (the app's), sample by sample
 //   png-c-harness allocs FILE...              one decode's heap calls after two warm-ups; counting on
-//   png-c-harness dump DIR FILE...            each decoder's output as DIR/NAME.DECODER.raw, for finding where it differs
+//   png-c-harness dump DIR FILE...            each decoder's output as DIR/NAME.DECODER.raw and .txt (a `status=` line,
+//                                             as the Rust harness's `dump` writes them), read by `compare-dumps`
 //   png-c-harness profile --decoder NAME [--secs S] FILE...   one decoder decoding for S seconds, for a profiler
-//   png-c-harness inflate [--secs S] FILE...  zlib's inflate alone on the IDAT stream; inflate-stream: zlib streamed in pieces
-//   png-c-harness inflate-wuffs [--secs S] FILE...  Wuffs' zlib decoder, streamed and in one call
+//   png-c-harness inflate [--secs S] DIR NAME...       zlib's inflate alone on DIR/NAME.zlib (the Rust dump's stream)
+//   png-c-harness inflate-stream [--secs S] DIR NAME...  zlib streamed in the manifest's pieces (DIR/NAME.stream.txt)
+//   png-c-harness inflate-wuffs [--secs S] DIR NAME...   Wuffs' zlib decoder, streamed and in one call
 //
-// The time and compare commands run with the counting hooks inert (heap::enable is off). Only allocs turns them on.
-// Each decoder is created once per command and used for every file, as the Rust harness's Decoders is.
+// The Rust harness's `dump` writes the streams and their manifests; the C inflate commands read them, so both inflaters
+// get the same bytes and the same piece and window sizes. The time command runs with the counting hooks inert (heap::enable
+// is off). Only allocs turns them on. Each decoder is created once per command and used for every file, as the Rust
+// harness's Decoders is.
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -18,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,19 +58,38 @@ std::string stem(const std::string& path) {
     return dot == std::string::npos ? name : name.substr(0, dot);
 }
 
-std::vector<std::unique_ptr<Decoder>> make_all() {
+// A decoder with the name it is reported and dumped under (its DecoderSpec's name).
+struct Entry {
+    std::string name;
+    std::unique_ptr<Decoder> dec;
+};
+
+std::vector<Entry> make_all() {
     std::vector<DecoderSpec> specs;
     add_libpng(specs);
     add_libspng(specs);
     add_wuffs(specs);
-    std::vector<std::unique_ptr<Decoder>> decoders;
-    for (const auto& spec : specs) decoders.push_back(spec.make());
-    return decoders;
+    std::vector<Entry> entries;
+    for (const auto& spec : specs) entries.push_back({spec.name, spec.make()});
+    return entries;
 }
 
-const std::vector<std::string>& names() {
-    static const std::vector<std::string> n = {"libpng", "libspng", "wuffs"};
-    return n;
+// The median over time's protocol: two warm-ups, at least five samples and `budget` seconds in all. `f` returns false on
+// a failure, and the median is then -1.
+template <typename F>
+double median_ms(double budget, F f) {
+    for (int w = 0; w < 2; w++) {
+        if (!f()) return -1;
+    }
+    std::vector<double> samples;
+    const double start = now_ms();
+    while (samples.size() < 5 || now_ms() - start < budget * 1e3) {
+        const double t = now_ms();
+        if (!f()) return -1;
+        samples.push_back(now_ms() - t);
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
 }
 
 // The row label as the Rust harness writes it: megapixels, channels and bits.
@@ -102,15 +125,15 @@ int time_mode(const std::vector<std::string>& args) {
     size_t width = 0;
     for (size_t i = first; i < args.size(); i++) width = std::max(width, stem(args[i]).size());
     std::printf("%*s  %26s", int(width), "", "");
-    for (const auto& n : names()) std::printf(" %15s", n.c_str());
+    for (const auto& e : decoders) std::printf(" %15s", e.name.c_str());
     std::printf("   (median ms per decode)\n");
     for (size_t i = first; i < args.size(); i++) {
         std::vector<uint8_t> bytes;
         PngInfo info;
         if (!load(args[i], bytes, info)) return 1;
         std::printf("%-*s  %s", int(width), stem(args[i]).c_str(), label(info).c_str());
-        for (size_t d = 0; d < decoders.size(); d++) {
-            Decoder& dec = *decoders[d];
+        for (auto& e : decoders) {
+            Decoder& dec = *e.dec;
             Result r = dec.decode(bytes, info);
             if (r.status == Status::Unsupported) {
                 std::printf(" %15s", "n/c");
@@ -120,107 +143,16 @@ int time_mode(const std::vector<std::string>& args) {
                 std::printf(" %15s", "failed");
                 continue;
             }
-            for (int w = 0; w < 2; w++) sink = sink + dec.decode(bytes, info).why.size() + dec.out().size();
-            std::vector<double> samples;
-            const double start = now_ms();
-            while (samples.size() < 5 || now_ms() - start < budget * 1e3) {
-                const double t = now_ms();
+            const double ms = median_ms(budget, [&] {
                 Result again = dec.decode(bytes, info);
-                samples.push_back(now_ms() - t);
                 sink = sink + again.why.size() + dec.out().size();
-                if (again.status != Status::Ok) break;
-            }
-            std::sort(samples.begin(), samples.end());
-            std::printf(" %15.2f", samples[samples.size() / 2]);
-        }
-        std::printf("\n");
-        std::fflush(stdout);
-    }
-    return 0;
-}
-
-// The app's output (NAME.raw, samples packed, 16-bit big-endian) and its "width height channels bytes-per-sample".
-bool load_reference(const std::string& dir, const std::string& name, std::vector<uint8_t>& raw, Dims& dims) {
-    if (!read_file(dir + "/" + name + ".raw", raw)) return false;
-    std::vector<uint8_t> txt;
-    if (!read_file(dir + "/" + name + ".txt", txt)) return false;
-    const std::string text(txt.begin(), txt.end());  // a std::string's c_str() ends the text, which sscanf needs
-    unsigned w = 0, h = 0, c = 0, b = 0;
-    if (std::sscanf(text.c_str(), "%u %u %u %u", &w, &h, &c, &b) != 4) return false;
-    dims = {w, h, c, b};
-    return true;
-}
-
-// Samples that differ between `a` and `b` (bytes per sample `bps`, big-endian for 16-bit): how many, and the largest
-// difference.
-void sample_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t bps, size_t& differ,
-                 uint32_t& largest) {
-    differ = 0;
-    largest = 0;
-    auto value = [bps](const uint8_t* s) {
-        uint32_t v = 0;
-        for (uint32_t k = 0; k < bps; k++) v = (v << 8) | s[k];
-        return v;
-    };
-    for (size_t i = 0; i + bps <= a.size(); i += bps) {
-        const uint32_t x = value(&a[i]), y = value(&b[i]);
-        const uint32_t d = x > y ? x - y : y - x;
-        if (d != 0) {
-            differ++;
-            largest = std::max(largest, d);
-        }
-    }
-}
-
-int compare_mode(const std::vector<std::string>& args) {
-    if (args.size() < 2) {
-        std::fprintf(stderr, "usage: png-c-harness compare DIR FILE...\n");
-        return 2;
-    }
-    const std::string dir = args[0];
-    auto decoders = make_all();
-    std::printf("Against the app's png fork (DIR/NAME.raw): identical samples, or how many samples differ and the largest "
-                "difference.\n");
-    for (size_t i = 1; i < args.size(); i++) {
-        const std::string name = stem(args[i]);
-        std::vector<uint8_t> bytes, reference;
-        PngInfo info;
-        Dims want{};
-        if (!load(args[i], bytes, info)) return 1;
-        if (!load_reference(dir, name, reference, want)) {
-            std::fprintf(stderr, "%s: no reference in %s\n", name.c_str(), dir.c_str());
-            return 1;
-        }
-        std::printf("%s  %s", name.c_str(), label(info).c_str());
-        for (size_t d = 0; d < decoders.size(); d++) {
-            Decoder& dec = *decoders[d];
-            const std::string who = names()[d];
-            Result r = dec.decode(bytes, info);
-            if (r.status == Status::Unsupported) {
-                std::printf("  %s: not comparable (%s)", who.c_str(), r.why.c_str());
+                return again.status == Status::Ok;
+            });
+            if (ms < 0) {
+                std::printf(" %15s", "failed");
                 continue;
             }
-            if (r.status == Status::Failed) {
-                std::printf("  %s: failed (%s)", who.c_str(), r.why.c_str());
-                continue;
-            }
-            const Dims& got = dec.dims();
-            if (got.width != want.width || got.height != want.height || got.channels != want.channels ||
-                got.bytes_per_sample != want.bytes_per_sample || dec.out().size() != reference.size()) {
-                std::printf("  %s: channel/size mismatch: %ux%u %u ch %u-byte (the app's %ux%u %u ch %u-byte)", who.c_str(),
-                            got.width, got.height, got.channels, got.bytes_per_sample, want.width, want.height,
-                            want.channels, want.bytes_per_sample);
-                continue;
-            }
-            if (dec.out() == reference) {
-                std::printf("  %s: identical", who.c_str());
-                continue;
-            }
-            size_t differ = 0;
-            uint32_t largest = 0;
-            sample_diff(dec.out(), reference, want.bytes_per_sample, differ, largest);
-            std::printf("  %s: %zu of %zu samples differ, largest %u", who.c_str(), differ,
-                        dec.out().size() / want.bytes_per_sample, largest);
+            std::printf(" %15.2f", ms);
         }
         std::printf("\n");
         std::fflush(stdout);
@@ -239,9 +171,9 @@ int allocs_mode(const std::vector<std::string>& args) {
         PngInfo info;
         if (!load(path, bytes, info)) return 1;
         std::printf("%-*s", int(width), stem(path).c_str());
-        for (size_t d = 0; d < decoders.size(); d++) {
-            Decoder& dec = *decoders[d];
-            const std::string who = names()[d];
+        for (auto& e : decoders) {
+            Decoder& dec = *e.dec;
+            const std::string who = e.name;
             Result r = dec.decode(bytes, info);
             if (r.status != Status::Ok) {
                 std::printf("  %s: %s", who.c_str(), r.status == Status::Failed ? "failed" : "not comparable");
@@ -262,25 +194,46 @@ int allocs_mode(const std::vector<std::string>& args) {
     return 0;
 }
 
-// The file's IDAT chunks, joined: the zlib stream of the image.
-std::vector<uint8_t> idat_stream(const std::vector<uint8_t>& png) {
-    std::vector<uint8_t> out;
-    size_t pos = 8;
-    while (pos + 8 <= png.size()) {
-        const uint32_t len = (uint32_t(png[pos]) << 24) | (uint32_t(png[pos + 1]) << 16) |
-                             (uint32_t(png[pos + 2]) << 8) | uint32_t(png[pos + 3]);
-        if (std::memcmp(&png[pos + 4], "IDAT", 4) == 0 && pos + 8 + len <= png.size()) {
-            out.insert(out.end(), png.begin() + pos + 8, png.begin() + pos + 8 + len);
-        }
-        pos += 12 + size_t(len);
-    }
-    return out;
-}
+// The stream and its manifest, as the Rust dump wrote them: DIR/NAME.zlib (the IDAT stream joined) and DIR/NAME.stream.txt,
+// one line of key=value fields: scanline_bytes, interlace, chunk, window and history. False, with `err` set, when either
+// file is missing or the manifest lacks a field.
+struct Stream {
+    std::vector<uint8_t> zlib;
+    StreamSpec spec;
+};
 
-// The stored scanlines' size: one filter byte a row, then the row's samples at the file's depth (before EXPAND).
-size_t stored_scanline_bytes(const PngInfo& info) {
-    const uint32_t samples = info.color == 0 || info.color == 3 ? 1 : info.color == 2 ? 3 : info.color == 4 ? 2 : 4;
-    return size_t(info.height) * (1 + (size_t(info.width) * samples * info.depth + 7) / 8);
+bool read_stream(const std::string& dir, const std::string& name, Stream& s, std::string& err) {
+    if (!read_file(dir + "/" + name + ".zlib", s.zlib)) {
+        err = "no " + name + ".zlib in " + dir;
+        return false;
+    }
+    std::vector<uint8_t> text;
+    if (!read_file(dir + "/" + name + ".stream.txt", text)) {
+        err = "no " + name + ".stream.txt in " + dir;
+        return false;
+    }
+    std::map<std::string, unsigned long long> fields;
+    const std::string line(text.begin(), text.end());
+    size_t at = 0;
+    while (at < line.size()) {
+        const size_t end = std::min(line.find_first_of(" \n", at), line.size());
+        const std::string token = line.substr(at, end - at);
+        const size_t eq = token.find('=');
+        if (eq != std::string::npos) fields[token.substr(0, eq)] = std::strtoull(token.c_str() + eq + 1, nullptr, 10);
+        at = end + 1;
+    }
+    for (const char* key : {"scanline_bytes", "interlace", "chunk", "window", "history"}) {
+        if (!fields.count(key)) {
+            err = std::string("the manifest of ") + name + " has no " + key;
+            return false;
+        }
+    }
+    s.spec.scanline_bytes = size_t(fields["scanline_bytes"]);
+    s.spec.interlace = fields["interlace"] != 0;
+    s.spec.chunk = size_t(fields["chunk"]);
+    s.spec.window = size_t(fields["window"]);
+    s.spec.history = size_t(fields["history"]);
+    return true;
 }
 
 // One inflate of `stream` into `out` (exactly the stored size) with `s`, which is initialised or reset.
@@ -296,18 +249,22 @@ bool inflate_once(z_stream& s, const std::vector<uint8_t>& stream, std::vector<u
 // png does by default). zlib then reads raw deflate, which starts after the stream's 2-byte zlib header.
 bool no_checksum() { return std::getenv("PNG_INFLATE_NO_CHECKSUM") != nullptr; }
 int init_inflate(z_stream* s) { return no_checksum() ? inflateInit2(s, -15) : inflateInit(s); }
-// The input the inflate takes: the whole zlib stream, or with no checksum its raw deflate (from the 2-byte header on).
-std::vector<uint8_t> zlib_input(const std::vector<uint8_t>& whole) {
-    return no_checksum() ? std::vector<uint8_t>(whole.begin() + 2, whole.end()) : whole;
+// The input the inflate takes: the whole zlib stream, or with no checksum its raw deflate (from the 2-byte header on). False
+// when the stream is shorter than that header, which is no zlib stream at all.
+bool zlib_input(const std::vector<uint8_t>& whole, std::vector<uint8_t>& input) {
+    if (whole.size() < 2) return false;
+    input = no_checksum() ? std::vector<uint8_t>(whole.begin() + 2, whole.end()) : whole;
+    return true;
 }
 
-// The stream inflated the way a streaming reader does it, as Rust's inflate_stream does for fdeflate: input in 16 KiB
-// pieces, output into a 96 KiB window that is reused and discarded (zlib keeps its own history, so it needs no rolling).
-// False if the stream doesn't end or doesn't inflate to `raw` bytes.
-bool inflate_streamed(z_stream& s, const std::vector<uint8_t>& stream, std::vector<uint8_t>& window, size_t raw) {
+// The stream inflated the way a streaming reader does it, as Rust's inflate_stream does for fdeflate: input in the
+// manifest's `chunk` pieces, output into the `window` (zlib keeps its own history, so the window is reused and needs no
+// rolling). False if the stream doesn't end or doesn't inflate to the manifest's scanline bytes.
+bool inflate_streamed(z_stream& s, const std::vector<uint8_t>& stream, std::vector<uint8_t>& window, const StreamSpec& spec) {
+    const size_t raw = spec.scanline_bytes;
     size_t at = 0;
     while (true) {
-        const size_t end = std::min(at + kStreamChunk, stream.size());
+        const size_t end = std::min(at + spec.chunk, stream.size());
         s.next_in = const_cast<Bytef*>(stream.data() + at);
         s.avail_in = uInt(end - at);
         int rc = Z_OK;
@@ -323,53 +280,61 @@ bool inflate_streamed(z_stream& s, const std::vector<uint8_t>& stream, std::vect
     }
 }
 
-// The median over time's protocol: two warm-ups, at least five samples and `budget` seconds in all. -1 on a failure.
-template <typename F>
-double median_ms(double budget, F f) {
-    for (int w = 0; w < 2; w++) {
-        if (!f()) return -1;
-    }
-    std::vector<double> samples;
-    const double start = now_ms();
-    while (samples.size() < 5 || now_ms() - start < budget * 1e3) {
-        const double t = now_ms();
-        if (!f()) return -1;
-        samples.push_back(now_ms() - t);
-    }
-    std::sort(samples.begin(), samples.end());
-    return samples[samples.size() / 2];
-}
-
-// The inflate step alone, with zlib (what libpng and libspng inflate with), on each file's IDAT stream into its stored
-// scanlines: once with one inflate state reset between decodes, once with a new state each decode (libpng's way).
-// Interlaced files are skipped. The Rust harness's `inflate` times fdeflate the same way.
-int inflate_mode(const std::vector<std::string>& args) {
+// The names of the inflate commands' arguments: [--secs S] DIR NAME...
+struct InflateArgs {
     double budget = 1.0;
+    std::string dir;
+    std::vector<std::string> names;
+};
+
+bool parse_inflate_args(const std::vector<std::string>& args, InflateArgs& out) {
     size_t first = 0;
     if (args.size() >= 2 && args[0] == "--secs") {
-        budget = std::atof(args[1].c_str());
+        out.budget = std::atof(args[1].c_str());
         first = 2;
     }
+    if (args.size() < first + 2) return false;
+    out.dir = args[first];
+    out.names.assign(args.begin() + first + 1, args.end());
+    return true;
+}
+
+// The inflate step alone, with zlib (what libpng and libspng inflate with), on each file's stream into its scanlines:
+// once with one inflate state reset between decodes, once with a new state each decode (libpng's way). Interlaced files
+// are skipped; a file whose stream cannot be read is skipped with its reason. The Rust harness's `inflate` times fdeflate
+// the same way.
+int inflate_mode(const std::vector<std::string>& args) {
+    InflateArgs a;
+    if (!parse_inflate_args(args, a)) {
+        std::fprintf(stderr, "usage: png-c-harness inflate [--secs S] DIR NAME...\n");
+        return 2;
+    }
     size_t width = 0;
-    for (size_t i = first; i < args.size(); i++) width = std::max(width, stem(args[i]).size());
+    for (const auto& n : a.names) width = std::max(width, n.size());
     std::printf("Inflate only (zlib), median ms per decode: the IDAT stream to its scanlines.\n");
     std::printf("%*s  %22s  %22s\n", int(width), "", "reset, reused", "new per decode");
-    for (size_t i = first; i < args.size(); i++) {
-        std::vector<uint8_t> bytes;
-        PngInfo info;
-        if (!load(args[i], bytes, info)) return 1;
-        const std::string name = stem(args[i]);
-        if (info.interlace) {
+    for (const auto& name : a.names) {
+        Stream s;
+        std::string err;
+        if (!read_stream(a.dir, name, s, err)) {
+            std::printf("%-*s  skipped: %s\n", int(width), name.c_str(), err.c_str());
+            continue;
+        }
+        if (s.spec.interlace) {
             std::printf("%-*s  interlaced: skipped\n", int(width), name.c_str());
             continue;
         }
-        const std::vector<uint8_t> stream = zlib_input(idat_stream(bytes));
-        std::vector<uint8_t> out(stored_scanline_bytes(info));
-        z_stream s{};
-        if (init_inflate(&s) != Z_OK) return 1;
-        const double reused = median_ms(budget, [&] { return inflateReset(&s) == Z_OK && inflate_once(s, stream, out); });
-        inflateEnd(&s);
-        const double fresh = median_ms(budget, [&] {
+        std::vector<uint8_t> stream;
+        if (!zlib_input(s.zlib, stream)) {
+            std::printf("%-*s  skipped: the stream is under two bytes\n", int(width), name.c_str());
+            continue;
+        }
+        std::vector<uint8_t> out(s.spec.scanline_bytes);
+        z_stream z{};
+        if (init_inflate(&z) != Z_OK) return 1;
+        const double reused = median_ms(a.budget, [&] { return inflateReset(&z) == Z_OK && inflate_once(z, stream, out); });
+        inflateEnd(&z);
+        const double fresh = median_ms(a.budget, [&] {
             z_stream t{};
             if (init_inflate(&t) != Z_OK) return false;
             const bool ok = inflate_once(t, stream, out);
@@ -389,36 +354,40 @@ int inflate_mode(const std::vector<std::string>& args) {
 // inflate_streamed on each file's IDAT stream with zlib: one inflate state reset between decodes, and a new state each
 // decode (libpng's way). Interlaced files are skipped, as in inflate_mode.
 int inflate_stream_mode(const std::vector<std::string>& args) {
-    double budget = 1.0;
-    size_t first = 0;
-    if (args.size() >= 2 && args[0] == "--secs") {
-        budget = std::atof(args[1].c_str());
-        first = 2;
+    InflateArgs a;
+    if (!parse_inflate_args(args, a)) {
+        std::fprintf(stderr, "usage: png-c-harness inflate-stream [--secs S] DIR NAME...\n");
+        return 2;
     }
     size_t width = 0;
-    for (size_t i = first; i < args.size(); i++) width = std::max(width, stem(args[i]).size());
-    std::printf("Inflate, streamed (zlib, input in 16 KiB pieces, output in a 96 KiB window), median ms per decode.\n");
+    for (const auto& n : a.names) width = std::max(width, n.size());
+    std::printf("Inflate, streamed (zlib, input in pieces of the manifest's chunk, output in its window), median ms per decode.\n");
     std::printf("%*s  %22s  %22s\n", int(width), "", "reset, reused", "new per decode");
-    std::vector<uint8_t> window(96 << 10);
-    for (size_t i = first; i < args.size(); i++) {
-        std::vector<uint8_t> bytes;
-        PngInfo info;
-        if (!load(args[i], bytes, info)) return 1;
-        const std::string name = stem(args[i]);
-        if (info.interlace) {
+    for (const auto& name : a.names) {
+        Stream s;
+        std::string err;
+        if (!read_stream(a.dir, name, s, err)) {
+            std::printf("%-*s  skipped: %s\n", int(width), name.c_str(), err.c_str());
+            continue;
+        }
+        if (s.spec.interlace) {
             std::printf("%-*s  interlaced: skipped\n", int(width), name.c_str());
             continue;
         }
-        const std::vector<uint8_t> stream = zlib_input(idat_stream(bytes));
-        const size_t raw = stored_scanline_bytes(info);
-        z_stream s{};
-        if (init_inflate(&s) != Z_OK) return 1;
-        const double reused = median_ms(budget, [&] { return inflateReset(&s) == Z_OK && inflate_streamed(s, stream, window, raw); });
-        inflateEnd(&s);
-        const double fresh = median_ms(budget, [&] {
+        std::vector<uint8_t> stream;
+        if (!zlib_input(s.zlib, stream)) {
+            std::printf("%-*s  skipped: the stream is under two bytes\n", int(width), name.c_str());
+            continue;
+        }
+        std::vector<uint8_t> window(s.spec.window);
+        z_stream z{};
+        if (init_inflate(&z) != Z_OK) return 1;
+        const double reused = median_ms(a.budget, [&] { return inflateReset(&z) == Z_OK && inflate_streamed(z, stream, window, s.spec); });
+        inflateEnd(&z);
+        const double fresh = median_ms(a.budget, [&] {
             z_stream t{};
             if (init_inflate(&t) != Z_OK) return false;
-            const bool ok = inflate_streamed(t, stream, window, raw);
+            const bool ok = inflate_streamed(t, stream, window, s.spec);
             inflateEnd(&t);
             return ok;
         });
@@ -435,30 +404,32 @@ int inflate_stream_mode(const std::vector<std::string>& args) {
 // wuffs_inflate_stream (Wuffs' zlib decoder, streamed) on each file's IDAT stream: one decoder reset between decodes, and
 // a new decoder each decode. Interlaced files are skipped, as in inflate_stream_mode.
 int inflate_wuffs_mode(const std::vector<std::string>& args) {
-    double budget = 1.0;
-    size_t first = 0;
-    if (args.size() >= 2 && args[0] == "--secs") {
-        budget = std::atof(args[1].c_str());
-        first = 2;
+    InflateArgs a;
+    if (!parse_inflate_args(args, a)) {
+        std::fprintf(stderr, "usage: png-c-harness inflate-wuffs [--secs S] DIR NAME...\n");
+        return 2;
     }
     size_t width = 0;
-    for (size_t i = first; i < args.size(); i++) width = std::max(width, stem(args[i]).size());
-    std::printf("Inflate, Wuffs zlib, median ms per decode: streamed (input in 16 KiB pieces, output in a 96 KiB window) and in one call.\n");
+    for (const auto& n : a.names) width = std::max(width, n.size());
+    std::printf("Inflate, Wuffs zlib, median ms per decode: streamed (input in pieces of the manifest's chunk, output in its window) and in one call.\n");
     std::printf("%*s  %22s  %22s  %22s  %22s\n", int(width), "", "streamed, reused", "streamed, new", "one call, reused", "one call, new");
-    std::vector<uint8_t> window(96 << 10);
-    for (size_t i = first; i < args.size(); i++) {
-        std::vector<uint8_t> bytes;
-        PngInfo info;
-        if (!load(args[i], bytes, info)) return 1;
-        const std::string name = stem(args[i]);
-        if (info.interlace) {
+    for (const auto& name : a.names) {
+        Stream s;
+        std::string err;
+        if (!read_stream(a.dir, name, s, err)) {
+            std::printf("%-*s  skipped: %s\n", int(width), name.c_str(), err.c_str());
+            continue;
+        }
+        if (s.spec.interlace) {
             std::printf("%-*s  interlaced: skipped\n", int(width), name.c_str());
             continue;
         }
-        const std::vector<uint8_t> stream = idat_stream(bytes);
-        const size_t raw = stored_scanline_bytes(info);
-        const double reused = median_ms(budget, [&] { return wuffs_inflate_stream(stream, window, raw, false); });
-        const double fresh = median_ms(budget, [&] { return wuffs_inflate_stream(stream, window, raw, true); });
+        const std::vector<uint8_t>& stream = s.zlib;
+        const size_t raw = s.spec.scanline_bytes;
+        std::vector<uint8_t> window(s.spec.window);
+        const double budget = a.budget;
+        const double reused = median_ms(budget, [&] { return wuffs_inflate_stream(stream, window, s.spec, false); });
+        const double fresh = median_ms(budget, [&] { return wuffs_inflate_stream(stream, window, s.spec, true); });
         std::vector<uint8_t> whole(raw);
         const double once_reused = median_ms(budget, [&] { return wuffs_inflate_once(stream, whole, false); });
         const double once_fresh = median_ms(budget, [&] { return wuffs_inflate_once(stream, whole, true); });
@@ -472,7 +443,9 @@ int inflate_wuffs_mode(const std::vector<std::string>& args) {
     return 0;
 }
 
-// Each decoder's output for each file, as DIR/NAME.DECODER.raw: for finding where a decoder differs from the app.
+// Each decoder's output for each file, as DIR/NAME.DECODER.raw and DIR/NAME.DECODER.txt: the samples, and one `status=` line
+// (`status=ok width= height= channels= bytes_per_sample=`, or `status=failed why=` / `status=unsupported why=`), the format
+// the Rust harness's `dump` writes and `compare-dumps` reads.
 int dump_mode(const std::vector<std::string>& args) {
     if (args.size() < 2) {
         std::fprintf(stderr, "usage: png-c-harness dump DIR FILE...\n");
@@ -484,15 +457,27 @@ int dump_mode(const std::vector<std::string>& args) {
         std::vector<uint8_t> bytes;
         PngInfo info;
         if (!load(args[i], bytes, info)) return 1;
-        for (size_t d = 0; d < decoders.size(); d++) {
-            Result r = decoders[d]->decode(bytes, info);
-            if (r.status != Status::Ok) continue;
-            const std::string path = dir + "/" + stem(args[i]) + "." + names()[d] + ".raw";
-            std::FILE* f = std::fopen(path.c_str(), "wb");
-            if (!f) return 1;
-            std::fwrite(decoders[d]->out().data(), 1, decoders[d]->out().size(), f);
-            std::fclose(f);
-            std::printf("%s\n", path.c_str());
+        for (auto& e : decoders) {
+            const Result r = e.dec->decode(bytes, info);
+            const std::string base = dir + "/" + stem(args[i]) + "." + e.name;
+            std::string line;
+            if (r.status == Status::Ok) {
+                const Dims& d = e.dec->dims();
+                line = "status=ok width=" + std::to_string(d.width) + " height=" + std::to_string(d.height) +
+                       " channels=" + std::to_string(d.channels) + " bytes_per_sample=" + std::to_string(d.bytes_per_sample) + "\n";
+                std::FILE* f = std::fopen((base + ".raw").c_str(), "wb");
+                if (!f) return 1;
+                std::fwrite(e.dec->out().data(), 1, e.dec->out().size(), f);
+                std::fclose(f);
+            } else {
+                const char* status = r.status == Status::Failed ? "failed" : "unsupported";
+                line = std::string("status=") + status + " why=" + r.why + "\n";
+            }
+            std::FILE* t = std::fopen((base + ".txt").c_str(), "wb");
+            if (!t) return 1;
+            std::fwrite(line.data(), 1, line.size(), t);
+            std::fclose(t);
+            std::printf("%s\n", (base + ".txt").c_str());
         }
     }
     return 0;
@@ -512,20 +497,20 @@ int profile_mode(const std::vector<std::string>& args) {
         else break;
         first += 2;
     }
-    size_t index = names().size();
-    for (size_t i = 0; i < names().size(); i++) {
-        if (names()[i] == want) index = i;
+    auto decoders = make_all();
+    size_t index = decoders.size();
+    for (size_t i = 0; i < decoders.size(); i++) {
+        if (decoders[i].name == want) index = i;
     }
-    if (index == names().size()) {
+    if (index == decoders.size()) {
         std::fprintf(stderr, "usage: png-c-harness profile --decoder {libpng|libspng|wuffs} [--secs S] FILE...\n");
         return 2;
     }
-    auto decoders = make_all();
     for (size_t i = first; i < args.size(); i++) {
         std::vector<uint8_t> bytes;
         PngInfo info;
         if (!load(args[i], bytes, info)) return 1;
-        Decoder& dec = *decoders[index];
+        Decoder& dec = *decoders[index].dec;
         const double start = now_ms();
         size_t decodes = 0;
         while (now_ms() - start < budget * 1e3) {
@@ -546,16 +531,15 @@ int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
     if (args.empty()) {
         std::fprintf(stderr,
-                     "usage: png-c-harness time [--secs S] FILE... | compare DIR FILE... | allocs FILE... | dump DIR FILE... | "
-                     "profile --decoder NAME [--secs S] FILE... | inflate [--secs S] FILE... | inflate-stream [--secs S] FILE... | "
-                     "inflate-wuffs [--secs S] FILE...\n");
+                     "usage: png-c-harness time [--secs S] FILE... | allocs FILE... | dump DIR FILE... | "
+                     "profile --decoder NAME [--secs S] FILE... | inflate [--secs S] DIR NAME... | inflate-stream [--secs S] DIR NAME... | "
+                     "inflate-wuffs [--secs S] DIR NAME...\n");
         return 2;
     }
     const std::string cmd = args[0];
     args.erase(args.begin());
     heap::enable(cmd == "allocs");  // before any decode: only the allocs command counts
     if (cmd == "time") return time_mode(args);
-    if (cmd == "compare") return compare_mode(args);
     if (cmd == "allocs") return allocs_mode(args);
     if (cmd == "dump") return dump_mode(args);
     if (cmd == "inflate") return inflate_mode(args);

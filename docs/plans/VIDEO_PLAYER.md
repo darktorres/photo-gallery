@@ -577,10 +577,8 @@ cache is set, and its loop needs display-resample with a fixed display fps. Neit
 
 ## Videos and animations (M2)
 
-Our FFmpeg is BtbN's `gpl-shared` build, n9.0.2-39-g7adfbe40dc. A copy is at `D:\PhotoGallery\tools\ffmpeg-9.0`. The app
-and the video test take FFmpeg from `FFMPEG_DIR` when it is set, and from the pinned build in `.deps/ffmpeg` (which
-`just setup` fills) when it is not (`crates/video/build.rs`). Whether that copy and `.deps/ffmpeg` are the same build is
-not checked here. The test's x264 clips need the GPL encoders.
+FFmpeg is the pinned BtbN `gpl-shared` build; the FFmpeg paragraph of `crates/README.md` is the one description of the pin
+and of where the app and the video test look for it. The test's x264 clips need the GPL encoders.
 
 ### Measured here
 

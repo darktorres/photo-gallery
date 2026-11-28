@@ -142,7 +142,7 @@ fn run(cli: Cli) -> Result<()> {
             let mut setup = setup(home, create);
             setup.pin_readers = pin_readers;
             setup.pin_workers = pin_workers;
-            let perf = perf.or_else(|| pg_platform::env::read(pg_platform::env::Var::PerfLog).map(PathBuf::from));
+            let perf = perf.or_else(pg_perf::env_path);
             with_perf(perf.as_deref(), || {
                 let headless = Headless::open(&setup)?;
                 headless.start()?;
@@ -211,8 +211,7 @@ fn run(cli: Cli) -> Result<()> {
 /// Runs `body` with the perf log at `path` open (when there is one), and prints its table when the run ends.
 fn with_perf(path: Option<&std::path::Path>, body: impl FnOnce() -> Result<()>) -> Result<()> {
     let Some(path) = path else { return body() };
-    let meta = json!({ "program": pg_perf::PROGRAM, "version": env!("CARGO_PKG_VERSION"), "command": "pg-driver run" });
-    pg_perf::open(path, meta).with_context(|| format!("opening the perf log {}", path.display()))?;
+    pg_perf::open_run(path, "pg-driver run")?;
     let outcome = {
         let _root = pg_perf::span("cmd.driver.run");
         body()

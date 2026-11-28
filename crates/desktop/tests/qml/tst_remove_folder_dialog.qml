@@ -38,19 +38,19 @@ TestCase {
 
     function test_the_folder_is_named() {
         const d = shown("D:\\Photos\\Trips");
-        compare(d.folderText, "D:\\Photos\\Trips");
+        compare(d.subjectText, "D:\\Photos\\Trips");
     }
 
     // The question is laid out under the folder's name, not over it, and inside the dialog's height.
     function test_the_question_sits_under_the_folder() {
         const d = shown("D:\\Photos\\Trips");
-        verify(d.questionLabel.y >= d.folderLabelItem.y + d.folderLabelItem.height);
+        verify(d.questionLabel.y >= d.subjectLabelItem.y + d.subjectLabelItem.height);
     }
 
     function test_cancel_has_the_focus_when_it_opens() {
         const d = shown("D:\\Photos");
         tryVerify(() => d.cancelButton.activeFocus);
-        verify(!d.removeButton.activeFocus);
+        verify(!d.confirmButton.activeFocus);
     }
 
     function test_enter_does_not_confirm() {
@@ -95,8 +95,8 @@ TestCase {
             target: d,
             signalName: "confirmed"
         });
-        waitForRendering(d.removeButton);
-        mouseClick(d.removeButton);
+        waitForRendering(d.confirmButton);
+        mouseClick(d.confirmButton);
         tryVerify(() => !d.opened);
         compare(confirmed.count, 1);
     }

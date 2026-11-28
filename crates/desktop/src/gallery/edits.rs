@@ -38,7 +38,7 @@ impl qobject::GalleryModel {
             .ok()
             .flatten()
             .is_some();
-            let _ = model.queue(move |model| model.turn_done(id, turns, written));
+            crate::pump::deliver(&model, move |model| model.turn_done(id, turns, written));
         });
     }
 
@@ -94,7 +94,7 @@ impl qobject::GalleryModel {
         let Some((ids, revision)) = self.grid.turned_request() else { return };
         crate::app::session().entries(ids, move |read| {
             let Some(fresh) = crate::app::observe(Op::Reload, read, |e| Notice::ReloadFailed {
-                error: crate::app::error_text(&format!("{e:#}")),
+                error: pg_model::notice::error_text(e),
             }) else {
                 return;
             };
@@ -134,7 +134,7 @@ impl qobject::GalleryModel {
         let model = self.qt_thread();
         worker::run(move || {
             if edit_outcome(EditOp::Rate, crate::app::get().edit().rate(id, rating)).is_some() {
-                let _ = model.queue(move |model| model.rating_written(id, rating));
+                crate::pump::deliver(&model, move |model| model.rating_written(id, rating));
             }
         });
     }
@@ -177,7 +177,7 @@ impl qobject::GalleryModel {
             }))
             .ok()
             .flatten();
-            let _ = model.queue(move |model| model.border_mark_done(e.id, marked, written.is_some()));
+            crate::pump::deliver(&model, move |model| model.border_mark_done(e.id, marked, written.is_some()));
         });
     }
 
@@ -251,9 +251,9 @@ fn unturned(pending: Turns, taken: Turns) -> Turns {
 }
 
 /// The inbox says that the edit `op` couldn't be saved, for `error`.
-fn edit_outcome<T, E: std::fmt::Display>(op: EditOp, result: Result<T, E>) -> Option<T> {
+fn edit_outcome<T, E: core::error::Error + 'static>(op: EditOp, result: Result<T, E>) -> Option<T> {
     crate::app::observe(pg_model::notice::Op::Edit(op), result, |e| Notice::EditFailed {
         op,
-        error: crate::app::error_text(e),
+        error: pg_model::notice::error_text(e),
     })
 }

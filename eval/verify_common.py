@@ -4,6 +4,7 @@ this module loads no torch, so a tool that needs only these helpers does not pay
 
 import argparse
 import csv
+import io
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
+from atomic import atomic_text
 from common import WORK_DIR, WORK_SIDE
 from verify_types import COLUMNS, ROTATIONS, csv_row
 
@@ -122,11 +124,14 @@ def score(row: dict, out: dict, expected: str | None) -> None:
 
 
 def write_outputs(prefix: str, args, params: Params, labels: tuple, results: list[dict], seconds: float) -> None:
-    with (WORK_DIR / f"{prefix}_{args.model}.csv").open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, COLUMNS, extrasaction="ignore")
-        w.writeheader()
-        for r in results:
-            w.writerow(csv_row(r))
+    """Writes the results CSV, then the summary JSON last: the JSON is the completion marker (rescore reads both), so a
+    run cut off before it leaves no summary to mistake for finished. Both files replace atomically."""
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, COLUMNS, extrasaction="ignore")
+    w.writeheader()
+    for r in results:
+        w.writerow(csv_row(r))
+    atomic_text(WORK_DIR / f"{prefix}_{args.model}.csv", buf.getvalue())
 
     decisions = ["match", "unrelated", "error"]
     confusion = {lab: {d: sum(r["label"] == lab and r["decision"] == d for r in results) for d in decisions} for lab in labels}
@@ -140,7 +145,7 @@ def write_outputs(prefix: str, args, params: Params, labels: tuple, results: lis
         "seconds": seconds,
         "confusion": confusion,
     }
-    (WORK_DIR / f"{prefix}_{args.model}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_text(WORK_DIR / f"{prefix}_{args.model}.json", json.dumps(summary, indent=2))
 
     print(f"\n{len(results)} pairs ({seconds} s of image work)")
     print("| label | " + " | ".join(decisions) + " |")

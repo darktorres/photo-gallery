@@ -1,0 +1,7 @@
+pin-base444-1mp
+pin-base444-3mp
+pin-prog420-1mp
+pin-base420-1mp
+phone-base420-4mp
+sony-base422-7mp
+a6000-base422-24mp

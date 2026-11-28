@@ -205,7 +205,7 @@ ModalOverlay {
                     readonly property bool chosen: panel.selectedKey.length > 0 && row.key === panel.selectedKey
                     width: list.width
                     height: list.rowHeight
-                    color: row.chosen ? Theme.chosenRow : (row.index % 2 ? "#242424" : "transparent")
+                    color: row.chosen ? Theme.chosenRow : (row.index % 2 ? Theme.alternateRow : "transparent")
                     Accessible.role: Accessible.ListItem
                     Accessible.name: row.title
                     Accessible.description: row.source
@@ -219,7 +219,7 @@ ModalOverlay {
                             Layout.preferredWidth: 8
                             Layout.preferredHeight: 8
                             radius: 4
-                            color: row.level === 2 ? Theme.invalidText : (row.level === 1 ? Theme.statusWarning : "#6a9fd8")
+                            color: row.level === 2 ? Theme.invalidText : (row.level === 1 ? Theme.statusWarning : Theme.infoText)
                         }
                         Label {
                             text: row.title

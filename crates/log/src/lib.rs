@@ -39,11 +39,15 @@
 //! - rotations are serialized between processes by an OS lock on `gallery.log.lock` (std's `File::try_lock`, released by
 //!   the OS when a process ends): a process that finds it taken skips the rotation for this record;
 //! - an aside file left by a crash between the renames is finished first, under the lock; the reader reads it meanwhile, in
-//!   its place between `.1` and the file;
+//!   its place between `.1` and the file. When that finish keeps failing (a shift can't be renamed), the file is still
+//!   bounded: past twice the cap the older history goes instead of the new lines (the file's text replaces the aside
+//!   file's, and the file is emptied; when the aside file can't be written either, the file is emptied alone, losing its
+//!   own text);
 //! - **skip, then fall back:** when the file can't be renamed (another process has it open without sharing its deletion),
 //!   the rotation is skipped for this record and tried at the next, so the file runs a few lines past its cap. Only once it
 //!   has grown past twice the cap (the rename fails persistently) is it copied aside and emptied in place. That can lose a
-//!   line another instance of the app appends between the copy and the emptying: **the one documented loss**.
+//!   line another instance of the app appends between the copy and the emptying: **the one documented loss**, which the
+//!   fallback above shares.
 //!
 //! The reader takes the plain lines an older build wrote (`2026-10-30 17:04:16 text`, as info, with their time), the lines a
 //! plain record ran on to (a panic's backtrace, as its detail), and a JSON line the app was stopped in the middle of (as
@@ -71,7 +75,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use file::{FILE_CAP, FILES, LogFile, read_all};
 use pg_model::notice::{Level, cut_at_edge};
@@ -245,11 +248,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn now_ms() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-}
-
 /// `2026-10-30 17:04:16`, local time.
 fn local_time() -> String {
     let t = pg_platform::clock::local_time();
@@ -264,7 +262,7 @@ impl Logger {
             ring: Mutex::new(Ring::default()),
             seq: AtomicU64::new(0),
             pid: std::process::id(),
-            session: now_ms(),
+            session: pg_platform::clock::unix_now_ms(),
             #[cfg(test)]
             fault: Mutex::new(None),
         }
@@ -282,7 +280,7 @@ impl Logger {
 
     fn make(&self, level: Level, target: &str, message: &str, detail: Option<&str>) -> Record {
         Record {
-            t_ms: Some(now_ms()),
+            t_ms: Some(pg_platform::clock::unix_now_ms()),
             local: local_time(),
             level,
             target: target.to_string(),

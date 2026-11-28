@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use crate::bridges::gallery_state::DetailsDelivery;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
+use pg_client::revision::Ticket;
 use pg_model::details::Details;
 use pg_model::ids::FileId;
 
@@ -61,9 +62,7 @@ pub(super) fn publish_shown(file: Option<FileId>) {
 /// (`Initialize`), before the window sends it anything; so a `post` with no model is a bug, and is logged, not dropped.
 pub(crate) fn post(run: impl FnOnce(Pin<&mut qobject::GalleryModel>) + Send + 'static) {
     MODEL.with(|model| match model.borrow().as_ref() {
-        Some(thread) => {
-            let _ = thread.queue(run);
-        }
+        Some(thread) => crate::pump::deliver(thread, run),
         None => pg_log::warn("gallery", "a command reached the grid model before it was made; it wasn't carried out"),
     });
 }
@@ -74,8 +73,8 @@ impl cxx_qt::Initialize for qobject::GalleryModel {
     fn initialize(mut self: Pin<&mut Self>) {
         let thread = self.qt_thread();
         MODEL.with(|model| *model.borrow_mut() = Some(thread));
-        let deliver: DetailsDelivery = Arc::new(|generation: u64, file: FileId, details: Option<Details>| {
-            post(move |model| model.details_read(generation, file, details));
+        let deliver: DetailsDelivery = Arc::new(|ticket: Ticket, file: FileId, details: Option<Details>| {
+            post(move |model| model.details_read(ticket, file, details));
         });
         self.as_mut().rust_mut().details_delivery = Some(deliver);
     }

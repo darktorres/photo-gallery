@@ -16,6 +16,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+# tools/, for pgtools: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pgtools import fail
+
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -57,7 +62,7 @@ def folder_path(conn: sqlite3.Connection, name: str) -> str:
     stored = [text_of(p) for (p,) in conn.execute("select path from folders")]
     matches = [p for p in stored if p.replace("/", "\\").endswith(name)]
     if len(matches) != 1:
-        sys.exit(f"expected one folder ending in {name}, found {matches}; import the library first")
+        fail(f"expected one folder ending in {name}, found {matches}; import the library first")
     return merged(matches[0])
 
 
@@ -112,7 +117,7 @@ def settled(catalog: Path) -> None:
     conn.close()
     print(f"borders due: {due}, pending file writes: {writes}")
     if due or writes:
-        sys.exit("the catalog still has work: borders due or file writes pending")
+        fail("the catalog still has work: borders due or file writes pending")
 
 
 def main() -> None:

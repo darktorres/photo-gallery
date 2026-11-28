@@ -63,13 +63,16 @@ macro_rules! under_root {
 }
 
 /// No thumbnail failure is recorded for the `files` alias `$file` at its current size, mtime and turns: the Thumbs
-/// pass does not list such a file again until it changes or Retry clears its row. Inside a `WHERE`.
+/// pass does not list such a file again until it changes or Retry clears its row. Inside a `WHERE`. This is the one
+/// predicate of that rule: the thumbnail pass's work (`Catalog::thumb_candidates`) and the other passes' lists use it.
 macro_rules! thumbs_not_failed {
     ($file:literal) => {
         concat!(
             "NOT EXISTS (SELECT 1 FROM file_failures x WHERE x.file_id = ",
             $file,
-            ".id AND x.pass = 'thumbs' AND x.retry = 0 AND x.size = ",
+            ".id AND x.pass = '",
+            pg_model::pass_thumbs!(),
+            "' AND x.retry = 0 AND x.size = ",
             $file,
             ".size AND x.mtime = ",
             $file,

@@ -8,7 +8,7 @@
 //!   From here the folder is not a library folder, and no walk of it can write.
 //! - **B** [`Catalog::hide_pages`]: its files are marked missing, in batches, so the grid and every pass stop seeing them
 //!   before anything is deleted.
-//! - **C** [`Catalog::drive_removals`]: its files are deleted in batches of `WRITE_BATCH`, each batch in one short
+//! - **C** [`Catalog::drive_removals`]: its files are deleted in batches of `SWEEP_BATCH`, each batch in one short
 //!   transaction (the cascades go with it: analyses, ratings, pairs, failures). A file with a recorded write (`file_writes.
 //!   temp`, the only whole copy of an edit) is kept, and so is its folder: the write finishes it, or the user discards it
 //!   ([`Catalog::discard_removal`]).
@@ -31,8 +31,8 @@ use pg_model::rules::{Path as RulePath, PathRules};
 
 use crate::core::Catalog;
 use crate::error::{Error, Result};
-use crate::transaction::{checkpoint_truncate, write_transaction};
-use crate::types::{WRITE_BATCH, roots_on, stored_path};
+use crate::transaction::{checkpoint_truncate, durable_transaction, write_transaction};
+use crate::types::{SWEEP_BATCH, roots_on, stored_path};
 
 /// What a drive of the removals did: the files deleted, the files kept for an unfinished write, and whether the drive
 /// was stopped before the end (the removal goes on at the next drive).
@@ -81,7 +81,7 @@ impl Catalog {
     /// [`Catalog::hide_pages`] runs.
     pub fn begin_removal(&self, root: RootId, expected: &RulePath) -> Result<Begun> {
         let rules = self.rules;
-        let tx = write_transaction(&self.conn)?;
+        let tx = durable_transaction(&self.conn)?;
         let stored: Option<Vec<u8>> =
             tx.query_row("SELECT path FROM roots WHERE id = ?1", [root.get()], |r| r.get(0)).optional()?;
         let Some(bytes) = stored else { return Ok(Begun::NotFound) };
@@ -120,8 +120,8 @@ impl Catalog {
             rows.collect::<rusqlite::Result<_>>()?
         };
         let mut hidden: u64 = 0;
-        for batch in ids.chunks(WRITE_BATCH) {
-            let tx = write_transaction(&self.conn)?;
+        for batch in ids.chunks(SWEEP_BATCH) {
+            let tx = durable_transaction(&self.conn)?;
             if batch_skipped(&tx, rules, path, &bytes)? {
                 tx.commit()?;
                 break;
@@ -193,7 +193,7 @@ impl Catalog {
     pub fn adopt_hidden_folders(&self) -> Result<u64> {
         let rules = self.rules;
         let mut covering: Vec<RulePath> = self.removal_markers()?.into_iter().map(|m| m.path).collect();
-        let tx = write_transaction(&self.conn)?;
+        let tx = durable_transaction(&self.conn)?;
         let roots: Vec<RulePath> = roots_on(&tx, rules)?.into_iter().map(|r| r.path).collect();
         let candidates: Vec<Vec<u8>> = {
             // By their bytes: a folder comes before the folders under it, so the top one's marker covers the rest.
@@ -276,7 +276,7 @@ impl Catalog {
     pub fn discard_removal(&self, path: &RulePath) -> Result<Option<Discarded>> {
         let rules = self.rules;
         let bytes = rules.join(path);
-        let tx = write_transaction(&self.conn)?;
+        let tx = durable_transaction(&self.conn)?;
         if !marker_present(&tx, &bytes)? {
             return Ok(None);
         }
@@ -354,7 +354,7 @@ fn drive_one(
     let rules = catalog.rules;
     let bytes = rules.join(path);
     let folders = folder_ids_under(&catalog.conn, rules, path)?;
-    let page = format!("{PAGE}{WRITE_BATCH}");
+    let page = format!("{PAGE}{SWEEP_BATCH}");
     loop {
         let ids: Vec<i64> = {
             let mut stmt = catalog.conn.prepare_cached(&page)?;
@@ -374,7 +374,7 @@ fn drive_one(
         if !before_page(&ids) {
             return Ok(false);
         }
-        let tx = write_transaction(&catalog.conn)?;
+        let tx = durable_transaction(&catalog.conn)?;
         if batch_skipped(&tx, rules, path, &bytes)? {
             tx.commit()?;
             return Ok(true);
@@ -385,7 +385,7 @@ fn drive_one(
         driven.files += count_u64(deleted);
     }
     // Step D: the folders that hold no file, the walks under the folder, and the marker, once nothing is kept.
-    let tx = write_transaction(&catalog.conn)?;
+    let tx = durable_transaction(&catalog.conn)?;
     if !marker_present(&tx, &bytes)? {
         return Ok(true);
     }
@@ -827,7 +827,7 @@ mod tests {
     /// A stop between two batches: the first batch is deleted, the rest is kept, and the next run deletes the rest.
     fn a_removal_stopped_between_batches_keeps_the_rest_for_the_next_run(rules: PathRules) {
         let c = library(rules);
-        let bulk = i64::try_from(WRITE_BATCH).unwrap() + 5;
+        let bulk = i64::try_from(SWEEP_BATCH).unwrap() + 5;
         c.conn
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
@@ -846,17 +846,17 @@ mod tests {
             .drive_removals(&mut |ids| {
                 batches += 1;
                 if batches == 1 {
-                    assert_eq!(ids.len(), WRITE_BATCH, "a full batch first");
+                    assert_eq!(ids.len(), SWEEP_BATCH, "a full batch first");
                 }
                 batches == 1
             })
             .unwrap();
         assert!(stopped.stopped);
-        assert_eq!(stopped.files, u64::try_from(WRITE_BATCH).unwrap());
-        assert_eq!(rows(&c, "files"), total - i64::try_from(WRITE_BATCH).unwrap());
+        assert_eq!(stopped.files, u64::try_from(SWEEP_BATCH).unwrap());
+        assert_eq!(rows(&c, "files"), total - i64::try_from(SWEEP_BATCH).unwrap());
         assert_eq!(c.removal_markers().unwrap().len(), 1);
         let rest = resume(&c, rules);
-        assert_eq!(rest.files, u64::try_from(total).unwrap() - u64::try_from(WRITE_BATCH).unwrap());
+        assert_eq!(rest.files, u64::try_from(total).unwrap() - u64::try_from(SWEEP_BATCH).unwrap());
         assert_eq!((rows(&c, "files"), rows(&c, "folders")), (0, 0));
     }
 

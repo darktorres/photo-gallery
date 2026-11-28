@@ -11,13 +11,21 @@
 //! end; the source is only read.
 
 use std::io::Write as _;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use pg_model::rules::PathRules;
-use rusqlite::{Connection, params};
+#[macro_use]
+#[path = "probe/bail.rs"]
+mod bail;
+#[path = "probe/result.rs"]
+mod result;
+#[path = "probe/wal.rs"]
+mod wal;
 
-/// The probe's result: any error, its words kept as text.
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+use pg_model::rules::PathRules;
+use result::Result;
+use rusqlite::{Connection, params};
+use wal::wal_of;
 
 const INSERTS: i64 = 100_000;
 const LOOKUPS: usize = 200_000;
@@ -27,18 +35,20 @@ const EXACT: &str = "CREATE INDEX probe_exact ON files(mid, missing, name)";
 const KEYED: &str = "CREATE INDEX files_mn ON files(mid, missing, path_name_key(name))";
 
 fn main() -> Result<()> {
-    let Some(source) = std::env::args().nth(1) else { return Err("usage: name_index_probe <catalog.sqlite>".into()) };
+    let Some(source) = std::env::args().nth(1) else { bail!("usage: name_index_probe <catalog.sqlite>") };
     let dir = pg_testkit::run_folder("scratch_catalog", "name-index-probe")?;
     let db = dir.join("catalog.sqlite");
     std::fs::copy(&source, &db)?;
     // A WAL-mode catalog keeps its newest pages in its log until a checkpoint: the copy takes the log too.
-    let log = format!("{source}-wal");
-    if std::path::Path::new(&log).exists() {
-        std::fs::copy(&log, format!("{}-wal", db.display()))?;
+    let log = wal_of(Path::new(&source));
+    if log.exists() {
+        std::fs::copy(&log, wal_of(&db))?;
     }
-    let conn = Connection::open(&db)?;
-    pg_query::register_functions(&conn, rules_of(&conn)?)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA cache_size = -262144; PRAGMA foreign_keys = OFF;")?;
+    // The catalog's own opener (its settings, its functions), for the rules the copy records. What this probe varies: the
+    // page cache, and the foreign keys, which the catalog keeps on.
+    let rules = rules_of(&Connection::open(&db)?)?;
+    let conn = pg_catalog::fixture::open_raw(&db, rules)?;
+    conn.execute_batch("PRAGMA cache_size = -262144; PRAGMA foreign_keys = OFF;")?;
     let mut out = std::io::stdout().lock();
 
     // The builds, each on a table without the other.

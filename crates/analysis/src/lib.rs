@@ -44,6 +44,14 @@ pub enum Error {
 /// The analysis's result.
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// Whether the file couldn't be read this time (an I/O failure, of the file or of its video), not that its bytes don't
+    /// decode: a file read again later may be fine.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Error::Read { .. }) || matches!(self, Error::Video(video) if video.is_unreadable())
+    }
+}
+
 /// Converts a side of a picture, as `what` names it, into the 4 bytes the hash and the detection take.
 pub(crate) fn side(n: usize, what: &'static str) -> Result<u32> {
     u32::try_from(n).map_err(|source| Error::Size { what, source })

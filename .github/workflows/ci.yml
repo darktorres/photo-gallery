@@ -2,7 +2,8 @@
 # and `linux` (the whole workspace on Linux, with Qt for Linux: the same recipes as the Windows job, lint, the module
 # cycles, tests and the QML tests). Both run the Justfile's recipes, so a check that passes here passes there; the steps that are not
 # recipes are the setup. The pins step (`github_files.py pins`) writes the Justfile's pins to the environment, right after
-# checkout (on Windows, after the pinned Python), so the Justfile is the one place a version is written. The compiler is pinned in rust-toolchain.toml. Actions are pinned to commit
+# checkout (on Windows, after the pinned Python), so the Justfile is the one place a version is written. The compiler is pinned in rust-toolchain.toml.
+# Python pins live in pyproject.toml (its dependency groups; uv.lock holds their hashes), not in any requirements file. Actions are pinned to commit
 # SHAs with the tag in the comment; .github/dependabot.yml proposes updates. The Linux packages are in docker/apt-packages.txt.
 #
 # Inputs from outside the repository, and what each one is pinned to:
@@ -87,9 +88,7 @@ jobs:
       # release's installer, checked against the release's SHA-256) and CLANG_CL points at it for every later step.
       - name: clang-cl 22 for parajpeg's C++ (installed beside the runner's LLVM 20)
         shell: pwsh
-        env:
-          LLVM_VERSION: "22.1.8"
-          LLVM_SHA256: "16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c"
+        # LLVM_VERSION and LLVM_SHA256 are the Justfile's, written by the pins step (tools/ci/github_files.py).
         run: |
           $installer = Join-Path $env:RUNNER_TEMP "LLVM-$env:LLVM_VERSION-win64.exe"
           Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/LLVM-$env:LLVM_VERSION-win64.exe" -OutFile $installer

@@ -1,4 +1,4 @@
-// Mascot: a left click shows the next mascot, a right click the previous one, both wrapping around the 40. Run by
+// Mascot: a left click shows the next mascot, a right click the previous one, both wrapping around the count. Run by
 // `just qmltest`. The mascots' qrc: files aren't staged for the tests, so the image itself doesn't load here; the
 // numbers and the source's file name are what's checked.
 import QtQuick

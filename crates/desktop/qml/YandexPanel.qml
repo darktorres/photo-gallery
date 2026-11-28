@@ -22,8 +22,6 @@ Rectangle {
     // A result is shown at full size (a modal panel over this one: Main reports it, PanelKind.YandexPreview).
     readonly property bool previewOpen: preview.visible
 
-    // The gallery's gap: the results are spaced as the grid's cells are.
-    required property real gap
     // The window's pixel ratio, for the preview (YandexPreview).
     required property real dpr
 
@@ -84,7 +82,7 @@ Rectangle {
         spacing: 12
         Label {
             textFormat: Text.PlainText
-            text: header.title + " (" + header.count + ")"
+            text: words.phrase("ui-group-count", 0, header.title, words.count(header.count))
             font.bold: true
         }
         Button {
@@ -115,7 +113,7 @@ Rectangle {
     }
 
     Keys.onPressed: e => {
-        if (keymap.panelAction(e.key) !== YandexPanel.PanelAction.Close)
+        if (keymap.panelAction(e.key, e.modifiers) !== YandexPanel.PanelAction.Close)
             return;
         close();
         e.accepted = true;
@@ -132,34 +130,20 @@ Rectangle {
     }
 
     // The results are its rows, and its state comes across when it changes (the change pump, src/yandex.rs). They are
-    // laid out in the width of the list they are in, at the gallery's gap (their frames).
+    // laid out in the width of the list they are in, at the gallery's gap (their frames, `layout::GAP`).
     YandexSearch {
         id: yandex
         layoutWidth: sections.width
-        gap: panel.gap
     }
 
     // Where the picked results are saved: the picker asks for the folder, then they are saved into it (`done`).
-    FolderPicker {
-        id: savePicker
-        onDone: yandex.downloadPicked()
-        onOpenInApp: saveDialog.open = true
-        // A dialog that could not open is said on the status line (this picker is only the save's). A folder the dialog
-        // cannot list is said in the dialog itself (saveDialog.failure, the picker's listError).
-        onFailed: (purpose, message) => yandex.showFailure(message)
-    }
-    FolderPickerDialog {
-        id: saveDialog
-        z: 100
-        names: savePicker.names
-        here: savePicker.here
-        failure: savePicker.listError
-        onGoUp: savePicker.up()
-        onOpenRow: row => savePicker.enter(row)
-        onChooseRow: row => savePicker.choose(row)
-        onChooseHere: savePicker.chooseHere()
-        onCancelled: savePicker.cancel()
-        // Hidden, the keys go back to the panel (Escape closes it), not to the dialog's hidden items.
+    // The save's folder pick. A dialog that could not open is said on the status line (this pick is only the save's); a folder
+    // the dialog cannot list is said in the dialog itself. Hidden, the keys go back to the panel (Escape closes it).
+    FolderPicking {
+        id: savePicking
+        purpose: FolderPicker.YandexSave
+        onChosen: yandex.downloadPicked()
+        onFailed: message => yandex.showFailure(message)
         onHidden: panel.forceActiveFocus()
     }
 
@@ -196,11 +180,11 @@ Rectangle {
                     Layout.fillWidth: true
                 }
                 Button {
-                    text: words.phrase("ui-save-picked", yandex.pickedCount, ("" + (yandex.pickedCount)), "")
+                    text: words.phrase("ui-save-picked", yandex.pickedCount, words.count(yandex.pickedCount), "")
                     enabled: yandex.pickedCount > 0 && !yandex.busy
                     onClicked: {
                         // The picker opens in the folder saved into last, or the photo's.
-                        savePicker.pick(PickerPurpose.YandexSave);
+                        savePicking.pick();
                     }
                 }
                 Button {

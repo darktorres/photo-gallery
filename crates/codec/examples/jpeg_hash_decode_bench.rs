@@ -34,9 +34,11 @@ fn first_jpegs(folder: &Path, count: usize, out: &mut Vec<PathBuf>) -> io::Resul
         if path.is_dir() {
             first_jpegs(&path, count, out)?;
         } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(pg_model::media::Ext::of_name)
+            .and_then(pg_model::media::Ext::format)
+            == Some(pg_model::format::Format::Jpeg)
         {
             out.push(path);
         }

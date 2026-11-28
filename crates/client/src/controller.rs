@@ -33,9 +33,6 @@ use panels::{PanelKind, Panels};
 use size::GridSize;
 use start::StartGate;
 
-/// The space between the grid's rows and between its cells, in pixels.
-pub const GAP: f64 = 4.0;
-
 /// The state a window starts with: the listing it shows, the row heights (the one it shows, and the one the prefs saved),
 /// and the panels' flags. Nothing here is a save: a start's values (a `--size`, `--borders=1`, `--dev=1`) hold for the
 /// run, and the controller saves only what the user changes afterwards.

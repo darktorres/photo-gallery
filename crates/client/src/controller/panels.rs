@@ -32,11 +32,14 @@ pub enum PanelKind {
     Yandex,
     /// The Yandex preview panel.
     YandexPreview,
+    /// A confirmation dialog: the cut, remove, discard and delete-view ones (`ConfirmDialog.qml`). Each asks before
+    /// something is lost, and takes the keys while it is open, as the other dialogs do.
+    Confirm,
 }
 
 impl PanelKind {
     /// Every kind, in the order of the enum `Kind` in PanelKind.qml (its codes are these positions).
-    pub const ALL: [PanelKind; 8] = [
+    pub const ALL: [PanelKind; 9] = [
         PanelKind::Inbox,
         PanelKind::Log,
         PanelKind::Library,
@@ -45,6 +48,7 @@ impl PanelKind {
         PanelKind::FolderPicker,
         PanelKind::Yandex,
         PanelKind::YandexPreview,
+        PanelKind::Confirm,
     ];
 
     /// Whether the global keys switch between it and its sibling (the inbox and the log view); the other modals take

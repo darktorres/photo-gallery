@@ -10,6 +10,12 @@ Never run it on the live catalog: it rewrites what is owed.
 
 import sqlite3
 import sys
+from pathlib import Path
+
+# tools/, for pgtools: an isolated run (python -I) puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from pgtools import fail
 
 # The N owed: eligible pictures (a hash that is there and good enough to pair), spread over the ids by a multiplicative
 # hash of the id.
@@ -26,7 +32,7 @@ def main() -> None:
     con.execute("PRAGMA foreign_keys = ON")
     tables = {r[0] for r in con.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
     if "pairs_owed" not in tables:
-        sys.exit(f"{path} has no pairs_owed table: it is another schema (crates/catalog/src/baseline.sql)")
+        fail(f"{path} has no pairs_owed table: it is another schema (crates/catalog/src/baseline.sql)")
     con.execute("BEGIN IMMEDIATE")
     con.execute("DELETE FROM pairs_owed")
     con.execute(OWE_QUEUE, (n,))

@@ -24,6 +24,8 @@ Pane {
     // The folder's counts for what is shown are not in yet (Filters.countsPending): the total and the choices' counts
     // are shown as pending, not as the 0 or the last folder's numbers they hold meanwhile.
     readonly property bool countsPending: filters.countsPending
+    // The folder's counts could not be read (Filters.countsFailed): the choices show a failed mark, not a count.
+    readonly property bool countsFailed: filters.countsFailed
     // What the query keeps, in one line.
     readonly property string description: filters.description
 
@@ -96,6 +98,8 @@ Pane {
         required property bool chosen
         // The count is not in yet (FacetChoices role "pending"): the chip shows a mark for it, dimmed, not a 0.
         required property bool pending
+        // The count could not be read (FacetChoices role "failed"): the chip shows a failed mark for it, not a 0.
+        required property bool failed
         highlighted: chosen
         opacity: pending ? 0.5 : 1
         padding: 3
@@ -206,7 +210,7 @@ Pane {
                     Repeater {
                         model: typeChoices
                         delegate: Chip {
-                            text: label + " · " + (pending ? words.text("ui-count-pending") : words.count(count))
+                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
                             onClicked: {
                                 filters.toggle(Filters.Types, key);
                                 bar.focusGridRequested();
@@ -224,7 +228,8 @@ Pane {
                         model: ratingChoices
                         delegate: Chip {
                             required property int index
-                            text: Ratings.symbol(index) + (index === 0 ? " " + words.text("ui-unrated") : "")
+                            // The chip's label is the choice's wording (`pg_wording::choice_label`), the same as the filter line's.
+                            text: label
                             // ☆ and its words (unrated) in the symbol font; the other ratings are emoji alone.
                             font.family: index === 0 ? Theme.symbolFamily : Theme.emojiFamily
                             onClicked: {
@@ -251,7 +256,7 @@ Pane {
                         id: extRepeater
                         model: extChoices
                         delegate: Chip {
-                            text: label + " · " + (pending ? words.text("ui-count-pending") : words.count(count))
+                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
                             onClicked: {
                                 filters.toggle(Filters.Exts, key);
                                 bar.focusGridRequested();
@@ -391,7 +396,7 @@ Pane {
                     Repeater {
                         model: borderChoices
                         delegate: Chip {
-                            text: label + " · " + (pending ? words.text("ui-count-pending") : words.count(count))
+                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
                             onClicked: {
                             if (bar.bordersOn)
                                 filters.toggle(Filters.Borders, key);

@@ -19,13 +19,12 @@ import numpy as np
 import torch
 from PIL import Image
 
+from atomic import atomic_text
 from common import DATA_ROOT, WORK_DIR, embedding_name, image_list, load_rgb
-from edits import TRANSFORMS, edit_seed
-from imgload import ImageDataset, TrimmedSource, embed
+from device import cuda_device
+from edits import SYNTH_COUNT, SYNTH_SEED, TRANSFORMS, edit_seed, synth_sample
+from imgload import LOADER_WORKERS, ImageDataset, TrimmedSource, embed
 from models import SPECS, build_transform, load_model
-
-# The default seed of the sample and its edits (run seed + transform index). Dataset seed; changing it moves the sampled inputs.
-SYNTH_SEED = 0
 
 
 class TransformSource:
@@ -48,9 +47,9 @@ class TransformSource:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True, choices=sorted(SPECS))
-    parser.add_argument("--count", type=int, default=1000)
+    parser.add_argument("--count", type=int, default=SYNTH_COUNT)
     parser.add_argument("--batch", type=int, default=64)
-    parser.add_argument("--workers", type=int, default=10)
+    parser.add_argument("--workers", type=int, default=LOADER_WORKERS)
     parser.add_argument("--seed", type=int, default=SYNTH_SEED)
     parser.add_argument(
         "--trim", action="store_true", help="cut borders from originals and edited copies (needs embed.py --trim)"
@@ -58,13 +57,13 @@ def main() -> None:
     args = parser.parse_args()
     name = embedding_name(args.model, args.trim)
 
-    device = torch.device("cuda")
+    device = cuda_device()
     files = image_list()
     ok = np.load(WORK_DIR / f"ok_{name}.npy")
     db = torch.from_numpy(np.load(WORK_DIR / f"emb_{name}.npy")).to(device)
 
-    # Same sample for every model, so results are comparable.
-    sample = sorted(random.Random(args.seed).sample(list(np.flatnonzero(ok)), args.count))
+    # Same sample for every model, so results are comparable (edits.synth_sample, shared with pdq.py and verify_synth.py).
+    sample = synth_sample(ok, args.count, args.seed)
     sample_paths = [files[i] for i in sample]
     originals = torch.tensor(sample, device=device)
 
@@ -82,7 +81,7 @@ def main() -> None:
     for t_index, edit in enumerate(TRANSFORMS):
         source = TransformSource(DATA_ROOT, sample_paths, edit, args.seed + t_index)
         dataset = ImageDataset(TrimmedSource(source) if args.trim else source, transform, spec.size)
-        q, q_ok = embed(model, spec, dataset, args.batch, args.workers, device, f"{name}/{edit}")
+        q, q_ok = embed(model, spec, dataset, args.batch, device, f"{name}/{edit}", args.workers)
         q = torch.from_numpy(q).to(device)
         keep = torch.from_numpy(q_ok).to(device)
         cos = (q.float() * db[originals].float()).sum(1)[keep].cpu().numpy()
@@ -99,7 +98,7 @@ def main() -> None:
             }
         )
 
-    (WORK_DIR / f"synth_{name}.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    atomic_text(WORK_DIR / f"synth_{name}.json", json.dumps(rows, indent=2))
     threshold_cols = [k for k in rows[0] if k.startswith("above_t")]
     print(f"## {name}: synthetic robustness, {args.count} images, retrieved from {len(files):,}")
     header = ["transform", "R@1", "R@10", "cos p10", "cos p50"] + [f"≥ thr@{c[7:]}%recall" for c in threshold_cols]

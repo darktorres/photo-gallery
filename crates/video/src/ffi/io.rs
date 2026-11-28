@@ -2,7 +2,7 @@
 //! format probe is given, and the freeing of the context FFmpeg does not free.
 
 use std::ffi::{CString, OsStr, c_int, c_void};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -19,14 +19,31 @@ const SEEK_CUR: c_int = 1;
 const SEEK_END: c_int = 2;
 /// FFmpeg's error codes: `AVERROR_EOF` is `-FFERRTAG('E','O','F',' ')` (the tag's four bytes, little-endian, as one
 /// number; a test checks it), and `AVERROR(EIO)` is the errno negated.
-const AVERROR_EOF: c_int = -541_478_725;
+pub(super) const AVERROR_EOF: c_int = -541_478_725;
 const AVERROR_EIO: c_int = -5;
 
-/// The file an input (`ffi::Input`) reads, through FFmpeg's I/O callbacks: its bytes as the file system has them, whatever the
-/// file's name is. Owned by the `Input` (the callbacks point at it).
+/// The bytes an input reads: a file, or any source with the same reads and seeks (a test's).
+pub(super) trait Bytes: Read + Seek {}
+
+impl<T: Read + Seek> Bytes for T {}
+
+/// The file an input (`ffi::Input`) reads, through FFmpeg's I/O callbacks: its bytes as the file system has them, whatever
+/// the file's name is. Owned by the `Input` (the callbacks point at it). The first read or seek that fails is kept in
+/// `error`: FFmpeg can report a failed read as success or as the end of the file, so the input asks for it after each
+/// call that reads.
 pub(super) struct Source {
-    pub(super) file: std::fs::File,
+    pub(super) reader: Box<dyn Bytes>,
     pub(super) len: u64,
+    pub(super) error: Option<io::Error>,
+}
+
+impl Source {
+    /// Keeps `error` as the source's failure, unless an earlier one is kept: the first failure is the cause.
+    fn fail(&mut self, error: io::Error) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
 }
 
 /// FFmpeg's read callback: the next bytes of the file. Rust panics must not unwind into FFmpeg, so a panic is caught
@@ -38,10 +55,16 @@ pub(super) unsafe extern "C" fn read_source(opaque: *mut c_void, buf: *mut u8, s
         let source = unsafe { &mut *opaque.cast::<Source>() };
         // SAFETY: FFmpeg gives `size` bytes at `buf` for this call (none if the size is negative).
         let out = unsafe { std::slice::from_raw_parts_mut(buf, usize::try_from(size).unwrap_or(0)) };
-        match source.file.read(out) {
-            Ok(0) => AVERROR_EOF,
-            Ok(n) => c_int::try_from(n).unwrap_or(AVERROR_EIO),
-            Err(_) => AVERROR_EIO,
+        loop {
+            match source.reader.read(out) {
+                Ok(0) => return AVERROR_EOF,
+                Ok(n) => return c_int::try_from(n).unwrap_or(AVERROR_EIO),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    source.fail(error);
+                    return AVERROR_EIO;
+                }
+            }
         }
     }))
     .unwrap_or(AVERROR_EIO)
@@ -66,7 +89,13 @@ pub(super) unsafe extern "C" fn seek_source(opaque: *mut c_void, offset: i64, wh
             SEEK_END => SeekFrom::End(offset),
             _ => return -1,
         };
-        source.file.seek(from).ok().and_then(|pos| i64::try_from(pos).ok()).unwrap_or(-1)
+        match source.reader.seek(from) {
+            Ok(pos) => i64::try_from(pos).unwrap_or(-1),
+            Err(error) => {
+                source.fail(error);
+                -1
+            }
+        }
     }))
     .unwrap_or(-1)
 }

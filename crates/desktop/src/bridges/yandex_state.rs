@@ -7,6 +7,7 @@ use cxx_qt_lib::QString;
 use pg_app::yandex::Hit;
 use pg_client::layout::Frame;
 use pg_client::results::Results;
+use pg_client::revision::Revisions;
 
 #[derive(Default)]
 pub struct YandexSearchRust {
@@ -31,11 +32,13 @@ pub struct YandexSearchRust {
     pub(crate) preview_mirrored: bool,
     pub(crate) preview_turns: i32,
     pub(crate) layout_width: f64,
-    pub(crate) gap: f64,
     pub(crate) other_height: f64,
     pub(crate) similar_height: f64,
     /// Whether the change pump runs: it starts with the first search or save, which subscribes before it starts one.
     pub(crate) pump: bool,
+    /// The revision of the last photo asked for by a file id (`search_file`): a path that arrives after a newer request is
+    /// dropped.
+    pub(crate) file_reads: Revisions,
     /// The other sizes, then the similar images, as the latest search found them, and their picks.
     pub(crate) results: Results<Hit>,
     /// Each result's frame in the panel's layout (`relayout`), by its index in `results`.

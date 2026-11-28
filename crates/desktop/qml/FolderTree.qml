@@ -26,6 +26,17 @@ WheelListView {
     model: folders
     currentIndex: 0
     ScrollBar.vertical: ScrollBar {}
+    // The first read of the tree failed (`folders.failed`): the failure is said above the rows, and no row is highlighted.
+    header: Label {
+        width: tree.width
+        padding: 8
+        wrapMode: Text.WordWrap
+        textFormat: Text.PlainText
+        color: Theme.errorText
+        text: words.text("ui-folders-unreadable")
+        visible: tree.folders.failed
+        height: visible ? implicitHeight : 0
+    }
     delegate: ItemDelegate {
         id: node
         required property int index
@@ -41,7 +52,7 @@ WheelListView {
         width: ListView.view.width
         height: 26
         rightPadding: 18  // clear of the scrollbar
-        highlighted: ListView.isCurrentItem
+        highlighted: ListView.isCurrentItem && !tree.folders.failed
         contentItem: RowLayout {
             spacing: 4
             Item {
@@ -74,14 +85,14 @@ WheelListView {
             Label {
                 textFormat: Text.PlainText
                 text: node.drives
-                color: "#6fbf8f"
+                color: Theme.drivesText
                 visible: node.merged
                 font.pixelSize: 11
             }
             Label {
                 textFormat: Text.PlainText
                 text: words.count(node.total)
-                color: "#888888"
+                color: Theme.hintText
                 font.pixelSize: 11
             }
         }

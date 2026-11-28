@@ -30,7 +30,8 @@ from collections import Counter, defaultdict, deque
 
 import numpy as np
 
-from common import DEFAULT_MODEL, WORK_DIR, ground_truth, image_list
+from atomic import atomic_text
+from common import DEFAULT_MODEL, TEST_PREFIX, WORK_DIR, ground_truth, image_list
 
 PDQ_MIN_QUALITY = 50  # Meta: hashes below this quality are unreliable (flat or tiny images)
 MIN_EVIDENCE = 0.05  # weight of a verifier decision right at the noise threshold
@@ -54,7 +55,9 @@ def pdq_distances(files: list[str]):
 def shortcut(pdq_d: int | None, similarity: float, max_pdq: int, min_sim: float) -> str:
     """Why a candidate pair is accepted without the verifier ("pdq" / "sscd"), or "" if it needs verifying.
     Measured on the k-NN subset (which candidate pairs need the verifier): PDQ <= 22 matched
-    99.5-100%, SSCD >= 0.95 100%, and by eye the shortcut was right on every disagreement."""
+    Those rates were measured for one verifier configuration: the verifier after the 2026-10-29 fixes, motion rule off,
+    before the resampling fix 262004b. The verifier version and rule settings belong with any figure quoted from them
+    (docs/eval/VERIFIER.md)."""
     if pdq_d is not None and pdq_d <= max_pdq:
         return "pdq"
     return "sscd" if similarity >= min_sim else ""
@@ -122,6 +125,11 @@ def gaec(weights: dict[tuple[str, str], float]) -> list[list[str]]:
     return [sorted(m) for m in members.values() if len(m) > 1]
 
 
+def folder_name(path: str) -> str:
+    """The labeled folder (NNN of dups2/NNN) that a test-set path belongs to."""
+    return path[len(TEST_PREFIX) :].split("/")[1]
+
+
 def score(groups: list[list[str]], files: list[str]) -> dict:
     """Groups vs the labels. Labeled folders are different pictures from one another."""
     gt = ground_truth(files)
@@ -153,7 +161,7 @@ def score(groups: list[list[str]], files: list[str]) -> dict:
         "labeled_folders": len(gt.groups),
         "folders_whole": sum(v == 1 for v in spread),
         "folders_split": {str(k): v for k, v in sorted(Counter(spread).items()) if k > 1},
-        "groups_merging_folders": [sorted({p.split("/")[1] for p in m if p in folder_of}) for m in merged],
+        "groups_merging_folders": [sorted({folder_name(p) for p in m if p in folder_of}) for m in merged],
         "loose_files": len(loose),
         "loose_grouped_with_loose": loose_grouped,
     }
@@ -185,6 +193,8 @@ def main() -> None:
             continue
         weights[(a, b)], kinds[(a, b)] = w, why or "verifier"
         source[why or ("verifier match" if w > 0 else "verifier conflict")] += 1
+        # Only a CSV from a verifier run without --shortcut has these: its decision is the verifier's own, so the count is
+        # the pairs where the shortcut and that verifier disagree.
         if why and r["decision"] != "match":
             source[f"{why} shortcut overriding a verifier non-match"] += 1
     print(f"{len(rows)} candidate pairs: " + ", ".join(f"{v} {k}" for k, v in source.items()))
@@ -216,7 +226,7 @@ def main() -> None:
         "score": s,
         "groups": [{"members": m, "edges": e} for m, e in zip(groups, inside, strict=True)],
     }
-    (WORK_DIR / f"groups_{args.model}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    atomic_text(WORK_DIR / f"groups_{args.model}.json", json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

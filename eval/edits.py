@@ -4,8 +4,9 @@ that only hash images don't pay for importing it."""
 import io
 import math
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
 
@@ -136,3 +137,14 @@ def edit_seed(transform_seed: int, item: int) -> int:
     """Per-image RNG seed (transform_seed = run seed + transform index), shared by every script so
     the edits are identical."""
     return transform_seed * 1_000_003 + item
+
+
+# The synthetic robustness sample: its size and the seed that draws it. synth.py, pdq.py and verify_synth.py all draw here,
+# so their samples agree; every recorded run used 300 images and seed 0.
+SYNTH_COUNT = 300
+SYNTH_SEED = 0
+
+
+def synth_sample(ok: Sequence[bool] | np.ndarray, count: int, seed: int) -> list[int]:
+    """The sorted row indices of `count` images drawn with `seed` from the rows whose embedding is ok (ok is the mask)."""
+    return sorted(random.Random(seed).sample([int(i) for i in np.flatnonzero(ok)], count))

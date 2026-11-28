@@ -1,11 +1,11 @@
 # build.ps1 - builds build\test_encoder.exe natively: nvcc (CUDA 13.4, for this GPU's compute capability) with the MSVC host compiler.
 # Run from any PowerShell:  powershell -ExecutionPolicy Bypass -File build.ps1
-# The CUDA path below is a default for this machine. Visual Studio is found with vswhere, as win_env.py finds it. The
-# libjpeg-turbo folders are the decoder comparison's own build of the app's libjpeg-turbo, under PG_JPEG_EVAL (or
-# PG_ROOT\tools\jpeg-eval); `just` loads both from .env. Each can be overridden with a parameter.
+# The CUDA toolkit is CUDA_PATH (NVIDIA's installer sets it; `just` loads .env). Visual Studio is found with vswhere, as
+# win_env.py finds it. The libjpeg-turbo folders are the decoder comparison's own build of the app's libjpeg-turbo, under
+# PG_JPEG_EVAL (or PG_ROOT\tools\jpeg-eval); `just` loads both from .env. Each can be overridden with a parameter.
 
 param(
-    [string]$CudaRoot  = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4',
+    [string]$CudaRoot  = $env:CUDA_PATH,
     [string]$VcvarsDir,
     [string]$VsInstallerDir,
     [string]$JpegSrc,
@@ -21,7 +21,8 @@ if (-not $jpegEval -and $env:PG_ROOT) { $jpegEval = Join-Path $env:PG_ROOT 'tool
 if ((-not $JpegSrc -or -not $JpegBuild) -and -not $jpegEval) {
     throw 'PG_JPEG_EVAL or PG_ROOT is not set: set one in .env, or pass -JpegSrc and -JpegBuild'
 }
-if (-not $JpegSrc) { $JpegSrc = Join-Path $jpegEval 'src\rust-turbojpeg\turbojpeg-sys\libjpeg-turbo' }
+# The headers are in the fork's src folder (jpeglib.h, turbojpeg.h, jchuff.h, jpegint.h), not in its root.
+if (-not $JpegSrc) { $JpegSrc = Join-Path $jpegEval 'src\rust-turbojpeg\turbojpeg-sys\libjpeg-turbo\src' }
 if (-not $JpegBuild) { $JpegBuild = Join-Path $jpegEval 'build\libjpeg-turbo' }
 
 if (-not $VsInstallerDir) { $VsInstallerDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer' }
@@ -46,6 +47,8 @@ if (-not $Arch) {
     $Arch = "sm_$cap"
 }
 
+if (-not $CudaRoot) { throw 'CUDA_PATH is not set: NVIDIA''s installer sets it, or set it in .env, or pass -CudaRoot' }
+
 $vcvars   = Join-Path $VcvarsDir 'vcvars64.bat'
 $nvcc     = Join-Path $CudaRoot 'bin\nvcc.exe'
 $required = @(
@@ -53,6 +56,8 @@ $required = @(
     $nvcc,
     (Join-Path $JpegSrc 'jpeglib.h'),
     (Join-Path $JpegSrc 'turbojpeg.h'),
+    (Join-Path $JpegSrc 'jchuff.h'),
+    (Join-Path $JpegSrc 'jpegint.h'),
     (Join-Path $JpegBuild 'jconfig.h'),
     (Join-Path $JpegBuild 'jpeg-static.lib'),
     (Join-Path $JpegBuild 'turbojpeg-static.lib')

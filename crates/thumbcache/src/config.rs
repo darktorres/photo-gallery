@@ -5,12 +5,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-/// The cache's layout version (`PRAGMA user_version`), from the registry; `make_layout` sets it when it makes a file. Before
-/// the first release, layout changes edit `SCHEMA` in place and the version stays put. A cache of another version, or whose
-/// schema differs from this build's, is started over
-/// ([`StartOverReason::OtherBuild`](pg_model::notice::StartOverReason::OtherBuild)), never migrated: it holds derived data only.
-pub const CACHE_VERSION: i64 = pg_model::versions::CACHE_VERSION;
-
 /// The largest cap a new cache gets when none is set (`ThumbCache::open`), and the cap where the volume's size can't be
 /// read: 50 GiB.
 pub const MAX_DEFAULT_CAP_BYTES: i64 = 50 * GIB;

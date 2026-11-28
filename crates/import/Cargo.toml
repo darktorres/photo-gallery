@@ -19,3 +19,7 @@ pg-model = { path = "../model" }
 pg-perf = { path = "../perf" }
 pg-platform = { path = "../platform" }
 thiserror.workspace = true
+
+# The probe inputs of the examples (`pg_testkit::inputs`), which the examples read as numbers.
+[dev-dependencies]
+pg-testkit = { path = "../testkit" }

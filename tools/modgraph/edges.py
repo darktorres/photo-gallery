@@ -1,25 +1,26 @@
 """Every internal normal dependency edge: what the dependent's production code names through it.
 
-Collects `pg_x::a::b` paths and `use pg_x::{...}` trees in src/ before the first line-start #[cfg(test)], per file.
+Collects `pg_x::a::b` paths and `use pg_x::{...}` trees in src/, per file: those of the production code, and those of the
+test items, which are counted apart (see `rustsrc.split_tests`).
 Prints, per edge, the distinct names, how many files use it, and edges whose only uses are in test code.
 
-A report for a review (`just modgraph-report`), not a gate (see `testcut.py`).
+A report for a review (`just modgraph-report`), not a gate (see `rustsrc.py`).
 """
 
 import re
+import sys
 import tomllib
 from collections import defaultdict
 from pathlib import Path
 
+# tools/, for rustsrc: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from compiler_graph import normal_pg_deps
-from testcut import split
+
+from rustsrc import split_tests
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-def strip(text):
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return "\n".join(line.split("//")[0] for line in text.splitlines())
 
 
 def names(text, ident):
@@ -45,8 +46,8 @@ def main() -> None:
             ident = dep.replace("-", "_")
             prod, test = defaultdict(set), defaultdict(set)
             for f in files:
-                p, t = split(f.read_text(encoding="utf-8", errors="replace"))
-                pn, tn = names(strip(p), ident), names(strip(t), ident)
+                cut = split_tests(f.read_text(encoding="utf-8", errors="replace"))
+                pn, tn = names(cut.production, ident), names(cut.tests, ident)
                 rel = f.relative_to(manifest.parent / "src").as_posix()
                 if pn:
                     prod[rel] |= pn

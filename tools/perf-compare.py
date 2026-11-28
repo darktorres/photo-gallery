@@ -24,6 +24,8 @@ import json
 import sys
 from pathlib import Path
 
+from pgtools import fail, write_text_atomic
+
 DEFAULT_BUDGETS = Path(__file__).resolve().parent.parent / "docs" / "perf" / "budgets.json"
 
 
@@ -95,14 +97,14 @@ def main() -> int:
 
     run = measure(args.run_dir)
     if not run:
-        sys.exit(f"perf-compare: no callgrind.*.out under {args.run_dir}: run the benches first")
+        fail(f"no callgrind.*.out under {args.run_dir}: run the benches first")
     if args.update:
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        args.baseline.write_text(json.dumps(run, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        write_text_atomic(args.baseline, json.dumps(run, indent=2, sort_keys=True) + "\n")
         print(f"wrote {len(run)} bench(es) to {args.baseline}")
         return 0
     if not args.baseline.exists():
-        sys.exit(f"perf-compare: no baseline at {args.baseline}: measure it and run with --update")
+        fail(f"no baseline at {args.baseline}: measure it and run with --update")
 
     base = json.loads(args.baseline.read_text(encoding="utf-8"))
     failed = 0

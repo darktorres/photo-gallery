@@ -9,17 +9,26 @@ The viewer imports Pillow and reads its paths when common.py loads, so the envir
 import http.client
 import json
 import os
+import shutil
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 _ROOT = Path(tempfile.mkdtemp(prefix="viewer-test-"))
 os.environ["PG_ROOT"] = str(_ROOT)
 os.environ["PG_DATA_ROOT"] = str(_ROOT / "data")
 os.environ["PG_WORK_DIR"] = str(_ROOT / "runs" / "eval")  # the viewer lists runs from its parent folder
 os.environ["PG_CACHE_DIR"] = str(_ROOT / "cache")
+
+# common.py reads these paths when it is first imported. A test module that imported it earlier in the same run
+# (test_groundtruth) left its own paths cached, so the viewer is imported again under this test's environment.
+for _module in ("viewer", "common"):
+    sys.modules.pop(_module, None)
 
 import viewer  # noqa: E402 (after the environment above)
 
@@ -179,6 +188,59 @@ class BenchmarksTest(unittest.TestCase):
         self.write("verify_sscd_fp16.json", "labeled")
         verify = viewer.benchmarks(RUN)["verify"]
         self.assertEqual(sorted(verify), ["verify_sscd_fp16"])
+
+
+class SizesTest(unittest.TestCase):
+    """The page's image sizes come from /api/sizes, read from the headers on each request; the pair and group lists
+    open no image."""
+
+    def setUp(self) -> None:
+        make_run()
+        viewer.DATA_ROOT.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (7, 5)).save(viewer.DATA_ROOT / A, "JPEG")
+        Image.new("RGB", (3, 9)).save(viewer.DATA_ROOT / B, "JPEG")
+        self.written: list[Path] = []
+        self.server = viewer.Server(("127.0.0.1", 0), viewer.Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        for path in self.written:
+            path.unlink(missing_ok=True)
+
+    def write(self, name: str, text: str) -> None:
+        path = viewer.run_dir(RUN) / name
+        path.write_text(text, encoding="utf-8")
+        self.written.append(path)
+
+    def test_sizes_answer_per_path_and_unknown_paths_read_as_question_marks(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", f"/api/sizes?path={A}&path={B}&path=../outside.jpg&path=missing.jpg")
+        res = conn.getresponse()
+        data = json.loads(res.read())
+        conn.close()
+        self.assertEqual(res.status, 200)
+        self.assertEqual(data, {A: "7×5", B: "3×9", "../outside.jpg": "?", "missing.jpg": "?"})
+
+    def test_too_many_paths_are_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            viewer.sizes([A] * (viewer.MAX_SIZES + 1))
+
+    def test_pair_and_group_lists_open_no_image(self) -> None:
+        self.write(viewer.PAIR_FILES["review"].format("sscd_fp16"), f"similarity,path_a,path_b\n0.5,{A},{B}\n")
+        self.write(viewer.GROUPS_FILE.format("sscd_fp16"), json.dumps({"groups": [{"members": [A, B], "edges": []}]}))
+        with mock.patch.object(viewer.Image, "open", side_effect=AssertionError("an image was opened")):
+            rows = viewer.pairs(RUN, "sscd_fp16", "review")
+            groups = viewer.groups(RUN, "sscd_fp16")
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("size_a", rows[0])
+        self.assertNotIn("sizes", groups["groups"][0])
+
+
+def tearDownModule():
+    shutil.rmtree(_ROOT, ignore_errors=True)  # this module's temp folder (the environment's root above)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,12 @@ Usage: python -I drop_owed_pairs.py <catalog.sqlite>
 
 import sqlite3
 import sys
+from pathlib import Path
+
+# tools/, for pgtools: an isolated run (python -I) puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from pgtools import fail
 
 conn = sqlite3.connect(sys.argv[1])
 # The two pairing tables are the catalog's (crates/catalog/src/baseline.sql: `pdq_pairs` and `pairs_owed`). A catalog
@@ -14,9 +20,7 @@ conn = sqlite3.connect(sys.argv[1])
 tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 missing = sorted({"pdq_pairs", "pairs_owed"} - tables)
 if missing:
-    sys.exit(
-        f"{sys.argv[1]}: no {', '.join(missing)} table, so this catalog's pairing schema is not the one this script drops from"
-    )
+    fail(f"{sys.argv[1]}: no {', '.join(missing)} table, so this catalog's pairing schema is not the one this script drops from")
 conn.execute("PRAGMA foreign_keys = ON")
 deleted = conn.execute(
     "DELETE FROM pdq_pairs WHERE a IN (SELECT file_id FROM pairs_owed) OR b IN (SELECT file_id FROM pairs_owed)"

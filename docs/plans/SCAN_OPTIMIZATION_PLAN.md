@@ -398,13 +398,13 @@ differ by about 0.5 s (9.67 and 9.15 s). The −37% holds in each set alone.
      `lifecycle.rs:391` (a positional insert on a layout from before the baseline).
 5. **Trigger tests** (`schema.rs`):
    - Remove `files_added` from `TRIGGER_TESTS` (`:928`).
-   - Replace `a_new_file_is_pending_and_takes_the_next_seq` (`:1309`) with writer tests:
+   - Replace `a_new_file_is_pending_and_takes_the_next_seq` (planned) (`:1309`) with writer tests:
      - a scan's new files are pending and unpaired, and share one `seq` and `changed`, one past the `meta.seq` before;
      - a second batch takes the next number;
      - a displaced file's new row gets the same values. The displaced row takes a new number from
        `files_source_changed`, since its `missing` changes (`schema.rs:829`), as today;
      - a changed file's guarded UPDATE writes nothing when the row changed since the listing.
-   - The every-version migration test (`lifecycle.rs:1422`, `every_older_version_reaches_the_current_one_on_both_paths`)
+   - The every-version migration test (`lifecycle.rs:1422`, `every_older_version_reaches_the_current_one_on_both_paths` (planned))
      covers the new version. Assert that it has no `files_added`.
 6. **The variant probe** (`crates/catalog/examples/stmt_journal_probe.rs`):
    - The "before" numbers come from a worktree build at the phase's parent commit (see **Measurement protocol**), not

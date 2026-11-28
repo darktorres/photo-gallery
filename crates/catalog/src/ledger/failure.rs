@@ -6,7 +6,8 @@ use pg_model::turns::Turns;
 
 use crate::error::Result;
 
-/// The longest error text kept (bytes; cut on a character's boundary).
+/// The longest error text a ledger row keeps (bytes; cut on a character's boundary). Smaller than a notice's
+/// [`pg_model::notice::ERROR_CAP`]: a ledger holds a row for each failed file, so its rows are many where a notice is one.
 pub const ERROR_BYTES: usize = 1024;
 
 /// A file a pass couldn't make its result of, as the pass read it.
@@ -36,7 +37,9 @@ pub(crate) fn kept_error(error: &str) -> String {
 /// The thumbnails' panicked files are listed again for their pass when the thumbnailer's version changes
 /// (`lifecycle::set_thumbs_version` takes this as its `relist`).
 pub(crate) fn relist_thumbs_panics(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    relist_failures(tx, "thumbs", |tx| Ok(tx.execute(failures_relisted!(" AND retry = 0"), ["thumbs"])?))
+    relist_failures(tx, pg_model::pass_thumbs!(), |tx| {
+        Ok(tx.execute(failures_relisted!(" AND retry = 0"), [pg_model::pass_thumbs!()])?)
+    })
 }
 
 /// A retry of the failed files of one pass, in the transaction `tx`: the pass's next run lists them again (`seq` moves

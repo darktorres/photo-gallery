@@ -150,7 +150,9 @@ d p50 0, within d ≤ 31 99.7%. The other rows don't change.
 Same weights exported to ONNX (`accel.SSCDExport`: BatchNorm folded, fp16-safe GeM; see "Bugs found"),
 RTX 2060, batch 64, 320 px, GPU only. Measured first on the CUDA 12 stack (driver 576.57), then again after
 the driver update on CUDA 13 (driver 621.01: torch 2.15 cu132, onnxruntime-gpu 1.31.1, TensorRT 11.4 / 10.16
-cu13):
+cu13). The cosine columns are over the 9.3k subset: each is the min and p1 of the cosine between a runtime's
+`emb_*.npy` and torch fp32's, row by row, computed by `eval/compare_embeddings.py A B` (the recorded method).
+The int8 row's 0.7334 / 0.9293 is that sample; the calibration sweep below is a different, smaller sample.
 
 | Runtime                                               | img/s, CUDA 12 → 13 | GPU hours for 70M (CUDA 13) | Cosine vs torch fp32 (9.3k subset): min / p1 |
 |-------------------------------------------------------|---------------------|-----------------------------|----------------------------------------------|
@@ -168,7 +170,9 @@ cu13):
 - **ONNX Runtime's TensorRT provider is as fast as TensorRT itself**, so the Rust side can use the `ort`
   crate with the TensorRT provider (engine cache on disk) and needs no TensorRT bindings of its own.
   ONNX Runtime's own CUDA kernels are slower than torch.
-- **int8 is not worth it.** Calibration variants (128–256 images; cosine vs fp32 min / p1, img/s):
+- **int8 is not worth it.** Calibration variants (a separate sweep on 128–256 images, from an earlier calibration; cosine
+  vs fp32 min / p1, img/s; these minimums are comparable only within this table, not with the runtime table's 0.7334.
+  Today's calibration batch is `accel.CALIB_IMAGES` = 512 images):
 
   | int8 variant                              | Cosine min / p1 | img/s |
   |-------------------------------------------|-----------------|-------|
@@ -178,7 +182,8 @@ cu13):
   | max, first conv + layer4 kept fp16        | 0.94 / 0.96     | 2,217 |
 
   Subset retrieval with the first variant is nearly unchanged (R@1 0.962 vs 0.964, same cross-group
-  counts), but single images move as far as cosine 0.73, and at fp16 speed the GPU is no longer the
+  counts). Single images move as far as cosine 0.73 on the runtime table's int8 engine (9.3k subset), not
+  the first variant (whose sweep minimum is 0.90); at fp16 speed the GPU is no longer the
   bottleneck: the 70M pass is CPU-bound (decode ~550 img/s, thumbnails), so int8 would save nothing.
   (ONNX Runtime's TensorRT provider also rejects the int8 Q/DQ graph's input profile; not pursued.)
 - **Consequence:** the GPU has ~2/3 of the ingest pass free. A second model in the first pass (PLAN §9

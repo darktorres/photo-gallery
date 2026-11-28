@@ -42,7 +42,7 @@ pub fn local_time() -> LocalTime {
 /// Elsewhere, UTC: the zone is not read.
 #[cfg(not(windows))]
 pub fn local_time() -> LocalTime {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now = system_now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let (year, month, day) = pg_model::date::civil(days);
@@ -57,12 +57,23 @@ pub fn local_time() -> LocalTime {
     }
 }
 
-/// The Unix time in whole seconds, as the database and the notices store it (`i64`). A clock before the epoch reads as 0,
-/// and a time past `i64::MAX` seconds saturates; neither happens on a working clock.
-pub fn unix_now() -> i64 {
+/// The wall clock. This is the one read of it in the workspace (`clippy.toml` disallows `SystemTime::now` elsewhere);
+/// everything that needs the time, the log and the perf trace included, goes through [`unix_now_ms`] or [`unix_now`].
+#[expect(clippy::disallowed_methods, reason = "the one wall-clock read; other crates take the time from this module")]
+fn system_now() -> std::time::SystemTime {
     std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The Unix time in milliseconds (`u64`), for the logs' records. A clock before the epoch reads as 0, and a time past
+/// `u64::MAX` milliseconds saturates; neither happens on a working clock.
+pub fn unix_now_ms() -> u64 {
+    system_now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The Unix time in whole seconds, as the database and the notices store it (`i64`), from [`unix_now_ms`]. A clock
+/// before the epoch reads as 0, and a time past `i64::MAX` seconds saturates; neither happens on a working clock.
+pub fn unix_now() -> i64 {
+    i64::try_from(unix_now_ms() / 1000).unwrap_or(i64::MAX)
 }
 
 /// A calendar field as the Windows API holds it (`SYSTEMTIME`'s fields are `u16`). The fallback is for a year past 65535,
@@ -130,4 +141,19 @@ pub fn process_cycles() -> Option<u64> {
 #[cfg(not(windows))]
 pub fn process_age_ms() -> f64 {
     since_first_call_ms()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seconds_are_the_milliseconds_in_whole_seconds() {
+        // Three reads in order: the seconds read between two of them agree with the milliseconds read between them.
+        let before = unix_now();
+        let ms = unix_now_ms();
+        let after = unix_now();
+        let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
+        assert!(before <= secs && secs <= after, "{before} <= {secs} <= {after}");
+    }
 }

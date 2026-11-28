@@ -11,13 +11,14 @@ use std::rc::Rc;
 use rusqlite::types::Value;
 use rusqlite::{CachedStatement, Connection, OptionalExtension, Statement, Transaction, params};
 
-use pg_model::analysis::{Analysis, FileHash, ImageHashes, PLACEHOLDER_VERSION, ThumbHash};
+use pg_model::analysis::{Analysis, FileHash, ImageHashes, ThumbHash};
 use pg_model::detection::Detection;
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
 use pg_model::notice::FilePass;
 use pg_model::rating::Rating;
 use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::versions::PLACEHOLDER_VERSION;
 
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
@@ -384,14 +385,13 @@ pub enum OwedHashes {
 }
 
 /// The next change number of the change sequence (`meta.seq`), and a file's `pending`, `seq` and `changed` set to a
-/// change number: what the `analysis_added` trigger did for an analysis's file (version 18 dropped it, see
-/// `touch_analysis`).
+/// change number, as an analysis row's write sets its file (see `touch_analysis`).
 const BUMP_SEQ: &str = concat!(next_seq!(), " RETURNING value");
 const TOUCH_FILE: &str = concat!("UPDATE files SET pending = ", stale!(), ", seq = ?2, changed = ?2 WHERE id = ?1");
 
 /// Make file `file`'s state what its new analysis row makes it: pending unless the analysis is current, and changed at
 /// the next change number. Every write of an analysis row calls this after the row's insert, the writers and the
-/// fixtures alike, since no trigger does (version 18). A failure is an analysis row too. The writers hold the statements
+/// fixtures alike, since no trigger does. A failure is an analysis row too. The writers hold the statements
 /// themselves (`AnalysisWriter::touch_file`); this is for the connection-level writes of the tests and the fixtures.
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) fn touch_analysis(conn: &Connection, file: i64) -> rusqlite::Result<()> {
@@ -476,8 +476,11 @@ impl<'tx> AnalysisWriter<'tx> {
             delete_rating: tx.prepare_cached(DELETE_RATING)?,
             set_file_rating: tx.prepare_cached(SET_FILE_RATING)?,
             delete_file_rating: tx.prepare_cached(DELETE_FILE_RATING)?,
-            delete_thumbs_failure: tx
-                .prepare_cached("DELETE FROM file_failures WHERE file_id = ?1 AND pass = 'thumbs'")?,
+            delete_thumbs_failure: tx.prepare_cached(concat!(
+                "DELETE FROM file_failures WHERE file_id = ?1 AND pass = '",
+                pg_model::pass_thumbs!(),
+                "'"
+            ))?,
         })
     }
 
@@ -926,14 +929,17 @@ fn written_by_its_pass(pass: FilePass) -> Result<()> {
     }
 }
 
-/// Whether the test fixture makes the ledgers' writes fail ([`crate::fixture::LedgerWritesFail`]): the other crates'
-/// tests of a ledger that can't be written, in every process-wide connection at once.
+/// The catalog files whose ledger writes the test fixture fails ([`crate::fixture::LedgerWritesFail`]), by the path SQLite
+/// has for them: a connection to one of them fails its ledger writes, and a connection to any other file does not. A
+/// connection a pass opens for itself on the file is the same file, so it fails too.
 #[cfg(any(test, feature = "fixture"))]
-pub(crate) static LEDGER_FAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static LEDGER_FAULT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// The fixture's failure of a ledger write on `conn`, when `conn`'s file is one the fixture fails ([`LEDGER_FAULT`]).
 #[cfg(any(test, feature = "fixture"))]
-fn injected_ledger_fault() -> Result<()> {
-    if LEDGER_FAULT.load(std::sync::atomic::Ordering::SeqCst) {
+fn injected_ledger_fault(conn: &Connection) -> Result<()> {
+    let faulted = LEDGER_FAULT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if conn.path().is_some_and(|file| faulted.iter().any(|f| f == file)) {
         return Err(Error::Invalid("the test fixture fails the ledger's writes".into()));
     }
     Ok(())
@@ -946,7 +952,7 @@ fn injected_ledger_fault() -> Result<()> {
 pub(crate) fn record_failures_on(conn: &Connection, pass: FilePass, failures: &[Failure], now: i64) -> Result<bool> {
     written_by_its_pass(pass)?;
     #[cfg(any(test, feature = "fixture"))]
-    injected_ledger_fault()?;
+    injected_ledger_fault(conn)?;
     if failures.is_empty() {
         return Ok(false);
     }
@@ -982,7 +988,7 @@ pub(crate) fn record_failures_on(conn: &Connection, pass: FilePass, failures: &[
 pub(crate) fn clear_failures_on(conn: &Connection, pass: FilePass, files: &[FileId]) -> Result<bool> {
     written_by_its_pass(pass)?;
     #[cfg(any(test, feature = "fixture"))]
-    injected_ledger_fault()?;
+    injected_ledger_fault(conn)?;
     if files.is_empty() {
         return Ok(false);
     }
@@ -1025,7 +1031,6 @@ mod tests {
     use pg_model::rating::Rating;
     use pg_model::rules::PathRules;
     use pg_model::turns::Turns;
-    use pg_model::versions::IMPORT_VERSION;
     use rusqlite::{OptionalExtension, params};
     use std::path::Path;
 
@@ -1152,7 +1157,8 @@ mod tests {
         c.queue_rotation(item.id, Turns::new(3)).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         let temp = rules.parse(&spelled(rules, r"D:\x\a.jpg.tmp")).unwrap();
-        c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(3))).unwrap();
+        let record = queue::TempRecord { hash: pg_model::analysis::FileHash([3; 32]), before: (10, 1) };
+        c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(3)), record).unwrap();
         assert!(!stored(&mut c, &item));
         assert!(due(&c, item.id), "still due");
         c.write_done(&job, queue::WriteEffect::Nothing).unwrap();
@@ -1360,7 +1366,7 @@ mod tests {
             sides: [solid(Edge::Top), solid(Edge::Bottom), sky].into_iter().collect(),
         };
         let analysis = Analysis {
-            version: IMPORT_VERSION,
+            version: pg_model::versions::IMPORT_VERSION,
             orientation: Orientation::UPRIGHT,
             exif_orientation: Orientation::UPRIGHT,
             width: 400,
@@ -1484,7 +1490,7 @@ mod tests {
         scanned(&mut c, scan, "a.jpg", 10, 100);
         let item = next_work(&c);
         let analysis = Analysis {
-            version: IMPORT_VERSION,
+            version: pg_model::versions::IMPORT_VERSION,
             orientation: Orientation::UPRIGHT,
             exif_orientation: Orientation::UPRIGHT,
             width: 400,
@@ -1581,7 +1587,7 @@ mod tests {
             borders.content = [l, t, 400 - r, 300 - b];
             let (width, height) = if Orientation::from_tag(orientation).swaps_axes() { (300, 400) } else { (400, 300) };
             let analysis = Analysis {
-                version: IMPORT_VERSION,
+                version: pg_model::versions::IMPORT_VERSION,
                 orientation: Orientation::from_tag(orientation),
                 exif_orientation: Orientation::from_tag(orientation),
                 width,
@@ -1669,7 +1675,7 @@ mod tests {
         let pixels = PixelHashes { pixel_hash: [0; 16], pdq };
         Picture {
             analysis: Analysis {
-                version: IMPORT_VERSION,
+                version: pg_model::versions::IMPORT_VERSION,
                 orientation: Orientation::UPRIGHT,
                 exif_orientation: Orientation::UPRIGHT,
                 width: 400,
@@ -1866,7 +1872,7 @@ mod tests {
     fn a_batch_under_another_pairing_version_writes_nothing(rules: PathRules) {
         let mut c = pictures(rules, 2);
         let work = c.pairing_work().unwrap();
-        crate::lifecycle::set_pairing_version(&c.conn, pg_model::pdq::PAIRING_VERSION + 1).unwrap();
+        crate::lifecycle::set_pairing_version(&c.conn, pg_model::versions::PAIRING_VERSION + 1).unwrap();
         assert_eq!(write_batch(&mut c, &work, &[0, 1], &[(0, 1, 3)]), None);
         assert_eq!(pair_distance(&c, 1, 2), None);
         assert_eq!(state_owed(&c), vec![1, 2]);
@@ -2128,10 +2134,10 @@ mod tests {
         c.conn.execute("DELETE FROM pairs_owed", []).unwrap();
         raw::add_pdq_pair(&c, 1, 2, 5);
         // The same version: nothing changes.
-        crate::lifecycle::set_pairing_version(&c.conn, pg_model::pdq::PAIRING_VERSION).unwrap();
+        crate::lifecycle::set_pairing_version(&c.conn, pg_model::versions::PAIRING_VERSION).unwrap();
         assert_eq!(pair_distance(&c, 1, 2), Some(5));
         // Another version: the eligible analysis owes its pairs, the ineligible one owes nothing, and the pairs go.
-        crate::lifecycle::set_pairing_version(&c.conn, pg_model::pdq::PAIRING_VERSION + 1).unwrap();
+        crate::lifecycle::set_pairing_version(&c.conn, pg_model::versions::PAIRING_VERSION + 1).unwrap();
         assert_eq!(pair_distance(&c, 1, 2), None);
         assert_eq!((owes(&c, 1), owes(&c, 2)), (true, false));
     }
@@ -2410,12 +2416,12 @@ mod tests {
         c.conn
             .execute(
                 "UPDATE meta SET value = ?1 WHERE key = 'pairing_version'",
-                [pg_model::pdq::PAIRING_VERSION.saturating_add(1)],
+                [pg_model::versions::PAIRING_VERSION.saturating_add(1)],
             )
             .unwrap();
         let work = c.pairing_work().unwrap();
         assert!(work.ids.is_empty() && work.malformed.is_empty() && work.hashes.is_empty(), "nothing read");
-        assert_ne!(work.marks.version, pg_model::pdq::PAIRING_VERSION);
+        assert_ne!(work.marks.version, pg_model::versions::PAIRING_VERSION);
     }
 
     fn set_rating(c: &Catalog, id: i64, n: u8) {

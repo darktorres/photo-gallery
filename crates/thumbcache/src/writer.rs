@@ -2,7 +2,6 @@
 //! forgets, the checks it is asked for, and eviction.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,11 +27,10 @@ const EVICT_SLACK_MAX: i64 = 64 << 20;
 const PUT_ONES_MAX: usize = 32;
 
 /// No transaction evicts much more than this: a cache far over its cap (the cap lowered) is brought down in slices,
-/// each its own transaction, so the file is never locked for long (another process waits 5 s at most).
+/// each its own transaction, so the file is never locked for long (another process waits `pg_dbfile::BUSY_TIMEOUT` at most).
 const EVICT_SLICE: i64 = if cfg!(test) { 1000 } else { 256 << 20 };
 
 pub(crate) struct Store {
-    pub(crate) path: PathBuf,
     /// The cache file's read connections, shared by every reader (`ReaderPool`).
     pub(crate) readers: ReaderPool,
     pub(crate) inbox: Arc<Inbox>,
@@ -262,9 +260,14 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
     }
     failing.touches(touches.flush(&mut conn), events);
     // The writer's last act: the WAL merged into the file, so the file is whole even if the process ends before the
-    // readers close (the last connection to close deletes the WAL, and a reader may still be open).
-    if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
-        events.publish(Event::WalNotMerged { error: format!("{e:#}") });
+    // readers close (the last connection to close deletes the WAL, and a reader may still be open). A merge that a reader
+    // kept from finishing is told as one that failed.
+    match pg_dbfile::merge_wal(&conn) {
+        Ok(pg_dbfile::Merge::Complete) => {}
+        Ok(pg_dbfile::Merge::Busy) => {
+            events.publish(Event::WalNotMerged { error: "a reader kept the log from being merged".to_string() });
+        }
+        Err(e) => events.publish(Event::WalNotMerged { error: format!("{e:#}") }),
     }
 }
 
@@ -276,7 +279,7 @@ fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Fai
             touches.since.get_or_insert_with(Instant::now);
         }
         Op::Put { thumbs, keep_height, reply } => {
-            let stored = put(conn, &thumbs, keep_height, touches);
+            let stored = put(conn, &thumbs, keep_height, touches, failing, events);
             if matches!(stored, Ok(true)) {
                 failing.stored(events);
             }
@@ -339,7 +342,7 @@ fn put_ones(
     failing: &mut Failing,
     events: &Bus<Event>,
 ) {
-    match put(conn, thumbs, None, touches) {
+    match put(conn, thumbs, None, touches, failing, events) {
         // Stored, or no room for it (a full cache is no failure to store).
         Ok(true) => failing.stored(events),
         Ok(false) if thumbs.len() > 1 => {
@@ -355,12 +358,15 @@ fn put_ones(
 /// Store `thumbs` in one IMMEDIATE transaction: drop the entries they replace, read the total and the cap, evict
 /// what's needed, then write. Reading and writing in one write transaction is what keeps two writers (the app and
 /// `pg-driver run`) from both seeing room for their batch, and from failing with SQLITE_BUSY_SNAPSHOT. Dropping
-/// the replaced entries first keeps eviction from counting them twice (replaced, then evicted).
+/// the replaced entries first keeps eviction from counting them twice (replaced, then evicted). Every write of the
+/// touches is told to `failing` (as a flush's is): the ones this put commits, and the flush it makes when it finds no room.
 fn put(
     conn: &mut Connection,
     thumbs: &[Thumb],
     keep_height: Option<ThumbHeight>,
     touches: &mut Touches,
+    failing: &mut Failing,
+    events: &Bus<Event>,
 ) -> Result<bool> {
     let incoming: i64 = thumbs.iter().map(|t| i64::try_from(t.data.len()).unwrap_or(i64::MAX)).sum();
     // The cap is read inside the write transaction, the one the batch is written in, so the check and the write see the
@@ -376,6 +382,7 @@ fn put(
         let freed = evict(&tx, EVICT_SLICE, keep_height)?;
         tx.commit()?;
         touches.clear();
+        failing.touches(Ok(()), events);
         if freed == 0 {
             return Ok(false);
         }
@@ -398,7 +405,7 @@ fn put(
             // No room: store nothing (the replaced and evicted entries come back), but write the touches. If that
             // fails they stay queued for the next flush, which reports it.
             drop(tx);
-            let _ = touches.flush(conn);
+            failing.touches(touches.flush(conn), events);
             return Ok(false);
         }
     }
@@ -433,6 +440,7 @@ fn put(
     tx.commit()?;
     if touched {
         touches.clear();
+        failing.touches(Ok(()), events);
     }
     Ok(true)
 }

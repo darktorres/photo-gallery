@@ -59,11 +59,11 @@ pub mod qobject {
         #[qinvokable]
         fn timeout(self: Pin<&mut Shell>);
 
-        /// The folder tree's read was applied (`FolderModel.treeLoaded` came first): the start is told the tree is in, or
-        /// that its read failed (`TreeFailed`), as the folder model's last read says. Takes no argument.
+        /// The folder tree's read was applied (`FolderModel.loaded` passes it on): the start is told the tree is in, or that its
+        /// read failed with no tree shown (`failed`, `TreeFailed`).
         #[qinvokable]
         #[cxx_name = "treeLoaded"]
-        fn tree_loaded(self: Pin<&mut Shell>);
+        fn tree_loaded(self: Pin<&mut Shell>, failed: bool);
 
         /// A list of `count` items was shown. Which list it is, the shell reads from the grid model (the one it applied
         /// last). The session's last file is selected by the controller's start, not reported here.

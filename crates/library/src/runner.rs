@@ -22,7 +22,7 @@ use pg_jobs::control::Control;
 use pg_jobs::events::Bus;
 use pg_model::ids::FileId;
 use pg_model::job::Change;
-use pg_model::progress::{Phase, Progress};
+use pg_model::progress::{PassPhase, Progress};
 use pg_model::rules::Path as RulePath;
 use pg_platform::drive::{Drives, SystemDrives};
 use pg_platform::native::PATH_RULES;
@@ -254,7 +254,7 @@ impl Runner {
 
     /// Whether no lane is in a round now (for the measuring harness: it waits for the job to be idle).
     pub fn idle(&self) -> bool {
-        self.lanes.all().iter().all(|lane| !lane.inner.is_active())
+        self.lanes.all().iter().all(|lane| !lane.inner.ctl.in_round())
     }
 
     /// Whether the job has nothing left to do, and nothing that is owed is still running: no lane is in a round, no crop or cut
@@ -267,13 +267,13 @@ impl Runner {
         let scans = self.passes().contains(PassKind::Scans);
         let retiring = self.lanes.retiring();
         let lanes_quiet = self.lanes.all().iter().chain(&retiring).all(|lane| {
-            !lane.inner.is_active() && (!scans || (lane.inner.scans().is_empty() && lane.inner.busy().is_empty()))
+            !lane.inner.ctl.in_round() && (!scans || (lane.inner.scans().is_empty() && lane.inner.busy().is_empty()))
         });
         if !lanes_quiet || !self.lanes.unrouted(scans) {
             return false;
         }
         let (crop, _) = self.lanes.crop_snapshot();
-        if crop.phase != Phase::Idle {
+        if crop.phase != PassPhase::Idle {
             return false;
         }
         match Catalog::open(&self.lanes.shared.catalog_path, PATH_RULES) {
@@ -330,7 +330,7 @@ impl Runner {
             .controls()
             .iter()
             .map(|control| control.snapshot())
-            .find(|progress| progress.phase != Phase::Idle)
+            .find(|progress| progress.phase != PassPhase::Idle)
             .unwrap_or_else(|| self.lanes.root.snapshot())
     }
 
@@ -475,35 +475,35 @@ mod tests {
         assert_eq!(c.owed_hashes().unwrap(), 0, "turned on, the pass makes them");
     }
 
-    /// One round makes the thumbnails, then the placeholders, then the hashes, then the pairs, then the borders: each pass ends its phase
-    /// (`Finished`) in that order. A picture imported without its hashes owes all four, at a 300-pixel size the borders
-    /// look at.
+    /// One round makes the thumbnails, then the placeholders, then the hashes, then the pairs, then the borders: each pass's
+    /// phase span closes in that order (`pg_perf::capture`). A picture imported without its hashes owes all four, at a
+    /// 300-pixel size the borders look at.
     #[test]
     fn a_round_makes_the_thumbnails_then_the_hashes_then_the_pairs_then_the_borders() {
         let (dir, catalog_path, _root) = library_sized("runner-order", &["a.png"], 300);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
-        let ended = inner.ctl.subscribe();
-        inner.round(&mut None).unwrap();
-        assert_eq!(finished_order(ended.take().items), ["thumbs", "placeholders", "hashes", "pairs", "borders"]);
+        let (round, records) = pg_perf::capture(|| inner.round(&mut None));
+        round.unwrap();
+        assert_eq!(
+            phase_order(records.as_slice(), |r| r["name"].as_str()),
+            ["thumbs", "placeholders", "hashes", "pairs", "borders"]
+        );
     }
 
-    /// The passes that ended, in the order they ended, among the four the round's order is about (a pass that ends with
-    /// nothing to do ends too, and says so as the others do).
-    fn finished_order(events: Vec<pg_jobs::control::Event>) -> Vec<&'static str> {
-        events
-            .into_iter()
-            .filter_map(|event| match event {
-                pg_jobs::control::Event::Finished(progress) => match progress.phase {
-                    pg_model::progress::Phase::Thumbs { .. } => Some("thumbs"),
-                    pg_model::progress::Phase::Placeholders => Some("placeholders"),
-                    pg_model::progress::Phase::Hashes => Some("hashes"),
-                    pg_model::progress::Phase::Pairing => Some("pairs"),
-                    pg_model::progress::Phase::Borders => Some("borders"),
-                    _ => None,
-                },
-                pg_jobs::control::Event::Progress(_) => None,
+    /// The passes whose phase spans closed, in the order they closed, among the four the round's order is about (a pass
+    /// that ends with nothing to do closes its span too, and says so as the others do). `name_of` reads a record's name.
+    fn phase_order<R>(records: &[R], name_of: impl Fn(&R) -> Option<&str>) -> Vec<&'static str> {
+        records
+            .iter()
+            .filter_map(|record| match name_of(record)? {
+                "phase.thumbs" => Some("thumbs"),
+                "phase.placeholders" => Some("placeholders"),
+                "phase.hashes" => Some("hashes"),
+                "phase.pairing" => Some("pairs"),
+                "phase.borders" => Some("borders"),
+                _ => None,
             })
             .collect()
     }
@@ -530,15 +530,18 @@ mod tests {
         pg_thumbcache::fault::refuse_stores(&dir.join("thumbs.sqlite")).unwrap();
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
-        let ended = inner.ctl.subscribe();
-        assert!(inner.round(&mut None).unwrap().said, "the cache's failure makes the round a failed one");
+        let (ran, records) = pg_perf::capture(|| inner.round(&mut None));
+        assert!(ran.unwrap().said, "the cache's failure makes the round a failed one");
         let posted = sink.posted();
         assert!(
             posted.iter().any(|n| matches!(n, Notice::CacheNotStored { error } if error.contains("refuses"))),
             "{posted:?}"
         );
         assert!(!posted.iter().any(|n| matches!(n, Notice::RoundFailed { .. })), "{posted:?}");
-        assert_eq!(finished_order(ended.take().items), ["thumbs", "placeholders", "hashes", "pairs", "borders"]);
+        assert_eq!(
+            phase_order(records.as_slice(), |r| r["name"].as_str()),
+            ["thumbs", "placeholders", "hashes", "pairs", "borders"]
+        );
     }
 
     /// The thumbnail cache beside the catalog, holding at most `cap` bytes (`None`: the default), leaked as the job's
@@ -568,7 +571,7 @@ mod tests {
     /// Run `pass` once on a connection of its own, as a round does.
     fn run(pass: &mut dyn for<'a> Pass<Cx<'a>>, inner: &Inner) -> Step {
         let mut catalog = Catalog::open(&inner.shared.catalog_path, PATH_RULES).unwrap();
-        pass.run(&mut Cx { inner, catalog: &mut catalog, said: &mut false }).unwrap()
+        pass.run(&mut Cx { inner, catalog: &mut catalog, said: &mut false, import_reads: None }).unwrap()
     }
 
     /// A file that can't be read (here, gone since the import) is said, not recorded in the ledger; once nothing is
@@ -657,8 +660,8 @@ mod tests {
         let (dir, catalog_path, root) = library("runner-notes", &["a.png"]);
         let images = dir.join("images");
         std::fs::create_dir_all(images.join("sub")).unwrap();
-        if std::fs::hard_link(images.join("a.png"), images.join("sub").join("b.png")).is_err() {
-            pg_platform::testing::skip("this file system makes no hard links");
+        let linked = std::fs::hard_link(images.join("a.png"), images.join("sub").join("b.png")).is_ok();
+        if !pg_platform::testing::require(linked, "hard links") {
             return;
         }
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
@@ -815,8 +818,7 @@ mod tests {
             || sink.posted().iter().any(|n| matches!(n, Notice::BordersCut { .. })),
         );
         let posted = sink.posted();
-        let told =
-            Notice::BordersCut { saved: 0, skipped: 1, unsupported: 0, failed: 0, failures: Vec::new(), unfinished: 0 };
+        let told = Notice::BordersCut { saved: 0, skipped: 1, failed: 0, failures: Vec::new(), unfinished: 0 };
         assert!(posted.contains(&told), "{posted:?}");
         assert!(runner.stop(Duration::from_secs(30)));
     }

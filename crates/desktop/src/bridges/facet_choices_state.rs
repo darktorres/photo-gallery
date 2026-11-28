@@ -3,7 +3,8 @@
 use pg_model::query::ListFacet;
 
 /// One row: its key (the value the bar sends back, `key_of`), its label, its count (0 where none is shown or none is read
-/// yet), whether it's chosen, and whether its count is pending (the folder's counts are being read: `count` is not one).
+/// yet), whether it's chosen, whether its count is pending (the folder's counts are being read: `count` is not one), and
+/// whether its count failed to be read (a failed mark shows instead of a count).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Row {
     pub(crate) key: String,
@@ -11,6 +12,7 @@ pub(crate) struct Row {
     pub(crate) count: i32,
     pub(crate) chosen: bool,
     pub(crate) pending: bool,
+    pub(crate) failed: bool,
 }
 
 pub struct FacetChoicesRust {

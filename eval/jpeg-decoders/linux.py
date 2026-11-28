@@ -22,23 +22,24 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent.parent
-CLONE = Path(os.environ.get("PG_BENCH_CLONE", Path.home() / "photo-gallery"))
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+# eval/ (atomic.py) and tools/ (pgtools.sha256, the one digest helper) on the path.
+sys.path.extend([str(REPO / "eval"), str(REPO / "tools")])
+from atomic import atomic_path  # noqa: E402 (after the path insert above)
+from pgtools import sha256  # noqa: E402
+
+# An empty value is unset (the .env loader's rule), so each default applies to an empty variable too.
+CLONE = Path(os.environ.get("PG_BENCH_CLONE") or Path.home() / "photo-gallery")
 INPUTS = Path(os.environ.get("PG_JPEG_INPUTS") or Path.home() / "jpeg-inputs")
 EVAL = Path(os.environ.get("PG_JPEG_EVAL") or Path.home() / "jpeg-eval")
 RESTART = Path(os.environ.get("PG_JPEG_RESTART_OUT") or Path.home() / "jpeg-restart")
-ENCODES = Path(os.environ.get("PG_JPEG_ENC_DIR", Path.home() / "jpeg-enc"))
+ENCODES = Path(os.environ.get("PG_JPEG_ENC_DIR") or Path.home() / "jpeg-enc")
 # Its Cargo.toml takes turbojpeg-sys from the darktorres fork by rev.
 DST = CLONE / "eval" / "jpeg-decoders"
-NAMES = [
-    "pin-base444-1mp",
-    "pin-base444-3mp",
-    "pin-prog420-1mp",
-    "pin-base420-1mp",
-    "phone-base420-4mp",
-    "sony-base422-7mp",
-    "a6000-base422-24mp",
-]
+# The seven inputs' names, in order: the one list, shared with table.py, harness_linux.py and benches/ir.rs (which reads
+# the copy linux.py makes in DST).
+NAMES = (HERE / "inputs.txt").read_text(encoding="utf-8").split()
 # PG_JPEG_NAMES (comma-separated, from NAMES) runs the comparison on a subset, for when some of the photos aren't at hand.
 if subset := os.environ.get("PG_JPEG_NAMES"):
     chosen = set(subset.split(","))
@@ -145,6 +146,14 @@ def marginal(env: dict[str, str]) -> None:
             print(row)
 
 
+def copy_atomic(source: Path, target: Path) -> None:
+    """Copies `source` to `target` through a temporary name (eval/atomic.py): the target appears whole or not at all."""
+    with atomic_path(target) as tmp, source.open("rb") as src, tmp.open("wb") as dst:
+        shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+
+
 def inputs() -> None:
     """Copies the source photos in: they are not in the repository, and $PG_JPEG_SRC_DIR holds one <name>.jpg per NAMES entry."""
     source = os.environ.get("PG_JPEG_SRC_DIR")
@@ -152,9 +161,13 @@ def inputs() -> None:
         sys.exit("linux.py: set PG_JPEG_SRC_DIR to a directory with <name>.jpg for each entry in NAMES")
     INPUTS.mkdir(parents=True, exist_ok=True)
     for name in NAMES:
+        origin = Path(source) / f"{name}.jpg"
         target = INPUTS / f"{name}.jpg"
-        if not target.exists():  # cp -n: an input already there is kept
-            shutil.copy2(Path(source) / f"{name}.jpg", target)
+        # An input already there is kept when it is the source's bytes (size and digest); otherwise it is copied again,
+        # through a temporary name, so an interrupted copy never leaves a truncated input behind.
+        if target.exists() and origin.stat().st_size == target.stat().st_size and sha256(origin) == sha256(target):
+            continue
+        copy_atomic(origin, target)
     for path in sorted(INPUTS.iterdir()):
         print(f"{path.stat().st_size:>12} {path}")
 
@@ -168,10 +181,15 @@ def main() -> None:
         run(["git", "clone", "-q", str(REPO), str(CLONE)], cwd=Path.home(), env=env)
     # The crate is built from a copy of the parts that build it, in the clone.
     DST.mkdir(parents=True, exist_ok=True)
-    for file in ["Cargo.toml", "Cargo.lock", "build.rs"]:
+    for file in ["Cargo.toml", "Cargo.lock", "build.rs", "inputs.txt"]:
         shutil.copy2(REPO / "eval" / "jpeg-decoders" / file, DST / file)
     for folder in ["src", "benches"]:
         shutil.copytree(REPO / "eval" / "jpeg-decoders" / folder, DST / folder, dirs_exist_ok=True)
+    # The analysis rule is pg-model, a path dependency (Cargo.toml): its crate, the crate it dev-depends on, and the root
+    # manifest it inherits its fields from, copied from this working tree into the clone.
+    shutil.copy2(REPO / "Cargo.toml", CLONE / "Cargo.toml")
+    for crate in ["model", "testrng"]:
+        shutil.copytree(REPO / "crates" / crate, CLONE / "crates" / crate, dirs_exist_ok=True)
     for step in steps:
         if step == "inputs":
             inputs()

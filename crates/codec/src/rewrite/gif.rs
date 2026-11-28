@@ -71,6 +71,11 @@ pub fn rewrite(bytes: &[u8], op: Op) -> Result<Option<Vec<u8>>> {
     let (sw, sh) = (u16_at(6)?, u16_at(8)?);
     // The logical screen, as the app's decoder reserves it (RGBA): a GIF it can't show isn't rewritten.
     decoded_size("the GIF's screen", &[sw, sh, 4])?;
+    // A cut must lie on the logical screen, which its new screen is made of: a cut past the screen's edge is an error, not
+    // a screen that the frame's part fills with blank space.
+    if let Op::Crop(rect) = op {
+        super::op::within(rect, sw, sh)?;
+    }
     let d = range.start;
     let GifImage { left, top, width, height, packed, code_size: min_code, .. } = descriptor;
     let (left, top, w, h) = (usize::from(left), usize::from(top), usize::from(width), usize::from(height));

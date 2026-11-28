@@ -30,6 +30,26 @@ class CrossCrateReexports(unittest.TestCase):
         self.assertEqual(reexport_failures("pub mod a;\npub use a::X;\n"), [])
 
 
+class ReexportVisibilities(unittest.TestCase):
+    def test_a_crate_visible_reexport_through_crate_is_not_allowed(self):
+        self.assertEqual(len(reexport_failures("pub(crate) use crate::a::X;\n")), 1)
+
+    def test_a_super_visible_reexport_through_super_is_not_allowed(self):
+        self.assertEqual(len(reexport_failures("pub(super) use super::x::Y;\n")), 1)
+
+    def test_a_crate_visible_reexport_of_a_child_module_is_fine(self):
+        self.assertEqual(reexport_failures("mod a;\npub(crate) use a::X;\n"), [])
+
+    def test_a_single_name_macro_reexport_of_the_same_file_is_fine(self):
+        self.assertEqual(reexport_failures("macro_rules! m {\n    () => {};\n}\npub(crate) use m;\n"), [])
+
+    def test_a_single_name_reexport_that_is_not_a_macro_of_the_file_is_not_allowed(self):
+        self.assertEqual(len(reexport_failures("pub(crate) use other;\n")), 1)
+
+    def test_a_private_use_is_not_a_reexport(self):
+        self.assertEqual(reexport_failures("use crate::a::X;\n"), [])
+
+
 class PublicPaths(unittest.TestCase):
     def test_a_root_reexport_from_a_pub_mod_is_a_second_path(self):
         self.assertEqual(len(failures("pub mod a;\npub use a::X;\n")), 1)

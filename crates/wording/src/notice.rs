@@ -12,6 +12,8 @@ use pg_model::refusal::RefusedReason;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::write::WriteKind;
 
+use super::message::plural_args;
+
 /// Opens a path's isolation (U+2068 FIRST STRONG ISOLATE): the path takes its direction from its own first strong
 /// character, and the words around it keep theirs.
 const ISOLATE: char = '\u{2068}';
@@ -73,7 +75,7 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
         Notice::ScanNote { root, note, count } => {
             a.set("root", shown(rules, root, isolate));
             a.set("kind", note.key());
-            plural(a, *count);
+            plural_args(a, "count", *count);
         }
         Notice::RoundFailed { error }
         | Notice::CropFailed { error }
@@ -109,13 +111,12 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("height", height.to_string());
             a.set("made", made.to_string());
         }
-        Notice::BordersCut { saved, skipped, unsupported, failed, failures, unfinished } => {
+        Notice::BordersCut { saved, skipped, failed, failures, unfinished } => {
             a.set("saved", saved.to_string());
             a.set("skipped", skipped.to_string());
-            a.set("unsupported", unsupported.to_string());
-            a.set("failed", pg_model::num::size(*failed));
+            a.set("failed", *failed);
             // A number too: the entry says "not reached" only when there are some.
-            a.set("unfinished", pg_model::num::size(*unfinished));
+            a.set("unfinished", *unfinished);
             first_failure(a, rules, failures, isolate);
         }
         Notice::Cropped { folder, saved, skipped, failed, failures, unfinished, changed, missing } => {
@@ -123,11 +124,11 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("saved", saved.to_string());
             a.set("skipped", skipped.to_string());
             // A number: the entry says "none failed" for 0.
-            a.set("failed", pg_model::num::size(*failed));
-            a.set("unfinished", pg_model::num::size(*unfinished));
+            a.set("failed", *failed);
+            a.set("unfinished", *unfinished);
             // Numbers too: the entry says them only when there are some.
-            a.set("changed", pg_model::num::size(*changed));
-            a.set("missing", pg_model::num::size(*missing));
+            a.set("changed", *changed);
+            a.set("missing", *missing);
             first_failure(a, rules, failures, isolate);
         }
         Notice::CatalogRebuilt { kept, why, carried } => {
@@ -171,6 +172,9 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("file", isolated_or_none(file.as_deref(), isolate));
             a.set("temp", temp.as_deref().map(|temp| isolated(temp, isolate)).unwrap_or_default());
         }
+        Notice::WriteCopyLost { file } => {
+            a.set("file", isolated(file, isolate));
+        }
         Notice::WriteStopped | Notice::FileNoLongerInLibrary | Notice::ToastFollowerFailed | Notice::Copied => {}
         Notice::NothingToDo { what } => {
             a.set("what", what.key());
@@ -181,13 +185,13 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
         Notice::RevealRefusedRoot { folder } => {
             a.set("folder", shown(rules, folder, isolate));
         }
-        Notice::ThumbnailForgetFailed { count } => plural(a, *count),
+        Notice::ThumbnailForgetFailed { count } => plural_args(a, "count", *count),
         Notice::InboxWriteFailed { action } => {
             a.set("action", action.key());
         }
         Notice::YandexSaveUnfinished { written, unfinished } => {
             a.set("written", written.to_string());
-            plural(a, *unfinished);
+            plural_args(a, "count", *unfinished);
         }
         Notice::YandexResultsDropped { dropped, found } => {
             a.set("dropped", dropped.to_string());
@@ -198,7 +202,7 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("total", total.to_string());
         }
         Notice::WriteDropped { write, count } => {
-            plural(a, *count);
+            plural_args(a, "count", *count);
             // A selector, not shown: the entry has the words for each kind.
             let kind = match write {
                 WriteKind::Rating => "rating",
@@ -238,7 +242,7 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
         },
         Notice::UnreadableFiles { pass, count, drives } => {
             a.set("pass", pass.key());
-            plural(a, *count);
+            plural_args(a, "count", *count);
             // " on E:" or " on E: and D:": the drives the files are on, when the job has named them.
             a.set(
                 "where",
@@ -252,7 +256,7 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
         Notice::LedgerNotWritten { error } => {
             a.set("error", error.clone());
         }
-        Notice::NoticesLost { count } => plural(a, *count),
+        Notice::NoticesLost { count } => plural_args(a, "count", *count),
         Notice::UpdateAvailable { version } => {
             a.set("version", version.clone());
         }
@@ -271,12 +275,6 @@ fn first_failure(a: &mut FluentArgs<'_>, rules: PathRules, failures: &[FileFailu
     };
     a.set("path", path);
     a.set("error", error);
-}
-
-/// A count for a plural entry: its number selects the form, its digits are the text.
-fn plural(a: &mut FluentArgs<'_>, count: u64) {
-    a.set("count", pg_model::num::size(count));
-    a.set("text", count.to_string());
 }
 
 #[cfg(test)]

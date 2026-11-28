@@ -1,18 +1,24 @@
 """The decoder benches' callgrind totals (gungraun's target dir) as tables: M instructions per decode, and per pixel."""
 
+import os
 import re
 import sys
 from pathlib import Path
 
-FILES = [
-    ("pin-base444-1mp", 1.069),
-    ("pin-base444-3mp", 2.865),
-    ("pin-prog420-1mp", 0.813),
-    ("pin-base420-1mp", 1.302),
-    ("phone-base420-4mp", 3.774),
-    ("sony-base422-7mp", 7.500),
-    ("a6000-base422-24mp", 24.0),
-]
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+# The inputs: their names from inputs.txt (the list linux.py and benches/ir.rs read), and their megapixels from the photos
+# themselves, in PG_JPEG_INPUTS (linux.py's folder; a header read only).
+INPUTS = Path(os.environ.get("PG_JPEG_INPUTS") or Path.home() / "jpeg-inputs")
+
+
+def megapixels(path: Path) -> float:
+    with Image.open(path) as im:
+        return im.width * im.height / 1e6
+
+
+FILES = [(name, megapixels(INPUTS / f"{name}.jpg")) for name in (HERE / "inputs.txt").read_text(encoding="utf-8").split()]
 # Bench name -> display name, as the Rust harness prints it (Dec::name in src/lib.rs).
 DECS = [
     ("turbo", "libjpeg-turbo"),

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use pg_model::ids::FileId;
-use pg_model::notice::{ERROR_CAP, Notice, StartOverReason, Trigger, tidy};
+use pg_model::notice::{ERROR_CAP, Notice, Op, StartOverReason, Trigger, tidy};
 use pg_model::path::{FilePath, WorkList};
 use pg_model::size::ThumbHeight;
 use pg_model::turns::Turns;
@@ -125,6 +125,14 @@ pub enum Event {
         /// The error that stopped the store, as text.
         error: String,
     },
+    /// An on-demand read of the cache failed. The thumbnail is shown from the file instead (a miss), and the notice stays
+    /// until the next good read.
+    NotRead {
+        /// The error that stopped the read, as text.
+        error: String,
+    },
+    /// A read the cache serves again: the first good one after [`Event::NotRead`].
+    Read,
     /// A thumbnail was stored, the first time after [`Event::NotStored`].
     Stored,
     /// The WAL could not be merged when the writer closed.
@@ -176,6 +184,8 @@ impl Event {
             Event::TouchesWritten => Some(Effect::Resolve(Trigger::TouchesRecovered)),
             Event::NotStored { error: e } => post(Notice::CacheNotStored { error: error(e) }),
             Event::Stored => Some(Effect::Resolve(Trigger::StoreRecovered)),
+            Event::NotRead { error: e } => post(Notice::CacheNotRead { error: error(e) }),
+            Event::Read => Some(Effect::Resolve(Trigger::Op(Op::CacheRead))),
             Event::WalNotMerged { error: e } => post(Notice::CacheWalNotMerged { error: error(e) }),
             Event::StartedOver { reason, path, detail } => post(Notice::CacheStartedOver {
                 reason: *reason,
@@ -207,6 +217,7 @@ mod tests {
         for (failure, recovery) in [
             (Event::TouchesNotWritten { error: "busy".into() }, Event::TouchesWritten),
             (Event::NotStored { error: "busy".into() }, Event::Stored),
+            (Event::NotRead { error: "busy".into() }, Event::Read),
         ] {
             let Some(Effect::Post(notice)) = failure.effect() else { panic!("{failure:?} posts") };
             let Some(Effect::Resolve(trigger)) = recovery.effect() else { panic!("{recovery:?} resolves") };

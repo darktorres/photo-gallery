@@ -457,7 +457,7 @@ can be added later against the same crates.
    dropped as candidate models. int8 is not used (see ../eval/MODELS.md, "TensorRT and ONNX Runtime").
 6. **PDQ** is an optional cheap tier for near-exact copies (~80% of labeled pairs at d ≤ 22 with
    0 false positives), never a replacement for SSCD.
-7. **Thumbnails:** Magic Kernel Sharp 2021 from a DCT-scaled decode kept ≥ 4× the target; display-only (not a
+7. **Thumbnails:** Magic Kernel Sharp 2021 from a DCT-scaled decode kept ≥ 4× the target per side; display-only (not a
    re-analysis source). **Decision 2026-10-30:** not made during the import; a background task makes
    them afterwards at a size adjustable at runtime, into a size-capped cache (PLAN §6). The size/format
    numbers in ../reference/THUMBNAILS.md "Thumbnails" now size that cache rather than a fixed 70M store.

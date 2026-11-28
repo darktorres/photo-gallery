@@ -22,7 +22,10 @@ import re
 import sys
 from pathlib import Path
 
-from testcut import production_part
+# tools/, for rustsrc: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from rustsrc import split_tests
 
 REPO = Path(__file__).resolve().parents[2]
 FREE = re.compile(
@@ -91,12 +94,12 @@ def skip_generics(line, i):
 def parse(path):
     """Return (items, lines): items = [(name, start, end, type)], 0-based line indices, end exclusive.
 
-    Only the production part of the file is read: everything from the first line-start `#[cfg(test)]` is skipped.
+    Only the production part of the file is read: its test items are blanked (see `rustsrc`), and comments and literals
+    are blanked, so a `fn` in a comment starts no item.
     """
     text = (REPO / path).read_text(encoding="utf-8")
-    lines = text.split("\n")
-    prod = production_part(text)
-    stop = prod.count("\n") if len(prod) < len(text) else len(lines)
+    lines = split_tests(text).production.split("\n")
+    stop = len(lines)
     starts = []  # (line, kind, name, impl_type)
     impl_type = None
     for i in range(stop):
@@ -146,7 +149,7 @@ def check(path, groups):
 
     edges = {}
     for name, s, e, _t, group in assigned:
-        body = re.sub(r"//[^\n]*", "", "\n".join(lines[s:e]))
+        body = "\n".join(lines[s:e])
         words = set(re.findall(r"\b([A-Za-z_]\w*)\b", body))
         calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body)) | set(re.findall(r"\.([A-Za-z_]\w*)\b", body))
         for other, _s2, _e2, _t2, group2 in assigned:

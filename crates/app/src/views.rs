@@ -1,15 +1,19 @@
 //! Where the grid looks and in what order: the session's listing (the folder shown, with or without its subfolders, the
 //! sort, and the filter bar's query), and the saved views (a rating app's bookmarks). The listing is remembered for the
 //! next start; a view is a listing with a name.
+//!
+//! The saved views are held in memory: the app reads them once, when it opens (on the point lane), and a save or a delete
+//! updates what is held as it writes the catalog. Reading a view is a lookup in memory, so the window never reads the
+//! catalog for one. A read that failed is held as its text: no view is then held, and the views say so.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use pg_model::query::{Query, Sort};
 use pg_model::view::{Listing, SavedView};
 use pg_query::from_json;
 
 use crate::catalogs::Catalogs;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// The WAL size above which a session save checkpoints it (4 MiB, about 1,000 small commits). Below it a save costs one
 /// page of WAL and nothing else.
@@ -25,14 +29,32 @@ pub fn sort_from_json(json: &str) -> serde_json::Result<Sort> {
     from_json(json)
 }
 
-/// The listing and the saved views, in the catalog.
+/// The listing and the saved views: the listing in the catalog, the views held in memory (see the module comment).
 pub struct Views {
     catalogs: Arc<Catalogs>,
+    /// The saved views, sorted by name, as the catalog had them at the last read; `Err` with the read's text when it
+    /// failed. The lock is held for a lookup or a change in memory only, never across the catalog.
+    held: Mutex<std::result::Result<Vec<SavedView>, String>>,
 }
 
 impl Views {
-    pub(crate) fn new(catalogs: Arc<Catalogs>) -> Views {
-        Views { catalogs }
+    /// The views around the catalog, holding `saved` (the app's read of them at open).
+    pub(crate) fn new(catalogs: Arc<Catalogs>, saved: std::result::Result<Vec<SavedView>, String>) -> Views {
+        Views { catalogs, held: Mutex::new(saved) }
+    }
+
+    /// Apply `change` to the held views, or, when none are held (the read at open failed), read them again from the
+    /// catalog, which the change has just written to. A re-read that fails leaves the failure held.
+    fn after_write(&self, change: impl FnOnce(&mut Vec<SavedView>)) {
+        {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(views) = held.as_mut() {
+                change(views);
+                return;
+            }
+        }
+        let read = self.catalogs.with_catalog(pg_catalog::Catalog::views).map_err(|e| pg_model::notice::error_text(&e));
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = read;
     }
 
     /// Where the user was at the last save: the default listing where nothing was saved. A saved listing that can't be
@@ -52,22 +74,31 @@ impl Views {
         Ok(())
     }
 
-    /// The saved views, sorted by name.
+    /// The saved views, sorted by name, as held. An error when they could not be read (the read's text).
     pub fn all(&self) -> Result<Vec<SavedView>> {
-        self.catalogs.with_catalog(pg_catalog::Catalog::views)
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        (*held).clone().map_err(Error::Failed)
     }
 
-    /// Save (or replace) a view under its name.
+    /// Save (or replace) a view under its name. The held views follow the catalog's write.
     pub fn save(&self, view: &SavedView) -> Result<()> {
-        self.catalogs.with_catalog(|c| c.save_view(view))
+        self.catalogs.with_catalog(|c| c.save_view(view))?;
+        self.after_write(|views| {
+            views.retain(|v| v.name != view.name);
+            let at = views.partition_point(|v| v.name < view.name);
+            views.insert(at, view.clone());
+        });
+        Ok(())
     }
 
-    /// Delete the view of this name.
+    /// Delete the view of this name. The held views follow the catalog's write.
     pub fn delete(&self, name: &str) -> Result<()> {
-        self.catalogs.with_catalog(|c| c.delete_view(name))
+        self.catalogs.with_catalog(|c| c.delete_view(name))?;
+        self.after_write(|views| views.retain(|v| v.name != name));
+        Ok(())
     }
 
-    /// The saved view by this name, if there is one.
+    /// The saved view by this name, if there is one (read from the held views, not the catalog).
     pub fn view(&self, name: &str) -> Result<Option<SavedView>> {
         Ok(self.all()?.into_iter().find(|v| v.name == name))
     }

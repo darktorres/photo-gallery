@@ -27,7 +27,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from make_inputs import RGB_SOURCE, chunk, encode, gray_of, ihdr, load, samples_bytes
 
-from common import DATA_ROOT, pg_path
+from common import DATA_ROOT, TEST_SET, pg_path
 
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 TEXT_KINDS = {b"tEXt", b"zTXt", b"iTXt", b"iCCP"}
@@ -81,9 +81,9 @@ def palette_entries(data: bytes) -> int:
 
 
 def library_file(stem: str) -> Path:
-    path = next(DATA_ROOT.rglob(f"{stem}.png"), None)
+    path = next((DATA_ROOT / TEST_SET).rglob(f"{stem}.png"), None)
     if path is None:
-        raise SystemExit(f"{stem}.png is not under {DATA_ROOT}")
+        raise SystemExit(f"{stem}.png is not under {DATA_ROOT / TEST_SET}")
     return path
 
 

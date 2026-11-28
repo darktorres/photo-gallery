@@ -79,6 +79,30 @@ impl From<Vec<Name>> for Merged {
     }
 }
 
+/// The words of a stored path that doesn't read under its rules: its bytes hold a NUL, which no name holds, so the row
+/// that holds it is damaged. The one wording of that (the catalog's `Error::Stored` and [`DamagedPath`]'s `Display`).
+pub const DAMAGED_PATH: &str = "a stored path has a NUL, so its row is damaged";
+
+/// A stored path's bytes that don't read as a path under the rules ([`PathRules::parse_stored`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamagedPath;
+
+impl core::fmt::Display for DamagedPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(DAMAGED_PATH)
+    }
+}
+
+impl PathRules {
+    /// The path a stored path's bytes are (as [`PathRules::join`] wrote them), or [`DamagedPath`] when they don't read as
+    /// one. The reader that must read a stored path, whose failure is the row's damage. The fallbacks that go on with a
+    /// damaged path (a key recomputed from it, an adoption, a leftover's cleanup, a failure's display) read it with
+    /// [`PathRules::parse_bytes`] and say so where they do.
+    pub fn parse_stored(self, bytes: &[u8]) -> Result<Path, DamagedPath> {
+        self.parse_bytes(bytes).ok_or(DamagedPath)
+    }
+}
+
 impl PathRules {
     /// The separator between parts.
     pub fn sep(self) -> char {
@@ -101,7 +125,8 @@ impl PathRules {
     /// relative path (empty anchor). Empty parts (doubled or trailing separators) and `.` parts are dropped, and on
     /// Windows `/` separates as `\` does (a Windows name holds neither, so a path typed or saved with forward slashes
     /// is the same path). `..` is kept: it is resolved where the path is taken from the disk. Returns `None` for text
-    /// that cannot be a path here (a NUL, which no name holds).
+    /// that cannot be a path here: a NUL, which no name holds, or a Windows drive-relative path (`D:a`, a folder of drive
+    /// D's current folder), which the type holds no form for (a stored path is `X:\...`).
     pub fn parse(self, text: &str) -> Option<Path> {
         self.parse_bytes(text.as_bytes())
     }
@@ -129,7 +154,15 @@ impl PathRules {
                 if let Some(rest) = bytes.strip_prefix(br"\\") {
                     (br"\", rest)
                 } else if let Some((drive @ &[d, b':'], rest)) = bytes.split_at_checked(2) {
-                    if d.is_ascii_alphabetic() { (drive, trim_seps(rest, sep)) } else { (b"", bytes) }
+                    if !d.is_ascii_alphabetic() {
+                        (b"", bytes)
+                    } else if rest.first().is_none_or(|&b| b == sep) {
+                        (drive, trim_seps(rest, sep))
+                    } else {
+                        // `D:a` names a folder relative to drive D's current one: no such form is held (a stored path is
+                        // `X:\...`), so it is no path here.
+                        return None;
+                    }
                 } else {
                     (b"", bytes)
                 }
@@ -413,6 +446,19 @@ mod tests {
 
     /// Forward slashes are separators on Windows, as backslashes are; `.` parts go. The saved value that made the
     /// picker's dialog fail reads back as the folder it names, and joins back in the form the shell takes.
+    /// A drive-relative path (`D:a`, a folder of drive D's current folder) is no path: the type holds no such form, and a
+    /// stored path is `X:\...`. `D:` and `D:\a` parse as before.
+    #[test]
+    fn a_drive_relative_path_is_no_path() {
+        assert_eq!(PathRules::Windows.parse("D:a"), None);
+        assert_eq!(PathRules::Windows.parse(r"D:a\b"), None);
+        assert_eq!(PathRules::Windows.parse_bytes(b"D:a"), None);
+        assert_eq!(PathRules::Windows.parse("D:").map(|p| p.anchor), Some(Name::from("D:")));
+        let rooted = PathRules::Windows.parse(r"D:\a").unwrap();
+        assert_eq!(rooted.anchor, Name::from("D:"));
+        assert_eq!(PathRules::Windows.display(&rooted), r"D:\a");
+    }
+
     #[test]
     fn windows_text_takes_forward_slashes_and_drops_dot_parts() {
         let back = PathRules::Windows.parse(r"D:\PhotoGallery\datasets\pinterest\Photos").unwrap();

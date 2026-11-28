@@ -235,7 +235,7 @@ resolver-table test 1836. `import/src/lib.rs`: `ImportStats` 38-45, `batched` 94
   macro in the repo; `schema.rs` never needs the numbers, the upsert does).
 - `Class` is `Content | Transient | Offline | NotFound`; `Content` is everything that is not an `Unreadable`: a panic,
   `Undecodable`, `FileTooLarge`, a decode error.
-- Edits to existing tests: `a_failure_is_classified_by_its_type` (`thumbs/src/lib.rs:653-669`),
+- Edits to existing tests: `a_failure_is_classified_by_its_type` (planned) (`thumbs/src/lib.rs:653-669`),
   `a_file_that_doesnt_decode...` (l.687-: it deletes `b.png`, code 2, and asserts `unreadable == 1`; still true: NotFound
   is `Unreadable`, only not counted as an attempt; **this is the F1 flake**, see Step 0), the stopped-pass test (l.543) and
   the pass-error test (l.626); `placeholders_follow...` (l.743-) is unaffected.

@@ -43,7 +43,7 @@ Checked against the code and the eval outputs on 2026-11-12. Items that name 202
   vectors exist, and the crates have no semantic search.
 - Full-set runs (on hold). **Unclear.** No doc says "on hold". What exists: full-set SSCD embeddings
   (`D:\PhotoGallery\eval\emb_sscd_fp16.npy`, 187,806 rows of 512 fp16) and a cross-group verify (2026-11-09, `verify_cross_sscd_fp16.json`). That file records 4,637 pairs, the subset's count in VERIFIER.md, and no set size, so it is not shown to be full-set. Not run: the
-  full k-NN verify (187,808 images, "hours per run", ../eval/VERIFIER.md; the embeddings have 187,806 rows, so the two counts differ). 2026-11-18: ../eval/TEST_SET.md no longer has the "full set, not run yet" wording. Its line 41 says nine single-file folders "need a full-set run", and the full-set embeddings exist. Confirm
+  full k-NN verify (187,806 images, "hours per run", ../eval/VERIFIER.md; the same count as the embeddings' 187,806 rows, defined in ../eval/TEST_SET.md). 2026-11-18: ../eval/TEST_SET.md no longer has the "full set, not run yet" wording. Its line 41 says nine single-file folders "need a full-set run", and the full-set embeddings exist. Confirm
   whether this is still on hold.
 - Video player: Qt Multimedia plays videos now, with hardware decoding turned off on a GPU without AV1 decoding
   (a stopgap, "Videos and animations"). Choose between our own engine on our FFmpeg 9 and libmpv with its D3D11
@@ -60,10 +60,9 @@ Checked against the code and the eval outputs on 2026-11-12. Items that name 202
   read after each job (`reader.rs:183`). The thumbnail reader sets -131072 (`crates/thumbcache/src/reader.rs:38`) and only
   reads a few rows each. SQLite's memory is outside dhat, so this has not been measured. Measure the resident
   set of the start with the grid reader's 256 MB cache before changing it.
-- Tier-1 index offsets per import (from the import profile). **Open; the named code is gone.** 2026-11-18: `PdqIndex`
-  and `crates/dedup/src/pdq_index.rs` no longer exist, and `PdqIndex::reindex` is not in the tree. The same shape is in
-  `crates/dedup/src/join.rs`: a table of `VALUES + 1` `u32` offsets (`VALUES = 1 << 16`, so 65,537 entries, 4.2 MB) per
-  `FewTable` (`:653`, `:698`). Confirm how many such tables an index holds, then measure an import into a copy of the
+- Tier-1 index offsets per import (from the import profile). **Open.** The few-owed path in `crates/dedup/src/join.rs`
+  holds, per `FewChunk`, a table of `VALUES + 1` `u32` offsets (`VALUES = 1 << 16`, so 65,537 entries, 4.2 MB), beside the
+  `FewTable` of codes and hashes. Confirm how many such chunks an import holds, then measure an import into a copy of the
   pinterest catalog (190k files) before deciding. The rebuild's `(i64, Hash)` list (about 7.6 MB, an estimate) is not
   measured either.
 - Resizer buffers are never trimmed (from the import profile). **Open, premise changed (2026-11-18).** The resizer no

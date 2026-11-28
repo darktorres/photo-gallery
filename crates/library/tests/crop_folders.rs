@@ -3,12 +3,17 @@
 //! the plain path names) is neither read nor written. Windows only: the names are normalized there alone.
 #![cfg(windows)]
 
+#[expect(dead_code, reason = "this file takes only the options from the shared setup, not the scanned folder")]
+mod common;
+mod crop_setup;
+
 use std::path::Path;
 
+use common::opts;
+use crop_setup::{BAR, H, W, with_borders};
 use pg_catalog::Catalog;
 use pg_catalog::fixture::state;
 use pg_jobs::control::Control;
-use pg_jobs::pipeline::Options;
 use pg_model::ids::FileId;
 use pg_platform::native::verbatim;
 use pg_testkit::files_under;
@@ -18,10 +23,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// A letterboxed JPEG (the testkit's picture) with `pixel` at its centre, so that two files' bytes differ.
 fn jpeg(pixel: [u8; 3]) -> Result<Vec<u8>> {
-    let mut rgb = pg_testkit::letterboxed_rgb(320, 240, 40);
-    let at = (120 * 320 + 160) * 3;
-    rgb.get_mut(at..at + 3).ok_or("the picture's centre is inside it")?.copy_from_slice(&pixel);
-    pg_codec::fixtures::encode(320, 240, &rgb, pg_codec::fixtures::Encoding::Jpeg).map_err(Into::into)
+    let rgb = pg_testkit::letterboxed_marked_rgb(W, H, BAR, pixel);
+    pg_codec::fixtures::encode(W, H, &rgb, pg_codec::fixtures::Encoding::Jpeg).map_err(Into::into)
 }
 
 /// A library at `dir\images`, with two folders: `Acme Inc.` (its name ends in a dot) and its sibling `Acme Inc`, each
@@ -34,14 +37,7 @@ fn library(dir: &Path) -> Result<(Catalog, FileId, FileId)> {
         std::fs::create_dir_all(verbatim(folder))?;
         std::fs::write(verbatim(&folder.join("a.jpg")), jpeg(pixel)?)?;
     }
-    let mut c = Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES)?;
-    let ctl = Control::new();
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
-    let root = pg_platform::names::normalize_path(&images)?;
-    c.add_root(&root)?;
-    pg_scan::scan(&mut c, &root, &ctl)?;
-    pg_import::import(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
-    pg_borders::find(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
+    let c = with_borders(dir, &[images])?;
     let files = state::present_files(&c)?;
     if files.len() != 2 {
         return Err(format!("two files were expected: {files:?}").into());
@@ -75,7 +71,7 @@ fn a_source_in_a_folder_ending_in_a_dot_is_copied_from_that_folder() -> Result<(
         std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg"))?,
     );
     let out = dir.join("out");
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let stats = pg_crop::save(&c, &[dotted, sibling], &out, &opts, &Control::new())?;
 
     assert_eq!((stats.saved, stats.failed), (2, 0), "{:?}", stats.failures);
@@ -101,7 +97,7 @@ fn a_copy_into_a_folder_ending_in_a_dot_is_written_there() -> Result<()> {
     let (c, _dotted, sibling) = library(&dir)?;
     let original = std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg"))?;
     let out = dir.join("Out.");
-    let opts = Options::new(pg_platform::priority::Priority::Normal);
+    let opts = opts();
     let stats = pg_crop::save(&c, &[sibling], &out, &opts, &Control::new())?;
 
     assert_eq!((stats.saved, stats.failed), (1, 0), "{:?}", stats.failures);

@@ -14,10 +14,13 @@ use std::path::Path;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
+use pg_client::revision::Ticket;
+use pg_model::ids::RootId;
 use pg_model::job::{Cause, Change};
 use pg_model::notice::Notice;
-use pg_model::progress::Phase;
+use pg_model::progress::PassPhase;
 use pg_model::removal::Begun;
+use pg_model::rules::Path as RulePath;
 use pg_model::size::ThumbHeight;
 use pg_model::write::WriteError;
 use pg_wording::Message;
@@ -82,14 +85,27 @@ fn path_words(e: &pg_platform::names::NormalizeError) -> String {
 }
 
 impl qobject::Library {
-    /// The library's folders, as the catalog has them. When they can't be read, the inbox says why and the list stays as
-    /// it was: a read that failed is not taken for an empty library (the grid's "no folders" text, the panel's "no folders
-    /// yet", and the row numbers a removal is asked by all follow the list).
+    /// The library's folders are read again, on the point lane; the list is set when the read arrives, unless a newer read
+    /// was asked for since (`roots_read`).
     fn load_roots(mut self: Pin<&mut Self>) {
-        let roots = match app::get().library().roots() {
+        let ticket = self.as_mut().rust_mut().root_reads.issue();
+        let window = self.qt_thread();
+        app::get().point().roots(move |read| {
+            crate::pump::deliver(&window, move |window| window.roots_read(ticket, read));
+        });
+    }
+
+    /// The library's folders, as the catalog has them, read. When they can't be read, the inbox says why and the list stays
+    /// as it was: a read that failed is not taken for an empty library (the grid's "no folders" text, the panel's "no
+    /// folders yet", and the row numbers a removal is asked by all follow the list).
+    fn roots_read(mut self: Pin<&mut Self>, ticket: Ticket, read: pg_app::Result<Vec<pg_model::root::Root>>) {
+        if !self.rust().root_reads.is_latest(ticket) {
+            return;
+        }
+        let roots = match read {
             Ok(roots) => roots,
             Err(e) => {
-                app::post(Notice::FoldersUnreadable { error: app::error_text(&e) });
+                app::post(Notice::FoldersUnreadable { error: pg_model::notice::error_text(&e) });
                 self.as_mut().load_removals();
                 return;
             }
@@ -108,7 +124,7 @@ impl qobject::Library {
         let pending = match app::get().library().pending_removals() {
             Ok(pending) => pending,
             Err(e) => {
-                app::post(Notice::FoldersUnreadable { error: app::error_text(&e) });
+                app::post(Notice::FoldersUnreadable { error: pg_model::notice::error_text(&e) });
                 return;
             }
         };
@@ -129,20 +145,31 @@ impl qobject::Library {
         self.set_removing_removals(removing);
     }
 
-    /// Gives up the removal at `row` of `keptRemovals` that waits for unfinished writes: the Discard button, after the window
-    /// asks. The removal is found by the exact path the row was read with, in the catalog's pending removals: the list's
-    /// text is lossy, and a list read before a change is never acted on by its position alone.
-    pub(crate) fn discard_removal(mut self: Pin<&mut Self>, row: i32) {
-        let Some(shown) =
-            usize::try_from(row).ok().and_then(|index| self.rust().kept_removal_paths.get(index)).cloned()
-        else {
-            return;
-        };
+    /// The Discard button, after the window asks: names the kept removal at `row` of `keptRemovals` (the dialog's text, `""`
+    /// for none) and keeps its exact path for `confirmDiscard`. The removal is found by that path in the catalog's pending
+    /// removals: the list's text is lossy, and a list read before a change is never acted on by its position alone.
+    pub(crate) fn ask_discard(mut self: Pin<&mut Self>, row: i32) -> QString {
+        let path = usize::try_from(row).ok().and_then(|index| self.rust().kept_removal_paths.get(index)).cloned();
+        let text = path
+            .as_ref()
+            .map_or_else(QString::default, |path| QString::from(&pg_platform::native::PATH_RULES.display(path)));
+        self.as_mut().rust_mut().asked_discard = path;
+        text
+    }
+
+    /// The dialog's "Discard changes": gives up the removal `askDiscard` named, if the window still has it.
+    pub(crate) fn confirm_discard(mut self: Pin<&mut Self>) {
+        let Some(shown) = self.as_mut().rust_mut().asked_discard.take() else { return };
+        self.as_mut().discard_shown(shown);
+    }
+
+    /// Gives up the kept removal with the exact path `shown`, if it still waits for unfinished writes.
+    fn discard_shown(mut self: Pin<&mut Self>, shown: RulePath) {
         let library = app::get().library();
         let pending = match library.pending_removals() {
             Ok(pending) => pending,
             Err(e) => {
-                app::post(Notice::DiscardFailed { error: app::error_text(&e) });
+                app::post(Notice::DiscardFailed { error: pg_model::notice::error_text(&e) });
                 return;
             }
         };
@@ -155,7 +182,7 @@ impl qobject::Library {
         let result = library.discard_removal(&shown);
         self.as_mut().load_roots();
         if let Err(e) = result {
-            app::post(Notice::DiscardFailed { error: app::error_text(&e) });
+            app::post(Notice::DiscardFailed { error: pg_model::notice::error_text(&e) });
         }
     }
 
@@ -171,7 +198,7 @@ impl qobject::Library {
             Ok(library) => library,
             Err(e) => {
                 // Nothing is scanned, imported or written: the inbox says so, not only the log.
-                app::post(Notice::LibraryUnavailable { error: app::error_text(&e) });
+                app::post(Notice::LibraryUnavailable { error: pg_model::notice::error_text(&e) });
                 return;
             }
         };
@@ -189,7 +216,7 @@ impl qobject::Library {
         if let Err(e) = pump {
             pg_log::warn("library", &format!("the change pump didn't start: {e:#}"));
             // The window would show nothing of the background's changes: the inbox says so, not only the log.
-            app::post(Notice::ChangesUnseen { error: app::error_text(&e) });
+            app::post(Notice::ChangesUnseen { error: pg_model::notice::error_text(&e) });
         }
         // The state as it is now, for what was announced before the pump.
         self.as_mut().refresh_progress();
@@ -243,10 +270,10 @@ impl qobject::Library {
         let Some(library) = running() else { return 0 };
         let p = &library.status().progress;
         // The job has shown itself: a scan asked for is no longer waited for on its account (`scanPending`).
-        if p.phase != Phase::Idle {
+        if p.phase != PassPhase::Idle {
             self.as_mut().set_scan_pending(false);
         }
-        self.as_mut().set_busy(p.phase != Phase::Idle);
+        self.as_mut().set_busy(p.phase != PassPhase::Idle);
         self.as_mut().progressed();
         p.failed
     }
@@ -289,26 +316,35 @@ impl qobject::Library {
             }
             Err(pg_app::Error::FolderRefused { folder, reason }) => app::post(Notice::FolderRefused { folder, reason }),
             Err(pg_app::Error::FolderPath(e)) => app::post(Notice::FolderNotAdded { error: path_words(&e) }),
-            Err(e) => app::post(Notice::FolderNotAdded { error: app::error_text(&e) }),
+            Err(e) => app::post(Notice::FolderNotAdded { error: pg_model::notice::error_text(&e) }),
         }
     }
 
-    /// The folder at `row` of `roots`, as the list shows it (`""` for none): the removal's dialog names it.
-    pub(crate) fn folder_at(&self, row: i32) -> QString {
-        usize::try_from(row)
-            .ok()
-            .and_then(|index| self.root_paths.get(index))
-            .map_or_else(|| QString::from(""), |path| QString::from(&pg_platform::native::PATH_RULES.display(path)))
+    /// The Remove button, after the window asks: names the library folder at `row` of `roots` (the dialog's text, `""` for
+    /// none) and keeps its id and exact path for `confirmRemove`, which removes it. The row is not kept: the folder is what
+    /// the removal is for, and `begin_removal` refuses a folder that changed since it was read.
+    pub(crate) fn ask_remove(mut self: Pin<&mut Self>, row: i32) -> QString {
+        let folder = usize::try_from(row).ok().and_then(|index| {
+            let id = self.rust().root_ids.get(index).copied()?;
+            let path = self.rust().root_paths.get(index).cloned()?;
+            Some((id, path))
+        });
+        let text = folder
+            .as_ref()
+            .map_or_else(QString::default, |(_, path)| QString::from(&pg_platform::native::PATH_RULES.display(path)));
+        self.as_mut().rust_mut().asked_removal = folder;
+        text
     }
 
-    pub(crate) fn remove_folder(mut self: Pin<&mut Self>, row: i32) {
-        let Some(index) = usize::try_from(row).ok() else { return };
-        let (Some(id), Some(path)) =
-            (self.rust().root_ids.get(index).copied(), self.rust().root_paths.get(index).cloned())
-        else {
-            return;
-        };
-        match app::get().library().remove_folder(id, &path) {
+    /// The dialog's "Remove": removes the folder `askRemove` named, if the window still has it.
+    pub(crate) fn confirm_remove(mut self: Pin<&mut Self>) {
+        let Some((id, path)) = self.as_mut().rust_mut().asked_removal.take() else { return };
+        self.as_mut().remove_folder_at(id, &path);
+    }
+
+    /// Removes the library folder `id` (its exact `path`, as the catalog has it).
+    fn remove_folder_at(mut self: Pin<&mut Self>, id: RootId, path: &RulePath) {
+        match app::get().library().remove_folder(id, path) {
             // Gone from the list at once. The grid and the tree stop showing the folder's files when the removal job hides
             // them: its `Change::Scanned` is answered by the pump, which reads the grid and the tree again (`scanned`, which
             // QML answers with `reloadAll`). Without a running job there is no pump to hear it, so the window reads them
@@ -332,17 +368,27 @@ impl qobject::Library {
             // A failure can come after the removal was begun (the catalog's marker is set): the list is read again.
             Err(e) => {
                 self.as_mut().load_roots();
-                app::post(Notice::FolderNotRemoved { error: app::error_text(&e) });
+                app::post(Notice::FolderNotRemoved { error: pg_model::notice::error_text(&e) });
             }
         }
     }
 
-    pub(crate) fn rescan(mut self: Pin<&mut Self>) {
-        match app::get().library().rescan() {
-            // The job has been asked to scan: the window waits for it from here (`scanPending`).
-            Ok(()) => self.as_mut().set_scan_pending(true),
-            Err(e) => app::post(Notice::RescanFailed { error: app::error_text(&e) }),
-        }
+    /// Scans every library folder again. The folders are read on the point lane; recording the scans is a write, so it and
+    /// the scan run on the worker. A folders' read that fails is said, and nothing is scanned.
+    pub(crate) fn rescan(self: Pin<&mut Self>) {
+        let window = self.qt_thread();
+        app::get().point().roots(move |read| {
+            let roots = match read {
+                Ok(roots) => roots,
+                Err(e) => return app::post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
+            };
+            let folders: Vec<RulePath> = roots.into_iter().map(|root| root.path).collect();
+            crate::worker::run(move || match app::get().library().scan_roots(folders) {
+                // The job has been asked to scan: the window waits for it from here (`scanPending`).
+                Ok(()) => crate::pump::deliver(&window, |window| window.set_scan_pending(true)),
+                Err(e) => app::post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
+            });
+        });
     }
 
     /// Pauses (`paused`) or resumes the lane numbered `number`, as its row showed it: a command, not a toggle, so a click on

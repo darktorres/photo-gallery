@@ -3,7 +3,7 @@
 import QtQuick
 
 QtObject {
-    property int fileId: 0
+    property real fileId: 0
     // The height the frames are shown at (0 for the file's own size).
     property int height: 0
     property bool playing: false

@@ -6,13 +6,17 @@ finds. Idempotent.
 
 import hashlib
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.request
 from pathlib import Path
+
+# tools/, for pgtools: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pgtools import fail, just_value, pkg_modversion
 
 REPO = Path(__file__).resolve().parent.parent.parent
 CARGO_BIN = Path.home() / ".cargo" / "bin"
@@ -52,15 +56,12 @@ def install_rust() -> None:
     rustup = CARGO_BIN / "rustup"
     if not rustup.is_file():
         # rustup-init is fetched from the release host and checked against the pin in the Justfile before it runs.
-        text = (REPO / "Justfile").read_text(encoding="utf-8")
-        pin = re.search(r'^rustup_init_sha256 := "([0-9a-f]{64})"', text, re.MULTILINE)
-        if pin is None:
-            sys.exit("ci_setup.py: the Justfile has no rustup_init_sha256 pin")
+        pin = just_value("rustup_init_sha256")
         with urllib.request.urlopen(RUSTUP_INIT_URL, timeout=120) as response:
             installer = response.read()
         digest = hashlib.sha256(installer).hexdigest()
-        if digest != pin.group(1):
-            sys.exit(f"ci_setup.py: rustup-init is {digest}, not the pinned {pin.group(1)}; not run")
+        if digest != pin:
+            fail(f"rustup-init is {digest}, not the pinned {pin}; not run")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "rustup-init"
             path.write_bytes(installer)
@@ -74,15 +75,14 @@ def install_rust() -> None:
 def report() -> None:
     rustc = subprocess.run([str(CARGO_BIN / "rustc"), "--version"], capture_output=True, text=True, check=True, cwd=REPO)
     version = " ".join(rustc.stdout.split()[:2])
-    modversion = subprocess.run(["pkg-config", "--modversion", "libavcodec"], capture_output=True, text=True, check=True)
-    print(f"{version}, FFmpeg libavcodec {modversion.stdout.strip()}")
+    print(f"{version}, FFmpeg libavcodec {pkg_modversion('libavcodec')}")
 
 
 def main() -> None:
     if sys.platform != "linux":
-        sys.exit("ci_setup.py: CI's Linux job only (apt and the Linux Rust setup)")
+        fail("CI's Linux job only (apt and the Linux Rust setup)")
     if not shutil.which("apt-get"):
-        sys.exit("ci_setup.py: apt-get is not on PATH: this script sets up an apt-based system")
+        fail("apt-get is not on PATH: this script sets up an apt-based system")
     install_packages()
     install_rust()
     report()

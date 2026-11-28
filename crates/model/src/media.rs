@@ -6,31 +6,42 @@ use alloc::string::String;
 
 use serde::{Deserialize, Serialize};
 
-/// Every extension the library holds, with its kind, in code order: an extension's position is its stored code
-/// (`files.ext`, [`Ext::code`]), so the list is append-only. A new extension goes at the end, and none is ever moved
-/// or removed (its code would then name another extension in every catalog). Images are decoded by `decode`, videos by
-/// FFmpeg (`video`).
-const EXTENSIONS: &[(&str, Kind)] = &[
-    ("jpg", Kind::Image),
-    ("jpeg", Kind::Image),
-    ("jfif", Kind::Image),
-    ("png", Kind::Image),
-    ("gif", Kind::Image),
-    ("webp", Kind::Image),
-    ("bmp", Kind::Image),
-    ("tif", Kind::Image),
-    ("tiff", Kind::Image),
-    ("mp4", Kind::Video),
-    ("m4v", Kind::Video),
-    ("mov", Kind::Video),
-    ("webm", Kind::Video),
-    ("mkv", Kind::Video),
-    ("avi", Kind::Video),
-    ("wmv", Kind::Video),
-    ("mpg", Kind::Video),
-    ("mpeg", Kind::Video),
-    ("3gp", Kind::Video),
+use crate::format::Format;
+
+/// Every extension the library holds, with the format an image of it is (`None` for a video), in code order: an
+/// extension's position is its stored code (`files.ext`, [`Ext::code`]), so the list is append-only. A new extension goes
+/// at the end, and none is ever moved or removed (its code would then name another extension in every catalog). The
+/// kind follows from the entry: an image names its format, a video names none. Images are decoded by `decode`, videos by
+/// FFmpeg (`video`). Every list of extensions in the workspace is read from this table.
+const EXTENSIONS: &[(&str, Option<Format>)] = &[
+    ("jpg", Some(Format::Jpeg)),
+    ("jpeg", Some(Format::Jpeg)),
+    ("jfif", Some(Format::Jpeg)),
+    ("png", Some(Format::Png)),
+    ("gif", Some(Format::Gif)),
+    ("webp", Some(Format::Webp)),
+    ("bmp", Some(Format::Bmp)),
+    ("tif", Some(Format::Tiff)),
+    ("tiff", Some(Format::Tiff)),
+    ("mp4", None),
+    ("m4v", None),
+    ("mov", None),
+    ("webm", None),
+    ("mkv", None),
+    ("avi", None),
+    ("wmv", None),
+    ("mpg", None),
+    ("mpeg", None),
+    ("3gp", None),
 ];
+
+/// The kind of a table entry: an image when it names a format, a video otherwise.
+const fn kind_of(format: Option<Format>) -> Kind {
+    match format {
+        Some(_) => Kind::Image,
+        None => Kind::Video,
+    }
+}
 
 /// The extensions' names, in code order.
 fn names() -> impl Iterator<Item = &'static str> + Clone {
@@ -112,8 +123,9 @@ impl MediaType {
 /// The extensions this build holds, images then videos (`jpg,jpeg,…;mp4,…`): the fingerprint of the set, which the
 /// catalog keeps (`meta.held_exts`) so it can tell when a build with another set opened or scanned it.
 pub fn held_exts() -> String {
-    let of =
-        |kind: Kind| EXTENSIONS.iter().filter(|e| e.1 == kind).map(|e| e.0).collect::<alloc::vec::Vec<_>>().join(",");
+    let of = |kind: Kind| {
+        EXTENSIONS.iter().filter(|e| kind_of(e.1) == kind).map(|e| e.0).collect::<alloc::vec::Vec<_>>().join(",")
+    };
     format!("{};{}", of(Kind::Image), of(Kind::Video))
 }
 
@@ -153,7 +165,12 @@ impl Ext {
 
     /// The kind of file the extension is for.
     pub fn kind(self) -> Kind {
-        EXTENSIONS.get(usize::from(self.0)).map_or(Kind::Image, |e| e.1)
+        EXTENSIONS.get(usize::from(self.0)).map_or(Kind::Image, |e| kind_of(e.1))
+    }
+
+    /// The format an image of the extension is, as the sniffer names it (`jfif` is JPEG); `None` for a video's.
+    pub fn format(self) -> Option<Format> {
+        EXTENSIONS.get(usize::from(self.0)).and_then(|e| e.1)
     }
 
     /// A file name's last extension, in any case (`a.mozjpeg.JPG` → `jpg`); `None` for a name without one, or one
@@ -236,8 +253,24 @@ mod tests {
         }
         assert_eq!(Ext::from_code(-1), None);
         assert_eq!(Ext::from_code(i64::try_from(EXTENSIONS.len()).unwrap()), None);
+        assert_eq!(Ext::of("jfif").and_then(Ext::format), Some(Format::Jpeg));
+        assert_eq!(Ext::of("tif").and_then(Ext::format), Some(Format::Tiff));
         assert_eq!((Kind::Image.code(), Kind::Video.code()), (0, 1));
         assert_eq!((kind_image!(), kind_video!()), ("0", "1"));
         assert_eq!(held_exts(), "jpg,jpeg,jfif,png,gif,webp,bmp,tif,tiff;mp4,m4v,mov,webm,mkv,avi,wmv,mpg,mpeg,3gp");
+    }
+
+    /// Every image extension names its format and every video names none: the kind is read from that entry, so the
+    /// JPEG names (`jpg`, `jpeg`, `jfif`) are all one format, and no caller keeps a list of its own.
+    #[test]
+    fn each_image_extension_has_a_format() {
+        for ext in names() {
+            let e = Ext::of(ext).unwrap();
+            assert_eq!(e.format().is_some(), e.kind() == Kind::Image, "{ext}");
+        }
+        for jpeg in ["jpg", "jpeg", "jfif"] {
+            assert_eq!(Ext::of(jpeg).and_then(Ext::format), Some(Format::Jpeg), "{jpeg}");
+        }
+        assert_eq!(Ext::of("mp4").and_then(Ext::format), None);
     }
 }

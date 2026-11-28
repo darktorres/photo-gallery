@@ -18,3 +18,5 @@ thiserror.workspace = true
 [dev-dependencies]
 pg-testkit = { path = "../testkit" }
 pg-testrng = { path = "../testrng" }
+# The test helpers of `pg_platform::testing`, which a test names directly (the visible skip of a missing CPU feature).
+pg-platform = { path = "../platform", features = ["testing"] }

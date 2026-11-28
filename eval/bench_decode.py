@@ -25,7 +25,9 @@ from multiprocessing import Pool
 import numpy as np
 from PIL import Image, ImageOps
 
-from common import DATA_ROOT, WORK_DIR, image_list, vips_thumbnail
+from atomic import atomic_text
+from common import CPU_WORKERS, DATA_ROOT, WORK_DIR, image_list, vips_thumbnail
+from device import cuda_device
 
 SIDE = 320
 CPU_PIPELINES = ("pil_full", "pil_draft", "vips")
@@ -111,16 +113,21 @@ def embed_inputs(arrays: list[np.ndarray | None]) -> np.ndarray:
     from models import SPECS, load_model, run
 
     spec = SPECS["sscd_fp16"]
-    model = load_model(spec, torch.device("cuda"))
-    mean = torch.tensor(spec.mean, device="cuda").view(1, 3, 1, 1)
-    std = torch.tensor(spec.std, device="cuda").view(1, 3, 1, 1)
-    out = np.zeros((len(arrays), 512), np.float32)
+    device = cuda_device()
+    model = load_model(spec, device)
+    mean = torch.tensor(spec.mean, device=device).view(1, 3, 1, 1)
+    std = torch.tensor(spec.std, device=device).view(1, 3, 1, 1)
+    out = None  # allocated from the model's own output width, not a fixed one
     with torch.inference_mode():
         for s in range(0, len(arrays), 64):
             chunk = [a if a is not None else np.zeros((SIDE, SIDE, 3), np.uint8) for a in arrays[s : s + 64]]
-            x = torch.from_numpy(np.stack(chunk)).cuda().permute(0, 3, 1, 2).float() / 255
+            x = torch.from_numpy(np.stack(chunk)).to(device).permute(0, 3, 1, 2).float() / 255
             y = torch.nn.functional.normalize(run(model, spec, (x - mean) / std), dim=1)
+            if out is None:
+                out = np.zeros((len(arrays), y.shape[1]), np.float32)
             out[s : s + len(chunk)] = y.cpu().numpy()
+    if out is None:
+        return np.zeros((0, 0), np.float32)
     for i, a in enumerate(arrays):
         if a is None:
             out[i] = 0
@@ -130,10 +137,11 @@ def embed_inputs(arrays: list[np.ndarray | None]) -> np.ndarray:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", type=int, default=1000)
-    parser.add_argument("--processes", type=int, default=12)
+    parser.add_argument("--processes", type=int, default=CPU_WORKERS)
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--seed", type=int, default=BENCH_SEED)
     args = parser.parse_args()
+    print(f"bench_decode: {args.processes} processes (CPU_WORKERS is {CPU_WORKERS})", flush=True)
 
     jpegs = [f for f in image_list() if f.lower().endswith((".jpg", ".jpeg"))]
     files = sorted(random.Random(args.seed).sample(jpegs, args.count))
@@ -195,7 +203,7 @@ def main() -> None:
         row.update({"cos_min": float(cos.min()), "cos_p1": float(np.quantile(cos, 0.01)), "cos_p50": float(np.median(cos))})
 
     summary = {"count": len(files), "median_mp": float(np.median(mp)), "processes": args.processes, "rows": rows}
-    (WORK_DIR / "bench_decode.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_text(WORK_DIR / "bench_decode.json", json.dumps(summary, indent=2))
     multi_key = f"img_s_{args.processes}proc"
     print(
         f"\n| pipeline | images/s, 1 process | images/s, {args.processes} processes | failed | "

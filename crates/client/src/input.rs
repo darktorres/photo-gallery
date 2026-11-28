@@ -9,7 +9,7 @@ use alloc::string::{String, ToString};
 use pg_model::date::Day;
 use pg_model::media::MediaType;
 use pg_model::query::{
-    BorderFacet, Choice, DateFacet, DayEnd, End, ListFacet, RangeFacet, RatingFilter, Shape, Status,
+    BorderFacet, Choice, DateFacet, DayEnd, End, ImportStatus, ListFacet, RangeFacet, RatingFilter, Shape,
 };
 
 /// A number as typed, with a comma or a point before the decimals; `None` when it doesn't parse or isn't finite.
@@ -24,7 +24,7 @@ pub fn choice(facet: ListFacet, value: &str) -> Option<Choice> {
         ListFacet::Exts => Some(Choice::Ext(value.to_string())),
         ListFacet::Ratings => value.parse::<u8>().ok().and_then(|n| RatingFilter::try_from(n).ok()).map(Choice::Rating),
         ListFacet::Shapes => Shape::from_key(value).map(Choice::Shape),
-        ListFacet::Status => Status::from_key(value).map(Choice::Status),
+        ListFacet::Status => ImportStatus::from_key(value).map(Choice::Status),
         ListFacet::Borders => BorderFacet::from_key(value).map(Choice::Border),
     }
 }
@@ -184,7 +184,7 @@ mod tests {
         let values = [
             Choice::Type(MediaType::Video),
             Choice::Shape(Shape::Portrait),
-            Choice::Status(Status::Failed),
+            Choice::Status(ImportStatus::Failed),
             Choice::Border(BorderFacet::Blur),
             Choice::Rating(RatingFilter::Unrated),
             Choice::Ext("jpg".to_string()),

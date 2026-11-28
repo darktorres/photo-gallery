@@ -5,8 +5,6 @@
 //! The scale is a pure function of the stored dimensions and the caller's minimum size, so the same file always
 //! decodes to the same pixels. Index and query images must go through the same decode.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::error::{Error, Result};
 use pg_model::error::chain;
 use pg_model::turns::Turns;
@@ -17,10 +15,6 @@ use crate::codecs::limits::decoded_size;
 use crate::pixels::Rgb;
 use pg_model::format::Format;
 use pg_model::orientation::Orientation;
-
-/// The JPEGs libjpeg-turbo refused, which the decode took by the full-size path instead, since the process started. A
-/// camera whose files always trip libjpeg-turbo shows here, where it would otherwise show only as a slow decode.
-pub static JPEG_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// What a decode found, besides its pixels.
 #[derive(Clone, Copy, Debug)]
@@ -34,8 +28,10 @@ pub struct Info {
     pub full_width: u32,
     /// The height of the full-size image, as `full_width` is.
     pub full_height: u32,
-    /// The DCT scale denominator used (1, 2, 4 or 8; always 1 for non-JPEG).
-    pub scale_denom: u8,
+    /// Whether libjpeg-turbo refused the JPEG, and the full-size path (`codecs`) decoded it instead: a CMYK JPEG, or a
+    /// damaged one that path can still read. False for other formats and for every JPEG libjpeg-turbo decodes. A camera
+    /// whose files always take this path shows as true on each of them.
+    pub jpeg_fallback: bool,
 }
 
 impl Info {
@@ -163,14 +159,11 @@ impl Decoder {
             _ => (None, None),
         };
         // Non-JPEG, and JPEGs libjpeg-turbo rejects (CMYK, some damaged files): at full size, as the `image` crate
-        // decodes them. Each such fallback is counted, and when it fails too the error says what libjpeg-turbo made of
-        // the file.
-        let (scale_denom, (full_width, full_height)) = match jpeg {
-            Some(r) => r,
+        // decodes them. That is reported in `Info::jpeg_fallback`; when it fails too, the error says what libjpeg-turbo
+        // made of the file.
+        let (full_width, full_height) = match jpeg {
+            Some(full) => full,
             None => {
-                if refused.is_some() {
-                    JPEG_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                }
                 if let Err(e) = self.codecs.decode(bytes, format, out) {
                     return Err(match refused {
                         Some(turbo) => Error::decode(
@@ -181,10 +174,10 @@ impl Decoder {
                     });
                 }
                 let width = u32::try_from(out.width).map_err(|e| Error::decode("image width over u32", e))?;
-                (1, (width, u32::try_from(out.height).map_err(|e| Error::decode("image height over u32", e))?))
+                (width, u32::try_from(out.height).map_err(|e| Error::decode("image height over u32", e))?)
             }
         };
-        Ok(Info { format, orientation, full_width, full_height, scale_denom })
+        Ok(Info { format, orientation, full_width, full_height, jpeg_fallback: refused.is_some() })
     }
 
     /// The upright size and orientation of a file, from its header alone (no pixels): the same sizes
@@ -202,18 +195,12 @@ impl Decoder {
             },
             _ => self.codecs.dimensions(bytes, format).map_err(Error::decoder)?,
         };
-        let info = Info { format, orientation, full_width: width, full_height: height, scale_denom: 1 }.upright();
+        let info = Info { format, orientation, full_width: width, full_height: height, jpeg_fallback: false }.upright();
         Ok(Dims { width: info.full_width, height: info.full_height, orientation })
     }
 
-    /// The stored (not yet oriented) image into `out`; the scale denominator and the full stored size.
-    fn decode_jpeg(
-        &mut self,
-        bytes: &[u8],
-        min: MinSize,
-        quarter_turn: bool,
-        out: &mut Rgb,
-    ) -> Result<(u8, (u32, u32))> {
+    /// The stored (not yet oriented) image into `out`; the full stored size.
+    fn decode_jpeg(&mut self, bytes: &[u8], min: MinSize, quarter_turn: bool, out: &mut Rgb) -> Result<(u32, u32)> {
         // A full decode on several threads (the viewer's decoder only). Whatever parajpeg doesn't decode goes on to
         // libjpeg-turbo below, which then decides.
         if matches!(min, MinSize::Full)
@@ -223,7 +210,7 @@ impl Decoder {
             out.pixels.resize(decoded_size("the JPEG", &[header.rgb_len()])?, 0);
             if parajpeg::decode_rgb(bytes, self.full_threads, header, &mut out.pixels) {
                 (out.width, out.height) = (pg_model::num::index(header.width), pg_model::num::index(header.height));
-                return Ok((1, (header.width, header.height)));
+                return Ok((header.width, header.height));
             }
         }
         let header = self.jpeg.read_header(bytes).map_err(Error::decoder)?;
@@ -244,8 +231,8 @@ impl Decoder {
                 )
             }
         };
-        // libjpeg-turbo rounds scaled sizes up.
-        let denom = [8, 4, 2].into_iter().find(|&d| w.div_ceil(d) >= min_w && h.div_ceil(d) >= min_h).unwrap_or(1);
+        // The analysis rule's denominator (pg-model), for the minimum oriented above.
+        let denom = pg_model::analysis::jpeg_scale_denom_min(w, h, min_w, min_h);
         self.jpeg.set_scaling_factor(ScalingFactor::new(1, denom)).map_err(Error::decoder)?;
         let scaled = header.scaled(self.jpeg.scaling_factor());
         // Every byte is written by the decode: a grown buffer only zeroes what it grew by. The size is checked against
@@ -268,7 +255,7 @@ impl Decoder {
             u32::try_from(header.width).map_err(|e| Error::decode("JPEG width over u32", e))?,
             u32::try_from(header.height).map_err(|e| Error::decode("JPEG height over u32", e))?,
         );
-        Ok((u8::try_from(denom).map_err(|e| Error::decode("scale denominator over u8", e))?, full))
+        Ok(full)
     }
 }
 
@@ -456,6 +443,28 @@ mod parallel_tests {
         assert_eq!((out.width, out.height), (160, 120));
     }
 
+    /// A CMYK JPEG, which libjpeg-turbo can't decode to RGB.
+    fn cmyk_jpeg_of(width: usize, height: usize) -> Vec<u8> {
+        let pixels: Vec<u8> = (0..width * height * 4).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect();
+        let image = Image { pixels: &pixels[..], width, pitch: width * 4, height, format: PixelFormat::CMYK };
+        turbojpeg::compress(image, 90, turbojpeg::Subsamp::None).unwrap().to_vec()
+    }
+
+    // The fallback is reported as data: a CMYK JPEG, which libjpeg-turbo refuses, is decoded whole by the full-size
+    // path and `jpeg_fallback` says so; a JPEG libjpeg-turbo decodes is no fallback.
+    #[test]
+    fn a_jpeg_libjpeg_turbo_refuses_is_a_fallback_and_says_so() {
+        let request = |min| Request { format: Format::Jpeg, exif: Orientation::UPRIGHT, min, turns: Turns::NONE };
+        let mut out = Rgb::default();
+        let cmyk = cmyk_jpeg_of(64, 48);
+        let info = Decoder::new().unwrap().decode_stored_into(&cmyk, request(MinSize::Full), &mut out).unwrap();
+        assert!(info.jpeg_fallback, "a CMYK JPEG is decoded by the fallback");
+        assert_eq!((info.full_width, info.full_height, out.width, out.height), (64, 48, 64, 48));
+        let plain = jpeg_of(64, 48, Chroma::Half);
+        let info = Decoder::new().unwrap().decode_stored_into(&plain, request(MinSize::Full), &mut out).unwrap();
+        assert!(!info.jpeg_fallback, "libjpeg-turbo decodes a plain JPEG");
+    }
+
     // Every JPEG under `PG_JPEG_COMPARE_DIR`: parajpeg's full decode against libjpeg-turbo's, pixel by pixel, on the
     // files libjpeg-turbo decodes. Ignored by default, since it reads a folder of photos: `cargo test -p pg-codec --
     // --ignored compares_real_jpegs`.
@@ -476,10 +485,13 @@ mod parallel_tests {
                     stack.push(path);
                     continue;
                 }
+                // A JPEG by its name (`jpg`, `jpeg` or `jfif`), as the library's table has it.
                 let jpeg = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(pg_model::media::Ext::of_name)
+                    .and_then(pg_model::media::Ext::format)
+                    == Some(pg_model::format::Format::Jpeg);
                 if !jpeg {
                     continue;
                 }

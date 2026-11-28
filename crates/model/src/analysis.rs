@@ -20,7 +20,7 @@ impl FileHash {
 /// One file's analysis: what every file has, and the facts of its kind (an image's or a video's).
 #[derive(Clone)]
 pub struct Analysis {
-    /// The version of the producer that made it (pg-analysis's `analyze::IMPORT_VERSION`); an older one's are redone.
+    /// The version of the producer that made it (`pg_model::versions::IMPORT_VERSION`); an older one's are redone.
     pub version: i64,
     /// EXIF orientation (1–8) the file asks for (a video's display matrix), with the catalog turns the analysis was made at.
     pub orientation: Orientation,
@@ -139,16 +139,26 @@ impl Analysis {
     }
 }
 
-/// The version of a placeholder's definition (`pg_render::maker::Maker::thumbhash_of_image`): a placeholder made at another version is owed
-/// again. The fit into the placeholder's size is MKS2021 on the sRGB bytes, which is what changes the ThumbHash of a
-/// picture resized to fit: the rule is the registry's (`pg_model::versions`).
-pub const PLACEHOLDER_VERSION: i64 = crate::versions::PLACEHOLDER_VERSION;
-
 /// The hashing decode keeps at least this many pixels on the upright long side (the import's decode rule, shared by
 /// the analysis and the tools that time it)…
 pub const DECODE_MIN_LONG: usize = 512;
 /// …and on the short side, so the later SSCD input (320 px, tier 2) can come from the same decode rule.
 pub const DECODE_MIN_SHORT: usize = 320;
+
+/// The DCT scale denominator (1, 2, 4 or 8) a JPEG decodes at so that its draft keeps at least `min_w` pixels across and
+/// `min_h` down, both already oriented to the image. libjpeg-turbo rounds a scaled size up, and so does this test. 1 when
+/// no scale keeps both.
+pub fn jpeg_scale_denom_min(w: usize, h: usize, min_w: usize, min_h: usize) -> usize {
+    [8, 4, 2].into_iter().find(|&d| w.div_ceil(d) >= min_w && h.div_ceil(d) >= min_h).unwrap_or(1)
+}
+
+/// The scale denominator of the analysis's decode rule for a `w` x `h` JPEG: the long side keeps `min_long` and the short
+/// side `min_short` (the width is the long side when `w >= h`). The rule is written once, here: codec decodes by it, and
+/// the eval's Python and Rust copies are pinned to its golden size table (crates/model/tests/data/jpeg_scale_golden.csv).
+pub fn jpeg_scale_denom(w: usize, h: usize, min_long: usize, min_short: usize) -> usize {
+    let (min_w, min_h) = if w >= h { (min_long, min_short) } else { (min_short, min_long) };
+    jpeg_scale_denom_min(w, h, min_w, min_h)
+}
 /// PDQ input: fitted into 512 px by the resizer (MKS2021 on sRGB bytes, sRGB bytes out), which PDQ's luminance step
 /// reads as its spec says (hashing.pdf pp. 10-11).
 pub const PDQ_SIDE: usize = 512;

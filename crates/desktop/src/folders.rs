@@ -4,22 +4,25 @@
 //! the first two their words.
 //!
 //! The tree is read off the GUI thread (the app's catalog reader): `reload` asks, `apply` shows it. Until the first one,
-//! only "All" is there (`ready` is false). The tree itself is kept on the GUI thread (`TREE`, beside the controller), so
+//! only "All" is there and nothing is current; a first read that fails shows the failure (`failed`), never an empty tree.
+//! The tree itself is kept on the GUI thread (`TREE`, beside the controller), so
 //! the rows, the reveal of the listed folder and the spelling of a row's folder are read here and never passed as text:
 //! QML names a row by its number, and the folders go by value.
 
 use crate::bridges::folders_bridge::qobject;
 
 use core::pin::Pin;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use pg_client::revision::Ticket;
 use pg_client::tree::{Tree, Visible};
 use pg_model::rules::Merged;
 use pg_model::tree::FolderTree;
 
 use crate::controller;
+use crate::rows::{qt_int, qt_int_exact, to_row};
 
 const ROLE_NAME: i32 = 256;
 const ROLE_DEPTH: i32 = 257;
@@ -36,23 +39,10 @@ pub(crate) const KIND_ALL: i32 = 0;
 pub(crate) const KIND_DRIVE_ROOTS: i32 = 1;
 pub(crate) const KIND_FOLDER: i32 = 2;
 
-/// A row as QML's int, or -1 (not found) for one past what an int can hold.
-fn row_index(row: usize) -> i32 {
-    i32::try_from(row).unwrap_or(-1)
-}
-
 thread_local! {
     /// The folder tree as shown: which folders are open, and the rows that follow (GUI thread only, beside the
     /// controller). Each borrow is one read or one change; none calls back into another.
     static TREE: RefCell<Tree> = RefCell::new(Tree::new(pg_platform::native::PATH_RULES));
-    /// Whether the last tree read applied failed (`apply` got no tree). Set on the GUI thread before `loaded` is emitted,
-    /// read by the shell's `treeLoaded` (`tree_read_failed`), which the QML calls right after.
-    static READ_FAILED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Whether the last tree read failed: the shell reports `TreeFailed` to the start instead of `TreeLoaded`.
-pub(crate) fn tree_read_failed() -> bool {
-    READ_FAILED.with(Cell::get)
 }
 
 /// The tree as shown, read.
@@ -145,7 +135,7 @@ impl qobject::FolderModel {
             let Some(node) = folders.node(n) else { return QVariant::default() };
             match role {
                 ROLE_NAME => QVariant::from(&QString::from(folders.name(n).display().as_ref())),
-                ROLE_DEPTH => QVariant::from(&(i32::try_from(node.depth).unwrap_or(i32::MAX))),
+                ROLE_DEPTH => QVariant::from(&qt_int(node.depth)),
                 ROLE_EXPANDABLE => QVariant::from(&folders.has_children(n)),
                 ROLE_EXPANDED => QVariant::from(&tree.is_expanded(n)),
                 ROLE_TOTAL => QVariant::from(&node.total),
@@ -174,46 +164,46 @@ impl qobject::FolderModel {
     }
 
     pub(crate) fn row_count(&self, _parent: &QModelIndex) -> i32 {
-        i32::try_from(with(|tree| tree.rows().len())).unwrap_or(i32::MAX)
+        qt_int(with(|tree| tree.rows().len()))
     }
 
     pub(crate) fn reload(mut self: Pin<&mut Self>) {
-        let generation = {
-            let mut this = self.as_mut().rust_mut();
-            this.generation += 1;
-            this.generation
-        };
+        let ticket = self.as_mut().rust_mut().revisions.issue();
         let model = self.qt_thread();
         crate::app::session().tree(move |tree| {
             // None when the read failed (the inbox says why): `apply` keeps the tree it had.
             let tree = crate::app::observe(pg_model::notice::Op::Tree, tree, |e| {
-                pg_model::notice::Notice::TreeFailed { error: crate::app::error_text(&format!("{e:#}")) }
+                pg_model::notice::Notice::TreeFailed { error: pg_model::notice::error_text(e) }
             });
-            // Fails only when the model is gone (the window closing).
-            let _ = model.queue(move |model| model.apply(generation, tree));
+            crate::pump::deliver(&model, move |model| model.apply(ticket, tree));
         });
     }
 
     /// The tree read is applied. A read that failed after a tree was shown keeps that tree: a scan's reload must not move
     /// the listed folder out of the tree (the start's gate and the saved session follow it). At the start, when no tree
     /// was shown yet, a failed read is an empty tree, as it was.
-    fn apply(mut self: Pin<&mut Self>, generation: u64, tree: Option<FolderTree>) {
-        if generation != self.generation {
+    fn apply(mut self: Pin<&mut Self>, ticket: Ticket, tree: Option<FolderTree>) {
+        if !self.revisions.is_latest(ticket) {
             return;
         }
-        // Before `loaded` is emitted: the shell's `treeLoaded` reads it then, and reports the start a failed read.
-        READ_FAILED.with(|failed| failed.set(tree.is_none()));
+        let failed = tree.is_none();
         let tree = match tree {
             Some(tree) => tree,
             None if self.shown => return,
-            None => FolderTree::empty(pg_platform::native::PATH_RULES),
+            // The first read failed: no tree is installed (an empty one would read as shown, with "All" highlighted), so the
+            // window shows the failure. The start is told it failed (`loaded(true)`).
+            None => {
+                self.as_mut().set_failed(true);
+                self.loaded(true);
+                return;
+            }
         };
         self.as_mut().begin_reset_model();
         with_mut(|shown| shown.replace(tree));
         self.as_mut().end_reset_model();
-        self.as_mut().set_ready(true);
+        self.as_mut().set_failed(false);
         pg_trace::pg_stage_tree_shown();
-        self.loaded();
+        self.loaded(failed);
     }
 
     pub(crate) fn toggle(mut self: Pin<&mut Self>, row: i32) {
@@ -221,7 +211,7 @@ impl qobject::FolderModel {
         // The rows it inserts or removes are the ones the tree says, from before the change.
         let Some(plan) = with(|tree| tree.plan_toggle(at)) else { return };
         let root = QModelIndex::default();
-        let (Ok(first), Ok(end)) = (i32::try_from(plan.rows.start), i32::try_from(plan.rows.end)) else { return };
+        let (Some(first), Some(end)) = (qt_int_exact(plan.rows.start), qt_int_exact(plan.rows.end)) else { return };
         let last = end - 1;
         if plan.expand {
             self.as_mut().begin_insert_rows(&root, first, last);
@@ -271,7 +261,7 @@ impl qobject::FolderModel {
             None => None,
         };
         if let Some(row) = row {
-            return row_index(row);
+            return to_row(Some(row));
         }
         -1
     }

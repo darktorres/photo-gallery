@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pgtools import register_catalog_functions
+from pgtools import fail, register_catalog_functions
 
 GRID = 16
 # The copy's ids: each original's file id and its copy's.
@@ -114,9 +114,9 @@ def main() -> None:
     ]
     have = len(originals)
     if not originals:
-        sys.exit(f"{args.src} holds no pictures with stored hashes and a file identity to copy")
+        fail(f"{args.src} holds no pictures with stored hashes and a file identity to copy")
     if args.total <= have:
-        sys.exit(f"the source holds {have} pictures already")
+        fail(f"the source holds {have} pictures already")
     next_id = dst.execute("SELECT max(id) FROM files").fetchone()[0] + 1
     cells = orbits()
     rng = random.Random(args.seed)

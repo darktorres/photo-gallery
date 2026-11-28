@@ -17,34 +17,19 @@ never from PATH, so another Qt on PATH cannot lint against the wrong types.
 """
 
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from pgtools import QT_DIR_HOW, load_env_file, not_set
+from pgtools import fail, load_env_file, qt_kit
 
 REPO = Path(__file__).resolve().parent.parent
 QML_SOURCES = REPO / "crates" / "desktop" / "qml"
 SINGLETON_NOT_DECLARED = re.compile(r"^Type (\w+) not declared as singleton in qmldir but using pragma Singleton$")
 MEMBER_NOT_FOUND = re.compile(r'^Member "(\w+)" not found on type "(\w+)"$')
 WARNING = re.compile(r"^(?:Warning|Error): (.+?):(\d+):(\d+): (.*)$")
-
-
-def qt_tool(qt: Path, name: str) -> str:
-    """A Qt tool from the kit, never from PATH: its bin folder, then libexec (Linux keeps qmlcachegen there). Windows names
-    it with .exe."""
-    exe = name + (".exe" if os.name == "nt" else "")
-    for folder in ("bin", "libexec"):
-        tool = qt / folder / exe
-        if tool.is_file():
-            return str(tool)
-    sys.exit(
-        f"lint_qml: {exe} is not in {qt / 'bin'} or {qt / 'libexec'}: "
-        "PG_QT_DIR must be the Qt kit folder (the one with bin and lib)"
-    )
 
 
 def newest_qmltypes() -> Path:
@@ -56,18 +41,15 @@ def newest_qmltypes() -> Path:
     ]
     found = [p for pattern in patterns for p in REPO.glob(pattern)]
     if not found:
-        sys.exit("lint_qml: no pg.gallery module in target/: build the app first (just build).")
+        fail("no pg.gallery module in target/: build the app first (just build).")
     return max(found, key=lambda p: p.stat().st_mtime)
 
 
 def main() -> int:
     load_env_file()
-    qt_dir = os.environ.get("PG_QT_DIR")
-    if not qt_dir:
-        not_set("PG_QT_DIR", QT_DIR_HOW)
-    qt = Path(qt_dir)
-    qmllint = qt_tool(qt, "qmllint")
-    qmlcachegen = qt_tool(qt, "qmlcachegen")
+    kit = qt_kit()
+    qmllint = str(kit.tool("qmllint"))
+    qmlcachegen = str(kit.tool("qmlcachegen"))
 
     types = newest_qmltypes()
     imports = REPO / "target" / "qmllint"
@@ -105,7 +87,7 @@ def main() -> int:
     try:
         data = json.loads(report.stdout)
     except json.JSONDecodeError:
-        sys.exit(f"lint_qml: qmllint printed no JSON report (exit {report.returncode}):\n{report.stderr}")
+        fail(f"qmllint printed no JSON report (exit {report.returncode}):\n{report.stderr}")
     # The plain QML singletons (Theme, Ratings, Wheel: `singleton` lines in the qmldir that build.rs writes) and the
     # properties each one's file declares.
     singletons = {}
@@ -158,7 +140,7 @@ def main() -> int:
         # Its findings come on stderr, which isn't an error here; a failed run is.
         log = (run.stdout + run.stderr).splitlines()
         if run.returncode != 0:
-            sys.exit(f"lint_qml: qmlcachegen failed on {name}:\n" + "\n".join(log))
+            fail(f"qmlcachegen failed on {name}:\n" + "\n".join(log))
         # Each finding is one "Warning:"/"Error:" line (the source line and a caret under it follow).
         for line in log:
             match = WARNING.match(line)

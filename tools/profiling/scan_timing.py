@@ -21,18 +21,22 @@ renumbered in place, so a second run of this script on the same LIBRARY renumber
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+# tools/, for pgtools: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pgtools import fail, remove_tree
 
 REPO = Path(__file__).resolve().parent.parent.parent
 PATTERN = re.compile(r"IMG_(\d{2})_(\d+)\.(\w+)$")
 
 
 def usage() -> None:
-    sys.exit("usage: scan_timing.py GALLERY LIBRARY WORK [--drop-caches]")
+    fail("usage: scan_timing.py GALLERY LIBRARY WORK [--drop-caches]")
 
 
 def drop_caches() -> None:
@@ -41,7 +45,7 @@ def drop_caches() -> None:
     try:
         Path("/proc/sys/vm/drop_caches").write_text("3", encoding="utf-8")
     except OSError as error:
-        sys.exit(f"scan_timing.py: dropping the caches needs root: {error}")
+        fail(f"dropping the caches needs root: {error}")
 
 
 def timed(label: str, command: list[str], work: Path, drop: bool) -> None:
@@ -53,7 +57,7 @@ def timed(label: str, command: list[str], work: Path, drop: bool) -> None:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     elapsed = time.perf_counter() - start
     if result.returncode != 0:
-        sys.exit(f"scan_timing.py: {label} failed, see {work / (label + '.log')}")
+        fail(f"{label} failed, see {work / (label + '.log')}")
     print(f"{label:<11} {elapsed:9.3f} s")
 
 
@@ -75,9 +79,9 @@ def renumber(library: Path) -> int:
     sources = {source for source, _, _ in moves}
     for _, temporary, target in moves:
         if temporary.exists():
-            sys.exit(f"renumber: {temporary} is in use (a leftover of an earlier run?): nothing was renamed")
+            fail(f"renumber: {temporary} is in use (a leftover of an earlier run?): nothing was renamed")
         if target.exists() and target not in sources:
-            sys.exit(f"renumber: {target} is in use: nothing was renamed")
+            fail(f"renumber: {target} is in use: nothing was renamed")
     for source, temporary, _ in moves:
         source.rename(temporary)
     for _, temporary, target in moves:
@@ -93,18 +97,18 @@ def main() -> None:
         usage()
     dev, library, work = Path(args[0]), Path(args[1]), Path(args[2])
     if not os.access(dev, os.X_OK):
-        sys.exit(f"scan_timing.py: {dev} is not an executable")
+        fail(f"{dev} is not an executable")
     if not library.is_dir():
         maker = [sys.executable, str(REPO / "tools" / "profiling" / "synthetic_library.py"), str(library)]
         subprocess.run([*maker, "--folders", "100", "--per-folder", "100"], check=True)
     files = sum(1 for p in library.rglob("*") if p.is_file())
     print(f"library {library}: {files} files")
     if files == 0:
-        sys.exit(f"scan_timing.py: no files under {library}")
+        fail(f"no files under {library}")
 
     work.mkdir(parents=True, exist_ok=True)
     catalog = work / "catalog"
-    shutil.rmtree(catalog, ignore_errors=True)
+    remove_tree(catalog)
     head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False)
     if head.returncode == 0:
         status = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True, check=False)

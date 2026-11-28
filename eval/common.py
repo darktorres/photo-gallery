@@ -5,8 +5,8 @@ compared on exactly the same images in the same order.
 """
 
 import os
+import sys
 from collections import defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
@@ -17,21 +17,17 @@ from PIL import Image, ImageOps
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+# The repository's .env is read by the one shared loader (tools/pgtools.py): a variable already set wins, quotes are
+# stripped, and an empty value is unset. It runs before any PG_* variable below is read.
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+from pgtools import load_env_file  # noqa: E402 (after the path insert above)
 
-def _load_dotenv() -> None:
-    """Load <repo>/.env (KEY=VALUE lines, # comments) into os.environ. Variables already set win."""
-    env_file = REPO_ROOT / ".env"
-    if not env_file.is_file():
-        return
-    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip())
+load_env_file()
 
+from atomic import atomic_text  # noqa: E402 (the helpers below need it; eval/ is on sys.path for every script)
+from stdio import use_utf8_output  # noqa: E402
 
-_load_dotenv()
+use_utf8_output()
 
 
 def pg_path(var: str | None, *parts: str) -> Path:
@@ -55,9 +51,17 @@ def exe_name(name: str) -> str:
 # A venv's interpreter, as (folder, file) under the venv: Scripts\python.exe on Windows, bin/python elsewhere.
 VENV_PYTHON = ("Scripts" if os.name == "nt" else "bin", exe_name("python"))
 
+# PG_DATA_ROOT is the datasets folder (default PG_ROOT/datasets). The test set is its folder TEST_SET, and every image path
+# in the eval (files.txt rows, the embedding order, the viewer's paths) is relative to DATA_ROOT and starts with TEST_SET/.
 DATA_ROOT = pg_path("PG_DATA_ROOT", "datasets")
+TEST_SET = "pinterest"
+TEST_PREFIX = TEST_SET + "/"
 WORK_DIR = pg_path("PG_WORK_DIR", "eval")
 CACHE_DIR = pg_path("PG_CACHE_DIR", "cache")
+
+# One default per role: CPU process pools (pdq, plant, bench_thumbs, bench_decode) get one worker per CPU. The GPU image
+# loaders take imgload.LOADER_WORKERS, and the verifier's threads take verify_common's. Every run prints its count.
+CPU_WORKERS = os.cpu_count() or 1
 
 # Keep model downloads off C: (nearly full). Must run before timm/open_clip are imported.
 os.environ.setdefault("HF_HOME", str(CACHE_DIR / "hf"))
@@ -71,9 +75,10 @@ WORK_SIDE = 1024
 LIBRARY_SIZE = 70e6
 # The similarity of a row with nothing (itself, a padded slot): below every cosine (at least -1), so a top-k never picks it.
 NO_SIM = float("-inf")
-# The decode rule of the Rust import (crates/model/src/analysis.rs, DECODE_MIN_LONG and DECODE_MIN_SHORT): the long side
-# at least 512 and the short side at least 320, after orientation. Python cannot import the Rust constant, so this copy
-# is by hand.
+# The decode rule of the Rust import: the long side at least 512 and the short side at least 320, after orientation. The
+# rule and these minimums are defined once, in pg-model (crates/model: DECODE_MIN_LONG, DECODE_MIN_SHORT and
+# jpeg_scale_denom). This Python copy of the rule is pinned to it by the golden size table
+# crates/model/tests/data/jpeg_scale_golden.csv, which the Rust tests and test_benches.py both check.
 ANALYSIS_DRAFT_SIDES = (512, 320)
 
 # The model the eval scripts use when none is named: the PyTorch SSCD baseline (models.py's SPECS).
@@ -87,11 +92,16 @@ def embedding_name(model: str, trim: bool = False, draft: bool = False) -> str:
     return model + ("_trim" if trim else "") + ("_draft" if draft else "")
 
 
-def analysis_denom(w: int, h: int) -> int:
-    """The DCT scale denominator (1, 2, 4 or 8) the analysis rule picks for a w x h JPEG: the smallest that keeps
-    ANALYSIS_DRAFT_SIDES."""
-    mw, mh = ANALYSIS_DRAFT_SIDES if w >= h else ANALYSIS_DRAFT_SIDES[::-1]
+def jpeg_scale_denom(w: int, h: int, min_long: int, min_short: int) -> int:
+    """The DCT scale denominator (1, 2, 4 or 8) for a w x h JPEG: the smallest whose draft keeps the long side at least
+    min_long and the short side at least min_short (the same rule as pg-model's jpeg_scale_denom)."""
+    mw, mh = (min_long, min_short) if w >= h else (min_short, min_long)
     return next((d for d in (8, 4, 2) if -(-w // d) >= mw and -(-h // d) >= mh), 1)
+
+
+def analysis_denom(w: int, h: int) -> int:
+    """The DCT scale denominator the analysis rule picks for a w x h JPEG (ANALYSIS_DRAFT_SIDES)."""
+    return jpeg_scale_denom(w, h, *ANALYSIS_DRAFT_SIDES)
 
 
 # Local, trusted files; some Pinterest originals are huge.
@@ -149,58 +159,64 @@ def vips_thumbnail(data: bytes, width: int, height: int) -> np.ndarray:
     return np.ndarray(buffer=im.write_to_memory(), dtype=np.uint8, shape=(im.height, im.width, 3))
 
 
-def partial_path(path: Path) -> Path:
-    """The temporary name a file is written under before it is renamed into place."""
-    return path.with_name(path.name + ".partial")
-
-
-def save_atomic(path: Path, save: Callable[[BinaryIO], None]) -> None:
-    """Writes `path` through a temp file and a rename, so an interrupted write never leaves a file that a rerun
-    takes as finished."""
-    tmp = partial_path(path)
-    with tmp.open("wb") as f:
-        save(f)
-    tmp.replace(path)
-
-
 def image_list() -> list[str]:
-    """Relative POSIX paths of all images under DATA_ROOT, in a stable order (cached)."""
+    """Relative POSIX paths (from DATA_ROOT) of the test set's images, in a stable order (cached in WORK_DIR/files.txt).
+
+    A cache written before DATA_ROOT became the datasets folder lists paths relative to the test set (no TEST_PREFIX); it
+    is migrated once, by prefixing each row, which keeps the row order and so the embeddings' row meaning."""
     cache = WORK_DIR / "files.txt"
     if cache.exists():
-        return cache.read_text(encoding="utf-8").splitlines()
-    files = sorted(
-        p.relative_to(DATA_ROOT).as_posix() for p in DATA_ROOT.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS
-    )
+        files = cache.read_text(encoding="utf-8").splitlines()
+        if files and not any(f.startswith(TEST_PREFIX) for f in files):
+            files = [TEST_PREFIX + f for f in files]
+            atomic_text(cache, "\n".join(files))
+            print(f"{cache.name}: prefixed {len(files)} rows with {TEST_PREFIX} (the test set's new path form)", flush=True)
+        return files
+    root = DATA_ROOT / TEST_SET
+    if not root.is_dir():
+        raise SystemExit(f"{root} not found: set PG_DATA_ROOT to the datasets folder that holds {TEST_SET}/")
+    files = sorted(p.relative_to(DATA_ROOT).as_posix() for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
-    save_atomic(cache, lambda f: f.write("\n".join(files).encode("utf-8")))
+    atomic_text(cache, "\n".join(files))
     return files
 
 
 @dataclass
 class GroundTruth:
-    """Row indices into the file list."""
+    """Row indices into the file list, as int64 arrays. An empty field keeps its shape: (0,) for a list of rows, (0, 2)
+    for the pairs."""
 
-    groups: list[list[int]]
-    # Every pair inside a matched group.
-    positives: list[tuple[int, int]]
-    # Every pair inside the negatives folder is a non-duplicate.
-    negative_pool: list[int]
+    # Each matched group's rows, sorted; every group has at least two.
+    groups: list[np.ndarray]
+    # Every pair inside a matched group, one row per pair.
+    positives: np.ndarray
+    # Every file inside the negatives folder is a non-duplicate.
+    negative_pool: np.ndarray
     # Loose dups2 files: each has a duplicate somewhere else in this pool.
-    unpaired_pool: list[int]
+    unpaired_pool: np.ndarray
 
 
 def ground_truth(files: list[str]) -> GroundTruth:
+    """The labelled structure of the test set inside `files` (DATA_ROOT-relative paths). Rows outside TEST_SET are not
+    labelled and are left out of every pool."""
     by_group: dict[str, list[int]] = defaultdict(list)
     negative_pool: list[int] = []
     unpaired_pool: list[int] = []
     for i, f in enumerate(files):
-        parts = f.split("/")
+        if not f.startswith(TEST_PREFIX):
+            continue
+        parts = f[len(TEST_PREFIX) :].split("/")
         if len(parts) == 3 and parts[0] == GROUPS_DIR:
             by_group[parts[1]].append(i)
         elif len(parts) == 2 and parts[0] == GROUPS_DIR:
             unpaired_pool.append(i)
         elif len(parts) == 2 and parts[0] == NEGATIVES_DIR:
             negative_pool.append(i)
-    groups = [sorted(g) for g in by_group.values() if len(g) >= 2]
-    positives = [pair for g in groups for pair in combinations(g, 2)]
-    return GroundTruth(groups, positives, negative_pool, unpaired_pool)
+    groups = [np.array(sorted(g), dtype=np.int64) for g in by_group.values() if len(g) >= 2]
+    pairs = [pair for g in groups for pair in combinations(g.tolist(), 2)]
+    return GroundTruth(
+        groups,
+        np.array(pairs, dtype=np.int64).reshape(-1, 2),
+        np.array(negative_pool, dtype=np.int64),
+        np.array(unpaired_pool, dtype=np.int64),
+    )

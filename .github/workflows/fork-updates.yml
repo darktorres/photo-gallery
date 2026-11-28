@@ -35,7 +35,8 @@ jobs:
       - name: Open or update the issue (a newer release is out)
         if: steps.check.outputs.status == '1'
         run: |
-          number=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number --jq '.[0].number')
+          # `// empty`: with no open issue the query prints nothing, where jq's null would print an empty line (not promised).
+          number=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number --jq '.[0].number // empty')
           if [ -n "$number" ]; then
             gh issue edit "$number" --body-file "$RUNNER_TEMP/fork-report.md"
           else
@@ -45,7 +46,8 @@ jobs:
       - name: Close the issue (every fork is at its newest release)
         if: steps.check.outputs.status == '0'
         run: |
-          number=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number --jq '.[0].number')
+          # `// empty`: with no open issue the query prints nothing, where jq's null would print an empty line (not promised).
+          number=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" --json number --jq '.[0].number // empty')
           if [ -n "$number" ]; then
             gh issue close "$number" --comment "Every fork is at its crate's newest release."
           fi

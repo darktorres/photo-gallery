@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from pgtools import fail
+
 REPO = Path(__file__).resolve().parent.parent
 TREE = Path("/head")
 
@@ -42,7 +44,7 @@ def main() -> None:
         sys.exit(listed.returncode)
     targets = listed.stdout.split()
     if not targets:
-        sys.exit(f"cargo fuzz list found no fuzz targets in {fuzz}")
+        fail(f"cargo fuzz list found no fuzz targets in {fuzz}")
     for target in targets:
         print(f"== {target}: {seconds}s", flush=True)
         if run(["cargo", "fuzz", "run", target, "--", f"-max_total_time={seconds}"], fuzz).returncode != 0:

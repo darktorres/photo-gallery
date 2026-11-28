@@ -60,21 +60,27 @@ pub mod qobject {
         #[cxx_name = "addPicked"]
         fn add_picked(self: Pin<&mut Library>);
 
-        /// Remove the library folder at `row` (its row in `roots`).
+        /// The Remove button, after the window asks: the folder at `row` of `roots` is the one a `confirmRemove` removes. Returns
+        /// the folder's text for the dialog (`""` for none). The folder is kept by its id and exact path, not by the row.
         #[qinvokable]
-        #[cxx_name = "removeFolder"]
-        fn remove_folder(self: Pin<&mut Library>, row: i32);
+        #[cxx_name = "askRemove"]
+        fn ask_remove(self: Pin<&mut Library>, row: i32) -> QString;
 
-        /// The folder at `row` of `roots`, as the list shows it (`""` for none): the removal's dialog names it.
+        /// The dialog's "Remove": removes the folder `askRemove` named (a folder that changed since is refused, and said).
         #[qinvokable]
-        #[cxx_name = "folderAt"]
-        fn folder_at(self: &Library, row: i32) -> QString;
+        #[cxx_name = "confirmRemove"]
+        fn confirm_remove(self: Pin<&mut Library>);
 
-        /// Give up the removal at `row` of `keptRemovals` (the row the list shows; it waits for unfinished writes): the
-        /// changes are dropped. The removal is found by its exact path, not by its text.
+        /// The Discard button, after the window asks: the kept removal at `row` of `keptRemovals` (it waits for unfinished
+        /// writes) is the one a `confirmDiscard` gives up. Returns its text for the dialog (`""` for none).
         #[qinvokable]
-        #[cxx_name = "discardRemoval"]
-        fn discard_removal(self: Pin<&mut Library>, row: i32);
+        #[cxx_name = "askDiscard"]
+        fn ask_discard(self: Pin<&mut Library>, row: i32) -> QString;
+
+        /// The dialog's "Discard changes": gives up the removal `askDiscard` named. The removal is found by its exact path.
+        #[qinvokable]
+        #[cxx_name = "confirmDiscard"]
+        fn confirm_discard(self: Pin<&mut Library>);
 
         /// Scan every library folder again (new, changed, moved and deleted files).
         #[qinvokable]

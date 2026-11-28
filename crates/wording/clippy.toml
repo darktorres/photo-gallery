@@ -22,6 +22,7 @@ disallowed-types = [
     { path = "std::time::SystemTime", reason = "no clock in the words: time is an input (now_ms)" },
 ]
 disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "the wall clock: use pg_platform::clock::unix_now or unix_now_ms" },
     { path = "std::thread::spawn", reason = "no threads in the words" },
     { path = "std::fs::read", reason = "no files in the words" },
     { path = "std::fs::read_to_string", reason = "no files in the words" },

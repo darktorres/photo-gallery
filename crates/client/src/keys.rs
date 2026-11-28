@@ -46,6 +46,19 @@ pub struct Mods {
     pub ctrl: bool,
     /// Whether Shift is held.
     pub shift: bool,
+    /// Whether Alt is held.
+    pub alt: bool,
+    /// Whether Meta (the Windows or Command key) is held.
+    pub meta: bool,
+}
+
+impl Mods {
+    /// The rule for a letter or digit: no Ctrl, Alt or Meta is held. Shift may be (Shift+R turns forward). A chord with
+    /// one of those belongs to the window or the system, so the letters and digits of the grid, the viewer and the
+    /// panels all ask this one rule.
+    pub fn plain(self) -> bool {
+        !self.ctrl && !self.alt && !self.meta
+    }
 }
 
 /// A grid action.
@@ -134,6 +147,49 @@ pub enum Viewer {
     FindSimilar,
 }
 
+impl GridKey {
+    /// The hint that names this action's key in the grid's line, or `None` for an action the line does not name (Home
+    /// and End: the arrows move the selection, and the line says so).
+    pub fn hint(self) -> Option<Hint> {
+        match self {
+            GridKey::Resize { .. } => Some(Hint::Resize),
+            GridKey::Step { .. } => Some(Hint::Arrows),
+            GridKey::Open => Some(Hint::View),
+            GridKey::Rate(_) => Some(Hint::Rate),
+            GridKey::Turn { .. } => Some(Hint::Turn),
+            GridKey::Filters => Some(Hint::Filters),
+            GridKey::Borders => Some(Hint::Borders),
+            GridKey::MarkBorder => Some(Hint::NotBorder),
+            GridKey::First | GridKey::Last => None,
+        }
+    }
+}
+
+impl Viewer {
+    /// The hint that names this action's key in the viewer's line. Up and Down rate 4 and 1 by their own labels; the
+    /// digits rate by the line's "0–5".
+    pub fn hint(self) -> Hint {
+        match self {
+            Viewer::Close => Hint::Close,
+            Viewer::Step { .. } => Hint::Step,
+            Viewer::Rate(4) => Hint::UpFour,
+            Viewer::Rate(1) => Hint::DownOne,
+            Viewer::Rate(_) => Hint::Rate,
+            Viewer::Turn { forward: true } => Hint::TurnOn,
+            Viewer::Turn { forward: false } => Hint::TurnBack,
+            Viewer::RealSize => Hint::RealSize,
+            Viewer::ZoomIn | Viewer::ZoomOut => Hint::Zoom,
+            Viewer::Loupe => Hint::Loupe,
+            Viewer::Borders => Hint::Borders,
+            Viewer::MarkBorder => Hint::NotBorder,
+            Viewer::Hide => Hint::Hide,
+            Viewer::PlayPause => Hint::Play,
+            Viewer::Mute => Hint::Mute,
+            Viewer::FindSimilar => Hint::FindSimilar,
+        }
+    }
+}
+
 /// The grid's action for a key, given whether an item is selected (the keys that act on it need one).
 pub fn grid(key: Key, mods: Mods, has_current: bool) -> Option<GridKey> {
     Some(match key {
@@ -146,12 +202,13 @@ pub fn grid(key: Key, mods: Mods, has_current: bool) -> Option<GridKey> {
         Key::Home => GridKey::First,
         Key::End => GridKey::Last,
         Key::Enter | Key::Space if has_current => GridKey::Open,
-        // The plain letters and digits are not Ctrl's: a Ctrl chord (Ctrl+R, Ctrl+N, Ctrl+digit) does nothing here.
-        Key::Digit(n) if n <= 5 && has_current && !mods.ctrl => GridKey::Rate(n),
-        Key::Letter('R') if has_current && !mods.ctrl => GridKey::Turn { forward: mods.shift },
-        Key::Letter('F') if !mods.ctrl => GridKey::Filters,
-        Key::Letter('B') if !mods.ctrl => GridKey::Borders,
-        Key::Letter('N') if has_current && !mods.ctrl => GridKey::MarkBorder,
+        // A letter or digit acts only when `Mods::plain` holds: a Ctrl, Alt or Meta chord (Ctrl+R, Alt+R, Ctrl+digit) does
+        // nothing here.
+        Key::Digit(n) if n <= 5 && has_current && mods.plain() => GridKey::Rate(n),
+        Key::Letter('R') if has_current && mods.plain() => GridKey::Turn { forward: mods.shift },
+        Key::Letter('F') if mods.plain() => GridKey::Filters,
+        Key::Letter('B') if mods.plain() => GridKey::Borders,
+        Key::Letter('N') if has_current && mods.plain() => GridKey::MarkBorder,
         _ => return None,
     })
 }
@@ -164,19 +221,19 @@ pub fn viewer(key: Key, mods: Mods, shown: Shown) -> Option<Viewer> {
         Key::Right | Key::Space => Viewer::Step { forward: true },
         Key::Up => Viewer::Rate(4),
         Key::Down => Viewer::Rate(1),
-        // As in the grid, the plain letters and digits are not Ctrl's: a Ctrl chord does nothing for them.
-        Key::Digit(n) if n <= 5 && !mods.ctrl => Viewer::Rate(n),
-        Key::Letter('R') if !mods.ctrl => Viewer::Turn { forward: mods.shift },
-        Key::Letter('Z') if !mods.ctrl => Viewer::RealSize,
+        // As in the grid, a letter or digit acts only under `Mods::plain`.
+        Key::Digit(n) if n <= 5 && mods.plain() => Viewer::Rate(n),
+        Key::Letter('R') if mods.plain() => Viewer::Turn { forward: mods.shift },
+        Key::Letter('Z') if mods.plain() => Viewer::RealSize,
         Key::Plus => Viewer::ZoomIn,
         Key::Minus => Viewer::ZoomOut,
-        Key::Letter('L') if !mods.ctrl => Viewer::Loupe,
-        Key::Letter('B') if !mods.ctrl => Viewer::Borders,
-        Key::Letter('N') if shown.has_borders && !mods.ctrl => Viewer::MarkBorder,
-        Key::Letter('H') if !mods.ctrl => Viewer::Hide,
-        Key::Letter('K') if !shown.still && !mods.ctrl => Viewer::PlayPause,
-        Key::Letter('M') if shown.video && !mods.ctrl => Viewer::Mute,
-        Key::Letter('S') if shown.still && !mods.ctrl => Viewer::FindSimilar,
+        Key::Letter('L') if mods.plain() => Viewer::Loupe,
+        Key::Letter('B') if mods.plain() => Viewer::Borders,
+        Key::Letter('N') if shown.has_borders && mods.plain() => Viewer::MarkBorder,
+        Key::Letter('H') if mods.plain() => Viewer::Hide,
+        Key::Letter('K') if !shown.still && mods.plain() => Viewer::PlayPause,
+        Key::Letter('M') if shown.video && mods.plain() => Viewer::Mute,
+        Key::Letter('S') if shown.still && mods.plain() => Viewer::FindSimilar,
         _ => return None,
     })
 }
@@ -224,14 +281,14 @@ pub enum Panel {
     OneToOne,
 }
 
-/// The panels' action for a key (which panel has the focus decides what it does).
-pub fn panel(key: Key) -> Option<Panel> {
+/// The panels' action for a key and its modifiers (which panel has the focus decides what it does).
+pub fn panel(key: Key, mods: Mods) -> Option<Panel> {
     Some(match key {
         Key::Escape => Panel::Close,
         Key::Left => Panel::Step { forward: false },
         Key::Right => Panel::Step { forward: true },
         Key::Space => Panel::Pick,
-        Key::Letter('Z') => Panel::OneToOne,
+        Key::Letter('Z') if mods.plain() => Panel::OneToOne,
         _ => return None,
     })
 }
@@ -292,6 +349,8 @@ pub enum Hint {
     RealSize,
     /// The loupe.
     Loupe,
+    /// Find pictures similar to the shown still image.
+    FindSimilar,
     /// Hide the overlays.
     Hide,
     /// Close.
@@ -300,7 +359,7 @@ pub enum Hint {
 
 impl Hint {
     /// Every label.
-    pub const ALL: [Hint; 22] = [
+    pub const ALL: [Hint; 23] = [
         Hint::Select,
         Hint::View,
         Hint::Rate,
@@ -321,6 +380,7 @@ impl Hint {
         Hint::OneToOne,
         Hint::RealSize,
         Hint::Loupe,
+        Hint::FindSimilar,
         Hint::Hide,
         Hint::Close,
     ];
@@ -348,6 +408,7 @@ impl Hint {
             Hint::OneToOne => "ui-hint-one-to-one-key",
             Hint::RealSize => "ui-hint-real-size-key",
             Hint::Loupe => "ui-hint-loupe-key",
+            Hint::FindSimilar => "ui-hint-find-similar-key",
             Hint::Hide => "ui-hint-hide-key",
             Hint::Close => "ui-hint-close-key",
         }
@@ -372,6 +433,7 @@ impl Hint {
             Hint::OneToOne => "ui-hint-one-to-one-label",
             Hint::RealSize => "ui-hint-real-size-label",
             Hint::Loupe => "ui-hint-loupe-label",
+            Hint::FindSimilar => "ui-hint-find-similar-label",
             Hint::Hide => "ui-hint-hide-label",
             Hint::Close => "ui-hint-close-label",
             Hint::UpFour | Hint::DownOne | Hint::TurnBack | Hint::TurnOn => return None,
@@ -402,7 +464,7 @@ pub fn viewer_hint(media: Media, shown: Shown) -> Vec<Hint> {
     }
     parts.extend([Rate, UpFour, DownOne, TurnBack, TurnOn]);
     if media == Media::Still {
-        parts.extend([Zoom, OneToOne, RealSize, Loupe, Borders]);
+        parts.extend([Zoom, OneToOne, RealSize, Loupe, Borders, FindSimilar]);
         if shown.has_borders {
             parts.push(NotBorder);
         }
@@ -415,9 +477,11 @@ pub fn viewer_hint(media: Media, shown: Shown) -> Vec<Hint> {
 mod tests {
     use super::*;
 
-    const NONE: Mods = Mods { ctrl: false, shift: false };
-    const CTRL: Mods = Mods { ctrl: true, shift: false };
-    const SHIFT: Mods = Mods { ctrl: false, shift: true };
+    const NONE: Mods = Mods { ctrl: false, shift: false, alt: false, meta: false };
+    const CTRL: Mods = Mods { ctrl: true, ..NONE };
+    const SHIFT: Mods = Mods { shift: true, ..NONE };
+    const ALT: Mods = Mods { alt: true, ..NONE };
+    const META: Mods = Mods { meta: true, ..NONE };
     const STILL: Shown = Shown { has_borders: false, still: true, video: false };
 
     #[test]
@@ -436,13 +500,29 @@ mod tests {
     }
 
     #[test]
-    fn a_ctrl_chord_is_not_the_plain_letter_or_digit() {
+    fn a_ctrl_alt_or_meta_chord_is_not_the_plain_letter_or_digit() {
         let bordered = Shown { has_borders: true, ..STILL };
-        for key in [Key::Letter('R'), Key::Letter('N'), Key::Letter('B'), Key::Digit(3)] {
-            assert_eq!(grid(key, CTRL, true), None, "{key:?} in the grid");
-            assert_eq!(viewer(key, CTRL, bordered), None, "{key:?} in the viewer");
+        let video = Shown { has_borders: false, still: false, video: true };
+        for mods in [CTRL, ALT, META] {
+            for key in [Key::Letter('R'), Key::Letter('N'), Key::Letter('B'), Key::Letter('F'), Key::Digit(3)] {
+                assert_eq!(grid(key, mods, true), None, "{key:?} with {mods:?} in the grid");
+            }
+            for key in [Key::Letter('R'), Key::Letter('N'), Key::Letter('B'), Key::Letter('L'), Key::Letter('H')] {
+                assert_eq!(viewer(key, mods, bordered), None, "{key:?} with {mods:?} in the viewer");
+            }
+            assert_eq!(viewer(Key::Digit(3), mods, STILL), None, "a digit with {mods:?} in the viewer");
+            assert_eq!(viewer(Key::Letter('Z'), mods, STILL), None, "Z with {mods:?} in the viewer");
+            assert_eq!(viewer(Key::Letter('S'), mods, STILL), None, "S with {mods:?} in the viewer");
+            assert_eq!(viewer(Key::Letter('K'), mods, video), None, "K with {mods:?} in the viewer");
+            assert_eq!(viewer(Key::Letter('M'), mods, video), None, "M with {mods:?} in the viewer");
+            assert_eq!(panel(Key::Letter('Z'), mods), None, "Z with {mods:?} in a panel");
         }
-        assert_eq!(grid(Key::Letter('F'), CTRL, true), None);
+    }
+
+    #[test]
+    fn shift_is_not_a_chord_for_a_letter() {
+        assert_eq!(grid(Key::Letter('F'), SHIFT, true), Some(GridKey::Filters));
+        assert_eq!(panel(Key::Letter('Z'), SHIFT), Some(Panel::OneToOne));
     }
 
     #[test]
@@ -505,11 +585,11 @@ mod tests {
 
     #[test]
     fn the_panel_keys_close_step_and_pick() {
-        assert_eq!(panel(Key::Escape), Some(Panel::Close));
-        assert_eq!(panel(Key::Left), Some(Panel::Step { forward: false }));
-        assert_eq!(panel(Key::Space), Some(Panel::Pick));
-        assert_eq!(panel(Key::Letter('Z')), Some(Panel::OneToOne));
-        assert_eq!(panel(Key::Letter('R')), None);
+        assert_eq!(panel(Key::Escape, NONE), Some(Panel::Close));
+        assert_eq!(panel(Key::Left, NONE), Some(Panel::Step { forward: false }));
+        assert_eq!(panel(Key::Space, NONE), Some(Panel::Pick));
+        assert_eq!(panel(Key::Letter('Z'), NONE), Some(Panel::OneToOne));
+        assert_eq!(panel(Key::Letter('R'), NONE), None);
     }
 
     #[test]
@@ -517,7 +597,22 @@ mod tests {
         use Hint::*;
         assert_eq!(
             viewer_hint(Media::Still, STILL),
-            [Step, Rate, UpFour, DownOne, TurnBack, TurnOn, Zoom, OneToOne, RealSize, Loupe, Borders, Hide, Close]
+            [
+                Step,
+                Rate,
+                UpFour,
+                DownOne,
+                TurnBack,
+                TurnOn,
+                Zoom,
+                OneToOne,
+                RealSize,
+                Loupe,
+                Borders,
+                FindSimilar,
+                Hide,
+                Close
+            ]
         );
         let bordered = Shown { has_borders: true, ..STILL };
         assert!(viewer_hint(Media::Still, bordered).windows(2).any(|w| w == [NotBorder, Hide]));
@@ -537,5 +632,101 @@ mod tests {
         assert_eq!(viewer(Key::Plus, NONE, STILL), Some(Viewer::ZoomIn));
         assert_eq!(viewer(Key::Minus, NONE, STILL), Some(Viewer::ZoomOut));
         assert!(viewer_hint(Media::Still, STILL).contains(&Hint::Zoom));
+    }
+
+    /// Every key the maps read, and each `Key::Digit` and `Key::Letter` the keys can make.
+    fn every_key() -> Vec<Key> {
+        let mut keys = vec![
+            Key::Left,
+            Key::Right,
+            Key::Up,
+            Key::Down,
+            Key::Home,
+            Key::End,
+            Key::Enter,
+            Key::Escape,
+            Key::Backspace,
+            Key::Space,
+            Key::Plus,
+            Key::Minus,
+        ];
+        keys.extend((0..=9u8).map(Key::Digit));
+        keys.extend(('A'..='Z').map(Key::Letter));
+        keys
+    }
+
+    /// Every combination of the four modifiers.
+    fn every_mods() -> Vec<Mods> {
+        (0..16u8)
+            .map(|bits| Mods { ctrl: bits & 1 != 0, shift: bits & 2 != 0, alt: bits & 4 != 0, meta: bits & 8 != 0 })
+            .collect()
+    }
+
+    /// The grid's line is the keys' hints: every action a key produces has its label listed, and every listed label
+    /// is produced by a key, except the pointer's (a click selects). Swept over every key, modifier and state.
+    #[test]
+    fn the_grid_line_names_every_key_and_only_those() {
+        use Hint::*;
+        let listed = grid_hint(true);
+        let mut produced = Vec::new();
+        for key in every_key() {
+            for mods in every_mods() {
+                for has_current in [false, true] {
+                    // Home and End produce an action the line does not name, as the `GridKey::hint` doc says.
+                    if let Some(hint) = grid(key, mods, has_current).and_then(GridKey::hint) {
+                        produced.push(hint);
+                    }
+                }
+            }
+        }
+        for hint in &produced {
+            assert!(listed.contains(hint), "{hint:?} is a grid key's label, but the line does not name it");
+        }
+        for hint in &listed {
+            assert!(
+                produced.contains(hint) || *hint == Select,
+                "{hint:?} is named in the line, but no key produces it"
+            );
+        }
+    }
+
+    /// The viewer's line is the keys' hints for each media and border state. A key's label must be listed; a listed
+    /// label must be produced. Two kinds are exempt, each named here: the pointer's (a double-click views at 1:1), and
+    /// Borders, Loupe, Zoom and RealSize, whose keys still work on a video or an animation, which the line names for
+    /// stills only.
+    #[test]
+    fn the_viewer_line_names_every_key_and_only_those() {
+        use Hint::*;
+        let pointer_only = [OneToOne];
+        let named_for_stills_only = [Borders, Loupe, Zoom, RealSize];
+        for media in [Media::Still, Media::Animated, Media::Video] {
+            // Only a still has borders (the viewer's `hasBorders` is still-only), so only a still is swept with them.
+            let border_states: &[bool] = if media == Media::Still { &[false, true] } else { &[false] };
+            for &has_borders in border_states {
+                let shown = Shown { has_borders, still: media == Media::Still, video: media == Media::Video };
+                let line = viewer_hint(media, shown);
+                let mut produced = Vec::new();
+                for key in every_key() {
+                    for mods in every_mods() {
+                        if let Some(action) = viewer(key, mods, shown) {
+                            produced.push(action.hint());
+                        }
+                    }
+                }
+                for hint in &produced {
+                    let exempt = media != Media::Still && named_for_stills_only.contains(hint);
+                    assert!(
+                        line.contains(hint) || exempt,
+                        "{hint:?} is a viewer key for {media:?} (borders {has_borders}), but the line does not name it"
+                    );
+                }
+                for hint in &line {
+                    assert!(
+                        produced.contains(hint) || pointer_only.contains(hint),
+                        "{hint:?} is named for {media:?} (borders {has_borders}), but no key produces it"
+                    );
+                }
+            }
+        }
     }
 }

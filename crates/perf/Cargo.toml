@@ -15,3 +15,7 @@ pg-log = { path = "../log" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 serde_json.workspace = true
+
+# The test folder of the open-failure test (`pg_testkit::run_folder` owns it).
+[dev-dependencies]
+pg-testkit = { path = "../testkit" }

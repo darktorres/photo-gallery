@@ -8,3 +8,6 @@
 *.cmd text eol=crlf
 # The callgrind archives (docs/perf/callgrind, written by tools/profiling/bench.py): zstd-compressed, never line-ending converted.
 *.tar.zst binary
+# The saved third-party pages (docs/research): the bytes are the evidence their manifest pins (MANIFEST.tsv), so line endings are never converted.
+docs/research/*.html -text
+docs/research/*.ipynb -text

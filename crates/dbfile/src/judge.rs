@@ -3,7 +3,6 @@
 //! with what it finds (the catalog migrates or rebuilds, the cache starts over), and may look closer at a file found
 //! [`Found::Differs`] (an earlier layout's version, the rows it keeps).
 
-use std::path::Path;
 use std::sync::OnceLock;
 
 use rusqlite::Connection;
@@ -87,65 +86,51 @@ impl Expected {
     }
 }
 
-/// What a file is, against what its owner makes.
+/// What a database file is, against what its owner makes. Only the owner's application id makes a file the owner's: a
+/// file with objects and any other id (none, 0, included) is another program's, and is left to its owner to refuse or
+/// move aside.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Found {
     /// No file, or one with no objects.
     New,
     /// The owner's layout, as this build makes it.
     Usable,
-    /// Another layout, with the owner's application id or none (an earlier build that set none): the first difference.
+    /// The owner's application id, another layout: the first difference.
     Differs(Difference),
-    /// A database another program marked as its own.
+    /// A database whose application id is not the owner's: another program's, or one that set none.
     Foreign {
-        /// The application id the other program set.
+        /// The application id the file has (0 for none).
         application_id: i64,
     },
-    /// Not a database, or a damaged one.
-    Damaged(Damage),
 }
 
-/// What the file at `path` (opened by `open`, which gives the form SQLite takes) is, against `expected`, for an owner
-/// whose files carry `application_id`. A read SQLite fails as damage is [`Found::Damaged`]; any other failure is an
-/// error.
-pub fn judge(
-    path: &Path,
-    open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
-    expected: &Expected,
-    owner: i64,
-) -> rusqlite::Result<Found> {
-    if !path.exists() {
-        return Ok(Found::New);
-    }
-    let want = expected.schema()?;
-    let conn = open(path)?;
-    match judge_conn(&conn, expected.seeds(), want, owner) {
-        Ok(found) => Ok(found),
-        Err(e) => Damage::of(&e).map(Found::Damaged).ok_or(e),
+impl std::fmt::Display for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Found::New => f.write_str("no objects"),
+            Found::Usable => f.write_str("this build's layout"),
+            Found::Differs(difference) => std::fmt::Display::fmt(difference, f),
+            Found::Foreign { application_id } => {
+                write!(f, "application id {application_id}, not this file's owner's")
+            }
+        }
     }
 }
 
-/// [`judge`]'s reads, on an open file.
-pub(crate) fn judge_conn(
-    conn: &Connection,
-    seeds: &[(&str, &str)],
-    want: &Schema,
-    owner: i64,
-) -> rusqlite::Result<Found> {
+/// What the open database `conn` is, against `want` (the owner's expected schema, with its seeded `seeds`), for an owner
+/// whose files carry `owner`. The reads only: a file that is not the owner's gets no write. A read SQLite fails as damage
+/// is the error [`Damage::of`] names. The owner decides what to do with each answer.
+pub fn judge_conn(conn: &Connection, seeds: &[(&str, &str)], want: &Schema, owner: i64) -> rusqlite::Result<Found> {
     let found = Schema::read(conn, seeds)?;
     if found.is_empty() {
         return Ok(Found::New);
     }
     let id = application_id(conn)?;
-    if id != owner && id != 0 {
+    if id != owner {
         return Ok(Found::Foreign { application_id: id });
     }
     Ok(match found.difference(want) {
         Some(difference) => Found::Differs(difference),
-        // The layout, unmarked: an earlier build's that set no id. Not this build's file until it is marked.
-        None if id != owner => {
-            Found::Differs(Difference::Changed { kind: "header".into(), name: "application_id".into() })
-        }
         None => Found::Usable,
     })
 }
@@ -174,11 +159,12 @@ mod tests {
         assert_eq!(found(""), Found::New);
         assert_eq!(found(&format!("CREATE TABLE t(a INTEGER); PRAGMA application_id = {ID};")), Found::Usable);
         assert!(matches!(found(&format!("CREATE TABLE t(b TEXT); PRAGMA application_id = {ID};")), Found::Differs(_)));
-        assert!(matches!(found("CREATE TABLE t(a INTEGER);"), Found::Differs(_)), "unmarked");
+        assert_eq!(found("CREATE TABLE t(a INTEGER);"), Found::Foreign { application_id: 0 }, "unmarked is not ours");
         assert_eq!(
             found("CREATE TABLE t(a INTEGER); PRAGMA application_id = 7;"),
             Found::Foreign { application_id: 7 }
         );
+        assert_eq!(found("CREATE TABLE t(a INTEGER);").to_string(), "application id 0, not this file's owner's");
     }
 
     #[test]
@@ -186,9 +172,9 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_dbfile", "dbfile-judge").unwrap();
         let path = dir.join("not-a-db.sqlite");
         std::fs::write(&path, vec![b'x'; 8192]).unwrap();
-        let judged = judge(&path, |p| Connection::open(p), &EXPECTED, ID).unwrap();
-        assert_eq!(judged, Found::Damaged(Damage::NotADatabase));
-        assert_eq!(judge(&dir.join("absent.sqlite"), |p| Connection::open(p), &EXPECTED, ID).unwrap(), Found::New);
+        let conn = Connection::open(&path).unwrap();
+        let e = judge_conn(&conn, &[], EXPECTED.schema().unwrap(), ID).unwrap_err();
+        assert_eq!(Damage::of(&e), Some(Damage::NotADatabase));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

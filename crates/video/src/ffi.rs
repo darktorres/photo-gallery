@@ -28,15 +28,28 @@ pub(crate) use generated::*;
 mod load;
 pub(crate) use load::{Api, api};
 mod io;
-use io::{IO_BUFFER, Source, free_io, hint_name, read_source, seek_source};
+use io::{AVERROR_EOF, IO_BUFFER, Source, free_io, hint_name, read_source, seek_source};
 
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::io::{Read, Seek};
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
+use pg_platform::file::ReadFailed;
+
 use crate::error::{Error, Result};
-use crate::unopened::Unopened;
+
+/// The error of a file that couldn't be read: its path, and the I/O error of the read.
+fn unreadable(path: &Path, error: std::io::Error) -> Error {
+    Error::Unreadable { path: path.to_path_buf(), source: ReadFailed::from(error) }
+}
+
+/// The first read or seek error the file's I/O kept (see `io::Source`), taken out of it.
+fn take_read_error(source: *mut Source) -> Option<std::io::Error> {
+    // SAFETY: `source` is the I/O's, alive until its context is freed (`free_io`), which no caller does before this.
+    unsafe { (*source).error.take() }
+}
 
 /// `AV_NOPTS_VALUE`: no timestamp. The headers define it as a macro, which bindgen doesn't emit.
 pub(crate) const NOPTS_VALUE: i64 = i64::MIN;
@@ -85,6 +98,8 @@ pub(crate) struct Input {
     /// FFmpeg's I/O over `source`, freed on drop after the format context.
     io: *mut AVIOContext,
     source: *mut Source,
+    /// The file's path, which a read's error names.
+    path: PathBuf,
     api: &'static Api,
 }
 
@@ -94,11 +109,17 @@ impl Input {
     /// opened as given: a caller passes the verbatim form (`pg_platform::native::verbatim`), so a folder name that
     /// Windows would change (a trailing dot or space) reaches the file it names and not a sibling's.
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        api()?;
+        let file = std::fs::File::open(path).map_err(|e| unreadable(path, e))?;
+        let len = file.metadata().map_err(|e| unreadable(path, e))?.len();
+        Self::from_source(path, file, len)
+    }
+
+    /// Opens an input over `reader`, `len` bytes long, as the file at `path` (the path is the name a read's error
+    /// gives, and the name the format probe is given). A read that fails, at the open or after it, is `Error::Unreadable`.
+    pub(crate) fn from_source(path: &Path, reader: impl Read + Seek + 'static, len: u64) -> Result<Self> {
         let api = api()?;
-        let open = |source: std::io::Error| Error::Open { path: path.to_path_buf(), source: Unopened(source) };
-        let file = std::fs::File::open(path).map_err(open)?;
-        let len = file.metadata().map_err(open)?.len();
-        let source = Box::into_raw(Box::new(Source { file, len }));
+        let source = Box::into_raw(Box::new(Source { reader: Box::new(reader), len, error: None }));
         // SAFETY: `av_malloc` gives a buffer of `IO_BUFFER` bytes; the I/O context takes it over (see `free_io`).
         let buffer = unsafe { (api.av_malloc)(IO_BUFFER) }.cast::<u8>();
         if buffer.is_null() {
@@ -138,16 +159,30 @@ impl Input {
         // frees the context and sets `ptr` to null, so only the I/O is left to free.
         let ret = unsafe { (api.avformat_open_input)(&mut ptr, name.as_ptr(), ptr::null(), ptr::null_mut()) };
         if ret < 0 {
+            // A read that failed is the cause, whatever code FFmpeg gives: the read's error is the file's.
+            let read = take_read_error(source);
             free_io(api, io, source);
-            return Err(Error::ffmpeg(error_text(ret)));
+            return Err(read.map_or_else(|| Error::ffmpeg(error_text(ret)), |error| unreadable(path, error)));
         }
-        let input = Self { ptr, io, source, api };
+        let input = Self { ptr, io, source, path: path.to_path_buf(), api };
+        input.check_read()?;
         // SAFETY: `input.ptr` is the open context; its drop closes it.
         let ret = unsafe { (api.avformat_find_stream_info)(input.ptr, ptr::null_mut()) };
+        input.check_read()?;
         if ret < 0 {
             return Err(Error::ffmpeg(error_text(ret)));
         }
         Ok(input)
+    }
+
+    /// The error of the first read or seek of the file that failed, if one did, as `Error::Unreadable`. FFmpeg can
+    /// report a failed read as success, or as the end of the file, so this is asked after every call that reads. The
+    /// error is taken: a caller stops at it.
+    pub(crate) fn check_read(&self) -> Result<()> {
+        match take_read_error(self.source) {
+            Some(error) => Err(unreadable(&self.path, error)),
+            None => Ok(()),
+        }
     }
 
     /// The best video stream (FFmpeg's choice), if there is one.
@@ -182,17 +217,28 @@ impl Input {
         dict_get(self.api, unsafe { (*self.ptr).metadata }, key)
     }
 
-    /// Seeks to the keyframe at or before `ts` (µs). Returns whether it could.
-    pub(crate) fn seek(&mut self, ts: i64) -> bool {
+    /// Seeks to the keyframe at or before `ts` (µs). Returns whether FFmpeg could; a read the seek made that failed is
+    /// an error, as any read's is.
+    pub(crate) fn seek(&mut self, ts: i64) -> Result<bool> {
         // SAFETY: `self.ptr` is open; stream -1 means the container's time base (µs).
-        unsafe { (self.api.avformat_seek_file)(self.ptr, -1, i64::MIN, ts, ts, 0) >= 0 }
+        let ret = unsafe { (self.api.avformat_seek_file)(self.ptr, -1, i64::MIN, ts, ts, 0) };
+        self.check_read()?;
+        Ok(ret >= 0)
     }
 
-    /// The next packet, into `packet` (its old contents are dropped first). False at the end, or on a read error.
-    pub(crate) fn read_packet(&mut self, packet: &mut Packet) -> bool {
+    /// The next packet, into `packet` (its old contents are dropped first): `Ok(false)` at the end of the file. A read
+    /// that failed is `Error::Unreadable`, whatever FFmpeg makes of it; any other failure to read a packet is a stream
+    /// error.
+    pub(crate) fn read_packet(&mut self, packet: &mut Packet) -> Result<bool> {
         packet.unref();
         // SAFETY: `self.ptr` is open and `packet.ptr` is a packet from av_packet_alloc.
-        unsafe { (self.api.av_read_frame)(self.ptr, packet.ptr) >= 0 }
+        let ret = unsafe { (self.api.av_read_frame)(self.ptr, packet.ptr) };
+        self.check_read()?;
+        match ret {
+            AVERROR_EOF => Ok(false),
+            ret if ret >= 0 => Ok(true),
+            ret => Err(Error::stream(error_text(ret))),
+        }
     }
 }
 

@@ -1,8 +1,9 @@
 # Plan: background job, reevaluated against the current code
 
 > **Status (2026-11-23).** This replaces the 2026-11-21 version, whose designs were written for a single-thread runner,
-> a migration slice and a lease table that the code no longer has. Nothing here is built; no tests were run for this
-> revision. Line cites are as of this date and drift as the code changes: the file and the named symbol or test are the
+> a migration slice and a lease table that the code no longer has. This is a record. The design was written unbuilt on this
+> date (no tests were run for this revision); the Built notes below say what was built afterwards, section 1 on
+> 2026-11-24 and sections 2 to 10 on 2026-11-25, and "Not built, and why" says what was not. Line cites are as of this date and drift as the code changes: the file and the named symbol or test are the
 > reference, and a line that no longer holds it is stale. Claims are marked **verified** (read in the code, as of this date) or **predicted** (reasoned; the check that
 > settles it is named).
 >
@@ -261,8 +262,7 @@ present file, or one with a NULL volume, names every lane.
 - Overlapping parks (a crop or cut and a removal on the same volume): both holds stand, and the lanes run only after both
   are released.
 - `begin_removal` returns the volumes: the call sites change with the `Begun::Started` variant. They are
-  `app/library.rs:401`, `bench/benches/ir/catalog.rs:278`, `catalog/src/roots.rs:101`, `cli/src/lib.rs:470-487` and its
-  test at `:1007`, and `desktop/src/library.rs:285`.
+  `app/library.rs:401`, `bench/benches/ir/catalog.rs:278`, `catalog/src/roots.rs:101`, and `desktop/src/library.rs:285`.
 - The existing removal tests (`removal.rs`) stay as they are: the hide is still a separate step after `begin_removal`, so
   `a_removal_begun_and_not_hidden_keeps_its_rows_until_the_next_run` and
   `a_removal_left_part_hidden_is_finished_by_the_next_run` describe real states.
@@ -466,8 +466,10 @@ stores nothing for such a file (its `IS_CURRENT` check fails). The file stays pe
 
 - Queuing a turn changes only `file_writes` (`queue.rs:106-140`). The file's turns and bytes are unchanged until the write
   completes, so no analysis is made against turns the file does not have yet.
-- Completing a turn adds the turns to the catalog (`WriteEffect::KeptInCatalog`, `queue.rs:258-282`) and records it
-  (`turned_once`, `writeback/lib.rs:190-193`). That publishes `Change::Turned`, and the desktop calls `wake_turned` on it
+- A completed turn ends as `WriteEffect::TurnedBack` (the file is rewritten and its analysis turned back), or as
+  `WriteEffect::KeptInCatalog` (the turns are kept in the catalog) only when the file cannot take the turn. Both reach
+  `pixels_changed`, which records the change (`turned_once`, `crates/writeback/src/lib.rs`). That publishes
+  `Change::Turned`, and the desktop calls `wake_turned` on it
   (`desktop/src/library.rs:190-198`, `app/src/library.rs:279`). The lanes of the file's volume then re-analyse it.
 - A rating rewrites the file (`FileRating`, `file_rewritten`). Its analysis is kept only when the file's bytes hash to the
   same value as before, so a metadata-only change does not re-analyse (`queue.rs`, `file_rewritten`, `metadata_only`).
@@ -518,7 +520,7 @@ lanes.
 - `sweep_orphans` drops the cache's entries whose file id the catalog no longer has (`thumbcache/src/lib.rs:266-271`,
   `reader.rs:23-43`). It reads the catalog through `ATTACH`. It runs once when the removals thread starts, with the
   `swept` flag set before the attempt (`library/src/coordinator.rs:773-794`), after each `removals::finish`
-  (`library/src/removals.rs:36`), after `discard_removal` (`app/src/library.rs:435`), and in the CLI (`cli/src/lib.rs:451`).
+  (`library/src/removals.rs:36`), after `discard_removal` (`app/src/library.rs:435`).
 - A failed startup sweep posts `FolderNotRemoved` on every failure, with no repeat rule (`coordinator.rs:789-793`). That
   is a plain event (`model/src/notice.rs:1400`, `:1408`). A failed sweep in `finish` is propagated by `?`
   (`removals.rs:36`) and reported as a removal failure (`coordinator.rs:800-806`), although the folder is already removed.
@@ -552,7 +554,7 @@ lanes.
   follows them.
 - Passes on `pipeline::batched` that map a non-file error to a per-file `Other` today: borders
   (`borders/src/lib.rs:53`), import (`import/src/lib.rs:58`), crop (`crop/src/lib.rs:72`, with its own pipeline pass at
-  `:59-61`), and the CLI borders analyzer (`cli/src/borders.rs:88`, `:93`). Writeback does not use `pipeline::`
+  `:59-61`). Writeback does not use `pipeline::`
   (`writeback/src/error.rs:73-77` is a job's failure).
 
 **Decisions.**
@@ -570,12 +572,12 @@ Pipeline errors:
   `Halt::Pipeline`. Both are round errors.
 - **D4. One contract for every pass on `pipeline::batched`.** No per-file error is `Other`. A file's failure is `Make`'s
   `Undecodable` or `Unreadable`, or the pipeline's `Read` or `Panic`; every other error is a pass error. Borders, import,
-  crop and the CLI borders analyzer change in their own passes to meet it, and their pass errors become round errors
+  and crop change in their own passes to meet it, and their pass errors become round errors
   (D7). Writeback is not a pipeline pass and is outside this contract.
 - **D5. The maker source is an argument.** `run_while` in `thumbs` and `placeholders` takes
   `&(dyn Fn() -> Result<Maker, Error> + Sync)`. Production passes `|| Maker::new().map_err(Error::Render)`, so the `Render`
   mapping sits at the call site, and a test can pass a failing source. Callers: `library/src/passes.rs:276`, `:317`;
-  `cli/src/lib.rs:541`, `:544`; `library/tests/writeback.rs:143`, `:230`; `thumbs/src/lib.rs:245`, `:613`, `:621`, `:839`.
+  `library/tests/writeback.rs:143`, `:230`; `thumbs/src/lib.rs:245`, `:613`, `:621`, `:839`.
 
 Pass results:
 
@@ -638,8 +640,7 @@ Notices:
   - The sweep in `finish` (`removals.rs:36`) no longer fails the removal. `finish` returns the sweep's outcome, and its
     caller posts it. The folder is already hidden and deleted, and `finish`'s own doc (`removals.rs:14-17`) says a
     thumbnail failure is not a reason to fail the removal.
-  - The app's `discard_removal` (`app/src/library.rs:435`) posts through the inbox. The CLI (`cli/src/lib.rs:451`) prints
-    the outcome, as its report resolves nothing (`cli/src/report.rs:71`).
+  - The app's `discard_removal` (`app/src/library.rs:435`) posts through the inbox.
 - **D13. A failed cache read is its own keyed state.** A new `Notice::CacheNotRead { error }` (code `cache-not-read`) is
   posted when `Thumbs` cannot read the cache (`pending` or `totals`). It is a `State` with key `cache-not-read` and
   resolver `NextSuccess(Op::CacheRead)`, a new `Op` variant with key `cache-read`, cleared by the next successful cache
@@ -737,7 +738,7 @@ The migration question in the earlier version does not arise.
 
 1. Removal: the removals job parks the folder's lanes around the batched hide (D1, D2); the startup barrier (D5); the grid
    publish points (D4); `Begun::Started` carries the volumes (`removal.rs`, `coordinator.rs`, `app/library.rs`,
-   `desktop/library.rs`, `roots.rs`, `cli/src/lib.rs`). Test (section 1, Checks).
+   `desktop/library.rs`, `roots.rs`). Test (section 1, Checks).
 2. Scans: roots per popped path (`passes.rs`); `route_scans` takes the requests before it reads the roots
    (`coordinator.rs`). Test (section 2, Checks).
 3. Rounds: isolation (`jobs/schedule.rs`); the lane deadline and backoff (`lane.rs`); the clear rule (`lane.rs`). Change
@@ -753,8 +754,8 @@ The migration question in the earlier version does not arise.
    golden table (`model/src/notice.rs`, `library/src/tally.rs`, `library/src/lane.rs`, `library/src/passes.rs`).
 9. Thumbnails and pass errors (section 10): typed errors through `pipeline::batched`, `init` and per-item results (D1–D3);
    items carried, not indexed (D2, `thumbs/src/lib.rs`, `thumbs/src/placeholders.rs`); `run_while` returns `Stopped` (D6);
-   the contract of D4 in borders, import, crop and the CLI borders analyzer, each checked when its pass changes
-   (`borders/src/lib.rs:53`, `import/src/lib.rs:58`, `crop/src/lib.rs:72`, `cli/src/borders.rs:88`); the maker source (D5);
+   the contract of D4 in borders, import and crop, each checked when its pass changes
+   (`borders/src/lib.rs:53`, `import/src/lib.rs:58`, `crop/src/lib.rs:72`); the maker source (D5);
    the candidate query in `pg_catalog` and the entries read in `thumbcache`, joined as a streamed merge with no `ATTACH`
    (D10, D11); the keyed sweep and cache-read states and their golden tables (D12, D13); the pair writes forget their
    thumbnails (D14). Needs item 3. Test (section 10, Checks).

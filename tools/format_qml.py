@@ -6,22 +6,13 @@ The kit is PG_QT_DIR (from the environment or .env), and qmlformat is read from 
 tools/lint_qml.py reads its tools: another Qt on PATH cannot format against a different version.
 """
 
-import os
 import subprocess
 import sys
 from pathlib import Path
 
-from pgtools import QT_DIR_HOW, not_set
+from pgtools import load_env_file, qt_kit
 
 REPO = Path(__file__).resolve().parent.parent
-
-
-def qmlformat_path(qt: Path) -> str:
-    exe = "qmlformat" + (".exe" if os.name == "nt" else "")
-    tool = qt / "bin" / exe
-    if not tool.is_file():
-        sys.exit(f"{exe} is not in {qt / 'bin'}: PG_QT_DIR must be the Qt kit folder (the one with bin and lib)")
-    return str(tool)
 
 
 def tracked_qml() -> list[str]:
@@ -32,16 +23,13 @@ def tracked_qml() -> list[str]:
 
 
 def main() -> int:
-    # `just` loads .env into the environment (dotenv-load), so PG_QT_DIR is set here.
-    qt_dir = os.environ.get("PG_QT_DIR")
-    if not qt_dir:
-        not_set("PG_QT_DIR", QT_DIR_HOW)
+    load_env_file()
+    tool = str(qt_kit().tool("qmlformat"))
     files = tracked_qml()
     if not files:
         print("format_qml: no tracked QML files")
         return 0
     # One qmlformat call per batch keeps the command line short; --inplace writes each file back.
-    tool = qmlformat_path(Path(qt_dir))
     for start in range(0, len(files), 50):
         batch = files[start : start + 50]
         subprocess.run([tool, "--inplace", *batch], cwd=REPO, check=True)

@@ -31,7 +31,7 @@ QtObject {
     function viewerHintLabel(kind, hasBorders, index) {
         return "";
     }
-    function panelAction(key) {
+    function panelAction(key, modifiers) {
         return -1;
     }
     // The window's shortcuts' sequences, as pg_client's Global has them (GlobalShortcuts.GlobalAction's order).

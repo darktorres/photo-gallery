@@ -46,7 +46,9 @@ Decision (decide()):
               don't agree once aligned.
 
 --shortcut (pipeline mode, off for evaluation) accepts pairs with PDQ distance <= 22 or SSCD cosine >= 0.95
-without image work (group.py's shortcut(); about a third of k-NN pairs, all of which the verifier matched).
+without image work (group.py's shortcut()). Its agreement with the verifier was measured for one configuration: the
+verifier after the 2026-10-29 fixes, with the motion rule off (the default), before the resampling fix 262004b. State
+the verifier version and the rule settings with any figure; docs/eval/VERIFIER.md gives them per run.
 
 --rescore re-applies the decision thresholds to an existing CSV without touching images.
 
@@ -66,15 +68,17 @@ import time
 import zlib
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache, partial
 
 import cv2
 import numpy as np
 import torch
 
+from checkpoint import Checkpoint, run_identity
 from common import DATA_ROOT, DEFAULT_MODEL, WORK_DIR, WORK_SIDE, ground_truth, image_list, load_rgb
-from evaluate import pair_sims
+from device import cuda_device
+from evaluate import labeled_members, pair_sims
 from group import SHORTCUT_PDQ, SHORTCUT_SIM, pdq_distances, shortcut
 from verify_common import (
     EXPECTED,
@@ -86,7 +90,7 @@ from verify_common import (
     work_image,
     write_outputs,
 )
-from verify_types import ROTATIONS, Checkpoint
+from verify_types import ROTATIONS, plain_row
 
 # isort: split
 import kornia as K  # after common: weights download under CACHE_DIR
@@ -106,7 +110,8 @@ REVERSE_COLOR_GAIN = 2.0
 MOVE_PX = 2.0  # optical flow (canvas px) above which a changed pixel may count as moved
 FB_PX = 1.0  # max forward-backward flow inconsistency (canvas px) for a real displacement
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# CUDA or a stop: TensorRT's DISK path cannot run on the CPU, so there is no fallback (eval/README.md, Errors).
+DEVICE = cuda_device()
 
 # --pairs -> (output prefix, labels in it)
 PAIR_SETS = {
@@ -646,8 +651,8 @@ def main() -> None:
 
     pairs = []
     if args.pairs == "labeled":
-        positives = [(a, b) for a, b in gt.positives if ok[a] and ok[b]]
-        pool = np.array([i for i in gt.negative_pool if ok[i]])
+        positives = [(int(a), int(b)) for a, b in gt.positives[ok[gt.positives].all(axis=1)]]
+        pool = gt.negative_pool[ok[gt.negative_pool]]
         rows, cols, _ = pair_sims(torch.from_numpy(emb[pool]).to(DEVICE), floor=args.floor)
         similar = [(int(pool[r]), int(pool[c])) for r, c in zip(rows, cols, strict=True)]
         if args.limit:
@@ -666,9 +671,9 @@ def main() -> None:
         sims, idx = knn(torch.from_numpy(emb).to(DEVICE), args.k)
         keys, key_sims = unique_pairs(sims, idx, n)
         keys = keys[(key_sims >= args.floor) & ok[keys // n] & ok[keys % n]]
-        positive = {min(a, b) * n + max(a, b) for a, b in gt.positives}
-        group_of = {i: g for g, members in enumerate(gt.groups) for i in members}
-        negative_pool = set(gt.negative_pool)
+        positive = {min(a, b) * n + max(a, b) for a, b in gt.positives.tolist()}
+        group_of = {i: g for g, members in enumerate(gt.groups) for i in members.tolist()}
+        negative_pool = set(gt.negative_pool.tolist())
 
         def label_of(key: int, a: int, b: int) -> str:
             if key in positive:
@@ -684,8 +689,7 @@ def main() -> None:
         if args.limit:
             pairs = pairs[: args.limit]
     else:
-        members = np.array([i for g in gt.groups for i in g if ok[i]])
-        group = np.array([gi for gi, g in enumerate(gt.groups) for i in g if ok[i]])
+        members, group = labeled_members(gt, ok)
         rows, cols, sims = pair_sims(
             torch.from_numpy(emb[members]).to(DEVICE), groups=torch.from_numpy(group).to(DEVICE), floor=args.floor
         )
@@ -705,7 +709,20 @@ def main() -> None:
     diag_dir.mkdir(exist_ok=True)
 
     results: list = [None] * len(pairs)
-    checkpoint = Checkpoint(prefix, args.model)
+    # The identity: the ordered pairs (labels and paths) and every option that changes a result. Workers and loaders
+    # change only the speed, so they are left out. A resume under other options stops, naming the checkpoint to delete.
+    identity = run_identity(
+        [(label, files[a], files[b]) for label, a, b in pairs],
+        pairs_set=args.pairs,
+        model=args.model,
+        floor=args.floor,
+        features=args.features,
+        disk_runtime=args.disk_runtime,
+        rotations=args.rotations,
+        shortcut=bool(args.shortcut),
+        params=asdict(params),
+    )
+    checkpoint = Checkpoint(WORK_DIR / f"{prefix}_{args.model}.partial.jsonl", identity)
     start, verified = time.time(), 0
 
     def done(row: dict, out: dict, diag) -> None:
@@ -715,7 +732,7 @@ def main() -> None:
         if diag is not None:
             cv2.imwrite(str(diag_dir / f"{row['id']}.jpg"), diag, [cv2.IMWRITE_JPEG_QUALITY, 85])
         results[row["id"]] = row
-        checkpoint.add(row)
+        checkpoint.add(plain_row(row))
         verified += 1
         if verified % 100 == 0:
             print(f"  {verified}/{len(pairs)}  {verified / (time.time() - start):.1f} pairs/s", flush=True)

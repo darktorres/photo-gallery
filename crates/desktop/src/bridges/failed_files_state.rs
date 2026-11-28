@@ -19,6 +19,6 @@ pub struct FailedFilesRust {
     pub(crate) kind: Option<LedgerKind>,
     /// The rows shown, newest first (a pass's files) or by library folder (the scans' folders).
     pub(crate) rows: Vec<Shown>,
-    /// The number of the last `show`: a delivery for an earlier one is dropped.
-    pub(crate) asked: u64,
+    /// The reads of `show`: the last one asked for is the one that applies, and a delivery for an earlier one is dropped.
+    pub(crate) revisions: pg_client::revision::Revisions,
 }

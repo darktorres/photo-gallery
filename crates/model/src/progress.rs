@@ -29,7 +29,7 @@ pub struct LaneProgress {
 
 /// The phase a pass is in, and what it works on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Phase {
+pub enum PassPhase {
     /// Nothing is running.
     Idle,
     /// The crop of the borders.
@@ -72,7 +72,7 @@ pub struct Mark {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
     /// What is running.
-    pub phase: Phase,
+    pub phase: PassPhase,
     /// How many items the phase has done.
     pub done: u64,
     /// 0 when unknown (scanning).
@@ -91,7 +91,7 @@ impl Progress {
     /// No pass running.
     pub fn idle() -> Progress {
         Progress {
-            phase: Phase::Idle,
+            phase: PassPhase::Idle,
             done: 0,
             total: 0,
             failed: 0,
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn the_rate_and_the_time_left_come_from_the_counts_and_the_elapsed_time() {
         let p = Progress {
-            phase: Phase::Import,
+            phase: PassPhase::Import,
             done: 100,
             total: 400,
             failed: 0,
@@ -158,7 +158,7 @@ mod tests {
     fn the_rate_is_over_the_window_from_its_start_not_the_whole_phase() {
         // 100 files in 4 s, but only 10 of them in the last 2 s: the recent rate is 5/s, so 300 files left take 60 s.
         let p = Progress {
-            phase: Phase::Import,
+            phase: PassPhase::Import,
             done: 100,
             total: 400,
             failed: 0,

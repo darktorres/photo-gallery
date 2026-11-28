@@ -13,6 +13,7 @@ QtObject {
         ViewsMenu,
         FolderPicker,
         Yandex,
-        YandexPreview
+        YandexPreview,
+        Confirm
     }
 }

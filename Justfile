@@ -98,13 +98,14 @@ fmt:
     {{ py }} tools/format_qml.py
 
 # The lint tools' versions. ruff is pinned in the lint group of pyproject.toml (uv.lock), markdownlint in tools/lint (its lockfile);
-# cargo-deny, cargo-machete and cargo-modules are pinned here, and CI's install step names the same three.
+# cargo-deny, cargo-machete and cargo-modules are pinned here; the pins step hands them to CI's install step (TAIKI_TOOLS).
 cargo_deny_version := "0.22.1"
 cargo_machete_version := "0.10.1"
 
 # The pins of the Linux container (docker/Dockerfile) and of CI, each written once, here. Python reads these lines from the
 # text (tools/pgtools.py just_value: one literal `NAME := "value"` line each), because CI reads them before `just` is
-# installed. CI's Linux job runs the same image, and its `just` is the one in the install step (just_version).
+# installed. CI's Linux job runs natively on its runner, not in the container: its `just` is the one its install step takes
+# (just_version), the same release the container installs.
 # qt_version is the Qt kit for the Linux container and for CI's Windows job (PG_QT_DIR is derived from it).
 just_version := "1.59.0"
 # uv, which runs every recipe's Python (pyproject.toml, uv.lock) and installs the lint group. CI and the image install this release.
@@ -133,6 +134,10 @@ exiftool_source_sha256 := "dcb9f6be1f6705ee826a92d1522e3fec1d0b3749cdc061b03c468
 exiftool_windows_url := "https://sourceforge.net/projects/exiftool/files/exiftool-13.64_64.zip/download"
 exiftool_windows_sha256 := "72c29c44d1e860eebcaefa71692d979af9858fe9a6d7d791a5e7f1dac77804af"
 qt_version := "6.12.1"
+# clang-cl 22 for parajpeg's C++ in CI's Windows job: the runner's Visual Studio STL refuses Clang older than 22, so LLVM 22 is
+# installed beside the runner's LLVM 20. The release's installer, checked against its SHA-256 (the release's own checksum).
+llvm_version := "22.1.8"
+llvm_sha256 := "16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c"
 # The aqtinstall commit that installs Qt for Linux, as CI's jurplel/install-qt-action pins it for the Windows job.
 aqtinstall_commit := "076e1659807d0b362a3ed684d54c2e9c775eb9c7"
 

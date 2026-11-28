@@ -4,7 +4,8 @@ build-static-ffmpeg.ps1.
 
 Reproducible: the inputs are pinned below (the FFmpeg commit, the MSVC toolset and Windows SDK, the MSYS2 packages), and each
 one is checked before it is used. The source is fetched by commit hash. Every step's log and the outputs' hashes go to
-<work>\\manifest.json.
+<work>\\manifest.json. The MSYS2 packages are installed one by one from their pinned files, never by syncing or upgrading
+MSYS2 (see MSYS_PACKAGES).
 
     python tools/build_static_ffmpeg.py                           # into <PG_HOME>\\static\\ffmpeg
     python tools/build_static_ffmpeg.py --work D:\\scratch\\run2    # a clean run, into another folder
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 from pgtools import (
@@ -28,11 +30,15 @@ from pgtools import (
     DEFAULT_MSYS,
     MSVC_TOOLSET,
     WINDOWS,
+    atomic_path,
     checked,
-    import_msvc_environment,
+    fail,
+    ffmpeg_link,
     load_env_file,
-    not_set,
     sha256,
+    static_build_environment,
+    static_dir,
+    windows_folder,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -42,9 +48,19 @@ FFMPEG_URL = "https://github.com/FFmpeg/FFmpeg.git"
 FFMPEG_COMMIT = "7adfbe40dcde598f93a6963d2f7b22cd75202ccc"  # n9.0.2-39-g7adfbe40dc, the commit the pinned build came from
 FFMPEG_RELEASE = "9.0.2"  # the RELEASE file at that commit
 WINDOWS_SDK = "10.0.26100.0"
-MSYS_PACKAGES = {"make": "4.4.1-3", "diffutils": "3.12-1"}  # installed if missing; a different version is recorded
-# The Windows libraries the static link needs. FFmpeg's .pc files don't list them (Libs.private is empty).
-SYSTEM_LIBS = ["user32.lib", "bcrypt.lib"]
+# The MSYS2 packages the configure and make use, each as its version and the SHA-256 of its package file in MSYS2's
+# repository. A missing one is downloaded from that exact file, checked against the hash, and installed with `pacman -U`
+# (never `-S`, which takes whatever the repository holds now). A different installed version is recorded and warned about.
+# The hashes are of the files the pinned versions were installed from (MSYS2's package cache).
+MSYS2_REPO = "https://repo.msys2.org/msys/x86_64"
+MSYS_PACKAGES = {
+    "make": ("4.4.1-3", "AF0BDBA17F06FE037F0194069ADAA31A8FE45F1A11381501896AEA1FAE37BD5D"),
+    "diffutils": ("3.12-1", "7902C8CE3D4DD69A0F5E98DC9D5C83C17B23314BA486169DB57EF6E2835CE3B6"),
+}
+# The FFmpeg libraries and the Windows libraries the static link needs (FFmpeg's .pc files don't list the latter: Libs.private is
+# empty). Both come from the link list the Rust build scripts read too (crates/video/ffmpeg-link.txt).
+FFMPEG_LIBS, SYSTEM_NAMES = ffmpeg_link()
+SYSTEM_LIBS = [f"{name}.lib" for name in SYSTEM_NAMES]
 
 # The configure line. --prefix is added below. Each flag is the pilot's.
 CONFIGURE_FLAGS = [
@@ -69,7 +85,7 @@ CONFIGURE_FLAGS = [
 # The link check's policy for the DLLs a static-check.exe imports. A DLL is accepted by name, not by prefix, and a name
 # that is not listed fails the build (Decisions: a new DLL is added here on purpose, with its reason).
 # The DLLs every supported Windows provides, by exact file name (matched case-blind: dumpbin prints mixed case).
-SYSTEM_DLLS = frozenset({"kernel32.dll", "user32.dll", "bcrypt.dll"})
+SYSTEM_DLLS = frozenset({"kernel32.dll", *(f"{name}.dll" for name in SYSTEM_NAMES)})
 # The API-set DLLs: the loader resolves each name to the real DLL on every supported Windows, so the name is the contract.
 API_SET_PREFIXES = ("api-ms-win-", "ext-ms-win-")
 # The VC runtime. It ships with the Visual C++ redistributable, a deployment requirement, not a part of Windows.
@@ -98,22 +114,16 @@ def posix(path: Path) -> str:
 
 
 def default_work() -> Path:
-    home = os.environ.get("PG_HOME")
-    if not home:
-        not_set("PG_HOME", "pass --work, or set it in .env to the data folder (static/ goes under it)")
-    return Path(home) / "static" / "ffmpeg"
+    return static_dir("ffmpeg", "--work")
 
 
 def setup_environment(build_tools: Path, msys: Path) -> str:
-    """The MSVC environment, with MSYS2's usr\\bin after it: MSYS2's link (coreutils) would otherwise shadow MSVC's link.exe.
-    Returns cl.exe's path."""
-    cl = import_msvc_environment(build_tools, MSVC_TOOLSET)
-    os.environ["PATH"] = os.pathsep.join([str(Path(cl).parent), str(msys / "usr" / "bin"), os.environ.get("PATH", "")])
-    os.environ["MSYS2_PATH_TYPE"] = "inherit"
-    program_files = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")  # Windows' environment is case-blind
-    dxva = Path(program_files) / "Windows Kits" / "10" / "Include" / WINDOWS_SDK / "um" / "dxva.h"
+    """The static build's environment (pgtools.static_build_environment), then the Windows SDK's dxva.h that FFmpeg's
+    d3d11va and dxva2 need. Returns cl.exe's path."""
+    cl = static_build_environment(build_tools, msys)
+    dxva = windows_folder("PROGRAMFILES(X86)") / "Windows Kits" / "10" / "Include" / WINDOWS_SDK / "um" / "dxva.h"
     if not dxva.is_file():
-        sys.exit(f"Windows SDK {WINDOWS_SDK} not installed (dxva.h missing)")
+        fail(f"Windows SDK {WINDOWS_SDK} not installed (dxva.h missing)")
     return cl
 
 
@@ -127,20 +137,60 @@ def pacman_versions(pacman: Path) -> dict[str, str]:
     return installed
 
 
-def check_msys_packages(msys: Path, logs: Path) -> dict[str, str]:
-    """Installs the pinned MSYS2 packages that are missing, and warns about any whose version differs from the pin."""
+def fetch_package(name: str, version: str, digest: str, folder: Path) -> Path:
+    """The package file `name` at `version`, from MSYS2's repository, in `folder`. A file already there is used only when its
+    SHA-256 is the pin; a download is written beside its place and kept only when its hash is the pin. Ends the program when
+    it cannot be fetched or does not match."""
+    package = folder / f"{name}-{version}-x86_64.pkg.tar.zst"
+    if package.is_file() and sha256(package) == digest:
+        return package
+    folder.mkdir(parents=True, exist_ok=True)
+    url = f"{MSYS2_REPO}/{package.name}"
+    try:
+        with (
+            atomic_path(package) as temporary,
+            urllib.request.urlopen(url, timeout=60) as response,  # noqa: S310 (MSYS2's repository, an https URL)
+            temporary.open("wb") as file,
+        ):
+            shutil.copyfileobj(response, file, 1 << 20)
+            file.close()
+            actual = sha256(temporary)
+            if actual != digest:
+                fail(f"{package.name} does not match its pinned SHA-256 (got {actual}, pinned {digest}): not installed")
+    except OSError as error:
+        fail(f"could not download {url}: {error}")
+    return package
+
+
+def check_msys_packages(msys: Path, downloads: Path, logs: Path) -> dict[str, str]:
+    """Installs the pinned MSYS2 packages that are missing (each from its pinned file, with `pacman -U`), and warns about any
+    whose version differs from the pin. Nothing syncs or upgrades the machine's MSYS2: when an install fails, the user runs
+    `pacman -Syu` in MSYS2 themselves."""
     pacman = msys / "usr" / "bin" / "pacman.exe"
     if not pacman.is_file():
-        sys.exit(f"MSYS2 not found at {msys}")
+        fail(f"MSYS2 not found at {msys}")
     installed = pacman_versions(pacman)
-    missing = [name for name in MSYS_PACKAGES if name not in installed]
-    if missing:
-        checked("pacman -Sy", [str(pacman), "-Sy", "--noconfirm"], logs / "pacman-sync.log")
-        checked("pacman -S", [str(pacman), "-S", "--needed", "--noconfirm", *missing], logs / "pacman-install.log")
-        installed = pacman_versions(pacman)
-    different = [name for name in MSYS_PACKAGES if installed.get(name) != MSYS_PACKAGES[name]]
+    for name, (version, digest) in MSYS_PACKAGES.items():
+        if name in installed:
+            continue
+        package = fetch_package(name, version, digest, downloads)
+        log = logs / "pacman-install.log"
+        with log.open("w", encoding="utf-8") as file:
+            result = subprocess.run(
+                [str(pacman), "-U", "--needed", "--noconfirm", str(package)],
+                stdout=file,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        if result.returncode != 0:
+            fail(
+                f"pacman could not install {package.name} (exit {result.returncode}; see {log}). Run `pacman -Syu` in MSYS2 "
+                "yourself, then try again: this script does not upgrade MSYS2"
+            )
+    installed = pacman_versions(pacman)
+    different = [name for name, (version, _) in MSYS_PACKAGES.items() if installed.get(name) != version]
     if different:
-        described = ", ".join(f"{name} {installed.get(name, 'missing')} (pinned {MSYS_PACKAGES[name]})" for name in different)
+        described = ", ".join(f"{name} {installed.get(name, 'missing')} (pinned {MSYS_PACKAGES[name][0]})" for name in different)
         print(f"warning: MSYS2 packages differ from the pins: {described}", file=sys.stderr)
     return installed
 
@@ -164,18 +214,18 @@ def fetch_source(src: Path, logs: Path) -> str:
         if result.returncode == 0:
             break
         if attempt == 3:
-            sys.exit(f"git fetch failed after 3 attempts (exit {result.returncode}): see {logs / 'git-fetch.log'}")
+            fail(f"git fetch failed after 3 attempts (exit {result.returncode}): see {logs / 'git-fetch.log'}")
         time.sleep(10 * attempt)
     checked("git checkout", ["git", "-C", str(src), "checkout", "-q", "FETCH_HEAD"])
     head = git(src, "rev-parse", "HEAD").stdout.strip()
     if head != FFMPEG_COMMIT:
-        sys.exit(f"source HEAD is {head}, not the pin {FFMPEG_COMMIT}")
+        fail(f"source HEAD is {head}, not the pin {FFMPEG_COMMIT}")
     # The build is in-tree: start from the pinned commit with nothing left from an earlier build.
     checked("git clean", ["git", "-C", str(src), "clean", "-fdxq"])
     checked("git reset", ["git", "-C", str(src), "reset", "-q", "--hard", FFMPEG_COMMIT])
     release = (src / "RELEASE").read_text(encoding="utf-8").strip()
     if release != FFMPEG_RELEASE:
-        sys.exit(f"RELEASE is {release}, not {FFMPEG_RELEASE}")
+        fail(f"RELEASE is {release}, not {FFMPEG_RELEASE}")
     return head
 
 
@@ -196,7 +246,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     args = parser.parse_args()
     if not WINDOWS:
-        sys.exit("build_static_ffmpeg.py: Windows only (MSVC and MSYS2)")
+        fail("Windows only (MSVC and MSYS2)")
     load_env_file()
 
     started = datetime.datetime.now(datetime.UTC)
@@ -208,7 +258,7 @@ def main() -> None:
 
     cl = setup_environment(args.build_tools, args.msys)
     print(f"cl: {cl}")
-    msys_versions = check_msys_packages(args.msys, logs)
+    msys_versions = check_msys_packages(args.msys, work / "downloads", logs)
 
     # 1. Source, by commit.
     head = fetch_source(src, logs)
@@ -232,7 +282,7 @@ def main() -> None:
 
     configure_log = (logs / "configure.log").read_text(encoding="utf-8", errors="replace")
     if "cmp: command not found" in configure_log:
-        sys.exit("configure ran without cmp (diffutils missing): the result cannot be trusted")
+        fail("configure ran without cmp (diffutils missing): the result cannot be trusted")
     disabled = re.findall(r"WARNING: Disabled [^\r\n]+", configure_log)
     license_line = re.search(r"License: [^\r\n]+", configure_log)
 
@@ -253,7 +303,7 @@ def main() -> None:
     # The install went to <staged>\ffbuild\prefix (the fixed prefix under DESTDIR). Move it to the work folder's prefix.
     staged_prefix = staged / "ffbuild" / "prefix"
     if not (staged_prefix / "lib").is_dir():
-        sys.exit(f"install produced nothing under {staged_prefix}")
+        fail(f"install produced nothing under {staged_prefix}")
     # A prefix that survives the removal (its errors are not ignored, so a locked file stops here) would take the moved
     # one inside it.
     if prefix.exists():
@@ -268,11 +318,11 @@ def main() -> None:
         data = lib.read_bytes()
         crt.append({"name": lib.name, "msvcrt": data.count(b"MSVCRT"), "libcmt": data.count(b"LIBCMT")})
     if any(entry["libcmt"] > 0 for entry in crt):
-        sys.exit("a library references LIBCMT (static CRT): see the manifest")
+        fail("a library references LIBCMT (static CRT): see the manifest")
 
     # 5. Link check: a program that calls into each library, linked with the system libraries, then run.
     shutil.copyfile(HERE / "static-ffmpeg" / "static-check.c", test / "static-check.c")
-    libraries = ["avformat.lib", "avcodec.lib", "avutil.lib", "swresample.lib", "swscale.lib", *SYSTEM_LIBS]
+    libraries = [*(f"{name}.lib" for name in FFMPEG_LIBS), *SYSTEM_LIBS]
     link_command = [
         "cl.exe", "/nologo", "/MD", "/W3", f"/I{prefix / 'include'}", "static-check.c", "/Fe:static-check.exe",
         "/link", f"/LIBPATH:{prefix / 'lib'}", *libraries,
@@ -281,10 +331,10 @@ def main() -> None:
     run = subprocess.run([str(test / "static-check.exe")], capture_output=True, text=True, check=False, cwd=test)
     output = run.stdout.splitlines()
     if run.returncode != 0:
-        sys.exit(f"static-check.exe exited {run.returncode}")
+        fail(f"static-check.exe exited {run.returncode}")
     for expected in ["h264 decoder: yes", "d3d11va hwdevice: yes", "dxva2 hwdevice: yes", "open missing file: -2"]:
         if not any(expected in line for line in output):
-            sys.exit(f"static-check output lacks: {expected}")
+            fail(f"static-check output lacks: {expected}")
     dumped = subprocess.run(
         ["dumpbin.exe", "/nologo", "/dependents", "static-check.exe"], capture_output=True, text=True, check=False, cwd=test
     )
@@ -325,7 +375,7 @@ def main() -> None:
     (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     # Written first, so a failed run is still recorded; the failure is raised before the done line.
     if problems:
-        sys.exit(f"link check failed: {'; '.join(problems)} (the run is recorded in {work / 'manifest.json'})")
+        fail(f"link check failed: {'; '.join(problems)} (the run is recorded in {work / 'manifest.json'})")
     print(f"done: {work / 'manifest.json'}")
 
 

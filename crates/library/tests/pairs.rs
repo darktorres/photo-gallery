@@ -300,9 +300,9 @@ fn a_stop_before_the_pass_writes_nothing_and_the_pairs_stay_owed() -> Result<()>
     assert!(!stopped.complete, "a stop is not a complete pass");
     assert!(state::pairs(&c).unwrap().is_empty());
     assert_eq!(c.owed_pairs().unwrap(), owed);
-    // The next pass makes them all.
-    ctl.clear_stop();
-    let resumed = pg_import::pairs::pair(&mut c, &opts(), &ctl).unwrap();
+    // The next pass, on a control of its own (a stop is not cleared: the next run has its own), makes them all.
+    let next = Control::new();
+    let resumed = pg_import::pairs::pair(&mut c, &opts(), &next).unwrap();
     assert!(resumed.complete);
     let (lo, hi) = the_twins(&c)?;
     assert!(state::pairs(&c).unwrap().contains(&(lo, hi, 0)));

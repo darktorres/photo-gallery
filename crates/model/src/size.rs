@@ -90,6 +90,14 @@ impl ThumbHeight {
         THUMB_HEIGHT.contains(&px).then_some(ThumbHeight(px))
     }
 
+    /// The thumbnail height of `PX` pixels, checked when the program is built: a height outside the range does not compile,
+    /// so a height written in the source (a test's, a constant's) needs no `unwrap` of [`ThumbHeight::new`]. The range is
+    /// [`THUMB_HEIGHT`] (its bounds are written here as the const check needs them; the test below holds them equal).
+    pub const fn of<const PX: u32>() -> ThumbHeight {
+        const { assert!(PX >= 16 && PX <= 2048, "a thumbnail height is outside THUMB_HEIGHT") };
+        ThumbHeight(PX)
+    }
+
     /// The thumbnail height for a row height at a scale: the product rounded to a pixel, saturated into [`THUMB_HEIGHT`].
     pub fn for_row(row: RowHeight, scale: Scale) -> ThumbHeight {
         let px = f64::from(row.0) * scale.0;

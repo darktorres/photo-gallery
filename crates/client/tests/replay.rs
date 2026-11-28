@@ -48,7 +48,7 @@ fn a_changed_command_is_reported_at_its_record() -> Result<(), String> {
 
 #[test]
 fn a_recording_of_another_format_is_refused_by_its_version() {
-    use pg_client::controller::replay::REPLAY_FORMAT_VERSION;
+    use pg_model::versions::REPLAY_FORMAT_VERSION;
     // The start as the recorder writes it, under the Init's `start` key.
     const START: &str = r#"{"listing":{"folder":["GitHub","photo-gallery","target","shots","library","folder-00"],"recursive":true,"sort":{"key":"name","descending":true},"query":{}},"row":220,"saved_row":220,"filters_open":false,"show_borders":false,"dev_mode":false,"last_file":null,"apply_view":false}"#;
     // A start written before the format was recorded: its Init has no `format`, so it is refused.

@@ -2,7 +2,7 @@
 the .rs files under each crate's src and tests folders. A window in an inline test module is marked (test). Prints the
 groups of windows that occur in more than one place.
 
-A report for a review (`just modgraph-report`), not a gate (see `testcut.py`).
+A report for a review (`just modgraph-report`), not a gate (see `rustsrc.py`).
 """
 
 import hashlib
@@ -11,7 +11,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from testcut import production_part
+# tools/, for rustsrc: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from rustsrc import mask, split_tests
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,8 +27,7 @@ TRIVIAL = re.compile(r"^[{}()\[\];,]*$|^(use |mod |#\[|pub mod |\}\)?;?$|Ok\(\(\
 
 
 def norm(line: str) -> str:
-    line = line.split("//", maxsplit=1)[0].strip()
-    return re.sub(r"\s+", " ", line)
+    return re.sub(r"\s+", " ", line.strip())
 
 
 def main() -> None:
@@ -33,8 +35,10 @@ def main() -> None:
     windows = defaultdict(list)
     for path in sorted(ROOT.glob("crates/*/src/**/*.rs")) + sorted(ROOT.glob("crates/*/tests/**/*.rs")):
         text = path.read_text(encoding="utf-8", errors="replace")
-        raw = text.splitlines()
-        test_start = len(production_part(text).splitlines())  # the first line of the inline test module, 0-based
+        # The lines without their comments (literals kept: a duplicated string is a duplicate), and whether each line
+        # is in a test item (its line of the test part is not blank).
+        raw = mask(text, keep_literals=True).splitlines()
+        in_test = [bool(line.strip()) for line in split_tests(text, keep_literals=True).tests.splitlines()]
         code = [(i + 1, norm(text_line)) for i, text_line in enumerate(raw)]
         code = [(n, text_line) for n, text_line in code if text_line and not TRIVIAL.match(text_line)]
         rel = path.relative_to(ROOT).as_posix()
@@ -43,7 +47,8 @@ def main() -> None:
             if len(block) < CHARS_PER_LINE * w * MIN_FILL:
                 continue
             h = hashlib.blake2b(block.encode(), digest_size=16).hexdigest()
-            windows[h].append((rel, code[k][0], code[k][0] - 1 >= test_start, block))
+            first = code[k][0]
+            windows[h].append((rel, first, in_test[first - 1], block))
 
     # Merge overlapping windows per pair of places into ranges.
     pairs = defaultdict(list)

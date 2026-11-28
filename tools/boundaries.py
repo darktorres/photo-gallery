@@ -5,12 +5,14 @@
    changes in the same commit, and the file's order is a layering, so the normal graph has no cycle.
 2. Dev edges: the graph of every internal edge (normal, dev and build) has no cycle. A crate's tests may not depend on
    a crate that depends on it (the test helpers sit on the crates they test, below the crates whose tests use them).
-3. Re-exports: a `pub use` in production code names a child module of the module it is in (a crate's public API laid
-   over its private layout). One that names another crate is not allowed anywhere (a crate reaches another's items
-   through its own path, and the consumer names them from there), and one through `crate::` or `super::` (an item kept
-   at an old path) is not allowed. One public path per item: a
-   crate root's `pub use` names a private module, never a `pub mod` (that module is public under its own path, so the
-   root would give the same items a second one).
+3. Re-exports: a re-export in production code (a `pub use`, or a `pub(crate) use`, `pub(super) use` or any other
+   visibility) names a child module of the module it is in, so a crate's public API is laid over its private layout.
+   The one other form allowed is a single name (`pub(crate) use name;`) that is a `macro_rules!` of the same file. One
+   that names another crate is not allowed anywhere (a crate reaches another's items through its own path, and the
+   consumer names them from there), and one through `crate::` or `super::` (an item kept at an old path) is not
+   allowed. One public path per item: a crate root's `pub use` names a private module, never a `pub mod` (that module
+   is public under its own path, so the root would give the same items a second one). That last check reads only
+   `pub` re-exports.
 4. Platform code: no `cfg` on `windows`, `unix`, `target_os` or `target_family`, no `std::os::windows` or
    `std::os::unix`, and no OS crate or module (`windows_sys`, `libloading::os`), in production code outside `pg-platform`,
    except the glue in `PLATFORM_GLUE`, which must name the platform's own signatures or types. And no foreign-function
@@ -38,8 +40,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from modgraph.testcut import TEST_CFG
 from pgtools import function_body
+from rustsrc import split_tests
 
 REPO = Path(__file__).resolve().parents[1]
 LAYERS = REPO / "tools" / "crate-layers.txt"
@@ -69,11 +71,22 @@ FOREIGN_BLOCK = re.compile(r'\bextern\s+"(?:system|C)"\s*\{')
 # The crates that may declare foreign-function blocks: pg-platform, and the crates that bind a native library
 # themselves (trace, video) or hold the Qt front end's C shims (desktop).
 FOREIGN_CRATES = {"platform", "trace", "video", "desktop"}
-PUB_USE = re.compile(r"^\s*pub\s+use\s+([^;]+);", re.MULTILINE)
+# A re-export: a `use` with a visibility (`pub`, `pub(crate)`, `pub(super)`, ...), its visibility and its body.
+PUB_USE = re.compile(r"^\s*(pub(?:\([^)]*\))?)\s+use\s+([^;]+);", re.MULTILINE)
+# A `macro_rules!` definition, whose single-name `use` (in the same file) is a re-export the rule allows.
+MACRO_DEF = re.compile(r"\bmacro_rules!\s*(\w+)")
 # A child module declaration, with its visibility (`pub`, `pub(crate)`, or none) and its name.
 CHILD_MOD = re.compile(r"^\s*(pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*[;{]", re.MULTILINE)
-# An item compiled only in tests: `#[cfg(test)]`, or `#[cfg(all(test, ...))]`.
-CFG_TEST = re.compile(r"^[ \t]*" + TEST_CFG + r"[ \t]*\n", re.MULTILINE)
+# A Windows-only inline module: `#[cfg(windows)]` on a `mod name {`. `cfg(any(windows, test))` is not matched: such a
+# module holds pure decisions that are tested on every platform.
+WINDOWS_MOD = re.compile(r"#\[cfg\(windows\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{")
+# The verbatim prefix `\\?\`, in source as a raw string (`r"\\?\"`) or an escaped one (`"\\\\?\\"`); both contain this.
+VERBATIM_LITERAL = re.compile(r"\\\\\?\\")
+# The one file that writes the verbatim prefix: `platform::native` owns the rule that adds and strips it.
+VERBATIM_OWNER = "crates/platform/src/native.rs"
+# A raw read of a `PG_*` variable through std, by its literal name. Every app and build variable is read through
+# `pg_platform::env` (one rule for an empty value); build scripts are checked too, since they are not exempt from this.
+RAW_PG_READ = re.compile(r'\benv::(?:var|var_os)\(\s*(?:b?"PG_)')
 
 
 def short(package):
@@ -170,41 +183,6 @@ def cycles(graph):
     return out
 
 
-def item_end(text, start):
-    """The end of the item that starts at `start`: after its `;`, or after the `}` that closes its first `{`."""
-    depth = 0
-    for i in range(start, len(text)):
-        ch = text[i]
-        if ch == ";" and depth == 0:
-            return i + 1
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return len(text)
-
-
-def production(text):
-    """`text` with its `#[cfg(test)]` items blanked (their newlines kept, so line numbers hold), and the names of the
-    `mod name;` files those items declare."""
-    kept, test_mods, pos = [], set(), 0
-    for m in CFG_TEST.finditer(text):
-        if m.start() < pos:
-            continue
-        end = item_end(text, m.end())
-        item = text[m.end() : end]
-        decl = re.match(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;", item)
-        if decl:
-            test_mods.add(decl.group(1))
-        kept.append(text[pos : m.start()])
-        kept.append("\n" * text.count("\n", m.start(), end))
-        pos = end
-    kept.append(text[pos:])
-    return "".join(kept), test_mods
-
-
 def child_dir(path):
     """Where the files of `path`'s child modules are: next to a lib.rs, main.rs or mod.rs; else in a folder of its name."""
     if path.name in ("lib.rs", "main.rs", "mod.rs"):
@@ -213,16 +191,20 @@ def child_dir(path):
 
 
 def production_files():
-    """{file: production text} for every crate's src/ and build.rs, test-only module files left out."""
+    """{file: production text} for every crate's src/ and build.rs, with comments blanked and literals kept (the rules
+    read `extern "system"` and the names in a build script), and the test-only files left out: a file with
+    `#![cfg(test)]`, a `mod name;` file that a test item declares, and that file's own children."""
     out, skipped = {}, set()
     for crate_dir in sorted((REPO / "crates").iterdir()):
         files = sorted(crate_dir.glob("src/**/*.rs"))
         if (crate_dir / "build.rs").exists():
             files.append(crate_dir / "build.rs")
         for path in files:
-            text, test_mods = production(path.read_text(encoding="utf-8"))
-            out[path] = text
-            for name in test_mods:
+            split = split_tests(path.read_text(encoding="utf-8"), keep_literals=True)
+            out[path] = split.production
+            if split.test_file:
+                skipped.add(path)
+            for name in split.test_mods:
                 skipped.update({child_dir(path) / f"{name}.rs", child_dir(path) / name / "mod.rs"})
     # A test-only module's own children are test-only too.
     return {p: t for p, t in out.items() if not any(p == s or s.with_suffix("") in p.parents for s in skipped)}
@@ -246,7 +228,9 @@ def check_public_paths(files):
             continue
         public = {name for vis, name in CHILD_MOD.findall(text) if vis.strip() == "pub"}
         for m in PUB_USE.finditer(text):
-            body = re.sub(r"\s+", "", m.group(1))
+            if m.group(1) != "pub":
+                continue
+            body = re.sub(r"\s+", "", m.group(2))
             first = body.split("::", 1)[0]
             if first == "self":
                 first = body.split("::")[1] if body.count("::") else ""
@@ -260,16 +244,22 @@ def check_public_paths(files):
 
 
 def check_reexports(files):
+    """A re-export of any visibility names a child module of its file's module, or is the single name of a
+    `macro_rules!` defined in the same file. Anything else names an item from elsewhere."""
     failures = []
     for path, text in files.items():
         children = {name for _, name in CHILD_MOD.findall(text)}
+        macros = set(MACRO_DEF.findall(text))
         for m in PUB_USE.finditer(text):
-            body = re.sub(r"\s+", "", m.group(1))
+            vis = m.group(1)
+            body = re.sub(r"\s+", "", m.group(2))
             first = body.split("::", 1)[0]
             if first == "self":
                 first = body.split("::")[1] if body.count("::") else ""
             line = text.count("\n", 0, m.start()) + 1
-            where = f"{rel(path)}:{line}: pub use {body}"
+            where = f"{rel(path)}:{line}: {vis} use {body}"
+            if "::" not in body and body in macros:
+                continue
             if first in ("crate", "super"):
                 failures.append(f"{where}: an item re-exported from elsewhere in the crate (name it where it is)")
             elif first not in children:
@@ -336,6 +326,44 @@ def check_platform(files):
     return failures
 
 
+def check_windows_modules(files):
+    """A Windows-only inline module of pg-platform is named `windows`, as `dir`, `drive`, `sqlite`, `picker` and the
+    testing lock name theirs: each Windows implementation is found under the same name."""
+    failures = []
+    for path, text in files.items():
+        if crate_of(path) != "platform":
+            continue
+        for m in WINDOWS_MOD.finditer(text):
+            if m.group(1) != "windows":
+                line = text.count("\n", 0, m.start()) + 1
+                failures.append(f"{rel(path)}:{line}: `#[cfg(windows)] mod {m.group(1)}` (name the module `windows`)")
+    return failures
+
+
+def check_verbatim(files):
+    """The verbatim prefix is written in one place, `platform::native`, which owns the rule that adds and strips it. Any
+    other production code calls `native::plain_of`, `native::verbatim` or `native::verbatim_drive`."""
+    failures = []
+    for path, text in files.items():
+        if rel(path) == VERBATIM_OWNER:
+            continue
+        for m in VERBATIM_LITERAL.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            failures.append(f"{rel(path)}:{line}: the verbatim prefix literal (call pg_platform::native, which owns it)")
+    return failures
+
+
+def check_raw_pg_reads(files):
+    """A `PG_*` variable is read through `pg_platform::env`, never by its literal name through `std::env`, so an empty
+    value is unset everywhere. Build scripts are included (`check_env` exempts them from the general rule)."""
+    failures = []
+    for path, text in files.items():
+        for m in RAW_PG_READ.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            failures.append(f"{rel(path)}:{line}: a raw read of a PG_ variable (read it through pg_platform::env)")
+    return failures
+
+
 def main():
     graph = metadata()
     files = production_files()
@@ -346,6 +374,9 @@ def main():
         ("one public path per item (crate roots)", check_public_paths(files)),
         ("platform code outside pg-platform", check_platform(files)),
         ("environment reads through pg-platform", check_env(files)),
+        ("Windows modules of pg-platform named windows", check_windows_modules(files)),
+        ("verbatim prefix only in pg-platform's native module", check_verbatim(files)),
+        ("PG_ variables read through pg-platform (build scripts included)", check_raw_pg_reads(files)),
     ]
     failed = 0
     for title, failures in sections:

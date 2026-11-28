@@ -218,7 +218,7 @@ impl Images {
         // The height of a smaller one of the file as named, read into `jpeg`.
         let mut smaller = None;
         if let Some(n) = named {
-            match self.thumbs.get_nearest_into(file_id, height, source_of(n), jpeg).map_err(failed)? {
+            match self.thumbs.show_nearest_into(file_id, height, source_of(n), jpeg) {
                 Some(h) if h >= height => return Ok(kept(n.pending_turns, h)),
                 Some(h) => smaller = Some(h),
                 None => {}
@@ -230,7 +230,7 @@ impl Images {
                 // Looked for already.
                 None
             } else {
-                match self.thumbs.get_nearest_into(file_id, height, current, jpeg).map_err(failed)? {
+                match self.thumbs.show_nearest_into(file_id, height, current, jpeg) {
                     Some(h) if h >= height => return Ok(Found::Kept(h)),
                     found => {
                         // A read overwrote the named one's bytes.
@@ -280,7 +280,7 @@ impl Images {
                 let at = match smaller {
                     Some(h) => Some(h),
                     // A read of the file as it is (an earlier try of `consistent`) overwrote it: read again.
-                    None => self.thumbs.get_nearest_into(file_id, height, source_of(n), jpeg).map_err(failed)?,
+                    None => self.thumbs.show_nearest_into(file_id, height, source_of(n), jpeg),
                 };
                 match at {
                     Some(h) => Ok(kept(n.pending_turns, h)),
@@ -442,19 +442,15 @@ mod tests {
 
     /// The thumbnails' ledger, once the inbox's writer holds `want` files (it writes in the background).
     fn ledger_until(app: &App, want: usize) -> Vec<FileId> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let held: Vec<FileId> = app
-                .catalogs()
+        let held = || -> Vec<FileId> {
+            app.catalogs()
                 .with_catalog(|c| c.recorded_failures(pg_model::notice::FilePass::Thumbs))
                 .unwrap()
                 .into_iter()
-                .collect();
-            if held.len() == want || Instant::now() > deadline {
-                return held;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+                .collect()
+        };
+        pg_testkit::wait_until(Duration::from_secs(10), || "the ledger to hold the files", || held().len() == want);
+        held()
     }
 
     // A still image that doesn't decode is `Error::Undecodable` (not an unavailable original), and its thumbnail's failure
@@ -569,11 +565,11 @@ mod tests {
         let source = thumbs::Source { mtime: 0, turns: Turns::NONE };
         let fifty = ThumbHeight::new(50).expect("a height in range");
         app.images().keep(Keep { file_id: file, height: fifty, source }, b"a smaller thumbnail".to_vec());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while app.images().thumbs.get_nearest_into(file, fifty, source, &mut Vec::new()).unwrap().is_none() {
-            assert!(Instant::now() < deadline, "the cache keeps the smaller thumbnail");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        pg_testkit::wait_until(
+            Duration::from_secs(10),
+            || "the cache keeps the smaller thumbnail",
+            || app.images().thumbs.get_nearest_into(file, fifty, source, &mut Vec::new()).unwrap().is_some(),
+        );
         let feed = pg_log::subscribe();
         for _ in 0..3 {
             let mut jpeg = Vec::new();

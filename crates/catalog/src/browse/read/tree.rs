@@ -31,8 +31,7 @@ impl Catalog {
         let mut builder = TreeBuilder::with_capacity(rules, folders, bytes, components);
         while let Some(r) = rows.next()? {
             if let Some(stored) = r.get::<_, Option<Vec<u8>>>(1)? {
-                let path =
-                    rules.parse_bytes(&stored).ok_or(Error::Stored { what: "a stored folder path has a NUL" })?;
+                let path = crate::types::stored_path(rules, &stored)?;
                 builder.add(r.get(0)?, &path, r.get(2)?).map_err(Error::bare)?;
             }
         }

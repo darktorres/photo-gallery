@@ -3,16 +3,20 @@
 //! loop itself is `pg_render::player`'s; this file is the Qt side: the source and the sink. The sink's FFI and the
 //! thread-safety of its calls are `frame_sink`'s.
 use crate::frame_sink::Frames;
+use crate::rows::file_id_of;
 
 use crate::bridges::animation_bridge::qobject;
 
 use core::pin::Pin;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use pg_client::image::ImageRequest;
+use pg_client::revision::Ticket;
 use pg_model::ids::FileId;
+use pg_model::player::PlayerError;
 use pg_render::player::{Player, Sink, Size, read_file, shared};
 
 /// An animation's sink: its frames go to the video sink (`Frames`), and the player's failures to `report`, which its owner
@@ -28,8 +32,8 @@ impl Sink for Watched {
         self.frames.present(width, height, rgba);
     }
 
-    fn failed(&self, error: &str) {
-        (self.report)(error.to_string());
+    fn failed(&self, error: PlayerError) {
+        (self.report)(pg_wording::player_error(&error));
     }
 
     fn close(&self) {
@@ -48,7 +52,8 @@ impl qobject::AnimationPlayer {
         self.restart();
     }
 
-    pub(crate) fn set_file_id_and_play(mut self: Pin<&mut Self>, file_id: i64) {
+    /// The file to play, as QML's `real` (0 for none, see `rows::file_real`).
+    pub(crate) fn set_file_id_and_play(mut self: Pin<&mut Self>, file_id: f64) {
         if file_id == self.file_id {
             return;
         }
@@ -99,7 +104,7 @@ impl qobject::AnimationPlayer {
     }
 
     /// The player reported a failure for `file_id` (`Watched::failed`): what it says is the player's error.
-    fn animation_failed(mut self: Pin<&mut Self>, file_id: i64, text: &str) {
+    fn animation_failed(mut self: Pin<&mut Self>, file_id: f64, text: &str) {
         if file_id == self.file_id {
             self.as_mut().set_player_error_text(text);
         }
@@ -113,34 +118,52 @@ impl qobject::AnimationPlayer {
         }
     }
 
-    /// Stops the animation playing, then starts the file, if any. A file that can't be found or played is said in
-    /// `playerError`.
+    /// Stops the animation playing, then starts the file, if any. The file's path is read on the point lane, and the
+    /// playback starts when it arrives, unless another start was asked for since. A file that can't be found or played is
+    /// said in `playerError`.
     fn restart(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().worker = None;
+        let start = self.as_mut().rust_mut().starts.issue();
         self.as_mut().set_player_error_text("");
         let file_id = self.file_id;
-        if file_id <= 0 || self.sink.is_none() {
+        let Some(file) = file_id_of(file_id) else { return };
+        if self.sink.is_none() {
             return;
         }
-        let Some(sink) = &self.sink else { return };
+        let player = self.qt_thread();
+        crate::app::get().point().file_path(file, move |path| {
+            crate::pump::deliver(&player, move |player| player.path_read(start, file_id, file, path));
+        });
+    }
+
+    /// The path of a start's file, read on the point lane: the playback starts from it (`start_player`), or the failure
+    /// is the player's error. A start that a newer one has superseded is dropped.
+    fn path_read(mut self: Pin<&mut Self>, start: Ticket, file_id: f64, file: FileId, path: pg_app::Result<PathBuf>) {
+        if !self.rust().starts.is_latest(start) {
+            return;
+        }
+        match path {
+            Ok(path) => self.as_mut().start_player(file_id, path),
+            Err(err) => {
+                let text = format!("{err:#}");
+                pg_log::warn("animation", &format!("file {}: {text}", file.get()));
+                self.animation_failed(file_id, &text);
+            }
+        }
+    }
+
+    /// Starts the player on the file at `path`, into the sink, at the height asked for.
+    fn start_player(mut self: Pin<&mut Self>, file_id: f64, path: PathBuf) {
         let player = self.qt_thread();
         let report = Box::new(move |text: String| {
-            let _ = player.queue(move |player| player.animation_failed(file_id, &text));
+            crate::pump::deliver(&player, move |player| player.animation_failed(file_id, &text));
         });
+        let Some(sink) = &self.sink else { return };
         let frames = Watched { frames: Frames::of(sink), report };
         let paused = !self.playing;
-        // The path is looked up and the file read on the player's thread, so a screenful of cells never runs a catalog
-        // query on the window's: a file that can't be found is reported (and logged) as one that can't be read.
-        let load = move || {
-            let path = crate::app::get().catalogs().file_path(FileId::new(file_id)).map_err(|err| {
-                let text = format!("{err:#}");
-                pg_log::warn("animation", &format!("file {file_id}: {text}"));
-                text
-            })?;
-            read_file(path)()
-        };
+        // The file is read on the player's thread, not the window's.
         let size = u32::try_from(self.height).ok().filter(|&px| px > 0).map_or(Size::Native, Size::Height);
-        self.as_mut().rust_mut().worker = Some(Player::start_sized(load, Arc::new(frames), paused, size));
+        self.as_mut().rust_mut().worker = Some(Player::start_sized(read_file(path), Arc::new(frames), paused, size));
     }
 }
 
@@ -214,7 +237,7 @@ impl qobject::ResultAnimationPlayer {
         let Some(sink) = &self.sink else { return };
         let player = self.qt_thread();
         let report = Box::new(move |text: String| {
-            let _ = player.queue(move |player| player.result_failed(generation, &text));
+            crate::pump::deliver(&player, move |player| player.result_failed(generation, &text));
         });
         let frames = Watched { frames: Frames::of(sink), report };
         let load = shared(move || {

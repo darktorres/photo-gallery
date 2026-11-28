@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The Linux side of the repository, in the pg-dev container (docker/): the checks of CI's Linux job, the callgrind
-benches (`just perf`), the fuzzer (`just fuzz-smoke`) and the eval's Linux parts (`just linux-eval`). Docker Desktop must
-be running.
+"""The Linux side of the repository, in the pg-dev container (docker/): the checks (docker/check.py, which runs CI's Linux
+job's steps in CI's order), the callgrind benches (`just perf`), the fuzzer (`just fuzz-smoke`) and the eval's Linux parts
+(`just linux-eval`). Docker Desktop must be running.
 
     linux.py build                 build the images: `pg-dev` (the checks), `pg-tools` (the benches and the fuzzer) and
                                    `pg-eval` (the eval's Linux parts)
@@ -20,8 +20,8 @@ left running. The compiled state lives in Docker's named volumes (or, with PG_LI
 which outlive the containers: a new container reuses the build of the last one.
 
 The tool versions are read from the Justfile (pgtools.just_value, the file's literal lines), and the gungraun version from
-Cargo.lock, so each version is written once. PG_LINUX_BUILD_CACHE=gha builds with the GitHub Actions cache (CI). CI
-restores PG_LINUX_CACHE with actions/cache.
+Cargo.lock, so each version is written once. CI's Linux job runs natively, on the runner, and does not use this image or
+this script: the image is for a developer's machine.
 """
 
 import argparse
@@ -29,14 +29,11 @@ import itertools
 import json
 import os
 import re
-import shutil
-import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import NoReturn
 
-from pgtools import just_value
+from pgtools import docker_problem, fail, just_value, remove_tree
 
 REPO = Path(__file__).resolve().parent.parent
 CHECKS = "pg-dev"
@@ -64,10 +61,6 @@ PINS = {
 HEAD_FOLDER = REPO / "target" / "linux-head"
 
 
-def fail(message) -> NoReturn:
-    sys.exit(f"linux.py: {message}")
-
-
 def gungraun_version():
     lock = (REPO / "Cargo.lock").read_text(encoding="utf-8")
     match = re.search(r'name = "gungraun"\nversion = "([^"]+)"', lock)
@@ -92,30 +85,15 @@ def posix(path):
     return Path(path).as_posix()
 
 
-def docker_ok(*args):
-    return subprocess.run(["docker", *args], capture_output=True, check=False).returncode == 0
-
-
 def ensure_daemon():
-    if not docker_ok("version"):
-        fail("Docker is not running: start Docker Desktop, then try again")
+    problem = docker_problem()
+    if problem is not None:
+        fail(f"Docker is {problem}, then try again")
 
 
 def build(target, tag):
     ensure_daemon()
-    command = ["docker", "build"]
-    if os.environ.get("PG_LINUX_BUILD_CACHE") == "gha":
-        command = [
-            "docker",
-            "buildx",
-            "build",
-            "--load",
-            "--cache-from",
-            f"type=gha,scope={tag}",
-            "--cache-to",
-            f"type=gha,scope={tag},mode=max",
-        ]
-    command += ["-f", "docker/Dockerfile", "--target", target, "-t", tag, *build_args(), "."]
+    command = ["docker", "build", "-f", "docker/Dockerfile", "--target", target, "-t", tag, *build_args(), "."]
     result = subprocess.run(command, cwd=REPO, check=False)
     if result.returncode != 0:
         fail(f"the build of {tag} failed")
@@ -191,12 +169,6 @@ def export_head(destination):
         fail(f"git checkout of HEAD failed: {checkout.stderr.strip()}")
 
 
-def _clear_read_only(function, path, _error):
-    """rmtree's error handler: git's object files are read-only on Windows, so they are made writable and removed."""
-    Path(path).chmod(stat.S_IWRITE)
-    function(path)
-
-
 def refresh_head():
     """Refills HEAD_FOLDER with the committed HEAD. The folder itself stays, since the containers have it mounted; its
     contents are replaced. It is made with a plain `mkdir`, not `tempfile`: since Python 3.12.4, `tempfile.mkdtemp` gives
@@ -205,7 +177,7 @@ def refresh_head():
     HEAD_FOLDER.mkdir(parents=True, exist_ok=True)
     for entry in HEAD_FOLDER.iterdir():
         if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry, onexc=_clear_read_only)
+            remove_tree(entry)  # git's object files are read-only on Windows: remove_tree makes them writable
         else:
             entry.unlink(missing_ok=True)
     export_head(HEAD_FOLDER)

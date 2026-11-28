@@ -23,6 +23,11 @@ import sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
+# tools/, for pgtools: Python puts only this script's own folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pgtools import fail
+
 # fn and cfn share one id space for compressed names, ob and cob another, and the file keys a third.
 NAME_SPACE = {
     "ob": "ob",
@@ -112,16 +117,16 @@ class Profile:
                 if key == "events":
                     file_events = value.split()
                     if self.events and self.events != file_events:
-                        sys.exit(f"{path}: events {file_events} differ from {self.events}")
+                        fail(f"{path}: events {file_events} differ from {self.events}")
                     self.events = file_events
                 elif key == "positions":
                     npos = len(value.split())
         if file_events is None:
-            sys.exit(f"{path}: no events: line, not a callgrind output?")
+            fail(f"{path}: no events: line, not a callgrind output?")
 
     def event_index(self, event):
         if event not in self.events:
-            sys.exit(f"event {event} not in {' '.join(self.events)}")
+            fail(f"event {event} not in {' '.join(self.events)}")
         return self.events.index(event)
 
     def functions(self, e):
@@ -229,7 +234,7 @@ def cmd_table(args):
         rows = [r for r in rows if rx.search(r[0])]
     col = {"self": 2, "incl": 3, "calls": 4}[args.sort]
     if args.by != "fn" and col != 2:
-        sys.exit("--sort incl/calls only with --by fn")
+        fail("--sort incl/calls only with --by fn")
     rows.sort(key=lambda r: (-(r[col] or 0), r[0]))
     if args.tsv:
         print("self\tinclusive\tcalls\tname\tobject")
@@ -256,7 +261,7 @@ def cmd_calls(args):
     rx = re.compile(args.func)
     matched = sorted((k for k in funcs if rx.search(k[1])), key=lambda k: -funcs[k][1])
     if not matched:
-        sys.exit(f"no function matches {args.func!r}")
+        fail(f"no function matches {args.func!r}")
     for k in matched[: args.top]:
         s, i, n = funcs[k]
         print(
@@ -292,7 +297,7 @@ def cmd_diff(args):
     for r in args.rename:
         old, sep, new = r.partition("=")
         if not sep:
-            sys.exit(f"--rename wants OLD=NEW, got {r!r}")
+            fail(f"--rename wants OLD=NEW, got {r!r}")
         renames.append((old, new))
     base, tip = load([args.base]), load([args.tip])
     be, te = base.event_index(args.event), tip.event_index(args.event)

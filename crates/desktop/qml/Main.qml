@@ -19,21 +19,21 @@ ApplicationWindow {
     // Shown after the load, once it can be handed the app's D3D11 device (src/gpu_device.rs).
     visible: false
     title: shell.folder.length ? words.phrase("ui-window-title", 0, shell.folder, "") : words.text("ui-app-name")
-    color: "#181818"
+    color: Theme.windowFill
     palette {
-        window: "#202020"
-        windowText: "#dddddd"
-        base: "#1c1c1c"
-        alternateBase: "#242424"
-        text: "#dddddd"
-        button: "#2d2d2d"
-        buttonText: "#dddddd"
+        window: Theme.paletteWindow
+        windowText: Theme.paletteText
+        base: Theme.paletteBase
+        alternateBase: Theme.alternateRow
+        text: Theme.paletteText
+        button: Theme.paletteButton
+        buttonText: Theme.paletteText
         highlight: Theme.chosenRow
-        highlightedText: "#ffffff"
-        mid: "#3a3a3a"
-        dark: "#111111"
-        light: "#4a4a4a"
-        placeholderText: "#777777"
+        highlightedText: Theme.paletteHighlightedText
+        mid: Theme.paletteMid
+        dark: Theme.paletteDark
+        light: Theme.paletteLight
+        placeholderText: Theme.palettePlaceholderText
     }
 
     Settings {
@@ -85,12 +85,11 @@ ApplicationWindow {
     // `loadedIndex` is its index, -1 for none).
     property bool loadPending: false
     property int loadedIndex: -1
-    readonly property real gap: 4
 
     // Both read the catalog off the GUI thread: what they were asked for arrives later (onLoaded).
     FolderModel {
         id: folderModel
-        onLoaded: win.treeLoaded()
+        onLoaded: failed => win.treeLoaded(failed)
     }
     GalleryModel {
         id: galleryModel
@@ -198,58 +197,33 @@ ApplicationWindow {
     // them while the bar is open or a filter is set.
     onFiltersOpenChanged: filterBar.setBarOpen(filtersOpen)
 
-    // The folder pickers: the system's dialog where it is used, else the app's own (FolderPickerDialog). Each picker is
-    // told when its folder is chosen (`done`), and then its action takes the folder.
-    FolderPicker {
-        id: addPicker
-        onDone: library.addPicked()
-        onOpenInApp: addDialog.open = true
-        // A dialog that could not open is said on the window (a folder the app's dialog cannot list is said in the dialog:
-        // addDialog.failure, the picker's listError).
-        onFailed: (purpose, message) => featurePopup.show(message)
-    }
-    FolderPickerDialog {
-        id: addDialog
-        z: 100
-        names: addPicker.names
-        here: addPicker.here
-        failure: addPicker.listError
-        onGoUp: addPicker.up()
-        onOpenRow: row => addPicker.enter(row)
-        onChooseRow: row => addPicker.choose(row)
-        onChooseHere: addPicker.chooseHere()
-        onCancelled: addPicker.cancel()
-        onVisibleChanged: shell.setPanelShown(PanelKind.FolderPicker, visible)
+    // The folder picks: the system's dialog where it is used, else the app's own. Each pick is told when its folder is chosen
+    // (`chosen`), and then its action takes the folder. A dialog that could not open is said on the window (a folder the
+    // app's dialog cannot list is said in the dialog itself).
+    FolderPicking {
+        id: addPicking
+        purpose: FolderPicker.AddFolder
+        onChosen: library.addPicked()
+        onFailed: message => featurePopup.show(message)
+        onShownChanged: shown => shell.setPanelShown(PanelKind.FolderPicker, shown)
         onHidden: win.refocus()
     }
-    FolderPicker {
-        id: cropPicker
+    FolderPicking {
+        id: cropPicking
+        purpose: FolderPicker.SaveCrops
         // Nothing was queued (no listed file has borders found any more): said here, as the filter bar's button says it.
-        onDone: {
+        onChosen: {
             if (galleryModel.saveCroppedCopiesPicked() === 0)
                 featurePopup.show(words.text("ui-nothing-to-crop"));
         }
-        onOpenInApp: cropDialog.open = true
-        onFailed: (purpose, message) => featurePopup.show(message)
-    }
-    FolderPickerDialog {
-        id: cropDialog
-        z: 100
-        names: cropPicker.names
-        here: cropPicker.here
-        failure: cropPicker.listError
-        onGoUp: cropPicker.up()
-        onOpenRow: row => cropPicker.enter(row)
-        onChooseRow: row => cropPicker.choose(row)
-        onChooseHere: cropPicker.chooseHere()
-        onCancelled: cropPicker.cancel()
-        onVisibleChanged: shell.setPanelShown(PanelKind.FolderPicker, visible)
+        onFailed: message => featurePopup.show(message)
+        onShownChanged: shown => shell.setPanelShown(PanelKind.FolderPicker, shown)
         onHidden: win.refocus()
     }
 
     // Where the filter bar's "Save cropped copies" puts them: the folder is asked for, then they are made.
     function askSaveCrops() {
-        cropPicker.pick(PickerPurpose.SaveCrops);
+        cropPicking.pick();
     }
 
     // Where the filter bar's "Cut borders from originals" starts: the count is asked for, then the dialog confirms.
@@ -258,8 +232,8 @@ ApplicationWindow {
         cutDialog.open();
     }
 
-    // The cut dialog's confirmation is the only way the originals are rewritten. It reports as the save-view dialog to the
-    // shell: PanelKind has no kind of its own, and any modal dialog counts the same for the shortcuts.
+    // The cut dialog's confirmation is the only way the originals are rewritten. The confirmation dialogs report as
+    // PanelKind.Confirm to the shell, so the shortcuts know a modal one has the keys.
     CutBordersDialog {
         id: cutDialog
         onConfirmed: {
@@ -268,26 +242,22 @@ ApplicationWindow {
                 featurePopup.show(words.text("ui-nothing-to-crop"));
         }
         onClosed: win.refocus()
-        onVisibleChanged: shell.setPanelShown(PanelKind.SaveViewDialog, visible)
+        onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
     // Where the library panel's Remove starts: the folder is named, then the dialog confirms. The folder leaves the library
     // for good (its images and their ratings), so nothing is removed before the user's confirmation.
     function askRemoveFolder(row: int) {
-        removeDialog.row = row;
-        removeDialog.folder = library.folderAt(row);
+        removeDialog.folder = library.askRemove(row);
         removeDialog.open();
     }
 
     RemoveFolderDialog {
         id: removeDialog
-        // The row must still be the folder the dialog named: the roots can be read again while it is open.
-        onConfirmed: {
-            if (library.folderAt(removeDialog.row) === removeDialog.folder)
-                library.removeFolder(removeDialog.row);
-        }
+        // The library keeps the folder it was asked about, by its id and path: the dialog holds only its name.
+        onConfirmed: library.confirmRemove()
         onClosed: win.refocus()
-        onVisibleChanged: shell.setPanelShown(PanelKind.SaveViewDialog, visible)
+        onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
     // Where the views menu's Delete view starts: the view is named, then the dialog confirms. A saved view leaves for good,
@@ -301,33 +271,29 @@ ApplicationWindow {
         id: deleteViewDialog
         onConfirmed: shell.deleteView(deleteViewDialog.view)
         onClosed: win.refocus()
-        onVisibleChanged: shell.setPanelShown(PanelKind.SaveViewDialog, visible)
+        onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
     // Where the library panel's Discard starts: the removal is named (its row of the kept removals, and that row's folder),
     // then the dialog confirms. Its changes are given up for good, so nothing is dropped before the user's confirmation.
     function askDiscardRemoval(row: int) {
-        discardDialog.row = row;
-        discardDialog.folder = library.keptRemovals[row] ?? "";
+        discardDialog.folder = library.askDiscard(row);
         discardDialog.open();
     }
 
     DiscardRemovalDialog {
         id: discardDialog
-        // The row must still be the removal the dialog named: the kept removals can be read again while it is open.
-        onConfirmed: {
-            if (library.keptRemovals[discardDialog.row] === discardDialog.folder)
-                library.discardRemoval(discardDialog.row);
-        }
+        // The library keeps the removal it was asked about, by its exact path: the dialog holds only its name.
+        onConfirmed: library.confirmDiscard()
         onClosed: win.refocus()
-        onVisibleChanged: shell.setPanelShown(PanelKind.SaveViewDialog, visible)
+        onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
     // The item to keep in view is the model's choice (the current item, else the top of the view, read before the change).
     function relayout() {
         const top = grid.topItem();
         grid.settling = true;
-        const anchor = galleryModel.relayout(grid.gridWidth, rowHeight, gap, top);
+        const anchor = galleryModel.relayout(grid.gridWidth, rowHeight, top);
         if (loadPending) {
             gridLoaded(loadedIndex);
             return;
@@ -361,10 +327,10 @@ ApplicationWindow {
     // applied view's): when the tree doesn't have it, the controller lists all folders.
     // The folder model works out the listed folder's row (-1: under a folder the user collapsed, or not in the tree).
     // The shell keeps the folder as the tree spells it and works out whether the listed folder is known.
-    function treeLoaded() {
-        // The model places the tree (treePlaced), then the shell is told the tree is in.
+    function treeLoaded(failed: bool) {
+        // The model places the tree (treePlaced), then the shell is told the tree is in, or that its first read failed.
         folderModel.treeLoaded();
-        shell.treeLoaded();
+        shell.treeLoaded(failed);
     }
 
     // The tree's highlight for the listed folder: its row, or none (-1) when the tree doesn't have it. Not row 0: that is
@@ -540,10 +506,10 @@ ApplicationWindow {
             win.libraryOpen = true;
         }
         onSaveViewDialogRequested: win.askSaveView()
-        onAddFolderRequested: addPicker.chooseCommandLine(0)
+        onAddFolderRequested: addPicking.chooseCommandLine()
         onSaveCropsRequested: {
             if (win.bordersOn)
-                cropPicker.chooseCommandLine(1);
+                cropPicking.chooseCommandLine();
             else
                 featurePopup.show(words.text("ui-borders-disabled"));
         }
@@ -579,6 +545,7 @@ ApplicationWindow {
             filterActive: filterBar.active
             filterTotal: filterBar.total
             filterCountsPending: filterBar.countsPending
+            filterCountsFailed: filterBar.countsFailed
             filtersOpen: win.filtersOpen
             rowHeight: win.rowHeight
             minRowHeight: shell.minRowHeight
@@ -705,7 +672,6 @@ ApplicationWindow {
                 id: grid
                 SplitView.fillWidth: true
                 gallery: galleryModel
-                gap: win.gap
                 current: win.current
                 showBorders: win.showBorders && win.bordersOn
                 // Only once the library has started: before that the roots are not read, and the text would say there are none.
@@ -788,7 +754,7 @@ ApplicationWindow {
                     onVisibleChanged: shell.setPanelShown(PanelKind.Library, visible)
                     // Made already open: no visibleChanged comes, so the shell is told here.
                     Component.onCompleted: shell.setPanelShown(PanelKind.Library, visible)
-                    onAddRequested: addPicker.pick(PickerPurpose.AddFolder)
+                    onAddRequested: addPicking.pick()
                     onRemoveRequested: row => win.askRemoveFolder(row)
                     onDiscardRequested: row => win.askDiscardRemoval(row)
                     onRescanRequested: library.rescan()
@@ -862,7 +828,6 @@ ApplicationWindow {
                 YandexPanel {
                     id: yandexPanel
                     dpr: win.devicePixelRatio
-                    gap: win.gap
                     previewWhenFound: testHooks.yandexPreview
                     // Back to the viewer it was opened from, so its arrow keys work again; the grid only if the viewer
                     // is gone.

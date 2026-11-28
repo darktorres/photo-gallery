@@ -14,12 +14,11 @@ use std::path::Path;
 use crate::core::Catalog;
 use crate::lifecycle::{set_borders_version, set_import_version, set_thumbs_version};
 use crate::queue;
-use pg_model::analysis::PLACEHOLDER_VERSION;
 use pg_model::ids::FileId;
 use pg_model::rating::Rating;
 use pg_model::rules::PathRules;
 use pg_model::turns::Turns;
-use pg_model::versions::{BORDERS_VERSION, IMPORT_VERSION, THUMBS_VERSION};
+use pg_model::versions::{BORDERS_VERSION, IMPORT_VERSION, PLACEHOLDER_VERSION, THUMBS_VERSION};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params};
 
 /// A connection of the test's own to the catalog file at `path`.

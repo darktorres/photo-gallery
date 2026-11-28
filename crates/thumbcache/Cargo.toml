@@ -10,9 +10,8 @@ workspace = true
 
 # The thumbnail cache: one SQLite file of the grid's JPEG thumbnails, keyed by (file, height) and capped in bytes, with
 # its writer thread. The storage only: making a thumbnail is `pg-render`'s, and the pass that makes them is the
-# library's. The reads of the catalog are views only (`thumb_sources`, `thumb_clock`, `thumb_high_water`,
-# `thumb_file_ids`, `thumb_volumes`, `thumb_failures`, defined in the catalog's `baseline.sql`): it never names a catalog
-# table. It has no dependency on `pg-catalog`; the tests make catalogs with its fixture.
+# library's. It reads no catalog table or view: the pass's pending work reads the catalog and merges it with the cache's
+# entries (`pg-thumbs`), so nothing here names the catalog. It has no normal dependency on `pg-catalog`.
 [features]
 # The tests of the crates that fill the cache ask it to refuse its stores (`fault`): the module that writes the trigger.
 fault = []
@@ -22,7 +21,6 @@ thiserror.workspace = true
 pg-jobs = { path = "../jobs" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
-pg-query = { path = "../query" }
 pg-dbfile = { path = "../dbfile" }
 rusqlite.workspace = true
 

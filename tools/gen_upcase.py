@@ -24,6 +24,8 @@ import hashlib
 import sys
 from pathlib import Path
 
+from pgtools import fail
+
 OUT = Path(__file__).resolve().parent.parent / "crates" / "model" / "src" / "upcase_table.rs"
 BMP_END = 0xFFFF
 PER_LINE = 6
@@ -89,7 +91,7 @@ def render(table, release, digest):
 
 def main():
     if len(sys.argv) != 3:
-        sys.exit("usage: gen_upcase.py <UnicodeData.txt> <release>")
+        fail("usage: gen_upcase.py <UnicodeData.txt> <release>")
     source = Path(sys.argv[1])
     data = source.read_bytes()
     table = pairs(data.decode("utf-8"))

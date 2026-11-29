@@ -73,11 +73,11 @@ imported yet" from "analysis failed" in `Entry` (both `None`; the failed state i
 
 ## Heads-up before implementing
 
-- Another Claude session (`photo-gallery-20`) is working in this same checkout on the Yandex panel: while planning, 
-  `crates/desktop/src/yandex.rs` and `bridges/yandex_state.rs` showed uncommitted changes that this session did not
-  make, then were committed as `9e3078ca`. Section E's Yandex-panel edits overlap those files. Before editing, run
-  `git status`, read the current state of the files, and if they are modified, wait or confirm with the user; never
-  overwrite or revert another session's work. Line numbers in this plan for those files may have moved.
+- Another session may work in this checkout on the Yandex panel. During planning, `crates/desktop/src/yandex.rs` and
+  `bridges/yandex_state.rs` had uncommitted changes this session did not make; they were committed as `9e3078ca`.
+  Section E's Yandex-panel edits touch those files. Before editing, run `git status` and read the current state of the
+  files; if they are modified, confirm with the user first, and never overwrite or revert another session's work.
+  Line numbers in this plan for those files may have moved.
 - Repo conventions to follow: no new git branches (work on the checked-out branch); file edits by Edit/Write, not
   scripts; completed plans are deleted or updated in a commit of their own (see `89bd8f23`, `4a01fa73`).
 
@@ -112,7 +112,7 @@ New `crates/model/src/dimensions.rs` (named apart from `size.rs`, which holds th
   `lookup.rs:207` (`crop_source`), `borders.rs:45`, `queue.rs:362` (turn swap, SQL-side), `sql.rs:50`
   (`has_borders!`, SQL-side, unchanged).
 
-### C. Producers (Phase 1's `Size`)  — see the agent's inventory, to be filled below
+### C. Producers (Phase 1's `Size`)
 
 - `Analysis.width/height` (`crates/model/src/analysis.rs:31-33`) -> `size: Size`; the writer
   (`crates/catalog/src/writers.rs:527-528`) stores `size.width()/height()`.

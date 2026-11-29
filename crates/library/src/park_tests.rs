@@ -346,17 +346,24 @@ fn a_stop_while_the_removal_waits_keeps_the_folder_parked() -> Result<()> {
     let hooks = Arc::new(TestHooks::default());
     let held = Arc::new(Gate::default());
     hold_first_round(&hooks, &held);
+    // The removal is held at its hide, which comes after its try is admitted. A stop asked before the admission is
+    // cleared by it (`Control::begin_round`), so the stop is asked once the try is known to be running, not after a
+    // sleep.
+    let hiding = Arc::new(Gate::default());
+    let at_hide = hiding.clone();
+    hooks.on_hide(move |_| at_hide.enter());
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1))]), hooks)?;
     let _release = Release(held.clone());
+    let _hide_release = Release(hiding.clone());
     runner.scan(vec![a.clone()]);
     pg_testkit::wait_until(WAIT, || "the lane is in its round", || held.entered());
     let (path, volumes) = begin(&catalog_path, &a)?;
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
-    std::thread::sleep(SETTLE);
+    pg_testkit::wait_until(WAIT, || "the removal is hiding", || hiding.entered());
     // The stop reaches the removal while it waits for the round: its wait ends, and it leaves the marker parked.
     runner.lanes.removal_ctl.request_stop();
-    std::thread::sleep(SETTLE);
+    hiding.open();
     held.open();
     pg_testkit::wait_until(WAIT, || "the round ended", || runner.rounds() >= 1);
     std::thread::sleep(SETTLE);

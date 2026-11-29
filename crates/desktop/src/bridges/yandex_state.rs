@@ -19,6 +19,8 @@ pub struct YandexSearchRust {
     pub(crate) picked_count: i32,
     pub(crate) other_picked: i32,
     pub(crate) similar_picked: i32,
+    /// How many pictures are marked unavailable (the panel's Clear marks button shows while there are some).
+    pub(crate) mark_count: i32,
     /// The first row whose picture has not settled (loaded or failed): the tiles at or before it may load (see
     /// `YandexSearch::thumb_settled`).
     pub(crate) thumb_turn: i32,

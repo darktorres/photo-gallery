@@ -36,6 +36,8 @@ pub mod qobject {
         #[qproperty(i32, picked_count, cxx_name = "pickedCount", READ, WRITE, NOTIFY, FINAL)]
         #[qproperty(i32, other_picked, cxx_name = "otherPicked", READ, WRITE, NOTIFY, FINAL)]
         #[qproperty(i32, similar_picked, cxx_name = "similarPicked", READ, WRITE, NOTIFY, FINAL)]
+        /// How many pictures are marked unavailable: the results of those files are taken off the grid, in every search.
+        #[qproperty(i32, mark_count, cxx_name = "markCount", READ, WRITE, NOTIFY, FINAL)]
         /// The first row whose picture has not settled: the thumbnails load in row order, one row at a time, because the
         /// image loader serves queued requests newest first. A tile loads once its row is at or before this.
         #[qproperty(i32, thumb_turn, cxx_name = "thumbTurn", READ, WRITE, NOTIFY, FINAL)]
@@ -161,5 +163,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "downloadPicked"]
         fn download_picked(self: Pin<&mut YandexSearch>);
+
+        /// Mark the picture of the result `item` unavailable: its results come off the grid, here and in every later search.
+        #[qinvokable]
+        #[cxx_name = "markUnavailable"]
+        fn mark_unavailable(self: Pin<&mut YandexSearch>, item: i32);
+
+        /// Unmark every picture. The results already off the grid come back with the next search.
+        #[qinvokable]
+        #[cxx_name = "clearMarks"]
+        fn clear_marks(self: Pin<&mut YandexSearch>);
     }
 }

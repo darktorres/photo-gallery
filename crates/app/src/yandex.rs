@@ -18,6 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pg_jobs::events::{Bus, Subscription};
+use pg_model::analysis::FileHash;
 use pg_model::format::Format;
 use pg_model::notice::Notice;
 use pg_model::orientation::Orientation;
@@ -32,7 +33,7 @@ use crate::makers::Makers;
 use crate::prefs::PrefStore;
 
 pub mod images;
-use images::{Check, Fetched, Images};
+use images::{Check, Fetched, Images, Marks};
 pub use images::{Fetch, Measured};
 pub mod source;
 pub use source::{Source, SourceError};
@@ -131,7 +132,9 @@ impl Yandex {
                 replay(dir, gate)
             }
         };
-        Yandex { search: Search::default(), factory, prefs, makers, inbox }
+        // The marks the preferences keep (a hash that does not read back is dropped at the next save).
+        let marks = Marks::new(prefs.get().yandex_marks.iter().filter_map(|hex| FileHash::from_hex(hex)));
+        Yandex { search: Search::with_marks(Arc::new(marks)), factory, prefs, makers, inbox }
     }
 
     /// Start a search for the photo at `photo`, a local path, its results' grid pictures `grid_height` high (the panel's
@@ -172,6 +175,31 @@ impl Yandex {
     /// [`images::Images::kept`]).
     pub fn kept_image(&self, id: u64) -> Option<Arc<Fetched>> {
         self.search.kept_image(id)
+    }
+
+    /// Marks the picture of the result `id` of the search on screen unavailable (see [`Search::mark`]), and keeps the marks
+    /// in the preferences.
+    pub fn mark(&self, id: u64) -> Result<(), SourceError> {
+        self.search.mark(id)?;
+        self.save_marks();
+        Ok(())
+    }
+
+    /// Unmarks every picture. The results already taken off the grid come back with the next search.
+    pub fn clear_marks(&self) {
+        self.search.clear_marks();
+        self.save_marks();
+    }
+
+    /// How many pictures are marked.
+    pub fn mark_count(&self) -> usize {
+        self.search.mark_count()
+    }
+
+    /// The marks, as the preferences keep them.
+    fn save_marks(&self) {
+        let hexes: Vec<String> = self.search.marks().into_iter().map(FileHash::to_hex).collect();
+        self.prefs.change(|p| p.yandex_marks = hexes);
     }
 
     /// No search or save starts from now on, and the files' fetches take no more results; waits a while for what runs to
@@ -279,12 +307,21 @@ pub struct Search {
     /// The results' files of the search on screen: what the grid's picture requests and a save read. A new search
     /// replaces them.
     pictures: Arc<RwLock<Option<Arc<Images>>>>,
+    /// The pictures marked unavailable, which every search's results are checked against.
+    marks: Arc<Marks>,
 }
 
 impl Default for Search {
     fn default() -> Self {
+        Search::with_marks(Arc::default())
+    }
+}
+
+impl Search {
+    /// A search with the pictures `marks` marks unavailable.
+    fn with_marks(marks: Arc<Marks>) -> Search {
         // Each subscriber keeps a few changes; a slow one loses the oldest, and `poll` reads the whole state anyway.
-        Search { shared: Arc::default(), changes: Arc::new(Bus::new(16)), pictures: Arc::default() }
+        Search { shared: Arc::default(), changes: Arc::new(Bus::new(16)), pictures: Arc::default(), marks }
     }
 }
 
@@ -508,6 +545,7 @@ impl Search {
         let shared = self.shared.clone();
         let changes = self.changes.clone();
         let slot = self.pictures.clone();
+        let marks = self.marks.clone();
         self.spawn_worker("yandex search", move || {
             // A panic here is logged (the hook), and the search ends with a status, so `busy` is always cleared.
             let outcome = pg_jobs::panics::catch(AssertUnwindSafe(|| search(&photo, &make, &shared, &changes)));
@@ -521,7 +559,7 @@ impl Search {
                     number(&mut found, s.generation);
                     let results: Vec<(u64, String)> =
                         found.other.iter().chain(&found.similar).map(|hit| (hit.id, hit.url.clone())).collect();
-                    let pictures = Images::new(fetch, check, changes.clone());
+                    let pictures = Images::new(fetch, check, changes.clone(), marks);
                     let last = slot.write().unwrap_or_else(PoisonError::into_inner).replace(pictures.clone());
                     // The last search's fetches stop: its results left the screen.
                     if let Some(last) = last {
@@ -574,6 +612,32 @@ impl Search {
     /// The file of the result `id`, if it is kept; never waits (`Images::kept`).
     pub fn kept_image(&self, id: u64) -> Option<Arc<Fetched>> {
         self.pictures()?.kept(id)
+    }
+
+    /// Marks the picture of the result `id` of the search on screen unavailable: the results of its file come off the
+    /// grid (on the grid already, or as they come in), and the searches after this one drop them as they come in. The
+    /// error says why nothing was marked: the result is not kept, or no search is on screen.
+    pub fn mark(&self, id: u64) -> Result<(), SourceError> {
+        let pictures = self.pictures().ok_or(SourceError::NoSearch)?;
+        let picture = pictures.get_known(id)?;
+        self.marks.insert(picture.hash);
+        pictures.mark(picture.hash);
+        Ok(())
+    }
+
+    /// Unmarks every picture (see [`Marks::clear`]).
+    pub fn clear_marks(&self) {
+        self.marks.clear();
+    }
+
+    /// The marked pictures' hashes.
+    pub fn marks(&self) -> Vec<FileHash> {
+        self.marks.hashes()
+    }
+
+    /// How many pictures are marked.
+    pub fn mark_count(&self) -> usize {
+        self.marks.count()
     }
 
     /// No search or save starts from now on, the files' fetches take no more results, and a save stops before its next

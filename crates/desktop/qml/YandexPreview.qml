@@ -48,6 +48,8 @@ Rectangle {
 
     // The user asked to pick or unpick an item (`-1` for none).
     signal pickRequested(int item)
+    // The user asked to mark the item's picture unavailable: it leaves the results, here and in every later search.
+    signal markRequested(int item)
     // Back to the list.
     signal closed
 
@@ -171,6 +173,12 @@ Rectangle {
             highlighted: preview.picked
             focusPolicy: Qt.NoFocus
             onClicked: preview.pickRequested(preview.item)
+        }
+        Button {
+            text: words.text("ui-mark-unavailable")
+            enabled: preview.item >= 0
+            focusPolicy: Qt.NoFocus
+            onClicked: preview.markRequested(preview.item)
         }
         Button {
             text: preview.actual ? words.text("ui-fit") : words.text("ui-one-to-one")

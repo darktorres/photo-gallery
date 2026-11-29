@@ -23,6 +23,10 @@ pub enum SourceError {
     /// The search that held the result, or the save's files, is no longer shown.
     #[error("the search is no longer shown")]
     NoSearch,
+    /// The result's file is one the user marked unavailable (`Search::mark`): the result is dead, as one that cannot be
+    /// fetched is.
+    #[error("marked unavailable")]
+    Marked,
 }
 
 impl From<SourceError> for RequestError {
@@ -35,6 +39,8 @@ impl From<SourceError> for RequestError {
             // A transfer cut short by the close: the transport's failure, as the request was ended.
             SourceError::Closed => RequestError::Transport("the app is closing".to_string()),
             SourceError::NoSearch => RequestError::NoSearch,
+            // A marked result leaves the grid and is never asked for again by the front end, so its error is not worded.
+            SourceError::Marked => RequestError::Undecodable("marked unavailable".to_string()),
         }
     }
 }

@@ -1,6 +1,7 @@
 //! The pictures of a search's results. Each result's file is fetched once, from the server it is on, and kept for as long as
-//! the search is shown: the grid shows it, and a save writes the same bytes. A file that can't be fetched, or that isn't
-//! an image this app decodes, is dead: the result is taken off the grid (`Poll::dead`), and it is never saved. The
+//! the search is shown: the grid shows it, and a save writes the same bytes. A file that can't be fetched, that isn't an
+//! image this app decodes, or that the user marked unavailable (`Marks`), is dead: the result is taken off the grid
+//! (`Poll::dead`), and it is never saved. The
 //! files are fetched as the results come in, a few at a time from each server (`pg_yandex::Gate`), so dead links are
 //! known before they are shown. A result's size is its file's, as it decodes: one that is kept is reported with its size
 //! once (`Poll::sized`), as a dead one is. Yandex's own figures for the sizes are not used (`pg_yandex::OtherSize` says
@@ -18,6 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use pg_jobs::events::Bus;
+use pg_model::analysis::FileHash;
 use pg_model::format::Format;
 use pg_model::orientation::Orientation;
 use pg_model::size::RowHeight;
@@ -95,6 +97,8 @@ pub struct Picture {
 pub struct Fetched {
     /// The downloaded file.
     pub file: Download,
+    /// The hash of the file's bytes (`FileHash::of`), which the marks are kept by.
+    pub hash: FileHash,
     /// Its format.
     pub format: Format,
     /// The picture made for the grid.
@@ -111,6 +115,47 @@ impl AsRef<[u8]> for Fetched {
     /// The file's bytes, as the host gave them: the animation player plays them without a copy.
     fn as_ref(&self) -> &[u8] {
         &self.file.bytes
+    }
+}
+
+/// The hashes of the pictures the user marked unavailable, shared by every search: a result whose file is one of them is
+/// dead as it comes in (its file is not decoded), and the results on the grid with one are taken off it (`Images::mark`).
+/// The app keeps them in the preferences.
+#[derive(Default)]
+pub struct Marks(Mutex<BTreeSet<FileHash>>);
+
+impl Marks {
+    /// The marks `hashes` are.
+    pub fn new(hashes: impl IntoIterator<Item = FileHash>) -> Marks {
+        Marks(Mutex::new(hashes.into_iter().collect()))
+    }
+
+    fn contains(&self, hash: &FileHash) -> bool {
+        self.set().contains(hash)
+    }
+
+    /// Marks `hash`: a result whose file it is, from now on, is dead.
+    pub fn insert(&self, hash: FileHash) {
+        self.set().insert(hash);
+    }
+
+    /// Unmarks every picture.
+    pub fn clear(&self) {
+        self.set().clear();
+    }
+
+    /// The marked hashes, in order.
+    pub fn hashes(&self) -> Vec<FileHash> {
+        self.set().iter().copied().collect()
+    }
+
+    /// How many pictures are marked.
+    pub fn count(&self) -> usize {
+        self.set().len()
+    }
+
+    fn set(&self) -> MutexGuard<'_, BTreeSet<FileHash>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -212,6 +257,8 @@ pub struct Images {
     fetch: Arc<dyn Fetch>,
     check: Check,
     changes: Arc<Bus<()>>,
+    /// The pictures the user marked unavailable: a file that is one of them is dead.
+    marks: Arc<Marks>,
     /// Set by [`Images::stop`]: the fetches under way are cut short (`Fetch::fetch`), and the decodes waiting end.
     cancel: AtomicBool,
     /// Woken when a slot frees up, when a decode ends, and when a request queues a result.
@@ -344,12 +391,18 @@ fn promote(t: &mut Table, id: u64) {
 impl Images {
     /// The files of a search, fetched with `fetch` and checked with `check`. Each dead result, and each kept one (with
     /// its size), is announced on `changes`.
-    pub fn new(fetch: Arc<dyn Fetch>, check: Check, changes: Arc<Bus<()>>) -> Arc<Images> {
-        Self::with_spawner(fetch, check, changes, thread_spawner())
+    pub fn new(fetch: Arc<dyn Fetch>, check: Check, changes: Arc<Bus<()>>, marks: Arc<Marks>) -> Arc<Images> {
+        Self::with_spawner(fetch, check, changes, marks, thread_spawner())
     }
 
     /// [`Images::new`], with the threads started by `spawn`.
-    fn with_spawner(fetch: Arc<dyn Fetch>, check: Check, changes: Arc<Bus<()>>, spawn: Spawner) -> Arc<Images> {
+    fn with_spawner(
+        fetch: Arc<dyn Fetch>,
+        check: Check,
+        changes: Arc<Bus<()>>,
+        marks: Arc<Marks>,
+        spawn: Spawner,
+    ) -> Arc<Images> {
         let kick = Kick::new();
         fetch.gate().subscribe(Arc::downgrade(&kick));
         Arc::new(Images {
@@ -358,6 +411,7 @@ impl Images {
             fetch,
             check,
             changes,
+            marks,
             cancel: AtomicBool::new(false),
             kick,
             decoders: Decoders::default(),
@@ -552,12 +606,17 @@ impl Images {
     /// is decoded.
     fn fetch_checked(&self, url: &ResultUrl, permit: Permit) -> Result<Arc<Fetched>, SourceError> {
         let file = self.fetch.fetch(url, permit, &self.cancel)?;
+        let hash = FileHash::of(&file.bytes);
+        // A picture the user marked is not decoded at all.
+        if self.marks.contains(&hash) {
+            return Err(SourceError::Marked);
+        }
         let _backlog = Backlog::enter(self);
         let _decode = self.decoders.enter(&self.cancel)?;
         let format = file.format.ok_or(SourceError::Undecodable("not a format this app knows"))?;
         let Picture { grid, size, animated, orientation } =
             (self.check)(&file.bytes).map_err(SourceError::Undecodable)?;
-        Ok(Arc::new(Fetched { file, format, grid, size, animated, orientation }))
+        Ok(Arc::new(Fetched { file, hash, format, grid, size, animated, orientation }))
     }
 
     /// [`Images::fetch_checked`], where a panic (the decoder's, on a malformed file) ends the result as dead: a result
@@ -574,6 +633,10 @@ impl Images {
     fn settle(&self, id: u64, outcome: Result<Arc<Fetched>, SourceError>) {
         {
             let mut t = lock(&self.table);
+            // A picture marked while its file was being decoded is dead too: the mark is checked again at the end.
+            let outcome = outcome.and_then(|fetched| {
+                if self.marks.contains(&fetched.hash) { Err(SourceError::Marked) } else { Ok(fetched) }
+            });
             let state = match outcome {
                 Ok(fetched) => {
                     t.sized.push(Measured {
@@ -704,6 +767,30 @@ impl Images {
     /// The results whose files came in since the last call, with their sizes, each once.
     pub fn take_sized(&self) -> Vec<Measured> {
         std::mem::take(&mut lock(&self.table).sized)
+    }
+
+    /// The results on the grid whose files are `hash` die now: they are reported dead (`take_dead`), so they come off the
+    /// grid as the others that died do. The results still being fetched or decoded are caught as they come in.
+    pub fn mark(&self, hash: FileHash) {
+        let died = {
+            let mut t = lock(&self.table);
+            let ids: Vec<u64> = t
+                .slots
+                .iter()
+                .filter(|(_, slot)| matches!(&slot.state, State::Ready(fetched) if fetched.hash == hash))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &ids {
+                if let Some(slot) = t.slots.get_mut(id) {
+                    slot.state = State::Dead(SourceError::Marked);
+                }
+            }
+            t.dead.extend(&ids);
+            ids.len()
+        };
+        if died > 0 {
+            self.changes.publish(());
+        }
     }
 }
 
@@ -868,7 +955,34 @@ mod tests {
     }
 
     fn images(fetch: Arc<dyn Fetch>, check: fn(&[u8]) -> Result<Picture, &'static str>) -> Arc<Images> {
-        Images::new(fetch, Arc::new(check), changes())
+        Images::new(fetch, Arc::new(check), changes(), Arc::default())
+    }
+
+    /// A picture the user marked is dead as it comes in: it is not kept, and it is reported dead, not sized.
+    #[test]
+    fn a_marked_picture_is_dead_as_it_comes_in() {
+        let marks = Arc::new(Marks::new([FileHash::of(b"picture")]));
+        let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks);
+        assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Marked)));
+        assert_eq!(images.take_dead(), vec![1]);
+        assert!(images.take_sized().is_empty());
+    }
+
+    /// Marking a picture on the grid takes every kept result of its file off it (reported dead, once), and a result of
+    /// that file that is fetched later is dead too.
+    #[test]
+    fn marking_a_picture_takes_its_kept_results_off_the_grid() {
+        let marks: Arc<Marks> = Arc::default();
+        let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks.clone());
+        images.get(1, "https://a.example/1.jpg").unwrap();
+        images.get(2, "https://b.example/2.jpg").unwrap();
+        let hash = images.get_known(1).unwrap().hash;
+        marks.insert(hash);
+        images.mark(hash);
+        assert_eq!(images.take_dead(), vec![1, 2]);
+        assert!(matches!(images.get_known(1), Err(SourceError::Marked)));
+        assert!(images.kept(2).is_none());
+        assert!(matches!(images.get(3, "https://c.example/3.jpg"), Err(SourceError::Marked)));
     }
 
     /// Bytes that are no picture make no grid picture.
@@ -1030,7 +1144,7 @@ mod tests {
             ThreadKind::Scheduler => Err(io::Error::other("no thread for the scheduler")),
             ThreadKind::Fetch => thread::Builder::new().name(name.to_string()).spawn(work).map(drop),
         });
-        let images = Images::with_spawner(counting(vec![]), Arc::new(accept), changes(), spawn);
+        let images = Images::with_spawner(counting(vec![]), Arc::new(accept), changes(), Arc::default(), spawn);
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         assert_eq!(images.get(1, "https://a.example/1.jpg").unwrap().file.bytes, b"picture");
     }
@@ -1040,7 +1154,7 @@ mod tests {
     fn a_request_fetches_inline_when_no_thread_can_start() {
         let spawn: Spawner =
             Box::new(|_: ThreadKind, _: &str, _: Box<dyn FnOnce() + Send>| Err(io::Error::other("no threads left")));
-        let images = Images::with_spawner(counting(vec![]), Arc::new(accept), changes(), spawn);
+        let images = Images::with_spawner(counting(vec![]), Arc::new(accept), changes(), Arc::default(), spawn);
         images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
         assert_eq!(images.get(1, "https://a.example/1.jpg").unwrap().file.bytes, b"picture");
         assert_eq!(images.take_dead(), Vec::<u64>::new());
@@ -1080,7 +1194,7 @@ mod tests {
     fn the_decode_backlog_bounds_the_fetches_started() {
         let hold = Arc::new(AtomicBool::new(true));
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), holding_check(hold.clone()), changes(), thread_spawner());
+        let images = Images::with_spawner(fetch.clone(), holding_check(hold.clone()), changes(), Arc::default(), thread_spawner());
         let results: Vec<(u64, String)> = (1..=20).map(|id| (id, format!("https://a.example/{id}.jpg"))).collect();
         images.prefetch(results);
         std::thread::sleep(Duration::from_millis(300));
@@ -1144,7 +1258,7 @@ mod tests {
             ThreadKind::Fetch => Err(io::Error::other("no thread for a fetch")),
         });
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), spawn);
+        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), Arc::default(), spawn);
         images.prefetch(vec![
             (1, "https://a.example/1.jpg".into()),
             (2, "https://a.example/2.jpg".into()),
@@ -1209,7 +1323,7 @@ mod tests {
             ThreadKind::Fetch => panic!("the spawn unwinds"),
         });
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), spawn);
+        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), Arc::default(), spawn);
         {
             let mut t = lock(&images.table);
             t.slots.insert(1, Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued });

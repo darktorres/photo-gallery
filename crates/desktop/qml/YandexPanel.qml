@@ -193,6 +193,12 @@ Rectangle {
                     enabled: yandex.searchPageUrl !== ""
                     onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
                 }
+                // The pictures marked unavailable, in every search: this unmarks them all (the results come back with the next search).
+                Button {
+                    text: words.text("ui-clear-marks")
+                    visible: yandex.markCount > 0
+                    onClicked: yandex.clearMarks()
+                }
                 Button {
                     text: words.text("ui-close")
                     onClicked: panel.close()
@@ -258,6 +264,7 @@ Rectangle {
                                 onToggled: chosen => yandex.togglePick(chosen)
                                 onRangeTo: chosen => yandex.pickTo(chosen)
                                 onPreviewRequested: chosen => preview.open(chosen)
+                                onMarkRequested: chosen => yandex.markUnavailable(chosen)
                             }
                         }
                     }
@@ -285,6 +292,7 @@ Rectangle {
                                 onToggled: chosen => yandex.togglePick(chosen)
                                 onRangeTo: chosen => yandex.pickTo(chosen)
                                 onPreviewRequested: chosen => preview.open(chosen)
+                                onMarkRequested: chosen => yandex.markUnavailable(chosen)
                             }
                         }
                     }
@@ -316,6 +324,7 @@ Rectangle {
         sizeText: yandex.previewWidth > 0 ? yandex.previewWidth + "×" + yandex.previewHeight : ""
         picked: yandex.previewPicked
         onPickRequested: chosen => yandex.togglePick(chosen)
+        onMarkRequested: chosen => yandex.markUnavailable(chosen)
         onClosed: panel.forceActiveFocus()
     }
     // The search previews the item the preview is open on, and none while it is closed.

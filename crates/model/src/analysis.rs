@@ -1,19 +1,44 @@
 //! What the import computes from one file, as data: the record the catalog stores and the grid reads. Producing it
 //! is the job of pg-analysis's `analyze` module. This module is the shape of the result, with no decoding and no I/O.
 
+use alloc::string::String;
+
 use crate::format::Format;
 use crate::orientation::Orientation;
 use crate::pdq;
 
 /// A file's content hash: the BLAKE3 of its bytes (tier 0a). The import stores it; the write-back makes it again for a
 /// file whose metadata it rewrote, so the analysis made from the same pixels stays.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FileHash(pub [u8; 32]);
 
 impl FileHash {
     /// The hash of `bytes`, loaded.
     pub fn of(bytes: &[u8]) -> FileHash {
         FileHash(*blake3::hash(bytes).as_bytes())
+    }
+
+    /// The hash as 64 lowercase hex digits (how the preferences keep it).
+    pub fn to_hex(self) -> String {
+        let mut out = String::with_capacity(64);
+        for &byte in &self.0 {
+            // Each nibble is below 16, so each is a digit.
+            out.extend(char::from_digit(u32::from(byte >> 4), 16));
+            out.extend(char::from_digit(u32::from(byte & 0x0F), 16));
+        }
+        out
+    }
+
+    /// The hash read back from its 64 hex digits; `None` when the text is not that.
+    pub fn from_hex(text: &str) -> Option<FileHash> {
+        if text.len() != 64 || !text.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+        }
+        Some(FileHash(bytes))
     }
 }
 
@@ -190,5 +215,25 @@ impl ThumbHash {
     /// The hash's bytes; all of the buffer for a length past it, which no encoder writes.
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.get(..usize::from(self.len)).unwrap_or(&self.bytes)
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use alloc::string::String;
+
+    use super::FileHash;
+
+    #[test]
+    fn a_hash_reads_back_from_its_hex() {
+        let hash = FileHash::of(b"picture");
+        let hex = hash.to_hex();
+        assert_eq!(hex.len(), 64);
+        assert_eq!(FileHash::from_hex(&hex), Some(hash));
+        assert_eq!(FileHash::from_hex(&hex.to_uppercase()), Some(hash), "either case reads back");
+        assert_eq!(FileHash::from_hex("abc"), None, "too short");
+        assert_eq!(FileHash::from_hex(&"g".repeat(64)), None, "not hex");
+        let signed = String::from("+") + hex.get(1..).unwrap_or_default();
+        assert_eq!(FileHash::from_hex(&signed), None, "a sign is not a digit");
     }
 }

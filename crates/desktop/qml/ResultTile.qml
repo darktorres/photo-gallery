@@ -16,6 +16,9 @@ FocusScope {
 
     // The keys of a tile that has the focus: the pick and the open, as the mouse gives them.
     activeFocusOnTab: true
+    Words {
+        id: words
+    }
     Keys.onPressed: e => {
         if (e.key === Qt.Key_Space) {
             if ((e.modifiers & Qt.ShiftModifier) !== 0)
@@ -71,6 +74,8 @@ FocusScope {
     signal toggled(int item)
     signal rangeTo(int item)
     signal previewRequested(int item)
+    // The menu's "Mark as unavailable": the picture is taken off the grid here and in every later search.
+    signal markRequested(int item)
     // The picture loaded or failed: the search moves its turn on from this row.
     signal thumbSettled(int row)
 
@@ -211,5 +216,18 @@ FocusScope {
             shiftSettle.stop();
             tile.previewRequested(tile.index);
         }
+    }
+    // A right click opens a menu with the one action, so a stray click cannot mark a picture.
+    Menu {
+        id: tileMenu
+        MenuItem {
+            text: words.text("ui-mark-unavailable")
+            onTriggered: tile.markRequested(tile.index)
+        }
+    }
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.RightButton
+        onClicked: mouse => tileMenu.popup(mouse.x, mouse.y)
     }
 }

@@ -223,7 +223,7 @@ mod tests {
         // The save path writes the recorded bytes of the results, from the search's images. The other size's name says
         // the size its file decodes to.
         let files = Arc::new(ReplayFiles::new(recording, Gate::new(pg_yandex::PER_SERVER)));
-        let pictures = Images::new(files, Arc::new(accept), changes.clone());
+        let pictures = Images::new(files, Arc::new(accept), changes.clone(), Arc::default());
         let folder = dir.join("saved");
         std::fs::create_dir_all(&folder).unwrap();
         let hits: Vec<Hit> = found.other.into_iter().chain(found.similar.into_iter().take(1)).collect();

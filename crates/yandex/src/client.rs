@@ -151,7 +151,12 @@ mod tests {
         assert_eq!(page.path(), "/images/search");
         // The photo's address goes through the query's encoding, so its own `?` and `&` come back as they were.
         let query: Vec<(String, String)> = page.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-        let want = [("rpt", "imageview"), ("url", "https://avatars.example/orig?x=1&y=2"), ("cbir_id", "CBIR1"), ("family", "none")];
+        let want = [
+            ("rpt", "imageview"),
+            ("url", "https://avatars.example/orig?x=1&y=2"),
+            ("cbir_id", "CBIR1"),
+            ("family", "none"),
+        ];
         let want: Vec<(String, String)> = want.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         assert_eq!(query, want);
     }

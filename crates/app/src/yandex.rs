@@ -26,7 +26,9 @@ use pg_model::size::RowHeight;
 use pg_model::yandex::{SaveFailure, Saved, SearchError, SimilarNote, YandexPhase, YandexStatus};
 use pg_platform::names::{disk_path, rule_path_of, shown};
 use pg_platform::native::PATH_RULES;
-use pg_yandex::{Client, DEFAULT_MAX_SIMILAR_PAGES, Fetcher, Gate, OtherSize, PER_SERVER, Similar, Upload, results_page};
+use pg_yandex::{
+    Client, DEFAULT_MAX_SIMILAR_PAGES, Fetcher, Gate, OtherSize, PER_SERVER, Similar, Upload, results_page,
+};
 
 use crate::inbox::Inbox;
 use crate::makers::Makers;

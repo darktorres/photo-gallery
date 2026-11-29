@@ -1194,7 +1194,13 @@ mod tests {
     fn the_decode_backlog_bounds_the_fetches_started() {
         let hold = Arc::new(AtomicBool::new(true));
         let fetch = counting(vec![]);
-        let images = Images::with_spawner(fetch.clone(), holding_check(hold.clone()), changes(), Arc::default(), thread_spawner());
+        let images = Images::with_spawner(
+            fetch.clone(),
+            holding_check(hold.clone()),
+            changes(),
+            Arc::default(),
+            thread_spawner(),
+        );
         let results: Vec<(u64, String)> = (1..=20).map(|id| (id, format!("https://a.example/{id}.jpg"))).collect();
         images.prefetch(results);
         std::thread::sleep(Duration::from_millis(300));

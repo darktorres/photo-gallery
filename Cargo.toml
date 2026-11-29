@@ -145,8 +145,8 @@ incremental = true
 inherits = "release"
 incremental = true
 
-# turbojpeg-sys with libjpeg-turbo on the dynamic C runtime, as the rest of the app; cxx-qt-build and qt-build-utils from
-# the cxx-qt fork (vendor/README.md): qt-build-utils gives the QML compiler the module's types, and cxx-qt-build's
+# turbojpeg-sys with libjpeg-turbo on the dynamic C runtime, as the rest of the app; cxx-qt-build, qt-build-utils and
+# cxx-qt-gen from the cxx-qt fork (vendor/README.md; cxx-qt-gen's copy is the fork's, so cxx-qt-macro uses it too): qt-build-utils gives the QML compiler the module's types, and cxx-qt-build's
 # content_key_env lets pg-desktop's build script rerun on a content key instead of file mtimes; rusqlite whose statement cache doesn't copy the SQL on every hit, and whose bundled SQLite
 # has the photo-gallery-defaults feature; thumbhash with a
 # reusable encoder that reads RGB; fast_image_resize whose resizer keeps its coefficients; quick-xml whose reader
@@ -159,6 +159,7 @@ gif = { git = "https://github.com/darktorres/image-gif", rev = "c79564c1cdf86e67
 image-webp = { git = "https://github.com/darktorres/image-webp", rev = "1e9023c914f8f0793544a34b2c02525ff183863e" }
 png = { git = "https://github.com/darktorres/image-png", rev = "2f176edb0a07b488d2b0236685f9ec184b91434e" }
 cxx-qt-build = { git = "https://github.com/darktorres/cxx-qt", rev = "f28843667283d3ddd2e27ce93e06b6c880530b87" }
+cxx-qt-gen = { git = "https://github.com/darktorres/cxx-qt", rev = "f28843667283d3ddd2e27ce93e06b6c880530b87" }
 qt-build-utils = { git = "https://github.com/darktorres/cxx-qt", rev = "f28843667283d3ddd2e27ce93e06b6c880530b87" }
 quick-xml = { git = "https://github.com/darktorres/quick-xml", rev = "eb2fa71d72e974bbd9e7fa6723326a8933b62dbd" }
 rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "ac441bb8a2d679d9b6d11b25f845631cd1e7c827" }

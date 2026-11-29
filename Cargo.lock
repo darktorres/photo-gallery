@@ -550,27 +550,12 @@ dependencies = [
  "cc",
  "codespan-reporting 0.11.1",
  "cxx-gen",
- "cxx-qt-gen 0.10.0 (git+https://github.com/darktorres/cxx-qt?rev=f28843667283d3ddd2e27ce93e06b6c880530b87)",
+ "cxx-qt-gen",
  "proc-macro2",
  "qt-build-utils",
  "quote",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "cxx-qt-gen"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6de19cacc58672a9fb70fad66e3d62b6aeb4b2f323b6251aeb99b50c6b6aa0c"
-dependencies = [
- "clang-format",
- "convert_case",
- "cxx-gen",
- "indoc",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -605,7 +590,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb794f10a4d27bfbd810eb8bf7fd7d9a0b0b5cefcd86a4c7b13ae3f8d4fa0169"
 dependencies = [
- "cxx-qt-gen 0.10.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "cxx-qt-gen",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

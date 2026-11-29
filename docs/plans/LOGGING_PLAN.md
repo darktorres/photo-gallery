@@ -28,6 +28,7 @@ resolved below or listed under "Findings outside this plan". Cut as defective al
 spans, per-thread handle slots, the per-lane pause flag, the DELETE-share liveness oracle, throttled loop heartbeats.
 
 **Decisions for the user to confirm at approval** (defaults stated; change on review):
+
 1. **Retention.** No size cap on any file. Dead run files older than 90 days are deleted at startup, never the newest 20
    and never a `Live` or `Unknown` file. This reverses "size-capped, rotated" in `NOTIFICATIONS_DESIGN.md` ("Decisions
    made with the user"), which is rewritten in place; `docs/plans/SECURITY_FLOW_REVIEW.md` treats unbounded log growth
@@ -40,6 +41,7 @@ spans, per-thread handle slots, the per-lane pause flag, the DELETE-share livene
 ## Design
 
 ### Crates and layering
+
 - **New `pg-span`** (emitter-side; depends on `tracing`, `tracing-subscriber` (registry), `pg-platform`; `pg-model` only
   if used): the `pg_span` macros, `TallyHandle`, the per-thread `Pulse`, `idle()`/`paused()`/`parked()` guards, `adopt()`,
   `tick()`, `in_statement()`, `gauge()`, `tally_here()`, `set_timing()`, the `pipeline.report` type. API sketch (fixed
@@ -83,6 +85,7 @@ spans, per-thread handle slots, the per-lane pause flag, the DELETE-share livene
   wasm crates do not.
 
 ### Files
+
 One file per run: `<home>/logs/<start>-<pid>.log` plus its sidecar `<run>.live` (no colons in names), created
 **with the first write** (the `session` record, at attach), only if the home directory already exists (`is_dir`; `logs/`
 is created with the file; a refused or missing home is never fabricated; `crates/driver/tests/pins.rs` pins that).
@@ -114,6 +117,7 @@ floor, recovers above 1.5x that, logs one `warn`; a volume permanently under the
 detail is disabled). **Retention** per decision 1 above.
 
 ### Record (strict JSON lines)
+
 `t` (ms UTC, write time), `mono_ms` (an `Instant` anchored at install, not wall-clock `clock::process_age_ms`), `level`,
 `target`, `thread`, `lane`, `span` (path), `msg`, `fields`, `kind` (`event`/`begin`/`end`/`snapshot`/`session`/
 `session_end`), `sid`/`parent_sid` (monotonic numbers we assign; registry ids are recycled); on `end`: `dur_ms` (creation
@@ -125,6 +129,7 @@ writes `session_end`. `begin` is written at span creation. Logs contain local pa
 (`LOGGING.md`); no URL query, cookie or token is ever put in a field.
 
 ### Layers and filter
+
 - One **file layer** (`Filtered`; *all* bookkeeping inside it: a bare layer anywhere demotes every callsite to
   `sometimes` and the global max level to TRACE) filtered by `floor ∪ PG_LOG`. The floor is a custom `Filter` (targets
   starting `pg_` and the `gallery` binary at `info`+, everything else at `warn`+; `callsite_enabled` and
@@ -172,6 +177,7 @@ writes `session_end`. `begin` is written at span creation. Logs contain local pa
   flag for a frame on the stack over 1 h.
 
 ### Spans, tallies, pulses
+
 - `dur_ms` runs creation to close; `end` is written on the last clone drop; `self_ms` is per-thread busy time (children
   charged only if entered on the same thread); `thread_ms` is the cross-thread sum.
 - **Movement lives on threads and flows to spans.** Each thread has a cache-line-padded `Pulse` slot (`Arc`, in a std
@@ -228,6 +234,7 @@ writes `session_end`. `begin` is written at span creation. Logs contain local pa
   of the lane's round (other callers exist: `checkpoint_if_wal_over`, removals, the writeback drain).
 
 ### Stall diagnosis, always on (the part that fixes the incident)
+
 1. **Loops bump pulses; they emit nothing**, including the scan's per-entry loop through the existing `beat` and every
    long loop named in Stage C; `note` where useful (the scan's current folder); `total` where known in O(1) (the walk's own
    count of fresh rows for the rebind tiers, the folder count for `mark_missing`, the count for `pending_import`). No
@@ -278,6 +285,7 @@ writes `session_end`. `begin` is written at span creation. Logs contain local pa
    `pending.*` events with count 0 are debug.
 
 ### Conventions
+
 Module-path targets everywhere; the inbox's dynamic source becomes a `source` field. Levels: `info` for round, pass,
 scan, `scan.walk`, `scan.after`, `pending.*` (count > 0), the rebind span and its tiers, `.ambiguous`, `.close`,
 `mark_missing` and its read/write/sweep, `thumbs.finish`, pipeline, `phase.*`, `cmd.driver.run`, snapshots, failure
@@ -292,6 +300,7 @@ holds with one emission path). Every spawned thread is named (`lane-N-<role>`, k
 covers the window).
 
 ### `pg-trace`
+
 `pg_trace` gains a `tracing` dependency. The `pg_stage_*` functions stay markers: each stores a cheap `Instant`
 (first occurrence only, including `round_done`, `tree_shown`, `list_shown`; no syscall, no I/O) in a static table; one
 anchor (`Instant` plus `process_age_ms`) is taken at install, outside the SDE/Pin window. `pg_trace::report()` after
@@ -342,6 +351,7 @@ place, the retention decision line updated), `docs/reference/README.md` (indexes
 
 **Stage C, instrument the incident path and the commands.** Rule: each pass has a `pass.*` span, a `pending` event (count
 > 0), pulses and totals on every long loop, debug events per batch, failures by class, end stats.
+
 - `crates/scan/src/lib.rs`: refusal; setup and `begin_scan` (holder on `Busy`); the walk pulse, `note` (current folder),
   per-entry `beat`, per-folder trace and skips; `checkpoint` stop (info) and `Paused` (debug); `take` waits over 5 s with
   worker progress; `worker` start/end and the silent `FolderRowReader::open` failure (warn); `write_batch`; lease
@@ -388,6 +398,7 @@ file for the intended callgrind change (`docs/perf/budgets.json` is a record of 
 `just perf`). Records under `docs/plans` and `docs/webclient` are left alone; live docs cite symbols, never `path:line`.
 
 ## Constraints that apply throughout
+
 `missing_docs` warn, `-D warnings`; `print_stderr`/`print_stdout` denied; `as_conversions` and the cast lints denied
 (the probe shows whether macro expansions trip them); `HashMap`/`HashSet`/`RandomState` banned (use `BTreeMap`);
 `SystemTime::now` and `std::env::temp_dir` banned (use `pg_platform::clock` and the platform helper); `#![forbid(unsafe_code)]`
@@ -399,6 +410,7 @@ windows are fixed constants); there are no memory caps or budget knobs. File edi
 branches (work on `main`); python tools run under 3.13 via uv, cargo under PowerShell.
 
 ## Verification
+
 1. Unit and integration tests per stage; the rebuilt capture-based tests; `tools/test_ci_files.py` registry checks.
 2. Batch builds and tests at the end of each stage (not after each edit), natively on Windows (`PG_QT_DIR` set; no static
    Qt build; ask before anything long): `cargo check`, `clippy -D warnings`, `cargo test` for platform, span, log,
@@ -436,6 +448,7 @@ branches (work on `main`); python tools run under 3.13 via uv, cargo under Power
    guard (UI-thread p99 write latency is an exit criterion).
 
 ## Risks
+
 - Stage B is large; it is ordered crate by crate so each step builds, old APIs go last, and the docs and tools that name
   them change in the same step.
 - Per-record NTFS append cost under real-time antivirus is unmeasured until the Stage B benchmark.
@@ -445,6 +458,7 @@ branches (work on `main`); python tools run under 3.13 via uv, cargo under Power
 - `GetThreadTimes` has timer-tick resolution; tests use an injected CPU source, and the real source is tested loosely.
 
 ## Findings outside this plan (reported, not fixed here)
+
 - The scan walk's `seen: BTreeSet<FileIdentity>` (`crates/scan/src/lib.rs`) and the in-memory `temp.scan_seen` TEMP table
   (`temp_store = MEMORY`, `crates/catalog/src/schema.rs`) grow with library size, which breaks the bounded-memory rule and
   is a strong candidate for the 4 GB working set; `DELETE FROM temp.scan_seen` runs over all rows at each walk start and

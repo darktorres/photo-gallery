@@ -102,7 +102,9 @@ class PinnedOnce(unittest.TestCase):
         for group in ("eval", "tools"):
             self.assertIn("images", group_names(group, groups), group)
         image_pins = [entry for entry in groups["images"] if isinstance(entry, str)]
-        self.assertEqual(sorted(re.split(r"[=<>!~ ]", entry, maxsplit=1)[0].lower() for entry in image_pins), ["numpy", "pillow"])
+        self.assertEqual(
+            sorted(re.split(r"[=<>!~ ]", entry, maxsplit=1)[0].lower() for entry in image_pins), ["numpy", "pillow", "scipy"]
+        )
 
 
 class JustValue(unittest.TestCase):

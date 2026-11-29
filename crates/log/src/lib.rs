@@ -404,7 +404,8 @@ mod tests {
         assert_eq!(feed.kept.len(), RING_RECORDS);
         assert_eq!(feed.kept[0].seq, 10);
 
-        let big = Logger::new();
+        // With a file: a record that no file takes is written to stderr (`fallback`), which would print the whole ring.
+        let (big, _) = logger("ring_bytes", FILE_CAP);
         let text = "x".repeat(MESSAGE_CAP);
         for _ in 0..(RING_BYTES / MESSAGE_CAP) + 5 {
             big.log(Level::Info, "t", &text, None);

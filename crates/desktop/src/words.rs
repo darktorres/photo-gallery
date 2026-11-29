@@ -131,7 +131,7 @@ mod tests {
         let line = source.lines().find(|line| line.contains("readonly property int count:")).expect("the stub's count");
         let stub: u32 =
             line.split("count:").nth(1).unwrap_or_default().trim().trim_end_matches(';').parse().expect("a number");
-        assert_eq!(stub, crate::MASCOT_COUNT);
+        assert_eq!(stub, crate::bridges::mascots_state::MASCOT_COUNT);
     }
 
     /// Every id the QML asks for is an entry of `ui.ftl`, and every entry is asked for by some QML. The key hint keys and

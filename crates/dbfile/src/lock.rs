@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use pg_platform::file::{LOCK_SUFFIX, beside};
 
-use crate::BUSY_TIMEOUT;
+/// How long a connection to a database file waits for another connection's lock before it fails with "database is
+/// locked": the busy timeout every connection sets (the catalog's `apply_settings` and read-only open, the cache's writer
+/// and readers). The file lock's retries ([`Lock`], [`Live`]) are derived from it.
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a file lock's retry waits between its tries, and how many tries there are: together they wait as long as a
 /// connection's busy timeout ([`BUSY_TIMEOUT`]), so a holder that waits for a file lock and a connection give up together.

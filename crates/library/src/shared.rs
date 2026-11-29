@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pg_catalog::VolumeSet;
 use pg_jobs::NoticeSink;
 use pg_jobs::events::Bus;
-use pg_jobs::pipeline::Options;
+use pg_jobs::pipeline::{self, Options, Readers, SizeRefused};
+use pg_jobs::tuner::MAX_READERS;
 use pg_model::features::Features;
 use pg_model::job::Change;
 use pg_model::removal::Volumes;
@@ -274,13 +275,24 @@ impl TestHooks {
 }
 
 /// The counts a developer pinned for a run (`RunnerConfig`): the run's pass options take them in place of the defaults
-/// (`inner::pinned_options`). Nothing else reads the environment or a flag for them.
+/// (`pinned_options`). Nothing else reads the environment or a flag for them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pins {
     /// The reads in flight, when pinned.
     pub(crate) readers: Option<NonZeroUsize>,
     /// The decode threads, when pinned.
     pub(crate) workers: Option<NonZeroUsize>,
+}
+
+/// The pass options a run's lanes give their passes, below normal (the one background priority): the defaults, or the
+/// counts a run pinned (`Pins`), with the slots that follow from them as they do by default. Unpinned, the readers are
+/// sized for the most a tuned pass takes ([`MAX_READERS`]); each lane hands its passes its tuners (`Inner::options`).
+/// Refused when the pinned counts are out of range (`Options::sized`): the runner does not start with them. Here, with
+/// `Pins`, so the lanes' state (`inner`) need not be named by the shared state.
+pub(crate) fn pinned_options(pins: Pins) -> Result<Options, SizeRefused> {
+    let readers = pins.readers.unwrap_or(MAX_READERS);
+    let workers = pins.workers.unwrap_or_else(pipeline::default_workers);
+    Options::sized(Readers::Fixed(readers), workers, Priority::BelowNormal)
 }
 
 /// What the lanes share: the catalog's path, the thumbnail cache, the cells, the notices and the change bus, the tally of
@@ -298,7 +310,7 @@ pub(crate) struct Shared {
     pub(crate) parks: Parks,
     /// The passes a round runs (`Runner::set_passes`): read at the start of each round.
     pub(crate) passes: PassCell,
-    /// The pass options of the run's lanes (`inner::pinned_options`): the defaults, or the counts a developer pinned
+    /// The pass options of the run's lanes (`pinned_options`): the defaults, or the counts a developer pinned
     /// (`RunnerConfig`), checked when the run starts. Sized for the most readers a tuned pass takes. Each lane adds its
     /// tuner (`Inner::options`).
     pub(crate) options: Options,
@@ -336,8 +348,7 @@ impl Shared {
             tally,
             parks: Parks::default(),
             passes: PassCell::new(PassMask::ALL),
-            options: crate::inner::pinned_options(Pins::default())
-                .unwrap_or_else(|_| Options::new(Priority::BelowNormal)),
+            options: pinned_options(Pins::default()).unwrap_or_else(|_| Options::new(Priority::BelowNormal)),
             pinned: false,
             profiles: None,
             on_tuning: None,

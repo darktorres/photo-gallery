@@ -8,13 +8,13 @@ Measured results moved here from the former `FINDINGS.md` log. Each entry says w
 
 - **Reader sweep on the SSDs (`tools/readers_sweep.ps1`, 2026-11-28; release driver built after `23b121fc`):** the import of 10,000 JPEGs (1.28 GB), cold cache (standby list purged before each run), three rounds in rotating order, reads in flight pinned at 1, 2, 4 and 8, and tuned (auto). Median (range) of the import time:
 
-  | Count | NVMe, D: | SATA SSD, C: |
-  |-------|----------|--------------|
-  | 1     | 1.77 s (0.99–2.04) | 2.19 s (1.74–2.36) |
-  | 2     | 0.95 s | 1.15 s (0.38–1.18) |
-  | 4     | 0.51 s (0.49–0.52) | 0.68 s (0.38–0.68) |
+  | Count | NVMe, D:               | SATA SSD, C:           |
+  |-------|------------------------|------------------------|
+  | 1     | 1.77 s (0.99–2.04)     | 2.19 s (1.74–2.36)     |
+  | 2     | 0.95 s                 | 1.15 s (0.38–1.18)     |
+  | 4     | 0.51 s (0.49–0.52)     | 0.68 s (0.38–0.68)     |
   | 8     | **0.32 s** (0.30–0.34) | **0.36 s** (0.34–0.44) |
-  | auto  | 0.55 s | 0.75 s (0.35–0.76) |
+  | auto  | 0.55 s                 | 0.75 s (0.35–0.76)     |
 
   - Eight readers beat four on both drives. The tuner's start for a solid drive is four, so it sits below the best count on both.
   - Auto stayed at its start (about 4 readers) and recorded no tuner status. Each pass lasts under the tuner's 3 s window, so no window was judged and the count was never learned. These runs test the start count, not the controller; a pass that fills several windows is needed for that.

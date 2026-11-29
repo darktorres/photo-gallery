@@ -6,6 +6,7 @@ use crate::frame_sink::Frames;
 use crate::rows::file_id_of;
 
 use crate::bridges::animation_bridge::qobject;
+use crate::bridges::animation_state::Watched;
 
 use core::pin::Pin;
 use std::path::PathBuf;
@@ -16,30 +17,7 @@ use cxx_qt_lib::QString;
 use pg_client::image::ImageRequest;
 use pg_client::revision::Ticket;
 use pg_model::ids::FileId;
-use pg_model::player::PlayerError;
-use pg_render::player::{Player, Sink, Size, read_file, shared};
-
-/// An animation's sink: its frames go to the video sink (`Frames`), and the player's failures to `report`, which its owner
-/// makes on the window's thread (an `AnimationPlayer`'s `playerError`, or a result player's): a failure of a run that is no
-/// longer the one played is dropped there.
-pub(crate) struct Watched {
-    frames: Frames,
-    report: Box<dyn Fn(String) + Send + Sync>,
-}
-
-impl Sink for Watched {
-    fn present(&self, width: u32, height: u32, rgba: &[u8]) {
-        self.frames.present(width, height, rgba);
-    }
-
-    fn failed(&self, error: PlayerError) {
-        (self.report)(pg_wording::player_error(&error));
-    }
-
-    fn close(&self) {
-        self.frames.close();
-    }
-}
+use pg_render::player::{Player, Size, read_file, shared};
 
 impl qobject::AnimationPlayer {
     /// The height the frames are shown at (0 for the file's own size): restarts the playback at it.
@@ -159,7 +137,7 @@ impl qobject::AnimationPlayer {
             crate::pump::deliver(&player, move |player| player.animation_failed(file_id, &text));
         });
         let Some(sink) = &self.sink else { return };
-        let frames = Watched { frames: Frames::of(sink), report };
+        let frames = Watched::new(Frames::of(sink), report);
         let paused = !self.playing;
         // The file is read on the player's thread, not the window's.
         let size = u32::try_from(self.height).ok().filter(|&px| px > 0).map_or(Size::Native, Size::Height);
@@ -239,7 +217,7 @@ impl qobject::ResultAnimationPlayer {
         let report = Box::new(move |text: String| {
             crate::pump::deliver(&player, move |player| player.result_failed(generation, &text));
         });
-        let frames = Watched { frames: Frames::of(sink), report };
+        let frames = Watched::new(Frames::of(sink), report);
         let load = shared(move || {
             crate::app::get().yandex().kept_image(id).ok_or_else(|| "the result's file is not kept".to_string())
         });

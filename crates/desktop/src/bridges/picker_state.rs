@@ -5,10 +5,8 @@ use std::path::PathBuf;
 
 use cxx_qt_lib::{QString, QStringList};
 
-use crate::bridges::picker_bridge::qobject;
-
 /// What a chosen folder is for. QML names it through the bridge's enum (`FolderPicker.AddFolder`); this is the domain's own,
-/// and [`Purpose::to_qml`] and [`Purpose::from_qml`] map between the two.
+/// and [`Purpose::to_qml`] and [`Purpose::from_qml`] (in the bridge, which owns the QML enum) map between the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
     /// A folder added to the library.
@@ -17,25 +15,6 @@ pub(crate) enum Purpose {
     SaveCrops,
     /// The folder the Yandex pictures are saved into.
     YandexSave,
-}
-
-impl Purpose {
-    /// The bridge's value for this purpose, as the signals pass it to QML.
-    pub(crate) fn to_qml(self) -> qobject::Purpose {
-        match self {
-            Purpose::AddFolder => qobject::Purpose::AddFolder,
-            Purpose::SaveCrops => qobject::Purpose::SaveCrops,
-            Purpose::YandexSave => qobject::Purpose::YandexSave,
-        }
-    }
-
-    /// The purpose of the number QML passed (`pick`, `chooseCommandLine`: the `Purpose` value's number); `None` for a
-    /// number that names none.
-    pub(crate) fn from_qml(repr: i32) -> Option<Purpose> {
-        [Purpose::AddFolder, Purpose::SaveCrops, Purpose::YandexSave]
-            .into_iter()
-            .find(|purpose| purpose.to_qml().repr == repr)
-    }
 }
 
 /// The app's dialog: the purpose, the folder it is in, and the folders in it, in order.

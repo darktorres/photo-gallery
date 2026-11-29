@@ -272,7 +272,9 @@ class WindowsFolders(unittest.TestCase):
 
 class StaticBuildEnvironment(unittest.TestCase):
     def test_the_msvc_folder_comes_first_then_msys_then_the_rest(self):
-        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"PATH": "C:/rest"}, clear=False):
+        # The rest of PATH is any two entries: a drive-letter entry would split on the colon of os.pathsep off Windows.
+        rest = os.pathsep.join(["rest-a", "rest-b"])
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"PATH": rest}, clear=False):
             msys = Path(folder)
             (msys / "usr" / "bin").mkdir(parents=True)
             cl = str(Path(folder) / "msvc" / "cl.exe")
@@ -281,7 +283,7 @@ class StaticBuildEnvironment(unittest.TestCase):
             imported.assert_called_once_with(Path("BT"), pgtools.MSVC_TOOLSET)
             parts = os.environ["PATH"].split(os.pathsep)
             self.assertEqual(parts[:2], [str(Path(cl).parent), str(msys / "usr" / "bin")])
-            self.assertEqual(parts[-1], "C:/rest")
+            self.assertEqual(parts[-2:], ["rest-a", "rest-b"])
             self.assertEqual(os.environ["MSYS2_PATH_TYPE"], "inherit")
 
     def test_a_missing_msys_ends_the_program(self):

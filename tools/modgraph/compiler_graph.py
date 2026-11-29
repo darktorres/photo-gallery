@@ -1,8 +1,10 @@
 """The compiler's module graph: `cargo modules dependencies` for each library crate, and its module-level cycle groups.
 
 Runs on the target of the current machine (Windows on the host; Linux in the pg-dev container). For each library crate
-it writes the DOT graph to OUT/<crate>.dot, maps each item to its enclosing module (the "uses" edges only),
-and prints the cycle groups (strongly connected components with more than one module). cargo-modules cannot see the
+it writes the DOT graph to OUT/<crate>.dot, maps each item to its enclosing module (the "uses" edges only), and each
+member of an impl to the file of its impl block (cargo-modules names the member under its type, which may live in
+another module: see impl_home), and prints the cycle groups (strongly connected components with more than one module).
+cargo-modules cannot see the
 cxx-qt bridge modules, so the text scan (module_graph.py) covers those; `just modgraph` runs both.
 
 A crate's graph is reused, without calling cargo-modules, when nothing that shapes it has changed: the crate's own
@@ -22,7 +24,8 @@ import sys
 from pathlib import Path
 
 from allowlist import check_all, target_source
-from module_graph import REPO, sccs
+from module_graph import REPO, is_test_file, production_text, sccs
+from module_graph import module_of as file_module
 
 DEFAULT_OUT = REPO / "target" / "modgraph" / "cargo-modules"
 NODE = re.compile(r'^\s*"([^"]+)" \[label="([^"]*)"', re.MULTILINE)
@@ -99,8 +102,30 @@ def graph_of(crate):
     return run.stdout
 
 
-def cycle_groups(dot, crate):
-    """The module-level cycle groups of one crate's DOT graph, and the number of module edges."""
+def crate_sources(folder):
+    """The crate's production files, as (module, text) with the test items and the comments blanked."""
+    sources = []
+    for path in sorted((folder / "src").rglob("*.rs")):
+        rel = path.resolve().relative_to(REPO).as_posix()
+        if not is_test_file(rel):
+            sources.append((file_module(rel), production_text(path.read_text(encoding="utf-8"))))
+    return sources
+
+
+def impl_home(member, owner, sources):
+    """The module of the one production file that defines `member` and has an `impl` naming `owner`, or None when there
+    is no such file or more than one. An inherent method is written in the file of its impl block, which can be another
+    module than its type's; cargo-modules names it under the type, so the impl's file is where it is placed. When the
+    file cannot be told, the caller keeps the type's module."""
+    define = re.compile(rf"\b(?:fn|const|static|type)\s+{re.escape(member)}\b")
+    impl = re.compile(rf"\bimpl\b[^{{;]*\b{re.escape(owner)}\b")
+    homes = {mod for mod, text in sources if define.search(text) and impl.search(text)}
+    return homes.pop() if len(homes) == 1 else None
+
+
+def cycle_groups(dot, crate, sources):
+    """The module-level cycle groups of one crate's DOT graph, and the number of module edges. `sources` are the crate's
+    production files (see crate_sources)."""
     prefix = crate.replace("-", "_")
 
     def name(node):
@@ -111,11 +136,15 @@ def cycle_groups(dot, crate):
 
     def module_of(item):
         parts = item.split("::") if item else []
-        for k in range(len(parts), -1, -1):
-            candidate = "::".join(parts[:k])
-            if candidate in modules:
-                return candidate
-        return ""
+        # The longest prefix of the item that is a module (the crate root, "", always is one).
+        k = max(i for i in range(len(parts) + 1) if "::".join(parts[:i]) in modules)
+        candidate = "::".join(parts[:k])
+        if k >= len(parts) - 1:
+            return candidate
+        # A member of a type (a method, a constant): in the file of the impl that defines it, when that is unique.
+        # A file that is not a module of the compiled crate (it is not declared by any `mod`) cannot be a home.
+        home = impl_home(parts[-1], parts[-2], sources)
+        return home if home in modules else candidate
 
     edges = {}
     for a, b, label in EDGE.findall(dot):
@@ -161,7 +190,7 @@ def main():
             (out / f"{crate}.key").write_text(key, encoding="utf-8")
         else:
             reused += 1
-        groups, edges = cycle_groups(dot, crate)
+        groups, edges = cycle_groups(dot, crate, crate_sources(folder))
         groups_total += len(groups)
         print(f"{crate}: {edges} module edges, {len(groups)} cycle group(s)")
         for group in groups:

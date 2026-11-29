@@ -8,7 +8,8 @@
 //! object's typed properties (`command_line_bridge.rs`). The path options (`--screenshot`, `--log-view`, …) are read
 //! exactly as the system gave them ([`path`]), since a path need not be text.
 
-use crate::command_line_bridge::qobject;
+use crate::bridges::command_line_bridge::qobject;
+use crate::bridges::mascots_state::MASCOT_COUNT;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -254,8 +255,8 @@ fn read_of(args: &[OsString], dev_env: Parsed) -> Read {
             t.trim()
                 .parse::<u32>()
                 .ok()
-                .filter(|m| (1..=crate::MASCOT_COUNT).contains(m))
-                .ok_or_else(|| format!("is not a mascot: 1 to {}", crate::MASCOT_COUNT))
+                .filter(|m| (1..=MASCOT_COUNT).contains(m))
+                .ok_or_else(|| format!("is not a mascot: 1 to {}", MASCOT_COUNT))
         }),
         menu_views: typed(&parsed, "menu", &mut bad, |t| {
             if t == "views" { Ok(()) } else { Err("is not a menu: views is the only one".to_string()) }
@@ -610,7 +611,7 @@ mod tests {
     /// Every hook and start option reads to its type, and the QML's "not given" values are the defaults.
     #[test]
     fn the_hooks_read_typed() {
-        let last = format!("--mascot={}", crate::MASCOT_COUNT);
+        let last = format!("--mascot={}", MASCOT_COUNT);
         let r = read(
             &[
                 "--select=5",
@@ -631,7 +632,7 @@ mod tests {
         );
         assert!(r.bad.is_empty(), "{:?}", r.bad);
         let h = &r.hooks;
-        assert_eq!((h.select, h.view, h.zoom, h.mascot), (Some(5), Some(0), Some(2.5), Some(crate::MASCOT_COUNT)));
+        assert_eq!((h.select, h.view, h.zoom, h.mascot), (Some(5), Some(0), Some(2.5), Some(MASCOT_COUNT)));
         assert!(h.menu_views && h.library && !h.save_view && !h.log && !h.inbox && h.pseudo);
         assert_eq!(h.inbox_expand, None, "the expansion needs the inbox hook, and this run has none");
         assert_eq!(h.viewer_keys, ["L", "B", "r3"]);
@@ -644,7 +645,7 @@ mod tests {
 
     #[test]
     fn a_bad_hook_value_is_named_and_reads_as_not_given() {
-        let past = format!("--mascot={}", crate::MASCOT_COUNT + 1);
+        let past = format!("--mascot={}", MASCOT_COUNT + 1);
         let r = read(
             &[
                 "--select=-1",

@@ -126,7 +126,9 @@ def main() -> None:
 
     # `just test-tools` and `just test-eval`.
     run("Python tools tests", [sys.executable, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"])
-    run("Eval tools tests", [sys.executable, "-m", "unittest", "discover", "-s", "eval", "-p", "test_*.py"])
+    # The project's environment (`uv run`, as `just test-eval` runs them): its default groups hold numpy and Pillow, which
+    # the bench and viewer tests import. The lint environment this script runs in has neither.
+    run("Eval tools tests", ["uv", "run", "python", "-m", "unittest", "discover", "-s", "eval", "-p", "test_*.py"])
 
     print("\nAll Linux checks passed.")
 

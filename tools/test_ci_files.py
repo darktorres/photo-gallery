@@ -160,7 +160,9 @@ class Pins(unittest.TestCase):
     def test_the_ffmpeg_checksum_is_exported_as_the_cache_key(self):
         # The FFmpeg cache's key is this value (ci.yml), so a new pin is a new cache.
         self.assertRegex(PINNED["ffmpeg_sha256"], r"^[0-9a-f]{64}$")
-        self.assertEqual(dict(pin_values())["FFMPEG_SHA256"], PINNED["ffmpeg_sha256"])
+        # The Linux pins name the runner's temp folder, which only a GitHub Actions run sets: the test sets it itself.
+        with mock.patch.dict(os.environ, {"RUNNER_TEMP": "/runner-temp"}):
+            self.assertEqual(dict(pin_values())["FFMPEG_SHA256"], PINNED["ffmpeg_sha256"])
 
     def test_the_container_checks_rustup_init_against_the_justfile_pin(self):
         # The container's rustup step verifies the installer with the same SHA-256 the Justfile pins (and ci_setup.py reads).

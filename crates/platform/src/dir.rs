@@ -230,17 +230,7 @@ impl RootFacts for SystemFacts {
     type Handle = std::os::windows::io::OwnedHandle;
 
     fn volume_root(&self, path: &[Unit]) -> io::Result<Vec<Unit>> {
-        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
-        // The path as it was typed: the volume calls are given the plain form.
-        let mut wide = NativePath::default();
-        wide.set_plain(&[path]);
-        let mut out = vec![0; 32 * 1024];
-        let len = u32::try_from(out.len()).map_err(io::Error::other)?;
-        // SAFETY: `wide` is NUL-terminated and outlives the call; `out` is writable for its length.
-        if unsafe { GetVolumePathNameW(wide.units().as_ptr(), out.as_mut_ptr(), len) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(until_nul(&out))
+        crate::volume::volume_root(path)
     }
 
     fn drive_type(&self, volume_root: &[Unit]) -> DriveType {

@@ -525,7 +525,7 @@ impl Inner {
         let WriteTarget { path: path_rule, format: known, kind } = catalog.write_target(job.file_id)?;
 
         // Videos aren't rewritten (a copy of GBs per change): a turn stays in the catalog. A rating isn't queued for
-        // one (`queue::rating_in_file_possible` asks for an image first); one queued before that rule is done here.
+        // one (`pg_model::media::rating_in_file_possible` asks for an image first); one queued before that rule is done here.
         if kind == Kind::Video && job.temp.is_none() {
             match job.write {
                 Write::Rotation(turns) => self.keep_turn_in_catalog(catalog, job, turns)?,

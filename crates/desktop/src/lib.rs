@@ -51,25 +51,17 @@ mod words;
 mod worker;
 mod yandex;
 
-/// The mascots the window has: the files `01.png` to `NN.png` in resources/mascots, counted by build.rs (`PG_MASCOT_COUNT`).
-/// The `--mascot` range, its error text and the `Mascots` object QML reads all take this one number.
-pub(crate) const MASCOT_COUNT: u32 = match u32::from_str_radix(env!("PG_MASCOT_COUNT"), 10) {
-    Ok(count) => count,
-    Err(_) => panic!("build.rs sets PG_MASCOT_COUNT to the number of mascots"),
-};
-
 use std::ffi::OsString;
 use std::io::Write;
 
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 
-// The bridges the window's own code names (app_icon, gpu_device, providers, live_reload) come in here by their new path.
-// command_line_bridge, gui_app_bridge and screenshot_bridge are still named by their old paths in command_line.rs,
-// gui_app.rs and screenshot.rs: this import keeps those paths until those files move to `bridges::`.
+// The bridges the window's own code names come in here, by their path under `bridges`. The files that name a bridge
+// import it there themselves, so nothing below the root names the root.
 #[cfg(debug_assertions)]
 use bridges::live_reload;
-use bridges::{app_icon, command_line_bridge, gpu_device_bridge, gui_app_bridge, providers_bridge, screenshot_bridge};
+use bridges::{app_icon, gpu_device_bridge, providers_bridge};
 
 /// Opens the app with the program's arguments (the program's name first). Returns when its window closes, with the
 /// application's exit status (`QGuiApplication::exec`'s: 0, or 1 when a `--screenshot` run found no window to save;

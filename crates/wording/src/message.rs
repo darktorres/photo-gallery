@@ -6,7 +6,7 @@ use pg_model::notice::{Notice, Source};
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::PathRules;
 
-use super::words::shown;
+use super::words::{plural_args, shown};
 
 /// A value a message gives its entry (under the field's name), and a sample of it for the tests.
 trait Arg {
@@ -37,13 +37,6 @@ impl Arg for Option<f64> {
     fn sample() -> Self {
         Some(1.5)
     }
-}
-
-/// A plural entry's count under `key`: Fluent selects the form by the number, and `text` holds its digits, with no
-/// thousands separator. Every plural count of the lines and of the notices goes through here.
-pub(crate) fn plural_args<'a>(a: &mut FluentArgs<'a>, key: &'static str, count: u64) {
-    a.set(key, count);
-    a.set("text", count.to_string());
 }
 
 /// A count, for a plural entry (see [`plural_args`]).

@@ -12,7 +12,7 @@ use pg_model::refusal::RefusedReason;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::write::WriteKind;
 
-use super::message::plural_args;
+use super::words::plural_args;
 
 /// Opens a path's isolation (U+2068 FIRST STRONG ISOLATE): the path takes its direction from its own first strong
 /// character, and the words around it keep theirs.

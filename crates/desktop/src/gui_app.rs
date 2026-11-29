@@ -2,7 +2,7 @@
 //! the process's arguments again and copies each one; this passes Qt the same arguments `command_line` reads
 //! (cpp/gui_app.cpp).
 
-use crate::gui_app_bridge::ffi;
+use crate::bridges::gui_app_bridge::ffi;
 use pg_platform::args::arg_bytes;
 
 use std::ffi::OsString;

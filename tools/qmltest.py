@@ -30,7 +30,10 @@ TESTS = REPO / "crates" / "desktop" / "tests" / "qml"
 HOST_SOURCE = REPO / "crates" / "desktop" / "tests" / "qml_host"
 MASCOTS = REPO / "crates" / "desktop" / "resources" / "mascots"
 STAGED = REPO / "target" / "qmltest"
-HOST_BUILD = REPO / "target" / "qml_host"
+# Each platform has its own build folder: CMake's cache names the source folder it was made for, so one folder shared by
+# the Windows checkout and the Linux container (both under this repository's target/) fails the other's configure.
+# Linux keeps target/qml_host, which the CI job's core-dump step reads.
+HOST_BUILD = REPO / "target" / ("qml_host-windows" if WINDOWS else "qml_host")
 OUT = REPO / "target" / "qmltest.txt"
 
 

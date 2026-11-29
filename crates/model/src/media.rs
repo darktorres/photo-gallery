@@ -6,7 +6,15 @@ use alloc::string::String;
 
 use serde::{Deserialize, Serialize};
 
-use crate::format::Format;
+use crate::format::{Format, can_hold_rating};
+
+/// Whether a file of `kind` and analyzed `format` (`None` when it isn't analyzed yet) may hold a rating of its own: an
+/// image (a video keeps its rating in the catalog, as rewriting it would copy GBs), whose format can hold one
+/// ([`can_hold_rating`]) or isn't known yet. The writer decides for an unknown format once it has read the file
+/// (`pg-writeback`). Here, with the kinds, so `format` does not depend on `media`.
+pub fn rating_in_file_possible(kind: Kind, format: Option<Format>) -> bool {
+    kind == Kind::Image && format.is_none_or(can_hold_rating)
+}
 
 /// Every extension the library holds, with the format an image of it is (`None` for a video), in code order: an
 /// extension's position is its stored code (`files.ext`, [`Ext::code`]), so the list is append-only. A new extension goes

@@ -62,6 +62,13 @@ pub fn ui(id: &str, count: f64, text: &str, other: &str) -> String {
     shown(id, &args)
 }
 
+/// A plural entry's count under `key`: Fluent selects the form by the number, and `text` holds its digits, with no
+/// thousands separator. Every plural count of the lines and of the notices goes through here.
+pub(crate) fn plural_args<'a>(a: &mut FluentArgs<'a>, key: &'static str, count: u64) {
+    a.set(key, count);
+    a.set("text", count.to_string());
+}
+
 /// The entry `id` worded with `args`, in English or in the pseudo-locale; the id itself when there is no entry.
 pub(super) fn shown(id: &str, args: &FluentArgs<'_>) -> String {
     let line = BUNDLE.with(|bundle| {

@@ -166,7 +166,7 @@ impl Runner {
         shared.passes.set(config.passes);
         let mut shared = shared;
         let pins = Pins { readers: config.pin_readers, workers: config.pin_workers };
-        shared.options = crate::inner::pinned_options(pins)
+        shared.options = crate::shared::pinned_options(pins)
             .map_err(|refused| Error::step(format!("the pinned counts {pins:?} are refused"), refused))?;
         shared.pinned = pins.readers.is_some();
         shared.profiles = config.profiles;

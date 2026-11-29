@@ -38,7 +38,7 @@ pub const MAX_ATTEMPTS: i64 = 5;
 
 impl Catalog {
     /// Rate a file: 1–5, or `None` to clear. The catalog changes at once. With `write_back`, the rating is also queued
-    /// for the file itself (`pg_writeback`) when it may hold one (`pg_model::format::rating_in_file_possible`: an image whose format can
+    /// for the file itself (`pg_writeback`) when it may hold one (`pg_model::media::rating_in_file_possible`: an image whose format can
     /// hold one, or that isn't analyzed yet, but not one whose analysis failed) and it differs from what the file holds;
     /// clearing writes 0 only into a file that holds a rating.
     pub fn set_rating(&self, file_id: FileId, rating: Option<Rating>, write_back: bool) -> Result<()> {
@@ -60,7 +60,7 @@ impl Catalog {
             )
             .optional()?;
         let can_hold = target
-            .is_some_and(|(kind, format, failed)| !failed && pg_model::format::rating_in_file_possible(kind, format));
+            .is_some_and(|(kind, format, failed)| !failed && pg_model::media::rating_in_file_possible(kind, format));
         // The file's rating as it holds it (no `file_ratings` row is unrated), and the rating it should hold. Unrated is
         // written as 0, the job's wire value.
         let in_file: Option<u8> =
@@ -775,10 +775,10 @@ mod tests {
         }
         let queued: Vec<Option<i64>> = [4, 5, 7, 8].iter().map(|&id| raw::queued(&c, id, "rating")).collect();
         assert_eq!(queued, [None, None, None, Some(4)]);
-        assert!(pg_model::format::rating_in_file_possible(Kind::Image, None));
-        assert!(pg_model::format::rating_in_file_possible(Kind::Image, Some(Format::Jpeg)));
-        assert!(!pg_model::format::rating_in_file_possible(Kind::Image, Some(Format::Bmp)));
-        assert!(!pg_model::format::rating_in_file_possible(Kind::Video, None));
+        assert!(pg_model::media::rating_in_file_possible(Kind::Image, None));
+        assert!(pg_model::media::rating_in_file_possible(Kind::Image, Some(Format::Jpeg)));
+        assert!(!pg_model::media::rating_in_file_possible(Kind::Image, Some(Format::Bmp)));
+        assert!(!pg_model::media::rating_in_file_possible(Kind::Video, None));
     }
 
     #[test]

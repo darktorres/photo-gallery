@@ -6,6 +6,11 @@
 
 use std::path::Path;
 
+#[cfg(windows)]
+use crate::native::{NativePath, Unit};
+#[cfg(windows)]
+use std::io;
+
 /// A volume's size and the space this process may still write to it, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Space {
@@ -13,6 +18,23 @@ pub struct Space {
     pub total: u64,
     /// What the caller may write (a quota, and on Linux the blocks reserved for root, are left out).
     pub free: u64,
+}
+
+/// The volume root of `path`, with its separator (`GetVolumePathNameW`): `E:\` for a folder on `E:`, or the volume a
+/// folder mount is on. Here, not in `dir` or `drive`, so that `drive` (which names the disk) needs neither.
+#[cfg(windows)]
+pub(crate) fn volume_root(path: &[Unit]) -> io::Result<Vec<Unit>> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+    // The path as it was typed: the volume calls are given the plain form.
+    let mut wide = NativePath::default();
+    wide.set_plain(&[path]);
+    let mut out = vec![0; 32 * 1024];
+    let len = u32::try_from(out.len()).map_err(io::Error::other)?;
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `out` is writable for its length.
+    if unsafe { GetVolumePathNameW(wide.units().as_ptr(), out.as_mut_ptr(), len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(out.into_iter().take_while(|&u| u != 0).collect())
 }
 
 /// The size and free space of the volume `path` is on, or `None` when they can't be read. `path` must exist.

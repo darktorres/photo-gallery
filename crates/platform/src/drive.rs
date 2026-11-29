@@ -264,7 +264,6 @@ mod windows {
     use super::facts::{DiskFact, drive_of_disks};
     use super::types::Drive;
     use super::windows_facts as wf;
-    use crate::dir::{RootFacts, SystemFacts};
     use crate::native::Unit;
     use std::ffi::c_void;
     use std::io;
@@ -288,7 +287,7 @@ mod windows {
     pub(super) fn of(path: &Path) -> io::Result<Drive> {
         let units: Vec<Unit> = path.as_os_str().encode_wide().collect();
         // The volume root with its separator, as `GetVolumePathNameW` gives it (`E:\`).
-        let root = SystemFacts.volume_root(&units)?;
+        let root = crate::volume::volume_root(&units)?;
         let guid = volume_guid(&root)?;
         // The volume by its GUID path, which the drive letter and a folder mount both resolve to.
         let volume = open(guid.trim_end_matches('\\'))?;

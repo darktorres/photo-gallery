@@ -18,11 +18,13 @@
 //!   past twice the cap (the rename fails persistently) is it copied aside and emptied in place, which can lose a line
 //!   another instance appends between the copy and the emptying: the one loss, documented in `src/lib.rs`.
 //! - **A torn tail** (a record a crash cut short, with no newline) is ended with a newline before the next record, in
-//!   the same write, so the next record is a line of its own.
+//!   the same write, so the next record is a line of its own. It is looked for when the file is opened, and again after
+//!   a write failed part-way: not before each append, where another thread's record in progress would look torn.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pg_platform::file::{LOCK_SUFFIX, beside};
 
@@ -41,12 +43,16 @@ pub struct LogFile {
     cap: u64,
     /// The seam a test makes a rename fail through.
     rename: Rename,
+    /// Whether the next append must first end a torn record: set when the file ended so when it was opened, and when a
+    /// write failed part-way. Taken by the append that ends it, so concurrent appends do not each add a newline.
+    torn: AtomicBool,
 }
 
 impl LogFile {
     /// The file at `path`, rotated past `cap` bytes.
     pub fn new(path: PathBuf, cap: u64) -> LogFile {
-        LogFile { path, cap, rename: Box::new(rename) }
+        let torn = torn_at_open(&path);
+        LogFile { path, cap, rename: Box::new(rename), torn: AtomicBool::new(torn) }
     }
 
     /// The file's path.
@@ -54,21 +60,30 @@ impl LogFile {
         &self.path
     }
 
-    /// Append `line`, rotating the file first if it would pass its cap (or finishing a rotation a crash left). The
-    /// caller serialises the calls of this process; the lock file serialises the rotations of every process.
+    /// Append `line`, rotating the file first if it would pass its cap (or finishing a rotation a crash left). Any thread
+    /// may call this: the record is one write, and the lock file serialises the rotations of every process.
     pub fn append(&self, line: &str) -> io::Result<()> {
         let line_len = u64::try_from(line.len()).unwrap_or(u64::MAX);
         if self.due(line_len) || aside(&self.path).exists() {
             self.rotate(line_len);
+            // A rotation leaves no torn tail behind: the file it moved aside had it, the new one is empty.
+            if self.len() == 0 {
+                self.torn.store(false, Ordering::Release);
+            }
         }
-        let mut file = OpenOptions::new().create(true).read(true).append(true).open(&self.path)?;
+        let mut file = OpenOptions::new().create(true).append(true).open(&self.path)?;
         // A torn tail is ended first, so this record is a line of its own: the newline and the record are one write.
         let mut record = String::with_capacity(line.len().saturating_add(1));
-        if ends_torn(&mut file)? {
+        if self.torn.swap(false, Ordering::AcqRel) {
             record.push('\n');
         }
         record.push_str(line);
-        file.write_all(record.as_bytes())
+        let written = file.write_all(record.as_bytes());
+        if written.is_err() {
+            // Part of the record may be on disk: the next append ends it.
+            self.torn.store(true, Ordering::Release);
+        }
+        written
     }
 
     /// The file's length now.
@@ -164,6 +179,15 @@ impl LogFile {
 
 /// Whether the file's last byte is not a newline: a record cut short by a crash, or a write that never finished. An empty
 /// file is not torn.
+/// Whether the file at `path` ends in a torn record when it is opened. A file that can't be read is taken as torn: a
+/// newline before a record that was whole costs an empty line, where a record joined to a torn one would be lost.
+fn torn_at_open(path: &Path) -> bool {
+    match OpenOptions::new().read(true).open(path) {
+        Ok(mut file) => ends_torn(&mut file).unwrap_or(true),
+        Err(_) => false,
+    }
+}
+
 fn ends_torn(file: &mut File) -> io::Result<bool> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     if file.metadata()?.len() == 0 {
@@ -231,7 +255,7 @@ mod tests {
             }
             std::fs::rename(from, to)
         });
-        LogFile { path: path.to_path_buf(), cap, rename }
+        LogFile { path: path.to_path_buf(), cap, rename, torn: AtomicBool::new(false) }
     }
 
     fn line(i: usize) -> String {
@@ -364,7 +388,7 @@ mod tests {
             }
             std::fs::rename(from, to)
         });
-        let file = LogFile { path: path.clone(), cap: 100, rename };
+        let file = LogFile { path: path.clone(), cap: 100, rename, torn: AtomicBool::new(false) };
         for i in 0..40 {
             file.append(&line(i)).unwrap();
             // Past twice the cap (200 bytes) the file is copied over the aside file and emptied before the next line, so it

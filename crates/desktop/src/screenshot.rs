@@ -5,7 +5,7 @@
 //! system gave it, so a name that isn't UTF-8 is written under its own bytes. For checking the UI without a person at the
 //! screen, with the QML's own hooks (TestHooks.qml).
 
-use crate::screenshot_bridge::ffi;
+use crate::bridges::screenshot_bridge::ffi;
 
 use core::pin::Pin;
 use std::io;

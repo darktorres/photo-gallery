@@ -39,7 +39,7 @@ impl Catalog {
                     size,
                     // The rule the rating's write-back follows (`Catalog::set_rating`): videos keep theirs in the catalog
                     // (rewriting a video to add XMP would copy GBs), and so does a file the import couldn't read.
-                    rating_in_file: !failed && pg_model::format::rating_in_file_possible(kind, format),
+                    rating_in_file: !failed && pg_model::media::rating_in_file_possible(kind, format),
                     border_sides: detection::Sides::new(),
                 })
             }

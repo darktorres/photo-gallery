@@ -10,17 +10,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pg_catalog::VolumeSet;
 use pg_jobs::control::Control;
-use pg_jobs::pipeline::{self, Options, Readers, SizeRefused, Tuning};
+use pg_jobs::pipeline::{Options, Readers, Tuning};
 use pg_jobs::tuner::{Decision, MAX_READERS, TunerConfig};
 use pg_model::notice::{FilePass, Notice};
 use pg_model::rules::Path as RulePath;
 use pg_model::size::ThumbHeight;
 use pg_platform::clock::unix_now;
 use pg_platform::drive::Drive;
-use pg_platform::priority::Priority;
 use pg_thumbs::LedgerOutcome;
 
-use crate::shared::{Pins, Shared};
+use crate::shared::Shared;
 use crate::tuning::{Binding, LaneTuner, TunedPass};
 
 /// A lane's state, shared by its thread and by whoever routes to it (the coordinator, the runner's requests).
@@ -47,17 +46,6 @@ pub(crate) struct Inner {
     tuning: Mutex<LaneTuner>,
     /// The reads in flight its last tuned pass let through (0: none yet), for the lane's progress.
     readers_now: Arc<AtomicUsize>,
-}
-
-/// The pass options a run's lanes give their passes, below normal (the one background priority): the defaults, or the
-/// counts a run pinned (`Pins`), with the slots that follow from them as they do by default. Unpinned, the
-/// readers are sized for the most a tuned pass takes ([`MAX_READERS`]); each lane hands its passes its tuners
-/// ([`Inner::options`]). Refused when the pinned counts are out of range (`Options::sized`): the runner does not start
-/// with them.
-pub(crate) fn pinned_options(pins: Pins) -> Result<Options, SizeRefused> {
-    let readers = pins.readers.unwrap_or(MAX_READERS);
-    let workers = pins.workers.unwrap_or_else(pipeline::default_workers);
-    Options::sized(Readers::Fixed(readers), workers, Priority::BelowNormal)
 }
 
 impl Inner {
@@ -262,6 +250,9 @@ impl Inner {
 #[cfg(test)]
 mod pin_tests {
     use super::*;
+    use crate::shared::{Pins, pinned_options};
+    use pg_jobs::pipeline::{self, SizeRefused};
+    use pg_platform::priority::Priority;
 
     fn n(count: usize) -> NonZeroUsize {
         NonZeroUsize::new(count).unwrap()

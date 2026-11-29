@@ -44,10 +44,12 @@ tensorrt_cu13_libs = { index = "nvidia" }
 
 [dependency-groups]
 # Each package is pinned once, here; the groups below include these by name (PEP 735 include-group), so a bump is one edit.
-# The image libraries every Python tool and eval group uses.
+# The image libraries every Python tool and eval group uses (scipy: eval/linear_resize.py's sparse resampling, which the
+# bench and pdq tests import).
 images = [
     "numpy==2.5.5",
     "pillow==13.0.0",
+    "scipy==1.18.1",
 ]
 # The ANN libraries: the FAISS and USearch indexes of eval/ann.
 ann = [
@@ -130,7 +132,6 @@ eval = [
     "regex==2026.11.25",
     "rich==15.0.0",
     "safetensors==0.8.0",
-    "scipy==1.18.1",
     "setuptools==84.2.1",
     "shellingham==1.5.4",
     "six==1.17.0",

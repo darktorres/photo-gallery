@@ -10,8 +10,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
-
 mod copy;
 mod judge;
 mod lock;
@@ -19,14 +17,9 @@ mod remove;
 mod schema;
 mod wal;
 
-/// How long a connection to a database file waits for another connection's lock before it fails with "database is
-/// locked": the busy timeout every connection sets (the catalog's `apply_settings` and read-only open, the cache's writer
-/// and readers). The file lock's retries ([`Lock`], [`Live`]) are derived from it.
-pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub use copy::open_copy_wal;
 pub use judge::{Damage, Expected, Found, judge_conn};
-pub use lock::{Live, Lock};
+pub use lock::{BUSY_TIMEOUT, Live, Lock};
 pub use remove::{move_aside, remove_database, replace_database};
 pub use schema::{Difference, Schema, application_id, canonical, user_version};
 pub use wal::{Merge, merge_wal};

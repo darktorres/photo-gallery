@@ -241,7 +241,7 @@ present file, or one with a NULL volume, names every lane.
   - The existing removal, catalog, library, app and writeback suites pass.
 - Not done.
   - The removal benches (`ir::removal::folder_removal`, `ir::removal::folder_hide`, in the Linux container). `just linux-bench`
-    benches the committed HEAD's archive, not the working tree, and section 1 is not committed yet. Run them after the commit.
+    benches the committed HEAD's archive, not the working tree, and section 1 is committed (`1ef88eea`, `0b24b095`, `b33cf639`, all before `3ee33730`), so the benches can run against HEAD. Not run yet (checked 2026-11-28).
   - The app's manual checks, in the GUI. No Qt kit is set up here, so the app itself was not run. The library-level
     equivalents are above: remove during a scan, remove then re-add, and quit during a removal and relaunch (the D5 test:
     a marker an earlier run left, and no lane works on its folder until it is hidden).
@@ -350,7 +350,7 @@ duplicates are off. Turning the setting on wakes the lanes (the height and featu
 cache setting, `desktop/settings.rs:88`). So nothing waits on a timer for that work.
 
 The timers the job runs are the busy retry (5 s, `lane.rs:26`), the failure backoff (section 3), the removal recheck
-(30 s, `coordinator.rs:150`) and the drive probes (5 s and 15 s, `coordinator.rs:44-46`). Nothing else polls. So work that
+(30 s, `coordinator.rs:159`) and the drive probes (5 s and 15 s, `coordinator.rs:44-46`). Nothing else polls. So work that
 a command line run leaves in the catalog is seen at the next wake or add, not before. Retry-due work from
 `IMPORT_FAILURES_PLAN` item 5 will need a timer of its own; it is not built. Those are the reasons no idle probe is needed.
 
@@ -637,7 +637,7 @@ Notices:
   repeat failure replaces the state. Each sweep call site posts it on failure and resolves it on success with
   `notices.resolve(Trigger::Op(Op::Sweep))`, as `library/src/tally.rs:100` does for a round.
   - The startup sweep (`coordinator.rs:787-794`) sets `swept` only on success, and is retried at each removal recheck
-    (`REMOVAL_RECHECK`, 30 s, `coordinator.rs:150`).
+    (`REMOVAL_RECHECK`, 30 s, `coordinator.rs:159`).
   - The sweep in `finish` (`removals.rs:36`) no longer fails the removal. `finish` returns the sweep's outcome, and its
     caller posts it. The folder is already hidden and deleted, and `finish`'s own doc (`removals.rs:14-17`) says a
     thumbnail failure is not a reason to fail the removal.

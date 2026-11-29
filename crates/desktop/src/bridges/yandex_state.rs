@@ -41,6 +41,9 @@ pub struct YandexSearchRust {
     pub(crate) file_reads: Revisions,
     /// The other sizes, then the similar images, as the latest search found them, and their picks.
     pub(crate) results: Results<Hit>,
+    /// How many of `results` were taken off the grid since they were shown (their files died), summed over the polls that
+    /// took them: the count the status line reports. Starts again with each new set of results.
+    pub(crate) dropped: usize,
     /// Each result's frame in the panel's layout (`relayout`), by its index in `results`.
     pub(crate) frames: Vec<Frame>,
     /// The photo the panel is for: the one its last search was asked for, whose results and picks it shows.

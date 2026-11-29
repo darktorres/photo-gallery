@@ -275,6 +275,8 @@ impl qobject::YandexSearch {
     fn show(mut self: Pin<&mut Self>, results: Results<Hit>) {
         self.as_mut().begin_reset_model();
         self.as_mut().rust_mut().results = results;
+        // The results taken off the grid so far are the last set's: the new set's count starts at none.
+        self.as_mut().rust_mut().dropped = 0;
         self.as_mut().set_group_counts();
         // The new results' pictures load from the first row, as the tiles are made inside the reset.
         self.as_mut().set_thumb_turn(0);
@@ -515,9 +517,12 @@ impl qobject::YandexSearch {
         }
         // Results taken off the grid are said on the status line, as the notice that reports them: after the poll's
         // status, which may be older. It is the line a panel with no results left shows, instead of "No results".
+        // Each poll takes only the results that died since the last one, so the count the line gives is the running sum.
         if dropped > 0 {
+            let total_dropped = self.dropped + dropped;
+            self.as_mut().rust_mut().dropped = total_dropped;
             let notice = Notice::YandexResultsDropped {
-                dropped: u64::try_from(dropped).unwrap_or(u64::MAX),
+                dropped: u64::try_from(total_dropped).unwrap_or(u64::MAX),
                 found: u64::try_from(poll.total).unwrap_or(u64::MAX),
             };
             self.as_mut().set_status(QString::from(&notice_line(&notice, PATH_RULES)));

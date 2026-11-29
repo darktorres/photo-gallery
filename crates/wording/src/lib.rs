@@ -259,7 +259,7 @@ pub fn info(
 pub fn pass_name(phase: &PassPhase, rules: PathRules) -> String {
     match phase {
         PassPhase::Idle => String::new(),
-        PassPhase::Scan { root } => render(&Message::PassScan { root: rules.display(root) }),
+        PassPhase::Scan { folder } => render(&Message::PassScan { folder: rules.display(folder) }),
         PassPhase::Import => render(&Message::PassImport),
         PassPhase::Hashes => render(&Message::PassHashes),
         PassPhase::Pairing => render(&Message::PassPairing),
@@ -634,8 +634,8 @@ mod tests {
         let thumbs = Progress { phase: PassPhase::Thumbs { height }, failed: 0, ..p.clone() };
         assert_eq!(pass_status(&thumbs, rules), "Thumbnails at 256 px 1,500 of 4,000 · 100/s · 25 s left");
         assert_eq!(pass_failed(&thumbs), "");
-        let root = rules.parse(r"D:\Photos").unwrap();
-        let scan = Progress { phase: PassPhase::Scan { root }, done: 1234, total: 0, ..p.clone() };
+        let folder = rules.parse(r"D:\Photos").unwrap();
+        let scan = Progress { phase: PassPhase::Scan { folder }, done: 1234, total: 0, ..p.clone() };
         assert_eq!(pass_status(&scan, rules), "Scanning D:\\Photos · 1,234 images found");
         assert_eq!(pass_failed(&scan), "", "a scan's failures are its notice's");
         assert_eq!(pass_name(&scan.phase, rules), "Scanning D:\\Photos");
@@ -650,8 +650,8 @@ mod tests {
         assert_eq!(lane_paused_status(&working, rules), "Paused · Importing 10 of 40");
         let unknown = Progress { phase: PassPhase::Import, done: 10, total: 0, ..Progress::idle() };
         assert_eq!(lane_paused_status(&unknown, rules), "Paused · Importing", "an unknown total says its name only");
-        let root = rules.parse(r"D:\Photos").unwrap();
-        let scan = Progress { phase: PassPhase::Scan { root }, done: 1234, total: 0, ..Progress::idle() };
+        let folder = rules.parse(r"D:\Photos").unwrap();
+        let scan = Progress { phase: PassPhase::Scan { folder }, done: 1234, total: 0, ..Progress::idle() };
         assert_eq!(lane_paused_status(&scan, rules), "Paused · Scanning D:\\Photos · 1,234 images found");
     }
 

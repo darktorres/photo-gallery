@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use pg_model::num::count_u64;
 use pg_model::progress::{Mark, PassPhase, Progress};
+use pg_model::rules::Path as RulePath;
 
 use crate::events::Watch;
 use crate::governor::{CpuGate, Permit};
@@ -607,6 +608,15 @@ impl Control {
     /// Set the count directly (the scanner counts images found).
     pub fn set_done(&self, done: u64) {
         self.update(|p| p.done = done);
+    }
+
+    /// The folder a scan is on now (`PassPhase::Scan`); a no-op in any other phase.
+    pub fn set_scan_folder(&self, folder: RulePath) {
+        self.update(|p| {
+            if let PassPhase::Scan { folder: on } = &mut p.phase {
+                *on = folder;
+            }
+        });
     }
 
     fn update(&self, change: impl FnOnce(&mut Progress)) {

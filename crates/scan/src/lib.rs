@@ -1094,7 +1094,7 @@ fn walk_leased<L: Listing>(
         let mut complete = true;
         let mut spawned = 0usize;
         // The phase ends when this is dropped, however the walk leaves.
-        let _phase = ctl.begin(PassPhase::Scan { root: root.clone() }, 0);
+        let _phase = ctl.begin(PassPhase::Scan { folder: root.clone() }, 0);
         let root_job =
             Job { key: Vec::new(), path: root.clone(), device: root_device, volume: root_volume, chain: Vec::new() };
         let mut stack: Vec<Frame<L::Dir>> = vec![Frame { job: root_job, dir: Some(root_dir), pooled: false }];
@@ -1129,6 +1129,8 @@ fn walk_leased<L: Listing>(
                 break;
             }
             let Frame { job, dir, pooled } = frame;
+            // The status line shows the folder the walk is on: the one it takes up here.
+            ctl.set_scan_folder(job.path.clone());
             let outcome = if pooled {
                 let taken = {
                     let _wait = WAIT_LISTING.timer();

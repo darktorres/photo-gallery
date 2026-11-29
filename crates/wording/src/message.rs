@@ -309,10 +309,10 @@ messages! {
     } => "msg-borders-info",
     /// The borders marked by the user.
     BordersMarked => "msg-borders-marked",
-    /// A scan pass's line, with its folder.
+    /// A scan pass's line, with the folder the scan is on.
     PassScan {
         /// The folder, as text.
-        root: String
+        folder: String
     } => "msg-pass-scan",
     /// A scan's line: its name (`what`) and the images found so far.
     PassFound {

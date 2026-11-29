@@ -61,7 +61,7 @@ msg-borders-info = { "   " }borders { $names } (L { $left } T { $top } R { $righ
 msg-borders-marked = { " — marked not a border" }
 
 # The status line of a pass (`text::pass_status`)
-msg-pass-scan = Scanning { $root }
+msg-pass-scan = Scanning { $folder }
 # A scan's status line: its name (`msg-pass-scan`) and the images found so far
 msg-pass-found = { $what } · { $count } images found
 msg-pass-import = Importing

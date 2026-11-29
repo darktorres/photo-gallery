@@ -34,10 +34,11 @@ pub enum PassPhase {
     Idle,
     /// The crop of the borders.
     Crop,
-    /// The folder being scanned, under the catalog's rules.
+    /// The scan of a folder tree, under the catalog's rules: the folder the walk is on now, which starts as the root
+    /// and moves to each subfolder the walk takes up.
     Scan {
-        /// The folder being scanned.
-        root: RulePath,
+        /// The folder the scan is on now.
+        folder: RulePath,
     },
     /// The import of the files the scan found.
     Import,

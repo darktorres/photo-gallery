@@ -94,4 +94,17 @@ impl qobject::Settings {
             self.thumb_cache_changed();
         }
     }
+
+    pub(crate) fn read_yandex_mark_count(&self) -> i32 {
+        i32::try_from(app::get().yandex().mark_count()).unwrap_or(i32::MAX)
+    }
+
+    pub(crate) fn clear_yandex_marks(self: Pin<&mut Self>) {
+        app::get().yandex().clear_marks();
+        self.yandex_mark_count_changed();
+    }
+
+    pub(crate) fn refresh_yandex_mark_count(self: Pin<&mut Self>) {
+        self.yandex_mark_count_changed();
+    }
 }

@@ -55,8 +55,11 @@ ApplicationWindow {
     readonly property bool bordersOn: appSettings.detectBorders
     // The library panel is shown; made the first time (libraryLoader).
     property bool libraryOpen: false
-    onLibraryOpenChanged: if (libraryOpen)
-        libraryLoader.active = true
+    onLibraryOpenChanged: if (libraryOpen) {
+        libraryLoader.active = true;
+        // The Yandex panel may have marked pictures since the count was read.
+        appSettings.refreshYandexMarkCount();
+    }
     // The log view is shown (dev mode); made the first time (logLoader).
     property bool logOpen: false
     onLogOpenChanged: if (logOpen)
@@ -749,6 +752,8 @@ ApplicationWindow {
                     detectBorders: appSettings.detectBorders
                     detectDuplicates: appSettings.detectDuplicates
                     thumbCache: appSettings.thumbCache
+                    yandexMarkCount: appSettings.yandexMarkCount
+                    onStopHidingUnavailableRequested: appSettings.clearYandexMarks()
                     onDismissed: {
                         win.libraryOpen = false;
                     }

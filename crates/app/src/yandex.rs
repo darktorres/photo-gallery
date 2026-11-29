@@ -198,10 +198,11 @@ impl Yandex {
         self.search.mark_count()
     }
 
-    /// The marks, as the preferences keep them.
+    /// Writes the marks to the preferences file now. A failed write is posted as a notice by the save itself, as
+    /// `PrefStore::update` posts its own.
     fn save_marks(&self) {
         let hexes: Vec<String> = self.search.marks().into_iter().map(FileHash::to_hex).collect();
-        self.prefs.change(|p| p.yandex_marks = hexes);
+        let _ = self.prefs.update(|p| p.yandex_marks = hexes);
     }
 
     /// No search or save starts from now on, and the files' fetches take no more results; waits a while for what runs to

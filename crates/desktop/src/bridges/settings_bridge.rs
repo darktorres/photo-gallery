@@ -18,6 +18,8 @@ pub mod qobject {
         #[qproperty(bool, detect_duplicates, cxx_name = "detectDuplicates", READ = read_detect_duplicates, WRITE = set_detect_duplicates_saved, NOTIFY, FINAL)]
         /// Keep the grid's thumbnails in the thumbnail cache (on by default). Off: every thumbnail is decoded from its original.
         #[qproperty(bool, thumb_cache, cxx_name = "thumbCache", READ = read_thumb_cache, WRITE = set_thumb_cache_saved, NOTIFY, FINAL)]
+        /// How many pictures are marked unavailable on Yandex's results. Unmarking them is the Library panel's button.
+        #[qproperty(i32, yandex_mark_count, cxx_name = "yandexMarkCount", READ = read_yandex_mark_count, NOTIFY, FINAL)]
         type Settings = super::SettingsRust;
     }
 
@@ -27,6 +29,17 @@ pub mod qobject {
         fn read_detect_borders(self: &Settings) -> bool;
         fn read_detect_duplicates(self: &Settings) -> bool;
         fn read_thumb_cache(self: &Settings) -> bool;
+        fn read_yandex_mark_count(self: &Settings) -> i32;
+
+        /// Unmark every picture: the results they hid are shown again in the searches after this one.
+        #[qinvokable]
+        #[cxx_name = "clearYandexMarks"]
+        fn clear_yandex_marks(self: Pin<&mut Settings>);
+
+        /// Announce the mark count again: the Yandex panel marks pictures, which this object is not told of.
+        #[qinvokable]
+        #[cxx_name = "refreshYandexMarkCount"]
+        fn refresh_yandex_mark_count(self: Pin<&mut Settings>);
         fn set_write_back_saved(self: Pin<&mut Settings>, value: bool);
         fn set_real_size_saved(self: Pin<&mut Settings>, value: bool);
         fn set_detect_borders_saved(self: Pin<&mut Settings>, value: bool);

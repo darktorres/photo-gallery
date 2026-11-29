@@ -499,8 +499,6 @@ impl qobject::YandexSearch {
 
     fn poll(mut self: Pin<&mut Self>) {
         let poll = search().poll();
-        // The marks the preferences kept count too, from the first poll of a session on.
-        self.as_mut().set_mark_count(qt_int(search().mark_count()));
         // The app's search is shown only for the panel's photo: another photo's (one still running when this one was asked
         // for) is not the panel's, so its results, status and progress are left out.
         let ours = self.photo.is_some() && self.photo == self.searched;
@@ -616,15 +614,7 @@ impl qobject::YandexSearch {
     pub(crate) fn mark_unavailable(mut self: Pin<&mut Self>, item: i32) {
         let Some(i) = crate::rows::row_of(item) else { return };
         let Some(id) = self.results.items().get(i).map(|hit| hit.id) else { return };
-        if search().mark(id).is_ok() {
-            self.as_mut().set_mark_count(qt_int(search().mark_count()));
-        }
-    }
-
-    /// Unmarks every picture (the app's `Yandex::clear_marks`). The results already off the grid come back with the next search.
-    pub(crate) fn clear_marks(mut self: Pin<&mut Self>) {
-        search().clear_marks();
-        self.as_mut().set_mark_count(qt_int(search().mark_count()));
+        let _ = search().mark(id);
     }
 
     pub(crate) fn download_picked(mut self: Pin<&mut Self>) {

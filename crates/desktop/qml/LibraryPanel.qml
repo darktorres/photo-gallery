@@ -25,9 +25,13 @@ ModalOverlay {
     required property bool detectDuplicates
     // Whether the thumbnail cache is kept (the preference; on by default).
     required property bool thumbCache
+    // How many pictures are hidden as unavailable in Yandex searches (the settings' count; 0 hides the button).
+    required property int yandexMarkCount
 
     // Add a folder (Main asks the picker, then the library takes what it chose).
     signal addRequested
+    // Show the Yandex results of unavailable pictures again: every picture is unmarked (Main calls the settings).
+    signal stopHidingUnavailableRequested
     signal removeRequested(int row)
     // The kept removal to be given up, by its row of keptRemovals (the library finds it by that row's exact path).
     signal discardRequested(int row)
@@ -184,6 +188,11 @@ ModalOverlay {
                     text: words.text("ui-rescan-all")
                     enabled: panel.hasRoots
                     onClicked: panel.rescanRequested()
+                }
+                Button {
+                    text: words.text("ui-stop-hiding-unavailable")
+                    visible: panel.yandexMarkCount > 0
+                    onClicked: panel.stopHidingUnavailableRequested()
                 }
                 Item {
                     Layout.fillWidth: true

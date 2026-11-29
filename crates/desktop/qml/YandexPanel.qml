@@ -193,12 +193,6 @@ Rectangle {
                     enabled: yandex.searchPageUrl !== ""
                     onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
                 }
-                // The pictures marked unavailable, in every search: this unmarks them all (the results come back with the next search).
-                Button {
-                    text: words.text("ui-clear-marks")
-                    visible: yandex.markCount > 0
-                    onClicked: yandex.clearMarks()
-                }
                 Button {
                     text: words.text("ui-close")
                     onClicked: panel.close()

@@ -14,16 +14,16 @@ The same effect comes from `ToolButton`, which is borderless until hovered in Fu
 
 ## Inventory: buttons with `flat: true`
 
-| # | File:line | Button (objectName / text) | Where it sits | Notes for review |
-|---|---|---|---|---|
-| 1 | `crates/desktop/qml/YandexPanel.qml:90` | Select all / Select none (`ui-select-all`, `ui-select-none`), one per result group | Beside the group title ("Other sizes", "Similar images") | Reported first. Disabled while a search or save runs. |
-| 2 | `crates/desktop/qml/FolderPickerDialog.qml:120` | `choose` (`ui-choose`) | Row in the folder picker | Likely the dialog's main action; flat makes it the least visible choice. |
-| 3 | `crates/desktop/qml/InboxPanel.qml:378` | `inboxReveal<index>` (`ui-inbox-reveal`), one per inbox file | Per-file row action | Disabled while `panel.revealing`. |
-| 4 | `crates/desktop/qml/LaneRow.qml:118` | `laneToggle` (Pause / Resume), one per lane row | Lane row, under the drive's toggle cell | Its accessible name carries the drive, so the visible label alone is not enough to tell rows apart. |
-| 5 | `crates/desktop/qml/LibraryPanel.qml:83` | Remove (`ui-remove`), one per root folder | Root folder row | Destructive action shown as plain text. Consider whether it should look more like one. |
-| 6 | `crates/desktop/qml/LibraryPanel.qml:125` | Discard removal (`ui-discard-removal`), one per kept root | Under "removal kept" label | Undo for #5; same question. |
-| 7 | `crates/desktop/qml/StatusBar.qml:140` | Inbox count (`ui-inbox`), `highlighted` when unread > 0 | Status bar | Already highlighted when there is something to read; the flat style may hide that it is a button. |
-| 8 | `crates/desktop/qml/StatusBar.qml:147` | Log (`ui-log`), dev mode only | Status bar, shown with `devMode` | Dev-only, so it is low priority. |
+| #   | File:line                                       | Button (objectName / text)                                                         | Where it sits                                            | Notes for review                                                                                     |
+| --- | ----------------------------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| 1   | `crates/desktop/qml/YandexPanel.qml:90`         | Select all / Select none (`ui-select-all`, `ui-select-none`), one per result group | Beside the group title ("Other sizes", "Similar images") | Reported first. Disabled while a search or save runs.                                                |
+| 2   | `crates/desktop/qml/FolderPickerDialog.qml:120` | `choose` (`ui-choose`)                                                             | Row in the folder picker                                 | Likely the dialog's main action; flat makes it the least visible choice.                             |
+| 3   | `crates/desktop/qml/InboxPanel.qml:378`         | `inboxReveal<index>` (`ui-inbox-reveal`), one per inbox file                       | Per-file row action                                      | Disabled while `panel.revealing`.                                                                    |
+| 4   | `crates/desktop/qml/LaneRow.qml:118`            | `laneToggle` (Pause / Resume), one per lane row                                    | Lane row, under the drive's toggle cell                  | Its accessible name carries the drive, so the visible label alone is not enough to tell rows apart.  |
+| 5   | `crates/desktop/qml/LibraryPanel.qml:83`        | Remove (`ui-remove`), one per root folder                                          | Root folder row                                          | Destructive action shown as plain text. Consider whether it should look more like one.               |
+| 6   | `crates/desktop/qml/LibraryPanel.qml:125`       | Discard removal (`ui-discard-removal`), one per kept root                          | Under "removal kept" label                               | Undo for #5; same question.                                                                          |
+| 7   | `crates/desktop/qml/StatusBar.qml:140`          | Inbox count (`ui-inbox`), `highlighted` when unread > 0                            | Status bar                                               | Already highlighted when there is something to read; the flat style may hide that it is a button.    |
+| 8   | `crates/desktop/qml/StatusBar.qml:147`          | Log (`ui-log`), dev mode only                                                      | Status bar, shown with `devMode`                         | Dev-only, so it is low priority.                                                                     |
 
 ## Inventory: `ToolButton`s that look flat without `flat: true`
 

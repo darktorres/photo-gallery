@@ -135,11 +135,11 @@ WheelListView {
         }
     }
 
-    // A child of the view, so it moves with the content: its y is the view's top, which keeps it pinned there.
+    // A child of the view itself, not of its content, so y 0 is the top of the view: the rows scroll under it.
     Column {
         id: pinned
         z: 1
-        y: tree.contentY
+        y: 0
         width: tree.width
 
         Repeater {

@@ -15,7 +15,7 @@ use core::pin::Pin;
 use std::cell::RefCell;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QStringList, QVariant};
 use pg_client::revision::Ticket;
 use pg_client::tree::{Tree, Visible};
 use pg_model::rules::Merged;
@@ -282,5 +282,50 @@ impl qobject::FolderModel {
         } else {
             0
         }
+    }
+
+    /// The rows the folder at `row` sits in, outermost first: its parent, that one's parent, down to a top-level folder
+    /// (none for a top-level row). The tree pins them above its top row while that row is scrolled past.
+    pub(crate) fn pinned_rows(&self, row: i32) -> QList<i32> {
+        with(|tree| pinned(tree, row).into_iter().map(|r| to_row(Some(r))).collect())
+    }
+
+    /// The names of [`pinned_rows`](Self::pinned_rows), in the same order.
+    pub(crate) fn pinned_names(&self, row: i32) -> QStringList {
+        with(|tree| {
+            pinned(tree, row)
+                .into_iter()
+                .filter_map(|r| match tree.row(r) {
+                    Some(Visible::Folder(n)) => Some(QString::from(tree.folders().name(n).display().as_ref())),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+}
+
+/// The rows `row` sits in, outermost first (see `FolderModel::pinned_rows`).
+fn pinned(tree: &Tree, row: i32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let Some(mut at) = crate::rows::row_of(row) else { return rows };
+    while let Some(parent) = parent_of(tree, at) {
+        rows.push(parent);
+        at = parent;
+    }
+    rows.reverse();
+    rows
+}
+
+/// The row `at` sits in: the nearest row above it that is shallower. `None` for a top-level row.
+fn parent_of(tree: &Tree, at: usize) -> Option<usize> {
+    let depth = depth_of(tree, at)?;
+    (0..at).rev().find(|&r| depth_of(tree, r).is_some_and(|d| d < depth))
+}
+
+/// The depth of a row as the tree shows it: a folder's depth, 0 for the first two rows. `None` for no row.
+fn depth_of(tree: &Tree, row: usize) -> Option<u32> {
+    match tree.row(row)? {
+        Visible::Folder(n) => tree.folders().node(n).map(|node| node.depth),
+        Visible::All | Visible::DriveRoots => Some(0),
     }
 }

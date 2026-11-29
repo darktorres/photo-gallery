@@ -108,4 +108,82 @@ WheelListView {
                 tree.toggleRequested(node.index);
         }
     }
+
+    // The folders the top row sits in, outermost first, pinned over the top of the view while the rows under them scroll
+    // past: a folder with many subfolders stays shown as its children are scrolled. The model is read by the window
+    // (`pinnedRows(topRow)`, `pinnedNames(topRow)`), so the pinned rows are its rows by number.
+    required property var pinnedRows
+    required property list<string> pinnedNames
+
+    // The row at the top of the view, -1 for none. Read again as the view scrolls and as the rows change.
+    property int topRow: -1
+    function refreshTop() {
+        topRow = indexAt(1, contentY);
+    }
+
+    onContentYChanged: refreshTop()
+    Connections {
+        target: tree.folders
+        function onRowsInserted() {
+            tree.refreshTop();
+        }
+        function onRowsRemoved() {
+            tree.refreshTop();
+        }
+        function onModelReset() {
+            tree.refreshTop();
+        }
+    }
+
+    // A child of the view, so it moves with the content: its y is the view's top, which keeps it pinned there.
+    Column {
+        id: pinned
+        z: 1
+        y: tree.contentY
+        width: tree.width
+
+        Repeater {
+            model: tree.pinnedRows
+            delegate: ItemDelegate {
+                id: pin
+                // The row's depth: the pinned rows run from the outermost, at depth 0.
+                required property int index
+                required property int modelData
+                width: pinned.width
+                height: 26
+                rightPadding: 18  // clear of the scrollbar
+                highlighted: tree.currentIndex === pin.modelData
+                contentItem: RowLayout {
+                    spacing: 4
+                    Item {
+                        Layout.preferredWidth: pin.index * 14
+                    }
+                    Label {
+                        textFormat: Text.PlainText
+                        text: "▾"
+                        font.family: Theme.symbolFamily
+                        Layout.preferredWidth: 12
+                        // The arrow collapses the folder, as the row's arrow does.
+                        TapHandler {
+                            onTapped: {
+                                if (tapCount === 1)
+                                    tree.toggleRequested(pin.modelData);
+                            }
+                        }
+                    }
+                    Label {
+                        textFormat: Text.PlainText
+                        text: tree.pinnedNames[pin.index]
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                }
+                // A click shows the folder, as a click on its row does.
+                onClicked: {
+                    tree.currentIndex = pin.modelData;
+                    tree.folderOpened(pin.modelData);
+                }
+            }
+        }
+    }
 }

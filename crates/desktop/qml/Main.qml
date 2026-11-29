@@ -651,6 +651,8 @@ ApplicationWindow {
                     anchors.top: parent.top
                     anchors.bottom: mascot.top
                     folders: folderModel
+                    pinnedRows: folderModel.pinnedRows(tree.topRow)
+                    pinnedNames: folderModel.pinnedNames(tree.topRow)
                     onToggleRequested: row => folderModel.toggle(row)
                     onFolderOpened: row => {
                         shell.openFolderRow(row);

@@ -17,6 +17,10 @@ pub mod qobject {
         type QVariant = cxx_qt_lib::QVariant;
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qstringlist.h");
+        type QStringList = cxx_qt_lib::QStringList;
+        include!("cxx-qt-lib/qlist.h");
+        type QList_i32 = cxx_qt_lib::QList<i32>;
     }
 
     extern "RustQt" {
@@ -123,5 +127,16 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "currentRowOf"]
         fn current_row_of(self: &FolderModel, row: i32) -> i32;
+
+        /// The rows the folder at a row sits in, outermost first: the tree pins them above its top row while that row is
+        /// scrolled past (FolderTree.qml).
+        #[qinvokable]
+        #[cxx_name = "pinnedRows"]
+        fn pinned_rows(self: &FolderModel, row: i32) -> QList_i32;
+
+        /// The names of `pinnedRows`, in the same order.
+        #[qinvokable]
+        #[cxx_name = "pinnedNames"]
+        fn pinned_names(self: &FolderModel, row: i32) -> QStringList;
     }
 }

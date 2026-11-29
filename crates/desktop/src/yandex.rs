@@ -611,7 +611,7 @@ impl qobject::YandexSearch {
     /// Marks the picture of the result `item` unavailable: the results of its file come off the grid, here and in the later
     /// searches (the app's `Yandex::mark`). The removal is the poll's, as a dead result's is. A result with no kept file has
     /// no picture to mark, and nothing happens.
-    pub(crate) fn mark_unavailable(mut self: Pin<&mut Self>, item: i32) {
+    pub(crate) fn mark_unavailable(self: Pin<&mut Self>, item: i32) {
         let Some(i) = crate::rows::row_of(item) else { return };
         let Some(id) = self.results.items().get(i).map(|hit| hit.id) else { return };
         let _ = search().mark(id);

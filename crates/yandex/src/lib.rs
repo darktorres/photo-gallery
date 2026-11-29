@@ -25,7 +25,7 @@ mod parse;
 mod result_url;
 mod types;
 
-pub use client::{Client, DEFAULT_MAX_SIMILAR_PAGES};
+pub use client::{Client, DEFAULT_MAX_SIMILAR_PAGES, results_page};
 pub use fetch::{Fetcher, MAX_DOWNLOAD_BYTES, MAX_REDIRECTS, plausibly_image};
 pub use gate::{Cancelled, Gate, Kick, PER_SERVER, Permit};
 pub use parse::{is_captcha_page, parse_other_sizes, parse_similar_page, parse_upload, read_similar_pages};

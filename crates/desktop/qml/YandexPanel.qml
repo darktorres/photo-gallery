@@ -187,6 +187,12 @@ Rectangle {
                         savePicking.pick();
                     }
                 }
+                // The search's results page on Yandex, in the browser: the same search, to look at it there.
+                Button {
+                    text: words.text("ui-open-in-browser")
+                    enabled: yandex.searchPageUrl !== ""
+                    onClicked: Qt.openUrlExternally(yandex.searchPageUrl)
+                }
                 Button {
                     text: words.text("ui-close")
                     onClicked: panel.close()

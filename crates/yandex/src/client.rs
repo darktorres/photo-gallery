@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use ureq::typestate::WithoutBody;
+use url::Url;
 
 use crate::http::{USER_AGENT, agent, read_response, transfer_timeouts};
 use crate::parse::{parse_other_sizes, parse_similar_page, parse_upload, read_similar_pages};
@@ -112,6 +113,17 @@ fn yp_cookie(now: i64) -> String {
     format!("yp={}.szm.1:1920x1080:1920x937", now.saturating_add(31_536_000))
 }
 
+/// The address of Yandex's results page for the search `up` made, as a browser opens it: the page the app's other-sizes
+/// request reads, with the same parameters. None when the address can't be made.
+pub fn results_page(up: &Upload) -> Option<String> {
+    Url::parse_with_params(
+        SEARCH_URL,
+        [("rpt", "imageview"), ("url", up.orig_url.as_str()), ("cbir_id", up.cbir_id.as_str()), ("family", "none")],
+    )
+    .ok()
+    .map(|page| page.to_string())
+}
+
 /// `host/path` of a URL, without the scheme and the query, as the crawler's `netloc + path`.
 fn host_and_path(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -129,6 +141,19 @@ mod tests {
             "avatars.mds.yandex.net/get-images-cbir/1/2/orig"
         );
         assert_eq!(host_and_path("https://a.example/x/orig?x=1#f"), "a.example/x/orig");
+    }
+
+    #[test]
+    fn results_page_is_the_search_the_app_made() {
+        let up = Upload { cbir_id: "CBIR1".to_string(), orig_url: "https://avatars.example/orig?x=1&y=2".to_string() };
+        let page = Url::parse(&results_page(&up).unwrap()).unwrap();
+        assert_eq!(page.origin().ascii_serialization(), "https://yandex.ru");
+        assert_eq!(page.path(), "/images/search");
+        // The photo's address goes through the query's encoding, so its own `?` and `&` come back as they were.
+        let query: Vec<(String, String)> = page.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+        let want = [("rpt", "imageview"), ("url", "https://avatars.example/orig?x=1&y=2"), ("cbir_id", "CBIR1"), ("family", "none")];
+        let want: Vec<(String, String)> = want.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(query, want);
     }
 
     #[test]

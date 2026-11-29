@@ -25,7 +25,7 @@ use pg_model::size::RowHeight;
 use pg_model::yandex::{SaveFailure, Saved, SearchError, SimilarNote, YandexPhase, YandexStatus};
 use pg_platform::names::{disk_path, rule_path_of, shown};
 use pg_platform::native::PATH_RULES;
-use pg_yandex::{Client, DEFAULT_MAX_SIMILAR_PAGES, Fetcher, Gate, OtherSize, PER_SERVER, Similar, Upload};
+use pg_yandex::{Client, DEFAULT_MAX_SIMILAR_PAGES, Fetcher, Gate, OtherSize, PER_SERVER, Similar, Upload, results_page};
 
 use crate::inbox::Inbox;
 use crate::makers::Makers;
@@ -226,6 +226,8 @@ pub struct Found {
     pub other: Vec<Hit>,
     /// The similar images found.
     pub similar: Vec<Hit>,
+    /// The address of Yandex's results page for the photo, as a browser opens it (`None` when it can't be made).
+    pub page: Option<String>,
 }
 
 /// The id of the result at `index` of the search numbered `generation` (numbered from 1, so no id is 0).
@@ -377,6 +379,7 @@ fn find_similar<S: Source + ?Sized>(
                 label: Label::Similar(s.pos.saturating_add(1)),
             })
             .collect(),
+        page: results_page(&upload),
     };
     Ok((found, note))
 }

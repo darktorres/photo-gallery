@@ -13,6 +13,7 @@ use pg_client::revision::Revisions;
 pub struct YandexSearchRust {
     pub(crate) busy: bool,
     pub(crate) status: QString,
+    pub(crate) search_page_url: QString,
     pub(crate) other_count: i32,
     pub(crate) similar_count: i32,
     pub(crate) picked_count: i32,

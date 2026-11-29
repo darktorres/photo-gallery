@@ -277,6 +277,8 @@ impl qobject::YandexSearch {
         self.as_mut().rust_mut().results = results;
         // The results taken off the grid so far are the last set's: the new set's count starts at none.
         self.as_mut().rust_mut().dropped = 0;
+        // The page of the last set's search is not this set's: `poll` sets it when these results are a search's.
+        self.as_mut().set_search_page_url(QString::default());
         self.as_mut().set_group_counts();
         // The new results' pictures load from the first row, as the tiles are made inside the reset.
         self.as_mut().set_thumb_turn(0);
@@ -503,6 +505,8 @@ impl qobject::YandexSearch {
         // The results first: whatever watches `busy` going off finds them in place.
         if let Some(found) = poll.found.filter(|_| ours) {
             self.as_mut().show(Results::new(found.other, found.similar));
+            // After `show`, which clears the page of the results it replaces.
+            self.as_mut().set_search_page_url(QString::from(&found.page.unwrap_or_default()));
             self.as_mut().restore_picks();
         }
         // The results whose files died come off the grid (their ids are the search's, so an older search's are ignored).

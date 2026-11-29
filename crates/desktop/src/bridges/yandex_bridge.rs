@@ -27,6 +27,8 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(bool, busy, READ, WRITE, NOTIFY, FINAL)]
         #[qproperty(QString, status, READ, WRITE, NOTIFY, FINAL)]
+        /// Yandex's results page for the search on screen, as a browser opens it (`""` while there are no results).
+        #[qproperty(QString, search_page_url, cxx_name = "searchPageUrl", READ, WRITE, NOTIFY, FINAL)]
         /// The results are the model's rows: the other sizes first, then the similar images.
         #[qproperty(i32, other_count, cxx_name = "otherCount", READ, WRITE, NOTIFY, FINAL)]
         #[qproperty(i32, similar_count, cxx_name = "similarCount", READ, WRITE, NOTIFY, FINAL)]

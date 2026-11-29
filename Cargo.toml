@@ -118,8 +118,11 @@ as_conversions = "deny"
 [profile.dev.package."*"]
 opt-level = 3
 
+[profile.dev]
+debug = "full"
+
 [profile.release]
-debug = "line-tables-only"
+debug = "full"
 
 # Build scripts optimized in release too, as the dev profile's `package."*"` already does: unoptimized, bindgen
 # (pg-video's build script generates the FFmpeg bindings) overflows the 1 MB stack of Windows' main thread.
@@ -131,7 +134,7 @@ opt-level = 3
 # target directory keeps it from replacing the normal build's artifacts.
 [profile.dhat]
 inherits = "release"
-debug = 1
+debug = "full"
 lto = false
 incremental = true
 

@@ -44,11 +44,15 @@ tensorrt_cu13_libs = { index = "nvidia" }
 
 [dependency-groups]
 # Each package is pinned once, here; the groups below include these by name (PEP 735 include-group), so a bump is one edit.
-# The image libraries every Python tool and eval group uses (scipy: eval/linear_resize.py's sparse resampling, which the
-# bench and pdq tests import).
+# The image libraries every Python tool and eval group uses. pdqhash (eval/pdq.py's hash), scipy (eval/linear_resize.py's
+# sparse resampling) and pyvips (the image-reduce test's libvips) are imported by the eval's tests, which run in the default
+# environment, so they are in this group rather than the Windows eval group only.
 images = [
     "numpy==2.5.5",
+    "pdqhash==0.2.8",
     "pillow==13.0.0",
+    "pyvips==3.2.0",
+    "pyvips-binary==8.18.7",
     "scipy==1.18.1",
 ]
 # The ANN libraries: the FAISS and USearch indexes of eval/ann.
@@ -120,14 +124,11 @@ eval = [
     "opencv-python-headless==5.1.0.95",
     "packaging==26.4",
     "pandas==3.1.1",
-    "pdqhash==0.2.8",
     "protobuf==7.36.2",
     "py-spy==0.4.4",
     "pycparser==3.12",
     "Pygments==2.21.0",
     "python-dateutil==4.0.0",
-    "pyvips==3.2.0",
-    "pyvips-binary==8.18.7",
     "pyyaml==6.0.4",
     "regex==2026.11.25",
     "rich==15.0.0",

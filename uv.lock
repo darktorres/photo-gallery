@@ -1131,13 +1131,19 @@ eval = [
 eval-linux = [
     { name = "faiss-cpu" },
     { name = "numpy" },
+    { name = "pdqhash" },
     { name = "pillow" },
+    { name = "pyvips" },
+    { name = "pyvips-binary" },
     { name = "scipy" },
     { name = "usearch" },
 ]
 images = [
     { name = "numpy" },
+    { name = "pdqhash" },
     { name = "pillow" },
+    { name = "pyvips" },
+    { name = "pyvips-binary" },
     { name = "scipy" },
 ]
 jpeg-decoders = [
@@ -1147,7 +1153,10 @@ jpeg-decoders = [
     { name = "nvidia-nvjpeg" },
     { name = "nvidia-nvjpeg2k-cu13" },
     { name = "nvidia-nvtiff-cu13" },
+    { name = "pdqhash" },
     { name = "pillow" },
+    { name = "pyvips" },
+    { name = "pyvips-binary" },
     { name = "scipy" },
 ]
 lint = [
@@ -1160,7 +1169,10 @@ quant = [
 ]
 tools = [
     { name = "numpy" },
+    { name = "pdqhash" },
     { name = "pillow" },
+    { name = "pyvips" },
+    { name = "pyvips-binary" },
     { name = "scipy" },
 ]
 
@@ -1243,13 +1255,19 @@ eval = [
 eval-linux = [
     { name = "faiss-cpu", specifier = "==1.16.0" },
     { name = "numpy", specifier = "==2.5.5" },
+    { name = "pdqhash", specifier = "==0.2.8" },
     { name = "pillow", specifier = "==13.0.0" },
+    { name = "pyvips", specifier = "==3.2.0" },
+    { name = "pyvips-binary", specifier = "==8.18.7" },
     { name = "scipy", specifier = "==1.18.1" },
     { name = "usearch", specifier = "==2.26.6" },
 ]
 images = [
     { name = "numpy", specifier = "==2.5.5" },
+    { name = "pdqhash", specifier = "==0.2.8" },
     { name = "pillow", specifier = "==13.0.0" },
+    { name = "pyvips", specifier = "==3.2.0" },
+    { name = "pyvips-binary", specifier = "==8.18.7" },
     { name = "scipy", specifier = "==1.18.1" },
 ]
 jpeg-decoders = [
@@ -1259,7 +1277,10 @@ jpeg-decoders = [
     { name = "nvidia-nvjpeg", specifier = "==13.3.2.43" },
     { name = "nvidia-nvjpeg2k-cu13", specifier = "==0.12.0.58" },
     { name = "nvidia-nvtiff-cu13", specifier = "==0.9.0.86" },
+    { name = "pdqhash", specifier = "==0.2.8" },
     { name = "pillow", specifier = "==13.0.0" },
+    { name = "pyvips", specifier = "==3.2.0" },
+    { name = "pyvips-binary", specifier = "==8.18.7" },
     { name = "scipy", specifier = "==1.18.1" },
 ]
 lint = [
@@ -1272,7 +1293,10 @@ quant = [
 ]
 tools = [
     { name = "numpy", specifier = "==2.5.5" },
+    { name = "pdqhash", specifier = "==0.2.8" },
     { name = "pillow", specifier = "==13.0.0" },
+    { name = "pyvips", specifier = "==3.2.0" },
+    { name = "pyvips-binary", specifier = "==8.18.7" },
     { name = "scipy", specifier = "==1.18.1" },
 ]
 

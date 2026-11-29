@@ -551,6 +551,11 @@ messages! {
         /// The status, as text.
         status: String
     } => "msg-yandex-http-status",
+    /// An HTTP status other than success from the server a result's file is on, which is not Yandex's.
+    YandexFileHttpStatus {
+        /// The status, as text.
+        status: String
+    } => "msg-yandex-file-http-status",
     /// A connection, TLS or timeout failure of a Yandex request.
     YandexTransport {
         /// The error, as text.

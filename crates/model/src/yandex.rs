@@ -9,8 +9,11 @@ use alloc::string::String;
 pub enum RequestError {
     /// Yandex asked for an anti-robot check.
     Captcha,
-    /// An HTTP status other than success.
+    /// An HTTP status other than success, from Yandex's own search.
     Status(u16),
+    /// An HTTP status other than success, from the server a result's file is on (a redirect that cannot be followed
+    /// included): not Yandex's.
+    FileStatus(u16),
     /// A connection, TLS or timeout failure: the transport's text.
     Transport(String),
     /// An answer without the data the app reads: which part was missing (the front ends word each one).

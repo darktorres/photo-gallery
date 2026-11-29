@@ -169,6 +169,7 @@ msg-yandex-panicked = Ended by an internal error; the details are in { $log }.
 msg-folder-list-changed = The folder list changed since it was shown: nothing was removed, and the list is read again. Try again.
 # Why a Yandex request failed (`pg_yandex::YandexError`; the captcha is `msg-yandex-captcha`)
 msg-yandex-http-status = Yandex answered HTTP { $status }
+msg-yandex-file-http-status = The picture's server answered HTTP { $status }
 msg-yandex-transport = Yandex request failed: { $error }
 msg-yandex-upload-not-json = Yandex's answer to the upload is not JSON
 msg-yandex-upload-no-cbir-id = Yandex's answer to the upload has no image id

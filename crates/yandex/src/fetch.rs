@@ -76,7 +76,7 @@ impl Fetcher {
             }
             let status = resp.status().as_u16();
             let Some(location) = last_location(&resp) else {
-                return Err(YandexError::Status(status));
+                return Err(YandexError::FileStatus(status));
             };
             if redirects == MAX_REDIRECTS {
                 return Err(YandexError::Transport("too many redirects".to_string()));
@@ -94,7 +94,7 @@ impl Fetcher {
             current = next;
         };
         if !resp.status().is_success() {
-            return Err(YandexError::Status(resp.status().as_u16()));
+            return Err(YandexError::FileStatus(resp.status().as_u16()));
         }
         let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
         if !plausibly_image(content_type) {
@@ -398,7 +398,7 @@ mod tests {
         let gate = Gate::new(PER_SERVER);
         let url = ResultUrl::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
         let result = fetcher(gate.clone()).download(&url, slot(&gate, &url), &AtomicBool::new(false));
-        assert!(matches!(result, Err(YandexError::Status(404))), "{result:?}");
+        assert!(matches!(result, Err(YandexError::FileStatus(404))), "{result:?}");
         assert_eq!(gate.in_flight(url.server()), 0);
     }
 
@@ -413,10 +413,10 @@ mod tests {
         let gate = Gate::new(PER_SERVER);
         let not_modified = ResultUrl::parse(&format!("http://127.0.0.1:{port}/304")).unwrap();
         let result = fetcher(gate.clone()).download(&not_modified, slot(&gate, &not_modified), &AtomicBool::new(false));
-        assert!(matches!(result, Err(YandexError::Status(304))), "{result:?}");
+        assert!(matches!(result, Err(YandexError::FileStatus(304))), "{result:?}");
         let no_location = ResultUrl::parse(&format!("http://127.0.0.1:{port}/302")).unwrap();
         let result = fetcher(gate.clone()).download(&no_location, slot(&gate, &no_location), &AtomicBool::new(false));
-        assert!(matches!(result, Err(YandexError::Status(302))), "{result:?}");
+        assert!(matches!(result, Err(YandexError::FileStatus(302))), "{result:?}");
     }
 
     /// A host at a private address is refused by the fetcher's resolver, before any connection: nothing listens on port 9

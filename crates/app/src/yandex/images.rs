@@ -799,7 +799,7 @@ mod tests {
             drop(permit);
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail.contains(&url.original()) {
-                return Err(YandexError::Status(404).into());
+                return Err(YandexError::FileStatus(404).into());
             }
             Ok(Download { bytes: b"picture".to_vec(), format: Some(Format::Jpeg) })
         }

@@ -10,9 +10,12 @@ pub enum YandexError {
     /// Yandex asked for an anti-robot check. Nothing is retried; the user has to resolve it in a browser.
     #[error("Yandex asked for a captcha")]
     Captcha,
-    /// An HTTP status other than success.
+    /// An HTTP status other than success, from Yandex's own search.
     #[error("Yandex answered HTTP {0}")]
     Status(u16),
+    /// An HTTP status other than success, from the server a result's file is on: not Yandex's.
+    #[error("the picture's server answered HTTP {0}")]
+    FileStatus(u16),
     /// A connection, TLS or timeout failure.
     #[error("Yandex request failed: {0}")]
     Transport(String),
@@ -28,6 +31,7 @@ impl From<YandexError> for pg_model::yandex::RequestError {
         match e {
             YandexError::Captcha => RequestError::Captcha,
             YandexError::Status(status) => RequestError::Status(status),
+            YandexError::FileStatus(status) => RequestError::FileStatus(status),
             YandexError::Transport(error) => RequestError::Transport(error),
             YandexError::Unexpected(reason) => RequestError::Unexpected(reason),
         }

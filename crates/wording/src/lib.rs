@@ -422,6 +422,7 @@ pub fn yandex_request(e: &RequestError) -> String {
     match e {
         RequestError::Captcha => render(&Message::YandexCaptcha),
         RequestError::Status(status) => render(&Message::YandexHttpStatus { status: status.to_string() }),
+        RequestError::FileStatus(status) => render(&Message::YandexFileHttpStatus { status: status.to_string() }),
         RequestError::Transport(error) => render(&Message::YandexTransport { error: error.clone() }),
         RequestError::Unexpected(reason) => render(&match reason {
             pg_model::yandex::UnexpectedReason::UploadNotJson => Message::YandexUploadNotJson,
@@ -844,8 +845,11 @@ mod tests {
         assert_eq!(yandex_saved(2, "D:/out", 1, Some("disk full")), "Saved 2, 1 failed. First failure: disk full");
         // Nothing written: not "Saved 0".
         assert_eq!(yandex_saved(0, "D:/out", 3, Some("denied")), "Nothing was saved: 3 failed. First failure: denied");
-        let download = SaveFailure::Download { url: "https://a/b.jpg".into(), error: RequestError::Status(404) };
-        assert_eq!(yandex_failure(&download), "https://a/b.jpg couldn't be downloaded: Yandex answered HTTP 404");
+        let download = SaveFailure::Download { url: "https://a/b.jpg".into(), error: RequestError::FileStatus(404) };
+        assert_eq!(
+            yandex_failure(&download),
+            "https://a/b.jpg couldn't be downloaded: The picture's server answered HTTP 404"
+        );
         let write = SaveFailure::Write {
             url: "https://a/b.jpg".into(),
             path: "D:/out/b.jpg".into(),

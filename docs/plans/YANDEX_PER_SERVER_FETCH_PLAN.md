@@ -24,7 +24,14 @@ recorded.
 
 Not covered by a test: the backoff's timing after a fetch thread fails to start.
 
-Open decisions for the user: redirects cut from 10 to 5, and a 3xx without `Location` now a status error.
+Decided:
+
+- **Redirects: 5, not ureq's 10** (`MAX_REDIRECTS`, `crates/yandex/src/fetch.rs`). The security plan §3 asked for 5, and
+  the fetcher now follows redirects itself, so the limit is ours. A result behind six or more redirects is dead, as
+  it would be for any other failed fetch. Changing it back is one constant.
+- **A 3xx with no `Location` is `Status(3xx)`**, not a transport error. The result is dead either way; only the
+  message changes. A file's HTTP status now has its own error, `FileStatus`, worded "The picture's server answered
+  HTTP {n}", so the Yandex search's "Yandex answered HTTP {n}" is no longer used for a result's file.
 
 ## Context
 

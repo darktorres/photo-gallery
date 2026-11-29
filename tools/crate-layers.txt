@@ -39,10 +39,10 @@ render: codec jobs metadata model perf platform video
 # The passes, each its own crate.
 scan: catalog jobs model perf platform
 thumbcache: dbfile jobs model platform
-bench: analysis catalog codec container dedup dbfile jobs model platform render scan thumbcache
 borders: analysis catalog jobs model perf platform
 import: analysis catalog container dedup jobs model perf platform
 thumbs: catalog jobs model perf platform render thumbcache
+bench: analysis catalog codec container dedup dbfile jobs model platform render scan thumbcache thumbs
 writeback: catalog edit exiftool jobs metadata model platform thumbcache
 crop: catalog edit exiftool jobs model perf platform writeback
 

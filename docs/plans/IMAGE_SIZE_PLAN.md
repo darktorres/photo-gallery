@@ -1,5 +1,7 @@
 # Make "image size unknown" a real type: `Size`, `Option<Size>`, and one named layout policy
 
+> Record: content as of commit `62546504`, 2026-11-29.
+
 ## Context
 
 A file's width/height are only known after the import reads its header. Today "no size yet" is encoded as numbers

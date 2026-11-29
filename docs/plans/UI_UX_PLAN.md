@@ -1,5 +1,7 @@
 # UI/UX plan: flat buttons and their discoverability
 
+> Record: content as of commit `2d2531db`, 2026-11-29.
+
 Status: **Open, for review.** Nothing here is changed in the code yet. Line numbers are as of 2026-11-29 and will drift.
 
 ## Why

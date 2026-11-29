@@ -364,7 +364,7 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
   keeps its row and its analysis. It records the files whose extension is a supported format (`crates/model/src/media.rs`), with
   their extension and kind.
 - **Import** reads each file's header and container only, in MFT-record order, with the reads in flight tuned per
-  drive (`pg_jobs::tuner`; `docs/plans/ADAPTIVE_READERS_PLAN.md`): the format, the
+  drive (`pg_jobs::tuner`; `0268efdd:docs/plans/ADAPTIVE_READERS_PLAN.md`): the format, the
   dimensions (from the codec's header, with the EXIF orientation applied), the frame count (from the GIF, APNG or WebP
   container), and the date taken (EXIF DateTimeOriginal, else XMP). No pixel is decoded and no hash is made. A JPEG is
   read up to the end of its header (`pg_container::jpeg_import_bytes`: 16 KiB, then on as its segments say), and a PNG

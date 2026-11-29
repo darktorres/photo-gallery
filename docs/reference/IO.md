@@ -2,9 +2,23 @@
 
 > The sweeps below were run with the `gallery` command line's `--readers`, `--slots` and `--buffer-mb` flags, which are gone
 > (`docs/plans/HEADLESS_SESSION_PLAN.md`, phase A2). The pass runs as `pg-driver run --passes <names>`, and a pinned reader count
-> as `--pin-readers N` (`docs/plans/ADAPTIVE_READERS_PLAN.md`); the budget and the slots are the library's own now.
+> as `--pin-readers N` (`0268efdd:docs/plans/ADAPTIVE_READERS_PLAN.md`, closed); the budget and the slots are the library's own now.
 
 Measured results moved here from the former `FINDINGS.md` log. Each entry says where and when it was measured. Newest entries first within each section. The test set and the quick-test subset are defined in [../eval/TEST_SET.md](../eval/TEST_SET.md).
+
+- **Reader sweep on the SSDs (`tools/readers_sweep.ps1`, 2026-11-28; release driver built after `23b121fc`):** the import of 10,000 JPEGs (1.28 GB), cold cache (standby list purged before each run), three rounds in rotating order, reads in flight pinned at 1, 2, 4 and 8, and tuned (auto). Median (range) of the import time:
+
+  | Count | NVMe, D: | SATA SSD, C: |
+  |-------|----------|--------------|
+  | 1     | 1.77 s (0.99–2.04) | 2.19 s (1.74–2.36) |
+  | 2     | 0.95 s | 1.15 s (0.38–1.18) |
+  | 4     | 0.51 s (0.49–0.52) | 0.68 s (0.38–0.68) |
+  | 8     | **0.32 s** (0.30–0.34) | **0.36 s** (0.34–0.44) |
+  | auto  | 0.55 s | 0.75 s (0.35–0.76) |
+
+  - Eight readers beat four on both drives. The tuner's start for a solid drive is four, so it sits below the best count on both.
+  - Auto stayed at its start (about 4 readers) and recorded no tuner status. Each pass lasts under the tuner's 3 s window, so no window was judged and the count was never learned. These runs test the start count, not the controller; a pass that fills several windows is needed for that.
+  - The HDDs were not run. The per-run perf logs and `results.csv` are in `D:\PhotoGallery\scratch\adaptive_readers\{nvme,sata}` (outside the repository). SysMain was running and Defender's real-time protection was off.
 
 - **HDD read order (`eval/bench_hdd.py`, 2026-10-29): read in MFT order, or keep ≥ 8 reads in
   flight. Either gives ~3× path order and reaches the disk's sequential speed.** Unbuffered reads
@@ -27,7 +41,7 @@ Measured results moved here from the former `FINDINGS.md` log. Each entry says w
     Older parts of the 70M library are likely more scattered, which favors MFT or cluster order
     even more. Every pass reads in MFT record order (`pending_import` and the others in
     `crates/catalog/src/work.rs`); its reads in flight are tuned per drive, from 2 on an HDD up to 16
-    (`pg_jobs::tuner`, `docs/plans/ADAPTIVE_READERS_PLAN.md`). Reading the MFT or the USN journal in the scanner, instead of listing folders,
+    (`pg_jobs::tuner`, `0268efdd:docs/plans/ADAPTIVE_READERS_PLAN.md`). Reading the MFT or the USN journal in the scanner, instead of listing folders,
     is planned in [`NTFS_MFT_SCAN_PLAN.md`](../plans/NTFS_MFT_SCAN_PLAN.md).
   - Sparse sample (every 25th file, `--stride 25`): every order runs at ~140 files/s (random 125),
     and 8 in flight gives ~245. When files are far apart, each read pays a seek whatever the order;

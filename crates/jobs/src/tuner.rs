@@ -3,7 +3,7 @@
 //! is the windows' own `elapsed`, summed. The pipeline's sampler (`pipeline::sample`) feeds it and moves the reader gate
 //! to its target.
 //!
-//! **The algorithm is a candidate, chosen before the measurements** (`docs/plans/ADAPTIVE_READERS_PLAN.md`): a hill
+//! **The algorithm is a candidate, chosen before the measurements** (`0268efdd:docs/plans/ADAPTIVE_READERS_PLAN.md`): a hill
 //! climb with a latency guard. Its thresholds are the named, provisional constants of [`TunerConfig`]. Only the
 //! interface is fixed: a sample in, a decision out.
 //!
@@ -169,7 +169,7 @@ pub struct Decision {
 }
 
 /// The tuner's thresholds. Provisional: chosen before the measurements that are to lock them
-/// (`docs/plans/ADAPTIVE_READERS_PLAN.md`, phase C5).
+/// (`0268efdd:docs/plans/ADAPTIVE_READERS_PLAN.md`, phase C5).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TunerConfig {
     /// The most readers.

@@ -80,7 +80,15 @@ impl Meta {
             };
             let found = xmp_properties(packet, XMP_WANTED, xml, values);
             let [rating, ms, original, created, create] = found.map(|v| v.and_then(|r| values.get(r)));
-            let number = |v: Option<&str>| v.and_then(|v| v.parse::<f64>().ok());
+            let number = |v: Option<&str>| {
+                v.and_then(|v| match v.parse::<f64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        tracing::trace!("metadata.read: an XMP rating or percent is not a number: skipped");
+                        None
+                    }
+                })
+            };
             xmp_rating = xmp_rating.or_else(|| number(rating).and_then(xmp_stars));
             microsoft = microsoft.or_else(|| number(ms).and_then(xmp_percent_stars));
             xmp_taken =

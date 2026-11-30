@@ -523,7 +523,11 @@ fn tags_temp_beside(path: &Path) -> Option<PathBuf> {
 fn still_listed(path: &Path, source: &CropSource, read_len: usize) -> Result<bool> {
     let now =
         pg_platform::file::stat(path).map_err(|e| io(format!("reading {}", pg_platform::names::shown(path)), e))?;
-    Ok(now == (source.size, source.mtime) && usize::try_from(source.size).ok() == Some(read_len))
+    let Ok(listed_len) = usize::try_from(source.size) else {
+        tracing::trace!(size = source.size, "crop.size_not_usize: taken as changed");
+        return Ok(false);
+    };
+    Ok(now == (source.size, source.mtime) && listed_len == read_len)
 }
 
 /// Write `job`'s copy of the file read as `bytes`, through a temporary beside its output. A copy whose bytes come out

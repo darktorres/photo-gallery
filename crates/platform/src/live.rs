@@ -62,8 +62,10 @@ pub fn liveness(path: &Path) -> Liveness {
     };
     let verdict = match file.try_lock() {
         Ok(()) => {
-            // Released at once; the handle's close would release it too.
-            let _ = file.unlock();
+            // Released at once; the handle's close would release it too, so a failure here is only a trace.
+            if let Err(error) = file.unlock() {
+                tracing::trace!(path = %path.display(), %error, "the sidecar's probe lock not released now");
+            }
             Liveness::Dead
         }
         Err(TryLockError::WouldBlock) => Liveness::Live,

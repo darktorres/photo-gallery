@@ -122,12 +122,16 @@ fn yp_cookie(now: i64) -> String {
 /// The address of Yandex's results page for the search `up` made, as a browser opens it: the page the app's other-sizes
 /// request reads, with the same parameters. None when the address can't be made.
 pub fn results_page(up: &Upload) -> Option<String> {
-    Url::parse_with_params(
+    match Url::parse_with_params(
         SEARCH_URL,
         [("rpt", "imageview"), ("url", up.orig_url.as_str()), ("cbir_id", up.cbir_id.as_str()), ("family", "none")],
-    )
-    .ok()
-    .map(|page| page.to_string())
+    ) {
+        Ok(page) => Some(page.to_string()),
+        Err(e) => {
+            pg_platform::diag::failure("results_page_address", &e.to_string());
+            None
+        }
+    }
 }
 
 /// `host/path` of a URL, without the scheme and the query, as the crawler's `netloc + path`.

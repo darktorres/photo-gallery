@@ -124,7 +124,13 @@ pub fn run_while(
         |pw, wide| {
             let item = &pw.item;
             // A video's frame is read by FFmpeg from its path, and a file whose thumbnail is cached is not read at all.
-            if item.kind == Kind::Video || cached(cache, item).unwrap_or(false) {
+            let cache_holds = || {
+                cached(cache, item).unwrap_or_else(|e| {
+                    tracing::trace!(file = item.id.get(), error = %e, "placeholders.classify_unknown");
+                    false
+                })
+            };
+            if item.kind == Kind::Video || cache_holds() {
                 return Read::Streamed { bytes: 0 };
             }
             let [folder, name] = work.parts(item.path);
@@ -253,6 +259,7 @@ fn flush(catalog: &mut Catalog, batch: &mut Vec<Made<'_>>, stats: &mut Placehold
                 if matches!(failed, Failed::Unreadable) {
                     done.unreadable += 1;
                 }
+                pg_platform::diag::failure(failed.class(), e.text());
                 if let Some(retry) = failed.recorded() {
                     failures.push(LedgerFailure {
                         file_id: item.id,

@@ -75,6 +75,19 @@ pub fn temp_of(path: &RulePath, kind: WriteKind) -> RulePath {
     temp
 }
 
+/// Removes the write temp at `temp` (its disk path) once it is no longer wanted. A temp that isn't there is expected (a
+/// write that never made one, or one already renamed into place): a trace. One that is there and can't be removed is a
+/// failure, since the next write of the file has to clear it.
+pub(crate) fn remove_temp_file(temp: &Path) {
+    match std::fs::remove_file(temp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::trace!(temp = %temp.display(), "writeback.temp_absent");
+        }
+        Err(e) => pg_platform::diag::failure("temp_not_removed", &format!("{}: {e}", temp.display())),
+    }
+}
+
 /// Flush a file's content to disk (the file at its disk path).
 pub(crate) fn sync(path: &Path) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).open(path)?.sync_all()

@@ -249,6 +249,7 @@ impl Session {
         deliver: impl FnOnce(Result<T, ReadError>) + Send + 'static,
     ) {
         let job: Job = Box::new(move |catalog| {
+            let started = std::time::Instant::now();
             let result = match catalog {
                 // A panic is logged by the panic hook and reported here; the thread goes on serving the others.
                 Ok(c) => pg_jobs::panics::catch(AssertUnwindSafe(|| read(c)))
@@ -256,6 +257,19 @@ impl Session {
                     .and_then(|read| read.map_err(ReadError::from)),
                 Err(e) => Err(ReadError::Unopened(format!("{e:#}"))),
             };
+            // Every read the window asks for (the grid, the tree, the facets, the details) is one debug record: what it was
+            // for, how it ended, and how long the catalog took.
+            let outcome = match &result {
+                Ok(_) => "ok",
+                Err(ReadError::Catalog(pg_catalog::Error::Interrupted)) => "cut_short",
+                Err(_) => "err",
+            };
+            tracing::debug!(
+                ?kind,
+                outcome,
+                ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "a read"
+            );
             // A read that the next request (or `stop`) cut short is not delivered. A delivery that panics is logged, and
             // the thread goes on, so the later reads are still served.
             if !matches!(&result, Err(ReadError::Catalog(pg_catalog::Error::Interrupted)))

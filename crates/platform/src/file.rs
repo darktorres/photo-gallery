@@ -112,7 +112,10 @@ pub fn open_read_random(path: &NativePath) -> io::Result<File> {
     {
         use std::os::fd::AsRawFd;
         // SAFETY: the descriptor is open for the call; the advice is a hint, and its failure is not an error.
-        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        let advice = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        if advice != 0 {
+            tracing::trace!(advice, "file.fadvise_refused");
+        }
     }
     Ok(file)
 }
@@ -126,7 +129,10 @@ pub fn open_read_sequential(path: &NativePath) -> io::Result<File> {
     {
         use std::os::fd::AsRawFd;
         // SAFETY: the descriptor is open for the call; the advice is a hint, and its failure is not an error.
-        let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        let advice = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        if advice != 0 {
+            tracing::trace!(advice, "file.fadvise_refused");
+        }
     }
     Ok(file)
 }
@@ -219,7 +225,13 @@ impl TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    tracing::trace!(path = %self.path.display(), "file.temp_absent");
+                }
+                Err(e) => crate::diag::failure("temp_not_removed", &format!("{}: {e}", self.path.display())),
+            }
         }
     }
 }
@@ -355,7 +367,9 @@ fn link_then_unlink(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::hard_link(from, to)?;
     if let Err(error) = std::fs::remove_file(from) {
         // The link was made just above (a hard link never replaces a name), so `to` is the name this call took.
-        let _ = std::fs::remove_file(to);
+        if let Err(undo) = std::fs::remove_file(to) {
+            crate::diag::failure("move_undo_failed", &format!("{}: {undo}", to.display()));
+        }
         return Err(error);
     }
     Ok(())
@@ -384,7 +398,12 @@ pub fn move_parts(path: &Path, parts: &[&str], from: &str, to: &str) -> io::Resu
             if let Err(e) = rename_no_replace(&src, &dst) {
                 // Each name moved back is free (its file was just moved off it), so the move back never replaces.
                 for (back_from, back_to) in moved.iter().rev() {
-                    let _ = rename_no_replace(back_to, back_from);
+                    if let Err(undo) = rename_no_replace(back_to, back_from) {
+                        crate::diag::failure(
+                            "move_back_failed",
+                            &format!("{} to {}: {undo}", back_to.display(), back_from.display()),
+                        );
+                    }
                 }
                 return Err(io::Error::new(
                     e.kind(),
@@ -416,13 +435,16 @@ pub fn link_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     match std::fs::hard_link(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        Err(_) => {
+        Err(e) => {
+            tracing::trace!(from = %from.display(), error = %e, "file.link_refused: copying instead");
             let mut src = File::open(from)?;
             let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
             let copied = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all());
             if copied.is_err() {
                 drop(dst);
-                let _ = std::fs::remove_file(to);
+                if let Err(undo) = std::fs::remove_file(to) {
+                    crate::diag::failure("copy_undo_failed", &format!("{}: {undo}", to.display()));
+                }
             }
             copied
         }

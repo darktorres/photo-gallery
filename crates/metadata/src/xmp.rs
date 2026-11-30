@@ -81,7 +81,15 @@ pub(crate) fn xmp_properties<const N: usize>(
             *slot = Some(start..values.len());
         }
     };
-    while let Ok((ns, event)) = reader.read_resolved_event() {
+    loop {
+        let (ns, event) = match reader.read_resolved_event() {
+            Ok(next) => next,
+            Err(error) => {
+                // The values read so far stand; the rest of the packet is not read.
+                pg_platform::diag::failure("xmp_malformed", &error.to_string());
+                break;
+            }
+        };
         let is_open = matches!(event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
@@ -93,18 +101,20 @@ pub(crate) fn xmp_properties<const N: usize>(
                 }
                 for attr in e.attributes().flatten() {
                     let (ans, local) = reader.resolver().resolve_attribute(attr.key);
-                    if let Some(i) = which(&ans, local.as_ref())
-                        && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                    {
-                        keep(&mut found, i, &v);
+                    if let Some(i) = which(&ans, local.as_ref()) {
+                        match attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            Ok(v) => keep(&mut found, i, &v),
+                            Err(error) => pg_platform::diag::failure("xmp_malformed", &error.to_string()),
+                        }
                     }
                 }
             }
             Event::Text(t) => {
-                if let Some(i) = inside
-                    && let Ok(v) = quick_xml::escape::unescape(&t)
-                {
-                    keep(&mut found, i, &v);
+                if let Some(i) = inside {
+                    match quick_xml::escape::unescape(&t) {
+                        Ok(v) => keep(&mut found, i, &v),
+                        Err(error) => pg_platform::diag::failure("xmp_malformed", &error.to_string()),
+                    }
                 }
             }
             Event::End(_) => inside = None,

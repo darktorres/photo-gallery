@@ -142,8 +142,16 @@ pub fn parse_similar_page(body: &str) -> Result<SimilarPage, YandexError> {
     Ok(SimilarPage { items, has_next })
 }
 
-/// One similar item, or `None` when it has no position or no web address for its image.
+/// One similar item, or `None` when it has no position or no web address for its image (a dropped item is a failure).
 fn similar_item(entity: &Value) -> Option<SimilarItem> {
+    let item = similar_item_fields(entity);
+    if item.is_none() {
+        pg_platform::diag::failure("similar_item_dropped", "an item without a position or a usable image address");
+    }
+    item
+}
+
+fn similar_item_fields(entity: &Value) -> Option<SimilarItem> {
     let pos = u32::try_from(entity["pos"].as_u64()?).ok()?;
     let image_url = ResultUrl::parse(&query_param(entity["url"].as_str()?, "img_url")?)?;
     Some(SimilarItem { pos, image_url })

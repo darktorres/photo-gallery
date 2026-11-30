@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 pg-container = { path = "../container" }
 pg-model = { path = "../model" }
+pg-platform = { path = "../platform" }
 miniz_oxide.workspace = true
 quick-xml.workspace = true
 tracing.workspace = true

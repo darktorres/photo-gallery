@@ -222,7 +222,9 @@ impl ThumbCache {
         let found = match found {
             Ok(found) => found,
             Err(e) if e.is_value() => {
-                let _ = self.forget(file_id);
+                if let Err(forget) = self.forget(file_id) {
+                    pg_platform::diag::failure("forget_dropped", &forget.to_string());
+                }
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -234,12 +236,16 @@ impl ThumbCache {
         // The schema holds heights in 16..=2048 (a CHECK), so a stored one out of them is a bad row: a miss, as above.
         let Some(h) = ThumbHeight::new(h) else {
             tracing::trace!(file = file_id.get(), height = height.get(), outcome = "bad_row", "thumbcache.get");
-            let _ = self.forget(file_id);
+            if let Err(forget) = self.forget(file_id) {
+                pg_platform::diag::failure("forget_dropped", &forget.to_string());
+            }
             return Ok(None);
         };
-        if last_used < unix_now() - i64::try_from(TOUCH_AGE.as_secs()).unwrap_or(i64::MAX) {
-            // Best-effort: a cache closing doesn't fail the read.
-            let _ = self.send(Op::Touch(id));
+        // Best-effort: a cache closing doesn't fail the read.
+        if last_used < unix_now() - i64::try_from(TOUCH_AGE.as_secs()).unwrap_or(i64::MAX)
+            && let Err(e) = self.send(Op::Touch(id))
+        {
+            tracing::trace!(file = file_id.get(), error = %e, "thumbcache.touch_dropped");
         }
         tracing::trace!(file = file_id.get(), height = h.get(), outcome = "hit", "thumbcache.get");
         Ok(Some(h))
@@ -313,8 +319,11 @@ impl ThumbCache {
     /// height if needed. A failure is published as an [`Event::NotStored`]: the thumbnail was shown anyway. Nothing
     /// is stored while the cache is suspended.
     pub fn put(&self, thumb: Thumb) {
-        if self.store.is_some() && !self.suspended() {
-            let _ = self.send(Op::PutOne(thumb));
+        if self.store.is_none() || self.suspended() {
+            return;
+        }
+        if let Err(e) = self.send(Op::PutOne(thumb)) {
+            pg_platform::diag::failure("put_not_queued", &e.to_string());
         }
     }
 
@@ -435,7 +444,10 @@ impl ThumbCache {
                 let file_id = FileId::new(r.get(0)?);
                 Ok(Some(match (r.get::<_, i64>(1), r.get::<_, i64>(2)) {
                     (Ok(mtime), Ok(rotation)) => EntryRow::Current { file_id, mtime, rotation },
-                    _ => EntryRow::Bad { file_id },
+                    _ => {
+                        tracing::trace!(file = file_id.get(), "thumbcache.entry_row_bad");
+                        EntryRow::Bad { file_id }
+                    }
                 }))
             };
             Ok(f(&mut next))
@@ -502,8 +514,13 @@ impl ThumbCache {
     /// Wait until everything handed to the writer so far is written (touches included).
     pub fn flush(&self) {
         let (reply, done) = mpsc::channel();
-        if self.send(Op::Flush(reply)).is_ok() {
-            let _ = done.recv();
+        match self.send(Op::Flush(reply)) {
+            Ok(()) => {
+                if done.recv().is_err() {
+                    pg_platform::diag::failure("flush_unanswered", "the writer stopped before it answered a flush");
+                }
+            }
+            Err(e) => tracing::trace!(error = %e, "thumbcache.flush_skipped"),
         }
     }
 

@@ -293,6 +293,7 @@ impl Lib {
     fn open(stem: &str, major: u32) -> Result<Self, String> {
         let file = pg_platform::dll::file_name(stem, major);
         let candidates: Vec<PathBuf> = std::env::current_exe()
+            .inspect_err(|e| tracing::trace!(error = %e, "video.load: no executable folder: the system's search only"))
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .into_iter()

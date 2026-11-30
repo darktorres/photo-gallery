@@ -25,9 +25,14 @@ pub fn hide_console_window(_cmd: &mut Command) {}
 pub fn spawn_background(mut cmd: Command) -> io::Result<Child> {
     let mut child = cmd.spawn()?;
     if let Err(error) = die_with_parent(&child) {
-        // Without the job the child would outlive this process, so it is ended here and the start fails.
-        let _ = child.kill();
-        let _ = child.wait();
+        // Without the job the child would outlive this process, so it is ended here and the start fails. A kill that
+        // finds the child already gone is the expected end, so both of these are traces.
+        if let Err(kill) = child.kill() {
+            tracing::trace!(error = %kill, "process.kill_after_failed_job");
+        }
+        if let Err(wait) = child.wait() {
+            tracing::trace!(error = %wait, "process.wait_after_failed_job");
+        }
         return Err(error);
     }
     Ok(child)
@@ -69,7 +74,9 @@ fn spawner() -> io::Result<&'static std::sync::mpsc::Sender<Start>> {
                 .spawn(move || {
                     for (mut cmd, reply) in rx {
                         // The caller has gone only if its reply can't be sent, and then nothing is left to tell it.
-                        let _ = reply.send(spawn_with_parent_death(&mut cmd));
+                        if reply.send(spawn_with_parent_death(&mut cmd)).is_err() {
+                            tracing::trace!("process.spawn_reply_dropped");
+                        }
                     }
                 })
                 .map(|_| tx)
@@ -210,6 +217,11 @@ pub fn stats() -> ProcessStats {
     // SAFETY: GetProcessTimes writes only the four FILETIMEs it is given; the pseudo-handle of this process needs no closing.
     if unsafe { GetProcessTimes(me, &mut created, &mut exited, &mut kernel, &mut user) } != 0 {
         out.cpu_ms = pg_model::num::size(filetime_ticks(kernel).saturating_add(filetime_ticks(user))) / 1e4;
+    } else {
+        crate::diag::failure(
+            "process_figures_unread",
+            &format!("GetProcessTimes: {}", std::io::Error::last_os_error()),
+        );
     }
     let cb = u32::try_from(std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>()).unwrap_or(0);
     let mut memory = PROCESS_MEMORY_COUNTERS_EX { cb, ..Default::default() };
@@ -219,12 +231,22 @@ pub fn stats() -> ProcessStats {
         out.working_set = u64::try_from(memory.WorkingSetSize).unwrap_or(0);
         out.private_bytes = u64::try_from(memory.PrivateUsage).unwrap_or(0);
         out.page_faults = u64::from(memory.PageFaultCount);
+    } else {
+        crate::diag::failure(
+            "process_figures_unread",
+            &format!("GetProcessMemoryInfo: {}", std::io::Error::last_os_error()),
+        );
     }
     let mut io = IO_COUNTERS::default();
     // SAFETY: GetProcessIoCounters writes only the IO_COUNTERS it is given.
     if unsafe { GetProcessIoCounters(me, &mut io) } != 0 {
         out.io_read_bytes = io.ReadTransferCount;
         out.io_write_bytes = io.WriteTransferCount;
+    } else {
+        crate::diag::failure(
+            "process_figures_unread",
+            &format!("GetProcessIoCounters: {}", std::io::Error::last_os_error()),
+        );
     }
     out
 }
@@ -234,20 +256,29 @@ pub fn stats() -> ProcessStats {
 #[cfg(target_os = "linux")]
 pub fn stats() -> ProcessStats {
     let mut out = ProcessStats::default();
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let stat = proc_text("/proc/self/stat");
     let fields = stat_fields(&stat);
     // Fields 14 and 15 are utime and stime; 10 and 12 are minflt and majflt; 24 is rss, in pages (see proc(5)).
     let ticks = stat_field(&fields, 14).saturating_add(stat_field(&fields, 15));
     out.cpu_ms = pg_model::num::size(ticks) * 1000.0 / pg_model::num::size(clock_ticks());
     out.page_faults = stat_field(&fields, 10).saturating_add(stat_field(&fields, 12));
     out.working_set = stat_field(&fields, 24).saturating_mul(page_size());
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let status = proc_text("/proc/self/status");
     // VmData is reported in kibibytes.
     out.private_bytes = keyed(&status, "VmData:").saturating_mul(1024);
-    let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let io = proc_text("/proc/self/io");
     out.io_read_bytes = keyed(&io, "read_bytes:");
     out.io_write_bytes = keyed(&io, "write_bytes:");
     out
+}
+
+/// A `/proc` file's text, or empty when it can't be read: the figures it gives are then 0, and the failure is counted.
+#[cfg(target_os = "linux")]
+fn proc_text(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| {
+        crate::diag::failure("proc_unreadable", &format!("{path}: {e}"));
+        String::new()
+    })
 }
 
 /// Elsewhere no figure is read: every one is 0.
@@ -271,6 +302,10 @@ pub fn threads() -> Vec<ThreadInfo> {
     // SAFETY: a snapshot of the system's threads (the process id is not used for threads); it is closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
+        crate::diag::failure(
+            "process_threads_unlisted",
+            &format!("CreateToolhelp32Snapshot: {}", std::io::Error::last_os_error()),
+        );
         return found;
     }
     let size = u32::try_from(std::mem::size_of::<THREADENTRY32>()).unwrap_or(0);
@@ -330,15 +365,34 @@ fn filetime_epoch_ms(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
 /// Every thread of this process now (see the Windows version). Elsewhere the list is empty.
 #[cfg(target_os = "linux")]
 pub fn threads() -> Vec<ThreadInfo> {
-    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return Vec::new() };
+    let tasks = match std::fs::read_dir("/proc/self/task") {
+        Ok(tasks) => tasks,
+        Err(e) => {
+            crate::diag::failure("proc_unreadable", &format!("/proc/self/task: {e}"));
+            return Vec::new();
+        }
+    };
     let hz = clock_ticks();
     // The boot time in whole seconds since the epoch; a thread's start is counted in ticks from it. 0 when /proc/stat has none.
-    let boot_secs = keyed(&std::fs::read_to_string("/proc/stat").unwrap_or_default(), "btime");
+    let boot_secs = keyed(&proc_text("/proc/stat"), "btime");
     tasks
-        .flatten()
+        .filter_map(|task| match task {
+            Ok(task) => Some(task),
+            Err(e) => {
+                tracing::trace!(error = %e, "process.task_unlisted");
+                None
+            }
+        })
         .filter_map(|task| {
             let id = task.file_name().to_str()?.parse::<u64>().ok()?;
-            let stat = std::fs::read_to_string(task.path().join("stat")).ok()?;
+            let stat = match std::fs::read_to_string(task.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(e) => {
+                    // A thread that ended since the listing has no stat: it is left out, as a thread that ends is.
+                    tracing::trace!(id, error = %e, "process.thread_gone");
+                    return None;
+                }
+            };
             let fields = stat_fields(&stat);
             if fields.is_empty() {
                 return None;

@@ -195,6 +195,7 @@ impl qobject::Shell {
         if let Some(spelled) = folders::spelling_of(&listing.folder, listing.recursive) {
             self.as_mut().dispatch(Event::FolderSpelled(spelled));
         }
+        tracing::debug!(failed, "the window has the folder tree");
         let event = if failed { Event::TreeFailed } else { Event::TreeLoaded };
         self.dispatch(event);
     }

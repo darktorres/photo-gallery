@@ -111,10 +111,12 @@ impl<'a> Exif<'a> {
     /// The winning orientation, as the EXIF value 1 to 8. A value outside that range is no orientation, and the
     /// picture is shown as stored.
     pub(crate) fn orientation(&self) -> Orientation {
-        number(self.orientation)
-            .and_then(|o| u8::try_from(o).ok())
-            .and_then(Orientation::new)
-            .unwrap_or(Orientation::UPRIGHT)
+        let found = number(self.orientation);
+        let orientation = found.and_then(|o| u8::try_from(o).ok()).and_then(Orientation::new);
+        if orientation.is_none() && found.is_some() {
+            tracing::trace!(value = ?found, "metadata.exif: no orientation in 1..=8: shown as stored");
+        }
+        orientation.unwrap_or(Orientation::UPRIGHT)
     }
 
     /// The winning rating field, EXIF `Rating`, as the number it holds. The domain check is the caller's.

@@ -5,8 +5,10 @@
 # internal dependency fails until its line changes in the same commit.
 
 # Leaves: the shared model and the file formats.
-container:
 model:
+# The operating system behind portable functions, and the failure classes every crate counts (`pg_platform::diag`).
+platform: model
+container:
 # The tests' generator: no dependencies, so any crate may take it as a dev-dependency.
 testrng:
 
@@ -16,13 +18,12 @@ client: model
 wording: client model
 codec: container model
 dedup: model
-metadata: container model
-platform: model
+metadata: container model platform
 # The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
 span: platform
 testkit: platform span
 query: model
-yandex: model
+yandex: model platform
 
 # A database file's lifecycle, the catalog, the codecs' users and the job layer.
 dbfile: platform span

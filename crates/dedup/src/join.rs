@@ -500,10 +500,12 @@ impl<'a> Joiner<'a> {
             }
         }
         tracing::debug!(pictures = hashes.len(), threads = team.map_or(0, |(threads, _)| threads), "join store built");
+        let kernel = best_kernel();
+        tracing::trace!(kernel = ?kernel, "join: the kernel chosen for this CPU");
         Ok(Joiner {
             owed,
             stored,
-            kernel: best_kernel(),
+            kernel,
             tuning: Tuning::default(),
             #[cfg(test)]
             fault: None,

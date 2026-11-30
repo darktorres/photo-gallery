@@ -164,8 +164,8 @@ impl Decoder {
         let (full_width, full_height) = match jpeg {
             Some(full) => full,
             None => {
-                if refused.is_some() {
-                    tracing::trace!(format = ?format, outcome = "fallback", "codec.decode");
+                if let Some(turbo) = &refused {
+                    tracing::trace!(format = ?format, outcome = "fallback", refusal = %chain(turbo), "codec.decode");
                 }
                 if let Err(e) = self.codecs.decode(bytes, format, out) {
                     let error = match refused {
@@ -196,7 +196,13 @@ impl Decoder {
                     u32::try_from(header.width).map_err(|e| Error::decode("JPEG width over u32", e))?,
                     u32::try_from(header.height).map_err(|e| Error::decode("JPEG height over u32", e))?,
                 ),
-                Err(_) => self.codecs.dimensions(bytes, format).map_err(Error::decoder)?,
+                Err(e) => {
+                    tracing::trace!(
+                        refusal = %e,
+                        "codec.dimensions: libjpeg-turbo refused the header: the fallback reads it"
+                    );
+                    self.codecs.dimensions(bytes, format).map_err(Error::decoder)?
+                }
             },
             _ => self.codecs.dimensions(bytes, format).map_err(Error::decoder)?,
         };

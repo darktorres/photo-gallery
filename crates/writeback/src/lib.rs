@@ -68,7 +68,7 @@ pub use error::{Error, Result};
 use error::{copy_started_temp, io_kind};
 
 pub use file::{discard_temps, temp_of};
-use file::{stat, sync, write_into};
+use file::{remove_temp_file, stat, sync, write_into};
 pub use inplace::{ReplaceError, replace};
 
 /// A rating is written once it has been left alone this long, so quick changes (triage) coalesce.
@@ -306,6 +306,7 @@ impl Inner {
         let mut retried = false;
         while waker.wait(Some(IDLE_CHECK)) != Woke::Quit {
             if let Err(e) = self.open_and_drain(waker, &mut catalog, &mut exiftool, &mut retried) {
+                pg_platform::diag::failure("drain_failed", &format!("{e:#}"));
                 self.update_status(|s| {
                     s.error = Some(WriteError::Failed(Cause::Error(format!("{e:#}"))));
                     s.error_file = None;
@@ -563,7 +564,10 @@ impl Inner {
     fn folder_present(&self, catalog: &Catalog, file_id: FileId) -> bool {
         match catalog.file_folder(file_id) {
             Ok(folder) => folder.is_some_and(|p| disk_path(catalog.rules(), &p).is_dir()),
-            Err(_) => true,
+            Err(e) => {
+                pg_platform::diag::failure("folder_check_failed", &e.to_string());
+                true
+            }
         }
     }
 
@@ -617,7 +621,10 @@ impl Inner {
                 return Ok(catalog.write_done(job, WriteEffect::Nothing)?);
             }
             Some(f) => f,
-            None if job.kind() == WriteKind::Rating => return Ok(catalog.write_done(job, WriteEffect::Nothing)?),
+            None if job.kind() == WriteKind::Rating => {
+                tracing::trace!(file = job.file_id.get(), outcome = "unknown_format", "writeback.file");
+                return Ok(catalog.write_done(job, WriteEffect::Nothing)?);
+            }
             None => return Err(Error::invalid(format!("{shown}: unknown image format"))),
         };
         let temp_rule = temp_of(&path_rule, job.kind());
@@ -625,7 +632,7 @@ impl Inner {
         let shown_temp = rules.display(&temp_rule);
         // Not recorded (the job has no temp), so not a copy that may have started: what is there is a leftover (a
         // crash before it was recorded, or a removal that failed after a write), and goes.
-        let _ = std::fs::remove_file(&temp);
+        remove_temp_file(&temp);
 
         // Step 1: the new content, complete, in the temp.
         let data = match job.write {
@@ -635,7 +642,7 @@ impl Inner {
                 tool.write_rating(&path, &temp, rating.map_or(0, |stars| stars.get()))?;
                 let written = std::fs::read(&temp).map_err(|e| Error::io(format!("reading {shown_temp}"), e))?;
                 if Meta::read(&written, format, &mut MetaScratch::default()).rating != rating {
-                    let _ = std::fs::remove_file(&temp);
+                    remove_temp_file(&temp);
                     return Err(Error::invalid(format!("{shown}: the rating didn't read back after writing it")));
                 }
                 written
@@ -659,12 +666,15 @@ impl Inner {
                                         .map_err(|e| Error::io(format!("reading {}", rules.display(&temp_rule)), e))?,
                                 )
                                 .filter(|written| pg_metadata::orientation(written, format) == o),
-                                Err(_) => None,
+                                Err(e) => {
+                                    pg_platform::diag::failure("orientation_tag_failed", &e.to_string());
+                                    None
+                                }
                             };
                             match written {
                                 Some(written) => written,
                                 None => {
-                                    let _ = std::fs::remove_file(&temp);
+                                    remove_temp_file(&temp);
                                     return self.keep_turn_in_catalog(catalog, job, turns);
                                 }
                             }
@@ -683,7 +693,7 @@ impl Inner {
         let file = match Self::open_for_copy(&native, &temp, &shown, &shown_temp, before) {
             Ok(file) => file,
             Err(e) => {
-                let _ = std::fs::remove_file(&temp);
+                remove_temp_file(&temp);
                 return Err(e);
             }
         };
@@ -696,13 +706,13 @@ impl Inner {
             Ok(recorded) => recorded,
             Err(e) => {
                 drop(file);
-                let _ = std::fs::remove_file(&temp);
+                remove_temp_file(&temp);
                 return Err(e.into());
             }
         };
         if !recorded {
             drop(file);
-            let _ = std::fs::remove_file(&temp);
+            remove_temp_file(&temp);
             return Ok(());
         }
         // From here until `done` records the write, readers know the file may be part-written
@@ -712,7 +722,7 @@ impl Inner {
         self.copy_and_done(catalog, job, &path, copy).map_err(|e| Error::copy_started(rules.display(&temp_rule), e))?;
         // The write is recorded: the temp is a leftover now, and one that can't be removed is cleared by the next
         // write of the file.
-        let _ = std::fs::remove_file(&temp);
+        remove_temp_file(&temp);
         Ok(())
     }
 
@@ -763,6 +773,7 @@ impl Inner {
                 // write is done all the same.
                 if let Err(e) = self.thumbs.retag(job.file_id, before.1, after.1) {
                     let lag = pg_model::notice::ThumbnailLag { file: job.file_id, error: pg_model::error::chain(&e) };
+                    pg_platform::diag::failure("thumbnail_retag_failed", &lag.error);
                     self.update_status(|s| s.thumbnail_error = Some(lag));
                 }
             }
@@ -792,7 +803,10 @@ impl Inner {
         let record = catalog.temp_record(job)?;
         let copied = match (record, std::fs::read(&temp_path)) {
             (Some(record), Ok(data)) if FileHash::of(&data) == record.hash => Some((record, data)),
-            (_, Ok(_)) => None,
+            (_, Ok(_)) => {
+                tracing::trace!(file = job.file_id.get(), outcome = "temp_unrecognized", "writeback.file");
+                None
+            }
             // A temp that is gone is a copy that can't be made from; the original decides in `lost_temp`.
             (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             (_, Err(e)) => return Err(Error::io(format!("reading {}", rules.display(temp)), e)),
@@ -804,7 +818,7 @@ impl Inner {
         write_into(file, &data)?;
         let after = stat(path)?;
         self.complete_write(catalog, &written, record.before, &record.hash, &data, after)?;
-        let _ = std::fs::remove_file(&temp_path);
+        remove_temp_file(&temp_path);
         Ok(())
     }
 
@@ -827,12 +841,12 @@ impl Inner {
         if FileHash::of(&data) == record.hash {
             let after = stat(path)?;
             self.complete_write(catalog, written, record.before, &record.hash, &data, after)?;
-            let _ = std::fs::remove_file(temp_path);
+            remove_temp_file(temp_path);
             return Ok(());
         }
         if stat(path)? == record.before {
             catalog.clear_temp(job)?;
-            let _ = std::fs::remove_file(temp_path);
+            remove_temp_file(temp_path);
             return Ok(());
         }
         self.copy_lost(catalog, job, shown, temp_path)
@@ -843,7 +857,7 @@ impl Inner {
     fn copy_lost(&self, catalog: &Catalog, job: &Job, shown: &str, temp_path: &Path) -> Result<()> {
         self.notices.post(Notice::WriteCopyLost { file: shown.to_string() });
         catalog.drop_gone_write(job)?;
-        let _ = std::fs::remove_file(temp_path);
+        remove_temp_file(temp_path);
         Ok(())
     }
 
@@ -858,6 +872,7 @@ impl Inner {
 
     /// A turn the file can't hold (`turns`, the job's) is kept in the catalog instead.
     fn keep_turn_in_catalog(&self, catalog: &Catalog, job: &Job, turns: Turns) -> Result<()> {
+        tracing::trace!(file = job.file_id.get(), outcome = "kept_in_catalog", "writeback.file");
         catalog.write_done(job, WriteEffect::KeptInCatalog(turns))?;
         self.pixels_changed(job.file_id);
         Ok(())

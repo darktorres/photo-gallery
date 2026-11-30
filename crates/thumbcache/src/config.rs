@@ -19,9 +19,14 @@ const GIB: i64 = 1 << 30;
 /// (`MIN_DEFAULT_CAP_BYTES`) and 50 GiB (`MAX_DEFAULT_CAP_BYTES`). A cache on a small disk can't fill it; one on a large
 /// disk gets the 50 GiB it always had.
 pub fn default_cap_bytes(dir: &Path) -> i64 {
-    pg_platform::volume::space(dir)
-        .and_then(|space| i64::try_from(space.total / 20).ok())
-        .map_or(MAX_DEFAULT_CAP_BYTES, |share| share.clamp(MIN_DEFAULT_CAP_BYTES, MAX_DEFAULT_CAP_BYTES))
+    let share = pg_platform::volume::space(dir).and_then(|space| i64::try_from(space.total / 20).ok());
+    match share {
+        Some(share) => share.clamp(MIN_DEFAULT_CAP_BYTES, MAX_DEFAULT_CAP_BYTES),
+        None => {
+            tracing::trace!(dir = %dir.display(), "thumbcache.default_cap: volume size unknown, so the maximum");
+            MAX_DEFAULT_CAP_BYTES
+        }
+    }
 }
 
 /// A hit not touched for this long is touched again: least recently used to the hour, which is what eviction

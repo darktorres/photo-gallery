@@ -385,16 +385,25 @@ mod windows {
         let disk = open(&format!(r"\\.\PhysicalDrive{number}"))?;
         let mut bus_buf = vec![0u8; 1024];
         let bus_query = query(StorageDeviceProperty);
-        let descriptor = control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(bus_query.as_slice()), &mut bus_buf)
-            .ok()
-            .map(|n| bus_buf.get(..n).unwrap_or_default());
+        let descriptor = match control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(bus_query.as_slice()), &mut bus_buf) {
+            Ok(n) => Some(bus_buf.get(..n).unwrap_or_default()),
+            Err(e) => {
+                tracing::trace!(disk = number, error = %e, "drive.bus_query_failed");
+                None
+            }
+        };
         let bus = descriptor.and_then(wf::parse_bus);
         let identity = descriptor.and_then(wf::parse_identity);
         let mut penalty_buf = vec![0u8; 64];
         let penalty_query = query(StorageDeviceSeekPenaltyProperty);
-        let penalty = control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(penalty_query.as_slice()), &mut penalty_buf)
-            .ok()
-            .and_then(|n| wf::parse_seek_penalty(penalty_buf.get(..n).unwrap_or_default()));
+        let answer = control(&disk, IOCTL_STORAGE_QUERY_PROPERTY, Some(penalty_query.as_slice()), &mut penalty_buf);
+        let penalty = match answer {
+            Ok(n) => wf::parse_seek_penalty(penalty_buf.get(..n).unwrap_or_default()),
+            Err(e) => {
+                tracing::trace!(disk = number, error = %e, "drive.seek_penalty_query_failed");
+                None
+            }
+        };
         let fact = wf::disk_fact(u64::from(number), bus, penalty);
         Ok(DiskFact { identity: if fact.opaque { None } else { identity }, ..fact })
     }
@@ -436,10 +445,14 @@ mod linux {
         let top = sysfs.join("dev").join("block").join(format!("{}:{}", major(dev), minor(dev)));
         let mut disks = Vec::new();
         facts_in(&top, 0, &mut disks)?;
-        let label = fs::canonicalize(&top)
-            .ok()
-            .and_then(|real| real.file_name().map(|name| name.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| format!("{}:{}", major(dev), minor(dev)));
+        let label = match fs::canonicalize(&top) {
+            Ok(real) => real.file_name().map(|name| name.to_string_lossy().into_owned()),
+            Err(e) => {
+                tracing::trace!(device = dev, error = %e, "drive.label_from_number");
+                None
+            }
+        }
+        .unwrap_or_else(|| format!("{}:{}", major(dev), minor(dev)));
         drive_of_disks(label, &disks)
     }
 
@@ -471,7 +484,13 @@ mod linux {
             let parent = real.parent().ok_or_else(|| io::Error::other("a partition with no disk"))?;
             return facts_in(parent, depth + 1, out);
         }
-        let rotational = fs::read_to_string(real.join("queue").join("rotational")).ok();
+        let rotational = match fs::read_to_string(real.join("queue").join("rotational")) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                tracing::trace!(disk = dev, error = %e, "drive.rotational_unknown");
+                None
+            }
+        };
         // A USB bridge reports no rotation for a spinning disk, so only "rotational" is trusted behind one.
         let usb = text.contains("/usb");
         let identity = identity_in(&real.join("device"));

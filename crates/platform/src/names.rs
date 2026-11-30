@@ -260,13 +260,32 @@ fn stored_case(real: &Path) -> io::Result<PathBuf> {
 #[cfg(unix)]
 fn stored_name(folder: &Path, typed: &std::ffi::OsStr, identity: (u64, u64)) -> std::ffi::OsString {
     use std::os::unix::fs::MetadataExt;
-    let Ok(listing) = std::fs::read_dir(folder) else {
-        return typed.to_os_string();
+    let listing = match std::fs::read_dir(folder) {
+        Ok(listing) => listing,
+        Err(e) => {
+            // The name typed is stored as typed: a folder that can't be listed has no other name to give.
+            crate::diag::failure("stored_name_unlisted", &format!("{}: {e}", folder.display()));
+            return typed.to_os_string();
+        }
     };
-    let entries = listing.flatten().map(|entry| {
-        let name = entry.file_name();
-        (name, move || entry.metadata().ok().map(|meta| (meta.dev(), meta.ino())))
-    });
+    let entries = listing
+        .filter_map(|entry| match entry {
+            Ok(entry) => Some(entry),
+            Err(e) => {
+                crate::diag::failure("folder_entry_unlisted", &format!("{}: {e}", folder.display()));
+                None
+            }
+        })
+        .map(|entry| {
+            let name = entry.file_name();
+            (name, move || match entry.metadata() {
+                Ok(meta) => Some((meta.dev(), meta.ino())),
+                Err(e) => {
+                    tracing::trace!(error = %e, "names.entry_identity_unread");
+                    None
+                }
+            })
+        });
     pick_stored(typed, identity, entries)
 }
 

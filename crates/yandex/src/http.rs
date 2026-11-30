@@ -78,7 +78,10 @@ pub(crate) fn read_response(
     let body = match resp.body_mut().read_to_string() {
         Ok(body) => body,
         Err(e) if status.is_success() => return Err(YandexError::Transport(e.to_string())),
-        Err(_) => String::new(),
+        Err(e) => {
+            tracing::trace!(error = %e, "error body not read: the status is reported");
+            String::new()
+        }
     };
     if is_captcha_page(&body) {
         return Err(YandexError::Captcha);

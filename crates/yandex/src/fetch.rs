@@ -109,7 +109,14 @@ impl Fetcher {
         if !resp.status().is_success() {
             return Err(YandexError::FileStatus(resp.status().as_u16()));
         }
-        let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+        let content_type = match resp.headers().get("content-type").map(|v| v.to_str()) {
+            Some(Ok(text)) => text,
+            Some(Err(_)) => {
+                tracing::trace!("result file's content type is not text: read as no type");
+                ""
+            }
+            None => "",
+        };
         if !plausibly_image(content_type) {
             tracing::trace!(content_type, "result file refused by its type");
             return Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NotAnImage));
@@ -190,7 +197,11 @@ fn drain_small(mut resp: ureq::http::Response<ureq::Body>, cancel: &AtomicBool) 
             return Err(cut_short(Cancelled));
         }
         match reader.read(&mut buf) {
-            Ok(0) | Err(_) => return Ok(()),
+            Ok(0) => return Ok(()),
+            Err(e) => {
+                tracing::trace!(error = %e, "redirect body not drained: its connection is not reused");
+                return Ok(());
+            }
             Ok(n) => {
                 total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
                 if total > DRAIN_LIMIT {

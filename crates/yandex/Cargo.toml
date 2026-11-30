@@ -12,6 +12,7 @@ workspace = true
 # talks to Yandex (deny.toml). A download's format is what its bytes sniff as.
 [dependencies]
 pg-model = { path = "../model" }
+pg-platform = { path = "../platform" }
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

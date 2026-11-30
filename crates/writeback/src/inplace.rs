@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use pg_platform::native::NativePath;
 
-use crate::file::{stat, sync, unchanged, write_into};
+use crate::file::{remove_temp_file, stat, sync, unchanged, write_into};
 
 /// What a replacement failed with.
 #[derive(Debug)]
@@ -43,14 +43,14 @@ pub fn replace(
     let file = match prepare(path, native, temp, bytes, before) {
         Ok(file) => file,
         Err(e) => {
-            let _ = std::fs::remove_file(temp);
+            remove_temp_file(temp);
             return Err(ReplaceError::Untouched(e));
         }
     };
     let incomplete = |error: Error| ReplaceError::Incomplete { temp: temp.to_path_buf(), error };
     write_into(file, bytes).map_err(incomplete)?;
     let after = stat(path).map_err(incomplete)?;
-    let _ = std::fs::remove_file(temp);
+    remove_temp_file(temp);
     Ok(after)
 }
 

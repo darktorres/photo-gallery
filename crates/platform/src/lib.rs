@@ -5,7 +5,7 @@ pub mod append;
 pub mod args;
 pub mod audio;
 pub mod clock;
-mod diag;
+pub mod diag;
 pub mod dir;
 pub mod dirs;
 pub mod dll;

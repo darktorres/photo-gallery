@@ -95,7 +95,12 @@ impl Drop for Closing<'_> {
     fn drop(&mut self) {
         let mut queue = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         queue.open = false;
+        let dropped = queue.ops.len();
         queue.ops.clear();
+        drop(queue);
+        if dropped > 0 {
+            pg_platform::diag::failure("queued_ops_dropped", &format!("{dropped} operations never ran"));
+        }
     }
 }
 
@@ -286,9 +291,20 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
     match pg_dbfile::merge_wal(&conn) {
         Ok(pg_dbfile::Merge::Complete) => {}
         Ok(pg_dbfile::Merge::Busy) => {
+            tracing::trace!("thumbcache.wal_busy");
             events.publish(Event::WalNotMerged { error: "a reader kept the log from being merged".to_string() });
         }
-        Err(e) => events.publish(Event::WalNotMerged { error: format!("{e:#}") }),
+        Err(e) => {
+            pg_platform::diag::failure("wal_not_merged", &format!("{e:#}"));
+            events.publish(Event::WalNotMerged { error: format!("{e:#}") });
+        }
+    }
+}
+
+/// Answers a caller waiting on `reply`. A caller that has gone is traced: the op ran either way.
+fn answered<T>(sent: std::result::Result<(), std::sync::mpsc::SendError<T>>) {
+    if sent.is_err() {
+        tracing::trace!("thumbcache.reply_dropped");
     }
 }
 
@@ -315,7 +331,7 @@ fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Fai
             if matches!(stored, Ok(true)) {
                 failing.stored(events);
             }
-            let _ = reply.send((stored, thumbs));
+            answered(reply.send((stored, thumbs)));
         }
         Op::PutOne(thumb) => put_ones(conn, std::slice::from_ref(&thumb), touches, failing, events),
         Op::Retag { file_id, old_mtime, new_mtime, reply } => {
@@ -326,22 +342,22 @@ fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Fai
                 )
                 .map(drop)
                 .map_err(Error::from);
-            let _ = reply.send(done);
+            answered(reply.send(done));
         }
         Op::Forget { file_id, reply } => {
             let done = conn
                 .execute("DELETE FROM entries WHERE file_id = ?1", params![file_id.get()])
                 .map(drop)
                 .map_err(Error::from);
-            let _ = reply.send(done);
+            answered(reply.send(done));
         }
         Op::ForgetMany { file_ids, reply } => {
             let done = forget_many_entries(conn, &file_ids);
-            let _ = reply.send(done);
+            answered(reply.send(done));
         }
         Op::ForgetHeight { file_id, height, reply } => {
             let done = forget_height_entry(conn, file_id, height);
-            let _ = reply.send(done);
+            answered(reply.send(done));
         }
         Op::Checked { snapshot, through, reply } => {
             // Each of the pass's volumes gets its checkpoint; evicted meanwhile (the counter moved on): none is stored.
@@ -353,14 +369,14 @@ fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Fai
                         .map(drop)
                 })
                 .map_err(Error::from);
-            let _ = reply.send(done);
+            answered(reply.send(done));
         }
         Op::Shrink(reply) => {
-            let _ = reply.send(shrink(conn));
+            answered(reply.send(shrink(conn)));
         }
         Op::Flush(reply) => {
             failing.touches(touches.flush(conn), events);
-            let _ = reply.send(());
+            answered(reply.send(()));
         }
     }
 }

@@ -86,6 +86,7 @@ impl<'a> Iterator for JpegSegments<'a> {
         while let Some([ff, code, hi, lo]) = bytes_at::<4>(bytes, self.i) {
             if ff != 0xFF {
                 self.damaged = true;
+                tracing::trace!(at = self.i, "container.jpeg: the walk stops at a byte that is no marker");
                 return None;
             }
             match marker_kind(code, hi, lo) {
@@ -97,6 +98,11 @@ impl<'a> Iterator for JpegSegments<'a> {
                     // `None` when the length is under 2 (the range runs backwards) or runs past the file.
                     let Some(data) = bytes.get(start..end) else {
                         self.damaged = true;
+                        tracing::trace!(
+                            at = self.i,
+                            len,
+                            "container.jpeg: a segment runs past the file: the walk stops"
+                        );
                         return None;
                     };
                     self.i = end;
@@ -105,6 +111,7 @@ impl<'a> Iterator for JpegSegments<'a> {
             }
         }
         self.damaged = true;
+        tracing::trace!(at = self.i, "container.jpeg: the file ends before the scan: the walk stops");
         None
     }
 }
@@ -205,7 +212,12 @@ pub fn jpeg_import_bytes<R: Read + Seek>(file: &mut R) -> io::Result<Option<Vec<
                 let more = file.read(bytes.len(), to - bytes.len())?;
                 bytes.extend_from_slice(&more);
             }
-            JpegHeader::Needs(_) | JpegHeader::Unread => return Ok(None),
+            JpegHeader::Needs(_) | JpegHeader::Unread => {
+                tracing::trace!(
+                    "container.jpeg: no header to gather (not a JPEG, or past the cap): the whole file is read"
+                );
+                return Ok(None);
+            }
         }
     }
 }
@@ -262,6 +274,7 @@ pub fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
         let kind: [u8; 4] = bytes_at(bytes, i + 4)?;
         let end = (i + PNG_FRAMING).checked_add(len)?;
         if end > bytes.len() {
+            tracing::trace!(at = i, len, "container.png: a chunk runs past the file: the walk stops");
             return None;
         }
         let chunk = Chunk { kind, at: i, len: end - i, data: bytes.get(i + 8..i + 8 + len)? };
@@ -300,6 +313,15 @@ const PNG_RUNS: usize = 16;
 /// `None` when the file is not a PNG, has no image data, is animated, its image data chunks are not of one length, a
 /// chunk runs past the end, or the gathered bytes would pass [`GATHER_CAP`]: the whole file is then read.
 pub fn png_import_bytes<R: Read + Seek>(file: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let gathered = png_gather(file)?;
+    if gathered.is_none() {
+        tracing::trace!("container.png: not gathered (not a PNG, animated, or past the cap): the whole file is read");
+    }
+    Ok(gathered)
+}
+
+/// The gather of [`png_import_bytes`], without its trace.
+fn png_gather<R: Read + Seek>(file: &mut R) -> io::Result<Option<Vec<u8>>> {
     let size = usize::try_from(file.seek(SeekFrom::End(0))?).unwrap_or(usize::MAX);
     let cap = usize::try_from(GATHER_CAP).unwrap_or(usize::MAX);
     let mut file = Positioned { file, size };
@@ -357,10 +379,13 @@ pub fn png_import_bytes<R: Read + Seek>(file: &mut R) -> io::Result<Option<Vec<u
     };
     let after = match png_tail_chunks(&mut file, &mut known, &grid, idat_len)? {
         Some(after) => after,
-        None => match png_grid_search(&mut file, &grid, cap)? {
-            Some(after) => after,
-            None => return Ok(None),
-        },
+        None => {
+            tracing::trace!("container.png: the tail does not show where the image data ends: searched by its grid");
+            match png_grid_search(&mut file, &grid, cap)? {
+                Some(after) => after,
+                None => return Ok(None),
+            }
+        }
     };
     if out.len().saturating_add(after.len()) > cap {
         return Ok(None);
@@ -697,8 +722,17 @@ fn png_grid_search<R: Read + Seek>(
 
 /// WebP (RIFF) chunks after the `WEBP` form type.
 pub fn webp_chunks(bytes: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
-    let end = bytes_at::<4>(bytes, 4)
-        .map_or(0, |s| usize::try_from(u32::from_le_bytes(s)).unwrap_or(usize::MAX).saturating_add(8).min(bytes.len()));
+    let end = bytes_at::<4>(bytes, 4).map_or(0, |s| {
+        let declared = usize::try_from(u32::from_le_bytes(s)).unwrap_or(usize::MAX).saturating_add(8);
+        if declared > bytes.len() {
+            tracing::trace!(
+                declared,
+                len = bytes.len(),
+                "container.webp: the RIFF length runs past the file: read to its end"
+            );
+        }
+        declared.min(bytes.len())
+    });
     let mut i = 12;
     std::iter::from_fn(move || {
         if i + 8 > end {
@@ -708,6 +742,7 @@ pub fn webp_chunks(bytes: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
         let len = usize::try_from(u32::from_le_bytes(bytes_at::<4>(bytes, i + 4)?)).unwrap_or(usize::MAX);
         let data_end = (i + 8).checked_add(len)?;
         if data_end > end {
+            tracing::trace!(at = i, len, "container.webp: a chunk runs past the RIFF end: the walk stops");
             return None;
         }
         let next = (data_end + (len & 1)).min(end);
@@ -779,7 +814,11 @@ impl PngAnimation {
         match &chunk.kind {
             b"IDAT" => self.image_data = true,
             b"acTL" if !self.image_data && self.control.is_none() => {
-                self.control = Some(chunk.data.first_chunk::<4>().map(|&n| u32::from_be_bytes(n)));
+                let frames = chunk.data.first_chunk::<4>().map(|&n| u32::from_be_bytes(n));
+                if frames.is_none() {
+                    tracing::trace!(len = chunk.data.len(), "container.png: an acTL too short for its frame count");
+                }
+                self.control = Some(frames);
             }
             _ => {}
         }
@@ -945,7 +984,10 @@ fn skip_sub_blocks(bytes: &[u8], mut i: usize) -> Option<usize> {
 pub fn gif_blocks(bytes: &[u8]) -> GifBlocks<'_> {
     match gif_header_len(bytes) {
         Some(i) => GifBlocks { bytes, i, walk: GifWalk::Blocks },
-        None => GifBlocks { bytes, i: 0, walk: GifWalk::Broken },
+        None => {
+            tracing::trace!(len = bytes.len(), "container.gif: no header to walk: the blocks are not read");
+            GifBlocks { bytes, i: 0, walk: GifWalk::Broken }
+        }
     }
 }
 
@@ -1030,6 +1072,10 @@ impl Iterator for GifBlocks<'_> {
         }
         let block = self.block();
         if block.is_none() && self.walk == GifWalk::Blocks {
+            tracing::trace!(
+                at = self.i,
+                "container.gif: the walk breaks at a block it does not know, or a truncated one"
+            );
             self.walk = GifWalk::Broken;
         }
         block

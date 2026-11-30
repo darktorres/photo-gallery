@@ -73,6 +73,7 @@ impl<S: Sink> Player<S> {
                 // A panic in the loop (a decoder's, or the sink's `present`) ends the playback and is reported as a crash.
                 // `catch` keeps the panic hook from raising its box on this thread.
                 if pg_jobs::panics::catch(AssertUnwindSafe(|| play(load, &*sink, &control, size))).is_err() {
+                    pg_platform::diag::failure("player_crashed", "the animation's playback panicked");
                     sink.failed(PlayerError::Crashed);
                 }
             }

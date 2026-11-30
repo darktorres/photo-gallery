@@ -48,7 +48,11 @@ pub fn space(path: &Path) -> Option<Space> {
     // SAFETY: `wide` is NUL-terminated and outlives the call; `free` and `total` are valid out-pointers, and the last
     // one is optional, so null is allowed for it.
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
-    (ok != 0).then_some(Space { total, free })
+    if ok == 0 {
+        crate::diag::failure("volume_space_unreadable", &io::Error::last_os_error().to_string());
+        return None;
+    }
+    Some(Space { total, free })
 }
 
 /// The size and free space of the volume `path` is on, or `None` when they can't be read. `path` must exist.
@@ -56,10 +60,17 @@ pub fn space(path: &Path) -> Option<Space> {
 pub fn space(path: &Path) -> Option<Space> {
     use std::os::unix::ffi::OsStrExt;
 
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let c = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::diag::failure("volume_space_unreadable", &e.to_string());
+            return None;
+        }
+    };
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: `c` is NUL-terminated; `statvfs` fills `stat` when it returns 0.
     if unsafe { libc::statvfs(c.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        crate::diag::failure("volume_space_unreadable", &std::io::Error::last_os_error().to_string());
         return None;
     }
     // SAFETY: `statvfs` returned 0, so it initialized the whole struct.

@@ -55,7 +55,9 @@ fn replace_with(
     pg_platform::file::link_or_copy(path, &kept)?;
     if let Err(e) = pg_platform::file::move_parts(path, SIDECARS, "", &name) {
         // `move_parts` has put back the sidecars it moved; the second name goes, and `path` is as it was.
-        let _ = std::fs::remove_file(&kept);
+        if let Err(cleanup) = std::fs::remove_file(&kept) {
+            pg_platform::diag::failure("kept_database_not_removed", &format!("{}: {cleanup}", kept.display()));
+        }
         return Err(e);
     }
     if let Err(e) = rename(replacement, path) {
@@ -68,7 +70,9 @@ fn replace_with(
                 "database sidecars not put back after a failed replacement"
             );
         }
-        let _ = std::fs::remove_file(&kept);
+        if let Err(cleanup) = std::fs::remove_file(&kept) {
+            pg_platform::diag::failure("kept_database_not_removed", &format!("{}: {cleanup}", kept.display()));
+        }
         return Err(e);
     }
     // The replacement is the catalog now. A folder that can't be flushed does not undo the rename, so its error is not

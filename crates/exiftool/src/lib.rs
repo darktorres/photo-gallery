@@ -145,7 +145,14 @@ impl ExifTool {
         let tool = match slot.take() {
             Some(mut t) if !t.broken => match t.child.try_wait() {
                 Ok(None) => t,
-                _ => ExifTool::start(program).inspect_err(count_failure)?,
+                Ok(Some(status)) => {
+                    tracing::trace!(status = ?status, "exiftool.start: the idle process exited: a new one is started");
+                    ExifTool::start(program).inspect_err(count_failure)?
+                }
+                Err(e) => {
+                    pg_platform::diag::failure("exiftool_wait", &e.to_string());
+                    ExifTool::start(program).inspect_err(count_failure)?
+                }
             },
             _ => ExifTool::start(program).inspect_err(count_failure)?,
         };
@@ -169,8 +176,8 @@ impl ExifTool {
             // Started, but not usable: the process doesn't outlive the failure (a reader thread already started
             // ends at its pipe's end).
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_discarded(&mut child);
+                reap_discarded(&mut child);
                 Err(e)
             }
         }
@@ -193,8 +200,8 @@ impl ExifTool {
         let result = self.exchange(args);
         if result.is_err() {
             self.broken = true;
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            kill_discarded(&mut self.child);
+            reap_discarded(&mut self.child);
         }
         result
     }
@@ -278,7 +285,9 @@ impl ExifTool {
         if created(&stdout) {
             return Ok(());
         }
-        let _ = std::fs::remove_file(out);
+        if let Err(e) = std::fs::remove_file(out) {
+            tracing::trace!(error = %e, "exiftool.write: the output of a failed write was not removed");
+        }
         let error =
             Error::failed(format!("ExifTool couldn't write the rating into {}: {}", path.display(), stderr.trim()));
         count_failure(&error);
@@ -352,11 +361,25 @@ fn oneshot(program: &OsStr, args: &[&OsStr]) -> Result<(String, String)> {
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     let answer = collect(&mut child, deadline).and_then(|answer| wait_until(&mut child, deadline).map(|()| answer));
     if answer.is_err() {
-        let _ = child.kill();
+        kill_discarded(&mut child);
     }
     // Reaps the process: it has exited already when the answer is Ok.
-    let _ = child.wait();
+    reap_discarded(&mut child);
     answer
+}
+
+/// Kills a process that is being discarded. It may have exited already, so a failure is only a trace.
+fn kill_discarded(child: &mut Child) {
+    if let Err(e) = child.kill() {
+        tracing::trace!(error = %e, "exiftool: a discarded process was not killed");
+    }
+}
+
+/// Reaps a process that is being discarded. A failure is only a trace (the process is no longer used either way).
+fn reap_discarded(child: &mut Child) {
+    if let Err(e) = child.wait() {
+        tracing::trace!(error = %e, "exiftool: a discarded process was not reaped");
+    }
 }
 
 /// The output of a run's two pipes, each read to its end by `deadline`.
@@ -416,7 +439,11 @@ fn pump(pipe: impl Read + Send + 'static) -> Result<Receiver<String>> {
             loop {
                 line.clear();
                 match reader.read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(e) => {
+                        tracing::trace!(error = %e, "exiftool: a pipe read failed: its lines end");
+                        break;
+                    }
                     Ok(_) => {}
                 }
                 if line.last() == Some(&b'\n') {
@@ -486,8 +513,13 @@ impl Drop for ExifTool {
     /// Asks ExifTool to exit, and kills it when it hasn't within `CLOSE_TIMEOUT`: a process stuck on a command must
     /// not hold the app's shutdown.
     fn drop(&mut self) {
-        let _ = self.stdin.write_all(b"-stay_open\nFalse\n");
-        let _ = self.stdin.flush();
+        // The process may have exited already (its pipe is then closed): these are expected, so a failure is a trace.
+        if let Err(e) = self.stdin.write_all(b"-stay_open\nFalse\n") {
+            tracing::trace!(error = %e, "exiftool: the close command was not written");
+        }
+        if let Err(e) = self.stdin.flush() {
+            tracing::trace!(error = %e, "exiftool: the close command was not flushed");
+        }
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         while Instant::now() < deadline {
             if !matches!(self.child.try_wait(), Ok(None)) {
@@ -495,8 +527,8 @@ impl Drop for ExifTool {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_discarded(&mut self.child);
+        reap_discarded(&mut self.child);
     }
 }
 

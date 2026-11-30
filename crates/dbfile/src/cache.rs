@@ -16,7 +16,10 @@ pub fn cache_used(conn: &Connection) -> rusqlite::Result<u64> {
         ffi::sqlite3_db_status(conn.handle(), ffi::SQLITE_DBSTATUS_CACHE_USED, &raw mut current, &raw mut highwater, 0)
     };
     if rc == ffi::SQLITE_OK {
-        Ok(u64::try_from(current).unwrap_or_default())
+        Ok(u64::try_from(current).unwrap_or_else(|_| {
+            tracing::trace!(current, "cache used is negative: reported as zero");
+            0
+        }))
     } else {
         Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None))
     }

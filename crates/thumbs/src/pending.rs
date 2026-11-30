@@ -71,7 +71,9 @@ pub(crate) fn work(cache: &ThumbCache, catalog: &Catalog, height: ThumbHeight, v
     let read = read?;
     // Best effort, as a touch is: an entry that can't be forgotten now is a miss again at the next pass.
     for file_id in bad {
-        let _ = cache.forget_height(file_id, height);
+        if let Err(e) = cache.forget_height(file_id, height) {
+            pg_platform::diag::failure("forget_dropped", &e.to_string());
+        }
     }
     // In the order the files are read: by volume, then by their place on it.
     kept.sort_by_key(|&(volume, place, _)| (volume, place));

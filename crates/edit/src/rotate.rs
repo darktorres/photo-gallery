@@ -61,7 +61,16 @@ fn turn(bytes: &[u8], format: Format, turns: Turns) -> Result<Outcome> {
         // Pixels now upright: the tag goes back to 1. `None` means the file holds no tag the patcher sets, and the
         // check below then says whether that is so (nothing to reset) or a tag it can't set would turn the
         // picture a second time.
-        let out = pg_metadata::patch_orientation(&out, format, Orientation::UPRIGHT).unwrap_or(out);
+        let out = match pg_metadata::patch_orientation(&out, format, Orientation::UPRIGHT) {
+            Some(patched) => patched,
+            None => {
+                tracing::trace!(
+                    format = ?format,
+                    "edit.rotate: the orientation tag is not reset (none to reset, or not settable)"
+                );
+                out
+            }
+        };
         let left = pg_metadata::orientation(&out, format);
         if left != Orientation::UPRIGHT {
             return Err(Error::invalid(format!(

@@ -231,6 +231,13 @@ pub fn pixel_hash(img: &Rgb) -> Result<[u8; 16]> {
 fn analyze_video(path: &Path, turns: Turns) -> Result<Analysis> {
     let p = pg_video::probe(path)?;
     let poster = pg_video::poster_ms(p.duration_ms);
+    let duration_ms = match u32::try_from(p.duration_ms) {
+        Ok(ms) => ms,
+        Err(_) => {
+            tracing::trace!(duration_ms = p.duration_ms, "analysis.video: the length is no grid u32: taken as unknown");
+            pg_model::grid::Entry::NO_DURATION
+        }
+    };
     let (width, height) = if turns.swaps_axes() { (p.height, p.width) } else { (p.width, p.height) };
     Ok(Analysis {
         version: pg_model::versions::IMPORT_VERSION,
@@ -243,11 +250,7 @@ fn analyze_video(path: &Path, turns: Turns) -> Result<Analysis> {
         frames: p.frames,
         taken: p.taken,
         // An unknown length is the grid's sentinel; the poster is clamped to 0..=POSTER_MAX_MS by `poster_ms`.
-        media: Media::Video(VideoFacts {
-            codec: p.codec,
-            duration_ms: u32::try_from(p.duration_ms).unwrap_or(pg_model::grid::Entry::NO_DURATION),
-            poster_ms: u32::try_from(poster).unwrap_or(0),
-        }),
+        media: Media::Video(VideoFacts { codec: p.codec, duration_ms, poster_ms: u32::try_from(poster).unwrap_or(0) }),
     })
 }
 

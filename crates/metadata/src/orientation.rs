@@ -12,10 +12,12 @@ use crate::tiff::{TIFF_BYTE, TIFF_LONG, TIFF_LONG8, TIFF_SHORT, Tiff};
 
 /// The EXIF orientation (1–8) of a file, alone; 1 when absent or unreadable.
 pub fn orientation(bytes: &[u8], format: Format) -> Orientation {
-    exif_block(bytes, format)
-        .and_then(|block| Exif::read(bytes.get(block)?, format == Format::Tiff))
-        .unwrap_or_default()
-        .orientation()
+    let block = exif_block(bytes, format);
+    let read = block.clone().and_then(|block| Exif::read(bytes.get(block)?, format == Format::Tiff));
+    if read.is_none() && block.is_some() {
+        tracing::trace!(?format, "metadata.orientation: the EXIF block does not read: shown as stored");
+    }
+    read.unwrap_or_default().orientation()
 }
 
 /// Where the EXIF block (a TIFF structure) of a file is, if it has one.

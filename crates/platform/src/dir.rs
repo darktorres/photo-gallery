@@ -154,7 +154,13 @@ pub fn folder_caution(folder: &std::path::Path, env: impl Fn(&str) -> Option<std
 #[cfg(windows)]
 fn system_caution(units: &[Unit]) -> Option<Caution> {
     let facts = SystemFacts;
-    let volume = facts.volume_root(units).ok()?;
+    let volume = match facts.volume_root(units) {
+        Ok(volume) => volume,
+        Err(e) => {
+            tracing::trace!(error = %e, "a folder's caution: its volume root is unknown");
+            return None;
+        }
+    };
     (facts.drive_type(&volume) == DriveType::Remote).then_some(Caution::NetworkDrive)
 }
 
@@ -162,7 +168,14 @@ fn system_caution(units: &[Unit]) -> Option<Caution> {
 /// (NFS, SMB, FAT, exFAT). The pseudo file systems are not cautioned: nothing is stored under them.
 #[cfg(not(windows))]
 fn system_caution(units: &[Unit]) -> Option<Caution> {
-    match fs_kind(fs_type(units).ok()?)? {
+    let fs = match fs_type(units) {
+        Ok(fs) => fs,
+        Err(e) => {
+            tracing::trace!(error = %e, "a folder's caution: its file system is unknown");
+            return None;
+        }
+    };
+    match fs_kind(fs)? {
         FsKind::Pseudo(_) => None,
         kind => Some(Caution::FileSystem(kind)),
     }
@@ -720,7 +733,10 @@ mod unix {
                 let entry = entry?;
                 let meta = match entry.metadata() {
                     Ok(meta) => meta,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        tracing::trace!(path = %entry.path().display(), "dir.entry_vanished");
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
                 let name = entry.file_name();
@@ -768,7 +784,9 @@ mod unix {
         const FS_IOC_GETFSUUID: u32 = 0x8011_1500;
 
         pub(super) fn volume_id(dev: u64, probe: &Path) -> Option<u64> {
-            uuid_from_kernel(probe).or_else(|| uuid_from_udev(dev)).or_else(|| ext_fsid(probe))
+            let id = uuid_from_kernel(probe).or_else(|| uuid_from_udev(dev)).or_else(|| ext_fsid(probe));
+            tracing::trace!(device = dev, found = id.is_some(), "dir.volume_id: from the kernel, udev or statfs");
+            id
         }
 
         /// The UUID the kernel gives the file system holding `probe`: a length byte, then the UUID (FAT gives its 4-byte serial).

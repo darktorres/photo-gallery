@@ -135,13 +135,21 @@ mod windows {
     /// Best-effort: the junctions are other folders' aliases, so one that can't be read or removed is left for a later
     /// sweep, and its error does not fail the request for a folder of its own.
     fn sweep(root: &Path) {
-        let Ok(entries) = std::fs::read_dir(root) else { return };
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::trace!(root = %root.display(), error = %e, "sqlite.alias_sweep_skipped");
+                return;
+            }
+        };
         for entry in entries.flatten() {
             let link = entry.path();
             let Ok(Some(substitute)) = read_mount_point(&link) else { continue };
             let Some(target) = substitute.strip_prefix(&NT_PREFIX[..]) else { continue };
-            if !Path::new(&OsString::from_wide(target)).exists() {
-                let _ = remove_link(&link);
+            if !Path::new(&OsString::from_wide(target)).exists()
+                && let Err(e) = remove_link(&link)
+            {
+                tracing::trace!(link = %link.display(), error = %e, "sqlite.alias_left_for_later");
             }
         }
     }

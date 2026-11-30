@@ -144,8 +144,10 @@ impl LedgerOutcome {
 
     /// A write or a clear failed with `error`: the first failure is kept.
     fn failed(&mut self, error: &(dyn std::error::Error + 'static)) {
+        let text = pg_model::error::chain(error);
+        pg_platform::diag::failure("ledger_write_failed", &text);
         if !matches!(self, LedgerOutcome::Failed(_)) {
-            *self = LedgerOutcome::Failed(pg_model::error::chain(error));
+            *self = LedgerOutcome::Failed(text);
         }
     }
 }
@@ -186,6 +188,17 @@ impl Failed {
         match self {
             Failed::Panicked | Failed::Undecodable => Some(false),
             Failed::Unreadable | Failed::Other => None,
+        }
+    }
+
+    /// The failure class the log counts this kind under (`pg_platform::diag::failure`): one per kind, shared by the
+    /// thumbnail and the placeholder passes.
+    pub(crate) fn class(&self) -> &'static str {
+        match self {
+            Failed::Panicked => "file_panicked",
+            Failed::Undecodable => "file_undecodable",
+            Failed::Unreadable => "file_unreadable",
+            Failed::Other => "file_other",
         }
     }
 }
@@ -407,6 +420,7 @@ pub fn run_while(
                     } else {
                         spare.lock().unwrap_or_else(PoisonError::into_inner).push(data);
                         stats.changed += 1;
+                        tracing::trace!(file = item.id.get(), "thumbs.changed_since_listed");
                         fold(first_failed, item.seq);
                     }
                 }
@@ -422,6 +436,7 @@ pub fn run_while(
                         fold(first_failed, item.seq);
                     }
                     let shown = file_failure(shown_path(rules, &work.path(item.path, sep)), &e);
+                    pg_platform::diag::failure(failed.class(), &shown.error);
                     if let Some(retry) = retry {
                         let failure = LedgerFailure {
                             file_id: item.id,

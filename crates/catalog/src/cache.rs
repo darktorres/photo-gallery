@@ -3,7 +3,7 @@
 //! between statements (`pg_dbfile::cache_used`), so the gauge never waits on a statement. It is as of that commit: a
 //! connection that only reads moves it at its next write.
 //!
-//! Only a [`Catalog`]'s connection is tallied: it registers when the catalog is made and leaves when the catalog is dropped.
+//! Only a [`crate::core::Catalog`]'s connection is tallied: it registers when the catalog is made and leaves when the catalog is dropped.
 //! A connection no catalog owns (one being rebuilt, a reader) is never registered, so it is never sampled and leaves nothing.
 
 use std::collections::BTreeMap;
@@ -17,7 +17,7 @@ static CONNECTIONS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
 /// The sum of the readings, kept beside the map for the gauge's read.
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// A connection's registration, held by its [`Catalog`]: the entry is removed when this is dropped. Declared before the
+/// A connection's registration, held by its [`crate::core::Catalog`]: the entry is removed when this is dropped. Declared before the
 /// connection, so the entry is gone before the connection closes and its handle can be reused.
 #[derive(Debug)]
 pub(crate) struct CacheTally {

@@ -53,6 +53,11 @@ struct Changes {
 }
 
 impl Changes {
+    /// Whether any change is pending: a pass with none says nothing.
+    fn any(&self) -> bool {
+        self.progress || self.writes || self.turned || self.scanned || self.imported || self.rounds > 0
+    }
+
     fn add(&mut self, change: Change) {
         match change {
             Change::Progress => self.progress = true,
@@ -265,6 +270,18 @@ impl qobject::Library {
     /// One pass on the Qt thread: the changes that came in since the last one, each kind handled once, in this order.
     fn on_pass(mut self: Pin<&mut Self>, pending: &Mutex<Pending<Changes>>) {
         let taken = Pending::take(pending);
+        if taken.any() {
+            // What the window re-reads for these changes (the grid, the tree, the counts): the record says which.
+            tracing::debug!(
+                progress = taken.progress,
+                writes = taken.writes,
+                turned = taken.turned,
+                scanned = taken.scanned,
+                imported = taken.imported,
+                rounds = taken.rounds,
+                "the window takes the library's changes"
+            );
+        }
         if taken.progress {
             let failed = self.as_mut().refresh_progress();
             // While a pass has failed files, the inbox's "N failed" link follows the pass: it is poked here, not left to

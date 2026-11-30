@@ -1,7 +1,7 @@
-//! The platform's diagnostics: the events its decisions make, and the failure classes counted. This crate emits `tracing`
-//! events only: spans and pulses belong to `pg-span`, which depends on this crate. A class's first failure is a warning;
-//! the later ones are traces carrying the running count, so a class that repeats does not flood the log. Each class is a
-//! fixed name in the module that counts it.
+//! The failure classes counted, for every crate that reports one: `failure` is the one rule for "warn once per class with a
+//! count". This crate emits `tracing` events only: spans and pulses belong to `pg-span`, which depends on this crate. A
+//! class's first failure is a warning; the later ones are traces carrying the running count, so a class that repeats does not
+//! flood the log. Each class is a fixed name at the call site (`snake_case`, one per kind of failure).
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 static COUNTS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 
 /// Counts one failure of `class`, with its `detail`. The first of a class is a warning; the rest are traces.
-pub(crate) fn failure(class: &'static str, detail: &str) {
+pub fn failure(class: &'static str, detail: &str) {
     let count = {
         let mut counts = lock(&COUNTS);
         let count = counts.entry(class).or_insert(0);

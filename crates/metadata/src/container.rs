@@ -64,7 +64,10 @@ impl Container {
                                 let inflater = inflater.get_or_insert_with(Box::default);
                                 // The budget is for the file: what its earlier packets left of it.
                                 let left = max_inflated().saturating_sub(assembled.len());
-                                packets.extend(inflate_zlib(text, inflater, assembled, left).map(Packet::Assembled));
+                                match inflate_zlib(text, inflater, assembled, left) {
+                                    Some(range) => packets.push(Packet::Assembled(range)),
+                                    None => tracing::trace!("metadata.container: a compressed XMP packet is absent"),
+                                }
                             }
                             None => {}
                         },
@@ -101,6 +104,8 @@ impl Container {
                 if blocks.complete() {
                     c.frames = images.max(1);
                     packets.extend(packet.and_then(|x| range_in(bytes, x)).map(Packet::InFile));
+                } else {
+                    tracing::trace!("metadata.container: a GIF not read to its trailer: no frames or XMP counted");
                 }
             }
             Format::Tiff => c.exif = Some(0..bytes.len()),
@@ -130,6 +135,7 @@ fn extended_packets(bytes: &[u8], chunks: &mut [ExtendedChunk], assembled: &mut 
         if assembled.len() - start == full {
             packets.push(Packet::Assembled(start..assembled.len()));
         } else {
+            tracing::trace!(full, "metadata.container: an extended XMP packet is incomplete: absent");
             assembled.truncate(start);
         }
     }

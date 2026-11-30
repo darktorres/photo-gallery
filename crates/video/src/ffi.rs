@@ -57,6 +57,7 @@ pub(crate) const NOPTS_VALUE: i64 = i64::MIN;
 /// What FFmpeg says about error `code`.
 pub(crate) fn error_text(code: c_int) -> String {
     let Ok(api) = api() else {
+        tracing::trace!(code, "video.ffi: no FFmpeg api: the error is named by its code");
         return format!("error {code}");
     };
     let mut buf: [c_char; 256] = [0; 256];
@@ -70,6 +71,7 @@ pub(crate) fn error_text(code: c_int) -> String {
 /// The codec's name (`h264`, `hevc`, `av1`…) for its id: FFmpeg's own, static text.
 pub(crate) fn codec_name(id: AVCodecID) -> &'static str {
     let Ok(api) = api() else {
+        tracing::trace!("video.ffi: no FFmpeg api: the codec has no name");
         return "";
     };
     // SAFETY: avcodec_get_name returns a pointer to a static, NUL-terminated name.

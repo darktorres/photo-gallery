@@ -82,7 +82,10 @@ pub fn rewrite(bytes: &[u8], op: Op) -> Result<Vec<u8>> {
                     phys[..8].rotate_left(4); // pixels per unit, x and y
                     out.extend(png_chunk(b"pHYs", &phys)?);
                 }
-                Err(_) => out.extend_from_slice(raw_chunk),
+                Err(_) => {
+                    tracing::trace!("codec.png: a pHYs of the wrong size is kept as it is");
+                    out.extend_from_slice(raw_chunk);
+                }
             },
             _ => out.extend_from_slice(raw_chunk),
         }

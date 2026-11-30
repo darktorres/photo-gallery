@@ -398,12 +398,12 @@ Pane {
                         delegate: Chip {
                             text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
                             onClicked: {
-                            if (bar.bordersOn)
-                                filters.toggle(Filters.Borders, key);
-                            else
-                                bar.bordersBlocked();
-                            bar.focusGridRequested();
-                        }
+                                if (bar.bordersOn)
+                                    filters.toggle(Filters.Borders, key);
+                                else
+                                    bar.bordersBlocked();
+                                bar.focusGridRequested();
+                            }
                         }
                     }
                     Caption {

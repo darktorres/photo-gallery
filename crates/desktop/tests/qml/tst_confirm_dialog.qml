@@ -45,13 +45,17 @@ TestCase {
     }
 
     function test_an_empty_subject_takes_no_line() {
-        const d = shown({ subject: "" });
+        const d = shown({
+            subject: ""
+        });
         verify(!d.subjectLabelItem.visible);
         verify(d.questionLabel.y <= d.subjectLabelItem.y + 1, "the question starts where the subject would");
     }
 
     function test_a_subject_is_shown_above_the_question() {
-        const d = shown({ subject: "D:\\Photos" });
+        const d = shown({
+            subject: "D:\\Photos"
+        });
         compare(d.subjectText, "D:\\Photos");
         verify(d.subjectLabelItem.visible);
         verify(d.questionLabel.y >= d.subjectLabelItem.y + d.subjectLabelItem.height);

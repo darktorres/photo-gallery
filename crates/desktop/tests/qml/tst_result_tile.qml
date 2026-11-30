@@ -43,13 +43,17 @@ TestCase {
     }
 
     function test_a_still_does_not_play() {
-        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        const t = createTemporaryObject(tileC, tc, {
+            animationUrl: ""
+        });
         verify(t !== null);
         compare(t.playing, false);
     }
 
     function test_a_tile_off_screen_does_not_play_until_it_comes_on() {
-        const t = createTemporaryObject(tileC, tc, { blockY: 900 });
+        const t = createTemporaryObject(tileC, tc, {
+            blockY: 900
+        });
         verify(t !== null);
         compare(t.playing, false);
         // The list scrolls it into view: it starts.
@@ -61,7 +65,9 @@ TestCase {
     }
 
     function test_a_moving_list_or_an_open_preview_stops_every_tile() {
-        const t = createTemporaryObject(tileC, tc, { mayPlay: false });
+        const t = createTemporaryObject(tileC, tc, {
+            mayPlay: false
+        });
         verify(t !== null);
         compare(t.playing, false);
         t.mayPlay = true;
@@ -69,7 +75,9 @@ TestCase {
     }
 
     function test_a_hidden_tile_does_not_play() {
-        const t = createTemporaryObject(tileC, tc, { visible: false });
+        const t = createTemporaryObject(tileC, tc, {
+            visible: false
+        });
         verify(t !== null);
         compare(t.playing, false);
     }
@@ -81,19 +89,32 @@ TestCase {
     }
 
     function test_a_click_picks_at_once() {
-        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        const t = createTemporaryObject(tileC, tc, {
+            animationUrl: ""
+        });
         verify(t !== null);
-        const toggled = createTemporaryObject(spyC, tc, { target: t, signalName: "toggled" });
+        const toggled = createTemporaryObject(spyC, tc, {
+            target: t,
+            signalName: "toggled"
+        });
         mouseClick(t, 50, 50);
         compare(toggled.count, 1);
         compare(toggled.signalArguments[0][0], 0);
     }
 
     function test_a_double_click_opens_the_preview_and_takes_back_its_pick() {
-        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        const t = createTemporaryObject(tileC, tc, {
+            animationUrl: ""
+        });
         verify(t !== null);
-        const toggled = createTemporaryObject(spyC, tc, { target: t, signalName: "toggled" });
-        const preview = createTemporaryObject(spyC, tc, { target: t, signalName: "previewRequested" });
+        const toggled = createTemporaryObject(spyC, tc, {
+            target: t,
+            signalName: "toggled"
+        });
+        const preview = createTemporaryObject(spyC, tc, {
+            target: t,
+            signalName: "previewRequested"
+        });
         mouseDoubleClickSequence(t, 50, 50);
         compare(preview.count, 1);
         // The first click's pick, and the double click's take-back of it: the pick ends as it began.
@@ -101,19 +122,32 @@ TestCase {
     }
 
     function test_a_shift_click_range_picks_after_the_double_click_time() {
-        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        const t = createTemporaryObject(tileC, tc, {
+            animationUrl: ""
+        });
         verify(t !== null);
-        const range = createTemporaryObject(spyC, tc, { target: t, signalName: "rangeTo" });
+        const range = createTemporaryObject(spyC, tc, {
+            target: t,
+            signalName: "rangeTo"
+        });
         mouseClick(t, 50, 50, Qt.LeftButton, Qt.ShiftModifier);
         compare(range.count, 0);
         tryCompare(range, "count", 1);
     }
 
     function test_a_shift_double_click_cancels_the_range_pick() {
-        const t = createTemporaryObject(tileC, tc, { animationUrl: "" });
+        const t = createTemporaryObject(tileC, tc, {
+            animationUrl: ""
+        });
         verify(t !== null);
-        const range = createTemporaryObject(spyC, tc, { target: t, signalName: "rangeTo" });
-        const preview = createTemporaryObject(spyC, tc, { target: t, signalName: "previewRequested" });
+        const range = createTemporaryObject(spyC, tc, {
+            target: t,
+            signalName: "rangeTo"
+        });
+        const preview = createTemporaryObject(spyC, tc, {
+            target: t,
+            signalName: "previewRequested"
+        });
         mouseDoubleClickSequence(t, 50, 50, Qt.LeftButton, Qt.ShiftModifier);
         compare(preview.count, 1);
         wait(Application.styleHints.mouseDoubleClickInterval + 50);

@@ -100,7 +100,6 @@ Item {
         id: words
     }
 
-
     MediaPlayer {
         id: player
         videoOutput: videoOut.output

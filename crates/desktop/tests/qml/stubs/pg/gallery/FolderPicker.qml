@@ -18,11 +18,18 @@ QtObject {
     signal openInApp(int purpose)
     signal failed(int purpose, string message)
 
-    function pick(purpose) {}
-    function chooseCommandLine(purpose) {}
-    function up() {}
-    function enter(row) {}
-    function choose(row) {}
-    function chooseHere() {}
-    function cancel() {}
+    function pick(purpose) {
+    }
+    function chooseCommandLine(purpose) {
+    }
+    function up() {
+    }
+    function enter(row) {
+    }
+    function choose(row) {
+    }
+    function chooseHere() {
+    }
+    function cancel() {
+    }
 }

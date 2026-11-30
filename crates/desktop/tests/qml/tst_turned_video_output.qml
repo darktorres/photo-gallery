@@ -27,7 +27,10 @@ TestCase {
     }
 
     function test_the_turns_go_clockwise_from_the_top_left() {
-        const t = createTemporaryObject(turnedC, tc, { turns: 0, mirrored: false });
+        const t = createTemporaryObject(turnedC, tc, {
+            turns: 0,
+            mirrored: false
+        });
         verify(t !== null);
         compare(corner(t), [0, 0]);
         t.turns = 1;
@@ -39,7 +42,10 @@ TestCase {
     }
 
     function test_a_mirror_moves_the_corner_across_before_the_turns() {
-        const t = createTemporaryObject(turnedC, tc, { turns: 0, mirrored: true });
+        const t = createTemporaryObject(turnedC, tc, {
+            turns: 0,
+            mirrored: true
+        });
         verify(t !== null);
         // Mirror only: the top-left goes to the top-right.
         compare(corner(t), [100, 0]);
@@ -52,7 +58,10 @@ TestCase {
     }
 
     function test_the_mirror_is_off_again() {
-        const t = createTemporaryObject(turnedC, tc, { turns: 1, mirrored: true });
+        const t = createTemporaryObject(turnedC, tc, {
+            turns: 1,
+            mirrored: true
+        });
         verify(t !== null);
         compare(corner(t), [100, 100]);
         t.mirrored = false;

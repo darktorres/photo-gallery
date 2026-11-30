@@ -71,8 +71,7 @@ Item {
     property list<bool> shownPlayerMirrored: []
     // The row's cells play their animations: on screen (a row's margin either side), live and with their pictures asked
     // for (not pooled), and the grid letting them play. A cell plays while its row does.
-    readonly property bool onScreen: rowItem.y + rowItem.height >= rowItem.viewTop - rowItem.height
-        && rowItem.y <= rowItem.viewTop + rowItem.viewHeight + rowItem.height
+    readonly property bool onScreen: rowItem.y + rowItem.height >= rowItem.viewTop - rowItem.height && rowItem.y <= rowItem.viewTop + rowItem.viewHeight + rowItem.height
     readonly property bool plays: rowItem.mayPlay && rowItem.onScreen && rowItem.loadStarted && !rowItem.pooled
     property list<real> shownImageAspects: []
     property list<real> shownAspects: []

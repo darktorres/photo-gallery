@@ -291,8 +291,7 @@ Rectangle {
             return;
         // A held key repeats: the steps and the zoom repeat; every other action acts once per press (a repeat would
         // rate, turn or toggle again and again).
-        if (e.isAutoRepeat && action !== Viewer.ViewerAction.StepBack && action !== Viewer.ViewerAction.StepForward
-                && action !== Viewer.ViewerAction.ZoomIn && action !== Viewer.ViewerAction.ZoomOut) {
+        if (e.isAutoRepeat && action !== Viewer.ViewerAction.StepBack && action !== Viewer.ViewerAction.StepForward && action !== Viewer.ViewerAction.ZoomIn && action !== Viewer.ViewerAction.ZoomOut) {
             e.accepted = true;
             return;
         }

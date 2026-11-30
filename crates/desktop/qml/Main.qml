@@ -387,13 +387,11 @@ ApplicationWindow {
             grid.positionAt(row, ListView.Contain);
     }
 
-
     // To the panel made when first needed (Yandex's Loader, below): what it is asked to do comes as a signal once it
     // is made (a Loader not loading asynchronously makes its item at once).
     signal similarSearchRequested(fileId: real)
     // The command line's `--find-similar`: the photo is the path it names, not a catalog file.
     signal similarCommandLineRequested
-
 
     // The save-view dialog (saveViewLoader) opens each time this rises: made at the first ask, then kept.
     property int saveViewRequests: 0

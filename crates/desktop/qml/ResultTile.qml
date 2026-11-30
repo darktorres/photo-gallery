@@ -66,8 +66,7 @@ FocusScope {
 
     // The tile's top in the list's content, and whether it is on screen with a row's margin either side.
     readonly property real contentTop: tile.blockY + tile.frameY
-    readonly property bool onScreen: tile.contentTop + tile.frameHeight >= tile.viewTop - tile.frameHeight
-        && tile.contentTop <= tile.viewTop + tile.viewHeight + tile.frameHeight
+    readonly property bool onScreen: tile.contentTop + tile.frameHeight >= tile.viewTop - tile.frameHeight && tile.contentTop <= tile.viewTop + tile.viewHeight + tile.frameHeight
     // The tile plays its animation: an animated result, shown, on screen, with the panel allowing it.
     readonly property bool playing: tile.visible && tile.animationUrl !== "" && tile.mayPlay && tile.onScreen
 

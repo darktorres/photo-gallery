@@ -46,13 +46,17 @@ TestCase {
     }
 
     function test_a_still_cell_has_no_player() {
-        const c = createTemporaryObject(cellC, tc, { itemAnimated: false });
+        const c = createTemporaryObject(cellC, tc, {
+            itemAnimated: false
+        });
         verify(c !== null);
         compare(findChild(c, "cellAnimation"), null);
     }
 
     function test_a_cell_whose_row_may_not_play_has_none() {
-        const c = createTemporaryObject(cellC, tc, { itemPlays: false });
+        const c = createTemporaryObject(cellC, tc, {
+            itemPlays: false
+        });
         verify(c !== null);
         compare(findChild(c, "cellAnimation"), null);
     }

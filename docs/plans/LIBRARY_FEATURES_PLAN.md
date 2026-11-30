@@ -1,6 +1,6 @@
 # Library features: plan
 
-> Record: content as of commit `1d99ea4b`, 2026-11-29 (the code base checked for this plan).
+> Record: content as of commit `1d99ea4b`, 2026-11-29.
 
 Status: **design, not built.** Nothing here is in the code yet. Each feature states what it depends on. Every open decision
 is marked **Decide:** in its section, with the default this plan proposes. The decisions are listed only there, so a

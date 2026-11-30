@@ -8,16 +8,18 @@
 //! lane. A lane's round is admitted by [`Control::begin_round`], which waits while the lane is held or blocked.
 //!
 //! What an owner learns of a run is read, not subscribed to: [`Control::snapshot`] gives the progress, and the hook of
-//! [`Control::on_change`] says when it changed. A pass's phases are in the perf log as spans (`phase.<name>`).
+//! [`Control::on_change`] says when it changed. A pass's phases are in the log as spans (`phase.<name>`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use pg_model::num::count_u64;
 use pg_model::progress::{Mark, PassPhase, Progress};
 use pg_model::rules::Path as RulePath;
+use pg_span::Counts;
+use tracing::span::EnteredSpan;
 
 use crate::events::Watch;
 use crate::governor::{CpuGate, Permit};
@@ -140,8 +142,14 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 /// fast files would otherwise call it for every file.
 const NOTICE_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The runs begun in this process, numbered from 1 as they begin (`Family::run`).
+static RUNS: AtomicU64 = AtomicU64::new(1);
+
 /// What a run's controls share: the global pause, the root's stop, the hooks, and the lanes.
 struct Family {
+    /// This run's number in the process (`RUNS`). Its phases' spans carry it as `run`, so a log reader or a test can tell
+    /// one run's phases from another's.
+    run: u64,
     /// The root's pause: every lane waits, and every lane's clock stops.
     global_paused: AtomicBool,
     /// The root's stop: every lane stops.
@@ -167,6 +175,7 @@ struct Family {
 impl Family {
     fn new() -> Family {
         Family {
+            run: RUNS.fetch_add(1, Ordering::Relaxed),
             global_paused: AtomicBool::new(false),
             root_stop: AtomicBool::new(false),
             hook: OnceLock::new(),
@@ -193,7 +202,7 @@ pub struct Control {
     paused: Mutex<Pausing>,
     resumed: Condvar,
     progress: Watch<Running>,
-    /// The pauses since the job started, for the perf log's pass records (a pass's pauses outside its phases count too).
+    /// The pauses since the job started, for the pass records (a pass's pauses outside its phases count too).
     pauses: Mutex<PauseClock>,
 }
 
@@ -223,19 +232,20 @@ impl PauseClock {
     }
 }
 
-/// The perf log's name of a phase's span (`phase.scan`, `phase.import`, ...).
-fn span_name(phase: &PassPhase) -> &'static str {
+/// A phase's span in the log (`phase.scan`, `phase.import`, ...), carrying the number of the run it belongs to (`run`). A
+/// span's name is a literal, so each phase has its own call.
+fn phase_span(phase: &PassPhase, run: u64) -> tracing::Span {
     match phase {
-        PassPhase::Idle => "phase.idle",
-        PassPhase::Crop => "phase.crop",
-        PassPhase::Scan { .. } => "phase.scan",
-        PassPhase::Import => "phase.import",
-        PassPhase::Hashes => "phase.hashes",
-        PassPhase::Pairing => "phase.pairing",
-        PassPhase::Borders => "phase.borders",
-        PassPhase::Thumbs { .. } => "phase.thumbs",
-        PassPhase::Placeholders => "phase.placeholders",
-        PassPhase::Removing => "phase.removing",
+        PassPhase::Idle => pg_span::pg_span!(tracing::Level::INFO, "phase.idle", run = run),
+        PassPhase::Crop => pg_span::pg_span!(tracing::Level::INFO, "phase.crop", run = run),
+        PassPhase::Scan { .. } => pg_span::pg_span!(tracing::Level::INFO, "phase.scan", run = run),
+        PassPhase::Import => pg_span::pg_span!(tracing::Level::INFO, "phase.import", run = run),
+        PassPhase::Hashes => pg_span::pg_span!(tracing::Level::INFO, "phase.hashes", run = run),
+        PassPhase::Pairing => pg_span::pg_span!(tracing::Level::INFO, "phase.pairing", run = run),
+        PassPhase::Borders => pg_span::pg_span!(tracing::Level::INFO, "phase.borders", run = run),
+        PassPhase::Thumbs { .. } => pg_span::pg_span!(tracing::Level::INFO, "phase.thumbs", run = run),
+        PassPhase::Placeholders => pg_span::pg_span!(tracing::Level::INFO, "phase.placeholders", run = run),
+        PassPhase::Removing => pg_span::pg_span!(tracing::Level::INFO, "phase.removing", run = run),
     }
 }
 
@@ -301,6 +311,12 @@ impl Control {
         self.lane
     }
 
+    /// The number of the run this control belongs to, unique in the process: the same for every lane of the run. Each
+    /// phase's span carries it as `run`.
+    pub fn run_id(&self) -> u64 {
+        self.family.run
+    }
+
     fn is_root(&self) -> bool {
         self.lane == LaneId::ROOT
     }
@@ -345,6 +361,12 @@ impl Control {
     /// Whether this lane waits at its checkpoints, given its own pauses: the global pause, its own pause, or a hold.
     fn waits(&self, own: &Pausing) -> bool {
         own.own || own.holds > 0 || self.family.global_paused.load(Ordering::SeqCst)
+    }
+
+    /// The mark a checkpoint's wait holds: paused when the user paused this lane or the run, parked when only a hold keeps
+    /// it waiting (the stall rule exempts both).
+    fn wait_mark(&self, own: &Pausing) -> pg_span::Depth {
+        if own.own || self.family.global_paused.load(Ordering::SeqCst) { pg_span::paused() } else { pg_span::parked() }
     }
 
     /// Pauses or resumes. On the root this is the global pause: every lane waits, and every lane's clock stops. On a lane
@@ -419,14 +441,15 @@ impl Control {
 
     /// Schedules the trailing call for a change held back since `since`: a thread (one at a time) sleeps out the rest of
     /// the interval, then tells the hook of what was held. A failure to start the thread leaves the held change for the
-    /// phase's end, as it was.
+    /// phase's end, as it was. The thread holds no span: a phase's span ends with the phase, not a notice interval after
+    /// it, since the trailing call is not the phase's work.
     fn trail(&self, since: Instant) {
         if self.family.trailing.swap(true, Ordering::SeqCst) {
             return;
         }
         let wait = NOTICE_INTERVAL.saturating_sub(Instant::now().saturating_duration_since(since));
         let family = Arc::clone(&self.family);
-        let spawned = std::thread::Builder::new().name("progress-notice".to_string()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("pipeline-notice".to_string()).spawn(move || {
             std::thread::sleep(wait);
             family.trailing.store(false, Ordering::SeqCst);
             if family.held.swap(false, Ordering::SeqCst) {
@@ -482,6 +505,7 @@ impl Control {
             if !self.waits(&own) {
                 return true;
             }
+            let _mark = self.wait_mark(&own);
             own = self.resumed.wait(own).unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -502,6 +526,7 @@ impl Control {
             if left.is_zero() {
                 return Checkpoint::Paused;
             }
+            let _mark = self.wait_mark(&own);
             own = self.resumed.wait_timeout(own, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
@@ -552,6 +577,7 @@ impl Control {
             if own.holds == 0 && !blocked() {
                 break;
             }
+            let _parked = pg_span::parked();
             own = self.resumed.wait(own).unwrap_or_else(PoisonError::into_inner);
         }
         self.stop.store(false, Ordering::SeqCst);
@@ -573,17 +599,19 @@ impl Control {
             if stop.stop_requested() {
                 return false;
             }
+            let _idle = pg_span::idle();
             own = self.resumed.wait_timeout(own, IDLE_POLL).unwrap_or_else(PoisonError::into_inner).0;
         }
         true
     }
 
     /// A phase starts: its progress from 0 of `total`. It ends when the guard is dropped, however the pass leaves (a
-    /// return, an error, a panic): the phase is idle then, and its perf-log span carries the progress it ended with.
+    /// return, an error, a panic): the phase is idle then, and its span in the log carries the progress it ended with.
     pub fn begin(&self, phase: PassPhase, total: u64) -> PhaseGuard<'_> {
         let now = Instant::now();
-        // The phase's span in the perf log: opened here, closed with the guard (inert without a perf sink).
-        let span = pg_perf::span(span_name(&phase));
+        // The phase's span: entered here, and held until the guard drops.
+        let span = phase_span(&phase, self.family.run);
+        let entered = span.clone().entered();
         let progress = Progress { phase, total, ..Progress::idle() };
         // The pauses and holds outlive phases: a phase that begins while paused starts with its clock stopped.
         let mut running = Running::begun(progress, now);
@@ -593,7 +621,7 @@ impl Control {
             self.progress.set(running);
         }
         self.changed();
-        PhaseGuard { ctl: self, span }
+        PhaseGuard { ctl: self, span, _entered: entered }
     }
 
     /// One file done.
@@ -620,12 +648,13 @@ impl Control {
     }
 
     fn update(&self, change: impl FnOnce(&mut Progress)) {
+        pg_span::tick();
         self.progress.update(|running| running.change(Instant::now(), change));
         self.progress_changed();
     }
 
     /// The phase ended, and the phase is idle. Called by [`PhaseGuard`]'s drop. Returns the progress it ended with, and
-    /// the time the phase was paused (its wall time less its working time). The perf log's span carries both.
+    /// the time the phase was paused (its wall time less its working time). The phase's span carries both.
     fn finish(&self) -> (Progress, Duration) {
         let (ended, paused) = self.progress.update(|running| {
             let now = Instant::now();
@@ -705,8 +734,10 @@ impl Drop for Round<'_> {
 #[must_use = "the phase ends when the guard is dropped: bind it (`let _phase = ctl.begin(..)`) for the pass's length"]
 pub struct PhaseGuard<'a> {
     ctl: &'a Control,
-    /// The phase's span in the perf log: what the phase did, and its pauses, go on it when the guard drops.
-    span: pg_perf::Span,
+    /// The phase's span in the log: what the phase did, and its pauses, go on it when the guard drops.
+    span: tracing::Span,
+    /// The span entered for the phase's length, so what the phase's code logs or waits on is in it.
+    _entered: EnteredSpan,
 }
 
 impl Drop for PhaseGuard<'_> {
@@ -715,7 +746,7 @@ impl Drop for PhaseGuard<'_> {
         self.span.items(ended.done);
         self.span.failed(ended.failed);
         self.span.bytes(ended.bytes);
-        self.span.field("total", ended.total);
+        self.span.total(ended.total);
         self.span.paused(paused);
     }
 }
@@ -723,6 +754,8 @@ impl Drop for PhaseGuard<'_> {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+
+    use pg_testkit::Kind;
 
     use super::*;
 
@@ -1023,12 +1056,12 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), during + 1, "the phase's end always reaches the hook");
     }
 
-    /// The progress is read from `snapshot` while the phase runs; the phase's perf-log span carries the progress it ended
-    /// with, and the phase is idle once its guard drops.
+    /// The progress is read from `snapshot` while the phase runs; the phase's span carries the progress it ended with, and
+    /// the phase is idle once its guard drops. The total of 10 is this test's own (the phase's span is found by it).
     #[test]
     fn a_dropped_phase_guard_ends_its_span_with_the_progress_and_goes_idle() {
         let ctl = Control::new();
-        let (_, records) = pg_perf::capture(|| {
+        let (_, records) = pg_testkit::capture(|| {
             let phase = ctl.begin(PassPhase::Import, 10);
             ctl.add(5, false);
             ctl.add(7, true);
@@ -1037,11 +1070,18 @@ mod tests {
             drop(phase);
         });
         assert_eq!(ctl.snapshot().phase, PassPhase::Idle);
-        let span = records.iter().find(|r| r["name"] == "phase.import").expect("the phase's span is recorded");
-        assert_eq!(span["items"], 2);
-        assert_eq!(span["failed"], 1);
-        assert_eq!(span["bytes"], 12);
-        assert_eq!(span["fields"]["total"], 10);
+        let span = records
+            .iter()
+            .find(|r| {
+                r.kind == Kind::Close
+                    && r.target == "pg_jobs::control"
+                    && r.name == "phase.import"
+                    && r.field("total") == Some("10")
+            })
+            .expect("the phase's span is recorded");
+        assert_eq!(span.field("items"), Some("2"));
+        assert_eq!(span.field("failed"), Some("1"));
+        assert_eq!(span.field("bytes"), Some("12"));
     }
 
     #[test]
@@ -1134,20 +1174,24 @@ mod tests {
         assert!(!a.checkpoint(), "a stopped lane's checkpoint says stop");
     }
 
-    /// A lane's phase is its own: the root's progress does not move, and the lane's span is named for its phase.
+    /// A lane's phase is its own: the root's progress does not move, and the lane's span is named for its phase. The total
+    /// of 7 is this test's own, so its span is told from the other tests' phases.
     #[test]
     fn a_lanes_phase_is_its_own_and_its_span_names_the_phase() {
         let root = Control::new();
         let lane = root.lane();
-        let (_, records) = pg_perf::capture(|| {
-            let phase = lane.begin(PassPhase::Import, 1);
+        let (_, records) = pg_testkit::capture(|| {
+            let phase = lane.begin(PassPhase::Import, 7);
             // One file done (`add` counts a file, whatever its bytes).
             lane.add(3, false);
             assert_eq!(lane.snapshot().done, 1);
             assert_eq!(root.snapshot().phase, PassPhase::Idle, "a lane's phase is not the root's");
             drop(phase);
         });
-        let spans = records.iter().filter(|r| r["name"] == "phase.import").count();
+        let spans = records
+            .iter()
+            .filter(|r| r.kind == Kind::Close && r.name == "phase.import" && r.field("total") == Some("7"))
+            .count();
         assert_eq!(spans, 1, "one phase, one span");
     }
 

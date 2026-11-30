@@ -246,14 +246,14 @@ impl qobject::Library {
         let changes = library.changes().subscribe();
         // Without its thread the window isn't told the library's changes; the log says why.
         let pump = crate::pump::start(
-            "library changes",
+            "lib-changes",
             self.qt_thread(),
             move || changes.recv(),
             Changes::add,
             |library, pending| library.on_pass(&pending),
         );
         if let Err(e) = pump {
-            pg_log::warn("library", &format!("the change pump didn't start: {e:#}"));
+            tracing::warn!("the change pump didn't start: {e:#}");
             // The window would show nothing of the background's changes: the inbox says so, not only the log.
             app::post(Notice::ChangesUnseen { error: pg_model::notice::error_text(&e) });
         }

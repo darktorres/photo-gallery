@@ -82,6 +82,10 @@ deny = [
     { crate = "rusqlite", wrappers = ["pg-catalog", "pg-query", "pg-dbfile", "pg-thumbcache"] },
     # ureq (the HTTP client) is pg-yandex's alone: the search and the downloads.
     { crate = "ureq", wrappers = ["pg-yandex"] },
+    # The logging subscriber stack: `tracing-subscriber` is the registry the span layer and the tallies downcast, so
+    # only the crates that build or read it take it; `tracing-log` (the `log` crate's bridge) is pg-log's alone.
+    { crate = "tracing-subscriber", wrappers = ["pg-span", "pg-log", "pg-testkit"] },
+    { crate = "tracing-log", wrappers = ["pg-log"] },
 ]
 
 [sources]

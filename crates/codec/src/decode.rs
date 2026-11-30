@@ -5,7 +5,7 @@
 //! The scale is a pure function of the stored dimensions and the caller's minimum size, so the same file always
 //! decodes to the same pixels. Index and query images must go through the same decode.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, count_failure};
 use pg_model::error::chain;
 use pg_model::turns::Turns;
 use turbojpeg::{Decompressor, Image, PixelFormat, ScalingFactor};
@@ -164,14 +164,19 @@ impl Decoder {
         let (full_width, full_height) = match jpeg {
             Some(full) => full,
             None => {
+                if refused.is_some() {
+                    tracing::trace!(format = ?format, outcome = "fallback", "codec.decode");
+                }
                 if let Err(e) = self.codecs.decode(bytes, format, out) {
-                    return Err(match refused {
+                    let error = match refused {
                         Some(turbo) => Error::decode(
                             format!("libjpeg-turbo refused it first: {}", chain(&turbo)),
                             Box::<dyn std::error::Error + Send + Sync>::from(e),
                         ),
                         None => Error::decoder(e),
-                    });
+                    };
+                    count_failure(error.class(), &error);
+                    return Err(error);
                 }
                 let width = u32::try_from(out.width).map_err(|e| Error::decode("image width over u32", e))?;
                 (width, u32::try_from(out.height).map_err(|e| Error::decode("image height over u32", e))?)

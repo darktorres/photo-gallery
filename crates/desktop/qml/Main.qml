@@ -884,13 +884,7 @@ ApplicationWindow {
             sourceComponent: Component {
                 LogPanel {
                     open: win.logOpen
-                    records: logModel
-                    recordsReady: logModel.ready
-                    selected: logModel.selectedRow
-                    selectedSeq: logModel.selectedSeq
-                    selectedText: logModel.selectedText
-                    onSelectRequested: row => logModel.select(row)
-                    onUnselectRequested: logModel.unselect()
+                    log: logModel
                     onDismissed: win.logOpen = false
                     onHidden: win.refocus()
                     onVisibleChanged: shell.setPanelShown(PanelKind.Log, visible)

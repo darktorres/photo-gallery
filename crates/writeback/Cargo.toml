@@ -26,6 +26,7 @@ pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-thumbcache = { path = "../thumbcache" }
 thiserror.workspace = true
+tracing.workspace = true
 
 # The notice sink that keeps what it is told (`RecordingSink`), and a run folder for the cache the writer's state holds.
 [dev-dependencies]

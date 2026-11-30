@@ -857,8 +857,8 @@ mod tests {
         };
         assert_eq!(yandex_failure(&write), "https://a/b.jpg couldn't be written to D:/out/b.jpg: disk full");
         assert_eq!(
-            render(&Message::YandexPanicked { log: r"C:\gallery.log".into() }),
-            "Ended by an internal error; the details are in C:\\gallery.log."
+            render(&Message::YandexPanicked { log: r"C:\PhotoGallery\logs\1767225600000-4242.log".into() }),
+            "Ended by an internal error; the details are in C:\\PhotoGallery\\logs\\1767225600000-4242.log."
         );
         assert_eq!(yandex_request(&RequestError::Status(503)), "Yandex answered HTTP 503");
         assert_eq!(yandex_request(&RequestError::Transport("timed out".into())), "Yandex request failed: timed out");
@@ -922,13 +922,14 @@ mod tests {
             }),
             "The catalog at D:/c was made by a later build (its schema is version 4; this build's is 3) by build 0.1.0-dev. Open it with that build, or restore a backup by hand (rename it over catalog.sqlite)."
         );
+        let run_file = r"C:\PhotoGallery\logs\1767225600000-4242.log";
         assert_eq!(
-            internal_error("boom", r"C:\gallery.log", None),
-            "Photo Gallery hit an internal error:\n\nboom\n\nThe details are in C:\\gallery.log."
+            internal_error("boom", run_file, None),
+            "Photo Gallery hit an internal error:\n\nboom\n\nThe details are in C:\\PhotoGallery\\logs\\1767225600000-4242.log."
         );
         assert_eq!(
-            internal_error("boom", r"C:\gallery.log", Some("denied")),
-            "Photo Gallery hit an internal error:\n\nboom\n\nWriting them to C:\\gallery.log failed (denied)."
+            internal_error("boom", run_file, Some("denied")),
+            "Photo Gallery hit an internal error:\n\nboom\n\nWriting them to C:\\PhotoGallery\\logs\\1767225600000-4242.log failed (denied)."
         );
     }
 

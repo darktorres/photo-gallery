@@ -1,18 +1,61 @@
-//! The sink the app sets, which each stage is given: its name and the milliseconds since the process was created.
+//! The report of the stages: the anchor that turns each stage's instant into milliseconds since the process was created, and the
+//! `startup` event that `report` emits once the window is ready. The anchor is taken at `install`, before the stages the
+//! profilers measure, so the anchor's own cost is outside that window.
 
 use std::sync::OnceLock;
+use std::time::Instant;
 
-/// What a stage does: given its name and the milliseconds since the process was created.
-static SINK: OnceLock<fn(&str, f64)> = OnceLock::new();
+use crate::stages::{FIRST_FRAME, INIT_DONE, LIST_SHOWN, MAIN, QML_LOAD, QML_LOADED, READY, ROUND_DONE, TREE_SHOWN};
 
-/// Set what each stage does. The first sink set stays: the app sets it once, before the first stage.
-pub fn set_sink(sink: fn(&str, f64)) {
-    let _ = SINK.set(sink);
+/// An instant, with the process's age in milliseconds at that same moment.
+struct Anchor {
+    at: Instant,
+    age_ms: f64,
 }
 
-/// Hands a stage to the sink, if one is set.
-pub(crate) fn reached(stage: &str) {
-    if let Some(sink) = SINK.get() {
-        sink(stage, pg_platform::clock::process_age_ms());
-    }
+/// The anchor, taken on first use.
+static ANCHOR: OnceLock<Anchor> = OnceLock::new();
+
+/// The anchor, taken now if no one has taken it yet.
+fn anchor() -> &'static Anchor {
+    ANCHOR.get_or_init(|| Anchor { at: Instant::now(), age_ms: pg_platform::clock::process_age_ms() })
+}
+
+/// Records that a stage was reached, keeping the first instant only. Costs one `Instant` and no I/O.
+pub(crate) fn first_reached(mark: &OnceLock<Instant>) {
+    let _ = mark.get_or_init(Instant::now);
+}
+
+/// The milliseconds since the process was created at which a stage was first reached, or `None` if it has not been.
+fn since_process(mark: &OnceLock<Instant>) -> Option<f64> {
+    let instant = *mark.get()?;
+    let anchor = anchor();
+    let offset_ms = if instant >= anchor.at {
+        instant.duration_since(anchor.at).as_secs_f64() * 1e3
+    } else {
+        -(anchor.at.duration_since(instant).as_secs_f64() * 1e3)
+    };
+    Some((anchor.age_ms + offset_ms).max(0.0))
+}
+
+/// Takes the anchor now. The desktop calls it at its entry point, before the first stage; a later call does nothing.
+pub fn install() {
+    let _ = anchor();
+}
+
+/// Emits the `startup` event: each stage's milliseconds since the process was created, for the stages reached so far (a
+/// stage not yet reached is absent from the event). The desktop calls it once the start is done, after `pg_stage_ready`.
+pub fn report() {
+    tracing::info!(
+        main_ms = since_process(&MAIN),
+        init_done_ms = since_process(&INIT_DONE),
+        qml_load_ms = since_process(&QML_LOAD),
+        qml_loaded_ms = since_process(&QML_LOADED),
+        first_frame_ms = since_process(&FIRST_FRAME),
+        tree_shown_ms = since_process(&TREE_SHOWN),
+        list_shown_ms = since_process(&LIST_SHOWN),
+        ready_ms = since_process(&READY),
+        round_done_ms = since_process(&ROUND_DONE),
+        "startup"
+    );
 }

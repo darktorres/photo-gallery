@@ -22,14 +22,16 @@ pg-crop = { path = "../crop" }
 pg-import = { path = "../import" }
 pg-jobs = { path = "../jobs" }
 pg-model = { path = "../model" }
-pg-perf = { path = "../perf" }
 pg-platform = { path = "../platform" }
 pg-render = { path = "../render" }
 pg-scan = { path = "../scan" }
+pg-span = { path = "../span" }
 pg-thumbcache = { path = "../thumbcache" }
 pg-thumbs = { path = "../thumbs" }
 pg-writeback = { path = "../writeback" }
 thiserror.workspace = true
+# The spans of a round and its passes (`pg_span::pg_span!` expands to `tracing`'s span macro, so `tracing` is named too).
+tracing.workspace = true
 
 [dev-dependencies]
 # The catalog's test fixture (files as the scanner inserts them).

@@ -1,6 +1,12 @@
 //! The clock: the local time for the log, and how long the process has run for the startup trace.
 
-#![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows clock and cycle counter calls"))]
+#![cfg_attr(
+    any(windows, target_os = "linux"),
+    expect(
+        unsafe_code,
+        reason = "FFI: the Windows clock and cycle counter calls, and libc's time and localtime_r on Linux"
+    )
+)]
 
 /// A date and time.
 pub struct LocalTime {
@@ -57,8 +63,69 @@ pub fn local_time() -> LocalTime {
     }
 }
 
+/// The local zone's offset from UTC in whole minutes, east positive (`60` is UTC+1). Windows takes the local and the UTC
+/// wall clock in one call each and rounds their difference to the minute; Linux asks the C library for the zone's
+/// `tm_gmtoff` at this moment. Elsewhere the zone is not read, and the offset is 0.
+#[cfg(windows)]
+pub fn utc_offset_minutes() -> i32 {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let (mut local, mut utc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: each call only writes the SYSTEMTIME it is given.
+    unsafe {
+        GetLocalTime(&mut local);
+        GetSystemTime(&mut utc);
+    }
+    offset_minutes(wall_seconds(&local), wall_seconds(&utc))
+}
+
+/// The local zone's offset from UTC in whole minutes, east positive (see the Windows version). Linux reads the zone of
+/// this moment from the C library.
+#[cfg(target_os = "linux")]
+pub fn utc_offset_minutes() -> i32 {
+    // SAFETY: time with a null pointer only returns the current time; localtime_r reads the time_t it is given by
+    // reference and writes only the tm it is given, which is zeroed first. A null result is the library's failure.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm = std::mem::zeroed::<libc::tm>();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+        i32::try_from(tm.tm_gmtoff / 60).unwrap_or(0)
+    }
+}
+
+/// Elsewhere the zone is not read: UTC.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn utc_offset_minutes() -> i32 {
+    0
+}
+
+/// Seconds since the epoch of a `SYSTEMTIME` read as a wall-clock date and time (no zone), or `None` for an impossible one.
+#[cfg(windows)]
+fn wall_seconds(t: &windows_sys::Win32::Foundation::SYSTEMTIME) -> Option<i64> {
+    pg_model::date::wall_clock_seconds(
+        i64::from(t.wYear),
+        i64::from(t.wMonth),
+        i64::from(t.wDay),
+        i64::from(t.wHour),
+        i64::from(t.wMinute),
+        i64::from(t.wSecond),
+    )
+}
+
+/// The offset in whole minutes: the local wall clock less the UTC one, rounded to the nearest minute. 0 when either time
+/// is impossible.
+#[cfg(windows)]
+fn offset_minutes(local: Option<i64>, utc: Option<i64>) -> i32 {
+    let Some(diff) = local.zip(utc).map(|(local, utc)| local - utc) else { return 0 };
+    // Half a minute rounds away from zero: the integer division then truncates toward zero.
+    let minutes = (diff + diff.signum() * 30) / 60;
+    i32::try_from(minutes).unwrap_or(0)
+}
+
 /// The wall clock. This is the one read of it in the workspace (`clippy.toml` disallows `SystemTime::now` elsewhere);
-/// everything that needs the time, the log and the perf trace included, goes through [`unix_now_ms`] or [`unix_now`].
+/// everything that needs the time, the logging pipeline included, goes through [`unix_now_ms`] or [`unix_now`].
 #[expect(clippy::disallowed_methods, reason = "the one wall-clock read; other crates take the time from this module")]
 fn system_now() -> std::time::SystemTime {
     std::time::SystemTime::now()
@@ -155,5 +222,12 @@ mod tests {
         let after = unix_now();
         let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
         assert!(before <= secs && secs <= after, "{before} <= {secs} <= {after}");
+    }
+
+    // Every zone is within -14 to +14 hours; the offset is read as a number of minutes, so the bound is in minutes.
+    #[test]
+    fn the_utc_offset_is_within_the_zones_range() {
+        let offset = utc_offset_minutes();
+        assert!((-840..=840).contains(&offset), "{offset} minutes");
     }
 }

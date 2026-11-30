@@ -2,7 +2,8 @@
 
 > The `gallery` command line that many runs here were made with is gone (`docs/plans/HEADLESS_SESSION_PLAN.md`, phase A2).
 > Read `gallery <pass>` as `pg-driver run --passes <name>` against a home folder of its own, and `gallery perf <file>` as
-> `pg-driver perf <file>`. The recorded numbers are unchanged.
+> `pg-driver log summary <file>` on that run's file (the perf log is gone: every run writes its run file, see
+> [Reading the run file](#reading-the-run-file)). The recorded numbers are unchanged.
 
 How the app's CPU cost is measured, and what the measurements say. Costs are counted in **instructions executed**, not
 time: the tools below instrument every instruction, so the counts are exact and do not depend on clock speed or
@@ -258,9 +259,9 @@ indirect recursion (A → B → A) is still counted twice.
 
 The start's stages are functions with plain C names in `crates/trace/src/lib.rs` (`pg_stage_main` … `pg_stage_ready`),
 so that SDE and the Pin call graph can stop at them. Rust's `::` paths can't be named in a stop argument, hence the C
-names. The app's printing of them is `crates/desktop/src/trace.rs`: with `PG_TRACE=1` each stage's milliseconds since
-process start are printed. The stages in the tables below are `init_done`, `qml_load`, `qml_loaded`, `tree_shown`,
-`first_frame`, `list_shown`, `ready` and `round_done`.
+names. The app writes them to its run file as one `startup` record, each stage's milliseconds since process start (the
+window's side is `crates/desktop/src/trace.rs`; `pg-driver log tail <file>` prints the record). The stages in the tables
+below are `init_done`, `qml_load`, `qml_loaded`, `tree_shown`, `first_frame`, `list_shown`, `ready` and `round_done`.
 
 The job's rounds are stages too: `round_done` is marked after each round finishes, however it ended
 (`crates/library/src/runner.rs`, `crates/desktop/src/library.rs`). A round's passes write on their own.
@@ -292,7 +293,8 @@ The heap totals of a scan, an import and the borders and thumbnail passes are in
 
 ### The start's stages before and after the two heap plans
 
-Release, `PG_TRACE=1`, offscreen, 2026-11-02. `gallery-prev.exe` (2e1b6ca, before both plans) against `gallery.exe`
+Release, offscreen, 2026-11-02, the stages read from the `PG_TRACE=1` printout of that time (the same stages are the run
+file's `startup` record now). `gallery-prev.exe` (2e1b6ca, before both plans) against `gallery.exe`
 (1d3685b), on the default catalog: 189,518 files, "All folders" by name, file 8838 selected, nothing to do. Each run
 was `--wait=2 --screenshot=…`, with `QT_QPA_PLATFORM=offscreen`. The two builds alternated, one warm-up round and then
 five measured. The medians are in ms from `pg_stage_main`. The previous build's process start to `main` was bimodal:
@@ -1345,26 +1347,34 @@ Sort times at 12 workers are the team's thread time. The oracle's pairs are iden
 
 ---
 
-## Reading the perf log
+## Reading the run file
 
-`PG_PERF_LOG` turns on the perf log (`crates/perf`, `pg-perf`). Unset, nothing is recorded and a span costs one flag test.
+Every run writes its log, always on, with nothing to enable beforehand: `<home>/logs/<start>-<pid>.log`, with a
+`<run>.live` sidecar that holds a lock while the run lives. The app writes one file per window session, and `pg-driver`
+one per command that opens a home. The lines are JSON records (their fields and levels are in
+[LOGGING.md](LOGGING.md)). `PG_LOG`, or `pg-driver --log-filter`, raises the detail the file keeps; the floor is always
+written.
 
-- `PG_PERF_LOG=<file>`: `pg-driver` appends each run's records to the file and prints the run's table when the command ends. The app (`gallery`'s window) appends its background job's rounds to the same kind of file as they end. The file is rotated at 16 MiB, keeping two older files beside it (`pg_log::LogFile`).
-- `pg-driver perf <file>`: prints the table for every run in a file (the app's too). Lines that aren't records are skipped.
+- `pg-driver log summary <file>`: the table of a run, one row per span name: the count, the total and self seconds, the
+  share of the top-level time, and the items and bytes per second. It replaces the old `pg-driver perf` table.
+- `pg-driver log open <file>`: the run's verdict (running and progressing, stalled, busy-quiet, idle, live but silent,
+  ended cleanly, or died), with its last snapshot and the spans it had open.
+- `pg-driver log tail <file>`: the last records, one JSON object per line.
 
-Each record is one JSON line: `session` (the epoch milliseconds the log was opened at, and `pid`), `t_ms` (the time the span opened, in milliseconds from the origin the session record's `t_origin` names: the process's creation on Windows, the first clock read elsewhere), `name` (`cmd.import`, `round`, `pass.scan`, `phase.scan`, `pipeline`, `scan.walk`, `pending.import`, `pass.pair_after_scan`, `pair_after_scan.tier1`, `mark_missing.write`, ...), `parent`, `dur_ms` (wall), `self_ms` (wall less the time of the spans inside it on the same thread), `items`, `bytes`, `failed`, `paused_ms` where it applies, and `fields`. A tally in `fields` (`scan.write_batch`, `catalog.tx.wait`, `catalog.tx.hold`, `catalog.tx.commit`) is thread time: the sum over the threads that ran the step, so it can exceed the wall time of the step it is on. Names follow one rule: a pass's own span is `pass.<name>`, and a step
-inside it is `<name>.<step>`, with the same `<name>` (`pass.pair_after_scan` and `pair_after_scan.tier1`;
-`pass.pairing` and `pairing.probe`). `pg_perf::span` states the rule.
+A span's `end` record has `msg` (the span's name: `cmd.driver.run`, `round`, `pass.scan`, `phase.scan`, `scan.walk`, `pending.import`, `pass.rebind`, `rebind.tier1`, `mark_missing.write`, ...), `sid` and `parent_sid`, `dur_ms` (wall, from creation to close), `self_ms` (wall less the time of the spans inside it on the same thread), `items`, `bytes`, `failed`, `paused_ms` where it applies, and `fields`. The pass's stage times are not a span: one `pipeline.report` event per pass carries them in `fields`. A tally (`scan.write_batch`, `catalog.tx.wait`, `catalog.tx.hold`, `catalog.tx.commit`, ...) is thread time: the sum over the threads that ran the step, so it can exceed the wall time of the step it is on. Names follow one rule: a pass's own span is `pass.<name>`, and a step
+inside it is `<name>.<step>`, with the same `<name>` (`pass.rebind` and `rebind.tier1`; `pass.pairing` and
+`pairing.probe`). The rule is stated where the span macro is, `pg_span::pg_span!` (`crates/span/src/lib.rs`).
 
-The table has, per session: the steps by name (count, total and self seconds, share of the top-level time, items and items per second, bytes per second), the scan's post-walk time (its phase less its walk loop), and a verdict for each pipeline:
+`log summary` gives the steps by name for the run: count, total and self seconds, share of the top-level time, items and
+items per second, bytes per second. The scan's post-walk time (its phase less its walk loop) is read from the same table.
+The pipelines' verdicts are in the `pipeline.report` events, not in the table: each carries the busy and waiting shares
+of its readers, workers, sink and writer, and `verdict`, the busiest of those stages (`readers`, `workers`, `sink`,
+`writer`, or `none`). A pass the user paused has `paused_ms` on its span; a lock is in `catalog.tx.wait`.
 
-- `paused`: the user paused it for more than a fifth of its wall time.
-- `CPU-bound`: the workers were busy for at least 60% of the pass.
-- `read-bound`: the readers were busy for at least 60%.
-- `writer-bound`: the sink or the writer was busy for at least 60%.
-- `waiting`: no stage was busy that much; look at the catalog's `catalog.tx.wait` for a lock.
-
-Every pass writes its span, including one with nothing pending (zero items), so an app left open writes a few records per round and the file rotates. The pass spans are the places to start: their `dur_ms` less the `phase.*` inside them is the work outside the progress phase, which the status line doesn't show.
+Every pass writes its span, including one with nothing pending (zero items). A run file is not rotated: it grows with
+what the run does, and [LOGGING.md](LOGGING.md) states the retention of the files that are left behind. The pass spans
+are the places to start: their `dur_ms` less the `phase.*` inside them is the work outside the progress phase, which the
+status line doesn't show.
 
 ## Where the other results are
 

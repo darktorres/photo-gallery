@@ -29,10 +29,14 @@ use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use pg_client::revision::Ticket;
 use pg_model::details::Details;
 use pg_model::ids::FileId;
+use pg_span::Counts;
 
 thread_local! {
     /// The model's thread handle, kept at `register`. Only the GUI thread touches it.
     static MODEL: RefCell<Option<CxxQtThread<qobject::GalleryModel>>> = const { RefCell::new(None) };
+    /// The window's refresh in progress (`ui.refresh`): begun where the window asks for its files and tree again, and
+    /// closed when the refreshed list is shown (`refresh_shown`). Only the GUI thread touches it.
+    static REFRESH: RefCell<Option<tracing::Span>> = const { RefCell::new(None) };
     /// The generation (`Command::OpenList`'s) of the list the model put in last, `None` before any: written by
     /// `GalleryModel::apply` right after it swaps the entries in, and read by `Shell::list_shown` on the same thread,
     /// since the shell reaches the model only through `post`, queued. The one record of what is applied.
@@ -52,6 +56,21 @@ pub(crate) fn shown_file() -> Option<FileId> {
     SHOWN.with(Cell::get)
 }
 
+/// Begins a refresh of the window's files and folder tree, for `reason` (`scanned`, `reload`): one `ui.refresh` span, which
+/// [`refresh_shown`] closes when the list it asks for is shown. A refresh begun while one is open replaces it, and the
+/// one replaced is closed here.
+pub(crate) fn refresh_begun(reason: &'static str) {
+    let span = pg_span::pg_span!(tracing::Level::INFO, "ui.refresh", reason = reason);
+    let replaced = REFRESH.with(|refresh| refresh.replace(Some(span)));
+    drop(replaced);
+}
+
+/// A list of `items` files is shown: if it is the one a refresh asked for, the refresh ends with its count.
+pub(super) fn refresh_shown(items: usize) {
+    let Some(span) = REFRESH.with(|refresh| refresh.take()) else { return };
+    span.items(u64::try_from(items).unwrap_or(u64::MAX));
+}
+
 /// Record the file the window shows, from the model (`GalleryModel::refresh_derived` and `refresh_viewed`).
 pub(super) fn publish_shown(file: Option<FileId>) {
     SHOWN.with(|shown| shown.set(file));
@@ -63,7 +82,7 @@ pub(super) fn publish_shown(file: Option<FileId>) {
 pub(crate) fn post(run: impl FnOnce(Pin<&mut qobject::GalleryModel>) + Send + 'static) {
     MODEL.with(|model| match model.borrow().as_ref() {
         Some(thread) => crate::pump::deliver(thread, run),
-        None => pg_log::warn("gallery", "a command reached the grid model before it was made; it wasn't carried out"),
+        None => tracing::warn!("a command reached the grid model before it was made; it wasn't carried out"),
     });
 }
 

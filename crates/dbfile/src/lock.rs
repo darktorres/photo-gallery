@@ -33,13 +33,17 @@ impl Lock {
     /// another still holds it after that.
     pub fn take(path: &Path) -> io::Result<Option<Lock>> {
         let file = OpenOptions::new().create(true).write(true).truncate(false).open(beside(path, LOCK_SUFFIX))?;
-        Ok(lock_with_retries(&file, false)?.then_some(Lock { _held: file }))
+        let taken = lock_with_retries(&file, false)?;
+        tracing::trace!(path = %path.display(), taken, "database layout lock");
+        Ok(taken.then_some(Lock { _held: file }))
     }
 }
 
 /// Takes the lock on `file` (shared, or exclusive), trying up to `LOCK_TRIES` times `LOCK_WAIT` apart. `false` when
 /// another holder still has it after that.
 fn lock_with_retries(file: &File, shared: bool) -> io::Result<bool> {
+    // The retries wait for another process to let go: the thread is idle, not stalled.
+    let _idle = pg_span::idle();
     for attempt in 0..LOCK_TRIES {
         let taken = if shared { file.try_lock_shared() } else { file.try_lock() };
         match taken {
@@ -68,18 +72,22 @@ impl Live {
     /// while an exclusive holder (a rebuild) lets go. `None` when one still holds the file after that.
     pub fn shared(path: &Path) -> io::Result<Option<Live>> {
         let file = open_live(path)?;
-        Ok(lock_with_retries(&file, true)?.then_some(Live { _held: file }))
+        let taken = lock_with_retries(&file, true)?;
+        tracing::trace!(path = %path.display(), taken, "database file hold: shared");
+        Ok(taken.then_some(Live { _held: file }))
     }
 
     /// The exclusive hold on the database at `path`, for a change to the file itself. It doesn't wait: `None` when any
     /// other process or connection holds the file, which then can't be changed.
     pub fn exclusive(path: &Path) -> io::Result<Option<Live>> {
         let file = open_live(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Live { _held: file })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e),
-        }
+        let taken = match file.try_lock() {
+            Ok(()) => true,
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(e)) => return Err(e),
+        };
+        tracing::trace!(path = %path.display(), taken, "database file hold: exclusive");
+        Ok(taken.then_some(Live { _held: file }))
     }
 }
 

@@ -10,7 +10,15 @@ use pg_thumbcache::ThumbCache;
 /// Forget the thumbnails of the files a scan's pairing replaced (`ScanStats::replaced_ids`), after the
 /// scan's commit. The ones that couldn't be, with why.
 pub fn forget_replaced(thumbs: &ThumbCache, ids: &[FileId]) -> Vec<(FileId, pg_thumbcache::Error)> {
-    ids.iter().filter_map(|&id| thumbs.forget(id).err().map(|e| (id, e))).collect()
+    let mut failed = Vec::new();
+    for &id in ids {
+        // A pulse per thumbnail: each forget is a statement of its own, and the owner's span (`after_pairing`) shows it.
+        pg_span::tick();
+        if let Err(e) = thumbs.forget(id) {
+            failed.push((id, e));
+        }
+    }
+    failed
 }
 
 /// The notices a scan's result carries, split by what each describes ([`ScanNote::lifecycle`]).

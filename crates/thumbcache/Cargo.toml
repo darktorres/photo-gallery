@@ -23,6 +23,7 @@ pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-dbfile = { path = "../dbfile" }
 rusqlite.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 pg-analysis = { path = "../analysis" }

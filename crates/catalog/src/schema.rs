@@ -254,10 +254,10 @@ impl<'c> ForeignKeysOff<'c> {
 impl Drop for ForeignKeysOff<'_> {
     fn drop(&mut self) {
         if let Err(e) = self.conn.pragma_update(None, "legacy_alter_table", self.legacy_alter_table) {
-            pg_log::warn("catalog", &format!("putting back the connection's legacy_alter_table: {e:#}"));
+            tracing::warn!(error = %e, "putting back the connection's legacy_alter_table failed");
         }
         if let Err(e) = self.conn.pragma_update(None, "foreign_keys", self.foreign_keys) {
-            pg_log::warn("catalog", &format!("putting back the connection's foreign_keys: {e:#}"));
+            tracing::warn!(error = %e, "putting back the connection's foreign_keys failed");
         }
     }
 }

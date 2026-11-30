@@ -22,7 +22,7 @@
 use crate::bridges::gpu_device_bridge::ffi;
 
 // SAFETY: the device is free-threaded; its immediate context is used by one thread at a time (made on the
-// "gpu device" thread, then handed to the GUI thread, which hands it to the render thread).
+// "gpu-device" thread, then handed to the GUI thread, which hands it to the render thread).
 #[expect(unsafe_code, reason = "the SAFETY comment above: the device is handed between threads, one user at a time")]
 unsafe impl Send for ffi::GpuDevice {}
 
@@ -33,6 +33,6 @@ pub(crate) fn make_in_background() -> std::io::Result<std::thread::JoinHandle<Op
     // A panic here is recovered by the caller (it makes the device itself, `None`), so it is logged, not shown in a box
     // the startup would wait for.
     std::thread::Builder::new()
-        .name("gpu device".into())
+        .name("gpu-device".into())
         .spawn(|| crate::panic_log::recovered(ffi::make_gpu_device).ok())
 }

@@ -56,7 +56,7 @@ impl qobject::VideoSource {
         match path {
             Ok(path) => video_player::play_path(player, &path),
             Err(err) => {
-                pg_log::warn("video", &format!("file {}: {err:#}", file.get()));
+                tracing::warn!("file {}: {err:#}", file.get());
                 video_player::play_missing(player);
             }
         }

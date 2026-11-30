@@ -28,6 +28,7 @@
 
 use pg_model::ids::FileId;
 use pg_model::turns::Turns;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -342,21 +343,26 @@ impl Inner {
     /// [`Writer::is_running`] reports.
     fn drain(&self, waker: &Waker<'_>, catalog: &Catalog, exiftool: &mut Option<ExifTool>) -> Result<()> {
         let mut dropped = Dropped::default();
-        let drained = self.drain_queue(waker, catalog, exiftool, &mut dropped);
+        let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let drained = self.drain_queue(waker, catalog, exiftool, &mut dropped, &mut failed_by_class);
         self.tell_dropped(&mut dropped);
+        for (class, count) in &failed_by_class {
+            tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "writeback.failed");
+        }
         drained?;
         // The drain's writes are in the WAL: this thread moves them into the file at the end of its work (PASSIVE), so
         // no writer's commit pays for the checkpoint. After a failed drain the next one does it.
         Ok(catalog.checkpoint_passive()?)
     }
 
-    /// [`Inner::drain`]'s loop, counting the writes it drops into `dropped`.
+    /// [`Inner::drain`]'s loop, counting the writes it drops into `dropped` and its failures by class into `failed`.
     fn drain_queue(
         &self,
         waker: &Waker<'_>,
         catalog: &Catalog,
         exiftool: &mut Option<ExifTool>,
         dropped: &mut Dropped,
+        failed: &mut BTreeMap<&'static str, usize>,
     ) -> Result<()> {
         // The files whose drive is away, failed this drain: their writes are not offered again until the drain has no
         // other write to do, so the drain does not come round to them at each settle time.
@@ -411,6 +417,12 @@ impl Inner {
                         catalog.rules().display(temp)
                     );
                     catalog.write_failed(&job, &message, true)?;
+                    tracing::trace!(
+                        file = job.file_id.get(),
+                        kind = ?job.kind(),
+                        outcome = "waiting",
+                        "writeback.file"
+                    );
                     self.update_status(|s| {
                         s.error = Some(WriteError::Failed(Cause::Error(message)));
                         s.error_file = Some(job.file_id);
@@ -422,6 +434,7 @@ impl Inner {
                     }
                     continue;
                 }
+                tracing::trace!(file = job.file_id.get(), kind = ?job.kind(), outcome = "dropped", "writeback.file");
                 catalog.drop_gone_write(&job)?;
                 // A dropped turn is told as a turn, so the grid clears its pending mark (the file is not turned).
                 if job.kind() == WriteKind::Rotation {
@@ -445,10 +458,18 @@ impl Inner {
                 continue;
             }
             match panics::guard(AssertUnwindSafe(|| self.process(catalog, &job, exiftool))) {
-                Ok(()) => self.update_status(|s| {
-                    s.error = None;
-                    s.error_file = None;
-                }),
+                Ok(()) => {
+                    tracing::trace!(
+                        file = job.file_id.get(),
+                        kind = ?job.kind(),
+                        outcome = "written",
+                        "writeback.file"
+                    );
+                    self.update_status(|s| {
+                        s.error = None;
+                        s.error_file = None;
+                    })
+                }
                 Err(e) => {
                     let panicked = e.is_panic();
                     if panicked {
@@ -474,6 +495,12 @@ impl Inner {
                         if let (Some((temp, _)), Some(folder)) = (&job.temp, catalog.file_folder(job.file_id)?) {
                             self.notices.post(Notice::FolderRemovalUnfinished { folder, temp: temp.clone() });
                         }
+                        tracing::trace!(
+                            file = job.file_id.get(),
+                            kind = ?job.kind(),
+                            outcome = "original_gone",
+                            "writeback.file"
+                        );
                         catalog.drop_gone_write(&job)?;
                         self.update_status(|s| {
                             if s.error_file == Some(job.file_id) {
@@ -494,6 +521,27 @@ impl Inner {
                         _ => WriteError::Failed(cause),
                     };
                     catalog.write_failed(&job, &write_error_words(&error), offline)?;
+                    if offline {
+                        tracing::trace!(
+                            file = job.file_id.get(),
+                            kind = ?job.kind(),
+                            outcome = "offline",
+                            "writeback.file"
+                        );
+                    } else {
+                        let class = match &error {
+                            WriteError::CopyIncomplete { .. } => "copy_incomplete",
+                            _ if panicked => "panic",
+                            _ => "failed",
+                        };
+                        *failed.entry(class).or_default() += 1;
+                        tracing::trace!(
+                            file = job.file_id.get(),
+                            kind = ?job.kind(),
+                            outcome = class,
+                            "writeback.file"
+                        );
+                    }
                     self.update_status(|s| {
                         s.error = Some(error);
                         s.error_file = Some(job.file_id);

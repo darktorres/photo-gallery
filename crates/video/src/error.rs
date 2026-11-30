@@ -38,6 +38,16 @@ impl Error {
         matches!(self, Error::Unreadable { .. })
     }
 
+    /// The class this failure is counted under in the log.
+    pub(crate) fn class(&self) -> &'static str {
+        match self {
+            Error::Unreadable { .. } => "unreadable",
+            Error::Library(_) => "library",
+            Error::Stream(_) => "stream",
+            Error::Ffmpeg(_) => "ffmpeg",
+        }
+    }
+
     /// A stream that can't be used, as `message`.
     pub(crate) fn stream(message: impl Into<String>) -> Error {
         Error::Stream(message.into())

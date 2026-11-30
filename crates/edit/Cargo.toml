@@ -15,6 +15,7 @@ pg-codec = { path = "../codec" }
 pg-metadata = { path = "../metadata" }
 pg-model = { path = "../model" }
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # The tests' image files and the codec's helpers (`fixtures::png_rgb`, `tiff_rgb8`, `orient`, ...) come from the codec.

@@ -1,0 +1,613 @@
+//! The watchdog thread (`pg-watchdog`): one tick a second. Each tick credits the threads' movement, gathers the readings
+//! (every pulse, every live span, the process, the gauges, the write-lock holder), hands them to the pure classifier in
+//! [`watch`], and writes what it returns. It also checks the free space on the log's volume, reports a write that has run
+//! past five seconds or a write that failed (to the fallback file, since the run file is the thing that is stuck or
+//! failing), applies the attach deadline, and, once the log is attached, runs the background pass: the retention sweep
+//! and the restart story (the runs that died with spans open).
+//!
+//! The clock and the free-space reader are traits, so the tests drive a tick with synthetic readings. The thread never
+//! panics by design (its ticks use no indexing and no unwrap), and it never emits through `tracing`: its records are made
+//! directly and handed to the install module.
+//!
+//! The write-lock holders are read from `pg_span::write_lock_holders`, where the catalog sets them: the registry is in the emitting
+//! crate, so the catalog does not depend on this subscriber.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pg_platform::live::{self, Liveness};
+use pg_platform::process;
+use pg_platform::volume::{self, Space};
+use pg_span::Pulse;
+use serde_json::Value;
+
+use super::file;
+use super::filter;
+use super::install;
+use super::layer::{self, Row};
+use super::read;
+use super::record::{Kind, Level, Record};
+use super::watch::{self, Config, Emit, EmitLevel, Now, ProcessInput, SpanInput, State, ThreadInput};
+
+/// Threads whose names the snapshot reads (the top of the CPU ranking): a name is one OS call per thread.
+const NAMED_THREADS: usize = 8;
+
+/// A tree walk's bound: the most ancestors one frame's chain is followed through.
+const MAX_WALK: usize = 256;
+
+/// A write that has run this long (ms) is reported to the fallback file.
+const BLOCKED_MS: u64 = 5_000;
+
+/// The free-space check's interval (ms).
+const SPACE_CHECK_MS: u64 = 30_000;
+
+/// A floor-only period that lasts this long (ms) is reported once more, as a permanent condition.
+const PERMANENT_MS: u64 = 3_600_000;
+
+/// The read budget of a dead run's last snapshot (the restart story's chunked backward scan).
+const RESTART_READ_BUDGET: u64 = 1 << 30;
+
+/// One gibibyte, in bytes.
+const GIB: u64 = 1 << 30;
+
+/// The holders as one text (`db: holder; ...`), or `None` when no database's write lock is held. The holders are
+/// `pg_span`'s: the catalog sets them around its write transactions.
+fn write_lock_text() -> Option<String> {
+    let holders = pg_span::write_lock_holders();
+    if holders.is_empty() {
+        None
+    } else {
+        Some(holders.iter().map(|(db, holder)| format!("{db}: {holder}")).collect::<Vec<_>>().join("; "))
+    }
+}
+
+/// The clock the watchdog reads and waits on. The real one is [`SystemClock`]; the tests pass their own.
+pub trait WatchdogClock: Send + Sync {
+    /// Milliseconds since the process's anchor, monotonic.
+    fn mono_ms(&self) -> u64;
+    /// Milliseconds since 1970, UTC (for the records' ages and the retention sweep).
+    fn wall_ms(&self) -> u64;
+    /// Waits for `dur` before the next tick.
+    fn wait(&self, dur: Duration);
+}
+
+/// The process's real clock: the monotonic anchor of `pg_span`, the wall clock of `pg_platform`, and a thread sleep.
+pub struct SystemClock;
+
+impl WatchdogClock for SystemClock {
+    fn mono_ms(&self) -> u64 {
+        pg_span::mono_ms()
+    }
+
+    fn wall_ms(&self) -> u64 {
+        pg_platform::clock::unix_now_ms()
+    }
+
+    fn wait(&self, dur: Duration) {
+        std::thread::sleep(dur);
+    }
+}
+
+/// The free space of the volume a folder is on. The real one is [`VolumeSpace`]; the tests pass their own.
+pub trait FreeSpace: Send + Sync {
+    /// The volume's size and free space, or `None` when they can't be read (the guard then does nothing).
+    fn space(&self, dir: &Path) -> Option<Space>;
+}
+
+/// The real free-space reader: `pg_platform::volume::space`.
+pub struct VolumeSpace;
+
+impl FreeSpace for VolumeSpace {
+    fn space(&self, dir: &Path) -> Option<Space> {
+        volume::space(dir)
+    }
+}
+
+/// The free-space threshold of a volume of `total` bytes: `max(10 GiB, 2%)`.
+pub(crate) fn threshold(total: u64) -> u64 {
+    (10 * GIB).max(total / 50)
+}
+
+/// What the free-space guard does on a check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardStep {
+    /// Nothing to report.
+    Nothing,
+    /// The volume fell under the threshold: the detail drops to the floor.
+    Floor { free: u64, threshold: u64 },
+    /// The volume recovered above 1.5 times the threshold: the detail returns.
+    Restore { free: u64, threshold: u64 },
+    /// The floor has been in force for an hour: say once that the detail stays off.
+    Permanent { threshold: u64 },
+}
+
+/// The free-space guard's memory: since when the floor has been in force, and whether the permanent note is written.
+#[derive(Debug, Default)]
+pub(crate) struct FreeGuard {
+    /// When the floor started (ms, monotonic), while it is in force.
+    floored_since: Option<u64>,
+    /// The permanent note has been written for this floor period.
+    permanent_reported: bool,
+}
+
+impl FreeGuard {
+    /// One check at `now` with `free` of `total` bytes free on the volume. Hysteresis: the floor starts below the
+    /// threshold and ends only above 1.5 times it.
+    pub(crate) fn step(&mut self, now: u64, free: u64, total: u64) -> GuardStep {
+        let threshold = threshold(total);
+        match self.floored_since {
+            None if free < threshold => {
+                self.floored_since = Some(now);
+                GuardStep::Floor { free, threshold }
+            }
+            None => GuardStep::Nothing,
+            Some(_) if free > threshold.saturating_mul(3) / 2 => {
+                self.floored_since = None;
+                self.permanent_reported = false;
+                GuardStep::Restore { free, threshold }
+            }
+            Some(since) if !self.permanent_reported && now.saturating_sub(since) >= PERMANENT_MS => {
+                self.permanent_reported = true;
+                GuardStep::Permanent { threshold }
+            }
+            Some(_) => GuardStep::Nothing,
+        }
+    }
+}
+
+/// The watchdog's memory between ticks.
+pub(crate) struct Watchdog {
+    /// The classifier's state.
+    state: State,
+    /// The classifier's thresholds.
+    cfg: Config,
+    /// The free-space guard.
+    guard: FreeGuard,
+    /// When the free space was last read (ms, monotonic).
+    last_space_check: Option<u64>,
+    /// The start of the blocked write last reported, so one blocked write is reported once.
+    blocked_reported: Option<u64>,
+    /// The write failures already reported.
+    failures_seen: u64,
+    /// The process's CPU at the last tick (ms of CPU, at a monotonic time): for the busy hint.
+    prev_cpu: Option<(u64, f64)>,
+    /// The frames already reported as open for over an hour.
+    stale_reported: BTreeSet<u64>,
+    /// The background pass (the sweeps and the restart story) has run.
+    background_done: bool,
+}
+
+impl Watchdog {
+    /// A watchdog with no history: its first tick only reads the counters.
+    pub(crate) fn new(cfg: Config) -> Watchdog {
+        Watchdog {
+            state: State::new(),
+            cfg,
+            guard: FreeGuard::default(),
+            last_space_check: None,
+            blocked_reported: None,
+            failures_seen: 0,
+            prev_cpu: None,
+            stale_reported: BTreeSet::new(),
+            background_done: false,
+        }
+    }
+
+    /// One tick: reads the clock, credits the movement, judges the spans and threads, writes the records, and runs the
+    /// checks that are not per-tick work.
+    pub(crate) fn tick<C, F>(&mut self, clock: &C, space: &F)
+    where
+        C: WatchdogClock + ?Sized,
+        F: FreeSpace + ?Sized,
+    {
+        let mono = clock.mono_ms();
+        let wall = clock.wall_ms();
+        install::expire(mono);
+        layer::credit_all(mono);
+        let stats = process::stats();
+        let busy = self.busy_hint(mono, stats.cpu_ms);
+        let rows = layer::view(mono, self.cfg.lingering_ms);
+        let lane_entered = rows.iter().any(|row| row.entered && row.lane.is_some());
+        let pulses = pg_span::snapshot();
+        let threads = thread_inputs(&pulses, lane_entered || busy);
+        // The pulses are released here, outside every lock this tick takes (see `credit_all`).
+        drop(pulses);
+        let spans = assemble(&rows, &threads);
+        let process = ProcessInput {
+            cpu_ms: stats.cpu_ms,
+            io_bytes: stats.io_read_bytes.saturating_add(stats.io_write_bytes),
+            page_faults: stats.page_faults,
+            working_set: stats.working_set,
+            private_bytes: stats.private_bytes,
+        };
+        let gauges = pg_span::read_gauges();
+        let holder = write_lock_text();
+        let now = Now { mono_ms: mono, wall_ms: wall };
+        let emits = watch::step(&mut self.state, &self.cfg, now, process, &threads, &spans, &gauges, holder.as_deref());
+        for emit in emits {
+            write_emit(emit);
+        }
+        self.stale_frames();
+        self.free_space(mono, space);
+        self.blocked_write(mono);
+        self.failures();
+        if install::attached() && !self.background_done {
+            self.background_done = true;
+            self.background(wall);
+        }
+    }
+
+    /// Whether the process used about half a core since the last tick (the snapshot cadence's busy hint). Updates the
+    /// reading it compares with.
+    fn busy_hint(&mut self, mono: u64, cpu_ms: f64) -> bool {
+        let busy = match self.prev_cpu {
+            Some((at, before)) if mono > at => {
+                let cores = (cpu_ms - before).max(0.0) / pg_model::num::size(mono - at);
+                cores >= self.cfg.busy_fraction
+            }
+            _ => false,
+        };
+        self.prev_cpu = Some((mono, cpu_ms));
+        busy
+    }
+
+    /// Reports each entered frame that has been open for over an hour, once.
+    fn stale_frames(&mut self) {
+        for (sid, name) in layer::stale_frames() {
+            if self.stale_reported.insert(sid) {
+                let mut record = Record::new(
+                    Kind::Event,
+                    Level::Warn,
+                    "pg_log::watchdog",
+                    "a span has been entered for over an hour",
+                );
+                record.sid = Some(sid);
+                record.span = vec![name.to_string()];
+                install::submit(record);
+            }
+        }
+    }
+
+    /// Checks the free space on the log's volume at most every 30 seconds, and moves the filter between the session's
+    /// directives and the floor. The note is written only when the state changes.
+    fn free_space<F: FreeSpace + ?Sized>(&mut self, mono: u64, space: &F) {
+        if self.last_space_check.is_some_and(|last| mono.saturating_sub(last) < SPACE_CHECK_MS) {
+            return;
+        }
+        self.last_space_check = Some(mono);
+        let Some(dir) = file::run_path().and_then(|path| path.parent().map(Path::to_path_buf)) else { return };
+        let Some(Space { total, free }) = space.space(&dir) else { return };
+        let (level, msg, fields) = match self.guard.step(mono, free, total) {
+            GuardStep::Nothing => return,
+            GuardStep::Floor { free, threshold } => {
+                if filter::floor_only().is_err() {
+                    return;
+                }
+                (
+                    Level::Warn,
+                    "the log's volume is low on space: the detail is off (the floor stays)",
+                    Some((free, threshold)),
+                )
+            }
+            GuardStep::Restore { free, threshold } => {
+                if filter::restore().is_err() {
+                    return;
+                }
+                (Level::Info, "the log's volume has space again: the detail is back", Some((free, threshold)))
+            }
+            GuardStep::Permanent { threshold } => (
+                Level::Warn,
+                "the log's volume stays under the free-space threshold: the detail stays off",
+                Some((0, threshold)),
+            ),
+        };
+        let mut record = Record::new(Kind::Event, level, "pg_log::watchdog", msg);
+        if let Some((free, threshold)) = fields {
+            let _ = record.fields.insert("free_bytes".to_string(), serde_json::json!(free));
+            let _ = record.fields.insert("threshold_bytes".to_string(), serde_json::json!(threshold));
+        }
+        install::submit(record);
+    }
+
+    /// Reports a write that has run past five seconds, once per write, to the fallback file: the run file is the thing that
+    /// is blocked, so the report can't go there.
+    fn blocked_write(&mut self, mono: u64) {
+        let started = file::write_started_ms();
+        if started == 0 || self.blocked_reported == Some(started) {
+            return;
+        }
+        let age = mono.saturating_sub(started);
+        if age < BLOCKED_MS {
+            return;
+        }
+        self.blocked_reported = Some(started);
+        let secs = age / 1_000;
+        let record = Record::new(Kind::Event, Level::Warn, "pg_log::writer", &format!("log write blocked {secs} s"));
+        let _ = file::write_fallback(&record.to_line());
+    }
+
+    /// Reports the write failures that happened since the last report, to the fallback file (the failure may be the run
+    /// file's, so the report goes elsewhere). The queue of failures stays for the reporter that takes it.
+    fn failures(&mut self) {
+        let total = file::failure_count();
+        if total > self.failures_seen {
+            self.failures_seen = total;
+            let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::writer", "log writes have failed");
+            let _ = record.fields.insert("count".to_string(), serde_json::json!(total));
+            let _ = file::write_fallback(&record.to_line());
+        }
+    }
+
+    /// The background pass, once the log is attached: the retention sweep, then the restart story.
+    fn background(&mut self, wall: u64) {
+        let Some(run) = file::run_path() else { return };
+        let Some(logs) = run.parent().map(Path::to_path_buf) else { return };
+        let _ = file::sweep_runs(&logs, wall);
+        let _ = file::sweep_fallback(wall);
+        restart_pass(&logs, &run);
+    }
+}
+
+/// The threads' readings for the classifier: every pulse, with its waits, counters and frames. The OS's CPU figures and
+/// the names are read only when `detail` is set (a busy process or an entered lane), since they are one call per thread.
+fn thread_inputs(pulses: &[Arc<Pulse>], detail: bool) -> Vec<ThreadInput> {
+    let cpu: BTreeMap<u64, f64> = if detail {
+        process::threads().into_iter().map(|thread| (thread.id, thread.cpu_ms)).collect()
+    } else {
+        BTreeMap::new()
+    };
+    let mut ranked: Vec<(u64, f64)> = cpu.iter().map(|(tid, ms)| (*tid, *ms)).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let named: BTreeSet<u64> = ranked.iter().take(NAMED_THREADS).map(|(tid, _)| *tid).collect();
+    pulses
+        .iter()
+        .map(|pulse| {
+            let tid = pulse.tid();
+            ThreadInput {
+                serial: pulse.serial(),
+                tid,
+                name: if named.contains(&tid) { process::thread_name(tid) } else { None },
+                idle: pulse.is_idle(),
+                paused: pulse.is_paused(),
+                parked: pulse.is_parked(),
+                in_sql: pulse.is_in_sql(),
+                in_sql_since: pulse.in_sql_since(),
+                note: pulse.note(),
+                loop_progress: pulse.loop_progress(),
+                sql_ticks: pulse.sql_ticks(),
+                cpu_ms: cpu.get(&tid).copied(),
+                frames: pulse.with_frames(|frames| frames.clone()),
+            }
+        })
+        .collect()
+}
+
+/// The classifier's spans: each live span from the table, with the threads inside its subtree (every thread's frames and
+/// their ancestors) and whether all of them are idle.
+fn assemble(rows: &[Row], threads: &[ThreadInput]) -> Vec<SpanInput> {
+    let parents: BTreeMap<u64, Option<u64>> = rows.iter().map(|row| (row.sid, row.parent)).collect();
+    let mut members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for thread in threads {
+        for frame in &thread.frames {
+            let mut cursor = Some(*frame);
+            let mut steps = 0usize;
+            while let Some(sid) = cursor {
+                if steps >= MAX_WALK {
+                    break;
+                }
+                steps += 1;
+                let list = members.entry(sid).or_default();
+                // A thread already counted here counted its ancestors too, on the walk that added it.
+                if list.contains(&thread.serial) {
+                    break;
+                }
+                list.push(thread.serial);
+                cursor = parents.get(&sid).copied().flatten();
+            }
+        }
+    }
+    let by_serial: BTreeMap<u64, &ThreadInput> = threads.iter().map(|thread| (thread.serial, thread)).collect();
+    rows.iter()
+        .map(|row| {
+            let serials = members.get(&row.sid).cloned().unwrap_or_default();
+            let idle_all =
+                !serials.is_empty() && serials.iter().all(|serial| by_serial.get(serial).is_some_and(|t| t.idle));
+            SpanInput {
+                sid: row.sid,
+                parent_sid: row.parent,
+                name: row.name.clone(),
+                lane: row.lane.clone(),
+                pass: row.pass.clone(),
+                first_entered_ms: row.first_entered_ms,
+                last_moved_ms: row.last_moved_ms,
+                threads: serials,
+                entered: row.entered,
+                total: row.total,
+                items: row.items,
+                tallies: row.tallies.clone(),
+                unattributed: row.unattributed,
+                lingering: row.lingering,
+                attached_threads_idle_all: idle_all,
+            }
+        })
+        .collect()
+}
+
+/// Writes one classifier record: a snapshot, or an event at the classifier's level.
+fn write_emit(emit: Emit) {
+    let level = match emit.level {
+        EmitLevel::Info => Level::Info,
+        EmitLevel::Warn => Level::Warn,
+        EmitLevel::Debug => Level::Debug,
+    };
+    let kind = if emit.msg == "snapshot" { Kind::Snapshot } else { Kind::Event };
+    let mut record = Record::new(kind, level, emit.target, &emit.msg);
+    record.fields = emit.fields;
+    install::submit(record);
+}
+
+/// The restart story: for the newest runs (the twenty newest by name) whose sidecar says they died and which have no session
+/// end, the last snapshot is read, and each run whose death this process claims gets one warning that names the spans it
+/// had open. The claim is the sidecar's lock, so two instances never both mark a run.
+fn restart_pass(logs: &Path, current: &Path) {
+    let Ok(names) = file::run_files_newest_first(logs) else { return };
+    for name in names.iter().take(file::KEEP_NEWEST) {
+        let path = logs.join(name);
+        if path.as_path() == current {
+            continue;
+        }
+        if live::liveness(&path.with_extension("live")) != Liveness::Dead {
+            continue;
+        }
+        if file::has_session_end(&path).unwrap_or(true) {
+            continue;
+        }
+        let snapshot: Option<Value> = read::last_snapshot(&path, RESTART_READ_BUDGET).ok().flatten();
+        let spans = snapshot
+            .as_ref()
+            .and_then(|record| record.get("fields"))
+            .and_then(|fields| fields.get("spans"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Ok(true) = install::session_end_died(&path) {
+            let mut record =
+                Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "previous run ended with these spans open");
+            let _ = record.fields.insert("file".to_string(), serde_json::json!(name));
+            let _ = record.fields.insert("spans".to_string(), spans);
+            install::submit(record);
+        }
+    }
+}
+
+/// Starts the watchdog thread (`pg-watchdog`), once per process: it runs until the process ends.
+pub(crate) fn start() {
+    let spawned = std::thread::Builder::new().name("pg-watchdog".to_string()).spawn(|| {
+        let clock = SystemClock;
+        let space = VolumeSpace;
+        let mut watchdog = Watchdog::new(Config::default());
+        loop {
+            clock.wait(Duration::from_millis(watch::Config::default().tick_ms));
+            watchdog.tick(&clock, &space);
+        }
+    });
+    // A thread that can't be started leaves the log without its snapshots; the records it would write are not lost.
+    let _ = spawned;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB_100: u64 = 100 * GIB;
+
+    #[test]
+    fn the_threshold_is_ten_gibibytes_or_two_percent_whichever_is_larger() {
+        assert_eq!(threshold(GIB_100), 10 * GIB, "2 GiB is under the 10 GiB floor of the threshold");
+        assert_eq!(threshold(1024 * GIB), 1024 * GIB / 50, "2% of a 1 TiB volume is more than 10 GiB");
+    }
+
+    #[test]
+    fn the_free_space_guard_has_hysteresis() {
+        let mut guard = FreeGuard::default();
+        let total = GIB_100;
+        assert_eq!(guard.step(0, 50 * GIB, total), GuardStep::Nothing);
+        assert!(matches!(guard.step(1, 5 * GIB, total), GuardStep::Floor { .. }), "under the threshold: the floor");
+        assert_eq!(
+            guard.step(2, 12 * GIB, total),
+            GuardStep::Nothing,
+            "above the threshold but under 1.5x: still floored"
+        );
+        assert!(
+            matches!(guard.step(3, 16 * GIB, total), GuardStep::Restore { .. }),
+            "above 1.5x the threshold: restored"
+        );
+    }
+
+    #[test]
+    fn a_floor_that_lasts_an_hour_is_reported_once_as_permanent() {
+        let mut guard = FreeGuard::default();
+        let total = GIB_100;
+        assert!(matches!(guard.step(0, GIB, total), GuardStep::Floor { .. }));
+        assert_eq!(guard.step(PERMANENT_MS - 1, GIB, total), GuardStep::Nothing);
+        assert!(matches!(guard.step(PERMANENT_MS, GIB, total), GuardStep::Permanent { .. }));
+        assert_eq!(guard.step(PERMANENT_MS + 1, GIB, total), GuardStep::Nothing, "once only");
+    }
+
+    #[test]
+    fn a_write_lock_holder_is_listed_until_it_is_released() {
+        pg_span::set_write_lock_holder("scratch-db-a", Some("pass.scan (lane-2)".to_string()));
+        assert!(write_lock_text().is_some_and(|text| text.contains("scratch-db-a: pass.scan (lane-2)")));
+        pg_span::set_write_lock_holder("scratch-db-a", None);
+        assert!(!write_lock_text().is_some_and(|text| text.contains("scratch-db-a")));
+    }
+
+    #[test]
+    fn a_span_gets_the_threads_of_its_subtree_and_its_idle_verdict() {
+        let rows = vec![
+            Row {
+                sid: 1,
+                parent: None,
+                name: "pass.scan".into(),
+                lane: Some("lane-1".into()),
+                pass: None,
+                first_entered_ms: 0,
+                last_moved_ms: 0,
+                entered: true,
+                total: None,
+                items: 0,
+                tallies: Vec::new(),
+                unattributed: false,
+                lingering: false,
+            },
+            Row {
+                sid: 2,
+                parent: Some(1),
+                name: "scan.walk".into(),
+                lane: None,
+                pass: None,
+                first_entered_ms: 0,
+                last_moved_ms: 0,
+                entered: true,
+                total: None,
+                items: 0,
+                tallies: Vec::new(),
+                unattributed: false,
+                lingering: false,
+            },
+        ];
+        let threads = vec![
+            ThreadInput { serial: 10, frames: vec![1, 2], idle: false, ..Default::default() },
+            ThreadInput { serial: 11, frames: vec![1], idle: true, ..Default::default() },
+        ];
+        let spans = assemble(&rows, &threads);
+        assert_eq!(spans[0].threads, vec![10, 11], "the parent's subtree has both threads");
+        assert_eq!(spans[1].threads, vec![10], "the child has only the thread inside it");
+        assert!(!spans[0].attached_threads_idle_all, "one thread is busy");
+        assert!(!spans[1].attached_threads_idle_all);
+    }
+
+    #[test]
+    fn the_restart_pass_marks_only_a_dead_run_without_a_session_end() {
+        let dir = pg_testkit::run_folder("scratch_log", "restart").expect("a scratch folder");
+        let logs = file::logs_dir(&dir);
+        std::fs::create_dir_all(&logs).expect("the logs folder");
+        let dead = logs.join("20200101-000000-000-1.log");
+        std::fs::write(&dead, "{\"kind\":\"snapshot\",\"fields\":{\"spans\":[{\"name\":\"pass.scan\"}]}}\n")
+            .expect("a run");
+        std::fs::write(logs.join("20200101-000000-000-1.live"), "").expect("a free sidecar");
+        let ended = logs.join("20200102-000000-000-2.log");
+        std::fs::write(&ended, "{\"kind\":\"session_end\"}\n").expect("a clean run");
+        std::fs::write(logs.join("20200102-000000-000-2.live"), "").expect("a free sidecar");
+        let current = logs.join("20200103-000000-000-3.log");
+        std::fs::write(&current, "{}\n").expect("the current run");
+        let held = live::LiveFile::hold(&current.with_extension("live")).expect("the current run is live");
+        restart_pass(&logs, &current);
+        let text = std::fs::read_to_string(&dead).expect("the dead run");
+        assert!(text.contains("\"kind\":\"session_end\""), "the dead run is marked died");
+        let untouched = std::fs::read_to_string(&ended).expect("the clean run");
+        assert_eq!(untouched, "{\"kind\":\"session_end\"}\n", "a run with a session end is not touched");
+        drop(held);
+    }
+}

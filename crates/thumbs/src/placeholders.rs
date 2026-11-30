@@ -17,11 +17,12 @@ use pg_model::media::Kind;
 use pg_model::notice::FilePass;
 use pg_model::progress::PassPhase;
 use pg_model::size::ThumbHeight;
-use pg_render::maker::{Maker, PLACEHOLDER_DECODE_SIDE};
+use pg_render::maker::{Maker, PLACEHOLDER_DECODE_SIDE, RenderTallies};
 use pg_thumbcache::{Source, ThumbCache};
 
 use crate::{BATCH, Failed, MakerSource, Ran, file_failed, stopped};
 use pg_platform::clock::unix_now;
+use pg_span::Counts;
 
 /// The height of the cached thumbnail a placeholder is read from when there is one: the nearest the cache has to it
 /// (`ThumbCache::get_nearest_into`), and it is used only if it is at least [`PLACEHOLDER_DECODE_SIDE`] high: a shorter
@@ -66,17 +67,10 @@ pub fn run_while(
     maker: &MakerSource,
     ctl: &Control,
 ) -> Ran<PlaceholderStats> {
-    // The pass's span in the perf log: the pending query before its phase, the phase, and the transaction time it caused.
-    let mut pass = pg_perf::span("pass.placeholders");
-    let tx_at = pg_catalog::tx_mark();
-    // The maker's steps the workers run for this pass (process-wide tallies, as the thumbnails pass attaches them).
-    let steps = [
-        &pg_render::maker::DECODE,
-        &pg_render::maker::RESIZE,
-        &pg_render::maker::THUMBHASH,
-        &pg_render::maker::JPEG_FALLBACK,
-    ];
-    let step_marks = steps.map(|step| step.mark());
+    // The pass's span in the run's log: the pending query before its phase, the phase, and the transaction time it
+    // caused (`pg_catalog` credits the write transactions to the nearest scope).
+    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.placeholders", pass = "placeholders", tally_scope = true);
+    let _pass = pass.enter();
     let mut stats = PlaceholderStats {
         needed: 0,
         files: 0,
@@ -87,10 +81,18 @@ pub fn run_while(
         changed: 0,
         complete: true,
     };
-    let pending = pg_perf::span("pending.placeholders");
-    let work = catalog.pending_placeholders(volumes).map_err(Error::from).map_err(stopped(stats))?;
-    drop(pending);
+    let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.placeholders");
+    let work =
+        pending_span.in_scope(|| catalog.pending_placeholders(volumes)).map_err(Error::from).map_err(stopped(stats))?;
     let items = &work.items;
+    // The pending query's count: work owed says so at info, none at debug, and the pass's total is the count.
+    let owed = u64::try_from(items.len()).unwrap_or(u64::MAX);
+    if owed > 0 {
+        tracing::info!(count = owed, "pending.placeholders");
+    } else {
+        tracing::debug!(count = owed, "pending.placeholders");
+    }
+    pass.total(owed);
     let sep = catalog.rules().sep_byte();
     stats.needed = items.len();
     if items.is_empty() {
@@ -98,6 +100,8 @@ pub fn run_while(
     }
     // The phase ends when this is dropped, however the pass leaves.
     let _phase = ctl.begin(PassPhase::Placeholders, u64::try_from(items.len()).unwrap_or(u64::MAX));
+    // The render steps of this pass's pictures, counted into the pass's span.
+    let tallies = RenderTallies::new(&pass);
     let (state, result) = pipeline::batched(
         pipeline::Pass { items, opts, ctl },
         |pw, wide| {
@@ -112,13 +116,15 @@ pub fn run_while(
         },
         || -> Result<Worker> { Ok(Worker { maker: maker()?, jpeg: Vec::new() }) },
         |worker, pw: &PlaceholderWork, bytes| -> std::result::Result<(ThumbHash, bool), ItemError<Error>> {
+            // A pulse per placeholder made, on the worker that makes it.
+            pg_span::tick();
             let item = &pw.item;
             if item.kind == Kind::Video {
                 // FFmpeg opens the file by its disk path, as the import does.
                 let disk = pg_platform::names::disk_path_of(&work.path(item.path, sep));
                 let hash = worker
                     .maker
-                    .placeholder_of_frame(&disk, pw.poster_ms, item.turns)
+                    .placeholder_of_frame_with(&disk, pw.poster_ms, item.turns, &tallies)
                     .map_err(|e| file_failed(Error::Make(e)))?;
                 return Ok((hash, false));
             }
@@ -127,8 +133,10 @@ pub fn run_while(
             if cached(cache, item).map_err(ItemError::Pass)?
                 && read_cached(cache, item, &mut worker.jpeg).map_err(ItemError::Pass)?
             {
-                let hash =
-                    worker.maker.placeholder_of_thumbnail(&worker.jpeg).map_err(|e| file_failed(Error::Make(e)))?;
+                let hash = worker
+                    .maker
+                    .placeholder_of_thumbnail_with(&worker.jpeg, &tallies)
+                    .map_err(|e| file_failed(Error::Make(e)))?;
                 return Ok((hash, true));
             }
             // The reader did not read this file (its thumbnail was cached when it looked, and is not now): read it here.
@@ -142,7 +150,9 @@ pub fn run_while(
             } else {
                 bytes
             };
-            Ok((worker.maker.placeholder(whole, item.turns).map_err(|e| file_failed(Error::Make(e)))?, false))
+            let hash =
+                worker.maker.placeholder_with(whole, item.turns, &tallies).map_err(|e| file_failed(Error::Make(e)))?;
+            Ok((hash, false))
         },
         Batch { size: BATCH, every: None },
         (catalog, stats),
@@ -159,10 +169,6 @@ pub fn run_while(
     stats.complete = stats.files == items.len();
     pass.items(u64::try_from(stats.files).unwrap_or(u64::MAX));
     pass.failed(u64::try_from(stats.failed).unwrap_or(0));
-    for (step, mark) in steps.iter().zip(step_marks) {
-        pass.attach_since(step, mark);
-    }
-    pg_catalog::attach_tx(&mut pass, tx_at);
     Ok(stats)
 }
 
@@ -206,6 +212,8 @@ fn flush(catalog: &mut Catalog, batch: &mut Vec<Made<'_>>, stats: &mut Placehold
     let mut done = *stats;
     let mut failures = Vec::new();
     for (pw, result) in batch.drain(..) {
+        // A pulse per file of the batch: each is a placeholder stored or a failure recorded.
+        pg_span::tick();
         done.files += 1;
         let item = &pw.item;
         let result = match result {

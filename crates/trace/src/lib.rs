@@ -1,38 +1,43 @@
-//! Startup stages, for measuring them. Each stage is a function with a plain C name,
-//! called when the app gets there:
+//! Startup stages, for measuring them. Each stage is a function with a plain C name, called when the app gets there:
 //!
 //! - Intel SDE counts the instructions between two of them, on every thread: `sde -icount -controller_default_start
 //!   0 -control start:enter_func:pg_stage_main:bcast,stop:enter_func:pg_stage_ready:bcast -- gallery.exe …`.
-//! - The app's sink (`set_sink`) gets each stage with the milliseconds since the process was created; the app prints
-//!   them with `PG_TRACE=1`.
+//! - Each stage keeps the instant it was first reached. `report` emits them as one `startup` info event, with each stage's
+//!   milliseconds since the process was created, once the window is ready.
 //!
-//! Otherwise a stage costs a call. The tree and the list are marked each time one is shown; the first of each is the
-//! start's. The library does not print: what a stage does is the app's.
+//! Otherwise a stage costs a call and one `Instant`. The tree and the list are marked each time one is shown; the first of
+//! each is the start's. The library does not print: the record is the log's.
 
 mod sink;
 mod stages;
 
-pub use sink::set_sink;
+pub use sink::{install, report};
 pub use stages::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use pg_testkit::capture;
 
-    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-    fn record(stage: &str, ms: f64) {
-        assert!(ms >= 0.0, "{stage} at {ms} ms");
-        SEEN.lock().unwrap().push(stage.to_string());
-    }
-
-    /// The sink is set once per process, so one test sets it: the stages it fires reach it by their names, in order.
+    /// The stages are kept by name, and the `startup` event carries the ones reached (the ready stage and the main stage here),
+    /// not the others.
     #[test]
-    fn stages_reach_the_sink_by_their_names() {
-        set_sink(record);
-        pg_stage_main();
-        pg_stage_ready();
-        assert_eq!(*SEEN.lock().unwrap(), ["pg_stage_main", "pg_stage_ready"]);
+    fn startup_reports_the_stages_reached_by_their_names() {
+        install();
+        let ((), records) = capture(|| {
+            pg_stage_main();
+            pg_stage_ready();
+            report();
+        });
+        assert!(stages::MAIN.get().is_some(), "the main stage is kept");
+        let startup: Vec<_> = records
+            .iter()
+            .filter(|record| record.target.starts_with("pg_trace") && record.field("message") == Some("startup"))
+            .collect();
+        assert_eq!(startup.len(), 1, "one startup event: {records:?}");
+        let event = startup[0];
+        assert!(event.field("main_ms").is_some_and(|ms| ms.parse::<f64>().is_ok_and(|ms| ms >= 0.0)), "{event:?}");
+        assert!(event.field("ready_ms").is_some(), "{event:?}");
+        assert!(event.field("init_done_ms").is_none(), "a stage not reached is absent: {event:?}");
     }
 }

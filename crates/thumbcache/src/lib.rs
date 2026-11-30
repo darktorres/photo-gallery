@@ -219,9 +219,13 @@ impl ThumbCache {
             }
             Err(e) => return Err(e),
         };
-        let Some((id, h, last_used)) = found else { return Ok(None) };
+        let Some((id, h, last_used)) = found else {
+            tracing::trace!(file = file_id.get(), height = height.get(), outcome = "miss", "thumbcache.get");
+            return Ok(None);
+        };
         // The schema holds heights in 16..=2048 (a CHECK), so a stored one out of them is a bad row: a miss, as above.
         let Some(h) = ThumbHeight::new(h) else {
+            tracing::trace!(file = file_id.get(), height = height.get(), outcome = "bad_row", "thumbcache.get");
             let _ = self.forget(file_id);
             return Ok(None);
         };
@@ -229,6 +233,7 @@ impl ThumbCache {
             // Best-effort: a cache closing doesn't fail the read.
             let _ = self.send(Op::Touch(id));
         }
+        tracing::trace!(file = file_id.get(), height = h.get(), outcome = "hit", "thumbcache.get");
         Ok(Some(h))
     }
 
@@ -269,6 +274,7 @@ impl ThumbCache {
             }
             Err(e) => {
                 if !self.read_failing.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(class = "read", error = %e, "thumbcache.read_failed");
                     self.publish(Event::NotRead { error: format!("{e:#}") });
                 }
                 None
@@ -363,7 +369,8 @@ impl ThumbCache {
         let _live = hold_shared(path)?;
         // Read-write, as the other connections are: a read-only one can't merge the WAL when it closes last, and
         // would leave the WAL and its index behind.
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        pg_dbfile::install_progress(&mut conn, None)?;
         conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
         Ok(Some(conn.query_row("SELECT t.bytes, t.count, l.cap FROM totals t, limits l", [], |r| {
             Ok(Usage { bytes: r.get(0)?, count: r.get(1)?, cap: r.get(2)? })

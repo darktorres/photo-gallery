@@ -127,10 +127,7 @@ impl Yandex {
         let factory = match source {
             YandexSource::Live => client(gate),
             YandexSource::Replay(dir) => {
-                pg_log::info(
-                    "yandex",
-                    &format!("answering from the recorded session in {}; nothing is sent", dir.display()),
-                );
+                tracing::info!("answering from the recorded session in {}; nothing is sent", dir.display());
                 replay(dir, gate)
             }
         };
@@ -551,7 +548,7 @@ impl Search {
         let changes = self.changes.clone();
         let slot = self.pictures.clone();
         let marks = self.marks.clone();
-        self.spawn_worker("yandex search", move || {
+        self.spawn_worker("yandex-search", move || {
             // A panic here is logged (the hook), and the search ends with a status, so `busy` is always cleared.
             let outcome = pg_jobs::panics::catch(AssertUnwindSafe(|| search(&photo, &make, &shared, &changes)));
             let mut s = lock(&shared);
@@ -709,7 +706,7 @@ impl Search {
         let shared = self.shared.clone();
         let changes = self.changes.clone();
         let pictures = self.pictures();
-        self.spawn_worker("yandex save", move || {
+        self.spawn_worker("yandex-save", move || {
             if let Some(folder_save) = folder_save {
                 let _ = folder_save.write();
             }

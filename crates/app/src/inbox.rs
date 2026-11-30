@@ -453,7 +453,7 @@ impl Inbox {
         let writer =
             Writer::new(shared.clone(), journal.clone(), events.clone(), listing.clone(), thumb_failures.clone());
         let thread = std::thread::Builder::new()
-            .name("inbox".into())
+            .name("inbox-writer".into())
             .spawn(move || writer.run(&catalog_path))
             .map_err(|e| Error::Failed(format!("can't start the inbox: {e}")))?;
         Ok(Arc::new(Inbox {
@@ -510,7 +510,7 @@ impl Inbox {
             }
             Keeping::Event => {
                 if self.push(|w| w.event(notice, at)) == Some(1) {
-                    pg_log::warn("inbox", "the inbox couldn't keep notices: its queue is full");
+                    tracing::warn!("the inbox couldn't keep notices: its queue is full");
                 }
             }
         }
@@ -582,11 +582,8 @@ impl Inbox {
     fn journal_write(&self, write: QueuedInboxWrite, action: InboxAction) -> u64 {
         let (id, result) = self.journal.lock().unwrap_or_else(PoisonError::into_inner).append(write);
         if let Err(e) = result {
-            pg_log::error(
-                "inbox",
-                &format!(
-                    "a user's inbox change couldn't be journaled, so it is kept in memory until the next write: {e}"
-                ),
+            tracing::error!(
+                "a user's inbox change couldn't be journaled, so it is kept in memory until the next write: {e}"
             );
             self.events.publish(InboxEvent::Toast(Notice::InboxWriteFailed { action }));
         }
@@ -646,7 +643,7 @@ impl Inbox {
         if let Some(writer) = self.writer.lock().unwrap_or_else(PoisonError::into_inner).take()
             && writer.join().is_err()
         {
-            pg_log::error("inbox", "the inbox's writer panicked");
+            tracing::error!("the inbox's writer panicked");
         }
     }
 
@@ -672,6 +669,7 @@ impl Inbox {
             if left.is_zero() {
                 return false;
             }
+            let _idle = pg_span::idle();
             work = self.shared.applied.wait_timeout(work, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         true
@@ -724,13 +722,14 @@ fn write_log(notice: &Notice) {
     log_notice(notice, &log_line(notice));
 }
 
-/// Log `text` about `notice`: under the notice's source, at the notice's level.
+/// Log `text` about `notice`: one event at the notice's level, with the notice's source as its `source` field and `text`
+/// (the notice's stored form, or that form with what the caller adds) as its `notice` field.
 fn log_notice(notice: &Notice, text: &str) {
-    let target = notice.source().key();
+    let source = notice.source().key();
     match notice.level() {
-        Level::Info => pg_log::info(target, text),
-        Level::Warning => pg_log::warn(target, text),
-        Level::Error => pg_log::error(target, text),
+        Level::Info => tracing::info!(source, notice = text, "inbox notice"),
+        Level::Warning => tracing::warn!(source, notice = text, "inbox notice"),
+        Level::Error => tracing::error!(source, notice = text, "inbox notice"),
     }
 }
 
@@ -973,14 +972,14 @@ impl Writer {
         let catalog = match Catalog::open(catalog_path, pg_platform::native::PATH_RULES) {
             Ok(catalog) => catalog,
             Err(e) => {
-                pg_log::error("inbox", &format!("the inbox can't open the catalog, so nothing is kept: {e:#}"));
+                tracing::error!("the inbox can't open the catalog, so nothing is kept: {e:#}");
                 // Nothing will take the work: later posts are only logged.
                 self.shared.work().stop = true;
                 return;
             }
         };
         if let Err(e) = catalog.set_busy_timeout(BUSY_TIMEOUT) {
-            pg_log::warn("inbox", &format!("the inbox's busy timeout couldn't be set: {e:#}"));
+            tracing::warn!("the inbox's busy timeout couldn't be set: {e:#}");
         }
         self.serve(&catalog);
     }
@@ -989,7 +988,7 @@ impl Writer {
     /// until the inbox closes.
     fn serve(&mut self, store: &impl Store) {
         if let Err(e) = store.prune(unix_now()) {
-            pg_log::warn("inbox", &format!("the inbox couldn't be pruned: {e:#}"));
+            tracing::warn!("the inbox couldn't be pruned: {e:#}");
         }
         // Before the first read: the listing shows what the last run's queued writes leave.
         self.replay(store);
@@ -1012,6 +1011,8 @@ impl Writer {
             if left.is_zero() {
                 break;
             }
+            // The writer waits for its next batch: idle, not stalled, until the work comes.
+            let _idle = pg_span::idle();
             work = self.shared.wake.wait_timeout(work, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         work.take()
@@ -1061,9 +1062,9 @@ impl Writer {
                     let notices = step.notices();
                     if notices > 0 {
                         self.lost = self.lost.saturating_add(notices);
-                        pg_log::warn("inbox", &format!("the inbox couldn't keep {notices} notices: {e:#}"));
+                        tracing::warn!("the inbox couldn't keep {notices} notices: {e:#}");
                     } else {
-                        pg_log::warn("inbox", &format!("the inbox couldn't be changed: {e:#}"));
+                        tracing::warn!("the inbox couldn't be changed: {e:#}");
                     }
                     // The user is told what didn't save: the entry is still there.
                     if let Some(action) = action {
@@ -1074,12 +1075,9 @@ impl Writer {
                     let rest: Vec<Step> = std::iter::once(step).chain(steps.by_ref()).collect();
                     let notices: u64 = rest.iter().map(Step::notices).sum();
                     let changes = rest.iter().filter(|s| matches!(s, Step::Mutation(..))).count();
-                    pg_log::warn(
-                        "inbox",
-                        &format!(
-                            "the inbox closed with the catalog still busy: {notices} notices and {changes} of the \
-                             user's changes weren't written (a change already journaled is written at the next start)"
-                        ),
+                    tracing::warn!(
+                        "the inbox closed with the catalog still busy: {notices} notices and {changes} of the \
+                         user's changes weren't written (a change already journaled is written at the next start)"
                     );
                     break;
                 }
@@ -1128,7 +1126,7 @@ impl Writer {
     fn journal_applied(&self, id: u64) {
         let result = self.journal.lock().unwrap_or_else(PoisonError::into_inner).applied(id);
         if let Err(e) = result {
-            pg_log::warn("inbox", &format!("a journaled inbox change couldn't leave the journal: {e}"));
+            tracing::warn!("a journaled inbox change couldn't leave the journal: {e}");
         }
     }
 
@@ -1146,7 +1144,7 @@ impl Writer {
                 Err(e) if store.is_busy(&e) => {
                     tries = tries.saturating_add(1);
                     if tries == BUSY_WARN {
-                        pg_log::warn("inbox", &format!("the catalog stays busy: the inbox waits for it ({e:#})"));
+                        tracing::warn!("the catalog stays busy: the inbox waits for it ({e:#})");
                     }
                     if !self.pause(deadline) {
                         return Err(Unwritten::Abandoned);
@@ -1171,7 +1169,7 @@ impl Writer {
                     }
                 }
                 Err(Unwritten::Failed(e)) => {
-                    pg_log::warn("inbox", &format!("a journaled inbox change couldn't be written: {e:#}"));
+                    tracing::warn!("a journaled inbox change couldn't be written: {e:#}");
                 }
                 Err(Unwritten::Abandoned) => return,
             }
@@ -1192,6 +1190,7 @@ impl Writer {
             },
             None => RETRY_PAUSE,
         };
+        let _idle = pg_span::idle();
         drop(self.shared.wake.wait_timeout(work, wait).unwrap_or_else(PoisonError::into_inner));
         true
     }
@@ -1209,7 +1208,7 @@ impl Writer {
                 true
             }
             Err(e) => {
-                pg_log::warn("inbox", &format!("the inbox couldn't say what it lost: {e:#}"));
+                tracing::warn!("the inbox couldn't say what it lost: {e:#}");
                 false
             }
         }
@@ -1228,7 +1227,7 @@ impl Writer {
         let (marks, entries) = match read {
             Ok(read) => read,
             Err(e) => {
-                pg_log::warn("inbox", &format!("the inbox couldn't be read: {e:#}"));
+                tracing::warn!("the inbox couldn't be read: {e:#}");
                 return false;
             }
         };
@@ -1236,7 +1235,7 @@ impl Writer {
             if let (Some(error), Notice::Unknown { code }) = (&entry.decode_error, &entry.notice)
                 && self.undecodable.insert(code.clone())
             {
-                pg_log::warn("inbox", &format!("a stored {code} notice couldn't be read: {error}"));
+                tracing::warn!("a stored {code} notice couldn't be read: {error}");
             }
         }
         let now = Instant::now();
@@ -1260,7 +1259,7 @@ impl Writer {
         self.seen = marks.into_iter().map(|m| (m.id.entry(), m)).collect();
         match store.thumb_failures() {
             Ok(any) => self.thumb_failures.store(any, Ordering::Relaxed),
-            Err(e) => pg_log::warn("inbox", &format!("the thumbnails' ledger couldn't be read: {e:#}")),
+            Err(e) => tracing::warn!("the thumbnails' ledger couldn't be read: {e:#}"),
         }
         let listing = Arc::new(InboxListing { entries, unread, through });
         *self.listing.lock().unwrap_or_else(PoisonError::into_inner) = listing.clone();
@@ -1968,13 +1967,14 @@ mod tests {
     fn a_notice_is_logged_before_it_is_written_and_throttled() {
         let (inbox, path, dir) = inbox("inbox-log");
         assert!(inbox.settle());
-        let feed = pg_log::subscribe();
         let mut other = open(&path);
         let held = other.tx().unwrap();
         let unique = format!("logged once {}", std::process::id());
-        inbox.post(failed(&unique));
-        inbox.post(failed(&unique));
-        let logged = feed.new.try_iter().filter(|r| r.message.contains(&unique)).count();
+        let ((), records) = pg_testkit::capture(|| {
+            inbox.post(failed(&unique));
+            inbox.post(failed(&unique));
+        });
+        let logged = records.iter().filter(|r| r.field("notice").is_some_and(|n| n.contains(&unique))).count();
         assert_eq!(logged, 1);
         assert!(inbox.listing().entries.is_empty());
         drop(held);

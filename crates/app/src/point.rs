@@ -74,6 +74,8 @@ impl Shared {
                     if let Some(job) = queue.jobs.pop_front() {
                         break job;
                     }
+                    // The lane waits for its next job: idle, not stalled.
+                    let _idle = pg_span::idle();
                     queue = self.wake.wait(queue).unwrap_or_else(PoisonError::into_inner);
                 }
             };
@@ -106,7 +108,7 @@ impl Point {
         let shared = Arc::new(Shared { queue: Mutex::default(), wake: Condvar::new(), catalog_path });
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
-            .name("point lane".into())
+            .name("point-lane".into())
             .spawn(move || worker.run())
             .map_err(|e| Error::Failed(format!("can't start the point lane: {e}")))?;
         Ok(Point { shared, thread: Mutex::new(Some(thread)) })
@@ -129,7 +131,7 @@ impl Point {
                 Given::Stopped => Err(Error::Failed(STOPPED.to_string())),
             };
             if pg_jobs::panics::catch(AssertUnwindSafe(|| reply(result))).is_err() {
-                pg_log::error("point", "a reply panicked; the lane goes on");
+                tracing::error!("a reply panicked; the lane goes on");
             }
         });
         let mut queue = self.shared.lock();
@@ -153,6 +155,7 @@ impl Point {
         self.query(read, move |result| {
             let _ = answer.send(result);
         });
+        let _idle = pg_span::idle();
         received.recv().unwrap_or_else(|_| Err(Error::Failed(STOPPED.to_string())))
     }
 

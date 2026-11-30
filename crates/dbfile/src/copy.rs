@@ -5,10 +5,13 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use crate::install_progress;
+
 /// Opens `path`, a copy of a database file (never a live one), and sets it to WAL mode. Named for the copy it is for:
 /// the catalog and the thumbnail cache open their own files with their own settings.
 pub fn open_copy_wal(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
+    install_progress(&mut conn, None)?;
     conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
     Ok(conn)
 }

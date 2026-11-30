@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
 pub mod analyze;
 pub mod borders;
 pub mod pdq;
@@ -55,4 +58,37 @@ impl Error {
 /// Converts a side of a picture, as `what` names it, into the 4 bytes the hash and the detection take.
 pub(crate) fn side(n: usize, what: &'static str) -> Result<u32> {
     u32::try_from(n).map_err(|source| Error::Size { what, source })
+}
+
+impl Error {
+    /// The class this failure is counted under in the log: the step that refused the file.
+    pub(crate) fn class(&self) -> &'static str {
+        match self {
+            Error::Codec(_) => "codec",
+            Error::Video(_) if self.is_unreadable() => "read",
+            Error::Video(_) => "video",
+            Error::Invalid(_) => "invalid",
+            Error::Read { .. } => "read",
+            Error::Size { .. } => "size",
+        }
+    }
+}
+
+/// The failures counted for the process, by class. A leaf has no pass to count in, so the count is the process's: the
+/// warn is at the 1st, 10th, 100th... of each class, and the pass that calls the analysis counts its own.
+static FAILURES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// Counts one failure of `class` and logs it: a trace, or a warn at the class's 1st, 10th, 100th... (`error`: its text).
+pub(crate) fn count_failure(class: &'static str, error: &dyn std::fmt::Display) {
+    let count = {
+        let mut counts = FAILURES.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(class).or_default();
+        *count = count.saturating_add(1);
+        *count
+    };
+    if count.checked_ilog10().is_some_and(|exp| 10u64.pow(exp) == count) {
+        tracing::warn!(class, count, error = %error, "analysis.failed");
+    } else {
+        tracing::trace!(class, count, error = %error, "analysis.failed");
+    }
 }

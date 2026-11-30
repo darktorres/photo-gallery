@@ -22,6 +22,15 @@ use pg_jobs::pipeline::Options;
 use pg_model::num::{count_u64, index};
 use pg_model::progress::PassPhase;
 use pg_platform::priority;
+use pg_span::Counts as _;
+
+/// The pairing's stage times, one occurrence each per pass, always timed: recorded from `PairStats::timings` at the end,
+/// as tallies of the pass's span.
+const LOAD: pg_span::Class = pg_span::Class { name: "pairing.load", timed: true, rollup: false };
+const STORE: pg_span::Class = pg_span::Class { name: "pairing.store", timed: true, rollup: false };
+const JOIN: pg_span::Class = pg_span::Class { name: "pairing.join", timed: true, rollup: false };
+const CLASS_WRITE: pg_span::Class = pg_span::Class { name: "pairing.write", timed: true, rollup: false };
+const COMMIT: pg_span::Class = pg_span::Class { name: "pairing.commit", timed: true, rollup: false };
 
 /// The owed pictures per slice of the join: bounds a slice's query side and pairs in memory, and makes the writes
 /// incremental. Every slice sorts the whole stored side again and sets up every probe again, so fewer, larger slices
@@ -137,12 +146,19 @@ impl Drop for AbortOnDrop<'_> {
 
 /// [`pair`] with `settings`.
 pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl: &Control) -> Result<PairStats> {
-    // The pass's span in the perf log. Its stages are timed already (`PairStats::timings`), and are recorded from those
-    // at the end, as its children.
-    let mut pass = pg_perf::span("pass.pairing");
-    let tx_at = pg_catalog::tx_mark();
+    // The pass's span. Its stages are timed already (`PairStats::timings`), and are added from those at the end, as its
+    // tallies; its transactions' time is rolled up into it at each child's close.
+    let pass = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "pass.pairing",
+        pass = "pairing",
+        tally_scope = true,
+        malformed = tracing::field::Empty,
+        pairs = tracing::field::Empty
+    );
+    let _pass = pass.enter();
     let paused_before = ctl.paused_total();
-    let probe = pg_perf::span("pairing.probe");
+    let probe = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.probe").entered();
     let owed = catalog.has_owed_pairs()?;
     drop(probe);
     if !owed {
@@ -156,7 +172,10 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     // freed) as soon as the pictures are read.
     let workers = opts.workers.get();
     let parts = settings.load_parts.unwrap_or(workers);
-    let mut work = catalog.reader(settings.cache_kib)?.pairing_work_split(parts, &start)?;
+    let mut work = {
+        let _load = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.load").entered();
+        catalog.reader(settings.cache_kib)?.pairing_work_split(parts, &start)?
+    };
     if settings.guard {
         // An epoch no catalog has: every write finds another.
         work.marks.epoch = -1;
@@ -172,12 +191,20 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     // span), and analysed again: their owed rows go and their files are pending, so no pass loads them again as they are.
     stats.malformed = work.malformed.len();
     if !work.malformed.is_empty() {
-        pass.field("malformed", count_u64(stats.malformed));
+        pass.record("malformed", count_u64(stats.malformed));
         let tx = catalog.tx()?;
         stats.repended = tx.pairs_writer()?.repend_malformed(&work)?;
         tx.commit()?;
     }
     let owed: Vec<usize> = work.owed.iter().enumerate().filter(|&(_, &o)| o).map(|(i, _)| i).collect();
+    // The owed pictures are the pass's total, and its `pending` record.
+    pass.total(count_u64(owed.len()));
+    let pending = count_u64(owed.len());
+    if pending > 0 {
+        tracing::info!(count = pending, "pending.pairing");
+    } else {
+        tracing::debug!(count = pending, "pending.pairing");
+    }
     if owed.is_empty() {
         return Ok(stats);
     }
@@ -186,14 +213,20 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     // as the store is made, freed on a thread of its own beside the first join (on the pass's thread it took 1.9 ms, a
     // proven 1% of a one-worker join for 300 owed), and the guard asks the join for a picture's (`Joiner::original`).
     let hashes = std::mem::take(&mut work.hashes);
-    let joiner = Joiner::new_on(&hashes, &work.owed, workers, &start)?.tuned(settings.join);
+    let joiner = {
+        let _store = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.store").entered();
+        Joiner::new_on(&hashes, &work.owed, workers, &start)?.tuned(settings.join)
+    };
     stats.timings.store = building.elapsed();
 
     // The phase ends when this is dropped, however the pass leaves. Its progress is the owed pictures paired so far.
     let _phase = ctl.begin(PassPhase::Pairing, count_u64(owed.len()));
     // The joins stop for the user's stop and pause, and for the pass's own stop (`AbortOnDrop`).
     let abort = AtomicBool::new(false);
-    let control = || ctl.checkpoint_until(&abort);
+    let control = || {
+        pg_span::tick();
+        ctl.checkpoint_until(&abort)
+    };
     // A join's thread panicked: the pass stops (the panic resumes on it), and a thread paused in `control` is woken to
     // see the stop.
     let stop = || {
@@ -203,6 +236,7 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     // On a thread of its own at the pass's priority: the join's preparation (the slice's owed pictures) runs there.
     let join = |slice: &[usize]| -> (Option<Joined>, Duration) {
         start();
+        let _join = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.join").entered();
         let joining = Instant::now();
         let joined = match (slice.first(), slice.last()) {
             (Some(&first), Some(&last)) => joiner.join(first..last + 1, workers, &start, &control, &stop),
@@ -214,12 +248,14 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     std::thread::scope(|scope| -> Result<()> {
         // Dropped when this closure returns, before the scope joins a join still running.
         let _abort = AbortOnDrop { abort: &abort, ctl };
-        scope.spawn(move || {
+        spawn_named(scope, "import-0-free".to_string(), pass.clone(), move || {
             start();
             drop(hashes);
         });
         let join = &join;
-        let mut next = slices.first().map(|&slice| scope.spawn(move || join(slice)));
+        let mut next = slices
+            .first()
+            .map(|&slice| spawn_named(scope, "import-0-join".to_string(), pass.clone(), move || join(slice)));
         for (k, &slice) in slices.iter().enumerate() {
             let Some(running) = next.take() else { break };
             let (joined, took) = running.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -231,7 +267,9 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
             stats.timings.joins += joined.times;
             // The next slice's join runs while this one's pairs are written (a pair can come from any chunk, so no
             // picture is done before its slice's join ends).
-            next = slices.get(k + 1).map(|&slice| scope.spawn(move || join(slice)));
+            next = slices
+                .get(k + 1)
+                .map(|&slice| spawn_named(scope, format!("import-{}-join", k + 1), pass.clone(), move || join(slice)));
             let batches = slice.chunks(settings.write.max(1));
             if !write_slice(&mut catalog, &work, &joiner, batches, joined.pairs, ctl, &mut stats)? {
                 stats.complete = false;
@@ -241,15 +279,13 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
         Ok(())
     })?;
     let t = &stats.timings;
-    pg_perf::record("pairing.load", t.load, &[]);
-    pg_perf::record("pairing.store", t.store, &[]);
-    pg_perf::record("pairing.join", t.join, &[]);
-    pg_perf::record("pairing.write", t.write, &[]);
-    pg_perf::record("pairing.commit", t.commit, &[]);
+    for (class, took) in [(LOAD, t.load), (STORE, t.store), (JOIN, t.join), (CLASS_WRITE, t.write), (COMMIT, t.commit)]
+    {
+        pg_span::tally_handle(&pass, class).add(Some(took), 0);
+    }
     pass.items(count_u64(stats.files));
-    pass.field("pairs", count_u64(stats.pairs));
+    pass.record("pairs", count_u64(stats.pairs));
     pass.paused(ctl.paused_total().saturating_sub(paused_before));
-    pg_catalog::attach_tx(&mut pass, tx_at);
     Ok(stats)
 }
 
@@ -271,6 +307,7 @@ fn write_slice(
     let mut at = 0;
     let mut owned: Vec<(usize, usize, u32)> = Vec::new();
     for owners in batches {
+        pg_span::tick();
         if !ctl.checkpoint() {
             return Ok(false);
         }
@@ -291,12 +328,34 @@ fn write_slice(
         tx.commit()?;
         stats.timings.commit += committing.elapsed();
         stats.timings.write += committing.duration_since(writing);
+        tracing::debug!(
+            pairs = count_u64(written.pairs),
+            files = count_u64(written.done),
+            guarded = written.guarded,
+            "pairing.batch"
+        );
         stats.pairs += written.pairs;
         stats.files += written.done;
         stats.guarded += usize::from(written.guarded);
         ctl.set_done(count_u64(stats.files));
     }
     Ok(true)
+}
+
+/// Spawns a scoped thread named `name` (a Linux thread name holds 15 bytes), which adopts `span` before its work: the
+/// thread's records and movement belong to the pass that spawned it. A thread the OS refuses to start is the same
+/// failure a `Scope::spawn` is, so it resumes the unwinding with the OS error.
+fn spawn_named<'scope, 'env, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    name: String,
+    span: tracing::Span,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    let spawned = std::thread::Builder::new().name(name).spawn_scoped(scope, move || {
+        pg_span::adopt(&span);
+        work()
+    });
+    spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
 }
 
 /// The picture that owns the pair (see the module doc).

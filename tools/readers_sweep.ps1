@@ -1,10 +1,12 @@
 # The reader sweep of 0268efdd:docs/plans/ADAPTIVE_READERS_PLAN.md (Verification, manual validation): the import pass of one block of
 # JPEGs, with the reads in flight pinned at each count (1, 2, 4, 8) and tuned (auto), warm or cold, in rotating order over
-# the rounds. The decision uses the perf fields, not the printed verdict.
+# the rounds. The decision uses the pipeline report's fields, not the printed verdict.
 #
 # Each run starts from a copy of one scanned template, so no run inherits another's catalog. A cold run purges the standby
 # list first (tools/purge.ps1, which needs an elevated shell) and re-lists the folders with a scan, as after a scan. The
-# import itself is timed from its perf record. Every run's perf log is kept; one CSV row per run is written to results.csv.
+# import itself is timed from its run file's `pass.import` end record, and its numbers are the `pipeline.report` event of
+# that run file (`pg-driver log summary` has the timings, not these fields). Every run's log file is kept under `logs`; one
+# CSV row per run is written to results.csv.
 #
 # The app must be closed (it runs on the live catalog). Run from PowerShell 7, for example:
 #   pwsh -NoProfile -File tools\readers_sweep.ps1 -Block E:\readers_bench\block -Work D:\PhotoGallery\scratch\adaptive_readers\exos -Driver target\release\pg-driver.exe -Cache warm
@@ -61,7 +63,7 @@ function Get-Field([object] $record, [string] $key) {
     return $prop.Value
 }
 
-function Read-PerfRecords([string] $path) {
+function Read-RunRecords([string] $path) {
     $records = @()
     foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -88,17 +90,22 @@ for ($round = 1; $round -le $Rounds; $round++) {
         & $Driver run --home $runHome --passes scans --timeout $TimeoutSeconds
         if ($LASTEXITCODE -ne 0) { throw "the re-list failed in ${name}: exit $LASTEXITCODE" }
 
-        $perf = Join-Path $logs "$name.perf.jsonl"
-        $runArgs = @('run', '--home', $runHome, '--passes', 'import', '--timeout', "$TimeoutSeconds", '--perf', $perf)
+        $runArgs = @('run', '--home', $runHome, '--passes', 'import', '--timeout', "$TimeoutSeconds")
         if ($config -ne 'auto') { $runArgs += @('--pin-readers', $config) }
         & $Driver @runArgs
         if ($LASTEXITCODE -ne 0) { throw "the import failed in ${name}: exit $LASTEXITCODE" }
 
-        $records = Read-PerfRecords $perf
+        # The driver writes its run file under the home's logs folder; this run's is the newest one there.
+        $runFile = Get-ChildItem -LiteralPath (Join-Path $runHome 'logs') -Filter '*.log' | Sort-Object LastWriteTime | Select-Object -Last 1
+        if ($null -eq $runFile) { throw "no run file under $runHome\logs for ${name}" }
+        $log = Join-Path $logs "$name.log"
+        Copy-Item -LiteralPath $runFile.FullName -Destination $log
+
+        $records = Read-RunRecords $log
         # The driver runs the pass in rounds until the library is quiet: the round that imported the items is the one kept.
-        $pass = $records | Where-Object { $_.name -eq 'pass.import' } | Sort-Object { [double]$_.items } | Select-Object -Last 1
-        $pipe = $records | Where-Object { $_.name -eq 'pipeline' } | Sort-Object { [double](Get-Field $_ 'items') } | Select-Object -Last 1
-        if ($null -eq $pass -or $null -eq $pipe) { throw "no import record in $perf" }
+        $pass = $records | Where-Object { $_.kind -eq 'end' -and $_.msg -eq 'pass.import' } | Sort-Object { [double]$_.items } | Select-Object -Last 1
+        $pipe = $records | Where-Object { $_.msg -eq 'pipeline.report' } | Sort-Object { [double](Get-Field $_ 'items') } | Select-Object -Last 1
+        if ($null -eq $pass -or $null -eq $pipe) { throw "no import record in $log" }
 
         $rows.Add([pscustomobject]@{
             cache = $Cache

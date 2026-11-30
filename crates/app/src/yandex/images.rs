@@ -485,7 +485,7 @@ impl Images {
         let images = Arc::downgrade(self);
         let kick = Arc::clone(&self.kick);
         let started =
-            (self.spawn)(ThreadKind::Scheduler, "yandex scheduler", Box::new(move || scheduler_loop(images, kick)));
+            (self.spawn)(ThreadKind::Scheduler, "yandex-sched", Box::new(move || scheduler_loop(images, kick)));
         if started.is_err() {
             lock(&self.table).scheduler = Scheduler::Failed;
             self.settled.notify_all();
@@ -579,7 +579,6 @@ impl Images {
     fn pump(self: &Arc<Self>, want: Option<u64>) -> Pumped {
         let mut pumped = Pumped { spawn_failed: false, want_job: None };
         while let Some(job) = self.next_queued() {
-            let id = job.id;
             let cell: Arc<Mutex<Option<Job>>> = Arc::new(Mutex::new(Some(job)));
             let mut unstarted = Unstarted { images: self, cell: Arc::clone(&cell), armed: true };
             let images = Arc::clone(self);
@@ -589,7 +588,7 @@ impl Images {
                     images.run(job);
                 }
             });
-            let started = (self.spawn)(ThreadKind::Fetch, &format!("yandex image {id}"), work);
+            let started = (self.spawn)(ThreadKind::Fetch, "yandex-fetch", work);
             unstarted.armed = false;
             if started.is_err() {
                 pumped.spawn_failed = true;

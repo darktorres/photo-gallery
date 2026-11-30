@@ -39,6 +39,7 @@ impl CpuGate {
         let ticket = st.next;
         st.next += 1;
         while st.serving != ticket || st.free == 0 {
+            let _idle = pg_span::idle();
             st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
         st.serving += 1;

@@ -37,9 +37,12 @@ pub(crate) fn work(cache: &ThumbCache, catalog: &Catalog, height: ThumbHeight, v
         .with_entries(height, |next| {
             let mut entry = pull(next, &mut entry_error);
             catalog.thumb_candidates(&volumes, since, &mut |candidate| {
+                // A pulse per candidate, and per cache entry the merge steps over: the query is one loop over both streams.
+                pg_span::tick();
                 while let Some(e) = entry
                     && e.file_id() < candidate.id
                 {
+                    pg_span::tick();
                     entry = pull(next, &mut entry_error);
                 }
                 if entry_error.is_some() {

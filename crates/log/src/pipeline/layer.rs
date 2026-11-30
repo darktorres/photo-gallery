@@ -1,0 +1,789 @@
+//! The file layer: the subscriber side of spans and events. It gives each enabled span a number, writes its `begin` and `end`
+//! records and its events, keeps the live-span table the watchdog reads, and credits each thread's movement to the spans
+//! the thread is inside.
+//!
+//! Movement lives on the threads (`pg_span`'s pulses): a loop bumps a counter and emits nothing. The layer reads the
+//! counters at its own points: at each watchdog tick ([`credit_all`]), on enter and exit, and when a thread ends (the
+//! exit hook). A counter that moved since the last reading credits `now` to the thread's innermost enabled span and to
+//! every ancestor through `parent_sid`, so a span whose children move is not stalled. The thread's frames (the spans it is
+//! inside, innermost last) are kept in its pulse, where the watchdog can read them too.
+//!
+//! Callbacks are panic-free and never emit a `tracing` event: a record is made here and handed to the install module,
+//! which writes it. One mutex (`TABLE`) holds the live-span table; a callback takes it briefly and never while it holds a
+//! span's extension lock or calls out. A debug assertion guards against a callback that re-enters another one.
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pg_span::Pulse;
+use pg_span::{Class, Scope, TallyData, Totals};
+use serde_json::{Map, Value, json};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record as SpanValues};
+use tracing::{Event, Subscriber};
+use tracing_log::NormalizeEvent;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::LookupSpan;
+
+use super::file::lock;
+use super::install::submit;
+use super::record::{End, Kind, Level, Record, num};
+
+/// The most frames a thread keeps, and the most steps a walk up the tree takes: a guard against a cycle or a runaway
+/// depth. A span entered past the cap is still counted in the live table; only its frame is not kept.
+const MAX_DEPTH: usize = 256;
+
+/// An entered frame older than this is reported (once) by the watchdog: a span entered and never left.
+const STALE_FRAME: Duration = Duration::from_secs(3600);
+
+/// The next span number. Monotonic for the process; registry ids are recycled, so they are never used as a number.
+static NEXT_SID: AtomicU64 = AtomicU64::new(1);
+
+/// One enabled span's live state. Created at `on_new_span`, removed at `on_close`.
+struct Live {
+    /// The nearest enabled ancestor's number (a disabled span is skipped, so a child still reaches its enabled ancestors).
+    parent: Option<u64>,
+    /// The span's name.
+    name: &'static str,
+    /// The span's target.
+    target: &'static str,
+    /// The span's level.
+    level: Level,
+    /// The lane: the span's own, or the nearest ancestor's.
+    lane: Option<String>,
+    /// The pass the span belongs to, if it declares one.
+    pass: Option<String>,
+    /// When the span was created (ms, monotonic).
+    created_ms: u64,
+    /// When the span was first entered (ms, monotonic), if it has been.
+    first_entered_ms: Option<u64>,
+    /// The last movement credited to the span or a descendant (ms, monotonic), propagated up the tree.
+    last_moved_ms: u64,
+    /// When the span was last left by its last thread (ms, monotonic): the creation time until it is first entered.
+    idle_since_ms: u64,
+    /// One entry per thread currently inside the span: the thread's pulse serial and when it entered.
+    enters: Vec<(u64, Instant)>,
+    /// Milliseconds the span was entered, summed over its entries (the thread time).
+    busy_ms: f64,
+    /// Milliseconds of children entered on the same thread, nested inside this span (not charged to its self time).
+    child_same_ms: f64,
+    /// Items the span has processed (its own counter, as last recorded).
+    items: u64,
+    /// Bytes the span has processed.
+    bytes: u64,
+    /// Items the span counted as failed.
+    failed: u64,
+    /// Milliseconds the span was paused by the user.
+    paused_ms: f64,
+    /// The total the span will process, where it has been declared.
+    total: Option<u64>,
+    /// The span's own tallies, when it declares `tally_scope` (shared with the span's extension).
+    scope: Option<Arc<Scope>>,
+    /// The rolled-up totals of the span's children (their rollup-flagged tallies, added at each child's close).
+    rolled: BTreeMap<&'static str, Arc<TallyData>>,
+    /// The span was exited on a thread that had not entered it (an entered context that moved between threads).
+    unattributed: bool,
+}
+
+impl Live {
+    /// Whether some thread is inside the span now.
+    fn entered(&self) -> bool {
+        !self.enters.is_empty()
+    }
+}
+
+/// The live-span table: every enabled span that is alive, by number.
+struct Table {
+    /// The live spans.
+    spans: BTreeMap<u64, Live>,
+}
+
+/// The table. Its lock is held only for the bookkeeping of one callback, never for a write or a call out.
+static TABLE: Mutex<Table> = Mutex::new(Table { spans: BTreeMap::new() });
+
+/// The table's view of a live span, for the watchdog (its own copy, taken under the lock).
+pub(crate) struct Row {
+    /// The span's number.
+    pub(crate) sid: u64,
+    /// The parent's number (the nearest enabled ancestor).
+    pub(crate) parent: Option<u64>,
+    /// The span's name.
+    pub(crate) name: String,
+    /// The lane, if any.
+    pub(crate) lane: Option<String>,
+    /// The pass, if any.
+    pub(crate) pass: Option<String>,
+    /// When the span was first entered (ms, monotonic), or its creation.
+    pub(crate) first_entered_ms: u64,
+    /// The last movement in the subtree (ms, monotonic).
+    pub(crate) last_moved_ms: u64,
+    /// Some thread is inside the span now.
+    pub(crate) entered: bool,
+    /// The declared total, if any.
+    pub(crate) total: Option<u64>,
+    /// Items processed so far.
+    pub(crate) items: u64,
+    /// The tallies (own and rolled up), by name.
+    pub(crate) tallies: Vec<(String, Totals)>,
+    /// Exited on a thread that had not entered it.
+    pub(crate) unattributed: bool,
+    /// Alive, not entered for the lingering threshold.
+    pub(crate) lingering: bool,
+}
+
+thread_local! {
+    /// Set while a layer callback runs on this thread; a callback that finds it set is a re-entry.
+    static IN_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The guard of one callback: marks the thread for the callback's length, and asserts that no other callback is running
+/// on it. Dropping it clears the mark (also when the callback returns early).
+struct Reentry;
+
+impl Reentry {
+    /// Marks the start of a callback.
+    fn enter() -> Reentry {
+        let _ = IN_CALLBACK.try_with(|flag| {
+            debug_assert!(!flag.get(), "a layer callback re-entered another one");
+            flag.set(true);
+        });
+        Reentry
+    }
+}
+
+impl Drop for Reentry {
+    fn drop(&mut self) {
+        let _ = IN_CALLBACK.try_with(|flag| flag.set(false));
+    }
+}
+
+/// The marker a span's extension holds: its number, so a callback can find it from its id.
+#[derive(Debug, Clone, Copy)]
+struct SpanTag {
+    /// The span's number.
+    sid: u64,
+}
+
+/// A span's or an event's fields as JSON values, with the message taken apart.
+#[derive(Default)]
+struct Fields {
+    /// The fields, by name.
+    map: Map<String, Value>,
+    /// The message (the `message` field), if there is one.
+    message: Option<String>,
+}
+
+impl Fields {
+    /// Stores a text field, or the message.
+    fn text(&mut self, field: &Field, text: String) {
+        if field.name() == "message" {
+            self.message = Some(text);
+        } else {
+            let _ = self.map.insert(field.name().to_string(), Value::String(text));
+        }
+    }
+
+    /// Stores a typed field.
+    fn typed(&mut self, field: &Field, value: Value) {
+        let _ = self.map.insert(field.name().to_string(), value);
+    }
+}
+
+impl Visit for Fields {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.text(field, format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.text(field, value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.typed(field, json!(value));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.typed(field, json!(value));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.typed(field, Value::Bool(value));
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.typed(field, num(value));
+    }
+}
+
+/// The counters and markers a span carries, read from its creation attributes or a later record.
+#[derive(Default)]
+struct Counters {
+    /// `items`.
+    items: Option<u64>,
+    /// `bytes`.
+    bytes: Option<u64>,
+    /// `failed`.
+    failed: Option<u64>,
+    /// `paused_ms`.
+    paused_ms: Option<f64>,
+    /// `total`.
+    total: Option<u64>,
+    /// `lane`, as `lane-N` (an integer) or the text given.
+    lane: Option<String>,
+    /// `pass`.
+    pass: Option<String>,
+    /// `tally_scope`: the span owns tallies.
+    tally_scope: bool,
+}
+
+impl Visit for Counters {
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "lane" => self.lane = Some(value.to_string()),
+            "pass" => self.pass = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == "lane" {
+            self.lane = Some(format!("lane-{value}"));
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "items" => self.items = Some(value),
+            "bytes" => self.bytes = Some(value),
+            "failed" => self.failed = Some(value),
+            "total" => self.total = Some(value),
+            "lane" => self.lane = Some(format!("lane-{value}")),
+            _ => {}
+        }
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "tally_scope" {
+            self.tally_scope = value;
+        }
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        if field.name() == "paused_ms" {
+            self.paused_ms = Some(value);
+        }
+    }
+}
+
+/// Nothing added yet: the start of a merge.
+fn zero() -> Totals {
+    Totals { count: 0, total_ms: 0.0, max_ms: 0.0, items: 0 }
+}
+
+/// Adds `other` into `into`: counts and items sum, the times sum, the maximum is the larger.
+fn merge(into: &mut Totals, other: Totals) {
+    into.count = into.count.saturating_add(other.count);
+    into.items = into.items.saturating_add(other.items);
+    into.total_ms += other.total_ms;
+    into.max_ms = into.max_ms.max(other.max_ms);
+}
+
+/// Merges `totals` into the tally `name` of `merged`, starting it from nothing when it is new.
+fn add_to(merged: &mut BTreeMap<String, Totals>, name: &str, totals: Totals) {
+    merge(merged.entry(name.to_string()).or_insert_with(zero), totals);
+}
+
+/// A span's tallies, own and rolled up, by name.
+fn tallies_of(live: &Live) -> Vec<(String, Totals)> {
+    let mut merged: BTreeMap<String, Totals> = BTreeMap::new();
+    if let Some(scope) = &live.scope {
+        for data in scope.all() {
+            add_to(&mut merged, data.class().name, data.snapshot());
+        }
+    }
+    for (name, data) in &live.rolled {
+        add_to(&mut merged, name, data.snapshot());
+    }
+    merged.into_iter().collect()
+}
+
+/// The table's rows for the watchdog: every live span, with its tallies, read under the table's lock.
+pub(crate) fn view(now: u64, lingering_ms: u64) -> Vec<Row> {
+    let table = lock(&TABLE);
+    table
+        .spans
+        .iter()
+        .map(|(sid, live)| Row {
+            sid: *sid,
+            parent: live.parent,
+            name: live.name.to_string(),
+            lane: live.lane.clone(),
+            pass: live.pass.clone(),
+            first_entered_ms: live.first_entered_ms.unwrap_or(live.created_ms),
+            last_moved_ms: live.last_moved_ms,
+            entered: live.entered(),
+            total: live.total,
+            items: live.items,
+            tallies: tallies_of(live),
+            unattributed: live.unattributed,
+            lingering: !live.entered() && now.saturating_sub(live.idle_since_ms) >= lingering_ms,
+        })
+        .collect()
+}
+
+/// The entered spans whose frame is older than an hour: `(number, name)`. The watchdog reports each once.
+pub(crate) fn stale_frames() -> Vec<(u64, &'static str)> {
+    let table = lock(&TABLE);
+    table
+        .spans
+        .iter()
+        .filter(|(_, live)| live.enters.iter().any(|(_, at)| at.elapsed() >= STALE_FRAME))
+        .map(|(sid, live)| (*sid, live.name))
+        .collect()
+}
+
+/// Credits the movement of every thread at `now`. The watchdog calls it at each tick, so a span whose threads are moving
+/// is not judged stalled between two of the layer's own readings.
+pub(crate) fn credit_all(now: u64) {
+    let pulses = pg_span::snapshot();
+    {
+        let mut table = lock(&TABLE);
+        for pulse in &pulses {
+            credit_pulse(&mut table.spans, pulse, now);
+        }
+    }
+    // The clones go after the table's lock is released: if one is the last reference, the pulse's exit hook takes the lock.
+    drop(pulses);
+}
+
+/// Called when a thread's pulse ends: credits the movement it made since its last reading, so a worker that exits between
+/// two ticks still counts for its spans, and drops its entries (its spans can't be left by it any more).
+pub(crate) fn exit_hook(pulse: &Pulse) {
+    let now = pg_span::mono_ms();
+    let serial = pulse.serial();
+    let mut table = lock(&TABLE);
+    credit_pulse(&mut table.spans, pulse, now);
+    for live in table.spans.values_mut() {
+        let before = live.enters.len();
+        live.enters.retain(|(thread, _)| *thread != serial);
+        if before != 0 && live.enters.is_empty() {
+            live.idle_since_ms = now;
+        }
+    }
+}
+
+/// Credits a thread's movement since its last reading to its innermost span and the ancestors. Records the reading
+/// either way, so a movement is credited once.
+fn credit_pulse(spans: &mut BTreeMap<u64, Live>, pulse: &Pulse, now: u64) {
+    let progress = pulse.loop_progress();
+    let sql = pulse.sql_ticks();
+    let moved = progress != pulse.seen_progress() || sql != pulse.seen_sql();
+    pulse.set_seen_progress(progress);
+    pulse.set_seen_sql(sql);
+    if moved && let Some(top) = pulse.with_frames(|frames| frames.last().copied()) {
+        credit_chain(spans, top, now);
+    }
+}
+
+/// Sets `now` as the last movement of the span `sid` and of each ancestor through `parent`.
+fn credit_chain(spans: &mut BTreeMap<u64, Live>, sid: u64, now: u64) {
+    let mut cursor = Some(sid);
+    let mut steps = 0usize;
+    while let Some(id) = cursor {
+        if steps >= MAX_DEPTH {
+            break;
+        }
+        steps += 1;
+        let Some(live) = spans.get_mut(&id) else { break };
+        live.last_moved_ms = live.last_moved_ms.max(now);
+        cursor = live.parent;
+    }
+}
+
+/// The number of the span `id`, if it is an enabled span of this layer. A disabled span has no number and no extension.
+fn sid_of<S>(ctx: &Context<'_, S>, id: &Id) -> Option<u64>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let span = ctx.span(id)?;
+    let ext = span.extensions();
+    ext.get::<SpanTag>().map(|tag| tag.sid)
+}
+
+/// The number of the nearest enabled span at or above `id` (its `parent_sid` for a child created under it).
+fn enabled_sid<S>(ctx: &Context<'_, S>, id: &Id) -> Option<u64>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let mut scope = ctx.span_scope(id)?;
+    scope.find_map(|span| {
+        let ext = span.extensions();
+        ext.get::<SpanTag>().map(|tag| tag.sid)
+    })
+}
+
+/// The names of the enabled spans at or above `id`, outermost first.
+fn span_path<S>(ctx: &Context<'_, S>, id: &Id) -> Vec<String>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let Some(scope) = ctx.span_scope(id) else { return Vec::new() };
+    scope.from_root().map(|span| span.metadata().name().to_string()).collect()
+}
+
+/// The file layer. It holds no state of its own: the table and the counters are process-wide, and the pulses are the
+/// threads'. Its records go through the install module's router.
+pub(crate) struct FileLayer;
+
+impl<S> Layer<S> for FileLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let _guard = Reentry::enter();
+        let sid = NEXT_SID.fetch_add(1, Ordering::Relaxed);
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        let mut markers = Counters::default();
+        attrs.record(&mut markers);
+        let parent_id = attrs
+            .parent()
+            .cloned()
+            .or_else(|| if attrs.is_contextual() { ctx.current_span().id().cloned() } else { None });
+        let parent = parent_id.as_ref().and_then(|pid| enabled_sid(&ctx, pid));
+        let meta = attrs.metadata();
+        let scope = markers.tally_scope.then(|| Arc::new(Scope::default()));
+        if let Some(span) = ctx.span(id) {
+            let mut ext = span.extensions_mut();
+            ext.insert(SpanTag { sid });
+            if let Some(scope) = &scope {
+                ext.insert(Arc::clone(scope));
+            }
+        }
+        let now = pg_span::mono_ms();
+        let level = Level::from_tracing(meta.level());
+        let lane = {
+            let mut table = lock(&TABLE);
+            let inherited = parent.and_then(|p| table.spans.get(&p)).and_then(|p| p.lane.clone());
+            let lane = markers.lane.clone().or(inherited);
+            let live = Live {
+                parent,
+                name: meta.name(),
+                target: meta.target(),
+                level,
+                lane: lane.clone(),
+                pass: markers.pass.clone(),
+                created_ms: now,
+                first_entered_ms: None,
+                last_moved_ms: now,
+                idle_since_ms: now,
+                enters: Vec::new(),
+                busy_ms: 0.0,
+                child_same_ms: 0.0,
+                items: 0,
+                bytes: 0,
+                failed: 0,
+                paused_ms: 0.0,
+                total: None,
+                scope,
+                rolled: BTreeMap::new(),
+                unattributed: false,
+            };
+            table.spans.insert(sid, live);
+            lane
+        };
+        let mut record = Record::new(Kind::Begin, level, meta.target(), meta.name());
+        record.sid = Some(sid);
+        record.parent_sid = parent;
+        record.lane = lane;
+        record.span = span_path(&ctx, id);
+        record.fields = fields.map;
+        submit(record);
+    }
+
+    fn on_record(&self, id: &Id, values: &SpanValues<'_>, ctx: Context<'_, S>) {
+        let _guard = Reentry::enter();
+        let Some(sid) = sid_of(&ctx, id) else { return };
+        let mut counters = Counters::default();
+        values.record(&mut counters);
+        let mut table = lock(&TABLE);
+        if let Some(live) = table.spans.get_mut(&sid) {
+            if let Some(items) = counters.items {
+                live.items = items;
+            }
+            if let Some(bytes) = counters.bytes {
+                live.bytes = bytes;
+            }
+            if let Some(failed) = counters.failed {
+                live.failed = failed;
+            }
+            if let Some(paused) = counters.paused_ms {
+                live.paused_ms = paused;
+            }
+            if let Some(total) = counters.total {
+                live.total = Some(total);
+            }
+            if let Some(lane) = counters.lane {
+                live.lane = Some(lane);
+            }
+            if let Some(pass) = counters.pass {
+                live.pass = Some(pass);
+            }
+        }
+    }
+
+    fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+        let _guard = Reentry::enter();
+        let Some(sid) = sid_of(&ctx, id) else { return };
+        let Some(current) = pg_span::current() else { return };
+        let now = pg_span::mono_ms();
+        let at = Instant::now();
+        let mut table = lock(&TABLE);
+        // The movement before this enter belongs to the frame that was innermost before it.
+        credit_pulse(&mut table.spans, &current, now);
+        current.with_frames(|frames| {
+            if frames.len() < MAX_DEPTH {
+                frames.push(sid);
+            }
+        });
+        if let Some(live) = table.spans.get_mut(&sid) {
+            live.enters.push((current.serial(), at));
+            if live.first_entered_ms.is_none() {
+                live.first_entered_ms = Some(now);
+            }
+        }
+        credit_chain(&mut table.spans, sid, now);
+    }
+
+    fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+        let _guard = Reentry::enter();
+        let Some(sid) = sid_of(&ctx, id) else { return };
+        let Some(current) = pg_span::current() else { return };
+        let now = pg_span::mono_ms();
+        let mut table = lock(&TABLE);
+        // The movement inside this frame is credited while it is still the innermost one.
+        credit_pulse(&mut table.spans, &current, now);
+        let serial = current.serial();
+        let top_after = current.with_frames(|frames| {
+            if let Some(pos) = frames.iter().rposition(|frame| *frame == sid) {
+                frames.remove(pos);
+            }
+            frames.last().copied()
+        });
+        let mut charged = None;
+        if let Some(live) = table.spans.get_mut(&sid) {
+            match live.enters.iter().rposition(|(thread, _)| *thread == serial) {
+                Some(pos) => {
+                    let (_, at) = live.enters.remove(pos);
+                    let dur = at.elapsed().as_secs_f64() * 1000.0;
+                    live.busy_ms += dur;
+                    charged = Some(dur);
+                }
+                None => live.unattributed = true,
+            }
+            if live.enters.is_empty() {
+                live.idle_since_ms = now;
+            }
+        }
+        // A child entered on this thread is nested in the frame below it: its time is not this frame's self time.
+        if let (Some(dur), Some(below)) = (charged, top_after)
+            && let Some(parent) = table.spans.get_mut(&below)
+        {
+            parent.child_same_ms += dur;
+        }
+        credit_chain(&mut table.spans, sid, now);
+    }
+
+    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        let _guard = Reentry::enter();
+        let Some(sid) = sid_of(&ctx, &id) else { return };
+        let now = pg_span::mono_ms();
+        let removed = lock(&TABLE).spans.remove(&sid);
+        let Some(live) = removed else { return };
+        // The own tallies are read outside the table's lock (the scope has its own lock).
+        let own: Vec<(Class, Totals)> = live
+            .scope
+            .as_ref()
+            .map(|scope| scope.all())
+            .unwrap_or_default()
+            .iter()
+            .map(|data| (data.class(), data.snapshot()))
+            .collect();
+        let mut merged: BTreeMap<String, Totals> = BTreeMap::new();
+        for (class, totals) in &own {
+            add_to(&mut merged, class.name, *totals);
+        }
+        for (name, data) in &live.rolled {
+            add_to(&mut merged, name, data.snapshot());
+        }
+        // Each child's rollup-flagged totals go to every ancestor once: the child's own tallies only, since its rolled-in
+        // totals already reached its ancestors from the grandchildren.
+        let rolls: Vec<(Class, Totals)> = own.iter().filter(|(class, _)| class.rollup).copied().collect();
+        if !rolls.is_empty() {
+            let mut table = lock(&TABLE);
+            let mut cursor = live.parent;
+            let mut steps = 0usize;
+            while let Some(pid) = cursor {
+                if steps >= MAX_DEPTH {
+                    break;
+                }
+                steps += 1;
+                let Some(ancestor) = table.spans.get_mut(&pid) else { break };
+                for (class, totals) in &rolls {
+                    ancestor
+                        .rolled
+                        .entry(class.name)
+                        .or_insert_with(|| Arc::new(TallyData::new(*class)))
+                        .absorb(*totals);
+                }
+                cursor = ancestor.parent;
+            }
+        }
+        let tallies: Map<String, Value> = merged
+            .iter()
+            .map(|(name, t)| {
+                (
+                    name.clone(),
+                    json!({ "count": t.count, "total_ms": num(t.total_ms), "max_ms": num(t.max_ms), "items": t.items }),
+                )
+            })
+            .collect();
+        let busy = live.busy_ms;
+        let mut record = Record::new(Kind::End, live.level, live.target, live.name);
+        record.sid = Some(sid);
+        record.parent_sid = live.parent;
+        record.lane = live.lane.clone();
+        record.span = span_path(&ctx, &id);
+        record.end = Some(End {
+            dur_ms: pg_model::num::size(now.saturating_sub(live.created_ms)),
+            self_ms: (busy - live.child_same_ms).max(0.0),
+            thread_ms: busy,
+            items: live.items,
+            bytes: live.bytes,
+            failed: live.failed,
+            paused_ms: live.paused_ms,
+            tallies,
+        });
+        if live.unattributed {
+            let _ = record.fields.insert("unattributed".to_string(), Value::Bool(true));
+        }
+        submit(record);
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let _guard = Reentry::enter();
+        // A bridged `log` record is written under its own target and level, not the bridge's.
+        let (target, level): (String, Level) = match event.normalized_metadata() {
+            Some(meta) => (meta.target().to_string(), Level::from_tracing(meta.level())),
+            None => (event.metadata().target().to_string(), Level::from_tracing(event.metadata().level())),
+        };
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let spans = ctx.event_scope(event).map(|scope| scope.collect::<Vec<_>>()).unwrap_or_default();
+        let innermost = spans.first().and_then(|span| {
+            let ext = span.extensions();
+            ext.get::<SpanTag>().map(|tag| tag.sid)
+        });
+        let lane = innermost.and_then(|sid| lock(&TABLE).spans.get(&sid).and_then(|live| live.lane.clone()));
+        let path: Vec<String> = spans.iter().rev().map(|span| span.metadata().name().to_string()).collect();
+        let msg = fields.message.take().unwrap_or_default();
+        let mut record = Record::new(Kind::Event, level, &target, &msg);
+        record.span = path;
+        record.lane = lane;
+        record.fields = fields.map;
+        submit(record);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chain_credit_reaches_every_ancestor_and_stops_at_a_gap() {
+        let mut spans = BTreeMap::new();
+        for (sid, parent) in [(1u64, None), (2, Some(1)), (3, Some(2)), (4, Some(99))] {
+            spans.insert(sid, bare(parent));
+        }
+        credit_chain(&mut spans, 3, 500);
+        assert_eq!(spans.get(&3).map(|l| l.last_moved_ms), Some(500));
+        assert_eq!(spans.get(&2).map(|l| l.last_moved_ms), Some(500));
+        assert_eq!(spans.get(&1).map(|l| l.last_moved_ms), Some(500));
+        assert_eq!(spans.get(&4).map(|l| l.last_moved_ms), Some(0), "a span not on the chain is not credited");
+        credit_chain(&mut spans, 4, 900);
+        assert_eq!(
+            spans.get(&4).map(|l| l.last_moved_ms),
+            Some(900),
+            "a parent that is not in the table ends the walk"
+        );
+    }
+
+    #[test]
+    fn a_time_before_the_last_movement_does_not_move_it_back() {
+        let mut spans = BTreeMap::new();
+        spans.insert(1, bare(None));
+        credit_chain(&mut spans, 1, 800);
+        credit_chain(&mut spans, 1, 300);
+        assert_eq!(spans.get(&1).map(|l| l.last_moved_ms), Some(800));
+    }
+
+    #[test]
+    fn a_span_is_entered_while_a_thread_is_inside_it() {
+        let mut live = bare(None);
+        assert!(!live.entered());
+        live.enters.push((7, Instant::now()));
+        assert!(live.entered());
+        live.enters.clear();
+        assert!(!live.entered());
+    }
+
+    #[test]
+    fn a_rolled_up_tally_is_listed_by_name_with_its_totals() {
+        let class = Class { name: "catalog.tx.wait", timed: true, rollup: true };
+        let mut live = bare(None);
+        let rolled = Arc::new(TallyData::new(class));
+        rolled.absorb(Totals { count: 2, total_ms: 5.0, max_ms: 4.0, items: 3 });
+        rolled.absorb(Totals { count: 1, total_ms: 1.0, max_ms: 6.0, items: 0 });
+        live.rolled.insert(class.name, rolled);
+        let tallies = tallies_of(&live);
+        assert_eq!(tallies.len(), 1);
+        let (name, totals) = &tallies[0];
+        assert_eq!(name, "catalog.tx.wait");
+        assert_eq!((totals.count, totals.items), (3, 3));
+        assert!((totals.max_ms - 6.0).abs() < 1e-6, "the maximum is the larger");
+    }
+
+    /// A live span with no movement, entries or tallies, for the table's tests.
+    fn bare(parent: Option<u64>) -> Live {
+        Live {
+            parent,
+            name: "test.span",
+            target: "pg_test",
+            level: Level::Info,
+            lane: None,
+            pass: None,
+            created_ms: 0,
+            first_entered_ms: None,
+            last_moved_ms: 0,
+            idle_since_ms: 0,
+            enters: Vec::new(),
+            busy_ms: 0.0,
+            child_same_ms: 0.0,
+            items: 0,
+            bytes: 0,
+            failed: 0,
+            paused_ms: 0.0,
+            total: None,
+            scope: None,
+            rolled: BTreeMap::new(),
+            unattributed: false,
+        }
+    }
+}

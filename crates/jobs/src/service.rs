@@ -50,11 +50,13 @@ impl Waker<'_> {
         match idle {
             None => {
                 while !*woken && !self.quitting() {
+                    let _idle = pg_span::idle();
                     woken = self.shared.ready.wait(woken).unwrap_or_else(PoisonError::into_inner);
                 }
             }
             Some(timeout) => {
                 if !*woken && !self.quitting() {
+                    let _idle = pg_span::idle();
                     woken = self.shared.ready.wait_timeout(woken, timeout).unwrap_or_else(PoisonError::into_inner).0;
                 }
             }
@@ -89,7 +91,9 @@ impl Service {
             exited_signal: Condvar::new(),
         });
         let job = shared.clone();
+        let span = tracing::Span::current();
         let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
+            pg_span::adopt(&span);
             let _exit = Exit(job.clone());
             body(&Waker { shared: &job });
         })?;

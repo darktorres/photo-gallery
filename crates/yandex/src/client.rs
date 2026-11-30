@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use ureq::typestate::WithoutBody;
 use url::Url;
 
+use crate::failures::Failures;
 use crate::http::{USER_AGENT, agent, read_response, transfer_timeouts};
 use crate::parse::{parse_other_sizes, parse_similar_page, parse_upload, read_similar_pages};
 use crate::types::{OtherSize, Similar, Upload, YandexError};
@@ -31,6 +32,7 @@ pub const DEFAULT_MAX_SIMILAR_PAGES: u32 = 5;
 pub struct Client {
     agent: ureq::Agent,
     last_request: Option<Instant>,
+    failures: Failures,
 }
 
 impl Client {
@@ -41,7 +43,7 @@ impl Client {
         let uri = ureq::http::Uri::from_static(ORIGIN);
         let cookie = ureq::Cookie::parse(yp_cookie(now), &uri).map_err(|e| YandexError::Transport(e.to_string()))?;
         agent.cookie_jar_lock().insert(cookie, &uri).map_err(|e| YandexError::Transport(e.to_string()))?;
-        Ok(Self { agent, last_request: None })
+        Ok(Self { agent, last_request: None, failures: Failures::default() })
     }
 
     /// Uploads an image and returns the ids that the result requests need. The body is the raw file, with no
@@ -50,7 +52,8 @@ impl Client {
     pub fn upload(&mut self, image: &[u8]) -> Result<Upload, YandexError> {
         self.pace();
         let req = transfer_timeouts(self.agent.post(UPLOAD_URL).header("User-Agent", USER_AGENT));
-        parse_upload(&read_response(req.send(image))?)
+        let result = read_response(req.send(image)).and_then(|body| parse_upload(&body));
+        self.failures.note("upload", result)
     }
 
     /// The same image at other resolutions, in the page's order ([`parse_other_sizes`]). One request.
@@ -62,8 +65,8 @@ impl Client {
             .query("url", &up.orig_url)
             .query("cbir_id", &up.cbir_id)
             .query("family", "none");
-        let html = self.send(req)?;
-        parse_other_sizes(&html)
+        let result = self.send(req).and_then(|html| parse_other_sizes(&html));
+        self.failures.note("other_sizes", result)
     }
 
     /// Visually similar images. Pages are fetched until one is empty, has no next link, or `max_pages` is reached.
@@ -71,7 +74,10 @@ impl Client {
     /// anti-robot check, which the cookies of the earlier pages are meant to satisfy), so a failure on a later page ends
     /// the list with the pages already read, and `stopped` says why.
     pub fn similar(&mut self, up: &Upload, max_pages: u32) -> Result<Similar, YandexError> {
-        read_similar_pages(max_pages, |page| self.similar_request(up, page).and_then(|body| parse_similar_page(&body)))
+        read_similar_pages(max_pages, |page| {
+            let result = self.similar_request(up, page).and_then(|body| parse_similar_page(&body));
+            self.failures.note("similar", result)
+        })
     }
 
     fn similar_request(&mut self, up: &Upload, page: u32) -> Result<String, YandexError> {

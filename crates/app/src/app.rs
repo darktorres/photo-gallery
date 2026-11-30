@@ -103,7 +103,7 @@ impl App {
         })?;
         // A caution, not a refusal: the catalog opens on a network drive or in a sync folder, but its files are at risk there.
         if let Some(caution) = pg_platform::dir::folder_caution(shown, pg_platform::env::process) {
-            pg_log::warn("catalog", &caution_text(shown, caution));
+            tracing::warn!("{}", caution_text(shown, caution));
         }
         // The catalog folder as SQLite opens it (an alias in the home for a folder it can't name).
         let layout = config.layout.for_sqlite().map_err(|e| Error::Failed(format!("{}: {e}", shown.display())))?;
@@ -154,7 +154,7 @@ impl App {
             start.runner.profiles = Some(Arc::new(crate::profiles::JsonProfiles::open(path)));
         }
         if start.runner.on_tuning.is_none() {
-            start.runner.on_tuning = Some(Arc::new(|line: &str| pg_log::info("readers", line)));
+            start.runner.on_tuning = Some(Arc::new(|line: &str| tracing::debug!(decision = line, "tuner decision")));
         }
         let library = Arc::new(LibraryService::new(
             catalog_path,
@@ -251,7 +251,7 @@ impl App {
     /// still running after its wait (its last changes are merged at the next open).
     pub fn stop(&self) -> Result<()> {
         if !self.yandex.stop() {
-            pg_log::warn("yandex", "a search, a save or a fetch was still running at the stop");
+            tracing::warn!("a search, a save or a fetch was still running at the stop");
         }
         self.reading.stop();
         let stopped = self.library.stop();
@@ -272,13 +272,13 @@ impl App {
         if let Some(forwarder) = self.forwarder.lock().unwrap_or_else(PoisonError::into_inner).take()
             && forwarder.join().is_err()
         {
-            pg_log::error("app", "the thumbnail events' thread panicked");
+            tracing::error!("the thumbnail events' thread panicked");
         }
         self.inbox.close();
         if let Some(e) = self.catalogs.close() {
             // The inbox has closed: the log is all that hears it.
             let notice = Notice::CatalogNotClosed { error: error_text(&e) };
-            pg_log::warn("catalog", &crate::inbox::log_line(&notice));
+            tracing::warn!(notice = %crate::inbox::log_line(&notice), "the catalog didn't close");
         }
     }
 }
@@ -292,7 +292,7 @@ impl Drop for App {
             return;
         }
         if let Err(e) = self.stop() {
-            pg_log::warn("app", &format!("{e}"));
+            tracing::warn!("{e}");
         }
         self.shutdown();
     }
@@ -304,7 +304,7 @@ impl Drop for App {
 fn forward_thumb_events(events: Arc<Bus<pg_thumbcache::Event>>, inbox: Arc<Inbox>) -> Result<JoinHandle<()>> {
     let sub = events.subscribe();
     std::thread::Builder::new()
-        .name("thumbnail events".into())
+        .name("thumb-events".into())
         .spawn(move || {
             while let Some(event) = sub.recv() {
                 match event.effect() {

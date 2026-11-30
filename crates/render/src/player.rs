@@ -79,6 +79,7 @@ impl<S: Sink> Player<S> {
         });
         // The thread is detached: its handle is not kept, and it holds what it plays (`sink`, the bytes) until it ends.
         if let Err(e) = spawned {
+            tracing::warn!(class = "thread", error = %e, "render.play.failed");
             sink.failed(PlayerError::ThreadNotStarted { text: e.to_string() });
         }
         Player { control, sink }
@@ -165,6 +166,7 @@ fn play(load: impl FnOnce() -> Result<animation::Bytes, String>, sink: &impl Sin
     let bytes = match load() {
         Ok(bytes) => bytes,
         Err(text) => {
+            tracing::trace!(class = "unreadable", "render.play.failed");
             sink.failed(PlayerError::Unreadable { text });
             return;
         }
@@ -186,6 +188,7 @@ fn play(load: impl FnOnce() -> Result<animation::Bytes, String>, sink: &impl Sin
         let pass = match animation::frames(bytes.clone()) {
             Ok(pass) => pass,
             Err(e) => {
+                tracing::trace!(class = "undecodable", error = %e, "render.play.failed");
                 sink.failed(PlayerError::Undecodable { text: e.to_string() });
                 return;
             }
@@ -196,6 +199,7 @@ fn play(load: impl FnOnce() -> Result<animation::Bytes, String>, sink: &impl Sin
             let frame = match item.and_then(|frame| fit(frame, size, &mut resizer)) {
                 Ok(frame) => frame,
                 Err(e) => {
+                    tracing::trace!(class = "frame", error = %e, "render.play.failed");
                     sink.failed(PlayerError::FrameUndecodable { text: e.to_string() });
                     break;
                 }

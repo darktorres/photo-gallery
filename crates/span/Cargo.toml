@@ -1,0 +1,18 @@
+[package]
+name = "pg-span"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The emitting side of the logging pipeline: the span macro, the per-thread pulses that say a thread is moving, the
+# tallies that total a step's repeats across threads, and the gauges. It writes nothing: the subscriber that writes the
+# records is `pg-log`, and the crates that do the work emit through `tracing`'s macros and depend on this one for the
+# parts `tracing` lacks. `tracing-subscriber` is here only for the registry downcast a tally needs.
+[dependencies]
+pg-platform = { path = "../platform" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

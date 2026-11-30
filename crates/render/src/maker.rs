@@ -6,7 +6,6 @@ use pg_model::analysis::{THUMBHASH_MAX, ThumbHash};
 use pg_model::image::View;
 use pg_model::turns::Turns;
 use std::path::Path;
-use std::time::Duration;
 
 use pg_codec::decode::{Decoder, MinSize, transform_into};
 use pg_codec::encode::{Chroma, JpegEncoder};
@@ -14,27 +13,83 @@ use pg_codec::pixels::{Rgb, release_over};
 use pg_codec::resize::Resizer;
 use pg_model::orientation::Orientation;
 use pg_platform::file::ReadFailed;
+use pg_span::Class;
+use pg_span::TallyHandle;
 
 use crate::display::{self, DECODE_MARGIN, Shown};
 
-/// The steps a worker's picture takes, each a tally of its thread time, over every worker (process-wide: a pass that runs
-/// them attaches the tallies it caused to its span). The decode is a thumbnail's and a placeholder's alike; the resize and
-/// the encode are a thumbnail's, the resize and the hash a placeholder's.
-pub static DECODE: pg_perf::Tally = pg_perf::Tally::new("render.decode");
-/// The resize step's tally (see [`DECODE`]).
-pub static RESIZE: pg_perf::Tally = pg_perf::Tally::new("render.resize");
-/// The encode step's tally (see [`DECODE`]).
-pub static ENCODE: pg_perf::Tally = pg_perf::Tally::new("render.encode");
-/// The ThumbHash step's tally (see [`DECODE`]).
-pub static THUMBHASH: pg_perf::Tally = pg_perf::Tally::new("render.thumbhash");
-/// The decodes of a thumbnail or a placeholder that libjpeg-turbo refused and the full-size fallback took (one item each,
-/// with no time of its own): the thumbnail and placeholder passes attach it, so their spans count the files that took it.
-pub static JPEG_FALLBACK: pg_perf::Tally = pg_perf::Tally::new("render.jpeg_fallback");
+/// The steps a worker's picture takes, each a tally of the pass that makes it: per file, so counted always and timed
+/// only under `pg_span::timing()`. The decode is a thumbnail's and a placeholder's alike; the resize and the encode are
+/// a thumbnail's, the resize and the hash a placeholder's.
+const DECODE: Class = Class { name: "render.decode", timed: false, rollup: false };
+/// The resize step's class (see [`DECODE`]).
+const RESIZE: Class = Class { name: "render.resize", timed: false, rollup: false };
+/// The encode step's class (see [`DECODE`]).
+const ENCODE: Class = Class { name: "render.encode", timed: false, rollup: false };
+/// The ThumbHash step's class (see [`DECODE`]).
+const THUMBHASH: Class = Class { name: "render.thumbhash", timed: false, rollup: false };
+/// The decodes of a thumbnail or a placeholder that libjpeg-turbo refused and the full-size fallback took (one item
+/// each, with no time of its own): the thumbnail and placeholder passes count the files that took it.
+const JPEG_FALLBACK: Class = Class { name: "render.jpeg_fallback", timed: false, rollup: false };
+
+/// The render steps' tallies of one pass: handles on the pass's span (which declares `tally_scope = true`), made with
+/// [`RenderTallies::new`]. A maker call takes one borrowed. It is never stored in a [`Maker`], which is pooled, and a
+/// stored handle would keep the pass's span from closing.
+pub struct RenderTallies {
+    decode: TallyHandle,
+    resize: TallyHandle,
+    encode: TallyHandle,
+    thumbhash: TallyHandle,
+    jpeg_fallback: TallyHandle,
+}
+
+impl RenderTallies {
+    /// The tallies of the pass whose span is `span`: each step counts into the span's scope.
+    pub fn new(span: &tracing::Span) -> RenderTallies {
+        RenderTallies {
+            decode: pg_span::tally_handle(span, DECODE),
+            resize: pg_span::tally_handle(span, RESIZE),
+            encode: pg_span::tally_handle(span, ENCODE),
+            thumbhash: pg_span::tally_handle(span, THUMBHASH),
+            jpeg_fallback: pg_span::tally_handle(span, JPEG_FALLBACK),
+        }
+    }
+
+    /// Tallies that count nothing: a call that is not a pass's (the viewer's and the grid's, which have no span of
+    /// their own) passes these.
+    pub fn inert() -> RenderTallies {
+        RenderTallies::new(&tracing::Span::none())
+    }
+}
 
 /// Counts a thumbnail's or a placeholder's decode the full-size fallback took (`pg_codec::decode::Info::jpeg_fallback`).
-fn count_fallback(jpeg_fallback: bool) {
+fn count_fallback(tallies: &RenderTallies, jpeg_fallback: bool) {
     if jpeg_fallback {
-        JPEG_FALLBACK.add(Duration::ZERO, 1);
+        tallies.jpeg_fallback.add(None, 1);
+        tracing::trace!(outcome = "jpeg_fallback", "render.decode");
+    }
+}
+
+/// Whether a process's `n`th failure of a class is one the log writes: the 1st, 10th, 100th...
+fn is_a_mark(n: u64) -> bool {
+    n.checked_ilog10().is_some_and(|exp| 10u64.pow(exp) == n)
+}
+
+/// Counts a file's image that couldn't be made, by its class. A leaf has no pass to count in, so the count is the
+/// process's: the warn is at the 1st, 10th, 100th... of each class, and the caller that owns the pass counts its own.
+fn failed(e: &MakeError) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static UNREADABLE: AtomicU64 = AtomicU64::new(0);
+    static UNDECODABLE: AtomicU64 = AtomicU64::new(0);
+    let (class, counter) = match e {
+        MakeError::Unreadable(_) => ("unreadable", &UNREADABLE),
+        MakeError::Undecodable(_) => ("undecodable", &UNDECODABLE),
+    };
+    let n = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if is_a_mark(n) {
+        tracing::warn!(class, count = n, error = %e, "render.make_failed");
+    } else {
+        tracing::trace!(class, count = n, error = %e, "render.make_failed");
     }
 }
 
@@ -128,15 +183,26 @@ impl Maker {
     /// and made in this one call, so the buffer holds this file's bytes for all of it. A file that can't be read is
     /// [`MakeError::Unreadable`].
     pub fn make_of_file(&mut self, path: &Path, height: usize, turns: Turns) -> Result<Vec<u8>, MakeError> {
+        self.make_of_file_with(path, height, turns, &RenderTallies::inert())
+    }
+
+    /// [`Maker::make_of_file`], its steps counted into `tallies`.
+    pub fn make_of_file_with(
+        &mut self,
+        path: &Path,
+        height: usize,
+        turns: Turns,
+        tallies: &RenderTallies,
+    ) -> Result<Vec<u8>, MakeError> {
         self.read_file(path).map_err(|e| MakeError::Unreadable(ReadFailed::from(e)))?;
-        self.make_from_file(height, turns)
+        self.make_from_file(height, turns, tallies).inspect_err(failed)
     }
 
     /// A one-off decode of the file at `path` for the viewer's `view` ([`display::min_size`]), read and decoded in this
     /// one call as [`Maker::make_of_file`] reads it. Its pixels go to new buffers.
     pub fn decode_of_file(&mut self, path: &Path, view: View, turns: Turns) -> Result<Shown, MakeError> {
         self.read_file(path).map_err(|e| MakeError::Unreadable(ReadFailed::from(e)))?;
-        self.decode_file(view, turns)
+        self.decode_file(view, turns).inspect_err(failed)
     }
 
     /// Read the file at `path` whole into the maker's buffer, as `std::fs::read` reads it (the same errors), for
@@ -153,12 +219,12 @@ impl Maker {
     }
 
     /// [`Maker::make`] of the file [`Maker::read_file`] read.
-    fn make_from_file(&mut self, height: usize, turns: Turns) -> Result<Vec<u8>, MakeError> {
+    fn make_from_file(&mut self, height: usize, turns: Turns, tallies: &RenderTallies) -> Result<Vec<u8>, MakeError> {
         let mut out = Vec::new();
         let result = self.then_trim(|maker| {
             // The file is taken out while it is made, so the maker can be borrowed for the make.
             let file = std::mem::take(&mut maker.file);
-            let result = maker.make_image(&file, height, turns, &mut out).map(drop);
+            let result = maker.make_image(&file, height, turns, &mut out, tallies).map(drop);
             maker.file = file;
             result
         });
@@ -184,7 +250,21 @@ impl Maker {
     /// [`Maker::make`] into `out` (replacing what it holds), a buffer the caller reuses: the background pass's,
     /// given back by the cache's writer (`pg_thumbcache::ThumbCache::put_batch`).
     pub fn make_into(&mut self, bytes: &[u8], height: usize, turns: Turns, out: &mut Vec<u8>) -> Result<(), MakeError> {
-        self.then_trim(|maker| maker.make_image(bytes, height, turns, out).map(drop)).map_err(MakeError::Undecodable)
+        self.make_into_with(bytes, height, turns, out, &RenderTallies::inert())
+    }
+
+    /// [`Maker::make_into`], its steps counted into `tallies`.
+    pub fn make_into_with(
+        &mut self,
+        bytes: &[u8],
+        height: usize,
+        turns: Turns,
+        out: &mut Vec<u8>,
+        tallies: &RenderTallies,
+    ) -> Result<(), MakeError> {
+        self.then_trim(|maker| maker.make_image(bytes, height, turns, out, tallies).map(drop))
+            .map_err(MakeError::Undecodable)
+            .inspect_err(failed)
     }
 
     /// [`Maker::make`], with the size of the full image, upright as `turns` and its orientation make it (width, height),
@@ -196,7 +276,8 @@ impl Maker {
         turns: Turns,
     ) -> Result<(Vec<u8>, (u32, u32)), MakeError> {
         let mut out = Vec::new();
-        let result = self.then_trim(|maker| maker.make_image(bytes, height, turns, &mut out));
+        let tallies = RenderTallies::inert();
+        let result = self.then_trim(|maker| maker.make_image(bytes, height, turns, &mut out, &tallies));
         result.map(|size| (out, size)).map_err(MakeError::Undecodable)
     }
 
@@ -207,48 +288,69 @@ impl Maker {
         height: usize,
         turns: Turns,
         out: &mut Vec<u8>,
+        tallies: &RenderTallies,
     ) -> crate::Result<(u32, u32)> {
         let min = MinSize::Upright(0, height * DECODE_MARGIN);
         // The decode is left as stored: the thumbnail's scale comes before its turn, so the turn touches the thumbnail
         // and not the decoded image, which is several times its size.
         let info = {
-            let _decode = DECODE.timer();
+            let _decode = tallies.decode.timer();
             display::decode_stored_into(&mut self.decoder, bytes, min, turns, &mut self.image)?
         };
-        count_fallback(info.jpeg_fallback);
+        count_fallback(tallies, info.jpeg_fallback);
         // The decode's full size is the stored one (it is not oriented): a quarter turn swaps its sides.
         let upright = if info.orientation.swaps_axes() {
             (info.full_height, info.full_width)
         } else {
             (info.full_width, info.full_height)
         };
-        self.encode_turned(info.orientation, height, out)?;
+        self.encode_turned(info.orientation, height, out, tallies)?;
         Ok(upright)
     }
 
     /// The placeholder (ThumbHash) of the image `bytes`, upright as `turns` makes it: a DCT-scaled decode keeping
     /// [`PLACEHOLDER_DECODE_SIDE`] px on the long side, fitted to [`THUMBHASH_SIDE`] and encoded.
     pub fn placeholder(&mut self, bytes: &[u8], turns: Turns) -> Result<ThumbHash, MakeError> {
+        self.placeholder_with(bytes, turns, &RenderTallies::inert())
+    }
+
+    /// [`Maker::placeholder`], its steps counted into `tallies`.
+    pub fn placeholder_with(
+        &mut self,
+        bytes: &[u8],
+        turns: Turns,
+        tallies: &RenderTallies,
+    ) -> Result<ThumbHash, MakeError> {
         let min = MinSize::Sides(PLACEHOLDER_DECODE_SIDE, 0);
         self.then_trim(|maker| {
             let decoded = {
-                let _decode = DECODE.timer();
+                let _decode = tallies.decode.timer();
                 display::decode_into(&mut maker.decoder, bytes, min, turns, &mut maker.image, &mut maker.spare)
             };
             decoded.and_then(|info| {
-                count_fallback(info.jpeg_fallback);
-                maker.thumbhash_of_image()
+                count_fallback(tallies, info.jpeg_fallback);
+                maker.thumbhash_of_image(tallies)
             })
         })
         .map_err(MakeError::Undecodable)
+        .inspect_err(failed)
     }
 
     /// The placeholder of a thumbnail the cache holds (`jpeg`: upright already, so no turns), decoded whole: the same
     /// picture as [`Maker::placeholder`] of the file, at the thumbnail's size.
     pub fn placeholder_of_thumbnail(&mut self, jpeg: &[u8]) -> Result<ThumbHash, MakeError> {
+        self.placeholder_of_thumbnail_with(jpeg, &RenderTallies::inert())
+    }
+
+    /// [`Maker::placeholder_of_thumbnail`], its steps counted into `tallies`.
+    pub fn placeholder_of_thumbnail_with(
+        &mut self,
+        jpeg: &[u8],
+        tallies: &RenderTallies,
+    ) -> Result<ThumbHash, MakeError> {
         self.then_trim(|maker| {
             let decoded = {
-                let _decode = DECODE.timer();
+                let _decode = tallies.decode.timer();
                 display::decode_into(
                     &mut maker.decoder,
                     jpeg,
@@ -259,27 +361,40 @@ impl Maker {
                 )
             };
             decoded.and_then(|info| {
-                count_fallback(info.jpeg_fallback);
-                maker.thumbhash_of_image()
+                count_fallback(tallies, info.jpeg_fallback);
+                maker.thumbhash_of_image(tallies)
             })
         })
         .map_err(MakeError::Undecodable)
+        .inspect_err(failed)
     }
 
     /// The placeholder of a video's frame at `at_ms` (its poster, `turns` the file's rotation), as [`Maker::load_frame`]
     /// decodes it.
     pub fn placeholder_of_frame(&mut self, path: &Path, at_ms: i64, turns: Turns) -> Result<ThumbHash, MakeError> {
+        self.placeholder_of_frame_with(path, at_ms, turns, &RenderTallies::inert())
+    }
+
+    /// [`Maker::placeholder_of_frame`], its steps counted into `tallies`.
+    pub fn placeholder_of_frame_with(
+        &mut self,
+        path: &Path,
+        at_ms: i64,
+        turns: Turns,
+        tallies: &RenderTallies,
+    ) -> Result<ThumbHash, MakeError> {
         self.then_trim(|maker| -> Result<ThumbHash, MakeError> {
             maker.decode_frame(path, at_ms, turns, MinSize::Sides(PLACEHOLDER_DECODE_SIDE, 0))?;
-            maker.thumbhash_of_image().map_err(MakeError::Undecodable)
+            maker.thumbhash_of_image(tallies).map_err(MakeError::Undecodable)
         })
+        .inspect_err(failed)
     }
 
     /// The ThumbHash of the decoded image (`self.image`), fitted to [`THUMBHASH_SIDE`] through `small`. The encoder reads
     /// the RGB as it is: the hash of the same pixels as opaque RGBA.
-    fn thumbhash_of_image(&mut self) -> crate::Result<ThumbHash> {
+    fn thumbhash_of_image(&mut self, tallies: &RenderTallies) -> crate::Result<ThumbHash> {
         let img = {
-            let _resize = RESIZE.timer();
+            let _resize = tallies.resize.timer();
             if self.resizer.fit_within(&self.image, THUMBHASH_SIDE, &mut self.small)? {
                 &self.small
             } else {
@@ -288,7 +403,7 @@ impl Maker {
         };
         let mut bytes = [0; THUMBHASH_MAX];
         let len = {
-            let _hash = THUMBHASH.timer();
+            let _hash = tallies.thumbhash.timer();
             self.thumbhasher.rgb_to_thumb_hash_into(img.width, img.height, &img.pixels, &mut bytes)
         };
         Ok(ThumbHash::encoded(bytes, len))
@@ -297,7 +412,7 @@ impl Maker {
     /// Decode a video's frame (`video::frame`) into the maker, for [`Maker::encode_frame`]: at the size a `height`-px
     /// thumbnail of it is made from, as [`Maker::make`] decodes a still (the frame is scaled while it is converted).
     pub fn load_frame(&mut self, path: &Path, at_ms: i64, turns: Turns, height: usize) -> Result<(), MakeError> {
-        self.decode_frame(path, at_ms, turns, MinSize::Upright(0, height * DECODE_MARGIN))
+        self.decode_frame(path, at_ms, turns, MinSize::Upright(0, height * DECODE_MARGIN)).inspect_err(failed)
     }
 
     /// [`Maker::load_frame`] at the size `min` asks for.
@@ -317,20 +432,38 @@ impl Maker {
 
     /// [`Maker::encode_frame`] into `out`, as [`Maker::make_into`].
     pub fn encode_frame_into(&mut self, height: usize, out: &mut Vec<u8>) -> Result<(), MakeError> {
-        self.then_trim(|maker| maker.encode_image(height, out)).map_err(MakeError::Undecodable)
+        self.encode_frame_into_with(height, out, &RenderTallies::inert())
+    }
+
+    /// [`Maker::encode_frame_into`], its steps counted into `tallies`.
+    pub fn encode_frame_into_with(
+        &mut self,
+        height: usize,
+        out: &mut Vec<u8>,
+        tallies: &RenderTallies,
+    ) -> Result<(), MakeError> {
+        self.then_trim(|maker| maker.encode_image(height, out, tallies))
+            .map_err(MakeError::Undecodable)
+            .inspect_err(failed)
     }
 
     /// The thumbnail of `image`: scaled to `height`, then encoded into `out`.
-    fn encode_image(&mut self, height: usize, out: &mut Vec<u8>) -> crate::Result<()> {
-        self.encode_turned(Orientation::UPRIGHT, height, out)
+    fn encode_image(&mut self, height: usize, out: &mut Vec<u8>, tallies: &RenderTallies) -> crate::Result<()> {
+        self.encode_turned(Orientation::UPRIGHT, height, out, tallies)
     }
 
     /// The thumbnail of the decoded image (`self.image`, as stored) shown turned by `orientation`: scaled to `height`
     /// px high once turned, then turned, then encoded into `out`. The scale comes first, on the stored pixels, so the
     /// turn moves the thumbnail's pixels and not the decode's.
-    fn encode_turned(&mut self, orientation: Orientation, height: usize, out: &mut Vec<u8>) -> crate::Result<()> {
+    fn encode_turned(
+        &mut self,
+        orientation: Orientation,
+        height: usize,
+        out: &mut Vec<u8>,
+        tallies: &RenderTallies,
+    ) -> crate::Result<()> {
         let scaled = {
-            let _resize = RESIZE.timer();
+            let _resize = tallies.resize.timer();
             if orientation.swaps_axes() {
                 self.resizer.to_width(&self.image, height, &mut self.small)?
             } else {
@@ -343,7 +476,7 @@ impl Maker {
             (img.width, img.height) = (w, h);
             std::mem::swap(&mut img.pixels, &mut self.spare);
         }
-        let _encode = ENCODE.timer();
+        let _encode = tallies.encode.timer();
         self.encoder.encode_into(img, out).map_err(crate::Error::Codec)
     }
 
@@ -490,7 +623,8 @@ mod tests {
         for _ in 0..2 {
             for (path, bytes) in &files {
                 maker.read_file(path).unwrap();
-                let made = maker.make_from_file(120, Turns::new(1)).map_err(|e| format!("{e:#}"));
+                let made =
+                    maker.make_from_file(120, Turns::new(1), &RenderTallies::inert()).map_err(|e| format!("{e:#}"));
                 let expected = Maker::new().unwrap().make(bytes, 120, Turns::new(1)).map_err(|e| format!("{e:#}"));
                 assert_eq!(made, expected, "{}", path.display());
                 maker.read_file(path).unwrap();

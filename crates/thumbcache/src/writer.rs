@@ -192,13 +192,19 @@ impl Touches {
 }
 
 /// What the writer failed at and hasn't done since: the first success after a failure is an event too, so the kept
-/// notice of the failure goes (`Event::TouchesWritten`, `Event::Stored`).
+/// notice of the failure goes (`Event::TouchesWritten`, `Event::Stored`). The counts are the failures of the run that
+/// has not yet ended: the log warns at the 1st, 10th, 100th... of a run, and the run's end says how many there were.
 #[derive(Default)]
 struct Failing {
-    /// The touches couldn't be written (`Event::TouchesNotWritten`).
-    touches: bool,
-    /// A thumbnail couldn't be stored (`Event::NotStored`).
-    store: bool,
+    /// The touches' writes that failed since they last went through (`Event::TouchesNotWritten`).
+    touch_fails: u64,
+    /// The thumbnails that couldn't be stored since one last was (`Event::NotStored`).
+    store_fails: u64,
+}
+
+/// Whether a run's `n`th failure is one the log writes: the 1st, 10th, 100th...
+fn is_a_mark(n: u64) -> bool {
+    n.checked_ilog10().is_some_and(|exp| 10u64.pow(exp) == n)
 }
 
 impl Failing {
@@ -206,12 +212,20 @@ impl Failing {
     fn touches(&mut self, written: Result<()>, events: &Bus<Event>) {
         match written {
             Ok(()) => {
-                if std::mem::take(&mut self.touches) {
+                let fails = std::mem::take(&mut self.touch_fails);
+                if fails > 0 {
+                    tracing::info!(class = "touches", count = fails, "thumbcache.recovered");
                     events.publish(Event::TouchesWritten);
                 }
             }
             Err(e) => {
-                self.touches = true;
+                self.touch_fails += 1;
+                let count = self.touch_fails;
+                if is_a_mark(count) {
+                    tracing::warn!(class = "touches", count, error = %e, "thumbcache.touches_failed");
+                } else {
+                    tracing::trace!(class = "touches", count, error = %e, "thumbcache.touches_failed");
+                }
                 events.publish(Event::TouchesNotWritten { error: format!("{e:#}") });
             }
         }
@@ -219,14 +233,21 @@ impl Failing {
 
     /// A thumbnail was stored: the first after a failure ends it.
     fn stored(&mut self, events: &Bus<Event>) {
-        if std::mem::take(&mut self.store) {
+        let fails = std::mem::take(&mut self.store_fails);
+        if fails > 0 {
+            tracing::info!(class = "store", count = fails, "thumbcache.recovered");
             events.publish(Event::Stored);
         }
     }
 
     /// An on-demand thumbnail couldn't be stored.
     fn not_stored(&mut self, error: &Error, events: &Bus<Event>) {
-        self.store = true;
+        self.store_fails += 1;
+        if is_a_mark(self.store_fails) {
+            tracing::warn!(class = "store", count = self.store_fails, error = %error, "thumbcache.store_failed");
+        } else {
+            tracing::trace!(class = "store", count = self.store_fails, error = %error, "thumbcache.store_failed");
+        }
         events.publish(Event::NotStored { error: format!("{error:#}") });
     }
 }
@@ -416,6 +437,7 @@ fn put(
             // No room: store nothing (the replaced and evicted entries come back), but write the touches. If that
             // fails they stay queued for the next flush, which reports it.
             drop(tx);
+            tracing::debug!(batch = pg_model::num::count_u64(thumbs.len()), "thumbcache.put.no_room");
             failing.touches(touches.flush(conn), events);
             return Ok(false);
         }
@@ -446,6 +468,7 @@ fn put(
                 |r| r.get(0),
             )?;
             data.execute(params![id, jpeg])?;
+            tracing::trace!(file = file_id.get(), height = height.get(), outcome = "stored", "thumbcache.put");
         }
     }
     tx.commit()?;

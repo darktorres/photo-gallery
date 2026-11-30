@@ -14,3 +14,6 @@ sources (papers, the references ledger) stay in [`research/`](../research/).
 - [REFACTOR_DESIGN.md](REFACTOR_DESIGN.md): the crate refactor as built: the design decisions, where the build differs from the first plan, and the names to reuse. Open work is in `docs/plans/REFACTOR_LEDGER.md`.
 - [PROFILING.md](PROFILING.md): how the app's CPU and heap cost is measured (the tools, the callgrind benches and the
   budgets), and the measurements: the start, the library scan, `analyze` and `thumbs::make`.
+- [LOGGING.md](LOGGING.md): the always-on run log: the pipeline (emitters, subscriber, watchdog, file layers), the record
+  and its limits, levels and targets, `PG_LOG`, the old-to-new span names, the field registry, reading a run file with
+  `pg-driver log`, privacy, retention, and taking a process dump when a `busy-quiet` warn names no code.

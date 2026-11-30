@@ -33,6 +33,7 @@ use pg_model::ids::FileId;
 use pg_model::media::{Ext, Kind};
 use pg_model::num::count_u64;
 use pg_model::rules::{Path as RulePath, PathRules};
+use pg_span::{Class, Counts, TallyHandle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::error::{Error, Result};
@@ -137,16 +138,25 @@ impl PairScan<'_> {
 
     /// [`PairScan::pair_after_scan`], into `out`: each batch's counts and ids join it once the batch has committed.
     fn pair_into(&self, coverage: Coverage<'_>, out: &mut Pairing) -> Result<()> {
-        // The pass's span in the perf log: its tiers are its children; the transaction time it caused goes on it too.
-        let mut pass = pg_perf::span("pass.pair_after_scan");
-        let tx_at = crate::transaction::tx_mark();
+        // The pass's span: its tiers are its children, and the write transactions they run roll up into its totals.
+        let pass = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "pass.rebind",
+            pass = "rebind",
+            tally_scope = true,
+            rebound = tracing::field::Empty,
+            replaced = tracing::field::Empty,
+            ambiguous = tracing::field::Empty,
+            unpaired_with_data = tracing::field::Empty
+        );
+        let _pass = pass.enter();
         let held = self.held;
         let rules = held.rules;
         let conn = self.conn;
         let under = under_params(rules, held.root);
         // A row this scan saw was upserted in a folder it listed; one in a skipped folder is left out all the same.
         let skipped = {
-            let _setup = pg_perf::span("pair_after_scan.setup");
+            let _setup = pg_span::pg_span!(tracing::Level::DEBUG, "rebind.setup").entered();
             let snapshot = conn.unchecked_transaction()?;
             let skipped = skipped_folders(&snapshot, rules, coverage.skipped)?;
             snapshot.commit()?;
@@ -157,13 +167,22 @@ impl PairScan<'_> {
 
         // Tier 1: the same folder and name, on another volume. Each tier has its own steps and its own span, which carries
         // the rows it found and changed and its transactions.
-        let steps1 = Steps::new();
+        let tier1 = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "rebind.tier1",
+            tally_scope = true,
+            batches = tracing::field::Empty,
+            rebound = tracing::field::Empty,
+            ambiguous_found = tracing::field::Empty
+        );
+        let steps1 = Steps::new(&tier1);
         let mut found1 = 0u64;
-        let (rebound1, tx1) = (out.rebound, crate::transaction::tx_mark());
-        let tier1 = pg_perf::span("pair_after_scan.tier1");
+        let rebound1 = out.rebound;
+        let tier1_entered = tier1.enter();
         in_batches(conn, held, &under, &skipped, &steps1, out, |tx, fresh, staged| {
             let mut same_name = tx.prepare_cached(SAME_NAME)?;
             for f in fresh {
+                pg_span::tick();
                 let ids: Vec<i64> = {
                     let _query = steps1.query.timer();
                     same_name
@@ -188,7 +207,8 @@ impl PairScan<'_> {
             }
             Ok(())
         })?;
-        steps1.close(tier1, tx1, &[("rebound", out.rebound.saturating_sub(rebound1)), ("ambiguous_found", found1)]);
+        drop(tier1_entered);
+        steps1.close(&tier1, &[("rebound", out.rebound.saturating_sub(rebound1)), ("ambiguous_found", found1)]);
 
         if coverage.complete {
             // Tier 2: the same file ID, size, mtime and extension, on a volume none of whose files this scan saw, in a
@@ -199,11 +219,19 @@ impl PairScan<'_> {
             // superset of the volumes still unseen, and the filter below drops the rest.
             let mut seen: Option<BTreeSet<i64>> = None;
             let mut unseen: Option<std::rc::Rc<Vec<rusqlite::types::Value>>> = None;
-            let steps2 = Steps::new();
-            let volumes = pg_perf::Tally::new("volumes");
+            let tier2 = pg_span::pg_span!(
+                tracing::Level::INFO,
+                "rebind.tier2",
+                tally_scope = true,
+                batches = tracing::field::Empty,
+                rebound = tracing::field::Empty,
+                ambiguous_found = tracing::field::Empty
+            );
+            let steps2 = Steps::new(&tier2);
+            let volumes = pg_span::tally_handle(&tier2, VOLUMES);
             let mut found2 = 0u64;
-            let (rebound2, tx2) = (out.rebound, crate::transaction::tx_mark());
-            let mut tier2 = pg_perf::span("pair_after_scan.tier2");
+            let rebound2 = out.rebound;
+            let tier2_entered = tier2.enter();
             in_batches(conn, held, &under, &skipped, &steps2, out, |tx, fresh, staged| {
                 if seen.is_none() {
                     let _volumes = volumes.timer();
@@ -223,6 +251,7 @@ impl PairScan<'_> {
                 }
                 let mut moved = tx.prepare_cached(MOVED)?;
                 for f in fresh {
+                    pg_span::tick();
                     // Each fresh row is unpaired when it is read (`fresh_rows`), and no rebind in the batch takes a
                     // fresh row: a candidate is an old row (the walk did not see it), and a rebind deletes only
                     // its own fresh row.
@@ -266,8 +295,8 @@ impl PairScan<'_> {
                 }
                 Ok(())
             })?;
-            tier2.attach(&volumes);
-            steps2.close(tier2, tx2, &[("rebound", out.rebound.saturating_sub(rebound2)), ("ambiguous_found", found2)]);
+            drop(tier2_entered);
+            steps2.close(&tier2, &[("rebound", out.rebound.saturating_sub(rebound2)), ("ambiguous_found", found2)]);
 
             // Replacement: the file that took a name, in the same folder, with a changed or unknown creation time.
             // Candidates are rows displaced or still unpaired, or live rows this scan did not see. They are in the
@@ -281,16 +310,25 @@ impl PairScan<'_> {
             // saw are cleared: an unpaired row it did not see is a file that is gone for now, and stays unpaired, so
             // the file coming back under its identity is paired with its row (and its data) rather than taken for a
             // new file. Displaced rows (no identity) stay as they are, as tombstones a later file can replace.
-            let steps_r = Steps::new();
+            let replace_clear = pg_span::pg_span!(
+                tracing::Level::INFO,
+                "rebind.replace_clear",
+                tally_scope = true,
+                batches = tracing::field::Empty,
+                replaced = tracing::field::Empty,
+                ambiguous_found = tracing::field::Empty
+            );
+            let steps_r = Steps::new(&replace_clear);
             let mut found_r = 0u64;
-            let (replaced0, txr) = (out.replaced, crate::transaction::tx_mark());
-            let replace_clear = pg_perf::span("pair_after_scan.replace_clear");
+            let replaced0 = out.replaced;
+            let replace_entered = replace_clear.enter();
             in_batches(conn, held, &under, &skipped, &steps_r, out, |tx, fresh, staged| {
                 let mut replaced_by = tx.prepare_cached(REPLACED_BY)?;
                 // The fresh rows this batch leaves unpaired. A replaced row is gone (its row took the file), so it is
                 // not among them. The clearing is one statement for the batch, after the matches.
                 let mut to_clear: Vec<i64> = Vec::new();
                 for f in fresh {
+                    pg_span::tick();
                     let ids: Vec<i64> = {
                         let _query = steps_r.query.timer();
                         replaced_by
@@ -330,9 +368,9 @@ impl PairScan<'_> {
                 }
                 Ok(())
             })?;
+            drop(replace_entered);
             steps_r.close(
-                replace_clear,
-                txr,
+                &replace_clear,
                 &[("replaced", out.replaced.saturating_sub(replaced0)), ("ambiguous_found", found_r)],
             );
         }
@@ -340,11 +378,13 @@ impl PairScan<'_> {
         // The ambiguous rows not counted as they were cleared: all of them on a scan that was not complete, which
         // clears nothing; on a complete one, those that stopped being fresh between the tiers (a rating given
         // meanwhile, say), still unpaired.
-        let mut tail = pg_perf::span("pair_after_scan.ambiguous");
+        let tail = pg_span::pg_span!(tracing::Level::INFO, "rebind.ambiguous");
         {
+            let _tail = tail.enter();
             let snapshot = conn.unchecked_transaction()?;
             let mut stmt = snapshot.prepare_cached("SELECT unpaired FROM files WHERE id = ?1")?;
             for id in &ambiguous {
+                pg_span::tick();
                 let unpaired: Option<i64> = stmt.query_row([id], |r| r.get(0)).optional()?;
                 if unpaired == Some(1) {
                     out.ambiguous += 1;
@@ -356,64 +396,79 @@ impl PairScan<'_> {
         tail.items(count_u64(ambiguous.len()));
         drop(tail);
 
-        let close = pg_perf::span("pair_after_scan.close");
-        out.unpaired_with_data = conn.query_row(
-            concat!(
-                "SELECT count(*) FROM files WHERE unpaired = 1 AND folder_id IN (",
-                under_root!(),
-                ") AND ",
-                has_children!()
-            ),
-            params![under.key, under.upper],
-            |r| r.get::<_, u64>(0),
-        )?;
+        let close = pg_span::pg_span!(tracing::Level::INFO, "rebind.close").entered();
+        // The count walks the root's unpaired rows (an O(rows) B-tree walk the progress handler does not step through),
+        // so its statement is named for the watchdog.
+        out.unpaired_with_data = {
+            let _statement = pg_span::in_statement("rebind.close count(*)");
+            conn.query_row(
+                concat!(
+                    "SELECT count(*) FROM files WHERE unpaired = 1 AND folder_id IN (",
+                    under_root!(),
+                    ") AND ",
+                    has_children!()
+                ),
+                params![under.key, under.upper],
+                |r| r.get::<_, u64>(0),
+            )?
+        };
         drop(close);
-        pass.field("unpaired_with_data", out.unpaired_with_data);
-        pass.field("ambiguous", out.ambiguous);
-        pass.field("replaced", out.replaced);
-        pass.field("rebound", out.rebound);
+        pass.record("unpaired_with_data", out.unpaired_with_data);
+        pass.record("ambiguous", out.ambiguous);
+        pass.record("replaced", out.replaced);
+        pass.record("rebound", out.rebound);
         pass.items(out.rebound.saturating_add(out.replaced));
-        crate::transaction::attach_tx(&mut pass, tx_at);
         Ok(())
     }
 }
 
-/// The steps of one tier's batches, each a tally of its thread time: the probe that starts a batch outside any write
+/// The batch-level steps: each batch's probe (outside any write transaction), its read, its extension stamp.
+const PROBE: Class = Class { name: "probe", timed: true, rollup: false };
+const READ: Class = Class { name: "read", timed: true, rollup: false };
+const STAMP: Class = Class { name: "stamp", timed: true, rollup: false };
+/// The per-row steps: each fresh row's candidate query, its rebind or replacement, and its clearing. Counted always, timed
+/// only under `pg_span::timing()`.
+const QUERY: Class = Class { name: "query", timed: false, rollup: false };
+const WRITE: Class = Class { name: "write", timed: false, rollup: false };
+const CLEAR: Class = Class { name: "clear", timed: false, rollup: false };
+/// The volumes read once at tier 2's first batch.
+const VOLUMES: Class = Class { name: "volumes", timed: true, rollup: false };
+
+/// The steps of one tier's batches, each a tally of the tier's span: the probe that starts a batch outside any write
 /// transaction, the batch's read (its count is the batches, its items the rows), the extension stamp, the candidate
-/// queries, the rebinds and replacements, and the clearing. [`Steps::close`] puts them on the tier's span.
+/// queries, the rebinds and replacements, and the clearing. The tiers' tallies are the tier span's own, so [`Steps::close`]
+/// only puts the rows and the counts on the span.
 struct Steps {
-    probe: pg_perf::Tally,
-    read: pg_perf::Tally,
-    stamp: pg_perf::Tally,
-    query: pg_perf::Tally,
-    write: pg_perf::Tally,
-    clear: pg_perf::Tally,
+    probe: TallyHandle,
+    read: TallyHandle,
+    stamp: TallyHandle,
+    query: TallyHandle,
+    write: TallyHandle,
+    clear: TallyHandle,
 }
 
 impl Steps {
-    fn new() -> Steps {
+    /// The steps of the tier span `span`, which declares `tally_scope`.
+    fn new(span: &tracing::Span) -> Steps {
         Steps {
-            probe: pg_perf::Tally::new("probe"),
-            read: pg_perf::Tally::new("read"),
-            stamp: pg_perf::Tally::new("stamp"),
-            query: pg_perf::Tally::new("query"),
-            write: pg_perf::Tally::new("write"),
-            clear: pg_perf::Tally::new("clear"),
+            probe: pg_span::tally_handle(span, PROBE),
+            read: pg_span::tally_handle(span, READ),
+            stamp: pg_span::tally_handle(span, STAMP),
+            query: pg_span::tally_handle(span, QUERY),
+            write: pg_span::tally_handle(span, WRITE),
+            clear: pg_span::tally_handle(span, CLEAR),
         }
     }
 
-    /// Closes a tier's span: the rows it read (its items), its batches, its steps, its transactions, and `counts`.
-    fn close(&self, mut span: pg_perf::Span, tx: crate::transaction::TxMark, counts: &[(&str, u64)]) {
-        let (batches, rows) = self.read.totals();
+    /// Closes a tier's span: the rows it read (its items), its batches, and `counts`. Its steps and transactions are
+    /// already its tallies.
+    fn close(&self, span: &tracing::Span, counts: &[(&str, u64)]) {
+        let (batches, rows) = self.read.totals().map_or((0, 0), |t| (t.count, t.items));
         span.items(rows);
-        span.field("batches", batches);
+        span.record("batches", batches);
         for (key, n) in counts {
-            span.field(key, *n);
+            span.record(*key, *n);
         }
-        for tally in [&self.probe, &self.read, &self.stamp, &self.query, &self.write, &self.clear] {
-            span.attach(tally);
-        }
-        crate::transaction::attach_tx(&mut span, tx);
     }
 }
 
@@ -434,9 +489,11 @@ fn in_batches(
 ) -> Result<()> {
     let mut after = i64::MIN;
     loop {
+        pg_span::tick();
         // A probe outside any write transaction: a root with no fresh row past `after` takes no write lock.
         let more = {
             let _probe = steps.probe.timer();
+            let _span = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.probe").entered();
             !fresh_rows(conn, under, after, 1)?.is_empty()
         };
         if !more {
@@ -451,6 +508,7 @@ fn in_batches(
             rows
         };
         let Some(last) = batch.last().map(|f| f.id) else { return Ok(()) };
+        let read = batch.len();
         // A rebind or a replacement revives a row with the fresh row's extension, which this build holds.
         {
             let _stamp = steps.stamp.timer();
@@ -463,6 +521,12 @@ fn in_batches(
         fault::after_batch()?;
         tx.commit()?;
         out.absorb(staged);
+        tracing::debug!(
+            read = count_u64(read),
+            tiered = count_u64(batch.len()),
+            after = last,
+            "rebind batch committed"
+        );
         after = last;
     }
 }
@@ -505,6 +569,8 @@ mod fault {
 
 /// The volumes of the files this scan saw: those of the rows in the walk's set.
 fn seen_volumes(tx: &Transaction) -> Result<std::collections::BTreeSet<i64>> {
+    // A statement over the walk's set and the files: a join the progress handler steps through, named for the watchdog.
+    let _statement = pg_span::in_statement("seen_volumes");
     let mut stmt = tx.prepare(
         "SELECT DISTINCT files.volume FROM temp.scan_seen s JOIN files ON files.id = s.id WHERE files.volume IS NOT NULL",
     )?;
@@ -801,19 +867,31 @@ mod tests {
             .unwrap()
     }
 
-    /// The pairing's spans follow the span rule (`pg_perf::span`): the pass is `pass.pair_after_scan`, and its steps are
-    /// `pair_after_scan.<step>`, as a capture of one pairing records them.
+    /// The pairing's spans follow the span rule: the pass is `pass.rebind`, and its steps are `rebind.<step>` (and the
+    /// per-batch `pairing.probe`), all emitted from this module, as a capture of one pairing records them. The pass carries
+    /// its pass name and the counts it made; a tier carries its batches.
     #[test]
     fn the_pairing_spans_are_named_by_the_span_rule() {
         let rules = PathRules::Windows;
         let mut c = catalog(rules);
         let first = begin(&mut c);
         found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
-        let (_, records) = pg_perf::capture(|| pair(&mut c, first, true));
-        let names: Vec<&str> = records.iter().filter_map(|r| r.get("name")?.as_str()).collect();
-        assert!(names.contains(&"pass.pair_after_scan"), "{names:?}");
-        assert!(names.contains(&"pair_after_scan.tier1"), "{names:?}");
-        assert!(names.iter().all(|n| *n == "pass.pair_after_scan" || n.starts_with("pair_after_scan.")), "{names:?}");
+        let (_, records) = pg_testkit::capture(|| pair(&mut c, first, true));
+        let module = module_path!().trim_end_matches("::tests");
+        let closed: Vec<&pg_testkit::Captured> =
+            records.iter().filter(|r| r.kind == pg_testkit::Kind::Close && r.target == module).collect();
+        let names: Vec<&str> = closed.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"pass.rebind"), "{names:?}");
+        assert!(names.contains(&"rebind.tier1"), "{names:?}");
+        assert!(
+            names.iter().all(|n| *n == "pass.rebind" || *n == "pairing.probe" || n.starts_with("rebind.")),
+            "{names:?}"
+        );
+        let pass = closed.iter().find(|r| r.name == "pass.rebind").expect("the pass closes");
+        assert_eq!(pass.field("pass"), Some("rebind"));
+        assert!(pass.field("unpaired_with_data").is_some(), "{:?}", pass.fields);
+        let tier1 = closed.iter().find(|r| r.name == "rebind.tier1").expect("tier 1 closes");
+        assert!(tier1.field("batches").is_some(), "{:?}", tier1.fields);
     }
 
     /// A pairing that fails after some batches committed returns what they did with its error (section 5): here tier 1's

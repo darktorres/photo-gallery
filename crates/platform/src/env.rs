@@ -21,12 +21,10 @@ pub enum Var {
     Prefs,
     /// The ExifTool program (`pg_exiftool::Program`).
     Exiftool,
-    /// The perf log (the desktop's trace, and `pg-driver`).
-    PerfLog,
+    /// The log's detail filter: tracing directives such as `pg_scan=debug`; the floor is always on.
+    Log,
     /// The thumbnail cache's cap in GiB (the desktop's start).
     ThumbCapGib,
-    /// The stage timings on stderr (the desktop's trace).
-    Trace,
     /// The developer options (the command line).
     Dev,
     /// The file the desktop records its replay to.
@@ -57,9 +55,8 @@ impl Var {
             Var::CatalogDir => "PG_CATALOG_DIR",
             Var::Prefs => "PG_PREFS",
             Var::Exiftool => "PG_EXIFTOOL",
-            Var::PerfLog => "PG_PERF_LOG",
+            Var::Log => "PG_LOG",
             Var::ThumbCapGib => "PG_THUMB_CAP_GIB",
-            Var::Trace => "PG_TRACE",
             Var::Dev => "PG_DEV",
             Var::Record => "PG_RECORD",
             Var::DhatUntrimmed => "PG_DHAT_UNTRIMMED",
@@ -83,7 +80,7 @@ pub enum Kind {
     Flag,
     /// A number.
     Number,
-    /// Free text, read by a build script or a shader.
+    /// Free text: read by a build script or a shader, or by the app as a filter's directives (`PG_LOG`).
     Text,
 }
 
@@ -140,22 +137,16 @@ pub const VARS: &[Spec] = &[
         doc: "The ExifTool program; `exiftool` on PATH when unset.",
     },
     Spec {
-        name: "PG_PERF_LOG",
-        kind: Kind::Path,
+        name: "PG_LOG",
+        kind: Kind::Text,
         reader: Reader::App,
-        doc: "A file the perf log is appended to, read back by `pg-driver perf`.",
+        doc: "The log's detail filter: tracing directives such as `pg_scan=debug`; the floor is always on.",
     },
     Spec {
         name: "PG_THUMB_CAP_GIB",
         kind: Kind::Number,
         reader: Reader::App,
         doc: "The thumbnail cache's size limit in GiB, above zero; unset keeps the cache's own cap.",
-    },
-    Spec {
-        name: "PG_TRACE",
-        kind: Kind::Flag,
-        reader: Reader::App,
-        doc: "On: each stage's milliseconds are printed on stderr as it is reached.",
     },
     Spec {
         name: "PG_DEV",
@@ -357,22 +348,22 @@ mod tests {
         }
     }
 
-    // An empty value is unset for every reader: `PG_DEV=` and `PG_HOME=` mean nothing was said.
+    // An empty value is unset for every reader: `PG_DEV=`, `PG_HOME=` and `PG_LOG=` mean nothing was said.
     #[test]
     fn an_empty_value_is_unset_for_every_reader() {
-        let blank = env(&[("PG_HOME", ""), ("PG_TRACE", ""), ("PG_DEV", "")]);
+        let blank = env(&[("PG_HOME", ""), ("PG_DEV", ""), ("PG_LOG", "")]);
         assert_eq!(value(&blank, Var::Home), None);
-        assert_eq!(flag_in(&blank, Var::Trace), Parsed::Unset);
         assert_eq!(flag_in(&blank, Var::Dev), Parsed::Unset);
+        assert_eq!(value(&blank, Var::Log), None);
     }
 
     // A flag says on, off, or that its value is not one of them; the caller reports the last.
     #[test]
     fn a_flag_says_on_off_or_invalid() {
-        assert_eq!(flag_in(env(&[("PG_TRACE", "1")]), Var::Trace), Parsed::On);
-        assert_eq!(flag_in(env(&[("PG_TRACE", "off")]), Var::Trace), Parsed::Off);
-        assert_eq!(flag_in(env(&[("PG_TRACE", "maybe")]), Var::Trace), Parsed::Invalid("maybe".into()));
-        assert_eq!(flag_in(env(&[]), Var::Trace), Parsed::Unset);
+        assert_eq!(flag_in(env(&[("PG_DEV", "1")]), Var::Dev), Parsed::On);
+        assert_eq!(flag_in(env(&[("PG_DEV", "off")]), Var::Dev), Parsed::Off);
+        assert_eq!(flag_in(env(&[("PG_DEV", "maybe")]), Var::Dev), Parsed::Invalid("maybe".into()));
+        assert_eq!(flag_in(env(&[]), Var::Dev), Parsed::Unset);
     }
 
     // Every variable a typed reader reads is registered, once, under the same name.
@@ -383,9 +374,8 @@ mod tests {
             Var::CatalogDir,
             Var::Prefs,
             Var::Exiftool,
-            Var::PerfLog,
+            Var::Log,
             Var::ThumbCapGib,
-            Var::Trace,
             Var::Dev,
             Var::Record,
             Var::DhatUntrimmed,

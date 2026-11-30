@@ -221,14 +221,14 @@ fn load_fixture() -> Option<LaneLines> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) => {
-            pg_log::warn("lanes", &format!("the lane rows {} can't be read: {e:#}", path.display()));
+            tracing::warn!("the lane rows {} can't be read: {e:#}", path.display());
             return Some(LaneLines { crop: Progress::idle(), crop_since_work: None, lanes: Vec::new() });
         }
     };
     match parse_fixture(&text) {
         Ok(fixture) => Some(fixture),
         Err(e) => {
-            pg_log::warn("lanes", &format!("the lane rows {} don't parse: {e:#}", path.display()));
+            tracing::warn!("the lane rows {} don't parse: {e:#}", path.display());
             Some(LaneLines { crop: Progress::idle(), crop_since_work: None, lanes: Vec::new() })
         }
     }

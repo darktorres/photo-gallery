@@ -12,6 +12,8 @@ is for that one run (the notifications' F1 against the F0 baseline). The budgets
 which has seven entries: `scan_walk.again` <= +10%, `scan_walk.first` <= +20%, `import_flush` <= +30%,
 `pending_import` <= +2%, `inbox_refresh.closed` <= -90%, `inbox_refresh.open` <= -70% and `pending_thumbs` <= +18%.
 A bench that misses its budget fails, and is not re-baselined with --update (the two are refused together).
+The logging change (docs/plans/LOGGING_PLAN.md, Stage F) has no budgets file yet: the plan does not give its numbers. A
+budgets file for it is written, then named with `--budgets FILE`; the default file stays the earlier milestone's record.
 """
 
 import os

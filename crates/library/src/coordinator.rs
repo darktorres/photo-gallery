@@ -199,19 +199,19 @@ impl Lanes {
         // The removals an earlier run left are parked before any lane starts (D5), and released by the hide job once hidden.
         park_earlier_removals(&lanes.shared);
         let weak = Arc::downgrade(&lanes);
-        let coordinator = Service::start("lane coordinator", move |waker| coordinate(&weak, waker))
+        let coordinator = Service::start("lane-coord", move |waker| coordinate(&weak, waker))
             .map_err(|e| Error::step("can't start the lane coordinator", e))?;
         let _ = lanes.coordinator.set(Arc::new(coordinator));
         let weak = Arc::downgrade(&lanes);
-        let cropper = Service::start("crop job", move |waker| crop(&weak, waker))
+        let cropper = Service::start("crop-job", move |waker| crop(&weak, waker))
             .map_err(|e| Error::step("start the crop job", e))?;
         let _ = lanes.cropper.set(Arc::new(cropper));
         let weak = Arc::downgrade(&lanes);
-        let hide = Service::start("hide job", move |waker| hide_removals(&weak, waker))
+        let hide = Service::start("hide-job", move |waker| hide_removals(&weak, waker))
             .map_err(|e| Error::step("start the hide job", e))?;
         let _ = lanes.hide.set(Arc::new(hide));
         let weak = Arc::downgrade(&lanes);
-        let deletes = Service::start("delete job", move |waker| delete_removals(&weak, waker))
+        let deletes = Service::start("del-job", move |waker| delete_removals(&weak, waker))
             .map_err(|e| Error::step("start the delete job", e))?;
         let _ = lanes.deletes.set(Arc::new(deletes));
         Ok(lanes)
@@ -595,7 +595,7 @@ impl Lanes {
         let weak = Arc::downgrade(self);
         let ending = retiring.clone();
         let spawned =
-            std::thread::Builder::new().name("lane retire".into()).spawn(move || finish_retired(&weak, ending));
+            std::thread::Builder::new().name("lane-retire".into()).spawn(move || finish_retired(&weak, ending));
         // No thread to end them on: they are ended here, which waits as the coordinator's own round would.
         if spawned.is_err() {
             finish_retired(&Arc::downgrade(self), retiring);
@@ -608,8 +608,9 @@ impl Lanes {
         reg.next_number += 1;
         let inner = Arc::new(Inner::new(self.shared.clone(), number, self.root.lane()));
         let job = inner.clone();
-        let service = Service::start("background job", move |waker| job.run(waker))
+        let service = Service::start(&format!("lane-{number}-round"), move |waker| job.run(waker))
             .map_err(|e| Error::step("start a background job lane", e))?;
+        tracing::info!(lane = number, "lane created");
         Ok(Lane { inner, service: Arc::new(service), roots: Vec::new() })
     }
 
@@ -617,7 +618,7 @@ impl Lanes {
     fn spawn_probe(self: &Arc<Self>, root: RulePath, key: String, rules: PathRules) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         let drives = self.drives.clone();
-        std::thread::Builder::new().name("drive probe".into()).spawn(move || {
+        std::thread::Builder::new().name("drive-probe".into()).spawn(move || {
             let place = probe_place(rules, &root, drives.as_ref());
             if let Some(lanes) = weak.upgrade() {
                 {
@@ -840,6 +841,7 @@ fn finish_retired(weak: &Weak<Lanes>, retiring: Vec<Lane>) {
         lane.inner.save_profiles();
         let moved = lane.inner.take_scans();
         lane.inner.shared.tally.lane_retired(lane.inner.number);
+        tracing::info!(lane = lane.inner.number, "lane retired");
         if let Some(lanes) = weak.upgrade() {
             let mut reg = lanes.registry();
             reg.retiring.retain(|kept| kept.inner.number != lane.inner.number);

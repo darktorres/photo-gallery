@@ -10,14 +10,28 @@ use pg_jobs::failure::Failed;
 use pg_jobs::schedule::{Pass, Step};
 use pg_model::ids::FileId;
 use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigger, error_text, tidy};
+use pg_model::num::count_u64;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_scan::ScanError;
+use pg_span::Counts;
 
 use crate::Error;
 use crate::inner::Inner;
 use crate::scans;
 use crate::shared::Shared;
 use crate::tuning::TunedPass;
+
+/// A pass's span, with its `pass` and `lane` fields and the tallies its transactions credit: at `info`, or at `debug` while
+/// the lane's rounds keep failing (`Cx::demoted`). Both callsites are literal, so each keeps its own level.
+macro_rules! pass_span {
+    ($cx:expr, $name:expr, $pass:expr) => {
+        if $cx.demoted {
+            pg_span::pg_span!(tracing::Level::DEBUG, $name, pass = $pass, lane = $cx.inner.number, tally_scope = true)
+        } else {
+            pg_span::pg_span!(tracing::Level::INFO, $name, pass = $pass, lane = $cx.inner.number, tally_scope = true)
+        }
+    };
+}
 
 /// A lane's pass context: the lane, its round's connection, and whether a pass of the round failed with an error it said
 /// with a notice of its own (the thumbnail cache's states, section 10 D7): the round is then a failed one for the backoff,
@@ -29,6 +43,8 @@ pub(crate) struct Cx<'a> {
     /// The import pass's reads of this round, once it has run: the Hashes pass counts them with its own, under the one
     /// Import notice (a lane's entry for a pass is replaced by each report, so two reports would not add up).
     pub(crate) import_reads: Option<ImportReads>,
+    /// Whether the round's spans are at debug (`Streak::demoted`): the passes' spans follow it.
+    pub(crate) demoted: bool,
 }
 
 /// What the import pass read in a round: the files it couldn't read, and whether it ran to its end.
@@ -67,9 +83,15 @@ pub(crate) const LOSSES_SAID: u32 = 3;
 /// failure of either is said as an event (`ScanFailed`, not a walk's).
 pub(crate) fn after_pairing(inner: &Inner, rules: PathRules, path: &RulePath, pairing: &pg_catalog::pair::Pairing) {
     let stale: Vec<FileId> = pairing.replaced_ids.iter().chain(&pairing.deleted_ids).copied().collect();
+    // The thumbnails are forgotten one statement at a time (`forget_replaced` pulses per thumbnail): this span is their
+    // owner, with the count up front, so a stall in them shows as this span's.
+    let span = pg_span::pg_span!(tracing::Level::INFO, "after_pairing");
+    let _entered = span.enter();
+    span.total(count_u64(stale.len()));
     for (_, e) in scans::forget_replaced(&inner.shared.thumbs, &stale) {
         inner.notify(Notice::ScanFailed { root: path.clone(), error: error_text(&e), walk: false });
     }
+    span.items(count_u64(stale.len()));
     for (temp, e) in pg_writeback::discard_temps(rules, &pairing.temps) {
         inner.notify(Notice::ScanFailed {
             root: path.clone(),
@@ -103,7 +125,19 @@ impl Pass<Cx<'_>> for Scans {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
         let shared = &cx.inner.shared;
         let rules = cx.catalog.rules();
+        let pass = pass_span!(cx, "pass.scan", "scan");
+        let _pass = pass.enter();
+        // The folders asked for when the pass began: the count is the pass's total (the walks it ends with come after).
+        let queued = count_u64(cx.inner.scans().len());
+        pass.total(queued);
+        if queued > 0 {
+            tracing::info!(lane = cx.inner.number, count = queued, "pending.scans");
+        } else {
+            tracing::debug!(lane = cx.inner.number, count = queued, "pending.scans");
+        }
         loop {
+            // A pulse per folder the pass takes: the walks are the pass's loop, and each one is long.
+            pg_span::tick();
             let Some(path) = cx.inner.scans().pop_front() else {
                 return Ok(Step::Done);
             };
@@ -127,9 +161,25 @@ impl Pass<Cx<'_>> for Scans {
                 let _walking = Walking::begin(&cx.inner.scanning, &path);
                 pg_scan::scan(cx.catalog, &path, &cx.inner.ctl)
             };
+            // How the walk ended, for the log (the folder itself is traced by the scan): the losses and failures say so at
+            // info, the rest at debug.
+            let outcome = match &scanned {
+                Ok(s) if s.complete => "complete",
+                Ok(_) => "preempted",
+                Err(ScanError::Refused(_)) => "refused",
+                Err(ScanError::Busy { .. }) => "busy",
+                Err(ScanError::Removed { .. }) => "removed",
+                Err(ScanError::LeaseLost { .. }) => "lease_lost",
+                Err(ScanError::Failed { .. }) => "failed",
+            };
+            if matches!(outcome, "lease_lost" | "failed") {
+                tracing::info!(lane = cx.inner.number, outcome, "a walk ended");
+            } else {
+                tracing::debug!(lane = cx.inner.number, outcome, "a walk ended");
+            }
             // What a scan leaves to the runner after the scan's phase has closed: the replaced thumbnails, the temp files, the
             // notices.
-            let _after = pg_perf::span("scan.after");
+            let _after = pg_span::pg_span!(tracing::Level::INFO, "scan.after").entered();
             // What the pairing's committed batches did is acted on however the walk ended (section 5): a walk that failed
             // after them carries them in its error.
             if let Some(pairing) = scanned.as_ref().map_or_else(ScanError::pairing, |s| Some(&s.pairing)) {
@@ -213,6 +263,8 @@ pub(crate) struct Import;
 
 impl Pass<Cx<'_>> for Import {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
+        let pass = pass_span!(cx, "pass.import", "import");
+        let _pass = pass.enter();
         let volumes = cx.inner.volume_set();
         let opts = cx.inner.options(TunedPass::Import);
         let s = pg_import::import_while(cx.catalog, &opts, &volumes, &|| true, &cx.inner.ctl)?;
@@ -232,6 +284,8 @@ pub(crate) struct Hashes;
 
 impl Pass<Cx<'_>> for Hashes {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
+        let pass = pass_span!(cx, "pass.hashes", "hashes");
+        let _pass = pass.enter();
         let features = cx.inner.shared.features.clone();
         // The import's reads of this round (none when it didn't run), which the Import notice counts with the hashes'.
         let (imported, imported_complete) =
@@ -268,6 +322,8 @@ pub(crate) struct Pairing;
 
 impl Pass<Cx<'_>> for Pairing {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
+        let pass = pass_span!(cx, "pass.pairing", "pairing");
+        let _pass = pass.enter();
         if !cx.inner.shared.features.get().duplicates {
             return Ok(Step::Done);
         }
@@ -276,6 +332,8 @@ impl Pass<Cx<'_>> for Pairing {
             return Ok(Step::Done);
         }
         while gate.next() {
+            // A pulse per join step: one lane's join is a pass of seconds to minutes, and each step is a batch of pairs.
+            pg_span::tick();
             let s = match pg_import::pairs::pair(cx.catalog, &cx.inner.base_options(), &cx.inner.ctl) {
                 Ok(s) => s,
                 Err(e) => {
@@ -303,6 +361,8 @@ pub(crate) struct Borders;
 
 impl Pass<Cx<'_>> for Borders {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
+        let pass = pass_span!(cx, "pass.borders", "borders");
+        let _pass = pass.enter();
         let features = cx.inner.shared.features.clone();
         if !features.get().borders {
             // Nothing is looked for, so nothing is unreadable: a notice from an earlier pass is no longer true.

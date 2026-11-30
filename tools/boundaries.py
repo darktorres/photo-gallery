@@ -25,6 +25,13 @@
    (`crates/<crate>/build.rs`) reads cargo's variables by the build protocol and is exempt by its path. Pg-platform's
    own two environment functions (the reader and the one write) are in `ENV_READERS`: only the bodies of the functions
    it names may call `std::env`.
+6. Subscriber: `tracing_subscriber` is used only by pg-span (the registry lookup its tallies read), pg-log (the layers,
+   the filter and the reload) and pg-testkit (the test capture). The emitting crates use `tracing`'s macros alone.
+7. Logging runtime: the calls that start, attach, configure or end the log (`pg_log::pipeline::install`,
+   `install_with_stderr`, `attach`, `shutdown`, `on_panic`, `set_filter`, `session_end_died`) are made only from the
+   entry points listed in `PG_LOG_CALLERS`, each with its reason. Reading the log (`read`, `summary`) is not a runtime call.
+8. Standard streams: `stderr()` and `stdout()` are called only from the files in `STDIO_OWNERS`, each with its reason.
+   The output of a command goes through its entry point, and the emitters write through `tracing`.
 
 Production code is a crate's `src/` and its build script, without `#[cfg(test)]` items (an inline module, or a
 `mod name;` whose file is then left out too). The test helpers are checked like the rest: pg-testkit's folders are pg-platform's
@@ -87,6 +94,30 @@ VERBATIM_OWNER = "crates/platform/src/native.rs"
 # A raw read of a `PG_*` variable through std, by its literal name. Every app and build variable is read through
 # `pg_platform::env` (one rule for an empty value); build scripts are checked too, since they are not exempt from this.
 RAW_PG_READ = re.compile(r'\benv::(?:var|var_os)\(\s*(?:b?"PG_)')
+# The crates that may use `tracing_subscriber` (rule 6): the subscriber, the registry lookup of the emitting side, and the
+# test capture. Every other crate's production code emits through `tracing`'s macros only.
+SUBSCRIBER_CRATES = {"span", "log", "testkit"}
+SUBSCRIBER_USE = re.compile(r"\btracing_subscriber\b")
+# The files that start, attach, configure or end the logging pipeline (rule 7), each with its reason. Their functions
+# are the only callers of the runtime calls: a window's panic callback is registered by `panic_log::install`, which `run`
+# calls, so that file is listed too.
+PG_LOG_CALLERS: dict[str, str] = {
+    "crates/desktop/src/lib.rs": "the window's entry point: install, attach (`attach_log`), and shutdown when `run` ends",
+    "crates/driver/src/main.rs": "the driver's entry point: install, the session filter, attach, and shutdown at exit",
+    "crates/desktop/src/panic_log.rs": "the window's panic callback, registered once by `panic_log::install`, which `run` calls",
+    "crates/desktop/src/log_model.rs": "the log view's verbosity control: `set_filter` changes this session's detail; it does not start, attach or end the log",
+}
+PG_LOG_RUNTIME = re.compile(
+    r"\bpg_log::(?:pipeline::)?(install_with_stderr|install|attach|shutdown|on_panic|set_filter|session_end_died)\b"
+)
+# A standard stream written by a call (rule 8): `io::stderr()`, `std::io::stdout()`, or a `stdout()` brought in by `use`.
+STDIO_CALL = re.compile(r"\b(?:stderr|stdout)\(\)")
+# The files that write a standard stream in production code (rule 8), each with its reason.
+STDIO_OWNERS: dict[str, str] = {
+    "crates/driver/src/main.rs": "the driver's results on stdout, its progress and errors on stderr, and the `borders` pipe",
+    "crates/desktop/src/lib.rs": "the command line's refusal of a screenshot run, and the console line of a fatal error",
+    "crates/platform/src/testing.rs": "the test harness's stderr line (`eprintln!` goes through libtest's capture)",
+}
 
 
 def short(package):
@@ -364,6 +395,44 @@ def check_raw_pg_reads(files):
     return failures
 
 
+def check_subscriber(files):
+    """Rule 6: `tracing_subscriber` only in the crates of SUBSCRIBER_CRATES."""
+    failures = []
+    for path, text in files.items():
+        if crate_of(path) in SUBSCRIBER_CRATES:
+            continue
+        for m in SUBSCRIBER_USE.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            failures.append(f"{rel(path)}:{line}: tracing_subscriber (only pg-span, pg-log and pg-testkit use it)")
+    return failures
+
+
+def check_pg_log_calls(files):
+    """Rule 7: the logging pipeline's runtime calls only in the files of PG_LOG_CALLERS."""
+    failures = []
+    for path, text in files.items():
+        if rel(path) in PG_LOG_CALLERS:
+            continue
+        for m in PG_LOG_RUNTIME.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            code = text.splitlines()[line - 1].strip()
+            failures.append(f"{rel(path)}:{line}: {code} (only an entry point starts the log; see PG_LOG_CALLERS)")
+    return failures
+
+
+def check_stdio(files):
+    """Rule 8: `stderr()` and `stdout()` written only in the files of STDIO_OWNERS."""
+    failures = []
+    for path, text in files.items():
+        if rel(path) in STDIO_OWNERS:
+            continue
+        for m in STDIO_CALL.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            code = text.splitlines()[line - 1].strip()
+            failures.append(f"{rel(path)}:{line}: {code} (a standard stream is written by its entry point; see STDIO_OWNERS)")
+    return failures
+
+
 def main():
     graph = metadata()
     files = production_files()
@@ -377,6 +446,9 @@ def main():
         ("Windows modules of pg-platform named windows", check_windows_modules(files)),
         ("verbatim prefix only in pg-platform's native module", check_verbatim(files)),
         ("PG_ variables read through pg-platform (build scripts included)", check_raw_pg_reads(files)),
+        ("tracing_subscriber only in span, log and testkit", check_subscriber(files)),
+        ("logging pipeline started only by an entry point", check_pg_log_calls(files)),
+        ("standard streams written only by their owners", check_stdio(files)),
     ]
     failed = 0
     for title, failures in sections:

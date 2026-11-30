@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pg_catalog::ledger::Failure as LedgerFailure;
 use pg_catalog::{Catalog, Listed};
-use pg_render::maker::{MakeError, Maker};
+use pg_render::maker::{MakeError, Maker, RenderTallies};
 use pg_thumbcache::{Pending, Thumb, ThumbCache, ThumbWork};
 
 use pg_jobs::control::Control;
@@ -25,6 +25,7 @@ use pg_model::num::count_u64;
 use pg_model::progress::PassPhase;
 use pg_model::size::ThumbHeight;
 use pg_platform::clock::unix_now;
+use pg_span::Counts;
 
 mod error;
 mod pending;
@@ -278,28 +279,29 @@ pub fn run_while(
     maker: &MakerSource,
     ctl: &Control,
 ) -> Ran<ThumbStats> {
-    // The pass's span in the perf log: the pending query and the setup before its phase, the phase, and the finish after.
-    let mut pass = pg_perf::span("pass.thumbs");
-    let tx_at = pg_catalog::tx_mark();
-    // The maker's steps the workers run for this pass: process-wide tallies, so the pass attaches what they grew by.
-    let steps = [
-        &pg_render::maker::DECODE,
-        &pg_render::maker::RESIZE,
-        &pg_render::maker::ENCODE,
-        &pg_render::maker::JPEG_FALLBACK,
-    ];
-    let step_marks = steps.map(|step| step.mark());
+    // The pass's span in the run's log: the pending query and the setup before its phase, the phase, and the finish
+    // after. It owns the tallies of the write transactions made inside it (`pg_catalog` credits the nearest scope).
+    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.thumbs", pass = "thumbs", tally_scope = true);
+    let _pass = pass.enter();
     // To read the candidates from, check each file against before its thumbnail is kept, and for the failure ledger.
     let catalog = Catalog::open(catalog_path, pg_platform::native::PATH_RULES)
         .map_err(Error::from)
         .map_err(stopped(ThumbStats::empty(0)))?;
-    let pending = pg_perf::span("pending.thumbs");
+    let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.thumbs");
     // The catalog's candidates and the cache's entries, merged (section 10, D10): each read on its own owner's
     // connection, so a failure says whose it was.
-    let Pending { work, snapshot } =
-        pending::work(cache, &catalog, thumb, volumes).map_err(stopped(ThumbStats::empty(0)))?;
-    drop(pending);
+    let Pending { work, snapshot } = pending_span
+        .in_scope(|| pending::work(cache, &catalog, thumb, volumes))
+        .map_err(stopped(ThumbStats::empty(0)))?;
     let items = &work.items;
+    // The pending query's count: work owed says so at info, none at debug, and the pass's total is the count.
+    let owed = count_u64(items.len());
+    if owed > 0 {
+        tracing::info!(count = owed, "pending.thumbs");
+    } else {
+        tracing::debug!(count = owed, "pending.thumbs");
+    }
+    pass.total(owed);
     let mut stats = ThumbStats::empty(items.len());
     if items.is_empty() {
         let finished = cache.checked(&snapshot, None).and_then(|()| cache.shrink()).map_err(Error::CacheStore);
@@ -310,7 +312,8 @@ pub fn run_while(
         Ok((bytes, _)) => bytes,
         Err(error) => return Err(stopped(stats)(error)),
     };
-    let setup = pg_perf::span("thumbs.setup");
+    let setup = pg_span::pg_span!(tracing::Level::DEBUG, "thumbs.setup");
+    let setup_entered = setup.enter();
     let sep = catalog.rules().sep_byte();
     // The files the ledger holds: only those leave it when they are made (a clear of every file made would take the
     // catalog's write lock at every batch).
@@ -323,7 +326,7 @@ pub fn run_while(
         Ok(retries) => retries,
         Err(e) => return Err(stopped(stats)(Error::Catalog(e))),
     };
-    drop(setup);
+    drop(setup_entered);
     // The thumbnails' buffers, back from the cache's writer with each batch (and from the ones not kept), for the
     // workers to make the next ones in: about a batch's worth and one per worker and slot, not one per file.
     let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -360,6 +363,8 @@ pub fn run_while(
             .collect();
         let mut current = catalog.currents(&checks)?.into_iter();
         for (item, result) in batch.drain(..) {
+            // A pulse per result of the batch: the checks and the writes below are per result too.
+            pg_span::tick();
             *tried += 1;
             let result = match result {
                 Ok(data) => Ok(data),
@@ -438,6 +443,8 @@ pub fn run_while(
         Ok(stored && still_wanted())
     };
 
+    // The render steps of this pass's pictures, counted into the pass's span.
+    let tallies = RenderTallies::new(&pass);
     let (writing, ran) = pipeline::batched(
         pipeline::Pass { items, opts, ctl },
         |item, wide| {
@@ -451,6 +458,8 @@ pub fn run_while(
         },
         maker,
         |maker, item, bytes| {
+            // A pulse per thumbnail made, on the worker that makes it.
+            pg_span::tick();
             #[cfg(test)]
             tests::fault(item.id);
             let mut out = spare.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
@@ -462,9 +471,15 @@ pub fn run_while(
                     let height = pg_model::num::index(thumb.get());
                     maker
                         .load_frame(&disk, at, item.source.turns, height)
-                        .and_then(|()| maker.encode_frame_into(height, &mut out))
+                        .and_then(|()| maker.encode_frame_into_with(height, &mut out, &tallies))
                 }
-                None => maker.make_into(bytes, pg_model::num::index(thumb.get()), item.source.turns, &mut out),
+                None => maker.make_into_with(
+                    bytes,
+                    pg_model::num::index(thumb.get()),
+                    item.source.turns,
+                    &mut out,
+                    &tallies,
+                ),
             };
             match made {
                 Ok(()) => Ok(out),
@@ -492,19 +507,23 @@ pub fn run_while(
     }
     drop(phase);
     stats.complete = !stats.cache_full && !stats.stopped && tried == items.len();
-    let finish = pg_perf::span("thumbs.finish");
+    let finish = pg_span::pg_span!(tracing::Level::INFO, "thumbs.finish");
+    let finish_entered = finish.enter();
     // The checks after the pipeline are the cache's stores: an error comes back with the stats so far (D6).
     let checked = if stats.complete { cache.checked(&snapshot, first_failed) } else { Ok(()) };
     if let Err(e) = checked.and_then(|()| cache.shrink()) {
         return Err(stopped(stats)(Error::CacheStore(e)));
     }
-    drop(finish);
+    tracing::info!(
+        made = count_u64(stats.made),
+        failed = count_u64(stats.failed),
+        unreadable = count_u64(stats.unreadable),
+        complete = stats.complete,
+        "the thumbnails pass finished"
+    );
+    drop(finish_entered);
     pass.items(count_u64(stats.made));
     pass.failed(count_u64(stats.failed));
-    for (step, mark) in steps.iter().zip(step_marks) {
-        pass.attach_since(step, mark);
-    }
-    pg_catalog::attach_tx(&mut pass, tx_at);
     Ok(stats)
 }
 #[cfg(test)]

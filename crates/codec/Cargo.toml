@@ -24,6 +24,7 @@ parajpeg.workspace = true
 png.workspace = true
 thiserror.workspace = true
 tiff.workspace = true
+tracing.workspace = true
 turbojpeg.workspace = true
 weezl.workspace = true
 webp.workspace = true

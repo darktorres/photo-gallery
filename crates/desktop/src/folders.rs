@@ -170,19 +170,27 @@ impl qobject::FolderModel {
     pub(crate) fn reload(mut self: Pin<&mut Self>) {
         let ticket = self.as_mut().rust_mut().revisions.issue();
         let model = self.qt_thread();
+        let started = pg_span::mono_ms();
         crate::app::session().tree(move |tree| {
             // None when the read failed (the inbox says why): `apply` keeps the tree it had.
             let tree = crate::app::observe(pg_model::notice::Op::Tree, tree, |e| {
                 pg_model::notice::Notice::TreeFailed { error: pg_model::notice::error_text(e) }
             });
-            crate::pump::deliver(&model, move |model| model.apply(ticket, tree));
+            crate::pump::deliver(&model, move |model| model.apply(ticket, tree, started));
         });
     }
 
     /// The tree read is applied. A read that failed after a tree was shown keeps that tree: a scan's reload must not move
     /// the listed folder out of the tree (the start's gate and the saved session follow it). At the start, when no tree
-    /// was shown yet, a failed read is an empty tree, as it was.
-    fn apply(mut self: Pin<&mut Self>, ticket: Ticket, tree: Option<FolderTree>) {
+    /// was shown yet, a failed read is an empty tree, as it was. `started` is when the read was asked for (`pg_span::mono_ms`).
+    fn apply(mut self: Pin<&mut Self>, ticket: Ticket, tree: Option<FolderTree>, started: u64) {
+        tracing::debug!(
+            folders = tree.as_ref().map_or(0, FolderTree::len),
+            failed = tree.is_none(),
+            latest = self.revisions.is_latest(ticket),
+            elapsed_ms = pg_span::mono_ms().saturating_sub(started),
+            "ui.tree.read"
+        );
         if !self.revisions.is_latest(ticket) {
             return;
         }
@@ -263,6 +271,14 @@ impl qobject::FolderModel {
         if let Some(row) = row {
             return to_row(Some(row));
         }
+        // The listed folder has no row: under a folder the user collapsed, or not in the tree at all. Nothing is revealed.
+        tracing::trace!(
+            folder = %pg_platform::native::PATH_RULES.display_merged(&folder),
+            known = with(|tree| tree.find(&folder)).is_some(),
+            recursive,
+            first,
+            "ui.tree.skip"
+        );
         -1
     }
 

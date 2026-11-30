@@ -60,6 +60,22 @@ pub enum Kind {
     Details,
 }
 
+impl Kind {
+    /// The request's name, as the watchdog shows what the reader thread is reading (its note).
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Grid => "grid",
+            Kind::Tree => "folder tree",
+            Kind::Facets => "facets",
+            Kind::FailedFiles => "failed files",
+            Kind::CopyDetails => "copy details",
+            Kind::RevealFolder => "reveal folder",
+            Kind::Entries => "entries",
+            Kind::Details => "details",
+        }
+    }
+}
+
 /// What a ledger entry lists: a pass's failed files, or the folders the scans couldn't take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FailedItems {
@@ -144,7 +160,7 @@ impl Reader {
         });
         let worker = reader.clone();
         let thread = std::thread::Builder::new()
-            .name("catalog reader".into())
+            .name("catalog-reader".into())
             .spawn(move || worker.run())
             .map_err(|e| Error::Failed(format!("can't start the catalog reader: {e}")))?;
         *reader.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
@@ -179,9 +195,12 @@ impl Reader {
                         self.cancel.store(false, Ordering::SeqCst);
                         break (key, job);
                     }
+                    // Nothing to read: the thread waits for the next request, which is idle, not stalled.
+                    let _idle = pg_span::idle();
                     slots = self.wake.wait(slots).unwrap_or_else(PoisonError::into_inner);
                 }
             };
+            pg_span::note(key.1.label());
             // Opened by the first request, and again by the next one if that failed.
             let opened = match catalog.take() {
                 Some(c) => Ok(c),
@@ -242,7 +261,7 @@ impl Session {
             if !matches!(&result, Err(ReadError::Catalog(pg_catalog::Error::Interrupted)))
                 && pg_jobs::panics::catch(AssertUnwindSafe(|| deliver(result))).is_err()
             {
-                pg_log::error("reader", "a read's delivery panicked; the reader goes on");
+                tracing::error!("a read's delivery panicked; the reader goes on");
             }
         });
         let key = (self.id, kind);

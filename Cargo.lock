@@ -1269,6 +1269,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1451,6 +1460,7 @@ dependencies = [
  "pg-testrng",
  "pg-video",
  "thiserror 2.0.21",
+ "tracing",
  "xxhash-rust",
 ]
 
@@ -1462,11 +1472,11 @@ dependencies = [
  "pg-codec",
  "pg-jobs",
  "pg-library",
- "pg-log",
  "pg-model",
  "pg-platform",
  "pg-query",
  "pg-render",
+ "pg-span",
  "pg-testkit",
  "pg-thumbcache",
  "pg-writeback",
@@ -1476,6 +1486,7 @@ dependencies = [
  "serde_json",
  "strum",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1508,9 +1519,10 @@ dependencies = [
  "pg-catalog",
  "pg-jobs",
  "pg-model",
- "pg-perf",
  "pg-platform",
+ "pg-span",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1519,12 +1531,11 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-analysis",
  "pg-dbfile",
- "pg-log",
  "pg-model",
- "pg-perf",
  "pg-platform",
  "pg-query",
  "pg-render",
+ "pg-span",
  "pg-testkit",
  "pg-testrng",
  "rusqlite",
@@ -1532,6 +1543,7 @@ dependencies = [
  "strum",
  "thiserror 2.0.21",
  "thumbhash",
+ "tracing",
 ]
 
 [[package]]
@@ -1561,6 +1573,7 @@ dependencies = [
  "png",
  "thiserror 2.0.21",
  "tiff",
+ "tracing",
  "turbojpeg",
  "webp",
  "weezl 0.2.1",
@@ -1587,11 +1600,12 @@ dependencies = [
  "pg-exiftool",
  "pg-jobs",
  "pg-model",
- "pg-perf",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "pg-writeback",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1599,8 +1613,10 @@ name = "pg-dbfile"
 version = "0.1.0-dev"
 dependencies = [
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "rusqlite",
+ "tracing",
 ]
 
 [[package]]
@@ -1612,6 +1628,7 @@ dependencies = [
  "pg-testkit",
  "pg-testrng",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1627,13 +1644,14 @@ dependencies = [
  "pg-client",
  "pg-log",
  "pg-model",
- "pg-perf",
  "pg-platform",
  "pg-render",
+ "pg-span",
  "pg-testkit",
  "pg-trace",
  "pg-wording",
  "serde_json",
+ "tracing",
  "tree-sitter",
  "tree-sitter-qmljs",
 ]
@@ -1649,13 +1667,15 @@ dependencies = [
  "pg-catalog",
  "pg-codec",
  "pg-library",
+ "pg-log",
  "pg-model",
- "pg-perf",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "pg-writeback",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1669,6 +1689,7 @@ dependencies = [
  "pg-render",
  "pg-testkit",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1681,6 +1702,7 @@ dependencies = [
  "pg-platform",
  "pg-testkit",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1703,10 +1725,11 @@ dependencies = [
  "pg-dedup",
  "pg-jobs",
  "pg-model",
- "pg-perf",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1715,11 +1738,11 @@ version = "0.1.0-dev"
 dependencies = [
  "crossbeam-channel",
  "pg-model",
- "pg-perf",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "proptest",
- "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -1744,10 +1767,10 @@ dependencies = [
  "pg-jobs-testkit",
  "pg-metadata",
  "pg-model",
- "pg-perf",
  "pg-platform",
  "pg-render",
  "pg-scan",
+ "pg-span",
  "pg-testkit",
  "pg-thumbcache",
  "pg-thumbs",
@@ -1755,6 +1778,7 @@ dependencies = [
  "pg-writeback",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1763,9 +1787,12 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-model",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
- "serde",
  "serde_json",
+ "tracing",
+ "tracing-log",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1778,6 +1805,7 @@ dependencies = [
  "pg-model",
  "pg-testrng",
  "quick-xml",
+ "tracing",
 ]
 
 [[package]]
@@ -1792,17 +1820,6 @@ dependencies = [
  "serde_json",
  "specta",
  "strum",
-]
-
-[[package]]
-name = "pg-perf"
-version = "0.1.0-dev"
-dependencies = [
- "pg-log",
- "pg-model",
- "pg-platform",
- "pg-testkit",
- "serde_json",
 ]
 
 [[package]]
@@ -1836,12 +1853,13 @@ dependencies = [
  "pg-jobs",
  "pg-metadata",
  "pg-model",
- "pg-perf",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "pg-video",
  "thiserror 2.0.21",
  "thumbhash",
+ "tracing",
 ]
 
 [[package]]
@@ -1851,10 +1869,20 @@ dependencies = [
  "pg-catalog",
  "pg-jobs",
  "pg-model",
- "pg-perf",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "pg-span"
+version = "0.1.0-dev"
+dependencies = [
+ "pg-platform",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1862,7 +1890,10 @@ name = "pg-testkit"
 version = "0.1.0-dev"
 dependencies = [
  "pg-platform",
+ "pg-span",
  "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1884,6 +1915,7 @@ dependencies = [
  "pg-testrng",
  "rusqlite",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1897,13 +1929,14 @@ dependencies = [
  "pg-jobs",
  "pg-jobs-testkit",
  "pg-model",
- "pg-perf",
  "pg-platform",
  "pg-render",
  "pg-scan",
+ "pg-span",
  "pg-testkit",
  "pg-thumbcache",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1911,6 +1944,8 @@ name = "pg-trace"
 version = "0.1.0-dev"
 dependencies = [
  "pg-platform",
+ "pg-testkit",
+ "tracing",
 ]
 
 [[package]]
@@ -1924,6 +1959,7 @@ dependencies = [
  "pg-platform",
  "pg-testkit",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1951,6 +1987,7 @@ dependencies = [
  "pg-testkit",
  "pg-thumbcache",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -1960,9 +1997,16 @@ dependencies = [
  "pg-model",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "ureq",
  "url",
 ]
+
+[[package]]
+name = "pin-project-lite"
+version = "0.2.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pkg-config"
@@ -2345,6 +2389,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2541,6 +2594,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bf63baf9f5039dadc247375c29eb13706706cfde997d0330d05aa63a77d8820"
 
 [[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "thumbhash"
 version = "0.1.0"
 source = "git+https://github.com/darktorres/thumbhash?rev=a7bc11b868583c513ab3a5f0a1a37b93668adcbf#a7bc11b868583c513ab3a5f0a1a37b93668adcbf"
@@ -2636,6 +2698,64 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tracing"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+dependencies = [
+ "pin-project-lite",
+ "tracing-attributes",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+dependencies = [
+ "once_cell",
+ "valuable",
+]
+
+[[package]]
+name = "tracing-log"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+dependencies = [
+ "log",
+ "once_cell",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+dependencies = [
+ "matchers",
+ "once_cell",
+ "regex-automata",
+ "sharded-slab",
+ "thread_local",
+ "tracing",
+ "tracing-core",
 ]
 
 [[package]]
@@ -2823,6 +2943,12 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcpkg"

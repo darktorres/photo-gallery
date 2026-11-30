@@ -81,7 +81,7 @@ thread_local! {
 
 /// A size value the window sent that is not a valid one: logged and dropped, never applied.
 fn refused(what: &str, value: f64) {
-    pg_log::warn("size", &format!("{what} {value} isn't a valid value; ignored"));
+    tracing::warn!("{what} {value} isn't a valid value; ignored");
 }
 
 /// The listing change a click on a tree row makes. Recursion is the listing's one toggle, so the first two rows set it:
@@ -442,14 +442,17 @@ impl qobject::Shell {
     }
 
     pub(crate) fn reload_list(self: Pin<&mut Self>) {
+        gallery::refresh_begun("reload");
         self.dispatch(Event::Reload);
     }
 
     /// The library was scanned: the folder tree is read again first (`foldersReloadRequested`), then the open folder's
-    /// files. The order is the window's, as it was.
+    /// files. The order is the window's, as it was. The refresh is begun before the tree is asked for, so its span covers
+    /// both reads.
     pub(crate) fn reload_all(mut self: Pin<&mut Self>) {
+        gallery::refresh_begun("scanned");
         self.as_mut().folders_reload_requested();
-        self.reload_list();
+        self.dispatch(Event::Reload);
     }
 
     /// The timer fired (the invokable above, queued from `deadline.cpp`): the pauses that are due run.
@@ -556,7 +559,7 @@ impl qobject::Shell {
             Ok(None) => self.as_mut().reveal_failed(&Notice::FileNoLongerInLibrary),
             // The folder couldn't be read: the panel says so inline, as a failed listing does (the window doesn't move).
             Err(e) => {
-                pg_log::warn("inbox", &format!("a file to reveal couldn't be read: {e:#}"));
+                tracing::warn!("a file to reveal couldn't be read: {e:#}");
                 self.as_mut().reveal_failed(&Notice::ListingFailed { error: pg_model::notice::error_text(&e) });
             }
         }
@@ -599,7 +602,7 @@ impl qobject::Shell {
         let roots = match read {
             Ok(roots) => roots,
             Err(e) => {
-                pg_log::warn("inbox", &format!("the library's folders couldn't be read for a Reveal: {e:#}"));
+                tracing::warn!("the library's folders couldn't be read for a Reveal: {e:#}");
                 self.as_mut().reveal_failed(&Notice::ListingFailed { error: pg_model::notice::error_text(&e) });
                 return;
             }
@@ -841,10 +844,7 @@ impl qobject::Shell {
             // A window shortcut the controller refused (a modal panel is open, or the log view needs dev mode): logged, so
             // the refusal is on record; the window shows no notice for it.
             Command::GlobalRefused(global) => {
-                pg_log::warn(
-                    "shortcut",
-                    &format!("{} refused: a modal panel is open, or the log view needs dev mode", global.sequence()),
-                );
+                tracing::warn!("{} refused: a modal panel is open, or the log view needs dev mode", global.sequence());
             }
         }
     }

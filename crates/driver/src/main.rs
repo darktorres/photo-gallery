@@ -1,7 +1,8 @@
 //! `pg-driver`: the developer's command line over `pg_driver::Headless`, for scripts and measurements. Not shipped. Every command takes
-//! `--home`, the folder its catalog, preferences and log live in; nothing is read from the user's library. Results are printed as
-//! JSON, one object per line, on stdout; progress and errors go to stderr. `borders` is the exception: it takes no home,
-//! and answers piped images with plain lines (the eval's protocol, `pg_driver::borders`).
+//! `--home`, the folder its catalog and preferences live in; nothing is read from the user's library. Each run writes its log to
+//! `<home>/logs/` (the `log` subcommands read those files). Results are printed as JSON, one object per line, on stdout; progress
+//! and errors go to stderr. `borders` is the exception: it takes no home, and answers piped images with plain lines (the eval's
+//! protocol, `pg_driver::borders`).
 
 #![forbid(unsafe_code)]
 
@@ -12,16 +13,30 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use pg_driver::{Headless, Setup};
+use pg_driver::{Headless, Home, Setup};
 use pg_library::mask::{PassKind, PassMask};
+use pg_log::pipeline::{Attach, read, summary};
 use pg_model::size::ThumbHeight;
 use serde_json::{Value, json};
+
+/// The build's description, as the run's session record carries it.
+const ABOUT: &str = concat!("pg-driver ", env!("CARGO_PKG_VERSION"));
+
+/// The most records a `log tail` prints by default.
+const TAIL_RECORDS: usize = 200;
+
+/// The most bytes a `log tail` or `log open` reads from the end of a run file.
+const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(name = "pg-driver", about = "The developer's headless driver of the photo gallery's library. Not shipped.")]
 struct Cli {
+    /// The log's filter for this run, as `PG_LOG` takes it (`target=level`, comma-separated): the run's log file gets the
+    /// detail. Session only; the desktop's `--log=1` (its panel) is a different option.
+    #[arg(long, value_name = "DIRECTIVES", global = true)]
+    log_filter: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -54,9 +69,6 @@ enum Command {
         /// Seconds to wait for the library to be quiet, for each run.
         #[arg(long, default_value_t = 600, value_name = "SECONDS")]
         timeout: u64,
-        /// The perf log to append to (`PG_PERF_LOG` gives one too); its table is printed when the run ends.
-        #[arg(long, value_name = "FILE")]
-        perf: Option<PathBuf>,
     },
     /// The catalog's counts, folders and unfinished removals.
     Status {
@@ -96,18 +108,69 @@ enum Command {
         #[arg(long, default_value_t = 600, value_name = "SECONDS")]
         timeout: u64,
     },
-    /// The table of a perf log: each step's time, its share, what it processed, and where each pipeline was bound.
-    Perf {
-        /// The perf log file.
-        file: PathBuf,
+    /// The run files of a home's `logs/` folder: a run's log, read back.
+    Log {
+        #[command(subcommand)]
+        command: LogCommand,
     },
     /// The border detector over a pipe, for the eval: each image on stdin as its width and height (u32, little-endian)
     /// and its RGB pixels; for each, `left top right bottom` of what is left without its borders, a line on stdout.
     Borders,
 }
 
+/// The readers of a run file (`<home>/logs/<start>-<pid>.log`).
+#[derive(Subcommand)]
+enum LogCommand {
+    /// The verdict on a run file: running (progressing, stalled, busy but quiet, or idle), live but silent, ended cleanly, or
+    /// died; with its last snapshot and its open spans.
+    Open {
+        /// The run file.
+        file: PathBuf,
+    },
+    /// The summary table of a run file: one row per span name, the largest total first.
+    Summary {
+        /// The run file.
+        file: PathBuf,
+    },
+    /// The last records of a run file, one JSON object per line.
+    Tail {
+        /// The run file.
+        file: PathBuf,
+        /// The most records to print.
+        #[arg(long, default_value_t = TAIL_RECORDS, value_name = "N")]
+        records: usize,
+    },
+}
+
+/// Ends the run's log when `main` returns: `session_end` is written to the run file, so a clean exit is told from a dead run.
+/// The log's writes are synchronous, so there is nothing else to flush.
+struct LogEnd;
+
+impl Drop for LogEnd {
+    fn drop(&mut self) {
+        pg_log::pipeline::shutdown();
+    }
+}
+
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let _log_end = LogEnd;
+    let cli = Cli::parse();
+    // The readers and the border detector never write a run file; the commands that open a home attach it when the home is known.
+    let attach = match &cli.command {
+        Command::Log { .. } | Command::Borders => Attach::Never,
+        _ => Attach::Later,
+    };
+    pg_log::pipeline::install(ABOUT, attach);
+    let outcome = match cli.log_filter.as_deref() {
+        Some(directives) => pg_log::pipeline::set_filter(directives).map_err(|error| anyhow!("--log-filter: {error}")),
+        None => Ok(()),
+    }
+    .and_then(|()| run(cli.command));
+    for failure in pg_log::pipeline::take_write_failures() {
+        // The exit status is the outcome, whether or not the message reaches the console.
+        let _ = stderr_line(format!("pg-driver: the log could not be written: {failure}"));
+    }
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // The exit status is the failure whether or not the message reaches the console.
@@ -134,50 +197,49 @@ fn setup(home: PathBuf, create: bool) -> Setup {
     Setup { create, ..Setup::new(home) }
 }
 
-fn run(cli: Cli) -> Result<()> {
-    match cli.command {
-        Command::Run { home, create, add, heights, passes, pin_readers, pin_workers, timeout, perf } => {
+fn run(command: Command) -> Result<()> {
+    match command {
+        Command::Run { home, create, add, heights, passes, pin_readers, pin_workers, timeout } => {
             let mask = pass_mask(&passes)?;
             let timeout = Duration::from_secs(timeout);
             let mut setup = setup(home, create);
             setup.pin_readers = pin_readers;
             setup.pin_workers = pin_workers;
-            let perf = perf.or_else(pg_perf::env_path);
-            with_perf(perf.as_deref(), || {
-                let headless = Headless::open(&setup)?;
-                headless.start()?;
-                for folder in &add {
-                    let (_, added) = headless.add_folder(folder)?;
-                    stderr_line(format!("added {} (new: {added})", folder.display()))?;
+            let span = pg_span::pg_span!(tracing::Level::INFO, "cmd.driver.run");
+            let _entered = span.enter();
+            let headless = open_home(&setup)?;
+            headless.start()?;
+            for folder in &add {
+                let (_, added) = headless.add_folder(folder)?;
+                stderr_line(format!("added {} (new: {added})", folder.display()))?;
+            }
+            let heights: Vec<Option<u32>> =
+                if heights.is_empty() { vec![None] } else { heights.into_iter().map(Some).collect() };
+            for height in heights {
+                if let Some(px) = height {
+                    let height = ThumbHeight::new(px)
+                        .with_context(|| format!("{px} px is not a thumbnail height (16 to 2048)"))?;
+                    headless.set_thumb_height(height);
                 }
-                let heights: Vec<Option<u32>> =
-                    if heights.is_empty() { vec![None] } else { heights.into_iter().map(Some).collect() };
-                for height in heights {
-                    if let Some(px) = height {
-                        let height = ThumbHeight::new(px)
-                            .with_context(|| format!("{px} px is not a thumbnail height (16 to 2048)"))?;
-                        headless.set_thumb_height(height);
-                    }
-                    let started = Instant::now();
-                    let elapsed = headless.run(mask, timeout)?;
-                    print_json(&json!({
-                        "command": "run",
-                        "height": height,
-                        "passes": pass_names(mask),
-                        "seconds": elapsed.as_secs_f64(),
-                        "wall_seconds": started.elapsed().as_secs_f64(),
-                        "status": status_json(&headless.status()?),
-                    }))?;
-                }
-                Ok(())
-            })
+                let started = Instant::now();
+                let elapsed = headless.run(mask, timeout)?;
+                print_json(&json!({
+                    "command": "run",
+                    "height": height,
+                    "passes": pass_names(mask),
+                    "seconds": elapsed.as_secs_f64(),
+                    "wall_seconds": started.elapsed().as_secs_f64(),
+                    "status": status_json(&headless.status()?),
+                }))?;
+            }
+            Ok(())
         }
         Command::Status { home, create } => {
-            let headless = Headless::open(&setup(home, create))?;
+            let headless = open_home(&setup(home, create))?;
             print_json(&json!({ "command": "status", "status": status_json(&headless.status()?) }))
         }
         Command::Remove { home, create, path, discard_pending, timeout } => {
-            let headless = Headless::open(&setup(home, create))?;
+            let headless = open_home(&setup(home, create))?;
             let timeout = Duration::from_secs(timeout);
             if discard_pending {
                 let discarded = headless.discard_removal(&path)?;
@@ -190,17 +252,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::Write { home, create, timeout } => {
             let mut setup = setup(home, create);
             setup.writer = true;
-            let headless = Headless::open(&setup)?;
+            let headless = open_home(&setup)?;
             let queued = headless.write_pending(Duration::from_secs(timeout))?;
             print_json(&json!({ "command": "write", "queued": queued, "status": status_json(&headless.status()?) }))
         }
-        Command::Perf { file } => {
-            let table = pg_perf::summarize(&file).with_context(|| format!("reading {}", file.display()))?;
-            for line in table.lines() {
-                stdout_line(line)?;
-            }
-            Ok(())
-        }
+        Command::Log { command } => log_command(command),
         Command::Borders => {
             pg_driver::borders::serve(io::stdin().lock(), io::stdout().lock())?;
             Ok(())
@@ -208,20 +264,72 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// Runs `body` with the perf log at `path` open (when there is one), and prints its table when the run ends.
-fn with_perf(path: Option<&std::path::Path>, body: impl FnOnce() -> Result<()>) -> Result<()> {
-    let Some(path) = path else { return body() };
-    pg_perf::open_run(path, "pg-driver run")?;
-    let outcome = {
-        let _root = pg_perf::span("cmd.driver.run");
-        body()
-    };
-    let table = pg_perf::summarize_session(path, pg_perf::session_id())
-        .with_context(|| format!("reading the perf log {}", path.display()))?;
-    for line in table.lines() {
-        stderr_line(line)?;
+/// Opens a command's home: the home step, then the log attaches to the home (its run file is made under `logs/`), then the
+/// catalog step. A failed attach leaves the records waiting for the next one; the run goes on without the file.
+fn open_home(setup: &Setup) -> Result<Headless> {
+    let home = Home::check(setup)?;
+    if let Err(error) = pg_log::pipeline::attach(home.path()) {
+        tracing::warn!(error = %error, "the run's log file could not be made: its records wait for the next attach");
     }
-    outcome
+    Ok(home.open_catalog()?)
+}
+
+/// The readers of the run files: `open` (the verdict), `summary` (the table) and `tail` (the last records).
+fn log_command(command: LogCommand) -> Result<()> {
+    match command {
+        LogCommand::Open { file } => {
+            let live = match pg_platform::live::liveness(&file.with_extension("live")) {
+                pg_platform::live::Liveness::Live => Some(true),
+                pg_platform::live::Liveness::Dead => Some(false),
+                pg_platform::live::Liveness::Unknown => None,
+            };
+            let mut records = read::tail_records(&file, usize::MAX, TAIL_BYTES)
+                .with_context(|| format!("reading {}", file.display()))?;
+            // The newest snapshot may be older than the tail: it is read from the file's end, and placed first so the verdict
+            // takes a newer one from the tail when there is one.
+            if let Some(snapshot) = read::last_snapshot(&file, TAIL_BYTES)? {
+                records.insert(0, snapshot);
+            }
+            let now = pg_platform::clock::unix_now_ms();
+            let report = read::open_report(&records, live, now);
+            print_json(&json!({
+                "command": "log open",
+                "file": file.display().to_string(),
+                "verdict": verdict_json(report.verdict),
+                "last_record_age_ms": report.last_record_age_ms,
+                "open_spans": report.open_spans,
+                "session_end": report.session_end_present,
+                "last_snapshot": report.last_snapshot,
+            }))
+        }
+        LogCommand::Summary { file } => {
+            let table = summary::summarize_path(&file).with_context(|| format!("reading {}", file.display()))?;
+            for line in table.lines() {
+                stdout_line(line)?;
+            }
+            Ok(())
+        }
+        LogCommand::Tail { file, records } => {
+            let tail = read::tail_records(&file, records, TAIL_BYTES)
+                .with_context(|| format!("reading {}", file.display()))?;
+            for record in &tail {
+                print_json(record)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A verdict as JSON: its name, and the running flags when the run is live.
+fn verdict_json(verdict: read::OpenVerdict) -> Value {
+    match verdict {
+        read::OpenVerdict::Running { progressing, stalled, busy_quiet, idle } => {
+            json!({ "name": "running", "progressing": progressing, "stalled": stalled, "busy_quiet": busy_quiet, "idle": idle })
+        }
+        read::OpenVerdict::LiveButSilent => json!({ "name": "live-but-silent" }),
+        read::OpenVerdict::EndedCleanly => json!({ "name": "ended-cleanly" }),
+        read::OpenVerdict::Died => json!({ "name": "died" }),
+    }
 }
 
 /// The pass set named on the command line: all passes when none is named.

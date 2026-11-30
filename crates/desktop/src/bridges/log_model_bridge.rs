@@ -23,15 +23,22 @@ pub mod qobject {
         #[qobject]
         #[base = QAbstractListModel]
         #[qml_element]
-        /// The records have been read (the files' and this run's): the view shows them from then on.
+        /// The window has been read: the view shows its rows (or that there is nothing to show) from then on.
         #[qproperty(bool, ready, READ, NOTIFY, FINAL)]
-        /// The selected row in the view (-1: none). The selection is held here, by the row's number, so it follows its
-        /// record as the oldest rows go; the panel reads what it shows from these properties.
-        #[qproperty(i32, selected_row, cxx_name = "selectedRow", READ, NOTIFY, FINAL)]
-        /// The selected row's number (its `seq` role), -1 when none is selected.
-        #[qproperty(f64, selected_seq, cxx_name = "selectedSeq", READ, NOTIFY, FINAL)]
-        /// The selected record's text: its message, with its detail below it.
+        /// The window's start and end, and the file's length, as numbers (exact below 2^53): the scroll bar's thumb is the
+        /// byte offset of its top row over the file's length.
+        #[qproperty(f64, window_start, cxx_name = "windowStart", READ, NOTIFY, FINAL)]
+        #[qproperty(f64, window_end, cxx_name = "windowEnd", READ, NOTIFY, FINAL)]
+        #[qproperty(f64, file_length, cxx_name = "fileLength", READ, NOTIFY, FINAL)]
+        /// The selected record's byte offset (-1: none), and its text: its message, with its detail below it.
+        #[qproperty(f64, selected_offset, cxx_name = "selectedOffset", READ, NOTIFY, FINAL)]
         #[qproperty(QString, selected_text, cxx_name = "selectedText", READ, NOTIFY, FINAL)]
+        /// Whether the times are in the zone the file's session record gives; else they are UTC.
+        #[qproperty(bool, has_zone, cxx_name = "hasZone", READ, NOTIFY, FINAL)]
+        /// The run files listed, the viewed one's index (-1: none), and how many older dead runs would be deleted.
+        #[qproperty(i32, run_count, cxx_name = "runCount", READ, NOTIFY, FINAL)]
+        #[qproperty(i32, viewed_run, cxx_name = "viewedRun", READ, NOTIFY, FINAL)]
+        #[qproperty(i32, deletable_count, cxx_name = "deletableCount", READ, NOTIFY, FINAL)]
         type LogModel = super::LogRust;
     }
 
@@ -76,17 +83,92 @@ pub mod qobject {
         #[cxx_name = "endRemoveRows"]
         fn end_remove_rows(self: Pin<&mut LogModel>);
 
-        /// Read the log and follow it: the records of the files and this run's, then each new one as it is logged. Once;
-        /// later calls do nothing.
+        /// The rows moved by `delta` rows: rows were added before them (positive) or removed from before them (negative), by a
+        /// page. The view keeps its place by it, as the rows are the same height.
+        #[qsignal]
+        #[cxx_name = "rowsShifted"]
+        fn rows_shifted(self: Pin<&mut LogModel>, delta: i32);
+
+        /// The window was replaced: at its end (the tail), or at its start.
+        #[qsignal]
+        #[cxx_name = "windowReplaced"]
+        fn window_replaced(self: Pin<&mut LogModel>, at_end: bool);
+
+        /// Read the log's window and the run files, and follow the file as it is written. Once; later calls do nothing.
         #[qinvokable]
         fn start(self: Pin<&mut LogModel>);
 
-        /// Select the row at `row` (-1 or a row past the list: none).
+        /// Show the file's first records (the window replaced).
         #[qinvokable]
-        fn select(self: Pin<&mut LogModel>, row: i32);
+        #[cxx_name = "showHead"]
+        fn show_head(self: Pin<&mut LogModel>);
+
+        /// Show the file's newest records (the window replaced), and follow them.
+        #[qinvokable]
+        #[cxx_name = "showTail"]
+        fn show_tail(self: Pin<&mut LogModel>);
+
+        /// Show the records at a fraction (0 to 1) of the file's length (the window replaced).
+        #[qinvokable]
+        #[cxx_name = "showFraction"]
+        fn show_fraction(self: Pin<&mut LogModel>, fraction: f64);
+
+        /// Read the records before the window's first row (prepended): true when a read was asked for.
+        #[qinvokable]
+        #[cxx_name = "previousWindow"]
+        fn previous_window(self: Pin<&mut LogModel>) -> bool;
+
+        /// Read the records after the window's last row (appended): true when a read was asked for.
+        #[qinvokable]
+        #[cxx_name = "nextWindow"]
+        fn next_window(self: Pin<&mut LogModel>) -> bool;
+
+        /// Select the row at a byte offset (-1 or none in the window: none).
+        #[qinvokable]
+        fn select(self: Pin<&mut LogModel>, offset: f64);
 
         /// Clear the selection.
         #[qinvokable]
         fn unselect(self: Pin<&mut LogModel>);
+
+        /// The byte offset of the row at `row` (-1 for a row past the list).
+        #[qinvokable]
+        #[cxx_name = "offsetAt"]
+        fn offset_at(self: &LogModel, row: i32) -> f64;
+
+        /// The levels shown, as a mask (bit per level code: error, warn, info, debug, trace).
+        #[qinvokable]
+        #[cxx_name = "setLevels"]
+        fn set_levels(self: Pin<&mut LogModel>, mask: i32);
+
+        /// Whether the `snapshot` records are shown.
+        #[qinvokable]
+        #[cxx_name = "setShowSnapshots"]
+        fn set_show_snapshots(self: Pin<&mut LogModel>, show: bool);
+
+        /// The file name of the run at `index` in the run selector (newest first).
+        #[qinvokable]
+        #[cxx_name = "runName"]
+        fn run_name(self: &LogModel, index: i32) -> QString;
+
+        /// Whether the run at `index` is this process's own run.
+        #[qinvokable]
+        #[cxx_name = "runIsCurrent"]
+        fn run_is_current(self: &LogModel, index: i32) -> bool;
+
+        /// Open the run at `index` in the run selector: its file is shown from its tail.
+        #[qinvokable]
+        #[cxx_name = "openRun"]
+        fn open_run(self: Pin<&mut LogModel>, index: i32);
+
+        /// Delete the older dead run files (never a live or unknown one, nor this run), then list the runs again.
+        #[qinvokable]
+        #[cxx_name = "deleteOlderRuns"]
+        fn delete_older_runs(self: Pin<&mut LogModel>);
+
+        /// Set the log's directives for this session (`pg_log::pipeline::set_filter`): the error text, or empty when they took.
+        #[qinvokable]
+        #[cxx_name = "setVerbosity"]
+        fn set_verbosity(self: &LogModel, directives: &QString) -> QString;
     }
 }

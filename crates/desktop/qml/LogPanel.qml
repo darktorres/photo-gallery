@@ -1,13 +1,12 @@
-// The log view (dev mode), over a dimmed window: the records of gallery.log and this run's, oldest first, following the
-// new ones (LogModel, src/log_model.rs). A row is one line (the time, the level, what it is about, the message, elided);
-// a click shows the row's whole message and its detail below. Made the first time it is opened (Main's logLoader), then
-// kept. Escape or Close dismisses it; Tab stays within it.
-//
-// The view follows the newest record (`following`) until the user scrolls away from the end, and again once they scroll
-// back to it: the flag is set at the user's scroll (a wheel, the scroll bar, a drag) or at a key that moves the row, never
-// from `atYEnd` after an insert, which is stale. The selection is
-// the row's number (the `seq` role), which it keeps as the oldest rows are trimmed: it is found again after a trim, and
-// let go when its own row was trimmed.
+// The log view (dev mode), over a dimmed window: a window of this run's log file by byte offset (LogModel, src/log_model.rs).
+// A row is one line (the time, the level, the target, the message, elided); a click shows the row's whole message and its
+// detail below. The window pages: scrolling to its top or bottom reads the records before or after it, and the list keeps its
+// place as they join (the rows are the same height, so the model says by how many rows the list moved: `rowsShifted`).
+// Home and End show the file's first and newest records; PageUp and PageDown move a page. The scroll bar's thumb is the byte
+// offset of the top row over the file's length, so its position is approximate, and a drag reads the records at its fraction.
+// The view follows the newest record while it is at the end, and stops when the user scrolls away. Above the list: the run
+// selector, delete older runs (asked twice), the session's verbosity, the level filter and the snapshot toggle. Escape or
+// Close dismisses it; Tab stays within it. Made the first time it is opened (Main's logLoader), then kept.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -20,19 +19,32 @@ ModalOverlay {
     Words {
         id: words
     }
-    // The records (Main's LogModel).
-    required property var records
-    // Whether the records have been read (the log model's `ready`).
-    required property bool recordsReady
-    // The row clicked: the log model holds the selection (by its number), and the window gives the panel what it shows:
-    // its row (-1: none), its number, and its message and detail, shown below the list.
-    required property int selected
-    required property real selectedSeq
-    required property string selectedText
-    // The view stays at the newest record as records come.
+    // The log model: the window's rows, the selection, the run files, and the calls the view makes of it.
+    required property LogModel log
+    // The view stays at the newest record as records come, while it is at the end.
     property bool following: true
+    // The height of a row, in pixels: the list's delegates are this tall, so a page's shift is counted in rows.
+    readonly property int rowHeight: 22
+    // The list's contentY when a page was asked for: the page's rows move the view by `rowsShifted` from it.
+    property real pageBase: 0
+    // The level mask, one bit per level code (error, warn, info, debug, trace): all shown at first.
+    property int levelMask: 31
+    // Deleting older runs is asked for in two steps: the first shows what it would delete, the second deletes.
+    property bool confirmingDelete: false
+    // The verbosity choices, as the directives they set (none is the file's own: the floor alone).
+    readonly property var verbosityDirectives: ["", "debug", "trace"]
+    // The level letters, by level code.
+    readonly property var levelWords: [
+        words.text("ui-log-level-error"),
+        words.text("ui-log-level-warn"),
+        words.text("ui-log-level-info"),
+        words.text("ui-log-level-debug"),
+        words.text("ui-log-level-trace")
+    ]
+    // The last verbosity change's error: empty when it took.
+    property string verbosityError: ""
 
-    // The user scrolled (a drag, a flick, the wheel, the scroll bar): following again only at the end.
+    // The user scrolled (a drag, a flick, the wheel): following again only at the end.
     function scrolled() {
         following = list.atYEnd;
     }
@@ -43,16 +55,16 @@ ModalOverlay {
         list.positionViewAtEnd();
     }
 
-    // A key that moves the current row (the list's own keyboard navigation) is the user scrolling, as a wheel or a scroll
-    // bar is. The view moves with the row, but a keyboard move from rest ends with no movementEnded (Qt's setContentY
-    // sets no moving flag), so the flag is read from the row: following only while it is the newest one.
+    // A key that moves the current row (Up and Down: the list's own keyboard navigation) is the user scrolling, as a wheel or a
+    // scroll bar is. The view moves with the row, but a keyboard move from rest ends with no movementEnded, so the flag is read
+    // from the row: following only while it is the newest one.
     function keyMoved() {
         following = list.currentIndex === list.count - 1;
     }
 
     // The keys that move the row, read a turn later: the view has moved to the row by then.
     function keyPressed(key: int) {
-        if ([Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown, Qt.Key_Home, Qt.Key_End].includes(key))
+        if (key === Qt.Key_Up || key === Qt.Key_Down)
             keyMovedLater.restart();
     }
 
@@ -62,16 +74,121 @@ ModalOverlay {
         onTriggered: panel.keyMoved()
     }
 
-    // Select the record at `row`, or none: the log model keeps the selection as the rows move, so the window makes the call.
-    signal selectRequested(int row)
-    signal unselectRequested
-
-    function select(row: int) {
-        panel.selectRequested(row);
+    // The wheel's scroll settles a moment after the last notch: then the view is checked for an edge of the window.
+    Timer {
+        id: edgeTimer
+        interval: 250
+        onTriggered: panel.edges()
     }
 
-    function unselect() {
-        panel.unselectRequested();
+    // Home: the file's first records. End: the newest, which the view follows.
+    function showHead() {
+        panel.following = false;
+        panel.log.showHead();
+    }
+
+    function showTail() {
+        panel.following = true;
+        panel.log.showTail();
+    }
+
+    // The adjacent window is read, its rows joining the list; `base` is the list's contentY the rows are joined at. Nothing is
+    // asked for while a read is out, or at the file's end or head, and then `base` is not kept.
+    function pageUp(base: real) {
+        if (panel.log.previousWindow())
+            panel.pageBase = base;
+    }
+
+    function pageDown(base: real) {
+        if (panel.log.nextWindow())
+            panel.pageBase = base;
+    }
+
+    // At an edge of the window (its top, or its bottom at the end of the list), the adjacent window is read.
+    function edges() {
+        if (list.contentY <= 0 && panel.log.windowStart > 0)
+            panel.pageUp(list.contentY);
+        else if (list.atYEnd && panel.log.windowEnd < panel.log.fileLength)
+            panel.pageDown(list.contentY);
+    }
+
+    // PageUp (-1) or PageDown (1): the view moves by its height; past an edge of the window, the adjacent window is read.
+    function pageBy(direction: int) {
+        const target = list.contentY + direction * list.height;
+        if (direction < 0 && target < 0 && panel.log.windowStart > 0) {
+            panel.pageUp(target);
+            return;
+        }
+        if (direction > 0 && list.atYEnd && panel.log.windowEnd < panel.log.fileLength) {
+            panel.pageDown(list.contentY);
+            return;
+        }
+        list.contentY = Math.max(0, Math.min(target, Math.max(0, list.contentHeight - list.height)));
+        panel.following = list.atYEnd;
+    }
+
+    // The byte offset of the list's top row (the window's start where no row is at the top).
+    function topOffset() {
+        const at = list.indexAt(list.width / 2, list.contentY + 1);
+        const offset = at >= 0 ? panel.log.offsetAt(at) : -1;
+        return offset >= 0 ? offset : panel.log.windowStart;
+    }
+
+    // The scroll bar dragged to `y` of its track: the window is read at that fraction of the file.
+    function dragTo(y: real) {
+        const span = Math.max(1, track.height - thumb.height);
+        const fraction = Math.max(0, Math.min(1, (y - thumb.height / 2) / span));
+        panel.following = false;
+        panel.log.showFraction(fraction);
+    }
+
+    // A level's check box: its bit in the mask.
+    function setLevel(code: int, shown: bool) {
+        panel.levelMask = shown ? panel.levelMask | (1 << code) : panel.levelMask & ~(1 << code);
+        panel.log.setLevels(panel.levelMask);
+    }
+
+    // The run selector's entries: each run's file name, with this run marked.
+    function runLabels() {
+        const labels = [];
+        for (let i = 0; i < panel.log.runCount; i++) {
+            const name = panel.log.runName(i);
+            labels.push(panel.log.runIsCurrent(i) ? name + " " + words.text("ui-log-run-current") : name);
+        }
+        return labels;
+    }
+
+    function chooseRun(index: int) {
+        panel.following = true;
+        panel.log.openRun(index);
+    }
+
+    function chooseVerbosity(index: int) {
+        panel.verbosityError = panel.log.setVerbosity(panel.verbosityDirectives[index]);
+    }
+
+    // Select the record at `offset`, or none: the log model holds the selection.
+    function select(offset: real) {
+        panel.log.select(offset);
+    }
+
+    // The window was replaced: at its end the view follows it; else it shows the window's first rows. The list's rows moved by
+    // a page: the view keeps its place by them (the page's base, which the page asked from).
+    Connections {
+        target: panel.log
+        function onWindowReplaced(atEnd: bool) {
+            if (atEnd) {
+                panel.following = true;
+                list.positionViewAtEnd();
+            } else {
+                panel.following = false;
+                list.positionViewAtBeginning();
+            }
+        }
+        function onRowsShifted(delta: int) {
+            list.contentY = Math.max(0, panel.pageBase + delta * panel.rowHeight);
+            panel.following = list.atYEnd;
+        }
     }
 
     Pane {
@@ -92,114 +209,249 @@ ModalOverlay {
                 font.bold: true
                 font.pixelSize: 16
             }
-            WheelListView {
-                id: list
-                objectName: "logList"
+            // The run selector, and the deletion of the older dead runs (asked twice).
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Label {
+                    text: words.text("ui-log-run")
+                    color: Theme.hintText
+                }
+                ComboBox {
+                    objectName: "logRun"
+                    Layout.preferredWidth: 360
+                    model: panel.runLabels()
+                    currentIndex: panel.log.viewedRun
+                    onActivated: index => panel.chooseRun(index)
+                }
+                Button {
+                    objectName: "logDelete"
+                    visible: !panel.confirmingDelete
+                    enabled: panel.log.deletableCount > 0
+                    text: words.text("ui-log-delete-older")
+                    onClicked: panel.confirmingDelete = true
+                }
+                Label {
+                    objectName: "logDeleteQuestion"
+                    visible: panel.confirmingDelete
+                    text: words.phrase("ui-log-delete-confirm", 0, words.count(panel.log.deletableCount), "")
+                    textFormat: Text.PlainText
+                    color: Theme.statusWarning
+                }
+                Button {
+                    objectName: "logDeleteConfirm"
+                    visible: panel.confirmingDelete
+                    text: words.text("ui-delete")
+                    onClicked: {
+                        panel.confirmingDelete = false;
+                        panel.log.deleteOlderRuns();
+                    }
+                }
+                Button {
+                    objectName: "logDeleteCancel"
+                    visible: panel.confirmingDelete
+                    text: words.text("ui-cancel")
+                    onClicked: panel.confirmingDelete = false
+                }
+                Item {
+                    Layout.fillWidth: true
+                }
+            }
+            // The session's verbosity (the log's directives, this session only), and its error if it had one.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Label {
+                    text: words.text("ui-log-verbosity")
+                    color: Theme.hintText
+                }
+                ComboBox {
+                    objectName: "logVerbosity"
+                    model: [words.text("ui-log-verbosity-default"), words.text("ui-log-verbosity-debug"), words.text("ui-log-verbosity-trace")]
+                    onActivated: index => panel.chooseVerbosity(index)
+                }
+                Label {
+                    objectName: "logVerbosityError"
+                    visible: panel.verbosityError !== ""
+                    text: panel.verbosityError
+                    textFormat: Text.PlainText
+                    color: Theme.invalidText
+                }
+                Item {
+                    Layout.fillWidth: true
+                }
+            }
+            // The level filter (a check box per level) and the snapshot records' toggle (hidden at first).
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Label {
+                    text: words.text("ui-log-levels")
+                    color: Theme.hintText
+                }
+                Repeater {
+                    model: 5
+                    CheckBox {
+                        required property int index
+                        objectName: "logLevel" + index
+                        text: panel.levelWords[index]
+                        checked: true
+                        onToggled: panel.setLevel(index, checked)
+                    }
+                }
+                CheckBox {
+                    objectName: "logSnapshots"
+                    text: words.text("ui-log-show-snapshots")
+                    checked: false
+                    onToggled: panel.log.setShowSnapshots(checked)
+                }
+                Item {
+                    Layout.fillWidth: true
+                }
+            }
+            RowLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                clip: true
-                model: panel.records
-                // The keys go to the list when the panel opens (ModalOverlay is a focus scope).
-                focus: true
-                activeFocusOnTab: true
-                KeyNavigation.backtab: closeButton
-                // The newest record is at the bottom, and the view stays there as records come while it follows them.
-                onCountChanged: if (panel.following)
-                    positionViewAtEnd()
-                onMovementEnded: panel.scrolled()
-                onWheelScrolled: panel.scrolled()
-                // A wheel up, or a grab of the scroll bar, is the user going away from the end at once: the view stops
-                // following before the scroll (which takes a moment) ends, so a record that comes meanwhile does not snap it back.
-                WheelHandler {
-                    onWheel: ev => {
-                        if (ev.angleDelta.y > 0)
-                            panel.following = false;
+                spacing: 4
+                WheelListView {
+                    id: list
+                    objectName: "logList"
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    model: panel.log
+                    // The keys go to the list when the panel opens (ModalOverlay is a focus scope).
+                    focus: true
+                    activeFocusOnTab: true
+                    KeyNavigation.backtab: closeButton
+                    // The newest record is at the bottom, and the view stays there as records come while it follows them.
+                    onCountChanged: if (panel.following)
+                        positionViewAtEnd()
+                    onMovementEnded: {
+                        panel.scrolled();
+                        panel.edges();
+                    }
+                    onWheelScrolled: panel.scrolled()
+                    // A wheel up, or down, is the user going away from the end at once: the view stops following before the scroll
+                    // (which takes a moment) ends, so a record that comes meanwhile does not snap it back. The window's edge is
+                    // checked once the wheel settles.
+                    WheelHandler {
+                        onWheel: ev => {
+                            if (ev.angleDelta.y > 0)
+                                panel.following = false;
+                            edgeTimer.restart();
+                        }
+                    }
+                    // The keys: Home and End show the file's first and newest records, PageUp and PageDown move a page, and Enter or
+                    // Space select the current row. Up and Down move the row (read a turn later, see `keyPressed`).
+                    Keys.onPressed: event => {
+                        panel.keyPressed(event.key);
+                        if (event.key === Qt.Key_Home) {
+                            panel.showHead();
+                            event.accepted = true;
+                        } else if (event.key === Qt.Key_End) {
+                            panel.showTail();
+                            event.accepted = true;
+                        } else if (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown) {
+                            panel.pageBy(event.key === Qt.Key_PageUp ? -1 : 1);
+                            event.accepted = true;
+                        } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && list.currentIndex >= 0) {
+                            panel.select(panel.log.offsetAt(list.currentIndex));
+                            event.accepted = true;
+                        }
+                    }
+                    delegate: Rectangle {
+                        id: row
+                        required property int index
+                        required property real offset
+                        required property int level
+                        required property string time
+                        required property string target
+                        required property string message
+                        readonly property bool chosen: row.offset === panel.log.selectedOffset
+                        // The keyboard's row (the list's current row) is shown too, not only the clicked one.
+                        readonly property bool current: row.ListView.isCurrentItem
+                        width: list.width
+                        height: panel.rowHeight
+                        color: row.chosen ? Theme.chosenRow : (row.current ? Theme.currentRow : (row.index % 2 ? Theme.alternateRow : "transparent"))
+                        Accessible.role: Accessible.ListItem
+                        Accessible.name: row.message
+                        Accessible.selected: row.chosen
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 6
+                            anchors.rightMargin: 6
+                            spacing: 10
+                            Label {
+                                text: row.time
+                                textFormat: Text.PlainText
+                                color: Theme.hintText
+                                font.family: "monospace"
+                            }
+                            Label {
+                                text: panel.levelWords[row.level]
+                                textFormat: Text.PlainText
+                                color: row.level === 0 ? Theme.invalidText : (row.level === 1 ? Theme.statusWarning : (row.level >= 3 ? Theme.palettePlaceholderText : Theme.hintText))
+                                font.bold: true
+                            }
+                            Label {
+                                text: row.target
+                                textFormat: Text.PlainText
+                                color: Theme.statusText
+                                elide: Text.ElideRight
+                                Layout.preferredWidth: 90
+                            }
+                            Label {
+                                text: row.message
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                        }
+                        TapHandler {
+                            onTapped: panel.select(row.offset)
+                        }
+                    }
+                    // Said only once the window has been read: until then the list is empty but not empty of records.
+                    Label {
+                        anchors.centerIn: parent
+                        visible: list.count === 0 && panel.log.ready
+                        text: words.text("ui-log-empty")
+                        color: Theme.hintText
                     }
                 }
-                // The keys that move the current row (read a turn later, see `keyPressed`). Enter and Space select the row.
-                Keys.onPressed: event => {
-                    panel.keyPressed(event.key);
-                    if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && list.currentIndex >= 0) {
-                        panel.select(list.currentIndex);
-                        event.accepted = true;
+                // The scroll bar: the thumb at the top row's byte offset over the file's length, dragged to read the window there.
+                Rectangle {
+                    id: track
+                    Layout.fillHeight: true
+                    Layout.preferredWidth: 10
+                    color: Theme.paletteMid
+                    readonly property real topFraction: panel.log.fileLength > 0 ? Math.min(1, Math.max(0, panel.topOffset() / panel.log.fileLength)) : 0
+                    Rectangle {
+                        id: thumb
+                        width: track.width
+                        height: 28
+                        y: track.topFraction * (track.height - thumb.height)
+                        color: dragArea.pressed ? Theme.scrollbarPressed : Theme.scrollbarIdle
                     }
-                }
-                ScrollBar.vertical: ScrollBar {
-                    onPressedChanged: {
-                        if (pressed)
-                            panel.following = false;
-                        else
-                            panel.scrolled();
-                    }
-                }
-                delegate: Rectangle {
-                    id: row
-                    required property int index
-                    required property string time
-                    required property int level
-                    required property string target
-                    required property string message
-                    required property string detail
-                    required property real seq
-                    readonly property bool chosen: row.seq === panel.selectedSeq
-                    // The keyboard's row (the list's current row) is shown too, not only the clicked one.
-                    readonly property bool current: row.ListView.isCurrentItem
-                    width: list.width
-                    height: 22
-                    color: row.chosen ? Theme.chosenRow : (row.current ? Theme.currentRow : (row.index % 2 ? Theme.alternateRow : "transparent"))
-                    Accessible.role: Accessible.ListItem
-                    Accessible.name: row.message
-                    Accessible.selected: row.chosen
-                    RowLayout {
+                    MouseArea {
+                        id: dragArea
                         anchors.fill: parent
-                        anchors.leftMargin: 6
-                        anchors.rightMargin: 6
-                        spacing: 10
-                        Label {
-                            text: row.time
-                            textFormat: Text.PlainText
-                            color: Theme.hintText
-                            font.family: "monospace"
-                        }
-                        Label {
-                            text: row.level === 2 ? words.text("ui-log-level-error") : (row.level === 1 ? words.text("ui-log-level-warning") : words.text("ui-log-level-info"))
-                            textFormat: Text.PlainText
-                            color: row.level === 2 ? Theme.invalidText : (row.level === 1 ? Theme.statusWarning : Theme.hintText)
-                            font.bold: true
-                        }
-                        Label {
-                            text: row.target
-                            textFormat: Text.PlainText
-                            color: Theme.statusText
-                            elide: Text.ElideRight
-                            Layout.preferredWidth: 90
-                        }
-                        Label {
-                            text: row.message
-                            textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
+                        onPressed: mouse => panel.dragTo(mouse.y)
+                        onPositionChanged: mouse => {
+                            if (pressed)
+                                panel.dragTo(mouse.y);
                         }
                     }
-                    TapHandler {
-                        onTapped: panel.select(row.index)
-                    }
-                }
-                // Said only once the records have been read: until then the list is empty but not empty of records.
-                Label {
-                    anchors.centerIn: parent
-                    visible: list.count === 0 && panel.recordsReady
-                    text: words.text("ui-log-empty")
-                    color: Theme.hintText
                 }
             }
             // The row clicked, whole: its message and its detail (a backtrace), selectable to copy.
             ScrollView {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 160
-                visible: panel.selected >= 0
+                visible: panel.log.selectedOffset >= 0
                 TextArea {
-                    text: panel.selectedText
+                    text: panel.log.selectedText
                     textFormat: TextEdit.PlainText
                     readOnly: true
                     wrapMode: TextEdit.Wrap
@@ -207,6 +459,18 @@ ModalOverlay {
                 }
             }
             RowLayout {
+                Layout.fillWidth: true
+                // The window is a byte range of the file, so its position is approximate; without a session record, times are UTC.
+                Label {
+                    objectName: "logApproximate"
+                    text: words.text("ui-log-approximate")
+                    color: Theme.hintText
+                }
+                Label {
+                    visible: !panel.log.hasZone
+                    text: words.text("ui-log-times-utc")
+                    color: Theme.hintText
+                }
                 Item {
                     Layout.fillWidth: true
                 }

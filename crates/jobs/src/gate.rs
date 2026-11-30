@@ -64,6 +64,7 @@ impl ReaderGate {
             if id < self.target.load(Ordering::SeqCst) {
                 return true;
             }
+            let _idle = pg_span::idle();
             guard = self.changed.wait_timeout(guard, PARK).unwrap_or_else(PoisonError::into_inner).0;
         }
     }

@@ -77,7 +77,7 @@ impl Journal {
             Err(e) => return Err(e),
         }
         if skipped > 0 {
-            pg_log::warn("inbox", &format!("{skipped} unreadable lines of the inbox's journal were skipped"));
+            tracing::warn!("{skipped} unreadable lines of the inbox's journal were skipped");
         }
         let next = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
         Ok(Journal { path, next, entries, clean: false })

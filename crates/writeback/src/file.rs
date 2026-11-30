@@ -29,13 +29,17 @@ pub(crate) fn unchanged(shown: &str, before: (u64, i64), now: (u64, i64)) -> Res
 /// disk paths: a plain path would miss a temp in a folder whose name ends in a dot, or delete a sibling folder's file of
 /// the same name. A temp already gone is no error; the ones that couldn't be deleted, with why.
 pub fn discard_temps(rules: PathRules, temps: &[RulePath]) -> Vec<(RulePath, std::io::Error)> {
-    temps
+    let kept: Vec<(RulePath, std::io::Error)> = temps
         .iter()
         .filter_map(|temp| match remove_temp(rules, temp) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some((temp.clone(), e)),
             _ => None,
         })
-        .collect()
+        .collect();
+    if !kept.is_empty() {
+        tracing::warn!(class = "discard", count = pg_model::num::count_u64(kept.len()), "writeback.temps_kept");
+    }
+    kept
 }
 
 /// Unlinks one write temp, and only one: the name must be a temp's (`.<name>.<kind>.pg-write`), and the path a regular

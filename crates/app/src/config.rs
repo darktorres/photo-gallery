@@ -13,7 +13,7 @@ use crate::yandex::YandexSource;
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The data folders and the files in them (`PG_HOME`, or the default): the catalog folder, the preferences
-    /// (`gallery.json`), the log (`gallery.log`), SQLite's aliases.
+    /// (`gallery.json`), the run logs (`Layout::logs_dir`), SQLite's aliases.
     pub layout: Layout,
     /// The thumbnail cache's cap; `None` keeps the cap the cache has.
     pub thumb_cap: Option<pg_model::cache::ThumbCap>,

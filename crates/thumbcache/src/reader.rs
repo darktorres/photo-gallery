@@ -138,7 +138,8 @@ const READ_ONLY: &str = "PRAGMA query_only = ON;";
 /// A read connection to the cache file at `path`: busy-timed, with `pragmas` run, then the read-only setting. Every
 /// read connection is opened here, so the read-only setting has one definition.
 fn open_read(path: &Path, pragmas: &str) -> Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
+    pg_dbfile::install_progress(&mut conn, None)?;
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     conn.execute_batch(pragmas)?;
     conn.execute_batch(READ_ONLY)?;

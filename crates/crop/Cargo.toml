@@ -19,10 +19,11 @@ pg-edit = { path = "../edit" }
 pg-exiftool = { path = "../exiftool" }
 pg-jobs = { path = "../jobs" }
 pg-model = { path = "../model" }
-pg-perf = { path = "../perf" }
 pg-platform = { path = "../platform" }
+pg-span = { path = "../span" }
 pg-writeback = { path = "../writeback" }
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 pg-testkit = { path = "../testkit" }

@@ -10,11 +10,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What ExifTool couldn't do. A start, a pipe or a thread that the OS refused keeps the OS's error as its source, so a
@@ -61,6 +63,36 @@ impl Error {
     /// A failure ExifTool reported, as `message`.
     fn failed(message: impl Into<String>) -> Error {
         Error::Failed(message.into())
+    }
+
+    /// The class this failure is counted under in the log: the kind of step that failed.
+    fn class(&self) -> &'static str {
+        match self {
+            Error::Start { .. } => "start",
+            Error::Pipe { .. } => "pipe",
+            Error::Thread(_) => "thread",
+            Error::Failed(_) => "failed",
+        }
+    }
+}
+
+/// The failures counted for the process, by class. A leaf has no pass to count in, so the count is the process's: the
+/// warn is at the 1st, 10th, 100th... of each class, and the pass that calls ExifTool counts its own.
+static FAILURES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// Counts one failure (`error` is its text) and logs it: a trace, or a warn at its class's 1st, 10th, 100th...
+fn count_failure(error: &Error) {
+    let class = error.class();
+    let count = {
+        let mut counts = FAILURES.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(class).or_default();
+        *count = count.saturating_add(1);
+        *count
+    };
+    if count.checked_ilog10().is_some_and(|exp| 10u64.pow(exp) == count) {
+        tracing::warn!(class, count, error = %error, "exiftool.failed");
+    } else {
+        tracing::trace!(class, count, error = %error, "exiftool.failed");
     }
 }
 
@@ -113,9 +145,9 @@ impl ExifTool {
         let tool = match slot.take() {
             Some(mut t) if !t.broken => match t.child.try_wait() {
                 Ok(None) => t,
-                _ => ExifTool::start(program)?,
+                _ => ExifTool::start(program).inspect_err(count_failure)?,
             },
-            _ => ExifTool::start(program)?,
+            _ => ExifTool::start(program).inspect_err(count_failure)?,
         };
         Ok(slot.insert(tool))
     }
@@ -187,11 +219,15 @@ impl ExifTool {
 
     /// One command: on the argument file, or as one process when an argument needs the argument route (`needs_argv`).
     fn exec(&mut self, args: &[&OsStr]) -> Result<(String, String)> {
-        if needs_argv(args) {
-            return oneshot(&self.program, args);
-        }
-        let bytes: Vec<&[u8]> = args.iter().map(|a| a.as_encoded_bytes()).collect();
-        self.run(&bytes)
+        // A step that failed (the process, its pipes, its thread, or the command's timeout) is counted here; a command
+        // ExifTool answered with a failure is counted by the write that asked it.
+        let result = if needs_argv(args) {
+            oneshot(&self.program, args)
+        } else {
+            let bytes: Vec<&[u8]> = args.iter().map(|a| a.as_encoded_bytes()).collect();
+            self.run(&bytes)
+        };
+        result.inspect_err(count_failure)
     }
 
     /// Which rating fields `path` holds, by ExifTool's output: EXIF `Rating` (stars), EXIF `RatingPercent`, and XMP
@@ -219,6 +255,12 @@ impl ExifTool {
     pub fn write_rating(&mut self, path: &Path, out: &Path, rating: u8) -> Result<()> {
         let rating = rating.min(5);
         let fields = self.rating_fields(path)?;
+        tracing::trace!(
+            exif_stars = fields.exif_stars,
+            exif_percent = fields.exif_percent,
+            xmp_percent = fields.xmp_percent,
+            "exiftool.rating"
+        );
         let mut tags = vec![format!("-XMP:Rating={rating}")];
         if fields.exif_stars {
             tags.push(format!("-EXIF:Rating={rating}"));
@@ -237,7 +279,10 @@ impl ExifTool {
             return Ok(());
         }
         let _ = std::fs::remove_file(out);
-        Err(Error::failed(format!("ExifTool couldn't write the rating into {}: {}", path.display(), stderr.trim())))
+        let error =
+            Error::failed(format!("ExifTool couldn't write the rating into {}: {}", path.display(), stderr.trim()));
+        count_failure(&error);
+        Err(error)
     }
 
     /// Copy every tag `from` holds that `to` can carry (EXIF, XMP, IPTC, ICC profile) into `to`, in place.
@@ -254,7 +299,10 @@ impl ExifTool {
         if stdout.contains("1 image files updated") || stdout.contains("1 image files unchanged") {
             return Ok(());
         }
-        Err(Error::failed(format!("ExifTool couldn't copy the metadata of {}: {}", from.display(), stderr.trim())))
+        let error =
+            Error::failed(format!("ExifTool couldn't copy the metadata of {}: {}", from.display(), stderr.trim()));
+        count_failure(&error);
+        Err(error)
     }
 
     /// Write an EXIF orientation into a copy of `path` at `out` (adding EXIF if the file has none).
@@ -265,7 +313,10 @@ impl ExifTool {
         if created(&stdout) {
             return Ok(());
         }
-        Err(Error::failed(format!("ExifTool couldn't set the orientation of {}: {}", path.display(), stderr.trim())))
+        let error =
+            Error::failed(format!("ExifTool couldn't set the orientation of {}: {}", path.display(), stderr.trim()));
+        count_failure(&error);
+        Err(error)
     }
 }
 

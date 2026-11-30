@@ -53,9 +53,40 @@ mod yandex;
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
+use pg_log::pipeline::Attach;
+
+/// The data folder, once the configuration has it: the run's log file goes under it (`attach_log`).
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Ends the log's run when `run` returns, on any path. It is declared first in `run`, so it is dropped last: after the
+/// window, the engine and `app::shutdown`, so the session's end is the last record written.
+struct LogRun;
+
+impl Drop for LogRun {
+    fn drop(&mut self) {
+        attach_log();
+        pg_log::pipeline::shutdown();
+    }
+}
+
+/// Where the log is, for a message to name: the run's file, or the data folder while the log has no file yet.
+pub(crate) fn log_location() -> String {
+    pg_log::pipeline::path().or_else(|| HOME.get().cloned()).map(|path| path.display().to_string()).unwrap_or_default()
+}
+
+/// Attaches the log to the data folder, if the folder exists now (`attach` says no until it does: a first run makes it in
+/// `app::open`). Called after the configuration, around `app::open`, from `fatal` and from the drop guard. Idempotent.
+fn attach_log() {
+    if let Some(home) = HOME.get() {
+        // A folder that is still missing is tried again by the next call; nothing is logged about it.
+        let _ = pg_log::pipeline::attach(home);
+    }
+}
 
 // The bridges the window's own code names come in here, by their path under `bridges`. The files that name a bridge
 // import it there themselves, so nothing below the root names the root.
@@ -74,10 +105,14 @@ pub fn run(args: &[OsString]) -> i32 {
     // here, first, before any thread of the app's own starts.
     // SAFETY: no other thread is running yet: this is the first thing `run` does.
     unsafe { pg_platform::audio::prefer_pulseaudio_if_pipewire_fails() };
+    // The log's subscriber comes next, before the stage trace and any record: it holds what is logged until the run file can
+    // be made (`attach_log`). Its watchdog thread starts here, so it comes after the audio call above, which needs none.
+    pg_log::pipeline::install(&format!("gallery {}", env!("CARGO_PKG_VERSION")), Attach::Now);
+    let _run = LogRun;
     // The crate's and the QML module's C++ initializers. A static library keeps them only where they are called.
     cxx_qt::init_crate!(pg_desktop);
     cxx_qt::init_qml_module!("pg.gallery");
-    let perf_log_failure = trace::install();
+    trace::install();
     pg_trace::pg_stage_main();
     if let Err(e) = command_line::init(args) {
         return fatal(&format!("{e:#}"));
@@ -96,39 +131,34 @@ pub fn run(args: &[OsString]) -> i32 {
         Ok(config) => config,
         Err(e) => return fatal(&e),
     };
-    // The log is appended to, so each run's part of it starts with its session's record: the build and where the data is.
-    pg_log::init(
-        config.layout.log().to_path_buf(),
-        &format!("{} {}, data folder {}", pg_perf::PROGRAM, env!("CARGO_PKG_VERSION"), config.layout.home().display()),
-    );
-    panic_log::install(config.layout.log().to_path_buf());
+    // The run's file goes under the data folder: attached now if the folder is there (a first run's is made by `app::open`).
+    let _ = HOME.set(config.layout.home().to_path_buf());
+    attach_log();
+    panic_log::install();
     // Meanwhile the catalog opens, Qt starts and the QML loads. Started once the panic hook is in (a panic on this thread
     // is logged, and a recovered one is not shown).
     let gpu_thread = gpu_device::make_in_background();
-    if let Some(failure) = perf_log_failure {
-        pg_log::warn("perf", &failure);
-    }
     // Each option or value the window can't use is logged; it is ignored (the start is the same without it).
     for bad in command_line::bad_options() {
-        pg_log::warn("args", &bad.to_string());
+        tracing::warn!("{bad}");
     }
     // Sets the thumbnail cache's cap, kept in the cache (the app's Library panel sets it too); unset, it stays.
-    // A GUI program has no stderr to show a bad value on, so the reason goes to gallery.log.
+    // A GUI program has no stderr to show a bad value on, so the reason goes to the log.
     config.thumb_cap = pg_platform::env::read(pg_platform::env::Var::ThumbCapGib).and_then(|text| {
         let text = text.to_string_lossy().into_owned();
         let cap = pg_model::cache::ThumbCap::parse_gib(&text);
         if cap.is_none() {
-            pg_log::warn(
-                "config",
-                &format!(
-                    "PG_THUMB_CAP_GIB: {text} isn't a number of GiB above zero; the thumbnail cache keeps its cap"
-                ),
+            tracing::warn!(
+                "PG_THUMB_CAP_GIB: {text} isn't a number of GiB above zero; the thumbnail cache keeps its cap"
             );
         }
         cap
     });
     config.yandex = command_line::yandex_source();
-    if let Err(e) = app::open(config) {
+    let opened = app::open(config);
+    // The folder the open made, if this run was the first: the log attaches to it now.
+    attach_log();
+    if let Err(e) = opened {
         let message = e
             .downcast_ref::<pg_app::Error>()
             .and_then(catalog_refusal_message)
@@ -137,7 +167,7 @@ pub fn run(args: &[OsString]) -> i32 {
     }
     // The writes the window makes off its thread (`worker`); without the thread they are made where they are asked for.
     if let Err(e) = worker::start() {
-        pg_log::warn("window", &format!("the window's writes stay on the Qt thread: {e:#}"));
+        tracing::warn!("the window's writes stay on the Qt thread: {e:#}");
     }
     pg_trace::pg_stage_init_done();
 
@@ -257,13 +287,14 @@ fn catalog_refusal_message(e: &pg_app::Error) -> Option<pg_wording::Message> {
 }
 
 /// A GUI program has nowhere to print: log the error, show it, then quit. The log comes first, so the record is there
-/// even when the box is missed. Before the log has its file (a bad command line, no data folder) the record is held
-/// in memory and lost with the process; the box is then the only record.
+/// even when the box is missed. Before the log has its file (a bad command line, no data folder) the record waits in the
+/// log's buffer and goes to the fallback file at exit; the box is then the only record it has here.
 /// The status the caller returns: `run` returns it, so the destructors run (the log, the GPU thread), and the heap
 /// profile is written, where `process::exit` would have skipped them.
 fn fatal(message: &str) -> i32 {
+    attach_log();
     // Logged and printed: `error_box` is a no-op off Windows, so the message would otherwise be lost there.
-    pg_log::error("startup", message);
+    tracing::error!("{message}");
     // A console that can't take the line is no reason to skip the error box below.
     let _ = writeln!(std::io::stderr(), "{message}");
     alert::error_box(message);

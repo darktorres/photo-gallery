@@ -14,8 +14,8 @@ These override the paragraphs they name. The open items they settle are in `docs
   maps each to a notice to post, or to a recovery that clears a kept notice. `TouchesWritten` clears only the touch
   failure and `Stored` clears only the store failure, each by its own trigger.
 - **Dismissed events are deleted, not kept (overrides "dismissed events are kept 30 days").** An event has no key, so a
-  kept dismissed row could not stop a re-post. Every post is written to `gallery.log` before it is kept, so the history
-  is in the log. The 30-day purge applies to dismissed states only.
+  kept dismissed row could not stop a re-post. Every post is written to the run log (`LOGGING.md`) before it is kept, so the
+  history is in the log. The 30-day purge applies to dismissed states only.
 - **News for a kept notice (overrides "dedup on the summary fields only").** The upsert overwrites `data` in place. A
   change to the stored data bumps `rev` and marks the notice unread. Identity is the key.
 - **Failure ledger rows (overrides the import re-badge rule for same-bytes re-failure).** A row that fails again with the
@@ -31,8 +31,10 @@ These override the paragraphs they name. The open items they settle are in `docs
   foreign keys with `ON DELETE CASCADE`. Removing a root clears both.
 - **Modal stack (overrides "`ArrayVec<PanelKind, 8>`").** `Panels.modals` is a `Vec`, bounded by the number of
   `PanelKind` variants. A debug assertion checks the bound.
-- **Logger lock (confirms the design).** The normal writer is a blocking `Mutex` that serializes records. Only the
-  panic writer uses `try_lock`, with its raw-line fallback.
+- **Logger (overrides the logger paragraphs below, and the `pg_log` API they name).** The log is the always-on run file
+  of the logging change: a `tracing` event per post, one `write_all` per record under a short mutex, the panic hook
+  writing through the file without the lock. The design is in `LOGGING.md`; the paragraphs under "S1 as built" and
+  section 5 describe the superseded `gallery.log` design.
 - **Borders (overrides "cropped copies only").** Borders the app detects are written back to the originals after the
   user confirms. The originals change, and nothing else may rewrite them.
 
@@ -81,8 +83,8 @@ Then the fix plan's (folded into the baseline schema, `crates/catalog/src/baseli
   `RevealFolder`); the rest of the window's catalog work on that thread is [GUI_THREAD_PLAN.md](../plans/GUI_THREAD_PLAN.md).
   The status bar's "N failed" links only to an entry that exists, and a pass announces its ledger writes through
   `Control::ledger_changed`, so the entry follows within about 2 s. Reveal waits for its own listing (a generation).
-- **The log loses no record to contention** (one `RingGuard`; a panic inside the ring's hold is written `file_only`), and
-  a rotation never sleeps: rename aside first, an OS lock between processes, skip-then-fallback with one documented loss.
+- **The log keeps a record under contention** (superseded: a contended writer appends to a fixed overflow ring of 4096
+  records, drop-oldest with a count; there is no rotation, since each run has one file, see `LOGGING.md`).
 
 Three corrections to the text below, from the fix plan's review of S1 to S3:
 
@@ -178,7 +180,7 @@ import and borders keep only counts). More broadly the app has no place for noti
 
 - Only the library job's `Notice` reaches the UI, as ONE status line holding the newest notice ("... (and N more)");
   `take_messages` empties the buffer each time, so there is no history (`desktop/src/library.rs`, `show_notices`).
-- `pg_app::Note` (prefs unreadable, catalog rebuilt, cache events) goes only to `gallery.log`, in hard-coded English
+- `pg_app::Note` (prefs unreadable, catalog rebuilt, cache events) goes only to `gallery.log` (now the run file), in hard-coded English
   (`desktop/src/app.rs`).
 - `gallery.log` is plain text, unstructured, uncapped, with 34 `log::note` call sites at `d2cbc13` (the count then). The API is now `pg_log` (`info`, `warn`, `error` and `panic`); `docs/plans/LANGUAGES.md` has the current call count.
 
@@ -204,7 +206,7 @@ revision is re-grounded against `d2cbc13`, after the whole M-series (see Base).
 
 ## Decisions made with the user
 
-- Inbox and persistence go together; the log is a separate consumer. Log = JSON lines, size-capped, rotated; legacy plain lines still display as info.
+- Inbox and persistence go together; the log is a separate consumer. Log = JSON lines, no size cap on any file: dead run files older than 90 days are deleted at startup, never the newest 20 and never a live or unknown file (reversed from "size-capped, rotated" by the logging change's decision 1, `docs/plans/LOGGING_PLAN.md`; `LOGGING.md` has the retention).
 - Dev mode: `dev_mode` pref (also `--dev=1` / `PG_DEV=1`, session-only) + shortcut; off by default; when on, a Log button appears.
 - Every user-visible warning and error is recorded in the inbox, including failures of actions the user just took (high-frequency sources coalesce). Internal diagnostics stay in the log (the per-site table records each site's level and reason; an audit at build time confirms none of the "log only" sites is user-visible).
 - Toasts: info auto-clears (~6 s); warnings/errors stay until dismissed or replaced; a new inbox entry raises one toast that opens the inbox.
@@ -312,7 +314,7 @@ ledger_ack(kind TEXT PRIMARY KEY,                    -- 'thumbs' | 'borders' | '
 - **It replaces `Notes` at the same layer** (`notes.rs` is deleted; `Note`/`Notes` leave `lib.rs`). `App::open`'s order today is keeper, `Notes::new`, publish `CatalogRebuilt`, `forward_thumb_events`, `open_thumbs`, `PrefStore::open`, then `Catalogs::new`. New order: keeper, `catalog_id()`, **`Catalogs::new(catalog_path, keeper)` moved up** (infallible), `Inbox` built from it, then the `CatalogRebuilt` and `NotStored{"cache disabled"}` publishes become `Inbox` posts, then the forwarder, `open_thumbs`, `PrefStore::open(.., Arc<Inbox>)`, `Images::new`, and `LibraryService::new`, which stores the `NoticeSink`; `LibraryService::start(thumb_height)` passes it to `Library::start` (pg-app's `app/src/library.rs`), which passes it to `Runner::start`. `App::notes()` is deleted. The writer's connection comes from a `Catalogs` method (it owns the path), opened with `pg_platform::native::PATH_RULES` as `Catalogs::with_catalog`'s pool does.
 - `App::open` fails if `Catalog::prepare` fails, so "catalog unavailable" is not a runtime case; the hazards are SQLITE_BUSY (5 s `busy_timeout`) and disk-full. **All app-originated notice and on-demand-ledger writes run on one dedicated writer thread.** Ledger rows written by the thumbs/borders passes and the CLI use their own connections.
 - **Entry point (one name):** `pg_app::Inbox::post(Posted)`, a clonable handle over the writer's bounded channel (`crossbeam-channel` is a workspace dependency but not `pg-app`'s: add it, or use `std::sync::mpsc::sync_channel`; `try_send`; overflow counted in memory and logged at once; `NoticesLost` persisted after the first successful commit). `NoticeSink` is the trait in `pg-jobs` (`crates/jobs/src/notice_sink.rs`: `post`, `replace`, `resolve`, `poke`), not an `Arc<dyn Fn>`, and `Inbox` implements it; the app's consumers that only post (the library service, the preferences) hold it as `Arc<dyn NoticeSink>`. Every producer, including those on non-Qt threads, calls it. (`thumbcache` has a private `writer::Inbox`; no clash as long as neither is re-exported.)
-- **Logging:** `post` writes the log record **on the producer's thread, before queueing the commit** (a 5 s BUSY wait or a crash must not lose inbox-worthy lines; today's lines are synchronous), the first occurrence of a keyed state and then once per throttle window (so a coalesced flood does not rotate the log away); virtual ledger entries are logged by the writer when it first sees them.
+- **Logging:** `post` emits its one `tracing` event **on the producer's thread, before queueing the commit** (a 5 s BUSY wait or a crash must not lose inbox-worthy lines; the file layer writes the line synchronously), the first occurrence of a keyed state and then once per throttle window (so a coalesced flood does not fill the run file); virtual ledger entries are logged by the writer when it first sees them.
 - **UI mutations are asynchronous:** `markRead`, `dismiss`, `clear`, `retry` update the model optimistically and go to the writer as commands; the list refreshes on the writer's `Changed`. A BUSY failure on a notice write is retried with backoff before being logged as lost.
 - **Freshness, one mechanism.** The writer polls `PRAGMA data_version` (a `Catalog` method) on its own connection **outside any transaction** (per connection; changes only on other connections' commits; verified against SQLite's test suite and forum, not the pragma page) every ~30 s, on window activation, and on a **poke**: in-process producers poke after `post`, and the desktop `Library` change pump pokes on rate-limited `Change::Progress` while `failed > 0` and on `Change::Round` (the passes' own connections do not go through `post`), so the bell, the toast and the "N failed" link follow within ~1 s. Each check reads `data_version` **before** reading the snapshot (a commit in between is caught by the next check). On any change it reads `inbox_snapshot()` (cheap: stored rows' `(uid, count, level, updated)` + per ledger kind `(live, has_new)`; no `count(*)`), diffs it against the previous snapshot in memory, and publishes `InboxEvent::{Changed{unread}, New(..)}` on a `pg_jobs::events::Bus`. A toast fires for a new stored entry, a repeated entry whose count rose, or a ledger kind whose `live`/`has_new` flipped on. The **baseline snapshot is taken at writer start with no toast** (otherwise a 3k-file import summary toasts on every launch until acknowledged). `Bus` has no replay and its bounded queue drops the oldest events, so the UI treats `Taken.lagged > 0` as "re-read the inbox" and never relies on `New` alone; "replay to the first subscriber" reuses the first-subscription-handed-out-once pattern from `notes.rs`: only notices posted during this process's `App::open` are replayed; persisted unread rows get a badge, never a toast; at most one toast per key per pass.
 - **Progress "N failed":** the bar's count is recorded failures plus unreadable ones; the status link is enabled when `live(thumbs)` or `unreadable:thumbs` exists, and opens the inbox with that entry expanded. The pass flushes its failures before `drop(phase)` (verified: `Progress.failed` is per phase, reset by `begin`/`finish`).
@@ -328,7 +330,12 @@ Rule: **inbox** = a warning/error, or the result of a background job; **toast + 
 - All 34 `crate::log::note` sites (verified at `d2cbc13`; desktop paths; file :: symbol "message"; 16 + 14 + 3 + 1). **Inbox-keyed (16):** `gallery/state.rs` :: `GalleryRust::with_details` "reading", free fn `fresh_entry` "reloading"; `gallery/model.rs` :: `GalleryModel::open_listing` "listing"; `gallery/edits.rs` :: `rotate` "rotating:", `set_rating` "rating:", `set_border_marked` "marking borders:"; `filters.rs` :: `count_facets`; `folders.rs` :: `reload` "folder tree:"; `shell.rs` :: `view_names` "views:", `save_view`, `delete_view`, `execute`'s `Command::SaveSession` arm "session:"; `picker.rs` :: `pick`, `report_unlisted`; `library.rs` :: `load_roots`, `start` "library: {e}". **Log only (14):** `providers.rs` :: `thumbnail` "dropping it failed", `yandex_picture`, `load_image` "not a request", `load_image`'s final `unwrap_or_else` "image {kind:?} {id}" (its thumbnail decode failures `Images` records); `animation.rs` :: `restart`; `video_source.rs` :: `play`; `controller.rs` :: `Core::new` "PG_RECORD", `Core::write` x2; `lib.rs` :: `run` PG_THUMB_CAP_GB, `run` "data folder:" (new; folded into pg-log's `session start` record); `command_line.rs` :: `yandex_source`; `library.rs` :: `start` "the change pump didn't start"; `app.rs` :: `stop`. **Panel-local (3):** `yandex.rs` :: `search_file`, `not_started` (both also set the panel status), `ensure_pump` (log-only). **Note sink (1):** `app.rs` :: `open`'s "app notes" thread calling `note_text`, which this plan removes. A build-time audit re-reads each log-only site and moves any user-visible one to the inbox.
 - **Progress "N failed" split:** `client/src/text.rs` `Counts`/`pass_status`, `working`; `client/src/text/message.rs` `Message::PassWorking` (drop its `failed` arg) and `PassFailed`; `pass-working`/`pass-failed` in `client/locales/en/text.ftl`; the test `a_pass_line_says_how_far_it_is`; `desktop/src/library.rs` `progress_status`/`refresh_progress` and `library_bridge.rs` gain `failed` (count) and `failedKey` qproperties; `StatusBar.qml` renders the count as a clickable element; `words.rs` parity.
 
-### 5. Log (`crates/log` = `pg-log`; deps pg-model (must be used, or `cargo machete` flags it), pg-platform, serde_json; `[lints] workspace = true`; a line in `tools/crate-layers.txt`)
+### 5. Log (`crates/log` = `pg-log`; the S1 design, superseded)
+
+Superseded by the logging change: the log is the always-on run file (`<home>/logs/<start>-<pid>.log`), written by
+`tracing` events and the `pg-log` subscriber, and `pg_log::warn/error/info` and `gallery.log` no longer exist. The
+current design, its record and its retention are in `LOGGING.md`. The bullets below are the S1 record of the old
+design, kept as history.
 
 - `Record {t_ms, level, target: String/Cow, message, detail, seq}`: `target` is free-form (the 34 sites at `d2cbc13` span animation, video, providers, yandex, folders, views, session...); `detail` capped ~4 KiB; `seq` is a per-process sequence number. Items not used across crates are `pub(crate)`.
 - JSONL encode/decode; legacy plain-line parser (`YYYY-MM-DD HH:MM:SS text` -> Info, kept as `legacy_time` wall-clock text and ordered by file order: `pg_platform::clock` has only `local_time()`; continuation lines of a legacy multi-line panic attach to the previous record's `detail`); a `session start` record per launch.

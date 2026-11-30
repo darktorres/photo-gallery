@@ -160,7 +160,8 @@ fn judge(path: &Path, catalog_id: &str) -> Result<Found> {
         return Ok(Found::New);
     }
     let expected = expected()?;
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
+    pg_dbfile::install_progress(&mut conn, None)?;
     match read_found(&conn, catalog_id, expected) {
         Ok(found) => Ok(found),
         Err(e) => match damage(&e) {
@@ -414,8 +415,10 @@ fn move_damaged(path: &Path, why: &str) -> Result<PathBuf> {
                 path.display()
             ))
         })?;
-    pg_dbfile::move_aside(path, ".bad")
-        .map_err(|e| Error::step(format!("{}: {why}, and can't be moved aside", path.display()), e))
+    let moved = pg_dbfile::move_aside(path, ".bad")
+        .map_err(|e| Error::step(format!("{}: {why}, and can't be moved aside", path.display()), e))?;
+    tracing::warn!(why, "thumbcache.moved_aside");
+    Ok(moved)
 }
 
 /// The shared hold a cache keeps while it is open (`pg_dbfile::Live`): it waits for a start over in progress to finish.
@@ -429,6 +432,7 @@ pub(crate) fn hold_shared(path: &Path) -> Result<pg_dbfile::Live> {
 /// is given and the file has the table for it. The file was judged by [`judge`] first, so only a new one is made here.
 fn open_file(path: &Path, catalog_id: &str, cap_bytes: Option<i64>) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
+    pg_dbfile::install_progress(&mut conn, None)?;
     // Every connection to the cache waits this long for another's lock (`pg_dbfile::BUSY_TIMEOUT`): the writer's
     // transactions and the readers' pass wait for each other, rather than failing at once.
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;

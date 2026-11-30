@@ -11,10 +11,13 @@ workspace = true
 # A SQLite database file's lifecycle, which the catalog and the thumbnail cache share: its shape compared with the shape
 # a build creates (by what the file defines rather than by its names or a version number), the judgement of what a file
 # is before anything is written to it, the lock that orders the processes changing its layout and the holds on an open
-# file, and its move aside and deletion with its sidecars, whose renames never replace a file (`pg-platform`).
+# file, its move aside and deletion with its sidecars, whose renames never replace a file (`pg-platform`), and the progress
+# handler every connection installs (the statement ticks of `pg-span`, and the cancel check).
 [dependencies]
 pg-platform = { path = "../platform" }
+pg-span = { path = "../span" }
 rusqlite.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 pg-testkit = { path = "../testkit" }

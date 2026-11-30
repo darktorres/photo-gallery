@@ -39,6 +39,7 @@ use pg_model::ids::{FileIdentity, RootId, ScanId};
 use pg_model::num::count_u64;
 use pg_model::root::Root;
 use pg_model::rules::{Path as RulePath, PathRules};
+use pg_span::Counts;
 
 use crate::convert::identity_to_sql;
 use crate::core::{Catalog, ScanLease};
@@ -207,17 +208,21 @@ impl ScanLease<'_> {
     pub fn mark_missing(&self, skipped: &[Skip]) -> Result<u64> {
         let (rules, root, scan) = (self.rules, self.root(), self.id());
         let held = self.held();
-        let mut pass = pg_perf::span("pass.mark_missing");
-        let tx_at = crate::transaction::tx_mark();
+        // The pass's span: its three steps are its children, and the write transactions they run roll up into its totals.
+        let pass =
+            pg_span::pg_span!(tracing::Level::INFO, "pass.mark_missing", pass = "mark_missing", tally_scope = true);
+        let _pass = pass.enter();
         // The present rows the walk did not see, read once outside any write transaction: the lease keeps any other walk
         // of these folders out. Only the rows left are written, by id, in batches of `SWEEP_BATCH`, and each write repeats
         // the read's predicate, so a row that became seen or missing since is left alone.
-        let read = pg_perf::span("mark_missing.read");
+        let read_span = pg_span::pg_span!(tracing::Level::INFO, "mark_missing.read");
         let unseen: Vec<(i64, i64)> = {
+            let _read = read_span.enter();
             let snapshot = self.conn.unchecked_transaction()?;
             let skipped = skipped_folders(&snapshot, rules, skipped)?;
             let folders: Vec<i64> =
                 folders_under(&snapshot, rules, root)?.into_iter().filter(|f| !skipped.contains(f)).collect();
+            read_span.total(count_u64(folders.len()));
             let mut out = Vec::new();
             {
                 let mut read = snapshot.prepare_cached(concat!(
@@ -225,17 +230,22 @@ impl ScanLease<'_> {
                     not_seen!()
                 ))?;
                 for folder in &folders {
+                    pg_span::tick();
+                    pg_span::note(&format!("mark_missing: reading folder {folder}"));
                     for id in read.query_map([folder], |r| r.get::<_, i64>(0))? {
                         out.push((id?, *folder));
                     }
                 }
             }
             snapshot.commit()?;
+            read_span.items(count_u64(out.len()));
             out
         };
-        drop(read);
-        let mut write = pg_perf::span("mark_missing.write");
+        drop(read_span);
+        let write_span = pg_span::pg_span!(tracing::Level::INFO, "mark_missing.write");
+        write_span.total(count_u64(unseen.len()));
         let mut marked: u64 = 0;
+        let writing = write_span.enter();
         for batch in unseen.chunks(SWEEP_BATCH) {
             let tx = write_transaction(&self.conn)?;
             held.hold(&tx)?;
@@ -245,23 +255,30 @@ impl ScanLease<'_> {
                     not_seen!()
                 ))?;
                 for &(id, folder) in batch {
+                    pg_span::tick();
                     marked += count_u64(mark.execute(params![id, folder])?);
                 }
             }
             tx.commit()?;
         }
-        write.items(marked);
-        drop(write);
-        let sweep = pg_perf::span("mark_missing.sweep");
+        drop(writing);
+        write_span.items(marked);
+        drop(write_span);
+        let sweep_span = pg_span::pg_span!(tracing::Level::INFO, "mark_missing.sweep");
+        let sweeping = sweep_span.enter();
         let tx = write_transaction(&self.conn)?;
         held.hold(&tx)?;
         sweep_folder_failures(&tx, rules, root, scan, skipped)?;
         tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()])?;
-        tx.execute("DELETE FROM temp.scan_seen", [])?;
+        {
+            // A clear of the whole set, which the progress handler does not step through: named for the watchdog.
+            let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen");
+            tx.execute("DELETE FROM temp.scan_seen", [])?;
+        }
         tx.commit()?;
-        drop(sweep);
+        drop(sweeping);
+        drop(sweep_span);
         pass.items(marked);
-        crate::transaction::attach_tx(&mut pass, tx_at);
         Ok(marked)
     }
 }

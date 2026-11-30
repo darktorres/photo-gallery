@@ -381,7 +381,7 @@ impl qobject::Notices {
                 }
             };
             let started = crate::pump::start(
-                "inbox view",
+                "inbox-view",
                 self.qt_thread(),
                 move || events.recv(),
                 |changes: &mut InboxChanges, event: InboxEvent| match event {
@@ -393,17 +393,14 @@ impl qobject::Notices {
             match started {
                 Ok(()) => return,
                 Err(e) => {
-                    pg_log::warn(
-                        "inbox",
-                        &format!("the inbox view's follower didn't start (attempt {attempt}): {e:#}"),
-                    );
+                    tracing::warn!("the inbox view's follower didn't start (attempt {attempt}): {e:#}");
                     error = Some(e);
                 }
             }
         }
         // The window has no follower, so nothing else will show what it would have: the failure is said here.
         if let Some(e) = error {
-            pg_log::error("inbox", &format!("the inbox view has no follower, so its changes don't reach it: {e:#}"));
+            tracing::error!("the inbox view has no follower, so its changes don't reach it: {e:#}");
             let notice = Notice::ToastFollowerFailed;
             let words = pg_wording::render(&Message::NoticeTitle {
                 notice: notice.clone(),
@@ -744,7 +741,7 @@ impl qobject::Notices {
             let items = match read {
                 Ok(failed) => Ok((failed.items, failed.counts.total)),
                 Err(e) => {
-                    pg_log::warn("inbox", &format!("the failed files to copy couldn't be read: {e:#}"));
+                    tracing::warn!("the failed files to copy couldn't be read: {e:#}");
                     Err(pg_model::notice::error_text(&e))
                 }
             };

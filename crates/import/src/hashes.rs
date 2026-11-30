@@ -12,6 +12,7 @@ use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
 use pg_model::media::Kind;
 use pg_model::num::count_u64;
 use pg_model::progress::PassPhase;
+use pg_span::Counts as _;
 
 /// One file the pass has decoded: the hashes it owes (with whether its decode took the full-size fallback), or the
 /// failure that stops it.
@@ -44,12 +45,25 @@ pub fn hash(
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
 ) -> Result<Stats> {
-    let mut pass = pg_perf::span("pass.hashes");
-    let tx_at = pg_catalog::tx_mark();
-    let pending = pg_perf::span("pending.hashes");
+    // The pass's span: its pending query (a child) and its phase. Its transactions' time is rolled up into it.
+    let pass = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "pass.hashes",
+        pass = "hashes",
+        tally_scope = true,
+        jpeg_fallbacks = tracing::field::Empty
+    );
+    let _pass = pass.enter();
     let work = catalog.pending_hashes(volumes)?;
-    drop(pending);
     let items = &work.items;
+    // The count is known once the query has answered: the pass's total and the `pending` record.
+    pass.total(count_u64(items.len()));
+    let pending = count_u64(items.len());
+    if pending > 0 {
+        tracing::info!(count = pending, "pending.hashes");
+    } else {
+        tracing::debug!(count = pending, "pending.hashes");
+    }
     let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: true };
     if items.is_empty() {
         return Ok(stats);
@@ -91,15 +105,19 @@ pub fn hash(
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
         (catalog, stats),
-        |(catalog, stats), batch| flush(catalog, batch, stats, ctl).map(|()| still_wanted()),
+        |(catalog, stats), batch| {
+            // The writer runs on a thread of its own, with no span of its own: its transaction is the pass's while it
+            // stores.
+            let _in_pass = pass.enter();
+            flush(catalog, batch, stats, ctl).map(|()| still_wanted())
+        },
     );
     result.map_err(Halt::into_pass)?;
     let (_, mut stats) = state;
     stats.complete = stats.files == items.len();
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
-    pass.field("jpeg_fallbacks", count_u64(stats.jpeg_fallbacks));
-    pg_catalog::attach_tx(&mut pass, tx_at);
+    pass.record("jpeg_fallbacks", count_u64(stats.jpeg_fallbacks));
     Ok(stats)
 }
 
@@ -107,6 +125,10 @@ pub fn hash(
 /// stores them, in one transaction. A file that couldn't be read stays owed; one that changed since it was listed is left
 /// as it is (the writer's guard).
 fn flush(catalog: &mut Catalog, batch: &mut Vec<Decoded<'_>>, stats: &mut Stats, ctl: &Control) -> Result<()> {
+    // One debug span per batch, a child of the pass (the writer runs inside it): the batch's files and failures.
+    let batch_span = pg_span::pg_span!(tracing::Level::DEBUG, "hashes.store");
+    batch_span.items(count_u64(batch.len()));
+    let _in_batch = batch_span.enter();
     let mut done = *stats;
     in_batch_tx(catalog, ctl, |tx| {
         let mut writer = tx.analysis_writer(pg_model::versions::IMPORT_VERSION)?;
@@ -143,6 +165,7 @@ fn flush(catalog: &mut Catalog, batch: &mut Vec<Decoded<'_>>, stats: &mut Stats,
         Ok(())
     })?;
     // Counted once the batch is in: a batch that failed stored nothing.
+    batch_span.failed(count_u64(done.failed.saturating_sub(stats.failed)));
     *stats = done;
     Ok(())
 }

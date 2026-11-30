@@ -26,6 +26,7 @@ use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed};
 use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
 use pg_model::progress::PassPhase;
+use pg_span::Counts as _;
 
 /// What the import couldn't do: the analysis of a file failed, the catalog failed, the pipeline failed, or the pass's own
 /// list didn't hold the item it was asked for.
@@ -125,14 +126,28 @@ pub fn import_while(
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
 ) -> Result<ImportStats> {
-    // The pass's span in the perf log: the pending query before its phase, the phase, and the store's share.
-    let mut pass = pg_perf::span("pass.import");
-    let tx_at = pg_catalog::tx_mark();
-    let pending = pg_perf::span("pending.import");
+    // The pass's span: the pending query before its phase, the phase, and the store's share (the `import.store` tally it
+    // owns). Its transactions' time is rolled up into it at each child's close.
+    let pass = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "pass.import",
+        pass = "import",
+        tally_scope = true,
+        pending = tracing::field::Empty,
+        changed = tracing::field::Empty
+    );
+    let _pass = pass.enter();
     let work = catalog.pending_import(volumes)?;
-    drop(pending);
-    let stored_at = STORE.mark();
     let items = &work.items;
+    // The count is known once the query has answered: the pass's total (the rate's denominator) and the `pending` record.
+    pass.total(count_u64(items.len()));
+    let pending = count_u64(items.len());
+    if pending > 0 {
+        tracing::info!(count = pending, "pending.import");
+    } else {
+        tracing::debug!(count = pending, "pending.import");
+    }
+    let store_tally = pg_span::tally_handle(&pass, STORE);
     let sep = catalog.rules().sep_byte();
     let mut stats =
         ImportStats { pending: items.len(), files: 0, failed: 0, changed: 0, unreadable: 0, complete: true };
@@ -182,7 +197,12 @@ pub fn import_while(
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
         (catalog, Counts::default()),
-        |(catalog, counts), batch| store(catalog, counts, batch, ctl).map(|()| still_wanted()),
+        |(catalog, counts), batch| {
+            // The writer runs on a thread of its own, with no span of its own: its transaction is the pass's while it
+            // stores.
+            let _in_pass = pass.enter();
+            store(catalog, counts, batch, ctl, &store_tally).map(|()| still_wanted())
+        },
     );
     result.map_err(Halt::into_pass)?;
     let (_, counts) = state;
@@ -195,27 +215,31 @@ pub fn import_while(
     stats.complete = counts.files + counts.changed + counts.unreadable == items.len();
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
-    pass.field("pending", stats.pending);
-    pass.field("changed", stats.changed);
-    pass.attach_since(&STORE, stored_at);
-    pg_catalog::attach_tx(&mut pass, tx_at);
+    pass.record("pending", count_u64(stats.pending));
+    pass.record("changed", count_u64(stats.changed));
     Ok(stats)
 }
 
 /// The analyses stored, batch by batch: each is one write transaction of the writer's thread.
-static STORE: pg_perf::Tally = pg_perf::Tally::new("import.store");
+const STORE: pg_span::Class = pg_span::Class { name: "import.store", timed: true, rollup: false };
 
 /// Stores a batch of analyses (or failures) in one transaction. It runs on the writer's thread (`pipeline::batched`),
-/// while the workers analyze the next files.
+/// while the workers analyze the next files; its time goes to `tally` (the pass's `import.store`).
 fn store(
     catalog: &mut Catalog,
     counts: &mut Counts,
     batch: &mut Vec<Done<'_, WorkItem, Analysis, Error>>,
     ctl: &Control,
+    tally: &pg_span::TallyHandle,
 ) -> Result<()> {
-    let mut store = STORE.timer();
+    let mut store = tally.timer();
     store.items(count_u64(batch.len()));
-    in_batch_tx(catalog, ctl, |tx| {
+    // One debug span per batch, a child of the pass (the writer runs inside it): the batch's items and failures.
+    let batch_span = pg_span::pg_span!(tracing::Level::DEBUG, "import.store");
+    batch_span.items(count_u64(batch.len()));
+    let failed_before = counts.failed;
+    let _in_batch = batch_span.enter();
+    let stored = in_batch_tx(catalog, ctl, |tx| {
         let mut writer = tx.analysis_writer(pg_model::versions::IMPORT_VERSION)?;
         for (item, result) in batch.drain(..) {
             let result = match result {
@@ -254,7 +278,9 @@ fn store(
             counts.files += 1;
         }
         Ok(())
-    })
+    });
+    batch_span.failed(count_u64(counts.failed.saturating_sub(failed_before)));
+    stored
 }
 
 /// The disk path a video of `work` is opened by, for the analysis and the hash alike. FFmpeg opens the file by its disk

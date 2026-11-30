@@ -247,13 +247,11 @@ pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<(
     let mut by_key: BTreeMap<Vec<u8>, Vec<i64>> = BTreeMap::new();
     let mut settled: Vec<SettledFolder> = Vec::with_capacity(folders.len());
     for (id, path, stored_path_key, stored_merged) in folders {
+        pg_span::tick();
         let (path_key, merged_key) = match rules.parse_bytes(&path) {
             Some(parsed) => (rules.path_key(&parsed), rules.folder_key(&parsed.parts)),
             None => {
-                pg_log::warn(
-                    "catalog",
-                    &format!("folder {id}: its path doesn't parse under the path rules; its keys are kept"),
-                );
+                tracing::warn!(folder = id, "a folder's path doesn't parse under the path rules; its keys are kept");
                 (stored_path_key.clone(), stored_merged.clone())
             }
         };
@@ -264,24 +262,20 @@ pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<(
     for ids in by_key.values().filter(|ids| ids.len() > 1) {
         let Some((keep, rest)) = ids.split_first() else { continue };
         for &drop in rest {
+            pg_span::tick();
             merged += merge_folder(tx, *keep, drop)?;
-            pg_log::warn(
-                "catalog",
-                &format!("folder {drop}: the same folder as {keep} under another case; merged into it"),
-            );
+            tracing::warn!(folder = drop, kept = *keep, "the same folder under another case; merged into it");
         }
     }
     if merged > 0 {
-        pg_log::warn(
-            "catalog",
-            &format!("{merged} file(s) moved into a folder they now share a name with, kept as rows"),
-        );
+        tracing::warn!(files = merged, "files moved into a folder they now share a name with, kept as rows");
     }
     // Two passes, so no row takes a key another row still holds: the changed keys go to placeholders, then to the keys.
     // Two passes, so no row takes a path key another row still holds: the changed keys go to placeholders, then to the
     // keys.
     let kept = |id: &i64, path_key: &Vec<u8>| by_key.get(path_key).and_then(|ids| ids.first()) == Some(id);
     for (id, path_key, stored_path_key, _, _) in &settled {
+        pg_span::tick();
         if kept(id, path_key) && path_key != stored_path_key {
             tx.execute(
                 "UPDATE folders SET path_key = ?1 WHERE id = ?2",
@@ -290,6 +284,7 @@ pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<(
         }
     }
     for (id, path_key, stored_path_key, merged_key, stored_merged) in &settled {
+        pg_span::tick();
         if !kept(id, path_key) {
             continue;
         }
@@ -457,10 +452,7 @@ pub(crate) fn vacuum_if_owed(
     if let Some(path) = path
         && !has_room(file_len(path), volume_free(path), VACUUM_ROOM)
     {
-        pg_log::warn(
-            "catalog",
-            &format!("catalog {}: no room to compact it after its migration; {RETRY_AT_START}", path.display()),
-        );
+        tracing::warn!(path = %path.display(), "no room to compact it after its migration; {RETRY_AT_START}");
         return Ok(());
     }
     // Incremental auto-vacuum: set first, a `VACUUM` is what makes it take effect on a file that has pages.
@@ -469,7 +461,12 @@ pub(crate) fn vacuum_if_owed(
         progress.phase(PreparePhase::Checkpoint);
         checkpoint_truncate(conn)?;
         progress.phase(PreparePhase::Vacuum);
-        conn.execute_batch("VACUUM;")?;
+        pg_span::note("VACUUM after the migration");
+        {
+            // The whole file is written by it, which the progress handler does not step through: named for the watchdog.
+            let _statement = pg_span::in_statement("VACUUM");
+            conn.execute_batch("VACUUM;")?;
+        }
         progress.phase(PreparePhase::Checkpoint);
         checkpoint_truncate(conn)
     })();
@@ -480,10 +477,8 @@ pub(crate) fn vacuum_if_owed(
         }
         Err(e) => {
             let name = path.map_or_else(|| ":memory:".to_string(), |p| p.display().to_string());
-            pg_log::warn(
-                "catalog",
-                &format!("catalog {name}: compacting it after its migration failed ({e:#}); {RETRY_AT_START}"),
-            );
+            let detail = format!("{e:#}");
+            tracing::warn!(catalog = %name, error = %detail, "compacting it after its migration failed; {RETRY_AT_START}");
             Ok(())
         }
     }

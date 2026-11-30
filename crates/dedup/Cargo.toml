@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 pg-model = { path = "../model" }
 thiserror.workspace = true
+tracing.workspace = true
 
 # The tests' generator (`pg-testrng`, a leaf), and the test helpers (`pg-testkit`, over the platform and the model).
 [dev-dependencies]

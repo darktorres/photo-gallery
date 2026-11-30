@@ -1,7 +1,9 @@
-// The log view (LogPanel.qml): a row's click shows its whole message and detail, Escape and Close dismiss it, and Tab
-// stays within it (the grid behind never takes the focus). It follows the newest record until the user scrolls away
-// from the end, and again once they scroll back to it. The selection is the log model's (by the row's number, src/
-// log_model.rs): the panel is given what it shows, and a test plays the window through answer(). Run by `just qmltest`.
+// The log view (LogPanel.qml): a row's click selects it by its byte offset and shows its whole message and detail; Escape and
+// Close dismiss it, and Tab stays within it. The view follows the newest record until the user scrolls away from the end, and
+// again once they scroll back. Home and End ask the model for the file's first and newest records; the window's top asks for
+// the records before it; the level check boxes, the snapshot toggle, the run selector, the verbosity and the two-step delete
+// each make their call. The model is the stub (tests/qml/stubs/pg/gallery/LogModel.qml), which answers as the window does.
+// Run by `just qmltest`.
 import QtQuick
 import QtTest
 import pg.gallery
@@ -15,46 +17,57 @@ TestCase {
     width: 1000
     height: 800
 
-    // The model's roles, as LogModel has them (src/log_model.rs): `seq` is the row's own number, which trims keep.
-    ListModel {
+    // The model's rows, as LogModel has them (src/log_model.rs): each row's offset is its record's line in the file.
+    LogModel {
         id: logRecords
     }
-    property int nextSeq: 0
+
     function record(message: string, detail: string) {
         logRecords.append({
-            time: "2026-11-10 12:00:00",
-            level: 0,
+            offset: logRecords.count * 100,
+            time: "2026-11-10 12:00:00.000",
+            level: 2,
             target: "session",
             message: message,
-            detail: detail,
-            seq: nextSeq
+            detail: detail
         });
-        nextSeq++;
     }
+
     function fill(count: int) {
         logRecords.clear();
-        nextSeq = 0;
         record("start", "gallery 0.1.0");
         logRecords.append({
-            time: "2026-11-10 12:00:01",
-            level: 2,
+            offset: 100,
+            time: "2026-11-10 12:00:01.000",
+            level: 0,
             target: "panic",
             message: "panicked at <b>x</b>",
-            detail: "   0: main",
-            seq: 1
+            detail: "   0: main"
         });
-        nextSeq = 2;
         for (let i = 2; i < count; i++)
             record("record " + i, "");
     }
 
-    // The window's answer to a selection: the log model holds it, and says what it shows (its row, the record's number
-    // and its text, the message with its detail below). Here the records stand in for it.
-    function answer(p, row) {
-        const r = row >= 0 && row < logRecords.count ? logRecords.get(row) : null;
-        p.selected = r ? row : -1;
-        p.selectedSeq = r ? r.seq : -1;
-        p.selectedText = r ? (r.detail !== "" ? r.message + "\n\n" + r.detail : r.message) : "";
+    // The model's answers and counters back to their start, for a test that reads them.
+    function resetModel() {
+        logRecords.windowStart = 0;
+        logRecords.windowEnd = 0;
+        logRecords.fileLength = 0;
+        logRecords.canPage = true;
+        logRecords.selectedOffset = -1;
+        logRecords.selectedText = "";
+        logRecords.runCount = 0;
+        logRecords.deletableCount = 0;
+        logRecords.verbosityError = "";
+        logRecords.headRequests = 0;
+        logRecords.tailRequests = 0;
+        logRecords.previousRequests = 0;
+        logRecords.nextRequests = 0;
+        logRecords.deleteRequests = 0;
+        logRecords.levelMask = 31;
+        logRecords.showSnapshots = false;
+        logRecords.verbosityDirectives = "";
+        logRecords.openedRun = -1;
     }
 
     Component {
@@ -64,13 +77,7 @@ TestCase {
             width: tc.width
             height: tc.height
             open: true
-            records: logRecords
-            recordsReady: true
-            selected: -1
-            selectedSeq: -1
-            selectedText: ""
-            onSelectRequested: row => tc.answer(log, row)
-            onUnselectRequested: tc.answer(log, -1)
+            log: logRecords
         }
     }
 
@@ -81,6 +88,7 @@ TestCase {
 
     // A panel over `count` records (2 when not given).
     function panel(count) {
+        resetModel();
         fill(count || 2);
         const p = createTemporaryObject(panelC, tc);
         verify(p !== null);
@@ -94,7 +102,7 @@ TestCase {
         const list = findChild(p, "logList");
         tryVerify(() => list.activeFocus);
         compare(list.count, 2);
-        compare(p.selected, -1);
+        compare(logRecords.selectedOffset, -1);
     }
 
     function test_escape_dismisses_it() {
@@ -123,19 +131,19 @@ TestCase {
         verify(close.activeFocus);
     }
 
-    function test_a_click_on_a_row_shows_it_whole() {
+    // A click selects the row by its offset, and the panel shows the row's whole message with its detail below.
+    function test_a_click_on_a_row_selects_it_by_its_offset() {
         const p = panel();
         const list = findChild(p, "logList");
         tryVerify(() => list.activeFocus);
         tryVerify(() => list.itemAtIndex(1) !== null);
         mouseClick(list.itemAtIndex(1));
-        compare(p.selected, 1);
-        compare(p.selectedSeq, 1);
-        compare(p.selectedText, "panicked at <b>x</b>\n\n   0: main");
+        compare(logRecords.selectedOffset, 100);
+        compare(logRecords.selectedText, "panicked at <b>x</b>\n\n   0: main");
     }
 
-    // The view follows the end as records come; a scroll up stops it (records keep coming, the view stays), and a scroll
-    // back to the end follows again.
+    // The view follows the end as records come; a scroll up stops it (records keep coming, the view stays), and a scroll back
+    // to the end follows again.
     function test_it_follows_the_end_until_the_user_scrolls_away() {
         const p = panel(200);
         const list = findChild(p, "logList");
@@ -175,5 +183,90 @@ TestCase {
         wait(50);
         verify(!list.atYEnd, "the view stays where the key put it");
         fuzzyCompare(list.contentY, at, 1);
+    }
+
+    // Home and End are the file's first and newest records: the model is asked for each, and End follows the newest again.
+    function test_home_and_end_ask_for_the_first_and_newest_records() {
+        const p = panel(200);
+        const list = findChild(p, "logList");
+        tryVerify(() => list.activeFocus);
+        keyClick(Qt.Key_Home);
+        compare(logRecords.headRequests, 1);
+        verify(!p.following, "the first records are not followed");
+        keyClick(Qt.Key_End);
+        compare(logRecords.tailRequests, 1);
+        verify(p.following);
+    }
+
+    // The window's top: scrolled to it, the records before the window are asked for, and PageUp at the file's head asks for none.
+    function test_the_window_top_asks_for_the_records_before_it() {
+        const p = panel(200);
+        const list = findChild(p, "logList");
+        tryVerify(() => list.activeFocus);
+        logRecords.windowStart = 500;
+        p.following = false;
+        list.positionViewAtBeginning();
+        p.edges();
+        compare(logRecords.previousRequests, 1, "at the top of a window that does not start the file, the records before are asked for");
+        logRecords.windowStart = 0;
+        keyClick(Qt.Key_PageUp);
+        compare(logRecords.previousRequests, 1, "at the file's head, nothing is asked for");
+    }
+
+    // A page that joins the rows above the view keeps the view on its rows: the list moves by the rows the model says it added.
+    function test_a_page_keeps_the_view_on_its_rows() {
+        const p = panel(200);
+        const list = findChild(p, "logList");
+        tryVerify(() => list.atYEnd);
+        logRecords.windowStart = 500;
+        logRecords.canPage = true;
+        p.following = false;
+        list.positionViewAtBeginning();
+        p.edges();
+        logRecords.rowsShifted(3);
+        compare(list.contentY, 3 * p.rowHeight, "three rows were added above the view, so it moves down by three rows");
+        verify(!p.following);
+    }
+
+    // The level check boxes: a click on one clears its bit (debug is bit 3), and the snapshot toggle asks for the snapshots.
+    function test_the_level_check_boxes_and_the_snapshot_toggle_answer_the_model() {
+        const p = panel();
+        mouseClick(findChild(p, "logLevel3"));
+        compare(logRecords.levelMask, 23, "all levels less debug");
+        mouseClick(findChild(p, "logSnapshots"));
+        compare(logRecords.showSnapshots, true);
+    }
+
+    // Delete older runs asks twice: the first click shows what it would delete, and only the second deletes.
+    function test_delete_older_runs_asks_twice() {
+        const p = panel();
+        logRecords.deletableCount = 2;
+        mouseClick(findChild(p, "logDelete"));
+        verify(findChild(p, "logDeleteQuestion").visible);
+        compare(logRecords.deleteRequests, 0, "the first click deletes nothing");
+        mouseClick(findChild(p, "logDeleteConfirm"));
+        compare(logRecords.deleteRequests, 1);
+    }
+
+    // The run selector lists the runs, this run marked, and a choice opens that run.
+    function test_the_run_selector_lists_the_runs_and_opens_one() {
+        const p = panel();
+        logRecords.runCount = 2;
+        compare(p.runLabels().length, 2);
+        compare(p.runLabels()[0], "run-0 ui-log-run-current", "this run is marked");
+        compare(p.runLabels()[1], "run-1");
+        p.chooseRun(1);
+        compare(logRecords.openedRun, 1);
+    }
+
+    // The verbosity is the session's: a choice sends its directives, and an error the model gives is shown.
+    function test_the_verbosity_sends_its_directives_and_shows_an_error() {
+        const p = panel();
+        p.chooseVerbosity(2);
+        compare(logRecords.verbosityDirectives, "trace");
+        logRecords.verbosityError = "invalid directive";
+        p.chooseVerbosity(1);
+        verify(findChild(p, "logVerbosityError").visible);
+        compare(findChild(p, "logVerbosityError").text, "invalid directive");
     }
 }

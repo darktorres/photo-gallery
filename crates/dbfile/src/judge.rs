@@ -121,6 +121,13 @@ impl std::fmt::Display for Found {
 /// whose files carry `owner`. The reads only: a file that is not the owner's gets no write. A read SQLite fails as damage
 /// is the error [`Damage::of`] names. The owner decides what to do with each answer.
 pub fn judge_conn(conn: &Connection, seeds: &[(&str, &str)], want: &Schema, owner: i64) -> rusqlite::Result<Found> {
+    let found = judge(conn, seeds, want, owner)?;
+    tracing::trace!(verdict = ?found, owner, "database file judged");
+    Ok(found)
+}
+
+/// [`judge_conn`]'s reads and verdict, without the trace of the verdict.
+fn judge(conn: &Connection, seeds: &[(&str, &str)], want: &Schema, owner: i64) -> rusqlite::Result<Found> {
     let found = Schema::read(conn, seeds)?;
     if found.is_empty() {
         return Ok(Found::New);

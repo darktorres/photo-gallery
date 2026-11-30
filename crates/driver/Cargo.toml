@@ -25,14 +25,18 @@ pg-codec = { path = "../codec" }
 pg-app = { path = "../app" }
 pg-catalog = { path = "../catalog" }
 pg-library = { path = "../library" }
+# The run's log: each run's file under its home, `session_end` at exit, and the readers of the `log` subcommands.
+pg-log = { path = "../log" }
 pg-model = { path = "../model" }
-pg-perf = { path = "../perf" }
 pg-platform = { path = "../platform" }
+# The root span of a run (`cmd.driver.run`).
+pg-span = { path = "../span" }
 pg-writeback = { path = "../writeback" }
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # The test helpers: scratch folders, and the synthetic pictures the tests import.

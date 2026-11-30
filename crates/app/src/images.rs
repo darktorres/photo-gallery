@@ -155,7 +155,7 @@ impl Images {
             }
             recent.push_back(Recent { key, text: text.to_string() });
             drop(recent);
-            pg_log::warn("thumbs", &format!("file {}: {text}", file_id.get()));
+            tracing::warn!(file = file_id.get(), error = text, "a thumbnail couldn't be made");
             let state = &src.state;
             self.inbox.thumb_failed(Failure {
                 file_id,
@@ -333,7 +333,7 @@ impl Images {
                 // the viewer shows nothing for them.
                 other => {
                     let what = if matches!(view, View::Region(..)) { "region" } else { "original" };
-                    pg_log::warn("images", &format!("file {}: the {what} can't be shown: {other}", file_id.get()));
+                    tracing::warn!(file = file_id.get(), part = what, error = %other, "a file's image can't be shown");
                 }
             })
         });
@@ -566,17 +566,21 @@ mod tests {
             || "the cache keeps the smaller thumbnail",
             || app.images().thumbs.get_nearest_into(file, fifty, source, &mut Vec::new()).unwrap().is_some(),
         );
-        let feed = pg_log::subscribe();
-        for _ in 0..3 {
-            let mut jpeg = Vec::new();
-            let shown =
-                app.images().thumbnail(ImageKey { file, version: None }, ThumbHeight::of::<100>(), &mut jpeg).unwrap();
-            assert_eq!((shown.kept_at, jpeg.as_slice()), (Some(fifty), &b"a smaller thumbnail"[..]));
-        }
+        let ((), records) = pg_testkit::capture(|| {
+            for _ in 0..3 {
+                let mut jpeg = Vec::new();
+                let shown = app
+                    .images()
+                    .thumbnail(ImageKey { file, version: None }, ThumbHeight::of::<100>(), &mut jpeg)
+                    .unwrap();
+                assert_eq!((shown.kept_at, jpeg.as_slice()), (Some(fifty), &b"a smaller thumbnail"[..]));
+            }
+        });
         assert_eq!(ledger_now(&app), [file]);
+        // Warnings only: the thumbnail cache's own trace lines name the file too, and they are not the failure's log.
         let logged =
-            feed.new.try_iter().filter(|r| r.target == "thumbs" && r.message.starts_with("file 7301:")).count();
-        assert_eq!(logged, 1);
+            records.iter().filter(|r| r.level <= tracing::Level::WARN && r.field("file") == Some("7301")).count();
+        assert_eq!(logged, 1, "the failure is logged once; the log said {records:#?}");
         app.stop().unwrap();
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -599,16 +603,19 @@ mod tests {
         // Every read of the cache fails from here: its `data` table is gone.
         let cache = pg_library::layout::Layout::in_home(&dir).thumbs_path();
         pg_thumbcache::fault::break_reads(&cache).unwrap();
-        let feed = pg_log::subscribe();
         let key = ImageKey { file: FileId::new(ID), version: None };
-        for _ in 0..3 {
-            let shown = app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()).unwrap();
-            assert!(shown.made.is_some(), "the thumbnail is made from the file");
-        }
-        assert!(app.inbox().settle());
-        let seen: Vec<String> = feed.new.try_iter().map(|r| format!("{}: {}", r.target, r.message)).collect();
-        let posted = seen.iter().filter(|m| m.contains("\"kind\":\"cache-not-read\"")).count();
-        assert_eq!(posted, 1, "one failure, posted once; the log said {seen:#?}");
+        let ((), records) = pg_testkit::capture(|| {
+            for _ in 0..3 {
+                let shown = app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()).unwrap();
+                assert!(shown.made.is_some(), "the thumbnail is made from the file");
+            }
+            assert!(app.inbox().settle());
+        });
+        let posted = records
+            .iter()
+            .filter(|r| r.field("notice").is_some_and(|n| n.contains("\"kind\":\"cache-not-read\"")))
+            .count();
+        assert_eq!(posted, 1, "one failure, posted once; the log said {records:#?}");
         app.stop().unwrap();
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

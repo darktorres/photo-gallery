@@ -55,7 +55,12 @@ where
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            while let Some(change) = recv() {
+            // The wait for the bus's next change is idle: the thread has nothing to do until it comes.
+            let mut next = move || {
+                let _idle = pg_span::idle();
+                recv()
+            };
+            while let Some(change) = next() {
                 // Queued only when no run is: a run that is queued reads what this change is added to.
                 let queue = {
                     let mut pending = lock(&shared);

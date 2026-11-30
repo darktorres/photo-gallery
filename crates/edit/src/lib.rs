@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
 pub mod crop;
 pub mod rotate;
 
@@ -28,6 +31,33 @@ impl Error {
     /// An edit that is not possible on the file, as `words`.
     pub(crate) fn invalid(words: impl Into<String>) -> Error {
         Error::Invalid(words.into())
+    }
+
+    /// The class this failure is counted under in the log.
+    pub(crate) fn class(&self) -> &'static str {
+        match self {
+            Error::Invalid(_) => "invalid",
+            Error::Codec(_) => "codec",
+        }
+    }
+}
+
+/// The failures counted for the process, by class. A leaf has no pass to count in, so the count is the process's: the
+/// warn is at the 1st, 10th, 100th... of each class, and the pass that calls the edit counts its own.
+static FAILURES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// Counts one failure of `class` and logs it: a trace, or a warn at the class's 1st, 10th, 100th... (`error`: its text).
+pub(crate) fn count_failure(class: &'static str, error: &dyn std::fmt::Display) {
+    let count = {
+        let mut counts = FAILURES.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(class).or_default();
+        *count = count.saturating_add(1);
+        *count
+    };
+    if count.checked_ilog10().is_some_and(|exp| 10u64.pow(exp) == count) {
+        tracing::warn!(class, count, error = %error, "edit.failed");
+    } else {
+        tracing::trace!(class, count, error = %error, "edit.failed");
     }
 }
 

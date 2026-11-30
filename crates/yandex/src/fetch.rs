@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use pg_model::format::Format;
 use ureq::unversioned::transport::DefaultConnector;
 
+use crate::failures::Failures;
 use crate::gate::{Cancelled, Gate, PER_SERVER, Permit};
 use crate::http::{PublicOnly, RefusedAddress, USER_AGENT, agent_config, transfer_timeouts};
 use crate::result_url::ResultUrl;
@@ -34,6 +35,7 @@ const IDLE_TOTAL: usize = 4 * PER_SERVER;
 pub struct Fetcher {
     agent: ureq::Agent,
     gate: Arc<Gate>,
+    failures: Failures,
 }
 
 impl Fetcher {
@@ -48,7 +50,7 @@ impl Fetcher {
             .max_idle_connections(IDLE_TOTAL)
             .build();
         let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly);
-        Self { agent, gate }
+        Self { agent, gate, failures: Failures::default() }
     }
 
     /// The gate that counts this fetcher's requests.
@@ -63,6 +65,16 @@ impl Fetcher {
     /// decode does not hold it. `cancel` is checked before each request and each read, so a download is cut short once it
     /// is set (the app sets it at close); a request already waiting for a server's slot ends with it too.
     pub fn download(&self, url: &ResultUrl, first: Permit, cancel: &AtomicBool) -> Result<Download, YandexError> {
+        let result = self.fetch(url, first, cancel);
+        // A download the close cut short is the app's own doing, not a failure to count.
+        if cancel.load(Ordering::Relaxed) {
+            return result;
+        }
+        self.failures.note("download", result)
+    }
+
+    /// [`Fetcher::download`]'s work, without the count of its failure.
+    fn fetch(&self, url: &ResultUrl, first: Permit, cancel: &AtomicBool) -> Result<Download, YandexError> {
         if !Arc::ptr_eq(first.gate(), &self.gate) || first.server() != url.server() {
             return Err(YandexError::Transport("the slot is not of this file's server".to_string()));
         }
@@ -87,6 +99,7 @@ impl Fetcher {
                 .ok_or(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NotWebAddress))?;
             // The redirect's response is read on and dropped first: its connection is still open until then.
             drain_small(resp, cancel)?;
+            tracing::trace!(hop = redirects, status, "result file redirected");
             if next.server() != current.server() {
                 drop(permit);
                 permit = self.gate.acquire(next.server(), cancel).map_err(cut_short)?;
@@ -98,6 +111,7 @@ impl Fetcher {
         }
         let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
         if !plausibly_image(content_type) {
+            tracing::trace!(content_type, "result file refused by its type");
             return Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::NotAnImage));
         }
         let mut body = resp.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
@@ -120,6 +134,7 @@ impl Fetcher {
             return Err(YandexError::Unexpected(pg_model::yandex::UnexpectedReason::TooLarge));
         }
         let format = Format::sniff(&bytes);
+        tracing::trace!(bytes = bytes.len(), format = ?format, "result file fetched");
         Ok(Download { bytes, format })
     }
 
@@ -244,7 +259,7 @@ mod tests {
     /// `Fetcher::new` builds refuses loopback: the test `a_host_at_a_private_address_is_refused_before_connecting` checks it.
     fn fetcher(gate: Arc<Gate>) -> Fetcher {
         let config = agent_config().proxy(None).max_idle_connections_per_host(PER_SERVER).build();
-        Fetcher { agent: ureq::Agent::new_with_config(config), gate }
+        Fetcher { agent: ureq::Agent::new_with_config(config), gate, failures: Failures::default() }
     }
 
     /// A slot for `url`, as a caller takes it before a download.

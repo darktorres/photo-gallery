@@ -34,7 +34,7 @@ use pg_wording::{Message, notice_line, render};
 
 /// A status line's text. A panic's line names the log's file as it is on disk: the log is open before the window is made.
 fn status_text(status: &YandexStatus) -> String {
-    let log = pg_log::path().map(|p| p.display().to_string()).unwrap_or_default();
+    let log = pg_log::pipeline::path().map(|p| p.display().to_string()).unwrap_or_default();
     pg_wording::yandex_status(status, &log)
 }
 
@@ -166,7 +166,7 @@ impl qobject::YandexSearch {
         match path {
             Ok(path) => self.search_photo(&path),
             Err(err) => {
-                pg_log::warn("yandex", &format!("file {}: {err:#}", file.get()));
+                tracing::warn!("file {}: {err:#}", file.get());
                 // The results on the panel are another photo's: they go, so the error is not read as theirs. The panel is for
                 // no photo now, so the search that is running (if any) shows nothing here.
                 self.as_mut().keep_picks();
@@ -247,7 +247,7 @@ impl qobject::YandexSearch {
         // A poll reads the whole state, so the changes carry nothing: a change that comes in while a poll is queued is
         // read by it (the pump queues no more until it has run).
         let pump = crate::pump::start(
-            "yandex changes",
+            "yandex-chg",
             self.qt_thread(),
             move || {
                 changes.recv().map(|()| {
@@ -263,7 +263,7 @@ impl qobject::YandexSearch {
         // Without its thread the panel isn't told the search's changes: the log says why, and the next search tries
         // again.
         if let Err(e) = pump {
-            pg_log::warn("yandex", &format!("the change pump didn't start: {e:#}"));
+            tracing::warn!("the change pump didn't start: {e:#}");
             self.as_mut().rust_mut().pump = false;
             return Err(e);
         }
@@ -647,7 +647,7 @@ impl qobject::YandexSearch {
     /// A search or a save (`what`) the app refused because another is running: the status line says so, so the request
     /// is not taken for the running one's (the panel keeps the results it shows, which may be that search's).
     fn refused(mut self: Pin<&mut Self>, what: &str) {
-        pg_log::warn("yandex", &format!("the {what} was refused: a search or a save is still running"));
+        tracing::warn!("the {what} was refused: a search or a save is still running");
         let error = "a search or a save is still running".to_string();
         self.as_mut().set_status(QString::from(&render(&Message::YandexNotStarted { error })));
     }
@@ -655,7 +655,7 @@ impl qobject::YandexSearch {
     /// A search or a save (`what`) whose thread the system refused: the log says why, and so does the status line.
     /// Nothing runs, so the panel isn't busy.
     fn not_started(mut self: Pin<&mut Self>, what: &str, e: &std::io::Error) {
-        pg_log::warn("yandex", &format!("the {what} didn't start: {e:#}"));
+        tracing::warn!("the {what} didn't start: {e:#}");
         self.as_mut().set_busy(false);
         self.as_mut().set_status(QString::from(&render(&Message::YandexNotStarted { error: e.to_string() })));
     }

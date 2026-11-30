@@ -66,7 +66,7 @@ fn thumbnail(key: ImageKey, height: ThumbHeight) -> anyhow::Result<Pixels> {
             && pixels.is_err()
             && let Err(e) = app.images().forget_thumb(file, at)
         {
-            pg_log::warn("thumbs", &format!("thumbnail {} at {at} px: dropping it failed: {e:#}", file.get()));
+            tracing::warn!("thumbnail {} at {at} px: dropping it failed: {e:#}", file.get());
         }
         pixels
     })
@@ -119,7 +119,7 @@ fn fit_code(error: &anyhow::Error) -> i32 {
 pub(crate) fn load_image(kind: ImageKind, id: &str) -> Pixels {
     let provider = Provider::ALL.into_iter().find(|&p| kind_of(p) == kind);
     let Some(request) = provider.and_then(|provider| ImageRequest::parse(provider, id)) else {
-        pg_log::warn("providers", &format!("image {kind:?} {id}: not a request"));
+        tracing::warn!("image {kind:?} {id}: not a request");
         return failed();
     };
     // A fit of the viewer's picture reports its outcome to the model, which shows the failure's cause in the HUD.
@@ -147,7 +147,7 @@ pub(crate) fn load_image(kind: ImageKind, id: &str) -> Pixels {
         // that failed included.
         let logged_there = matches!(e.downcast_ref::<pg_app::Error>(), Some(pg_app::Error::Undecodable(_)));
         if !logged_there {
-            pg_log::warn("providers", &format!("image {kind:?} {id}: {e:#}"));
+            tracing::warn!("image {kind:?} {id}: {e:#}");
         }
         failed()
     })

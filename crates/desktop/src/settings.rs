@@ -96,7 +96,7 @@ impl qobject::Settings {
     }
 
     pub(crate) fn read_yandex_mark_count(&self) -> i32 {
-        i32::try_from(app::get().yandex().mark_count()).unwrap_or(i32::MAX)
+        crate::rows::qt_int(app::get().yandex().mark_count())
     }
 
     pub(crate) fn clear_yandex_marks(self: Pin<&mut Self>) {

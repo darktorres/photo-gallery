@@ -86,7 +86,7 @@ pub(crate) fn stop() {
     if let Some(app) = APP.get()
         && let Err(e) = app.stop()
     {
-        pg_log::warn("app", &format!("{e:#}"));
+        tracing::warn!("{e:#}");
     }
 }
 

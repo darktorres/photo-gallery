@@ -161,18 +161,17 @@ pub enum Error {
 /// The result of a driver operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A started run: the app's service over a home folder, with its job started on the first call that needs it.
-pub struct Headless {
-    app: App,
+/// The home step of a run: the home folder is checked before anything is opened in it. A missing home is refused unless the
+/// setup asks for it to be made (`Setup::create`). The step is split from the catalog step ([`Home::open_catalog`]) so the
+/// caller's log can attach to the home between the two.
+pub struct Home {
+    setup: Setup,
     layout: Layout,
-    writer: bool,
-    default_passes: PassMask,
 }
 
-impl Headless {
-    /// Opens the app over `setup`'s home folder. The job is not started yet: `start` does that. Creates the home's catalog
-    /// folder when it is missing.
-    pub fn open(setup: &Setup) -> Result<Headless> {
+impl Home {
+    /// Checks `setup`'s home folder, and makes its catalog folder (and the home) when it is missing and `setup.create` is set.
+    pub fn check(setup: &Setup) -> Result<Home> {
         let layout = Layout::in_home(&setup.home);
         if !layout.catalog_dir().is_dir() {
             if !setup.create {
@@ -181,6 +180,17 @@ impl Headless {
             std::fs::create_dir_all(layout.catalog_dir())
                 .map_err(|e| pg_app::Error::Failed(format!("{}: {e}", setup.home.display())))?;
         }
+        Ok(Home { setup: setup.clone(), layout })
+    }
+
+    /// The home folder: the run's log file goes under it, in `logs/`.
+    pub fn path(&self) -> &Path {
+        &self.setup.home
+    }
+
+    /// The catalog step: opens the app over the home. The job is not started yet: [`Headless::start`] does that.
+    pub fn open_catalog(self) -> Result<Headless> {
+        let Home { setup, layout } = self;
         let config = Config {
             start: StartConfig {
                 // The lanes' profiles go to the run's own home (the app puts them beside its preferences), so a run never
@@ -200,6 +210,23 @@ impl Headless {
         let app = App::open(config)?;
         app.library().set_features(setup.features);
         Ok(Headless { app, layout, writer: setup.writer, default_passes: setup.passes })
+    }
+}
+
+/// A started run: the app's service over a home folder, with its job started on the first call that needs it.
+pub struct Headless {
+    app: App,
+    layout: Layout,
+    writer: bool,
+    default_passes: PassMask,
+}
+
+impl Headless {
+    /// Opens the app over `setup`'s home folder: the home step ([`Home::check`]) then the catalog step. The job is not started
+    /// yet: `start` does that. Creates the home's catalog folder when it is missing and `setup.create` is set. A caller with a
+    /// log attaches it between the two steps, with [`Home::open_catalog`] called by hand.
+    pub fn open(setup: &Setup) -> Result<Headless> {
+        Home::check(setup)?.open_catalog()
     }
 
     /// Starts the job (and the writer, when the run has one). Starting twice is harmless.

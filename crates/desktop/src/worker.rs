@@ -25,7 +25,7 @@ static WORKER: OnceLock<Worker> = OnceLock::new();
 /// asked for) or when it was started before.
 pub(crate) fn start() -> std::io::Result<()> {
     let (queue, writes) = mpsc::channel::<Write>();
-    let thread = std::thread::Builder::new().name("window writes".into()).spawn(move || {
+    let thread = std::thread::Builder::new().name("window-writes".into()).spawn(move || {
         for write in writes {
             // A write that panics is the panic hook's to report (the log, and its box). The writes queued behind it are
             // still carried out: a panic that unwound this thread would drop them with the queue.
@@ -69,10 +69,10 @@ pub(crate) fn stop() {
         std::thread::sleep(Duration::from_millis(10));
     }
     if !thread.is_finished() {
-        pg_log::warn("window", "the window's writes are still running (an error box is open on them); not waited for");
+        tracing::warn!("the window's writes are still running (an error box is open on them); not waited for");
         return;
     }
     if thread.join().is_err() {
-        pg_log::error("window", "the window's writes thread panicked");
+        tracing::error!("the window's writes thread panicked");
     }
 }

@@ -25,6 +25,27 @@ use pg_codec::pixels::Rgb;
 use pg_model::analysis::Taken;
 use pg_model::date::parse_iso_date;
 use pg_model::orientation::Orientation;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+
+/// The failures counted for the process, by class. A leaf has no pass to count in, so the count is the process's: the
+/// warn is at the 1st, 10th, 100th... of each class, and the pass that calls the video counts its own.
+static FAILURES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+/// Counts one failure of `class` and logs it: a trace, or a warn at the class's 1st, 10th, 100th... (`error`: its text).
+fn count_failure(class: &'static str, error: &dyn std::fmt::Display) {
+    let count = {
+        let mut counts = FAILURES.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(class).or_default();
+        *count = count.saturating_add(1);
+        *count
+    };
+    if count.checked_ilog10().is_some_and(|exp| 10u64.pow(exp) == count) {
+        tracing::warn!(class, count, error = %error, "video.failed");
+    } else {
+        tracing::trace!(class, count, error = %error, "video.failed");
+    }
+}
 
 /// The poster frame is this far into the video…
 const POSTER_FRACTION: f64 = 0.1;
@@ -116,6 +137,17 @@ fn ticks_ms(ticks: i64, time_base: AVRational) -> f64 {
 
 /// The size, duration and codec of the video at `path`, read from its first video stream.
 pub fn probe(path: &Path) -> Result<Probe> {
+    let result = probe_of(path);
+    match &result {
+        Ok(probe) => {
+            tracing::trace!(codec = probe.codec, frames = probe.frames, "video.probe");
+        }
+        Err(e) => count_failure(e.class(), e),
+    }
+    result
+}
+
+fn probe_of(path: &Path) -> Result<Probe> {
     let input = open(path)?;
     let stream = input.best_video().ok_or_else(|| Error::stream("no video stream"))?;
     // A stream nothing can decode is an error here, as it is when a frame is asked for. Its size and aspect ratio are
@@ -192,7 +224,9 @@ pub fn frame_into(
     out: &mut Rgb,
     spare: &mut Vec<u8>,
 ) -> Result<()> {
-    decode_frame(open(path)?, at_ms, turns, min, out, spare)
+    open(path)
+        .and_then(|input| decode_frame(input, at_ms, turns, min, out, spare))
+        .inspect_err(|e| count_failure(e.class(), e))
 }
 
 /// [`frame_into()`] of an opened input: the decode, and the frame it picks. A read of the input that failed is an error

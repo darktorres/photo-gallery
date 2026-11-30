@@ -9,33 +9,42 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use pg_perf::{Mark, Tally, Timer};
+use pg_span::Class;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-/// The write transactions' time, process-wide, for the perf log: the wait for the write lock (`BEGIN IMMEDIATE`, retries
-/// included), the hold from the begin to the end of the commit (or the rollback), and the commit alone. A pass's span takes
-/// the share it caused as the difference of [`tx_mark`] (see [`attach_tx`]).
-static TX_WAIT: Tally = Tally::new("catalog.tx.wait");
-static TX_HOLD: Tally = Tally::new("catalog.tx.hold");
-static TX_COMMIT: Tally = Tally::new("catalog.tx.commit");
+/// The three intervals of a write transaction, for the span records: the wait for the write lock (`BEGIN IMMEDIATE`,
+/// retries included), the hold from the begin to the end of the commit (or the rollback), and the commit alone. Each is
+/// credited to the nearest enabled tally scope above the thread's span (the pass or batch that began the transaction),
+/// and rolled up into every enclosing span's totals when each closes. They time always: a transaction is a per-batch step.
+const CLASS_TX_WAIT: Class = Class { name: "catalog.tx.wait", timed: true, rollup: true };
+const CLASS_TX_HOLD: Class = Class { name: "catalog.tx.hold", timed: true, rollup: true };
+const CLASS_TX_COMMIT: Class = Class { name: "catalog.tx.commit", timed: true, rollup: true };
 
-/// The write transactions' totals now (see [`attach_tx`]).
-#[derive(Clone, Copy, Default)]
-pub struct TxMark([Mark; 3]);
+/// The write-lock marker of one write transaction: set on the database when it begins (in `pg_span`'s holder registry,
+/// which the watchdog reads: the holding thread's pulse and the time the hold began), cleared when it is dropped (on a
+/// commit, a rollback, or an error). An in-memory database has no file name to key it by, so it has no marker.
+struct HolderMark(Option<String>);
 
-/// The write transactions' totals now, for [`attach_tx`].
-pub fn tx_mark() -> TxMark {
-    TxMark([TX_WAIT.mark(), TX_HOLD.mark(), TX_COMMIT.mark()])
+impl HolderMark {
+    /// Marks the calling thread as the holder of `conn`'s database, if the thread has a pulse to name it by.
+    fn begin(conn: &Connection) -> HolderMark {
+        let db = conn.path().filter(|p| !p.is_empty()).map(str::to_string);
+        if let (Some(db), Some(pulse)) = (&db, pg_span::current()) {
+            let since = pg_span::mono_ms();
+            pg_span::set_write_lock_holder(db, Some(format!("held by pulse {} since {since} ms", pulse.serial())));
+        }
+        HolderMark(db)
+    }
 }
 
-/// Puts the write transactions' time since `since` (a [`tx_mark`]) on `span`: the lock waits, holds and commits the
-/// span's work caused. Process-wide, so a pass that runs alongside another writer also counts that writer's share.
-pub fn attach_tx(span: &mut pg_perf::Span, since: TxMark) {
-    span.attach_since(&TX_WAIT, since.0[0]);
-    span.attach_since(&TX_HOLD, since.0[1]);
-    span.attach_since(&TX_COMMIT, since.0[2]);
+impl Drop for HolderMark {
+    fn drop(&mut self) {
+        if let Some(db) = &self.0 {
+            pg_span::set_write_lock_holder(db, None);
+        }
+    }
 }
 
 /// How long a write waits between its tries to begin while another connection holds the write lock.
@@ -115,16 +124,17 @@ fn begin(conn: &Connection, durable: bool) -> rusqlite::Result<WriteTx<'_>> {
     // transaction ends, however it ends: a failed begin drops the guard here.
     let mut durable = durable.then(|| Durable::set(conn)).transpose()?;
     // The wait for the lock, the retries included: timed whether or not the transaction begins.
-    let wait = TX_WAIT.timer();
+    let span_wait = pg_span::tally_timer(CLASS_TX_WAIT);
     loop {
         match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
             Ok(inner) => {
-                drop(wait);
+                drop(span_wait);
                 return Ok(WriteTx {
                     inner,
                     _hold: Hold::begin(),
-                    perf_hold: TX_HOLD.timer(),
+                    span_hold: pg_span::tally_timer(CLASS_TX_HOLD),
                     _durable: durable.take(),
+                    _holder: HolderMark::begin(conn),
                 });
             }
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && keep_waiting() => {}
@@ -158,10 +168,12 @@ pub(crate) struct WriteTx<'c> {
     inner: Transaction<'c>,
     /// Dropped after `inner` ends (fields drop in order, and `commit` drops it last).
     _hold: Hold,
-    /// The hold for the perf log (the same interval, timed whether or not the tests watch it).
-    perf_hold: Timer<'static>,
+    /// The hold for the span records: the interval from the begin to the commit, credited to the enclosing scope.
+    span_hold: pg_span::Timer<'static>,
     /// The sync level a [`durable_transaction`] set, restored after the transaction ends.
     _durable: Option<Durable<'c>>,
+    /// Clears the database's write-lock marker when the transaction ends.
+    _holder: HolderMark,
 }
 
 impl<'c> Deref for WriteTx<'c> {
@@ -176,11 +188,11 @@ impl WriteTx<'_> {
     /// Commit, and end the hold: `_hold` is dropped at the end of the body, after the commit it times. A durable
     /// transaction's sync level is restored at the end too, after its commit.
     pub(crate) fn commit(self) -> rusqlite::Result<()> {
-        let WriteTx { inner, _hold, perf_hold, _durable } = self;
-        let commit = TX_COMMIT.timer();
+        let WriteTx { inner, _hold, span_hold, _durable, _holder } = self;
+        let span_commit = pg_span::tally_timer(CLASS_TX_COMMIT);
         let result = inner.commit();
-        drop(commit);
-        drop(perf_hold);
+        drop(span_commit);
+        drop(span_hold);
         result
     }
 }

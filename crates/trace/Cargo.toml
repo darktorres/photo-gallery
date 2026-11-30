@@ -8,6 +8,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# The startup stages: named functions the app calls as it gets to each one, for the profilers to find by name.
+# The startup stages: named functions the app calls as it gets to each one, for the profilers to find by name. Each keeps the
+# instant it was first reached; `report` emits them as one `startup` event, through `tracing`.
 [dependencies]
 pg-platform = { path = "../platform" }
+tracing.workspace = true
+
+[dev-dependencies]
+# The test captures the `startup` event.
+pg-testkit = { path = "../testkit" }

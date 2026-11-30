@@ -1,16 +1,15 @@
 //! Panics in the app. A GUI program has no console, so the default hook's message goes nowhere: a panic on the
 //! UI thread or in an image provider (where it aborts: it can't unwind into Qt) closes the window without a word.
-//! The hook records the message and a backtrace in the log (`pg_log::panic`, `gallery.log` in the data folder). A panic
-//! that ends the process also shows a box with where the log is. A panic that the background work catches is only
-//! logged: its caller reports it, and the app goes on.
+//! The log's panic hook (`pg_log`, which owns the process's one hook) writes the panic's record, with its message, location
+//! and backtrace, to the run's file. This module registers the window's callback with it: a panic that ends the process
+//! also shows a box with where the log is. A panic that the background work catches is only logged: its caller reports
+//! it, and the app goes on.
 //!
 //! Crashes that aren't panics (an access violation in Qt or libjpeg-turbo) still end without a trace: that needs
 //! a minidump writer, which isn't here yet.
 
-use std::backtrace::Backtrace;
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
 
 use crate::alert;
 
@@ -28,21 +27,21 @@ pub(crate) fn recovered<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
     result
 }
 
-/// Record panics in the log at `log_path` (and on stderr, when there is one), and show a box for those that end the
-/// process.
-pub(crate) fn install(log_path: PathBuf) {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        default_hook(info);
-        let caught = pg_app::panic_caught() || RECOVERING.with(Cell::get);
-        let thread = std::thread::current();
-        let message = format!("thread '{}': {info}", thread.name().unwrap_or("unnamed"));
-        let written = pg_log::panic(&message, &Backtrace::force_capture().to_string());
-        if !caught {
-            let log_error = written.err().map(|e| e.to_string());
-            let shown =
-                pg_wording::internal_error(&info.to_string(), &log_path.display().to_string(), log_error.as_deref());
-            alert::error_box(&shown);
-        }
-    }));
+/// Registers the window's callback with the log's panic hook: a panic that ends the process shows a box. Called once, at
+/// the start (the first registration is the one kept).
+pub(crate) fn install() {
+    pg_log::pipeline::on_panic(show_box);
+}
+
+/// The callback the hook calls with a panic's message, after the panic's record is written. It runs on the panicking
+/// thread, so the thread's name is that thread's.
+fn show_box(message: &str, _backtrace: &str) {
+    let caught = pg_app::panic_caught() || RECOVERING.with(Cell::get);
+    if caught {
+        return;
+    }
+    let thread = std::thread::current();
+    let text = format!("thread '{}': {message}", thread.name().unwrap_or("unnamed"));
+    let shown = pg_wording::internal_error(&text, &crate::log_location(), None);
+    alert::error_box(&shown);
 }

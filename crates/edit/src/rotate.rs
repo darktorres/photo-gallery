@@ -34,8 +34,25 @@ pub enum Outcome {
     Catalog,
 }
 
-/// Turn a file `turns` quarter turns clockwise (as shown).
+/// Turn a file `turns` quarter turns clockwise (as shown). The outcome the format allowed is traced; a failure is
+/// counted.
 pub fn rotate(bytes: &[u8], format: Format, turns: Turns) -> Result<Outcome> {
+    let result = turn(bytes, format, turns);
+    match &result {
+        Ok(outcome) => {
+            let outcome = match outcome {
+                Outcome::Rewritten(_) => "rewritten",
+                Outcome::Orientation(_) => "orientation",
+                Outcome::Catalog => "catalog",
+            };
+            tracing::trace!(format = ?format, outcome, "edit.rotate");
+        }
+        Err(e) => crate::count_failure(e.class(), e),
+    }
+    result
+}
+
+fn turn(bytes: &[u8], format: Format, turns: Turns) -> Result<Outcome> {
     let shown = pg_metadata::orientation(bytes, format);
     // The transform that takes the stored pixels to the new upright image.
     let total = shown.compose(turns);

@@ -562,7 +562,7 @@ impl LibraryService {
         };
         match pg_writeback::discard_temps(rules, std::slice::from_ref(&temp)).into_iter().next() {
             Some((path, e)) => {
-                pg_log::warn("removal", &format!("{}: the temp file wasn't deleted: {e:#}", rules.display(&path)));
+                tracing::warn!("{}: the temp file wasn't deleted: {e:#}", rules.display(&path));
                 Some(path)
             }
             None => {
@@ -576,7 +576,7 @@ impl LibraryService {
     /// deletes the temp (again) and tries the record once more.
     fn forget_leftover(&self, bytes: &[u8]) {
         if let Err(e) = self.catalogs.with_catalog(|c| c.clear_temp_leftover(bytes)) {
-            pg_log::warn("removal", &format!("a temp file's record wasn't cleared: {}", pg_model::error::chain(&e)));
+            tracing::warn!("a temp file's record wasn't cleared: {}", pg_model::error::chain(&e));
         }
     }
 
@@ -589,10 +589,7 @@ impl LibraryService {
                     self.unlink_leftover(bytes);
                 }
             }
-            Err(e) => pg_log::warn(
-                "removal",
-                &format!("the temp files left behind weren't listed: {}", pg_model::error::chain(&e)),
-            ),
+            Err(e) => tracing::warn!("the temp files left behind weren't listed: {}", pg_model::error::chain(&e)),
         }
     }
 
@@ -634,6 +631,7 @@ impl LibraryService {
             if c.removal_markers()?.is_empty() {
                 return Ok(None);
             }
+            let _pass = pg_span::pg_span!(tracing::Level::INFO, "pass.removal", pass = "removal").entered();
             pg_library::removals::finish(c, &self.thumbs, &mut |_| true)
                 .map(Some)
                 .map_err(|e| pg_catalog::Error::Step { what: pg_model::error::chain(&e), source: Box::new(e) })

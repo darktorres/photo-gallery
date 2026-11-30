@@ -158,7 +158,9 @@ impl<'a> Prepare<'a> {
     /// Prepares the catalog as [`Catalog::prepare`] describes.
     pub fn run(self) -> Result<Catalog> {
         let Prepare { path, versions, rules, schemas, progress, free_space } = self;
+        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "prepare").entered();
         progress.phase(PreparePhase::Check);
+        pg_span::note("checking the catalog");
         let set = schemas.unwrap_or(&SCHEMA);
         let memory = path == Path::new(":memory:");
         // A path too long for its files is refused before the lock file or the database is named: SQLite would fail on it
@@ -170,6 +172,7 @@ impl<'a> Prepare<'a> {
         let current = version_in(set)?;
         let mut conn = Connection::open(db_file(path)?)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+        pg_dbfile::install_progress(&mut conn, None)?;
         // The functions before anything reads or writes the files: the name index (`files_mn`) is on one, so the schema's
         // creation, a migration, a key recompute and every write of a file row call it.
         register(&conn, rules)?;
@@ -237,9 +240,12 @@ impl<'a> Prepare<'a> {
             // The replacement is written beside the catalog before the old file is moved aside: a volume without the room
             // for it is refused first, so the catalog is left as it is.
             ensure_room_to_migrate(path, free_space)?;
+            pg_span::note("rebuilding the catalog");
             rebuilt = Some(rebuild(conn, path, set, rules, why, version.is_some(), progress)?);
+            pg_span::note("reopening the rebuilt catalog");
             conn = Connection::open(db_file(path)?)
                 .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;
+            pg_dbfile::install_progress(&mut conn, None)?;
             register(&conn, rules)?;
         }
         // An empty file takes incremental auto-vacuum before its first table (where it is a page-1 change, at once).
@@ -258,14 +264,20 @@ impl<'a> Prepare<'a> {
             Action::Upgrade { from } if !memory => Some(from),
             _ => None,
         };
+        // The migration's span: the copy aside and the steps that bring the file forward. Entered only for an upgrade.
+        let migrate = upgrade.map(|found| {
+            pg_span::pg_span!(tracing::Level::INFO, "catalog.migrate", from = found, to = current).entered()
+        });
         if let Some(found) = upgrade {
             ensure_room_to_migrate(path, free_space)?;
             progress.phase(PreparePhase::Backup);
+            pg_span::note("copying the catalog aside before its migration");
             back_up(&conn, path, found, progress)?;
-            pg_log::info("catalog", &upgrade_notice(found, current, &backup_path(path, found)));
+            note_upgrade(found, current, &backup_path(path, found));
             upgraded_from = Some(found);
         }
-        bring_to(&conn, set, rules, current, &Hooks::reporting(progress)).map_err(|e| {
+        pg_span::note("bringing the catalog to this build's schema");
+        let brought = bring_to(&conn, set, rules, current, &Hooks::reporting(progress)).map_err(|e| {
             let what = match upgraded_from {
                 Some(found) => format!(
                     "catalog {}: the upgrade from version {found} failed; the catalog as it was is kept at {}",
@@ -275,21 +287,28 @@ impl<'a> Prepare<'a> {
                 None => format!("catalog {}: bringing it to this build's schema", path.display()),
             };
             Error::step(what, e)
-        })?;
+        });
+        drop(migrate);
+        brought?;
+        pg_span::note("checking the schema");
         if let Some(why) = mismatch(&conn, current_schema)? {
             return Err(refused(path, &conn, Refusal::Drift { found: current, why: why.to_string() }));
         }
         check_rules(&conn, path, rules)?;
         // The keys follow this build's key algorithm and toolchain (a copy carried the old file's mark; a change of it
         // recomputes them, under the exclusive hold taken above).
+        pg_span::note("setting the key version");
         set_key_version(&conn, rules)
             .map_err(|e| Error::step(format!("catalog {}: its key version", path.display()), e))?;
         // The one-time compaction (incremental auto-vacuum's conversion) only under the exclusive hold: it writes the whole
         // file, and a start that holds it shared must not make every other process wait for it.
+        pg_span::note("compacting the catalog after its migration");
         vacuum_if_owed(&conn, (!memory).then_some(path), exclusive.is_some() || memory, progress)?;
+        pg_span::note("marking the missing files");
         mark_unheld_missing(&conn)
             .map_err(|e| Error::step(format!("catalog {}: its missing files", path.display()), e))?;
         // The marks are this build's or older (a later build's were refused above, before anything was written).
+        pg_span::note("setting the version marks");
         let context = || format!("catalog {}: its version marks", path.display());
         set_import_version(&conn, versions.import).map_err(|e| Error::step(context(), e))?;
         set_borders_version(&conn, versions.borders).map_err(|e| Error::step(context(), e))?;
@@ -335,12 +354,14 @@ impl Catalog {
     /// expected schema, and is not repeated for the marks. An error if the catalog isn't there, or its schema isn't this
     /// build's (another program changed it since it was prepared).
     pub fn open(path: &Path, rules: PathRules) -> Result<Catalog> {
+        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "open").entered();
         // Held before the file is looked at: a rebuild in progress is waited for, not read half-made.
         // A catalog that isn't there is the open's error below, and no marker is made for it.
         let live = if path == Path::new(":memory:") || !path.exists() { None } else { Some(take_shared(path)?) };
         let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
-        let conn = Connection::open_with_flags(db_file(path)?, flags)
+        let mut conn = Connection::open_with_flags(db_file(path)?, flags)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+        pg_dbfile::install_progress(&mut conn, None)?;
         apply_settings(&conn)?;
         let current = current_version()?;
         let version = pg_dbfile::user_version(&conn)?;
@@ -380,8 +401,8 @@ impl Catalog {
     /// SQLite's interrupt, which only reaches the statements running at that moment, it can't fall between two
     /// statements of a read.
     pub fn cancel_when(&mut self, cancel: Arc<AtomicBool>) -> Result<()> {
-        // Checked every 1000 virtual-machine steps: microseconds.
-        Ok(self.conn.progress_handler(1000, Some(move || cancel.load(Ordering::SeqCst)))?)
+        // Checked every 1000 virtual-machine steps: microseconds. Replaces the handler every connection installed at open.
+        Ok(pg_dbfile::install_progress(&mut self.conn, Some(cancel))?)
     }
 
     /// Give back this connection's page cache (the reader does it after each list it made).
@@ -430,17 +451,18 @@ impl Catalog {
     }
 }
 
-/// What the log says of a one-time upgrade: the versions, and the copy of the old file that is kept.
-pub(crate) fn upgrade_notice(from: i64, to: i64, copy: &Path) -> String {
-    format!("Updating the catalog from version {from} to {to}, one time. The old file is kept at {}.", copy.display())
+/// Records a one-time upgrade of the catalog: the versions, and the copy of the old file that is kept.
+pub(crate) fn note_upgrade(from: i64, to: i64, copy: &Path) {
+    tracing::info!(from, to, copy = %copy.display(), "catalog: one-time upgrade; the old file is kept");
 }
 
 /// A read-only connection to the catalog's `file` with a cache of `cache_kib` KiB: a [`Reader`]'s. It has the catalog's
 /// functions (its reads seek and order by the name key), under the catalog's `rules`.
 pub(crate) fn read_only(file: &str, rules: PathRules, cache_kib: u32) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn =
+    let mut conn =
         Connection::open_with_flags(file, flags).map_err(|e| Error::step(format!("catalog {file}: opening it"), e))?;
+    pg_dbfile::install_progress(&mut conn, None)?;
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
     register(&conn, rules)?;
@@ -679,13 +701,18 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    /// The one-time upgrade's log line says both versions and where the old file is kept.
+    /// The one-time upgrade's record carries both versions and where the old file is kept. The copy's path is this test's
+    /// own, so the record is found among any other thread's.
     #[test]
-    fn the_upgrade_notice_names_both_versions_and_the_copy() {
-        let text = super::upgrade_notice(18, 20, Path::new(r"D:\c\catalog.sqlite.pre-v18.bak"));
-        assert!(text.contains("from version 18 to 20"), "{text}");
-        assert!(text.contains("one time"), "{text}");
-        assert!(text.contains("catalog.sqlite.pre-v18.bak"), "{text}");
+    fn the_upgrade_record_names_both_versions_and_the_copy() {
+        let copy = r"D:\c\catalog.sqlite.pre-v18.bak";
+        let ((), records) = pg_testkit::capture(|| super::note_upgrade(18, 20, Path::new(copy)));
+        let Some(upgrade) = records.iter().find(|r| r.field("copy") == Some(copy)) else {
+            panic!("no upgrade record among {records:?}");
+        };
+        assert_eq!(upgrade.level, tracing::Level::INFO);
+        assert_eq!(upgrade.field("from"), Some("18"));
+        assert_eq!(upgrade.field("to"), Some("20"));
     }
 
     /// The bundled SQLite is built with the photo gallery's defaults (the fork's `photo-gallery-defaults` feature): no

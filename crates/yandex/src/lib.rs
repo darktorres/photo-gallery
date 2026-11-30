@@ -12,12 +12,14 @@
 //! Endpoints and parsing follow `yandex-reverse/search.py` of the crawlers monorepo, which is outside this repository.
 //!
 //! The modules are the results and errors (`types`), the answers read (`parse`), the HTTP side every request shares
-//! (`http`), the search (`client`), the result files (`fetch`), the addresses of the files (`result_url`) and the
-//! per-server limit on them (`gate`); their public items are re-exported here.
+//! (`http`), the search (`client`), the result files (`fetch`), the addresses of the files (`result_url`), the per-server
+//! limit on them (`gate`) and the count of failures a client or fetcher has met (`failures`); their public items are
+//! re-exported here.
 
 #![forbid(unsafe_code)]
 
 mod client;
+mod failures;
 mod fetch;
 mod gate;
 mod http;

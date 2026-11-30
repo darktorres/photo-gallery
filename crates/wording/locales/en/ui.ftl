@@ -121,10 +121,29 @@ ui-failed-not-recorded = Not recorded in the inbox yet
 # The log view (dev mode): its button in the status bar, which is also its title, and what it shows with no record
 ui-log = Log
 ui-log-empty = Nothing logged yet
-# The letters that mark a record's level in the log view: error, warning and info
+# The letters that mark a record's level in the log view: error, warn, info, debug and trace
 ui-log-level-error = E
-ui-log-level-warning = W
+ui-log-level-warn = W
 ui-log-level-info = I
+ui-log-level-debug = D
+ui-log-level-trace = T
+# The level filter's label; each level's check box is its letter above
+ui-log-levels = Levels
+ui-log-show-snapshots = Show snapshots
+# The run selector's label; a run is its file name, and this process's own run is marked
+ui-log-run = Run
+ui-log-run-current = (this run)
+# "Delete older runs": the button, then its confirmation with how many dead run files it would delete ($text)
+ui-log-delete-older = Delete older runs
+ui-log-delete-confirm = Delete { $text } older dead run files? Live and unknown runs stay.
+# The session's verbosity: its label, and its three choices (the log's directives, for this session only)
+ui-log-verbosity = Verbosity (this session only)
+ui-log-verbosity-default = Default
+ui-log-verbosity-debug = Debug
+ui-log-verbosity-trace = Trace
+# The window is a byte range of the file, so its position and length are approximate; with no session record, times are UTC
+ui-log-approximate = approximate
+ui-log-times-utc = Times are UTC: this run has no session record
 
 # The window and its dialogs
 ui-app-name = Photo Gallery

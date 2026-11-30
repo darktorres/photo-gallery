@@ -15,3 +15,7 @@ workspace = true
 [dependencies]
 pg-platform = { path = "../platform", features = ["testing"] }
 thiserror.workspace = true
+# The capture (`capture`): the test binary's one subscriber, a registry with a layer that collects what the process emits.
+pg-span = { path = "../span" }
+tracing.workspace = true
+tracing-subscriber.workspace = true

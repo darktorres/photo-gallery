@@ -15,6 +15,7 @@ pg-container = { path = "../container" }
 pg-model = { path = "../model" }
 miniz_oxide.workspace = true
 quick-xml.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # The APNG and GIF the tests read (`pg_codec::fixtures`).

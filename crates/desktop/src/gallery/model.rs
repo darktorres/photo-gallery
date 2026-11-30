@@ -202,6 +202,10 @@ impl qobject::GalleryModel {
         let keep = self.grid.keep();
         let (current, anchor) = (self.file_at(self.current), self.file_at(self.anchor));
         let count = qt_int(entries.len());
+        // A refreshed list (the same listing read again) ends the refresh that asked for it.
+        if keep {
+            super::refresh_shown(entries.len());
+        }
         let shown = {
             let mut this = self.as_mut().rust_mut();
             this.forget_details();

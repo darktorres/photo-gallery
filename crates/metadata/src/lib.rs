@@ -56,11 +56,12 @@ impl Meta {
     /// The metadata of a file's bytes, read in its `format`. `scratch` is the buffer the walk reuses from file to file.
     pub fn read(bytes: &[u8], format: Format, scratch: &mut MetaScratch) -> Meta {
         let container = Container::walk(bytes, format, scratch);
-        let exif = container
-            .exif
-            .clone()
-            .and_then(|block| Exif::read(bytes.get(block)?, format == Format::Tiff))
-            .unwrap_or_default();
+        let read = container.exif.clone().and_then(|block| Exif::read(bytes.get(block)?, format == Format::Tiff));
+        // A block the file holds that doesn't read is skipped: the file's other fields still count.
+        if read.is_none() && container.exif.is_some() {
+            tracing::trace!(outcome = "exif_unread", "metadata.read");
+        }
+        let exif = read.unwrap_or_default();
         if format == Format::Tiff {
             // A TIFF file keeps its packet in IFD0.
             scratch.packets.extend(exif.xmp().and_then(|x| range_in(bytes, x)).map(Packet::InFile));
@@ -73,7 +74,10 @@ impl Meta {
                 Packet::InFile(r) => bytes.get(r.clone()),
                 Packet::Assembled(r) => assembled.get(r.clone()),
             };
-            let Some(packet) = packet else { continue };
+            let Some(packet) = packet else {
+                tracing::trace!(outcome = "packet_unread", "metadata.read");
+                continue;
+            };
             let found = xmp_properties(packet, XMP_WANTED, xml, values);
             let [rating, ms, original, created, create] = found.map(|v| v.and_then(|r| values.get(r)));
             let number = |v: Option<&str>| v.and_then(|v| v.parse::<f64>().ok());

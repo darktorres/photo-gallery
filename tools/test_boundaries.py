@@ -1,6 +1,7 @@
 """The checks of `boundaries.py` that take a file's text: the one-public-path rule (`check_public_paths`), the re-export
-rule (`check_reexports`), the environment reads (`check_env`) and the foreign-function blocks of the platform rule
-(`check_platform`)."""
+rule (`check_reexports`), the environment reads (`check_env`), the foreign-function blocks of the platform rule
+(`check_platform`), the subscriber's use (`check_subscriber`), the logging pipeline's runtime calls (`check_pg_log_calls`)
+and the standard streams (`check_stdio`)."""
 
 import unittest
 
@@ -130,6 +131,69 @@ class ForeignBlocks(unittest.TestCase):
     def test_a_cxx_qt_bridge_is_not_a_foreign_block(self):
         lib = REPO / "crates" / "demo" / "src" / "lib.rs"
         self.assertEqual(self.failures(lib, 'unsafe extern "C++" {\n    include!("bridge.h");\n}\n'), [])
+
+
+class SubscriberUse(unittest.TestCase):
+    def failures(self, path, text):
+        return boundaries.check_subscriber({path: text})
+
+    def test_the_subscriber_crates_may_use_it(self):
+        for name in ("span", "log", "testkit"):
+            path = REPO / "crates" / name / "src" / "lib.rs"
+            self.assertEqual(self.failures(path, "use tracing_subscriber::registry::Registry;\n"), [], name)
+
+    def test_an_emitting_crate_may_not(self):
+        self.assertEqual(len(self.failures(LIB, "use tracing_subscriber::EnvFilter;\n")), 1)
+
+    def test_a_crate_named_like_the_subscriber_is_not_the_subscriber(self):
+        self.assertEqual(self.failures(LIB, "use my_tracing_subscriber_utils::X;\n"), [])
+
+
+class LoggingRuntimeCalls(unittest.TestCase):
+    def failures(self, path, text):
+        return boundaries.check_pg_log_calls({path: text})
+
+    def test_an_entry_point_may_start_the_log(self):
+        main = REPO / "crates" / "driver" / "src" / "main.rs"
+        self.assertEqual(self.failures(main, 'fn main() {\n    pg_log::pipeline::install("x", Attach::Now);\n}\n'), [])
+
+    def test_a_library_may_not_attach_the_log(self):
+        self.assertEqual(len(self.failures(LIB, "fn f(home: &Path) {\n    let _ = pg_log::pipeline::attach(home);\n}\n")), 1)
+
+    def test_every_runtime_call_is_named(self):
+        for call in ("install_with_stderr", "install", "shutdown", "on_panic", "set_filter", "session_end_died"):
+            text = f"fn f() {{\n    pg_log::pipeline::{call}();\n}}\n"
+            self.assertEqual(len(self.failures(LIB, text)), 1, call)
+
+    def test_reading_the_log_is_not_a_runtime_call(self):
+        text = "use pg_log::pipeline::{read, summary};\nfn f() {\n    let _ = pg_log::pipeline::read::tail(path);\n}\n"
+        self.assertEqual(self.failures(LIB, text), [])
+
+    def test_every_listed_caller_exists(self):
+        for key in boundaries.PG_LOG_CALLERS:
+            self.assertTrue((REPO / key).is_file(), key)
+
+
+class StandardStreams(unittest.TestCase):
+    def failures(self, path, text):
+        return boundaries.check_stdio({path: text})
+
+    def test_an_owner_may_write_its_stream(self):
+        main = REPO / "crates" / "driver" / "src" / "main.rs"
+        self.assertEqual(self.failures(main, "let mut err = io::stderr().lock();\n"), [])
+
+    def test_a_library_may_not_write_stderr(self):
+        self.assertEqual(len(self.failures(LIB, 'fn f() {\n    let _ = writeln!(std::io::stderr(), "x");\n}\n')), 1)
+
+    def test_a_bare_stdout_call_counts(self):
+        self.assertEqual(len(self.failures(LIB, "use std::io::stdout;\nfn f() {\n    let _ = stdout();\n}\n")), 1)
+
+    def test_a_lock_or_a_read_of_stdin_is_not_a_stream_call(self):
+        self.assertEqual(self.failures(LIB, "fn f() {\n    let _ = lock_stdout();\n    let _ = io::stdin().lock();\n}\n"), [])
+
+    def test_every_owner_exists(self):
+        for key in boundaries.STDIO_OWNERS:
+            self.assertTrue((REPO / key).is_file(), key)
 
 
 if __name__ == "__main__":

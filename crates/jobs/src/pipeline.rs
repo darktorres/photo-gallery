@@ -29,7 +29,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use pg_model::num::count_u64;
 use pg_platform::native::NativePath;
 use pg_platform::priority::{self, Priority};
-use serde_json::json;
+use pg_span::Counts as _;
 
 use crate::control::Control;
 use crate::failure::{ChangedWhileRead, Class, Failed};
@@ -214,7 +214,7 @@ enum Outcome<R> {
 
 /// Where a pass's threads spend their time: nanoseconds per stage, summed over the threads of the stage, and what the
 /// readers read. Every meter is lock-free (`Relaxed`): a statistic, which no other memory is ordered by. The sampler of a
-/// tuned pass reads their differences each window; the perf record reads their totals.
+/// tuned pass reads their differences each window; the pipeline report reads their totals.
 #[derive(Default)]
 struct Timing {
     /// Readers: reading a file, including its turn in the pool.
@@ -248,7 +248,7 @@ struct Timing {
     tuned: Mutex<Option<Tuned>>,
 }
 
-/// A tuned pass's readers over its run, for the perf record.
+/// A tuned pass's readers over its run, for the pipeline report.
 #[derive(Clone, Copy, Debug)]
 struct Tuned {
     /// The target at the end, and the lowest and highest it had.
@@ -359,14 +359,11 @@ impl Flight {
 }
 
 impl Timing {
-    /// Records the pass's stage times in the perf log, as a `pipeline` record under the span the pass runs in (inert
-    /// without a sink): each stage's busy and waiting shares of the pass's wall time, and the time the user paused it.
-    /// The readers' shares are of their time through the gate (their time-weighted active count), and a tuned pass adds
-    /// what its tuner chose. A pass with a writer also reports the writer's stage.
-    fn report(&self, items: usize, wall: Duration, paused: Duration, opts: &Options, writer: bool) {
-        if !pg_perf::enabled() {
-            return;
-        }
+    /// Logs the pass's stage times as one `pipeline.report` event, in the span the pass runs in: each stage's busy and
+    /// waiting shares of the pass's wall time, and the time the user paused it. The readers' shares are of their time
+    /// through the gate (their time-weighted active count), and a tuned pass adds what its tuner chose. A pass with a
+    /// writer also reports the writer's stage. `verdict` is the stage the pass was busiest in ([`busiest_stage`]).
+    fn report(&self, items: usize, wall: Duration, paused: Duration, opts: &Options, writer: bool, ok: bool) {
         let secs = wall.as_secs_f64().max(1e-9);
         let count = |n: usize| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
         let pct = |c: &Clock, threads: usize| 100.0 * c.secs() / (count(threads.max(1)) * secs);
@@ -374,36 +371,42 @@ impl Timing {
         let of_active = |c: &Clock| 100.0 * c.secs() / active;
         let reads = self.reads.get();
         let disk_ms = if reads == 0 { 0.0 } else { self.disk.secs() * 1e3 / pg_model::num::size(reads) };
-        let mut fields = vec![
-            ("items", json!(items)),
-            ("readers", json!(opts.readers.max().get())),
-            ("readers_avg", json!(self.active.secs() / secs)),
-            ("workers", json!(opts.workers.get())),
-            ("readers_busy_pct", json!(of_active(&self.read))),
-            ("readers_handing_pct", json!(of_active(&self.read_send))),
-            ("disk_ms_avg", json!(disk_ms)),
-            ("workers_permit_wait_pct", json!(pct(&self.permit_wait, opts.workers.get()))),
-            ("workers_busy_pct", json!(pct(&self.work, opts.workers.get()))),
-            ("workers_wait_reads_pct", json!(pct(&self.work_wait, opts.workers.get()))),
-            ("workers_handing_pct", json!(pct(&self.work_send, opts.workers.get()))),
-            ("sink_busy_pct", json!(pct(&self.sink, 1))),
-            ("sink_wait_pct", json!(pct(&self.sink_wait, 1))),
-            ("paused_ms", json!(paused.as_secs_f64() * 1e3)),
-        ];
-        if writer {
-            fields.push(("writer_busy_pct", json!(pct(&self.write, 1))));
-            fields.push(("writer_wait_pct", json!(pct(&self.write_wait, 1))));
-        }
+        let workers = opts.workers.get();
+        let readers_busy = of_active(&self.read);
+        let workers_busy = pct(&self.work, workers);
+        let sink_busy = pct(&self.sink, 1);
+        let writer_busy = writer.then(|| pct(&self.write, 1));
+        let writer_wait = writer.then(|| pct(&self.write_wait, 1));
         let tuned = *self.tuned.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(t) = tuned {
-            fields.push(("readers_chosen", json!(t.chosen)));
-            fields.push(("readers_min", json!(t.min)));
-            fields.push(("readers_max", json!(t.max)));
-            fields.push(("tuner_reason", json!(t.reason.name())));
-            fields.push(("tuner_changes", json!(t.changes)));
-            fields.push(("tuner_probes", json!(t.probes)));
-        }
-        pg_perf::record("pipeline", wall, &fields);
+        let verdict = busiest_stage(readers_busy, workers_busy, sink_busy, writer_busy);
+        tracing::info!(
+            wall_ms = wall.as_secs_f64() * 1e3,
+            items = items,
+            readers = opts.readers.max().get(),
+            readers_avg = self.active.secs() / secs,
+            workers = workers,
+            readers_busy_pct = readers_busy,
+            readers_handing_pct = of_active(&self.read_send),
+            disk_ms_avg = disk_ms,
+            workers_permit_wait_pct = pct(&self.permit_wait, workers),
+            workers_busy_pct = workers_busy,
+            workers_wait_reads_pct = pct(&self.work_wait, workers),
+            workers_handing_pct = pct(&self.work_send, workers),
+            sink_busy_pct = sink_busy,
+            sink_wait_pct = pct(&self.sink_wait, 1),
+            paused_ms = paused.as_secs_f64() * 1e3,
+            writer_busy_pct = writer_busy,
+            writer_wait_pct = writer_wait,
+            readers_chosen = tuned.map(|t| t.chosen),
+            readers_min = tuned.map(|t| t.min),
+            readers_max = tuned.map(|t| t.max),
+            tuner_reason = tuned.map(|t| t.reason.name()),
+            tuner_changes = tuned.map(|t| t.changes),
+            tuner_probes = tuned.map(|t| t.probes),
+            verdict,
+            ok,
+            "pipeline.report"
+        );
     }
 
     /// The meters' totals now, for a window's differences.
@@ -422,6 +425,17 @@ impl Timing {
             capacity_wait: pool.capacity_wait.nanos(),
         }
     }
+}
+
+/// The stage a pass was busiest in, as its report names it: the readers (their share of their active time), the workers
+/// (the average worker's share), the sink, or the writer. A tie goes to the earlier stage in that order.
+fn busiest_stage(readers: f64, workers: f64, sink: f64, writer: Option<f64>) -> &'static str {
+    let stages = [("readers", readers), ("workers", workers), ("sink", sink)];
+    let (name, _) = stages
+        .into_iter()
+        .chain(writer.map(|share| ("writer", share)))
+        .fold(("none", f64::NEG_INFINITY), |best, stage| if stage.1 > best.1 { stage } else { best });
+    name
 }
 
 /// The meters' totals at one moment: a window is the difference of two.
@@ -483,6 +497,7 @@ impl Ending {
     /// Waits `window`, or until the pass ends. Whether it ended.
     fn wait(&self, window: Duration) -> bool {
         let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let _idle = pg_span::idle();
         let (done, _) =
             self.changed.wait_timeout_while(done, window, |done| !*done).unwrap_or_else(PoisonError::into_inner);
         *done
@@ -497,6 +512,7 @@ fn sample(
     timing: &Timing,
     pool: &Pool,
     flight: &Flight,
+    processing: &Flight,
     gate: &ReaderGate,
     ending: &Ending,
     ctl: &Control,
@@ -513,7 +529,12 @@ fn sample(
             return;
         }
         let now = timing.snapshot(pool, ctl);
-        let s = last.window(&now, flight.oldest(now.at), workers);
+        let oldest_read = flight.oldest(now.at);
+        // The per-window records of the two stages: the age of the oldest item each has in hand now (a read in flight, a
+        // file a worker is processing), so a window that stalls shows which stage holds its oldest item.
+        tracing::debug!(oldest_ms = ms(oldest_read), readers = gate.target(), reads = now.reads, "pipeline.read");
+        tracing::debug!(oldest_ms = ms(processing.oldest(now.at)), workers, "pipeline.process");
+        let s = last.window(&now, oldest_read, workers);
         let (decision, changes, probes) = {
             let mut tuner = tuning.tuner.lock().unwrap_or_else(PoisonError::into_inner);
             let decision = tuner.update(&s);
@@ -585,9 +606,52 @@ where
     let timing = Timing::default();
     let started = Instant::now();
     let paused_before = ctl.paused_total();
+    start_record(items.len(), opts, false);
     let result = run_timed(Pass { items, opts, ctl }, read, init, process, sink, &timing);
-    timing.report(items.len(), started.elapsed(), ctl.paused_total().saturating_sub(paused_before), opts, false);
+    timing.report(
+        items.len(),
+        started.elapsed(),
+        ctl.paused_total().saturating_sub(paused_before),
+        opts,
+        false,
+        result.is_ok(),
+    );
     result
+}
+
+/// The `pipeline.start` record: what a pass starts with (its items, its readers, workers and buffers, and whether the
+/// readers are tuned). Its end is the `pipeline.report` record.
+fn start_record(items: usize, opts: &Options, writer: bool) {
+    tracing::info!(
+        items = count_u64(items),
+        readers = opts.readers.max().get(),
+        workers = opts.workers.get(),
+        slots = opts.slots.get(),
+        tuned = matches!(opts.readers, Readers::Auto(_)),
+        writer,
+        "pipeline.start"
+    );
+}
+
+/// Milliseconds of `ns` nanoseconds, for the per-window records.
+fn ms(ns: u64) -> f64 {
+    Duration::from_nanos(ns).as_secs_f64() * 1e3
+}
+
+/// Spawns a scoped thread named `name` (a Linux thread name holds 15 bytes), which adopts `span` before its work: the
+/// thread's records and movement belong to the pass that spawned it. A thread the OS refuses to start is the same failure
+/// a `Scope::spawn` is, so it resumes the unwinding with the OS error.
+fn spawn_named<'scope, 'env, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    name: String,
+    span: &'scope tracing::Span,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    let spawned = std::thread::Builder::new().name(name).spawn_scoped(scope, move || {
+        pg_span::adopt(span);
+        work()
+    });
+    spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
 }
 
 /// [`run`], keeping each stage's time in `timing`.
@@ -606,6 +670,8 @@ where
     P: Into<Failed>,
 {
     let Pass { items, opts, ctl } = pass;
+    // The span the pass runs in: every thread it spawns is adopted into it, so its records and movement are the pass's.
+    let span = tracing::Span::current();
     let next = AtomicUsize::new(0);
     // The items the readers handed to the workers, to check that each came back with a result. The counters and the
     // stop flag here are SeqCst: each is set by one thread and read by another (or after the scope joins), so the
@@ -627,6 +693,8 @@ where
     };
     let gate = ReaderGate::new(first.min(started.max(1)));
     let flight = Flight::new(started);
+    // The workers' in-hand items, by worker: the processing counterpart of `flight`, for the per-window records.
+    let processing = Flight::new(opts.workers.get());
     let ending = Ending::default();
     let source = opts.source.as_ref();
 
@@ -635,16 +703,21 @@ where
         // at a checkpoint stop waiting, and the sampler ends.
         let ender = Ender { stop: &stop, pool: &pool, ctl, gate: &gate, ending: &ending };
         let _stop = StopOnDrop(ender);
+        let span = &span;
         if let Readers::Auto(tuning) = &opts.readers {
-            let (timing, pool, flight, gate, ending) = (timing, &pool, &flight, &gate, &ending);
+            let (timing, pool, flight, processing) = (timing, &pool, &flight, &processing);
+            let (gate, ending) = (&gate, &ending);
             let workers = opts.workers.get();
-            s.spawn(move || sample(tuning, timing, pool, flight, gate, ending, ctl, workers, started));
+            spawn_named(s, "pipeline-tuner".to_string(), span, move || {
+                sample(tuning, timing, pool, flight, processing, gate, ending, ctl, workers, started)
+            });
         }
         for id in 0..started {
             let raw_tx = raw_tx.clone();
             let (next, sent, stop, read, pool, timing) = (&next, &sent, &stop, &read, &pool, timing);
             let (gate, flight) = (&gate, &flight);
-            s.spawn(move || {
+            spawn_named(s, format!("pipeline-rd{id}"), span, move || {
+                let _role = pg_span::pg_span!(tracing::Level::DEBUG, "pipeline.reader", reader = id).entered();
                 priority::set_current_thread(opts.priority);
                 let mut wide = NativePath::default();
                 // The gate comes before the checkpoint and the claim: a reader never parks holding a claimed index, which
@@ -654,6 +727,7 @@ where
                 };
                 while gate.enter(id, done) && ctl.checkpoint_until(stop) {
                     let _active = Active::new(&timing.active);
+                    pg_span::tick();
                     // Relaxed: the index only makes each item go to one reader; the item's data reaches the reader
                     // through `items`, and the hand-off to the workers goes through the channel.
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -686,7 +760,11 @@ where
                     let Some((bytes, streamed)) = outcome else { break }; // stopped
                     timing.read.add(started);
                     let handing = Instant::now();
-                    if raw_tx.send((i, bytes, streamed)).is_err() {
+                    let sending = {
+                        let _idle = pg_span::idle();
+                        raw_tx.send((i, bytes, streamed))
+                    };
+                    if sending.is_err() {
                         break;
                     }
                     timing.read_send.add(handing);
@@ -696,10 +774,12 @@ where
         }
         drop(raw_tx);
 
-        for _ in 0..opts.workers.get() {
+        for id in 0..opts.workers.get() {
             let (raw_rx, res_tx) = (raw_rx.clone(), res_tx.clone());
-            let (init, process, timing, stop, dropped) = (&init, &process, timing, &stop, &dropped);
-            s.spawn(move || {
+            let (init, process, timing, stop, dropped, processing) =
+                (&init, &process, timing, &stop, &dropped, &processing);
+            spawn_named(s, format!("pipeline-wk{id}"), span, move || {
+                let _role = pg_span::pg_span!(tracing::Level::DEBUG, "pipeline.worker", worker = id).entered();
                 priority::set_current_thread(opts.priority);
                 // A worker whose setup failed (or panicked) sends its error, and stops.
                 let setup = || match panics::guard(AssertUnwindSafe(init)) {
@@ -712,7 +792,12 @@ where
                 let Some(mut state) = setup() else { return };
                 loop {
                     let waiting = Instant::now();
-                    let Ok((i, read, streamed)) = raw_rx.recv() else { break };
+                    let received = {
+                        let _idle = pg_span::idle();
+                        raw_rx.recv()
+                    };
+                    let Ok((i, read, streamed)) = received else { break };
+                    pg_span::tick();
                     timing.work_wait.add(waiting);
                     // A stopped pass runs nothing it has not started: the item's buffer goes back to the pool (`read` drops
                     // here), and the item has no result.
@@ -729,7 +814,9 @@ where
                             let permit = ctl.cpu_permit();
                             timing.permit_wait.add(asking);
                             let working = Instant::now();
+                            processing.begin(id);
                             let out = panics::guard(AssertUnwindSafe(|| process(&mut state, i, &lease.bytes)));
+                            processing.end(id);
                             timing.work.add(working);
                             drop(permit);
                             // The buffer goes back to the pool before the result is sent.
@@ -741,7 +828,11 @@ where
                         Err(e) => (Err(e), 0, false),
                     };
                     let handing = Instant::now();
-                    if res_tx.send(Outcome::Done { index: i, result: out, read: len }).is_err() {
+                    let sending = {
+                        let _idle = pg_span::idle();
+                        res_tx.send(Outcome::Done { index: i, result: out, read: len })
+                    };
+                    if sending.is_err() {
                         break;
                     }
                     timing.work_send.add(handing);
@@ -763,7 +854,12 @@ where
         let mut halted = false;
         loop {
             let waiting = Instant::now();
-            let Ok(outcome) = results.recv() else { break };
+            let message = {
+                let _idle = pg_span::idle();
+                results.recv()
+            };
+            let Ok(outcome) = message else { break };
+            pg_span::tick();
             timing.sink_wait.add(waiting);
             let (i, out, len) = match outcome {
                 Outcome::Done { index, result, read } => (index, result, read),
@@ -921,16 +1017,27 @@ where
     let timing = &timing;
     let started = Instant::now();
     let paused_before = ctl.paused_total();
+    start_record(items.len(), opts, true);
 
+    let span = tracing::Span::current();
     let out = std::thread::scope(|s| {
-        let writing = s.spawn(move || {
+        let span = &span;
+        let writing = spawn_named(s, "pipeline-write".to_string(), span, move || {
+            let writing_span = pg_span::pg_span!(tracing::Level::INFO, "pipeline.write");
+            let _write = writing_span.enter();
+            let mut written = 0usize;
             let mut writer = writer;
             let mut flush = flush;
             let mut outcome: Result<(), Halt<E>> = Ok(());
             let mut stopped = false;
             loop {
                 let waiting = Instant::now();
-                let Ok(mut kept) = from_sink.recv() else { break };
+                let received = {
+                    let _idle = pg_span::idle();
+                    from_sink.recv()
+                };
+                let Ok(mut kept) = received else { break };
+                pg_span::tick();
                 timing.write_wait.add(waiting);
                 if !stopped {
                     let flushing = Instant::now();
@@ -951,6 +1058,8 @@ where
                         failed.store(true, Ordering::SeqCst);
                     }
                 }
+                written += kept.len();
+                writing_span.items(count_u64(written));
                 kept.clear();
                 // Nothing waits for the vector once the sink has ended.
                 let _ = recycled_tx.send(kept);
@@ -992,7 +1101,11 @@ where
             let _ = hand_over(&to_writer, &recycled_rx, &mut kept, size, true);
         }
         drop(to_writer);
-        let (writer, outcome) = match writing.join() {
+        let joined = {
+            let _idle = pg_span::idle();
+            writing.join()
+        };
+        let (writer, outcome) = match joined {
             Ok(done) => done,
             Err(panic) => std::panic::resume_unwind(panic),
         };
@@ -1009,7 +1122,14 @@ where
         };
         (writer, result)
     });
-    timing.report(items.len(), started.elapsed(), ctl.paused_total().saturating_sub(paused_before), opts, true);
+    timing.report(
+        items.len(),
+        started.elapsed(),
+        ctl.paused_total().saturating_sub(paused_before),
+        opts,
+        true,
+        out.1.is_ok(),
+    );
     out
 }
 
@@ -1034,7 +1154,11 @@ fn hand_over<X>(
     }
     let batch = std::mem::take(kept);
     let handed = if wait {
-        match to_writer.send(batch) {
+        let sent = {
+            let _idle = pg_span::idle();
+            to_writer.send(batch)
+        };
+        match sent {
             Ok(()) => Handed::Taken,
             Err(_) => Handed::Gone,
         }
@@ -1119,6 +1243,7 @@ impl<'p> Reader<'p> {
 
     /// A read of `bytes` done: one more read for the meters.
     fn note(&self, bytes: usize) {
+        pg_span::tick();
         self.timing.reads.add(1);
         self.timing.bytes.add(count_u64(bytes));
     }
@@ -1324,7 +1449,10 @@ impl Pool {
             // Its turn not come is the order's wait; its turn come, and no slot free, the capacity's.
             let meter = if st.serving == i { &self.capacity_wait } else { &self.order_wait };
             let waiting = Instant::now();
-            st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
+            st = {
+                let _idle = pg_span::idle();
+                self.changed.wait(st).unwrap_or_else(PoisonError::into_inner)
+            };
             meter.add(waiting);
         }
     }
@@ -1342,7 +1470,10 @@ impl Pool {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while st.serving != i && !st.stopped {
             let waiting = Instant::now();
-            st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
+            st = {
+                let _idle = pg_span::idle();
+                self.changed.wait(st).unwrap_or_else(PoisonError::into_inner)
+            };
             self.order_wait.add(waiting);
         }
         if st.serving == i {

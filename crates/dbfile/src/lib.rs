@@ -6,13 +6,15 @@
 //! - moving a file aside, replacing it and deleting it, with its sidecars ([`move_aside`], [`replace_database`],
 //!   [`remove_database`]);
 //! - the merge of the write-ahead log into the file, and the busy timeout every connection sets ([`merge_wal`],
-//!   [`BUSY_TIMEOUT`]).
+//!   [`BUSY_TIMEOUT`]);
+//! - the progress handler every connection installs, with the cancel check and the statement ticks ([`install_progress`]).
 
 #![forbid(unsafe_code)]
 
 mod copy;
 mod judge;
 mod lock;
+mod progress;
 mod remove;
 mod schema;
 mod wal;
@@ -20,6 +22,7 @@ mod wal;
 pub use copy::open_copy_wal;
 pub use judge::{Damage, Expected, Found, judge_conn};
 pub use lock::{BUSY_TIMEOUT, Live, Lock};
+pub use progress::install_progress;
 pub use remove::{move_aside, remove_database, replace_database};
 pub use schema::{Difference, Schema, application_id, canonical, user_version};
 pub use wal::{Merge, merge_wal};

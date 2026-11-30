@@ -69,7 +69,7 @@ impl Views {
     pub fn save_listing(&self, listing: &Listing) -> Result<()> {
         self.catalogs.with_catalog(|c| c.save_session_listing(listing))?;
         if let Err(e) = self.catalogs.with_catalog(|c| c.checkpoint_if_wal_over(WAL_CHECKPOINT_OVER)) {
-            pg_log::warn("session", &format!("the WAL wasn't checkpointed: {e:#}"));
+            tracing::warn!("the WAL wasn't checkpointed: {e:#}");
         }
         Ok(())
     }

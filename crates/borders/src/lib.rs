@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pg_analysis::analyze::{Analyzer, FileBorders};
 use pg_catalog::Catalog;
@@ -15,6 +15,7 @@ use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
 use pg_model::ids::FileId;
 use pg_model::notice::FilePass;
 use pg_model::progress::PassPhase;
+use pg_span::Counts;
 
 #[cfg(feature = "fault")]
 pub mod fault;
@@ -75,6 +76,16 @@ pub struct Stats {
 /// Unix seconds now.
 use pg_platform::clock::unix_now;
 
+/// The class a failed file is counted under in the pass's warn: what kind of failure it was.
+fn failure_class(class: Class) -> &'static str {
+    match class {
+        Class::Panic => "panic",
+        Class::Read => "read",
+        Class::Data => "data",
+        Class::Other => "other",
+    }
+}
+
 /// Look for the borders that are due, committing in batches (stopping loses at most the batch). The files that don't
 /// decode, or that the detector panics on, are recorded in the catalog's failure ledger (`pg_catalog::ledger`); the
 /// ledger's files whose borders are found leave it. The ledger's rows are written in the transaction of the borders
@@ -93,11 +104,18 @@ pub fn find_while(
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
 ) -> Result<Stats> {
-    let mut pass = pg_perf::span("pass.borders");
-    let tx_at = pg_catalog::tx_mark();
-    let pending = pg_perf::span("pending.borders");
-    let work = catalog.pending_borders(volumes)?;
-    drop(pending);
+    // The pass's span in the run's log. It owns the tallies of the write transactions made inside it (`pg_catalog`
+    // credits the nearest scope).
+    let pass = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "pass.borders",
+        pass = "borders",
+        tally_scope = true,
+        jpeg_fallbacks = tracing::field::Empty
+    );
+    let _pass = pass.enter();
+    let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.borders");
+    let work = pending_span.in_scope(|| catalog.pending_borders(volumes))?;
     let items = &work.items;
     let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: true };
     if items.is_empty() {
@@ -106,12 +124,17 @@ pub fn find_while(
     let known: BTreeSet<FileId> = catalog.recorded_failures(FilePass::Borders)?;
     // The phase ends when this is dropped, however the pass leaves.
     let _phase = ctl.begin(PassPhase::Borders, u64::try_from(items.len()).unwrap_or(u64::MAX));
+    // The pass's failed files by class, for its one warn per class at the end; a batch's count joins it once the batch
+    // is in, as its stats do.
+    let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
     let flush = |catalog: &mut Catalog,
                  batch: &mut Vec<Done<'_, pg_catalog::WorkItem, FileBorders, Error>>,
-                 stats: &mut Stats|
+                 stats: &mut Stats,
+                 by_class: &mut BTreeMap<&'static str, usize>|
      -> Result<()> {
         let tx = catalog.tx()?;
         let mut done = *stats;
+        let mut batch_classes: BTreeMap<&'static str, usize> = BTreeMap::new();
         let changed = {
             let mut writer = tx.borders_writer()?;
             let (mut failures, mut found_known) = (Vec::new(), Vec::new());
@@ -129,6 +152,12 @@ pub fn find_while(
                         if known.contains(&item.id) {
                             found_known.push(item.id);
                         }
+                        tracing::trace!(
+                            file = item.id.get(),
+                            outcome = if b.borders.is_some() { "found" } else { "none" },
+                            jpeg_fallback = b.jpeg_fallback,
+                            "borders.file"
+                        );
                         // The decode's own size: the header's, corrected to it (`store_borders`).
                         (Some((b.width, b.height)), b.borders)
                     }
@@ -138,12 +167,16 @@ pub fn find_while(
                     Err(e) if e.is_read() => {
                         done.failed += 1;
                         done.unreadable += 1;
+                        *batch_classes.entry(failure_class(e.class())).or_default() += 1;
+                        tracing::trace!(file = item.id.get(), outcome = "unreadable", "borders.file");
                         continue;
                     }
                     // It doesn't decode, or the detector panicked on it: no borders, for the file as it is, so a file
                     // that panics isn't tried again every round; the ledger records it.
                     Err(e) => {
                         done.failed += 1;
+                        *batch_classes.entry(failure_class(e.class())).or_default() += 1;
+                        tracing::trace!(file = item.id.get(), outcome = "failed", "borders.file");
                         failures.push(Failure {
                             file_id: item.id,
                             mtime: item.mtime,
@@ -170,6 +203,9 @@ pub fn find_while(
         tx.commit()?;
         // Counted once the batch is in: a batch that failed stored nothing.
         *stats = done;
+        for (class, count) in batch_classes {
+            *by_class.entry(class).or_default() += count;
+        }
         if changed {
             ctl.ledger_changed();
         }
@@ -192,14 +228,16 @@ pub fn find_while(
                 .map_err(|e| ItemError::File(Failed::new(Class::Data, Error::Analysis(e))))
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
-        (catalog, stats),
-        |(catalog, stats), batch| flush(catalog, batch, stats).map(|()| still_wanted()),
+        (catalog, stats, &mut failed_by_class),
+        |(catalog, stats, by_class), batch| flush(catalog, batch, stats, by_class).map(|()| still_wanted()),
     );
     result.map_err(Halt::into_pass)?;
-    let (_, mut stats) = state;
+    let (_, mut stats, _) = state;
     stats.complete = stats.files == items.len();
     pass.items(u64::try_from(stats.stored).unwrap_or(u64::MAX));
-    pass.field("jpeg_fallbacks", pg_model::num::count_u64(stats.jpeg_fallbacks));
-    pg_catalog::attach_tx(&mut pass, tx_at);
+    pass.record("jpeg_fallbacks", pg_model::num::count_u64(stats.jpeg_fallbacks));
+    for (class, count) in &failed_by_class {
+        tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "borders.failed");
+    }
     Ok(stats)
 }

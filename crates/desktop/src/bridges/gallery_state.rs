@@ -179,7 +179,7 @@ impl GalleryRust {
         let ticket = revisions.issue();
         self.details_revisions.set(revisions);
         let Some(deliver) = self.details_delivery.clone() else {
-            pg_log::warn("gallery", "a file's details were asked for before the grid model was made; not read");
+            tracing::warn!("a file's details were asked for before the grid model was made; not read");
             return;
         };
         self.details_pending.set(Some(file));

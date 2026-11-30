@@ -16,11 +16,12 @@ pg-codec = { path = "../codec" }
 pg-jobs = { path = "../jobs" }
 pg-metadata = { path = "../metadata" }
 pg-model = { path = "../model" }
-pg-perf = { path = "../perf" }
 pg-platform = { path = "../platform" }
+pg-span = { path = "../span" }
 pg-video = { path = "../video" }
 thiserror.workspace = true
 thumbhash.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 pg-analysis = { path = "../analysis" }

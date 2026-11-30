@@ -52,6 +52,11 @@ strum = { version = "0.28", features = ["derive"] }
 thiserror = "2"
 thumbhash = "0.1"
 tiff = "0.11"
+# The logging pipeline (`pg-span` emits, `pg-log` subscribes). Features are additive workspace-wide: `reload` is a module
+# under `std`, and `env-filter` is the filter the file layer unions with its floor (`pg-log`).
+tracing = "0.1"
+tracing-log = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "env-filter"] }
 turbojpeg = { version = "1", features = ["cmake"] }
 unic-langid = "0.9"
 url = "2"
@@ -60,7 +65,7 @@ webp = { version = "0.3", default-features = false } # lossy WebP, encoded and d
 weezl = "0.2"
 winres = "0.1" # pg-gallery's build script (the icon and version resource)
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # zune-core without its defaults, as `image` has it, so the features stay the same.
 zune-core = { version = "0.5", default-features = false }

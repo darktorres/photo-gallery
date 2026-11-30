@@ -8,6 +8,7 @@ use pg_model::ids::FileId;
 use pg_model::num::count_u64;
 use pg_model::path::WorkList;
 use pg_model::turns::Turns;
+use pg_span::Counts;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -237,6 +238,7 @@ pub(crate) fn work_list_mapped<T>(
 ) -> Result<WorkList<T>> {
     let (mut list, mut folder) = (WorkList::default(), None);
     while let Some(r) = rows.next()? {
+        pg_span::tick();
         if folder.is_none() {
             // Only once there is work: a round with nothing to do reads nothing more.
             list = WorkList::with_capacity(bound);
@@ -413,6 +415,7 @@ fn scan_part(conn: &Connection, identity: &IdSet, lo: i64, hi: i64, out: &mut im
     let mut rows = stmt.query(rusqlite::params![pg_model::pdq::MIN_QUALITY, lo, hi])?;
     let mut left = LeftOut::default();
     while let Some(r) = rows.next()? {
+        pg_span::tick();
         let raw: i64 = r.get(0)?;
         if !identity.has(raw) {
             continue;
@@ -535,24 +538,34 @@ fn split_scan(
             (ids, hashes, quality) = (more_ids, more_hashes, more_quality);
             split.push((lo, hi, Slots { ids: part_ids, hashes: part_hashes, quality: part_quality, filled: 0 }));
         }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = split
-                .into_iter()
-                .map(|(lo, hi, mut slots)| {
-                    scope.spawn(move || -> Result<(usize, LeftOut)> {
+        // The parts' threads are named, and each is adopted into the span the caller is in, so its movement is the pass's.
+        let span = tracing::Span::current();
+        /// The parts' joined results: the read's id sets, and each part's outcome.
+        type Joined = (Result<[IdSet; 3]>, Vec<Result<(usize, LeftOut)>>);
+        std::thread::scope(|scope| -> Result<Joined> {
+            let mut handles = Vec::with_capacity(parts);
+            for (k, (lo, hi, mut slots)) in split.into_iter().enumerate() {
+                let span = span.clone();
+                let handle = std::thread::Builder::new().name(format!("scan-part-{k}")).spawn_scoped(
+                    scope,
+                    move || -> Result<(usize, LeftOut)> {
+                        pg_span::adopt(&span);
                         start();
                         let left = scan_part(&opener.open()?, identity, lo, hi, &mut slots)?;
                         Ok((slots.filled, left))
-                    })
-                })
-                .collect();
+                    },
+                )?;
+                handles.push(handle);
+            }
             let sets = read_sets();
+            let waiting = pg_span::idle();
             let scanned: Vec<Result<(usize, LeftOut)>> = handles
                 .into_iter()
                 .map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
                 .collect();
-            (sets, scanned)
-        })
+            drop(waiting);
+            Ok((sets, scanned))
+        })?
     };
     let sets = sets?;
     let scanned = scanned.into_iter().collect::<Result<Vec<_>>>()?;
@@ -613,6 +626,16 @@ impl Catalog {
             [],
             |r| r.get(0),
         )?;
+        // The count, before the list: info when there is work, debug when there is none (a round with nothing to do).
+        let span = if bound > 0 {
+            tracing::info!(count = count_u64(bound), "pending import: files whose analysis is absent or stale");
+            pg_span::pg_span!(tracing::Level::INFO, "pending.import")
+        } else {
+            tracing::debug!(count = 0_u64, "pending import: none");
+            pg_span::pg_span!(tracing::Level::DEBUG, "pending.import")
+        };
+        span.total(count_u64(bound));
+        let _span = span.enter();
         let sql = pending_import_sql(volumes);
         let list = work_list(&tx, &mut tx.prepare(&sql)?, bound)?;
         tx.commit()?;

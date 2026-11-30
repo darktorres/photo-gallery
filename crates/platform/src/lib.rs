@@ -1,6 +1,7 @@
 //! The operating system behind portable functions. Win32 calls are made here, and only here: each function has the
 //! Windows behaviour the app relies on, and a portable one elsewhere, so the library crates above it build on both.
 
+pub mod append;
 pub mod args;
 pub mod audio;
 pub mod clock;
@@ -10,12 +11,14 @@ pub mod dll;
 pub mod drive;
 pub mod env;
 pub mod file;
+pub mod live;
 pub mod message;
 pub mod names;
 pub mod native;
 pub mod picker;
 pub mod priority;
 pub mod process;
+pub mod readers;
 pub mod sqlite;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

@@ -13,14 +13,15 @@ workspace = true
 [features]
 bench = []
 
-# The scanner: walks a folder tree and records each media file's identity, size and mtime. Its dependencies are the catalog, the job's control, the model, the platform's listing and the perf log's spans and tallies: no analysis, no codec.
+# The scanner: walks a folder tree and records each media file's identity, size and mtime. Its dependencies are the catalog, the job's control, the model, the platform's listing, and the logging pipeline's spans and tallies (`pg-span`, the emitting side): no analysis, no codec.
 [dependencies]
 pg-catalog = { path = "../catalog" }
 pg-jobs = { path = "../jobs" }
 pg-model = { path = "../model" }
-pg-perf = { path = "../perf" }
 pg-platform = { path = "../platform" }
+pg-span = { path = "../span" }
 thiserror.workspace = true
+tracing.workspace = true
 
 # The catalog's test fixture (a second connection's writes, the write lock's holds), and run folders for the catalogs
 # on disk that a second connection reaches.

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use pg_model::ids::FileId;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -74,6 +75,24 @@ impl From<Error> for Failed {
     }
 }
 
+/// The class a crop failure is counted under in its pass's warn: the kind of step that failed.
+fn failure_class(error: &Error) -> &'static str {
+    match error {
+        Error::Catalog(_) => "catalog",
+        Error::Edit(_) => "edit",
+        Error::Exiftool(_) => "exiftool",
+        Error::Writeback(_) => "writeback",
+        Error::Io { .. } => "io",
+        Error::Invalid(_) => "invalid",
+        Error::Pass(failed) => match failed.class() {
+            Class::Panic => "panic",
+            Class::Read => "read",
+            Class::Data => "data",
+            Class::Other => "other",
+        },
+    }
+}
+
 /// A step of the crop that failed on `source`, with the words of the step.
 fn io(what: impl Into<String>, source: std::io::Error) -> Error {
     Error::Io { what: what.into(), source }
@@ -120,8 +139,9 @@ pub fn save_with(
     opts: &Options,
     ctl: &Control,
 ) -> Result<Stats> {
-    // The pass's span in the perf log: its phase is its child, and the phase records what it did.
-    let _pass = pg_perf::span("pass.crop");
+    // The pass's span in the run's log: its phase is its child, and the phase records what it did.
+    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.crop", pass = "crop");
+    let _pass = pass.enter();
     let rules = catalog.rules();
     // The folder is chosen by the user. It is taken as the disk spells it, not as text: a lossy text form would write
     // the copies into a different folder from the one named.
@@ -138,13 +158,17 @@ pub fn save_with(
             // No source: the file went or changed since its borders were found, or it has nothing to crop (no borders, or
             // marked). Only the last is "nothing to crop".
             let gap = catalog.crop_gap(id)?;
-            if gap.missing {
+            let outcome = if gap.missing {
                 stats.missing += 1;
+                "missing"
             } else if gap.changed {
                 stats.changed += 1;
+                "changed"
             } else {
                 stats.skipped += 1;
-            }
+                "skipped"
+            };
+            tracing::trace!(file = id.get(), outcome, "crop.save.file");
             continue;
         };
         let path = rules.parse_stored(paths.get(source.path)).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -152,6 +176,7 @@ pub fn save_with(
         let Some(root) = roots.iter().filter(|r| rules.is_under(&path, r)).max_by_key(|r| r.parts.len()) else {
             // Not in the library any more: missing.
             stats.missing += 1;
+            tracing::trace!(file = id.get(), outcome = "missing", "crop.save.file");
             continue;
         };
         // The copies' folder: the chosen folder, then the library folder's place (its drive as a part, so
@@ -185,6 +210,7 @@ pub fn save_with(
     // The phase ends when this is dropped, however the pass leaves.
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
+    let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
         |job, native| {
@@ -204,10 +230,18 @@ pub fn save_with(
             let result = result.map_err(Error::Pass);
             ctl.add(len, result.is_err());
             match result {
-                Ok(Written::Saved) => stats.saved += 1,
-                Ok(Written::Changed) => stats.changed += 1,
+                Ok(Written::Saved) => {
+                    stats.saved += 1;
+                    tracing::trace!(file = job.id.get(), outcome = "saved", "crop.save.file");
+                }
+                Ok(Written::Changed) => {
+                    stats.changed += 1;
+                    tracing::trace!(file = job.id.get(), outcome = "changed", "crop.save.file");
+                }
                 Err(e) => {
                     stats.failed += 1;
+                    *failed_by_class.entry(failure_class(&e)).or_default() += 1;
+                    tracing::trace!(file = job.id.get(), outcome = "failed", "crop.save.file");
                     if stats.failures.len() < FAILURES_KEPT {
                         let failed = Failed::from(e);
                         stats.failures.push(file_failure(shown_path(rules, paths.get(job.source.path)), &failed));
@@ -218,6 +252,9 @@ pub fn save_with(
         },
     )?;
     drop(phase);
+    for (class, count) in &failed_by_class {
+        tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.save.failed");
+    }
     stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
     Ok(stats)
 }
@@ -309,8 +346,9 @@ pub fn cut_with(
     ctl: &Control,
     present: &(dyn Fn(FileId) -> pg_catalog::Result<bool> + Sync),
 ) -> Result<CutStats> {
-    // The pass's span in the perf log: its phase is its child, and the phase records what it did.
-    let _pass = pg_perf::span("pass.cut");
+    // The pass's span in the run's log: its phase is its child, and the phase records what it did.
+    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.cut", pass = "cut");
+    let _pass = pass.enter();
     if !confirmed {
         return Err(Error::Invalid("the originals are changed only once the user has confirmed it".into()));
     }
@@ -321,6 +359,7 @@ pub fn cut_with(
     for &id in ids {
         let Some(source) = catalog.crop_source(id, &mut paths)? else {
             stats.skipped += 1;
+            tracing::trace!(file = id.get(), outcome = "skipped", "crop.cut.file");
             continue;
         };
         jobs.push(CutJob { id, source });
@@ -331,6 +370,7 @@ pub fn cut_with(
 
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
+    let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
         |job, native| {
@@ -369,11 +409,19 @@ pub fn cut_with(
             });
             ctl.add(len, result.is_err());
             match result {
-                Ok(CutWritten::Saved { .. }) => stats.saved += 1,
-                Ok(CutWritten::Skipped) => stats.skipped += 1,
+                Ok(CutWritten::Saved { .. }) => {
+                    stats.saved += 1;
+                    tracing::trace!(file = job.id.get(), outcome = "saved", "crop.cut.file");
+                }
+                Ok(CutWritten::Skipped) => {
+                    stats.skipped += 1;
+                    tracing::trace!(file = job.id.get(), outcome = "skipped", "crop.cut.file");
+                }
                 // `Failed` is turned into an error above; the arm is here because the variant is in the type.
                 Err(e) | Ok(CutWritten::Failed(e)) => {
                     stats.failed += 1;
+                    *failed_by_class.entry(failure_class(&e)).or_default() += 1;
+                    tracing::trace!(file = job.id.get(), outcome = "failed", "crop.cut.file");
                     if stats.failures.len() < FAILURES_KEPT {
                         let failed = Failed::from(e);
                         stats.failures.push(file_failure(shown_path(rules, paths.get(job.source.path)), &failed));
@@ -384,6 +432,9 @@ pub fn cut_with(
         },
     )?;
     drop(phase);
+    for (class, count) in &failed_by_class {
+        tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.cut.failed");
+    }
     stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
     Ok(stats)
 }

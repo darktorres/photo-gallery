@@ -18,39 +18,40 @@ codec: container model
 dedup: model
 metadata: container model
 platform: model
-testkit: platform
+# The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
+span: platform
+testkit: platform span
 query: model
 yandex: model
 
 # A database file's lifecycle, the catalog, the codecs' users and the job layer.
-dbfile: platform
-log: model platform
-perf: log model platform
-catalog: dbfile log model perf platform query
+dbfile: platform span
+log: model platform span
+catalog: dbfile model platform query span
 edit: codec metadata model
 exiftool: platform
-jobs: model perf platform
+jobs: model platform span
 trace: platform
 video: codec model platform
 analysis: codec metadata model video
 jobs-testkit: jobs model
-render: codec jobs metadata model perf platform video
+render: codec jobs metadata model platform video span
 
 # The passes, each its own crate.
-scan: catalog jobs model perf platform
+scan: catalog jobs model platform span
 thumbcache: dbfile jobs model platform
-borders: analysis catalog jobs model perf platform
-import: analysis catalog container dedup jobs model perf platform
-thumbs: catalog jobs model perf platform render thumbcache
+borders: analysis catalog jobs model platform span
+import: analysis catalog container dedup jobs model platform span
+thumbs: catalog jobs model platform render thumbcache span
 bench: analysis catalog codec container dedup dbfile jobs model platform render scan thumbcache thumbs
 writeback: catalog edit exiftool jobs metadata model platform thumbcache
-crop: catalog edit exiftool jobs model perf platform writeback
+crop: catalog edit exiftool jobs model platform writeback span
 
 # The runner, the application layer, the front ends and the one program.
-library: analysis borders catalog crop import jobs model perf platform render scan thumbcache thumbs writeback
-app: catalog jobs library log model platform query render thumbcache writeback yandex
-desktop: app client log model perf platform render trace wording
+library: analysis borders catalog crop import jobs model platform render scan thumbcache thumbs writeback span
+app: catalog jobs library model platform query render thumbcache writeback yandex span
+desktop: app client log model platform render trace wording span
 gallery: desktop platform
 
 # The developer's headless driver over the app's service (not shipped): a leaf, nothing depends on it.
-driver: analysis app catalog codec library model perf platform writeback
+driver: analysis app catalog codec library log model platform writeback span

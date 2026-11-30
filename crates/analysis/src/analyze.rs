@@ -2,7 +2,7 @@
 //! decoding. The pixel work (the duplicate hashes, the thumbnails, the placeholders, the borders) is a pass of its own
 //! after the import.
 
-use crate::{Error, Result, side};
+use crate::{Error, Result, count_failure, side};
 use pg_model::turns::Turns;
 use std::fs::File;
 use std::io::{self, Read};
@@ -86,20 +86,20 @@ impl Analyzer {
     /// The import's analysis of an image, from its header alone: no pixels are decoded. `turns`: the file's catalog
     /// rotation (quarter turns clockwise), part of what "upright" means.
     pub fn analyze(&mut self, bytes: &[u8], turns: Turns) -> Result<Analysis> {
-        self.analyze_image(bytes, turns)
+        self.analyze_image(bytes, turns).inspect_err(|e| count_failure(e.class(), e))
     }
 
     /// The import's analysis of a video: upright size, duration, codec, recording date and frame count, from the
     /// container's headers (`pg_video::probe`). The poster frame is decoded later, by the thumbnail and placeholder
     /// passes. `turns` is the catalog rotation.
     pub fn video(&mut self, path: &Path, turns: Turns) -> Result<Analysis> {
-        analyze_video(path, turns)
+        analyze_video(path, turns).inspect_err(|e| count_failure(e.class(), e))
     }
 
     /// The duplicate hashes of an image, for the Hashes pass: decoded at the hashing size, and the same values whenever
     /// they are made.
     pub fn hash_image(&mut self, bytes: &[u8], turns: Turns) -> Result<HashedImage> {
-        let result = self.hash_decoded(bytes, turns);
+        let result = self.hash_decoded(bytes, turns).inspect_err(|e| count_failure(e.class(), e));
         self.trim();
         result
     }
@@ -107,7 +107,9 @@ impl Analyzer {
     /// The file hash (tier 0a) of a video, streamed from `path` in chunks, for the Hashes pass. `stopped` is asked between
     /// chunks: `None` when it said stop, not hashed yet (not a failure: the file stays owed).
     pub fn video_file_hash(&self, path: &Path, stopped: &dyn Fn() -> bool) -> Result<Option<FileHash>> {
-        file_hash_of(path, stopped).map_err(|source| Error::Read { path: path.to_path_buf(), source })
+        file_hash_of(path, stopped)
+            .map_err(|source| Error::Read { path: path.to_path_buf(), source })
+            .inspect_err(|e| count_failure(e.class(), e))
     }
 
     fn analyze_image(&mut self, bytes: &[u8], turns: Turns) -> Result<Analysis> {
@@ -142,7 +144,7 @@ impl Analyzer {
     /// The borders of a file ([`borders::detect`] on its stored pixels, at full size), looked for after the
     /// import, in a pass of their own. `None` for animated images and images too small to look at.
     pub fn borders(&mut self, bytes: &[u8], turns: Turns) -> Result<FileBorders> {
-        let result = self.find_borders(bytes, turns);
+        let result = self.find_borders(bytes, turns).inspect_err(|e| count_failure(e.class(), e));
         self.trim();
         result
     }
@@ -162,6 +164,9 @@ impl Analyzer {
         let borders = (frames <= 1 && pg_model::num::index(width.min(height)) >= detection::MIN_SIDE)
             .then(|| self.detector.detect(&self.image, &borders::Params::default()))
             .transpose()?;
+        // Not looked for: animated, or too small to look at (the catalog stores none for it).
+        let outcome = if borders.is_some() { "detected" } else { "not_looked_for" };
+        tracing::trace!(outcome, frames, jpeg_fallback = info.jpeg_fallback, "analysis.borders");
         Ok(FileBorders { width, height, borders, jpeg_fallback: info.jpeg_fallback })
     }
 

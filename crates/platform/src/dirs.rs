@@ -1,7 +1,8 @@
 //! The per-user folders: the one the app keeps its data in when nothing says where (`%LOCALAPPDATA%\PhotoGallery` on
 //! Windows, and `$XDG_DATA_HOME/photo-gallery` or `~/.local/share/photo-gallery` elsewhere), and the user's own, where a
-//! folder dialog opens by default ([`user_folder`]). The environment is read through a lookup, so the tests give it one;
-//! the callers pass [`crate::env::process`].
+//! folder dialog opens by default ([`user_folder`]). The platform's temp folder ([`temp_folder`]) is the third: the log's
+//! fallback file goes there. The environment is read through a lookup, so the tests give it one; the callers pass
+//! [`crate::env::process`].
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -45,6 +46,17 @@ fn home_for(windows: bool, var: impl Fn(&str) -> Option<OsString>) -> Result<Pat
             "neither XDG_DATA_HOME nor HOME is an absolute folder, so there is no default folder for the library: set PG_HOME"
                 .to_string()
         })
+}
+
+/// The platform's temp folder, where the log's fallback file goes when the log's own folder can't be written. It is a
+/// different volume from the data folder in the common case, which is why it is used at all. It is not for scratch files:
+/// the tests' folders go through `testing::run_folder`, which owns them.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the single reader of the platform temp folder for the log's fallback file, which is not test scratch"
+)]
+pub fn temp_folder() -> PathBuf {
+    std::env::temp_dir()
 }
 
 /// Whether `path` is absolute in the named OS's form: a drive (`C:\`) or a UNC share on Windows, a leading `/` elsewhere.

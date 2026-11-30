@@ -137,7 +137,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    /// The reason's name, as the perf log and the dev-mode log show it.
+    /// The reason's name, as the pipeline report and the dev-mode log show it.
     pub fn name(self) -> &'static str {
         match self {
             Reason::Start => "start",
@@ -466,7 +466,24 @@ impl Tuner {
         self.clock = self.clock.saturating_add(s.elapsed);
         let reason = self.decide(s);
         self.last = reason;
-        Decision { target: self.target(), reason }
+        let decision = Decision { target: self.target(), reason };
+        // The decision and the window it was made of: the one debug record of a tuner decision.
+        tracing::debug!(
+            readers = decision.target.get(),
+            reason = reason.name(),
+            elapsed_ms = s.elapsed.as_secs_f64() * 1e3,
+            paused_ms = s.paused.as_secs_f64() * 1e3,
+            reads = s.reads,
+            starved = s.starved(),
+            blocked = s.blocked(),
+            throughput = s.throughput(),
+            latency = s.latency(),
+            oldest_read_ms = Duration::from_nanos(s.oldest_read_ns).as_secs_f64() * 1e3,
+            changes = self.changes,
+            probes = self.probes,
+            "tuner.decision"
+        );
+        decision
     }
 
     fn decide(&mut self, s: &Sample) -> Reason {

@@ -13,11 +13,12 @@ workspace = true
 pg-catalog = { path = "../catalog" }
 pg-jobs = { path = "../jobs" }
 pg-model = { path = "../model" }
-pg-perf = { path = "../perf" }
 pg-platform = { path = "../platform" }
 pg-render = { path = "../render" }
+pg-span = { path = "../span" }
 pg-thumbcache = { path = "../thumbcache" }
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # The cache's refusal of its stores, for the tests that a store's error ends the pass with its failure written (`fault`).

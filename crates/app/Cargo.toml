@@ -14,17 +14,18 @@ workspace = true
 pg-catalog = { path = "../catalog" }
 pg-jobs = { path = "../jobs" }
 pg-library = { path = "../library" }
-pg-log = { path = "../log" }
 pg-writeback = { path = "../writeback" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-query = { path = "../query" }
 pg-render = { path = "../render" }
+pg-span = { path = "../span" }
 pg-thumbcache = { path = "../thumbcache" }
 pg-yandex = { path = "../yandex" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [features]
 # The writer's test faults (`StartConfig::writer_fault`): a driver's tests make the writer fail where they say.

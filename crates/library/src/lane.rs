@@ -7,10 +7,10 @@
 //! a cut that changes this lane's volumes holds the lane, and waits until the round in progress has ended, before it works.
 
 use std::panic::AssertUnwindSafe;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Result;
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, VolumeSet};
 use pg_jobs::panics;
 use pg_jobs::schedule::{self, Pass, Step};
 use pg_jobs::service::{Waker, Woke};
@@ -18,7 +18,7 @@ use pg_model::notice::{ERROR_CAP, tidy};
 use pg_platform::native::PATH_RULES;
 
 use crate::inner::Inner;
-use crate::mask::PassKind;
+use crate::mask::{PassKind, PassMask};
 use crate::passes::{self, Cx};
 use crate::tally::RoundEnd;
 
@@ -26,6 +26,21 @@ use crate::tally::RoundEnd;
 /// is tried again, with nothing else to wake the lane: a lease ends with its walk, or expires in
 /// `pg_catalog::SCAN_LEASE_SECS`.
 pub(crate) const BUSY_RETRY: Duration = Duration::from_secs(5);
+
+/// The failed rounds in a row from which a round that fails under the same state again has its spans at debug (the
+/// repeated-failure demotion, section 6).
+pub(crate) const DEMOTE_AFTER: u32 = 3;
+/// How often a lane whose rounds keep failing says so (the `repeated` record).
+const REPEATED_EVERY: Duration = Duration::from_secs(600);
+
+/// A round's place in its lane's failures: how many rounds failed in a row, and whether the round's spans are at debug
+/// (`demoted`: the lane has failed [`DEMOTE_AFTER`] rounds in a row under the state this round runs under, and the state has
+/// not changed since).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Streak {
+    pub(crate) failures: u32,
+    pub(crate) demoted: bool,
+}
 
 /// The first wait after a failed round (section 3); each failure in a row doubles it, up to [`BACKOFF_CAP_SECS`].
 const BACKOFF_FIRST_SECS: u64 = 5;
@@ -55,6 +70,16 @@ enum Fault {
     Said,
 }
 
+impl Fault {
+    /// The failure's text, as the log says it.
+    fn text(&self) -> &str {
+        match self {
+            Fault::Failed(error) | Fault::Panicked(error) => error,
+            Fault::Said => "a pass said its failure",
+        }
+    }
+}
+
 /// A round that returned: how it ended, and whether a pass said a failure of its own (`Cx::said`), which makes the round a
 /// failed one for the backoff, with no notice of the round's.
 pub(crate) struct Ran {
@@ -73,14 +98,29 @@ impl Inner {
         // The rounds failed in a row: the next is tried after the backoff they make, or at once on a wake. A round that
         // runs to its end resets it; a preempted one leaves it.
         let mut failures: u32 = 0;
+        // The state (volumes and passes) the last failed round ran under: a round under that same state, once the lane has
+        // failed `DEMOTE_AFTER` rounds in a row, is a repeat and its spans are at debug (`Streak`).
+        let mut failed_in: Option<(VolumeSet, PassMask)> = None;
+        // When the lane last said that its rounds keep failing (`round_failed`).
+        let mut repeated_at: Option<Instant> = None;
         loop {
             if !again {
                 // Going idle: what the lane learned of its drive is kept (when it learned something new).
                 self.save_profiles();
                 // One deadline: the busy retry while a walk waits for a lease, the backoff while rounds fail.
                 let busy = (!self.busy().is_empty()).then_some(BUSY_RETRY);
-                let idle = earliest(busy, failure_backoff(failures));
-                if waker.wait(idle) == Woke::Quit {
+                let backoff = failure_backoff(failures);
+                if let Some(backoff) = backoff {
+                    tracing::debug!(
+                        lane = self.number,
+                        failures,
+                        backoff_secs = backoff.as_secs(),
+                        "the lane backs off after failed rounds"
+                    );
+                }
+                let woke = waker.wait(earliest(busy, backoff));
+                tracing::debug!(lane = self.number, woke = ?woke, "the lane woke");
+                if woke == Woke::Quit {
                     return;
                 }
             }
@@ -95,12 +135,15 @@ impl Inner {
                 return;
             };
             self.requeue_busy();
-            let outcome = self.round_caught(&mut catalog);
+            let state = (self.volume_set(), self.shared.passes.get());
+            let streak = Streak { failures, demoted: failures >= DEMOTE_AFTER && failed_in.as_ref() == Some(&state) };
+            let outcome = self.round_caught(&mut catalog, streak);
             drop(round);
             let end = match outcome {
                 // A round that ran to its end is the end of a failed one's notice, and of the backoff.
                 Ok(Step::Done) => {
                     failures = 0;
+                    repeated_at = None;
                     RoundEnd::Done
                 }
                 // A preempted round is not a failure, and clears none: the next round runs at once.
@@ -111,6 +154,8 @@ impl Inner {
                 }
                 Err(fault) => {
                     failures = failures.saturating_add(1);
+                    failed_in = Some(state);
+                    self.round_failed(failures, fault.text(), &mut repeated_at);
                     match fault {
                         Fault::Failed(error) => RoundEnd::Failed(error),
                         Fault::Panicked(message) => RoundEnd::Panicked(message),
@@ -125,8 +170,8 @@ impl Inner {
 
     /// A round, with a panic in it caught: the lane reports it (the inbox through the tally, and the log through the panic
     /// hook) and goes on with the next request. A round whose pass said its own failure is a failure too (`Fault::Said`).
-    fn round_caught(&self, catalog: &mut Option<Catalog>) -> std::result::Result<Step, Fault> {
-        match panics::catch(AssertUnwindSafe(|| self.round(catalog))) {
+    fn round_caught(&self, catalog: &mut Option<Catalog>, streak: Streak) -> std::result::Result<Step, Fault> {
+        match panics::catch(AssertUnwindSafe(|| self.round(catalog, streak))) {
             Ok(Ok(Ran { said: true, .. })) => Err(Fault::Said),
             Ok(Ok(Ran { step, said: false })) => Ok(step),
             Ok(Err(e)) => Err(Fault::Failed(tidy(&pg_model::error::chain(&e), ERROR_CAP))),
@@ -138,25 +183,61 @@ impl Inner {
         }
     }
 
+    /// Logs a failed round, `failures` in a row: a warn at the first, tenth and hundredth, and from the `DEMOTE_AFTER`th on
+    /// a `repeated` record every [`REPEATED_EVERY`] while the failures repeat.
+    fn round_failed(&self, failures: u32, error: &str, repeated_at: &mut Option<Instant>) {
+        if matches!(failures, 1 | 10 | 100) {
+            tracing::warn!(lane = self.number, failures, error, "a round failed");
+        }
+        if failures >= DEMOTE_AFTER && repeated_at.is_none_or(|at| at.elapsed() >= REPEATED_EVERY) {
+            tracing::info!(lane = self.number, repeated = failures, error, "the lane's rounds keep failing");
+            *repeated_at = Some(Instant::now());
+        }
+    }
+
     /// One round: the passes in order, on the connection the lane keeps between rounds. A pass that fails does not stop
     /// the others (`schedule::round`); the round returns the first error.
-    pub(crate) fn round(&self, conn: &mut Option<Catalog>) -> Result<Ran> {
-        // The round's span in the perf log: the passes it runs are its children, and the catalog's open is timed apart.
-        let _round = pg_perf::span("round");
-        let open = pg_perf::span("round.open");
+    pub(crate) fn round(&self, conn: &mut Option<Catalog>, streak: Streak) -> Result<Ran> {
+        let volumes = self.volume_set();
+        // The passes this round runs: the set the job holds now (`Runner::set_passes`), in round order. A pass left out is
+        // not run, and what it owes stays owed for the next round that runs it.
+        let mask = self.shared.passes.get();
+        // The round's span in the log: the passes it runs are its children, and the catalog's open is timed apart. While the
+        // lane's rounds keep failing it is at debug (`Streak::demoted`).
+        let round = if streak.demoted {
+            pg_span::pg_span!(
+                tracing::Level::DEBUG,
+                "round",
+                lane = self.number,
+                mask = ?mask,
+                volumes = ?volumes,
+                failures = streak.failures,
+                step = tracing::field::Empty
+            )
+        } else {
+            pg_span::pg_span!(
+                tracing::Level::INFO,
+                "round",
+                lane = self.number,
+                mask = ?mask,
+                volumes = ?volumes,
+                failures = streak.failures,
+                step = tracing::field::Empty
+            )
+        };
+        let _round = round.enter();
+        let open = pg_span::pg_span!(tracing::Level::DEBUG, "round.open").entered();
         let mut catalog = match conn.take() {
             Some(c) => c,
             None => Catalog::open(&self.shared.catalog_path, PATH_RULES)?,
         };
         drop(open);
         #[cfg(test)]
-        self.shared.hooks.at_round(&self.volume_set());
+        self.shared.hooks.at_round(&volumes);
         let mut said = false;
         let step = {
-            let mut cx = Cx { inner: self, catalog: &mut catalog, said: &mut said, import_reads: None };
-            // The passes this round runs: the set the job holds now (`Runner::set_passes`), in round order. A pass left out is
-            // not run, and what it owes stays owed for the next round that runs it.
-            let mask = self.shared.passes.get();
+            let mut cx =
+                Cx { inner: self, catalog: &mut catalog, said: &mut said, import_reads: None, demoted: streak.demoted };
             let (mut scans, mut import, mut thumbs, mut placeholders) =
                 (passes::Scans, passes::Import, passes::Thumbs, passes::Placeholders);
             let (mut hashes, mut pairing, mut borders) = (passes::Hashes, passes::Pairing, passes::Borders);
@@ -184,9 +265,22 @@ impl Inner {
             }
             schedule::round(&mut list, &mut cx, |cx| cx.inner.ctl.stop_requested())
         };
+        round.record(
+            "step",
+            match &step {
+                Ok(Step::Done) => "done",
+                Ok(Step::Preempted) => "preempted",
+                Err(_) => "failed",
+            },
+        );
         // The round's writes are in the WAL: this thread moves them into the file at the end of its work, so no writer's
-        // commit pays for the checkpoint. A round that failed is checkpointed too.
-        let checked = catalog.checkpoint_passive();
+        // commit pays for the checkpoint. A round that failed is checkpointed too. The checkpoint is one statement the SQLite
+        // handler cannot see into, so it is named as a statement, and its span is always on (a stall in it must show).
+        let checked = {
+            let _checkpoint = pg_span::pg_span!(tracing::Level::INFO, "round.checkpoint").entered();
+            let _statement = pg_span::in_statement("checkpoint_passive");
+            catalog.checkpoint_passive()
+        };
         *conn = Some(catalog);
         let step = step?;
         checked?;

@@ -25,10 +25,9 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   and the video player is handed an open file (`file::player_handle`), the same call on every platform.
   `tools/boundaries.py` checks it. A stored path reaches the disk through `names::disk_path` alone (the verbatim form on Windows, which keeps a
   folder ending in a dot or a space); `names::path_buf` is private to the crate.
-- `trace` (`pg-trace`): the startup stages, as plain C-named functions, for measuring them (`docs/reference/PROFILING.md`).
-- `perf` (`pg-perf`): the perf log, `PG_PERF_LOG`: timed spans of the background job's rounds, its passes and their sub-steps (time, self time, items, bytes, the pipeline's stage shares, the catalog's write-lock waits), written as JSON lines and read back by `pg-driver perf` (`docs/reference/PROFILING.md`, "Reading the perf log"). Unset, a span costs one flag test.
-- `log` (`pg-log`): the app's log, `gallery.log`: JSON lines, capped and rotated, with this run's newest records in
-  memory for the window's log view (`crates/log/src/lib.rs`). Only the window writes it; the driver prints to stdout and stderr.
+- `trace` (`pg-trace`): the startup stages, as plain C-named functions, for measuring them; the stage times are written to the run file as one `startup` record (`docs/reference/PROFILING.md`).
+- `span` (`pg-span`): the emitting side of the logging pipeline: the `pg_span!` macro (a span with the standard counters `items`, `bytes`, `failed`, `paused_ms` and `total`), each thread's pulse (the movement counters the watchdog reads), tallies, gauges and `adopt`. Emitters use `tracing`'s macros directly for everything else. On `platform` alone.
+- `log` (`pg-log`): the subscriber side of the pipeline (`pg_log::pipeline`): the file layer and its filter, the run file and its writer, install and attach, the panic hook, the watchdog and the readers of the run files. Only an entry point starts it. Each run writes `<home>/logs/<start>-<pid>.log`, always on; the format and the levels are in [LOGGING.md](../docs/reference/LOGGING.md). The driver prints to stdout and stderr; the window's log view reads the same file.
 - `container` (`pg-container`): a file's containers walked without allocating: JPEG segments, PNG, RIFF (WebP) and
   GIF chunks, extended XMP packets, as byte ranges; and what the edit and the metadata read of them, written once (a
   PNG's or WebP's animation and frames, a lossless WebP, a GIF's image descriptors, a PNG chunk's CRC put right).
@@ -115,8 +114,8 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   to its inbox, which logs it.
 - `driver` (`pg-driver`, a library and the binary `pg-driver`; not shipped): the developer's driver of the library job without a
   window. `Headless` starts the app's service over a home folder, adds folders, runs its passes until it is quiet, and reads the
-  catalog back; it holds no pass logic. The binary prints JSON for scripts and measurements, `pg-driver perf` prints a perf
-  log's table, and `pg-driver borders` runs the border detector on images piped in (the eval's `embed.py --trim`). The
+  catalog back; it holds no pass logic. The binary prints JSON for scripts and measurements, `pg-driver log` reads a run file
+  (`open`, `summary`, `tail`), and `pg-driver borders` runs the border detector on images piped in (the eval's `embed.py --trim`). The
   command line of the program is gone: its developer uses are this.
 - `desktop` (`pg-desktop`, a library): the desktop app, Qt 6 Quick over CXX-Qt: the window, the QML (`qml/`, one
   flat folder), the image providers and the GPU device. The only crate that links Qt. Each cxx-qt bridge is a file in
@@ -175,7 +174,7 @@ These are the rules the crate layout is kept to. `tools/boundaries.py` and `just
 ### Environment
 
 - **Variables are read through `pg_platform::env`.** `read`, `value`, `flag` and `process` are the readers: `process` is the process's own lookup, which a crate takes as a parameter (`Layout::resolve`), and the others take a variable from [`Var`](pg_platform::env::Var). A `PG_*` variable the app reads has a `Var` and a row in `VARS` there, which says what it holds and who reads it; `.env.example` documents the ones an operator sets. An empty value is unset.
-- **Flags have one set of spellings.** `pg_platform::env::parse` says which texts are on and which are off. `flag` gives `Parsed::Invalid` for any other text, and the caller says so once (`PG_DEV` is a bad option, `PG_TRACE` and `PG_REQUIRE_TOOLS` say it at start). The C++ desktop reads its flags with the same set (a test holds the two to one set).
+- **Flags have one set of spellings.** `pg_platform::env::parse` says which texts are on and which are off. `flag` gives `Parsed::Invalid` for any other text, and the caller says so once (`PG_DEV` is a bad option, and `PG_REQUIRE_TOOLS` says it at start). The C++ desktop reads its flags with the same set (a test holds the two to one set).
 - **The exceptions are named.** A build script (`crates/<crate>/build.rs`) reads the variables of the build, and is exempt by its path (`tools/boundaries.py`, `is_build_script`; the `PG_*` names it uses are checked against the registry). The one write of the environment, which sets `QT_AUDIO_BACKEND` before the app's threads start, is `pg-platform`'s `set_process`, called through `audio::prefer_pulseaudio_if_pipewire_fails`; the registry's two functions are the only other reads, listed in `ENV_READERS` with their headers.
 
 ### Review rules
@@ -192,13 +191,15 @@ it. `tools/crate-layers.txt` lists each crate's internal dependencies exactly, b
 `tools/boundaries.py` (in `just lint` and CI) fails on an edge the file does not list. It also checks that the
 dependencies including the dev and build ones have no cycle (a crate's tests never depend on a crate that depends on
 it: `pg-platform`'s own tests use its `testing` module directly, so `testkit` sits above `platform`), that a re-export of any visibility (`pub use`, `pub(crate) use`, ...) names a child module or a `macro_rules!` of its own file, that a crate root's `pub use` never names a `pub mod` (one public path per item), and the platform
-and environment rules above. Module cycles inside a crate are `just modgraph`'s (the compiler's
+and environment rules above, and the logging rules (`tracing_subscriber` only in `span`, `log` and `testkit`; the logging
+pipeline started only by an entry point; `stderr()` and `stdout()` only in their owners). Module cycles inside a crate are `just modgraph`'s (the compiler's
 module graph and a text scan, `tools/modgraph`), with an empty allowlist; CI runs it on both targets.
 
-- `model` and `container` depend on no crate here. `platform`, `client` and `yandex` depend on `model` alone, `dbfile`
-  on `platform` alone, and `log` on `model` and `platform`. `wording` depends on `client` and `model`.
+- `model` and `container` depend on no crate here. `platform`, `client` and `yandex` depend on `model` alone, `span` on
+  `platform` alone, `dbfile` on `platform` and `span`, and `log` on `model`, `platform` and `span`. `wording` depends on
+  `client` and `model`.
 - `desktop` is the only crate that links Qt. It depends on `app`, the application layer the window uses, and on
-  `client`, `log`, `model`, `perf`, `platform`, `render`, `trace` and `wording`; it does not depend on `catalog`, `library`, `jobs`,
+  `client`, `log`, `model`, `platform`, `render`, `span`, `trace` and `wording`; it does not depend on `catalog`, `library`, `jobs`,
   `thumbcache`, `yandex` or `codec`. It reaches what it needs of them through `app`'s typed methods, and through
   `pg-model` for the plain data they hand out (the moved types live there), and `app` does not depend on it. `dev` is the developer's driver beside it, and `gallery` depends on
   `desktop` and `platform` only.
@@ -309,9 +310,9 @@ The data folder (its home) is `PG_HOME` when set. Otherwise it is the parent of 
 `PG_CATALOG_DIR` (which `.env` sets for `just run` and `just dev` on Windows). The developer's driver takes a `--home` instead and reads no environment.
 Otherwise it is the platform's default: `%LOCALAPPDATA%\PhotoGallery` on Windows, and `$XDG_DATA_HOME/photo-gallery`
 (`~/.local/share/photo-gallery`) on Linux. Under the home are `catalog` (the catalog folder: `catalog.sqlite` and
-`thumbs.sqlite` (the thumbnail cache), `gallery.json`, `gallery.log` and, on Windows, `sqlite-aliases` (where a folder whose name SQLite
-can't open is reached by an alias): nothing of the app's is written outside it. `PG_PREFS` moves the preferences file alone. Each start's first record in `gallery.log`
-is the session's, with the build and the data folder (the log's format is in `crates/log/src/lib.rs`). The app's preferences (write-back, Real Size, borders, row height, the last
+`thumbs.sqlite` (the thumbnail cache), `gallery.json`, `logs` (one run file per run, `<start>-<pid>.log`, with its `.live` sidecar) and, on Windows, `sqlite-aliases` (where a folder whose name SQLite
+can't open is reached by an alias): nothing of the app's is written outside it. `PG_PREFS` moves the preferences file alone. Each run file's first record is the
+`session` record, with the build, the data folder, the pid and the local UTC offset (the record's format is in [LOGGING.md](../docs/reference/LOGGING.md)). The app's preferences (write-back, Real Size, borders, row height, the last
 file selected, dev mode) are in `gallery.json`, so they survive rebuilding the catalog. Saved views and
 where you were (folder, subfolders, filters, sort) are in the catalog. Each of these is resolved in one place,
 `crates/library/src/layout.rs`; for now they share the home folder.
@@ -341,7 +342,7 @@ Run `.\target\release\gallery.exe` and add folders with **Library…**. The app 
 makes thumbnails in the background, with progress and a Pause button in the bottom bar. Background work runs
 below normal priority (thumbnails at idle), so the window and the thumbnails on screen come first. Quitting at
 any point is safe: the next start finishes what's pending. An internal error (a Rust panic) shows a message and
-appends its details and backtrace to `gallery.log` in the data folder (see Run above).
+writes its details and backtrace to the run file under `logs` in the data folder (see Run above).
 
 The same job without the window, for scripts, profiling and checking results: the developer's driver, `pg-driver`, over a home
 folder of its own (a separate catalog, so it never touches the app's library):

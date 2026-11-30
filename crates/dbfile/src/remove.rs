@@ -23,7 +23,9 @@ const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 /// ours takes a name between the check and the move. Each move never replaces a file all the same
 /// (`pg_platform::file::rename_no_replace`): one another program made in between fails the move, and is kept.
 pub fn move_aside(path: &Path, mark: &str) -> io::Result<PathBuf> {
-    pg_platform::file::move_aside(path, &PARTS, mark)
+    let kept = pg_platform::file::move_aside(path, &PARTS, mark)?;
+    tracing::trace!(path = %path.display(), kept = %kept.display(), "database moved aside");
+    Ok(kept)
 }
 
 /// Replace the database at `path` with the one at `replacement` (a file made beside it, flushed to disk), keeping the old
@@ -57,8 +59,15 @@ fn replace_with(
         return Err(e);
     }
     if let Err(e) = rename(replacement, path) {
-        // The old file is at `path` again once its sidecars are back beside it, and the second name is gone.
-        let _ = pg_platform::file::move_parts(path, SIDECARS, &name, "");
+        // The old file is at `path` again once its sidecars are back beside it, and the second name is gone. A sidecar
+        // that stays under the kept name is a failure the log must show: `path` then has lost its changes.
+        if let Err(restore) = pg_platform::file::move_parts(path, SIDECARS, &name, "") {
+            tracing::warn!(
+                path = %path.display(),
+                error = %restore,
+                "database sidecars not put back after a failed replacement"
+            );
+        }
         let _ = std::fs::remove_file(&kept);
         return Err(e);
     }
@@ -68,7 +77,10 @@ fn replace_with(
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    let _ = pg_platform::file::sync_folder(dir);
+    if let Err(flush) = pg_platform::file::sync_folder(dir) {
+        tracing::warn!(path = %path.display(), error = %flush, "database folder not flushed after its replacement");
+    }
+    tracing::trace!(path = %path.display(), kept = %kept.display(), "database replaced");
     Ok(kept)
 }
 
@@ -79,8 +91,10 @@ pub fn remove_database(path: &Path) -> io::Result<()> {
     for part in PARTS {
         let file = beside(path, part);
         match std::fs::remove_file(&file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(()) => tracing::trace!(file = %file.display(), "database part removed"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                tracing::trace!(file = %file.display(), "database part absent");
+            }
             Err(e) => return Err(io::Error::new(e.kind(), format!("can't delete {}: {e}", file.display()))),
         }
     }

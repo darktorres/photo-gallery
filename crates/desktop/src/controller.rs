@@ -45,11 +45,11 @@ impl Core {
         let applied = options.apply_view.as_deref().and_then(|name| match app::get().views().view(name) {
             Ok(Some(view)) => Some(view),
             Ok(None) => {
-                pg_log::warn("start", &format!("--apply-view={name}: no saved view has that name; ignored"));
+                tracing::warn!("--apply-view={name}: no saved view has that name; ignored");
                 None
             }
             Err(e) => {
-                pg_log::warn("start", &format!("--apply-view={name}: {e:#}; ignored"));
+                tracing::warn!("--apply-view={name}: {e:#}; ignored");
                 app::post(pg_model::notice::Notice::ViewsFailed {
                     op: pg_model::notice::ViewOp::Read,
                     error: pg_model::notice::error_text(&e),
@@ -75,7 +75,7 @@ impl Core {
             pg_platform::env::read(pg_platform::env::Var::Record).and_then(|path| match std::fs::File::create(&path) {
                 Ok(file) => Some(file),
                 Err(e) => {
-                    pg_log::warn("record", &format!("PG_RECORD {}: {e:#}", path.to_string_lossy()));
+                    tracing::warn!("PG_RECORD {}: {e:#}", path.to_string_lossy());
                     None
                 }
             });
@@ -92,10 +92,10 @@ impl Core {
         match serde_json::to_string(record) {
             Ok(line) => {
                 if let Err(e) = writeln!(file, "{line}") {
-                    pg_log::warn("record", &format!("PG_RECORD: {e:#}"));
+                    tracing::warn!("PG_RECORD: {e:#}");
                 }
             }
-            Err(e) => pg_log::warn("record", &format!("PG_RECORD: {e:#}")),
+            Err(e) => tracing::warn!("PG_RECORD: {e:#}"),
         }
     }
 }

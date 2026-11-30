@@ -188,6 +188,9 @@ impl Inner {
     /// The scans refused by a lease go back to the end of the queue, for this round to try again.
     pub(crate) fn requeue_busy(&self) {
         let busy = std::mem::take(&mut *self.busy());
+        if !busy.is_empty() {
+            tracing::debug!(lane = self.number, retried = busy.len(), "walks refused by a lease are tried again");
+        }
         let mut scans = self.scans();
         for path in busy {
             if !scans.contains(&path) {

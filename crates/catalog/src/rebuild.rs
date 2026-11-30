@@ -56,6 +56,7 @@ fn copy_flushed(from: &Path, to: &Path, progress: &dyn PrepareProgress) -> std::
     let mut dst = std::fs::File::create(to)?;
     let mut done: u64 = 0;
     loop {
+        pg_span::tick();
         // Up to a chunk per call (std's copy loop does the reads and the writes, retrying an interrupted one).
         let copied = std::io::copy(&mut (&mut src).take(CHUNK), &mut dst)?;
         if copied == 0 {
@@ -81,9 +82,11 @@ pub(crate) fn rebuild(
     readable: bool,
     progress: &dyn PrepareProgress,
 ) -> Result<Rebuilt> {
+    let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", readable = readable).entered();
     let source = if readable {
         // The changes still in the old file's `-wal` are checkpointed into it, so the copy reads all of them.
         progress.phase(PreparePhase::Checkpoint);
+        pg_span::note("checkpointing the old catalog's log");
         checkpoint_truncate(&old)?;
         // Paths stored under other rules don't read as paths under these, so none of them is carried; the reason
         // says why, for the note.
@@ -98,6 +101,7 @@ pub(crate) fn rebuild(
     drop(old);
     let replacement = building_path(path);
     remove_database(&replacement)?;
+    pg_span::note("making the replacement catalog");
     let carried = match source {
         Ok(()) => match make_replacement(&replacement, set, rules, Some(path), progress) {
             Ok((files, folders)) => Carried::Rows { files, folders },
@@ -117,6 +121,7 @@ pub(crate) fn rebuild(
     // the user to remove; the replacement takes the name in the same step. A failure before the rename leaves the old
     // catalog at `path`, and the replacement beside it for the next try.
     progress.phase(PreparePhase::Swap);
+    pg_span::note("swapping the replacement catalog in");
     let kept = pg_dbfile::replace_database(path, &replacement, ".replaced").map_err(|e| {
         Error::step(
             format!(
@@ -148,6 +153,7 @@ fn make_replacement(
 ) -> Result<(u64, u64)> {
     let mut conn = Connection::open(db_file(path)?)
         .map_err(|e| Error::step(format!("catalog {}: making its replacement", path.display()), e))?;
+    pg_dbfile::install_progress(&mut conn, None)?;
     // An empty file takes incremental auto-vacuum at once; a catalog made here is then compacted in place, never as a whole.
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     apply_settings(&conn)?;

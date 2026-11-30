@@ -29,7 +29,8 @@ The `pg-core` folder holds the 2026-10-31 runs of the two per-file benches, unde
 
 ### Startup stages (`D:\PhotoGallery\baseline_2026-11-02\startup_runs.json` and `synthetic_startup_runs.json`)
 
-Milliseconds from process start, median of 5 runs (each stage's min and max are in the JSON).
+Milliseconds from process start, median of 5 runs (each stage's min and max are in the JSON). These were read from the
+`PG_TRACE=1` printout of the time; the same stages are the `startup` record of a run file now (`pg-driver log tail <file>`).
 
 | Stage         | Real library (189,518 files) | Synthetic library (4,000 files) |
 |---------------|------------------------------|---------------------------------|
@@ -127,7 +128,7 @@ runs when a tool is missing. The harness was a local script, not in the repo; th
 
 Within run-to-run noise (about 2%). No failures in any run.
 
-**Startup stages** (`PG_TRACE=1`, offscreen, ms since process start, median of five runs; the Pinterest catalog copied
+**Startup stages** (the `startup` record of each run's file; `PG_TRACE=1` printed the same stages when these were taken; offscreen, ms since process start, median of five runs; the Pinterest catalog copied
 and read into the OS cache before each start):
 
 | Stage         | S-00 (copy of the S-00 catalog) | HEAD (catalog already migrated, see below) |

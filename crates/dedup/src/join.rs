@@ -483,15 +483,23 @@ impl<'a> Joiner<'a> {
             Some((threads, start)) => {
                 let run = hashes.len().div_ceil(threads.max(1)).max(1);
                 std::thread::scope(|scope| {
-                    for (from, to) in hashes.chunks(run).zip(store.chunks_mut(run)) {
-                        scope.spawn(move || {
-                            start();
-                            permute(from, to);
-                        });
+                    for (id, (from, to)) in hashes.chunks(run).zip(store.chunks_mut(run)).enumerate() {
+                        let spawned = std::thread::Builder::new().name(format!("dedup-{id}-store")).spawn_scoped(
+                            scope,
+                            move || {
+                                start();
+                                permute(from, to);
+                            },
+                        );
+                        // A thread the OS refuses to start is the failure `Scope::spawn` panics with.
+                        if let Err(error) = spawned {
+                            std::panic::resume_unwind(Box::new(error));
+                        }
                     }
                 });
             }
         }
+        tracing::debug!(pictures = hashes.len(), threads = team.map_or(0, |(threads, _)| threads), "join store built");
         Ok(Joiner {
             owed,
             stored,
@@ -575,20 +583,34 @@ impl<'a> Joiner<'a> {
         let sides = Sides { joiner: self, pictures: &pictures };
         let prepare = preparing.elapsed();
         let queries = pictures.len() * QUERY_ORIENTATIONS;
-        let (pairs, spent) = if queries <= self.tuning.few_entries_on(threads) {
+        let few = queries <= self.tuning.few_entries_on(threads);
+        let ran = if few {
             let work =
                 |task: FewTask, out: &mut Vec<Pair>, _: &mut ReadBuffers| self.few_task(&sides, queries, task, out);
-            run_team(threads, start, control, abort, FewSchedule::new(self.stored.len()), &work)?
+            run_team(threads, start, control, abort, FewSchedule::new(self.stored.len()), &work)
         } else {
             let widths = std::array::from_fn(|c| self.width(c));
             let schedule = SortedSchedule::new(widths, [self.stored.len(), queries], VALUES.div_ceil(self.block()));
             let work = |task: SortedTask, out: &mut Vec<Pair>, read: &mut ReadBuffers| {
                 self.sorted_task(&sides, task, out, read)
             };
-            run_team(threads, start, control, abort, schedule, &work)?
+            run_team(threads, start, control, abort, schedule, &work)
+        };
+        let Some((pairs, spent)) = ran else {
+            tracing::debug!(pictures = pictures.len(), threads, "join stopped by its control");
+            return None;
         };
         let times =
             JoinTimes { prepare, sort: spent.sort, scan: spent.scan, starved: spent.starved, paused: spent.paused };
+        tracing::debug!(
+            pictures = pictures.len(),
+            queries,
+            pairs = pairs.len(),
+            few,
+            threads,
+            times = ?times,
+            "join slice done"
+        );
         Some(Joined { pairs, times })
     }
 
@@ -1665,8 +1687,15 @@ fn run_team<S: Schedule>(
 ) -> Option<(Vec<Pair>, Spent)> {
     let team = Team { shared: Mutex::new(Shared { schedule, stopped: false }), changed: Condvar::new() };
     let results: Vec<(Vec<Pair>, Spent)> = std::thread::scope(|scope| {
-        let members: Vec<_> =
-            (0..threads.max(1)).map(|_| scope.spawn(|| member(&team, start, control, abort, work))).collect();
+        let members: Vec<_> = (0..threads.max(1))
+            .map(|id| {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("dedup-{id}-team"))
+                    .spawn_scoped(scope, || member(&team, start, control, abort, work));
+                // A thread the OS refuses to start is the failure `Scope::spawn` panics with.
+                spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
+            })
+            .collect();
         let mut done = Vec::new();
         let mut panic = None;
         for member in members {

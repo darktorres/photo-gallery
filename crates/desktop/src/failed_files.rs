@@ -155,7 +155,7 @@ impl qobject::FailedFiles {
                 self.put(rows_of(items), counts.total);
             }
             Err(e) => {
-                pg_log::warn("inbox", &format!("the ledger's list couldn't be read: {e:#}"));
+                tracing::warn!("the ledger's list couldn't be read: {e:#}");
                 // The error alone: the rows of an earlier read are not shown beneath it, as if they were current.
                 // InboxPanel words it (`ui-inbox-unreadable`).
                 self.as_mut().put(Vec::new(), 0);

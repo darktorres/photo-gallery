@@ -1,0 +1,418 @@
+//! The install: the one global subscriber, the buffer that holds records until the run file can be made, the attach that
+//! makes it, the shutdown and the claim of a dead run's session end.
+//!
+//! The state is one `Mutex<Option<State>>` with three phases. `Buffering` holds records until [`attach`] (or, with
+//! [`Attach::Later`], a 60-second deadline, or 10 000 records). `Attached` writes each record to the run file as it comes.
+//! `Detached` (after the buffer's deadline or overflow, or [`Attach::Never`]) drops info and debug records and sends
+//! warnings and errors to the fallback file. A record submitted while the state lock is held by an attach waits for it,
+//! so the buffer is flushed before any later record is written. Nothing inside `attach` or `shutdown` emits a `tracing`
+//! event: their records are made directly and written.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::Once;
+
+use pg_platform::append;
+use pg_platform::live;
+use pg_platform::readers;
+use serde_json::json;
+use tracing_subscriber::layer::{Identity, Layer, SubscriberExt};
+use tracing_subscriber::{EnvFilter, Registry, reload};
+
+use super::driver;
+use super::file::{self, lock};
+use super::filter::{self, Floor, Union};
+use super::layer::{FileLayer, exit_hook};
+use super::panic;
+use super::record::{Kind, Level, Record};
+
+/// The most records held before the attach. Past this the buffer is dropped and the state is `Detached`.
+const BUFFER_CAP: usize = 10_000;
+
+/// How long a buffer waits for an attach under [`Attach::Later`], in milliseconds.
+const LATE_DEADLINE_MS: u64 = 60_000;
+
+/// When the run file can be made, as the caller knows it. The buffer holds the records until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attach {
+    /// The caller attaches at once (the home is known to exist, or is about to be made). The buffer has no deadline; the
+    /// record count still bounds it.
+    Now,
+    /// The caller may attach late (a command that opens a home after other work). The buffer gives up after 60 seconds
+    /// or 10 000 records, and the records after that go to the fallback file.
+    Later,
+    /// The caller never attaches here (a read-only tool, a build step). Nothing is buffered: the records go to the fallback
+    /// file when they are warnings or errors, and are dropped otherwise.
+    Never,
+}
+
+/// The state of the log's install: what the records are doing now.
+struct State {
+    /// The build, as the session record carries it.
+    about: String,
+    /// The current phase.
+    phase: Phase,
+}
+
+/// The phase of the log.
+enum Phase {
+    /// Records wait for the attach. The deadline (ms, monotonic) is set only under [`Attach::Later`].
+    Buffering { buf: Vec<Record>, deadline: Option<u64> },
+    /// The run file exists: records are written to it.
+    Attached,
+    /// The run file will not be made by this process's buffer: warnings go to the fallback, the rest are counted.
+    Detached { dropped: u64 },
+}
+
+/// Where a record's line goes once the state has decided.
+enum Out {
+    /// The run file.
+    Main(Vec<u8>),
+    /// The fallback file, for a record the run file won't take.
+    Fallback(Vec<u8>),
+}
+
+/// The install's state. `None` until [`install_with_stderr`] runs; records before it are dropped (nothing logs there).
+static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
+
+/// Installs the global subscriber once, under `Once`: the layer stack, the panic hook, the watchdog thread and the
+/// `log` bridge. A second call does nothing.
+static INSTALL: Once = Once::new();
+
+/// The layer stack's type for a stderr layer `L`: the optional stderr layer on the registry, then the file layer on top.
+type Stack<L> = tracing_subscriber::layer::Layered<Option<L>, Registry>;
+
+/// Installs the log with no stderr layer. See [`install_with_stderr`].
+pub fn install(about: &str, attach: Attach) {
+    install_with_stderr::<Identity>(about, attach, None);
+}
+
+/// Installs the log: the global subscriber (the file layer behind the floor and `PG_LOG`, and `stderr` if given), the
+/// `log` bridge, the panic hook, the pulse exit hook and the watchdog thread. Runs once; a second call does nothing.
+///
+/// `about` is the build's description, as the session record carries it. `attach` says when the run file can be made
+/// (see [`Attach`]). `stderr` is the driver's optional stderr layer (events only; the driver builds it with its own filter).
+pub fn install_with_stderr<L>(about: &str, attach: Attach, stderr: Option<L>)
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
+    let mut installed = false;
+    INSTALL.call_once(|| installed = true);
+    if !installed {
+        return;
+    }
+    let now = pg_span::mono_ms();
+    let deadline = (attach == Attach::Later).then(|| now.saturating_add(LATE_DEADLINE_MS));
+    let phase = match attach {
+        Attach::Never => Phase::Detached { dropped: 0 },
+        Attach::Now | Attach::Later => Phase::Buffering { buf: Vec::new(), deadline },
+    };
+    *lock(&STATE) = Some(State { about: about.to_string(), phase });
+
+    let directives = pg_platform::env::read(pg_platform::env::Var::Log)
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // An invalid directive discards the whole string: the floor alone is in force, and the warning waits for the attach.
+    let (env, parse_error) = match filter::build(&directives) {
+        Ok(env) => (env, None),
+        Err(error) => (EnvFilter::default(), Some(error)),
+    };
+    let in_force = if parse_error.is_some() { "" } else { directives.as_str() };
+    filter::set_in_force(in_force);
+    filter::apply_levels(env.max_level_hint());
+    if let Some(error) = parse_error {
+        let mut record =
+            Record::new(Kind::Event, Level::Warn, "pg_log::filter", "PG_LOG is not valid: the floor is in force");
+        let _ = record.fields.insert("error".to_string(), json!(error));
+        let _ = record.fields.insert("directives".to_string(), json!(directives));
+        submit(record);
+    }
+
+    let (env_layer, handle) = reload::Layer::<EnvFilter, Stack<L>>::new(env);
+    filter::install_control(handle);
+    let union = Union::<Stack<L>> { floor: Floor, env: env_layer };
+    let file = <FileLayer as Layer<Stack<L>>>::with_filter(FileLayer, union);
+    let subscriber = tracing_subscriber::registry().with(stderr).with(file);
+    // Another default already set (a test harness): this process keeps it, and the log stays unattached.
+    let _ = tracing::subscriber::set_global_default(subscriber);
+    let _ = tracing_log::LogTracer::init();
+    pg_span::set_exit_hook(exit_hook);
+    panic::install_hook();
+    driver::start();
+}
+
+/// Attaches the log to `home`: creates the run file under `home/logs` (the home must exist), writes the buffered records,
+/// the session record, and a warning with the count of records dropped before the attach, if any. Idempotent: an attached
+/// log returns `Ok` at once. An error (no home, or the file can't be made) leaves the buffer as it was, so a later attach
+/// can still flush it.
+pub fn attach(home: &Path) -> io::Result<()> {
+    let mut guard = lock(&STATE);
+    let Some(state) = guard.as_mut() else {
+        return Err(io::Error::other("the log is not installed"));
+    };
+    if matches!(state.phase, Phase::Attached) {
+        return Ok(());
+    }
+    let start_ms = file::process_start_ms();
+    let pid = std::process::id();
+    let run = file::create(home, start_ms, pid)?;
+    let previous = std::mem::replace(&mut state.phase, Phase::Attached);
+    let (buffered, dropped) = match previous {
+        Phase::Buffering { buf, .. } => (buf, 0),
+        Phase::Detached { dropped } => (Vec::new(), dropped),
+        Phase::Attached => (Vec::new(), 0),
+    };
+    for record in &buffered {
+        file::write_line(&record.to_line());
+    }
+    file::write_line(&session_record(&state.about, home, pid, run.start_ms).to_line());
+    if dropped > 0 {
+        let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::session", "log records dropped before attach");
+        let _ = record.fields.insert("dropped".to_string(), json!(dropped));
+        file::write_line(&record.to_line());
+    }
+    Ok(())
+}
+
+/// Whether the log is attached (its run file exists and records go to it).
+pub(crate) fn attached() -> bool {
+    matches!(lock(&STATE).as_ref().map(|state| &state.phase), Some(Phase::Attached))
+}
+
+/// The session record: the build, the data folder, the process, its creation time, the start and the local UTC offset.
+fn session_record(about: &str, home: &Path, pid: u32, process_start_ms: u64) -> Record {
+    let mut record = Record::new(Kind::Session, Level::Info, "pg_log::session", "session");
+    let _ = record.fields.insert("build".to_string(), json!(about));
+    let _ = record.fields.insert("data_folder".to_string(), json!(home.display().to_string()));
+    let _ = record.fields.insert("pid".to_string(), json!(pid));
+    let _ = record.fields.insert("process_created_ms".to_string(), json!(process_start_ms));
+    let _ = record.fields.insert("start_ms".to_string(), json!(pg_platform::clock::unix_now_ms()));
+    let _ =
+        record.fields.insert("utc_offset_min".to_string(), json!(i64::from(pg_platform::clock::utc_offset_minutes())));
+    record
+}
+
+/// Ends the run cleanly: writes the `session_end` record (the run then has an end, and records may still follow it). An
+/// unattached buffer is dropped, except its warnings and errors, which go to the fallback file. Call it once, at exit.
+pub fn shutdown() {
+    let mut guard = lock(&STATE);
+    let Some(state) = guard.as_mut() else { return };
+    if matches!(state.phase, Phase::Attached) {
+        file::write_line(&Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end").to_line());
+    } else if matches!(state.phase, Phase::Buffering { .. }) {
+        let outs = state.detach();
+        write_outs(outs);
+    }
+}
+
+/// Records that a dead run ended without its session end, by appending `session_end` with `died` set. Only the caller that
+/// wins the run's sidecar claim appends it, and only if the run has no session end yet; a live run is never claimed. Returns
+/// `true` when this call appended the mark. A run whose last line is torn gets a newline first.
+pub fn session_end_died(run_file: &Path) -> io::Result<bool> {
+    let Some(_claim) = live::claim_dead(&run_file.with_extension("live"))? else {
+        return Ok(false);
+    };
+    if file::has_session_end(run_file)? {
+        return Ok(false);
+    }
+    let mut line = Vec::new();
+    if needs_newline(run_file)? {
+        line.push(b'\n');
+    }
+    let mut record = Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end (died)");
+    let _ = record.fields.insert("died".to_string(), json!(true));
+    line.extend_from_slice(&record.to_line());
+    append::open(run_file)?.write_line(&line)?;
+    Ok(true)
+}
+
+/// Whether a file's last byte is not a newline (a torn last line).
+fn needs_newline(path: &Path) -> io::Result<bool> {
+    let len = fs::metadata(path)?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    let (bytes, _) = readers::read_range(path, len - 1, 1)?;
+    Ok(bytes.first() != Some(&b'\n'))
+}
+
+/// Routes a record: written to the run file when attached, buffered until the attach, or sent to the fallback or counted
+/// when detached. The writes happen after the state lock is released.
+pub(crate) fn submit(record: Record) {
+    let outs = {
+        let mut guard = lock(&STATE);
+        match guard.as_mut() {
+            Some(state) => state.route(record, pg_span::mono_ms()),
+            None => return,
+        }
+    };
+    write_outs(outs);
+}
+
+/// Applies the buffer's deadline at `now` (the watchdog's tick calls it): an overdue buffer detaches.
+pub(crate) fn expire(now: u64) {
+    let outs = {
+        let mut guard = lock(&STATE);
+        match guard.as_mut() {
+            Some(state) => state.expire(now),
+            None => return,
+        }
+    };
+    write_outs(outs);
+}
+
+/// Writes the lines the state decided on. A fallback write that fails is dropped: there is nowhere else to put it.
+fn write_outs(outs: Vec<Out>) {
+    for out in outs {
+        match out {
+            Out::Main(line) => file::write_line(&line),
+            Out::Fallback(line) => {
+                let _ = file::write_fallback(&line);
+            }
+        }
+    }
+}
+
+impl State {
+    /// Routes one record at `now`, and returns the lines to write.
+    fn route(&mut self, record: Record, now: u64) -> Vec<Out> {
+        let mut outs = self.expire(now);
+        let full = matches!(&self.phase, Phase::Buffering { buf, .. } if buf.len() >= BUFFER_CAP);
+        if full {
+            outs.extend(self.detach());
+        }
+        match &mut self.phase {
+            Phase::Attached => outs.push(Out::Main(record.to_line())),
+            Phase::Buffering { buf, .. } => buf.push(record),
+            Phase::Detached { dropped } => {
+                if record.level <= Level::Warn {
+                    outs.push(Out::Fallback(record.to_line()));
+                } else {
+                    *dropped = dropped.saturating_add(1);
+                }
+            }
+        }
+        outs
+    }
+
+    /// Detaches an overdue buffer at `now`.
+    fn expire(&mut self, now: u64) -> Vec<Out> {
+        let overdue = matches!(&self.phase, Phase::Buffering { deadline: Some(due), .. } if now >= *due);
+        if overdue { self.detach() } else { Vec::new() }
+    }
+
+    /// Moves a buffering log to `Detached`: its warnings and errors go to the fallback, and the count of all of them is
+    /// the dropped count a late attach reports. Other phases are left as they are.
+    fn detach(&mut self) -> Vec<Out> {
+        match std::mem::replace(&mut self.phase, Phase::Detached { dropped: 0 }) {
+            Phase::Buffering { buf, .. } => {
+                let outs: Vec<Out> = buf
+                    .iter()
+                    .filter(|record| record.level <= Level::Warn)
+                    .map(|record| Out::Fallback(record.to_line()))
+                    .collect();
+                self.phase = Phase::Detached { dropped: pg_model::num::count_u64(buf.len()) };
+                outs
+            }
+            other => {
+                self.phase = other;
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(phase: Phase) -> State {
+        State { about: "test".to_string(), phase }
+    }
+
+    fn info(msg: &str) -> Record {
+        Record::new(Kind::Event, Level::Info, "pg_scan", msg)
+    }
+
+    fn warn(msg: &str) -> Record {
+        Record::new(Kind::Event, Level::Warn, "pg_scan", msg)
+    }
+
+    fn fallback_lines(outs: &[Out]) -> usize {
+        outs.iter().filter(|out| matches!(out, Out::Fallback(_))).count()
+    }
+
+    #[test]
+    fn a_buffering_log_holds_records_until_it_is_attached() {
+        let mut s = state(Phase::Buffering { buf: Vec::new(), deadline: None });
+        assert!(s.route(info("a"), 0).is_empty(), "nothing is written before the attach");
+        assert!(s.route(warn("b"), 0).is_empty());
+        match &s.phase {
+            Phase::Buffering { buf, .. } => assert_eq!(buf.len(), 2),
+            _ => panic!("the log still buffers"),
+        }
+    }
+
+    #[test]
+    fn an_attached_log_writes_each_record_to_the_run_file() {
+        let mut s = state(Phase::Attached);
+        let outs = s.route(info("a"), 0);
+        assert!(matches!(outs.as_slice(), [Out::Main(line)] if line.ends_with(b"\n")));
+    }
+
+    #[test]
+    fn a_late_buffer_past_its_deadline_detaches_and_warnings_go_to_the_fallback() {
+        let mut s = state(Phase::Buffering { buf: vec![info("kept?"), warn("kept")], deadline: Some(100) });
+        assert!(s.route(info("early"), 50).is_empty(), "before the deadline the record is buffered");
+        let outs = s.route(info("late"), 150);
+        assert_eq!(fallback_lines(&outs), 1, "the buffered warning goes to the fallback");
+        match &s.phase {
+            // Three buffered (the early record included) and the late one, which arrives detached and is counted.
+            Phase::Detached { dropped } => assert_eq!(*dropped, 4, "every record not kept counts as dropped"),
+            _ => panic!("the overdue buffer is detached"),
+        }
+    }
+
+    #[test]
+    fn a_detached_log_drops_info_and_sends_warnings_to_the_fallback() {
+        let mut s = state(Phase::Detached { dropped: 0 });
+        assert!(s.route(info("quiet"), 0).is_empty());
+        assert_eq!(fallback_lines(&s.route(warn("loud"), 0)), 1);
+        assert_eq!(fallback_lines(&s.route(Record::new(Kind::Event, Level::Error, "pg_scan", "e"), 0)), 1);
+        match &s.phase {
+            Phase::Detached { dropped } => assert_eq!(*dropped, 1),
+            _ => panic!("still detached"),
+        }
+    }
+
+    #[test]
+    fn a_buffer_past_the_record_cap_detaches_and_the_new_record_is_counted() {
+        let mut buf = Vec::new();
+        for i in 0..BUFFER_CAP {
+            buf.push(info(&format!("{i}")));
+        }
+        let mut s = state(Phase::Buffering { buf, deadline: None });
+        let outs = s.route(info("one too many"), 0);
+        assert!(outs.is_empty(), "no warning in the buffer, so nothing goes to the fallback");
+        let expected = pg_model::num::count_u64(BUFFER_CAP) + 1;
+        assert!(matches!(s.phase, Phase::Detached { dropped } if dropped == expected));
+    }
+
+    #[test]
+    fn detaching_drops_the_unattached_buffer_but_keeps_its_warnings_for_the_fallback() {
+        let mut s = state(Phase::Buffering { buf: vec![info("i"), warn("w"), info("i2")], deadline: None });
+        let outs = s.detach();
+        assert_eq!(fallback_lines(&outs), 1);
+        assert!(matches!(s.phase, Phase::Detached { dropped: 3 }));
+    }
+
+    #[test]
+    fn the_session_record_carries_the_build_the_folder_and_the_process() {
+        let record = session_record("build 1", Path::new("D:/data"), 4242, 1_700_000_000_000);
+        assert_eq!(record.kind, Kind::Session);
+        assert_eq!(record.fields["build"], json!("build 1"));
+        assert_eq!(record.fields["pid"], json!(4242));
+        assert!(record.fields.contains_key("utc_offset_min"));
+    }
+}

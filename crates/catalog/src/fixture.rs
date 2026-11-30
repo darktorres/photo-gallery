@@ -175,7 +175,9 @@ pub fn set_state(catalog: &Catalog, id: FileId, size: i64, mtime: i64) -> Result
 /// timeout, the connection pragmas, `wal_autocheckpoint = 0`) and its functions registered for `rules`: what a catalog
 /// connection is. A probe opens through this and sets only what it varies, and says so.
 pub fn open_raw(path: &Path, rules: PathRules) -> Result<Connection> {
-    let conn = Connection::open(path).map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+    let mut conn =
+        Connection::open(path).map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+    pg_dbfile::install_progress(&mut conn, None)?;
     apply_settings(&conn)?;
     register(&conn, rules)?;
     Ok(conn)

@@ -171,6 +171,7 @@ impl Runner {
         shared.pinned = pins.readers.is_some();
         shared.profiles = config.profiles;
         shared.on_tuning = config.on_tuning;
+        register_gauges(&shared.catalog_path);
         let shared = Arc::new(shared);
         let root = Arc::new(Control::new());
         let announce = shared.changes.clone();
@@ -356,6 +357,23 @@ fn wake_all_lanes(lanes: &Arc<Lanes>) -> impl Fn() + Send + Sync + 'static {
     }
 }
 
+/// Registers the gauges the watchdog reads on each snapshot: the catalog's file and its `-wal` (sizes from the file system,
+/// so no connection and no lock is taken), and the process's private bytes. Idempotent: the first registration of a name
+/// stays. The thumbs database's size and SQLite's memory figures are not registered: the runner holds neither the
+/// thumbs file's path nor a connection to read them through.
+fn register_gauges(catalog_path: &std::path::Path) {
+    fn file_len(path: &std::path::Path) -> u64 {
+        std::fs::metadata(path).map_or(0, |m| m.len())
+    }
+    let catalog = catalog_path.to_path_buf();
+    let mut wal = catalog_path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    pg_span::gauge("catalog.bytes", move || file_len(&catalog));
+    pg_span::gauge("catalog.wal_bytes", move || file_len(&wal));
+    pg_span::gauge("process.private_bytes", || pg_platform::process::stats().private_bytes);
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -370,10 +388,12 @@ mod tests {
     use pg_model::size::ThumbHeight;
     use pg_platform::native::PATH_RULES;
     use pg_platform::priority::Priority;
+    use pg_testkit::{Captured, Kind};
     use pg_thumbs::LedgerOutcome;
 
     use super::*;
     use crate::inner::Inner;
+    use crate::lane::Streak;
     use crate::passes::{Borders, Cx, Hashes, Pairing, Scans, Thumbs};
 
     /// A height cell set to 64 pixels, as the grid asks at the start.
@@ -475,29 +495,30 @@ mod tests {
         assert_eq!(c.owed_hashes().unwrap(), 0, "turned on, the pass makes them");
     }
 
-    /// One round makes the thumbnails, then the placeholders, then the hashes, then the pairs, then the borders: each pass's
-    /// phase span closes in that order (`pg_perf::capture`). A picture imported without its hashes owes all four, at a
-    /// 300-pixel size the borders look at.
+    /// One round makes the thumbnails, then the placeholders, then the hashes, then the pairs, then the borders: each
+    /// pass's phase span closes in that order (`pg_testkit::capture`). A picture imported without its hashes
+    /// owes all four, at a 300-pixel size the borders look at.
     #[test]
     fn a_round_makes_the_thumbnails_then_the_hashes_then_the_pairs_then_the_borders() {
         let (dir, catalog_path, _root) = library_sized("runner-order", &["a.png"], 300);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
-        let (round, records) = pg_perf::capture(|| inner.round(&mut None));
+        let run = inner.ctl.run_id().to_string();
+        let (round, records) = pg_testkit::capture(|| inner.round(&mut None, Streak::default()));
         round.unwrap();
-        assert_eq!(
-            phase_order(records.as_slice(), |r| r["name"].as_str()),
-            ["thumbs", "placeholders", "hashes", "pairs", "borders"]
-        );
+        assert_eq!(phase_order(&records, &run), ["thumbs", "placeholders", "hashes", "pairs", "borders"]);
     }
 
-    /// The passes whose phase spans closed, in the order they closed, among the four the round's order is about (a pass
-    /// that ends with nothing to do closes its span too, and says so as the others do). `name_of` reads a record's name.
-    fn phase_order<R>(records: &[R], name_of: impl Fn(&R) -> Option<&str>) -> Vec<&'static str> {
+    /// The passes of the run `run` (its number, `Control::run_id`) whose phase spans closed, in the order they closed,
+    /// among the four the round's order is about (a pass that ends with nothing to do closes its span too, and says so as
+    /// the others do). Only span closes count: each phase is one span, named `phase.<name>` (`pg_jobs::control`), and the
+    /// run's own phases carry its number as `run`, so the other tests' phases in this binary are left out.
+    fn phase_order(records: &[Captured], run: &str) -> Vec<&'static str> {
         records
             .iter()
-            .filter_map(|record| match name_of(record)? {
+            .filter(|record| record.kind == Kind::Close && record.field("run") == Some(run))
+            .filter_map(|record| match record.name.as_str() {
                 "phase.thumbs" => Some("thumbs"),
                 "phase.placeholders" => Some("placeholders"),
                 "phase.hashes" => Some("hashes"),
@@ -516,7 +537,7 @@ mod tests {
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
         let mut conn = None;
-        inner.round(&mut conn).unwrap();
+        inner.round(&mut conn, Streak::default()).unwrap();
         assert!(conn.as_ref().expect("the round keeps its catalog").passive_checkpoints() >= 1);
     }
 
@@ -530,7 +551,8 @@ mod tests {
         pg_thumbcache::fault::refuse_stores(&dir.join("thumbs.sqlite")).unwrap();
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
-        let (ran, records) = pg_perf::capture(|| inner.round(&mut None));
+        let run = inner.ctl.run_id().to_string();
+        let (ran, records) = pg_testkit::capture(|| inner.round(&mut None, Streak::default()));
         assert!(ran.unwrap().said, "the cache's failure makes the round a failed one");
         let posted = sink.posted();
         assert!(
@@ -538,10 +560,7 @@ mod tests {
             "{posted:?}"
         );
         assert!(!posted.iter().any(|n| matches!(n, Notice::RoundFailed { .. })), "{posted:?}");
-        assert_eq!(
-            phase_order(records.as_slice(), |r| r["name"].as_str()),
-            ["thumbs", "placeholders", "hashes", "pairs", "borders"]
-        );
+        assert_eq!(phase_order(&records, &run), ["thumbs", "placeholders", "hashes", "pairs", "borders"]);
     }
 
     /// The thumbnail cache beside the catalog, holding at most `cap` bytes (`None`: the default), leaked as the job's
@@ -571,7 +590,8 @@ mod tests {
     /// Run `pass` once on a connection of its own, as a round does.
     fn run(pass: &mut dyn for<'a> Pass<Cx<'a>>, inner: &Inner) -> Step {
         let mut catalog = Catalog::open(&inner.shared.catalog_path, PATH_RULES).unwrap();
-        pass.run(&mut Cx { inner, catalog: &mut catalog, said: &mut false, import_reads: None }).unwrap()
+        pass.run(&mut Cx { inner, catalog: &mut catalog, said: &mut false, import_reads: None, demoted: false })
+            .unwrap()
     }
 
     /// A file that can't be read (here, gone since the import) is said, not recorded in the ledger; once nothing is

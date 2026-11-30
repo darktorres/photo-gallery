@@ -1,9 +1,9 @@
 //! Where the app keeps its data: the catalog folder (`catalog.sqlite`, and the thumbnail cache `thumbs.sqlite` beside
-//! it), the preferences (`gallery.json`), the log (`gallery.log`), and the folder of SQLite's aliases (`sqlite-aliases`,
-//! `pg_platform::sqlite`). All of it is resolved and named here, from the environment, so
+//! it), the preferences (`gallery.json`), the run logs (the folder `logs`, one file per run), and the folder of SQLite's
+//! aliases (`sqlite-aliases`, `pg_platform::sqlite`). All of it is resolved and named here, from the environment, so
 //! the layout lives in one place, and nothing of the app's is written outside the home.
 //!
-//! For now they share one home folder. The preferences, the log and the thumbnail cache belong in a config, state and
+//! For now they share one home folder. The preferences, the logs and the thumbnail cache belong in a config, state and
 //! cache folder of their own; moving each is a change to this module and its tests only.
 //!
 //! The home is, in order: `PG_HOME`; the parent of the catalog folder when `PG_CATALOG_DIR` gives one, so an existing
@@ -19,8 +19,8 @@ use pg_platform::env::Var;
 const CATALOG_DIR: &str = "catalog";
 /// The preferences file's name under the home.
 const PREFS_FILE: &str = "gallery.json";
-/// The log file's name under the home.
-const LOG_FILE: &str = "gallery.log";
+/// The run logs' folder under the home: one file per run, named by its start and pid (`pg_log::pipeline`).
+const LOGS_DIR: &str = "logs";
 
 /// The data folders of one run. Build it with [`Layout::resolve`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +28,7 @@ pub struct Layout {
     home: PathBuf,
     catalog_dir: PathBuf,
     prefs: PathBuf,
-    log: PathBuf,
+    logs: PathBuf,
 }
 
 impl Layout {
@@ -47,7 +47,7 @@ impl Layout {
         Ok(Layout {
             catalog_dir: catalog_dir.unwrap_or_else(|| home.join(CATALOG_DIR)),
             prefs,
-            log: home.join(LOG_FILE),
+            logs: home.join(LOGS_DIR),
             home,
         })
     }
@@ -55,7 +55,7 @@ impl Layout {
     /// The layout of a home folder with everything under it, as the defaults give; for tests and scratch runs.
     pub fn in_home(home: impl Into<PathBuf>) -> Layout {
         let home = home.into();
-        Layout { catalog_dir: home.join(CATALOG_DIR), prefs: home.join(PREFS_FILE), log: home.join(LOG_FILE), home }
+        Layout { catalog_dir: home.join(CATALOG_DIR), prefs: home.join(PREFS_FILE), logs: home.join(LOGS_DIR), home }
     }
 
     /// The folder the rest is under (the app shows it at startup).
@@ -110,9 +110,9 @@ impl Layout {
         &self.prefs
     }
 
-    /// The app's log.
-    pub fn log(&self) -> &Path {
-        &self.log
+    /// The folder of the run logs (`logs`): one file per run, `<start>-<pid>.log`, written by `pg_log::pipeline`.
+    pub fn logs_dir(&self) -> &Path {
+        &self.logs
     }
 }
 
@@ -132,23 +132,23 @@ mod tests {
         assert_eq!(layout.home(), Path::new("/data/h"));
         assert_eq!(layout.catalog_dir(), Path::new("/x/cat"));
         assert_eq!(layout.prefs(), Path::new("/data/h/gallery.json"));
-        assert_eq!(layout.log(), Path::new("/data/h/gallery.log"));
+        assert_eq!(layout.logs_dir(), Path::new("/data/h/logs"));
     }
 
     #[test]
     fn the_parent_of_the_catalog_folder_is_the_home_as_before() {
-        // `PG_CATALOG_DIR=D:/path/to/catalog` keeps its preferences and log beside the catalog, where they always were.
+        // `PG_CATALOG_DIR=D:/path/to/catalog` keeps its preferences and logs beside the catalog, where they always were.
         let layout = Layout::resolve(env(&[("PG_CATALOG_DIR", "/x/run/catalog")])).unwrap();
         assert_eq!(layout.home(), Path::new("/x/run"));
         assert_eq!(layout.prefs(), Path::new("/x/run/gallery.json"));
-        assert_eq!(layout.log(), Path::new("/x/run/gallery.log"));
+        assert_eq!(layout.logs_dir(), Path::new("/x/run/logs"));
     }
 
     #[test]
     fn prefs_path_overrides_only_the_preferences() {
         let layout = Layout::resolve(env(&[("PG_HOME", "/h"), ("PG_PREFS", "/p/prefs.json")])).unwrap();
         assert_eq!(layout.prefs(), Path::new("/p/prefs.json"));
-        assert_eq!(layout.log(), Path::new("/h/gallery.log"));
+        assert_eq!(layout.logs_dir(), Path::new("/h/logs"));
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
         assert_eq!(layout.catalog_path(), Path::new("/scratch/run/catalog/catalog.sqlite"));
         assert_eq!(layout.thumbs_path(), Path::new("/scratch/run/catalog/thumbs.sqlite"));
         assert_eq!(layout.prefs(), Path::new("/scratch/run/gallery.json"));
-        assert_eq!(layout.log(), Path::new("/scratch/run/gallery.log"));
+        assert_eq!(layout.logs_dir(), Path::new("/scratch/run/logs"));
         assert_eq!(layout.sqlite_aliases(), Path::new("/scratch/run/sqlite-aliases"));
     }
 

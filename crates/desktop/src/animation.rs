@@ -124,7 +124,7 @@ impl qobject::AnimationPlayer {
             Ok(path) => self.as_mut().start_player(file_id, path),
             Err(err) => {
                 let text = format!("{err:#}");
-                pg_log::warn("animation", &format!("file {}: {text}", file.get()));
+                tracing::warn!("file {}: {text}", file.get());
                 self.animation_failed(file_id, &text);
             }
         }

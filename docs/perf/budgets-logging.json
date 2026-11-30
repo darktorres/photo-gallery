@@ -1,0 +1,37 @@
+{
+  "comparison": "The logging change (docs/plans/LOGGING_PLAN.md, Stage F): the driver's console layer, and the write connections' page-cache gauge sampled at each write commit (crates/catalog/src/cache.rs). Measured as this change alone: c867f341 (the logging plan's last commit, before the console layer and the gauge) against 086c363b, both benched on the same regenerated bench data (v1-windows-rules and v1-windows-rules-large). The archives are docs/perf/callgrind/c867f341.tar.zst and 086c363b.tar.zst. Changes are fractions of the before commit's count. Used with just perf --budgets docs/perf/budgets-logging.json.",
+  "budgets": {
+    "scan_walk.first": {
+      "max": 0.01,
+      "why": "measured -0.57% (1,529,462,540 -> 1,520,794,734): the write commits of the walk sample the cache, one read per commit; the delta is noise-level"
+    },
+    "scan_walk.again": {
+      "max": 0.01,
+      "why": "measured -0.03% (140,655,547 -> 140,612,964)"
+    },
+    "import_flush": {
+      "max": 0.01,
+      "why": "measured +0.01% (99,552,035 -> 99,563,112): one cache read per commit"
+    },
+    "pending_thumbs": {
+      "max": 0.01,
+      "why": "measured -0.02% (30,710,601 -> 30,703,226)"
+    },
+    "pending_import": {
+      "max": 0.01,
+      "why": "measured -0.00% (110,621 -> 110,620): a read, no commit"
+    },
+    "folder_hide": {
+      "max": 0.01,
+      "why": "measured -0.27% (727,507,711 -> 725,541,274)"
+    },
+    "folder_delete": {
+      "max": 0.01,
+      "why": "measured -0.05% (976,859,048 -> 976,386,119)"
+    },
+    "folder_removal": {
+      "max": 0.01,
+      "why": "measured -0.00% (1,703,471,646 -> 1,703,389,409)"
+    }
+  }
+}

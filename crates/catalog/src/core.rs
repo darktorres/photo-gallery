@@ -16,6 +16,7 @@ use pg_dbfile::Schema;
 use pg_model::ids::ScanId;
 use pg_model::rules::{Path as RulePath, PathRules};
 
+use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
 use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
 use crate::error::{Error, Result};
 use crate::lease::HeldLease;
@@ -39,6 +40,9 @@ use pg_model::refusal::CatalogRefusal as Refusal;
 
 /// An open catalog: its connection, the path rules its paths are stored under, and the hold on the file while it is open.
 pub struct Catalog {
+    /// The connection's entry in the page-cache registry ([`crate::cache`]). Declared before `conn`, so the entry is removed
+    /// before the connection closes.
+    _cache: CacheTally,
     pub(crate) conn: Connection,
     /// The path rules the catalog's paths are stored under (`meta.path_rules`, checked when it opens).
     pub(crate) rules: PathRules,
@@ -333,7 +337,17 @@ impl<'a> Prepare<'a> {
         drop(exclusive);
         let live = if memory { None } else { Some(take_shared(path)?) };
         register_gauges();
-        Ok(Catalog { conn, rules, rebuilt, _live: live, passive: AtomicU64::new(0), seen: SeenCount::default() })
+        register_cache_gauge();
+        let cache = CacheTally::new(&conn);
+        Ok(Catalog {
+            _cache: cache,
+            conn,
+            rules,
+            rebuilt,
+            _live: live,
+            passive: AtomicU64::new(0),
+            seen: SeenCount::default(),
+        })
     }
 }
 
@@ -383,7 +397,17 @@ impl Catalog {
         check_rules(&conn, path, rules)?;
         register(&conn, rules)?;
         register_gauges();
-        Ok(Catalog { conn, rules, rebuilt: None, _live: live, passive: AtomicU64::new(0), seen: SeenCount::default() })
+        register_cache_gauge();
+        let cache = CacheTally::new(&conn);
+        Ok(Catalog {
+            _cache: cache,
+            conn,
+            rules,
+            rebuilt: None,
+            _live: live,
+            passive: AtomicU64::new(0),
+            seen: SeenCount::default(),
+        })
     }
 
     /// The path rules the catalog's paths are stored under.

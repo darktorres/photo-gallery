@@ -18,7 +18,7 @@ Four parts, in this order:
    Emitters never write a record and never open a file. Loops call `tick` and emit nothing.
 2. **The subscriber.** The crate `log` (`pg-log`), in its `pipeline` module, is the only place that installs a
    `tracing` subscriber. `pg_log::pipeline::install` runs first in each entry point (the desktop's `pg_desktop::run`,
-   the driver's `main`): it installs the panic hook, the `log` bridge and the watchdog thread, and buffers records until
+   the driver's `main`, which calls `pg_log::pipeline::install_with_console`): it installs the panic hook, the `log` bridge and the watchdog thread, and buffers records until
    the run file can be opened. `pg_log::pipeline::attach` opens the run file as soon as the home folder exists, before
    the catalog opens. `pg_log::pipeline::shutdown` ends the run. `pg_log::pipeline::set_filter` replaces the detail
    filter for the rest of the session.
@@ -28,8 +28,9 @@ Four parts, in this order:
    retention sweep and the restart story (see "Retention" and "Reading a run file").
 4. **The file layers.** One file layer writes every record that passes the filter to the run file, one `write_all` per
    record under a short mutex (`pipeline::file`). A contended writer does not wait: it appends to a fixed overflow ring
-   of 4096 records, and the next successful writer drains it. The driver adds a stderr layer for events only (`info` and
-   above by default); the desktop has none. The panic hook writes through the file without the mutex, so a panic
+   of 4096 records, and the next successful writer drains it. The driver adds a console layer: admitted events, one line each, to
+   stderr (`info` and above by default; `PG_LOG` and `--log-filter` change it; it never enables a span). The desktop has
+   no console. The panic hook writes through the file without the mutex, so a panic
    inside a layer callback still reaches the file.
 
 A run's file is `<home>/logs/<start>-<pid>.log`, with a sidecar `<run>.live` that the process holds locked while it runs.

@@ -7,10 +7,12 @@
 //!   [`remove_database`]);
 //! - the merge of the write-ahead log into the file, and the busy timeout every connection sets ([`merge_wal`],
 //!   [`BUSY_TIMEOUT`]);
-//! - the progress handler every connection installs, with the cancel check and the statement ticks ([`install_progress`]).
+//! - the progress handler every connection installs, with the cancel check and the statement ticks ([`install_progress`]);
+//! - the page cache a connection holds, read through SQLite's C API, the one `unsafe` call of the crate ([`cache_used`]).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+mod cache;
 mod copy;
 mod judge;
 mod lock;
@@ -19,6 +21,7 @@ mod remove;
 mod schema;
 mod wal;
 
+pub use cache::{cache_used, connection_id};
 pub use copy::open_copy_wal;
 pub use judge::{Damage, Expected, Found, judge_conn};
 pub use lock::{BUSY_TIMEOUT, Live, Lock};

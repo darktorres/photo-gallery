@@ -28,7 +28,8 @@
 6. Subscriber: `tracing_subscriber` is used only by pg-span (the registry lookup its tallies read), pg-log (the layers,
    the filter and the reload) and pg-testkit (the test capture). The emitting crates use `tracing`'s macros alone.
 7. Logging runtime: the calls that start, attach, configure or end the log (`pg_log::pipeline::install`,
-   `install_with_stderr`, `attach`, `shutdown`, `on_panic`, `set_filter`, `session_end_died`) are made only from the
+   `install_with_console`, `install_with_stderr`, `attach`, `shutdown`, `on_panic`, `set_filter`,
+   `session_end_died`) are made only from the
    entry points listed in `PG_LOG_CALLERS`, each with its reason. Reading the log (`read`, `summary`) is not a runtime call.
 8. Standard streams: `stderr()` and `stdout()` are called only from the files in `STDIO_OWNERS`, each with its reason.
    The output of a command goes through its entry point, and the emitters write through `tracing`.
@@ -110,7 +111,7 @@ PG_LOG_CALLERS: dict[str, str] = {
     ),
 }
 PG_LOG_RUNTIME = re.compile(
-    r"\bpg_log::(?:pipeline::)?(install_with_stderr|install|attach|shutdown|on_panic|set_filter|session_end_died)\b"
+    r"\bpg_log::(?:pipeline::)?(install_with_console|install_with_stderr|install|attach|shutdown|on_panic|set_filter|session_end_died)\b"
 )
 # A standard stream written by a call (rule 8): `io::stderr()`, `std::io::stdout()`, or a `stdout()` brought in by `use`.
 STDIO_CALL = re.compile(r"\b(?:stderr|stdout)\(\)")
@@ -119,6 +120,7 @@ STDIO_OWNERS: dict[str, str] = {
     "crates/driver/src/main.rs": "the driver's results on stdout, its progress and errors on stderr, and the `borders` pipe",
     "crates/desktop/src/lib.rs": "the command line's refusal of a screenshot run, and the console line of a fatal error",
     "crates/platform/src/testing.rs": "the test harness's stderr line (`eprintln!` goes through libtest's capture)",
+    "crates/log/src/pipeline/console.rs": "the driver's console layer: one line per admitted event, on stderr",
 }
 
 

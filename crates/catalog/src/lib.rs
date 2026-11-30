@@ -33,6 +33,7 @@ pub mod pair;
 pub mod queue;
 
 mod borders;
+mod cache;
 mod classify;
 mod convert;
 mod core;

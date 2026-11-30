@@ -189,6 +189,8 @@ impl WriteTx<'_> {
     /// transaction's sync level is restored at the end too, after its commit.
     pub(crate) fn commit(self) -> rusqlite::Result<()> {
         let WriteTx { inner, _hold, span_hold, _durable, _holder } = self;
+        // The connection's cache is read before the commit, between statements; the reading is the batch's own.
+        crate::cache::sample(&inner);
         let span_commit = pg_span::tally_timer(CLASS_TX_COMMIT);
         let result = inner.commit();
         drop(span_commit);

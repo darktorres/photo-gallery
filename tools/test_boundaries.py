@@ -161,7 +161,15 @@ class LoggingRuntimeCalls(unittest.TestCase):
         self.assertEqual(len(self.failures(LIB, "fn f(home: &Path) {\n    let _ = pg_log::pipeline::attach(home);\n}\n")), 1)
 
     def test_every_runtime_call_is_named(self):
-        for call in ("install_with_stderr", "install", "shutdown", "on_panic", "set_filter", "session_end_died"):
+        for call in (
+            "install_with_console",
+            "install_with_stderr",
+            "install",
+            "shutdown",
+            "on_panic",
+            "set_filter",
+            "session_end_died",
+        ):
             text = f"fn f() {{\n    pg_log::pipeline::{call}();\n}}\n"
             self.assertEqual(len(self.failures(LIB, text)), 1, call)
 

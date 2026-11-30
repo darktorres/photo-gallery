@@ -160,7 +160,7 @@ fn main() -> ExitCode {
         Command::Log { .. } | Command::Borders => Attach::Never,
         _ => Attach::Later,
     };
-    pg_log::pipeline::install(ABOUT, attach);
+    pg_log::pipeline::install_with_console(ABOUT, attach);
     let outcome = match cli.log_filter.as_deref() {
         Some(directives) => pg_log::pipeline::set_filter(directives).map_err(|error| anyhow!("--log-filter: {error}")),
         None => Ok(()),

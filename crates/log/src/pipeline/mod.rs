@@ -5,6 +5,7 @@
 //!
 //! This module holds the public surface only; each file says what it is and what it is not.
 
+mod console;
 mod driver;
 mod file;
 mod filter;
@@ -41,6 +42,12 @@ where
 {
     install::install_with_stderr(about, attach, stderr);
     driver::start();
+}
+
+/// Installs the log with the driver's console layer (see `console`): events to stderr, at `info` unless `PG_LOG` says
+/// otherwise. The watchdog thread starts with it, once per process.
+pub fn install_with_console(about: &str, attach: Attach) {
+    install_with_stderr(about, attach, Some(console::layer()));
 }
 
 /// The path of this run's log file, once it exists (after the attach), or `None` before it.

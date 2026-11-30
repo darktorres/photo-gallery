@@ -142,6 +142,7 @@ pub(crate) fn install_control<S: 'static>(handle: reload::Handle<EnvFilter, S>) 
     let control: Control = Box::new(move |directives: &str| {
         let env = build(directives)?;
         let hint = env.max_level_hint();
+        super::console::set_directives(directives)?;
         handle.reload(env).map_err(|error| error.to_string())?;
         apply_levels(hint);
         Ok(())

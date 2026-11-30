@@ -228,8 +228,10 @@ writes `session_end`. `begin` is written at span creation. Logs contain local pa
   worker was taken); readers/workers continue with fewer and error only at zero; the sampler is skipped; the pipeline
   writer returns a pass error; the pairs and `split_scan` threads run serially or return an error.
 - Gauges (`pg_span::gauge(name, fn)`, registered idempotently at runner start): catalog, `-wal` and thumbs database sizes
-  (`Catalog::wal_bytes()` exists), `sqlite3_memory_used` and its high-water mark, per-connection
-  `SQLITE_DBSTATUS_CACHE_USED`, the walk's atomic counts of `seen` and `scan_seen` rows (never `count(*)`), and process
+  (`Catalog::wal_bytes()` exists), the write connections' page cache, `catalog.cache_used` (the sum of
+  `SQLITE_DBSTATUS_CACHE_USED`, read on the connection's own thread when each write commit begins: `pg_dbfile::cache_used`,
+  registered by each open `Catalog`; `sqlite3_memory_used` is not registered, since the build turns the memory statistics
+  off and it would read 0), the walk's atomic counts of `seen` and `scan_seen` rows (never `count(*)`), and process
   private bytes. A multi-hour round grows the WAL because `wal_autocheckpoint = 0` and `checkpoint_passive` runs at the end
   of the lane's round (other callers exist: `checkpoint_if_wal_over`, removals, the writeback drain).
 

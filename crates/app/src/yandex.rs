@@ -18,7 +18,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pg_jobs::events::{Bus, Subscription};
-use pg_model::analysis::FileHash;
 use pg_model::format::Format;
 use pg_model::notice::Notice;
 use pg_model::orientation::Orientation;
@@ -120,7 +119,13 @@ pub struct Yandex {
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
 impl Yandex {
-    pub(crate) fn new(source: &YandexSource, prefs: Arc<PrefStore>, makers: Arc<Makers>, inbox: Arc<Inbox>) -> Yandex {
+    pub(crate) fn new(
+        source: &YandexSource,
+        prefs: Arc<PrefStore>,
+        makers: Arc<Makers>,
+        inbox: Arc<Inbox>,
+        marks_dir: PathBuf,
+    ) -> Yandex {
         // One gate for every search: a stopped search's downloads still hold their slots while they end, so a new search
         // counts against them, not beside them.
         let gate = Gate::new(PER_SERVER);
@@ -131,10 +136,9 @@ impl Yandex {
                 replay(dir, gate)
             }
         };
-        // The user's marks, which the preferences keep (a hash that does not read back is dropped at the next save), and the
-        // committed list, which every search has (`images::committed_hashes`).
-        let user: Vec<FileHash> = prefs.get().yandex_marks.iter().filter_map(|hex| FileHash::from_hex(hex)).collect();
-        let marks = Marks::new(user, committed_hashes());
+        // The user's marks are the files in the marks folder, and the committed list is in force for every search
+        // (`images::committed_hashes`).
+        let marks = Marks::open(marks_dir, committed_hashes());
         Yandex { search: Search::with_marks(Arc::new(marks)), factory, prefs, makers, inbox }
     }
 
@@ -178,30 +182,20 @@ impl Yandex {
         self.search.kept_image(id)
     }
 
-    /// Marks the picture of the result `id` of the search on screen unavailable (see [`Search::mark`]), and keeps the marks
-    /// in the preferences.
-    pub fn mark(&self, id: u64) -> Result<(), SourceError> {
-        self.search.mark(id)?;
-        self.save_marks();
-        Ok(())
+    /// Marks the picture of the result `id` of the search on screen unavailable (see [`Search::mark`]).
+    pub fn mark(&self, id: u64) -> Result<(), MarkError> {
+        self.search.mark(id)
     }
 
-    /// Unmarks every picture. The results already taken off the grid come back with the next search.
+    /// Unmarks every picture, removing their files from the marks folder (see [`Search::clear_marks`]). The results already
+    /// taken off the grid come back with the next search.
     pub fn clear_marks(&self) {
         self.search.clear_marks();
-        self.save_marks();
     }
 
     /// How many pictures are marked.
     pub fn mark_count(&self) -> usize {
         self.search.mark_count()
-    }
-
-    /// Writes the marks to the preferences file now. A failed write is posted as a notice by the save itself, as
-    /// `PrefStore::update` posts its own.
-    fn save_marks(&self) {
-        let hexes: Vec<String> = self.search.marks().into_iter().map(FileHash::to_hex).collect();
-        let _ = self.prefs.update(|p| p.yandex_marks = hexes);
     }
 
     /// No search or save starts from now on, and the files' fetches take no more results; waits a while for what runs to
@@ -299,6 +293,20 @@ struct Shared {
     found: Option<Found>,
     /// Set by [`Search::stop`]: nothing starts any more.
     closed: bool,
+}
+
+/// Why a picture was not marked unavailable (`Search::mark`).
+#[derive(Debug)]
+pub enum MarkError {
+    /// The result has no picture to mark: its file is not kept, or no search is on screen.
+    Picture(SourceError),
+    /// The picture could not be kept in the marks folder, so it is not marked.
+    NotSaved {
+        /// The marks folder, as text (empty when the marks are kept in memory).
+        path: String,
+        /// The error, as text.
+        error: String,
+    },
 }
 
 /// One reverse image search at a time, and the saves of its results. A search or a save that starts while another runs
@@ -616,13 +624,17 @@ impl Search {
         self.pictures()?.kept(id)
     }
 
-    /// Marks the picture of the result `id` of the search on screen unavailable: the results of its file come off the
-    /// grid (on the grid already, or as they come in), and the searches after this one drop them as they come in. The
-    /// error says why nothing was marked: the result is not kept, or no search is on screen.
-    pub fn mark(&self, id: u64) -> Result<(), SourceError> {
-        let pictures = self.pictures().ok_or(SourceError::NoSearch)?;
-        let picture = pictures.get_known(id)?;
-        self.marks.insert(picture.hash);
+    /// Marks the picture of the result `id` of the search on screen unavailable: its file is kept in the marks folder
+    /// first (`Marks::insert`), then the results of its file come off the grid (on the grid already, or as they come in),
+    /// and the searches after this one drop them as they come in. Nothing is marked when the picture is not kept or cannot
+    /// be saved; the error says which.
+    pub fn mark(&self, id: u64) -> Result<(), MarkError> {
+        let pictures = self.pictures().ok_or(MarkError::Picture(SourceError::NoSearch))?;
+        let picture = pictures.get_known(id).map_err(MarkError::Picture)?;
+        self.marks.insert(&picture).map_err(|e| MarkError::NotSaved {
+            path: self.marks.folder().map(|dir| dir.display().to_string()).unwrap_or_default(),
+            error: e.to_string(),
+        })?;
         pictures.mark(picture.hash);
         Ok(())
     }
@@ -630,11 +642,6 @@ impl Search {
     /// Unmarks every picture (see [`Marks::clear`]).
     pub fn clear_marks(&self) {
         self.marks.clear();
-    }
-
-    /// The marked pictures' hashes.
-    pub fn marks(&self) -> Vec<FileHash> {
-        self.marks.hashes()
     }
 
     /// How many pictures are marked.

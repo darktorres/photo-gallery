@@ -165,7 +165,8 @@ impl App {
             features,
             start,
         ));
-        let yandex = Yandex::new(&config.yandex, prefs.clone(), makers.clone(), inbox.clone());
+        let marks_dir = config.layout.marks_dir().to_path_buf();
+        let yandex = Yandex::new(&config.yandex, prefs.clone(), makers.clone(), inbox.clone(), marks_dir);
         let images = Images::new(catalogs.clone(), makers, thumbs.clone(), inbox.clone());
         Ok(App {
             inbox,

@@ -310,7 +310,7 @@ The data folder (its home) is `PG_HOME` when set. Otherwise it is the parent of 
 `PG_CATALOG_DIR` (which `.env` sets for `just run` and `just dev` on Windows). The developer's driver takes a `--home` instead and reads no environment.
 Otherwise it is the platform's default: `%LOCALAPPDATA%\PhotoGallery` on Windows, and `$XDG_DATA_HOME/photo-gallery`
 (`~/.local/share/photo-gallery`) on Linux. Under the home are `catalog` (the catalog folder: `catalog.sqlite` and
-`thumbs.sqlite` (the thumbnail cache), `gallery.json`, `logs` (one run file per run, `<start>-<pid>.log`, with its `.live` sidecar) and, on Windows, `sqlite-aliases` (where a folder whose name SQLite
+`thumbs.sqlite` (the thumbnail cache), `gallery.json`, `logs` (one run file per run, `<start>-<pid>.log`, with its `.live` sidecar), `unavailable` (the pictures marked unavailable on Yandex's results: one file per picture, named `<hash>.<extension>`, which a start reads by its names alone) and, on Windows, `sqlite-aliases` (where a folder whose name SQLite
 can't open is reached by an alias): nothing of the app's is written outside it. `PG_PREFS` moves the preferences file alone. Each run file's first record is the
 `session` record, with the build, the data folder, the pid and the local UTC offset (the record's format is in [LOGGING.md](../docs/reference/LOGGING.md)). The app's preferences (write-back, Real Size, borders, row height, the last
 file selected, dev mode) are in `gallery.json`, so they survive rebuilding the catalog. Saved views and

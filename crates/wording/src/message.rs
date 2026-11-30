@@ -437,6 +437,13 @@ messages! {
         /// The error, as text.
         error: String
     } => "msg-yandex-not-started",
+    /// A picture that could not be marked unavailable, because its file could not be kept in the marks folder.
+    YandexMarkNotSaved {
+        /// The marks folder, as text.
+        path: String,
+        /// The error, as text.
+        error: String
+    } => "msg-yandex-mark-not-saved",
     /// The folder dialog couldn't open or give its folder, so nothing was chosen.
     FolderDialogFailed {
         /// The error, as text.

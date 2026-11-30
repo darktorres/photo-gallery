@@ -31,11 +31,6 @@ pub struct Prefs {
     /// The folder Yandex results were last saved into; None before the first save.
     #[serde(with = "yandex_folder")]
     pub yandex_folder: Option<RulePath>,
-    /// The pictures the user marked unavailable on Yandex's results, by their files' hashes (`FileHash::to_hex`), for every
-    /// search: a result whose file is one of them is taken off the grid. The committed list (`yandex/unavailable.txt`) is
-    /// checked as well, and is not kept here.
-    #[serde(default)]
-    pub yandex_marks: Vec<String>,
     /// The viewer opens images at 1:1 instead of fitted (a rating app's Real Size), across images and runs.
     pub real_size: bool,
     /// The grid and the viewer show what cropping the borders would cut (B).
@@ -162,7 +157,6 @@ impl Default for Prefs {
             version: PREFS_VERSION,
             write_back: true,
             yandex_folder: None,
-            yandex_marks: Vec::new(),
             real_size: false,
             show_borders: false,
             row_height: RowHeight::DEFAULT,
@@ -270,7 +264,6 @@ mod tests {
   "version": 1,
   "write_back": true,
   "yandex_folder": "",
-  "yandex_marks": [],
   "real_size": false,
   "show_borders": false,
   "row_height": 220,
@@ -318,7 +311,7 @@ mod tests {
         let text = serde_json::to_string(&prefs).unwrap();
         assert_eq!(
             text,
-            r#"{"version":1,"write_back":true,"yandex_folder":"","yandex_marks":[],"real_size":true,"show_borders":false,"row_height":334,"last_file":{"volume":7,"file_index":42,"size":10,"mtime":20},"dev_mode":true,"detect_borders":true,"detect_duplicates":true,"thumb_cache":true}"#
+            r#"{"version":1,"write_back":true,"yandex_folder":"","real_size":true,"show_borders":false,"row_height":334,"last_file":{"volume":7,"file_index":42,"size":10,"mtime":20},"dev_mode":true,"detect_borders":true,"detect_duplicates":true,"thumb_cache":true}"#
         );
     }
 

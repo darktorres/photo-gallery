@@ -1,6 +1,7 @@
 //! Where the app keeps its data: the catalog folder (`catalog.sqlite`, and the thumbnail cache `thumbs.sqlite` beside
-//! it), the preferences (`gallery.json`), the run logs (the folder `logs`, one file per run), and the folder of SQLite's
-//! aliases (`sqlite-aliases`, `pg_platform::sqlite`). All of it is resolved and named here, from the environment, so
+//! it), the preferences (`gallery.json`), the run logs (the folder `logs`, one file per run), the pictures marked unavailable
+//! on Yandex's results (the folder `unavailable`), and the folder of SQLite's aliases (`sqlite-aliases`,
+//! `pg_platform::sqlite`). All of it is resolved and named here, from the environment, so
 //! the layout lives in one place, and nothing of the app's is written outside the home.
 //!
 //! For now they share one home folder. The preferences, the logs and the thumbnail cache belong in a config, state and
@@ -21,6 +22,9 @@ const CATALOG_DIR: &str = "catalog";
 const PREFS_FILE: &str = "gallery.json";
 /// The run logs' folder under the home: one file per run, named by its start and pid (`pg_log::pipeline`).
 const LOGS_DIR: &str = "logs";
+/// The folder of the pictures the user marked unavailable on Yandex's results under the home: one file per picture, named
+/// by its hash (`yandex::images::Marks`).
+const MARKS_DIR: &str = "unavailable";
 
 /// The data folders of one run. Build it with [`Layout::resolve`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +33,7 @@ pub struct Layout {
     catalog_dir: PathBuf,
     prefs: PathBuf,
     logs: PathBuf,
+    marks: PathBuf,
 }
 
 impl Layout {
@@ -48,6 +53,7 @@ impl Layout {
             catalog_dir: catalog_dir.unwrap_or_else(|| home.join(CATALOG_DIR)),
             prefs,
             logs: home.join(LOGS_DIR),
+            marks: home.join(MARKS_DIR),
             home,
         })
     }
@@ -55,7 +61,13 @@ impl Layout {
     /// The layout of a home folder with everything under it, as the defaults give; for tests and scratch runs.
     pub fn in_home(home: impl Into<PathBuf>) -> Layout {
         let home = home.into();
-        Layout { catalog_dir: home.join(CATALOG_DIR), prefs: home.join(PREFS_FILE), logs: home.join(LOGS_DIR), home }
+        Layout {
+            catalog_dir: home.join(CATALOG_DIR),
+            prefs: home.join(PREFS_FILE),
+            logs: home.join(LOGS_DIR),
+            marks: home.join(MARKS_DIR),
+            home,
+        }
     }
 
     /// The folder the rest is under (the app shows it at startup).
@@ -114,6 +126,12 @@ impl Layout {
     pub fn logs_dir(&self) -> &Path {
         &self.logs
     }
+
+    /// The folder of the pictures marked unavailable on Yandex's results (`unavailable`): one file per picture, named by its
+    /// hash and its format's extension.
+    pub fn marks_dir(&self) -> &Path {
+        &self.marks
+    }
 }
 
 #[cfg(test)]
@@ -133,6 +151,7 @@ mod tests {
         assert_eq!(layout.catalog_dir(), Path::new("/x/cat"));
         assert_eq!(layout.prefs(), Path::new("/data/h/gallery.json"));
         assert_eq!(layout.logs_dir(), Path::new("/data/h/logs"));
+        assert_eq!(layout.marks_dir(), Path::new("/data/h/unavailable"));
     }
 
     #[test]

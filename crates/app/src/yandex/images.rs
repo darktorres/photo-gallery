@@ -11,8 +11,11 @@
 //! up, by any search), and a request for a result (`get`) joins the same queue at the front and waits for it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
+use std::fs;
 use std::io;
 use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
@@ -122,41 +125,106 @@ impl AsRef<[u8]> for Fetched {
 /// comes in (its file is not decoded), and the results on the grid with one are taken off it (`Images::mark`).
 ///
 /// There are two kinds of mark. The committed list (`bundled`: `committed_hashes`) is always in force, and nothing unmarks
-/// it. The user's own marks (`user`) are the ones the app keeps in the preferences, and `clear` unmarks them. A committed
-/// hash the user marks again is not a user mark, so it is not kept there or counted.
+/// it. The user's own marks (`user`) are kept as files in the marks folder (`dir`): one file per picture, named by its hash
+/// and its format's extension, with the picture's own bytes, so the pictures can be reviewed there. A start lists the folder
+/// once (`open`) and reads only the names; a check of a result's file is then a lookup in memory. `clear` unmarks the user's
+/// marks by removing their files. A committed hash the user marks again is not a user mark, so no file is kept for it.
 #[derive(Default)]
 pub struct Marks {
+    /// The folder the user's marks are kept in; `None` when they are kept in memory only (`new`).
+    dir: Option<PathBuf>,
     user: Mutex<BTreeSet<FileHash>>,
     bundled: BTreeSet<FileHash>,
 }
 
 impl Marks {
-    /// The user's marks `user` are, and the committed list `bundled` is. A user hash that the list has too is not kept as
-    /// a user mark.
+    /// The user's marks `user` are, and the committed list `bundled` is, kept in memory only. A user hash that the list has
+    /// too is not kept as a user mark.
     pub fn new(user: impl IntoIterator<Item = FileHash>, bundled: impl IntoIterator<Item = FileHash>) -> Marks {
         let bundled: BTreeSet<FileHash> = bundled.into_iter().collect();
         let user = user.into_iter().filter(|hash| !bundled.contains(hash)).collect();
-        Marks { user: Mutex::new(user), bundled }
+        Marks { dir: None, user: Mutex::new(user), bundled }
+    }
+
+    /// The marks the folder `dir` holds, with the committed list `bundled`: one user mark per file whose name is a hash
+    /// (`hash_of_name`). A folder that is missing holds none. One that cannot be read is logged and holds none, and the
+    /// folder stays the one marks are kept in, so a mark made later reports its own failure if the folder is still broken.
+    pub fn open(dir: PathBuf, bundled: impl IntoIterator<Item = FileHash>) -> Marks {
+        let bundled: BTreeSet<FileHash> = bundled.into_iter().collect();
+        let user = match fs::read_dir(&dir) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| hash_of_name(&entry.file_name()))
+                .filter(|hash| !bundled.contains(hash))
+                .collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(e) => {
+                tracing::warn!("the marked pictures in {} are not read, so none is marked: {e}", dir.display());
+                BTreeSet::new()
+            }
+        };
+        Marks { dir: Some(dir), user: Mutex::new(user), bundled }
+    }
+
+    /// The folder the user's marks are kept in, `None` when they are kept in memory only.
+    pub fn folder(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
     fn contains(&self, hash: &FileHash) -> bool {
         self.bundled.contains(hash) || self.set().contains(hash)
     }
 
-    /// Marks `hash`: a result whose file it is, from now on, is dead. A hash the committed list has is already marked, so
-    /// it is not a user mark.
-    pub fn insert(&self, hash: FileHash) {
-        if !self.bundled.contains(&hash) {
-            self.set().insert(hash);
+    /// Marks the picture `picture`: a result whose file it is, from now on, is dead. With a folder, the picture's file is
+    /// kept there first, and it is marked only once the file is in: when it cannot be kept, the error is returned and
+    /// nothing is marked. A hash the committed list has is already marked, so nothing is kept for it and it is not a user
+    /// mark.
+    pub fn insert(&self, picture: &Fetched) -> io::Result<()> {
+        if self.bundled.contains(&picture.hash) {
+            return Ok(());
         }
+        if let Some(dir) = &self.dir {
+            save_file(dir, picture)?;
+        }
+        self.set().insert(picture.hash);
+        Ok(())
     }
 
-    /// Unmarks every user mark. The committed list stays.
+    /// Unmarks every user mark: each one's file is removed from the marks folder. The committed list stays. A file that
+    /// cannot be removed stays marked (it is still in the folder, where a start would read it as a mark), and the failure
+    /// is logged.
     pub fn clear(&self) {
-        self.set().clear();
+        let mut user = self.set();
+        let Some(dir) = &self.dir else {
+            user.clear();
+            return;
+        };
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                user.clear();
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("the marked pictures in {} are not read, so they stay marked: {e}", dir.display());
+                return;
+            }
+        };
+        let mut stuck = BTreeSet::new();
+        for entry in entries.filter_map(Result::ok) {
+            let Some(hash) = hash_of_name(&entry.file_name()) else { continue };
+            if !user.contains(&hash) {
+                continue;
+            }
+            if let Err(e) = fs::remove_file(entry.path()) {
+                tracing::warn!("the marked picture {} is not removed, so it stays marked: {e}", entry.path().display());
+                stuck.insert(hash);
+            }
+        }
+        *user = stuck;
     }
 
-    /// The user's marked hashes, in order (not the committed list's: what the preferences keep).
+    /// The user's marked hashes, in order (not the committed list's).
     pub fn hashes(&self) -> Vec<FileHash> {
         self.set().iter().copied().collect()
     }
@@ -169,6 +237,26 @@ impl Marks {
     fn set(&self) -> MutexGuard<'_, BTreeSet<FileHash>> {
         self.user.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The hash a marks file's name holds: the text before its first `.`, when that is a hash (`<hash>.<extension>`). A name
+/// without one is no mark: a file that is not a picture's (`notes.txt`), or a hidden one such as a partial write, whose
+/// name begins with `.`.
+fn hash_of_name(name: &OsStr) -> Option<FileHash> {
+    FileHash::from_hex(name.to_str()?.split('.').next()?)
+}
+
+/// Keeps the picture's file in `dir` as `<hash>.<extension>`. It is written under a hidden partial name first, which is no
+/// mark, and renamed into place once whole; a write that fails leaves no partial file.
+fn save_file(dir: &Path, picture: &Fetched) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let name = format!("{}.{}", picture.hash.to_hex(), picture.format.extension());
+    let partial = dir.join(format!(".{name}.part"));
+    let written = fs::write(&partial, &picture.file.bytes).and_then(|()| fs::rename(&partial, dir.join(&name)));
+    if written.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    written
 }
 
 /// The committed list of unavailable pictures, one hash per line (`unavailable.txt`): a blank line or a `#` line is
@@ -1007,8 +1095,9 @@ mod tests {
         let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks.clone());
         images.get(1, "https://a.example/1.jpg").unwrap();
         images.get(2, "https://b.example/2.jpg").unwrap();
-        let hash = images.get_known(1).unwrap().hash;
-        marks.insert(hash);
+        let picture = images.get_known(1).unwrap();
+        let hash = picture.hash;
+        marks.insert(&picture).unwrap();
         images.mark(hash);
         assert_eq!(images.take_dead(), vec![1, 2]);
         assert!(matches!(images.get_known(1), Err(SourceError::Marked)));
@@ -1026,6 +1115,19 @@ mod tests {
         assert_eq!(hashes.iter().collect::<BTreeSet<_>>().len(), hashes.len(), "a hash is listed twice");
     }
 
+    /// A picture of `bytes`, as a result's file comes in: the file is the bytes as a JPEG.
+    fn fetched(bytes: &[u8]) -> Fetched {
+        Fetched {
+            file: Download { bytes: bytes.to_vec(), format: Some(Format::Jpeg) },
+            hash: FileHash::of(bytes),
+            format: Format::Jpeg,
+            grid: Vec::new(),
+            size: (1, 1),
+            animated: false,
+            orientation: Orientation::UPRIGHT,
+        }
+    }
+
     /// A committed hash is dead in every search though the user never marked it, and no user action unmarks it: `insert`
     /// does not make it a user mark, and `clear` leaves it.
     #[test]
@@ -1034,7 +1136,7 @@ mod tests {
         let marks = Arc::new(Marks::new([], [committed]));
         let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks.clone());
         assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Marked)));
-        marks.insert(committed);
+        marks.insert(&fetched(b"picture")).unwrap();
         marks.clear();
         assert!(marks.contains(&committed));
         assert_eq!(marks.count(), 0);
@@ -1052,6 +1154,51 @@ mod tests {
         marks.clear();
         assert!(!marks.contains(&user));
         assert!(marks.contains(&committed));
+    }
+
+    /// A mark is a file in the marks folder, named by its hash and its extension, with the picture's bytes. A start that
+    /// opens the folder again has the same marks, read from the names alone: a file whose name is no hash is no mark.
+    #[test]
+    fn a_mark_is_a_file_named_by_its_hash_and_a_new_start_has_it() {
+        let dir = pg_testkit::run_folder("scratch_app", "marks-files").unwrap();
+        let picture = fetched(b"picture");
+        let marks = Marks::open(dir.clone(), []);
+        marks.insert(&picture).unwrap();
+        let name = format!("{}.jpg", picture.hash.to_hex());
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), b"picture");
+        fs::write(dir.join("notes.txt"), b"not a mark").unwrap();
+        fs::write(dir.join(format!(".{name}.part")), b"cut short").unwrap();
+        let reopened = Marks::open(dir, []);
+        assert_eq!(reopened.hashes(), vec![picture.hash]);
+        assert_eq!(reopened.count(), 1);
+    }
+
+    /// Unmarking removes the user's marks' files and nothing else; a committed hash has no file, and stays marked.
+    #[test]
+    fn clear_removes_the_marks_files_and_keeps_the_committed_list() {
+        let dir = pg_testkit::run_folder("scratch_app", "marks-clear").unwrap();
+        let (user, committed) = (fetched(b"user"), fetched(b"committed"));
+        let marks = Marks::open(dir.clone(), [committed.hash]);
+        marks.insert(&user).unwrap();
+        marks.insert(&committed).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "only the user's picture is kept");
+        marks.clear();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(marks.contains(&committed.hash));
+        assert_eq!(Marks::open(dir, [committed.hash]).count(), 0);
+    }
+
+    /// A mark whose file cannot be kept is not made: the error comes back, and the picture stays unmarked.
+    #[test]
+    fn a_mark_that_cannot_be_kept_is_not_made() {
+        let dir = pg_testkit::run_folder("scratch_app", "marks-fail").unwrap();
+        let blocker = dir.join("unavailable");
+        fs::write(&blocker, b"a file, where the folder should be").unwrap();
+        let marks = Marks::open(blocker, []);
+        let picture = fetched(b"picture");
+        assert!(marks.insert(&picture).is_err());
+        assert!(!marks.contains(&picture.hash));
+        assert_eq!(marks.count(), 0);
     }
 
     /// Bytes that are no picture make no grid picture.

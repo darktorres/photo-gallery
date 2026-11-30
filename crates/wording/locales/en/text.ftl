@@ -135,6 +135,7 @@ msg-yandex-unreadable-photo = Can't read the photo: { $error }
 msg-yandex-similar-stopped = Similar images stopped after { $shown } results: { $reason }
 msg-yandex-similar-failed = Similar images failed: { $reason }
 msg-yandex-not-started = Couldn't start the search or the save: { $error }
+msg-yandex-mark-not-saved = The picture wasn't marked: it couldn't be saved to { $path }: { $error }
 msg-folder-dialog-failed = Couldn't open the folder dialog: { $error }
 msg-folder-unreadable = Couldn't read the folder: { $error }
 # A path given to add (a folder, or a file named on the command line) that can't be opened, or isn't one

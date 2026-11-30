@@ -241,13 +241,16 @@ impl Library {
         }
         slot.retry_at = None;
         slot.restarts += 1;
-        if let Ok(writer) =
-            Writer::start(self.catalog_path.clone(), self.thumbs.clone(), self.changes.clone(), self.notices.clone())
+        match Writer::start(self.catalog_path.clone(), self.thumbs.clone(), self.changes.clone(), self.notices.clone())
         {
-            // The old writer's thread has ended, so dropping it doesn't wait.
-            slot.writer = writer;
-            slot.started = now;
-            slot.writer.wake();
+            Ok(writer) => {
+                // The old writer's thread has ended, so dropping it doesn't wait.
+                slot.writer = writer;
+                slot.started = now;
+                slot.writer.wake();
+            }
+            // A later tend tries again, after a longer wait (`restarts` already counts this try).
+            Err(e) => pg_platform::diag::failure("writer_restart_failed", &e.to_string()),
         }
     }
 

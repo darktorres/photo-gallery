@@ -16,7 +16,7 @@ testrng:
 client: model
 # The words the front ends show: the client's text, in Fluent, on the client's logic and the model.
 wording: client model
-codec: container model
+codec: container model platform
 dedup: model
 metadata: container model platform
 # The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
@@ -29,12 +29,12 @@ yandex: model platform
 dbfile: platform span
 log: model platform span
 catalog: dbfile model platform query span
-edit: codec metadata model
+edit: codec metadata model platform
 exiftool: platform
 jobs: model platform span
 trace: platform
 video: codec model platform
-analysis: codec metadata model video
+analysis: codec metadata model video platform
 jobs-testkit: jobs model
 render: codec jobs metadata model platform video span
 

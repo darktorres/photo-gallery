@@ -589,8 +589,12 @@ fn following_of(
 /// Reads the bytes appended to the followed file since its offset, and sends their rows to the pump. False when the following
 /// ends: the file is shorter than it was (replaced), or the pump is gone (the window is closing).
 fn poll(follow: &mut Following, pump_tx: &mpsc::Sender<Follow>) -> bool {
-    let Ok((bytes, len)) = pg_platform::readers::read_range(&follow.path, follow.offset, FOLLOW_CHUNK) else {
-        return true;
+    let (bytes, len) = match pg_platform::readers::read_range(&follow.path, follow.offset, FOLLOW_CHUNK) {
+        Ok(read) => read,
+        Err(e) => {
+            pg_platform::diag::failure("log_follow_unreadable", &format!("{}: {e}", follow.path.display()));
+            return true;
+        }
     };
     if len < follow.offset {
         return false;
@@ -628,7 +632,13 @@ fn list_runs(thread: &CxxQtThread<qobject::LogModel>, own: Option<&Path>, delete
 
 /// The zone the file's times are in: its session record's UTC offset, if it has one.
 fn zone_of(path: &Path) -> Option<i64> {
-    read::session_offset_minutes(path).ok().flatten()
+    match read::session_offset_minutes(path) {
+        Ok(zone) => zone,
+        Err(e) => {
+            pg_platform::diag::failure("log_zone_unreadable", &format!("{}: {e}", path.display()));
+            None
+        }
+    }
 }
 
 /// The records of `entries` that the view shows, as rows.
@@ -819,7 +829,8 @@ fn scan_runs(dir: Option<&Path>, own: Option<&str>) -> (Vec<RunInfo>, Vec<String
 /// Deletes a run file and its sidecar. True when the run file went.
 fn delete_run(dir: &Path, name: &str) -> bool {
     let log = dir.join(name);
-    if fs::remove_file(&log).is_err() {
+    if let Err(e) = fs::remove_file(&log) {
+        pg_platform::diag::failure("run_file_not_deleted", &format!("{}: {e}", log.display()));
         return false;
     }
     let _ = fs::remove_file(log.with_extension("live"));

@@ -46,7 +46,9 @@ impl Catalogs {
     /// keeper's error when it could not close (the pooled connections' errors are not reported).
     pub(crate) fn close(&self) -> Option<pg_catalog::Error> {
         for catalog in self.pool.drain() {
-            let _ = catalog.close();
+            if let Err(e) = catalog.close() {
+                pg_platform::diag::failure("pooled_catalog_not_closed", &e.to_string());
+            }
         }
         let keeper = self.keeper.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         keeper.close().err()

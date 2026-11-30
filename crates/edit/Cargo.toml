@@ -14,6 +14,7 @@ workspace = true
 pg-codec = { path = "../codec" }
 pg-metadata = { path = "../metadata" }
 pg-model = { path = "../model" }
+pg-platform = { path = "../platform" }
 thiserror.workspace = true
 tracing.workspace = true
 

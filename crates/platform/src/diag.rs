@@ -18,9 +18,9 @@ pub fn failure(class: &'static str, detail: &str) {
         *count
     };
     if count == 1 {
-        tracing::warn!(class, detail, "platform: a failure of this class (the first; later ones are traces)");
+        tracing::warn!(class, detail, "a failure of this class (the first; later ones are traces)");
     } else {
-        tracing::trace!(class, detail, count, "platform: a failure of this class");
+        tracing::trace!(class, detail, count, "a failure of this class");
     }
 }
 

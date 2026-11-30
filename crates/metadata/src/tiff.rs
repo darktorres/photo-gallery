@@ -98,10 +98,20 @@ impl<'a> Tiff<'a> {
         let count = if self.big { self.u64_at(offset) } else { self.u16_at(offset).map(u64::from) };
         let count = usize::try_from(count.unwrap_or(0)).unwrap_or(usize::MAX);
         (0..count).map_while(move |k| {
-            let at = offset.checked_add(head)?.checked_add(size.checked_mul(k)?)?;
-            let count = if self.big { self.u64_at(at + 4)? } else { u64::from(self.u32_at(at + 4)?) };
-            Some(Entry { tag: self.u16_at(at)?, kind: self.u16_at(at + 2)?, count, at })
+            let entry = self.entry_at(offset, head, size, k);
+            if entry.is_none() {
+                // The IFD is cut short here: the entries before it are kept, and the rest are not in the block.
+                tracing::trace!(offset, index = k, count, "a TIFF IFD runs past the block: its entries stop here");
+            }
+            entry
         })
+    }
+
+    /// The entry `k` of the IFD at `offset` (whose entries start `head` bytes in, `size` bytes apart), `None` past the block.
+    fn entry_at(&self, offset: usize, head: usize, size: usize, k: usize) -> Option<Entry> {
+        let at = offset.checked_add(head)?.checked_add(size.checked_mul(k)?)?;
+        let count = if self.big { self.u64_at(at + 4)? } else { u64::from(self.u32_at(at + 4)?) };
+        Some(Entry { tag: self.u16_at(at)?, kind: self.u16_at(at + 2)?, count, at })
     }
 
     /// Where an entry's value field starts: 8 bytes into a classic entry, 12 into a BigTIFF one.

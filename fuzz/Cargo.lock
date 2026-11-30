@@ -385,6 +385,7 @@ dependencies = [
  "parajpeg",
  "pg-container",
  "pg-model",
+ "pg-platform",
  "png",
  "thiserror 2.0.21",
  "tiff",
@@ -411,6 +412,7 @@ dependencies = [
  "pg-codec",
  "pg-metadata",
  "pg-model",
+ "pg-platform",
  "thiserror 2.0.21",
  "tracing",
 ]

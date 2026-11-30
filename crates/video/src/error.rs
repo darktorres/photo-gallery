@@ -41,10 +41,10 @@ impl Error {
     /// The class this failure is counted under in the log.
     pub(crate) fn class(&self) -> &'static str {
         match self {
-            Error::Unreadable { .. } => "unreadable",
-            Error::Library(_) => "library",
-            Error::Stream(_) => "stream",
-            Error::Ffmpeg(_) => "ffmpeg",
+            Error::Unreadable { .. } => "video_unreadable",
+            Error::Library(_) => "video_library",
+            Error::Stream(_) => "video_stream",
+            Error::Ffmpeg(_) => "video_ffmpeg",
         }
     }
 

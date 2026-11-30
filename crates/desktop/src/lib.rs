@@ -187,10 +187,14 @@ pub fn run(args: &[OsString]) -> i32 {
         // Only now: the device is made meanwhile. Qt Multimedia reads the decoding choice when the QML makes the
         // first player, which the load doesn't (the viewer's media Loader makes them with the first video).
         // Made here instead when its thread couldn't be made, or ended without one.
-        gpu = gpu_thread
-            .ok()
-            .and_then(|thread| thread.join().ok().flatten())
-            .unwrap_or_else(gpu_device_bridge::ffi::make_gpu_device);
+        let made = match gpu_thread {
+            Ok(thread) => thread.join().ok().flatten(),
+            Err(e) => {
+                pg_platform::diag::failure("gpu_thread_not_started", &e.to_string());
+                None
+            }
+        };
+        gpu = made.unwrap_or_else(gpu_device_bridge::ffi::make_gpu_device);
         gpu_device_bridge::ffi::choose_video_decoding(&gpu);
         #[cfg(debug_assertions)]
         // SAFETY: `gpu` is dropped after the engine.

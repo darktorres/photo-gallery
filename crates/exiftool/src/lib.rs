@@ -10,13 +10,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What ExifTool couldn't do. A start, a pipe or a thread that the OS refused keeps the OS's error as its source, so a
@@ -68,32 +66,18 @@ impl Error {
     /// The class this failure is counted under in the log: the kind of step that failed.
     fn class(&self) -> &'static str {
         match self {
-            Error::Start { .. } => "start",
-            Error::Pipe { .. } => "pipe",
-            Error::Thread(_) => "thread",
-            Error::Failed(_) => "failed",
+            Error::Start { .. } => "exiftool_start",
+            Error::Pipe { .. } => "exiftool_pipe",
+            Error::Thread(_) => "exiftool_thread",
+            Error::Failed(_) => "exiftool_failed",
         }
     }
 }
 
-/// The failures counted for the process, by class. A leaf has no pass to count in, so the count is the process's: the
-/// warn is at the 1st, 10th, 100th... of each class, and the pass that calls ExifTool counts its own.
-static FAILURES: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
-
-/// Counts one failure (`error` is its text) and logs it: a trace, or a warn at its class's 1st, 10th, 100th...
+/// Counts one failure (`error` is its text) under the process's rule: the first of a class warns, the rest trace with their
+/// count (`pg_platform::diag`).
 fn count_failure(error: &Error) {
-    let class = error.class();
-    let count = {
-        let mut counts = FAILURES.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = counts.entry(class).or_default();
-        *count = count.saturating_add(1);
-        *count
-    };
-    if count.checked_ilog10().is_some_and(|exp| 10u64.pow(exp) == count) {
-        tracing::warn!(class, count, error = %error, "exiftool.failed");
-    } else {
-        tracing::trace!(class, count, error = %error, "exiftool.failed");
-    }
+    pg_platform::diag::failure(error.class(), &error.to_string());
 }
 
 /// How long one command may take, from its first byte to its last marker. A command past it fails, and its process is

@@ -78,6 +78,14 @@ pub fn drive(
         Some(e) => Err(Error::Cache(e)),
         None => swept,
     };
+    tracing::debug!(
+        folders = folders.len(),
+        files = driven.files,
+        deferred = driven.deferred,
+        stopped = driven.stopped,
+        swept_ok = swept.is_ok(),
+        "removal: the deletes ran"
+    );
     Ok(Finished { driven, swept })
 }
 

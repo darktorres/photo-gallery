@@ -486,7 +486,8 @@ impl Images {
         let kick = Arc::clone(&self.kick);
         let started =
             (self.spawn)(ThreadKind::Scheduler, "yandex-sched", Box::new(move || scheduler_loop(images, kick)));
-        if started.is_err() {
+        if let Err(e) = started {
+            pg_platform::diag::failure("scheduler_not_started", &e.to_string());
             lock(&self.table).scheduler = Scheduler::Failed;
             self.settled.notify_all();
         }
@@ -590,7 +591,8 @@ impl Images {
             });
             let started = (self.spawn)(ThreadKind::Fetch, "yandex-fetch", work);
             unstarted.armed = false;
-            if started.is_err() {
+            if let Err(e) = started {
+                pg_platform::diag::failure("fetch_thread_not_started", &e.to_string());
                 pumped.spawn_failed = true;
                 if let Some(job) = take_job(&cell) {
                     if want == Some(job.id) {
@@ -855,6 +857,10 @@ fn scheduler_loop(images: Weak<Images>, kick: Arc<Kick>) {
             Err(_) => {
                 panics = panics.saturating_add(1);
                 if panics >= MAX_PANICS {
+                    pg_platform::diag::failure(
+                        "scheduler_stopped_by_panics",
+                        &format!("{MAX_PANICS} passes in a row panicked; the fetch scheduler stops"),
+                    );
                     lock(&images.table).scheduler = Scheduler::Failed;
                     images.settled.notify_all();
                     return;

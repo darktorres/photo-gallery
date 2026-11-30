@@ -758,6 +758,18 @@ trait Store {
     }
 }
 
+/// The inbox's data version, read now. `None` when it can't be read, so the next poll reads the inbox again; the failed
+/// read is counted (`inbox_version_unreadable`).
+fn version_of(store: &impl Store) -> Option<i64> {
+    match store.version() {
+        Ok(version) => Some(version),
+        Err(e) => {
+            pg_platform::diag::failure("inbox_version_unreadable", &format!("{e:#}"));
+            None
+        }
+    }
+}
+
 impl Store for Catalog {
     fn post(&self, notice: &Notice, times: u64, at: i64) -> pg_catalog::Result<bool> {
         self.post_notice_times(notice, times, at)
@@ -993,7 +1005,7 @@ impl Writer {
         // Before the first read: the listing shows what the last run's queued writes leave.
         self.replay(store);
         // A read that failed leaves no version behind, so the next poll reads the inbox again.
-        self.version = if self.refresh(store, false, 0) { store.version().ok() } else { None };
+        self.version = if self.refresh(store, false, 0) { version_of(store) } else { None };
         loop {
             let batch = self.next_batch();
             if !self.handle(store, batch) {
@@ -1034,7 +1046,7 @@ impl Writer {
             self.viewing = viewing;
         }
         // Read outside a transaction: it moves only when another connection has committed.
-        let version = store.version().ok();
+        let version = version_of(store);
         if drained.changed || drained.force || reported || viewed || version != self.version {
             // Recorded once the read has gone through: a failed read leaves none, and the next poll reads again.
             self.version = if self.refresh(store, true, batch.last) { version } else { None };

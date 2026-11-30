@@ -3,10 +3,12 @@
 //! - [`pg_span!`]: a span with the standard counters declared (`items`, `bytes`, `failed`, `paused_ms`, `total`), so the
 //!   subscriber can record them and read them at close. Other fields (`pass = "scan"`, `lane = 2`, `tally_scope = true`,
 //!   `rollup = true`) are ordinary fields the caller passes. The counters are set with [`Counts`].
-//! - [`pulse`]: each thread's movement counters. Loops call [`tick`] and emit nothing; the watchdog in `pg-log` reads the
+//! - [`tick`]: each thread's movement counters. Loops call it and emit nothing; the watchdog in `pg-log` reads the
 //!   counters from live state and decides whether a stalled span is stalled.
-//! - [`tally`]: a step repeated many times, totalled across the threads that run it, attached to the span that owns it.
-//! - [`gauge`]: named numbers the watchdog reads on each snapshot (database sizes, allocator use).
+//! - [`tally_here`] and [`TallyHandle`]: a step repeated many times, totalled across the threads that run it, attached
+//!   to the span that owns it.
+//! - [`read_gauges`]: named numbers the watchdog reads on each snapshot (database sizes, allocator use); registered with
+//!   [`gauge()`](crate::gauge()).
 //! - [`adopt`]: keeps a span entered on a thread that was spawned inside it, until that thread ends.
 //!
 //! Emitters use `tracing`'s own macros for events and for spans without counters; this crate adds only what `tracing`

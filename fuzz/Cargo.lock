@@ -351,6 +351,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "once_cell"
+version = "1.21.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
 name = "parajpeg"
 version = "0.1.0"
 source = "git+https://github.com/darktorres/parajpeg?rev=8e2c53a89d6681615478dbd52d7efdb18f136c01#8e2c53a89d6681615478dbd52d7efdb18f136c01"
@@ -372,6 +378,7 @@ dependencies = [
  "png",
  "thiserror 2.0.21",
  "tiff",
+ "tracing",
  "turbojpeg",
  "webp",
  "weezl 0.2.1",
@@ -394,6 +401,7 @@ dependencies = [
  "pg-metadata",
  "pg-model",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -417,6 +425,7 @@ dependencies = [
  "pg-container",
  "pg-model",
  "quick-xml",
+ "tracing",
 ]
 
 [[package]]
@@ -428,6 +437,12 @@ dependencies = [
  "serde",
  "strum",
 ]
+
+[[package]]
+name = "pin-project-lite"
+version = "0.2.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pkg-config"
@@ -646,6 +661,37 @@ dependencies = [
  "quick-error",
  "weezl 0.1.12",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tracing"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+dependencies = [
+ "pin-project-lite",
+ "tracing-attributes",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+dependencies = [
+ "once_cell",
 ]
 
 [[package]]

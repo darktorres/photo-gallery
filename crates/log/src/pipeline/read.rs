@@ -89,7 +89,7 @@ pub struct Window {
     pub len: u64,
 }
 
-/// The window that starts at the line holding byte `anchor` (the line's start, see [`line_start`]): up to `max_records`
+/// The window that starts at the line holding byte `anchor` (the line's start, see `line_start`): up to `max_records`
 /// records within `max_bytes` bytes, oldest first. Its `end` is past its last whole line, where the next window forward
 /// starts.
 pub fn window_from(path: &Path, anchor: u64, max_records: usize, max_bytes: u64) -> io::Result<Window> {

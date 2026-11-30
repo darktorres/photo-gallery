@@ -105,7 +105,9 @@ PG_LOG_CALLERS: dict[str, str] = {
     "crates/desktop/src/lib.rs": "the window's entry point: install, attach (`attach_log`), and shutdown when `run` ends",
     "crates/driver/src/main.rs": "the driver's entry point: install, the session filter, attach, and shutdown at exit",
     "crates/desktop/src/panic_log.rs": "the window's panic callback, registered once by `panic_log::install`, which `run` calls",
-    "crates/desktop/src/log_model.rs": "the log view's verbosity control: `set_filter` changes this session's detail; it does not start, attach or end the log",
+    "crates/desktop/src/log_model.rs": (
+        "the log view's verbosity control: `set_filter` changes this session's detail, it does not start or end the log"
+    ),
 }
 PG_LOG_RUNTIME = re.compile(
     r"\bpg_log::(?:pipeline::)?(install_with_stderr|install|attach|shutdown|on_panic|set_filter|session_end_died)\b"

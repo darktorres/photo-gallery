@@ -142,10 +142,12 @@ pub enum Caution {
 /// variants, and `%USERPROFILE%\Dropbox`) first, then a network drive. `None` for an ordinary folder, and when the folder
 /// can't be read.
 pub fn folder_caution(folder: &std::path::Path, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Caution> {
-    if let Some(name) = sync_folder(folder, &env) {
-        return Some(Caution::SyncFolder(name));
-    }
-    system_caution(&crate::names::units_of(&crate::names::canonical_of(folder)))
+    let caution = match sync_folder(folder, &env) {
+        Some(name) => Some(Caution::SyncFolder(name)),
+        None => system_caution(&crate::names::units_of(&crate::names::canonical_of(folder))),
+    };
+    tracing::trace!(folder = %folder.display(), caution = ?caution, "a folder's caution");
+    caution
 }
 
 /// The system's caution for a folder's units: on Windows its drive is a network drive (`GetDriveType`).
@@ -684,7 +686,13 @@ mod unix {
                     self.claimed.insert(id, dev);
                     id
                 }
-                _ => {
+                Some(id) => {
+                    tracing::trace!(device = dev, identity = id, "a device with another's identity is kept apart");
+                    self.fallbacks += 1;
+                    dev
+                }
+                None => {
+                    crate::diag::failure("volume_identity", "a device with no stable identity is kept by its number");
                     self.fallbacks += 1;
                     dev
                 }

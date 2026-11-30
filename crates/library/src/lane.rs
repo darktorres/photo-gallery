@@ -42,6 +42,13 @@ pub(crate) struct Streak {
     pub(crate) demoted: bool,
 }
 
+/// The streak a round starts with: `failures` rounds failed in a row, and the round is demoted once that is [`DEMOTE_AFTER`]
+/// or more and it runs under the state the last failure ran under (`failed_in`). A changed state is a new round, not a
+/// repeat of the failures.
+pub(crate) fn streak_of<S: PartialEq>(failures: u32, failed_in: Option<&S>, state: &S) -> Streak {
+    Streak { failures, demoted: failures >= DEMOTE_AFTER && failed_in == Some(state) }
+}
+
 /// The first wait after a failed round (section 3); each failure in a row doubles it, up to [`BACKOFF_CAP_SECS`].
 const BACKOFF_FIRST_SECS: u64 = 5;
 /// The longest wait after failed rounds: a failure that stays is tried this often, with no give-up (goal 3).
@@ -136,7 +143,7 @@ impl Inner {
             };
             self.requeue_busy();
             let state = (self.volume_set(), self.shared.passes.get());
-            let streak = Streak { failures, demoted: failures >= DEMOTE_AFTER && failed_in.as_ref() == Some(&state) };
+            let streak = streak_of(failures, failed_in.as_ref(), &state);
             let outcome = self.round_caught(&mut catalog, streak);
             drop(round);
             let end = match outcome {
@@ -310,5 +317,17 @@ mod tests {
         assert_eq!(earliest(None, Some(s(10))), Some(s(10)));
         assert_eq!(earliest(Some(s(5)), None), Some(s(5)));
         assert_eq!(earliest(None, None), None);
+    }
+
+    /// A round is demoted once `DEMOTE_AFTER` rounds have failed in a row under the state it runs under: not before, not
+    /// under a changed state, and not with no failure at all.
+    #[test]
+    fn three_failures_in_a_row_under_one_state_demote_the_round() {
+        let (under, other) = ("volumes and passes", "other volumes");
+        assert!(!streak_of(DEMOTE_AFTER - 1, Some(&under), &under).demoted, "two failures are not a repeat");
+        let demoted = streak_of(DEMOTE_AFTER, Some(&under), &under);
+        assert!(demoted.demoted && demoted.failures == DEMOTE_AFTER);
+        assert!(!streak_of(DEMOTE_AFTER, Some(&under), &other).demoted, "a changed state is a new round");
+        assert!(!streak_of(DEMOTE_AFTER, None, &under).demoted, "a round after no failure is not demoted");
     }
 }

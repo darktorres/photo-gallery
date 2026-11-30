@@ -54,7 +54,8 @@ impl AppendFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::run_folder;
+    use crate::readers;
+    use crate::testing::{ChildGuard, run_folder};
 
     #[test]
     fn lines_are_appended_and_read_back() {
@@ -95,5 +96,69 @@ mod tests {
         assert!(std::fs::remove_file(&path).is_err(), "a live log file was unlinked while it was open");
         drop(file);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    // A second writer is let in (the share mode allows writes from others), and the file cannot be unlinked while either
+    // handle is open: the delete is refused until the last of them is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_writer_is_let_in_and_the_file_stays_undeletable_while_either_is_open() {
+        let dir = run_folder("scratch_platform", "append-second").unwrap();
+        let path = dir.join("run.log");
+        let first = open(&path).unwrap();
+        first.write_line(b"first\n").unwrap();
+        let second = open(&path).expect("a second writer is let in while the first holds the file");
+        second.write_line(b"second\n").unwrap();
+        assert!(std::fs::remove_file(&path).is_err(), "a live log file was unlinked with two handles open");
+        drop(first);
+        assert!(std::fs::remove_file(&path).is_err(), "a live log file was unlinked with one handle open");
+        drop(second);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // A read-only file (a home made read-only) is refused for append: the open returns an error, not a panic, and the
+    // file is left as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_is_refused_for_append_with_an_error() {
+        let dir = run_folder("scratch_platform", "append-readonly").unwrap();
+        let path = dir.join("run.log");
+        std::fs::write(&path, b"kept\n").unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+        assert!(open(&path).is_err(), "a read-only file was opened for append");
+        // The file is made writable again, so the test's folder can be removed.
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "a scratch file of this test, restored to remove its folder"
+        )]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept\n");
+    }
+
+    /// The child of [`a_child_killed_mid_write_leaves_a_torn_tail_that_the_reader_returns_as_it_is`]: with
+    /// `PLATFORM_CHILD_APPEND` naming a file, it appends one whole line and the start of another with no newline, says
+    /// so, and waits to be killed. Without the variable it returns, so the normal run does nothing here.
+    #[test]
+    fn child_appends_a_torn_line() {
+        let Some(path) = std::env::var_os("PLATFORM_CHILD_APPEND") else { return };
+        let file = open(Path::new(&path)).unwrap();
+        file.write_line(b"{\"n\":1}\n").unwrap();
+        file.write_line(b"{\"n\":2,\"msg\":\"hal").unwrap();
+        println!("ready");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    // A child killed mid-write: the reader returns the torn line as the bytes that reached the file, with no panic. The
+    // caller trims it.
+    #[test]
+    fn a_child_killed_mid_write_leaves_a_torn_tail_that_the_reader_returns_as_it_is() {
+        let dir = run_folder("scratch_platform", "append-torn").unwrap();
+        let path = dir.join("run.log");
+        let mut child = ChildGuard::start("append::tests::child_appends_a_torn_line", "PLATFORM_CHILD_APPEND", &path);
+        child.kill().unwrap();
+        assert_eq!(readers::tail(&path, 1 << 20).unwrap(), b"{\"n\":1}\n{\"n\":2,\"msg\":\"hal".to_vec());
     }
 }

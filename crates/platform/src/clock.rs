@@ -230,4 +230,13 @@ mod tests {
         let offset = utc_offset_minutes();
         assert!((-840..=840).contains(&offset), "{offset} minutes");
     }
+
+    #[test]
+    fn the_local_time_is_a_valid_date() {
+        let now = local_time();
+        assert!(now.year >= 2020, "year {}", now.year);
+        assert!((1..=12).contains(&now.month), "month {}", now.month);
+        assert!((1..=31).contains(&now.day), "day {}", now.day);
+        assert!(now.hour < 24 && now.minute < 60 && now.second < 60 && now.millisecond < 1000);
+    }
 }

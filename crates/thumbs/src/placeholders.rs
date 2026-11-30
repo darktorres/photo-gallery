@@ -20,7 +20,7 @@ use pg_model::size::ThumbHeight;
 use pg_render::maker::{Maker, PLACEHOLDER_DECODE_SIDE, RenderTallies};
 use pg_thumbcache::{Source, ThumbCache};
 
-use crate::{BATCH, Failed, MakerSource, Ran, file_failed, stopped};
+use crate::{BATCH, Failed, MakerSource, PassLevel, Ran, file_failed, stopped};
 use pg_platform::clock::unix_now;
 use pg_span::Counts;
 
@@ -56,8 +56,24 @@ struct Worker {
     jpeg: Vec<u8>,
 }
 
+/// The placeholder pass's span at `level`: `pass.placeholders`, with its tallies its own (`tally_scope`).
+fn pass_span(level: PassLevel) -> tracing::Span {
+    match level {
+        PassLevel::Info => {
+            pg_span::pg_span!(tracing::Level::INFO, "pass.placeholders", pass = "placeholders", tally_scope = true)
+        }
+        PassLevel::Debug => {
+            pg_span::pg_span!(tracing::Level::DEBUG, "pass.placeholders", pass = "placeholders", tally_scope = true)
+        }
+    }
+}
+
 /// Makes the owed placeholders, committing in batches. `still_wanted` is asked after each batch: false ends the pass
-/// there, and what is left stays owed for the next round.
+/// there, and what is left stays owed for the next round. The pass's span is at `level`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pass's inputs, each its own: the catalog, the cache, the options, ..."
+)]
 pub fn run_while(
     catalog: &mut Catalog,
     cache: &ThumbCache,
@@ -66,10 +82,11 @@ pub fn run_while(
     still_wanted: &(dyn Fn() -> bool + Sync),
     maker: &MakerSource,
     ctl: &Control,
+    level: PassLevel,
 ) -> Ran<PlaceholderStats> {
     // The pass's span in the run's log: the pending query before its phase, the phase, and the transaction time it
     // caused (`pg_catalog` credits the write transactions to the nearest scope).
-    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.placeholders", pass = "placeholders", tally_scope = true);
+    let pass = pass_span(level);
     let _pass = pass.enter();
     let mut stats = PlaceholderStats {
         needed: 0,

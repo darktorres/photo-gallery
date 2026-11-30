@@ -46,6 +46,7 @@ use crate::core::{Catalog, ScanLease};
 use crate::error::{Error, Result};
 use crate::ledger::failure::kept_error;
 use crate::removal::overlapping_marker;
+use crate::seen::Marks;
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::types::{
     FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, Skip, SkipReason, Subtree,
@@ -172,6 +173,7 @@ impl Catalog {
         // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already).
         tx.execute("DELETE FROM temp.scan_seen", [])?;
         tx.commit()?;
+        self.seen.reset();
         Ok(ScanLease::new(self, scan, root.clone()))
     }
 
@@ -276,6 +278,7 @@ impl ScanLease<'_> {
             tx.execute("DELETE FROM temp.scan_seen", [])?;
         }
         tx.commit()?;
+        self.seen.reset();
         drop(sweeping);
         drop(sweep_span);
         pass.items(marked);
@@ -447,13 +450,16 @@ impl ScanLease<'_> {
             return Ok(());
         }
         let tx = self.conn.unchecked_transaction()?;
+        // The rows the set took (`INSERT OR IGNORE` takes none of a row it has), counted once the set has them.
+        let marks = Marks::default();
         {
             let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
             for &(id, unpaired) in rows {
-                insert.execute(params![id, unpaired])?;
+                marks.count(insert.execute(params![id, unpaired])?, unpaired);
             }
         }
         tx.commit()?;
+        self.seen.add(&marks);
         Ok(())
     }
 }
@@ -1051,6 +1057,106 @@ mod tests {
         the_folder_read_recognises_a_listing_that_matches_its_row_windows,
         the_folder_read_recognises_a_listing_that_matches_its_row_posix
     );
+
+    // The walk's count is of the rows its set took: a mark the set has already takes nothing, and giving the lease back
+    // empties the set and its count together.
+    fn the_walks_count_follows_the_rows_its_set_takes(rules: PathRules) {
+        let mut c = rooted(rules);
+        let root = p(rules, r"D:\r");
+        let scan = begin(&mut c, &root);
+        lease(&mut c, scan, &root).mark_seen(&[(1, true), (2, true), (3, false)]).unwrap();
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (3, 2));
+        lease(&mut c, scan, &root).mark_seen(&[(1, true), (4, false)]).unwrap();
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (4, 2), "a row the set has takes nothing");
+        ScanLease::new(&mut c, scan, root.clone()).release().unwrap();
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (0, 0), "given back: the set and its count are emptied");
+    }
+
+    under_both_rules!(
+        the_walks_count_follows_the_rows_its_set_takes,
+        the_walks_count_follows_the_rows_its_set_takes_windows,
+        the_walks_count_follows_the_rows_its_set_takes_posix
+    );
+
+    /// Records the file `name` (identity `file_ref`, volume 1) in `folder` of the walk `scan` of `root`, in its own batch.
+    fn record_in(c: &mut Catalog, scan: ScanId, root: &str, folder: &str, name: &str, file_ref: u64) {
+        let rules = c.rules();
+        let identity = FileIdentity::new(1, file_ref);
+        let prior = listed(c, &p(rules, folder), &[identity]).remove(0);
+        let tx = c.tx().unwrap();
+        let mut writer = tx.scan_writer(scan, &p(rules, root)).unwrap();
+        let folder = writer.folder(&p(rules, folder)).unwrap();
+        let ext = Ext::of_name(name).unwrap();
+        let name = Name::from(name);
+        let file = ScannedFile { identity, name: &name, ext, size: 1, mtime: 1, created: None, prior };
+        writer.record_file(&folder, &file).unwrap();
+        drop(writer);
+        tx.commit().unwrap();
+    }
+
+    /// A write's marks count when its transaction commits: one dropped without a commit (rolled back, as an error leaves
+    /// it) counts none, as the rows it marked are gone with it.
+    #[test]
+    fn a_rolled_back_write_counts_none_of_its_marks() {
+        let rules = pg_platform::native::PATH_RULES;
+        let mut c = rooted(rules);
+        let root = p(rules, r"D:\r");
+        let scan = begin(&mut c, &root);
+        {
+            let tx = c.tx().unwrap();
+            let mut writer = tx.scan_writer(scan, &root).unwrap();
+            let folder = writer.folder(&root).unwrap();
+            let name = Name::from("a.jpg");
+            let ext = Ext::of_name("a.jpg").unwrap();
+            let file = ScannedFile {
+                identity: FileIdentity::new(1, 7),
+                name: &name,
+                ext,
+                size: 10,
+                mtime: 100,
+                created: None,
+                prior: None,
+            };
+            writer.record_file(&folder, &file).unwrap();
+            drop(writer);
+        }
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (0, 0), "rolled back: nothing counted");
+        record_in(&mut c, scan, r"D:\r", r"D:\r", "a.jpg", 7);
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (1, 1), "committed: the new file is marked, and fresh");
+    }
+
+    /// `mark_missing`'s read loop ticks the thread's pulse once per folder it reads: a walk that saw both files, in two
+    /// folders, has nothing to mark, and the read alone moves the pulse twice.
+    #[test]
+    fn mark_missing_reads_move_the_pulse_once_per_folder() {
+        let rules = pg_platform::native::PATH_RULES;
+        let mut c = rooted(rules);
+        let root = p(rules, r"D:\r");
+        let scan = begin(&mut c, &root);
+        record_in(&mut c, scan, r"D:\r", r"D:\r", "a.jpg", 1);
+        record_in(&mut c, scan, r"D:\r", r"D:\r\sub", "b.jpg", 2);
+        let pulse = pg_span::current().expect("the test thread has a pulse");
+        let before = pulse.loop_progress();
+        assert_eq!(lease(&mut c, scan, &root).mark_missing(&[]).unwrap(), 0);
+        assert!(pulse.loop_progress() >= before + 2, "{} -> {}", before, pulse.loop_progress());
+    }
+
+    /// `mark_missing`'s write loop ticks the thread's pulse once per row it marks: a walk that saw neither of two files
+    /// marks both, and the pulse moves at least twice.
+    #[test]
+    fn mark_missing_writes_move_the_pulse_once_per_row() {
+        let rules = pg_platform::native::PATH_RULES;
+        let mut c = rooted(rules);
+        let root = p(rules, r"D:\r");
+        let first = begin(&mut c, &root);
+        record_in(&mut c, first, r"D:\r", r"D:\r", "a.jpg", 1);
+        record_in(&mut c, first, r"D:\r", r"D:\r", "b.jpg", 2);
+        let next = begin(&mut c, &root);
+        let pulse = pg_span::current().expect("the test thread has a pulse");
+        let before = pulse.loop_progress();
+        assert_eq!(lease(&mut c, next, &root).mark_missing(&[]).unwrap(), 2);
+        assert!(pulse.loop_progress() >= before + 2, "{} -> {}", before, pulse.loop_progress());
+    }
 
     // A walk's set of seen rows goes with its lease: giving the lease back (here, its drop) empties it.
     fn a_lease_given_back_empties_the_walks_set(rules: PathRules) {

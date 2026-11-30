@@ -171,7 +171,7 @@ impl Runner {
         shared.pinned = pins.readers.is_some();
         shared.profiles = config.profiles;
         shared.on_tuning = config.on_tuning;
-        register_gauges(&shared.catalog_path);
+        register_gauges(&shared.catalog_path, shared.thumbs.path());
         let shared = Arc::new(shared);
         let root = Arc::new(Control::new());
         let announce = shared.changes.clone();
@@ -357,11 +357,11 @@ fn wake_all_lanes(lanes: &Arc<Lanes>) -> impl Fn() + Send + Sync + 'static {
     }
 }
 
-/// Registers the gauges the watchdog reads on each snapshot: the catalog's file and its `-wal` (sizes from the file system,
-/// so no connection and no lock is taken), and the process's private bytes. Idempotent: the first registration of a name
-/// stays. The thumbs database's size and SQLite's memory figures are not registered: the runner holds neither the
-/// thumbs file's path nor a connection to read them through.
-fn register_gauges(catalog_path: &std::path::Path) {
+/// Registers the gauges the watchdog reads on each snapshot: the catalog's file and its `-wal`, and the thumbs database
+/// (sizes from the file system, so no connection and no lock is taken), the walks' `seen` rows (an atomic), and the
+/// process's private bytes. Idempotent: the first registration of a name stays. The thumbs database is sized by the path
+/// its cache has (`thumbs`; a disabled cache has none, and reads 0). SQLite's memory figures are not registered.
+fn register_gauges(catalog_path: &std::path::Path, thumbs: Option<&std::path::Path>) {
     fn file_len(path: &std::path::Path) -> u64 {
         std::fs::metadata(path).map_or(0, |m| m.len())
     }
@@ -369,8 +369,11 @@ fn register_gauges(catalog_path: &std::path::Path) {
     let mut wal = catalog_path.as_os_str().to_owned();
     wal.push("-wal");
     let wal = PathBuf::from(wal);
+    let thumbs = thumbs.map(std::path::Path::to_path_buf);
     pg_span::gauge("catalog.bytes", move || file_len(&catalog));
     pg_span::gauge("catalog.wal_bytes", move || file_len(&wal));
+    pg_span::gauge("thumbs.db_bytes", move || thumbs.as_deref().map_or(0, file_len));
+    pg_span::gauge("scan.seen_rows", pg_scan::seen_rows);
     pg_span::gauge("process.private_bytes", || pg_platform::process::stats().private_bytes);
 }
 
@@ -393,8 +396,9 @@ mod tests {
 
     use super::*;
     use crate::inner::Inner;
-    use crate::lane::Streak;
-    use crate::passes::{Borders, Cx, Hashes, Pairing, Scans, Thumbs};
+    use crate::lane::{DEMOTE_AFTER, Streak};
+    use crate::passes::{Borders, Cx, Hashes, Pairing, Scans, Thumbs, after_pairing};
+    use crate::shared::TestHooks;
 
     /// A height cell set to 64 pixels, as the grid asks at the start.
     fn height_64() -> HeightCell {
@@ -841,5 +845,107 @@ mod tests {
         let told = Notice::BordersCut { saved: 0, skipped: 1, failed: 0, failures: Vec::new(), unfinished: 0 };
         assert!(posted.contains(&told), "{posted:?}");
         assert!(runner.stop(Duration::from_secs(30)));
+    }
+
+    /// The after-pairing loop (`after_pairing`, one statement per thumbnail it forgets) bumps the calling thread's pulse
+    /// once per file, so a long run of them shows as moving (Stall diagnosis, item 1; Verification 3).
+    #[test]
+    fn after_pairings_forget_loop_bumps_the_pulse_once_per_file() {
+        let (dir, catalog_path, root) = library("runner-pulse-after", &["a.png", "b.png"]);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        let inner = job(&catalog_path, cache.clone(), RecordingSink::new());
+        let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let present = pg_catalog::fixture::state::present_files(&c).unwrap();
+        let replaced_ids: Vec<FileId> = present.iter().map(|f| f.0).collect();
+        assert_eq!(replaced_ids.len(), 2, "the two files of the library");
+        let pairing = pg_catalog::pair::Pairing { replaced_ids: replaced_ids.clone(), ..Default::default() };
+        let before = pg_span::current().map_or(0, |p| p.loop_progress());
+        after_pairing(&inner, PATH_RULES, &root, &pairing);
+        let after = pg_span::current().map_or(0, |p| p.loop_progress());
+        let files = u64::try_from(replaced_ids.len()).unwrap();
+        assert!(after >= before + files, "the pulse moved from {before} to {after} for {files} files");
+    }
+
+    /// A round the lane demoted (`Streak::demoted`) closes its round span at debug, and the thumbnail pass's span, which
+    /// `pg_thumbs` creates at the level the pass is given, at debug too.
+    #[test]
+    fn a_demoted_round_creates_the_thumbs_pass_span_at_debug() {
+        let (dir, catalog_path, _root) = library_sized("runner-demoted-round", &["a.png"], 300);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        let inner = job(&catalog_path, cache.clone(), RecordingSink::new());
+        let demoted = Streak { failures: DEMOTE_AFTER, demoted: true };
+        let (round, records) = pg_testkit::capture(|| inner.round(&mut None, demoted));
+        round.unwrap();
+        let closed = |name: &str| -> Vec<tracing::Level> {
+            records.iter().filter(|r| r.kind == Kind::Close && r.name == name).map(|r| r.level).collect()
+        };
+        let debug = tracing::Level::DEBUG;
+        let thumbs_passes = closed("pass.thumbs");
+        assert!(thumbs_passes.contains(&debug), "the thumbnail pass's span closed at debug: {thumbs_passes:?}");
+        let round_spans = closed("round");
+        assert!(round_spans.contains(&debug), "the round's span closed at debug: {round_spans:?}");
+    }
+
+    /// Three rounds that fail in a row make the next round a demoted one: the round that succeeds after them closes its
+    /// round span at debug, with its thumbnail pass's, while the failed rounds before it closed at info. A lane's round fails
+    /// here by a panic at its start (the test hook `on_round`), which the lane counts as a failed round, as it counts an
+    /// error. The catalog is not touched: an unopenable catalog fails the coordinator's route instead (its own `RoundFailed`,
+    /// retried every 15 seconds), so no lane would run a round at all. The lane's backoff after one, two and three failures
+    /// is 5, 10 and 20 seconds, so the round that succeeds starts about 35 seconds in.
+    #[test]
+    fn three_failed_rounds_in_a_row_demote_the_round_that_succeeds() {
+        let (dir, catalog_path, root) = library_sized("runner-demoted", &["a.png"], 300);
+        let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
+        let hooks = Arc::new(TestHooks::default());
+        let starts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = starts.clone();
+        hooks.on_round(move |_| {
+            if counter.fetch_add(1, Ordering::SeqCst) < DEMOTE_AFTER {
+                panic!("the test's failing round");
+            }
+        });
+        let (runner, records) = pg_testkit::capture(|| {
+            let runner = Runner::start_hooked(
+                catalog_path.clone(),
+                cache,
+                height_64(),
+                FeatureCell::new(Features::ALL),
+                Arc::new(SystemDrives),
+                hooks,
+            )
+            .unwrap();
+            // Work for the lane: a round with nothing to do starts none to fail.
+            runner.scan(vec![root]);
+            // `rounds` counts the lane's rounds as they end, failed ones too: three of them, then the round that succeeds.
+            pg_testkit::wait_until(
+                Duration::from_secs(30),
+                || "three failed rounds",
+                || runner.rounds() >= u64::from(DEMOTE_AFTER),
+            );
+            pg_testkit::wait_until(
+                Duration::from_secs(60),
+                || "the round that succeeds",
+                || runner.rounds() > u64::from(DEMOTE_AFTER),
+            );
+            runner
+        });
+        assert!(runner.stop(Duration::from_secs(30)));
+        // The round span's `failures` is the failures in a row it started with: 0, 1 and 2 for the failed rounds, and 3
+        // for the round that succeeds.
+        let rounds = |failures: &str| -> Vec<tracing::Level> {
+            records
+                .iter()
+                .filter(|r| r.kind == Kind::Close && r.name == "round" && r.field("failures") == Some(failures))
+                .map(|r| r.level)
+                .collect()
+        };
+        let (info, debug) = (tracing::Level::INFO, tracing::Level::DEBUG);
+        let (failed_before, demoted) = (rounds("2"), rounds("3"));
+        assert!(!failed_before.is_empty() && failed_before.iter().all(|l| *l == info), "{failed_before:?}");
+        assert!(!demoted.is_empty() && demoted.iter().all(|l| *l == debug), "{demoted:?}");
+        assert!(
+            records.iter().any(|r| r.kind == Kind::Close && r.name == "pass.thumbs" && r.level == debug),
+            "the demoted round's thumbnail pass closed at debug"
+        );
     }
 }

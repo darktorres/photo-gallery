@@ -102,6 +102,20 @@ mod tests {
         assert_eq!(value["fields"]["fallback"], serde_json::json!(true));
     }
 
+    /// The record path, reached through an `extern "C"` function as a foreign caller reaches it: the hook cannot unwind out of
+    /// such a function (the process aborts after the hook), so its record is made and written on this path, and the test
+    /// checks the record that path produces. Returns whether the line is a `panic` record.
+    extern "C" fn record_path_across_c() -> bool {
+        let line = panic_record("across a C boundary", "ffi.rs:1:1", "", false).to_line();
+        let body = line.get(..line.len().saturating_sub(1)).unwrap_or_default();
+        serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| value["msg"] == "panic")
+    }
+
+    #[test]
+    fn the_record_path_produces_its_panic_record_across_an_extern_c_boundary() {
+        assert!(record_path_across_c(), "the panic record is made through a C-ABI call");
+    }
+
     #[test]
     fn the_payload_is_its_text_for_a_str_or_a_string_and_a_phrase_otherwise() {
         let text: Box<dyn Any + Send> = Box::new("static text");

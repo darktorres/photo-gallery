@@ -10,6 +10,8 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
+use crate::diag;
+
 /// What a run's sidecar says about its process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Liveness {
@@ -36,6 +38,7 @@ impl LiveFile {
         match file.try_lock() {
             Ok(()) => Ok(LiveFile { _held: file }),
             Err(TryLockError::WouldBlock) => {
+                tracing::trace!(path = %path.display(), "the sidecar is held by another handle: its run is live");
                 Err(io::Error::new(io::ErrorKind::WouldBlock, "the run's liveness sidecar is already locked"))
             }
             Err(TryLockError::Error(error)) => Err(error),
@@ -46,16 +49,31 @@ impl LiveFile {
 /// The verdict on the sidecar at `path`: `Live` when another handle holds its lock, `Dead` when the lock is free (the lock
 /// is taken and released again here), and `Unknown` for any error, a missing file included.
 pub fn liveness(path: &Path) -> Liveness {
-    let Ok(file) = OpenOptions::new().read(true).open(path) else { return Liveness::Unknown };
-    match file.try_lock() {
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            tracing::trace!(path = %path.display(), "no sidecar: no verdict on the run");
+            return Liveness::Unknown;
+        }
+        Err(error) => {
+            diag::failure("sidecar_unreadable", &error.to_string());
+            return Liveness::Unknown;
+        }
+    };
+    let verdict = match file.try_lock() {
         Ok(()) => {
             // Released at once; the handle's close would release it too.
             let _ = file.unlock();
             Liveness::Dead
         }
         Err(TryLockError::WouldBlock) => Liveness::Live,
-        Err(TryLockError::Error(_)) => Liveness::Unknown,
-    }
+        Err(TryLockError::Error(error)) => {
+            diag::failure("sidecar_lock_failed", &error.to_string());
+            Liveness::Unknown
+        }
+    };
+    tracing::trace!(path = %path.display(), verdict = ?verdict, "liveness of a run's sidecar");
+    verdict
 }
 
 /// The exclusive lock on a dead run's sidecar, which the claimant holds while the value lives. Whoever wins the claim is the
@@ -71,8 +89,14 @@ pub struct DeadClaim {
 pub fn claim_dead(path: &Path) -> io::Result<Option<DeadClaim>> {
     let file = open_sidecar(path, false)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(DeadClaim { _held: file })),
-        Err(TryLockError::WouldBlock) => Ok(None),
+        Ok(()) => {
+            tracing::trace!(path = %path.display(), "claim won on a dead run's sidecar");
+            Ok(Some(DeadClaim { _held: file }))
+        }
+        Err(TryLockError::WouldBlock) => {
+            tracing::trace!(path = %path.display(), "claim lost: another handle holds the sidecar");
+            Ok(None)
+        }
         Err(TryLockError::Error(error)) => Err(error),
     }
 }
@@ -94,7 +118,8 @@ fn open_sidecar(path: &Path, create: bool) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::run_folder;
+    use crate::testing::{ChildGuard, run_folder};
+    use std::time::Duration;
 
     // The three outcomes, with one process: a second handle on a locked file fails its try_lock with WouldBlock on both
     // platforms, which is what a live process looks like from outside. The dead case is the same sidecar once it is released.
@@ -139,5 +164,45 @@ mod tests {
     fn a_claim_on_a_missing_sidecar_is_an_error() {
         let dir = run_folder("scratch_platform", "live-missing").unwrap();
         assert!(claim_dead(&dir.join("never.live")).is_err());
+    }
+
+    // The oracle as a second handle sees it: while the hold lives, a second handle's try_lock fails and the verdict is Live;
+    // a missing sidecar is Unknown; once the hold drops, the lock is free and the verdict is Dead.
+    #[test]
+    fn a_second_handle_is_refused_the_lock_of_a_held_sidecar() {
+        let dir = run_folder("scratch_platform", "live-oracle").unwrap();
+        let path = dir.join("run.live");
+        assert_eq!(liveness(&dir.join("never.live")), Liveness::Unknown);
+        let held = LiveFile::hold(&path).unwrap();
+        let other = OpenOptions::new().read(true).open(&path).unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)), "a held sidecar gave a second lock");
+        assert_eq!(liveness(&path), Liveness::Live);
+        drop(held);
+        assert_eq!(liveness(&path), Liveness::Dead);
+        other.try_lock().unwrap();
+        other.unlock().unwrap();
+    }
+
+    /// The child of [`a_sidecar_held_by_a_child_is_live_until_the_child_is_killed`]: with `PLATFORM_CHILD_LIVE` naming a
+    /// sidecar, it holds that sidecar, says so, and waits to be killed. Without the variable it returns, so the normal run
+    /// does nothing here.
+    #[test]
+    fn child_holds_a_sidecar() {
+        let Some(path) = std::env::var_os("PLATFORM_CHILD_LIVE") else { return };
+        let _held = LiveFile::hold(Path::new(&path)).unwrap();
+        println!("ready");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    // A process that is killed while holding its sidecar reads as dead: the OS releases the lock with the process.
+    #[test]
+    fn a_sidecar_held_by_a_child_is_live_until_the_child_is_killed() {
+        let dir = run_folder("scratch_platform", "live-child").unwrap();
+        let path = dir.join("run.live");
+        let mut child = ChildGuard::start("live::tests::child_holds_a_sidecar", "PLATFORM_CHILD_LIVE", &path);
+        assert_eq!(liveness(&path), Liveness::Live, "a running child holds its sidecar");
+        child.kill().unwrap();
+        assert_eq!(liveness(&path), Liveness::Dead, "a killed child's sidecar is released");
+        assert!(claim_dead(&path).unwrap().is_some(), "the dead run is claimable");
     }
 }

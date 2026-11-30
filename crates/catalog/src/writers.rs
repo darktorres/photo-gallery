@@ -23,6 +23,7 @@ use pg_model::versions::PLACEHOLDER_VERSION;
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 use crate::ledger::failure::{Failure, kept_error};
+use crate::seen::Marks;
 use crate::types::PairingWork;
 use crate::types::{
     DELETE_FILE_RATING, DELETE_RATING, DELETE_SIDES, FOLDER_FAILED, Folder, Hit, Recorded, SET_FILE_RATING, SET_RATING,
@@ -139,6 +140,8 @@ pub struct ScanWriter<'tx> {
     identity_row: CachedStatement<'tx>,
     /// Marks a row seen by this walk (`temp.scan_seen`), with whether it is unpaired.
     insert_seen: CachedStatement<'tx>,
+    /// This transaction's marks of the walk, counted as `insert_seen` takes rows (`crate::seen`).
+    marks: &'tx Marks,
     /// The id of the row the last insert made.
     last_id: CachedStatement<'tx>,
     backfill: CachedStatement<'tx>,
@@ -169,6 +172,7 @@ impl<'tx> ScanWriter<'tx> {
         scan: ScanId,
         rules: PathRules,
         root: &RulePath,
+        marks: &'tx Marks,
     ) -> Result<ScanWriter<'tx>> {
         crate::lease::HeldLease { scan, rules, root }.hold(tx)?;
         crate::lifecycle::stamp_held_exts(tx)?;
@@ -194,6 +198,7 @@ impl<'tx> ScanWriter<'tx> {
                 "SELECT id, unpaired FROM files WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND file_ref = ?2",
             )?,
             insert_seen: tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?,
+            marks,
             last_id: tx.prepare_cached("SELECT last_insert_rowid()")?,
             backfill: tx.prepare_cached("UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL")?,
             displace: tx.prepare_cached(
@@ -290,6 +295,7 @@ impl<'tx> ScanWriter<'tx> {
             under,
             known,
             insert_seen,
+            marks,
             last_id,
             backfill,
             displace,
@@ -325,7 +331,7 @@ impl<'tx> ScanWriter<'tx> {
         let Some(hit) = hit else {
             let volume = volumes.id(volume)?;
             write_new(new_file, f, folder, volume, change_number(bump, change)?)?;
-            mark_new_seen(last_id, insert_seen)?;
+            mark_new_seen(last_id, insert_seen, marks)?;
             return Ok(Recorded::Changed);
         };
         // A present row of another root is that root's (a second path to its file). A missing one does not keep the
@@ -338,17 +344,17 @@ impl<'tx> ScanWriter<'tx> {
             displace.execute(params![hit.id])?;
             let volume = volumes.id(volume)?;
             write_new(new_file, f, folder, volume, change_number(bump, change)?)?;
-            mark_new_seen(last_id, insert_seen)?;
+            mark_new_seen(last_id, insert_seen, marks)?;
             return Ok(Recorded::Changed);
         }
         if hit.created.is_none() && f.created.is_some() {
             backfill.execute(params![hit.id, f.created])?;
         }
         if hit.same || write_changed(changed_file, f, folder, hit.id)? == 0 {
-            insert_seen.execute(params![hit.id, hit.unpaired])?;
+            mark_row(insert_seen, marks, hit.id, hit.unpaired)?;
             return Ok(Recorded::Same);
         }
-        insert_seen.execute(params![hit.id, hit.unpaired])?;
+        mark_row(insert_seen, marks, hit.id, hit.unpaired)?;
         Ok(Recorded::Changed)
     }
 
@@ -362,16 +368,21 @@ impl<'tx> ScanWriter<'tx> {
             })
             .optional()?;
         if let Some((id, unpaired)) = row {
-            self.insert_seen.execute(params![id, unpaired])?;
+            mark_row(&mut self.insert_seen, self.marks, id, unpaired != 0)?;
         }
         Ok(())
     }
 }
 
 /// Marks the row the last insert made as seen by the walk. A new row is unpaired, as the insert made it.
-fn mark_new_seen(last_id: &mut Statement<'_>, insert_seen: &mut Statement<'_>) -> Result<()> {
+fn mark_new_seen(last_id: &mut Statement<'_>, insert_seen: &mut Statement<'_>, marks: &Marks) -> Result<()> {
     let id: i64 = last_id.query_row([], |r| r.get(0))?;
-    insert_seen.execute(params![id, 1])?;
+    mark_row(insert_seen, marks, id, true)
+}
+
+/// Marks row `id` as seen by the walk in its set (`insert_seen`), counting the mark in `marks` when the set took the row.
+fn mark_row(insert_seen: &mut Statement<'_>, marks: &Marks, id: i64, unpaired: bool) -> Result<()> {
+    marks.count(insert_seen.execute(params![id, unpaired])?, unpaired);
     Ok(())
 }
 

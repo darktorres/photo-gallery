@@ -247,7 +247,8 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     )
     .unwrap();
     let sixty_four = pg_model::size::ThumbHeight::new(64).expect("a height in range");
-    let made = pg_thumbs::run(&cache, &dir.join("catalog.sqlite"), sixty_four, &opts, &ctl).unwrap();
+    let made = pg_thumbs::run(&cache, &dir.join("catalog.sqlite"), sixty_four, &opts, &ctl, pg_thumbs::PassLevel::Info)
+        .unwrap();
     assert_eq!((made.made, made.failed), (6, 0));
 }
 

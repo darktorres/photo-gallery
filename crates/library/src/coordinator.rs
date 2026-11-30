@@ -668,6 +668,11 @@ impl Lanes {
                 return None;
             }
         }
+        // `wait_idle` looks at the stop only while it waits: a stop asked while the lanes were parked is seen here too, when
+        // they were already idle and it did not wait (the removal then leaves its park, as a stop during the wait does).
+        if stop.stop_requested() {
+            return None;
+        }
         Some(holds)
     }
 

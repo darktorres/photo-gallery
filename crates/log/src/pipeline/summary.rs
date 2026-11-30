@@ -51,7 +51,12 @@ pub fn summarize_records(records: &[Value]) -> String {
     }
     let num = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64).unwrap_or(0.0);
     let int = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let pid = records.iter().find_map(|v| v.get("pid").and_then(Value::as_u64)).unwrap_or(0);
+    // The process is the session record's (`fields.pid`), the first session the file has.
+    let pid = records
+        .iter()
+        .filter(|v| kind(v) == Some("session"))
+        .find_map(|v| v.get("fields")?.get("pid")?.as_u64())
+        .unwrap_or(0);
     // The run's wall time: from the first span opened (its close less its duration) to the last one closed.
     let start = ends.iter().copied().map(|v| num(v, "mono_ms") - num(v, "dur_ms")).fold(f64::INFINITY, f64::min);
     let end = ends.iter().copied().map(|v| num(v, "mono_ms")).fold(f64::NEG_INFINITY, f64::max);
@@ -160,7 +165,7 @@ mod tests {
     /// Three spans: `pass.import` twice (the larger total), `scan.walk` once.
     fn sample() -> Vec<Value> {
         vec![
-            json!({ "kind": "session", "pid": 4242, "t": 1, "fields": {} }),
+            json!({ "kind": "session", "t": 1, "fields": { "pid": 4242 } }),
             json!({ "kind": "begin", "sid": 1, "msg": "pass.import" }),
             end("pass.import", 1_000, 1_000.0, 400.0, 100, 0, 1),
             end("pass.import", 2_000, 1_000.0, 600.0, 200, 0, 0),
@@ -188,6 +193,20 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines.get(2).is_some_and(|l| l.starts_with("pass.import")), "{text}");
         assert!(lines.get(3).is_some_and(|l| l.starts_with("scan.walk")), "{text}");
+    }
+
+    /// The same spans as the old perf table's summary test gave it (its step, count, times, items, bytes, failures and
+    /// share of the run's wall time): every row's cells, in the old order, from the records of the new format.
+    #[test]
+    fn the_rows_carry_the_old_tables_cells_in_the_old_order() {
+        let text = summarize_records(&sample());
+        let rows: Vec<Vec<&str>> =
+            text.lines().skip(2).take(2).map(|line| line.split_whitespace().collect::<Vec<&str>>()).collect();
+        let expected = [
+            vec!["pass.import", "2", "2.000", "1.000", "100.0%", "300", "150", "0", "1"],
+            vec!["scan.walk", "1", "0.500", "0.500", "25.0%", "0", "0", "8192", "0"],
+        ];
+        assert_eq!(rows, expected, "{text}");
     }
 
     #[test]

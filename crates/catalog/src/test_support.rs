@@ -74,6 +74,7 @@ pub(crate) fn begin(c: &mut Catalog, root: &RulePath) -> ScanId {
     crate::roots::ensure_seen(&c.conn).unwrap();
     // As `begin_scan` does: a walk starts with no rows seen (the previous walk's set went with its lease).
     c.conn.execute("DELETE FROM temp.scan_seen", []).unwrap();
+    c.seen.reset();
     crate::roots::open_walk(&c.conn, &bytes, "a test").unwrap()
 }
 

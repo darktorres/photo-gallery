@@ -305,3 +305,50 @@ fn clear_except(folder: &Path, keep: &str) {
         let _ = if is_dir { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) };
     }
 }
+
+/// A child process of a test binary, killed and reaped when this value drops, so a failed assertion in the test that started
+/// it does not leave the child running. See [`ChildGuard::start`].
+#[cfg(test)]
+pub(crate) struct ChildGuard {
+    child: std::process::Child,
+}
+
+#[cfg(test)]
+impl ChildGuard {
+    /// Starts this test binary again, running only `test` (the path libtest names it by, such as `live::tests::name`), with
+    /// `var` set to `value` in its environment. Returns once the child prints `ready` on its stdout. The child's test returns
+    /// at once unless `var` is set, so the binary's normal run does nothing there.
+    pub(crate) fn start(test: &str, var: &str, value: &Path) -> ChildGuard {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(var, value)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        // Owned from here on, so a failed read below still kills the child.
+        let guard = ChildGuard { child };
+        let mut reader = io::BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "the child {test} ended before it said ready");
+            if line.trim_end() == "ready" {
+                return guard;
+            }
+        }
+    }
+
+    /// Kills the child and waits for it to end. Once it has, the OS has released whatever it held.
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()?;
+        self.child.wait().map(|_| ())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.kill();
+    }
+}

@@ -146,6 +146,7 @@ fn ratings_and_turns_reach_the_files() {
         &|| true,
         &pg_thumbs::new_maker,
         &ctl,
+        pg_thumbs::PassLevel::Info,
     )
     .unwrap();
     let before = ids(&c).unwrap();
@@ -229,6 +230,7 @@ fn ratings_and_turns_reach_the_files() {
         &|| true,
         &pg_thumbs::new_maker,
         &ctl,
+        pg_thumbs::PassLevel::Info,
     )
     .unwrap();
     assert!(placeholder_turns(&c).iter().all(|&t| t == 0), "re-made placeholders: {:?}", placeholder_turns(&c));
@@ -335,7 +337,7 @@ fn a_file_whose_name_is_not_utf8_is_imported_and_rated_in_place() {
     let (thumbs, quiet) = thumbs(&dir, &c).unwrap();
     // The thumbnail pass makes both: the JPEG's, and the clip's (read by the video reader from its own bytes).
     let sixty_four = pg_model::size::ThumbHeight::new(64).expect("a height in range");
-    let made = pg_thumbs::run(&thumbs, &catalog_path, sixty_four, &opts, &ctl).unwrap();
+    let made = pg_thumbs::run(&thumbs, &catalog_path, sixty_four, &opts, &ctl, pg_thumbs::PassLevel::Info).unwrap();
     assert_eq!((made.made, made.failed), (2, 0), "thumbnails of both files");
     let writer =
         Writer::start(catalog_path.clone(), thumbs.clone(), Arc::new(Bus::new(16)), RecordingSink::new()).unwrap();

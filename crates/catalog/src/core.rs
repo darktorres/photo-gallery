@@ -1,6 +1,6 @@
 //! The catalog's lifecycle: `Catalog` prepared, opened and closed, its transaction `Tx` and the writers it hands out,
 //! and a walk's lease (`ScanLease`, which `Catalog::begin_scan` takes). Uses `lifecycle`, `rebuild`, `writers`,
-//! `lease`, `progress`, `classify`, `schema`, `transaction`, `types` and `error`. Every other concern's methods are in its own module's `impl Catalog`
+//! `lease`, `progress`, `classify`, `schema`, `seen`, `transaction`, `types` and `error`. Every other concern's methods are in its own module's `impl Catalog`
 //! (`roots`, `lookup`, `work`, `borders`, `browse`, `queue`, `dups`, `pair`, `inbox`, `ledger`); this calls none of
 //! them.
 
@@ -31,6 +31,7 @@ use crate::schema::{
     Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, mismatch,
     register, version_in, version_of,
 };
+use crate::seen::{Marks, SeenCount, register_gauges};
 use crate::transaction::{WriteTx, checkpoint_truncate, write_transaction};
 use crate::types::{PREPARE_CACHE_KIB, Rebuilt, Versions, key_version_text};
 use crate::writers::{AnalysisWriter, BordersWriter, LedgerWriter, PairsWriter, PlaceholderWriter, ScanWriter};
@@ -48,6 +49,9 @@ pub struct Catalog {
     _live: Option<pg_dbfile::Live>,
     /// How many PASSIVE checkpoints this catalog has run ([`Catalog::checkpoint_passive`]).
     passive: AtomicU64,
+    /// The rows this connection's walk has marked in its set (`temp.scan_seen`), and the fresh ones: the pairing's total,
+    /// and the gauges' share of the process ([`SeenCount`]).
+    pub(crate) seen: SeenCount,
 }
 
 impl Catalog {
@@ -328,7 +332,8 @@ impl<'a> Prepare<'a> {
         // come in meanwhile, since the preparer's lock is still held).
         drop(exclusive);
         let live = if memory { None } else { Some(take_shared(path)?) };
-        Ok(Catalog { conn, rules, rebuilt, _live: live, passive: AtomicU64::new(0) })
+        register_gauges();
+        Ok(Catalog { conn, rules, rebuilt, _live: live, passive: AtomicU64::new(0), seen: SeenCount::default() })
     }
 }
 
@@ -377,7 +382,8 @@ impl Catalog {
         }
         check_rules(&conn, path, rules)?;
         register(&conn, rules)?;
-        Ok(Catalog { conn, rules, rebuilt: None, _live: live, passive: AtomicU64::new(0) })
+        register_gauges();
+        Ok(Catalog { conn, rules, rebuilt: None, _live: live, passive: AtomicU64::new(0), seen: SeenCount::default() })
     }
 
     /// The path rules the catalog's paths are stored under.
@@ -541,12 +547,16 @@ impl Drop for BoundedCache<'_> {
 pub struct Tx<'c> {
     inner: WriteTx<'c>,
     rules: PathRules,
+    /// The walk's marks this transaction has made: they join the connection's count when it commits, and not otherwise.
+    marks: Marks,
+    /// The connection's count of its walk's marks.
+    seen: &'c SeenCount,
 }
 
 impl Catalog {
     /// Begin a transaction on the catalog (see [`Tx`]).
     pub fn tx(&mut self) -> Result<Tx<'_>> {
-        Ok(Tx { inner: write_transaction(&self.conn)?, rules: self.rules })
+        Ok(Tx { inner: write_transaction(&self.conn)?, rules: self.rules, marks: Marks::default(), seen: &self.seen })
     }
 }
 
@@ -555,7 +565,7 @@ impl Tx<'_> {
     /// of each batch the walk writes), which must still be the walk's ([`Error::RootRemoved`], [`Error::LeaseLost`]),
     /// and resolves the library folder that holds `root`, once, for the folder ledger.
     pub fn scan_writer(&self, scan: ScanId, root: &RulePath) -> Result<ScanWriter<'_>> {
-        ScanWriter::new(&self.inner, scan, self.rules, root)
+        ScanWriter::new(&self.inner, scan, self.rules, root, &self.marks)
     }
 
     /// The writer of the failure ledger, in this transaction: what a batch failed on is stored with what it made, or
@@ -585,9 +595,13 @@ impl Tx<'_> {
         Ok(PairsWriter::new(&self.inner))
     }
 
-    /// Commit what was written through this transaction's writers.
+    /// Commit what was written through this transaction's writers. The walk's marks they made are counted once it has
+    /// committed (a transaction that fails or is dropped counts none).
     pub fn commit(self) -> Result<()> {
-        Ok(self.inner.commit()?)
+        let Tx { inner, marks, seen, .. } = self;
+        inner.commit()?;
+        seen.add(&marks);
+        Ok(())
     }
 }
 
@@ -640,12 +654,12 @@ impl<'c> ScanLease<'c> {
     /// The pairing at the end of the scan of the lease's folder, over what `coverage` says the scan saw: the pass itself
     /// is in `pair::after_scan`, which is crate-private.
     pub fn pair_after_scan(&self, coverage: Coverage<'_>) -> std::result::Result<Pairing, Box<PairingFailed>> {
-        crate::pair::after_scan(&self.catalog.conn, self.held(), coverage)
+        crate::pair::after_scan(&self.catalog.conn, self.held(), coverage, &self.catalog.seen)
     }
 
     /// Give the lease back now, with the error if it can't be (dropping it gives it back too, but says nothing).
     pub fn release(self) -> Result<()> {
-        release_lease(&self.catalog.conn, self.scan)
+        release_lease(&self.catalog.conn, &self.catalog.seen, self.scan)
     }
 }
 
@@ -666,15 +680,16 @@ impl DerefMut for ScanLease<'_> {
 impl Drop for ScanLease<'_> {
     /// A lease that can't be given back now (the catalog locked past the busy timeout) expires in `SCAN_LEASE_SECS`.
     fn drop(&mut self) {
-        let _ = release_lease(&self.catalog.conn, self.scan);
+        let _ = release_lease(&self.catalog.conn, &self.catalog.seen, self.scan);
     }
 }
 
-/// Give back the lease of walk `scan`, on `conn`; nothing is written when it is gone already (a complete walk gave it
-/// back in its last transaction).
-pub(crate) fn release_lease(conn: &Connection, scan: ScanId) -> Result<()> {
+/// Give back the lease of walk `scan`, on `conn` (whose walk's count is `seen`); nothing is written when it is gone
+/// already (a complete walk gave it back in its last transaction).
+pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -> Result<()> {
     // The walk's rows seen go with its lease: the next walk starts with none.
     conn.execute("DELETE FROM temp.scan_seen", [])?;
+    seen.reset();
     let held: bool = conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM scan_leases WHERE id = ?1)")?
         .query_row([scan.get()], |r| r.get(0))?;

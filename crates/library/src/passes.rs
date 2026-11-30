@@ -14,12 +14,19 @@ use pg_model::num::count_u64;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_scan::ScanError;
 use pg_span::Counts;
+use pg_thumbs::PassLevel;
 
 use crate::Error;
 use crate::inner::Inner;
 use crate::scans;
 use crate::shared::Shared;
 use crate::tuning::TunedPass;
+
+/// The level of the thumbnail and placeholder passes' spans (`pass.thumbs`, `pass.placeholders`, created by `pg_thumbs`):
+/// the round's level, as the lane's own pass spans have it (`Cx::demoted`).
+fn pass_level(demoted: bool) -> PassLevel {
+    if demoted { PassLevel::Debug } else { PassLevel::Info }
+}
 
 /// A pass's span, with its `pass` and `lane` fields and the tallies its transactions credit: at `info`, or at `debug` while
 /// the lane's rounds keep failing (`Cx::demoted`). Both callsites are literal, so each keeps its own level.
@@ -419,6 +426,7 @@ impl Pass<Cx<'_>> for Thumbs {
             &|| heights.get() == Some(height) && !thumbs.suspended(),
             &pg_thumbs::new_maker,
             &cx.inner.ctl,
+            pass_level(cx.demoted),
         );
         // What the pass did is reported however it ended (section 10, D6): its ledger outcome, its unreadable files.
         let (s, error) = match ran {
@@ -489,6 +497,7 @@ impl Pass<Cx<'_>> for Placeholders {
             &|| !thumbs.suspended(),
             &pg_thumbs::new_maker,
             &cx.inner.ctl,
+            pass_level(cx.demoted),
         );
         match ran {
             Ok(_) => Ok(Step::Done),

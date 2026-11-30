@@ -1785,6 +1785,7 @@ dependencies = [
 name = "pg-log"
 version = "0.1.0-dev"
 dependencies = [
+ "pg-catalog",
  "pg-model",
  "pg-platform",
  "pg-span",
@@ -1829,6 +1830,7 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "pg-model",
+ "tracing",
  "windows",
  "windows-sys",
 ]

@@ -46,7 +46,7 @@ pub use config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 pub use maintenance::Drift;
 pub use types::{Effect, EntryRow, Event, FORMAT_JPEG, Pending, Snapshot, Source, Thumb, ThumbWork, Usage};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pg_model::cache::ThumbCap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,8 +70,6 @@ use crate::schema::APPLICATION_ID;
 #[cfg(test)]
 use pg_model::turns::Turns;
 use pg_platform::clock::unix_now;
-#[cfg(test)]
-use std::path::PathBuf;
 
 /// The thumbnail cache. Without a file (it couldn't be opened, `disabled`), nothing is kept: thumbnails are made
 /// every time they are shown. Suspended (the user turned the cache off), it keeps nothing new and serves nothing
@@ -79,6 +77,8 @@ use std::path::PathBuf;
 /// back on serves what it held.
 pub struct ThumbCache {
     store: Option<Store>,
+    /// The cache file's path, as `open` was given it (`None` when disabled): [`ThumbCache::path`].
+    path: Option<PathBuf>,
     suspended: AtomicBool,
     /// The bus the cache's events go to (the reads' events here; the writer's on its own thread). `None` when disabled,
     /// and taken by [`ThumbCache::close`]: a cache that is closed holds no bus, so the bus's subscribers see it end.
@@ -134,6 +134,7 @@ impl ThumbCache {
             .map_err(|e| Error::step("start the thumbnail cache writer", e))?;
         Ok(ThumbCache {
             store: Some(Store { readers: ReaderPool::new(path), inbox, writer, _live: live }),
+            path: Some(path.to_path_buf()),
             suspended: AtomicBool::new(false),
             events: Mutex::new(Some(read_events)),
             read_failing: AtomicBool::new(false),
@@ -145,6 +146,7 @@ impl ThumbCache {
     pub fn disabled() -> ThumbCache {
         ThumbCache {
             store: None,
+            path: None,
             suspended: AtomicBool::new(false),
             events: Mutex::new(None),
             read_failing: AtomicBool::new(false),
@@ -160,6 +162,12 @@ impl ThumbCache {
     /// Whether the cache is turned off (see [`ThumbCache::set_suspended`]). Not whether it could be opened.
     pub fn suspended(&self) -> bool {
         self.suspended.load(Ordering::SeqCst)
+    }
+
+    /// The cache file's path, as [`ThumbCache::open`] was given it; `None` for a disabled cache. The path is all it gives:
+    /// a reader of the file's size (a gauge) reads the file system, not the cache, so it takes no lock of the cache's.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn send(&self, op: Op) -> Result<()> {

@@ -119,4 +119,10 @@ mod tests {
         assert!(home_for(false, env(&[("TMPDIR", "/tmp")])).is_err());
         assert!(home_for(true, env(&[])).is_err());
     }
+
+    #[test]
+    fn the_temp_folder_is_an_existing_folder() {
+        let folder = temp_folder();
+        assert!(folder.is_dir(), "{} is not a folder", folder.display());
+    }
 }

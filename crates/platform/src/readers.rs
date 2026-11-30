@@ -69,4 +69,40 @@ mod tests {
         let (past, len) = read_range(&path, 500, 6).unwrap();
         assert_eq!((past.len(), len), (0, 19));
     }
+
+    #[test]
+    fn a_range_past_the_end_returns_the_bytes_that_are_there() {
+        let dir = run_folder("scratch_platform", "range-end").unwrap();
+        let path = dir.join("run.log");
+        std::fs::write(&path, b"first\nsecond\nthird\n").unwrap();
+        // Offset 15 leaves four bytes; the bound of 100 asks for more than the file holds.
+        let (bytes, len) = read_range(&path, 15, 100).unwrap();
+        assert_eq!((bytes, len), (b"ird\n".to_vec(), 19));
+    }
+
+    #[test]
+    fn an_empty_file_and_an_offset_at_its_end_read_nothing() {
+        let dir = run_folder("scratch_platform", "range-empty").unwrap();
+        let empty = dir.join("empty.log");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(read_range(&empty, 0, 64).unwrap(), (Vec::<u8>::new(), 0_u64));
+        assert_eq!(tail(&empty, 64).unwrap(), Vec::<u8>::new());
+        let path = dir.join("run.log");
+        std::fs::write(&path, b"first\nsecond\nthird\n").unwrap();
+        assert_eq!(read_range(&path, 19, 64).unwrap(), (Vec::<u8>::new(), 19_u64));
+    }
+
+    // A run of NUL bytes that a failed write left behind is returned as bytes: the reader does not interpret it.
+    #[test]
+    fn an_injected_nul_run_is_returned_as_bytes_unchanged() {
+        let dir = run_folder("scratch_platform", "tail-nul").unwrap();
+        let path = dir.join("run.log");
+        let mut bytes = b"{\"n\":1}\n".to_vec();
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(b"{\"n\":2}\n");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(tail(&path, 1 << 20).unwrap(), bytes);
+        let (run, len) = read_range(&path, 8, 16).unwrap();
+        assert_eq!((run, len), (vec![0_u8; 16], u64::try_from(bytes.len()).unwrap()));
+    }
 }

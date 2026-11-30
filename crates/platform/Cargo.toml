@@ -21,6 +21,9 @@ libc.workspace = true
 [dependencies]
 pg-model = { path = "../model" }
 libloading.workspace = true
+# The platform's decisions are traced as events, and its failure classes counted (`diag`). Events only: no spans or pulses,
+# since `pg-span` depends on this crate.
+tracing.workspace = true
 
 # The test folders and their helpers (`testing`), for pg-testkit: a production build does not compile them. Its own tests
 # compile them under `cfg(test)`.

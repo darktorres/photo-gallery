@@ -196,6 +196,12 @@ pub(crate) fn create(home: &Path, start_ms: u64, pid: u32) -> io::Result<&'stati
 /// within [`CONTENTION`] queues the line on the ring instead. Nothing is written before the run file exists.
 pub(crate) fn write_line(line: &[u8]) {
     let Some(run) = RUN.get() else { return };
+    write_line_to(run, line);
+}
+
+/// [`write_line`] on the run file `run`: a writer that gets the mutex drains the ring first, then writes its line;
+/// one that can't get it within [`CONTENTION`] queues its line on the ring.
+fn write_line_to(run: &Run, line: &[u8]) {
     match acquire(CONTENTION) {
         Some(mut writer) => {
             drain(run, &mut writer);
@@ -469,14 +475,56 @@ mod tests {
         assert!(!has_session_end(&without).expect("a scan"));
     }
 
+    /// The tests that use the process-wide writer mutex and overflow ring take this, one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// An empty ring with no drops counted: the tests that fill it start from here, so their counts are their own.
+    fn clear_ring() {
+        let mut ring = lock(&RING);
+        ring.lines.clear();
+        ring.dropped = 0;
+    }
+
+    /// A run file of its own in a scratch folder, with its sidecar held as a live run's is.
+    fn scratch_run(name: &str) -> Run {
+        let dir = pg_testkit::run_folder("scratch_log", name).unwrap();
+        let path = dir.join("run.log");
+        let live = LiveFile::hold(&path.with_extension(SIDECAR_EXT)).unwrap();
+        let file = append::open(&path).unwrap();
+        Run { path, start_ms: 0, file, _live: live }
+    }
+
     #[test]
-    fn the_overflow_ring_drops_its_oldest_and_counts_them() {
-        let before = lock(&RING).dropped;
-        for i in 0..(RING_CAP + 5) {
+    fn a_contended_writer_queues_its_line_and_the_next_writer_drains_it_first() {
+        let _serial = lock(&SERIAL);
+        clear_ring();
+        let run = scratch_run("contention");
+        let held = lock(&WRITER);
+        write_line_to(&run, b"queued\n");
+        assert_eq!(lock(&RING).lines.len(), 1, "the writer that could not take the mutex queued its line");
+        drop(held);
+        write_line_to(&run, b"direct\n");
+        assert_eq!(lock(&RING).lines.len(), 0, "the next writer drained the ring");
+        let text = std::fs::read_to_string(&run.path).unwrap();
+        assert_eq!(text, "queued\ndirect\n", "the queued line is written before the next writer's line");
+    }
+
+    #[test]
+    fn a_full_ring_drops_its_oldest_record_and_the_drain_says_how_many() {
+        let _serial = lock(&SERIAL);
+        clear_ring();
+        let run = scratch_run("ring-drop");
+        for i in 0..=RING_CAP {
             push_ring(format!("line {i}\n").as_bytes());
         }
-        let ring = lock(&RING);
-        assert!(ring.lines.len() <= RING_CAP, "the ring is capped");
-        assert!(ring.dropped >= before + 5, "the dropped ones are counted");
+        assert_eq!(lock(&RING).lines.len(), RING_CAP, "the ring is capped");
+        assert_eq!(lock(&RING).dropped, 1, "the oldest record was dropped and counted");
+        write_line_to(&run, b"after\n");
+        let text = std::fs::read_to_string(&run.path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"line 1"), "the oldest queued line is gone, the rest keep their order");
+        assert!(lines.get(RING_CAP).is_some_and(|line| line.contains("\"dropped\":1")), "the drain notes the drop");
+        assert_eq!(lines.last(), Some(&"after"), "the writer's own line comes last");
+        assert_eq!(lines.len(), RING_CAP + 2);
     }
 }

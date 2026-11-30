@@ -125,7 +125,8 @@ pub struct ThreadInput {
     pub idle: bool,
     /// The thread is inside a user pause (the checkpoint wait).
     pub paused: bool,
-    /// The thread is parked by design (a wait under a hold, a removal on an offline volume).
+    /// The thread is parked by design (a wait under a hold, a removal on an offline volume). A parked thread is exempt
+    /// from the straggler rule and from the stall verdict, and the snapshot reports how long it has been parked.
     pub parked: bool,
     /// The thread is inside a SQLite statement it started.
     pub in_sql: bool,
@@ -247,6 +248,8 @@ struct ThreadMemo {
     sql: u64,
     moved_at: u64,
     active_since: u64,
+    /// When the thread was first seen parked in its current parked spell (ms, monotonic); `None` when it is not parked.
+    parked_since: Option<u64>,
 }
 
 /// What the classifier keeps of a span between snapshots (for the rates).
@@ -281,6 +284,7 @@ struct ThreadTick {
     sql_moved: bool,
     moved_at: u64,
     active_since: u64,
+    parked_since: Option<u64>,
 }
 
 /// What one tick reads, gathered for the emitters.
@@ -309,6 +313,11 @@ impl<'a> Tick<'a> {
     /// When the thread last moved (ms, monotonic); now when it is new.
     fn moved_at(&self, serial: u64) -> u64 {
         self.ticks.get(&serial).map_or(self.now.mono_ms, |k| k.moved_at)
+    }
+
+    /// How long the thread has been parked, in milliseconds; zero when it is not parked.
+    fn parked_for(&self, serial: u64) -> u64 {
+        self.ticks.get(&serial).and_then(|k| k.parked_since).map_or(0, |since| self.now.mono_ms.saturating_sub(since))
     }
 
     /// The threads of a span's subtree, as the layer listed them and this tick knows them.
@@ -345,6 +354,7 @@ impl<'a> Tick<'a> {
             "loop_progress": t.loop_progress,
             "cpu_delta_ms": self.cpu_delta(t.serial),
             "moved_ago_ms": tick.map(|k| self.now.mono_ms.saturating_sub(k.moved_at)),
+            "parked_for_ms": self.parked_for(t.serial),
         })
     }
 
@@ -369,7 +379,7 @@ impl<'a> Tick<'a> {
         )
     }
 
-    /// A straggler: one thread that is neither idle nor paused and has not moved for the straggler threshold.
+    /// A straggler: one thread that is neither idle, paused nor parked and has not moved for the straggler threshold.
     fn straggler(&self, t: &ThreadInput, age: u64) -> Emit {
         emit(
             EmitLevel::Warn,
@@ -504,16 +514,25 @@ fn thread_ticks(state: &mut State, threads: &[ThreadInput], now: u64, warm: bool
             Some(m) if !moved => m.moved_at,
             _ => now,
         };
-        // A thread counts as not moving only while it is neither idle nor paused: those are waits, not stragglers.
+        // A thread counts as not moving only while it is neither idle, paused nor parked: those are waits, not stragglers.
         let active_since = match memo {
-            Some(m) if !moved && !t.idle && !t.paused => m.active_since,
+            Some(m) if !moved && !t.idle && !t.paused && !t.parked => m.active_since,
             _ => now,
         };
+        // A parked spell is timed from its first parked tick, and ends the tick the thread is not parked.
+        let parked_since = if t.parked { Some(memo.and_then(|m| m.parked_since).unwrap_or(now)) } else { None };
         next.insert(
             t.serial,
-            ThreadMemo { cpu_ms: t.cpu_ms, progress: t.loop_progress, sql: t.sql_ticks, moved_at, active_since },
+            ThreadMemo {
+                cpu_ms: t.cpu_ms,
+                progress: t.loop_progress,
+                sql: t.sql_ticks,
+                moved_at,
+                active_since,
+                parked_since,
+            },
         );
-        ticks.insert(t.serial, ThreadTick { cpu_delta, sql_moved, moved_at, active_since });
+        ticks.insert(t.serial, ThreadTick { cpu_delta, sql_moved, moved_at, active_since, parked_since });
     }
     state.threads = next;
     ticks
@@ -592,8 +611,9 @@ fn message(rule: Rule) -> &'static str {
     }
 }
 
-/// Judges each non-idle, non-paused thread that has been inside a span and has not moved for the straggler threshold.
-/// A thread with no span above it is not judged: there is no step to name. Idle and paused threads are waits.
+/// Judges each thread that is neither idle, paused nor parked, has been inside a span, and has not moved for the
+/// straggler threshold. A thread with no span above it is not judged: there is no step to name. Idle, paused and
+/// parked threads are waits.
 fn judge_stragglers(
     state: &mut State,
     cfg: &Config,
@@ -603,7 +623,7 @@ fn judge_stragglers(
     out: &mut Vec<Emit>,
 ) {
     for t in threads {
-        if t.idle || t.paused || t.frames.is_empty() {
+        if t.idle || t.paused || t.parked || t.frames.is_empty() {
             continue;
         }
         let Some(tick) = view.ticks.get(&t.serial) else { continue };
@@ -645,8 +665,10 @@ fn verdict_of(judged: &[Rule], progressing: bool) -> &'static str {
     }
 }
 
-/// The snapshot: the process, the busiest threads by CPU delta, every entered span (its rates from the previous
-/// snapshot, its least recently moved threads), the gauges and the write-lock holder. Rolls the span rates forward.
+/// The snapshot: the process, the busiest threads by CPU delta, the parked threads (their count, and the longest parked
+/// first), every entered span (its rates from the previous snapshot, its least recently moved threads), the gauges and
+/// the write-lock holder. Each list is bounded (the top threads, the parked threads and a span's threads are at most
+/// eight each), so the record does not grow with the process. Rolls the span rates forward.
 fn snapshot(
     state: &mut State,
     spans: &[SpanInput],
@@ -659,6 +681,12 @@ fn snapshot(
     top.sort_by(|a, b| b.1.total_cmp(&a.1));
     top.truncate(TOP_THREADS);
     let top_threads: Vec<Value> = top.iter().map(|(t, _)| view.thread(t)).collect();
+
+    // The parked threads: how many there are, and the longest parked first (listed up to a span's bound).
+    let mut parked: Vec<&ThreadInput> = view.by_serial.values().copied().filter(|t| t.parked).collect();
+    parked.sort_by(|a, b| view.parked_for(b.serial).cmp(&view.parked_for(a.serial)).then(a.serial.cmp(&b.serial)));
+    let parked_count = parked.len();
+    let parked_threads: Vec<Value> = parked.into_iter().take(LISTED_THREADS).map(|t| view.thread(t)).collect();
 
     let mut rows = Vec::new();
     let mut next = BTreeMap::new();
@@ -730,6 +758,8 @@ fn snapshot(
                 "private_bytes": view.process.private_bytes,
             },
             "top_threads": top_threads,
+            "parked": parked_count,
+            "parked_threads": parked_threads,
             "spans": rows,
             "gauges": gauges,
         }),
@@ -1070,6 +1100,95 @@ mod tests {
             out.iter().rev().find(|(_, e)| e.msg == "snapshot").map(|(_, e)| e).expect("a busy process snapshots");
         assert_eq!(snap.fields["top_threads"][0]["serial"], json!(9));
         assert_eq!(snap.fields["cadence"], json!("busy"));
+    }
+
+    #[test]
+    fn a_parked_thread_that_has_not_moved_for_twenty_minutes_never_warns() {
+        let mut d = Driver::new();
+        let out = run_for(&mut d, 1_200, 0.0, 0, 0, |_| {
+            let parked = ThreadInput { parked: true, ..busy_thread(1, &[1], 0) };
+            (vec![parked], vec![span(1, &[1], 0)])
+        });
+        assert!(out.iter().all(|(_, e)| e.level != EmitLevel::Warn), "a parked wait is exempt from every warning");
+        assert!(first(&out, "straggler", EmitLevel::Warn).is_none(), "no straggler for a parked thread");
+    }
+
+    #[test]
+    fn a_parked_thread_is_in_the_snapshot_with_its_parked_time_growing() {
+        let mut d = Driver::new();
+        let out = run_for(&mut d, 100, 0.0, 0, 0, |_| {
+            let parked = ThreadInput { parked: true, ..busy_thread(1, &[1], 0) };
+            let lane = SpanInput { lane: Some("lane-1".into()), ..span(1, &[1], 0) };
+            (vec![parked], vec![lane])
+        });
+        let snaps: Vec<&Emit> = out.iter().filter(|(_, e)| e.msg == "snapshot").map(|(_, e)| e).collect();
+        assert!(snaps.len() >= 3, "a busy lane snapshots every 30 s: {}", snaps.len());
+        assert!(snaps.iter().all(|e| e.fields["parked"] == json!(1)), "the parked count is in each snapshot");
+        let ages: Vec<u64> =
+            snaps.iter().filter_map(|e| e.fields["parked_threads"][0]["parked_for_ms"].as_u64()).collect();
+        assert_eq!(ages.len(), snaps.len(), "each snapshot lists the parked thread");
+        assert!(ages.windows(2).all(|w| w[0] < w[1]), "the parked time grows: {ages:?}");
+        assert_eq!(snaps.last().map(|e| e.fields["parked_threads"][0]["serial"].clone()), Some(json!(1)));
+    }
+
+    #[test]
+    fn a_thread_that_stops_being_parked_is_no_longer_exempt() {
+        let mut d = Driver::new();
+        let out = run_for(&mut d, 2_200, 0.0, 0, 0, |at| {
+            let parked = at <= 1_200_000;
+            let t = ThreadInput { parked, ..busy_thread(1, &[1], 0) };
+            (vec![t], vec![span(1, &[1], 0)])
+        });
+        assert!(of(&out, "straggler", EmitLevel::Warn).iter().all(|t| *t >= 2_100_000), "no straggler while parked");
+        assert_eq!(
+            of(&out, "straggler", EmitLevel::Warn).first(),
+            Some(&2_100_000),
+            "judged from the tick it stopped being parked: 15 minutes of no movement after it"
+        );
+        assert_eq!(
+            of(&out, "stalled", EmitLevel::Warn).first(),
+            Some(&1_201_000),
+            "the span's exemption ends with the parked thread"
+        );
+        let last = out.iter().rev().find(|(_, e)| e.msg == "snapshot").map(|(_, e)| e);
+        assert_eq!(last.map(|e| e.fields["parked"].clone()), Some(json!(0)), "no longer parked in the snapshot");
+    }
+
+    #[test]
+    fn a_snapshot_of_four_thousand_threads_stays_bounded() {
+        const THREADS: u64 = 4_096;
+        let mut d = Driver::new();
+        let threads: Vec<ThreadInput> = (1..=THREADS)
+            .map(|serial| ThreadInput { parked: serial % 2 == 0, ..busy_thread(serial, &[1], 0) })
+            .collect();
+        let everyone: Vec<u64> = (1..=THREADS).collect();
+        let spans = vec![
+            SpanInput { lane: Some("lane-1".into()), ..span(1, &everyone, 0) },
+            span(2, &everyone[..100], 0),
+            span(3, &everyone[..10], 0),
+            span(4, &everyone[..3], 0),
+        ];
+        let out = d.tick(0.0, 0, 0, &threads, &spans);
+        let snap = first(&out, "snapshot", EmitLevel::Info).expect("a snapshot on the first tick");
+        assert_eq!(snap.fields["top_threads"].as_array().map(Vec::len), Some(TOP_THREADS));
+        assert_eq!(snap.fields["parked"], json!(THREADS / 2));
+        assert_eq!(snap.fields["parked_threads"].as_array().map(Vec::len), Some(LISTED_THREADS));
+        assert_eq!(snap.fields["spans"][0]["thread_count"], json!(THREADS), "the count is the whole subtree");
+        assert_eq!(snap.fields["spans"][0]["threads"].as_array().map(Vec::len), Some(LISTED_THREADS));
+        let bytes = serde_json::to_vec(&snap.fields).map_or(0, |b| b.len());
+        assert!(bytes < 64 * 1024, "a snapshot of 4096 threads is {bytes} bytes");
+    }
+
+    #[test]
+    fn a_busy_process_with_no_span_entered_snapshots_on_the_busy_cadence() {
+        let mut d = Driver::new();
+        let out = run_for(&mut d, 100, 1.0, 0, 0, |_| (vec![busy_thread(9, &[], 0)], Vec::new()));
+        let busy: Vec<u64> = out
+            .iter()
+            .filter(|(_, e)| e.msg == "snapshot" && e.fields["cadence"] == json!("busy"))
+            .map(|(t, _)| *t)
+            .collect();
+        assert_eq!(busy, vec![31_000, 61_000, 91_000], "every 30 s while the process is busy");
     }
 
     #[test]

@@ -38,6 +38,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::error::{Error, Result};
 use crate::lease::HeldLease;
+use crate::seen::SeenCount;
 use crate::transaction::write_transaction;
 use crate::types::{SWEEP_BATCH, Subtree, skipped_folders, stored_path, under_params};
 
@@ -108,12 +109,15 @@ struct Fresh {
 struct PairScan<'a> {
     conn: &'a Connection,
     held: HeldLease<'a>,
+    /// The walk's count of the rows it marked in its set: the fresh total is read from it.
+    seen: &'a SeenCount,
 }
 
 /// The pairing at the end of the scan of the lease's folder, over what `coverage` says the scan saw (the lease's
-/// `ScanLease::pair_after_scan`). Tier 1 runs on any scan that reached this point. Tier 2, the replacements and the
-/// clearing run when the walk was complete, since they need the tree to have been looked through: they leave out the
-/// folders it skipped, whose rows were not seen, and pair only the fresh rows this scan saw.
+/// `ScanLease::pair_after_scan`), whose connection's walk count is `seen`. Tier 1 runs on any scan that reached this
+/// point. Tier 2, the replacements and the clearing run when the walk was complete, since they need the tree to have been
+/// looked through: they leave out the folders it skipped, whose rows were not seen, and pair only the fresh rows this
+/// scan saw.
 ///
 /// Each batch's transaction holds the lease first ([`crate::ScanLease::renew`]'s check): one that is gone (the folder
 /// removed from the library, which took it) writes nothing, and the pairing ends with [`crate::Error::RootRemoved`]
@@ -123,8 +127,9 @@ pub(crate) fn after_scan(
     conn: &Connection,
     held: HeldLease<'_>,
     coverage: Coverage<'_>,
+    seen: &SeenCount,
 ) -> std::result::Result<Pairing, Box<PairingFailed>> {
-    PairScan { conn, held }.pair_after_scan(coverage)
+    PairScan { conn, held, seen }.pair_after_scan(coverage)
 }
 
 impl PairScan<'_> {
@@ -162,15 +167,10 @@ impl PairScan<'_> {
             snapshot.commit()?;
             skipped
         };
-        // The fresh rows this scan saw, counted once: each tier's batches read them (the subtree and skip filters only lower
-        // what is read), so the tiers' spans carry this as their total and the snapshot shows their progress against it.
-        // It is one statement over the set's unpaired index, run under `in_statement` so the watchdog can see it.
-        let fresh_total = {
-            let _statement = pg_span::in_statement("rebind.fresh_total");
-            let count: i64 =
-                conn.query_row("SELECT count(*) FROM temp.scan_seen WHERE unpaired = 1", [], |r| r.get(0))?;
-            u64::try_from(count).unwrap_or(0)
-        };
+        // The fresh rows this scan saw: the walk's own count of the unpaired rows it marked, read before the pairing changes
+        // the set. Each tier's batches read them (the subtree and skip filters only lower what is read), so the tiers' spans
+        // carry this as their total and the snapshot shows their progress against it.
+        let fresh_total = self.seen.fresh();
         // The fresh rows some tier found several candidates for; counted at the end, once each.
         let mut ambiguous = BTreeSet::new();
 
@@ -956,6 +956,21 @@ mod tests {
         assert_eq!(paired.deleted_ids, vec![FileId::new(fresh_a), FileId::new(fresh_b)]);
     }
 
+    /// The rebind's batches tick the thread's pulse: two new files (two fresh rows, read in one batch, then the batch
+    /// after it, which finds none) move it at least twice.
+    #[test]
+    fn the_rebind_batches_move_the_pulse() {
+        let rules = PathRules::Windows;
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        found(&mut c, first, 1, 8, "b.jpg", 10, Some(5));
+        let pulse = pg_span::current().expect("the test thread has a pulse");
+        let before = pulse.loop_progress();
+        pair(&mut c, first, true);
+        assert!(pulse.loop_progress() >= before + 2, "{} -> {}", before, pulse.loop_progress());
+    }
+
     // The pairing works in batches of at most `SWEEP_BATCH` fresh rows, each a write transaction of its own, so no
     // other writer waits for the whole pass: 2 500 new files take at least three.
     #[test]
@@ -977,8 +992,16 @@ mod tests {
                 params![FILES, Ext::of("jpg").unwrap().code(), Kind::Image.code()],
             )
             .unwrap();
-        // The walk saw every row (its set), as a walk that listed the folder would have.
-        c.conn.execute("INSERT INTO temp.scan_seen(id, unpaired) SELECT id, 1 FROM files", []).unwrap();
+        // The walk saw every row (its set, marked through the lease, as a listing marks them, so the count is kept).
+        let ids: Vec<(i64, bool)> = c
+            .conn
+            .prepare("SELECT id FROM files")
+            .unwrap()
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, true)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        lease(&mut c, scan, &p(rules, r"D:\x")).mark_seen(&ids).unwrap();
         let holds = crate::fixture::WriteHolds::watch();
         pair(&mut c, scan, true);
         let held = holds.take();

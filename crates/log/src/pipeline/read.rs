@@ -467,6 +467,16 @@ mod tests {
     }
 
     #[test]
+    fn a_live_run_whose_process_is_busy_with_a_flat_loop_says_busy_quiet() {
+        let records = [snapshot_with("busy-quiet", 30_000, 1_000), json!({ "kind": "event", "t": 1_000 })];
+        let report = open_report(&records, Some(true), 2_000);
+        assert_eq!(
+            report.verdict,
+            OpenVerdict::Running { progressing: false, stalled: false, busy_quiet: true, idle: false }
+        );
+    }
+
+    #[test]
     fn an_idle_run_says_idle() {
         let records = [snapshot_with("idle", 600_000, 1_000), json!({ "kind": "event", "t": 1_000 })];
         let report = open_report(&records, Some(true), 2_000);

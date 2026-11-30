@@ -33,6 +33,9 @@ pub fn install_progress(conn: &mut Connection, cancel: Option<Arc<AtomicBool>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::functions::FunctionFlags;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     /// A long statement is stopped while the cancel flag is set, and runs to its end once the flag is cleared.
     #[test]
@@ -45,5 +48,71 @@ mod tests {
         assert!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).is_err());
         cancel.store(false, Ordering::SeqCst);
         assert_eq!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).unwrap(), 100_000);
+    }
+
+    /// A statement under `in_statement` is the thread's note while it runs (a function the statement calls reads it),
+    /// its steps tick the thread's SQL counter, and the note goes back when it ends.
+    #[test]
+    fn a_statement_is_the_threads_note_while_it_runs_and_its_steps_tick() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install_progress(&mut conn, None).unwrap();
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let probe = seen.clone();
+        conn.create_scalar_function("probe", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+            let x: i64 = ctx.get(0)?;
+            if x == 100_000 {
+                *probe.lock().unwrap() = pg_span::current().and_then(|p| p.note());
+            }
+            Ok(x)
+        })
+        .unwrap();
+        let before_note = pg_span::current().and_then(|p| p.note());
+        let ticks_before = pg_span::current().map_or(0, |p| p.sql_ticks());
+        let counted: i64 = {
+            let _statement = pg_span::in_statement("progress.test.count");
+            conn.query_row(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000)
+                 SELECT count(probe(x)) FROM c",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(counted, 200_000);
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("progress.test.count"), "the note while it ran");
+        assert_eq!(pg_span::current().and_then(|p| p.note()), before_note, "the note goes back when it ends");
+        let ticks = pg_span::current().map_or(0, |p| p.sql_ticks());
+        assert!(ticks > ticks_before, "the handler ticked over the statement's steps: {ticks_before} -> {ticks}");
+    }
+
+    /// The cancel check keeps its granularity: a cancel set from inside a statement (by a function it calls) stops it
+    /// within the handler's 1000 steps, far under a second, and a cleared flag lets the next statement run to its end.
+    #[test]
+    fn a_cancel_set_inside_a_statement_stops_it_promptly() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        install_progress(&mut conn, Some(cancel.clone())).unwrap();
+        let set_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let (flag, at) = (cancel.clone(), set_at.clone());
+        conn.create_scalar_function("trip", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+            let x: i64 = ctx.get(0)?;
+            // Once only: the second statement below must not be cancelled by it.
+            let mut set = at.lock().unwrap();
+            if x == 1_000 && set.is_none() {
+                *set = Some(Instant::now());
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(x)
+        })
+        .unwrap();
+        let long = concat!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000) ",
+            "SELECT count(trip(x)) FROM c"
+        );
+        assert!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).is_err());
+        let since = set_at.lock().unwrap().unwrap();
+        assert!(since.elapsed() < Duration::from_secs(1), "stopped {:?} after the cancel was set", since.elapsed());
+        cancel.store(false, Ordering::SeqCst);
+        assert_eq!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).unwrap(), 200_000);
     }
 }

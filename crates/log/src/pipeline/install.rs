@@ -82,6 +82,16 @@ static INSTALL: Once = Once::new();
 /// The layer stack's type for a stderr layer `L`: the optional stderr layer on the registry, then the file layer on top.
 type Stack<L> = tracing_subscriber::layer::Layered<Option<L>, Registry>;
 
+/// The phase a log starts in, for its attach mode at `now` (ms, monotonic): `Now` buffers with no deadline, `Later` buffers
+/// until `now` plus [`LATE_DEADLINE_MS`], and `Never` starts detached (nothing is buffered).
+fn initial_phase(attach: Attach, now: u64) -> Phase {
+    match attach {
+        Attach::Now => Phase::Buffering { buf: Vec::new(), deadline: None },
+        Attach::Later => Phase::Buffering { buf: Vec::new(), deadline: Some(now.saturating_add(LATE_DEADLINE_MS)) },
+        Attach::Never => Phase::Detached { dropped: 0 },
+    }
+}
+
 /// Installs the log with no stderr layer. See [`install_with_stderr`].
 pub(super) fn install(about: &str, attach: Attach) {
     install_with_stderr::<Identity>(about, attach, None);
@@ -101,12 +111,7 @@ where
     if !installed {
         return;
     }
-    let now = pg_span::mono_ms();
-    let deadline = (attach == Attach::Later).then(|| now.saturating_add(LATE_DEADLINE_MS));
-    let phase = match attach {
-        Attach::Never => Phase::Detached { dropped: 0 },
-        Attach::Now | Attach::Later => Phase::Buffering { buf: Vec::new(), deadline },
-    };
+    let phase = initial_phase(attach, pg_span::mono_ms());
     *lock(&STATE) = Some(State { about: about.to_string(), phase });
 
     let directives = pg_platform::env::read(pg_platform::env::Var::Log)
@@ -142,8 +147,9 @@ where
     panic::install_hook();
 }
 
-/// Attaches the log to `home`: creates the run file under `home/logs` (the home must exist), writes the buffered records,
-/// the session record, and a warning with the count of records dropped before the attach, if any. Idempotent: an attached
+/// Attaches the log to `home`: creates the run file under `home/logs` (the home must exist), writes the session record as its
+/// first line, then the buffered records (each with its own time), then a warning with the count of records dropped before
+/// the attach, if any. Idempotent: an attached
 /// log returns `Ok` at once. An error (no home, or the file can't be made) leaves the buffer as it was, so a later attach
 /// can still flush it.
 pub fn attach(home: &Path) -> io::Result<()> {
@@ -163,10 +169,11 @@ pub fn attach(home: &Path) -> io::Result<()> {
         Phase::Detached { dropped } => (Vec::new(), dropped),
         Phase::Attached => (Vec::new(), 0),
     };
+    // The session record is the run file's first write; the buffered records follow it, each with its own time.
+    file::write_line(&session_record(&state.about, home, pid, run.start_ms).to_line());
     for record in &buffered {
         file::write_line(&record.to_line());
     }
-    file::write_line(&session_record(&state.about, home, pid, run.start_ms).to_line());
     if dropped > 0 {
         let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::session", "log records dropped before attach");
         let _ = record.fields.insert("dropped".to_string(), json!(dropped));
@@ -414,5 +421,55 @@ mod tests {
         assert_eq!(record.fields["build"], json!("build 1"));
         assert_eq!(record.fields["pid"], json!(4242));
         assert!(record.fields.contains_key("utc_offset_min"));
+    }
+
+    #[test]
+    fn each_attach_mode_starts_in_its_own_phase() {
+        assert!(matches!(initial_phase(Attach::Now, 5), Phase::Buffering { deadline: None, .. }));
+        assert!(matches!(initial_phase(Attach::Later, 5), Phase::Buffering { deadline: Some(60_005), .. }));
+        assert!(matches!(initial_phase(Attach::Never, 5), Phase::Detached { dropped: 0 }));
+    }
+
+    #[test]
+    fn a_never_attached_log_sends_warnings_to_the_fallback_and_counts_the_rest() {
+        let mut s = state(initial_phase(Attach::Never, 0));
+        assert!(s.route(info("quiet"), 0).is_empty(), "nothing is buffered");
+        assert_eq!(fallback_lines(&s.route(warn("loud"), 0)), 1);
+        assert!(matches!(s.phase, Phase::Detached { dropped: 1 }));
+    }
+
+    #[test]
+    fn a_later_buffer_detaches_at_its_deadline_and_not_before() {
+        let mut s = state(initial_phase(Attach::Later, 1_000));
+        assert!(s.route(warn("kept as a warning"), 1_000).is_empty());
+        assert!(s.expire(60_999).is_empty(), "one millisecond before the deadline the buffer holds");
+        assert!(matches!(s.phase, Phase::Buffering { .. }));
+        let outs = s.expire(61_000);
+        assert_eq!(fallback_lines(&outs), 1, "the overdue buffer's warning goes to the fallback");
+        assert!(matches!(s.phase, Phase::Detached { dropped: 1 }), "and the buffer's count is kept");
+    }
+
+    #[test]
+    fn a_now_buffer_has_no_deadline_to_expire() {
+        let mut s = state(initial_phase(Attach::Now, 0));
+        assert!(s.route(info("held"), 0).is_empty());
+        assert!(s.expire(u64::MAX).is_empty(), "only the record count bounds a buffer that is attached by the caller");
+        assert!(matches!(s.phase, Phase::Buffering { deadline: None, .. }));
+    }
+
+    #[test]
+    fn two_claimants_cannot_both_mark_a_dead_run_and_a_marked_run_is_not_marked_again() {
+        let dir = pg_testkit::run_folder("scratch_log", "claims").expect("a scratch folder");
+        let run = dir.join("20200101-000000-000-1.log");
+        fs::write(&run, "{\"kind\":\"event\"}\n").expect("a run");
+        let sidecar = run.with_extension("live");
+        fs::write(&sidecar, "").expect("a free sidecar");
+        let first = live::claim_dead(&sidecar).expect("the sidecar opens").expect("the first claimant holds the lock");
+        assert!(!session_end_died(&run).expect("the second claimant asks"), "a held claim is not won again");
+        drop(first);
+        assert!(session_end_died(&run).expect("the claim is free now"), "the claimant appends the mark");
+        assert!(!session_end_died(&run).expect("a marked run"), "a run with its mark is not marked twice");
+        let text = fs::read_to_string(&run).expect("the run");
+        assert_eq!(text.matches("\"kind\":\"session_end\"").count(), 1, "one session end, however many asked");
     }
 }

@@ -45,6 +45,7 @@ mod progress;
 pub use progress::{FreeSpace, NoProgress, PreparePhase, PrepareProgress};
 mod rebuild;
 mod roots;
+mod seen;
 mod transaction;
 mod types;
 mod work;

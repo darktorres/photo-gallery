@@ -230,7 +230,9 @@ impl Watchdog {
             write_emit(emit);
         }
         self.stale_frames();
-        self.free_space(mono, space);
+        if let Some(dir) = file::run_path().and_then(|path| path.parent().map(Path::to_path_buf)) {
+            self.free_space(mono, &dir, space);
+        }
         self.blocked_write(mono);
         self.failures();
         if install::attached() && !self.background_done {
@@ -270,15 +272,14 @@ impl Watchdog {
         }
     }
 
-    /// Checks the free space on the log's volume at most every 30 seconds, and moves the filter between the session's
-    /// directives and the floor. The note is written only when the state changes.
-    fn free_space<F: FreeSpace + ?Sized>(&mut self, mono: u64, space: &F) {
+    /// Checks the free space of `dir`'s volume (the log's folder) at most every 30 seconds, and moves the filter between the
+    /// session's directives and the floor. The note is written only when the state changes.
+    fn free_space<F: FreeSpace + ?Sized>(&mut self, mono: u64, dir: &Path, space: &F) {
         if self.last_space_check.is_some_and(|last| mono.saturating_sub(last) < SPACE_CHECK_MS) {
             return;
         }
         self.last_space_check = Some(mono);
-        let Some(dir) = file::run_path().and_then(|path| path.parent().map(Path::to_path_buf)) else { return };
-        let Some(Space { total, free }) = space.space(&dir) else { return };
+        let Some(Space { total, free }) = space.space(dir) else { return };
         let (level, msg, fields) = match self.guard.step(mono, free, total) {
             GuardStep::Nothing => return,
             GuardStep::Floor { free, threshold } => {
@@ -340,13 +341,20 @@ impl Watchdog {
         }
     }
 
-    /// The background pass, once the log is attached: the retention sweep, then the restart story.
+    /// The background pass, once the log is attached: the retention sweep, then the restart story (one warning per run
+    /// it claims).
     fn background(&mut self, wall: u64) {
         let Some(run) = file::run_path() else { return };
         let Some(logs) = run.parent().map(Path::to_path_buf) else { return };
         let _ = file::sweep_runs(&logs, wall);
         let _ = file::sweep_fallback(wall);
-        restart_pass(&logs, &run);
+        for (name, spans) in restart_pass(&logs, &run) {
+            let mut record =
+                Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "previous run ended with these spans open");
+            let _ = record.fields.insert("file".to_string(), serde_json::json!(name));
+            let _ = record.fields.insert("spans".to_string(), spans);
+            install::submit(record);
+        }
     }
 }
 
@@ -448,11 +456,13 @@ fn write_emit(emit: Emit) {
     install::submit(record);
 }
 
-/// The restart story: for the newest runs (the twenty newest by name) whose sidecar says they died and which have no session
-/// end, the last snapshot is read, and each run whose death this process claims gets one warning that names the spans it
-/// had open. The claim is the sidecar's lock, so two instances never both mark a run.
-fn restart_pass(logs: &Path, current: &Path) {
-    let Ok(names) = file::run_files_newest_first(logs) else { return };
+/// The restart story: for the newest runs (the twenty newest by name, the current one excluded) whose sidecar is dead
+/// and which have no session end, the last snapshot is read, and each run whose death this process claims is returned
+/// with the spans its snapshot had open (the caller writes one warning for each). The claim is the sidecar's lock, so
+/// two instances never both mark a run; a run that already has its mark is skipped, so a later pass says nothing again.
+fn restart_pass(logs: &Path, current: &Path) -> Vec<(String, Value)> {
+    let Ok(names) = file::run_files_newest_first(logs) else { return Vec::new() };
+    let mut claimed = Vec::new();
     for name in names.iter().take(file::KEEP_NEWEST) {
         let path = logs.join(name);
         if path.as_path() == current {
@@ -472,13 +482,10 @@ fn restart_pass(logs: &Path, current: &Path) {
             .cloned()
             .unwrap_or(Value::Null);
         if let Ok(true) = install::session_end_died(&path) {
-            let mut record =
-                Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "previous run ended with these spans open");
-            let _ = record.fields.insert("file".to_string(), serde_json::json!(name));
-            let _ = record.fields.insert("spans".to_string(), spans);
-            install::submit(record);
+            claimed.push((name.clone(), spans));
         }
     }
+    claimed
 }
 
 /// Starts the watchdog thread (`pg-watchdog`), once per process: it runs until the process ends.
@@ -615,5 +622,68 @@ mod tests {
         let untouched = std::fs::read_to_string(&ended).expect("the clean run");
         assert_eq!(untouched, "{\"kind\":\"session_end\"}\n", "a run with a session end is not touched");
         drop(held);
+    }
+
+    #[test]
+    fn the_restart_pass_claims_only_dead_runs_among_the_newest_twenty_and_says_each_once() {
+        let dir = pg_testkit::run_folder("scratch_log", "restart-twenty").expect("a scratch folder");
+        let logs = file::logs_dir(&dir);
+        std::fs::create_dir_all(&logs).expect("the logs folder");
+        // Days 1 to 22 of January 2020 are dead runs; the run of day 23 is the current one, and it is live.
+        for day in 1..=22u32 {
+            let name = format!("202001{day:02}-000000-000-{day}.log");
+            std::fs::write(logs.join(&name), "{\"kind\":\"event\"}\n").expect("a run");
+            std::fs::write(logs.join(name.replace(".log", ".live")), "").expect("a free sidecar");
+        }
+        let current = logs.join("20200123-000000-000-23.log");
+        std::fs::write(&current, "{\"kind\":\"event\"}\n").expect("the current run");
+        let held = live::LiveFile::hold(&current.with_extension("live")).expect("the current run is live");
+        // Day 10 is a run another process still holds: live, so it is never claimed.
+        let other = live::LiveFile::hold(&logs.join("20200110-000000-000-10.live")).expect("a live run");
+        let first = restart_pass(&logs, &current);
+        let claimed: Vec<&str> = first.iter().map(|(name, _)| name.as_str()).collect();
+        // The newest twenty are the current run and days 22 down to 4. Of those, every dead one is claimed (18 runs).
+        assert_eq!(claimed.len(), 18, "{claimed:?}");
+        assert!(!claimed.iter().any(|name| name.ends_with("-10.log")), "a live run is not claimed");
+        assert!(!claimed.iter().any(|name| name.ends_with("-3.log")), "beyond the newest twenty: not claimed");
+        assert!(!claimed.iter().any(|name| name.ends_with("-1.log")), "beyond the newest twenty: not claimed");
+        assert!(claimed.iter().any(|name| name.ends_with("-4.log")), "the twentieth newest is claimed");
+        let second = restart_pass(&logs, &current);
+        assert!(second.is_empty(), "a run already marked is not said again");
+        drop(other);
+        drop(held);
+    }
+
+    /// A volume whose free space the test sets: the injected reader.
+    struct Volume {
+        total: u64,
+        free: std::sync::atomic::AtomicU64,
+    }
+
+    impl FreeSpace for Volume {
+        fn space(&self, _dir: &Path) -> Option<Space> {
+            Some(Space { total: self.total, free: self.free.load(std::sync::atomic::Ordering::SeqCst) })
+        }
+    }
+
+    #[test]
+    fn the_free_space_guard_reads_at_most_every_thirty_seconds_and_follows_the_volume() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * GIB) };
+        let mut dog = Watchdog::new(Config::default());
+        let dir = Path::new("scratch-logs");
+        dog.free_space(0, dir, &volume);
+        assert!(dog.guard.floored_since.is_none(), "plenty of space: no floor");
+        volume.free.store(GIB, SeqCst);
+        dog.free_space(10_000, dir, &volume);
+        assert!(dog.guard.floored_since.is_none(), "the volume is not read again within 30 s");
+        dog.free_space(30_000, dir, &volume);
+        assert!(dog.guard.floored_since.is_some(), "under the 10 GiB threshold: the floor");
+        volume.free.store(12 * GIB, SeqCst);
+        dog.free_space(60_000, dir, &volume);
+        assert!(dog.guard.floored_since.is_some(), "above the threshold but under 1.5 times it: still the floor");
+        volume.free.store(16 * GIB, SeqCst);
+        dog.free_space(90_000, dir, &volume);
+        assert!(dog.guard.floored_since.is_none(), "above 1.5 times the threshold: the detail is back");
     }
 }

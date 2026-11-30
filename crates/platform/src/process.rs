@@ -3,11 +3,6 @@
 //! runs without a console window and ends with the process that started it: `spawn_background` arranges that (a job object
 //! on Windows, a parent-death signal on Linux). The figures are read at the call, and a figure the OS does not report is 0.
 
-#![expect(
-    unsafe_code,
-    reason = "FFI: the Windows job object, process and thread calls, and libc's getpid, gettid and sysconf on Unix"
-)]
-
 use std::io;
 use std::process::{Child, Command};
 
@@ -86,6 +81,7 @@ fn spawner() -> io::Result<&'static std::sync::mpsc::Sender<Start>> {
 
 /// Starts `cmd` with the parent-death signal set to SIGKILL, on the calling thread.
 #[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "FFI: getpid, and prctl and getppid in the child's pre_exec hook")]
 fn spawn_with_parent_death(cmd: &mut Command) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
     // SAFETY: getpid cannot fail.
@@ -114,6 +110,7 @@ fn spawn_with_parent_death(cmd: &mut Command) -> io::Result<Child> {
 /// Put a child process in a job that kills it when this process ends, however it ends. An error when the job can't be
 /// made or the child can't be put in it: the child would then outlive this process.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: AssignProcessToJobObject on the job made by kill_on_close_job")]
 fn die_with_parent(child: &Child) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use std::sync::OnceLock;
@@ -136,6 +133,7 @@ fn die_with_parent(child: &Child) -> io::Result<()> {
 /// A job object whose processes all end when its last handle closes, which is when this process ends. The job's handle is
 /// returned as an address, and is never closed: the system closes it when the process exits.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: CreateJobObjectW, SetInformationJobObject and CloseHandle")]
 fn kill_on_close_job() -> io::Result<usize> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{
@@ -195,6 +193,7 @@ pub struct ThreadInfo {
 /// `GetProcessMemoryInfo` with its extended counters, `GetProcessIoCounters`; Linux: `/proc/self/stat`, `/proc/self/status`
 /// and `/proc/self/io`). Elsewhere every figure is 0.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: GetProcessTimes, GetProcessMemoryInfo and GetProcessIoCounters on this process")]
 pub fn stats() -> ProcessStats {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{
@@ -261,6 +260,7 @@ pub fn stats() -> ProcessStats {
 /// threads filtered to this process, then `OpenThread` and `GetThreadTimes` for each; a thread that ends between the two
 /// steps is left out. On Linux, `/proc/self/task`. Elsewhere the list is empty.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: the Toolhelp thread snapshot, and OpenThread and CloseHandle for each thread")]
 pub fn threads() -> Vec<ThreadInfo> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -291,6 +291,7 @@ pub fn threads() -> Vec<ThreadInfo> {
 
 /// One thread's creation time and CPU time, from a handle opened and closed for the call. `None` when the thread has ended.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: OpenThread, GetThreadTimes and CloseHandle for one thread")]
 fn thread_times(tid: u32) -> Option<ThreadInfo> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
@@ -364,6 +365,7 @@ pub fn threads() -> Vec<ThreadInfo> {
 /// the few threads it names in a snapshot, not every thread). On Linux, the thread's `comm`, which the kernel keeps to 15
 /// bytes. Elsewhere `None`.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: OpenThread, GetThreadDescription, LocalFree and CloseHandle")]
 pub fn thread_name(id: u64) -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
@@ -413,6 +415,7 @@ pub fn thread_name(_id: u64) -> Option<String> {
 /// there is no OS id read here, so this is a hash of Rust's thread id: unique within the process and stable for the
 /// thread's life, but not the OS's number, and so not matched by `threads()` (which is empty there).
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: GetCurrentThreadId")]
 pub fn current_thread_id() -> u64 {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     // SAFETY: GetCurrentThreadId reads no memory and cannot fail.
@@ -421,6 +424,7 @@ pub fn current_thread_id() -> u64 {
 
 /// See the Windows version: the kernel's thread id.
 #[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "FFI: libc's gettid")]
 pub fn current_thread_id() -> u64 {
     // SAFETY: gettid reads no memory and cannot fail.
     let tid = unsafe { libc::gettid() };
@@ -473,6 +477,7 @@ fn page_size() -> u64 {
 
 /// `sysconf(name)` as a positive number, or `fallback` when the call fails or reports none.
 #[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "FFI: libc's sysconf, which reads the system's configuration")]
 fn sysconf_or(name: libc::c_int, fallback: u64) -> u64 {
     // SAFETY: sysconf reads the system's configuration and writes no memory of ours.
     let value = unsafe { libc::sysconf(name) };
@@ -489,6 +494,31 @@ mod figures_tests {
         let figures = stats();
         assert!(figures.cpu_ms >= 0.0, "{figures:?}");
         assert!(figures.working_set > 0, "a running test process has resident pages: {figures:?}");
+    }
+
+    // A named thread that spins for 50 ms is listed with CPU time; it is kept alive until the listing is taken.
+    #[test]
+    fn a_named_thread_that_spins_shows_cpu_time_in_the_listing() {
+        let (spun, spun_done) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::Builder::new()
+            .name("pg-spin".to_string())
+            .spawn(move || {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_millis(50) {
+                    std::hint::black_box(start);
+                }
+                let _ = spun.send(current_thread_id());
+                let _ = released.recv();
+            })
+            .unwrap();
+        let worker_id = spun_done.recv().unwrap();
+        let listed = threads();
+        let _ = release.send(());
+        worker.join().unwrap();
+        let seen = listed.iter().find(|thread| thread.id == worker_id).expect("the spinning thread is listed");
+        assert!(seen.cpu_ms > 0.0, "{seen:?}");
+        assert!(stats().working_set > 0);
     }
 
     #[test]

@@ -825,6 +825,18 @@ mod tests {
         ]
     }
 
+    /// The work list's loop (`work_list_mapped`) ticks the thread's pulse once per row: the three pending files of
+    /// `three_volumes` move it at least three times.
+    #[test]
+    fn the_work_list_moves_the_pulse_for_each_row() {
+        let c = three_volumes();
+        let pulse = pg_span::current().expect("the test thread has a pulse");
+        let before = pulse.loop_progress();
+        let list = c.pending_import(&VolumeSet::All).unwrap();
+        assert_eq!(list.items.len(), 3);
+        assert!(pulse.loop_progress() >= before + 3, "{} -> {}", before, pulse.loop_progress());
+    }
+
     /// The statement `pending_hashes` runs for `volumes`, as it is written there (its FROM clause is `hashes_from`).
     fn hashes_statement(volumes: &VolumeSet) -> String {
         format!(

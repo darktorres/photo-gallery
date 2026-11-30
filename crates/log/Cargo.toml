@@ -23,3 +23,6 @@ serde_json.workspace = true
 
 [dev-dependencies]
 pg-testkit = { path = "../testkit" }
+# The write-cost example's variant with an open write transaction opens one on a scratch catalog. Nothing in the catalog's
+# graph depends on this crate, so the dev edge is not a cycle (tools/boundaries.py checks dev edges for cycles only).
+pg-catalog = { path = "../catalog" }

@@ -1209,6 +1209,41 @@ fn catalog_cause<T>(e: &Error, pick: impl Fn(&pg_catalog::Error) -> Option<T>) -
     None
 }
 
+/// The rows the walks in flight hold in their `seen` sets, summed over the walks ([`SeenCount`] keeps it).
+static SEEN_ROWS: AtomicU64 = AtomicU64::new(0);
+
+/// The rows the walks in flight hold in their `seen` sets, summed over the walks: the gauge `scan.seen_rows` reads it. An
+/// atomic load, so a reader takes no lock and emits nothing.
+pub fn seen_rows() -> u64 {
+    SEEN_ROWS.load(Ordering::Relaxed)
+}
+
+/// One walk's share of [`SEEN_ROWS`]: each file the walk adds to its `seen` set is counted here, and the share leaves the
+/// total when the walk ends, however it ends (a return, an error, a panic).
+struct SeenCount {
+    total: &'static AtomicU64,
+    held: u64,
+}
+
+impl SeenCount {
+    /// A walk's share of `total`, with nothing held yet.
+    fn new(total: &'static AtomicU64) -> SeenCount {
+        SeenCount { total, held: 0 }
+    }
+
+    /// One more row in the walk's `seen` set.
+    fn added(&mut self) {
+        self.held = self.held.saturating_add(1);
+        self.total.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for SeenCount {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.held, Ordering::Relaxed);
+    }
+}
+
 /// The walk of `root` under its lease. Folders are consumed in walk order, depth first, as a single thread lists them.
 /// The listings are made ahead by the workers (`worker`), and by this thread where none has taken a folder yet. This
 /// thread alone does what is kept across folders: the identities seen, the mounts, the skipped folders, the batch, the
@@ -1247,6 +1282,8 @@ fn walk_leased<L: Listing>(
         // Each identity recorded or seen this scan: the second path to a file is skipped.
         // (A B-tree set: the project bans std's randomly seeded hash sets, and the walk never iterates this one.)
         let mut seen: BTreeSet<FileIdentity> = BTreeSet::new();
+        // The same count, process-wide, for the gauge `scan.seen_rows` (it leaves the total when the walk ends).
+        let mut seen_count = SeenCount::new(&SEEN_ROWS);
         let mut batch = Batch::default();
         // When the lease was last renewed (a batch's write renews it too).
         let mut renewal = Renewal::new(pacing.renew_every);
@@ -1420,6 +1457,7 @@ fn walk_leased<L: Listing>(
                     stats.duplicates += 1;
                     continue;
                 }
+                seen_count.added();
                 files.push(ListedFile {
                     identity,
                     name: e.name,
@@ -2678,5 +2716,29 @@ mod tests {
         let (stats, files, _) = walk_of_tree("bound-held", &tree, 4);
         assert!(stats.complete);
         assert_eq!((stats.files, files), (50_002, 50_002), "every file of the wide folder and of b");
+    }
+
+    /// The walk's per-entry loop bumps the calling thread's pulse (Stall diagnosis, item 1): the walk runs on this thread
+    /// here, and each entry it takes is one bump, so the pulse moves by at least the files it took (a file is an entry).
+    #[test]
+    fn the_walk_bumps_the_calling_threads_pulse_once_per_entry() {
+        let before = pg_span::current().map_or(0, |p| p.loop_progress());
+        let (stats, _, _) = walk_of_tree("walk-pulse", &judged_tree(), 0);
+        let after = pg_span::current().map_or(0, |p| p.loop_progress());
+        assert!(stats.complete && stats.files > 0, "{stats:?}");
+        assert!(after >= before + stats.files, "the pulse moved from {before} to {after} for {} files", stats.files);
+    }
+
+    /// A walk's share of the seen count leaves the total when it is dropped, having added what it held.
+    #[test]
+    fn a_walks_seen_share_leaves_the_total_when_it_ends() {
+        static TOTAL: AtomicU64 = AtomicU64::new(0);
+        {
+            let mut share = SeenCount::new(&TOTAL);
+            share.added();
+            share.added();
+            assert_eq!(TOTAL.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(TOTAL.load(Ordering::Relaxed), 0, "the share is taken back when the walk ends");
     }
 }

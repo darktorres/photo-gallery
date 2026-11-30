@@ -118,45 +118,71 @@ impl AsRef<[u8]> for Fetched {
     }
 }
 
-/// The hashes of the pictures the user marked unavailable, shared by every search: a result whose file is one of them is
-/// dead as it comes in (its file is not decoded), and the results on the grid with one are taken off it (`Images::mark`).
-/// The app keeps them in the preferences.
+/// The hashes of the pictures marked unavailable, shared by every search: a result whose file is one of them is dead as it
+/// comes in (its file is not decoded), and the results on the grid with one are taken off it (`Images::mark`).
+///
+/// There are two kinds of mark. The committed list (`bundled`: `committed_hashes`) is always in force, and nothing unmarks
+/// it. The user's own marks (`user`) are the ones the app keeps in the preferences, and `clear` unmarks them. A committed
+/// hash the user marks again is not a user mark, so it is not kept there or counted.
 #[derive(Default)]
-pub struct Marks(Mutex<BTreeSet<FileHash>>);
+pub struct Marks {
+    user: Mutex<BTreeSet<FileHash>>,
+    bundled: BTreeSet<FileHash>,
+}
 
 impl Marks {
-    /// The marks `hashes` are.
-    pub fn new(hashes: impl IntoIterator<Item = FileHash>) -> Marks {
-        Marks(Mutex::new(hashes.into_iter().collect()))
+    /// The user's marks `user` are, and the committed list `bundled` is. A user hash that the list has too is not kept as
+    /// a user mark.
+    pub fn new(user: impl IntoIterator<Item = FileHash>, bundled: impl IntoIterator<Item = FileHash>) -> Marks {
+        let bundled: BTreeSet<FileHash> = bundled.into_iter().collect();
+        let user = user.into_iter().filter(|hash| !bundled.contains(hash)).collect();
+        Marks { user: Mutex::new(user), bundled }
     }
 
     fn contains(&self, hash: &FileHash) -> bool {
-        self.set().contains(hash)
+        self.bundled.contains(hash) || self.set().contains(hash)
     }
 
-    /// Marks `hash`: a result whose file it is, from now on, is dead.
+    /// Marks `hash`: a result whose file it is, from now on, is dead. A hash the committed list has is already marked, so
+    /// it is not a user mark.
     pub fn insert(&self, hash: FileHash) {
-        self.set().insert(hash);
+        if !self.bundled.contains(&hash) {
+            self.set().insert(hash);
+        }
     }
 
-    /// Unmarks every picture.
+    /// Unmarks every user mark. The committed list stays.
     pub fn clear(&self) {
         self.set().clear();
     }
 
-    /// The marked hashes, in order.
+    /// The user's marked hashes, in order (not the committed list's: what the preferences keep).
     pub fn hashes(&self) -> Vec<FileHash> {
         self.set().iter().copied().collect()
     }
 
-    /// How many pictures are marked.
+    /// How many pictures the user marked (the committed list's are not counted: `clear` does not unmark them).
     pub fn count(&self) -> usize {
         self.set().len()
     }
 
     fn set(&self) -> MutexGuard<'_, BTreeSet<FileHash>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.user.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The committed list of unavailable pictures, one hash per line (`unavailable.txt`): a blank line or a `#` line is
+/// skipped, and so is a line that is no hash. The tests check that every line is one.
+const COMMITTED: &str = include_str!("unavailable.txt");
+
+/// The hashes of the committed list, in the file's order.
+pub fn committed_hashes() -> Vec<FileHash> {
+    COMMITTED
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(FileHash::from_hex)
+        .collect()
 }
 
 /// A result whose file came in: its id, its image's size, upright (width, height), in pixels, whether it is an
@@ -961,7 +987,7 @@ mod tests {
     /// A picture the user marked is dead as it comes in: it is not kept, and it is reported dead, not sized.
     #[test]
     fn a_marked_picture_is_dead_as_it_comes_in() {
-        let marks = Arc::new(Marks::new([FileHash::of(b"picture")]));
+        let marks = Arc::new(Marks::new([FileHash::of(b"picture")], []));
         let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks);
         assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Marked)));
         assert_eq!(images.take_dead(), vec![1]);
@@ -983,6 +1009,44 @@ mod tests {
         assert!(matches!(images.get_known(1), Err(SourceError::Marked)));
         assert!(images.kept(2).is_none());
         assert!(matches!(images.get(3, "https://c.example/3.jpg"), Err(SourceError::Marked)));
+    }
+
+    /// Every line of the committed list that is neither blank nor a `#` comment is a hash, and none is listed twice.
+    #[test]
+    fn every_line_of_the_committed_list_is_a_hash() {
+        let lines = COMMITTED.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).count();
+        let hashes = committed_hashes();
+        assert!(!hashes.is_empty());
+        assert_eq!(hashes.len(), lines, "a line of unavailable.txt is no hash");
+        assert_eq!(hashes.iter().collect::<BTreeSet<_>>().len(), hashes.len(), "a hash is listed twice");
+    }
+
+    /// A committed hash is dead in every search though the user never marked it, and no user action unmarks it: `insert`
+    /// does not make it a user mark, and `clear` leaves it.
+    #[test]
+    fn the_committed_list_is_marked_and_no_user_action_unmarks_it() {
+        let committed = FileHash::of(b"picture");
+        let marks = Arc::new(Marks::new([], [committed]));
+        let images = Images::new(counting(vec![]), Arc::new(accept), changes(), marks.clone());
+        assert!(matches!(images.get(1, "https://a.example/1.jpg"), Err(SourceError::Marked)));
+        marks.insert(committed);
+        marks.clear();
+        assert!(marks.contains(&committed));
+        assert_eq!(marks.count(), 0);
+        assert!(marks.hashes().is_empty());
+    }
+
+    /// The user's marks are what `hashes` and `count` report and what `clear` unmarks; a user hash the committed list has
+    /// is not one of them.
+    #[test]
+    fn the_user_marks_are_kept_and_cleared_apart_from_the_committed_list() {
+        let (committed, user) = (FileHash::of(b"committed"), FileHash::of(b"user"));
+        let marks = Marks::new([user, committed], [committed]);
+        assert_eq!(marks.hashes(), vec![user]);
+        assert_eq!(marks.count(), 1);
+        marks.clear();
+        assert!(!marks.contains(&user));
+        assert!(marks.contains(&committed));
     }
 
     /// Bytes that are no picture make no grid picture.

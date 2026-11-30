@@ -31,8 +31,9 @@ pub struct Prefs {
     /// The folder Yandex results were last saved into; None before the first save.
     #[serde(with = "yandex_folder")]
     pub yandex_folder: Option<RulePath>,
-    /// The pictures marked unavailable on Yandex's results, by their files' hashes (`FileHash::to_hex`), for every search:
-    /// a result whose file is one of them is taken off the grid.
+    /// The pictures the user marked unavailable on Yandex's results, by their files' hashes (`FileHash::to_hex`), for every
+    /// search: a result whose file is one of them is taken off the grid. The committed list (`yandex/unavailable.txt`) is
+    /// checked as well, and is not kept here.
     #[serde(default)]
     pub yandex_marks: Vec<String>,
     /// The viewer opens images at 1:1 instead of fitted (a rating app's Real Size), across images and runs.

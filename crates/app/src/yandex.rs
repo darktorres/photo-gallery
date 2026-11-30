@@ -35,7 +35,7 @@ use crate::makers::Makers;
 use crate::prefs::PrefStore;
 
 pub mod images;
-use images::{Check, Fetched, Images, Marks};
+use images::{Check, Fetched, Images, Marks, committed_hashes};
 pub use images::{Fetch, Measured};
 pub mod source;
 pub use source::{Source, SourceError};
@@ -134,8 +134,10 @@ impl Yandex {
                 replay(dir, gate)
             }
         };
-        // The marks the preferences keep (a hash that does not read back is dropped at the next save).
-        let marks = Marks::new(prefs.get().yandex_marks.iter().filter_map(|hex| FileHash::from_hex(hex)));
+        // The user's marks, which the preferences keep (a hash that does not read back is dropped at the next save), and the
+        // committed list, which every search has (`images::committed_hashes`).
+        let user: Vec<FileHash> = prefs.get().yandex_marks.iter().filter_map(|hex| FileHash::from_hex(hex)).collect();
+        let marks = Marks::new(user, committed_hashes());
         Yandex { search: Search::with_marks(Arc::new(marks)), factory, prefs, makers, inbox }
     }
 

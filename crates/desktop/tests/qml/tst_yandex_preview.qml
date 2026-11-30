@@ -82,4 +82,53 @@ TestCase {
         player.playerError = "the result's file is not kept";
         compare(status.text, "ui-animation-error");
     }
+
+    // A grid tile under the preview has its own right-click menu. A right click on the preview must open the preview's menu
+    // for the item shown, and must not reach what is under it.
+    Component {
+        id: overC
+        Item {
+            width: 800
+            height: 600
+            property int rightPresses: 0
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.RightButton
+                onClicked: parent.rightPresses++
+            }
+            YandexPreview {
+                objectName: "overPreview"
+                width: 800
+                height: 600
+                dpr: 1
+                otherCount: 2
+                similarCount: 1
+                imageUrl: "image://yandex/1/original"
+                sizeText: ""
+                picked: false
+                prevUrl: ""
+                nextUrl: ""
+                animationUrl: ""
+                mirrored: false
+                turns: 0
+            }
+        }
+    }
+
+    function test_a_right_click_on_the_preview_marks_its_item_and_nothing_under_it() {
+        const w = createTemporaryObject(overC, tc);
+        verify(w !== null);
+        const p = findChild(w, "overPreview");
+        verify(p !== null);
+        p.open(1);
+        const marked = [];
+        p.markRequested.connect(i => marked.push(i));
+        mouseClick(p, 400, 300, Qt.RightButton);
+        compare(w.rightPresses, 0, "the right press reached the item under the preview");
+        const menu = findChild(p, "previewMarkMenu");
+        verify(menu !== null);
+        verify(menu.visible, "the preview's menu did not open");
+        menu.itemAt(0).click();
+        compare(marked, [1]);
+    }
 }

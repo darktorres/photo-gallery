@@ -302,4 +302,22 @@ Rectangle {
         cache: true
         source: preview.nextUrl
     }
+
+    // A right click on the preview opens the menu with the one action, for the item shown. Declared last, it is the topmost
+    // item: a right press is taken here, so it never reaches a grid tile under the preview (which would mark that tile's
+    // picture instead).
+    MouseArea {
+        objectName: "previewRightClick"
+        anchors.fill: parent
+        acceptedButtons: Qt.RightButton
+        onClicked: mouse => markMenu.popup(mouse.x, mouse.y)
+    }
+    Menu {
+        id: markMenu
+        objectName: "previewMarkMenu"
+        MenuItem {
+            text: words.text("ui-mark-unavailable")
+            onTriggered: preview.markRequested(preview.item)
+        }
+    }
 }

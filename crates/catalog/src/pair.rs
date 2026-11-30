@@ -162,6 +162,15 @@ impl PairScan<'_> {
             snapshot.commit()?;
             skipped
         };
+        // The fresh rows this scan saw, counted once: each tier's batches read them (the subtree and skip filters only lower
+        // what is read), so the tiers' spans carry this as their total and the snapshot shows their progress against it.
+        // It is one statement over the set's unpaired index, run under `in_statement` so the watchdog can see it.
+        let fresh_total = {
+            let _statement = pg_span::in_statement("rebind.fresh_total");
+            let count: i64 =
+                conn.query_row("SELECT count(*) FROM temp.scan_seen WHERE unpaired = 1", [], |r| r.get(0))?;
+            u64::try_from(count).unwrap_or(0)
+        };
         // The fresh rows some tier found several candidates for; counted at the end, once each.
         let mut ambiguous = BTreeSet::new();
 
@@ -175,6 +184,7 @@ impl PairScan<'_> {
             rebound = tracing::field::Empty,
             ambiguous_found = tracing::field::Empty
         );
+        tier1.total(fresh_total);
         let steps1 = Steps::new(&tier1);
         let mut found1 = 0u64;
         let rebound1 = out.rebound;
@@ -227,6 +237,7 @@ impl PairScan<'_> {
                 rebound = tracing::field::Empty,
                 ambiguous_found = tracing::field::Empty
             );
+            tier2.total(fresh_total);
             let steps2 = Steps::new(&tier2);
             let volumes = pg_span::tally_handle(&tier2, VOLUMES);
             let mut found2 = 0u64;
@@ -318,6 +329,7 @@ impl PairScan<'_> {
                 replaced = tracing::field::Empty,
                 ambiguous_found = tracing::field::Empty
             );
+            replace_clear.total(fresh_total);
             let steps_r = Steps::new(&replace_clear);
             let mut found_r = 0u64;
             let replaced0 = out.replaced;

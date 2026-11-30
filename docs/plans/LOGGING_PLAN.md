@@ -274,7 +274,7 @@ writes `session_end`. `begin` is written at span creation. Logs contain local pa
    `DELETE FROM temp.scan_seen`), `OP_Destroy`, `OP_ParseSchema`, the sorter's final merge, commit and WAL writes of a
    large transaction, virtual-table internals, WAL checkpoint, and the busy-handler wait for the write lock. For those the
    verdict is "busy in statement X, no steps" (CPU high) or "waiting for the write lock held by Y" (CPU about 0).
-5. **Restart story.** At startup, off the critical path, for the newest 20 run files without `session_end` whose oracle
+5. **Restart story.** At startup, off the critical path, for every run file without `session_end` whose oracle
    says `Dead`, the last `snapshot` is read (a chunked backward scan bounded to 1 GiB, shared with `log open`), one
    `warn` per file says "previous run ended with these spans open", and `session_end{died}` is appended (exclusive-open
    claim). `pg-driver log open <file>` prints the last snapshot and a verdict: running (progressing, stalled,

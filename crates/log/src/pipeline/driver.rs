@@ -456,14 +456,15 @@ fn write_emit(emit: Emit) {
     install::submit(record);
 }
 
-/// The restart story: for the newest runs (the twenty newest by name, the current one excluded) whose sidecar is dead
-/// and which have no session end, the last snapshot is read, and each run whose death this process claims is returned
-/// with the spans its snapshot had open (the caller writes one warning for each). The claim is the sidecar's lock, so
-/// two instances never both mark a run; a run that already has its mark is skipped, so a later pass says nothing again.
+/// The restart story: for every run (the current one excluded) whose sidecar is dead and which has no session end, the last
+/// snapshot is read, and each run whose death this process claims is returned with the spans its snapshot had open (the
+/// caller writes one warning for each). The claim is the sidecar's lock, so two instances never both mark a run; a run
+/// that already has its mark is skipped, so a later pass says nothing again. Each dead run is therefore marked once, by the
+/// first start after it died.
 fn restart_pass(logs: &Path, current: &Path) -> Vec<(String, Value)> {
     let Ok(names) = file::run_files_newest_first(logs) else { return Vec::new() };
     let mut claimed = Vec::new();
-    for name in names.iter().take(file::KEEP_NEWEST) {
+    for name in names.iter() {
         let path = logs.join(name);
         if path.as_path() == current {
             continue;
@@ -625,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn the_restart_pass_claims_only_dead_runs_among_the_newest_twenty_and_says_each_once() {
+    fn the_restart_pass_claims_every_dead_run_without_a_session_end_and_says_each_once() {
         let dir = pg_testkit::run_folder("scratch_log", "restart-twenty").expect("a scratch folder");
         let logs = file::logs_dir(&dir);
         std::fs::create_dir_all(&logs).expect("the logs folder");
@@ -642,12 +643,12 @@ mod tests {
         let other = live::LiveFile::hold(&logs.join("20200110-000000-000-10.live")).expect("a live run");
         let first = restart_pass(&logs, &current);
         let claimed: Vec<&str> = first.iter().map(|(name, _)| name.as_str()).collect();
-        // The newest twenty are the current run and days 22 down to 4. Of those, every dead one is claimed (18 runs).
-        assert_eq!(claimed.len(), 18, "{claimed:?}");
+        // Every dead run is claimed: days 1 to 22 but the live one on day 10 (21 runs). The current run is never claimed.
+        assert_eq!(claimed.len(), 21, "{claimed:?}");
         assert!(!claimed.iter().any(|name| name.ends_with("-10.log")), "a live run is not claimed");
-        assert!(!claimed.iter().any(|name| name.ends_with("-3.log")), "beyond the newest twenty: not claimed");
-        assert!(!claimed.iter().any(|name| name.ends_with("-1.log")), "beyond the newest twenty: not claimed");
-        assert!(claimed.iter().any(|name| name.ends_with("-4.log")), "the twentieth newest is claimed");
+        assert!(claimed.iter().any(|name| name.ends_with("-1.log")), "the oldest dead run is claimed");
+        assert!(claimed.iter().any(|name| name.ends_with("-22.log")), "the newest dead run is claimed");
+        assert!(!claimed.iter().any(|name| name.ends_with("-23.log")), "the current run is not claimed");
         let second = restart_pass(&logs, &current);
         assert!(second.is_empty(), "a run already marked is not said again");
         drop(other);

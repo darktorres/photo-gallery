@@ -32,15 +32,11 @@ ModalOverlay {
     // Deleting older runs is asked for in two steps: the first shows what it would delete, the second deletes.
     property bool confirmingDelete: false
     // The verbosity choices, as the directives they set (none is the file's own: the floor alone).
-    readonly property var verbosityDirectives: ["", "debug", "trace"]
+    readonly property list<string> verbosityDirectives: ["", "debug", "trace"]
     // The level letters, by level code.
-    readonly property var levelWords: [
-        words.text("ui-log-level-error"),
-        words.text("ui-log-level-warn"),
-        words.text("ui-log-level-info"),
-        words.text("ui-log-level-debug"),
-        words.text("ui-log-level-trace")
-    ]
+    readonly property list<string> levelWords: [words.text("ui-log-level-error"), words.text("ui-log-level-warn"), words.text("ui-log-level-info"), words.text("ui-log-level-debug"), words.text("ui-log-level-trace")]
+    // The verbosity choices' names, in the verbosity combo box's order.
+    readonly property list<string> verbosityNames: [words.text("ui-log-verbosity-default"), words.text("ui-log-verbosity-debug"), words.text("ui-log-verbosity-trace")]
     // The last verbosity change's error: empty when it took.
     property string verbosityError: ""
 
@@ -82,12 +78,12 @@ ModalOverlay {
     }
 
     // Home: the file's first records. End: the newest, which the view follows.
-    function showHead() {
+    function goHome() {
         panel.following = false;
         panel.log.showHead();
     }
 
-    function showTail() {
+    function goEnd() {
         panel.following = true;
         panel.log.showTail();
     }
@@ -128,7 +124,7 @@ ModalOverlay {
     }
 
     // The byte offset of the list's top row (the window's start where no row is at the top).
-    function topOffset() {
+    function topOffset(): real {
         const at = list.indexAt(list.width / 2, list.contentY + 1);
         const offset = at >= 0 ? panel.log.offsetAt(at) : -1;
         return offset >= 0 ? offset : panel.log.windowStart;
@@ -149,7 +145,7 @@ ModalOverlay {
     }
 
     // The run selector's entries: each run's file name, with this run marked.
-    function runLabels() {
+    function runLabels(): list<string> {
         const labels = [];
         for (let i = 0; i < panel.log.runCount; i++) {
             const name = panel.log.runName(i);
@@ -168,7 +164,7 @@ ModalOverlay {
     }
 
     // Select the record at `offset`, or none: the log model holds the selection.
-    function select(offset: real) {
+    function selectRecord(offset: real) {
         panel.log.select(offset);
     }
 
@@ -267,7 +263,7 @@ ModalOverlay {
                 }
                 ComboBox {
                     objectName: "logVerbosity"
-                    model: [words.text("ui-log-verbosity-default"), words.text("ui-log-verbosity-debug"), words.text("ui-log-verbosity-trace")]
+                    model: panel.verbosityNames
                     onActivated: index => panel.chooseVerbosity(index)
                 }
                 Label {
@@ -347,16 +343,16 @@ ModalOverlay {
                     Keys.onPressed: event => {
                         panel.keyPressed(event.key);
                         if (event.key === Qt.Key_Home) {
-                            panel.showHead();
+                            panel.goHome();
                             event.accepted = true;
                         } else if (event.key === Qt.Key_End) {
-                            panel.showTail();
+                            panel.goEnd();
                             event.accepted = true;
                         } else if (event.key === Qt.Key_PageUp || event.key === Qt.Key_PageDown) {
                             panel.pageBy(event.key === Qt.Key_PageUp ? -1 : 1);
                             event.accepted = true;
                         } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && list.currentIndex >= 0) {
-                            panel.select(panel.log.offsetAt(list.currentIndex));
+                            panel.selectRecord(panel.log.offsetAt(list.currentIndex));
                             event.accepted = true;
                         }
                     }
@@ -409,7 +405,7 @@ ModalOverlay {
                             }
                         }
                         TapHandler {
-                            onTapped: panel.select(row.offset)
+                            onTapped: panel.selectRecord(row.offset)
                         }
                     }
                     // Said only once the window has been read: until then the list is empty but not empty of records.

@@ -238,7 +238,10 @@ def run(image, command, mounts_list, flags=(), env=(), workdir="/work", tty=Fals
     Desktop doesn't share fails first ([`shared_or_fail`])."""
     shared_or_fail(list(mounts_list))
     interactive = ["-it"] if tty and sys.stdin.isatty() and sys.stdout.isatty() else []
-    env_flags = [item for var in env for item in ("-e", var)]
+    # The checkout's `.cargo/config.toml` is this Windows machine's (it sets CC to the host's `kache cl` wrapper, which the
+    # image does not have). Cargo's [env] never overrides a variable already set, so the container's C compiler is set here,
+    # and an explicit `env` entry still wins.
+    env_flags = [item for var in ("CC=cc", "CXX=c++", *env) for item in ("-e", var)]
     cmd = ["docker", "run", "--rm", *interactive, "-w", workdir, *env_flags, *flags, *mounts_list, image, *command]
     return subprocess.run(cmd, check=False).returncode
 

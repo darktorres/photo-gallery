@@ -43,19 +43,19 @@ and reported by the watchdog thread.
 
 One record is one strict JSON object on one line (`pipeline::record`). Every line has the same keys:
 
-| Key | Meaning |
-| --- | --- |
-| `t` | Wall-clock time of the write, in milliseconds since 1970 UTC. |
-| `mono_ms` | Milliseconds since the process's first use of `pg_span` (monotonic; the anchor is `pg_span::mono_ms`). |
-| `level` | `error`, `warn`, `info`, `debug` or `trace`. |
-| `target` | The emitting module path (see "Levels and targets"). |
-| `thread`, `tid` | The thread's name (`lane-N-<role>` for lane threads) and its OS id. |
-| `lane` | The lane number, copied from the nearest enclosing span that has one. |
-| `span` | The enclosing span path, outermost first. |
-| `msg` | The message. |
-| `fields` | The typed fields of the event or span (see "Field registry"). |
-| `kind` | One of the kinds below. |
-| `sid`, `parent_sid` | Span numbers the subscriber assigns (monotonic; the registry's ids are recycled). |
+| Key                 | Meaning                                                                                                                                                                                                 |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `t`                 | Wall-clock time of the write, in milliseconds since 1970 UTC.                                                                                                                                           |
+| `mono_ms`           | Milliseconds since the process's first use of `pg_span` (monotonic; the anchor is `pg_span::mono_ms`).                                                                                                  |
+| `level`             | `error`, `warn`, `info`, `debug` or `trace`.                                                                                                                                                            |
+| `target`            | The emitting module path (see "Levels and targets").                                                                                                                                                    |
+| `thread`, `tid`     | The thread's name (`lane-N-<role>` for lane threads) and its OS id.                                                                                                                                     |
+| `lane`              | The lane number, copied from the nearest enclosing span that has one.                                                                                                                                   |
+| `span`              | The enclosing span path, outermost first.                                                                                                                                                               |
+| `msg`               | The message.                                                                                                                                                                                            |
+| `fields`            | The typed fields of the event or span (see "Field registry").                                                                                                                                           |
+| `kind`              | One of the kinds below.                                                                                                                                                                                 |
+| `sid`, `parent_sid` | Span numbers the subscriber assigns (monotonic; the registry's ids are recycled).                                                                                                                       |
 
 **Kinds.**
 
@@ -126,24 +126,25 @@ per-row timings that cost nothing otherwise.
 The perf log's span and tally names, and the `gallery.log` call sites, map to the new names as follows. A name that is
 not in the table is unchanged.
 
-| Before | Now | Notes |
-| --- | --- | --- |
-| `pass.pair_after_scan` | `pass.rebind` | The `pass` field is `rebind`. |
-| `pair_after_scan.setup` | `rebind.setup` | `debug`. |
-| `pair_after_scan.tier1`, `pair_after_scan.tier2` | `rebind.tier1`, `rebind.tier2` | `info`; tallies on the tier spans. |
-| `pair_after_scan.replace_clear` | `rebind.replace_clear` | |
-| `pair_after_scan.ambiguous` | `rebind.ambiguous` | `info`. |
-| `pair_after_scan.close` | `rebind.close` | `info`. |
-| `pipeline` (a perf record) | `pipeline.report` (an event) | One event per pass, in the pass's span. |
-| `pg_perf::record("pairing.load" ...)` and `pairing.store`, `join`, `write`, `commit` | the same names, as tallies on `pass.pairing` | No longer records of their own. |
-| `pg_trace` stage times (`PG_TRACE`, printed to stderr) | one `startup` event | Written after `ready`, with each stage's time from process creation. |
-| `round_done` and the other `pg_trace` stages | the `startup` event, plus the caller's own event for `round_done` | |
-| `gallery.log` lines and `pg_log::info/warn/error` | `tracing` events in the emitting module's target | Inbox notices keep one event each (`source` and `notice` fields). |
-| `mark_missing.read`, `mark_missing.write`, `mark_missing.sweep` | unchanged | |
-| `pass.*`, `pending.*`, `phase.*`, `round`, `round.open`, `scan.after`, `scan.setup`, `scan.walk` | unchanged | |
-| `pairing.probe` | unchanged | |
-| `cmd.driver.run`, `thumbs.setup`, `thumbs.finish` | unchanged | |
-| tallies `scan.*`, `render.*`, `import.store`, `catalog.tx.wait`, `catalog.tx.hold`, `catalog.tx.commit` | unchanged names | The scan's tallies travel in one struct per walk. |
+| Before                                                                                                | Now                                                               | Notes                                                                 |
+| ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `pass.pair_after_scan`                                                                                | `pass.rebind`                                                     | The `pass` field is `rebind`.                                         |
+| `pair_after_scan.setup`                                                                               | `rebind.setup`                                                    | `debug`.                                                              |
+| `pair_after_scan.tier1`, `pair_after_scan.tier2`                                                      | `rebind.tier1`, `rebind.tier2`                                    | `info`; tallies on the tier spans.                                    |
+| `pair_after_scan.replace_clear`                                                                       | `rebind.replace_clear`                                            |                                                                       |
+| `pair_after_scan.ambiguous`                                                                           | `rebind.ambiguous`                                                | `info`.                                                               |
+| `pair_after_scan.close`                                                                               | `rebind.close`                                                    | `info`.                                                               |
+| `pipeline` (a perf record)                                                                            | `pipeline.report` (an event)                                      | One event per pass, in the pass's span.                               |
+| `pg_perf::record("pairing.load" ...)` and `pairing.store`, `join`, `write`, `commit`                  | the same names, as tallies on `pass.pairing`                      | No longer records of their own.                                       |
+| `pg_trace` stage times (`PG_TRACE`, printed to stderr)                                                | one `startup` event                                               | Written after `ready`, with each stage's time from process creation.  |
+| `round_done` and the other `pg_trace` stages                                                          | the `startup` event, plus the caller's own event for `round_done` |                                                                       |
+| `gallery.log` lines and `pg_log::info/warn/error`                                                     | `tracing` events in the emitting module's target                  | Inbox notices keep one event each (`source` and `notice` fields).     |
+| `mark_missing.read`, `mark_missing.write`, `mark_missing.sweep`                                       | unchanged                                                         |                                                                       |
+| `pass.*`, `pending.*`, `phase.*`, `round`, `round.open`, `scan.after`, `scan.setup`, `scan.walk`      | unchanged                                                         |                                                                       |
+| `pairing.probe`                                                                                       | unchanged                                                         |                                                                       |
+| `cmd.driver.run`, `thumbs.setup`, `thumbs.finish`                                                     | unchanged                                                         |                                                                       |
+| tallies `scan.*`, `render.*`, `import.store`                                                          | unchanged names                                                   | The scan's tallies travel in one struct per walk.                     |
+| tallies `catalog.tx.wait`, `catalog.tx.hold`, `catalog.tx.commit`                                     | unchanged names                                                   |                                                                       |
 
 **The span naming rule.** A span is `<area>.<step>` (`pass.*` for a pass, `pending.*` for a pass's count of pending
 work, `phase.*` for the status line's phase), and the `pass` field names the pass in one word (`scan`, `import`,
@@ -157,43 +158,43 @@ Typed fields only. A field's name is fixed by this table; a crate that needs a n
 
 Declared counters on every `pg_span!` span (set with `pg_span::Counts`):
 
-| Field | Type | Set by | Meaning |
-| --- | --- | --- | --- |
-| `items` | u64 | `Counts::items` | Items the step processed. |
-| `bytes` | u64 | `Counts::bytes` | Bytes the step processed. |
-| `failed` | u64 | `Counts::failed` | Items that failed in the step. |
-| `paused_ms` | f64 | `Counts::paused` | Time the user paused the step (inside its wall time). |
-| `total` | u64 | `Counts::total` | What the step will process, where known in O(1); the snapshot shows the rate against it. |
+| Field       | Type | Set by           | Meaning                                                                                                                                                                                             |
+| ----------- | ---- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `items`     | u64  | `Counts::items`  | Items the step processed.                                                                                                                                                                           |
+| `bytes`     | u64  | `Counts::bytes`  | Bytes the step processed.                                                                                                                                                                           |
+| `failed`    | u64  | `Counts::failed` | Items that failed in the step.                                                                                                                                                                      |
+| `paused_ms` | f64  | `Counts::paused` | Time the user paused the step (inside its wall time).                                                                                                                                               |
+| `total`     | u64  | `Counts::total`  | What the step will process, where known in O(1); the snapshot shows the rate against it.                                                                                                            |
 
 Span fields the callers pass:
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `pass` | string | The pass's name, one word (see the naming rule). |
-| `lane` | u64 | The lane number. |
-| `tally_scope` | bool | The span owns the tallies of its children: a `tally_here` credits the nearest such ancestor. |
-| `rollup` | bool | The span's tallies are added to every ancestor's totals at close. |
-| `batches` | u64 | Batches the rebind pass has made so far (`rebind.replace_clear`). |
-| `rebound`, `replaced`, `ambiguous_found`, `unpaired_with_data` | u64 | The rebind tiers and the pass, as counts at close. |
+| Field                                                          | Type   | Meaning                                                                                      |
+| -------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------- |
+| `pass`                                                         | string | The pass's name, one word (see the naming rule).                                             |
+| `lane`                                                         | u64    | The lane number.                                                                             |
+| `tally_scope`                                                  | bool   | The span owns the tallies of its children: a `tally_here` credits the nearest such ancestor. |
+| `rollup`                                                       | bool   | The span's tallies are added to every ancestor's totals at close.                            |
+| `batches`                                                      | u64    | Batches the rebind pass has made so far (`rebind.replace_clear`).                            |
+| `rebound`, `replaced`, `ambiguous_found`, `unpaired_with_data` | u64    | The rebind tiers and the pass, as counts at close.                                           |
 
 Event fields the emitters use (the names as the crates write them):
 
-| Field | Type | Where | Meaning |
-| --- | --- | --- | --- |
-| `error` | text | failures across crates | The error's chain, as text. |
-| `file` | u64 | app, desktop | A file's id in the catalog. |
-| `folder` | u64 | catalog | A folder's id. |
-| `files`, `notices`, `changes`, `attempt` | u64 | catalog, app, desktop | Counts the message names. |
-| `kept` | u64 | catalog | Rows kept as they are when a folder is folded into another. |
-| `path`, `copy` | text | catalog, desktop | A local path. Never shared raw (see "Privacy"). |
-| `from`, `to` | u64 | catalog | Schema versions of a one-time upgrade. |
-| `catalog` | text | catalog | The catalog file's name. |
-| `source` | text | app inbox | The inbox notice's source. |
-| `notice` | text | app inbox | The notice's text. |
-| `part` | text | app | Which part of a file's image failed. |
-| `decision` | text | app (tuner) | A tuner decision, as the tuner words it. |
-| `wall_ms`, `readers`, `workers`, `readers_busy_pct`, `workers_busy_pct`, `sink_busy_pct`, `writer_busy_pct`, `verdict` | number or text | jobs (`pipeline.report`) | The pass's stage shares and the stage it was busiest in. |
-| `readers_chosen`, `readers_min`, `readers_max`, `tuner_reason`, `tuner_changes`, `tuner_probes` | number or text | jobs (`pipeline.report`) | The tuner, when the pass is tuned. |
+| Field                                                                                                                                                                                                 | Type           | Where                    | Meaning                                                     |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------------------ | ----------------------------------------------------------- |
+| `error`                                                                                                                                                                                               | text           | failures across crates   | The error's chain, as text.                                 |
+| `file`                                                                                                                                                                                                | u64            | app, desktop             | A file's id in the catalog.                                 |
+| `folder`                                                                                                                                                                                              | u64            | catalog                  | A folder's id.                                              |
+| `files`, `notices`, `changes`, `attempt`                                                                                                                                                              | u64            | catalog, app, desktop    | Counts the message names.                                   |
+| `kept`                                                                                                                                                                                                | u64            | catalog                  | Rows kept as they are when a folder is folded into another. |
+| `path`, `copy`                                                                                                                                                                                        | text           | catalog, desktop         | A local path. Never shared raw (see "Privacy").             |
+| `from`, `to`                                                                                                                                                                                          | u64            | catalog                  | Schema versions of a one-time upgrade.                      |
+| `catalog`                                                                                                                                                                                             | text           | catalog                  | The catalog file's name.                                    |
+| `source`                                                                                                                                                                                              | text           | app inbox                | The inbox notice's source.                                  |
+| `notice`                                                                                                                                                                                              | text           | app inbox                | The notice's text.                                          |
+| `part`                                                                                                                                                                                                | text           | app                      | Which part of a file's image failed.                        |
+| `decision`                                                                                                                                                                                            | text           | app (tuner)              | A tuner decision, as the tuner words it.                    |
+| `wall_ms`, `readers`, `workers`, `readers_busy_pct`, `workers_busy_pct`, `sink_busy_pct`, `writer_busy_pct`, `verdict`                                                                                | number or text | jobs (`pipeline.report`) | The pass's stage shares and the stage it was busiest in.    |
+| `readers_chosen`, `readers_min`, `readers_max`, `tuner_reason`, `tuner_changes`, `tuner_probes`                                                                                                       | number or text | jobs (`pipeline.report`) | The tuner, when the pass is tuned.                          |
 
 Fields the watchdog writes (on `snapshot` and stall records): `verdict` (the rule's name), `span`, `sid`, `lane`, `pass`,
 `quiet_ms`, `process` (`cpu_cores`, `io_bytes`, `page_faults`, with `working_set` and `private_bytes` in a snapshot),
@@ -216,18 +217,18 @@ The `pg-driver log` subcommands read a run file (and the files a later run finds
 
 The watchdog's verdicts, as they appear in the `message` of a record:
 
-| Verdict | Level | When |
-| --- | --- | --- |
-| `stalled (all idle)` | warn | The span's subtree has not moved for 120 s, and every thread in it is idle, none paused. |
-| `stalled` | warn | The same, with CPU about zero, I/O about zero and page faults flat. |
-| `blocked in I/O, progressing` | info | The subtree is quiet, but I/O or faults are moving. |
-| `busy-quiet` | info, warn after 30 min | CPU is high and the subtree has not moved. |
-| `busy-in-sql` | info, warn after 60 min | Only SQLite's progress ticks are moving while the span's own loop has been flat for 10 min. |
-| straggler | warn | One thread that is not idle or paused has not moved for 15 min, whatever its siblings do. |
-| snapshot | snapshot | Every 30 s while a lane span is entered or the process is busy; every 5 min while stuck; one `alive` snapshot every 10 min when nothing is entered and the process is idle. |
-| `watchdog.overshoot` | warn | A watchdog tick ran over twice its interval (a suspend or a starved watchdog); baselines are reset. |
-| `log write blocked N s` | warn | A write has run for more than 5 s; the record goes to the fallback file. |
-| `previous run ended with these spans open` | warn | At a later start, a run found dead; its last snapshot is shown. |
+| Verdict                                    | Level                   | When                                                                                                                                                                        |
+| ------------------------------------------ | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stalled (all idle)`                       | warn                    | The span's subtree has not moved for 120 s, and every thread in it is idle, none paused.                                                                                    |
+| `stalled`                                  | warn                    | The same, with CPU about zero, I/O about zero and page faults flat.                                                                                                         |
+| `blocked in I/O, progressing`              | info                    | The subtree is quiet, but I/O or faults are moving.                                                                                                                         |
+| `busy-quiet`                               | info, warn after 30 min | CPU is high and the subtree has not moved.                                                                                                                                  |
+| `busy-in-sql`                              | info, warn after 60 min | Only SQLite's progress ticks are moving while the span's own loop has been flat for 10 min.                                                                                 |
+| straggler                                  | warn                    | One thread that is not idle or paused has not moved for 15 min, whatever its siblings do.                                                                                   |
+| snapshot                                   | snapshot                | Every 30 s while a lane span is entered or the process is busy; every 5 min while stuck; one `alive` snapshot every 10 min when nothing is entered and the process is idle. |
+| `watchdog.overshoot`                       | warn                    | A watchdog tick ran over twice its interval (a suspend or a starved watchdog); baselines are reset.                                                                         |
+| `log write blocked N s`                    | warn                    | A write has run for more than 5 s; the record goes to the fallback file.                                                                                                    |
+| `previous run ended with these spans open` | warn                    | At a later start, a run found dead; its last snapshot is shown.                                                                                                             |
 
 Each stall record repeats at most every five minutes.
 

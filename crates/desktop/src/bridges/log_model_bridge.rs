@@ -15,6 +15,7 @@ pub mod qobject {
         type QModelIndex = cxx_qt_lib::QModelIndex;
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
+        type QStringList = cxx_qt_lib::QStringList;
         include!("cxx-qt-lib/qvariant.h");
         type QVariant = cxx_qt_lib::QVariant;
     }
@@ -39,6 +40,10 @@ pub mod qobject {
         #[qproperty(i32, run_count, cxx_name = "runCount", READ, NOTIFY, FINAL)]
         #[qproperty(i32, viewed_run, cxx_name = "viewedRun", READ, NOTIFY, FINAL)]
         #[qproperty(i32, deletable_count, cxx_name = "deletableCount", READ, NOTIFY, FINAL)]
+        /// The run selector's entries: each run's file name, newest first.
+        #[qproperty(QStringList, run_names, cxx_name = "runNames", READ, NOTIFY, FINAL)]
+        /// The index of this process's own run in runNames (-1: none). The window marks that entry.
+        #[qproperty(i32, current_run, cxx_name = "currentRun", READ, NOTIFY, FINAL)]
         type LogModel = super::LogRust;
     }
 

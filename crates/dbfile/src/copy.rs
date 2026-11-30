@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::install_progress;
+use crate::progress::install_progress;
 
 /// Opens `path`, a copy of a database file (never a live one), and sets it to WAL mode. Named for the copy it is for:
 /// the catalog and the thumbnail cache open their own files with their own settings.

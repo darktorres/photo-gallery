@@ -6,7 +6,11 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::sink::first_reached;
+/// Records that a stage was reached, keeping the first instant only. Costs one `Instant` and no I/O. The report (`sink`)
+/// reads the marks back; a stage that is never reached has none.
+pub(crate) fn first_reached(mark: &OnceLock<Instant>) {
+    let _ = mark.get_or_init(Instant::now);
+}
 
 /// Each stage is a function with its own mark, the instant it was first reached. Each body names its mark, so no two are
 /// identical and the linker can't fold them into one function.

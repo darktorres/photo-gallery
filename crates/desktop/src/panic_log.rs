@@ -42,6 +42,6 @@ fn show_box(message: &str, _backtrace: &str) {
     }
     let thread = std::thread::current();
     let text = format!("thread '{}': {message}", thread.name().unwrap_or("unnamed"));
-    let shown = pg_wording::internal_error(&text, &crate::log_location(), None);
+    let shown = pg_wording::internal_error(&text, &crate::log_place::log_location(), None);
     alert::error_box(&shown);
 }

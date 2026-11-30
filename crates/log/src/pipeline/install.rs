@@ -20,10 +20,9 @@ use serde_json::json;
 use tracing_subscriber::layer::{Identity, Layer, SubscriberExt};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
-use super::driver;
 use super::file::{self, lock};
 use super::filter::{self, Floor, Union};
-use super::layer::{FileLayer, exit_hook};
+use super::layer::{self, FileLayer, exit_hook};
 use super::panic;
 use super::record::{Kind, Level, Record};
 
@@ -84,7 +83,7 @@ static INSTALL: Once = Once::new();
 type Stack<L> = tracing_subscriber::layer::Layered<Option<L>, Registry>;
 
 /// Installs the log with no stderr layer. See [`install_with_stderr`].
-pub fn install(about: &str, attach: Attach) {
+pub(super) fn install(about: &str, attach: Attach) {
     install_with_stderr::<Identity>(about, attach, None);
 }
 
@@ -93,7 +92,7 @@ pub fn install(about: &str, attach: Attach) {
 ///
 /// `about` is the build's description, as the session record carries it. `attach` says when the run file can be made
 /// (see [`Attach`]). `stderr` is the driver's optional stderr layer (events only; the driver builds it with its own filter).
-pub fn install_with_stderr<L>(about: &str, attach: Attach, stderr: Option<L>)
+pub(super) fn install_with_stderr<L>(about: &str, attach: Attach, stderr: Option<L>)
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
@@ -129,6 +128,8 @@ where
         submit(record);
     }
 
+    // The layer's records are routed here (see `layer::set_submit`), before the subscriber takes its first one.
+    layer::set_submit(submit);
     let (env_layer, handle) = reload::Layer::<EnvFilter, Stack<L>>::new(env);
     filter::install_control(handle);
     let union = Union::<Stack<L>> { floor: Floor, env: env_layer };
@@ -139,7 +140,6 @@ where
     let _ = tracing_log::LogTracer::init();
     pg_span::set_exit_hook(exit_hook);
     panic::install_hook();
-    driver::start();
 }
 
 /// Attaches the log to `home`: creates the run file under `home/logs` (the home must exist), writes the buffered records,

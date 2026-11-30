@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pg_span::Pulse;
@@ -31,8 +31,24 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::file::lock;
-use super::install::submit;
 use super::record::{End, Kind, Level, Record, num};
+
+/// Where the layer's records are routed: the install's routing (the run file, the buffer, or the fallback). The install sets
+/// it once, before the subscriber takes its first record, so the layer does not depend on the install; a record made before
+/// that goes nowhere, as it does before the install.
+static SUBMIT: OnceLock<fn(Record)> = OnceLock::new();
+
+/// Sets where the layer's records are routed. Called once by the install.
+pub(crate) fn set_submit(route: fn(Record)) {
+    let _ = SUBMIT.set(route);
+}
+
+/// Routes a record through the install's routing (see [`set_submit`]).
+fn submit(record: Record) {
+    if let Some(route) = SUBMIT.get() {
+        route(record);
+    }
+}
 
 /// The most frames a thread keeps, and the most steps a walk up the tree takes: a guard against a cycle or a runaway
 /// depth. A span entered past the cap is still counted in the live table; only its frame is not kept.

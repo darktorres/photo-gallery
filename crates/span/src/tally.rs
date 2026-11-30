@@ -10,7 +10,7 @@
 //!   above the thread's current span (a transaction's wait, hold and commit, which many callers reach).
 //!
 //! A [`Class`] says what a tally is: its name, whether it always times (a per-folder or per-batch step) or times only
-//! under [`set_timing`](crate::set_timing) (a per-file or per-row one), and whether its totals roll up into the enclosing
+//! under `set_timing` (a per-file or per-row one), and whether its totals roll up into the enclosing
 //! spans' at each close. A tally of a span the filter disabled is inert but still counts the thread's movement.
 
 use std::collections::BTreeMap;
@@ -27,7 +27,7 @@ use crate::pulse;
 pub struct Class {
     /// The tally's name in the records (`catalog.tx.wait`).
     pub name: &'static str,
-    /// True: the tally times each occurrence. False: it counts always and times only while [`crate::timing`] is on.
+    /// True: the tally times each occurrence. False: it counts always and times only while `timing` is on.
     pub timed: bool,
     /// True: at each child span's close, the child's totals are added to every enclosing span's totals too, so a pass
     /// that includes its transactions' waits reports them without a walk.
@@ -161,7 +161,7 @@ pub fn handle(span: &tracing::Span, class: Class) -> TallyHandle {
 impl TallyHandle {
     /// Adds one occurrence that processed `items`, timed by the caller (`dur` only if the class times it).
     pub fn add(&self, dur: Option<Duration>, items: u64) {
-        let dur = dur.filter(|_| self.class.timed || crate::timing());
+        let dur = dur.filter(|_| self.class.timed || crate::clock::timing());
         match &self.data {
             Some(data) => data.add(dur, items),
             None => pulse::tick(),
@@ -179,7 +179,7 @@ impl TallyHandle {
     }
 
     fn starts_timing(&self) -> bool {
-        self.class.timed || crate::timing()
+        self.class.timed || crate::clock::timing()
     }
 }
 
@@ -187,14 +187,14 @@ impl TallyHandle {
 /// no enabled scope above it counts nothing (its movement still counts).
 pub fn tally_here(class: Class, dur: Option<Duration>, items: u64) {
     match scope_here(class) {
-        Some(data) => data.add(dur.filter(|_| class.timed || crate::timing()), items),
+        Some(data) => data.add(dur.filter(|_| class.timed || crate::clock::timing()), items),
         None => pulse::tick(),
     }
 }
 
 /// Times one occurrence of `class` on the calling thread: added to the nearest enabled scope when the timer drops.
 pub fn tally_timer(class: Class) -> Timer<'static> {
-    let start = (class.timed || crate::timing()).then(Instant::now);
+    let start = (class.timed || crate::clock::timing()).then(Instant::now);
     Timer { owner: Owner::Here(class), start, items: 0 }
 }
 

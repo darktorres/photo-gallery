@@ -16,45 +16,22 @@
 
 #![forbid(unsafe_code)]
 
+mod clock;
 mod gauge;
 mod holder;
 mod pulse;
 mod tally;
 
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // Every item has one public path: the root. The modules are private; their items are re-exported here.
+pub use clock::{mono_ms, set_timing, timing};
 pub use gauge::{gauge, read_all as read_gauges};
 pub use holder::{set_write_lock_holder, write_lock_holders};
 pub use pulse::{
     Depth, Pulse, Statement, current, idle, in_statement, note, parked, paused, set_exit_hook, snapshot, sql_tick, tick,
 };
 pub use tally::{Class, Scope, TallyData, TallyHandle, Timer, Totals, handle as tally_handle, tally_here, tally_timer};
-
-/// Whether the timed tallies (`Class::timed == false`) time their occurrences: set by the subscriber when a debug
-/// directive is in force, so per-file and per-row timing costs nothing in a normal run.
-static TIMING: AtomicBool = AtomicBool::new(false);
-
-/// The reference instant for [`mono_ms`]: the first call anywhere in the process.
-static ANCHOR: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-/// Whether the timed tallies time their occurrences now.
-pub fn timing() -> bool {
-    TIMING.load(Ordering::Relaxed)
-}
-
-/// Turns the timed tallies' timing on or off. The subscriber calls this with its filter's reload (any debug directive
-/// turns it on).
-pub fn set_timing(on: bool) {
-    TIMING.store(on, Ordering::Relaxed);
-}
-
-/// Milliseconds since the process's first call here, monotonic. The subscriber's `mono_ms` is this clock.
-pub fn mono_ms() -> u64 {
-    u64::try_from(ANCHOR.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
 
 /// Declares a span with the standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) as Empty fields, then
 /// the caller's fields. The level may be a runtime value, as `tracing`'s macros accept.

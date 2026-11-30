@@ -20,9 +20,28 @@ pub mod watch;
 pub use driver::{FreeSpace, SystemClock, VolumeSpace, WatchdogClock};
 pub use file::take_write_failures;
 pub use filter::set_filter;
-pub use install::{Attach, attach, install, install_with_stderr, session_end_died, shutdown};
+pub use install::{Attach, attach, session_end_died, shutdown};
 pub use panic::on_panic;
 pub use record::{End, Kind, Level, Record};
+
+use tracing_subscriber::Layer;
+use tracing_subscriber::registry::Registry;
+
+/// Installs the log with no stderr layer (see `install::install`). The watchdog thread starts with it, once per process.
+pub fn install(about: &str, attach: Attach) {
+    install::install(about, attach);
+    driver::start();
+}
+
+/// Installs the log with an optional stderr layer (see `install::install_with_stderr`). The watchdog thread starts with it,
+/// once per process.
+pub fn install_with_stderr<L>(about: &str, attach: Attach, stderr: Option<L>)
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
+    install::install_with_stderr(about, attach, stderr);
+    driver::start();
+}
 
 /// The path of this run's log file, once it exists (after the attach), or `None` before it.
 pub fn path() -> Option<std::path::PathBuf> {

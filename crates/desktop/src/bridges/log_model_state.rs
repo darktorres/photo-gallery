@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-use cxx_qt_lib::QString;
+use cxx_qt_lib::{QString, QStringList};
 
 /// The most rows the view holds: the window's records, after the level and snapshot filters.
 pub(crate) const WINDOW_RECORDS: usize = 5000;
@@ -153,6 +153,9 @@ pub struct LogRust {
     /// The run files listed, and the index of the viewed one (-1: none), and how many "delete older runs" would delete.
     pub(crate) run_count: i32,
     pub(crate) viewed_run: i32,
+    /// The run selector's entries: each run's file name, newest first, and the index of this process's own run (-1: none).
+    pub(crate) run_names: QStringList,
+    pub(crate) current_run: i32,
     pub(crate) deletable_count: i32,
     /// `start` ran: the reader is started, once.
     pub(crate) started: bool,
@@ -189,6 +192,8 @@ impl Default for LogRust {
             has_zone: false,
             run_count: 0,
             viewed_run: -1,
+            run_names: QStringList::default(),
+            current_run: -1,
             deletable_count: 0,
             started: false,
             runs: Vec::new(),

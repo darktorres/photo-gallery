@@ -12,6 +12,9 @@ ListModel {
     property string selectedText: ""
     property bool hasZone: true
     property int runCount: 0
+    // The run selector's entries (the model's list of file names) and the index of this process's own run (-1: none).
+    property var runNames: []
+    property int currentRun: -1
     property int viewedRun: -1
     property int deletableCount: 0
     // Whether a page is read when it is asked for (the model answers true when one is).

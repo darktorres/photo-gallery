@@ -29,6 +29,7 @@ mod ledgers;
 mod library;
 mod list_diff;
 mod log_model;
+mod log_place;
 mod notices;
 mod panic_log;
 mod picker;
@@ -53,15 +54,10 @@ mod yandex;
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use cxx_qt::casting::Upcast;
 use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 use pg_log::pipeline::Attach;
-
-/// The data folder, once the configuration has it: the run's log file goes under it (`attach_log`).
-static HOME: OnceLock<PathBuf> = OnceLock::new();
 
 /// Ends the log's run when `run` returns, on any path. It is declared first in `run`, so it is dropped last: after the
 /// window, the engine and `app::shutdown`, so the session's end is the last record written.
@@ -74,15 +70,10 @@ impl Drop for LogRun {
     }
 }
 
-/// Where the log is, for a message to name: the run's file, or the data folder while the log has no file yet.
-pub(crate) fn log_location() -> String {
-    pg_log::pipeline::path().or_else(|| HOME.get().cloned()).map(|path| path.display().to_string()).unwrap_or_default()
-}
-
 /// Attaches the log to the data folder, if the folder exists now (`attach` says no until it does: a first run makes it in
 /// `app::open`). Called after the configuration, around `app::open`, from `fatal` and from the drop guard. Idempotent.
 fn attach_log() {
-    if let Some(home) = HOME.get() {
+    if let Some(home) = log_place::home() {
         // A folder that is still missing is tried again by the next call; nothing is logged about it.
         let _ = pg_log::pipeline::attach(home);
     }
@@ -132,7 +123,7 @@ pub fn run(args: &[OsString]) -> i32 {
         Err(e) => return fatal(&e),
     };
     // The run's file goes under the data folder: attached now if the folder is there (a first run's is made by `app::open`).
-    let _ = HOME.set(config.layout.home().to_path_buf());
+    log_place::set_home(config.layout.home());
     attach_log();
     panic_log::install();
     // Meanwhile the catalog opens, Qt starts and the QML loads. Started once the panic hook is in (a panic on this thread

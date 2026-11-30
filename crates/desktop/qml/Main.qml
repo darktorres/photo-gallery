@@ -450,6 +450,7 @@ ApplicationWindow {
 
     // A shortcut asked for a panel (Shell.panelOpenRequested, panelCloseRequested). The inbox opens with the ledger to
     // expand given with the open (-1: none), which is applied only because the open was accepted.
+    // The run selector's entries: each run's file name, with the current run marked by the window's word for it.
     function openPanel(kind: int, expandPass: int) {
         if (kind === PanelKind.Log) {
             logModel.start();
@@ -883,6 +884,22 @@ ApplicationWindow {
                 LogPanel {
                     open: win.logOpen
                     log: logModel
+                    // The model's calls are made here, where the model is owned; each result is set back on the panel.
+                    onHomeRequested: logModel.showHead()
+                    onEndRequested: logModel.showTail()
+                    onPageRequested: (direction, base) => {
+                        if (direction < 0 ? logModel.previousWindow() : logModel.nextWindow())
+                            pageBase = base;
+                    }
+                    onFractionRequested: fraction => logModel.showFraction(fraction)
+                    onLevelsRequested: mask => logModel.setLevels(mask)
+                    onRunRequested: index => logModel.openRun(index)
+                    onDeleteOlderRunsRequested: logModel.deleteOlderRuns()
+                    onVerbosityRequested: directive => verbosityError = logModel.setVerbosity(directive)
+                    onSnapshotsRequested: shown => logModel.setShowSnapshots(shown)
+                    onSelectRequested: offset => logModel.select(offset)
+                    onSelectRowRequested: row => logModel.select(logModel.offsetAt(row))
+                    onTopRowRequested: row => topRowOffset = row >= 0 ? logModel.offsetAt(row) : -1
                     onDismissed: win.logOpen = false
                     onHidden: win.refocus()
                     onVisibleChanged: shell.setPanelShown(PanelKind.Log, visible)

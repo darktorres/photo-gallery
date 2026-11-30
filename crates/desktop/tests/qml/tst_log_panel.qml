@@ -68,6 +68,8 @@ TestCase {
         logRecords.showSnapshots = false;
         logRecords.verbosityDirectives = "";
         logRecords.openedRun = -1;
+        logRecords.runNames = [];
+        logRecords.currentRun = -1;
     }
 
     Component {
@@ -86,12 +88,33 @@ TestCase {
         signalName: "dismissed"
     }
 
+    // The panel's requests answered as Main answers them (crates/desktop/qml/Main.qml): each call goes to the model, and a
+    // call's result goes back on the panel. The model is the stub, which keeps what it was asked for.
+    function answer(p) {
+        p.homeRequested.connect(() => logRecords.showHead());
+        p.endRequested.connect(() => logRecords.showTail());
+        p.pageRequested.connect((direction, base) => {
+            if (direction < 0 ? logRecords.previousWindow() : logRecords.nextWindow())
+                p.pageBase = base;
+        });
+        p.fractionRequested.connect(fraction => logRecords.showFraction(fraction));
+        p.levelsRequested.connect(mask => logRecords.setLevels(mask));
+        p.runRequested.connect(index => logRecords.openRun(index));
+        p.deleteOlderRunsRequested.connect(() => logRecords.deleteOlderRuns());
+        p.verbosityRequested.connect(directive => p.verbosityError = logRecords.setVerbosity(directive));
+        p.snapshotsRequested.connect(shown => logRecords.setShowSnapshots(shown));
+        p.selectRequested.connect(offset => logRecords.select(offset));
+        p.selectRowRequested.connect(row => logRecords.select(logRecords.offsetAt(row)));
+        p.topRowRequested.connect(row => p.topRowOffset = row >= 0 ? logRecords.offsetAt(row) : -1);
+    }
+
     // A panel over `count` records (2 when not given).
     function panel(count) {
         resetModel();
         fill(count || 2);
         const p = createTemporaryObject(panelC, tc);
         verify(p !== null);
+        answer(p);
         dismissedSpy.target = p;
         dismissedSpy.clear();
         return p;
@@ -244,7 +267,10 @@ TestCase {
         mouseClick(findChild(p, "logDelete"));
         verify(findChild(p, "logDeleteQuestion").visible);
         compare(logRecords.deleteRequests, 0, "the first click deletes nothing");
-        mouseClick(findChild(p, "logDeleteConfirm"));
+        // The confirm button is laid out beside Cancel once the row is polished; a click before that lands on Cancel.
+        const confirm = findChild(p, "logDeleteConfirm");
+        tryVerify(() => confirm.x < findChild(p, "logDeleteCancel").x, 2000, "the confirm button is laid out before Cancel");
+        mouseClick(confirm);
         compare(logRecords.deleteRequests, 1);
     }
 
@@ -252,9 +278,10 @@ TestCase {
     function test_the_run_selector_lists_the_runs_and_opens_one() {
         const p = panel();
         logRecords.runCount = 2;
-        compare(p.runLabels().length, 2);
-        compare(p.runLabels()[0], "run-0 ui-log-run-current", "this run is marked");
-        compare(p.runLabels()[1], "run-1");
+        logRecords.runNames = ["run-0", "run-1"];
+        logRecords.currentRun = 0;
+        compare(findChild(p, "logRun").count, 2, "one entry per run");
+        compare(findChild(p, "logRun").model[logRecords.currentRun], "run-0", "this run is the marked one");
         p.chooseRun(1);
         compare(logRecords.openedRun, 1);
     }

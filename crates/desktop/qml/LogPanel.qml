@@ -39,6 +39,22 @@ ModalOverlay {
     readonly property list<string> verbosityNames: [words.text("ui-log-verbosity-default"), words.text("ui-log-verbosity-debug"), words.text("ui-log-verbosity-trace")]
     // The last verbosity change's error: empty when it took.
     property string verbosityError: ""
+    // The model's actions. LogPanel asks by signal; Main, which owns the model, makes each call and sets back what it returns
+    // (`pageBase`, `verbosityError`, `topRowOffset`, `runNames`), as InboxPanel's requests are answered.
+    signal homeRequested()
+    signal endRequested()
+    signal pageRequested(direction: int, base: real)
+    signal fractionRequested(fraction: real)
+    signal levelsRequested(mask: int)
+    signal runRequested(index: int)
+    signal deleteOlderRunsRequested()
+    signal verbosityRequested(directive: string)
+    signal snapshotsRequested(shown: bool)
+    signal selectRequested(offset: real)
+    signal selectRowRequested(row: int)
+    signal topRowRequested(row: int)
+    // The byte offset of the list's top row, from the model (-1: no row is at the top). Main sets it.
+    property real topRowOffset: -1
 
     // The user scrolled (a drag, a flick, the wheel): following again only at the end.
     function scrolled() {
@@ -80,24 +96,22 @@ ModalOverlay {
     // Home: the file's first records. End: the newest, which the view follows.
     function goHome() {
         panel.following = false;
-        panel.log.showHead();
+        panel.homeRequested();
     }
 
     function goEnd() {
         panel.following = true;
-        panel.log.showTail();
+        panel.endRequested();
     }
 
     // The adjacent window is read, its rows joining the list; `base` is the list's contentY the rows are joined at. Nothing is
     // asked for while a read is out, or at the file's end or head, and then `base` is not kept.
     function pageUp(base: real) {
-        if (panel.log.previousWindow())
-            panel.pageBase = base;
+        panel.pageRequested(-1, base);
     }
 
     function pageDown(base: real) {
-        if (panel.log.nextWindow())
-            panel.pageBase = base;
+        panel.pageRequested(1, base);
     }
 
     // At an edge of the window (its top, or its bottom at the end of the list), the adjacent window is read.
@@ -123,11 +137,14 @@ ModalOverlay {
         panel.following = list.atYEnd;
     }
 
-    // The byte offset of the list's top row (the window's start where no row is at the top).
+    // The byte offset of the list's top row (the window's start where no row is at the top). The list asks the model for it
+    // whenever it scrolls or its rows change (`refreshTopRow`), so reading it here makes no call.
+    function refreshTopRow() {
+        panel.topRowRequested(list.indexAt(list.width / 2, list.contentY + 1));
+    }
+
     function topOffset(): real {
-        const at = list.indexAt(list.width / 2, list.contentY + 1);
-        const offset = at >= 0 ? panel.log.offsetAt(at) : -1;
-        return offset >= 0 ? offset : panel.log.windowStart;
+        return panel.topRowOffset >= 0 ? panel.topRowOffset : panel.log.windowStart;
     }
 
     // The scroll bar dragged to `y` of its track: the window is read at that fraction of the file.
@@ -135,37 +152,27 @@ ModalOverlay {
         const span = Math.max(1, track.height - thumb.height);
         const fraction = Math.max(0, Math.min(1, (y - thumb.height / 2) / span));
         panel.following = false;
-        panel.log.showFraction(fraction);
+        panel.fractionRequested(fraction);
     }
 
     // A level's check box: its bit in the mask.
     function setLevel(code: int, shown: bool) {
         panel.levelMask = shown ? panel.levelMask | (1 << code) : panel.levelMask & ~(1 << code);
-        panel.log.setLevels(panel.levelMask);
-    }
-
-    // The run selector's entries: each run's file name, with this run marked.
-    function runLabels(): list<string> {
-        const labels = [];
-        for (let i = 0; i < panel.log.runCount; i++) {
-            const name = panel.log.runName(i);
-            labels.push(panel.log.runIsCurrent(i) ? name + " " + words.text("ui-log-run-current") : name);
-        }
-        return labels;
+        panel.levelsRequested(panel.levelMask);
     }
 
     function chooseRun(index: int) {
         panel.following = true;
-        panel.log.openRun(index);
+        panel.runRequested(index);
     }
 
     function chooseVerbosity(index: int) {
-        panel.verbosityError = panel.log.setVerbosity(panel.verbosityDirectives[index]);
+        panel.verbosityRequested(panel.verbosityDirectives[index]);
     }
 
     // Select the record at `offset`, or none: the log model holds the selection.
     function selectRecord(offset: real) {
-        panel.log.select(offset);
+        panel.selectRequested(offset);
     }
 
     // The window was replaced: at its end the view follows it; else it shows the window's first rows. The list's rows moved by
@@ -216,7 +223,14 @@ ModalOverlay {
                 ComboBox {
                     objectName: "logRun"
                     Layout.preferredWidth: 360
-                    model: panel.runLabels()
+                    model: panel.log.runNames
+                    delegate: ItemDelegate {
+                        required property string modelData
+                        required property int index
+                        width: ListView.view ? ListView.view.width : implicitWidth
+                        text: modelData + (index === panel.log.currentRun ? " " + words.text("ui-log-run-current") : "")
+                        highlighted: ListView.isCurrentItem
+                    }
                     currentIndex: panel.log.viewedRun
                     onActivated: index => panel.chooseRun(index)
                 }
@@ -240,7 +254,7 @@ ModalOverlay {
                     text: words.text("ui-delete")
                     onClicked: {
                         panel.confirmingDelete = false;
-                        panel.log.deleteOlderRuns();
+                        panel.deleteOlderRunsRequested();
                     }
                 }
                 Button {
@@ -299,7 +313,7 @@ ModalOverlay {
                     objectName: "logSnapshots"
                     text: words.text("ui-log-show-snapshots")
                     checked: false
-                    onToggled: panel.log.setShowSnapshots(checked)
+                    onToggled: panel.snapshotsRequested(checked)
                 }
                 Item {
                     Layout.fillWidth: true
@@ -321,8 +335,12 @@ ModalOverlay {
                     activeFocusOnTab: true
                     KeyNavigation.backtab: closeButton
                     // The newest record is at the bottom, and the view stays there as records come while it follows them.
-                    onCountChanged: if (panel.following)
-                        positionViewAtEnd()
+                    onCountChanged: {
+                        panel.refreshTopRow();
+                        if (panel.following)
+                            positionViewAtEnd();
+                    }
+                    onContentYChanged: panel.refreshTopRow()
                     onMovementEnded: {
                         panel.scrolled();
                         panel.edges();
@@ -352,7 +370,7 @@ ModalOverlay {
                             panel.pageBy(event.key === Qt.Key_PageUp ? -1 : 1);
                             event.accepted = true;
                         } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) && list.currentIndex >= 0) {
-                            panel.selectRecord(panel.log.offsetAt(list.currentIndex));
+                            panel.selectRowRequested(list.currentIndex);
                             event.accepted = true;
                         }
                     }

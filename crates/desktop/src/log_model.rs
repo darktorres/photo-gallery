@@ -50,7 +50,7 @@ use crate::pump::{self, Pending};
 use crate::rows::{qt_int, to_row};
 
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
-use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QStringList, QVariant};
 use pg_log::pipeline::read;
 use pg_platform::live::Liveness;
 use serde_json::Value;
@@ -443,11 +443,17 @@ impl qobject::LogModel {
         let viewed =
             self.viewed.as_ref().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
         let viewed_index = list.runs.iter().position(|run| Some(run.name.as_str()) == viewed.as_deref());
+        let current_index = list.runs.iter().position(|run| run.current);
+        let names: QStringList = list.runs.iter().map(|run| QString::from(&run.name)).collect();
         let count = list.runs.len();
         self.as_mut().rust_mut().runs = list.runs;
+        self.as_mut().rust_mut().run_names = names;
+        self.as_mut().rust_mut().current_run = to_row(current_index);
         self.as_mut().rust_mut().run_count = qt_int(count);
         self.as_mut().rust_mut().viewed_run = to_row(viewed_index);
         self.as_mut().rust_mut().deletable_count = qt_int(list.deletable);
+        self.as_mut().run_names_changed();
+        self.as_mut().current_run_changed();
         self.as_mut().run_count_changed();
         self.as_mut().viewed_run_changed();
         self.as_mut().deletable_count_changed();

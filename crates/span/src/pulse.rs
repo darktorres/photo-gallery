@@ -34,7 +34,7 @@ pub struct Pulse {
     paused: AtomicU32,
     parked: AtomicU32,
     in_sql: AtomicU32,
-    /// The [`mono_ms`](crate::mono_ms) instant the thread entered its current statement, or 0 when it is in none.
+    /// The `mono_ms` instant the thread entered its current statement, or 0 when it is in none.
     in_sql_since: AtomicU64,
     note: Mutex<Option<String>>,
     frames: Mutex<Vec<u64>>,
@@ -103,7 +103,7 @@ impl Pulse {
         self.in_sql.load(Ordering::Relaxed) > 0
     }
 
-    /// The [`mono_ms`](crate::mono_ms) instant the current statement started, if the thread is in one.
+    /// The `mono_ms` instant the current statement started, if the thread is in one.
     pub fn in_sql_since(&self) -> Option<u64> {
         match self.in_sql_since.load(Ordering::Relaxed) {
             0 => None,
@@ -273,7 +273,7 @@ pub fn in_statement(name: &str) -> Statement {
         bump(|p| &p.loop_progress);
         previous = lock(&p.note).replace(name.to_string());
         if p.in_sql.fetch_add(1, Ordering::Relaxed) == 0 {
-            p.in_sql_since.store(crate::mono_ms().max(1), Ordering::Relaxed);
+            p.in_sql_since.store(crate::clock::mono_ms().max(1), Ordering::Relaxed);
         }
     }
     Statement { pulse, previous }

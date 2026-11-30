@@ -483,6 +483,12 @@ fn restart_pass(logs: &Path, current: &Path) {
 
 /// Starts the watchdog thread (`pg-watchdog`), once per process: it runs until the process ends.
 pub(crate) fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(spawn_watchdog);
+}
+
+/// Spawns the watchdog thread. `start` calls it once per process.
+fn spawn_watchdog() {
     let spawned = std::thread::Builder::new().name("pg-watchdog".to_string()).spawn(|| {
         let clock = SystemClock;
         let space = VolumeSpace;

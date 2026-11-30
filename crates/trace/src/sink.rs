@@ -21,11 +21,6 @@ fn anchor() -> &'static Anchor {
     ANCHOR.get_or_init(|| Anchor { at: Instant::now(), age_ms: pg_platform::clock::process_age_ms() })
 }
 
-/// Records that a stage was reached, keeping the first instant only. Costs one `Instant` and no I/O.
-pub(crate) fn first_reached(mark: &OnceLock<Instant>) {
-    let _ = mark.get_or_init(Instant::now);
-}
-
 /// The milliseconds since the process was created at which a stage was first reached, or `None` if it has not been.
 fn since_process(mark: &OnceLock<Instant>) -> Option<f64> {
     let instant = *mark.get()?;

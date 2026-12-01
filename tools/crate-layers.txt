@@ -42,11 +42,11 @@ jobs-testkit: jobs model
 render: codec jobs metadata model platform video span
 
 # The passes, each its own crate.
-scan: catalog jobs model platform span
+scan: catalog jobs model platform span spill
 thumbcache: dbfile jobs model platform
 borders: analysis catalog jobs model platform span
 import: analysis catalog container dedup jobs model platform span
-thumbs: catalog jobs model platform render thumbcache span
+thumbs: catalog jobs model platform render thumbcache span spill
 bench: analysis catalog codec container dedup dbfile jobs model platform render scan thumbcache thumbs
 writeback: catalog edit exiftool jobs metadata model platform thumbcache
 crop: catalog edit exiftool jobs model platform writeback span

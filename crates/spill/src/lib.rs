@@ -7,9 +7,9 @@ pub mod extsort;
 pub mod paged;
 pub mod reorder;
 pub mod scratch;
-pub mod spill;
+mod spill;
 
-pub use spill::SpillStack;
+pub use spill::{Mark, SpillQueue, SpillStack};
 
 use std::fs;
 use std::io;

@@ -53,12 +53,20 @@ macro_rules! has_borders {
     };
 }
 
-/// Folders equal to the root or below it: the keys from ?1 (the root's `path_key`) up to ?2 (the least key above its
-/// subtree, or NULL when there is none: the POSIX root's subtree is every folder). The bounds are made by
-/// `under_params`, and a folder's key is a prefix of its subfolders' keys, so the range is the subtree exactly.
+/// The folders equal to the root or below it, as a `WHERE` condition on `folders`: the keys from ?1 (the root's `path_key`)
+/// up to ?2 (the least key above its subtree, or NULL when there is none: the POSIX root's subtree is every folder). The
+/// bounds are made by `under_params`, and a folder's key is a prefix of its subfolders' keys, so the range is the subtree
+/// exactly. A paged read adds its own keyset condition and order to it (`keyset::KeySeek`).
+macro_rules! under_range {
+    () => {
+        "path_key >= ?1 AND (?2 IS NULL OR path_key < ?2)"
+    };
+}
+
+/// Folders equal to the root or below it: `under_range!` as a whole statement, the ids.
 macro_rules! under_root {
     () => {
-        "SELECT id FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2)"
+        concat!("SELECT id FROM folders WHERE ", under_range!())
     };
 }
 
@@ -105,12 +113,13 @@ macro_rules! work_columns {
 /// `Catalog::pending_import`'s query, with the volume and the record number for its order.
 macro_rules! pending_files {
     () => {
-        // `missing = 0 AND pending = 1` written out: the index's condition.
+        // `missing = 0 AND pending = 1` written out: the index's condition, and the index named (with no statistics the
+        // planner would take `files_present_order`, a scan of every present file, for an empty import).
         concat!(
             "SELECT ",
             work_columns!(),
             ", f.volume AS volume, f.file_ref & 0xFFFFFFFFFFFF AS record
-             FROM files f WHERE f.missing = 0 AND f.pending = 1"
+             FROM files f INDEXED BY files_to_import WHERE f.missing = 0 AND f.pending = 1"
         )
     };
 }

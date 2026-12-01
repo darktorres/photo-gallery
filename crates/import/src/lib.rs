@@ -14,19 +14,50 @@ pub mod hashes;
 pub mod pairs;
 
 use pg_analysis::analyze::Analyzer;
-use pg_catalog::{Catalog, Tx, WorkItem};
+use pg_catalog::{Catalog, Cursor, PAGE_ROWS, Tx, WorkItem};
 use pg_model::analysis::Analysis;
 use pg_model::format::Format;
 use pg_model::media::{Ext, Kind};
 use pg_model::num::count_u64;
-use pg_model::path::{FilePath, WorkList};
 use std::path::PathBuf;
 
 use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed};
-use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
+use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Options, Order, Read, Settled};
 use pg_model::progress::PassPhase;
 use pg_span::Counts as _;
+
+/// A work cursor as a pipeline's feed: each page's totals go to the pass's control (a known total is left as it is, since a
+/// skipped row never lowers it: D6; an unknown one goes up by the items it found), and the items are given at most as many
+/// as the pipeline asks for.
+/// The import's list and the hashes' are both cursors of work items (`pg_catalog::Cursor`).
+pub(crate) struct ListFeed<'a> {
+    /// The cursor, which reads a page of its list at a time.
+    pub(crate) cursor: Cursor<WorkItem>,
+    /// The pass's control, which the totals go to.
+    pub(crate) ctl: &'a Control,
+}
+
+impl Feed for ListFeed<'_> {
+    type Item = WorkItem;
+
+    fn next_page(&mut self, want: usize) -> std::result::Result<Option<Vec<WorkItem>>, FeedError> {
+        let Some(page) = self.cursor.take(want.min(PAGE_ROWS)).map_err(feed_failure)? else {
+            return Ok(None);
+        };
+        self.ctl.raise_total(page.found);
+        Ok(Some(page.items))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.cursor.size_hint()
+    }
+}
+
+/// A cursor's failure, as the pipeline's: a catalog read that fails is the pass's failure.
+fn feed_failure(error: pg_catalog::Error) -> Failed {
+    Failed::new(Class::Other, error)
+}
 
 /// What the import couldn't do: the analysis of a file failed, the catalog failed, the pipeline failed, or the pass's own
 /// list didn't hold the item it was asked for.
@@ -137,35 +168,41 @@ pub fn import_while(
         changed = tracing::field::Empty
     );
     let _pass = pass.enter();
-    let work = catalog.pending_import(volumes)?;
-    let items = &work.items;
-    // The count is known once the query has answered: the pass's total (the rate's denominator) and the `pending` record.
-    pass.total(count_u64(items.len()));
-    let pending = count_u64(items.len());
-    if pending > 0 {
-        tracing::info!(count = pending, "pending.import");
+    // The list is a cursor: its total is the counts' pending files at its start (S0), read with the first page's snapshot.
+    // Gated on the Upgrade's import step (D32): while it waits, the pass has nothing to do, and is not complete.
+    let Some(cursor) = pg_catalog::skip_while_upgrading(catalog.import_cursor(volumes))? else {
+        return Ok(ImportStats { pending: 0, files: 0, failed: 0, changed: 0, unreadable: 0, complete: false });
+    };
+    // The count is known from the counts row: the pass's total (the rate's denominator) and the `pending` record.
+    let total = cursor.total();
+    let known = cursor.total_known();
+    pass.total(total);
+    let pending = usize::try_from(total).unwrap_or(usize::MAX);
+    if total > 0 {
+        tracing::info!(count = total, "pending.import");
     } else {
-        tracing::debug!(count = pending, "pending.import");
+        tracing::debug!(count = 0_u64, "pending.import");
     }
     let store_tally = pg_span::tally_handle(&pass, STORE);
     let sep = catalog.rules().sep_byte();
-    let mut stats =
-        ImportStats { pending: items.len(), files: 0, failed: 0, changed: 0, unreadable: 0, complete: true };
-    if items.is_empty() {
+    let mut stats = ImportStats { pending, files: 0, failed: 0, changed: 0, unreadable: 0, complete: true };
+    if cursor.total_known() && total == 0 {
         return Ok(stats);
     }
 
     // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(PassPhase::Import, count_u64(items.len()));
+    let _phase = ctl.begin(PassPhase::Import, total);
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    let feed = ListFeed { cursor, ctl };
 
-    let (state, result) = pipeline::batched(
-        pipeline::Pass { items, opts, ctl },
-        |item, wide| {
+    let (state, result) = pipeline::batched_feed(
+        pipeline::FeedPass { feed, opts: &completion, ctl },
+        |item: &WorkItem, wide| {
             if item.kind == Kind::Video {
                 // A video is read by FFmpeg, from its path: its size is counted as read.
                 return Read::Streamed { bytes: item.size };
             }
-            let [folder, name] = work.parts(item.path);
+            let [folder, name] = item.parts();
             pg_platform::names::set_file(wide, folder, name);
             let size = usize::try_from(item.size).unwrap_or(usize::MAX);
             // The gathers read through the pipeline's source (`pg_jobs::source::ReadSeek`), a trait object: the
@@ -183,19 +220,20 @@ pub fn import_while(
             Read::File
         },
         || Analyzer::new().map_err(Error::Analysis),
-        |analyzer, item, bytes| {
+        |analyzer, item: &WorkItem, bytes| {
             // An analysis that refuses the file is the file's failure: `Data` (recorded) when its bytes don't decode,
             // `Read` (left pending) when it couldn't be read. The one contract of the pipeline's passes (section 10, D4),
             // which `Failed::from` keeps.
             let refused = |e| ItemError::File(Failed::from(Error::Analysis(e)));
             if item.kind == Kind::Video {
-                let disk = video_disk_path(&work, item.path, sep);
+                let disk = video_disk_path(item, sep);
                 analyzer.video(&disk, item.turns).map_err(refused)
             } else {
                 analyzer.analyze(bytes, item.turns).map_err(refused)
             }
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
+        None,
         (catalog, Counts::default()),
         |(catalog, counts), batch| {
             // The writer runs on a thread of its own, with no span of its own: its transaction is the pass's while it
@@ -204,15 +242,26 @@ pub fn import_while(
             store(catalog, counts, batch, ctl, &store_tally).map(|()| still_wanted())
         },
     );
-    result.map_err(Halt::into_pass)?;
+    let ended = match result {
+        Ok(ended) => ended,
+        Err(halt) => return Err(halt.into_pass()),
+    };
+    // Every item of the list ended as one of the outcomes counted, or was skipped by its cursor (the total went down by
+    // it); a pass that was stopped before its list ended is not complete.
+    let complete = matches!(ended, pipeline::Ended::Exhausted);
+    if let pipeline::Ended::FeedFailed(failed) = ended {
+        return Err(Halt::<Error>::Pipeline(failed).into_pass());
+    }
     let (_, counts) = state;
     stats.files = counts.files;
     stats.failed = counts.failed;
     stats.changed = counts.changed;
     stats.unreadable = counts.unreadable;
-    // Each file ended as one of the outcomes counted (a failure stored counts as a file); fewer means the pass was
-    // stopped before its last batch.
-    stats.complete = counts.files + counts.changed + counts.unreadable == items.len();
+    stats.complete = complete;
+    if !known {
+        // Without a count at the start, the pending the pass saw is the files it ended.
+        stats.pending = counts.files + counts.changed + counts.unreadable;
+    }
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
     pass.record("pending", count_u64(stats.pending));
@@ -228,7 +277,7 @@ const STORE: pg_span::Class = pg_span::Class { name: "import.store", timed: true
 fn store(
     catalog: &mut Catalog,
     counts: &mut Counts,
-    batch: &mut Vec<Done<'_, WorkItem, Analysis, Error>>,
+    batch: &mut Kept<WorkItem, Analysis, Error>,
     ctl: &Control,
     tally: &pg_span::TallyHandle,
 ) -> Result<()> {
@@ -241,7 +290,12 @@ fn store(
     let _in_batch = batch_span.enter();
     let stored = in_batch_tx(catalog, ctl, |tx| {
         let mut writer = tx.analysis_writer(pg_model::versions::IMPORT_VERSION)?;
-        for (item, result) in batch.drain(..) {
+        for (item, settled) in batch.drain(..) {
+            // A stopped item was not run: it has no result, and counts as nothing (its cursor keeps its place).
+            let result = match settled {
+                Settled::Ran(result) => result,
+                Settled::Stopped => continue,
+            };
             let result = match result {
                 Ok(a) => Ok(a),
                 Err(ItemError::File(failed)) => Err(failed),
@@ -250,7 +304,7 @@ fn store(
             };
             match result {
                 Ok(a) => {
-                    if !writer.store_analysis(item, &a)? {
+                    if !writer.store_analysis(&item, &a)? {
                         counts.changed += 1;
                         continue;
                     }
@@ -268,7 +322,7 @@ fn store(
                     continue;
                 }
                 Err(e) => {
-                    if !writer.store_failure(item, e.text())? {
+                    if !writer.store_failure(&item, e.text())? {
                         counts.changed += 1;
                         continue;
                     }
@@ -285,8 +339,8 @@ fn store(
 
 /// The disk path a video of `work` is opened by, for the analysis and the hash alike. FFmpeg opens the file by its disk
 /// path: the plain one would lose a trailing dot or space in a folder's name, and open a sibling's file.
-pub(crate) fn video_disk_path(work: &WorkList<WorkItem>, path: FilePath, sep: u8) -> PathBuf {
-    pg_platform::names::disk_path_of(&work.path(path, sep))
+pub(crate) fn video_disk_path(item: &WorkItem, sep: u8) -> PathBuf {
+    pg_platform::names::disk_path_of(&item.path(sep))
 }
 
 /// Runs `store` in one write transaction, which commits once `store` returns Ok (a `store` that fails commits nothing),

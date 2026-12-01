@@ -110,13 +110,9 @@ pub fn file_rating_of(c: &Catalog, id: FileId) -> Result<Option<u8>> {
     Ok(c.conn.query_row("SELECT value FROM file_ratings WHERE file_id = ?1", [id.get()], |r| r.get(0)).optional()?)
 }
 
-/// The `borders_due` flag of the analysis of the file called `name`: 1 while the borders pass still has to read it.
+/// The `borders_due` flag of the file called `name`: 1 while the borders pass still has to read it.
 pub fn borders_due(c: &Catalog, name: &str) -> Result<i64> {
-    Ok(c.conn.query_row(
-        "SELECT a.borders_due FROM analysis a JOIN files f ON f.id = a.file_id WHERE f.name = ?1",
-        [name.as_bytes()],
-        |r| r.get(0),
-    )?)
+    Ok(c.conn.query_row("SELECT borders_due FROM files WHERE name = ?1", [name.as_bytes()], |r| r.get(0))?)
 }
 
 /// Whether the file called `name` owes its pairs (a `pairs_owed` row): true until the pairing pass has paired it.
@@ -177,10 +173,7 @@ pub fn allow_pair_writes(c: &Catalog) -> Result<()> {
 
 /// Make the borders of the file called `name` due again, its file unchanged (as an analysis made again does).
 pub fn make_borders_due(c: &Catalog, name: &str) -> Result<()> {
-    c.conn.execute(
-        "UPDATE analysis SET borders_due = 1 WHERE file_id = (SELECT id FROM files WHERE name = ?1)",
-        [name.as_bytes()],
-    )?;
+    c.conn.execute("UPDATE files SET borders_due = 1 WHERE name = ?1", [name.as_bytes()])?;
     Ok(())
 }
 

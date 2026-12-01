@@ -33,6 +33,7 @@
 //! (`duplicates`, `reparse`, `ambiguous`, `unpaired`, `volume-id`) are states keyed `(root, code)` and replaced only by a
 //! root walk; what one walk did (`replaced`, `rebound`) is an event of that walk, with its count.
 
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use pg_model::ids::{FileIdentity, RootId, ScanId};
@@ -44,13 +45,16 @@ use pg_span::Counts;
 use crate::convert::identity_to_sql;
 use crate::core::{Catalog, ScanLease};
 use crate::error::{Error, Result};
+use crate::keyset::{Dir, KeySeek};
+use crate::lease::HeldLease;
 use crate::ledger::failure::kept_error;
 use crate::removal::overlapping_marker;
 use crate::seen::Marks;
+use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::types::{
-    FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, Skip, SkipReason, Subtree,
-    covering_root, ext_at, folders_under, kind_at, roots_on, skipped_folders, stored_path, under_params,
+    FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, Skip, covering_root, ext_at, kind_at,
+    roots_on, stored_path, under_params,
 };
 use pg_model::ledger::FolderFailure;
 use pg_model::removal::Begun;
@@ -170,8 +174,12 @@ impl Catalog {
             }
         }
         let scan = open_walk(&tx, &bytes, &lease_holder())?;
-        // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already).
+        // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already). Its skip set and
+        // the pairing's position and ambiguous rows are the walk's too, and go with it.
         tx.execute("DELETE FROM temp.scan_seen", [])?;
+        tx.execute("DELETE FROM temp.scan_skips", [])?;
+        tx.execute("DELETE FROM temp.pair_ambiguous", [])?;
+        tx.execute("DELETE FROM temp.pair_cursor", [])?;
         tx.commit()?;
         self.seen.reset();
         Ok(ScanLease::new(self, scan, root.clone()))
@@ -196,87 +204,45 @@ impl ScanLease<'_> {
     /// The end of a complete walk of the lease's folder. Files under it that the walk didn't see are marked missing;
     /// their rows stay (ratings, decisions). Files in `skipped` folders (and their subfolders) are left as they are: the
     /// walk didn't list them (it couldn't, they are mounts it refuses, or reparse folders it doesn't follow), so it saw
-    /// nothing there to compare with. The marks are batches of at most `SWEEP_BATCH` (1 000) folders or files, each in a short
-    /// transaction of its own, so no other writer waits behind the whole pass.
+    /// nothing there to compare with. `skipped` is the walk's skip list; it is written to the skip set the sweep reads
+    /// ([`note_skips`]), so the sweep's judgement is the list's, whatever the folder ledger holds.
     ///
-    /// Then, in one last transaction, the folder ledger's rows under the folder that this walk didn't see (`walk`
-    /// before it) are resolved and go, except those strictly below a folder it skipped as unreadable or a refused mount
-    /// (it never looked there; a reparse folder spares nothing, since what is below it can't resolve while it is one),
-    /// and the walk's lease is given back. The number of files marked.
+    /// The sweep is paged (D31, 3.3): folders come a page at a time, each folder's unseen rows a page at a time, and the
+    /// marks are written in batches of `SWEEP_BATCH` rows, each batch a write transaction of its own that holds the lease
+    /// first. Nothing the root holds is read into RAM, and no other writer waits behind the whole pass.
+    ///
+    /// Then the folder ledger's rows under the folder that this walk didn't see (`walk` before it) are resolved and go, in
+    /// pages too, except those strictly below a folder it skipped as unreadable or a refused mount (it never looked there;
+    /// a reparse folder spares nothing, since what is below it can't resolve while it is one). The last transaction gives
+    /// the walk's lease back. The number of files marked.
     ///
     /// Each transaction holds the lease first ([`ScanLease::renew`]'s check): one that is gone (the folder removed
     /// from the library, which took it) writes nothing, and the marks end with [`Error::RootRemoved`] or
     /// [`Error::LeaseLost`]. Another walk of the folder may have begun then, whose rows these marks would hide.
     pub fn mark_missing(&self, skipped: &[Skip]) -> Result<u64> {
-        let (rules, root, scan) = (self.rules, self.root(), self.id());
+        let (rules, scan) = (self.rules, self.id());
         let held = self.held();
-        // The pass's span: its three steps are its children, and the write transactions they run roll up into its totals.
+        // The pass's span: its steps are its children, and the write transactions they run roll up into its totals.
         let pass =
             pg_span::pg_span!(tracing::Level::INFO, "pass.mark_missing", pass = "mark_missing", tally_scope = true);
         let _pass = pass.enter();
-        // The present rows the walk did not see, read once outside any write transaction: the lease keeps any other walk
-        // of these folders out. Only the rows left are written, by id, in batches of `SWEEP_BATCH`, and each write repeats
-        // the read's predicate, so a row that became seen or missing since is left alone.
-        let read_span = pg_span::pg_span!(tracing::Level::INFO, "mark_missing.read");
-        let unseen: Vec<(i64, i64)> = {
-            let _read = read_span.enter();
-            let snapshot = self.conn.unchecked_transaction()?;
-            let skipped = skipped_folders(&snapshot, rules, skipped)?;
-            let folders: Vec<i64> =
-                folders_under(&snapshot, rules, root)?.into_iter().filter(|f| !skipped.contains(f)).collect();
-            read_span.total(count_u64(folders.len()));
-            let mut out = Vec::new();
-            {
-                let mut read = snapshot.prepare_cached(concat!(
-                    "SELECT id FROM files WHERE folder_id = ?1 AND missing = 0 AND ",
-                    not_seen!()
-                ))?;
-                for folder in &folders {
-                    pg_span::tick();
-                    pg_span::note(&format!("mark_missing: reading folder {folder}"));
-                    for id in read.query_map([folder], |r| r.get::<_, i64>(0))? {
-                        out.push((id?, *folder));
-                    }
-                }
-            }
-            snapshot.commit()?;
-            read_span.items(count_u64(out.len()));
-            out
-        };
-        drop(read_span);
-        let write_span = pg_span::pg_span!(tracing::Level::INFO, "mark_missing.write");
-        write_span.total(count_u64(unseen.len()));
-        let mut marked: u64 = 0;
-        let writing = write_span.enter();
-        for batch in unseen.chunks(SWEEP_BATCH) {
-            let tx = write_transaction(&self.conn)?;
-            held.hold(&tx)?;
-            {
-                let mut mark = tx.prepare_cached(concat!(
-                    "UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ",
-                    not_seen!()
-                ))?;
-                for &(id, folder) in batch {
-                    pg_span::tick();
-                    marked += count_u64(mark.execute(params![id, folder])?);
-                }
-            }
-            tx.commit()?;
-        }
-        drop(writing);
-        write_span.items(marked);
-        drop(write_span);
+        ensure_seen(&self.conn)?;
+        // The walk's skip list is the sweep's set: written where the sweep's merges read it (`temp.scan_skips`), so every
+        // folder the caller says the walk did not list is out of the sweep, a reparse folder included (it has no ledger row).
+        note_skips(&self.conn, rules, skipped)?;
         let sweep_span = pg_span::pg_span!(tracing::Level::INFO, "mark_missing.sweep");
         let sweeping = sweep_span.enter();
+        let marked = sweep_unseen(&self.conn, rules, self.root(), held)?;
+        sweep_ledger(&self.conn, rules, self.root(), scan, held)?;
         let tx = write_transaction(&self.conn)?;
         held.hold(&tx)?;
-        sweep_folder_failures(&tx, rules, root, scan, skipped)?;
         tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()])?;
         {
             // A clear of the whole set, which the progress handler does not step through: named for the watchdog.
             let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen");
             tx.execute("DELETE FROM temp.scan_seen", [])?;
         }
+        tx.execute("DELETE FROM temp.scan_skips", [])?;
         tx.commit()?;
         self.seen.reset();
         drop(sweeping);
@@ -429,6 +395,11 @@ impl FolderRowReader {
     pub fn folder_rows(&self, folder: &RulePath) -> Result<FolderRows> {
         folder_rows_on(&self.conn, self.rules, folder)
     }
+
+    /// The rows of `folder`, unless it has more than `cap` of them: then `None` ([`Catalog::folder_rows_upto`]).
+    pub fn folder_rows_upto(&self, folder: &RulePath, cap: usize) -> Result<Option<FolderRows>> {
+        crate::seen::folder_rows_upto_on(&self.conn, self.rules, folder, cap)
+    }
 }
 
 /// The walk's set of the rows it has seen (`temp.scan_seen`): a temporary table of this connection, made here by the first
@@ -437,7 +408,18 @@ impl FolderRowReader {
 pub(crate) fn ensure_seen(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
-         CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;",
+         CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;
+         -- The walk's skip list (`subtree::note_skips`): one row per skipped folder, by its path key; `failure` is 1 for the
+         -- two reasons a ledger row records (unreadable, mount-refused), 0 for a reparse folder.
+         CREATE TEMP TABLE IF NOT EXISTS scan_skips(path_key BLOB PRIMARY KEY, path BLOB NOT NULL, failure INTEGER NOT NULL);
+         -- The pairing's ambiguous fresh rows (3.2), and its position: the tier and the last id its batches reached, for the
+         -- walk `scan` (a resumed pairing skips to it; a walk that begins empties both).
+         CREATE TEMP TABLE IF NOT EXISTS pair_ambiguous(id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS pair_cursor(id INTEGER PRIMARY KEY CHECK (id = 1), scan INTEGER NOT NULL,
+             tier INTEGER NOT NULL, last_id INTEGER NOT NULL);
+         -- The pairing's outbox (3.5): the replaced and deleted ids of a pairing past one page, in the order spilled. Kept
+         -- until the caller has forgotten their thumbnails (`Catalog::drain_pair_outbox`): a walk does not empty it.
+         CREATE TEMP TABLE IF NOT EXISTS pair_outbox(kind INTEGER NOT NULL, id INTEGER NOT NULL);",
     )?;
     Ok(())
 }
@@ -481,36 +463,120 @@ pub(crate) fn open_walk(conn: &Connection, bytes: &[u8], holder: &str) -> rusqli
     Ok(scan)
 }
 
-/// The folder ledger's sweep at the end of a complete walk of `root` (`scan`), on `conn` ([`ScanLease::mark_missing`]).
-fn sweep_folder_failures(
-    conn: &Connection,
-    rules: PathRules,
-    root: &RulePath,
-    scan: ScanId,
-    skipped: &[Skip],
-) -> Result<()> {
-    let under = under_params(rules, root);
-    let rows: Vec<(i64, Vec<u8>)> = conn
-        .prepare_cached(
-            "SELECT id, path_key FROM folder_failures WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2) AND walk < ?3",
-        )?
-        .query_map(params![under.key, under.upper, scan.get()], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    // The subtrees the walk never looked into: a row strictly below one of them is not known to be resolved. A row's
-    // own folder is in its subtree, so the row's key equal to a subtree's key is the subtree's own row.
-    let unseen: Vec<Subtree> = skipped
-        .iter()
-        .filter(|s| matches!(s.reason, SkipReason::Unreadable | SkipReason::RefusedMount))
-        .map(|s| under_params(rules, &s.path))
-        .collect();
-    let mut delete = conn.prepare_cached("DELETE FROM folder_failures WHERE id = ?1")?;
-    for (id, key) in rows {
-        let below_unseen = unseen.iter().any(|s| key > s.key && s.upper.as_ref().is_none_or(|u| key < *u));
-        if !below_unseen {
-            delete.execute([id])?;
+/// The folder-mark sweep of [`ScanLease::mark_missing`]: the present rows of every folder under `root` that the walk did not
+/// skip and did not see, marked missing. The folders come a page at a time from [`FolderPages`]; a folder the skip set
+/// holds ([`SkipMerge`], `SkipSet::All`) is passed over with its subtree. Each folder's unseen rows are read a page at a
+/// time by id (`SWEEP_BATCH`), each read with no write transaction open, and their marks are written in batches of
+/// `SWEEP_BATCH` rows, a folder's rows batched together with the next folder's (so a batch is a full page, not a folder).
+/// The rows read and not yet written are at most two pages, whatever the root holds. Returns the rows marked.
+fn sweep_unseen(conn: &Connection, rules: PathRules, root: &RulePath, held: HeldLease<'_>) -> Result<u64> {
+    let mut skips = SkipMerge::new(conn, rules, SkipSet::All);
+    let mut folders = FolderPages::new(conn, rules, root, FOLDER_PAGE);
+    let keys = KeySeek::single("id", Dir::Asc);
+    let mut pending: Vec<(i64, i64)> = Vec::new();
+    let mut marked: u64 = 0;
+    loop {
+        let page = folders.next_page()?;
+        if page.is_empty() {
+            break;
+        }
+        for (key, folder) in page {
+            pg_span::tick();
+            pg_span::note(&format!("mark_missing: reading folder {folder}"));
+            if skips.skipped(&key)? {
+                continue;
+            }
+            let mut last: Option<Vec<Value>> = None;
+            loop {
+                let rows = keys.next_page(
+                    conn,
+                    "SELECT id FROM files",
+                    FOLDER_UNSEEN,
+                    &[Value::Integer(folder)],
+                    last.as_deref(),
+                    SWEEP_BATCH,
+                    |r| r.get::<_, i64>(0),
+                )?;
+                let Some(next) = rows.last().map(|(key, _)| key.clone()) else { break };
+                last = Some(next);
+                pending.extend(rows.into_iter().map(|(_, id)| (id, folder)));
+                while pending.len() >= SWEEP_BATCH {
+                    let rest = pending.split_off(SWEEP_BATCH);
+                    marked += write_marks(conn, held, &pending)?;
+                    pending = rest;
+                }
+            }
         }
     }
-    Ok(())
+    marked += write_marks(conn, held, &pending)?;
+    Ok(marked)
+}
+
+/// The rows of a folder the walk did not see, and are present: its `files` rows, by id.
+const FOLDER_UNSEEN: &str = concat!("folder_id = ?1 AND missing = 0 AND ", not_seen!());
+
+/// One batch of the sweep's marks: `(id, folder)` rows, each marked missing if it is still present, unseen and in its folder,
+/// in one write transaction that holds the lease first. The predicate repeats the read's, so a row seen or changed since the
+/// read is left alone. Nothing is written for an empty batch (no transaction either).
+fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)]) -> Result<u64> {
+    if marks.is_empty() {
+        return Ok(0);
+    }
+    let tx = write_transaction(conn)?;
+    held.hold(&tx)?;
+    let mut marked: u64 = 0;
+    {
+        let mut mark = tx.prepare_cached(concat!(
+            "UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ",
+            not_seen!()
+        ))?;
+        for &(id, folder) in marks {
+            pg_span::tick();
+            marked += count_u64(mark.execute(params![id, folder])?);
+        }
+    }
+    tx.commit()?;
+    Ok(marked)
+}
+
+/// The folder ledger's sweep of [`ScanLease::mark_missing`]: the rows under `root` that the walk `scan` did not see (`walk`
+/// before it), except those strictly below a folder the walk could not read or mount-refused (`SkipSet::Failures`: it never
+/// looked there, so it can't say they resolved). A reparse folder spares nothing. Read a page at a time by path key; each
+/// page's rows that go are deleted in one transaction that holds the lease first.
+fn sweep_ledger(conn: &Connection, rules: PathRules, root: &RulePath, scan: ScanId, held: HeldLease<'_>) -> Result<()> {
+    let under = under_params(rules, root);
+    let base = [
+        Value::Blob(under.key.clone()),
+        under.upper.clone().map_or(Value::Null, Value::Blob),
+        Value::Integer(scan.get()),
+    ];
+    let keys = KeySeek::single("path_key", Dir::Asc);
+    let mut unseen = SkipMerge::new(conn, rules, SkipSet::Failures);
+    let mut last: Option<Vec<Value>> = None;
+    loop {
+        let rows = keys.next_page(
+            conn,
+            "SELECT path_key, id FROM folder_failures",
+            concat!(under_range!(), " AND walk < ?3"),
+            &base,
+            last.as_deref(),
+            SWEEP_BATCH,
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        let Some(next) = rows.last().map(|(key, _)| key.clone()) else { return Ok(()) };
+        last = Some(next);
+        let tx = write_transaction(conn)?;
+        held.hold(&tx)?;
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM folder_failures WHERE id = ?1")?;
+            for (_, (path_key, id)) in rows {
+                if !unseen.skipped(&path_key)? {
+                    delete.execute([id])?;
+                }
+            }
+        }
+        tx.commit()?;
+    }
 }
 
 #[cfg(test)]
@@ -519,17 +585,25 @@ mod tests {
 
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, WriteHolds, raw};
+    use crate::fixture::{File, state};
     use crate::ledger::Failure;
     use crate::test_support::{begin, lease, listed, p, rooted, versions};
+    use crate::transaction::write_transaction;
     use crate::types::rules_name;
+    use crate::types::{
+        FOLDER_FAILED, SWEEP_BATCH, Subtree, covering_root, folders_under, skipped_folders, under_params,
+    };
     use crate::{Catalog, Error, Prior, Recorded, SCAN_LEASE_SECS, ScanLease, ScannedFile, Skip, SkipReason};
+    use pg_model::ids::{FileId, FolderId};
     use pg_model::ids::{FileIdentity, ScanId};
     use pg_model::ledger::FolderFailure;
     use pg_model::media::Ext;
+    use pg_model::media::Kind;
     use pg_model::name::Name;
     use pg_model::notice::{FilePass, LedgerCounts, LedgerKind, Notice};
-    use pg_model::rules::PathRules;
+    use pg_model::rules::{Path as RulePath, PathRules};
     use pg_model::turns::Turns;
+    use rusqlite::params;
 
     const UNREADABLE: FolderFailure = FolderFailure::Unreadable;
 
@@ -852,7 +926,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_catalog", &format!("scan-lease-{}", rules_name(rules))).unwrap();
         let path = dir.join("catalog.sqlite");
         let mut a = Catalog::prepare(&path, versions(), rules).unwrap();
-        let mut b = Catalog::open(&path, rules).unwrap();
+        let mut b = Catalog::open(&path, rules, crate::Role::Keeper).unwrap();
         a.add_root(&p(rules, r"D:\r")).unwrap();
         let scans = |c: &Catalog| raw::rows_of(c, "SELECT count(*) FROM scans", [], |r| r.get::<_, i64>(0)).remove(0);
         // The holder's folder when `b`'s walk of `text` is refused; `None` when it may begin (it ends at once).
@@ -1245,5 +1319,260 @@ mod tests {
         assert_eq!(leases, 1, "the walks of the removed folder and under it lost their leases; the other root's stays");
         assert!(matches!(c.begin_scan(&r).err(), Some(Error::RootRemoved { .. })), "no library folder holds it now");
         assert!(matches!(c.begin_scan(&s).err(), Some(Error::ScanBusy { .. })), "the other root's lease stays");
+    }
+
+    /// The end of a walk as it was before the sweep was paged (the oracle of [`ScanLease::mark_missing`]): the unseen rows of
+    /// the folders the walk listed, read in one snapshot as a `Vec`, then marked in batches of `SWEEP_BATCH`, then the ledger's
+    /// sweep in one transaction, with the skipped set in RAM (`skipped_folders`). Returns the rows marked; gives the lease back.
+    fn reference_mark_missing(lease: &ScanLease<'_>, skipped: &[Skip]) -> u64 {
+        let (rules, scan) = (lease.rules, lease.id());
+        let root = lease.root().clone();
+        let held = lease.held();
+        let conn = &lease.conn;
+        let snapshot = conn.unchecked_transaction().unwrap();
+        let skipped_set = skipped_folders(&snapshot, rules, skipped).unwrap();
+        let folders: Vec<i64> =
+            folders_under(&snapshot, rules, &root).unwrap().into_iter().filter(|f| !skipped_set.contains(f)).collect();
+        let mut unseen = Vec::new();
+        {
+            let mut read = snapshot
+                .prepare_cached(concat!("SELECT id FROM files WHERE folder_id = ?1 AND missing = 0 AND ", not_seen!()))
+                .unwrap();
+            for folder in &folders {
+                for id in read.query_map([folder], |r| r.get::<_, i64>(0)).unwrap() {
+                    unseen.push((id.unwrap(), *folder));
+                }
+            }
+        }
+        snapshot.commit().unwrap();
+        let mut marked: u64 = 0;
+        for batch in unseen.chunks(SWEEP_BATCH) {
+            let tx = write_transaction(conn).unwrap();
+            held.hold(&tx).unwrap();
+            {
+                let mut mark = tx
+                    .prepare_cached(concat!(
+                        "UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ",
+                        not_seen!()
+                    ))
+                    .unwrap();
+                for &(id, folder) in batch {
+                    marked += mark.execute(params![id, folder]).unwrap() as u64;
+                }
+            }
+            tx.commit().unwrap();
+        }
+        let under = under_params(rules, &root);
+        let ledger: Vec<(i64, Vec<u8>, i64)> = {
+            let mut read = conn
+                .prepare(
+                    "SELECT id, path_key, walk FROM folder_failures
+                     WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2) AND walk < ?3 ORDER BY path_key",
+                )
+                .unwrap();
+            read.query_map(params![under.key, under.upper, scan.get()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let subtrees: Vec<Subtree> = skipped
+            .iter()
+            .filter(|s| matches!(s.reason, SkipReason::Unreadable | SkipReason::RefusedMount))
+            .map(|s| under_params(rules, &s.path))
+            .collect();
+        let tx = write_transaction(conn).unwrap();
+        held.hold(&tx).unwrap();
+        for (id, key, _) in ledger {
+            let below = subtrees.iter().any(|s| key > s.key && s.upper.as_ref().is_none_or(|u| key < *u));
+            if !below {
+                tx.execute("DELETE FROM folder_failures WHERE id = ?1", [id]).unwrap();
+            }
+        }
+        tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()]).unwrap();
+        tx.execute("DELETE FROM temp.scan_seen", []).unwrap();
+        tx.commit().unwrap();
+        lease.seen.reset();
+        marked
+    }
+
+    /// Records `folder` in the folder ledger as the walk `walk` found it, as the walk's writer does (`FOLDER_FAILED`).
+    fn record_failure(c: &Catalog, rules: PathRules, folder: &RulePath, failure: FolderFailure, walk: i64) {
+        let root = covering_root(&c.conn, rules, folder).unwrap().expect("a library folder holds it");
+        let written = c
+            .conn
+            .execute(
+                FOLDER_FAILED,
+                params![
+                    root.id.get(),
+                    rules.join(&root.path),
+                    rules.join(folder),
+                    rules.path_key(folder),
+                    failure.key(),
+                    "access is denied",
+                    walk
+                ],
+            )
+            .unwrap();
+        assert_eq!(written, 1);
+    }
+
+    /// The library of the sweep's tests: `D:\r` (`rooted`), `D:\rr`, `E:\s` and `\\srv\share\u` as library folders, with
+    /// folders in each (a name that is a prefix of another's, a nested one), three files in every folder, and the walk
+    /// `walk_root`, begun, which has seen every third file (by id). `skips` is its skip list, a folder and its reason, and its
+    /// ledger rows are the walk's writes for the failures among them; `old` are folder rows an earlier walk (`walk` 0) left.
+    /// The same each time it is built.
+    fn scenario(
+        rules: PathRules,
+        walk_root: &str,
+        skips: &[(&str, SkipReason)],
+        old: &[&str],
+    ) -> (Catalog, ScanId, RulePath, Vec<Skip>) {
+        let mut c = rooted(rules);
+        for root in [r"D:\rr", r"E:\s", r"\\srv\share\u"] {
+            assert!(c.add_root(&p(rules, root)).unwrap());
+        }
+        let folders = [
+            (1, r"D:\r"),
+            (2, r"D:\r\x"),
+            (3, r"D:\r\x\y"),
+            (4, r"D:\r\xx"),
+            (5, r"D:\r\z"),
+            (6, r"D:\r\z\w"),
+            (7, r"D:\rr"),
+            (8, r"D:\rr\x"),
+            (9, r"E:\s"),
+            (10, r"E:\s\x"),
+            (11, r"\\srv\share\u"),
+            (12, r"\\srv\share\u\x"),
+            (13, r"\\srv\share\u\xx"),
+        ];
+        for (id, text) in folders {
+            state::add_folder(&c, id, &spelled(rules, text)).unwrap();
+        }
+        let names: [&'static str; 3] = ["a.jpg", "b.jpg", "c.jpg"];
+        let mut files = Vec::new();
+        let mut next: i64 = 1;
+        for (folder, _) in folders {
+            for name in names {
+                files.push(File::new(FileId::new(next), FolderId::new(folder), name, 10, 100));
+                next += 1;
+            }
+        }
+        fixture::insert(&c, &files).unwrap();
+        let root = p(rules, walk_root);
+        let scan = begin(&mut c, &root);
+        let seen: Vec<(i64, bool)> = (1..next).filter(|id| id % 3 == 1).map(|id| (id, false)).collect();
+        lease(&mut c, scan, &root).mark_seen(&seen).unwrap();
+        let mut skip = Vec::new();
+        for &(text, reason) in skips {
+            let path = p(rules, text);
+            skip.push(Skip { path: path.clone(), reason });
+            if reason != SkipReason::Reparse {
+                let failure = match reason {
+                    SkipReason::RefusedMount => FolderFailure::MountRefused,
+                    _ => FolderFailure::Unreadable,
+                };
+                record_failure(&c, rules, &path, failure, scan.get());
+            }
+        }
+        for text in old {
+            record_failure(&c, rules, &p(rules, text), FolderFailure::Unreadable, 0);
+        }
+        (c, scan, root, skip)
+    }
+
+    /// The present flag of every file, by id.
+    fn missing_flags(c: &Catalog) -> Vec<(i64, i64)> {
+        raw::rows_of(c, "SELECT id, missing FROM files ORDER BY id", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// The folder ledger's rows: the path key, the reason and the walk that last saw each.
+    fn ledger_rows(c: &Catalog) -> Vec<(Vec<u8>, String, i64)> {
+        raw::rows_of(c, "SELECT path_key, reason, walk FROM folder_failures ORDER BY path_key", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+    }
+
+    /// The paged sweep marks what the in-RAM oracle marks, and resolves the ledger as it does, for every root shape (a drive,
+    /// a folder nested under a library folder, a sibling name, UNC) and every kind of skip (unreadable, mount-refused,
+    /// reparse, and one nested under another).
+    #[test]
+    fn mark_missing_equals_the_reference_on_nested_sibling_unc_and_drive_roots() {
+        use SkipReason::{RefusedMount, Reparse, Unreadable};
+        let cases: [(&str, &[(&str, SkipReason)], &[&str]); 6] = [
+            (
+                r"D:\r",
+                &[(r"D:\r\x", Unreadable), (r"D:\r\x\y", RefusedMount), (r"D:\r\xx", Reparse)],
+                &[r"D:\r\x\y\q", r"D:\r\z", r"D:\r\xx\q", r"D:\r\x\y\w"],
+            ),
+            (r"D:\r\x", &[(r"D:\r\x\y", Unreadable)], &[r"D:\r\x\y\q", r"D:\r\x\zz"]),
+            (r"D:\rr", &[(r"D:\rr\x", Reparse)], &[r"D:\rr\x\q"]),
+            (r"E:\s", &[(r"E:\s\x", RefusedMount)], &[r"E:\s\x\q"]),
+            (
+                r"\\srv\share\u",
+                &[(r"\\srv\share\u\x", Unreadable), (r"\\srv\share\u\xx", Reparse)],
+                &[r"\\srv\share\u\x\q"],
+            ),
+            (r"\\srv\share\u\x", &[], &[r"\\srv\share\u\x\q"]),
+        ];
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            for (root, skips, old) in cases {
+                let (mut want, scan, path, skipped) = scenario(rules, root, skips, old);
+                let reference = reference_mark_missing(&lease(&mut want, scan, &path), &skipped);
+                let (mut got, scan, path, skipped) = scenario(rules, root, skips, old);
+                let marked = lease(&mut got, scan, &path).mark_missing(&skipped).unwrap();
+                assert_eq!(marked, reference, "{rules:?} walk {root}: the marks");
+                assert_eq!(missing_flags(&got), missing_flags(&want), "{rules:?} walk {root}: the rows");
+                assert_eq!(ledger_rows(&got), ledger_rows(&want), "{rules:?} walk {root}: the ledger");
+            }
+        }
+    }
+
+    /// A reparse folder is swept by neither pass: the rows under it stay as they are (the walk did not look there), no ledger
+    /// row says it failed, and the ledger's older rows below it go, since a reparse folder spares nothing.
+    #[test]
+    fn a_reparse_folder_is_not_swept() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let (mut c, scan, path, skipped) =
+                scenario(rules, r"D:\r", &[(r"D:\r\xx", SkipReason::Reparse)], &[r"D:\r\xx\q"]);
+            let marked = lease(&mut c, scan, &path).mark_missing(&skipped).unwrap();
+            assert!(marked > 0, "{rules:?}: the other folders' unseen rows are marked");
+            let in_reparse: i64 = c
+                .conn
+                .query_row("SELECT count(*) FROM files WHERE folder_id = 4 AND missing = 0", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(in_reparse, 3, "{rules:?}: the reparse folder's rows stay present");
+            let rows: i64 = c.conn.query_row("SELECT count(*) FROM folder_failures", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 0, "{rules:?}: no ledger row for the reparse folder, and the old one below it is gone");
+        }
+    }
+
+    /// A folder of 25 000 rows is swept a page at a time: the rows are read a page (`SWEEP_BATCH`) at a time and written in
+    /// batches of one page, so the marks take about 25 write transactions, and the lease's last one.
+    #[test]
+    fn a_single_folder_of_25000_rows_is_swept_in_pages() {
+        const FILES: i64 = 25_000;
+        let rules = PathRules::Posix;
+        let mut c = rooted(rules);
+        state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
+        c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        c.conn
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing, turns)
+                 SELECT i, 1, i, 1, (SELECT mid FROM folders WHERE id = 1), CAST(i || '.jpg' AS BLOB), ?2, ?3, 10, 100, 0, 0
+                 FROM n",
+                [FILES, Ext::of("jpg").unwrap().code(), Kind::Image.code()],
+            )
+            .unwrap();
+        let root = p(rules, r"D:\r");
+        let scan = begin(&mut c, &root);
+        let holds = WriteHolds::watch();
+        assert_eq!(lease(&mut c, scan, &root).mark_missing(&[]).unwrap(), 25_000);
+        let held = holds.take();
+        assert!((25..=27).contains(&held.len()), "{} holds", held.len());
+        assert_eq!(raw::missing_count(&c), FILES);
+        let folders: i64 = c.conn.query_row("SELECT count(*) FROM folders", [], |r| r.get(0)).unwrap();
+        assert_eq!(folders, 1, "the one folder is the whole of the sweep's folder pages");
     }
 }

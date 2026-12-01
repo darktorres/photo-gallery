@@ -9,10 +9,11 @@
 //!
 //! The layout keeps every scan off the pixels: the entries (a few dozen bytes each) and the
 //! JPEGs are separate tables, so the entries pack densely while the JPEGs stay in their own pages, and the totals
-//! are one row kept by triggers, so nothing ever sums the entries. Opening reads the totals, not the entries: they
-//! are checked against the entries at most once a day (`HEAL_INTERVAL`, a scan of the entries' sizes), so opening
-//! costs the same at any size except on that day's first open. The totals are right for every connection and
-//! process that writes the file (the app, `pg-driver run`).
+//! (the whole cache, each height, and each chunk of 65,536 ids) are kept by triggers, so nothing ever sums the entries.
+//! Opening reads the totals, not the entries, and costs the same at any size. The totals are checked against the entries
+//! at most once a day (`HEAL_INTERVAL`): an open that finds the check due queues it, and the writer runs it in chunks
+//! between its ops (`maintenance::heal_chunk`). The totals are right for every connection and process that writes the
+//! file (the app, `pg-driver run`).
 //!
 //! Reads take no lock: each thread reads through its own connection (WAL readers never wait for the writer).
 //! Writes go through one writer per cache (a `Service`), in IMMEDIATE transactions: an on-demand thumbnail is handed
@@ -44,7 +45,9 @@ pub use error::{Error, Result};
 
 pub use config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 pub use maintenance::Drift;
-pub use types::{Effect, EntryRow, Event, FORMAT_JPEG, Pending, Snapshot, Source, Thumb, ThumbWork, Usage};
+pub use types::{
+    CacheState, Effect, EntryRow, Event, FORMAT_JPEG, Marks, Snapshot, Source, Thumb, ThumbWork, Usage, Walk, WalkKey,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -99,17 +102,24 @@ macro_rules! nearest_from {
     };
 }
 
+/// A height's entries in file-id order, for the thumbs pass's merge (`with_entries`): served by `entries_height`.
+const ENTRIES_OF_HEIGHT: &str = "SELECT file_id, mtime, rotation FROM entries WHERE height = ?1 ORDER BY file_id";
+
 impl ThumbCache {
     /// Open (or create) the cache in the catalog folder `dir` for the catalog `catalog_id` (`Catalog::catalog_id`)
     /// and start its writer. A cache of another catalog is deleted and made anew (its cap kept); one another process
     /// has open can't be, and fails (as does a writer thread that can't be spawned). With `cap_bytes`, that is the
     /// cache's cap from now on, for every process (one far over it comes down at the next write); without, the cap
-    /// stays as it is ([`default_cap_bytes`] for a new cache). The totals are checked against the entries once here
-    /// (`heal`, if the last check was `HEAL_INTERVAL` ago or more), a fix published on `events` before this returns:
-    /// subscribe first. A file SQLite finds damaged, or that is not a database at all, is moved aside to
-    /// `thumbs.sqlite.bad` and made anew (an [`Event::StartedOver`] says so): damage in the file's header or layout is
-    /// found here; damage SQLite finds in the entries' pages only at the day's check of the totals, so up to a day
-    /// late. No check reads a JPEG's bytes: a thumbnail that doesn't decode is found by the reader.
+    /// stays as it is ([`default_cap_bytes`] for a new cache). The totals are checked against the entries once a day
+    /// (`HEAL_INTERVAL`): an open that finds the check due queues it, and the writer runs it in chunks between its other
+    /// work, so the open itself reads no entries. A fix is published on `events` when the writer makes it (an
+    /// [`Event::TotalsFixed`]): subscribe first. A file SQLite finds damaged, or that is not a database at all, is moved
+    /// aside to `thumbs.sqlite.bad` and made anew (an [`Event::StartedOver`] says so): damage in the file's header or
+    /// layout is found here. Damage in the entries' pages is found by the check, which stops for this run and records
+    /// the damage in the file (`meta.damaged`): the file is open, so it is not moved aside by the check, but the next
+    /// open reads the record and moves the file aside as it does damage found at an open. Any other failure of the check
+    /// is tried again at the next open. No check reads a JPEG's bytes: a thumbnail that doesn't decode is found by the
+    /// reader.
     /// `thumbs_version` is the thumbnailer's (`pg_model::versions::THUMBS_VERSION`): a file whose mark is
     /// another forgets how far each height was checked, so the next passes look at every file again.
     pub fn open(
@@ -119,15 +129,16 @@ impl ThumbCache {
         thumbs_version: i64,
         events: Arc<Bus<Event>>,
     ) -> Result<ThumbCache> {
-        let OpenedWriter { conn, started_over, drift, live } =
+        let OpenedWriter { conn, started_over, heal_due, live } =
             open_writer(path, catalog_id, cap.map(ThumbCap::bytes), thumbs_version)?;
         if let Some((why, old)) = started_over {
             events.publish(Event::StartedOver { reason: why.reason, path: old, detail: why.detail });
         }
-        if let Some(Drift { kept, actual }) = drift {
-            events.publish(Event::TotalsFixed { kept, actual });
-        }
         let inbox = Arc::new(Inbox::new());
+        if heal_due {
+            // The writer runs the check between its ops, from the first one on.
+            inbox.push(Op::HealIfDue);
+        }
         let body = inbox.clone();
         let read_events = events.clone();
         let writer = Service::start("thumbnail cache", move |waker| write_loop(conn, &body, &events, waker))
@@ -410,10 +421,11 @@ impl ThumbCache {
     }
 
     /// The marks the thumbs pass's work starts from (section 10, D10, step 2), on the cache's own connection: the change
-    /// number every one of `volumes` was checked up to at `height` (none when one has no checkpoint, or there is no
-    /// volume), and the height's evictions. Nothing is read from the catalog.
-    pub fn pending_marks(&self, height: ThumbHeight, volumes: &[i64]) -> Result<(Option<i64>, i64)> {
-        let Some(store) = &self.store else { return Ok((None, 0)) };
+    /// number every one of `volumes` was checked up to at `height` (`since`: none when one has no checkpoint, or there is no
+    /// volume), the height's evictions, and the walks of those volumes that stopped before they finished. Nothing is read
+    /// from the catalog.
+    pub fn pending_marks(&self, height: ThumbHeight, volumes: &[i64]) -> Result<Marks> {
+        let Some(store) = &self.store else { return Ok(Marks { since: None, evictions: 0, walks: Vec::new() }) };
         store.readers.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let evictions: i64 = tx
@@ -421,9 +433,72 @@ impl ThumbCache {
                 .optional()?
                 .unwrap_or(0);
             let since = reader::checkpoint_since(&tx, i64::from(height.get()), volumes)?;
+            let walks = reader::walks_of(&tx, i64::from(height.get()), volumes)?;
             tx.commit()?;
-            Ok((since, evictions))
+            Ok(Marks { since, evictions, walks })
         })
+    }
+
+    /// The entries at `height` of the files `ids`, probed one by one (each an index probe of `entries_height`), in the order
+    /// given: a current entry as [`EntryRow::Current`], an entry whose stored values don't read as [`EntryRow::Bad`] (a
+    /// miss for its file), and `None` for no entry. A walk's page is probed with this.
+    pub fn entries_at(&self, height: ThumbHeight, ids: &[FileId]) -> Result<Vec<Option<EntryRow>>> {
+        let Some(store) = &self.store else { return Ok(vec![None; ids.len()]) };
+        store.readers.with(|conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT mtime, rotation FROM entries WHERE height = ?1 AND file_id = ?2")?;
+            let mut out = Vec::with_capacity(ids.len());
+            for &file_id in ids {
+                let row = stmt
+                    .query_row(params![height.get(), file_id.get()], |r| Ok((r.get::<_, i64>(0), r.get::<_, i64>(1))))
+                    .optional()?;
+                out.push(row.map(|(mtime, rotation)| match (mtime, rotation) {
+                    (Ok(mtime), Ok(rotation)) => EntryRow::Current { file_id, mtime, rotation },
+                    _ => {
+                        tracing::trace!(file = file_id.get(), "thumbcache.entry_row_bad");
+                        EntryRow::Bad { file_id }
+                    }
+                }));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Whether the memo of a batch rejected for want of room (`record_full`) is `digest`'s, and the cache's state is the one
+    /// it was made in: then the batch would be rejected again, and is not to be decoded. Reads only.
+    pub fn full_memo_matches(&self, digest: u64) -> Result<bool> {
+        let Some(store) = &self.store else { return Ok(false) };
+        store.readers.with(|conn| {
+            let stored: Option<String> =
+                conn.query_row("SELECT value FROM meta WHERE key = 'full_memo'", [], |r| r.get(0)).optional()?;
+            let state = reader::cache_state(conn)?;
+            Ok(stored.as_deref() == Some(reader::memo_text(state, digest).as_str()))
+        })
+    }
+
+    /// Memoizes a batch the cache rejected for want of room, all of whose thumbnails were made, under the cache's state now
+    /// (`digest`: see [`ThumbCache::full_memo_matches`]). Waits for it.
+    pub fn record_full(&self, digest: u64) -> Result<()> {
+        if self.store.is_none() {
+            return Ok(());
+        }
+        self.call(|reply| Op::RecordFull { digest, reply })?
+    }
+
+    /// Stores where the walks of `volumes` at the snapshot's height stopped (`walks`, each volume's key read up to), for the
+    /// next pass to resume from. Stored only while no eviction happened since the snapshot was read (as a checkpoint is),
+    /// and a walk that has no row yet starts at the snapshot's change number. Waits for it.
+    pub fn save_walks(&self, snapshot: &Snapshot, walks: &[(i64, WalkKey)]) -> Result<()> {
+        if self.store.is_none() || walks.is_empty() {
+            return Ok(());
+        }
+        self.call(|reply| Op::Walks {
+            height: snapshot.height,
+            seq: snapshot.seq,
+            evictions: snapshot.evictions,
+            walks: walks.to_vec(),
+            reply,
+        })?
     }
 
     /// Runs `f` over the entries at `height`, in file-id order (section 10, D10): `f` pulls them one at a time from the
@@ -437,8 +512,7 @@ impl ThumbCache {
     ) -> Result<R> {
         let Some(store) = &self.store else { return Ok(f(&mut || Ok(None))) };
         store.readers.with(|conn| {
-            let mut stmt =
-                conn.prepare_cached("SELECT file_id, mtime, rotation FROM entries WHERE height = ?1 ORDER BY file_id")?;
+            let mut stmt = conn.prepare_cached(ENTRIES_OF_HEIGHT)?;
             let mut rows = stmt.query([height.get()])?;
             let mut next = || -> Result<Option<EntryRow>> {
                 let Some(r) = rows.next()? else { return Ok(None) };
@@ -559,6 +633,7 @@ mod tests {
     use super::*;
     use pg_model::notice::StartOverReason;
 
+    use crate::maintenance::heal_all;
     use pg_jobs_testkit::Quiet;
     use pg_testkit::run_folder;
 
@@ -753,6 +828,38 @@ mod tests {
         (kept, actual.unwrap())
     }
 
+    /// A memo of a rejected batch matches only in the cache's state it was recorded in. A walk's key is stored only while the
+    /// height's evictions are the ones the snapshot read, and is read back as the walk's key.
+    #[test]
+    fn a_memo_matches_its_state_and_a_walk_is_kept_only_while_evictions_agree() {
+        let dir = run_folder(SCRATCH, "memo-walk").unwrap();
+        let cache = open(&dir, 1 << 30);
+        let height = ThumbHeight::of::<100>();
+        cache.put_batch(&mut vec![thumb(1, 100, 5, 10)], None).unwrap();
+        cache.record_full(7).unwrap();
+        assert!(cache.full_memo_matches(7).unwrap());
+        assert!(!cache.full_memo_matches(8).unwrap(), "another batch");
+        cache.put(thumb(2, 100, 5, 10));
+        cache.flush();
+        assert!(!cache.full_memo_matches(7).unwrap(), "the cache changed");
+        let marks = cache.pending_marks(height, &[1]).unwrap();
+        assert_eq!((marks.since, marks.walks.len()), (None, 0), "no walk yet");
+        let snapshot = Snapshot { height, seq: 5, evictions: marks.evictions, since_checked: false, volumes: vec![1] };
+        let key = [9u8; 16];
+        cache.save_walks(&snapshot, &[(1, key)]).unwrap();
+        let walks = cache.pending_marks(height, &[1]).unwrap().walks;
+        assert_eq!(walks, vec![Walk { volume: 1, seq: 5, after: key }], "the walk is kept");
+        let stale = Snapshot { evictions: marks.evictions + 1, ..snapshot.clone() };
+        cache.save_walks(&stale, &[(1, [1u8; 16])]).unwrap();
+        assert_eq!(
+            cache.pending_marks(height, &[1]).unwrap().walks[0].after,
+            key,
+            "an evicted-under walk is not stored"
+        );
+        cache.checked(&snapshot, None).unwrap();
+        assert!(cache.pending_marks(height, &[1]).unwrap().walks.is_empty(), "a completed round clears the walk");
+    }
+
     #[test]
     fn nearest_height_and_staleness() {
         let dir = run_folder(SCRATCH, "nearest").unwrap();
@@ -898,6 +1005,9 @@ mod tests {
         let (kept, actual) = totals_and_sum(&dir);
         assert_eq!(kept, actual);
         assert!(kept.0 <= 1000);
+        // Each height's totals, and each chunk's, are the recount after the replacements and the evictions above.
+        cache.flush();
+        assert_recounted(&dir);
     }
 
     #[test]
@@ -1209,8 +1319,8 @@ mod tests {
     }
 
     /// A cache of 400 entries (twenty batches of twenty), closed (its WAL merged), with the day's check of its totals due
-    /// at the next open: its bytes and page size.
-    fn closed_cache_due_a_check(dir: &Path) -> (Vec<u8>, usize) {
+    /// at the next open: its bytes, its page size, and the pages of `entries` below its root (`pages_below`).
+    fn closed_cache_due_a_check(dir: &Path) -> (Vec<u8>, usize, Vec<usize>) {
         let cache = open_quiet(dir, CATALOG_ID, None);
         for i in 0..20 {
             let mut batch: Vec<Thumb> = (0..20).map(|j| thumb(i * 20 + j, 100, 5, 2000)).collect();
@@ -1222,14 +1332,57 @@ mod tests {
         let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
         drop(conn);
         assert!(!dir.join("thumbs.sqlite-wal").exists(), "the WAL is merged");
-        (std::fs::read(cache_path(dir)).unwrap(), usize::try_from(page).unwrap())
+        let conn = Connection::open(cache_path(dir)).unwrap();
+        let root: i64 = conn
+            .query_row("SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'entries'", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(cache_path(dir)).unwrap();
+        let page = usize::try_from(page).unwrap();
+        let below = pages_below(&bytes, page, u32::try_from(root).unwrap());
+        (bytes, page, below)
+    }
+
+    /// The pages of the b-tree of `root` below its root, in the file `bytes` of `page`-byte pages, from the file's pointer
+    /// map (page 2: five bytes a page from page 3, the page's type and its parent; a b-tree page below a root is type 5).
+    /// Only the table's own pages are named: the schema (`sqlite_schema`, whose pages an open reads, and which can be
+    /// more than the first pages) and the other roots are not among them.
+    fn pages_below(bytes: &[u8], page: usize, root: u32) -> Vec<usize> {
+        let count = bytes.len() / page;
+        assert!(count <= 2 + page / 5, "one pointer-map page covers {} pages; the file has {count}", page / 5);
+        let entry = |n: usize| -> (u8, u32) {
+            let at = page + (n - 3) * 5;
+            (bytes[at], u32::from_be_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]]))
+        };
+        let mut found: Vec<usize> = Vec::new();
+        let mut parents = vec![root];
+        while let Some(parent) = parents.pop() {
+            for n in 3..=count {
+                let (kind, of) = entry(n);
+                if kind == 5 && of == parent && !found.contains(&n) {
+                    found.push(n);
+                    parents.push(u32::try_from(n).unwrap());
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+
+    /// Damages the pages `pages` (1-based numbers, `page` bytes each) of the file `bytes`: each is filled with 0xEE, a page
+    /// type no b-tree page has.
+    fn damage_pages(bytes: &mut [u8], page: usize, pages: &[usize]) {
+        assert!(!pages.is_empty(), "the entries have pages below their root");
+        for &n in pages {
+            bytes[(n - 1) * page..n * page].fill(0xEE);
+        }
     }
 
     /// A real cache whose body is garbage after its header: moved aside and made anew.
     #[test]
     fn a_cache_with_a_garbage_body_is_moved_aside() {
         let dir = run_folder(SCRATCH, "garbage-body").unwrap();
-        let (mut bytes, _) = closed_cache_due_a_check(&dir);
+        let (mut bytes, _, _) = closed_cache_due_a_check(&dir);
         for (i, b) in bytes.iter_mut().enumerate().skip(100) {
             *b = u8::try_from(i % 251).unwrap() ^ 0xA5;
         }
@@ -1238,56 +1391,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A real cache cut to half its pages (a disk full, a copy cut short): moved aside and made anew.
+    /// A real cache cut to half its pages (a disk full, a copy cut short). Its header names more pages than the file holds,
+    /// and SQLite refuses such a file at its first read (malformed), so the open finds it damaged and moves it aside: the
+    /// check never runs on it. (The check's own finds are damage in the entries' pages of a whole file, above.)
     #[test]
-    fn a_truncated_cache_is_moved_aside() {
+    fn a_truncated_cache_is_found_at_the_open_and_moved_aside() {
         let dir = run_folder(SCRATCH, "truncated").unwrap();
-        let (bytes, page) = closed_cache_due_a_check(&dir);
+        let (bytes, page, _) = closed_cache_due_a_check(&dir);
         let cut = &bytes[..bytes.len() / page / 2 * page];
         std::fs::write(cache_path(&dir), cut).unwrap();
         opens_over_damage(&dir, cut);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Damage among the entries, past the pages the open reads, is found by the day's check of the totals
-    /// (`meta.healed` put back, or the open doesn't check): that takes the same path, under the same lock.
+    /// Damage among the entries, past the pages an open reads, is found by the check, not by the open: the open succeeds
+    /// and the check records the damage (the file stays where it is, and the check is not recorded as done). The next
+    /// open moves the file aside and makes a new one, as it does damage found at an open.
     #[test]
-    fn damage_found_by_the_days_check_is_moved_aside() {
+    fn damage_found_by_the_check_is_moved_aside_at_the_next_open() {
         let dir = run_folder(SCRATCH, "heal-damage").unwrap();
-        let (mut bytes, page) = closed_cache_due_a_check(&dir);
-        // The first pages hold the header, the schema and the tables' roots (the open reads those); the entries' leaves
-        // and the JPEGs are past them.
-        let keep = 16 * page;
-        assert!(bytes.len() > 4 * keep, "the cache is too small to damage past its roots: {} bytes", bytes.len());
-        for b in &mut bytes[keep..] {
-            *b = 0xEE;
-        }
+        let (mut bytes, page, below) = closed_cache_due_a_check(&dir);
+        damage_pages(&mut bytes, page, &below);
         std::fs::write(cache_path(&dir), &bytes).unwrap();
-        let (reason, why) = opens_over_damage(&dir, &bytes);
-        assert!(why.contains("damaged"), "{why}");
-        assert_eq!(reason, StartOverReason::Damaged);
+        assert_found_by_the_check_then_moved_aside(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The same damage found on an open that passes a cap: the cap is written only after the day's check, so the
-    /// damaged file is moved aside with the bytes it had.
+    /// The same damage on an open that passes a cap: the cap is written at that open (it does not wait for the check), so
+    /// the damaged file holds it; the next open moves the file aside and takes the cap it is given.
     #[test]
-    fn damage_found_on_an_open_with_a_cap_is_moved_aside_whole() {
+    fn damage_found_by_the_check_on_an_open_with_a_cap_is_moved_aside_at_the_next_open() {
         let dir = run_folder(SCRATCH, "heal-damage-cap").unwrap();
-        let (mut bytes, page) = closed_cache_due_a_check(&dir);
-        let keep = 16 * page;
-        assert!(bytes.len() > 4 * keep, "the cache is too small to damage past its roots: {} bytes", bytes.len());
-        for b in &mut bytes[keep..] {
-            *b = 0xEE;
-        }
+        let (mut bytes, page, below) = closed_cache_due_a_check(&dir);
+        damage_pages(&mut bytes, page, &below);
         std::fs::write(cache_path(&dir), &bytes).unwrap();
-        let (cache, reason, path, why) = open_started_over(&dir, CATALOG_ID, Some(12345));
-        assert!(why.contains("damaged"), "{why}");
-        assert_eq!((reason, path), (StartOverReason::Damaged, bad_path(&dir)));
-        assert_eq!(std::fs::read(bad_path(&dir)).unwrap(), bytes, "the old bytes are kept");
+        let cache = open_quiet(&dir, CATALOG_ID, Some(12345));
         assert_eq!(cache.cap().unwrap(), 12345);
+        wait_for_recorded_damage(&dir);
+        drop(cache);
+        assert!(!bad_path(&dir).exists(), "the open file is not moved aside");
+        assert_eq!(healed_marks(&dir), 0, "the check did not finish, so it is not recorded");
+        let (cache, reason, path, _) = open_started_over(&dir, CATALOG_ID, Some(54321));
+        assert_eq!((reason, path), (StartOverReason::Damaged, bad_path(&dir)));
+        assert_eq!(cache.cap().unwrap(), 54321, "the new file takes the cap it is given");
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opens the damaged cache in `dir` (quietly: no event is expected), lets its check run until it records the damage, and
+    /// closes it. The check's walk runs between the writer's ops and stops at the damage, so this waits for the record
+    /// (`meta.damaged`) rather than for a flush, which does not wait for the walk. Then it checks that the file was not moved
+    /// aside and the check was not recorded as done, and that the next open moves the file aside (the reason is
+    /// `Damaged`, and the old bytes, with the record, are kept).
+    fn assert_found_by_the_check_then_moved_aside(dir: &Path) {
+        let cache = open_quiet(dir, CATALOG_ID, None);
+        wait_for_recorded_damage(dir);
+        drop(cache);
+        assert!(!bad_path(dir).exists(), "the open file is not moved aside");
+        assert_eq!(healed_marks(dir), 0, "the check did not finish, so it is not recorded");
+        let damaged = std::fs::read(cache_path(dir)).unwrap();
+        let (cache, reason, path, why) = open_started_over(dir, CATALOG_ID, None);
+        assert_eq!((reason, path), (StartOverReason::Damaged, bad_path(dir)));
+        assert!(why.contains("found damage"), "{why}");
+        assert_eq!(std::fs::read(bad_path(dir)).unwrap(), damaged, "the old bytes, with the record, are kept");
+        assert_eq!(cache.totals().unwrap(), (0, 0));
+        drop(cache);
+    }
+
+    /// Waits (up to ten seconds) until the check in the cache in `dir` has recorded damage (`meta.damaged`), read through
+    /// a second connection; fails if it never does.
+    fn wait_for_recorded_damage(dir: &Path) {
+        for _ in 0..1000 {
+            let recorded: i64 = Connection::open(cache_path(dir))
+                .unwrap()
+                .query_row("SELECT count(*) FROM meta WHERE key = 'damaged'", [], |r| r.get(0))
+                .unwrap();
+            if recorded == 1 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the check recorded no damage in {}", dir.display());
+    }
+
+    /// Whether the check is recorded as done in the cache in `dir` (1), or not (0): `meta.healed` holds the second it was
+    /// done, so a row a test put back to 0 is not done.
+    fn healed_marks(dir: &Path) -> i64 {
+        Connection::open(cache_path(dir))
+            .unwrap()
+            .query_row("SELECT count(*) FROM meta WHERE key = 'healed' AND value > 0", [], |r| r.get(0))
+            .unwrap()
     }
 
     /// A damaged cache that another program has open is not moved: the open fails, and the file stays as it was.
@@ -1373,18 +1566,131 @@ mod tests {
         let (kept, actual) = totals_and_sum(&dir);
         assert_eq!(kept, actual);
         assert!(kept.0 <= 5_000);
+        // The height totals and the chunk totals are the recount too, after every kind of write in the walk.
+        assert_recounted(&dir);
+    }
+
+    /// Opening a cache of a million entries reads its totals, not its entries: the open returns in well under 10 ms, and the
+    /// check (due) runs afterwards on the writer. Ignored by default, since it builds a million-entry file and times the open:
+    /// run it on its own, in a release build (`cargo test -p pg-thumbcache --release -- --ignored open_returns_quickly`).
+    #[test]
+    #[ignore = "builds a 1M-entry cache and times the open: run on its own, in release, with --ignored"]
+    fn open_returns_quickly_on_a_big_cache() {
+        let dir = run_folder(SCRATCH, "big-open").unwrap();
+        drop(open(&dir, 1 << 40));
+        {
+            let file = Connection::open(cache_path(&dir)).unwrap();
+            file.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+                 INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used)
+                 SELECT i, i, 100, 1, 0, 'jpeg', 100, 0 FROM n;",
+            )
+            .unwrap();
+            file.execute("UPDATE meta SET value = 0 WHERE key = 'healed'", []).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let cache = open_quiet(&dir, CATALOG_ID, None);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_millis(10), "the open took {took:?}");
+        wait_healed(&dir);
+        drop(cache);
+        assert_recounted(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cache of an earlier layout starts over with its cap kept. Here the layout is the same at the same version, except that
+    /// its entries' eviction index had another name and key, so its schema differs from this build's and it is started over.
+    #[test]
+    fn a_cache_of_the_previous_layout_starts_over() {
+        let dir = run_folder(SCRATCH, "previous-layout").unwrap();
+        drop(open_quiet(&dir, CATALOG_ID, Some(4321)));
+        Connection::open(cache_path(&dir))
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX entries_height_lru; CREATE INDEX entries_lru ON entries(last_used, height, bytes);",
+            )
+            .unwrap();
+        let (cache, reason, _, why) = open_started_over(&dir, CATALOG_ID, None);
+        assert!(why.contains("entries_height_lru"), "{why}");
+        assert_eq!((reason, cache.cap().unwrap()), (StartOverReason::OtherBuild, 4321));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Waits (ten seconds at most) until the cache's day check is recorded as done (`meta.healed`). A check queued at open
+    /// runs on the writer, so a test that changes the totals waits for it first.
+    fn wait_healed(dir: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if healed_marks(dir) == 1 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the check never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The cache's counters are each the recount of its entries (`maintenance::assert_exact`), as a second connection sees them.
+    fn assert_recounted(dir: &Path) {
+        crate::maintenance::assert_exact(&Connection::open(cache_path(dir)).unwrap());
     }
 
     #[test]
     fn heal_fixes_drifted_totals() {
         let dir = run_folder(SCRATCH, "heal").unwrap();
         let cache = open(&dir, 1 << 30);
+        wait_healed(&dir);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(2, 100, 5, 20)], None).unwrap();
         let mut file = Connection::open(cache_path(&dir)).unwrap();
         file.execute("UPDATE totals SET bytes = 999, count = 7", []).unwrap();
-        assert_eq!(crate::maintenance::heal(&mut file).unwrap(), Some(Drift { kept: (999, 7), actual: (30, 2) }));
+        assert_eq!(heal_all(&mut file).unwrap(), Some(Drift { kept: (999, 7), actual: (30, 2) }));
         assert_eq!(cache.totals().unwrap(), (30, 2));
-        assert_eq!(crate::maintenance::heal(&mut file).unwrap(), None);
+        assert_eq!(heal_all(&mut file).unwrap(), None);
+        assert_recounted(&dir);
+    }
+
+    /// The check is exact while other writers change the cache: the totals and one chunk's row are set wrong, the check is due,
+    /// and a second instance of the file puts thumbnails while the check walks the chunks. When the check is done, every
+    /// counter is the recount, and the check's fix was published by a writer.
+    #[test]
+    fn the_check_is_exact_under_puts_from_another_instance() {
+        let dir = run_folder(SCRATCH, "heal-concurrent").unwrap();
+        drop(open(&dir, 1 << 30));
+        wait_healed(&dir);
+        {
+            // Entries in four chunks (ids 1, 70,000, 140,000 and 200,000 are chunks 0 to 3), by the triggers.
+            let file = Connection::open(cache_path(&dir)).unwrap();
+            file.execute_batch(
+                "INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used) VALUES
+                    (1, 1, 100, 5, 0, 'jpeg', 10, 0), (70000, 2, 100, 5, 0, 'jpeg', 20, 0),
+                    (140000, 3, 200, 5, 0, 'jpeg', 30, 0), (200000, 4, 200, 5, 0, 'jpeg', 40, 0);
+                 UPDATE totals SET bytes = 999, count = 7;
+                 UPDATE chunk_heights SET count = 9 WHERE chunk = 1;
+                 UPDATE meta SET value = 0 WHERE key = 'healed';",
+            )
+            .unwrap();
+        }
+        let bus = Arc::new(Bus::new(64));
+        let events = bus.subscribe();
+        let check =
+            ThumbCache::open(&cache_path(&dir), CATALOG_ID, None, pg_model::versions::THUMBS_VERSION, bus.clone())
+                .unwrap();
+        let puts =
+            ThumbCache::open(&cache_path(&dir), CATALOG_ID, None, pg_model::versions::THUMBS_VERSION, bus).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..200 {
+                    assert!(puts.put_batch(&mut vec![thumb(1000 + i, 100, 5, 10)], None).unwrap());
+                }
+            });
+        });
+        wait_healed(&dir);
+        drop(check);
+        drop(puts);
+        assert_recounted(&dir);
+        let taken = events.take().items;
+        assert!(taken.iter().any(|e| matches!(e, Event::TotalsFixed { .. })), "{taken:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1398,11 +1704,13 @@ mod tests {
         assert_eq!(cache.totals().unwrap(), (10, 1));
     }
 
+    /// A check queued by an open publishes its fix from the writer, when the writer makes it: not before `open` returns.
     #[test]
-    fn a_fix_made_at_open_is_published_before_open_returns() {
+    fn a_check_queued_at_open_publishes_the_fix_it_makes() {
         let dir = run_folder(SCRATCH, "fix-event").unwrap();
         drop(open(&dir, 1 << 30));
-        // A day on (the last check is put back a day), so this open checks the totals.
+        wait_healed(&dir);
+        // A day on (the last check is put back a day), so this open queues a check, which fixes the totals.
         let file = Connection::open(cache_path(&dir)).unwrap();
         file.execute("UPDATE totals SET bytes = 999, count = 7", []).unwrap();
         file.execute("UPDATE meta SET value = 0 WHERE key = 'healed'", []).unwrap();
@@ -1416,29 +1724,38 @@ mod tests {
             bus,
         )
         .unwrap();
-        assert_eq!(events.take().items, vec![Event::TotalsFixed { kept: (999, 7), actual: (0, 0) }]);
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !seen.iter().any(|e| matches!(e, Event::TotalsFixed { .. })) && std::time::Instant::now() < deadline {
+            seen.extend(events.take().items);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(seen, vec![Event::TotalsFixed { kept: (999, 7), actual: (0, 0) }]);
         drop(cache);
+        assert_recounted(&dir);
     }
 
     #[test]
     fn the_totals_are_checked_at_most_once_a_day() {
         let dir = run_folder(SCRATCH, "heal-daily").unwrap();
         drop(open(&dir, 1 << 30));
+        wait_healed(&dir);
         Connection::open(cache_path(&dir)).unwrap().execute("UPDATE totals SET bytes = 999, count = 7", []).unwrap();
-        // Within the day of the last check, an open doesn't check: the drift stays until the next day's open.
+        // Within the day of the last check, an open doesn't queue one: the drift stays until the next day's open.
         let bus = Arc::new(Bus::new(4));
         let events = bus.subscribe();
-        drop(
-            ThumbCache::open(
-                &cache_path(&dir),
-                CATALOG_ID,
-                ThumbCap::from_bytes(1 << 30),
-                pg_model::versions::THUMBS_VERSION,
-                bus,
-            )
-            .unwrap(),
-        );
+        let cache = ThumbCache::open(
+            &cache_path(&dir),
+            CATALOG_ID,
+            ThumbCap::from_bytes(1 << 30),
+            pg_model::versions::THUMBS_VERSION,
+            bus,
+        )
+        .unwrap();
+        // Flushed: the writer has taken everything the open queued, and that was nothing.
+        cache.flush();
         assert!(events.take().items.is_empty());
+        drop(cache);
         let file = Connection::open(cache_path(&dir)).unwrap();
         assert_eq!(file.query_row("SELECT count FROM totals", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
     }

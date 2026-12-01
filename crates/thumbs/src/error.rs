@@ -37,6 +37,9 @@ pub enum Error {
     /// The pass's pipeline failed (see `pg_jobs::failure::Failed`).
     #[error(transparent)]
     Pipeline(#[from] JobFailed),
+    /// The changes' external sort failed (its scratch folder, or a record read back): its account.
+    #[error("the changes' sort failed: {0}")]
+    Sort(String),
 }
 
 /// The result of a thumbnail or placeholder pass's steps.

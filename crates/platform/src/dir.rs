@@ -63,10 +63,12 @@ fn file_ids_in(folder: &std::path::Path) -> io::Result<std::collections::BTreeMa
     let mut lister = Lister::new();
     let dir = lister.open(&crate::names::units_of(&crate::names::canonical_of(folder)))?;
     let mut ids = std::collections::BTreeMap::new();
-    lister.each(&dir, |e| {
+    // The callback never breaks, so the listing is never cut short and its result is always `Continue`.
+    let _ = lister.each(&dir, |e| {
         if !e.folder {
             ids.insert(crate::names::os_name(&crate::names::name_from_native(e.name)), e.file_id);
         }
+        std::ops::ControlFlow::Continue(())
     })?;
     Ok(ids)
 }
@@ -484,6 +486,7 @@ mod windows {
     use super::listing::Entry;
     use crate::native::{NativePath, SEP, Unit};
     use std::io;
+    use std::ops::ControlFlow;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
@@ -583,8 +586,13 @@ mod windows {
             Ok(Dir(h))
         }
 
-        /// Each entry of the folder, in the order the file system gives them, until the listing ends.
-        pub fn each(&mut self, dir: &Dir, mut each: impl FnMut(Entry<'_>)) -> io::Result<()> {
+        /// Each entry of the folder, in the order the file system gives them, until the listing ends. `each` may break
+        /// the listing: the result is then `Break`, and the entries after the one it broke on are not given.
+        pub fn each(
+            &mut self,
+            dir: &Dir,
+            mut each: impl FnMut(Entry<'_>) -> ControlFlow<()>,
+        ) -> io::Result<ControlFlow<()>> {
             let len = u32::try_from(std::mem::size_of_val(&self.buf[..])).map_err(io::Error::other)?;
             loop {
                 // SAFETY: an open handle, and `buf` is writable for the length given.
@@ -594,7 +602,7 @@ mod windows {
                 if ok == 0 {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
-                        return Ok(());
+                        return Ok(ControlFlow::Continue(()));
                     }
                     return Err(err);
                 }
@@ -611,7 +619,7 @@ mod windows {
                         (info, std::slice::from_raw_parts(name_ptr.cast::<Unit>(), len))
                     };
                     let size = u64::try_from(info.EndOfFile).map_err(io::Error::other)?;
-                    each(Entry {
+                    let flow = each(Entry {
                         name,
                         folder: info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                         reparse: info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
@@ -621,6 +629,9 @@ mod windows {
                         device: None,
                         created: Some(info.CreationTime),
                     });
+                    if flow.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
                     if info.NextEntryOffset == 0 {
                         break;
                     }
@@ -637,6 +648,7 @@ mod unix {
     use crate::native::Unit;
     use std::ffi::OsStr;
     use std::io;
+    use std::ops::ControlFlow;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
@@ -727,8 +739,12 @@ mod unix {
         /// Each entry of the folder, until the listing ends, with its device as the platform gives it: no identity is
         /// looked up here, so a listing needs no state of the lister's and may run on any thread (see `map_device`). An
         /// entry that vanishes while listed is skipped, as a listing that doesn't see it would; any other metadata error
-        /// fails the listing (the folder is unreadable).
-        pub fn each(&mut self, dir: &Dir, mut each: impl FnMut(Entry<'_>)) -> io::Result<()> {
+        /// fails the listing (the folder is unreadable). `each` may break the listing (`Break`), as on Windows.
+        pub fn each(
+            &mut self,
+            dir: &Dir,
+            mut each: impl FnMut(Entry<'_>) -> ControlFlow<()>,
+        ) -> io::Result<ControlFlow<()>> {
             for entry in std::fs::read_dir(&dir.path)? {
                 let entry = entry?;
                 let meta = match entry.metadata() {
@@ -740,7 +756,7 @@ mod unix {
                     Err(e) => return Err(e),
                 };
                 let name = entry.file_name();
-                each(Entry {
+                let flow = each(Entry {
                     name: name.as_bytes(),
                     folder: meta.is_dir(),
                     reparse: meta.file_type().is_symlink(),
@@ -750,8 +766,11 @@ mod unix {
                     device: Some(meta.dev()),
                     created: crate::file::created_time(&meta),
                 });
+                if flow.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
             }
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         }
     }
 
@@ -966,11 +985,13 @@ mod listing_tests {
         assert_ne!(lister.folder_volume(&dir).unwrap(), 0, "the folder's volume has an identity");
         let wanted = units_of(b"Cargo.toml");
         let mut found = None;
-        lister
+        // The callback never breaks, so the listing is never cut short.
+        let _ = lister
             .each(&dir, |e| {
                 if e.name == wanted.as_slice() {
                     found = Some((e.folder, e.file_id, e.device, e.created));
                 }
+                std::ops::ControlFlow::Continue(())
             })
             .unwrap();
         let (folder, file_id, device, created) = found.expect("Cargo.toml is in the crate's folder");

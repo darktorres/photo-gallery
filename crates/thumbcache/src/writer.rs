@@ -1,7 +1,8 @@
 //! The write side: the writer's queue and its loop, and every change the cache makes to its file: stores, touches,
-//! forgets, the checks it is asked for, and eviction.
+//! forgets, the checks it is asked for, the day's check of the totals (in chunks, between the ops), and eviction.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,12 +12,13 @@ use pg_jobs::events::Bus;
 use pg_jobs::service::{Service, Waker, Woke};
 use pg_model::ids::FileId;
 use pg_model::size::ThumbHeight;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::config::TOUCH_FLUSH;
-use crate::maintenance::shrink;
-use crate::reader::ReaderPool;
-use crate::types::{Event, FORMAT_JPEG, Snapshot, Thumb};
+use crate::maintenance::{Drift, HealStep, heal_chunk, shrink};
+use crate::reader::{self, ReaderPool};
+use crate::schema::{damage_in, record_damage};
+use crate::types::{Event, FORMAT_JPEG, Snapshot, Thumb, WalkKey};
 
 /// Eviction frees this much more than it must (1% of the cap, at most this), so a full cache doesn't evict on
 /// every batch.
@@ -25,6 +27,15 @@ const EVICT_SLACK_MAX: i64 = 64 << 20;
 /// How many thumbnails made on demand (`Op::PutOne`) one transaction stores. A grid that fills with misses queues one
 /// op each: a transaction (and its commit) per thumbnail was the writer's overhead.
 const PUT_ONES_MAX: usize = 32;
+
+/// The payload bytes of the thumbnails made on demand that the queue may hold. Past it the oldest are dropped: a thumbnail
+/// still shown is made again when it is next needed (`ThumbCache::put` is a best-effort store), so a writer that stalls
+/// costs work, not memory. (A deviation from the plan's bound only in that a drop is not an error: nothing is reported.)
+const PUT_ONE_BYTES_MAX: usize = 32 << 20;
+
+/// Entries deleted per step of an eviction (`evict`): one step's victims are held together in RAM, and a step is one bounded
+/// run of deletes.
+const EVICT_STEP_VICTIMS: usize = 1024;
 
 /// No transaction evicts much more than this: a cache far over its cap (the cap lowered) is brought down in slices,
 /// each its own transaction, so the file is never locked for long (another process waits `pg_dbfile::BUSY_TIMEOUT` at most).
@@ -46,27 +57,56 @@ pub(crate) struct Inbox {
 
 struct Queue {
     ops: VecDeque<Op>,
+    /// The payload bytes of the `PutOne`s queued (kept to `PUT_ONE_BYTES_MAX`).
+    put_one_bytes: usize,
     /// False once the cache is closed or its writer has ended: nothing more is queued.
     open: bool,
 }
 
-impl Inbox {
-    pub(crate) fn new() -> Inbox {
-        Inbox { state: Mutex::new(Queue { ops: VecDeque::new(), open: true }) }
+impl Queue {
+    /// Takes the front op. A `PutOne` leaves the byte count with it.
+    fn pop(&mut self) -> Option<Op> {
+        let op = self.ops.pop_front()?;
+        if let Op::PutOne(thumb) = &op {
+            self.put_one_bytes = self.put_one_bytes.saturating_sub(thumb.data.len());
+        }
+        Some(op)
     }
 
-    /// Queues `op`; false, queuing nothing, once the queue is closed.
+    /// Drops the oldest `PutOne`s while their payloads are over `PUT_ONE_BYTES_MAX`. Other ops are never dropped.
+    fn shed_put_ones(&mut self) {
+        while self.put_one_bytes > PUT_ONE_BYTES_MAX {
+            let Some(at) = self.ops.iter().position(|op| matches!(op, Op::PutOne(_))) else { break };
+            if let Some(Op::PutOne(thumb)) = self.ops.remove(at) {
+                self.put_one_bytes = self.put_one_bytes.saturating_sub(thumb.data.len());
+            }
+            tracing::debug!("thumbcache.put_one_shed");
+        }
+    }
+}
+
+impl Inbox {
+    pub(crate) fn new() -> Inbox {
+        Inbox { state: Mutex::new(Queue { ops: VecDeque::new(), put_one_bytes: 0, open: true }) }
+    }
+
+    /// Queues `op`; false, queuing nothing, once the queue is closed. Queuing thumbnails made on demand may drop the oldest of
+    /// them (see `PUT_ONE_BYTES_MAX`).
     pub(crate) fn push(&self, op: Op) -> bool {
         let mut queue = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !queue.open {
             return false;
         }
+        if let Op::PutOne(thumb) = &op {
+            queue.put_one_bytes += thumb.data.len();
+        }
         queue.ops.push_back(op);
+        queue.shed_put_ones();
         true
     }
 
     fn next(&self) -> Option<Op> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).ops.pop_front()
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).pop()
     }
 
     /// Pops the `PutOne`s at the front of the queue, up to `max`: the batch the writer stores in one transaction.
@@ -74,7 +114,7 @@ impl Inbox {
         let mut queue = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Vec::new();
         while out.len() < max && matches!(queue.ops.front(), Some(Op::PutOne(_))) {
-            if let Some(Op::PutOne(thumb)) = queue.ops.pop_front() {
+            if let Some(Op::PutOne(thumb)) = queue.pop() {
                 out.push(thumb);
             }
         }
@@ -97,6 +137,7 @@ impl Drop for Closing<'_> {
         queue.open = false;
         let dropped = queue.ops.len();
         queue.ops.clear();
+        queue.put_one_bytes = 0;
         drop(queue);
         if dropped > 0 {
             pg_platform::diag::failure("queued_ops_dropped", &format!("{dropped} operations never ran"));
@@ -145,10 +186,28 @@ pub(crate) enum Op {
         through: i64,
         reply: Sender<Result<()>>,
     },
+    /// A pass's walks of volumes at a height stopped at these keys (`(volume, key)`): the next pass resumes from each. Written
+    /// only while the height's evictions are still `evictions`, the count the pass read, as a checkpoint is (`WALK`).
+    Walks {
+        height: ThumbHeight,
+        seq: i64,
+        evictions: i64,
+        walks: Vec<(i64, WalkKey)>,
+        reply: Sender<Result<()>>,
+    },
+    /// A batch the cache rejected for want of room, all of whose thumbnails were made, is memoized (its digest) under the
+    /// cache's state as it is now (`reader::memo_text`): the next pass with the same batch and state stops without decoding.
+    RecordFull {
+        digest: u64,
+        reply: Sender<Result<()>>,
+    },
     /// One bounded pass of shrinking; answers the free pages left (`maintenance::shrink`).
     Shrink(Sender<Result<i64>>),
     /// Write what's waiting (touches), then answer.
     Flush(Sender<()>),
+    /// The day's check of the totals is due (an open found it so): the writer runs its chunks between the ops, from the
+    /// walk's position, until the walk is done (`maintenance::heal_chunk`). Queued by the open, never by a caller.
+    HealIfDue,
 }
 
 /// Entries shown, waiting to have their `last_used` written.
@@ -258,12 +317,15 @@ impl Failing {
 }
 
 /// The writer's body: each queued op in order, and the touches flushed when they are due, until the queue is closed
-/// and empty. Then the touches are flushed and the WAL merged.
+/// and empty. The day's check runs between the ops (one chunk after each, and in the idle time until it is done). Then the
+/// touches are flushed and the WAL merged.
 pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event>, waker: &Waker<'_>) {
     // However the loop ends, the queue closes: no caller is left waiting for an answer that won't come.
     let _closing = Closing(inbox);
     let mut touches = Touches::default();
     let mut failing = Failing::default();
+    // Whether the day's check is running. While it runs the loop does not wait for ops: its chunks are the work then.
+    let mut healing = false;
     loop {
         // Read before the queue: `close` closes the queue before it quits, so a quit seen here means nothing more
         // will be queued, and an empty queue after it is the end.
@@ -275,12 +337,21 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
                 thumbs.extend(inbox.next_puts(PUT_ONES_MAX - 1));
                 put_ones(&mut conn, &thumbs, &mut touches, &mut failing, events);
             }
-            Some(op) => apply(op, &mut conn, &mut touches, &mut failing, events),
+            Some(op) => apply(op, &mut conn, &mut touches, &mut failing, &mut healing, events),
             None if quitting => break,
+            // The check's next chunk is the work when the queue is empty (below); the loop does not wait.
+            None if healing => {}
             None => {
                 if waker.wait(touches.due()) == Woke::Idle {
                     failing.touches(touches.flush(&mut conn), events);
                 }
+            }
+        }
+        if healing {
+            heal_step(&mut conn, &mut healing, events);
+            // The loop does not wait while the check runs, so the touches are flushed when they fall due here.
+            if touches.due() == Some(Duration::ZERO) {
+                failing.touches(touches.flush(&mut conn), events);
             }
         }
     }
@@ -297,6 +368,34 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
         Err(e) => {
             pg_platform::diag::failure("wal_not_merged", &format!("{e:#}"));
             events.publish(Event::WalNotMerged { error: format!("{e:#}") });
+        }
+    }
+}
+
+/// One chunk of the day's check (`maintenance::heal_chunk`), between two ops. The check's last step publishes what the totals
+/// were off by, if they were. A failure ends the check for this run: the walk's position is kept, so the next open resumes
+/// it, and the failure is a diagnostic (the walk met damage, or the file could not be written). Damage the walk met (in the
+/// entries' pages, which an open does not read) is recorded in the file ([`record_damage`]), so the next open moves the
+/// file aside and makes it anew; the file is not moved aside here, since it is open. Any other failure is retried at the
+/// next open, as it was.
+fn heal_step(conn: &mut Connection, healing: &mut bool, events: &Bus<Event>) {
+    match heal_chunk(conn) {
+        Ok(HealStep::Chunk { fixed: false }) => {}
+        Ok(HealStep::Chunk { fixed: true }) => tracing::warn!("thumbcache.chunk_fixed"),
+        Ok(HealStep::Done(drift)) => {
+            *healing = false;
+            if let Some(Drift { kept, actual }) = drift {
+                events.publish(Event::TotalsFixed { kept, actual });
+            }
+        }
+        Err(e) => {
+            *healing = false;
+            if let Some(why) = damage_in(&e) {
+                if let Err(recording) = record_damage(conn, &why.detail) {
+                    pg_platform::diag::failure("damage_not_recorded", &format!("{recording:#}"));
+                }
+            }
+            pg_platform::diag::failure("heal_failed", &format!("{e:#}"));
         }
     }
 }
@@ -320,7 +419,14 @@ fn write_touches(tx: &Transaction, touches: &Touches, failing: &mut Failing, eve
 }
 
 /// Does one op of the writer's queue.
-fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Failing, events: &Bus<Event>) {
+fn apply(
+    op: Op,
+    conn: &mut Connection,
+    touches: &mut Touches,
+    failing: &mut Failing,
+    healing: &mut bool,
+    events: &Bus<Event>,
+) {
     match op {
         Op::Touch(id) => {
             touches.ids.insert(id);
@@ -371,6 +477,19 @@ fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Fai
                 .map_err(Error::from);
             answered(reply.send(done));
         }
+        Op::Walks { height, seq, evictions, walks, reply } => {
+            let done = walks
+                .iter()
+                .try_for_each(|(volume, after)| {
+                    conn.execute(WALK, params![height.get(), volume, seq, after.as_slice(), evictions]).map(drop)
+                })
+                .map_err(Error::from);
+            answered(reply.send(done));
+        }
+        Op::RecordFull { digest, reply } => {
+            let done = record_full(conn, digest);
+            answered(reply.send(done));
+        }
         Op::Shrink(reply) => {
             answered(reply.send(shrink(conn)));
         }
@@ -378,6 +497,7 @@ fn apply(op: Op, conn: &mut Connection, touches: &mut Touches, failing: &mut Fai
             failing.touches(touches.flush(conn), events);
             answered(reply.send(()));
         }
+        Op::HealIfDue => *healing = true,
     }
 }
 
@@ -423,11 +543,14 @@ fn put(
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     loop {
         let (total, cap_bytes) = total_and_cap(&tx)?;
-        if total + incoming - cap_bytes <= EVICT_SLICE {
+        let excess = total + incoming - cap_bytes;
+        if excess <= EVICT_SLICE {
             break;
         }
         write_touches(&tx, touches, failing, events)?;
-        let freed = evict(&tx, EVICT_SLICE, keep_height)?;
+        // A slice is freed even when this batch can't fit in the end: a cache far over its cap comes down. `must` is 1, so
+        // nothing is walked only when the other heights hold nothing.
+        let freed = evict(&tx, EVICT_SLICE, 1, keep_height)?;
         tx.commit()?;
         touches.clear();
         failing.touches(Ok(()), events);
@@ -449,7 +572,8 @@ fn put(
         // What was shown lately must count before choosing what to evict.
         write_touches(&tx, touches, failing, events)?;
         touched = true;
-        if evict(&tx, excess + (cap_bytes / 100).min(EVICT_SLACK_MAX), keep_height)? < excess {
+        // `must` is the excess: when the other heights hold less than that, nothing is walked and there is no room.
+        if evict(&tx, excess + (cap_bytes / 100).min(EVICT_SLACK_MAX), excess, keep_height)? < excess {
             // No room: store nothing (the replaced and evicted entries come back), but write the touches. If that
             // fails they stay queued for the next flush, which reports it.
             drop(tx);
@@ -500,10 +624,29 @@ fn total_and_cap(conn: &Connection) -> Result<(i64, i64)> {
 }
 
 /// A volume's checkpoint at a height (`?1`, `?2`) is `?3`, stored only while the height's evictions are still those the
-/// pass read (`?4`): an eviction meanwhile means the pass's work is no longer its own to checkpoint.
+/// pass read (`?4`): an eviction meanwhile means the pass's work is no longer its own to checkpoint. It completes the
+/// volume's round, so its walk (if one stopped) is cleared.
 const CHECKPOINT: &str = "INSERT INTO checkpoints(height, volume, seq)
      SELECT ?1, ?2, ?3 WHERE IFNULL((SELECT evictions FROM checked WHERE height = ?1), 0) = ?4
-     ON CONFLICT(height, volume) DO UPDATE SET seq = excluded.seq";
+     ON CONFLICT(height, volume) DO UPDATE SET seq = excluded.seq, walk = NULL";
+
+/// A volume's walk at a height (`?1`, `?2`) stopped at the key `?4`, and the walk started at `?3` (kept when the row exists:
+/// the change number a walk started at is the one its round checkpoints at). Stored only while the height's evictions are
+/// still `?5`, as a checkpoint is.
+const WALK: &str = "INSERT INTO checkpoints(height, volume, seq, walk)
+     SELECT ?1, ?2, ?3, ?4 WHERE IFNULL((SELECT evictions FROM checked WHERE height = ?1), 0) = ?5
+     ON CONFLICT(height, volume) DO UPDATE SET walk = excluded.walk";
+
+/// The memo of a rejected batch (`meta.full_memo`): the digest and the cache's state it was rejected in, written under the
+/// state now.
+fn record_full(conn: &Connection, digest: u64) -> Result<()> {
+    let state = reader::cache_state(conn)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('full_memo', ?1)",
+        [reader::memo_text(state, digest)],
+    )?;
+    Ok(())
+}
 
 /// A height (`?1`) counts an eviction, so a pass that read its work before doesn't store its watermark (what an eviction
 /// does to each height it took from, with [`FORGET_CHECKPOINTS`]).
@@ -513,35 +656,116 @@ const FORGET_COUNT: &str = "INSERT INTO checked(height, evictions) VALUES (?1, 1
 /// A height (`?1`) forgets how far each of its volumes was checked: its checkpoints go, so the next pass looks whole.
 const FORGET_CHECKPOINTS: &str = "DELETE FROM checkpoints WHERE height = ?1";
 
-/// Delete the least recently used entries, sparing `keep_height`, until `target` bytes are freed or none is left;
-/// returns the bytes freed. The heights evicted from forget how far they were checked (`checked`), and count the
-/// eviction, so a pass that read its work before it doesn't store its watermark.
-fn evict(tx: &Transaction, target: i64, keep_height: Option<ThumbHeight>) -> Result<i64> {
-    let mut victims = Vec::new();
-    let mut heights = BTreeSet::new();
-    let mut freed = 0;
-    {
-        let mut lru =
-            tx.prepare_cached("SELECT id, bytes, height FROM entries WHERE height != ?1 ORDER BY last_used")?;
-        let mut rows = lru.query([keep_height.map_or(-1, |h| i64::from(h.get()))])?;
-        while freed < target {
-            let Some(r) = rows.next()? else { break };
-            victims.push(r.get::<_, i64>(0)?);
-            freed += r.get::<_, i64>(1)?;
-            heights.insert(r.get::<_, i64>(2)?);
+/// Where an entry is in the eviction order: least recently used first, then height, bytes and id. The fields are in that
+/// order, so the derived `Ord` is the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Victim {
+    last_used: i64,
+    height: i64,
+    bytes: i64,
+    id: i64,
+}
+
+/// A height's least recently used entry (`?1`): the height's first key on `entries_height_lru`.
+const FIRST_VICTIM: &str =
+    "SELECT id, bytes, last_used FROM entries WHERE height = ?1 ORDER BY last_used, bytes, id LIMIT 1";
+
+/// The entry of height `?1` after the victim whose (last_used, bytes, id) are `?2`, `?3`, `?4`: the next key on
+/// `entries_height_lru`, which is how each height's candidate moves on through the merge.
+const NEXT_VICTIM: &str = "SELECT id, bytes, last_used FROM entries WHERE height = ?1
+     AND (last_used, bytes, id) > (?2, ?3, ?4) ORDER BY last_used, bytes, id LIMIT 1";
+
+/// A row of [`FIRST_VICTIM`] or [`NEXT_VICTIM`] as the victim of `height`.
+fn victim(r: &rusqlite::Row<'_>, height: i64) -> rusqlite::Result<Victim> {
+    Ok(Victim { last_used: r.get(2)?, height, bytes: r.get(1)?, id: r.get(0)? })
+}
+
+fn first_victim(tx: &Transaction, height: i64) -> Result<Option<Victim>> {
+    let mut stmt = tx.prepare_cached(FIRST_VICTIM)?;
+    Ok(stmt.query_row([height], |r| victim(r, height)).optional()?)
+}
+
+fn next_victim(tx: &Transaction, after: Victim) -> Result<Option<Victim>> {
+    let mut stmt = tx.prepare_cached(NEXT_VICTIM)?;
+    let next =
+        stmt.query_row(params![after.height, after.last_used, after.bytes, after.id], |r| victim(r, after.height));
+    Ok(next.optional()?)
+}
+
+/// Deletes the least recently used entries, sparing `keep_height`, until `target` bytes are freed or none is left; returns
+/// the bytes freed. Nothing is walked when the other heights hold fewer than `must` bytes between them (`height_totals`):
+/// then `must` can't be freed, and the caller has no room either way.
+///
+/// Otherwise the entries are taken in one K-way merge over the other heights, in the order of [`Victim`]: a heap holds
+/// each height's next candidate, so a victim costs one indexed lookup, and the heap is one entry per height (a bounded
+/// number, never the entries). A step deletes at most [`EVICT_STEP_VICTIMS`]. The heights evicted from forget how far they
+/// were checked (`checked`), and count the eviction, so a pass that read its work before doesn't store its watermark.
+fn evict(tx: &Transaction, target: i64, must: i64, keep_height: Option<ThumbHeight>) -> Result<i64> {
+    let keep = keep_height.map_or(-1, |h| i64::from(h.get()));
+    let others: i64 =
+        tx.query_row("SELECT coalesce(sum(bytes), 0) FROM height_totals WHERE height != ?1", [keep], |r| r.get(0))?;
+    if others < must {
+        return Ok(0);
+    }
+    let heights: Vec<i64> = tx
+        .prepare_cached("SELECT height FROM height_totals WHERE height != ?1 ORDER BY height")?
+        .query_map([keep], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut candidates = BinaryHeap::with_capacity(heights.len());
+    for height in heights {
+        if let Some(first) = first_victim(tx, height)? {
+            candidates.push(Reverse(first));
         }
     }
-    let mut delete = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
-    for id in victims {
-        delete.execute([id])?;
+    let mut freed = 0;
+    let mut victims = Vec::with_capacity(EVICT_STEP_VICTIMS);
+    let mut evicted_heights = BTreeSet::new();
+    loop {
+        victims.clear();
+        while victims.len() < EVICT_STEP_VICTIMS && freed < target {
+            let Some(Reverse(next)) = candidates.pop() else { break };
+            // The height's following entry is its candidate now. Deleting the victim below doesn't touch it: it sorts after.
+            if let Some(after) = next_victim(tx, next)? {
+                candidates.push(Reverse(after));
+            }
+            freed += next.bytes;
+            victims.push(next);
+        }
+        if victims.is_empty() {
+            break;
+        }
+        let mut delete = tx.prepare_cached("DELETE FROM entries WHERE id = ?1")?;
+        for v in &victims {
+            delete.execute([v.id])?;
+            evicted_heights.insert(v.height);
+        }
     }
     let mut forget = tx.prepare_cached(FORGET_COUNT)?;
     let mut unchecked = tx.prepare_cached(FORGET_CHECKPOINTS)?;
-    for height in heights {
+    for height in evicted_heights {
         forget.execute([height])?;
         unchecked.execute([height])?;
     }
     Ok(freed)
+}
+
+/// The eviction the old query made (`ORDER BY last_used`), with its order made total (`last_used`, `height`, `bytes`, `id`),
+/// for `target` bytes: the entries `evict` must delete, and the kept height spared as `evict` spares it. The oracle the tests
+/// hold `evict` to.
+#[cfg(test)]
+fn evict_oracle(tx: &Transaction, target: i64, keep_height: Option<ThumbHeight>) -> Result<Vec<i64>> {
+    let keep = keep_height.map_or(-1, |h| i64::from(h.get()));
+    let mut lru =
+        tx.prepare("SELECT id, bytes FROM entries WHERE height != ?1 ORDER BY last_used, height, bytes, id")?;
+    let mut rows = lru.query([keep])?;
+    let mut freed = 0;
+    let mut out = Vec::new();
+    while freed < target {
+        let Some(r) = rows.next()? else { break };
+        out.push(r.get::<_, i64>(0)?);
+        freed += r.get::<_, i64>(1)?;
+    }
+    Ok(out)
 }
 
 /// Files per transaction of [`Op::ForgetMany`]: a file's thumbnails are a few JPEGs, so a chunk is a short write.
@@ -575,11 +799,176 @@ fn forget_height_entry(conn: &mut Connection, file_id: FileId, height: ThumbHeig
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::mpsc::channel;
 
     use super::*;
+    use crate::maintenance::assert_exact;
+    use crate::schema::SCHEMA;
+    use crate::types::Source;
+    use pg_model::turns::Turns;
 
-    /// A failure and the success after it: each kind's failure is ended by its own success event, once.
+    /// A new cache file's layout, in memory: the schema the cache makes, with its triggers.
+    fn memory() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn
+    }
+
+    /// The cache's entries, `n` of them, from a fixed walk: ids spread over several chunks, four heights, and last-used times
+    /// and sizes that tie often. The kept height (16) holds the least recently used entries of all.
+    fn seeded(n: i64) -> Connection {
+        let mut conn = memory();
+        let mut rng = pg_testrng::Rng::new(0xC0FF_EE00_0000_0001);
+        let tx = conn.transaction().unwrap();
+        for i in 0..n {
+            let height = [16, 32, 64, 128][usize::try_from(rng.next_u64() % 4).unwrap()];
+            let age = i64::try_from(rng.next_u64() % 40).unwrap();
+            let last_used = if height == 16 { age } else { 100 + age };
+            let bytes = 100 + i64::try_from(rng.next_u64() % 5).unwrap();
+            let id = i * 40_000 + 1;
+            tx.execute(
+                "INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used)
+                 VALUES (?1, ?1, ?2, 1, 0, 'jpeg', ?3, ?4)",
+                params![id, height, bytes, last_used],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        conn
+    }
+
+    fn ids(conn: &Connection) -> BTreeSet<i64> {
+        let mut stmt = conn.prepare("SELECT id FROM entries").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn count_at(conn: &Connection, height: i64) -> i64 {
+        conn.query_row("SELECT count(*) FROM entries WHERE height = ?1", [height], |r| r.get(0)).unwrap()
+    }
+
+    /// `evict` deletes exactly the entries the oracle names, to the byte, with the kept height spared, over several targets
+    /// (each past one step's worth of victims), and the counters stay exact after each.
+    #[test]
+    fn evict_takes_what_the_oracle_takes() {
+        let cases = [(Some(16), 150_000_i64), (None, 200_000), (Some(64), i64::MAX / 4)];
+        for (keep, target) in cases {
+            let keep = keep.map(|h| ThumbHeight::new(h).unwrap());
+            let keep_height = keep.map_or(-1, |h| i64::from(h.get()));
+            let mut conn = seeded(3_000);
+            let before = ids(&conn);
+            let others: i64 = conn
+                .query_row("SELECT coalesce(sum(bytes), 0) FROM entries WHERE height != ?1", [keep_height], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let expected: BTreeSet<i64> = {
+                // A transaction that is dropped, not committed, rolls back: the oracle changes nothing.
+                let tx = conn.transaction().unwrap();
+                evict_oracle(&tx, target, keep).unwrap().into_iter().collect()
+            };
+            assert!(expected.len() > EVICT_STEP_VICTIMS, "the case takes more than one step: {}", expected.len());
+            let tx = conn.transaction().unwrap();
+            let freed = evict(&tx, target, 0, keep).unwrap();
+            tx.commit().unwrap();
+            let deleted: BTreeSet<i64> = before.difference(&ids(&conn)).copied().collect();
+            assert_eq!(deleted, expected, "keep {keep:?}, target {target}");
+            // The last victim may take it past the target; short of the target only when the others run out.
+            assert!(freed >= target.min(others) && freed <= others, "freed {freed} of {others}, target {target}");
+            assert_exact(&conn);
+        }
+    }
+
+    /// The kept height is spared even when it holds the least recently used entries and nothing else is there to free: the
+    /// others are taken, and no more.
+    #[test]
+    fn the_kept_height_is_spared_even_when_it_is_the_oldest() {
+        let mut conn = seeded(500);
+        let kept = count_at(&conn, 16);
+        assert!(kept > 0, "the kept height has entries");
+        let tx = conn.transaction().unwrap();
+        evict(&tx, i64::MAX / 4, 0, Some(ThumbHeight::new(16).unwrap())).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(count_at(&conn, 16), kept, "the kept height is untouched");
+        assert_eq!(count_at(&conn, 32) + count_at(&conn, 64) + count_at(&conn, 128), 0, "the others are taken");
+        assert_exact(&conn);
+    }
+
+    /// With fewer bytes in the other heights than `must`, nothing is walked: nothing is deleted and nothing is freed. With the
+    /// others' bytes as `must`, the walk runs.
+    #[test]
+    fn eviction_is_not_walked_when_the_others_cannot_free_enough() {
+        let mut conn = seeded(300);
+        let keep = Some(ThumbHeight::new(16).unwrap());
+        let others: i64 =
+            conn.query_row("SELECT coalesce(sum(bytes), 0) FROM entries WHERE height != 16", [], |r| r.get(0)).unwrap();
+        let before = ids(&conn);
+        let tx = conn.transaction().unwrap();
+        assert_eq!(evict(&tx, 1, others + 1, keep).unwrap(), 0);
+        tx.commit().unwrap();
+        assert_eq!(ids(&conn), before, "nothing was deleted");
+        let tx = conn.transaction().unwrap();
+        assert!(evict(&tx, 1, others, keep).unwrap() > 0, "the others can make the room: the walk runs");
+        tx.commit().unwrap();
+        assert!(ids(&conn).len() < before.len());
+    }
+
+    /// The merge's lookups are served by the indexes it is written for: the height's entries in file-id order, and the
+    /// height's least recently used entries (`entries_height_lru`).
+    #[test]
+    fn the_eviction_lookups_use_the_height_indexes() {
+        let conn = memory();
+        let plan = |sql: &str, bound: &[i64]| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bound.iter()), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        let first = plan(FIRST_VICTIM, &[16]);
+        assert!(first.iter().any(|d| d.contains("INDEX entries_height_lru (")), "{first:?}");
+        let next = plan(NEXT_VICTIM, &[16, 1, 1, 1]);
+        assert!(next.iter().any(|d| d.contains("INDEX entries_height_lru (")), "{next:?}");
+        let merged = plan(crate::ENTRIES_OF_HEIGHT, &[16]);
+        assert!(merged.iter().any(|d| d.contains("INDEX entries_height (")), "{merged:?}");
+    }
+
+    /// The queue holds at most `PUT_ONE_BYTES_MAX` of thumbnails made on demand: the oldest go first, and no other op is
+    /// dropped. With 40 MiB pushed in 1 MiB thumbnails, the newest 32 are kept.
+    #[test]
+    fn the_queued_puts_are_capped_and_the_oldest_go_first() {
+        let inbox = Inbox::new();
+        assert!(inbox.push(Op::Touch(7)));
+        let mib = 1 << 20;
+        for i in 0..40 {
+            assert!(inbox.push(Op::PutOne(thumb_of(i, mib))));
+        }
+        let mut ops = Vec::new();
+        while let Some(op) = inbox.next() {
+            ops.push(op);
+        }
+        let kept: Vec<i64> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::PutOne(thumb) => Some(thumb.file_id.get()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kept, (8..40).collect::<Vec<_>>(), "the oldest eight are dropped");
+        assert!(ops.iter().any(|op| matches!(op, Op::Touch(7))), "the other ops are kept");
+    }
+
+    fn thumb_of(file: i64, bytes: usize) -> Thumb {
+        Thumb {
+            file_id: FileId::new(file),
+            height: ThumbHeight::of::<100>(),
+            source: Source { mtime: 1, turns: Turns::new(0) },
+            data: vec![0; bytes],
+        }
+    }
+
     #[test]
     fn a_failure_then_a_success_emits_the_event_that_ends_it() {
         let events = Bus::new(8);
@@ -612,15 +1001,16 @@ mod tests {
         let sub = events.subscribe();
         let mut conn = Connection::open_in_memory().unwrap();
         let (mut touches, mut failing) = (Touches::default(), Failing::default());
-        let flush = |conn: &mut Connection, touches: &mut Touches, failing: &mut Failing| {
+        let mut healing = false;
+        let flush = |conn: &mut Connection, touches: &mut Touches, failing: &mut Failing, healing: &mut bool| {
             let (reply, answer) = channel();
-            apply(Op::Flush(reply), conn, touches, failing, &events);
+            apply(Op::Flush(reply), conn, touches, failing, healing, &events);
             answer.recv().unwrap();
         };
-        apply(Op::Touch(1), &mut conn, &mut touches, &mut failing, &events);
-        flush(&mut conn, &mut touches, &mut failing);
+        apply(Op::Touch(1), &mut conn, &mut touches, &mut failing, &mut healing, &events);
+        flush(&mut conn, &mut touches, &mut failing, &mut healing);
         conn.execute_batch("CREATE TABLE entries(id INTEGER PRIMARY KEY, last_used INTEGER);").unwrap();
-        flush(&mut conn, &mut touches, &mut failing);
+        flush(&mut conn, &mut touches, &mut failing, &mut healing);
         let items = sub.take().items;
         assert_eq!(items.len(), 2, "{items:?}");
         assert!(matches!(items[0], Event::TouchesNotWritten { .. }), "{items:?}");

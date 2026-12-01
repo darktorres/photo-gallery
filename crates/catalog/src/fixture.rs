@@ -2,9 +2,15 @@
 //! this crate's tests), so every crate that reads a catalog in its tests builds the same files. `raw` (the rows as the
 //! scanner writes them) is for this crate's own tests only.
 
+pub mod plan;
 #[cfg(test)]
 pub(crate) mod raw;
 pub mod state;
+
+pub use plan::{
+    Fanout, Plan, Stat, Step, assert_bounded, assert_streaming, assert_temps, assert_write_fanout, bounded_violation,
+    steps_of, streaming_violation, temps, temps_violation, with_billion_stats, write_fanout,
+};
 
 use std::path::Path;
 

@@ -5,19 +5,20 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_catalog::ledger::Failure as LedgerFailure;
-use pg_catalog::{Catalog, Listed};
+use pg_catalog::{Catalog, Listed, Role};
 use pg_render::maker::{MakeError, Maker, RenderTallies};
-use pg_thumbcache::{Pending, Thumb, ThumbCache, ThumbWork};
+use pg_thumbcache::{Thumb, ThumbCache, ThumbWork, WalkKey};
 
 use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed as JobFailed, file_failure, keep_file_failure, shown_path};
-use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
+use pg_jobs::pipeline::{self, Batch, Feed, Halt, ItemError, Kept, Options, Order, Read, Settled};
 use pg_model::ids::FileId;
 use pg_model::notice::FileFailure;
 use pg_model::notice::FilePass;
@@ -30,6 +31,8 @@ use pg_span::Counts;
 mod error;
 mod pending;
 pub mod placeholders;
+
+use pending::{Item, Pending};
 
 pub use error::{Error, Result, Stopped};
 
@@ -95,8 +98,9 @@ fn pass_span(level: PassLevel) -> tracing::Span {
 
 /// What a thumbnail pass did: the counts its report states, the failures it kept, and whether the cache held.
 pub struct ThumbStats {
-    /// The files that needed a thumbnail at the height when the pass began.
-    pub needed: usize,
+    /// The files that needed a thumbnail at the height when the pass began, when that is known: none while a walk of the
+    /// volumes is open (no checkpoint: the count is a join across the catalog and the cache, and is not known until it ends).
+    pub needed: Option<usize>,
     /// The thumbnail cache's size (bytes) when the pass began.
     pub cache_bytes: i64,
     /// The thumbnails made by the pass.
@@ -245,13 +249,14 @@ impl Unwritten {
 }
 
 /// What the thumbs pass's writer keeps across its batches: the catalog the files are checked against and the failures are
-/// written to, the thumbnails waiting to be kept, and what the pass has counted so far.
+/// written to, the thumbnails waiting to be kept, the walks' stops (`resume_at`: per volume, the earliest page of an item
+/// that did not run), and what the pass has counted so far.
 struct Writing {
     catalog: Catalog,
     thumbs: Vec<Thumb>,
     unwritten: Unwritten,
     first_failed: Option<i64>,
-    tried: usize,
+    resume_at: BTreeMap<i64, (i64, i64)>,
     stats: ThumbStats,
 }
 
@@ -272,16 +277,24 @@ pub fn run(
 /// The check for work a pass at `height` starts with, over every volume of the catalog at `catalog`: the catalog's
 /// candidates merged with the entries of the cache file at `cache_path` (opened here, for that catalog). Nothing is made
 /// or recorded. The bench of the check (`pending_thumbs`) calls it; a pass reads through [`run_while`].
-pub fn pending_work(cache_path: &Path, catalog: &Catalog, height: ThumbHeight) -> Result<Pending> {
+pub fn pending_work(cache_path: &Path, catalog: &Catalog, height: ThumbHeight) -> Result<Vec<ThumbWork>> {
     let events = std::sync::Arc::new(pg_jobs::events::Bus::new(1));
     let cache = ThumbCache::open(cache_path, &catalog.catalog_id()?, None, pg_model::versions::THUMBS_VERSION, events)
         .map_err(Error::CacheRead)?;
-    pending::work(&cache, catalog, height, &pg_catalog::VolumeSet::All)
+    let shared = pending::Shared::default();
+    let ctl = Control::new();
+    let Pending { mut feed, .. } =
+        pending::work(&cache, catalog, height, &pg_catalog::VolumeSet::All, &shared, &ctl, pending::PAGE)?;
+    let mut items = Vec::new();
+    while let Some(page) = feed.next_page(pending::PAGE).map_err(Error::Pipeline)? {
+        items.extend(page.into_iter().map(|item| item.work));
+    }
+    Ok(items)
 }
 
 impl ThumbStats {
-    /// A pass's stats before it made anything: `needed` files to make.
-    fn empty(needed: usize) -> ThumbStats {
+    /// A pass's stats before it made anything: `needed` files to make, when that is known.
+    fn empty(needed: Option<usize>) -> ThumbStats {
         ThumbStats {
             needed,
             cache_bytes: 0,
@@ -323,30 +336,30 @@ pub fn run_while(
     let pass = pass_span(level);
     let _pass = pass.enter();
     // To read the candidates from, check each file against before its thumbnail is kept, and for the failure ledger.
-    let catalog = Catalog::open(catalog_path, pg_platform::native::PATH_RULES)
+    let catalog = Catalog::open(catalog_path, pg_platform::native::PATH_RULES, Role::Pool)
         .map_err(Error::from)
-        .map_err(stopped(ThumbStats::empty(0)))?;
+        .map_err(stopped(ThumbStats::empty(None)))?;
+    // The work: the changes since the checkpoints, or a walk of the volumes, read a page at a time (`pending`). Its feed reads
+    // the catalog on a connection of its own; the stop request and the feed's read errors are shared with the pass.
+    let shared = pending::Shared::default();
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.thumbs");
-    // The catalog's candidates and the cache's entries, merged (section 10, D10): each read on its own owner's
-    // connection, so a failure says whose it was.
-    let Pending { work, snapshot } = pending_span
-        .in_scope(|| pending::work(cache, &catalog, thumb, volumes))
-        .map_err(stopped(ThumbStats::empty(0)))?;
-    let items = &work.items;
-    // The pending query's count: work owed says so at info, none at debug, and the pass's total is the count.
-    let owed = count_u64(items.len());
-    if owed > 0 {
-        tracing::info!(count = owed, "pending.thumbs");
-    } else {
-        tracing::debug!(count = owed, "pending.thumbs");
+    let Pending { feed, snapshot, needed } = pending_span
+        .in_scope(|| pending::work(cache, &catalog, thumb, volumes, &shared, ctl, pending::PAGE))
+        .map_err(stopped(ThumbStats::empty(None)))?;
+    // The count of the work, when it is known (a walk's is not: its total grows as its pages are read). The pass's total is it.
+    match needed {
+        Some(owed) => {
+            let owed = count_u64(owed);
+            if owed > 0 {
+                tracing::info!(count = owed, "pending.thumbs");
+            } else {
+                tracing::debug!(count = owed, "pending.thumbs");
+            }
+            pass.total(owed);
+        }
+        None => tracing::debug!("pending.thumbs.walk"),
     }
-    pass.total(owed);
-    let mut stats = ThumbStats::empty(items.len());
-    if items.is_empty() {
-        let finished = cache.checked(&snapshot, None).and_then(|()| cache.shrink()).map_err(Error::CacheStore);
-        stats.complete = true;
-        return finished.map(|()| stats).map_err(stopped(ThumbStats::empty(0)));
-    }
+    let mut stats = ThumbStats::empty(needed);
     stats.cache_bytes = match cache.totals().map_err(Error::CacheRead) {
         Ok((bytes, _)) => bytes,
         Err(error) => return Err(stopped(stats)(error)),
@@ -354,12 +367,6 @@ pub fn run_while(
     let setup = pg_span::pg_span!(tracing::Level::DEBUG, "thumbs.setup");
     let setup_entered = setup.enter();
     let sep = catalog.rules().sep_byte();
-    // The files the ledger holds: only those leave it when they are made (a clear of every file made would take the
-    // catalog's write lock at every batch).
-    let known: BTreeSet<FileId> = match catalog.recorded_failures(FilePass::Thumbs) {
-        Ok(known) => known,
-        Err(e) => return Err(stopped(stats)(Error::Catalog(e))),
-    };
     // The Retry count the pass's failures are recorded under: a Retry made while the pass runs makes them stale.
     let retries = match catalog.failure_retries() {
         Ok(retries) => retries,
@@ -371,40 +378,63 @@ pub fn run_while(
     let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
     // The phase ends when this is dropped: after the last flush, before the cache is checked and shrunk, or when the
     // pass leaves early (an error, a panic).
-    let phase = ctl.begin(PassPhase::Thumbs { height: thumb }, count_u64(items.len()));
+    let phase = ctl.begin(PassPhase::Thumbs { height: thumb }, needed.map_or(0, count_u64));
     // The writer's state: the catalog (moved in, and back when the pass ends), the thumbnails to keep, the failures.
     let writing = Writing {
         catalog,
         thumbs: Vec::with_capacity(BATCH),
         unwritten: Unwritten { failures: Vec::new(), since: Instant::now(), retries },
         first_failed: None,
-        tried: 0,
+        resume_at: BTreeMap::new(),
         stats,
     };
 
     // A batch of results, written by the writer's thread: the thumbnails made from the file as listed are kept, the
     // failures recorded; false once the cache is full.
-    let flush = |writing: &mut Writing, batch: &mut Vec<Done<'_, ThumbWork, Vec<u8>, Error>>| -> Result<bool> {
-        let Writing { catalog, thumbs, unwritten, first_failed, tried, stats } = writing;
+    let flush = |writing: &mut Writing, batch: &mut Kept<Item, Vec<u8>, Error>| -> Result<bool> {
+        let Writing { catalog, thumbs, unwritten, first_failed, resume_at, stats } = writing;
         let rules = catalog.rules();
         // The pass's own error, met on an item (section 10, D2): nothing of the batch is kept, and the pass ends with it.
-        if let Some(at) = batch.iter().position(|(_, result)| matches!(result, Err(ItemError::Pass(_))))
-            && let Some((_, Err(ItemError::Pass(e)))) = batch.drain(..).nth(at)
+        if let Some(at) = batch.iter().position(|(_, settled)| matches!(settled, Settled::Ran(Err(ItemError::Pass(_)))))
+            && let Some((_, Settled::Ran(Err(ItemError::Pass(e))))) = batch.drain(..).nth(at)
         {
             return Err(e);
         }
-        // The made thumbnails' files are checked together, in one read per few hundred (`Catalog::currents`), in the
-        // order of the results that are `Ok`: the loop takes one answer for each.
+        // The made thumbnails' files are checked together, in one read per few hundred (`Catalog::currents`), in the order of
+        // the results that are `Ok`: the loop takes one answer for each.
         let checks: Vec<(FileId, Listed)> = batch
             .iter()
-            .filter(|(_, result)| result.is_ok())
-            .map(|(item, _)| (item.id, Listed { size: item.size, mtime: item.source.mtime, turns: item.source.turns }))
+            .filter_map(|(item, settled)| match settled {
+                Settled::Ran(Ok(_)) => Some((
+                    item.work.id,
+                    Listed { size: item.work.size, mtime: item.work.source.mtime, turns: item.work.source.turns },
+                )),
+                _ => None,
+            })
             .collect();
         let mut current = catalog.currents(&checks)?.into_iter();
-        for (item, result) in batch.drain(..) {
+        // The batch's files at their change numbers, as the memo of a rejection keys it (`record_full`).
+        let digest = pending::batch_digest(batch.iter().filter_map(|(item, settled)| match settled {
+            Settled::Ran(Ok(_)) => Some((item.work.id, item.work.seq)),
+            _ => None,
+        }));
+        // Whether every file of the batch was made and kept: only then is a rejection of the batch memoized.
+        let mut all_made = true;
+        for (item, settled) in batch.drain(..) {
             // A pulse per result of the batch: the checks and the writes below are per result too.
             pg_span::tick();
-            *tried += 1;
+            let result = match settled {
+                Settled::Ran(result) => result,
+                // A stopped item was not run: it is not counted, and its walk resumes before its page (`resume_at`).
+                Settled::Stopped => {
+                    all_made = false;
+                    if let Some(page) = item.page {
+                        let at = resume_at.entry(item.volume).or_insert(page);
+                        *at = (*at).min(page);
+                    }
+                    continue;
+                }
+            };
             let result = match result {
                 Ok(data) => Ok(data),
                 Err(ItemError::File(failed)) => Err(failed),
@@ -416,15 +446,17 @@ pub fn run_while(
                 // pass, from its change number on.
                 Ok(data) => {
                     if current.next().unwrap_or(false) {
-                        thumbs.push(Thumb { file_id: item.id, height: thumb, source: item.source, data });
+                        thumbs.push(Thumb { file_id: item.work.id, height: thumb, source: item.work.source, data });
                     } else {
                         spare.lock().unwrap_or_else(PoisonError::into_inner).push(data);
                         stats.changed += 1;
-                        tracing::trace!(file = item.id.get(), "thumbs.changed_since_listed");
-                        fold(first_failed, item.seq);
+                        all_made = false;
+                        tracing::trace!(file = item.work.id.get(), "thumbs.changed_since_listed");
+                        fold(first_failed, item.work.seq);
                     }
                 }
                 Err(e) => {
+                    all_made = false;
                     stats.failed += 1;
                     let failed = Failed::of(&e);
                     let retry = failed.recorded();
@@ -433,20 +465,20 @@ pub fn run_while(
                     }
                     // A file tried again only once it changes is not held back: the next pass starts after it.
                     if !matches!(failed, Failed::Panicked | Failed::Undecodable) {
-                        fold(first_failed, item.seq);
+                        fold(first_failed, item.work.seq);
                     }
-                    let shown = file_failure(shown_path(rules, &work.path(item.path, sep)), &e);
+                    let shown = file_failure(shown_path(rules, &item.work.path(rules.sep_byte())), &e);
                     pg_platform::diag::failure(failed.class(), &shown.error);
                     if let Some(retry) = retry {
                         let failure = LedgerFailure {
-                            file_id: item.id,
-                            mtime: item.source.mtime,
-                            size: item.size,
-                            turns: item.source.turns,
+                            file_id: item.work.id,
+                            mtime: item.work.source.mtime,
+                            size: item.work.size,
+                            turns: item.work.source.turns,
                             error: shown.error.clone(),
                             retry,
                         };
-                        unwritten.failures.push((failure, item.seq));
+                        unwritten.failures.push((failure, item.work.seq));
                     }
                     keep_file_failure(&mut stats.failures, shown);
                 }
@@ -456,14 +488,22 @@ pub fn run_while(
             unwritten.write(catalog, first_failed, &mut stats.ledger, ctl);
         }
         if thumbs.is_empty() {
-            return Ok(still_wanted());
+            // Nothing to keep: the pass goes on unless it is no longer wanted, and then no further item is given.
+            if !still_wanted() {
+                shared.stop.store(true, Ordering::Relaxed);
+            }
+            return Ok(true);
         }
         let n = thumbs.len();
-        let made_known: Vec<FileId> = thumbs.iter().map(|t| t.file_id).filter(|id| known.contains(id)).collect();
+        // The failures the ledger holds, among the files made: they leave it (a clear of every file made would take the
+        // catalog's write lock at every batch, so only these are asked for, in one statement).
+        let ids: Vec<FileId> = thumbs.iter().map(|t| t.file_id).collect();
+        let made_known = catalog.thumb_failures_among(&ids)?;
         let stored = cache.put_batch(thumbs, Some(thumb)).map_err(Error::CacheStore)?;
         spare.lock().unwrap_or_else(PoisonError::into_inner).extend(thumbs.drain(..).map(|t| t.data));
         if stored {
             stats.made += n;
+            let made_known: Vec<FileId> = made_known.into_iter().collect();
             if !made_known.is_empty() {
                 match catalog.clear_failures(FilePass::Thumbs, &made_known) {
                     Ok(changed) => {
@@ -480,44 +520,56 @@ pub fn run_while(
             stats.stopped = true;
         } else {
             stats.cache_full = true;
+            // A batch the cache rejected for want of room, all of whose files were made: the same batch in the same state is
+            // not decoded again (`ThumbCache::full_memo_matches`, checked by the feed at each batch).
+            if all_made {
+                cache.record_full(digest).map_err(Error::CacheStore)?;
+            }
         }
-        Ok(stored && still_wanted())
+        if stored && !still_wanted() {
+            shared.stop.store(true, Ordering::Relaxed);
+        }
+        Ok(stored)
     };
 
     // The render steps of this pass's pictures, counted into the pass's span.
     let tallies = RenderTallies::new(&pass);
-    let (writing, ran) = pipeline::batched(
-        pipeline::Pass { items, opts, ctl },
-        |item, wide| {
+    // The feed's results are sunk in the feed's order where a stop allows it, as they complete otherwise (`Order::Completion`).
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    let (writing, ran) = pipeline::batched_feed(
+        pipeline::FeedPass { feed, opts: &completion, ctl },
+        |item: &Item, wide| {
             // A video's poster frame is read by FFmpeg, from its path: a part of the file, not counted as read.
-            if item.poster_ms.is_some() {
+            if item.work.poster_ms.is_some() {
                 return Read::Streamed { bytes: 0 };
             }
-            let [folder, name] = work.parts(item.path);
+            let [folder, name] = item.work.parts();
             pg_platform::names::set_file(wide, folder, name);
             Read::File
         },
         maker,
-        |maker, item, bytes| {
+        |maker, item: &Item, bytes| {
             // A pulse per thumbnail made, on the worker that makes it.
             pg_span::tick();
             #[cfg(test)]
-            tests::fault(item.id);
+            tests::fault(item.work.id);
+            #[cfg(test)]
+            tests::decoded();
             let mut out = spare.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
-            let made = match item.poster_ms {
+            let made = match item.work.poster_ms {
                 // A video: its poster frame, read by FFmpeg itself.
                 Some(at) => {
                     // FFmpeg opens the file by its disk path, as in import.
-                    let disk = pg_platform::names::disk_path_of(&work.path(item.path, sep));
+                    let disk = pg_platform::names::disk_path_of(&item.work.path(sep));
                     let height = pg_model::num::index(thumb.get());
                     maker
-                        .load_frame(&disk, at, item.source.turns, height)
+                        .load_frame(&disk, at, item.work.source.turns, height)
                         .and_then(|()| maker.encode_frame_into_with(height, &mut out, &tallies))
                 }
                 None => maker.make_into_with(
                     bytes,
                     pg_model::num::index(thumb.get()),
-                    item.source.turns,
+                    item.work.source.turns,
                     &mut out,
                     &tallies,
                 ),
@@ -532,22 +584,54 @@ pub fn run_while(
         },
         // The failures go to the ledger at least every `LEDGER_EVERY`, so the inbox follows a long pass.
         Batch { size: BATCH, every: Some(LEDGER_EVERY) },
+        None,
         writing,
         flush,
     );
-    let Writing { catalog, mut unwritten, mut first_failed, tried, mut stats, .. } = writing;
+    let Writing { catalog, mut unwritten, mut first_failed, resume_at, mut stats, .. } = writing;
     // The failures are written whatever ended the pass (an error, a stop, the cache full), before its checkpoint.
     unwritten.write(&catalog, &mut first_failed, &mut stats.ledger, ctl);
-    if let Err(halt) = ran {
-        // A setup or pipeline failure is a round error; the pass's own keeps its kind.
-        let error = match halt {
-            Halt::Pass(e) => e,
-            Halt::Pipeline(failed) => Error::Pipeline(failed),
-        };
-        return Err(stopped(stats)(error));
+    let ended = match ran {
+        Ok(ended) => ended,
+        Err(halt) => {
+            // A setup or pipeline failure is a round error; the pass's own keeps its kind.
+            let error = match halt {
+                Halt::Pass(e) => e,
+                Halt::Pipeline(failed) => Error::Pipeline(failed),
+            };
+            return Err(stopped(stats)(error));
+        }
+    };
+    // A read of the work that failed ends the pass with the kind it had (the catalog's, or the cache's), not the pipeline's.
+    if let pipeline::Ended::FeedFailed(failed) = ended {
+        let feed_error = shared.error.lock().unwrap_or_else(PoisonError::into_inner).take();
+        return Err(stopped(stats)(feed_error.unwrap_or(Error::Pipeline(failed))));
     }
     drop(phase);
-    stats.complete = !stats.cache_full && !stats.stopped && tried == items.len();
+    // The memo ended the feed: the cache is full for the next batch, as its rejection made it (no decode was made for it).
+    if shared.memo_full.load(Ordering::Relaxed) {
+        stats.cache_full = true;
+    }
+    // The pass is complete when the work ran to its end: not stopped (by the grid or the pipeline), not cache-full, and not
+    // turned off.
+    let stop_requested = shared.stop.load(Ordering::Relaxed);
+    stats.complete =
+        matches!(ended, pipeline::Ended::Exhausted) && !stop_requested && !stats.cache_full && !stats.stopped;
+    // A walk that did not finish resumes from where it stopped (`pending`): its keys are saved, the feed's and the stopped
+    // items' (the earlier of each volume's). A pass the cache was full for saves none: its walk starts again, as it may.
+    if !stats.complete && !stats.cache_full {
+        let mut walks: BTreeMap<i64, (i64, i64)> = resume_at;
+        let published = shared.resume.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for (volume, at) in published {
+            let kept = walks.entry(volume).or_insert(at);
+            *kept = (*kept).min(at);
+        }
+        let keys: Vec<(i64, WalkKey)> =
+            walks.into_iter().map(|(volume, at)| (volume, pending::key_of(at.0, at.1))).collect();
+        if let Err(e) = cache.save_walks(&snapshot, &keys) {
+            return Err(stopped(stats)(Error::CacheStore(e)));
+        }
+    }
     let finish = pg_span::pg_span!(tracing::Level::INFO, "thumbs.finish");
     let finish_entered = finish.enter();
     // The checks after the pipeline are the cache's stores: an error comes back with the stats so far (D6).
@@ -600,6 +684,46 @@ mod tests {
         }
     }
 
+    /// The decodes the passes have made: one per thumbnail a worker asked the maker for (`decoded`).
+    static DECODES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts one decode.
+    pub(super) fn decoded() {
+        DECODES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The decodes made so far.
+    fn decodes() -> usize {
+        DECODES.load(Ordering::SeqCst)
+    }
+
+    /// A cache with no room for any batch rejects each one, and a round that was rejected for want of room, all of whose
+    /// files were made, memoizes the batch: the next round with the same batch in the same state decodes nothing before it
+    /// stops (`pending`'s feed checks the memo at each batch; this test runs one worker, so a batch is the same files in
+    /// the same order each round).
+    #[test]
+    fn a_cache_full_round_decodes_nothing_after_the_memo() {
+        let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
+        let names: Vec<String> = (0..=BATCH).map(|i| format!("{i:03}.png")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_dir, catalog_path, _c, cache, _quiet) = imported("thumbs-memo", &refs, 1);
+        let opts = Options::sized(
+            pg_jobs::pipeline::Readers::Fixed(std::num::NonZeroUsize::MIN),
+            std::num::NonZeroUsize::MIN,
+            Priority::Normal,
+        )
+        .unwrap();
+        let first =
+            run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &Control::new(), PassLevel::Info).unwrap();
+        assert!(first.cache_full, "the cache has no room for a batch");
+        let decoded_first = decodes();
+        assert!(decoded_first > 0, "the first round decodes its batch");
+        let second =
+            run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &Control::new(), PassLevel::Info).unwrap();
+        assert!(second.cache_full, "the second round is full too");
+        assert_eq!(decodes() - decoded_first, 0, "the memo stops the batch before its decode");
+    }
+
     // A panic is counted as a failure, but doesn't hold the pass's checkpoint back: the next pass doesn't list the
     // file again (it would only panic again, and log its backtrace every time), until it changes.
     #[test]
@@ -631,7 +755,11 @@ mod tests {
         )
         .unwrap();
         let first = run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
-        assert_eq!((first.needed, first.made, first.failed, first.complete), (2, 1, 1, true));
+        assert_eq!(
+            (first.needed, first.made, first.failed, first.complete),
+            (None, 1, 1, true),
+            "a walk's count is not known"
+        );
         assert_eq!((first.unreadable, first.ledger.clone()), (0, LedgerOutcome::Written));
         assert_eq!(announced.load(Ordering::SeqCst), before + 1, "the ledger's write was announced");
         assert_eq!(ctl.snapshot().phase, PassPhase::Idle, "the phase ended");
@@ -641,17 +769,36 @@ mod tests {
         assert_eq!((failed.file_id, failed.retry), (panicked, false));
         assert!(failed.error.contains("a fault"), "{}", failed.error);
         let second = run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
-        assert_eq!((second.needed, second.made, second.failed), (0, 0, 0), "the file that panicked is listed again");
+        assert_eq!(
+            (second.needed, second.made, second.failed),
+            (Some(0), 0, 0),
+            "the file that panicked is not listed again"
+        );
         assert_eq!(second.ledger, LedgerOutcome::Untouched, "an empty pass touches no ledger");
         // The user's Retry, the fault gone: the file is made, and leaves the ledger.
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = None;
         c.retry_failures(FilePass::Thumbs).unwrap();
         let third = run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
-        assert_eq!((third.needed, third.made, third.failed), (1, 1, 0));
+        assert_eq!((third.needed, third.made, third.failed), (Some(1), 1, 0));
         assert!(c.recorded_failures(FilePass::Thumbs).unwrap().is_empty());
         // The Retry deleted the row itself, so the made file clears nothing: nothing more is announced.
         assert_eq!(third.ledger, LedgerOutcome::Untouched);
         assert_eq!(announced.load(Ordering::SeqCst), before + 1);
+    }
+
+    /// The files a pass at `height` would make now, read to their end as a pass reads them, with the snapshot it would
+    /// checkpoint from.
+    fn owed_of(cache: &ThumbCache, c: &Catalog, height: ThumbHeight) -> (Vec<ThumbWork>, pg_thumbcache::Snapshot) {
+        use pg_jobs::pipeline::Feed;
+        let shared = pending::Shared::default();
+        let ctl = Control::new();
+        let mut listed =
+            pending::work(cache, c, height, &pg_catalog::VolumeSet::All, &shared, &ctl, pending::PAGE).unwrap();
+        let mut items = Vec::new();
+        while let Some(page) = listed.feed.next_page(pending::PAGE).unwrap() {
+            items.extend(page.into_iter().map(|item| item.work));
+        }
+        (items, listed.snapshot)
     }
 
     /// What [`imported`] makes: the run folder, the catalog's path, the open catalog, the cache, and the watch on the
@@ -716,10 +863,10 @@ mod tests {
         )
         .unwrap();
         assert!(!stopped.complete, "a stopped pass is not complete");
-        assert!(stopped.made > 0 && stopped.made < stopped.needed, "one batch was made: {}", stopped.made);
-        let listed = pending::work(&cache, &c, ThumbHeight::of::<64>(), &pg_catalog::VolumeSet::All).unwrap();
-        assert!(!listed.snapshot.since_checked, "no checked row: the pass is not done");
-        assert_eq!(listed.work.items.len(), stopped.needed - stopped.made, "the files not made are listed again");
+        assert!(stopped.made > 0 && stopped.made < BATCH + 1, "one batch was made: {}", stopped.made);
+        let (listed, listed_snapshot) = owed_of(&cache, &c, ThumbHeight::of::<64>());
+        assert!(!listed_snapshot.since_checked, "no checked row: the pass is not done");
+        assert_eq!(listed.len(), BATCH + 1 - stopped.made, "the files not made are listed again");
         let done = run_while(
             &cache,
             &catalog_path,
@@ -733,9 +880,9 @@ mod tests {
         )
         .unwrap();
         assert!(done.complete);
-        let after = pending::work(&cache, &c, ThumbHeight::of::<64>(), &pg_catalog::VolumeSet::All).unwrap();
-        assert!(after.snapshot.since_checked, "the complete pass wrote the checked row");
-        assert!(after.work.items.is_empty(), "nothing is listed after it");
+        let (after, after_snapshot) = owed_of(&cache, &c, ThumbHeight::of::<64>());
+        assert!(after_snapshot.since_checked, "the complete pass wrote the checked row");
+        assert!(after.is_empty(), "nothing is listed after it");
     }
 
     // A ledger that can't be written (its writes fail, as an aborted statement would) is `Failed`; the pass goes on,
@@ -758,7 +905,7 @@ mod tests {
         let second =
             run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &Control::new(), PassLevel::Info).unwrap();
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        assert_eq!((second.needed, second.failed, second.ledger), (1, 1, LedgerOutcome::Written));
+        assert_eq!((second.needed, second.failed, second.ledger), (Some(1), 1, LedgerOutcome::Written));
         assert_eq!(c.failed_files(FilePass::Thumbs, 10).unwrap().len(), 1);
     }
 
@@ -827,11 +974,11 @@ mod tests {
         assert_eq!((failed.file_id, failed.retry), (a, false));
         assert!(failed.error.contains("a fault"), "{}", failed.error);
         // The next pass, with the cache working: the refused file is made, the one that panicked is not listed (its row
-        // holds it), and the ledger still holds it once.
+        // holds it), and the ledger still holds it once. The first pass's walk is open, so the count is not known yet.
         let second =
             run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &Control::new(), PassLevel::Info).unwrap();
         *PANIC_ON.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        assert_eq!((second.needed, second.made, second.failed, second.complete), (1, 1, 0, true));
+        assert_eq!((second.needed, second.made, second.failed, second.complete), (None, 1, 0, true));
         assert_eq!(c.failed_files(FilePass::Thumbs, 10).unwrap().len(), 1);
     }
 
@@ -892,7 +1039,8 @@ mod tests {
         .err()
         .expect("the pass fails");
         assert!(matches!(stopped.error, Error::Render(_)), "{stopped:?}");
-        assert_eq!(stopped.stats.needed, 1, "the stats come back with the error");
+        // A first pass is a walk, whose count is not known until it ends (`pending::walk`, plan 4.7).
+        assert_eq!(stopped.stats.needed, None, "the stats come back with the error");
     }
 
     #[test]
@@ -941,13 +1089,13 @@ mod tests {
         )
         .unwrap();
         let first = run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
-        assert_eq!((first.needed, first.made, first.failed, first.unreadable), (3, 1, 2, 1));
+        assert_eq!((first.needed, first.made, first.failed, first.unreadable), (None, 1, 2, 1));
         let [failed] = &c.failed_files(FilePass::Thumbs, 10).unwrap()[..] else { panic!("one failure") };
         assert_eq!((failed.file_id, failed.retry), (state::file_id(&c, "a.png").unwrap(), false));
         // Not tried again (its row holds it); the file that could not be read is, and the recorded one is not news again.
         let summary = c.ledger_entries(false).unwrap();
         let second = run(&cache, &catalog_path, ThumbHeight::of::<64>(), &opts, &ctl, PassLevel::Info).unwrap();
-        assert_eq!((second.needed, second.failed), (1, 1));
+        assert_eq!((second.needed, second.failed), (Some(1), 1));
         assert_eq!(c.ledger_entries(false).unwrap(), summary);
         // Mended in place, and the user's Retry: it is made, and leaves the ledger.
         std::fs::write(&a, pg_codec::fixtures::png_rgb(8, 8, &[128; 192]).unwrap()).unwrap();

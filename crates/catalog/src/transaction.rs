@@ -4,9 +4,10 @@
 //! (`watch_holds`, through `crate::fixture::WriteHolds`): a walk must never hold it across a listing or a pause.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use pg_span::Class;
@@ -93,6 +94,119 @@ fn keep_waiting() -> bool {
     patient
 }
 
+/// The stop flag of this thread's patience, when it has one: a batch's WAL-ceiling waits stop with it (`batch`).
+pub(crate) fn patience_stop() -> Option<Arc<AtomicBool>> {
+    PATIENCE.with_borrow(|p| p.as_ref().map(|p| p.stop.clone()))
+}
+
+/// A holder that has held its file's gate this long yields it: it pauses [`YIELD_FOR`] before the gate moves on, so a
+/// waiter that has just woken takes its turn (plan §1.4). The pause is before the line moves, while the SQLite lock is
+/// already released by the commit.
+const YIELD_AFTER: Duration = Duration::from_secs(1);
+/// The pause of a yield (see [`YIELD_AFTER`]).
+const YIELD_FOR: Duration = Duration::from_millis(2);
+
+/// The write gates, by catalog path. A file-backed catalog's write transactions take their turns at its gate in arrival
+/// order, before they take the SQLite lock; the lock is still waited for afterwards ([`keep_waiting`]), for the other
+/// processes the gate cannot see. An in-memory catalog has none. The map grows with the catalogs opened, not the library.
+static GATES: Mutex<BTreeMap<String, Arc<Gate>>> = Mutex::new(BTreeMap::new());
+
+thread_local! {
+    /// The gates this thread holds, by path. A write on one of them passes straight through: the holder of the gate is
+    /// this thread, so waiting for the gate would wait for the thread's own transaction.
+    static HELD_GATES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// One file's ticket line: each arrival takes the next ticket, and the holder of `now_serving` may take the gate.
+#[derive(Default)]
+struct Gate {
+    line: Mutex<Line>,
+    /// Notified when the line moves.
+    turn: Condvar,
+}
+
+#[derive(Default)]
+struct Line {
+    /// The ticket the next arrival takes.
+    next_ticket: u64,
+    /// The ticket whose holder may take the gate.
+    now_serving: u64,
+    /// The tickets whose waiters gave up (their patience ran out before their turn): the line passes over them.
+    abandoned: BTreeSet<u64>,
+}
+
+fn lock_line(line: &Mutex<Line>) -> MutexGuard<'_, Line> {
+    line.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// This thread's turn at a file's write gate, from its arrival to the end of its transaction. Dropped (after the commit or
+/// the rollback), it moves the gate on to the next ticket.
+pub(crate) struct GateTurn {
+    gate: Arc<Gate>,
+    path: String,
+    since: Instant,
+}
+
+/// Takes this thread's turn at `conn`'s gate, waiting for the holders ahead of it. None for an in-memory connection, and for
+/// a thread that already holds the gate of its file (the reentrant pass, see [`HELD_GATES`]). A waiter that stops being
+/// patient before its turn gives up with the busy error a busy `BEGIN IMMEDIATE` returns, and its ticket is passed over.
+fn take_turn(conn: &Connection) -> rusqlite::Result<Option<GateTurn>> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else { return Ok(None) };
+    let path = path.to_string();
+    if HELD_GATES.with_borrow(|held| held.contains(&path)) {
+        return Ok(None);
+    }
+    let gate = GATES.lock().unwrap_or_else(PoisonError::into_inner).entry(path.clone()).or_default().clone();
+    let waited = Instant::now();
+    let mut line = lock_line(&gate.line);
+    let ticket = line.next_ticket;
+    line.next_ticket += 1;
+    while line.now_serving != ticket {
+        if !gate_patient(waited) {
+            line.abandoned.insert(ticket);
+            return Err(busy("the write gate's line did not reach this write in time"));
+        }
+        line = gate.turn.wait_timeout(line, RETRY_EVERY).unwrap_or_else(PoisonError::into_inner).0;
+    }
+    drop(line);
+    HELD_GATES.with_borrow_mut(|held| held.push(path.clone()));
+    Ok(Some(GateTurn { gate, path, since: Instant::now() }))
+}
+
+/// Whether a waiter for a gate, which began waiting at `waited`, is still patient: its [`Patience`] holds, or, without one,
+/// the connection's busy timeout has not run out (the wait a busy `BEGIN IMMEDIATE` would have given).
+fn gate_patient(waited: Instant) -> bool {
+    PATIENCE.with_borrow(|p| match p {
+        Some(p) => !p.stop.load(Ordering::SeqCst) && Instant::now() < p.until,
+        None => waited.elapsed() < pg_dbfile::BUSY_TIMEOUT,
+    })
+}
+
+fn busy(message: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), Some(message.to_string()))
+}
+
+impl Drop for GateTurn {
+    fn drop(&mut self) {
+        if self.since.elapsed() >= YIELD_AFTER {
+            std::thread::sleep(YIELD_FOR);
+        }
+        HELD_GATES.with_borrow_mut(|held| {
+            if let Some(at) = held.iter().rposition(|p| *p == self.path) {
+                held.remove(at);
+            }
+        });
+        let mut guard = lock_line(&self.gate.line);
+        let line = &mut *guard;
+        line.now_serving += 1;
+        while line.abandoned.remove(&line.now_serving) {
+            line.now_serving += 1;
+        }
+        drop(guard);
+        self.gate.turn.notify_all();
+    }
+}
+
 /// Merges the whole write-ahead log of `conn` into its file and empties the log (`pg_dbfile::merge_wal`, the one truncate
 /// checkpoint). A merge that did not finish is [`Error::WalNotMerged`], and the file is whole regardless (its changes stay
 /// in the log).
@@ -103,8 +217,9 @@ pub(crate) fn checkpoint_truncate(conn: &Connection) -> Result<()> {
     }
 }
 
-/// A transaction that writes: it takes the write lock when it begins, so a lock held by another connection is waited
-/// for (`busy_timeout`, then this thread's [`Patience`]) before anything is read. A deferred one that reads first and
+/// A transaction that writes: it takes its turn at the file's write gate (arrival order, within this process), then the
+/// write lock when it begins, so a lock held by another connection is waited for (`busy_timeout`, then this thread's
+/// [`Patience`]) before anything is read. A deferred one that reads first and
 /// then writes can instead fail at once when another connection has committed in between (SQLITE_BUSY_SNAPSHOT), which
 /// no wait fixes.
 pub(crate) fn write_transaction(conn: &Connection) -> rusqlite::Result<WriteTx<'_>> {
@@ -120,11 +235,13 @@ pub(crate) fn durable_transaction(conn: &Connection) -> rusqlite::Result<WriteTx
 }
 
 fn begin(conn: &Connection, durable: bool) -> rusqlite::Result<WriteTx<'_>> {
+    // The wait for the lock, the gate's line and the retries included: timed whether or not the transaction begins.
+    let span_wait = pg_span::tally_timer(CLASS_TX_WAIT);
+    // The turn at the file's gate comes first: a thread in line holds neither the sync level nor the SQLite lock.
+    let turn = take_turn(conn)?;
     // The sync level is set before the transaction begins (its commit is the one it governs), and restored when the
     // transaction ends, however it ends: a failed begin drops the guard here.
     let mut durable = durable.then(|| Durable::set(conn)).transpose()?;
-    // The wait for the lock, the retries included: timed whether or not the transaction begins.
-    let span_wait = pg_span::tally_timer(CLASS_TX_WAIT);
     loop {
         match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
             Ok(inner) => {
@@ -135,6 +252,7 @@ fn begin(conn: &Connection, durable: bool) -> rusqlite::Result<WriteTx<'_>> {
                     span_hold: pg_span::tally_timer(CLASS_TX_HOLD),
                     _durable: durable.take(),
                     _holder: HolderMark::begin(conn),
+                    _gate: turn,
                 });
             }
             Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && keep_waiting() => {}
@@ -174,6 +292,8 @@ pub(crate) struct WriteTx<'c> {
     _durable: Option<Durable<'c>>,
     /// Clears the database's write-lock marker when the transaction ends.
     _holder: HolderMark,
+    /// The gate's turn, passed on last: after the marker is cleared, so the next holder's marker is not cleared by this one.
+    _gate: Option<GateTurn>,
 }
 
 impl<'c> Deref for WriteTx<'c> {
@@ -186,15 +306,21 @@ impl<'c> Deref for WriteTx<'c> {
 
 impl WriteTx<'_> {
     /// Commit, and end the hold: `_hold` is dropped at the end of the body, after the commit it times. A durable
-    /// transaction's sync level is restored at the end too, after its commit.
+    /// transaction's sync level is restored at the end too, after its commit. The gate is passed on last of all.
     pub(crate) fn commit(self) -> rusqlite::Result<()> {
-        let WriteTx { inner, _hold, span_hold, _durable, _holder } = self;
+        let WriteTx { inner, _hold, span_hold, _durable, _holder, _gate } = self;
         // The connection's cache is read before the commit, between statements; the reading is the batch's own.
         crate::cache::sample(&inner);
         let span_commit = pg_span::tally_timer(CLASS_TX_COMMIT);
         let result = inner.commit();
         drop(span_commit);
         drop(span_hold);
+        // Locals drop in reverse declaration order, which would pass the gate on first: the ends are taken in the order
+        // a struct's own drop takes them, and the turn last.
+        drop(_holder);
+        drop(_durable);
+        drop(_hold);
+        drop(_gate);
         result
     }
 }
@@ -342,7 +468,7 @@ mod tests {
             let dir = pg_testkit::run_folder("scratch_catalog", "write-holder").unwrap();
             let path = dir.join("catalog.sqlite");
             let first = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
-            let second = Catalog::open(&path, PathRules::Windows).unwrap();
+            let second = Catalog::open(&path, PathRules::Windows, crate::Role::Keeper).unwrap();
             second.set_busy_timeout(Duration::ZERO).unwrap();
             let key = first.conn.path().unwrap_or_default().to_string();
             let named = || {
@@ -424,5 +550,86 @@ mod tests {
         assert_eq!(level(&mine), 1, "NORMAL again after a rollback");
         drop(write_transaction(&mine).unwrap());
         assert_eq!(level(&mine), 1, "an ordinary transaction leaves the level as it is");
+    }
+
+    /// The gate gives its turns in arrival order. Eight threads queue behind a holder one at a time: each is in the line
+    /// (its ticket taken) before the next is spawned, so the line's order is the spawn order, and the gate must pass in it.
+    #[test]
+    fn the_gate_gives_its_turns_in_arrival_order() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "gate-fifo").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let open = || Connection::open(&path).unwrap();
+        let holder_conn = open();
+        let key = holder_conn.path().unwrap().to_string();
+        let held = take_turn(&holder_conn).unwrap().expect("a file-backed catalog has a gate");
+        let queued = || GATES.lock().unwrap().get(&key).map_or(0, |g| lock_line(&g.line).next_ticket);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let open = &open;
+        std::thread::scope(|s| {
+            for i in 0..8u64 {
+                let order = order.clone();
+                s.spawn(move || {
+                    let conn = open();
+                    let turn = take_turn(&conn).unwrap().expect("a turn");
+                    order.lock().unwrap().push(i);
+                    drop(turn);
+                });
+                // The holder took ticket 0, so thread i's ticket is the (i + 2)th count once it is in the line.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while queued() < i + 2 {
+                    assert!(Instant::now() < deadline, "thread {i} never reached the line");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            drop(held);
+        });
+        assert_eq!(*order.lock().unwrap(), (0..8).collect::<Vec<u64>>());
+    }
+
+    /// A write on the thread that holds its file's gate passes the gate (it would otherwise wait for itself) and meets the
+    /// SQLite lock as before: at once with no busy timeout, and not after the gate's own wait (which is the busy timeout).
+    #[test]
+    fn a_nested_write_on_the_holding_thread_does_not_deadlock() {
+        let (_setup, _holder, mine) = two_connections("gate-nested");
+        let other = Connection::open(mine.path().unwrap()).unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let outer = write_transaction(&mine).unwrap();
+        let began = Instant::now();
+        assert!(write_transaction(&other).is_err(), "the nested write meets the SQLite lock");
+        assert!(began.elapsed() < Duration::from_secs(2), "it fails at once: it did not wait for its own gate");
+        drop(outer);
+        drop(write_transaction(&other).expect("with the outer transaction gone, the nested write begins"));
+    }
+
+    /// A loop of writes on one connection does not starve a second connection on the same file: the second one's turns
+    /// come in line, so each of its writes begins within a short wait while the loop runs.
+    #[test]
+    fn a_second_connection_is_not_starved_by_a_loop_of_writes() {
+        let (_setup, looping, waiting) = two_connections("gate-starve");
+        let stop = AtomicBool::new(false);
+        let stop_ref = &stop;
+        // The loop also ends at a deadline, so a failed assertion below cannot hang the scope's join.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while !stop_ref.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    let tx = write_transaction(&looping).unwrap();
+                    tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+                    tx.commit().unwrap();
+                }
+            });
+            let _patience = wait_for_writers(Patience {
+                stop: Arc::new(AtomicBool::new(false)),
+                until: Instant::now() + Duration::from_secs(60),
+            });
+            for _ in 0..20 {
+                let began = Instant::now();
+                let tx = write_transaction(&waiting).expect("the second connection begins");
+                assert!(began.elapsed() < Duration::from_secs(5), "the wait was {:?}", began.elapsed());
+                tx.execute("INSERT INTO t (x) VALUES (2)", []).unwrap();
+                tx.commit().unwrap();
+            }
+            stop_ref.store(true, Ordering::SeqCst);
+        });
     }
 }

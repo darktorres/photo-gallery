@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use pg_model::ids::FileId;
 use pg_model::notice::{ERROR_CAP, Notice, Op, StartOverReason, Trigger, tidy};
-use pg_model::path::{FilePath, WorkList};
 use pg_model::size::ThumbHeight;
 use pg_model::turns::Turns;
 
@@ -62,12 +61,15 @@ pub struct Thumb {
     pub data: Vec<u8>,
 }
 
-/// A file the background task still has to thumbnail at the current height.
+/// A file the background task still has to thumbnail at the current height. It owns its path (its folder's and its name's
+/// bytes), so a page of work is read and passed on without a list it must stay in.
 pub struct ThumbWork {
     /// The file's id in the catalog.
     pub id: FileId,
-    /// In its list.
-    pub path: FilePath,
+    /// Its folder's path, as stored.
+    pub folder: Box<[u8]>,
+    /// Its name, as stored.
+    pub name: Box<[u8]>,
     /// What the file's thumbnail would be made from.
     pub source: Source,
     /// The file's size when the work was listed: a thumbnail is kept only if the file still has it.
@@ -78,12 +80,56 @@ pub struct ThumbWork {
     pub seq: i64,
 }
 
-/// The files a pass at `height` has to thumbnail, and what they were read against (`ThumbCache::checked`).
-pub struct Pending {
-    /// The files to thumbnail, in their list order.
-    pub work: WorkList<ThumbWork>,
-    /// Where the list was read.
-    pub snapshot: Snapshot,
+impl ThumbWork {
+    /// The folder's path and the name, as bytes (a read opens the file by them).
+    pub fn parts(&self) -> [&[u8]; 2] {
+        [&self.folder, &self.name]
+    }
+
+    /// The path, joined by `sep` (the separator of the catalog's rules), for the programs it is handed to and for messages.
+    pub fn path(&self, sep: u8) -> Vec<u8> {
+        [&self.folder[..], std::slice::from_ref(&sep), &self.name[..]].concat()
+    }
+}
+
+/// The key a walk of a volume reads up to, as the `checkpoints` row keeps it: the file's place on its volume and its id, each
+/// as an order-preserving big-endian word (16 bytes). The walk resumes after it.
+pub type WalkKey = [u8; 16];
+
+/// A volume's walk at a height that stopped before it finished (a `checkpoints` row whose `walk` is set): the change number it
+/// started at (the checkpoint it makes when a round completes), and the key it read up to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Walk {
+    /// The catalog volume (its serial).
+    pub volume: i64,
+    /// The change number the walk started at.
+    pub seq: i64,
+    /// The key the walk read up to; the next read starts after it.
+    pub after: WalkKey,
+}
+
+/// The marks a pass starts from at a height (`ThumbCache::pending_marks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Marks {
+    /// The change number every volume was checked up to, when every one has a checkpoint (`None`: the height is looked at
+    /// whole).
+    pub since: Option<i64>,
+    /// The height's eviction count when the marks were read.
+    pub evictions: i64,
+    /// The volumes whose walks stopped before they finished, for the walks to resume.
+    pub walks: Vec<Walk>,
+}
+
+/// The cache's state the memo of a rejected batch is kept under (`ThumbCache::full_memo_matches`): its bytes and entries, and
+/// its cap. Any change to the cache changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheState {
+    /// The bytes held.
+    pub bytes: i64,
+    /// The entries held.
+    pub count: i64,
+    /// The cap.
+    pub cap: i64,
 }
 
 /// Where a pass's work list was read: the catalog's change sequence and the height's evictions at that moment.
@@ -106,7 +152,8 @@ pub struct Snapshot {
 /// `{:#}` prints it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The totals were off when the cache was opened, and were fixed: what they were, and what the entries hold.
+    /// The totals were off when the day's check ran (queued by an open, run by the writer), and were fixed: what they were,
+    /// and what the entries hold. Published when the writer makes the fix, which may be after the open returned.
     TotalsFixed {
         /// The totals the file recorded, as (bytes, count).
         kept: (i64, i64),

@@ -1,0 +1,144 @@
+//! What a catalog connection is for (BOUNDED_MEMORY_PLAN D3). Every connection the catalog opens says its [`Role`], so the
+//! verification harness can label its census and the authorizer can allow its statements. Each role starts with a fixed
+//! page cache: a constant chosen for speed, not a share of a budget and not derived from installed RAM (§1.2). The
+//! cache is set when the connection opens and changes only where its holder asks (the grid reader, the pairing pass).
+
+/// What a connection is for. The catalog's connections (`Catalog::open`, `Catalog::reader`) each take one; the thumbnail
+/// cache's own connections (`pg_thumbcache`) are named here too, so the census has one list of roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    /// The application's own handle on the catalog, the one its window reads and its writes go through.
+    Keeper,
+    /// A pooled connection that makes short reads and writes on the application's threads.
+    Pool,
+    /// A long grid or facet read on a connection of its own (`Catalog::reader`), which gives its pages back after each read.
+    Grid,
+    /// The inbox's reads and writes.
+    Inbox,
+    /// One background lane (one per physical drive) running its passes.
+    Lane,
+    /// The background coordinator: lane scheduling and the services that park lanes.
+    Coordinator,
+    /// The PDQ pairing pass's reads and its writes (`pg_import::pairs`).
+    Pairing,
+    /// The preparation at startup (`Catalog::prepare`), while it brings the catalog to this build.
+    Prepare,
+    /// The rebuild's phases (`rebuild`): the copy, verify and derive phases use the larger cache; its index phase raises
+    /// it further (`rebuild`, step 2.2).
+    Rebuild,
+    /// The version recomputes' steps (`upgrade`, step 2.5).
+    Upgrade,
+    /// A root removal's hide and delete steps (`removal`, step 3.4).
+    Removal,
+    /// The roots reader (`roots`): the folder and file listings a scan compares against.
+    RootsReader,
+    /// The name index's feeder (`names.sqlite`, step 7.16).
+    Names,
+    /// The journal watch's read-only reader (step 3.9). It never writes.
+    Watch,
+    /// The thumbnail cache's writer (`pg_thumbcache`).
+    ThumbWriter,
+    /// The thumbnail cache's reader (`pg_thumbcache`).
+    ThumbReader,
+}
+
+/// KiB of page cache for the grid reader: the reads of a grid touch most of the catalog (`app::reader`).
+const GRID_KIB: u32 = 256 * 1024;
+/// KiB of page cache for the rebuild's copy, verify and derive phases (its index phase raises it: step 2.2).
+const REBUILD_KIB: u32 = 64 * 1024;
+/// KiB of page cache for the pairing pass, the preparation and the thumbnail writer's writes.
+const WRITE_KIB: u32 = 16 * 1024;
+/// KiB of page cache for a read of the roots: the listings are read one folder at a time.
+const ROOTS_KIB: u32 = 2 * 1024;
+/// KiB of page cache for every other role: `SETTINGS`' size.
+const DEFAULT_KIB: u32 = 8 * 1024;
+
+impl Role {
+    /// The page cache this role's connection starts with, in KiB.
+    pub const fn cache_kib(self) -> u32 {
+        match self {
+            Role::Grid => GRID_KIB,
+            Role::Rebuild => REBUILD_KIB,
+            Role::Pairing | Role::Prepare | Role::ThumbWriter => WRITE_KIB,
+            Role::RootsReader => ROOTS_KIB,
+            Role::Keeper
+            | Role::Pool
+            | Role::Inbox
+            | Role::Lane
+            | Role::Coordinator
+            | Role::Upgrade
+            | Role::Removal
+            | Role::Names
+            | Role::Watch
+            | Role::ThumbReader => DEFAULT_KIB,
+        }
+    }
+
+    /// Whether the role's connection may write. The census and the authorizer read this; a `Watch` or a `Grid` reader
+    /// is read-only by construction.
+    pub const fn writes(self) -> bool {
+        !matches!(self, Role::Grid | Role::Watch | Role::ThumbReader | Role::RootsReader)
+    }
+
+    /// The role's name in the census and in log lines.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Role::Keeper => "keeper",
+            Role::Pool => "pool",
+            Role::Grid => "grid",
+            Role::Inbox => "inbox",
+            Role::Lane => "lane",
+            Role::Coordinator => "coordinator",
+            Role::Pairing => "pairing",
+            Role::Prepare => "prepare",
+            Role::Rebuild => "rebuild",
+            Role::Upgrade => "upgrade",
+            Role::Removal => "removal",
+            Role::RootsReader => "roots-reader",
+            Role::Names => "names",
+            Role::Watch => "watch",
+            Role::ThumbWriter => "thumb-writer",
+            Role::ThumbReader => "thumb-reader",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Role;
+
+    #[test]
+    fn every_role_has_a_cache_and_a_name() {
+        let all = [
+            Role::Keeper,
+            Role::Pool,
+            Role::Grid,
+            Role::Inbox,
+            Role::Lane,
+            Role::Coordinator,
+            Role::Pairing,
+            Role::Prepare,
+            Role::Rebuild,
+            Role::Upgrade,
+            Role::Removal,
+            Role::RootsReader,
+            Role::Names,
+            Role::Watch,
+            Role::ThumbWriter,
+            Role::ThumbReader,
+        ];
+        let mut keys: Vec<&str> = all.iter().map(|r| r.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), all.len(), "role names are distinct");
+        assert!(all.iter().all(|r| r.cache_kib() >= 2 * 1024));
+    }
+
+    #[test]
+    fn readers_do_not_write() {
+        assert!(!Role::Grid.writes());
+        assert!(!Role::Watch.writes());
+        assert!(Role::Lane.writes());
+        assert!(Role::Keeper.writes());
+    }
+}

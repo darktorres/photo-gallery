@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pg_model::refusal::RefusedReason;
@@ -54,6 +55,10 @@ pub struct TreeListing {
     before: Arc<BTreeMap<Vec<Unit>, Vec<Hook>>>,
     /// Run when the folder has been listed, after its entries are given.
     after: Arc<BTreeMap<Vec<Unit>, Vec<Hook>>>,
+    /// How many times each folder has been listed (shared by the forks).
+    listings: Arc<Mutex<BTreeMap<Vec<Unit>, usize>>>,
+    /// The listing of each folder that fails, by its number (1 is its first listing).
+    failing: Arc<BTreeMap<Vec<Unit>, usize>>,
 }
 
 impl TreeListing {
@@ -67,7 +72,17 @@ impl TreeListing {
             refused: Arc::default(),
             before: Arc::default(),
             after: Arc::default(),
+            listings: Arc::default(),
+            failing: Arc::default(),
         }
+    }
+
+    /// The same tree, with the `nth` listing of the folder at `rel` failing (1 is its first listing, 2 its second: a
+    /// walk's relist of a folder it has validated).
+    pub fn failing_listing(mut self, rel: &str, nth: usize) -> TreeListing {
+        let folder = at(self.rules, rel);
+        Arc::make_mut(&mut self.failing).insert(folder, nth);
+        self
     }
 
     /// The tree of `tree`: each folder with its entries, by its path relative to the fake root (see [`path_of`]).
@@ -139,11 +154,26 @@ impl Listing for TreeListing {
         self.clone()
     }
 
-    fn each(&mut self, dir: &Self::Dir, mut each: impl FnMut(Entry<'_>)) -> io::Result<()> {
+    fn each(
+        &mut self,
+        dir: &Self::Dir,
+        mut each: impl FnMut(Entry<'_>) -> ControlFlow<()>,
+    ) -> io::Result<ControlFlow<()>> {
         let entries = self.folders.get(dir).ok_or_else(|| io::Error::other("no such fake folder"))?;
+        // The listings of this folder so far, across the forks (a worker's listing counts as one): the fault of
+        // `failing_listing` is the nth.
+        let nth = {
+            let mut listings = self.listings.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = listings.entry(dir.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if self.failing.get(dir) == Some(&nth) {
+            return Err(io::Error::other("the fake listing fails here"));
+        }
         run(self.before.get(dir));
         for e in entries {
-            each(Entry {
+            let flow = each(Entry {
                 name: &e.name,
                 folder: e.folder,
                 reparse: e.reparse,
@@ -153,9 +183,12 @@ impl Listing for TreeListing {
                 device: e.device,
                 created: None,
             });
+            if flow.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
         run(self.after.get(dir));
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     }
 }
 

@@ -1,0 +1,284 @@
+//! Batched writes. A writer that makes many small writes in a loop runs them through a [`WriteBatch`]: it opens one write
+//! transaction for them when the first one comes, and commits it in bounded pieces, so no transaction holds the write lock
+//! for long or puts an unbounded run of pages in the WAL (D18).
+//!
+//! A batch commits when any of its three limits is reached, checked after each write: its row limit, its age
+//! ([`MAX_AGE`]), or the frame budget ([`FRAME_BUDGET`] over the page size). The pages count is taken at every
+//! [`FLUSH_EVERY`] rows: the connection's dirty pages are flushed to the WAL, and the pages the cache wrote since the last
+//! count are added. That count over-counts (a spill is counted as a frame too), so a batch commits early, never late.
+//! Between two counts a batch writes at most `FLUSH_EVERY * PAGES_PER_ROW` pages, so one commit's frames are at most
+//! `F + 64·P` pages ([`WriteBatch::page_bound`]).
+//!
+//! The limits are checked when a write runs or the batch is flushed, not on a timer: a caller that pauses between writes
+//! keeps its open transaction (and its turn at the write gate) through the pause, so it flushes before any long pause.
+//!
+//! Before a batch's transaction begins, the WAL is held under [`WAL_CEILING`] (D18). A foreground batch (a user's write)
+//! is exempt: nothing a user is waiting for waits for a checkpoint.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use pg_platform::sqlite::{cache_writes, flush_cache, wal_frames};
+use rusqlite::{Connection, Transaction};
+
+use crate::error::Result;
+use crate::transaction::{WriteTx, patience_stop, write_transaction};
+
+/// F: the bytes one batch's transaction may write to the WAL before it commits. The page count it stands for is this over
+/// the page size.
+pub(crate) const FRAME_BUDGET: u64 = 16 * 1024 * 1024;
+/// P: the pages a driving row writes at most, with its indexes and triggers. Pinned at 40, the value at which the bound
+/// `F + 64·P` pages comes to the 26 MiB of plan §1.4 at 4 KiB pages; the census of step 3.8 is to confirm it.
+pub(crate) const PAGES_PER_ROW: u64 = 40;
+/// The driving rows between two counts of the pages written (a flush and a read of the cache's write count).
+const FLUSH_EVERY: u64 = 64;
+/// The age a batch's transaction may reach before its next write commits it.
+const MAX_AGE: Duration = Duration::from_millis(250);
+/// The WAL ceiling (D18): a batch's transaction begins only while the WAL is under it, a checkpoint making room first.
+pub(crate) const WAL_CEILING: u64 = 512 * 1024 * 1024;
+/// The busy budget of the RESTART checkpoint that follows the PASSIVE one.
+const RESTART_BUSY: Duration = Duration::from_millis(50);
+/// The pause after a ceiling checkpoint, which lets the readers in its way finish.
+const RESTART_PAUSE: Duration = Duration::from_millis(100);
+/// The sizes of SQLite's WAL file header and of each frame's header, in bytes.
+const WAL_HEADER: u64 = 32;
+const WAL_FRAME_HEADER: u64 = 24;
+
+/// A batch of writes to one catalog connection, committed in bounded transactions (the module's docs).
+///
+/// [`WriteBatch::with`] runs one write, which is one driving row. [`WriteBatch::commits`] counts the commits made so far, so a
+/// caller that records progress only once it is committed can tell that a commit happened. [`WriteBatch::flush`] commits
+/// the open tail. Dropping a batch with a tail open rolls the tail back, so a caller flushes before it drops the batch.
+pub struct WriteBatch<'c> {
+    conn: &'c Connection,
+    row_limit: u64,
+    foreground: bool,
+    open: Option<Open<'c>>,
+    commits: u64,
+}
+
+/// A batch's open transaction and its counts. `with` owns it while a write runs, so an error drops it, and dropping the
+/// transaction rolls it back.
+struct Open<'c> {
+    tx: WriteTx<'c>,
+    began: Instant,
+    rows: u64,
+    /// The pages this transaction has written to the WAL, as counted at the flushes.
+    pages: u64,
+    /// The cache's write count at the last count (its value at the begin before the first).
+    cache_mark: u32,
+    /// The pages this transaction may write before it commits: [`FRAME_BUDGET`] over the page size.
+    budget: u64,
+}
+
+impl<'c> WriteBatch<'c> {
+    /// A batch on `conn` that commits after `row_limit` writes. `foreground` marks a user's write, which the WAL ceiling does
+    /// not hold back (D18).
+    pub fn new(conn: &'c Connection, row_limit: usize, foreground: bool) -> WriteBatch<'c> {
+        WriteBatch { conn, row_limit: u64::try_from(row_limit).unwrap_or(u64::MAX), foreground, open: None, commits: 0 }
+    }
+
+    /// Runs one write (one driving row) in the batch's open transaction, which begins now if none is open, and commits the
+    /// transaction when a limit is reached. An error from `write` rolls the open transaction back: the batch's writes since
+    /// its last commit are lost, and the error says so. The batch stays usable, and its next write begins a new transaction.
+    pub fn with<T>(&mut self, write: impl FnOnce(&Transaction<'c>) -> rusqlite::Result<T>) -> Result<T> {
+        let mut open = match self.open.take() {
+            Some(open) => open,
+            None => Open::start(self.conn, self.foreground)?,
+        };
+        let value = write(&*open.tx)?;
+        open.rows += 1;
+        if open.rows.is_multiple_of(FLUSH_EVERY) {
+            open.count()?;
+        }
+        if open.rows >= self.row_limit || open.began.elapsed() >= MAX_AGE || open.pages >= open.budget {
+            open.tx.commit()?;
+            self.commits += 1;
+        } else {
+            self.open = Some(open);
+        }
+        Ok(value)
+    }
+
+    /// Commits the open transaction, if one is open, with the writes it holds. The batch stays usable.
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(open) = self.open.take() {
+            open.tx.commit()?;
+            self.commits += 1;
+        }
+        Ok(())
+    }
+
+    /// The commits this batch has made so far.
+    pub fn commits(&self) -> u64 {
+        self.commits
+    }
+
+    /// The most pages one commit of this batch can hold, at its catalog's page size: `F / page + 64·P` (D18).
+    pub fn page_bound(&self) -> Result<u64> {
+        Ok(FRAME_BUDGET / page_size(self.conn)? + FLUSH_EVERY * PAGES_PER_ROW)
+    }
+}
+
+impl<'c> Open<'c> {
+    /// Begins a batch's transaction. Before it, unless the batch is foreground, the WAL is held under [`WAL_CEILING`]; the
+    /// stop flag of this thread's patience, when it has one, ends that work early.
+    fn start(conn: &'c Connection, foreground: bool) -> Result<Open<'c>> {
+        if !foreground {
+            let patience = patience_stop();
+            let never = AtomicBool::new(false);
+            hold_wal_under_ceiling(conn, WAL_CEILING, patience.as_deref().unwrap_or(&never))?;
+        }
+        let page = page_size(conn)?;
+        let tx = write_transaction(conn)?;
+        let cache_mark = cache_writes(conn)?;
+        Ok(Open { tx, began: Instant::now(), rows: 0, pages: 0, cache_mark, budget: FRAME_BUDGET / page })
+    }
+
+    /// Flushes the dirty pages to the WAL, and adds the pages the cache wrote since the last count to this transaction's.
+    fn count(&mut self) -> rusqlite::Result<()> {
+        let conn: &Connection = &self.tx;
+        flush_cache(conn)?;
+        let now = cache_writes(conn)?;
+        self.pages += u64::from(now.wrapping_sub(self.cache_mark));
+        self.cache_mark = now;
+        Ok(())
+    }
+}
+
+/// Holds the WAL of `conn` under `ceiling` bytes before a batch begins (D18). Over it: a PASSIVE checkpoint, then a RESTART
+/// with [`RESTART_BUSY`] as its busy budget (the connection's own budget comes back after it), then a [`RESTART_PAUSE`].
+/// `stop` is checked before each step, and a set flag ends the work there.
+pub(crate) fn hold_wal_under_ceiling(conn: &Connection, ceiling: u64, stop: &AtomicBool) -> Result<()> {
+    let stopped = || stop.load(Ordering::SeqCst);
+    if stopped() {
+        return Ok(());
+    }
+    let page = page_size(conn)?;
+    let frames = u64::from(wal_frames(conn)?);
+    if WAL_HEADER + frames * (page + WAL_FRAME_HEADER) <= ceiling {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+    if stopped() {
+        return Ok(());
+    }
+    conn.busy_timeout(RESTART_BUSY)?;
+    let restart = conn.execute_batch("PRAGMA wal_checkpoint(RESTART)");
+    conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
+    restart?;
+    if stopped() {
+        return Ok(());
+    }
+    std::thread::sleep(RESTART_PAUSE);
+    Ok(())
+}
+
+/// The page size of `conn`'s database, in bytes (`PRAGMA page_size`).
+fn page_size(conn: &Connection) -> rusqlite::Result<u64> {
+    let size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    Ok(u64::try_from(size).unwrap_or(4096).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    /// A catalog-style file with a table of rows, its settings applied as a catalog's are.
+    fn file_with_rows(name: &str) -> (PathBuf, Connection) {
+        let dir = pg_testkit::run_folder("scratch_catalog", name).unwrap();
+        let path = dir.join("catalog.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        crate::schema::apply_settings(&conn).unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER, pad BLOB);").unwrap();
+        (path, conn)
+    }
+
+    /// The rows another connection sees: only the committed ones.
+    fn rows_seen(path: &Path) -> i64 {
+        Connection::open(path).unwrap().query_row("SELECT count(*) FROM t", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_batch_commits_at_its_row_limit_and_flush_commits_the_tail() {
+        let (path, conn) = file_with_rows("batch-rows");
+        let mut batch = WriteBatch::new(&conn, 3, true);
+        for i in 0..2 {
+            batch.with(|tx| tx.execute("INSERT INTO t (x) VALUES (?1)", [i]).map(drop)).unwrap();
+        }
+        assert_eq!((batch.commits(), rows_seen(&path)), (0, 0), "two rows, under the limit: nothing committed");
+        batch.with(|tx| tx.execute("INSERT INTO t (x) VALUES (2)", []).map(drop)).unwrap();
+        assert_eq!((batch.commits(), rows_seen(&path)), (1, 3), "the third row reaches the limit: committed");
+        batch.with(|tx| tx.execute("INSERT INTO t (x) VALUES (3)", []).map(drop)).unwrap();
+        batch.flush().unwrap();
+        assert_eq!((batch.commits(), rows_seen(&path)), (2, 4), "the tail is committed by flush");
+    }
+
+    #[test]
+    fn a_batch_commits_when_its_transaction_is_old() {
+        let (path, conn) = file_with_rows("batch-age");
+        let mut batch = WriteBatch::new(&conn, 1_000_000, true);
+        batch.with(|tx| tx.execute("INSERT INTO t (x) VALUES (1)", []).map(drop)).unwrap();
+        assert_eq!(batch.commits(), 0, "a young transaction is not committed");
+        std::thread::sleep(MAX_AGE + Duration::from_millis(50));
+        batch.with(|tx| tx.execute("INSERT INTO t (x) VALUES (2)", []).map(drop)).unwrap();
+        assert_eq!(batch.commits(), 1, "past its age, the next write commits it");
+        assert_eq!(rows_seen(&path), 2);
+    }
+
+    /// A 1 MiB row dirties 256 pages at 4 KiB, so 64 rows write about the 16 MiB budget. The count runs at the 64th row, so
+    /// that is where the commit can first come. (On a very slow disk the age limit can commit earlier: the assertion allows it.)
+    #[test]
+    fn a_batch_commits_at_the_frame_budget() {
+        let (path, conn) = file_with_rows("batch-frames");
+        let mut batch = WriteBatch::new(&conn, 1_000_000, true);
+        let blob = vec![7u8; 1024 * 1024];
+        for _ in 0..FLUSH_EVERY {
+            batch.with(|tx| tx.execute("INSERT INTO t (pad) VALUES (?1)", [&blob]).map(drop)).unwrap();
+        }
+        assert!(batch.commits() >= 1, "the 64th row counts the frames past the budget, and commits");
+        batch.flush().unwrap();
+        assert_eq!(rows_seen(&path), FLUSH_EVERY as i64, "every row is committed");
+    }
+
+    #[test]
+    fn a_failed_write_rolls_the_open_batch_back_and_leaves_no_transaction() {
+        let (path, conn) = file_with_rows("batch-error");
+        let mut batch = WriteBatch::new(&conn, 1_000_000, true);
+        batch.with(|tx| tx.execute("INSERT INTO t (x) VALUES (1)", []).map(drop)).unwrap();
+        let failed = batch.with(|tx| tx.execute("INSERT INTO no_such_table (x) VALUES (2)", []).map(drop));
+        assert!(failed.is_err());
+        assert!(conn.is_autocommit(), "no transaction is left open");
+        assert_eq!(rows_seen(&path), 0, "the open batch's earlier row went with the rollback");
+        batch.with(|tx| tx.execute("INSERT INTO t (x) VALUES (3)", []).map(drop)).unwrap();
+        batch.flush().unwrap();
+        assert_eq!(rows_seen(&path), 1, "the batch stays usable after an error");
+    }
+
+    #[test]
+    fn the_page_bound_is_the_frame_budget_plus_the_flush_cadence() {
+        let (_path, conn) = file_with_rows("batch-bound");
+        let batch = WriteBatch::new(&conn, 1, true);
+        let page = page_size(&conn).unwrap();
+        assert_eq!(batch.page_bound().unwrap(), FRAME_BUDGET / page + FLUSH_EVERY * PAGES_PER_ROW);
+        assert!(batch.page_bound().unwrap() * page <= 27 * 1024 * 1024, "about 26 MiB at 4 KiB pages");
+    }
+
+    /// A set stop flag ends the ceiling's work before its checkpoints and pause. Clear, over a zero ceiling, the work runs
+    /// (a PASSIVE and a RESTART checkpoint, then the pause).
+    #[test]
+    fn the_wal_ceiling_honours_its_stop_flag() {
+        let (_path, conn) = file_with_rows("batch-ceiling");
+        conn.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+        let stop = AtomicBool::new(true);
+        let began = Instant::now();
+        hold_wal_under_ceiling(&conn, 0, &stop).unwrap();
+        assert!(began.elapsed() < RESTART_PAUSE, "a set flag ends the work before the pause");
+        stop.store(false, Ordering::SeqCst);
+        let began = Instant::now();
+        hold_wal_under_ceiling(&conn, 0, &stop).unwrap();
+        assert!(began.elapsed() >= RESTART_PAUSE, "clear, over the ceiling: the checkpoints run and pause");
+    }
+}

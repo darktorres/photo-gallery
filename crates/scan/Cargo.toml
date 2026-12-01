@@ -20,6 +20,7 @@ pg-jobs = { path = "../jobs" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-span = { path = "../span" }
+pg-spill = { path = "../spill" }
 thiserror.workspace = true
 tracing.workspace = true
 

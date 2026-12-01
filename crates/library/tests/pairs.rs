@@ -68,7 +68,17 @@ fn analysed_file_again(c: &mut Catalog, name: &str, ctl: &Control) -> Result<()>
 /// Whether the import would analyse the file called `name` now (`files.pending`, of a present file).
 fn due(c: &Catalog, name: &str) -> Result<bool> {
     let id = state::file_id(c, name)?;
-    Ok(c.pending_import(&pg_catalog::VolumeSet::All)?.items.iter().any(|i| i.id == id))
+    Ok(import_now(c)?.iter().any(|i| i.id == id))
+}
+
+/// The files the import lists now, read a page at a time through the import cursor (the list the pass reads).
+fn import_now(c: &Catalog) -> Result<Vec<pg_catalog::WorkItem>> {
+    let mut cursor = c.import_cursor(&pg_catalog::VolumeSet::All)?;
+    let mut items = Vec::new();
+    while let Some(page) = cursor.take(pg_catalog::PAGE_ROWS)? {
+        items.extend(page.items);
+    }
+    Ok(items)
 }
 
 /// Whether the file called `name` is present (not found missing).
@@ -118,7 +128,7 @@ fn the_pair_is_made_while_its_partner_is_away(prefix: &str, away: Step, back: St
 
     let mut c = back(c, &dir, &ctl)?;
     assert!(state::shown_pairs(&c)?.contains(&(lo, hi, 0)), "shown, with b.png back");
-    assert!(c.pending_import(&pg_catalog::VolumeSet::All)?.is_empty(), "b.png is back as it was analysed");
+    assert!(import_now(&c)?.is_empty(), "b.png is back as it was analysed");
     assert_eq!(c.owed_pairs()?, 0);
     let again = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
     assert_eq!(again.files, 0, "nothing for a pass to make");

@@ -1,25 +1,89 @@
-//! The catalog's rebuild, both halves: the file side (the replacement made beside the catalog and swapped in, the old file
-//! kept beside the name, the copy kept before a migration) and the row copy (`carry_rows`: every table's rows carried into
-//! the new layout, the old shapes converted by the migrations' own `Rust` steps). `Catalog::prepare` decides when; this
-//! does it. Uses `schema`, `convert`, `types` and `error`.
+//! The catalog's rebuild: the state machine that makes the catalog at a path into this build's layout when the file there is
+//! another layout, or is not a catalog (`classify`'s `RebuildCarry` and `MoveAsideThenCreate`). `Catalog::prepare` decides
+//! when; this does it, in these phases, each step one transaction on the building file (`<catalog>.building`) that also
+//! writes its progress row:
+//!
+//! - **Start.** The old file is checkpointed and put into rollback-journal mode (`journal_mode = DELETE` must say `delete`,
+//!   or another connection has it open: "catalog in use"). The first free `.replaced[.n]` name is recorded and the main file
+//!   is moved to it. Its change counter and size are recorded, so the copy can tell whether the kept file changed.
+//! - **Copy.** The building file is made from the build's schema, its triggers and indexes set aside (their text is kept in
+//!   the file, `rebuild_ddl`). Each CARRIED table is copied in batches of at most `BATCH_ROWS` rows by its key, as appends,
+//!   from the kept file (attached read-only); the one-table steps (the keys, the migrations' conversions, the sequences)
+//!   follow.
+//! - **Index.** Each index is made from its saved text, one per transaction.
+//! - **Verify.** Each foreign key is checked by a paged, resumable keyset read of its child table; an orphan is a data error.
+//! - **Derive.** The folders' present counts, the `counts` row (`counts::derive`) and `hash_runs` are recomputed from the
+//!   rows: derived state is never carried.
+//! - **Finish.** The triggers are made from their saved text, the progress tables are dropped, and `written_by` is set.
+//! - **Swap.** The building file takes the name (verified by its size and last write time on a resume), and the manifest
+//!   is removed.
+//!
+//! The manifest `<catalog>.rebuild` is written by `Staged` at each phase boundary. A process that stops at any point is
+//! resumed by [`resume`] (`Catalog::prepare` calls it before it judges the file); a different build's digest restarts the
+//! copy. The kept file is protected by its change counter, size and sidecars, checked at every resume, phase boundary and
+//! error, and before the swap: a change is `KeptChanged`, and the copy starts again from the file as it is then.
+//!
+//! Errors: environmental ones (a full disk, I/O, a busy file, an interrupt, a changed kept file) return with the manifest
+//! kept. Data errors (a UNIQUE, CHECK or NOT NULL constraint, an orphan) carry no rows: the copy starts again without them,
+//! and the reason is the `Rebuilt` notice's. Corruption is retried once, then the rows are not carried (the salvage by key
+//! range is not built yet).
 
+use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use pg_model::notice::Carried;
 use pg_model::rules::PathRules;
-use pg_platform::file::beside;
-use rusqlite::Connection;
+use pg_platform::file::{
+    Staged, beside, free_mark, move_parts, read_at, rename_no_replace, size_and_time, sync_folder,
+};
+use pg_platform::sqlite::{AttachMode, attach_uri};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, params_from_iter};
 
 use crate::convert::{Source, table_columns};
+use crate::counts;
 use crate::error::{Error, Result};
-use crate::progress::{PreparePhase, PrepareProgress};
-use crate::schema::{Hooks, SchemaSet, Step, apply_settings, bring_to, version_in};
+use crate::lifecycle::{in_use, recompute_keys, rules_mismatch};
+use crate::progress::{FreeSpace, PreparePhase, PrepareProgress};
+use crate::schema::{Hooks, SchemaSet, Step, bring_to, register, version_in};
 use crate::transaction::checkpoint_truncate;
-use crate::types::{PREPARE_CACHE_KIB, Rebuilt};
+use crate::types::{Rebuilt, key_version_text, rules_name};
 
-/// Where the replacement for the catalog at `path` is made before it takes the name ([`rebuild`]).
+/// The rows one copy batch moves, at most (one transaction each). A fixed size: a batch's rows are streamed, never held.
+pub(crate) const BATCH_ROWS: i64 = 100_000;
+/// The page cache of the copy, verify and derive phases, in KiB (`PRAGMA cache_size`, negated).
+const CACHE_COPY_KIB: i64 = 64 * 1024;
+/// The page cache of the index phase: its `CREATE INDEX` is the one large sort, so it gets more.
+const CACHE_INDEX_KIB: i64 = 128 * 1024;
+/// The kept file's cache while its rows are read, in KiB.
+const CACHE_SOURCE_KIB: i64 = 16 * 1024;
+/// One GiB, the room a rebuild keeps free beyond what it writes.
+const GIB: u64 = 1 << 30;
+/// The manifest's format: the first line, and the digest's first input. A file of another format is not resumed.
+const FORMAT: u32 = 1;
+/// The suffix of the manifest beside the catalog.
+const MANIFEST: &str = ".rebuild";
+/// The suffix of the replacement beside the catalog.
+const BUILDING: &str = ".building";
+/// The mark the kept old catalog takes beside the name (`.replaced`, or `.replaced.1` and so on).
+const KEPT_MARK: &str = ".replaced";
+/// The sidecars of a database file, and the file itself last: the order a file is moved in.
+const PARTS: [&str; 4] = ["-wal", "-shm", "-journal", ""];
+/// The tables a building file holds for its own progress, dropped by Finish. Created with the saved DDL, in one transaction.
+const REBUILD_TABLES: &str = "CREATE TABLE rebuild_ddl(seq INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
+     sql TEXT NOT NULL);
+     CREATE TABLE rebuild_progress(step TEXT PRIMARY KEY, done INTEGER NOT NULL, rows INTEGER NOT NULL) WITHOUT ROWID;
+     CREATE TABLE rebuild_cursor(step TEXT NOT NULL, pos INTEGER NOT NULL, value, PRIMARY KEY(step, pos)) WITHOUT ROWID;";
+
+/// Where the replacement for the catalog at `path` is made before it takes the name.
 fn building_path(path: &Path) -> PathBuf {
-    beside(path, ".building")
+    beside(path, BUILDING)
+}
+
+/// The manifest of the rebuild of the catalog at `path`: present from Start until the swap is done.
+fn manifest_path(path: &Path) -> PathBuf {
+    beside(path, MANIFEST)
 }
 
 /// Where the copy of the catalog at `path` made before it is migrated from `version` is kept.
@@ -73,10 +137,24 @@ fn copy_flushed(from: &Path, to: &Path, progress: &dyn PrepareProgress) -> std::
     dst.sync_all()
 }
 
-/// Make the catalog `old` (at `path`) into a new one in this build's layout, carrying its rows ([`rebuild`]): the new one
-/// takes the name, and the old file is kept under a free name beside it. `old` is the connection the change was found on;
-/// it is closed here. The name holds a catalog throughout: the old file keeps it until the replacement is renamed over it
-/// (`pg_dbfile::replace_database`), so a failure or a crash at any step leaves the old catalog at `path`.
+/// The file SQLite opens for the catalog at `path`: the path itself, which the caller gave in a folder SQLite can open
+/// (`pg_platform::sqlite::openable_folder`).
+pub(crate) fn db_file(path: &Path) -> Result<PathBuf> {
+    Ok(path.to_path_buf())
+}
+
+/// Whether a rebuild of the catalog at `path` is under way: its manifest is there. `Catalog::prepare` resumes it
+/// ([`resume`]) before it judges the file, and `Catalog::open` refuses the file by name (`Rebuilding`).
+pub(crate) fn pending(path: &Path) -> Result<bool> {
+    manifest_path(path)
+        .try_exists()
+        .map_err(|e| Error::step(format!("catalog {}: checking for its rebuild", path.display()), e))
+}
+
+/// Make the catalog `old` (at `path`) into a new one in this build's layout, carrying its rows when `readable` ([`Run`]).
+/// `old` is the connection the change was found on; it is closed here. `why` is the first difference from this build's
+/// schema, for the notice. The name holds a catalog throughout: the old file is moved aside (Start) and the replacement
+/// takes the name last (Swap), with the manifest saying where the rebuild is at every point between.
 pub(crate) fn rebuild(
     old: Connection,
     path: &Path,
@@ -84,128 +162,466 @@ pub(crate) fn rebuild(
     rules: PathRules,
     why: String,
     readable: bool,
+    free_space: Option<&FreeSpace<'_>>,
     progress: &dyn PrepareProgress,
 ) -> Result<Rebuilt> {
     let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", readable = readable).entered();
-    let source = if readable {
-        // The changes still in the old file's `-wal` are checkpointed into it, so the copy reads all of them.
-        progress.phase(PreparePhase::Checkpoint);
-        pg_span::note("checkpointing the old catalog's log");
-        checkpoint_truncate(&old)?;
-        // Paths stored under other rules don't read as paths under these, so none of them is carried; the reason
-        // says why, for the note.
-        match crate::lifecycle::rules_mismatch(&old, rules) {
-            Ok(None) => Ok(()),
-            Ok(Some(reason)) => Err(reason),
-            Err(e) => Err(format!("its path rules can't be read: {e}")),
-        }
-    } else {
-        Err("the old file holds no catalog".to_string())
-    };
-    drop(old);
-    let replacement = building_path(path);
-    remove_database(&replacement)?;
-    pg_span::note("making the replacement catalog");
-    let carried = match source {
-        Ok(()) => match make_replacement(&replacement, set, rules, Some(path), progress) {
-            Ok((files, folders)) => Carried::Rows { files, folders },
-            Err(e) => {
-                // The copy is one transaction, so an error leaves no rows; the replacement is made again without them.
-                remove_database(&replacement)?;
-                make_replacement(&replacement, set, rules, None, progress)?;
-                Carried::Nothing { reason: pg_model::error::chain(&e) }
-            }
-        },
-        Err(reason) => {
-            make_replacement(&replacement, set, rules, None, progress)?;
-            Carried::Nothing { reason }
-        }
-    };
-    // The old file is kept whole, with its sidecars, under the first free `.replaced` name (`.replaced.1`, and so on) for
-    // the user to remove; the replacement takes the name in the same step. A failure before the rename leaves the old
-    // catalog at `path`, and the replacement beside it for the next try.
-    progress.phase(PreparePhase::Swap);
-    pg_span::note("swapping the replacement catalog in");
-    let kept = pg_dbfile::replace_database(path, &replacement, ".replaced").map_err(|e| {
-        Error::step(
-            format!(
-                "catalog {}: its new file {} can't take the name, and the old catalog is still there ({why})",
-                path.display(),
-                replacement.display()
-            ),
-            e,
-        )
-    })?;
-    Ok(Rebuilt { kept, why, carried })
+    let mut run = Run::new(path, set, rules, free_space, progress);
+    run.rebuild(old, why, readable)
 }
 
-/// The file SQLite opens for the catalog at `path`: the path itself, which the caller gave in a folder SQLite can open
-/// (`pg_platform::sqlite::openable_folder`).
-pub(crate) fn db_file(path: &Path) -> Result<PathBuf> {
-    Ok(path.to_path_buf())
-}
-
-/// Make the catalog file `path` in this build's layout, with the rows of `from` copied into it when given
-/// ([`carry_rows`]). Returns its file and library folder counts (zero without `from`). The file is closed, with its
-/// changes in the main file, and flushed to disk before it is renamed into place.
-fn make_replacement(
+/// Resume the rebuild of the catalog at `path` whose manifest is there (`Catalog::prepare`, under the layout lock): the
+/// phase the manifest names is run on, and the rebuild is finished. Returns what the finished rebuild took.
+pub(crate) fn resume(
     path: &Path,
     set: &SchemaSet<'_>,
     rules: PathRules,
-    from: Option<&Path>,
+    free_space: Option<&FreeSpace<'_>>,
     progress: &dyn PrepareProgress,
-) -> Result<(u64, u64)> {
-    let mut conn = Connection::open(db_file(path)?)
-        .map_err(|e| Error::step(format!("catalog {}: making its replacement", path.display()), e))?;
-    pg_dbfile::install_progress(&mut conn, None)?;
-    // An empty file takes incremental auto-vacuum at once; a catalog made here is then compacted in place, never as a whole.
-    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-    apply_settings(&conn)?;
-    // The copy and the migrations are one-off work over whole tables: the small cache `Catalog::prepare` uses for them.
-    conn.pragma_update(None, "cache_size", -PREPARE_CACHE_KIB)?;
-    bring_to(&conn, set, rules, version_in(set)?, &Hooks::none()).map_err(|e| {
-        Error::step(format!("catalog {}: bringing its replacement to this build's schema", path.display()), e)
-    })?;
-    let counts = match from {
-        Some(old) => {
-            progress.phase(PreparePhase::Carry);
-            carry_rows(&mut conn, old, set, rules)?;
-            // The copy fills the indexes by row (in id order, not key order), and the keys' recompute moves every file's
-            // index entries: the pages are part full (21 MiB of 214 on the owner's catalog). The start compacts the file
-            // once (`lifecycle::vacuum_if_owed`, under the exclusive hold the rebuild has, with its room check): a
-            // `VACUUM` copies each index in key order (193 MiB then). A failure there keeps the mark for the next start,
-            // where one here would fail the rebuild and carry nothing.
-            conn.execute("UPDATE meta SET value = 1 WHERE key = 'vacuum_owed'", [])?;
-            // A `COUNT(*)` is a `u64` read: a negative one is an error, not a 0.
-            let count = |table: &str| -> rusqlite::Result<u64> {
-                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-            };
-            (count("files")?, count("roots")?)
-        }
-        None => (0, 0),
-    };
-    progress.phase(PreparePhase::Checkpoint);
-    checkpoint_truncate(&conn)?;
-    conn.close().map_err(|(_, e)| e)?;
-    progress.phase(PreparePhase::Fsync);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|e| Error::step(format!("catalog {}: flushing its replacement", path.display()), e))?;
-    Ok(counts)
+) -> Result<Rebuilt> {
+    let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", resumed = true).entered();
+    let mut run = Run::new(path, set, rules, free_space, progress);
+    run.resume()
 }
 
-/// Delete the database at `path` with its sidecars (`pg_dbfile::remove_database`). Only ever called on a file this
-/// build made (a replacement left by an interrupted rebuild), never on the catalog itself.
-fn remove_database(path: &Path) -> Result<()> {
-    pg_dbfile::remove_database(path).map_err(Error::Io)
+/// The phases of a rebuild, in order. A manifest names the one that is next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Start,
+    Copy,
+    Index,
+    Verify,
+    Derive,
+    Finish,
+    Swap,
+}
+
+impl Phase {
+    /// The phase's word in the manifest.
+    fn key(self) -> &'static str {
+        match self {
+            Phase::Start => "start",
+            Phase::Copy => "copy",
+            Phase::Index => "index",
+            Phase::Verify => "verify",
+            Phase::Derive => "derive",
+            Phase::Finish => "finish",
+            Phase::Swap => "swap",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Phase> {
+        Some(match word {
+            "start" => Phase::Start,
+            "copy" => Phase::Copy,
+            "index" => Phase::Index,
+            "verify" => Phase::Verify,
+            "derive" => Phase::Derive,
+            "finish" => Phase::Finish,
+            "swap" => Phase::Swap,
+            _ => return None,
+        })
+    }
+}
+
+/// What the rebuild carries: the old catalog's rows, or none of them (and the reason: a data error, a rules change, or a file
+/// that held no catalog). The notice says which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Carry {
+    Rows,
+    Nothing(String),
+}
+
+/// The manifest of a rebuild: what it was asked, where the kept old file is, and how far it has got. Written by `Staged` at
+/// each phase boundary and removed by the swap. Its text is one `key value` line per field, the values escaped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Manifest {
+    /// The digest of the build that started the copy ([`digest`]): a different build's copy starts again.
+    digest: String,
+    /// The phase the rebuild is in; the phase's own work is what the progress rows of the building file record.
+    phase: Phase,
+    /// The first difference from this build's schema (`Rebuilt::why`).
+    why: String,
+    /// The kept old file's name beside the catalog: the suffix chosen at Start (`.replaced`, `.replaced.1`, ...).
+    kept: String,
+    /// Whether the old file held a catalog (and so is read by the copy, and its counter is checked).
+    readable: bool,
+    /// The kept file's change counter (the header's 4 bytes at 24) and size, as Start found them and as a restart re-records.
+    kept_counter: u32,
+    kept_size: u64,
+    carry: Carry,
+    /// The building file's size and last write time, set at Finish: the identity the swap checks on a resume.
+    built_size: u64,
+    built_time: i64,
+    /// What the copy carried (the `Carried::Rows` counts), set at Finish.
+    carried_files: u64,
+    carried_folders: u64,
+}
+
+impl Manifest {
+    fn to_text(&self) -> String {
+        let (carry, reason) = match &self.carry {
+            Carry::Rows => ("rows", String::new()),
+            Carry::Nothing(reason) => ("nothing", escape(reason)),
+        };
+        format!(
+            "pg-rebuild {FORMAT}\ndigest {}\nphase {}\nwhy {}\nkept {}\nreadable {}\nkept_counter {}\nkept_size {}\n\
+             carry {carry}\ncarry_reason {reason}\nbuilt_size {}\nbuilt_time {}\ncarried_files {}\ncarried_folders {}\n",
+            self.digest,
+            self.phase.key(),
+            escape(&self.why),
+            escape(&self.kept),
+            u8::from(self.readable),
+            self.kept_counter,
+            self.kept_size,
+            self.built_size,
+            self.built_time,
+            self.carried_files,
+            self.carried_folders,
+        )
+    }
+
+    fn from_text(text: &str) -> std::result::Result<Manifest, String> {
+        let mut lines = text.lines();
+        let header = format!("pg-rebuild {FORMAT}");
+        if lines.next() != Some(header.as_str()) {
+            return Err("not a rebuild's manifest of this format".to_string());
+        }
+        let mut fields: HashMap<&str, &str> = HashMap::new();
+        for line in lines {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            fields.insert(key, value);
+        }
+        let phase = Phase::parse(manifest_field(&fields, "phase")?).ok_or_else(|| "an unknown phase".to_string())?;
+        let carry = match manifest_field(&fields, "carry")? {
+            "rows" => Carry::Rows,
+            "nothing" => Carry::Nothing(unescape(manifest_field(&fields, "carry_reason")?)),
+            other => return Err(format!("an unknown carry: {other}")),
+        };
+        Ok(Manifest {
+            digest: manifest_field(&fields, "digest")?.to_string(),
+            phase,
+            why: unescape(manifest_field(&fields, "why")?),
+            kept: unescape(manifest_field(&fields, "kept")?),
+            readable: manifest_field(&fields, "readable")? == "1",
+            kept_counter: u32::try_from(manifest_number(&fields, "kept_counter")?).map_err(|e| e.to_string())?,
+            kept_size: manifest_number(&fields, "kept_size")?,
+            carry,
+            built_size: manifest_number(&fields, "built_size")?,
+            built_time: manifest_field(&fields, "built_time")?.parse::<i64>().map_err(|e| e.to_string())?,
+            carried_files: manifest_number(&fields, "carried_files")?,
+            carried_folders: manifest_number(&fields, "carried_folders")?,
+        })
+    }
+}
+
+/// The value of manifest line `key`, or the error that it is missing.
+fn manifest_field<'t>(fields: &HashMap<&str, &'t str>, key: &str) -> std::result::Result<&'t str, String> {
+    fields.get(key).copied().ok_or_else(|| format!("no {key} line"))
+}
+
+/// The number of manifest line `key`.
+fn manifest_number(fields: &HashMap<&str, &str>, key: &str) -> std::result::Result<u64, String> {
+    manifest_field(fields, key)?.parse::<u64>().map_err(|e| format!("{key}: {e}"))
+}
+
+/// The manifest's escaping: a backslash and a newline, so a value is one line.
+fn escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The digest of the build's copy: its format, its baseline, its migrations' steps, the path rules and the key version.
+/// A rebuild whose digest differs from the build resuming it starts its copy again (the building file is made from the
+/// schema of the build that made it).
+fn digest(set: &SchemaSet<'_>, rules: PathRules) -> Result<String> {
+    let mut parts: Vec<Vec<u8>> = vec![
+        FORMAT.to_le_bytes().to_vec(),
+        set.baseline.as_bytes().to_vec(),
+        rules_name(rules).as_bytes().to_vec(),
+        key_version_text().into_bytes(),
+        version_in(set)?.to_le_bytes().to_vec(),
+    ];
+    for migration in set.migrations {
+        for step in migration.steps {
+            match step {
+                Step::Sql(sql) => parts.push([b"sql:".as_slice(), sql.as_bytes()].concat()),
+                Step::Rust(_) => parts.push(b"rust".to_vec()),
+            }
+        }
+    }
+    // FNV-1a over the parts, each followed by a 0xff, which no part holds (the parts are text, and the numbers are
+    // little-endian: the separator keeps the parts apart).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in &parts {
+        for &byte in part.iter().chain(std::iter::once(&0xff)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// The kept file's change counter (the 4 bytes at 24 of its header, big-endian) and size. A file too small to hold a header
+/// has counter 0.
+fn kept_identity(kept: &Path) -> Result<(u32, u64)> {
+    let file = std::fs::File::open(kept).map_err(|e| Error::step(format!("the kept catalog {}", kept.display()), e))?;
+    let size = file.metadata()?.len();
+    if size < 100 {
+        return Ok((0, size));
+    }
+    let mut counter = [0_u8; 4];
+    read_at(&file, &mut counter, 24)?;
+    Ok((u32::from_be_bytes(counter), size))
+}
+
+/// What has changed in the kept file since the manifest recorded it: `None` when nothing has. A kept file that is gone is a
+/// change too, and so is a sidecar beside it (a hot journal, which would roll the file back when it is next opened).
+fn kept_change(kept: &Path, m: &Manifest) -> Result<Option<String>> {
+    match std::fs::metadata(kept) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some("it is gone".to_string())),
+        Err(e) => return Err(Error::step(format!("the kept catalog {}", kept.display()), e)),
+    }
+    for part in ["-wal", "-journal"] {
+        if beside(kept, part).try_exists()? {
+            return Ok(Some(format!("a {part} is beside it")));
+        }
+    }
+    let (counter, size) = kept_identity(kept)?;
+    if size != m.kept_size {
+        return Ok(Some(format!("its size is {size} bytes, was {}", m.kept_size)));
+    }
+    if counter != m.kept_counter {
+        return Ok(Some(format!("its change counter is {counter}, was {}", m.kept_counter)));
+    }
+    Ok(None)
+}
+
+/// Whether the file `building` is a replacement a copy began: it holds the rebuild's own tables. A file that is not (none,
+/// or a part made before its schema was set down) is made again.
+fn building_ready(building: &Path) -> Result<bool> {
+    if !building.try_exists()? {
+        return Ok(false);
+    }
+    let Ok(conn) = Connection::open_with_flags(building, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return Ok(false);
+    };
+    let found: i64 =
+        conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name = 'rebuild_ddl'", [], |r| r.get(0)).unwrap_or(0);
+    Ok(found == 1)
+}
+
+/// The one step of a rebuild that a failure is classified by ([`data_error`], [`corrupt`], [`out_of_space`]).
+#[derive(Debug)]
+struct Orphan(String);
+
+impl std::fmt::Display for Orphan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Orphan {}
+
+/// Whether `e` is a data error: a row the building file refuses (a UNIQUE, CHECK or NOT NULL constraint), or a row a foreign
+/// key check found with no parent. Its text is the reason the rows are not carried.
+fn data_error(e: &Error) -> Option<String> {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cause {
+        if let Some(orphan) = err.downcast_ref::<Orphan>() {
+            return Some(orphan.0.clone());
+        }
+        if let Some(sqlite) = err.downcast_ref::<rusqlite::Error>() {
+            if sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+                return Some(pg_model::error::chain(e));
+            }
+            // A column the current layout needs that the old file lacks: the old layout's rows can't be carried either.
+            if let rusqlite::Error::SqlInputError { msg, .. } = sqlite
+                && msg.starts_with("no such column")
+            {
+                return Some(pg_model::error::chain(e));
+            }
+        }
+        cause = err.source();
+    }
+    None
+}
+
+/// Whether `e` is SQLite's damage report for a file: not a database, or corrupt pages.
+fn corrupt(e: &Error) -> bool {
+    pg_dbfile::Damage::in_chain(e as &(dyn std::error::Error + 'static)).is_some()
+}
+
+/// Whether `e` is a full disk: SQLite's `SQLITE_FULL`, or the operating system's out-of-space error.
+fn out_of_space(e: &Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cause {
+        if let Some(sqlite) = err.downcast_ref::<rusqlite::Error>() {
+            if sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                return true;
+            }
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if pg_platform::file::is_out_of_space(io) {
+                return true;
+            }
+        }
+        cause = err.source();
+    }
+    false
+}
+
+/// The key columns of `table` in `schema`: its primary key in order, or `rowid` for a table without one. A copy reads its
+/// batches in this order, and the keyset of the verify reads.
+fn key_columns(conn: &Connection, schema: &str, table: &str) -> rusqlite::Result<Vec<String>> {
+    let primary: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk")?
+        .query_map([table, schema], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(if primary.is_empty() { vec!["rowid".to_string()] } else { primary })
+}
+
+/// The primary key's columns of `table` in `schema`, in order (none for a table without one).
+fn primary_columns(conn: &Connection, schema: &str, table: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare("SELECT name FROM pragma_table_info(?1, ?2) WHERE pk > 0 ORDER BY pk")?
+        .query_map([table, schema], |r| r.get(0))?
+        .collect()
+}
+
+/// Whether `name` is a table of the database `conn` has (the progress tables are dropped by Finish).
+fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    Ok(conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name = ?1", [name], |r| r.get::<_, i64>(0))? > 0)
+}
+
+/// Whether the step `step` is done: its progress row says so.
+fn is_done(conn: &Connection, step: &str) -> rusqlite::Result<bool> {
+    let done = conn
+        .query_row("SELECT done FROM rebuild_progress WHERE step = ?1", [step], |r| r.get::<_, i64>(0))
+        .optional()?;
+    Ok(done.unwrap_or(0) != 0)
+}
+
+/// Writes `step`'s progress row: `rows` more rows done, and the step done when `done`.
+fn note_step(conn: &Connection, step: &str, rows: i64, done: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO rebuild_progress(step, done, rows) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(step) DO UPDATE SET done = excluded.done, rows = rebuild_progress.rows + excluded.rows",
+        params![step, i64::from(done), rows],
+    )?;
+    Ok(())
+}
+
+/// The keyset cursor `step` has stored: the key of the last row it did, or `None` before its first batch.
+fn read_cursor(conn: &Connection, step: &str) -> rusqlite::Result<Option<Vec<Value>>> {
+    let mut stmt = conn.prepare("SELECT value FROM rebuild_cursor WHERE step = ?1 ORDER BY pos")?;
+    let values: Vec<Value> = stmt.query_map([step], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok((!values.is_empty()).then_some(values))
+}
+
+/// Stores `step`'s keyset cursor, replacing the one it had.
+fn write_cursor(conn: &Connection, step: &str, values: &[Value]) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM rebuild_cursor WHERE step = ?1", [step])?;
+    for (pos, value) in values.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO rebuild_cursor(step, pos, value) VALUES (?1, ?2, ?3)",
+            params![step, i64::try_from(pos).unwrap_or(i64::MAX), value],
+        )?;
+    }
+    Ok(())
+}
+
+/// The `WHERE` of a keyset read after `cursor`, and its parameters: `(k1, k2) > (?1, ?2)`, or nothing before the first row.
+fn cursor_clause(keys: &[String], cursor: Option<&Vec<Value>>) -> (String, Vec<Value>) {
+    match cursor {
+        None => (String::new(), Vec::new()),
+        Some(values) => {
+            let placeholders: Vec<String> = (1..=values.len()).map(|i| format!("?{i}")).collect();
+            (format!("WHERE ({}) > ({})", keys.join(", "), placeholders.join(", ")), values.clone())
+        }
+    }
+}
+
+/// The `WHERE` of a read: the keyset's clause (empty before the first row), with a row filter ANDed to it.
+fn with_filter(keyset: &str, filter: Option<&str>) -> String {
+    match (keyset.is_empty(), filter) {
+        (_, None) => keyset.to_string(),
+        (true, Some(filter)) => format!("WHERE {filter}"),
+        (false, Some(filter)) => format!("{keyset} AND {filter}"),
+    }
+}
+
+/// The columns a carried row of `table` takes, as `(column, value)` pairs: each column of the new layout that the old one has
+/// (or that a conversion makes, [`converted`]). The folders are copied with their paths as bytes and their keys as
+/// placeholders, which the keys' recompute replaces ([`copy_folder_rows`]); `placeholder` is the merged folder those rows
+/// name until then.
+fn carry_columns(
+    table: &str,
+    new: &[String],
+    old: &[String],
+    old_has_volumes: bool,
+    placeholder: Option<i64>,
+) -> Result<Vec<(String, String)>> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if matches!(table, "folders" | "folder_failures") {
+        for column in new {
+            if column == "path_key" || column == "mid" || !old.contains(column) {
+                continue;
+            }
+            let value = if column == "path" { "CAST(path AS BLOB)".to_string() } else { column.clone() };
+            pairs.push((column.clone(), value));
+        }
+        // The id's decimal digits: unique to the row, and never a key a folder gets (a key ends in a terminator byte).
+        pairs.push(("path_key".to_string(), "CAST(id AS BLOB)".to_string()));
+        if new.iter().any(|c| c == "mid") {
+            let mid = placeholder.ok_or(Error::Stored { what: "the merged folders are made before the folders" })?;
+            pairs.push(("mid".to_string(), mid.to_string()));
+        }
+        return Ok(pairs);
+    }
+    for column in new {
+        if let Some(value) = converted(table, column, old, old_has_volumes) {
+            pairs.push((column.clone(), value));
+        } else if old.contains(column) {
+            pairs.push((column.clone(), column.clone()));
+        }
+    }
+    // An extension the old file named and this build doesn't hold leaves its file missing ([`converted`]'s -1), as
+    // `lifecycle::mark_unheld_missing` leaves a later build's: the copy sets it with the row, not in a pass over the table.
+    if table == "files" && old.iter().any(|c| c == "missing") && old.iter().any(|c| c == "ext") {
+        let ext = converted("files", "ext", old, old_has_volumes).unwrap_or_else(|| "ext".to_string());
+        if let Some(pair) = pairs.iter_mut().find(|pair| pair.0 == "missing") {
+            pair.1 = format!("CASE WHEN ({ext}) < 0 THEN 1 ELSE missing END");
+        }
+    }
+    Ok(pairs)
+}
+
+/// The merged folder the folders' copy names until the keys are made: the placeholder row of `mfolders` (key `x'00'`).
+fn placeholder_mid(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT id FROM mfolders WHERE key = x'00'", [], |r| r.get(0))
 }
 
 /// The tables a rebuild carries over from the old catalog, in the order their foreign keys need (a table comes after the
-/// tables it references). Every table of the current schema (the baseline's and the migrations') is here or in
-/// `TRANSIENT` (a test constant): none is derived, since a recomputed table would need a version mark to say when it is stale, and one
-/// is added only with the change that needs it.
+/// tables it references). Every table of the current schema (the baseline's and the migrations') is here, in
+/// `NOT_CARRIED` or in `TRANSIENT` (test constants), and in one only. A table is derived (`NOT_CARRIED`) when its rows are
+/// recomputed from the carried rows rather than copied; a table is added to a list only with the change that needs it.
 pub(crate) const CARRIED: &[&str] = &[
     "meta",
     "scans",
@@ -226,11 +642,15 @@ pub(crate) const CARRIED: &[&str] = &[
     "hashes_owed",
     "border_sides",
     "border_marks",
+    // Only the pairs the distance bounds of `pdq_pairs` admit (`CHECK(distance BETWEEN 0 AND 31)`): the copy's own rows.
     "pdq_pairs",
     "ratings",
     "file_ratings",
     "file_writes",
     "roots",
+    // The writes parked on an offline root or folder (`write_parked_*`): queue state, after the roots and folders they name.
+    "write_parked_roots",
+    "write_parked_folders",
     // A removal in progress is finished by the copy's catalog, as the old one would have finished it.
     "root_removals",
     "folder_failures",
@@ -250,114 +670,836 @@ pub(crate) const CARRIED: &[&str] = &[
 #[cfg(test)]
 pub(crate) const TRANSIENT: &[&str] = &["scan_leases"];
 
-/// Copies the rows of the catalog at `old` into `conn`, a new catalog made from the schema: each table of [`CARRIED`],
-/// by column name (a column the old file lacks takes its default), with its ids kept. The `meta` rows the new catalog
-/// seeds are overwritten with the old values, except `path_rules` (this build's), `vacuum_owed` (the new file's own, as
-/// its creation set it) and `key_version` (made again below); a key the old file has and the new one doesn't is not
-/// copied, so the keys stay the baseline's. The triggers are set aside for the copy, since they
-/// would rewrite the copied rows' `pending` and `seq`, and are made again from their own text after it. All of it is one
-/// transaction: a failure copies nothing, and the old file is not changed. `rules` are the rules the old file's paths
-/// were stored under (the caller has checked they are this build's). Then every `Rust` step of the migrations runs, in
-/// order, on the copy ([`Source::Carried`]): none before the first release, and each after it finds the old shape it
-/// converts in the old file, so a conversion is idempotent.
-pub(crate) fn carry_rows(conn: &mut Connection, old: &Path, set: &SchemaSet<'_>, rules: PathRules) -> Result<()> {
-    // The old file's name as SQLite takes it, bound as a BLOB: its bytes on Unix, and on Windows the UTF-8 of the alias
-    // for a folder with no UTF-8 name (`pg_platform::sqlite`).
-    let bound = pg_platform::sqlite::attach_bytes(old)
-        .map_err(|e| Error::step(format!("{}: the old catalog", old.display()), e))?;
-    conn.execute("ATTACH DATABASE ?1 AS carried", [bound]).map_err(|e| Error::step("attaching the old catalog", e))?;
-    let copied = copy_tables(conn, set, rules);
-    conn.execute_batch("DETACH DATABASE carried")?;
-    copied
+/// The derived tables: a rebuild copies none of their rows, and recomputes them from the carried rows in the Derive phase
+/// (`folders.present`, `counts` and `hash_runs`, D27). `hash_runs` and `counts` are kept by their triggers afterwards.
+#[cfg(test)]
+pub(crate) const NOT_CARRIED: &[&str] = &["hash_runs", "counts"];
+
+/// The state of one rebuild: the catalog at `path` and what it is brought to, the batch size of the copy, the injected
+/// failure of a test, and the points the rebuild has reached.
+pub(crate) struct Run<'a> {
+    path: &'a Path,
+    set: SchemaSet<'a>,
+    rules: PathRules,
+    free_space: Option<&'a FreeSpace<'a>>,
+    progress: &'a dyn PrepareProgress,
+    /// The rows a copy batch moves at most ([`BATCH_ROWS`]; a test sets it small).
+    batch: i64,
+    /// The commits, manifest writes and renames made so far.
+    points: u64,
+    /// A test's injected failure: the point that fails.
+    #[cfg(test)]
+    fail_at: Option<u64>,
 }
 
-fn copy_tables(conn: &mut Connection, set: &SchemaSet<'_>, rules: PathRules) -> Result<()> {
-    let triggers: Vec<(String, String)> = conn
-        .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger'")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let tx = conn.transaction()?;
-    for (name, _) in &triggers {
-        tx.execute_batch(&format!("DROP TRIGGER main.\"{name}\""))?;
-    }
-    let old_has_volumes = !table_columns(&tx, "carried", "volumes")?.is_empty();
-    let mut placeholder_mid = None;
-    for table in CARRIED {
-        let new_columns = table_columns(&tx, "main", table)?;
-        let old_columns = table_columns(&tx, "carried", table)?;
-        if *table == "mfolders" {
-            // The merged folders are made from the folders' paths, whatever the old file holds: one row with a key no
-            // folder has (a key is empty or ends in 0x01, and no name holds a NUL) until then.
-            placeholder_mid =
-                Some(tx.query_row("INSERT INTO main.mfolders(key) VALUES (x'00') RETURNING id", [], |r| {
-                    r.get::<_, i64>(0)
-                })?);
-            continue;
+impl<'a> Run<'a> {
+    fn new(
+        path: &'a Path,
+        set: &SchemaSet<'a>,
+        rules: PathRules,
+        free_space: Option<&'a FreeSpace<'a>>,
+        progress: &'a dyn PrepareProgress,
+    ) -> Run<'a> {
+        Run {
+            path,
+            set: *set,
+            rules,
+            free_space,
+            progress,
+            batch: BATCH_ROWS,
+            points: 0,
+            #[cfg(test)]
+            fail_at: None,
         }
-        if *table == "volumes" && !old_has_volumes {
-            // An older layout held each file's serial in `files.volume`: its volumes are those serials.
-            if table_columns(&tx, "carried", "files")?.iter().any(|c| c == "volume") {
+    }
+
+    /// A point a rebuild can stop at (a commit, a manifest write, a rename). Counted, and a test's `fail_at` fails it.
+    fn point(&mut self, what: &str) -> Result<()> {
+        let _ = what;
+        self.points += 1;
+        #[cfg(test)]
+        {
+            if self.fail_at == Some(self.points) {
+                return Err(Error::step(
+                    format!("injected failure at point {} ({what})", self.points),
+                    std::io::Error::other("injected"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start a rebuild of the catalog at the path, from the old connection, and run it to its end.
+    fn rebuild(&mut self, old: Connection, why: String, readable: bool) -> Result<Rebuilt> {
+        let mut m = self.start(old, why, readable)?;
+        self.drive(&mut m)
+    }
+
+    /// Resume the rebuild whose manifest is there, and run it to its end.
+    fn resume(&mut self) -> Result<Rebuilt> {
+        let text = std::fs::read_to_string(manifest_path(self.path))
+            .map_err(|e| Error::step(format!("catalog {}: reading its rebuild's manifest", self.path.display()), e))?;
+        let mut m = Manifest::from_text(&text).map_err(|why| {
+            Error::Invalid(format!("catalog {}: its rebuild's manifest can't be read: {why}", self.path.display()))
+        })?;
+        let current = digest(&self.set, self.rules)?;
+        if current != m.digest {
+            // A different build copies the rows again: the kept file is the source, and the copy is not the old build's.
+            let copying = matches!(m.phase, Phase::Copy | Phase::Index | Phase::Verify | Phase::Derive | Phase::Finish);
+            m.digest = current;
+            if copying {
+                self.restart_copy(&mut m)?;
+            } else {
+                self.write_manifest(&m)?;
+            }
+        }
+        self.drive(&mut m)
+    }
+
+    /// Start: the checkpoint and the rollback-journal mode, the room check, the kept name, the manifest, and the move aside.
+    /// Leaves the manifest at Copy.
+    fn start(&mut self, old: Connection, why: String, readable: bool) -> Result<Manifest> {
+        let path = self.path;
+        // A building file that is not this rebuild's (none is made without a manifest) is in the way: it is not deleted.
+        let building = building_path(path);
+        if building.try_exists()?
+            || beside(&building, "-wal").try_exists()?
+            || beside(&building, "-journal").try_exists()?
+        {
+            return Err(Error::RebuildBlocked { path: building.display().to_string() });
+        }
+        let carry = if readable {
+            self.progress.phase(PreparePhase::Checkpoint);
+            pg_span::note("checkpointing the old catalog's log");
+            checkpoint_truncate(&old)?;
+            // The old file must have no other connection: rollback-journal mode is only taken when none has it.
+            let mode: String = old.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+            if mode != "delete" {
+                return Err(in_use(path));
+            }
+            // Paths stored under other rules don't read as paths under these, so none of them is carried.
+            match rules_mismatch(&old, self.rules) {
+                Ok(None) => Carry::Rows,
+                Ok(Some(reason)) => Carry::Nothing(reason),
+                Err(e) => Carry::Nothing(format!("its path rules can't be read: {e}")),
+            }
+        } else {
+            Carry::Nothing("the old file holds no catalog".to_string())
+        };
+        drop(old);
+        let (counter, size) = kept_identity(path)?;
+        self.check_room(size)?;
+        let kept = free_mark(path, &PARTS, KEPT_MARK)?;
+        let mut m = Manifest {
+            digest: digest(&self.set, self.rules)?,
+            phase: Phase::Start,
+            why,
+            kept,
+            readable,
+            kept_counter: counter,
+            kept_size: size,
+            carry,
+            built_size: 0,
+            built_time: 0,
+            carried_files: 0,
+            carried_folders: 0,
+        };
+        self.write_manifest(&m)?;
+        self.move_aside(&m)?;
+        self.advance(&mut m, Phase::Copy)?;
+        Ok(m)
+    }
+
+    /// Runs the phases from the manifest's to the swap's end, and returns what the rebuild took. A failure is classified:
+    /// a data error (or corruption, once retried) restarts the copy without the rows; the others return with the manifest.
+    fn drive(&mut self, m: &mut Manifest) -> Result<Rebuilt> {
+        let mut retried = false;
+        loop {
+            let failure = match self.phases(m) {
+                Ok(rebuilt) => return Ok(rebuilt),
+                Err(failure) => failure,
+            };
+            if m.carry == Carry::Rows && m.phase <= Phase::Verify {
+                if let Some(reason) = data_error(&failure) {
+                    self.restart_without_rows(m, reason)?;
+                    continue;
+                }
+            }
+            if corrupt(&failure) {
+                if !retried {
+                    retried = true;
+                    continue;
+                }
+                if m.carry == Carry::Rows {
+                    let reason = match data_error(&failure) {
+                        Some(text) => text,
+                        None => format!("its rows can't be read: {failure}"),
+                    };
+                    self.restart_without_rows(m, reason)?;
+                    continue;
+                }
+            }
+            return Err(self.settle(m, failure));
+        }
+    }
+
+    /// The error a failed run returns: the kept file's change, if there is one (the copy then starts again), else the
+    /// failure itself, as a full disk when it is one.
+    fn settle(&mut self, m: &mut Manifest, failure: Error) -> Error {
+        match self.check_kept(m) {
+            Err(kept_changed) => kept_changed,
+            Ok(()) if out_of_space(&failure) => Error::OutOfSpace { path: self.path.display().to_string() },
+            Ok(()) => failure,
+        }
+    }
+
+    /// The phases from the manifest's, to the swap's.
+    fn phases(&mut self, m: &mut Manifest) -> Result<Rebuilt> {
+        loop {
+            match m.phase {
+                Phase::Start => {
+                    self.move_aside(m)?;
+                    self.advance(m, Phase::Copy)?;
+                }
+                Phase::Copy => {
+                    self.progress.phase(PreparePhase::Carry);
+                    self.check_kept(m)?;
+                    self.check_room(m.kept_size)?;
+                    self.make_building()?;
+                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    self.copy(&mut conn, m)?;
+                    self.close(conn)?;
+                    self.advance(m, Phase::Index)?;
+                }
+                Phase::Index => {
+                    self.progress.phase(PreparePhase::Index);
+                    self.check_kept(m)?;
+                    self.check_room(m.kept_size)?;
+                    let mut conn = self.open_building(CACHE_INDEX_KIB)?;
+                    self.index(&mut conn)?;
+                    self.close(conn)?;
+                    self.advance(m, Phase::Verify)?;
+                }
+                Phase::Verify => {
+                    self.progress.phase(PreparePhase::Verify);
+                    self.check_kept(m)?;
+                    self.check_room(m.kept_size)?;
+                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    self.verify(&mut conn)?;
+                    self.close(conn)?;
+                    self.advance(m, Phase::Derive)?;
+                }
+                Phase::Derive => {
+                    self.progress.phase(PreparePhase::Derive);
+                    self.check_kept(m)?;
+                    self.check_room(m.kept_size)?;
+                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    self.derive(&mut conn)?;
+                    self.close(conn)?;
+                    self.advance(m, Phase::Finish)?;
+                }
+                Phase::Finish => {
+                    self.progress.phase(PreparePhase::Finish);
+                    self.check_kept(m)?;
+                    self.check_room(m.kept_size)?;
+                    let mut conn = self.open_building(CACHE_COPY_KIB)?;
+                    self.finish(&mut conn, m)?;
+                    self.close(conn)?;
+                    let building = building_path(self.path);
+                    self.progress.phase(PreparePhase::Fsync);
+                    std::fs::OpenOptions::new().write(true).open(&building)?.sync_all()?;
+                    let (size, time) = size_and_time(&std::fs::metadata(&building)?)?;
+                    m.built_size = size;
+                    m.built_time = time;
+                    self.advance(m, Phase::Swap)?;
+                }
+                Phase::Swap => return self.swap(m),
+            }
+        }
+    }
+
+    /// Moves the old file aside, to the kept name: the sidecars first, then the main file. Nothing is there to move on a
+    /// resume whose move was made.
+    fn move_aside(&mut self, m: &Manifest) -> Result<()> {
+        let path = self.path;
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        move_parts(path, &PARTS, "", &m.kept)
+            .map_err(|e| Error::step(format!("catalog {}: moving it aside to {}", path.display(), m.kept), e))?;
+        self.point("the move aside")
+    }
+
+    /// Makes the building file with the build's schema, its triggers and indexes set aside, unless one a copy began is there.
+    fn make_building(&mut self) -> Result<()> {
+        let building = building_path(self.path);
+        if building_ready(&building)? {
+            return Ok(());
+        }
+        pg_dbfile::remove_database(&building)?;
+        let mut conn = self.open_building(CACHE_COPY_KIB)?;
+        bring_to(&conn, &self.set, self.rules, version_in(&self.set)?, &Hooks::none())?;
+        let saved: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT type, name, sql FROM sqlite_schema WHERE type IN ('index', 'trigger') AND sql IS NOT NULL \
+                 ORDER BY rowid",
+            )?;
+            let rows: Vec<(String, String, String)> =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        // The saved text and the drops are one transaction with the progress tables' creation: a file that has the tables
+        // has its indexes and triggers set aside.
+        let tx = conn.transaction()?;
+        tx.execute_batch(REBUILD_TABLES)?;
+        for (seq, (kind, name, sql)) in saved.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO rebuild_ddl(seq, kind, name, sql) VALUES (?1, ?2, ?3, ?4)",
+                params![i64::try_from(seq).unwrap_or(i64::MAX), kind, name, sql],
+            )?;
+            let object = if kind == "index" { "INDEX" } else { "TRIGGER" };
+            tx.execute_batch(&format!("DROP {object} \"{}\"", name.replace('"', "\"\"")))?;
+        }
+        tx.commit()?;
+        self.point("the building file's schema")?;
+        self.close(conn)
+    }
+
+    /// The building file's connection: rollback-journal mode, full synchronous commits, exclusive, foreign keys off (the
+    /// copy's order is the keys', and the verify phase checks them), and the phase's page cache.
+    fn open_building(&self, cache_kib: i64) -> Result<Connection> {
+        let building = building_path(self.path);
+        let mut conn = Connection::open(&building)
+            .map_err(|e| Error::step(format!("catalog {}: opening its rebuild's file", self.path.display()), e))?;
+        pg_dbfile::install_progress(&mut conn, None)?;
+        conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
+        // Only an empty file takes this: the building file is made empty, so it is incremental from its first page.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = OFF;
+             PRAGMA temp_store = FILE; PRAGMA locking_mode = EXCLUSIVE;",
+        )?;
+        conn.pragma_update(None, "cache_size", -cache_kib)?;
+        register(&conn, self.rules)?;
+        Ok(conn)
+    }
+
+    fn close(&mut self, conn: Connection) -> Result<()> {
+        conn.close().map_err(|(_, e)| Error::from(e))
+    }
+
+    /// Copy: every CARRIED table in batches, then the one-table steps. Attaches the kept file for the copy and detaches it.
+    fn copy(&mut self, conn: &mut Connection, m: &Manifest) -> Result<()> {
+        if m.carry != Carry::Rows {
+            return Ok(());
+        }
+        let kept = beside(self.path, &m.kept);
+        let uri = attach_uri(&kept, AttachMode::Ro)
+            .map_err(|e| Error::step(format!("the kept catalog {}", kept.display()), e))?;
+        conn.execute("ATTACH DATABASE ?1 AS carried", [uri])
+            .map_err(|e| Error::step(format!("attaching the kept catalog {}", kept.display()), e))?;
+        // The attached file's own page cache (each attached database has its pager): `carried.cache_size`.
+        conn.execute_batch(&format!("PRAGMA carried.cache_size = -{CACHE_SOURCE_KIB};"))?;
+        let old_has_volumes = !table_columns(conn, "carried", "volumes")?.is_empty();
+        for table in CARRIED {
+            let step = format!("copy:{table}");
+            if is_done(conn, &step)? {
+                continue;
+            }
+            match *table {
+                "meta" => self.copy_meta(conn, &step)?,
+                "mfolders" => self.once(conn, &step, |tx| {
+                    tx.execute("INSERT OR IGNORE INTO mfolders(key) VALUES (x'00')", [])?;
+                    Ok(())
+                })?,
+                "volumes" if !old_has_volumes => self.once(conn, &step, |tx| {
+                    if table_columns(tx, "carried", "files")?.iter().any(|c| c == "volume") {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files \
+                             WHERE volume IS NOT NULL",
+                            [],
+                        )?;
+                    }
+                    Ok(())
+                })?,
+                _ => self.copy_batches(conn, table, old_has_volumes, &step)?,
+            }
+        }
+        // The one-table steps after the rows: the borders still due (the old layout's `analysis.borders_due`), the keys, the
+        // migrations' conversions, and the id high-water marks.
+        self.once(conn, "copy:borders", |tx| {
+            if table_columns(tx, "carried", "analysis")?.iter().any(|c| c == "borders_due") {
                 tx.execute(
-                    "INSERT INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files WHERE volume IS NOT NULL",
+                    "UPDATE main.files SET borders_due = 1 WHERE id IN (SELECT file_id FROM carried.analysis WHERE borders_due = 1)",
                     [],
                 )?;
             }
-            continue;
-        }
-        if matches!(*table, "folders" | "folder_failures") && !old_columns.is_empty() {
-            copy_folder_rows(&tx, table, &old_columns, placeholder_mid)?;
-            continue;
-        }
-        // Each column of the new layout the old file has, or one a conversion makes from the old file's columns.
-        let mut columns: Vec<&str> = Vec::new();
-        let mut values: Vec<String> = Vec::new();
-        for column in &new_columns {
-            if let Some(value) = converted(table, column, &old_columns, old_has_volumes) {
-                columns.push(column);
-                values.push(value);
-            } else if old_columns.iter().any(|o| o == column) {
-                columns.push(column);
-                values.push(column.clone());
+            Ok(())
+        })?;
+        let (rules, set) = (self.rules, self.set);
+        self.once(conn, "copy:keys", |tx| recompute_keys(tx, rules))?;
+        self.once(conn, "copy:convert", |tx| {
+            // The migrations' conversions, in order: none before the first release (the baseline is edited in place).
+            for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
+                if let Step::Rust(convert) = *step {
+                    convert(tx, Source::Carried, rules)?;
+                }
             }
+            Ok(())
+        })?;
+        self.once(conn, "copy:sequences", carry_sequences)?;
+        conn.execute_batch("DETACH DATABASE carried")?;
+        Ok(())
+    }
+
+    /// One step as one transaction: `work` runs in it, and the step is marked done with it.
+    fn once(
+        &mut self,
+        conn: &mut Connection,
+        step: &str,
+        work: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if is_done(conn, step)? {
+            return Ok(());
         }
-        if columns.is_empty() {
-            continue;
-        }
-        let (columns, values) = (columns.join(", "), values.join(", "));
-        if *table == "meta" {
-            // The file's own `path_rules` is this build's, and its `vacuum_owed` is the one this file's creation set: the
-            // copy's value for it is not the old file's. Its `key_version` is not the old file's either: the keys are made
-            // below, by this build's algorithm, and the mark is set for them.
+        let tx = conn.transaction()?;
+        work(&tx)?;
+        note_step(&tx, step, 0, true)?;
+        tx.commit()?;
+        self.point(step)
+    }
+
+    /// The `meta` rows the copy keeps: the old file's values, except the keys this build owns (`path_rules`, `vacuum_owed`,
+    /// `key_version`), and only for the keys the new catalog seeds.
+    fn copy_meta(&mut self, conn: &mut Connection, step: &str) -> Result<()> {
+        let new = table_columns(conn, "main", "meta")?;
+        let old = table_columns(conn, "carried", "meta")?;
+        let columns: Vec<String> = new.into_iter().filter(|c| old.contains(c)).collect();
+        let tx = conn.transaction()?;
+        if !columns.is_empty() {
+            let list = columns.join(", ");
             tx.execute(
                 &format!(
-                    "INSERT OR REPLACE INTO main.meta ({columns}) SELECT {columns} FROM carried.meta \
+                    "INSERT OR REPLACE INTO main.meta ({list}) SELECT {list} FROM carried.meta \
                      WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version')"
                 ),
                 [],
             )?;
-        } else {
-            // A plain insert: a row the layout refuses (a CHECK, a NOT NULL, a UNIQUE) is an error that rolls the copy back,
-            // not a row dropped. The old file has this build's layout, so none is expected.
-            tx.execute(&format!("INSERT INTO main.{table} ({columns}) SELECT {values} FROM carried.{table}"), [])?;
+        }
+        note_step(&tx, step, 0, true)?;
+        tx.commit()?;
+        self.point(step)
+    }
+
+    /// One table's rows, in batches of at most `self.batch`: each batch is an append of the next keys of the kept table, and
+    /// its last key is the cursor the next batch starts after.
+    fn copy_batches(&mut self, conn: &mut Connection, table: &str, old_has_volumes: bool, step: &str) -> Result<()> {
+        let new = table_columns(conn, "main", table)?;
+        let old = table_columns(conn, "carried", table)?;
+        if old.is_empty() {
+            // The old file has no such table: nothing to carry, as the one-transaction copy had.
+            return self.once(conn, step, |_| Ok(()));
+        }
+        let placeholder = match table {
+            "folders" | "folder_failures" if new.iter().any(|c| c == "mid") => Some(placeholder_mid(conn)?),
+            _ => None,
+        };
+        let pairs = carry_columns(table, &new, &old, old_has_volumes, placeholder)?;
+        if pairs.is_empty() {
+            return self.once(conn, step, |_| Ok(()));
+        }
+        let columns: Vec<&str> = pairs.iter().map(|(column, _)| column.as_str()).collect();
+        let values: Vec<&str> = pairs.iter().map(|(_, value)| value.as_str()).collect();
+        let keys = key_columns(conn, "carried", table)?;
+        let keys_sql = keys.join(", ");
+        // A row filter the table's own rules hold it to: `pdq_pairs` keeps the distances its CHECK admits.
+        let filter = (table == "pdq_pairs").then_some("distance BETWEEN 0 AND 31");
+        loop {
+            let tx = conn.transaction()?;
+            let cursor = read_cursor(&tx, step)?;
+            let (keyset, params) = cursor_clause(&keys, cursor.as_ref());
+            let clause = with_filter(&keyset, filter);
+            let inserted = i64::try_from(tx.execute(
+                &format!(
+                    "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table} {clause} ORDER BY {keys_sql} LIMIT {}",
+                    columns.join(", "),
+                    values.join(", "),
+                    self.batch
+                ),
+                params_from_iter(params.iter()),
+            )?)
+            .unwrap_or(0);
+            if inserted > 0 {
+                // The batch's last key, in the kept table's order: the rows it appended are the first `inserted` after the cursor.
+                let last: Vec<Value> = tx.query_row(
+                    &format!(
+                        "SELECT {keys_sql} FROM carried.{table} {clause} ORDER BY {keys_sql} LIMIT 1 OFFSET {}",
+                        inserted - 1
+                    ),
+                    params_from_iter(params.iter()),
+                    |r| (0..keys.len()).map(|i| r.get::<_, Value>(i)).collect::<rusqlite::Result<Vec<Value>>>(),
+                )?;
+                write_cursor(&tx, step, &last)?;
+            }
+            let done = inserted < self.batch;
+            note_step(&tx, step, inserted, done)?;
+            tx.commit()?;
+            self.point(step)?;
+            if done {
+                return Ok(());
+            }
         }
     }
-    // An extension the old file named and this build doesn't hold has no code ([`converted`]'s -1): its files are
-    // missing, as `lifecycle::mark_unheld_missing` makes a later build's.
-    tx.execute("UPDATE main.files SET missing = 1 WHERE ext < 0 AND missing = 0", [])?;
-    // The folders' and the merged folders' keys are made by this build's algorithm from the paths, merging the folders
-    // the rules make one (the placeholders [`copy_folder_rows`] gave them are replaced here, and the files follow).
-    crate::lifecycle::recompute_keys(&tx, rules)?;
-    // The migrations' conversions, in order, before the triggers are back (they would fire on the converted rows).
-    for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
-        if let Step::Rust(convert) = *step {
-            convert(&tx, Source::Carried, rules)?;
+
+    /// Index: each index from its saved text, one per transaction (`CREATE INDEX` on a large table is the one long statement
+    /// a resume may repeat, at most that one index).
+    fn index(&mut self, conn: &mut Connection) -> Result<()> {
+        let ddl: Vec<(String, String)> = {
+            let mut stmt = conn.prepare("SELECT name, sql FROM rebuild_ddl WHERE kind = 'index' ORDER BY seq")?;
+            let rows: Vec<(String, String)> =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for (name, sql) in ddl {
+            let step = format!("index:{name}");
+            if is_done(conn, &step)? {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            tx.execute_batch(&sql)?;
+            note_step(&tx, &step, 0, true)?;
+            tx.commit()?;
+            self.point(&step)?;
+        }
+        Ok(())
+    }
+
+    /// Verify: every foreign key of every table, checked by a paged keyset read of the child table. A page with an orphan is
+    /// a data error, so the rows are not carried.
+    fn verify(&mut self, conn: &mut Connection) -> Result<()> {
+        let tables: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
+            let rows: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for table in tables {
+            for (n, fk) in foreign_keys(conn, &table)?.iter().enumerate() {
+                self.verify_fk(conn, &table, n, fk)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_fk(&mut self, conn: &mut Connection, table: &str, n: usize, fk: &ForeignKey) -> Result<()> {
+        let step = format!("verify:{table}:{n}");
+        if is_done(conn, &step)? {
+            return Ok(());
+        }
+        let keys = key_columns(conn, "main", table)?;
+        let child_keys: Vec<String> = keys.iter().map(|k| format!("c.{k}")).collect();
+        let not_null: Vec<String> = fk.from.iter().map(|f| format!("c.{f} IS NOT NULL")).collect();
+        let matches: Vec<String> = fk.from.iter().zip(&fk.to).map(|(f, t)| format!("p.{t} = c.{f}")).collect();
+        let violated = format!(
+            "(({}) AND NOT EXISTS (SELECT 1 FROM main.\"{}\" AS p WHERE {}))",
+            not_null.join(" AND "),
+            fk.parent,
+            matches.join(" AND ")
+        );
+        let key_list = child_keys.join(", ");
+        loop {
+            let tx = conn.transaction()?;
+            let cursor = read_cursor(&tx, &step)?;
+            let (clause, params) = cursor_clause(&child_keys, cursor.as_ref());
+            let (count, last, orphan) = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT {key_list}, {violated} FROM main.\"{table}\" AS c {clause} ORDER BY {key_list} LIMIT {}",
+                    self.batch
+                ))?;
+                let mut rows = stmt.query(params_from_iter(params.iter()))?;
+                let mut count: i64 = 0;
+                let mut last: Option<Vec<Value>> = None;
+                let mut orphan: Option<String> = None;
+                while let Some(row) = rows.next()? {
+                    count += 1;
+                    let key: Vec<Value> =
+                        (0..keys.len()).map(|i| row.get::<_, Value>(i)).collect::<rusqlite::Result<_>>()?;
+                    if orphan.is_none() && row.get::<_, i64>(keys.len())? != 0 {
+                        orphan = Some(format!(
+                            "{table}: the row {key:?} has no {} row for its {} (foreign key {n})",
+                            fk.parent,
+                            fk.from.join(", ")
+                        ));
+                    }
+                    last = Some(key);
+                }
+                (count, last, orphan)
+            };
+            if let Some(text) = orphan {
+                // Nothing was written by this page: the transaction is dropped, and the copy starts again without the rows.
+                return Err(Error::step(format!("checking the foreign keys of {table}"), Orphan(text)));
+            }
+            if let Some(last) = last {
+                write_cursor(&tx, &step, &last)?;
+            }
+            let done = count < self.batch;
+            note_step(&tx, &step, 0, done)?;
+            tx.commit()?;
+            self.point(&step)?;
+            if done {
+                return Ok(());
+            }
         }
     }
-    carry_sequences(&tx)?;
-    for (_, sql) in &triggers {
-        tx.execute_batch(sql)?;
+
+    /// Derive: the folders' present counts (in batches of folder ids), the `counts` row (`counts::derive`), and `hash_runs`
+    /// per kind, each from the rows. Idempotent per step, so a resume runs it again where it stopped.
+    fn derive(&mut self, conn: &mut Connection) -> Result<()> {
+        let step = "derive:folders";
+        loop {
+            let tx = conn.transaction()?;
+            let after = match read_cursor(&tx, step)? {
+                Some(values) => match values.first() {
+                    Some(Value::Integer(id)) => *id,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            let upto: Option<i64> = tx.query_row(
+                "SELECT max(id) FROM (SELECT id FROM folders WHERE id > ?1 ORDER BY id LIMIT ?2)",
+                params![after, self.batch],
+                |r| r.get(0),
+            )?;
+            let Some(upto) = upto else {
+                note_step(&tx, step, 0, true)?;
+                tx.commit()?;
+                self.point(step)?;
+                break;
+            };
+            tx.execute(
+                "UPDATE folders SET present = (SELECT count(*) FROM files AS f WHERE f.folder_id = folders.id AND f.missing = 0) \
+                 WHERE id > ?1 AND id <= ?2",
+                params![after, upto],
+            )?;
+            write_cursor(&tx, step, &[Value::Integer(upto)])?;
+            note_step(&tx, step, 0, false)?;
+            tx.commit()?;
+            self.point(step)?;
+        }
+        if !is_done(conn, "derive:counts")? {
+            counts::derive(conn)?;
+            let tx = conn.transaction()?;
+            note_step(&tx, "derive:counts", 0, true)?;
+            tx.commit()?;
+            self.point("derive:counts")?;
+        }
+        for (kind, column) in [(0_i64, "file_hash"), (1_i64, "pixel_hash")] {
+            let step = format!("derive:hash_runs:{kind}");
+            if is_done(conn, &step)? {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM hash_runs WHERE kind = ?1", [kind])?;
+            derive_hash_runs_kind(&tx, kind, column)?;
+            note_step(&tx, &step, 0, true)?;
+            tx.commit()?;
+            self.point(&step)?;
+        }
+        Ok(())
     }
-    tx.commit()?;
+
+    /// Finish: the triggers from their saved text, the progress tables dropped, `written_by` set, all in one transaction;
+    /// then the lock is let go and the carried counts are read. A finish that was made (the progress tables are gone) is
+    /// not made again.
+    fn finish(&mut self, conn: &mut Connection, m: &mut Manifest) -> Result<()> {
+        if table_exists(conn, "rebuild_progress")? {
+            let tx = conn.transaction()?;
+            let triggers: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT sql FROM rebuild_ddl WHERE kind = 'trigger' ORDER BY seq")?;
+                let rows: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                rows
+            };
+            for sql in &triggers {
+                tx.execute_batch(sql)?;
+            }
+            tx.execute_batch("DROP TABLE rebuild_cursor; DROP TABLE rebuild_progress; DROP TABLE rebuild_ddl;")?;
+            tx.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")])?;
+            tx.commit()?;
+            self.point("the finish")?;
+        }
+        conn.pragma_update(None, "locking_mode", "NORMAL")?;
+        if m.carry == Carry::Rows {
+            let files: i64 = conn.query_row("SELECT files FROM counts WHERE id = 1", [], |r| r.get(0))?;
+            let folders: i64 = conn.query_row("SELECT count(*) FROM roots", [], |r| r.get(0))?;
+            m.carried_files = u64::try_from(files).unwrap_or(0);
+            m.carried_folders = u64::try_from(folders).unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    /// Swap: the building file takes the name (`rename_no_replace`: the path is free once the old file is moved), the
+    /// folder is flushed, and the manifest is removed. On a resume, a path already holding the built file (identity: size
+    /// and last write time) is the swap made; any other file there is `RebuildBlocked`.
+    fn swap(&mut self, m: &mut Manifest) -> Result<Rebuilt> {
+        self.progress.phase(PreparePhase::Swap);
+        self.check_kept(m)?;
+        let path = self.path;
+        let building = building_path(path);
+        let built = (m.built_size, m.built_time);
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                if size_and_time(&meta)? != built || building.try_exists()? {
+                    return Err(Error::RebuildBlocked { path: path.display().to_string() });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(e) = rename_no_replace(&building, path) {
+                    return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        Error::RebuildBlocked { path: path.display().to_string() }
+                    } else {
+                        Error::Io(e)
+                    });
+                }
+                self.point("the swap")?;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            if let Err(e) = sync_folder(dir) {
+                tracing::warn!(path = %path.display(), error = %e, "catalog folder not flushed after its rebuild");
+            }
+        } else if let Err(e) = sync_folder(Path::new(".")) {
+            tracing::warn!(path = %path.display(), error = %e, "catalog folder not flushed after its rebuild");
+        }
+        std::fs::remove_file(manifest_path(path))
+            .map_err(|e| Error::step(format!("catalog {}: removing its rebuild's manifest", path.display()), e))?;
+        let carried = match &m.carry {
+            Carry::Rows => Carried::Rows { files: m.carried_files, folders: m.carried_folders },
+            Carry::Nothing(reason) => Carried::Nothing { reason: reason.clone() },
+        };
+        Ok(Rebuilt { kept: beside(path, &m.kept), why: m.why.clone(), carried })
+    }
+
+    /// Writes the manifest (through `Staged`: written, flushed and renamed over the last one), and is a point.
+    fn write_manifest(&mut self, m: &Manifest) -> Result<()> {
+        let mut staged = Staged::create(&manifest_path(self.path))?;
+        staged.write_all(m.to_text().as_bytes())?;
+        staged.commit()?;
+        self.point("the manifest")
+    }
+
+    fn advance(&mut self, m: &mut Manifest, next: Phase) -> Result<()> {
+        m.phase = next;
+        self.write_manifest(m)
+    }
+
+    /// The copy starts again: the building file is removed, and the manifest says so.
+    fn restart_copy(&mut self, m: &mut Manifest) -> Result<()> {
+        m.phase = Phase::Copy;
+        pg_dbfile::remove_database(&building_path(self.path))?;
+        self.write_manifest(m)
+    }
+
+    /// The copy starts again without the rows, for the reason given (a data error, or corruption).
+    fn restart_without_rows(&mut self, m: &mut Manifest, reason: String) -> Result<()> {
+        m.carry = Carry::Nothing(reason);
+        self.restart_copy(m)
+    }
+
+    /// The kept file, checked against what the manifest recorded. A change restarts the copy from the file as it is now,
+    /// and is returned as `KeptChanged`.
+    fn check_kept(&mut self, m: &mut Manifest) -> Result<()> {
+        if !m.readable {
+            return Ok(());
+        }
+        let kept = beside(self.path, &m.kept);
+        let Some(why) = kept_change(&kept, m)? else {
+            return Ok(());
+        };
+        let (counter, size) = kept_identity(&kept)?;
+        m.kept_counter = counter;
+        m.kept_size = size;
+        self.restart_copy(m)?;
+        Err(Error::KeptChanged { path: self.path.display().to_string(), kept: kept.display().to_string(), why })
+    }
+
+    /// The room a phase needs: the rows it writes (at most the kept file's size), twice that for the largest index (bounded
+    /// by the same size), and a GiB. Refused with both values named when the volume has less.
+    fn check_room(&self, kept_size: u64) -> Result<()> {
+        let needed = kept_size.saturating_mul(3).saturating_add(GIB);
+        let folder = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let free = match self.free_space {
+            Some(space) => space(folder),
+            None => pg_platform::volume::space(folder).map(|s| s.free),
+        };
+        match free {
+            Some(free) if free < needed => {
+                let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+                Err(Error::NoSpace { path: self.path.display().to_string(), needed: mb(needed), free: mb(free) })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A foreign key of a table: its parent, and the child's and the parent's columns in order.
+struct ForeignKey {
+    parent: String,
+    from: Vec<String>,
+    to: Vec<String>,
+}
+
+/// The foreign keys of `table`, one per constraint, with a parent key that names no columns read as the parent's primary key.
+fn foreign_keys(conn: &Connection, table: &str) -> Result<Vec<ForeignKey>> {
+    let rows: Vec<(i64, String, String, Option<String>)> = {
+        let mut stmt =
+            conn.prepare("SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1) ORDER BY id, seq")?;
+        let found: Vec<(i64, String, String, Option<String>)> = stmt
+            .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        found
+    };
+    // A parent column of "" is one the constraint names by the parent's primary key (`REFERENCES parent` with no list).
+    let mut out: Vec<(i64, ForeignKey)> = Vec::new();
+    for (id, parent, from, to) in rows {
+        let to = to.unwrap_or_default();
+        match out.last_mut() {
+            Some((last, fk)) if *last == id => {
+                fk.from.push(from);
+                fk.to.push(to);
+            }
+            _ => out.push((id, ForeignKey { parent, from: vec![from], to: vec![to] })),
+        }
+    }
+    let mut fks = Vec::with_capacity(out.len());
+    for (_, mut fk) in out {
+        if fk.to.iter().any(String::is_empty) {
+            fk.to = primary_columns(conn, "main", &fk.parent)?;
+        }
+        fks.push(fk);
+    }
+    Ok(fks)
+}
+
+/// Carry the sequences of the old file's AUTOINCREMENT tables: the copy's sequence is raised to the old one's, and never
+/// lowered, so an id the old catalog had freed is not handed out again. A file with no `sqlite_sequence` has nothing to carry.
+fn carry_sequences(tx: &Transaction<'_>) -> Result<()> {
+    let old_has_sequences: i64 =
+        tx.query_row("SELECT count(*) FROM carried.sqlite_schema WHERE name = 'sqlite_sequence'", [], |r| r.get(0))?;
+    if old_has_sequences == 0 {
+        return Ok(());
+    }
+    for table in ["scans", "files", "folders", "roots"] {
+        tx.execute(
+            "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?1)) \
+             WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?1)",
+            [table],
+        )?;
+        tx.execute(
+            "INSERT INTO main.sqlite_sequence(name, seq) SELECT ?1, seq FROM carried.sqlite_sequence WHERE name = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1)",
+            [table],
+        )?;
+    }
     Ok(())
 }
 
@@ -414,67 +1556,187 @@ fn converted(table: &str, column: &str, old: &[String], old_has_volumes: bool) -
     }
 }
 
-/// The folder tables are copied with their ids kept (the files and the ledger point at them), each row's path as bytes (the
-/// old layout stored it as text), and its keys as placeholders: a `path_key` unique to the row (its id's digits), and, for
-/// the folders, the placeholder merged folder `mid`. The keys are made from the paths, the folders the new rules make one
-/// are merged, and each folder is moved to its merged folder, by [`crate::lifecycle::recompute_keys`], which the copy runs
-/// next.
-fn copy_folder_rows(tx: &rusqlite::Transaction<'_>, table: &str, old: &[String], mid: Option<i64>) -> Result<()> {
-    let new = table_columns(tx, "main", table)?;
-    let mut columns: Vec<String> = Vec::new();
-    let mut values: Vec<String> = Vec::new();
-    for column in &new {
-        if column == "path_key" || column == "mid" || !old.iter().any(|o| o == column) {
-            continue;
+/// Folds the duplicate runs of one hash kind (kind 0: the file hash; kind 1: the pixel hash) from the analyses, exactly as its
+/// triggers keep it: `total` counts the analyses of a hash, `present` the present files among them, and `present_xor` the
+/// XOR of their present files' ids. One ordered scan of the hash index, folded run by run: memory holds one run at a time.
+fn derive_hash_runs_kind(tx: &Transaction<'_>, kind: i64, column: &str) -> Result<()> {
+    let mut stmt = tx.prepare(&format!(
+        "SELECT a.{column}, a.file_id, f.missing FROM main.analysis a JOIN main.files f ON f.id = a.file_id \
+         WHERE a.{column} IS NOT NULL ORDER BY a.{column}, a.file_id"
+    ))?;
+    let mut rows = stmt.query([])?;
+    // The run in progress: its hash, total, present count and present XOR.
+    let mut run: Option<(Vec<u8>, i64, i64, i64)> = None;
+    while let Some(row) = rows.next()? {
+        let hash: Vec<u8> = row.get(0)?;
+        let id: i64 = row.get(1)?;
+        let present = row.get::<_, i64>(2)? == 0;
+        match &mut run {
+            Some((current, total, count, xor)) if *current == hash => {
+                *total += 1;
+                if present {
+                    *count += 1;
+                    *xor ^= id;
+                }
+            }
+            _ => {
+                if let Some((done, total, count, xor)) = run.take() {
+                    insert_hash_run(tx, kind, &done, total, count, xor)?;
+                }
+                run = Some((hash, 1, i64::from(present), if present { id } else { 0 }));
+            }
         }
-        columns.push(column.clone());
-        values.push(if column == "path" { "CAST(path AS BLOB)".to_string() } else { column.clone() });
     }
-    // The id's decimal digits: unique to the row, and never a key a folder gets (a key ends in a terminator byte).
-    columns.push("path_key".to_string());
-    values.push("CAST(id AS BLOB)".to_string());
-    if new.iter().any(|c| c == "mid") {
-        let mid = mid.ok_or(Error::Stored { what: "the merged folders are made before the folders" })?;
-        columns.push("mid".to_string());
-        values.push(mid.to_string());
+    if let Some((done, total, count, xor)) = run.take() {
+        insert_hash_run(tx, kind, &done, total, count, xor)?;
     }
+    Ok(())
+}
+
+fn insert_hash_run(tx: &Transaction<'_>, kind: i64, hash: &[u8], total: i64, present: i64, xor: i64) -> Result<()> {
     tx.execute(
-        &format!("INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table}", columns.join(", "), values.join(", ")),
-        [],
+        "INSERT INTO main.hash_runs(kind, hash, total, present, present_xor) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![kind, hash, total, present, xor],
     )?;
     Ok(())
 }
 
-/// The ids' high-water marks of the old catalog (`sqlite_sequence`, of the `AUTOINCREMENT` tables: `scans`, `files`,
-/// `folders` and `roots`) are carried over: the copy's sequence is its largest copied id, so an id the old catalog had
-/// freed above that would be handed out again. The sequence is raised to the old one's, and never lowered; a table
-/// without a row there (none freed yet) is given the old one's. A file with no `sqlite_sequence` (none of its tables is
-/// AUTOINCREMENT) has nothing to carry.
-fn carry_sequences(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    let old_has_sequences: i64 =
-        tx.query_row("SELECT count(*) FROM carried.sqlite_schema WHERE name = 'sqlite_sequence'", [], |r| r.get(0))?;
-    if old_has_sequences == 0 {
-        return Ok(());
+#[cfg(test)]
+mod oracle {
+    //! The one-transaction copy this module replaced, kept as the oracle the chunked copy is compared with (`copy_tables` as
+    //! it was: the whole copy in one transaction, the derived state from whole-table passes).
+
+    use super::*;
+
+    /// Copies the rows of the old catalog at `old` into `conn` in one transaction (the oracle's whole copy).
+    pub(super) fn carry_rows_oracle(
+        conn: &mut Connection,
+        old: &Path,
+        set: &SchemaSet<'_>,
+        rules: PathRules,
+    ) -> Result<()> {
+        let bound = pg_platform::sqlite::attach_bytes(old).map_err(|e| Error::step("the old catalog", e))?;
+        conn.execute("ATTACH DATABASE ?1 AS carried", [bound])
+            .map_err(|e| Error::step("attaching the old catalog", e))?;
+        let copied = copy_tables_oracle(conn, set, rules);
+        conn.execute_batch("DETACH DATABASE carried")?;
+        copied
     }
-    for table in ["scans", "files", "folders", "roots"] {
-        tx.execute(
-            "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?1)) \
-             WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?1)",
-            [table],
-        )?;
-        tx.execute(
-            "INSERT INTO main.sqlite_sequence(name, seq) SELECT ?1, seq FROM carried.sqlite_sequence WHERE name = ?1 \
-             AND NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1)",
-            [table],
-        )?;
+
+    fn copy_tables_oracle(conn: &mut Connection, set: &SchemaSet<'_>, rules: PathRules) -> Result<()> {
+        let triggers: Vec<(String, String)> = conn
+            .prepare("SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let tx = conn.transaction()?;
+        for (name, _) in &triggers {
+            tx.execute_batch(&format!("DROP TRIGGER main.\"{name}\""))?;
+        }
+        let old_has_volumes = !table_columns(&tx, "carried", "volumes")?.is_empty();
+        let mut placeholder = None;
+        for table in CARRIED {
+            let new_columns = table_columns(&tx, "main", table)?;
+            let old_columns = table_columns(&tx, "carried", table)?;
+            if *table == "mfolders" {
+                placeholder =
+                    Some(tx.query_row("INSERT INTO main.mfolders(key) VALUES (x'00') RETURNING id", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?);
+                continue;
+            }
+            if *table == "volumes" && !old_has_volumes {
+                if table_columns(&tx, "carried", "files")?.iter().any(|c| c == "volume") {
+                    tx.execute("INSERT INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files WHERE volume IS NOT NULL", [])?;
+                }
+                continue;
+            }
+            if matches!(*table, "folders" | "folder_failures") && !old_columns.is_empty() {
+                let mid = placeholder;
+                let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, mid)?;
+                let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
+                let values: Vec<&str> = pairs.iter().map(|(_, v)| v.as_str()).collect();
+                tx.execute(
+                    &format!(
+                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table}",
+                        columns.join(", "),
+                        values.join(", ")
+                    ),
+                    [],
+                )?;
+                continue;
+            }
+            let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, None)?;
+            if pairs.is_empty() {
+                continue;
+            }
+            let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
+            let values: Vec<&str> = pairs.iter().map(|(_, v)| v.as_str()).collect();
+            if *table == "meta" {
+                tx.execute(
+                    &format!(
+                        "INSERT OR REPLACE INTO main.meta ({0}) SELECT {0} FROM carried.meta \
+                         WHERE key IN (SELECT key FROM main.meta) AND key NOT IN ('path_rules', 'vacuum_owed', 'key_version')",
+                        columns.join(", ")
+                    ),
+                    [],
+                )?;
+            } else {
+                tx.execute(
+                    &format!(
+                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table}",
+                        columns.join(", "),
+                        values.join(", ")
+                    ),
+                    [],
+                )?;
+            }
+        }
+        if table_columns(&tx, "carried", "analysis")?.iter().any(|c| c == "borders_due") {
+            tx.execute(
+                "UPDATE main.files SET borders_due = 1 WHERE id IN (SELECT file_id FROM carried.analysis WHERE borders_due = 1)",
+                [],
+            )?;
+        }
+        tx.execute("UPDATE main.files SET missing = 1 WHERE ext < 0 AND missing = 0", [])?;
+        recompute_keys(&tx, rules)?;
+        for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
+            if let Step::Rust(convert) = *step {
+                convert(&tx, Source::Carried, rules)?;
+            }
+        }
+        derive_folder_presence(&tx)?;
+        derive_hash_runs(&tx)?;
+        counts::derive(&tx)?;
+        carry_sequences(&tx)?;
+        for (_, sql) in &triggers {
+            tx.execute_batch(sql)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
-    Ok(())
+
+    /// Sets every folder's `present` to its count of present files, in one pass.
+    fn derive_folder_presence(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute(
+            "UPDATE main.folders SET present = (SELECT count(*) FROM main.files f WHERE f.folder_id = folders.id AND f.missing = 0)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Rebuilds `hash_runs` for both kinds, in one pass each.
+    fn derive_hash_runs(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute("DELETE FROM main.hash_runs", [])?;
+        derive_hash_runs_kind(tx, 0, "file_hash")?;
+        derive_hash_runs_kind(tx, 1, "pixel_hash")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema::{Hooks, SCHEMA, bring_to, current_version};
+    use crate::test_support::versions;
     use pg_platform::native::PATH_RULES;
     use pg_testkit::run_folder;
 
@@ -493,168 +1755,348 @@ mod tests {
         conn.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap()
     }
 
-    /// The copy keeps the new file's own `vacuum_owed`: the old file's mark (set when it was made without incremental
-    /// auto-vacuum) is not carried over, since the new file was made with it.
+    /// Rebuilds the catalog at `path` in place, from its old connection, as `Catalog::prepare` does.
+    fn rebuild_in_place(path: &Path, batch: i64) -> Result<Rebuilt> {
+        let old = Connection::open(path).unwrap();
+        let mut run = Run::new(path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        run.batch = batch;
+        run.rebuild(old, "a test's difference".to_string(), true)
+    }
+
+    fn carried_rows(rebuilt: &Rebuilt) -> Option<u64> {
+        match &rebuilt.carried {
+            Carried::Rows { files, .. } => Some(*files),
+            Carried::Nothing { .. } => None,
+        }
+    }
+
+    /// The manifest round-trips through its text, escapes included, and the text is one line per field.
+    #[test]
+    fn the_manifest_round_trips_through_its_text() {
+        let m = Manifest {
+            digest: "00ff".to_string(),
+            phase: Phase::Verify,
+            why: "an index\nthat spans\\lines".to_string(),
+            kept: ".replaced.1".to_string(),
+            readable: true,
+            kept_counter: 7,
+            kept_size: 4096,
+            carry: Carry::Nothing("a CHECK failed:\nrow 3".to_string()),
+            built_size: 0,
+            built_time: -1,
+            carried_files: 2,
+            carried_folders: 3,
+        };
+        let back = Manifest::from_text(&m.to_text()).unwrap();
+        assert_eq!(back, m);
+        assert!(Manifest::from_text("pg-rebuild 99\n").is_err(), "another format is not resumed");
+    }
+
+    /// The phases run in their order, and a manifest's word for each is the one `parse` reads.
+    #[test]
+    fn the_phases_are_in_order_and_their_words_parse_back() {
+        let all = [Phase::Start, Phase::Copy, Phase::Index, Phase::Verify, Phase::Derive, Phase::Finish, Phase::Swap];
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+        for phase in all {
+            assert_eq!(Phase::parse(phase.key()), Some(phase));
+        }
+    }
+
+    /// The digest changes with the baseline and the path rules, and is the same for the same build.
+    #[test]
+    fn the_digest_names_the_build_and_the_rules() {
+        let again = digest(&SCHEMA, PATH_RULES).unwrap();
+        assert_eq!(digest(&SCHEMA, PATH_RULES).unwrap(), again);
+        let other = SchemaSet { baseline: "CREATE TABLE other(x);", migrations: &[] };
+        assert_ne!(digest(&other, PATH_RULES).unwrap(), again);
+    }
+
+    /// The copy keeps the new file's own `vacuum_owed`: the old file's mark is not carried over.
     #[test]
     fn the_copy_keeps_the_new_files_vacuum_mark() {
         let dir = run_folder("scratch_catalog", "vacuum-mark").unwrap();
-        let old_path = dir.join("old.sqlite");
-        drop(made(&old_path, false));
-        assert_eq!(vacuum_owed(&Connection::open(&old_path).unwrap()), 1, "the old file owes a vacuum");
-        let new_path = dir.join("new.sqlite");
-        let mut new = made(&new_path, true);
-        assert_eq!(vacuum_owed(&new), 0);
-        carry_rows(&mut new, &old_path, &SCHEMA, PATH_RULES).unwrap();
-        assert_eq!(vacuum_owed(&new), 0, "the copy did not carry the old file's mark");
-        drop(new);
+        let path = dir.join("catalog.sqlite");
+        drop(made(&path, false));
+        assert_eq!(vacuum_owed(&Connection::open(&path).unwrap()), 1, "the old file owes a vacuum");
+        rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        assert_eq!(vacuum_owed(&Connection::open(&path).unwrap()), 0, "the copy did not carry the old file's mark");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A queued write the layout refuses (its value out of its kind's range: the CHECK) is an error that rolls the copy
-    /// back, not a row dropped: the old file has such a row only because its constraints were off.
+    /// A row the layout refuses (its value out of its kind's range: the CHECK) is a data error: the copy starts again with no
+    /// rows, the reason is the constraint's, and nothing of the old file's rows is carried.
     #[test]
-    fn a_queued_write_the_layout_refuses_is_an_error_not_a_dropped_row() {
+    fn a_refused_row_is_a_data_error_that_carries_nothing() {
         let dir = run_folder("scratch_catalog", "refused-write").unwrap();
-        let old_path = dir.join("old.sqlite");
+        let path = dir.join("catalog.sqlite");
         {
-            let old = made(&old_path, true);
+            let old = made(&path, true);
             old.execute_batch(
                 "PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF;
                  INSERT INTO file_writes(file_id, kind, value, queued) VALUES (1, 'rating', 9, 0);",
             )
             .unwrap();
         }
-        let new_path = dir.join("new.sqlite");
-        let mut new = made(&new_path, true);
-        let error = carry_rows(&mut new, &old_path, &SCHEMA, PATH_RULES).unwrap_err().to_string();
-        assert!(error.contains("CHECK"), "{error}");
-        let rows: i64 = new.query_row("SELECT count(*) FROM file_writes", [], |r| r.get(0)).unwrap();
-        assert_eq!(rows, 0, "the copy is rolled back");
-        drop(new);
+        let rebuilt = rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        match &rebuilt.carried {
+            Carried::Nothing { reason } => assert!(reason.contains("CHECK"), "{reason}"),
+            Carried::Rows { .. } => panic!("the refused row's rows were carried"),
+        }
+        let rows: i64 =
+            Connection::open(&path).unwrap().query_row("SELECT count(*) FROM file_writes", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The old layout keyed a folder by its exact path, so one folder spelled in two cases was two rows. Carried, the two
-    /// are one folder: the lower id is kept, both folders' files are that folder's, and its key is the rules' key for
-    /// its path. (Windows: the rules fold case.)
-    #[cfg(windows)]
+    /// A file whose folder is not in the old catalog is an orphan, found by the verify phase: a data error, so nothing is
+    /// carried, and the reason names the foreign key.
     #[test]
-    fn folders_spelled_in_two_cases_carry_over_as_one_folder() {
-        let dir = run_folder("scratch_catalog", "carry-cases").unwrap();
-        let old_path = dir.join("old.sqlite");
+    fn an_orphan_row_is_a_data_error_that_carries_nothing() {
+        let dir = run_folder("scratch_catalog", "orphan").unwrap();
+        let path = dir.join("catalog.sqlite");
         {
-            let old = Connection::open(&old_path).unwrap();
+            let old = made(&path, true);
+            // An analysis of a file that is not there: the copy takes it as it is, and the verify phase finds it.
             old.execute_batch(
-                "CREATE TABLE folders(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, key BLOB NOT NULL);
-                 CREATE TABLE files(id INTEGER PRIMARY KEY, volume INTEGER, file_ref INTEGER, folder_id INTEGER NOT NULL,
-                     name BLOB NOT NULL, ext TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,
-                     mtime INTEGER NOT NULL, order_key BLOB NOT NULL);
-                 INSERT INTO folders VALUES (1, 'D:\\p', x'00'), (2, 'd:\\P', x'00');
-                 INSERT INTO files VALUES (1, 1, 1, 1, x'61', 'jpg', 'image', 1, 1, x'61'),
-                     (2, 1, 2, 2, x'62', 'jpg', 'image', 1, 1, x'62');",
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed) VALUES (999, 1, 1, 1, 0, 0, 1);",
             )
             .unwrap();
         }
-        let new_path = dir.join("new.sqlite");
-        let mut new = made(&new_path, true);
-        carry_rows(&mut new, &old_path, &SCHEMA, PATH_RULES).unwrap();
-        let folders: Vec<(i64, String)> = {
-            let mut stmt = new.prepare("SELECT id, CAST(path AS TEXT) FROM folders ORDER BY id").unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
-        };
-        assert_eq!(folders, [(1, "D:\\p".to_string())], "one folder, the lower id kept");
-        let files: Vec<(i64, i64)> = {
-            let mut stmt = new.prepare("SELECT id, folder_id FROM files ORDER BY id").unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
-        };
-        assert_eq!(files, [(1, 1), (2, 1)], "both files are the folder's");
-        let key: Vec<u8> = new.query_row("SELECT path_key FROM folders WHERE id = 1", [], |r| r.get(0)).unwrap();
-        let folder = PATH_RULES.parse(r"D:\p").unwrap();
-        assert_eq!(key, PATH_RULES.path_key(&folder));
-        drop(new);
+        let rebuilt = rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        match &rebuilt.carried {
+            Carried::Nothing { reason } => assert!(reason.contains("foreign key"), "{reason}"),
+            Carried::Rows { .. } => panic!("the orphan's rows were carried"),
+        }
+        let rows: i64 =
+            Connection::open(&path).unwrap().query_row("SELECT count(*) FROM analysis", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the copy starts again without the rows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The layout before the size plan (`docs/plans/CATALOG_SIZE_PLAN.md`) held names where this one holds codes, each
-    /// file's volume serial, and stored keys (`folders.match_key`, `files.order_key`); a video's codec was its
-    /// `analysis.format`. Carried, each name is its code, the serials are interned, the keys are made from the paths
-    /// (two drives' copies of a folder are one merged folder), and the codec is in its own column. An extension this
-    /// build doesn't hold leaves its file missing. (Windows: the paths are drive paths.)
-    #[cfg(windows)]
+    /// Two files with one identity are a duplicate: the named unique index refuses it in the index phase, a data error, so
+    /// nothing is carried, and the reason names the constraint.
     #[test]
-    fn the_layout_before_the_codes_carries_over_converted() {
-        use pg_model::detection::{Class, Edge, Kind as SideKind, Reason};
-        use pg_model::format::Format;
-        use pg_model::media::Ext;
-        let dir = run_folder("scratch_catalog", "carry-codes").unwrap();
-        let old_path = dir.join("old.sqlite");
+    fn a_duplicate_identity_is_a_data_error_that_carries_nothing() {
+        let dir = run_folder("scratch_catalog", "duplicate").unwrap();
+        let path = dir.join("catalog.sqlite");
         {
-            let old = Connection::open(&old_path).unwrap();
+            let old = made(&path, true);
+            // The old layout had no unique index on the identity to refuse the duplicate: it is dropped first.
             old.execute_batch(
-                r"CREATE TABLE folders(id INTEGER PRIMARY KEY, path BLOB NOT NULL, path_key BLOB NOT NULL UNIQUE,
-                     match_key BLOB NOT NULL);
-                 CREATE TABLE files(id INTEGER PRIMARY KEY, volume INTEGER, file_ref INTEGER, folder_id INTEGER NOT NULL,
-                     name BLOB NOT NULL, ext TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL,
-                     mtime INTEGER NOT NULL, missing INTEGER NOT NULL DEFAULT 0, order_key BLOB NOT NULL);
-                 CREATE TABLE analysis(file_id INTEGER PRIMARY KEY, version INTEGER NOT NULL, size INTEGER NOT NULL,
-                     mtime INTEGER NOT NULL, rotation INTEGER NOT NULL, kind TEXT NOT NULL, analyzed INTEGER NOT NULL,
-                     format TEXT);
-                 CREATE TABLE border_sides(file_id INTEGER NOT NULL, pass INTEGER NOT NULL, edge TEXT NOT NULL,
-                     kind TEXT NOT NULL, class TEXT NOT NULL, depth INTEGER NOT NULL, straight REAL NOT NULL,
-                     rejected TEXT, PRIMARY KEY(file_id, pass, edge)) WITHOUT ROWID;
-                 INSERT INTO folders VALUES (1, CAST('D:\p' AS BLOB), x'01', x'00'), (2, CAST('E:\P' AS BLOB), x'02', x'00');
-                 INSERT INTO files VALUES (1, 9000000000, 1, 1, x'612e6a7067', 'jpg', 'image', 1, 1, 0, x'00'),
-                     (2, -5, 2, 2, x'622e6d7034', 'mp4', 'video', 1, 1, 0, x'00'),
-                     (3, 9000000000, 3, 1, x'632e787878', 'xxx', 'image', 1, 1, 0, x'00');
-                 INSERT INTO analysis VALUES (1, 1, 1, 1, 0, 'image', 1, 'jpeg'), (2, 1, 1, 1, 0, 'video', 1, 'h264');
-                 INSERT INTO border_sides VALUES (1, 0, 'left', 'blur', 'blur', 3, 1.0, 'no_seam');",
+                "DROP INDEX files_identity;
+                 INSERT INTO volumes(serial) VALUES (1);
+                 INSERT INTO mfolders(key) VALUES (x'01');
+                 INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1);
+                 INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
+                     VALUES (1, 5, 1, 1, x'61', 1, 0, 1, 1), (1, 5, 1, 1, x'62', 1, 0, 1, 1);",
             )
             .unwrap();
         }
-        let new_path = dir.join("new.sqlite");
-        let mut new = made(&new_path, true);
-        carry_rows(&mut new, &old_path, &SCHEMA, PATH_RULES).unwrap();
-        let files: Vec<(i64, i64, i64, i64, i64)> = {
-            let mut stmt = new
-                .prepare("SELECT f.id, v.serial, f.ext, f.kind, f.missing FROM files f JOIN volumes v ON v.id = f.volume ORDER BY f.id")
+        let rebuilt = rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        match &rebuilt.carried {
+            Carried::Nothing { reason } => assert!(reason.contains("UNIQUE"), "{reason}"),
+            Carried::Rows { .. } => panic!("the duplicate's rows were carried"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The old catalog's rows for the oracle: a catalog with folders, files (some missing), analyses with duplicate hashes, and
+    /// a drifted index so that it is rebuilt. Built with the triggers on, as the app builds one.
+    fn populated_old(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        drop(crate::Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        // The files' name index is `path_name_key(name)`: a connection that writes `files` needs the function.
+        pg_query::register_functions(&conn, PATH_RULES).unwrap();
+        conn.execute_batch(
+            "INSERT INTO volumes(serial) VALUES (1);
+             INSERT INTO mfolders(key) VALUES (x'01'), (x'02');
+             INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1),
+                 (2, CAST('/b' AS BLOB), x'0202', 2);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
+             INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing, pending)
+                 SELECT 1, i, 1 + (i % 2), 1 + (i % 2), CAST('f' || i AS BLOB), 1, 0, i * 10, 1000 + i,
+                        CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0 FROM n;
+             INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash)
+                 SELECT id, 1, size, mtime, 0, 0, 1, CAST('h' || (id % 5) AS BLOB) FROM files;
+             CREATE INDEX drift_extra ON files(size);",
+        )
+        .unwrap();
+        drop(conn);
+        path
+    }
+
+    /// The whole catalog as text, for comparison: every table's rows in key order, and the schema by name. The `written_by`
+    /// mark is left out (the oracle does not set it).
+    fn dump(path: &Path) -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let mut out = Vec::new();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for table in &tables {
+            let columns = table_columns(&conn, "main", table).unwrap();
+            let order: Vec<String> = (1..=columns.len()).map(|i| i.to_string()).collect();
+            let filter = if table == "meta" { " WHERE key <> 'written_by'" } else { "" };
+            let mut stmt =
+                conn.prepare(&format!("SELECT * FROM main.\"{table}\"{filter} ORDER BY {}", order.join(", "))).unwrap();
+            let width = columns.len();
+            let rows = stmt
+                .query_map([], |r| (0..width).map(|i| r.get::<_, Value>(i)).collect::<rusqlite::Result<Vec<Value>>>())
                 .unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        let code = |e: &str| Ext::of(e).unwrap().code();
-        assert_eq!(files, [(1, 9000000000, code("jpg"), 0, 0), (2, -5, code("mp4"), 1, 0), (3, 9000000000, -1, 0, 1)]);
-        let volumes: i64 = new.query_row("SELECT count(*) FROM volumes", [], |r| r.get(0)).unwrap();
-        assert_eq!(volumes, 2, "one row a serial");
-        // Both drives' `p` are one merged folder, of the rules' key, and the files are in it.
-        let merged: Vec<(i64, Vec<u8>)> = {
-            let mut stmt = new.prepare("SELECT id, key FROM mfolders").unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
-        };
-        assert_eq!(merged.len(), 1, "{merged:?}");
-        assert_eq!(merged[0].1, PATH_RULES.folder_key(&PATH_RULES.parse(r"D:\p").unwrap().parts));
-        let elsewhere: i64 =
-            new.query_row("SELECT count(*) FROM files WHERE mid <> ?1", [merged[0].0], |r| r.get(0)).unwrap();
-        assert_eq!(elsewhere, 0);
-        let analysis: Vec<(i64, Option<i64>, Option<String>)> = {
-            let mut stmt = new.prepare("SELECT kind, format, codec FROM analysis ORDER BY file_id").unwrap();
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
-        };
-        assert_eq!(analysis, [(0, Some(Format::Jpeg.code()), None), (1, None, Some("h264".to_string()))]);
-        let side: (i64, i64, i64, Option<i64>) = new
-            .query_row("SELECT edge, kind, class, rejected FROM border_sides", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            for row in rows {
+                out.push(format!("{table}: {:?}", row.unwrap()));
+            }
+        }
+        let mut stmt = conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name").unwrap();
+        let schema = stmt
+            .query_map([], |r| {
+                Ok(format!(
+                    "{:?}",
+                    (
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?
+                    )
+                ))
             })
             .unwrap();
-        assert_eq!(side, (Edge::Left.code(), SideKind::Blur.code(), Class::Blur.code(), Some(Reason::NoSeam.code())));
-        let check: String = new.query_row("PRAGMA foreign_key_check", [], |r| r.get(0)).unwrap_or_else(|_| "ok".into());
-        assert_eq!(check, "ok", "no row breaks a foreign key");
-        drop(new);
+        out.extend(schema.map(Result::unwrap));
+        out
+    }
+
+    /// The chunked copy at each batch size equals the oracle's one-transaction copy, row for row, in every table, the
+    /// derived tables included, and in the schema.
+    #[test]
+    fn the_chunked_copy_equals_the_oracle_at_every_batch_size() {
+        let dir = run_folder("scratch_catalog", "oracle").unwrap();
+        let old = populated_old(&dir, "old.sqlite");
+        let oracle_source = dir.join("oracle-source.sqlite");
+        std::fs::copy(&old, &oracle_source).unwrap();
+        let oracle_path = dir.join("oracle.sqlite");
+        {
+            let mut oracle = made(&oracle_path, true);
+            oracle::carry_rows_oracle(&mut oracle, &oracle_source, &SCHEMA, PATH_RULES).unwrap();
+        }
+        let expected = dump(&oracle_path);
+        for batch in [1, 2, 7, BATCH_ROWS] {
+            let path = dir.join(format!("batch-{batch}.sqlite"));
+            std::fs::copy(&old, &path).unwrap();
+            rebuild_in_place(&path, batch).unwrap();
+            assert_eq!(dump(&path), expected, "batch size {batch}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A copy aside that is already there (an earlier try of the same migration) is kept, and nothing is copied again.
+    /// A rebuild stopped at each of its points, and resumed, ends with the catalog the uninterrupted rebuild makes: the
+    /// commits, the manifest writes and the renames are all points a process can die at.
+    #[test]
+    fn a_rebuild_stopped_at_every_point_resumes_to_the_same_catalog() {
+        let dir = run_folder("scratch_catalog", "fail-after").unwrap();
+        let old = populated_old(&dir, "old.sqlite");
+        let reference = dir.join("reference.sqlite");
+        std::fs::copy(&old, &reference).unwrap();
+        rebuild_in_place(&reference, 7).unwrap();
+        let expected = dump(&reference);
+        let mut point = 1;
+        loop {
+            let path = dir.join(format!("point-{point}.sqlite"));
+            std::fs::copy(&old, &path).unwrap();
+            let mut run = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+            run.batch = 7;
+            run.fail_at = Some(point);
+            let first = run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true);
+            if first.is_ok() {
+                assert_eq!(dump(&path), expected, "no failure at point {point}");
+                break;
+            }
+            assert!(pending(&path).unwrap(), "point {point}: the manifest is kept");
+            let mut resumed = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+            resumed.batch = 7;
+            resumed.resume().unwrap_or_else(|e| panic!("point {point}: {e}"));
+            assert!(!pending(&path).unwrap(), "point {point}: the manifest is removed by the swap");
+            assert_eq!(dump(&path), expected, "point {point}");
+            point += 1;
+        }
+        assert!(point > 10, "the rebuild has more than a few points");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A kept file changed while the rebuild is under way is `KeptChanged`, and the copy starts again from it.
+    #[test]
+    fn a_write_to_the_kept_file_is_kept_changed() {
+        let dir = run_folder("scratch_catalog", "kept-changed").unwrap();
+        let old = populated_old(&dir, "old.sqlite");
+        let path = dir.join("catalog.sqlite");
+        std::fs::copy(&old, &path).unwrap();
+        let mut run = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        run.batch = 7;
+        // Stop after the first copy batch, then write to the kept file.
+        run.fail_at = Some(4);
+        assert!(run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).is_err());
+        let mut m = Manifest::from_text(&std::fs::read_to_string(manifest_path(&path)).unwrap()).unwrap();
+        let kept = beside(&path, &m.kept);
+        Connection::open(&kept)
+            .unwrap()
+            .execute_batch("UPDATE meta SET value = 'changed' WHERE key = 'written_by'")
+            .unwrap();
+        let mut resumed = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        resumed.batch = 7;
+        let err = resumed.resume().err().expect("the changed kept file is refused");
+        assert!(matches!(err, Error::KeptChanged { .. }), "{err}");
+        // The copy starts again from the file as it is now, so the next resume finishes.
+        m = Manifest::from_text(&std::fs::read_to_string(manifest_path(&path)).unwrap()).unwrap();
+        assert_eq!(m.phase, Phase::Copy);
+        let mut again = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        again.batch = 7;
+        again.resume().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After the swap there is no journal beside the catalog, no manifest, and no building file.
+    #[test]
+    fn after_the_swap_there_is_no_journal_and_no_manifest() {
+        let dir = run_folder("scratch_catalog", "after-swap").unwrap();
+        let path = dir.join("catalog.sqlite");
+        drop(made(&path, true));
+        let rebuilt = rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        assert!(rebuilt.kept.exists(), "the old file is kept");
+        assert!(!beside(&path, "-journal").exists());
+        assert!(!building_path(&path).exists());
+        assert!(!manifest_path(&path).exists());
+        assert_eq!(carried_rows(&rebuilt), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rebuild made while a file of the building's name is in the way is refused, and that file is kept.
+    #[test]
+    fn a_foreign_file_at_the_building_name_blocks_the_rebuild() {
+        let dir = run_folder("scratch_catalog", "blocked").unwrap();
+        let path = dir.join("catalog.sqlite");
+        drop(made(&path, true));
+        std::fs::write(building_path(&path), b"someone else's").unwrap();
+        let err = rebuild_in_place(&path, BATCH_ROWS).err().expect("blocked");
+        assert!(matches!(err, Error::RebuildBlocked { .. }), "{err}");
+        assert_eq!(std::fs::read(building_path(&path)).unwrap(), b"someone else's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The old layout's text forms are converted as they were: a `converted` column's expression names its old column.
+    #[test]
+    fn a_converted_column_reads_its_old_shape() {
+        let old: Vec<String> = vec!["ext".to_string()];
+        let value = converted("files", "ext", &old, true).expect("converted");
+        assert!(value.contains("typeof(ext)"), "{value}");
+        assert_eq!(converted("files", "name", &old, true), None);
+    }
+
+    /// The backup's copy taken earlier is kept, and nothing is copied again.
     #[test]
     fn a_copy_already_taken_is_kept() {
         let dir = run_folder("scratch_catalog", "backup-kept").unwrap();

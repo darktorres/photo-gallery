@@ -1,0 +1,21 @@
+[package]
+name = "pg-spill"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The disk-backed working storage of the passes: the external sort, the spill queue and stack, the paged file, the walk
+# frames' block codec, the reorder buffer of ordered results, and the scratch root with its disk reservations. Working
+# sets are fixed (a sort's buffer, a segment's handle); everything that grows with the library lives in files. Its one
+# internal dependency is `pg-platform` (the positional I/O, the free space, the liveness sidecars); it is a leaf utility.
+[dependencies]
+pg-platform = { path = "../platform" }
+thiserror.workspace = true
+
+[dev-dependencies]
+pg-testkit = { path = "../testkit" }
+proptest.workspace = true

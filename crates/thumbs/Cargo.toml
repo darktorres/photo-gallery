@@ -16,6 +16,7 @@ pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-render = { path = "../render" }
 pg-span = { path = "../span" }
+pg-spill = { path = "../spill" }
 pg-thumbcache = { path = "../thumbcache" }
 thiserror.workspace = true
 tracing.workspace = true

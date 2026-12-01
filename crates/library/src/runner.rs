@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::{Error, Result};
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_jobs::NoticeSink;
 use pg_jobs::control::Control;
 use pg_jobs::events::Bus;
@@ -277,7 +277,7 @@ impl Runner {
         if crop.phase != PassPhase::Idle {
             return false;
         }
-        match Catalog::open(&self.lanes.shared.catalog_path, PATH_RULES) {
+        match Catalog::open(&self.lanes.shared.catalog_path, PATH_RULES, Role::Lane) {
             Ok(catalog) => {
                 catalog.left_to_write().is_ok_and(|left| left == 0)
                     && catalog.removal_markers().is_ok_and(|markers| markers.is_empty())
@@ -485,12 +485,15 @@ mod tests {
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
         inner.shared.features.set(Features { borders: false, duplicates: false });
-        let due = pg_catalog::fixture::state::borders_due(&Catalog::open(&catalog_path, PATH_RULES).unwrap(), "a.png")
-            .unwrap();
+        let due = pg_catalog::fixture::state::borders_due(
+            &Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap(),
+            "a.png",
+        )
+        .unwrap();
         assert_eq!(run(&mut Hashes, &inner), Step::Done);
         assert_eq!(run(&mut Pairing, &inner), Step::Done);
         assert_eq!(run(&mut Borders, &inner), Step::Done);
-        let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         assert_eq!(c.owed_hashes().unwrap(), 1, "the hashes stay owed while duplicates is off");
         assert_eq!(pg_catalog::fixture::state::borders_due(&c, "a.png").unwrap(), due, "the borders are not touched");
 
@@ -570,7 +573,7 @@ mod tests {
     /// The thumbnail cache beside the catalog, holding at most `cap` bytes (`None`: the default), leaked as the job's
     /// is, with the watch on its events.
     fn thumbs(dir: &Path, catalog_path: &Path, cap: Option<i64>) -> (Arc<ThumbCache>, Quiet<pg_thumbcache::Event>) {
-        let id = Catalog::open(catalog_path, PATH_RULES).unwrap().catalog_id().unwrap();
+        let id = Catalog::open(catalog_path, PATH_RULES, Role::Keeper).unwrap().catalog_id().unwrap();
         let (events, quiet) = Quiet::bus();
         let cap = cap.and_then(pg_model::cache::ThumbCap::from_bytes);
         let cache =
@@ -593,7 +596,7 @@ mod tests {
 
     /// Run `pass` once on a connection of its own, as a round does.
     fn run(pass: &mut dyn for<'a> Pass<Cx<'a>>, inner: &Inner) -> Step {
-        let mut catalog = Catalog::open(&inner.shared.catalog_path, PATH_RULES).unwrap();
+        let mut catalog = Catalog::open(&inner.shared.catalog_path, PATH_RULES, Role::Keeper).unwrap();
         pass.run(&mut Cx { inner, catalog: &mut catalog, said: &mut false, import_reads: None, demoted: false })
             .unwrap()
     }
@@ -609,10 +612,10 @@ mod tests {
         std::fs::remove_file(dir.join("images").join("b.png")).unwrap();
         run(&mut Thumbs, &inner);
         assert_eq!(sink.posted(), [Notice::UnreadableFiles { pass: FilePass::Thumbs, count: 1, drives: Vec::new() }]);
-        let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         assert!(c.failed_files(FilePass::Thumbs, 10).unwrap().is_empty(), "an unreadable file is in no ledger");
         // The rescan finds it missing: the next pass has nothing to make, and is complete.
-        let mut catalog = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         catalog.add_root(&root).unwrap();
         pg_scan::scan(&mut catalog, &root, &Control::new()).unwrap();
         sink.take();
@@ -634,7 +637,7 @@ mod tests {
             [Notice::CacheFull { height: ThumbHeight::new(64).expect("a height in range"), made: 0 }]
         );
         std::fs::remove_file(dir.join("images").join("a.png")).unwrap();
-        let mut catalog = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         catalog.add_root(&root).unwrap();
         pg_scan::scan(&mut catalog, &root, &Control::new()).unwrap();
         sink.take();
@@ -721,12 +724,12 @@ mod tests {
         let (path, adding) = (catalog_path.clone(), added.clone());
         inner.shared.hooks.on_pop(move |popped| {
             if *popped == adding {
-                assert!(Catalog::open(&path, PATH_RULES).unwrap().add_root(&adding).unwrap());
+                assert!(Catalog::open(&path, PATH_RULES, Role::Keeper).unwrap().add_root(&adding).unwrap());
             }
         });
         inner.scans().extend([root, added]);
         assert_eq!(run(&mut Scans, &inner), Step::Done);
-        let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         assert_eq!(pg_catalog::fixture::state::present_files(&c).unwrap().len(), 2, "b.png of the added folder is in");
     }
 
@@ -737,7 +740,7 @@ mod tests {
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
-        let mut holder = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let mut holder = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let lease = holder.begin_scan(&root).unwrap();
         inner.scans().push_back(root.clone());
         assert_eq!(run(&mut Scans, &inner), Step::Done);
@@ -768,7 +771,7 @@ mod tests {
         inner.scans().push_back(root.clone());
         assert_eq!(run(&mut Scans, &inner), Step::Done);
         assert!(sink.posted().is_empty(), "{:?}", sink.calls());
-        let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let failed = c.failed_folders(10).unwrap();
         assert_eq!(
             failed.iter().map(|f| (&f.path, f.failure)).collect::<Vec<_>>(),
@@ -831,7 +834,7 @@ mod tests {
             RunnerConfig::default(),
         )
         .unwrap();
-        let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let id = pg_catalog::fixture::state::present_files(&c).unwrap()[0].0;
         runner.cut_borders(vec![id], false);
         assert!(runner.lanes.cuts_queued() == 0, "an unconfirmed cut queues nothing");
@@ -854,13 +857,13 @@ mod tests {
         let (dir, catalog_path, root) = library("runner-pulse-after", &["a.png", "b.png"]);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let inner = job(&catalog_path, cache.clone(), RecordingSink::new());
-        let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+        let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let present = pg_catalog::fixture::state::present_files(&c).unwrap();
         let replaced_ids: Vec<FileId> = present.iter().map(|f| f.0).collect();
         assert_eq!(replaced_ids.len(), 2, "the two files of the library");
         let pairing = pg_catalog::pair::Pairing { replaced_ids: replaced_ids.clone(), ..Default::default() };
         let before = pg_span::current().map_or(0, |p| p.loop_progress());
-        after_pairing(&inner, PATH_RULES, &root, &pairing);
+        after_pairing(&inner, &c, PATH_RULES, &root, &pairing);
         let after = pg_span::current().map_or(0, |p| p.loop_progress());
         let files = u64::try_from(replaced_ids.len()).unwrap();
         assert!(after >= before + files, "the pulse moved from {before} to {after} for {files} files");

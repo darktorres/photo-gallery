@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_jobs::events::Bus;
 use pg_jobs_testkit::{Quiet, RecordingSink};
 use pg_library::runner::{Runner, RunnerConfig};
@@ -75,7 +75,7 @@ fn start(
     drives: Fake,
     features: Features,
 ) -> Result<(Runner, Quiet<pg_thumbcache::Event>)> {
-    let id = Catalog::open(catalog_path, PATH_RULES)?.catalog_id()?;
+    let id = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?.catalog_id()?;
     let (events, quiet) = Quiet::bus();
     let cache = ThumbCache::open(&dir.join("thumbs.sqlite"), &id, None, pg_model::versions::THUMBS_VERSION, events)?;
     let heights = HeightCell::default();
@@ -141,7 +141,7 @@ fn removing_a_drives_last_folder_retires_its_lane() -> Result<()> {
     let (runner, _quiet) = start(&dir, &catalog_path, drives, Features::ALL)?;
     runner.scan(vec![a.clone(), b.clone()]);
     pg_testkit::wait_until(WAIT, || "two lanes", || runner.lanes() == 2);
-    let c = Catalog::open(&catalog_path, PATH_RULES).unwrap();
+    let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
     let id = c.roots().unwrap().into_iter().find(|root| root.path == b).unwrap().id;
     c.remove_root(id).unwrap();
     runner.wake();
@@ -251,7 +251,7 @@ fn a_removal_releases_its_parks_once_its_folder_is_hidden() -> Result<()> {
     runner.scan(vec![a.clone(), b.clone()]);
     pg_testkit::wait_until(WAIT, || "two lanes", || runner.lanes() == 2);
     pg_testkit::wait_until(WAIT, || "a first round", || runner.rounds() > 0);
-    let catalog = Catalog::open(&catalog_path, PATH_RULES)?;
+    let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
     let root = catalog.root_id(&a)?.ok_or("the folder is a root")?;
     let Begun::Started { path, volumes } = catalog.begin_removal(root, &a)? else {
         return Err("the removal did not start".into());

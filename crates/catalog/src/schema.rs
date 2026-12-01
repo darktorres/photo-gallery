@@ -124,8 +124,14 @@ const SEEDS: &[(&str, &str)] = &[("meta", "key")];
 /// commit), and everything else (derived data) is remade.
 /// `wal_autocheckpoint = 0`: a commit never runs a checkpoint, so no writer's commit pays for one. The thread that wrote
 /// the WAL runs a PASSIVE checkpoint at the end of its work (`Catalog::checkpoint_passive`).
+/// `temp_store = FILE`: SQLite's temporary data (sorters, temp tables such as the scan's seen set) lives on disk, never
+/// in RAM, so no temp structure grows the process (BOUNDED_MEMORY_PLAN D2). The compile-time default is the fork's to
+/// set (`SQLITE_TEMP_STORE=0`); this pragma makes every catalog connection take it regardless of that default.
+/// `journal_size_limit = 64 MiB`: after a reset the WAL file is truncated to at most this, instead of keeping its
+/// largest size for the life of the process (BOUNDED_MEMORY_PLAN D18).
 pub(crate) const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-     PRAGMA cache_size = -8192; PRAGMA temp_store = MEMORY; PRAGMA wal_autocheckpoint = 0;";
+     PRAGMA cache_size = -8192; PRAGMA temp_store = FILE; PRAGMA wal_autocheckpoint = 0;
+     PRAGMA journal_size_limit = 67108864;";
 
 /// Give `conn` the busy timeout (`pg_dbfile::BUSY_TIMEOUT`), then run [`SETTINGS`] on it.
 pub(crate) fn apply_settings(conn: &Connection) -> rusqlite::Result<()> {
@@ -380,8 +386,9 @@ mod tests {
         pg_dbfile::user_version(conn).unwrap()
     }
 
-    /// A rebuild copies every table of the current schema but the transient ones, so a table a migration adds has to be
-    /// listed in `CARRIED` or `TRANSIENT`, and in one only (or the rebuild would leave its rows behind without a word).
+    /// A rebuild copies every table of the current schema but the transient and the derived ones, so a table a migration
+    /// adds has to be listed in `CARRIED`, `NOT_CARRIED` or `TRANSIENT`, and in one only (or the rebuild would leave its rows
+    /// behind without a word).
     #[test]
     fn carried_is_every_table_of_the_current_schema() {
         let conn = Connection::open_in_memory().unwrap();
@@ -393,12 +400,17 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let (carried, transient) = (crate::rebuild::CARRIED, crate::rebuild::TRANSIENT);
-        assert!(carried.iter().all(|t| !transient.contains(t)), "carried and transient are disjoint");
-        let mut both: Vec<String> = carried.iter().chain(transient).map(|t| t.to_string()).collect();
-        both.sort();
+        let (carried, transient, derived) =
+            (crate::rebuild::CARRIED, crate::rebuild::TRANSIENT, crate::rebuild::NOT_CARRIED);
+        let disjoint = |a: &[&str], b: &[&str]| a.iter().all(|t| !b.contains(t));
+        assert!(
+            disjoint(carried, transient) && disjoint(carried, derived) && disjoint(transient, derived),
+            "the classes are disjoint"
+        );
+        let mut all: Vec<String> = carried.iter().chain(transient).chain(derived).map(|t| t.to_string()).collect();
+        all.sort();
         tables.sort();
-        assert_eq!(both, tables);
+        assert_eq!(all, tables);
     }
 
     /// Every trigger of the current schema, with the test that covers it (`module::name`; an `under_both_rules!` test is
@@ -414,6 +426,20 @@ mod tests {
         ("ratings_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
         ("border_marks_stamp_insert", "schema::each_user_visible_change_names_its_file"),
         ("border_marks_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
+        ("counts_files_inserted", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_files_updated", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_files_deleted", "counts::a_file_delete_takes_its_analysis_and_writes_once"),
+        ("counts_analysis_inserted", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_analysis_replaced", "counts::an_upsert_of_a_failure_and_a_replace_of_an_analysis_count_once"),
+        ("counts_analysis_updated", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_analysis_deleted", "counts::a_file_delete_takes_its_analysis_and_writes_once"),
+        ("counts_analysis_missing", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_writes_inserted", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_writes_updated", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_writes_deleted", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_retry_inserted", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_retry_updated", "counts::the_counts_follow_every_kind_of_write"),
+        ("counts_retry_deleted", "counts::the_counts_follow_every_kind_of_write"),
         ("file_writes_stamp_insert", "schema::each_user_visible_change_names_its_file"),
         ("file_writes_stamp_update", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
         ("file_writes_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
@@ -441,6 +467,23 @@ mod tests {
         ("files_listing_changed", "schema::each_listed_column_stamps_its_file"),
         ("files_removed_log", "schema::a_removal_and_a_rename_are_logged"),
         ("analysis_listing_changed", "schema::each_listed_column_stamps_its_file"),
+        ("files_pending_stamp", "schema::a_pending_change_stamps_its_file"),
+        ("files_borders_stamp", "schema::a_borders_due_turning_on_stamps_its_file"),
+        ("files_unpark_writes", "schema::a_move_or_missing_flip_unparks_the_queued_writes"),
+        ("folders_present_insert", "schema::folders_count_their_present_files"),
+        ("folders_present_move", "schema::folders_count_their_present_files"),
+        ("folders_present_delete", "schema::folders_count_their_present_files"),
+        ("hash_runs_analysis_insert_file", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_analysis_insert_pixel", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_analysis_replace_file", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_analysis_replace_pixel", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_analysis_deleted", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_analysis_moved_file", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_analysis_moved_pixel", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_file_deleted", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_file_missing", "schema::hash_runs_count_the_present_files_of_each_hash"),
+        ("hash_runs_status_up", "schema::a_duplicate_run_crossing_one_stamps_its_present_files"),
+        ("hash_runs_status_down", "schema::a_duplicate_run_crossing_one_stamps_its_present_files"),
     ];
 
     /// The schema's triggers are exactly the ones [`TRIGGER_TESTS`] names: a trigger added without a row there fails here.
@@ -614,6 +657,185 @@ mod tests {
         assert_eq!(count(&conn, "present_pdq_pairs"), 1);
         conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
         assert_eq!(count(&conn, "present_pdq_pairs"), 0);
+    }
+
+    /// A file that moves to another folder, or goes missing, unparks its queued writes (`files_unpark_writes`, write-back
+    /// follow-up B): their `parked_folder` is cleared, and the writes stay queued. A change to neither the folder nor the
+    /// presence leaves them parked.
+    #[test]
+    fn a_move_or_missing_flip_unparks_the_queued_writes() {
+        let conn = fresh_with_two_files();
+        conn.execute("INSERT INTO folders(id, path, path_key, mid) VALUES (2, x'02', x'02', 1)", []).unwrap();
+        conn.execute(
+            "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder) VALUES
+                 (1, 'rating', 3, 0, 1), (1, 'rotation', 1, 0, 1), (2, 'rating', 4, 0, 1)",
+            [],
+        )
+        .unwrap();
+        let parked = |file: i64| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM file_writes WHERE file_id = ?1 AND parked_folder IS NOT NULL",
+                [file],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        conn.execute("UPDATE files SET size = 2 WHERE id = 1", []).unwrap();
+        assert_eq!(parked(1), 2, "a size change moves neither the folder nor the presence");
+        conn.execute("UPDATE files SET folder_id = 2 WHERE id = 1", []).unwrap();
+        assert_eq!(parked(1), 0, "a move unparks the file's writes");
+        assert_eq!(parked(2), 1, "another file's write stays parked");
+        conn.execute("UPDATE file_writes SET parked_folder = 1 WHERE file_id = 2", []).unwrap();
+        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        assert_eq!(parked(2), 0, "a missing flip unparks the file's writes");
+        assert_eq!(count(&conn, "file_writes"), 3, "unparking keeps every write queued");
+    }
+
+    /// A file that becomes due (`pending` from 0) is stamped as changed at a new change number (`files_pending_stamp`, D8);
+    /// a write that changes nothing stamps nothing.
+    #[test]
+    fn a_pending_change_stamps_its_file() {
+        let conn = fresh_with_two_files();
+        conn.execute("UPDATE files SET pending = 0 WHERE id = 1", []).unwrap();
+        let stamps = || -> (i64, i64) {
+            conn.query_row("SELECT changed, seq FROM files WHERE id = 1", [], |r| {
+                Ok((r.get(0).unwrap(), r.get(1).unwrap()))
+            })
+            .unwrap()
+        };
+        let meta_seq =
+            || -> i64 { conn.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap() };
+        let before = stamps();
+        conn.execute("UPDATE files SET pending = 1 WHERE id = 1", []).unwrap();
+        let due = meta_seq();
+        assert_eq!(stamps(), (due, due), "due again: changed at the new change number");
+        assert!(due > before.0);
+        conn.execute("UPDATE files SET pending = 1 WHERE id = 1", []).unwrap();
+        assert_eq!(stamps(), (due, due), "a write that changes nothing stamps nothing");
+    }
+
+    /// A file whose borders become due (`borders_due` from 0 to 1) is stamped as changed and as seq at a new change number
+    /// (`files_borders_stamp`, plan 4.2, D6), so a borders row that became due after a cursor's start is past its S0. A
+    /// write that leaves the borders due stamps nothing and moves no change number.
+    #[test]
+    fn a_borders_due_turning_on_stamps_its_file() {
+        let conn = fresh_with_two_files();
+        let stamps = || -> (i64, i64) {
+            conn.query_row("SELECT changed, seq FROM files WHERE id = 1", [], |r| {
+                Ok((r.get(0).unwrap(), r.get(1).unwrap()))
+            })
+            .unwrap()
+        };
+        let meta_seq =
+            || -> i64 { conn.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap() };
+        let before = stamps();
+        conn.execute("UPDATE files SET borders_due = 1 WHERE id = 1", []).unwrap();
+        let due = meta_seq();
+        assert_eq!(stamps(), (due, due), "due on: changed and seq at the new change number");
+        assert!(due > before.0);
+        conn.execute("UPDATE files SET borders_due = 1 WHERE id = 1", []).unwrap();
+        assert_eq!(stamps(), (due, due), "already due: a write that changes nothing stamps nothing");
+        assert_eq!(meta_seq(), due, "and moves no change number");
+        conn.execute("UPDATE files SET borders_due = 0 WHERE id = 1", []).unwrap();
+        assert_eq!(stamps(), (due, due), "due off stamps nothing");
+    }
+
+    /// `folders.present` counts each folder's present files: a file's going missing and present again, its move to another
+    /// folder and its delete each move the count by the file's own contribution (2.1).
+    #[test]
+    fn folders_count_their_present_files() {
+        let conn = fresh_with_two_files();
+        conn.execute_batch("INSERT INTO folders(id, path, path_key, mid) VALUES (2, x'02', x'02', 1);").unwrap();
+        let present = |id: i64| -> i64 {
+            conn.query_row("SELECT present FROM folders WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(present(1), 2, "both files are present");
+        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        assert_eq!(present(1), 1, "a missing file is not counted");
+        conn.execute("UPDATE files SET missing = 0 WHERE id = 2", []).unwrap();
+        assert_eq!(present(1), 2, "and counted again once present");
+        conn.execute("UPDATE files SET folder_id = 2 WHERE id = 1", []).unwrap();
+        assert_eq!((present(1), present(2)), (1, 1), "a present file moves its count to its new folder");
+        conn.execute("DELETE FROM files WHERE id = 1", []).unwrap();
+        assert_eq!((present(1), present(2)), (1, 0), "a deleted present file takes its count away");
+    }
+
+    /// `hash_runs` counts, per hash, the analyses holding it (`total`) and those whose file is present (`present`), with the
+    /// XOR of those files' ids (`present_xor`): a hash set or cleared on an analysis, its re-analysis, its delete, and its
+    /// file's presence and delete each keep it exact (D27).
+    #[test]
+    fn hash_runs_count_the_present_files_of_each_hash() {
+        let conn = fresh_with_two_files();
+        let run = || -> Option<(i64, i64, i64)> {
+            conn.query_row(
+                "SELECT total, present, present_xor FROM hash_runs WHERE kind = 0 AND hash = x'0A'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .ok()
+        };
+        conn.execute_batch(
+            "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash)
+                 VALUES (1, 1, 1, 1, 0, 0, 0, x'0A'), (2, 1, 1, 1, 0, 0, 0, x'0A');",
+        )
+        .unwrap();
+        assert_eq!(run(), Some((2, 2, 1 ^ 2)), "two present files share the hash");
+        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        assert_eq!(run(), Some((2, 1, 1)), "a file that goes missing leaves the present count");
+        conn.execute(
+            "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed)
+                 VALUES (1, 1, 1, 1, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(run(), Some((1, 0, 0)), "a re-analysis without the hash takes its old contribution out");
+        conn.execute("UPDATE analysis SET file_hash = x'0A' WHERE file_id = 1", []).unwrap();
+        assert_eq!(run(), Some((2, 1, 1)), "a hash set on an analysis adds its contribution");
+        conn.execute("DELETE FROM analysis WHERE file_id = 1", []).unwrap();
+        assert_eq!(run(), Some((1, 0, 0)), "a deleted analysis takes its contribution out");
+        conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
+        assert_eq!(run(), None, "the last analysis of the hash went with its file, and the run is gone");
+    }
+
+    /// A duplicate run's crossing of one present file stamps the files whose duplicate status it flips (6.5): at 1 -> 2 the
+    /// one present file and the new one, found through `present_xor`; at 2 -> 1 the one left. The other crossings stamp
+    /// nothing: a third member flips no present file, and a missing file's presence changes only the missing one's own.
+    #[test]
+    fn a_duplicate_run_crossing_one_stamps_its_present_files() {
+        let conn = fresh_with_two_files();
+        conn.execute(
+            "INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
+                 VALUES (3, 1, 3, 1, 1, x'63', 0, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+        let changed =
+            |id: i64| -> i64 { conn.query_row("SELECT changed FROM files WHERE id = ?1", [id], |r| r.get(0)).unwrap() };
+        let hash_of = |id: i64| {
+            format!(
+                "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash)
+                 VALUES ({id}, 1, 1, 1, 0, 0, 0, x'0A')"
+            )
+        };
+        conn.execute(&hash_of(1), []).unwrap();
+        let first = changed(1);
+        conn.execute(&hash_of(2), []).unwrap();
+        assert_eq!(changed(1), changed(2), "1 -> 2: the present file and the new one are stamped together");
+        assert!(changed(1) > first, "and at the new change number");
+        let stamped = (changed(1), changed(2));
+        conn.execute(&hash_of(3), []).unwrap();
+        assert_eq!((changed(1), changed(2)), stamped, "2 -> 3 flips no status: nothing is stamped");
+        conn.execute("UPDATE files SET missing = 1 WHERE id = 3", []).unwrap();
+        assert_eq!((changed(1), changed(2)), stamped, "3 -> 2 (a missing third) flips no status either");
+        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        assert!(changed(1) > stamped.0, "2 -> 1: the one left present is no longer a duplicate, so it is stamped");
+        let left = changed(1);
+        conn.execute("UPDATE files SET missing = 0 WHERE id = 2", []).unwrap();
+        assert!(changed(1) > left, "1 -> 2 again: the present one is stamped");
+        assert!(changed(2) > left, "and the one come back");
+        let before_delete = changed(1);
+        conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
+        assert!(changed(1) > before_delete, "a present file's delete takes it from 2 to 1: the one left is stamped");
     }
 
     /// A queued write's value is within its kind's range (the CHECK), and so is its temp's value.
@@ -810,7 +1032,8 @@ mod tests {
         assert_eq!(changed_since(&c, after), (vec![], after));
     }
 
-    /// No trigger on a `files` insert: a new row's `pending`, `seq` and `changed` are set by the insert itself
+    /// No trigger on a `files` insert but the folder's count (`folders_present_insert`) and the counts row (`counts_files_inserted`,
+    /// D22): a new row's `pending`, `seq` and `changed` are set by the insert itself
     /// (`writers::a_scans_new_files_are_pending_and_unpaired_under_one_change_number`).
     #[test]
     fn no_trigger_on_files_inserts() {
@@ -818,7 +1041,8 @@ mod tests {
         let inserts: i64 = c
             .conn
             .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'files' AND sql LIKE '%AFTER INSERT%'",
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'files' AND sql LIKE '%AFTER INSERT%'
+                 AND name NOT IN ('folders_present_insert', 'counts_files_inserted')",
                 [],
                 |r| r.get(0),
             )

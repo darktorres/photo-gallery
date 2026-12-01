@@ -5,7 +5,7 @@
 //! caller's. Uses `types`, `ledger::failure`, `error`, the lease (`HeldLease`, the scan's hold), `current` (whether a file
 //! is current) and `lifecycle` (the held extensions); its SQL macros are from `sql`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use rusqlite::types::Value;
@@ -201,6 +201,7 @@ impl<'tx> ScanWriter<'tx> {
             marks,
             last_id: tx.prepare_cached("SELECT last_insert_rowid()")?,
             backfill: tx.prepare_cached("UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL")?,
+            // The row goes missing: its folder's `present` count follows (`folders_present_move`).
             displace: tx.prepare_cached(
                 "UPDATE files SET volume = NULL, file_ref = NULL, missing = 1, unpaired = 1 WHERE id = ?1",
             )?,
@@ -400,6 +401,16 @@ pub enum OwedHashes {
 const BUMP_SEQ: &str = concat!(next_seq!(), " RETURNING value");
 const TOUCH_FILE: &str = concat!("UPDATE files SET pending = ", stale!(), ", seq = ?2, changed = ?2 WHERE id = ?1");
 
+/// The borders of file `?1` are due again, as its analysis (the one row there is) says: an analysis with borders to look
+/// for is due (`has_borders!`), and any other is not. The flag is the file's (`files.borders_due`).
+const SET_BORDERS_DUE: &str = concat!(
+    "UPDATE files SET borders_due = coalesce((SELECT 1 FROM analysis WHERE file_id = files.id AND ",
+    has_borders!(),
+    "), 0) WHERE id = ?1"
+);
+/// The borders of file `?1` are not due: they were looked for, or its analysis is a failure (none are looked for in one).
+const CLEAR_BORDERS_DUE: &str = "UPDATE files SET borders_due = 0 WHERE id = ?1";
+
 /// Make file `file`'s state what its new analysis row makes it: pending unless the analysis is current, and changed at
 /// the next change number. Every write of an analysis row calls this after the row's insert, the writers and the
 /// fixtures alike, since no trigger does. A failure is an analysis row too. The writers hold the statements
@@ -427,6 +438,7 @@ pub struct AnalysisWriter<'tx> {
     analysis: CachedStatement<'tx>,
     failure: CachedStatement<'tx>,
     borders_due: CachedStatement<'tx>,
+    clear_borders_due: CachedStatement<'tx>,
     delete_sides: CachedStatement<'tx>,
     owe_pairs: CachedStatement<'tx>,
     owe_hashes: CachedStatement<'tx>,
@@ -452,11 +464,11 @@ impl<'tx> AnalysisWriter<'tx> {
             delete_pairs: tx.prepare_cached("DELETE FROM pdq_pairs WHERE a = ?1 OR b = ?1")?,
             analysis: tx.prepare_cached(
                 "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error,
-                    format, orientation, width, height, frames, taken, taken_utc, duration_ms, poster_ms, borders_due,
+                    format, orientation, width, height, frames, taken, taken_utc, duration_ms, poster_ms,
                     codec, exif_orientation)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), NULL, ?7, ?8, ?9, ?10, ?11,
                          CASE WHEN ?13 THEN unixepoch(?12, 'unixepoch', 'localtime') ELSE ?12 END,
-                         CASE WHEN ?13 THEN ?12 END, ?14, ?15, 0, ?16, ?17)",
+                         CASE WHEN ?13 THEN ?12 END, ?14, ?15, ?16, ?17)",
             )?,
             owe_pairs: tx.prepare_cached("INSERT OR IGNORE INTO pairs_owed(file_id) VALUES (?1)")?,
             owe_hashes: tx.prepare_cached("INSERT OR IGNORE INTO hashes_owed(file_id) VALUES (?1)")?,
@@ -467,15 +479,11 @@ impl<'tx> AnalysisWriter<'tx> {
             set_video_hash: tx.prepare_cached("UPDATE analysis SET file_hash = ?2 WHERE file_id = ?1")?,
             clear_owed_hashes: tx.prepare_cached("DELETE FROM hashes_owed WHERE file_id = ?1")?,
             failure: tx.prepare_cached(
-                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error,
-                    borders_due)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7, 0)",
+                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7)",
             )?,
-            borders_due: tx.prepare_cached(concat!(
-                "UPDATE analysis SET borders_due = coalesce(",
-                has_borders!(),
-                ", 0) WHERE file_id = ?1"
-            ))?,
+            borders_due: tx.prepare_cached(SET_BORDERS_DUE)?,
+            clear_borders_due: tx.prepare_cached(CLEAR_BORDERS_DUE)?,
             delete_sides: tx.prepare_cached(DELETE_SIDES)?,
             known_rating: tx.prepare_cached("SELECT value FROM file_ratings WHERE file_id = ?1")?,
             queued_rating: tx.prepare_cached(concat!(
@@ -601,6 +609,8 @@ impl<'tx> AnalysisWriter<'tx> {
             item.kind.code(),
             error
         ])?;
+        // A failure has no borders to look for, so the file's `borders_due` is cleared with its analysis.
+        self.clear_borders_due.execute([item.id.get()])?;
         self.touch_file(item.id)?;
         self.delete_sides.execute([item.id.get()])?;
         Ok(true)
@@ -817,6 +827,7 @@ impl<'tx> PlaceholderWriter<'tx> {
 pub struct BordersWriter<'tx> {
     current: CachedStatement<'tx>,
     cut: CachedStatement<'tx>,
+    clear_borders_due: CachedStatement<'tx>,
     delete_sides: CachedStatement<'tx>,
     side: CachedStatement<'tx>,
     /// The catalog's `borders_version` mark, read at each store.
@@ -829,10 +840,11 @@ impl<'tx> BordersWriter<'tx> {
             mark: tx.prepare_cached(META_VALUE)?,
             current: tx.prepare_cached(crate::current::IS_CURRENT)?,
             cut: tx.prepare_cached(
-                "UPDATE analysis SET cut_left = ?2, cut_top = ?3, cut_right = ?4, cut_bottom = ?5, borders_due = 0,
+                "UPDATE analysis SET cut_left = ?2, cut_top = ?3, cut_right = ?4, cut_bottom = ?5,
                     width = coalesce(?6, width), height = coalesce(?7, height)
                  WHERE file_id = ?1",
             )?,
+            clear_borders_due: tx.prepare_cached(CLEAR_BORDERS_DUE)?,
             delete_sides: tx.prepare_cached(DELETE_SIDES)?,
             side: tx.prepare_cached(
                 "INSERT INTO border_sides(file_id, pass, edge, kind, class, depth, color, straight, dev, drift,
@@ -873,6 +885,7 @@ impl<'tx> BordersWriter<'tx> {
             size.map(|s| s.0),
             size.map(|s| s.1),
         ])?;
+        self.clear_borders_due.execute([item.id.get()])?;
         self.delete_sides.execute([item.id.get()])?;
         for s in borders.map_or(&[][..], |b| &b.sides) {
             let color = s.packed_color();
@@ -1019,6 +1032,20 @@ pub(crate) fn failures_held(conn: &Connection, pass: FilePass, files: &[FileId])
             "SELECT EXISTS(SELECT 1 FROM file_failures WHERE pass = ?1 AND file_id IN (SELECT value FROM json_each(?2)))",
         )?
         .query_row(params![pass.key(), file_ids_json(files)?], |r| r.get(0))?)
+}
+
+/// The files of `files` that `pass`'s ledger holds, on `conn`, in one read: the probe of a page of a pass's list (the
+/// borders pass, plan 4.2), in place of a read of the whole ledger. Any row of the pass counts, hidden or not, as
+/// `Catalog::recorded_failures` counts them.
+pub(crate) fn failures_among(conn: &Connection, pass: FilePass, files: &[FileId]) -> Result<BTreeSet<FileId>> {
+    if files.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT file_id FROM file_failures WHERE pass = ?1 AND file_id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let ids = stmt.query_map(params![pass.key(), file_ids_json(files)?], |r| r.get::<_, i64>(0))?;
+    Ok(ids.map(|id| id.map(FileId::new)).collect::<rusqlite::Result<_>>()?)
 }
 
 /// The ids of `files`, as the JSON array the ledger's statements read with `json_each`.
@@ -1180,7 +1207,7 @@ mod tests {
         turn_kept(&c, item.id, 1);
         let listed = next_work(&c);
         assert_eq!(listed.turns, Turns::new(1));
-        let unturned = WorkItem { turns: Turns::new(0), ..listed };
+        let unturned = WorkItem { turns: Turns::new(0), ..listed.clone() };
         assert!(!stored(&mut c, &unturned));
         // As listed.
         assert!(stored(&mut c, &listed));
@@ -1960,7 +1987,8 @@ mod tests {
         assert!(!moves(&mut c, &sql("INSERT INTO pairs_owed(file_id) VALUES (4)")));
         assert!(!moves(&mut c, &sql("DELETE FROM pairs_owed WHERE file_id = 4")));
         // What the pairs are not made from: the analysis's borders and turn, the file's state, a rating.
-        assert!(!moves(&mut c, &sql("UPDATE analysis SET borders_due = 1, rotation = 1, width = 7 WHERE file_id = 4")));
+        assert!(!moves(&mut c, &sql("UPDATE files SET borders_due = 1 WHERE id = 4")));
+        assert!(!moves(&mut c, &sql("UPDATE analysis SET rotation = 1, width = 7 WHERE file_id = 4")));
         assert!(!moves(&mut c, &sql("UPDATE files SET missing = 1, mtime = mtime + 1 WHERE id = 4")));
         assert!(!moves(&mut c, &|c| c.set_rating(FileId::new(4), Rating::new(3), false).unwrap()));
         // The pass's own writes.

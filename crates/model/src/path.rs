@@ -2,9 +2,13 @@
 //! What a path is, how it orders and where it is contained is in `rules.rs` ([`crate::rules::PathRules`]); this module
 //! only holds the bytes a pass reads and the paths it hands out. The wide form a file is opened by is the platform's
 //! (`PathRules::to_wide`), built from a work list's folder and name.
+//! [`FolderCache`] holds a pass's folder paths in a fixed working set instead, least recently used first to go.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use crate::ids::FolderId;
 
 /// Paths kept end to end in one buffer of bytes, each named by its range ([`PathRef`]). It grows by doubling, so a
 /// list of n paths makes about log₂ n allocations. Bytes, not text: a path is stored as the OS has it (`Name` bytes
@@ -119,6 +123,107 @@ impl<T> Default for WorkList<T> {
     }
 }
 
+/// The path bytes a [`FolderCache`] holds at most: a working set for speed (8 MiB), not a cap on the library. A path
+/// that is longer than this is kept alone.
+pub const FOLDER_CACHE_BYTES: usize = 8 << 20;
+
+/// Folder paths by folder id, in an LRU of at most [`FOLDER_CACHE_BYTES`] of path bytes. A folder that was dropped is
+/// read again when it is asked for, so the RAM a pass spends on folders is fixed, whatever the library holds. A path is
+/// shared (`Arc`): the items of a pass that carry their folder's path hold it without a copy.
+#[derive(Default, Debug)]
+pub struct FolderCache {
+    /// Each cached folder's path, and the tick it was last used at.
+    folders: BTreeMap<FolderId, CachedFolder>,
+    /// The cached folders by their tick: the first is the least recently used, the next to go.
+    by_use: BTreeMap<u64, FolderId>,
+    /// The path bytes in `folders`.
+    bytes: usize,
+    /// The tick the next use takes.
+    tick: u64,
+}
+
+/// A folder's path in a [`FolderCache`].
+#[derive(Debug)]
+struct CachedFolder {
+    /// The folder's path, as bytes (`PathRules::join` form).
+    path: Arc<[u8]>,
+    /// The tick of the folder's last use, its key in `by_use`.
+    used: u64,
+}
+
+impl FolderCache {
+    /// The path of `folder`: the cached one, which becomes the most recently used, or else what `read` gives, which is
+    /// cached. A failed `read` returns its error and caches nothing. Caching evicts the least recently used folders
+    /// until the path bytes fit [`FOLDER_CACHE_BYTES`].
+    pub fn get_or_insert_with<E>(
+        &mut self,
+        folder: FolderId,
+        read: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<Arc<[u8]>, E> {
+        if self.folders.contains_key(&folder) {
+            self.touch(folder);
+        } else {
+            let path: Arc<[u8]> = Arc::from(read()?);
+            self.insert(folder, path);
+        }
+        Ok(self.path(folder))
+    }
+
+    /// How many folders are cached.
+    pub fn len(&self) -> usize {
+        self.folders.len()
+    }
+
+    /// Whether no folder is cached.
+    pub fn is_empty(&self) -> bool {
+        self.folders.is_empty()
+    }
+
+    /// The path bytes cached: at most [`FOLDER_CACHE_BYTES`], unless one path alone is longer.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The path of a folder that is cached. Callers only ask for folders just cached or touched, which are present.
+    fn path(&self, folder: FolderId) -> Arc<[u8]> {
+        match self.folders.get(&folder) {
+            Some(cached) => Arc::clone(&cached.path),
+            None => Arc::from(Vec::<u8>::new()),
+        }
+    }
+
+    /// Makes a cached folder the most recently used.
+    fn touch(&mut self, folder: FolderId) {
+        let tick = self.next_tick();
+        if let Some(cached) = self.folders.get_mut(&folder) {
+            self.by_use.remove(&cached.used);
+            cached.used = tick;
+            self.by_use.insert(tick, folder);
+        }
+    }
+
+    /// Caches a folder that is not cached yet, as the most recently used, then evicts the least recently used while the
+    /// bytes are over the limit. The new folder is the newest, so it is evicted only when it is the last one left.
+    fn insert(&mut self, folder: FolderId, path: Arc<[u8]>) {
+        let tick = self.next_tick();
+        self.bytes = self.bytes.saturating_add(path.len());
+        self.folders.insert(folder, CachedFolder { path, used: tick });
+        self.by_use.insert(tick, folder);
+        while self.bytes > FOLDER_CACHE_BYTES && self.folders.len() > 1 {
+            let Some((_, oldest)) = self.by_use.pop_first() else { break };
+            if let Some(gone) = self.folders.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(gone.path.len());
+            }
+        }
+    }
+
+    /// The tick for a use. Ticks never repeat, so `by_use` has one folder per tick.
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::format;
@@ -178,5 +283,80 @@ mod tests {
         assert_eq!(read, 1);
         assert_eq!(list.parts(path), [br"D:\far".as_slice(), b"a.jpg"]);
         assert_eq!(list.folder_paths.len(), 1);
+    }
+
+    const MIB: usize = 1 << 20;
+
+    /// The path of `folder` in `cache`, a MiB long, recording in `reads` each folder that had to be read.
+    fn fetch(cache: &mut FolderCache, folder: i64, reads: &mut Vec<i64>) -> usize {
+        cache
+            .get_or_insert_with(FolderId::new(folder), || {
+                reads.push(folder);
+                Ok::<_, ()>(alloc::vec![b'x'; MIB])
+            })
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn a_folder_cache_reads_a_folder_once_while_it_is_held() {
+        let mut cache = FolderCache::default();
+        let mut reads = Vec::new();
+        for _ in 0..3 {
+            let path = cache
+                .get_or_insert_with(FolderId::new(4), || {
+                    reads.push(4);
+                    Ok::<_, ()>(br"D:\four".to_vec())
+                })
+                .unwrap();
+            assert_eq!(&*path, &br"D:\four"[..]);
+        }
+        assert_eq!(reads, [4]);
+        assert_eq!((cache.len(), cache.bytes()), (1, 7));
+        assert!(!cache.is_empty());
+    }
+
+    #[test]
+    fn a_failed_read_caches_nothing() {
+        let mut cache = FolderCache::default();
+        assert_eq!(cache.get_or_insert_with(FolderId::new(1), || Err::<Vec<u8>, _>("gone")), Err("gone"));
+        assert!(cache.is_empty());
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn a_folder_cache_evicts_its_least_recently_used_folder_past_its_bytes() {
+        let mut cache = FolderCache::default();
+        let mut reads = Vec::new();
+        // Eight folders of a MiB fill the 8 MiB working set exactly, so none is evicted yet.
+        for folder in 0..8 {
+            fetch(&mut cache, folder, &mut reads);
+        }
+        assert_eq!(reads, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!((cache.len(), cache.bytes()), (8, 8 * MIB));
+        // Folder 0 is used again, so folder 1 is now the least recently used.
+        fetch(&mut cache, 0, &mut reads);
+        fetch(&mut cache, 8, &mut reads);
+        assert_eq!((cache.len(), cache.bytes()), (8, 8 * MIB));
+        reads.clear();
+        fetch(&mut cache, 0, &mut reads);
+        assert!(reads.is_empty(), "folder 0 is still cached");
+        fetch(&mut cache, 1, &mut reads);
+        assert_eq!(reads, [1], "folder 1 was evicted and is read again");
+    }
+
+    #[test]
+    fn a_folder_cache_keeps_a_path_longer_than_its_bytes_alone() {
+        let mut cache = FolderCache::default();
+        let mut reads = Vec::new();
+        let long = cache
+            .get_or_insert_with(FolderId::new(1), || Ok::<_, ()>(alloc::vec![b'y'; FOLDER_CACHE_BYTES + MIB]))
+            .unwrap()
+            .len();
+        assert_eq!(long, FOLDER_CACHE_BYTES + MIB);
+        assert_eq!((cache.len(), cache.bytes()), (1, FOLDER_CACHE_BYTES + MIB));
+        // The next folder pushes the long one out.
+        fetch(&mut cache, 2, &mut reads);
+        assert_eq!((cache.len(), cache.bytes()), (1, MIB));
     }
 }

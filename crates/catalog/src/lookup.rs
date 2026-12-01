@@ -199,14 +199,17 @@ impl Catalog {
     /// What cropping a file's borders off needs: its borders as found in the file as it was analyzed (`size`,
     /// `mtime`: the caller checks the file is still that one), its path added to `paths`. `None` when it has none to
     /// crop: none found, marked as not a border, or not looked for in the file as it is.
+    ///
+    /// Gated (D32) on the import's and the borders' steps: its flags (`pending`, `borders_due`) are read as they stand.
     pub fn crop_source(&self, file_id: FileId, paths: &mut PathArena) -> Result<Option<CropSource>> {
+        self.gate(crate::Need::Crops)?;
         Ok(self
             .conn
             .prepare_cached(
                 "SELECT (SELECT path FROM folders WHERE id = f.folder_id), f.name, f.size, f.mtime,
                         a.format, a.orientation, a.width, a.height, a.cut_left, a.cut_top, a.cut_right, a.cut_bottom
                  FROM files f JOIN analysis a ON a.file_id = f.id
-                 WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND a.borders_due = 0
+                 WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 0
                    AND a.size = f.size AND a.mtime = f.mtime
                    AND a.cut_left + a.cut_top + a.cut_right + a.cut_bottom > 0
                    AND NOT EXISTS(SELECT 1 FROM border_marks WHERE file_id = f.id)",
@@ -256,9 +259,34 @@ impl Catalog {
         })
     }
 
-    /// The counts, each a query over the catalog's tables. SQLite picks an index where one covers a query (the indexes
-    /// are in `baseline.sql`). A count SQL returns negative is an error (rusqlite's checked `u64` read).
+    /// The counts, read from the counts row in one snapshot (`counts.rs`, D22), so they agree with each other while a scan
+    /// writes. The pairs are the one count still made by a query: their bands (D22) are not made yet.
+    ///
+    /// **Known gap during an Upgrade (BOUNDED_MEMORY_PLAN 2.5, D8).** `pending` is the count of the stored flag `pending = 1`
+    /// (`counts_files_updated`). While the import's Pass A runs, a file it finds stale is set to 2, not 1, and a 2 is not
+    /// counted; Pass B makes it 1 and the count follows. So the line under-reports the import queue until Pass B has run. The
+    /// exact count is `pending_now!` per file (`query/src/exact.rs`), a test of every file row, not one row read, so it is not
+    /// made here: the counts row stays exact for the stored flags, and the gap closes when Pass B lands.
     pub fn status(&self) -> Result<CatalogCounts> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let row = crate::counts::read(&snapshot)?;
+        Ok(CatalogCounts {
+            files: row.present,
+            missing: row.files.saturating_sub(row.present),
+            analyzed: row.analyzed,
+            failed: row.failed,
+            pending: row.pending,
+            pdq_pairs: snapshot.query_row("SELECT count(*) FROM present_pdq_pairs", [], |r| r.get::<_, u64>(0))?,
+            queued_writes: row.writes,
+            failed_writes: row.writes_failed,
+        })
+    }
+
+    /// The counts as they were before the counts row (2.6): each a query over the catalog's tables. SQLite picks an index
+    /// where one covers a query (the indexes are in `baseline.sql`). A count SQL returns negative is an error (rusqlite's
+    /// checked `u64` read). The oracle the tests check `status` against.
+    #[cfg(test)]
+    pub(crate) fn old_status(&self) -> Result<CatalogCounts> {
         // One read snapshot: the counts agree with each other while a scan writes.
         let snapshot = self.conn.unchecked_transaction()?;
         let one = |sql: &str| -> Result<u64> { Ok(snapshot.query_row(sql, [], |r| r.get(0))?) };

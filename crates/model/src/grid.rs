@@ -5,6 +5,7 @@ use crate::detection;
 use crate::ids::FileId;
 use crate::media::MediaType;
 use crate::media::{Ext, Kind};
+use crate::num::Rank;
 use crate::orientation::Orientation;
 use crate::rating::Rating;
 use crate::turns::Turns;
@@ -52,6 +53,52 @@ pub struct Entry {
 // `cut`, 12 for `width`, `height` and `duration_ms`, and 8 for `ext`, `turns`, `pending_turns`, `rating` (an
 // `Option<Rating>`, 2 bytes: `Rating` is a `u8` with no niche), `animated`, `orientation` and `borders`.
 const _: () = assert!(size_of::<Entry>() == 64, "Entry's size, in its doc");
+
+/// A row of the whole grid, counted from the first (0). A row holds several files, so a row's index and a file's
+/// [`Rank`] are different numbers. A row's y is a `crate::num::LayoutY`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct GlobalRow(u64);
+
+impl GlobalRow {
+    /// The row `n`.
+    pub const fn new(n: u64) -> GlobalRow {
+        GlobalRow(n)
+    }
+
+    /// The row's index.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Which build of a file list a reference was made from. A build bumps it, so a reference from an earlier build is
+/// recognised and dropped, not applied to the rows that replaced its own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ListEpoch(u64);
+
+impl ListEpoch {
+    /// The epoch `n`.
+    pub const fn new(n: u64) -> ListEpoch {
+        ListEpoch(n)
+    }
+
+    /// The epoch's number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A file in a list as the Qt edge names it (D29): its rank in the list, the list's epoch, and its id. A reference from
+/// an older epoch is dropped, and the id says which file the rank was meant for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ItemRef {
+    /// The file's rank in the list.
+    pub rank: Rank,
+    /// The build of the list the rank is from.
+    pub epoch: ListEpoch,
+    /// The file.
+    pub file: FileId,
+}
 
 /// Whether a file's borders were looked for, and what came of it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

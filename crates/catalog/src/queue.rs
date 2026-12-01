@@ -10,11 +10,9 @@
 //! left in place for the writer to name to the user. Each call is one transaction or one statement, so no reader sees a
 //! write both done and still queued.
 
-use std::rc::Rc;
-
 use crate::core::Catalog;
 use crate::error::Result;
-use rusqlite::types::{Type, Value};
+use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use pg_model::format::Format;
@@ -32,6 +30,9 @@ use crate::types::{DELETE_FILE_RATING, DELETE_RATING, SET_FILE_RATING, SET_RATIN
 
 mod job;
 pub use job::{Job, Rewrite, TempRecord, WriteEffect};
+
+mod park;
+pub use park::{FOLDER_RECHECK_SECS, ParkedFolder, ParkedRoot, ROOT_ABSENT, ROOT_PRESENT, ROOT_RECHECK_SECS};
 
 /// Failed writes are retried at most this many times (offline drives retry without counting).
 pub const MAX_ATTEMPTS: i64 = 5;
@@ -73,7 +74,7 @@ impl Catalog {
                     write_rating!(),
                     "', ?2, unixepoch())
                  ON CONFLICT(file_id, kind) DO UPDATE SET value = excluded.value, queued = excluded.queued,
-                    attempts = 0, error = NULL"
+                    attempts = 0, error = NULL, parked_folder = NULL"
                 ),
                 params![file_id, wanted.unwrap_or(0)],
             )?;
@@ -91,7 +92,7 @@ impl Catalog {
             )?;
             tx.execute(
                 concat!(
-                    "UPDATE file_writes SET value = ?2, attempts = 0 WHERE file_id = ?1 AND kind = '",
+                    "UPDATE file_writes SET value = ?2, attempts = 0, parked_folder = NULL WHERE file_id = ?1 AND kind = '",
                     write_rating!(),
                     "'"
                 ),
@@ -128,7 +129,7 @@ impl Catalog {
                 write_rotation!(),
                 "', ?2, unixepoch())
              ON CONFLICT(file_id, kind) DO UPDATE SET value = excluded.value, queued = excluded.queued,
-                attempts = 0, error = NULL"
+                attempts = 0, error = NULL, parked_folder = NULL"
             ),
             params![file_id, total.get()],
         )?;
@@ -152,80 +153,89 @@ impl Catalog {
     }
 
     /// The oldest job the writer can try now: an interrupted copy first (its temp is complete), then the oldest change
-    /// that has settled for `settle_secs`. A failed job waits `settle_secs` longer for each attempt so far.
+    /// that has settled for `settle_secs`. A failed job waits `settle_secs` longer for each attempt so far. A parked job
+    /// (its folder is away, `park`) is not offered: the writer's prober releases it.
+    ///
+    /// At most [`MAX_ATTEMPTS`] times 2 probes of the ready index ([`READY_PROBE`]): for each class (a temp, then none),
+    /// the first settled job of each attempts count, and the earliest of those by (`queued`, `rowid`), which is the order
+    /// the queue has always had. The first class with a job gives the answer, so a call reads at most ten index entries
+    /// and never sorts the queue (checked against the old single query in the tests, `next_ready_reference`).
     pub fn next_write(&self, settle_secs: i64) -> Result<Option<Job>> {
-        self.next_write_skipping(settle_secs, &[])
-    }
-
-    /// [`Catalog::next_write`] without the files in `skip`: the writer's drain passes the files whose drive is away, so
-    /// their writes wait for the drive's own recheck rather than come round at each settle time.
-    pub fn next_write_skipping(&self, settle_secs: i64, skip: &[FileId]) -> Result<Option<Job>> {
-        let conn = &self.conn;
-        let skip = Rc::new(skip.iter().map(|id| Value::Integer(id.get())).collect::<Vec<_>>());
-        let job = conn
-            .query_row(NEXT_READY, params![MAX_ATTEMPTS, settle_secs, skip], |r| {
-                let kind: String = r.get(1)?;
-                let kind =
-                    WriteKind::from_key(&kind).ok_or_else(|| bad_value(1, Type::Text, "file_writes.kind", &kind))?;
-                // The value read with its kind: one out of the kind's range is a damaged row (the schema's CHECK).
-                let write_at = |i: usize, column: &'static str| -> rusqlite::Result<Option<Write>> {
-                    let Some(value) = r.get::<_, Option<i64>>(i)? else { return Ok(None) };
-                    Write::from_stored(kind, value)
-                        .map(Some)
-                        .ok_or_else(|| bad_value(i, Type::Integer, column, &value.to_string()))
-                };
-                let temp: Option<Vec<u8>> = r.get(3)?;
-                let temp_value = write_at(4, "file_writes.temp_value")?;
-                // The temp's path is the rules' bytes (`record_temp`); one that doesn't parse is a damaged row.
-                let temp =
-                    match temp {
-                        Some(bytes) => Some(self.rules().parse_stored(&bytes).map_err(|_| {
-                            bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes))
-                        })?),
-                        None => None,
+        let mut probe = self.conn.prepare_cached(READY_PROBE)?;
+        for temp in [0_i64, 1] {
+            let mut earliest: Option<Ready> = None;
+            for attempts in 0..MAX_ATTEMPTS {
+                let hit = probe.query_row(params![temp, attempts, settle_secs], |r| self.ready_at(r)).optional()?;
+                if let Some(hit) = hit {
+                    earliest = match earliest {
+                        Some(best) if (best.queued, best.rowid) <= (hit.queued, hit.rowid) => Some(best),
+                        _ => Some(hit),
                     };
-                Ok(Job {
-                    file_id: FileId::new(r.get(0)?),
-                    write: write_at(2, "file_writes.value")?
-                        .ok_or_else(|| bad_value(2, Type::Null, "file_writes.value", "NULL"))?,
-                    temp: temp.zip(temp_value),
-                    attempts: r.get(5)?,
-                })
-            })
-            .optional()?;
-        Ok(job)
+                }
+            }
+            if let Some(best) = earliest {
+                return Ok(Some(best.job));
+            }
+        }
+        Ok(None)
     }
 
-    /// Whether a job is left that may still be tried (the writer waits for it to settle, rather than stopping).
+    /// The job at the probe's row (its first six columns, the order's `queued` and `rowid` after).
+    fn ready_at(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<Ready> {
+        Ok(Ready { job: self.job_at(r)?, queued: r.get(6)?, rowid: r.get(7)? })
+    }
+
+    /// A job read from a row of `file_writes` (`file_id, kind, value, temp, temp_value, attempts` as the probes select
+    /// them).
+    fn job_at(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+        let kind: String = r.get(1)?;
+        let kind = WriteKind::from_key(&kind).ok_or_else(|| bad_value(1, Type::Text, "file_writes.kind", &kind))?;
+        // The value read with its kind: one out of the kind's range is a damaged row (the schema's CHECK).
+        let write_at = |i: usize, column: &'static str| -> rusqlite::Result<Option<Write>> {
+            let Some(value) = r.get::<_, Option<i64>>(i)? else { return Ok(None) };
+            Write::from_stored(kind, value)
+                .map(Some)
+                .ok_or_else(|| bad_value(i, Type::Integer, column, &value.to_string()))
+        };
+        let temp: Option<Vec<u8>> = r.get(3)?;
+        let temp_value = write_at(4, "file_writes.temp_value")?;
+        // The temp's path is the rules' bytes (`record_temp`); one that doesn't parse is a damaged row.
+        let temp = match temp {
+            Some(bytes) => Some(
+                self.rules()
+                    .parse_stored(&bytes)
+                    .map_err(|_| bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes)))?,
+            ),
+            None => None,
+        };
+        Ok(Job {
+            file_id: FileId::new(r.get(0)?),
+            write: write_at(2, "file_writes.value")?
+                .ok_or_else(|| bad_value(2, Type::Null, "file_writes.value", "NULL"))?,
+            temp: temp.zip(temp_value),
+            attempts: r.get(5)?,
+        })
+    }
+
+    /// Whether a job is left that may still be tried (the writer waits for it to settle, rather than stopping). A
+    /// parked job is not one: it waits for its folder, which the prober checks.
     pub fn writes_attemptable(&self) -> Result<bool> {
-        self.writes_attemptable_skipping(&[])
-    }
-
-    /// [`Catalog::writes_attemptable`] without the files in `skip` (see [`Catalog::next_write_skipping`]).
-    pub fn writes_attemptable_skipping(&self, skip: &[FileId]) -> Result<bool> {
-        let conn = &self.conn;
-        let skip = Rc::new(skip.iter().map(|id| Value::Integer(id.get())).collect::<Vec<_>>());
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_writes WHERE attempts < ?1 AND file_id NOT IN rarray(?2))",
-            params![MAX_ATTEMPTS, skip],
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_writes WHERE attempts < 5 AND parked_folder IS NULL)",
+            [],
             |r| r.get(0),
         )?)
     }
 
-    /// Every queued write, failing or not.
+    /// Every queued write, failing or not: the counts row's `writes` (2.6).
     pub fn writes_remaining(&self) -> Result<u64> {
-        let conn = &self.conn;
-        Ok(conn.query_row("SELECT count(*) FROM file_writes", [], |r| r.get(0))?)
+        Ok(crate::counts::read(&self.conn)?.writes)
     }
 
     /// The queued writes still to make now: those that have retries left, and aren't failing without a temp to finish.
+    /// The counts row's `writes_left` (2.6), which the triggers keep exact; the limit it counts by is `MAX_ATTEMPTS`.
     pub fn left_to_write(&self) -> Result<u64> {
-        let conn = &self.conn;
-        Ok(conn.query_row(
-            "SELECT count(*) FROM file_writes WHERE attempts < ?1 AND (error IS NULL OR temp IS NOT NULL)",
-            [MAX_ATTEMPTS],
-            |r| r.get(0),
-        )?)
+        Ok(crate::counts::read(&self.conn)?.writes_left)
     }
 
     /// The latest errors of the queue, for the command line: newest first. `error` is set only by [`Catalog::write_failed`], which
@@ -416,8 +426,30 @@ impl Catalog {
     }
 }
 
-/// [`Catalog::next_write`]'s statement. Its order is the queue index's (`file_writes_next`): no sort of the queue.
-const NEXT_READY: &str = "SELECT file_id, kind, value, temp, temp_value, attempts FROM file_writes
+const _: () = assert!(MAX_ATTEMPTS == 5, "READY_PROBE and the partial indexes of baseline.sql name the limit 5");
+
+/// One probe of [`Catalog::next_write`]: the first settled job of one class (`?1`: 0 has a temp, 1 has none) and one
+/// attempts count (`?2`), by (`queued`, `rowid`). `?3` is the settle time. The index `file_writes_ready` serves it: its
+/// predicate (`attempts < 5 AND parked_folder IS NULL`) is written out here, so the planner can use the partial index,
+/// and the probe reads the first index entry of its (class, attempts) prefix, with no sort. The `queued` and `rowid`
+/// columns after the job's six are the order.
+const READY_PROBE: &str = "SELECT file_id, kind, value, temp, temp_value, attempts, queued, rowid FROM file_writes
+     WHERE (temp IS NULL) = ?1 AND attempts = ?2 AND queued <= unixepoch() - ?3 * (?2 + 1)
+       AND attempts < 5 AND parked_folder IS NULL
+     ORDER BY queued, rowid LIMIT 1";
+
+/// A probe's hit: the job, and the order it is by.
+struct Ready {
+    job: Job,
+    queued: i64,
+    rowid: i64,
+}
+
+/// The single query [`Catalog::next_write`] was before the probes (its order is `temp IS NULL, queued`): the oracle of the
+/// order test, with nothing skipped. A plain `WHERE` with no `INDEXED BY`: the index it once read by name (`file_writes_next`)
+/// is dropped (write-back follow-up A), and the test compares the rows the query returns, not its plan.
+#[cfg(test)]
+const NEXT_READY_REFERENCE: &str = "SELECT file_id, kind, value, temp, temp_value, attempts FROM file_writes
      WHERE attempts < ?1 AND queued <= unixepoch() - ?2 * (attempts + 1) AND file_id NOT IN rarray(?3)
      ORDER BY temp IS NULL, queued LIMIT 1";
 
@@ -497,8 +529,11 @@ fn change_turns(
 mod tests {
     use super::*;
     use crate::browse::fixtures::{library, under_both_rules};
-    use crate::fixture::raw;
+    use crate::fixture;
+    use crate::fixture::{Plan, assert_streaming, assert_temps, raw, steps_of, with_billion_stats};
+    use pg_model::ids::FolderId;
     use pg_model::rules::PathRules;
+    use rusqlite::StatementStatus;
 
     /// A temp's record as a test makes it: a hash, and the original's (size, mtime) before the copy.
     fn recorded() -> TempRecord {
@@ -622,20 +657,76 @@ mod tests {
         assert_eq!(c.writes_remaining().unwrap(), 0);
     }
 
-    /// The files in the skip set are not offered, the others are; with every queued file skipped there is no job and
-    /// nothing to wait for. The drain relies on this to leave an away drive's writes for its recheck.
+    /// A queue of 40 rotations, each file's row given a temp, an attempts count (up to the cap and past it) and a queue
+    /// time (a few within the last few minutes, some tied) from `seed`. Returns the catalog and the time it was made at.
+    fn forty_queued(seed: u64) -> (Catalog, i64) {
+        let c = library(PathRules::Windows);
+        let mut state = seed;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let now: i64 = c.conn.query_row("SELECT unixepoch()", [], |r| r.get(0)).unwrap();
+        for id in 5..=44 {
+            let name: &'static str = Box::leak(format!("f{id}.jpg").into_boxed_str());
+            fixture::insert(&c, &[fixture::File::new(FileId::new(id), FolderId::new(1), name, 7, 8)]).unwrap();
+            c.queue_rotation(FileId::new(id), Turns::new(1)).unwrap();
+            let temp = PathRules::Windows.parse(&format!(r"D:\p\.f{id}.jpg.rotation.pg-write")).unwrap();
+            let temp_bytes = PathRules::Windows.join(&temp);
+            let attempts = i64::try_from(next(7)).unwrap();
+            let queued = now - 10 - i64::try_from(next(60)).unwrap() * 3;
+            let temped = next(3) == 0;
+            c.conn
+                .execute(
+                    "UPDATE file_writes SET attempts = ?2, queued = ?3, temp = CASE WHEN ?4 THEN ?5 END,
+                        temp_value = CASE WHEN ?4 THEN value END
+                     WHERE file_id = ?1 AND kind = 'rotation'",
+                    params![id, attempts, queued, temped, temp_bytes],
+                )
+                .unwrap();
+        }
+        (c, now)
+    }
+
+    /// The probes' answer is the old single query's (`next_ready_reference`) at every step of draining the queue, for
+    /// several settle times (some settle none of the rows, some a few of them, and the attempts' longer waits split them).
     #[test]
-    fn a_skipped_file_is_not_offered_and_the_others_are() {
+    fn next_ready_gives_the_order_of_the_old_query() {
+        for seed in [1, 0x2545_F491] {
+            for settle in [0, 1, 50, 100, 1000] {
+                let (c, _) = forty_queued(seed);
+                let mut drained = 0;
+                loop {
+                    let probed = c.next_write(settle).unwrap();
+                    let reference = c.next_ready_reference(settle).unwrap();
+                    assert_eq!(probed, reference, "seed {seed}, settle {settle}, after {drained}");
+                    let Some(job) = probed else { break };
+                    c.drop_gone_write(&job).unwrap();
+                    drained += 1;
+                }
+            }
+        }
+    }
+
+    /// The queue has a job with a temp first (the interrupted copies), then the others by queue time and row: the first
+    /// settled job of the probes is that one, checked against a queue built to have a clear answer.
+    #[test]
+    fn an_interrupted_copy_comes_before_an_older_change() {
         let c = library(PathRules::Windows);
         c.set_rating(FileId::new(1), Rating::new(3), true).unwrap();
-        c.set_rating(FileId::new(2), Rating::new(3), true).unwrap();
-        let one = [FileId::new(1)];
-        let both = [FileId::new(1), FileId::new(2)];
-        assert_eq!(c.next_write_skipping(0, &one).unwrap().unwrap().file_id, FileId::new(2));
-        assert!(c.next_write_skipping(0, &both).unwrap().is_none());
-        assert!(c.writes_attemptable_skipping(&one).unwrap());
-        assert!(!c.writes_attemptable_skipping(&both).unwrap());
-        assert!(c.writes_attemptable().unwrap(), "the unskipped entry point still sees both");
+        c.queue_rotation(FileId::new(2), Turns::new(1)).unwrap();
+        c.conn.execute("UPDATE file_writes SET queued = 10 WHERE file_id = 1", []).unwrap();
+        c.conn.execute("UPDATE file_writes SET queued = 20 WHERE file_id = 2", []).unwrap();
+        assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(1), "the older one first");
+        let temp = PathRules::Windows.parse(r"E:\p\.a.png.rotation.pg-write").unwrap();
+        c.conn
+            .execute(
+                "UPDATE file_writes SET temp = ?3, temp_value = value WHERE file_id = ?1 AND kind = ?2",
+                params![2, "rotation", PathRules::Windows.join(&temp)],
+            )
+            .unwrap();
+        assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(2), "a recorded temp first");
+        assert_eq!(c.next_ready_reference(0).unwrap().unwrap().file_id, FileId::new(2));
     }
 
     /// The latest errors come first, a tie within a second broken by the file and the kind, and the limit keeps the
@@ -781,11 +872,70 @@ mod tests {
         assert!(!pg_model::media::rating_in_file_possible(Kind::Video, None));
     }
 
+    /// Each probe is a seek into the ready index, with no sort and no full scan: checked with no statistics, and again
+    /// with those of a 1B-row queue (half its rows off a temp, each queued time near unique).
     #[test]
     fn the_next_job_comes_off_the_queue_index() {
         let c = library(PathRules::Windows);
-        let plan = raw::query_plan(&c, NEXT_READY, params![MAX_ATTEMPTS, 0, Rc::new(Vec::<Value>::new())]);
-        assert!(plan.contains("file_writes_next") && !plan.contains("TEMP B-TREE"), "{plan}");
+        let guard = |conn: &Connection| -> Result<()> {
+            let plan = Plan::of(conn, READY_PROBE)?;
+            assert!(plan.mentions("file_writes_ready"), "{:?}", steps_of(&plan));
+            assert_streaming(&plan);
+            assert_temps(&plan, &[]);
+            Ok(())
+        };
+        guard(&c.conn).unwrap();
+        let billion = [
+            ("file_writes", None, "1000000000"),
+            ("file_writes", Some("file_writes_ready"), "1000000000 500000000 100000000 1"),
+        ];
+        with_billion_stats(&c.conn, &billion, guard).unwrap();
+    }
+
+    /// The probe at a queue of 10^6 settled rows reads one index entry of its class and attempts count: the answer is the
+    /// earliest of them, with a bounded number of VM steps and no full scan.
+    #[test]
+    fn a_million_settled_rows_cost_a_seek_per_probe() {
+        let c = library(PathRules::Windows);
+        c.conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        c.conn
+            .execute(
+                "INSERT INTO file_writes(file_id, kind, value, queued, attempts)
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
+                 SELECT i, 'rotation', 1, unixepoch() - 100 - (i % 97), 0 FROM n",
+                [],
+            )
+            .unwrap();
+        // The earliest queued row is the one with the largest i % 97 (96), and the least rowid of those: file 96.
+        let job = c.next_write(2).unwrap().unwrap();
+        assert_eq!(job.file_id, FileId::new(96));
+        let mut probe = c.conn.prepare(READY_PROBE).unwrap();
+        let with_temp = probe.query_row(params![0, 0, 2], |r| r.get::<_, i64>(0)).optional().unwrap();
+        assert_eq!(with_temp, None, "no row has a temp");
+        let hit = probe.query_row(params![1, 0, 2], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(hit, 96, "the probe's own answer");
+        assert!(
+            probe.get_status(StatementStatus::VmStep) < 1000,
+            "a probe is a seek, not a walk: {} VM steps",
+            probe.get_status(StatementStatus::VmStep)
+        );
+        assert_eq!(probe.get_status(StatementStatus::FullscanStep), 0, "no full scan");
+        c.conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    }
+
+    /// The queue's order before parking: the old single query, with nothing skipped, for the reference of the order test.
+    #[cfg(test)]
+    impl Catalog {
+        /// The old single query of [`Catalog::next_write`] (`NEXT_READY_REFERENCE`), as it was before the probes.
+        pub(crate) fn next_ready_reference(&self, settle_secs: i64) -> Result<Option<Job>> {
+            use rusqlite::types::Value;
+            use std::rc::Rc;
+            let skip = Rc::new(Vec::<Value>::new());
+            Ok(self
+                .conn
+                .query_row(NEXT_READY_REFERENCE, params![MAX_ATTEMPTS, settle_secs, skip], |r| self.job_at(r))
+                .optional()?)
+        }
     }
 
     /// A recorded temp's record reads back as it was written, and goes with the temp when it is cleared: the write itself

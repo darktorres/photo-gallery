@@ -501,8 +501,9 @@ pub(crate) fn dismiss_ledger_on(conn: &Connection, kind: LedgerKind, seen: i64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Role;
     use crate::browse::fixtures::{spelled, under_both_rules};
-    use crate::fixture::{self, File, raw};
+    use crate::fixture::{self, File, Plan, assert_bounded, assert_temps, raw, steps_of};
     use crate::queue;
     use crate::test_support::versions;
     use pg_model::ids::FolderId;
@@ -585,7 +586,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let rules = pg_platform::native::PATH_RULES;
         let c = catalog_at(&path, rules, 4);
-        let other = Catalog::open(&path, rules).unwrap();
+        let other = Catalog::open(&path, rules, Role::Keeper).unwrap();
 
         assert!(c.record_failures(FilePass::Thumbs, &[failure(1, "a"), failure(2, "b")], 10).unwrap());
         let first = serials(&c, "thumbs");
@@ -1059,15 +1060,19 @@ mod tests {
     #[test]
     fn the_ledgers_reads_seek_their_index() {
         let c = catalog(PathRules::Posix);
-        let plan = raw::query_plan(&c, FILE_LEDGER_NEWEST, ["thumbs"]);
-        assert!(plan.contains("file_failures_live") && !plan.contains("TEMP B-TREE"), "{plan}");
-        let plan = raw::query_plan(&c, FILE_LEDGER_OLDEST, ["import"]);
-        assert!(plan.contains("file_failures_live") && !plan.contains("TEMP B-TREE"), "{plan}");
-        let plan = raw::query_plan(&c, FILE_LEDGER_COUNTS, params!["thumbs", 0, Option::<i64>::None]);
-        assert!(plan.contains("file_failures_live"), "{plan}");
-        assert_eq!(plan.matches("serial>?").count(), 2, "the marks' counts are ranges: {plan}");
-        let plan = raw::query_plan(&c, FOLDER_LEDGER_NEWEST, []);
-        assert!(plan.contains("folder_failures_serial") && !plan.contains("TEMP B-TREE"), "{plan}");
+        let plan = Plan::of(&c.conn, FILE_LEDGER_NEWEST).unwrap();
+        assert!(plan.mentions("file_failures_live"), "{:?}", steps_of(&plan));
+        assert_temps(&plan, &[]);
+        let plan = Plan::of(&c.conn, FILE_LEDGER_OLDEST).unwrap();
+        assert!(plan.mentions("file_failures_live"), "{:?}", steps_of(&plan));
+        assert_temps(&plan, &[]);
+        let plan = Plan::of(&c.conn, FILE_LEDGER_COUNTS).unwrap();
+        assert!(plan.mentions("file_failures_live"), "{:?}", steps_of(&plan));
+        let text = steps_of(&plan).join("\n");
+        assert_eq!(text.matches("serial>?").count(), 2, "the marks' counts are ranges: {text}");
+        let plan = Plan::of(&c.conn, FOLDER_LEDGER_NEWEST).unwrap();
+        assert!(plan.mentions("folder_failures_serial"), "{:?}", steps_of(&plan));
+        assert_temps(&plan, &[]);
     }
 
     // The inbox's reads skip the hidden rows (a file gone missing, or an import pending) and take the live ones, by the
@@ -1078,8 +1083,6 @@ mod tests {
         const FILES: i64 = 6_000;
         const HIDDEN: i64 = 5_000;
         const LIVE: i64 = FILES - HIDDEN;
-        // A table scan, not `SCAN CONSTANT ROW` (a constant the plan reads, with no table behind it).
-        let scans_a_table = |plan: &str| plan.lines().any(|l| l.contains("SCAN") && !l.contains("SCAN CONSTANT ROW"));
         let c = catalog_of(PathRules::Posix, FILES);
         let failures: Vec<Failure> = (1..=FILES).map(|i| failure(i, "no")).collect();
         assert!(c.record_failures(FilePass::Thumbs, &failures, 1).unwrap());
@@ -1090,18 +1093,15 @@ mod tests {
             c.conn.query_row("SELECT count(*) FROM file_failures WHERE hidden = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(hidden, HIDDEN);
 
-        let plan = raw::query_plan(&c, FILE_LEDGER_NEWEST, ["thumbs"]);
-        assert!(
-            plan.contains("file_failures_live") && !scans_a_table(&plan) && !plan.contains("TEMP B-TREE"),
-            "{plan}"
-        );
-        let plan = raw::query_plan(&c, FILE_LEDGER_OLDEST, ["thumbs"]);
-        assert!(
-            plan.contains("file_failures_live") && !scans_a_table(&plan) && !plan.contains("TEMP B-TREE"),
-            "{plan}"
-        );
-        let plan = raw::query_plan(&c, FILE_LEDGER_COUNTS, params!["thumbs", 0, Option::<i64>::None]);
-        assert!(plan.contains("file_failures_live") && !scans_a_table(&plan), "{plan}");
+        for sql in [FILE_LEDGER_NEWEST, FILE_LEDGER_OLDEST] {
+            let plan = Plan::of(&c.conn, sql).unwrap();
+            assert!(plan.mentions("file_failures_live"), "{:?}", steps_of(&plan));
+            assert_bounded(&plan, &[]);
+            assert_temps(&plan, &[]);
+        }
+        let plan = Plan::of(&c.conn, FILE_LEDGER_COUNTS).unwrap();
+        assert!(plan.mentions("file_failures_live"), "{:?}", steps_of(&plan));
+        assert_bounded(&plan, &[]);
 
         // The ends and the counts are the live rows': the hidden ones are not the ends, whichever serials they have.
         let (live_min, live_max): (i64, i64) = c

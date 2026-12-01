@@ -93,9 +93,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use pg_catalog::Catalog;
 use pg_catalog::inbox::Mark;
 use pg_catalog::ledger::Failure;
+use pg_catalog::{Catalog, Role};
 use pg_jobs::NoticeSink;
 use pg_jobs::events::{Bus, Subscription};
 use pg_model::ids::FileId;
@@ -981,7 +981,7 @@ impl Writer {
     }
 
     fn run(mut self, catalog_path: &Path) {
-        let catalog = match Catalog::open(catalog_path, pg_platform::native::PATH_RULES) {
+        let catalog = match Catalog::open(catalog_path, pg_platform::native::PATH_RULES, Role::Inbox) {
             Ok(catalog) => catalog,
             Err(e) => {
                 tracing::error!("the inbox can't open the catalog, so nothing is kept: {e:#}");
@@ -1318,7 +1318,7 @@ mod tests {
     }
 
     fn open(path: &Path) -> Catalog {
-        Catalog::open(path, pg_platform::native::PATH_RULES).unwrap()
+        Catalog::open(path, pg_platform::native::PATH_RULES, Role::Inbox).unwrap()
     }
 
     fn inbox(name: &str) -> (Arc<Inbox>, PathBuf, PathBuf) {

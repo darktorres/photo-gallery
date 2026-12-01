@@ -3,6 +3,7 @@
 //! over the lane's volumes (`Inner::volume_set`), so the lanes of two drives run these passes at once, and the lanes of
 //! one drive run them in turn.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 
 use pg_catalog::Catalog;
@@ -88,10 +89,17 @@ pub(crate) const LOSSES_SAID: u32 = 3;
 /// What the pairing of a walk committed, acted on after the commit: the thumbnails of the rows it replaced and of the fresh
 /// rows it deleted are forgotten (section 10, D14), and the temp files of the queued writes it dropped are deleted. A
 /// failure of either is said as an event (`ScanFailed`, not a walk's).
-pub(crate) fn after_pairing(inner: &Inner, rules: PathRules, path: &RulePath, pairing: &pg_catalog::pair::Pairing) {
+pub(crate) fn after_pairing(
+    inner: &Inner,
+    catalog: &Catalog,
+    rules: PathRules,
+    path: &RulePath,
+    pairing: &pg_catalog::pair::Pairing,
+) {
+    // The ids held in the pairing's lists (below one page): one statement at a time (`forget_replaced` pulses per
+    // thumbnail). The ids of a pairing past one page are in the catalog's outbox, drained below.
     let stale: Vec<FileId> = pairing.replaced_ids.iter().chain(&pairing.deleted_ids).copied().collect();
-    // The thumbnails are forgotten one statement at a time (`forget_replaced` pulses per thumbnail): this span is their
-    // owner, with the count up front, so a stall in them shows as this span's.
+    // This span is the owner of the thumbnails' forgetting, with the count up front, so a stall in them shows as this span's.
     let span = pg_span::pg_span!(tracing::Level::INFO, "after_pairing");
     let _entered = span.enter();
     span.total(count_u64(stale.len()));
@@ -99,6 +107,20 @@ pub(crate) fn after_pairing(inner: &Inner, rules: PathRules, path: &RulePath, pa
         inner.notify(Notice::ScanFailed { root: path.clone(), error: error_text(&e), walk: false });
     }
     span.items(count_u64(stale.len()));
+    // The outbox (3.5), a page at a time: each page's thumbnails go to the cache's `forget_many`, which chunks them by
+    // files. A failed forget is said as the one-at-a-time forgets above say theirs, and the page's rows are dropped all the
+    // same (a thumbnail left behind is an orphan, not a wrong one); a drain that fails to read is said too.
+    let never = AtomicBool::new(false);
+    let drained = catalog.drain_pair_outbox(&never, |page| {
+        if let Err(e) = inner.shared.thumbs.forget_many(page) {
+            let error = tidy(&format!("{} thumbnails were not forgotten: {}", page.len(), error_text(&e)), ERROR_CAP);
+            inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });
+        }
+    });
+    if let Err(e) = drained {
+        let error = tidy(&format!("the pairing's outbox was not drained: {e}"), ERROR_CAP);
+        inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });
+    }
     for (temp, e) in pg_writeback::discard_temps(rules, &pairing.temps) {
         inner.notify(Notice::ScanFailed {
             root: path.clone(),
@@ -142,10 +164,18 @@ impl Pass<Cx<'_>> for Scans {
         } else {
             tracing::debug!(lane = cx.inner.number, count = queued, "pending.scans");
         }
+        let mut walked = false;
         loop {
             // A pulse per folder the pass takes: the walks are the pass's loop, and each one is long.
             pg_span::tick();
             let Some(path) = cx.inner.scans().pop_front() else {
+                // A pass that walked ends by pruning the change log (3.7). A prune that fails says so; the pass is done all
+                // the same, and the next pass that walks prunes again.
+                if walked {
+                    if let Err(e) = cx.catalog.prune_files_log() {
+                        tracing::warn!(lane = cx.inner.number, error = %e, "the change log was not pruned");
+                    }
+                }
                 return Ok(Step::Done);
             };
             #[cfg(test)]
@@ -164,6 +194,7 @@ impl Pass<Cx<'_>> for Scans {
             if !library.iter().any(|l| rules.is_under(&path, l)) {
                 continue;
             }
+            walked = true;
             let scanned = {
                 let _walking = Walking::begin(&cx.inner.scanning, &path);
                 pg_scan::scan(cx.catalog, &path, &cx.inner.ctl)
@@ -178,8 +209,9 @@ impl Pass<Cx<'_>> for Scans {
                 Err(ScanError::Removed { .. }) => "removed",
                 Err(ScanError::LeaseLost { .. }) => "lease_lost",
                 Err(ScanError::Failed { .. }) => "failed",
+                Err(ScanError::OutOfSpace { .. }) => "out_of_space",
             };
-            if matches!(outcome, "lease_lost" | "failed") {
+            if matches!(outcome, "lease_lost" | "failed" | "out_of_space") {
                 tracing::info!(lane = cx.inner.number, outcome, "a walk ended");
             } else {
                 tracing::debug!(lane = cx.inner.number, outcome, "a walk ended");
@@ -190,7 +222,7 @@ impl Pass<Cx<'_>> for Scans {
             // What the pairing's committed batches did is acted on however the walk ended (section 5): a walk that failed
             // after them carries them in its error.
             if let Some(pairing) = scanned.as_ref().map_or_else(ScanError::pairing, |s| Some(&s.pairing)) {
-                after_pairing(cx.inner, rules, &path, pairing);
+                after_pairing(cx.inner, cx.catalog, rules, &path, pairing);
             }
             match scanned {
                 Ok(s) => {
@@ -257,6 +289,12 @@ impl Pass<Cx<'_>> for Scans {
                 Err(ScanError::Failed { error, .. }) => {
                     cx.inner.notify(Notice::ScanFailed { root: path, error: error_text(&error), walk: true });
                     // Its batches before the error are in.
+                    cx.inner.scanned();
+                }
+                // A full disk (3.1): the batches before it are in, the open one was rolled back, and the walk is tried
+                // again from its root once there is room.
+                Err(error @ ScanError::OutOfSpace { .. }) => {
+                    cx.inner.notify(Notice::ScanFailed { root: path, error: error_text(&error), walk: true });
                     cx.inner.scanned();
                 }
             }

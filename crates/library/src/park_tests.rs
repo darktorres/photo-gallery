@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
 use pg_model::features::Features;
 use pg_model::removal::{Begun, Volumes};
@@ -78,7 +78,7 @@ fn add_folder(dir: &Path, catalog_path: &Path, name: &str) -> Result<RulePath> {
     let folder = dir.join(name);
     std::fs::create_dir_all(&folder)?;
     let path = pg_platform::names::normalize_path(&folder)?;
-    assert!(Catalog::open(catalog_path, PATH_RULES)?.add_root(&path)?);
+    assert!(Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?.add_root(&path)?);
     Ok(path)
 }
 
@@ -89,7 +89,7 @@ fn start(
     drives: Fake,
     hooks: Arc<TestHooks>,
 ) -> Result<(Runner, pg_jobs_testkit::Quiet<pg_thumbcache::Event>)> {
-    let id = Catalog::open(catalog_path, PATH_RULES)?.catalog_id()?;
+    let id = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?.catalog_id()?;
     let (events, quiet) = pg_jobs_testkit::Quiet::bus();
     let cache = ThumbCache::open(&dir.join("thumbs.sqlite"), &id, None, pg_model::versions::THUMBS_VERSION, events)?;
     let heights = HeightCell::default();
@@ -141,7 +141,7 @@ fn hide_window_for_100k_files() -> Result<()> {
     let scanned = Instant::now();
     scan_into(&catalog_path, &a)?;
     println!("scan of 100,000 files: {:?}", scanned.elapsed());
-    let c = Catalog::open(&catalog_path, PATH_RULES)?;
+    let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
     let hidden_in = Instant::now();
     let hidden = c.hide_pages(&a)?;
     println!("hide of {hidden} files: {:?}", hidden_in.elapsed());
@@ -206,7 +206,7 @@ impl Drop for Release {
 
 /// Begins the removal of `folder` as the app does (`Catalog::begin_removal`), and returns its parks.
 fn begin(catalog_path: &Path, folder: &RulePath) -> Result<(RulePath, Volumes)> {
-    let catalog = Catalog::open(catalog_path, PATH_RULES)?;
+    let catalog = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?;
     let root = catalog.root_id(folder)?.ok_or("the folder is a root")?;
     match catalog.begin_removal(root, folder)? {
         Begun::Started { path, volumes } => Ok((path, volumes)),
@@ -216,7 +216,7 @@ fn begin(catalog_path: &Path, folder: &RulePath) -> Result<(RulePath, Volumes)> 
 
 /// How many removal markers the catalog holds.
 fn markers(catalog_path: &Path) -> Result<usize> {
-    Ok(Catalog::open(catalog_path, PATH_RULES)?.removal_markers()?.len())
+    Ok(Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?.removal_markers()?.len())
 }
 
 /// A small real picture, as PNG bytes: the import decodes what the scan found, so the files have to be pictures.
@@ -249,7 +249,7 @@ fn folder_with_pictures(prefix: &str, pictures: usize, scanned: bool) -> Result<
 
 /// Scans `folder` into the catalog: its files are catalogued, and not imported.
 fn scan_into(catalog_path: &Path, folder: &RulePath) -> Result<()> {
-    let mut c = Catalog::open(catalog_path, PATH_RULES)?;
+    let mut c = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?;
     pg_scan::scan(&mut c, folder, &Control::new())?;
     Ok(())
 }
@@ -496,7 +496,7 @@ fn a_round_held_when_its_folder_is_removed_imports_none_of_it() -> Result<()> {
     pg_testkit::wait_until(WAIT, || "the lane has run its first round", || runner.rounds() >= 1 && runner.idle());
     let imports_before = runner.generation().imports;
     scan_into(&catalog_path, &a)?;
-    let catalogued = Catalog::open(&catalog_path, PATH_RULES)?.files_under(&a)?;
+    let catalogued = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?.files_under(&a)?;
     assert_eq!(catalogued.len(), 20, "the pictures are catalogued");
     let (path, volumes) = begin(&catalog_path, &a)?;
     runner.park_removal(&path, &volumes);
@@ -535,7 +535,7 @@ fn a_removal_begun_during_a_scan_leaves_no_file_of_the_folder() -> Result<()> {
     std::thread::sleep(SETTLE);
     held.open();
     pg_testkit::wait_until(WAIT, || "the removal finished", || markers(&catalog_path).is_ok_and(|n| n == 0));
-    let catalog = Catalog::open(&catalog_path, PATH_RULES)?;
+    let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
     assert!(catalog.files_under(&a)?.is_empty(), "no file of the removed folder is left");
     assert!(catalog.root_id(&a)?.is_none(), "the removed folder is no longer a root");
     assert!(runner.stop(WAIT));
@@ -565,7 +565,7 @@ fn a_park_on_one_volume_leaves_a_lane_on_another_running() -> Result<()> {
     // A third folder on `a`'s drive: removing `a` must not retire its lane. A lone lane is given every volume, and then a
     // park of `a`'s volume would park the other lane too; the test is about two lanes on two volumes.
     add_folder(&dir, &catalog_path, "c")?;
-    assert!(Catalog::open(&catalog_path, PATH_RULES)?.add_root(&b)?);
+    assert!(Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?.add_root(&b)?);
     scan_into(&catalog_path, &a)?;
     scan_into(&catalog_path, &b)?;
     let volume_a = pg_scan::root_volume(PATH_RULES, &a)?;
@@ -619,7 +619,11 @@ fn a_removal_begun_during_a_delete_pass_is_hidden_before_that_pass_ends() -> Res
         std::fs::write(dir.join("b").join(format!("{i:05}.png")), &png)?;
     }
     scan_into(&catalog_path, &b)?;
-    assert_eq!(Catalog::open(&catalog_path, PATH_RULES)?.files_under(&b)?.len(), 3, "b's pictures are catalogued");
+    assert_eq!(
+        Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?.files_under(&b)?.len(),
+        3,
+        "b's pictures are catalogued"
+    );
     // A third folder on the same drive keeps the lane alive through both removals.
     add_folder(&dir, &catalog_path, "c")?;
     let hooks = Arc::new(TestHooks::default());
@@ -646,7 +650,11 @@ fn a_removal_begun_during_a_delete_pass_is_hidden_before_that_pass_ends() -> Res
     pg_testkit::wait_until(
         WAIT,
         || "b's files are hidden while a's delete pass is held",
-        || Catalog::open(&catalog_path, PATH_RULES).and_then(|c| c.files_under(&b)).is_ok_and(|ids| ids.is_empty()),
+        || {
+            Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)
+                .and_then(|c| c.files_under(&b))
+                .is_ok_and(|ids| ids.is_empty())
+        },
     );
     assert_eq!(markers(&catalog_path)?, 2, "a's removal is not finished while its delete pass is held");
     held.open();

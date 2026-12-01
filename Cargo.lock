@@ -1537,6 +1537,7 @@ dependencies = [
  "pg-query",
  "pg-render",
  "pg-span",
+ "pg-spill",
  "pg-testkit",
  "pg-testrng",
  "rusqlite",
@@ -1746,6 +1747,7 @@ dependencies = [
  "pg-model",
  "pg-platform",
  "pg-span",
+ "pg-spill",
  "pg-testkit",
  "proptest",
  "tracing",
@@ -1843,6 +1845,7 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "pg-model",
+ "rusqlite",
  "tracing",
  "windows",
  "windows-sys",
@@ -1886,6 +1889,7 @@ dependencies = [
  "pg-model",
  "pg-platform",
  "pg-span",
+ "pg-spill",
  "pg-testkit",
  "thiserror 2.0.21",
  "tracing",
@@ -1898,6 +1902,16 @@ dependencies = [
  "pg-platform",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pg-spill"
+version = "0.1.0-dev"
+dependencies = [
+ "pg-platform",
+ "pg-testkit",
+ "proptest",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1948,6 +1962,7 @@ dependencies = [
  "pg-render",
  "pg-scan",
  "pg-span",
+ "pg-spill",
  "pg-testkit",
  "pg-thumbcache",
  "thiserror 2.0.21",
@@ -1991,6 +2006,7 @@ dependencies = [
 name = "pg-writeback"
 version = "0.1.0-dev"
 dependencies = [
+ "blake3",
  "pg-catalog",
  "pg-edit",
  "pg-exiftool",
@@ -2001,6 +2017,7 @@ dependencies = [
  "pg-platform",
  "pg-testkit",
  "pg-thumbcache",
+ "rusqlite",
  "thiserror 2.0.21",
  "tracing",
 ]

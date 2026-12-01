@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_driver::{Error, Headless, Setup};
 use pg_library::layout::Layout;
 use pg_library::mask::{PassKind, PassMask};
@@ -103,7 +103,7 @@ fn a_queued_change_keeps_the_job_busy_while_no_writer_runs() {
     assert!(headless.quiescent(), "the imported library is quiet");
 
     // A turn queued in the catalog is written by the writer, which this run does not have: the job owes that write.
-    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES).unwrap();
+    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let folder = PATH_RULES.parse(&images.to_string_lossy()).unwrap();
     let file = catalog.files_under(&folder).unwrap()[0];
     catalog.queue_rotation(file, Turns::new(1)).unwrap();
@@ -119,7 +119,7 @@ fn a_removal_left_unfinished_is_finished_when_the_job_next_starts() {
     headless.run(PassMask::ALL, WAIT).unwrap();
 
     // A removal begun in the catalog, as a run that stopped half way would leave it: the job owes its finish.
-    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES).unwrap();
+    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let root = catalog.roots().unwrap().remove(0);
     catalog.begin_removal(root.id, &root.path).unwrap();
     assert!(!headless.quiescent(), "an unfinished removal is work the job owes");
@@ -172,7 +172,7 @@ fn a_folder_added_over_an_unfinished_removal_finishes_the_removal_first() {
     headless.run(PassMask::ALL, WAIT).unwrap();
 
     // A removal begun in the catalog and left unfinished, as a stopped app leaves one.
-    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES).unwrap();
+    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let root = catalog.roots().unwrap().remove(0);
     catalog.begin_removal(root.id, &root.path).unwrap();
     drop(catalog);
@@ -227,7 +227,7 @@ fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
 
     let root = |folder: &str| pg_platform::names::normalize_path(&dir.join(folder)).unwrap();
     let note = |root: &RulePath| Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 1 };
-    let catalog = Catalog::open(&Layout::in_home(dir.join("home")).catalog_path(), PATH_RULES).unwrap();
+    let catalog = Catalog::open(&Layout::in_home(dir.join("home")).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     catalog.post_notice(&note(&root("a")), 0).unwrap();
     catalog.post_notice(&note(&root("b")), 0).unwrap();
     // The two adds came before the run, so the library was not running: each posted a "not scanned" notice. This test is
@@ -240,7 +240,7 @@ fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
 
     let a = pg_platform::names::real_path(&dir.join("a")).unwrap();
     assert!(headless.remove_folder(&a.to_string_lossy(), WAIT).unwrap());
-    let catalog = Catalog::open(&Layout::in_home(dir.join("home")).catalog_path(), PATH_RULES).unwrap();
+    let catalog = Catalog::open(&Layout::in_home(dir.join("home")).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let kept: Vec<Notice> = catalog
         .inbox_entries(10, false)
         .unwrap()
@@ -272,7 +272,7 @@ fn a_folder_whose_walk_another_process_holds_keeps_the_job_busy_until_it_is_rele
     headless.run(PassMask::ALL, WAIT).unwrap();
 
     // Another walk holds the folder's lease: a rescan is refused as busy, and retried, so the job is not quiet while it holds it.
-    let mut catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES).unwrap();
+    let mut catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let root = catalog.roots().unwrap().remove(0).path;
     let lease = catalog.begin_scan(&root).unwrap();
     let held = headless.run(PassMask::ALL, Duration::from_secs(3));
@@ -317,7 +317,7 @@ fn a_write_the_files_refuse_ends_the_write_with_the_writers_words() {
 
     let original = images.join("a.png");
     set_readonly(&original, true).unwrap();
-    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES).unwrap();
+    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let folder = PATH_RULES.parse(&images.to_string_lossy()).unwrap();
     let file = catalog.files_under(&folder).unwrap()[0];
     catalog.queue_rotation(file, Turns::new(1)).unwrap();
@@ -341,7 +341,7 @@ fn a_run_that_was_not_interrupted_finishes_every_scan_it_began() {
     std::fs::write(images.join("c.png"), pg_codec::fixtures::png_rgb(8, 8, &[0; 192]).unwrap()).unwrap();
     headless.run(PassMask::ALL, WAIT).unwrap();
 
-    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES).unwrap();
+    let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     assert_eq!(catalog.unfinished_scans().unwrap(), 0, "every scan the runs began is finished");
     let _ = std::fs::remove_dir_all(&dir);
 }

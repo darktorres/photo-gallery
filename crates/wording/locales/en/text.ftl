@@ -72,6 +72,11 @@ msg-pass-crop = Saving cropped copies
 msg-pass-thumbs = Thumbnails at { $height } px
 msg-pass-placeholders = Making ThumbHash placeholders
 msg-pass-removing = Removing a folder from the library
+msg-pass-upgrade = Upgrading the catalog
+msg-pass-rebuild = Rebuilding the catalog
+msg-pass-scan-journal = Reading the drive's change journal
+msg-pass-access-reprobe = Checking file access
+msg-pass-names = Indexing file names
 msg-pass-working = { $what } { $done } of { $total } · { $rate }/s · { $eta }
 # The status bar's link to the pass's failed files, beside its line
 msg-pass-failed = { $count } failed

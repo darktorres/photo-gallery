@@ -268,6 +268,11 @@ pub fn pass_name(phase: &PassPhase, rules: PathRules) -> String {
         PassPhase::Thumbs { height } => render(&Message::PassThumbs { height: height.to_string() }),
         PassPhase::Placeholders => render(&Message::PassPlaceholders),
         PassPhase::Removing => render(&Message::PassRemoving),
+        PassPhase::Upgrade => render(&Message::PassUpgrade),
+        PassPhase::Rebuild => render(&Message::PassRebuild),
+        PassPhase::ScanJournal => render(&Message::PassScanJournal),
+        PassPhase::AccessReprobe => render(&Message::PassAccessReprobe),
+        PassPhase::Names => render(&Message::PassNames),
     }
 }
 

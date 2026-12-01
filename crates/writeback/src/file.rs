@@ -2,12 +2,77 @@
 //! `pg_platform::file::stat`), and the copy into it in place.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
 use crate::error::{Error, Result};
+use pg_model::analysis::FileHash;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::write::WriteKind;
+
+/// The buffer the streamed copy and hash read through. A file of any size is held a buffer at a time: the copy and the
+/// hash of a write never hold the whole file.
+pub(crate) const STREAM_BUF: usize = 1 << 20;
+
+/// The bytes a format is sniffed from: the magic of every format the app reads is within the first of them.
+pub(crate) const SNIFF_BYTES: usize = 4096;
+
+/// The first [`SNIFF_BYTES`] of the file at `path` (its disk path), for [`pg_model::format::Format::sniff`].
+pub(crate) fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(SNIFF_BYTES);
+    File::open(path)?.take(u64::try_from(SNIFF_BYTES).unwrap_or(u64::MAX)).read_to_end(&mut head)?;
+    Ok(head)
+}
+
+/// The BLAKE3 of the file at `path` (its disk path), streamed through a [`STREAM_BUF`] buffer. The file is closed on
+/// return, before anything removes it. The same as `FileHash::of` on its bytes.
+pub(crate) fn hash_file(path: &Path) -> std::io::Result<FileHash> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_BUF];
+    loop {
+        let n = read_some(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(FileHash(*hasher.finalize().as_bytes()))
+}
+
+/// Copies the complete temp at `source` into `target`, the original open for the copy, from its start, through a
+/// [`STREAM_BUF`] buffer and at offsets (`write_at`: the handle's own position is not relied on). The original takes the
+/// temp's length and is flushed. The temp is closed on return. The bytes copied.
+///
+/// The original is written in place and not replaced: its NTFS identity is the catalog's identity for it, so a staged
+/// rename (`Staged`) is not the way to copy into it.
+pub(crate) fn copy_into(source: &Path, target: &File) -> Result<u64> {
+    let shown = pg_platform::names::shown(source);
+    let mut from = File::open(source).map_err(|e| Error::io(format!("reading {shown}"), e))?;
+    let mut buf = vec![0u8; STREAM_BUF];
+    let mut at = 0u64;
+    loop {
+        let n = read_some(&mut from, &mut buf).map_err(|e| Error::io(format!("reading {shown}"), e))?;
+        if n == 0 {
+            break;
+        }
+        pg_platform::file::write_at(target, &buf[..n], at).map_err(|e| Error::io("writing the copy", e))?;
+        at += u64::try_from(n).map_err(|_| Error::invalid("the copy is too large for a file"))?;
+    }
+    target.set_len(at).map_err(|e| Error::io("sizing the copy", e))?;
+    target.sync_all().map_err(|e| Error::io("flushing the copy", e))?;
+    Ok(at)
+}
+
+/// One read into `buf`, retried when interrupted: 0 at the end of the file.
+fn read_some(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
 
 /// The size and mtime of the file at `path` (its disk path), with the file named in the error.
 pub(crate) fn stat(path: &Path) -> Result<(u64, i64)> {
@@ -124,5 +189,95 @@ mod tests {
         let turns = temp_of(&path, WriteKind::Rotation);
         assert_eq!(PathRules::Windows.display(&rating), r"D:\p\.a.jpg.rating.pg-write");
         assert_eq!(PathRules::Windows.display(&turns), r"D:\p\.a.jpg.rotation.pg-write");
+    }
+
+    /// The streamed hash is the whole-file one, and the streamed copy writes the same bytes into an original that was
+    /// longer (it is truncated to the temp's length). The bytes span more than one buffer.
+    #[test]
+    fn a_streamed_copy_and_hash_are_the_whole_file_ones() {
+        let dir = pg_testkit::run_folder("scratch_writeback", "streamed-copy").unwrap();
+        let temp = dir.join(".a.bin.rating.pg-write");
+        let original = dir.join("a.bin");
+        let bytes: Vec<u8> = (0..STREAM_BUF + 4321).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        std::fs::write(&temp, &bytes).unwrap();
+        std::fs::write(&original, vec![7u8; bytes.len() + 100]).unwrap();
+        assert_eq!(hash_file(&temp).unwrap(), FileHash::of(&bytes));
+        let target = std::fs::OpenOptions::new().write(true).open(&original).unwrap();
+        assert_eq!(copy_into(&temp, &target).unwrap(), u64::try_from(bytes.len()).unwrap());
+        drop(target);
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sniff reads the first [`SNIFF_BYTES`] of a file, not the file: a format is read from its head.
+    #[test]
+    fn the_sniff_reads_only_the_head_of_a_file() {
+        let dir = pg_testkit::run_folder("scratch_writeback", "sniff-head").unwrap();
+        let path = dir.join("big.jpg");
+        let mut data = vec![0xFF, 0xD8, 0xFF];
+        data.resize(3 * STREAM_BUF, 0);
+        std::fs::write(&path, &data).unwrap();
+        let head = read_head(&path).unwrap();
+        assert_eq!(head.len(), SNIFF_BYTES);
+        assert_eq!(pg_model::format::Format::sniff(&head), Some(pg_model::format::Format::Jpeg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The copy and the hash of a 1 GB file: the bytes and the digest are the whole-file ones, and the process's working
+    /// set, sampled every 10 ms through both, grows by less than 64 MiB. Ignored: it writes 1 GB of scratch and takes a
+    /// while (`cargo test -p pg-writeback -- --ignored a_gigabyte`). The working set is the OS's resident figure, so a
+    /// sample is an estimate of the peak, not the peak itself.
+    #[test]
+    #[ignore = "writes 1 GB of scratch; run with --ignored"]
+    fn a_gigabyte_copies_and_hashes_in_a_bounded_working_set() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let dir = pg_testkit::run_folder("scratch_writeback", "gigabyte").unwrap();
+        let temp = dir.join(".big.bin.rating.pg-write");
+        let original = dir.join("big.bin");
+        let gigabyte: usize = 1 << 30;
+        {
+            let mut out = File::create(&temp).unwrap();
+            let chunk: Vec<u8> = (0..STREAM_BUF).map(|i| u8::try_from(i % 253).unwrap()).collect();
+            for _ in 0..gigabyte / STREAM_BUF {
+                out.write_all(&chunk).unwrap();
+            }
+        }
+        std::fs::write(&original, b"old").unwrap();
+        // The whole-file digest, streamed by the test's own hasher, to compare with the writer's.
+        let expected = {
+            let mut hasher = blake3::Hasher::new();
+            let mut input = File::open(&temp).unwrap();
+            let mut buf = vec![0u8; STREAM_BUF];
+            loop {
+                let n = input.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            FileHash(*hasher.finalize().as_bytes())
+        };
+        let before = pg_platform::process::stats().working_set;
+        let (stop, peak) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let (stop_s, peak_s) = (stop.clone(), peak.clone());
+        let sampler = std::thread::spawn(move || {
+            while !stop_s.load(Ordering::SeqCst) {
+                peak_s.fetch_max(pg_platform::process::stats().working_set, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let hash = hash_file(&temp).unwrap();
+        let target = std::fs::OpenOptions::new().write(true).open(&original).unwrap();
+        let copied = copy_into(&temp, &target).unwrap();
+        drop(target);
+        stop.store(true, Ordering::SeqCst);
+        sampler.join().unwrap();
+        assert_eq!(hash, expected);
+        assert_eq!(copied, u64::try_from(gigabyte).unwrap());
+        assert_eq!(std::fs::metadata(&original).unwrap().len(), u64::try_from(gigabyte).unwrap());
+        let grew = peak.load(Ordering::SeqCst).saturating_sub(before);
+        assert!(grew < 64 << 20, "the working set grew by {grew} bytes");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

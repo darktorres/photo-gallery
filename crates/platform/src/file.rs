@@ -5,6 +5,7 @@
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Writes `bytes` to a new file at `path` and flushes them to disk: the step that both an atomic replace and a claimed
 /// save start with (each names its temporary its own way).
@@ -233,6 +234,66 @@ impl Drop for TempFile {
                 Err(e) => crate::diag::failure("temp_not_removed", &format!("{}: {e}", self.path.display())),
             }
         }
+    }
+}
+
+/// A file written in full before it takes its name: the bytes go to a temporary beside `target`, and [`Staged::commit`]
+/// flushes them and renames the temporary over `target`, so a reader sees the old file or the new one, never a part of
+/// either. A `Staged` dropped uncommitted removes its temporary and leaves `target` as it was.
+#[must_use = "a Staged dropped uncommitted writes nothing: its temporary is removed"]
+#[derive(Debug)]
+pub struct Staged {
+    file: File,
+    temp: TempFile,
+    target: PathBuf,
+}
+
+/// The counter that makes each temporary's name its own within the process (the process id makes it so across processes).
+static STAGED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl Staged {
+    /// A new temporary beside `target`, to be written and then committed. The name is new (`create_new`), so a temporary
+    /// left by a crash, which keeps its `.staged` suffix, is never reused.
+    pub fn create(target: &Path) -> io::Result<Staged> {
+        let seq = STAGED_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = beside(target, &format!(".{}-{seq}.staged", std::process::id()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp_path)?;
+        // Armed only once the file is ours: a name that was taken belongs to someone else, and is left alone.
+        Ok(Staged { file, temp: TempFile::new(&temp_path), target: target.to_path_buf() })
+    }
+
+    /// The file this write replaces when it is committed.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// Flushes the bytes to disk and renames the temporary over the target. An error before the rename leaves the target as
+    /// it was, and the temporary removed. The folder is flushed after the rename so the rename survives a crash; a folder
+    /// that can't be flushed is counted, not returned, since the new file is already in place.
+    pub fn commit(self) -> io::Result<()> {
+        self.file.sync_all()?;
+        let Staged { file, temp, target } = self;
+        drop(file);
+        std::fs::rename(temp.path(), &target)?;
+        temp.persist();
+        let folder = match target.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Err(error) = sync_folder(folder) {
+            crate::diag::failure("staged_folder_not_synced", &format!("{}: {error}", folder.display()));
+        }
+        Ok(())
+    }
+}
+
+impl io::Write for Staged {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        io::Write::write(&mut self.file, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(&mut self.file)
     }
 }
 
@@ -519,6 +580,89 @@ pub fn sync_folder(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads exactly `buf.len()` bytes of `file` from `offset`, without a cursor (`pread` on Unix). A file that ends first is an
+/// `UnexpectedEof` error. On Windows the positional read moves the handle's own position too, so a handle shared with a
+/// cursor-based reader must not interleave the two.
+#[cfg(unix)]
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+/// Reads exactly `buf.len()` bytes of `file` from `offset` (see the Unix one): `ReadFile` with an offset, looped until the
+/// buffer is full.
+#[cfg(windows)]
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = position(offset, done)?;
+        let rest = buf.get_mut(done..).ok_or_else(|| io::Error::other("a read past its buffer"))?;
+        let read = file.seek_read(rest, at)?;
+        if read == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file ends before the read does"));
+        }
+        done += read;
+    }
+    Ok(())
+}
+
+/// Writes all of `bytes` to `file` at `offset`, without a cursor (`pwrite` on Unix). A write past the end extends the file, and
+/// the bytes between the old end and `offset` read as zeros.
+#[cfg(unix)]
+pub fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+}
+
+/// Writes all of `bytes` to `file` at `offset` (see the Unix one): `WriteFile` with an offset, looped until all are written.
+#[cfg(windows)]
+pub fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let at = position(offset, done)?;
+        let rest = bytes.get(done..).ok_or_else(|| io::Error::other("a write past its buffer"))?;
+        let written = file.seek_write(rest, at)?;
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "the file takes no more bytes"));
+        }
+        done += written;
+    }
+    Ok(())
+}
+
+/// `offset` moved on by `done` bytes, with the sum checked.
+#[cfg(windows)]
+fn position(offset: u64, done: usize) -> io::Result<u64> {
+    let by = u64::try_from(done).map_err(io::Error::other)?;
+    offset.checked_add(by).ok_or_else(|| io::Error::other("an offset past the file's range"))
+}
+
+/// Whether `error` is a full disk: the write found no room. std reports it as `StorageFull`; the OS codes are checked too, so
+/// a code std does not map is still recognized.
+pub fn is_out_of_space(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::StorageFull || error.raw_os_error().is_some_and(out_of_space_code)
+}
+
+/// `ERROR_HANDLE_DISK_FULL` and `ERROR_DISK_FULL`, the Windows codes of a full disk.
+#[cfg(windows)]
+fn out_of_space_code(code: i32) -> bool {
+    const ERROR_HANDLE_DISK_FULL: i32 = 39;
+    const ERROR_DISK_FULL: i32 = 112;
+    code == ERROR_HANDLE_DISK_FULL || code == ERROR_DISK_FULL
+}
+
+/// `ENOSPC`, the Unix code of a full disk (libc's, on Linux, where libc is a dependency).
+#[cfg(target_os = "linux")]
+fn out_of_space_code(code: i32) -> bool {
+    code == libc::ENOSPC
+}
+
+/// `ENOSPC` on the other Unixes, where the value is 28 (macOS and the BSDs); libc is not a dependency there.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn out_of_space_code(code: i32) -> bool {
+    code == 28
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +782,44 @@ mod tests {
         guard.persist();
         assert_eq!(std::fs::read(&path).unwrap(), b"whole", "persisted: kept");
         drop(TempFile::new(&dir.join("never-made.tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A staged write replaces its target only when committed; one dropped uncommitted leaves the target and no temporary.
+    #[test]
+    fn a_staged_write_replaces_its_target_only_when_committed() {
+        let dir = crate::testing::run_folder("scratch_platform", "staged").unwrap();
+        let target = dir.join("catalog.json");
+        std::fs::write(&target, b"old").unwrap();
+        let mut staged = Staged::create(&target).unwrap();
+        staged.write_all(b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"old", "the target is kept until the commit");
+        staged.commit().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new", "committed: the target is the new file");
+        {
+            let mut staged = Staged::create(&target).unwrap();
+            staged.write_all(b"lost").unwrap();
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"new", "dropped uncommitted: the target is as it was");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "and no temporary is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A positional write leaves the bytes around it alone, and a read past the end is an `UnexpectedEof`.
+    #[test]
+    fn a_positional_read_and_write_leave_the_rest_of_the_file_alone() {
+        let dir = crate::testing::run_folder("scratch_platform", "read-at").unwrap();
+        let path = dir.join("pages.bin");
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        write_at(&file, b"abc", 5).unwrap();
+        let mut back = [0u8; 3];
+        read_at(&file, &mut back, 5).unwrap();
+        assert_eq!(&back, b"abc");
+        let mut head = [9u8; 5];
+        read_at(&file, &mut head, 0).unwrap();
+        assert_eq!(head, [0u8; 5], "the bytes before the write read as zeros");
+        let mut past = [0u8; 4];
+        assert_eq!(read_at(&file, &mut past, 6).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

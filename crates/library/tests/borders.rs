@@ -210,3 +210,35 @@ fn the_ledgers_changes_are_announced() -> Result<()> {
     assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
     Ok(())
 }
+
+/// The pass's page probe (plan 4.2) clears the row of a file the ledger holds when its borders are found, and writes
+/// nothing for a file it does not hold: a found file with no row announces no ledger change.
+#[test]
+fn a_found_file_the_ledger_does_not_hold_is_not_written() -> Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (a, good, mut c) = imported("borders-unheld")?;
+    let ctl = Control::new();
+    let announced = Arc::new(AtomicUsize::new(0));
+    let counted = announced.clone();
+    ctl.on_ledger_change(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    // Due from the import and not in the ledger: found, and the ledger is not written.
+    pg_borders::find(&mut c, &opts(), &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    assert_eq!(state::borders_due(&c, "a.png").unwrap(), 0);
+    assert_eq!(announced.load(Ordering::SeqCst), 0, "no ledger change for a file it does not hold");
+    // Held: it fails and is recorded, then it is mended and due again, found, and its row goes.
+    damage(&a, good.len())?;
+    state::make_borders_due(&c, "a.png").unwrap();
+    pg_borders::find(&mut c, &opts(), &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    assert_eq!(announced.load(Ordering::SeqCst), 1);
+    rewrite(&a, &good)?;
+    state::make_borders_due(&c, "a.png").unwrap();
+    pg_borders::find(&mut c, &opts(), &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    assert_eq!(announced.load(Ordering::SeqCst), 2);
+    assert!(c.recorded_failures(FilePass::Borders).unwrap().is_empty());
+    Ok(())
+}

@@ -61,7 +61,16 @@ fn failed_pass_of(phase: &PassPhase) -> i32 {
         PassPhase::Thumbs { .. } | PassPhase::Placeholders => Some(FilePass::Thumbs),
         PassPhase::Borders => Some(FilePass::Borders),
         PassPhase::Import | PassPhase::Hashes => Some(FilePass::Import),
-        PassPhase::Idle | PassPhase::Scan { .. } | PassPhase::Crop | PassPhase::Pairing | PassPhase::Removing => None,
+        PassPhase::Idle
+        | PassPhase::Scan { .. }
+        | PassPhase::Crop
+        | PassPhase::Pairing
+        | PassPhase::Removing
+        | PassPhase::Upgrade
+        | PassPhase::Rebuild
+        | PassPhase::ScanJournal
+        | PassPhase::AccessReprobe
+        | PassPhase::Names => None,
     };
     kind_code(pass.map(LedgerKind::File))
 }

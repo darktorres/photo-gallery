@@ -16,6 +16,7 @@
 //! target a sampler thread sets each window from the pass's meters, through the lane's tuner (`crate::tuner`). The files
 //! are opened and read through `Options::source` (`crate::source`), the system's files by default.
 
+use std::collections::VecDeque;
 use std::io::{Seek as _, SeekFrom};
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
@@ -25,11 +26,13 @@ use std::time::{Duration, Instant};
 
 // crossbeam-channel rather than std::sync::mpsc: the readers and workers share one receiver each (`raw_rx.clone()`), and
 // std's `Receiver` cannot be cloned. Every one-to-one handoff elsewhere in the workspace uses std::sync::mpsc.
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use crossbeam_channel::{Receiver, SendError, Sender, TrySendError, bounded, unbounded};
 use pg_model::num::count_u64;
 use pg_platform::native::NativePath;
 use pg_platform::priority::{self, Priority};
 use pg_span::Counts as _;
+use pg_spill::SpillDir;
+use pg_spill::reorder::ReorderSpill;
 
 use crate::control::Control;
 use crate::failure::{ChangedWhileRead, Class, Failed};
@@ -80,6 +83,9 @@ pub struct Options {
     /// The files in flight at most: being read, read and waiting for a worker, or being processed. A file a worker
     /// opens itself (a video) counts only while it waits. [`Options::slots`] by default.
     pub slots: Slots,
+    /// The order the results reach the sink in, for a feed run by [`run_feed`] or [`batched_feed`]. The slice forms
+    /// [`run`] and [`batched`] ignore it and always deliver as the results complete.
+    pub order: Order,
     /// Thread priority of the readers and workers (a `Priority`). Below normal keeps the app's own threads
     /// (the UI, thumbnails on screen) ahead of a background pass.
     pub priority: Priority,
@@ -168,6 +174,7 @@ impl Options {
             readers,
             workers,
             slots: Options::slots(most, workers).ok_or(SizeRefused::TooManySlots)?,
+            order: Order::Completion,
             priority,
             source: Arc::new(OsFiles),
         })
@@ -205,10 +212,11 @@ pub enum Read {
     },
 }
 
-/// What a worker sends back: an item's result with the bytes it counts as read, or the error of a setup that failed
-/// (or panicked), after which the worker stops.
-enum Outcome<R> {
-    Done { index: usize, result: Result<R, Failed>, read: usize },
+/// What a worker sends back to the sink: an item with its result and the bytes it counts as read; an item a stopped pass
+/// did not run, unrun; or the error of a setup that failed (or panicked), after which the worker stops.
+enum Outcome<I, R> {
+    Ran { index: usize, item: I, result: Result<R, Failed>, read: usize },
+    Stopped { index: usize, item: I },
     SetupFailed(Failed),
 }
 
@@ -567,6 +575,194 @@ fn sample(
     }
 }
 
+/// The order a feed's results reach its sink in (`Options::order`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    /// As they complete: each result goes to the sink when it is ready.
+    Completion,
+    /// By index, which is the feed's order. The results of the next `window_rows` indices, from the head the sink is owed,
+    /// are held in RAM in a ring; a result past the window goes to a [`ReorderSpill`] on disk. A worker never waits for
+    /// the buffer, and the head is always in the ring, so the sink always progresses.
+    Index {
+        /// The results held in RAM, as a row count.
+        window_rows: NonZeroUsize,
+    },
+}
+
+/// The error of a feed's page that could not be read.
+pub type FeedError = Failed;
+
+/// Items read in pages, as the pipeline's slots free up: the work list of a pass (a keyset cursor over the catalog, or a
+/// slice, [`SliceFeed`]).
+///
+/// [`Feed::next_page`] returns the next page of at most `want` items, or `None` once the feed has no more. An empty page
+/// is not the end: the pipeline asks again (and checks for a stop before it does). A feed's position is its own state, and
+/// it moves only when a page is returned. The pipeline asks for a page only when it has room for one, and never after a
+/// stop, so a stop leaves the feed at the end of the last page it returned: the items of that page not yet run are sunk
+/// as [`Settled::Stopped`], and the caller keeps its own resume point from the results it was given (in [`Order::Index`],
+/// the last index sunk as run, plus one). An error ends the feed, and it is reported ([`Ended::FeedFailed`]) after the
+/// items in flight are sunk.
+pub trait Feed: Send {
+    /// One item: what a reader reads and a worker processes, and what the sink gets back with its result.
+    type Item: Send;
+
+    /// The next page, at most `want` items (`want` is at least 1), `None` at the end, or the failure of reading it.
+    fn next_page(&mut self, want: usize) -> Result<Option<Vec<Self::Item>>, FeedError>;
+
+    /// How many items the feed has left, if it knows. The readers started are no more than this.
+    fn size_hint(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// A slice as a feed: its items in order, a page at a time. The slice forms [`run`] and [`batched`] run over it.
+pub struct SliceFeed<'a, T> {
+    items: &'a [T],
+    next: usize,
+}
+
+impl<'a, T> SliceFeed<'a, T> {
+    /// The slice's items, from its first.
+    pub fn new(items: &'a [T]) -> SliceFeed<'a, T> {
+        SliceFeed { items, next: 0 }
+    }
+}
+
+impl<'a, T: Sync> Feed for SliceFeed<'a, T> {
+    type Item = &'a T;
+
+    fn next_page(&mut self, want: usize) -> Result<Option<Vec<&'a T>>, FeedError> {
+        let items: &'a [T] = self.items;
+        let Some(rest) = items.get(self.next..) else {
+            return Ok(None);
+        };
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let page: Vec<&'a T> = rest.iter().take(want.clamp(1, rest.len())).collect();
+        self.next += page.len();
+        Ok(Some(page))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.items.len().saturating_sub(self.next))
+    }
+}
+
+/// What a feed-taking pass runs over and under: its feed, its options and its control ([`Pass`] is the slice's).
+pub struct FeedPass<'a, F> {
+    /// The items, read in pages.
+    pub feed: F,
+    /// The pass's readers, workers, buffers, priority and order.
+    pub opts: &'a Options,
+    /// The pass's pause, stop and progress.
+    pub ctl: &'a Control,
+}
+
+/// What became of an item: its result, or `Stopped` for an item the pass fetched and did not run.
+#[derive(Debug)]
+pub enum Settled<X> {
+    /// The item ran, with this result (a failure of its read or its process is an `Err` in it).
+    Ran(X),
+    /// The pass stopped before the item ran. It is sunk so that the feed's position is known, and it has no result.
+    Stopped,
+}
+
+/// An item with what became of it, as the sink gets it: the item travels with its result on every path.
+#[derive(Debug)]
+pub struct Sunk<I, X> {
+    /// The item's index in the feed: the first item the feed gave is 0.
+    pub index: usize,
+    /// The item.
+    pub item: I,
+    /// What became of it.
+    pub settled: Settled<X>,
+    /// The bytes the item counts as read (0 for a stopped item).
+    pub read: usize,
+}
+
+/// How the rows of an [`Order::Index`] pass that spill are written and read back: the item and what became of it, as bytes
+/// (the row the [`ReorderSpill`] keeps under the item's index). A failure inside a row is written with [`encode_failed`].
+pub trait SpillCodec<I, X> {
+    /// Writes the item and what became of it into `out`.
+    fn encode(&self, item: &I, settled: &Settled<X>, out: &mut Vec<u8>);
+
+    /// Reads back the row `encode` wrote for the item at `index`: `None` if the bytes are not one.
+    fn decode(&self, index: usize, bytes: &[u8]) -> Option<(I, Settled<X>)>;
+}
+
+/// The disk an [`Order::Index`] pass spills to: the folder its reorder buffer keeps its segments in (made by the caller,
+/// and removed when the pass returns), and the codec its rows are written with.
+pub struct Spilling<'a, I, X> {
+    /// The folder.
+    pub dir: SpillDir,
+    /// The codec of the rows.
+    pub codec: &'a dyn SpillCodec<I, X>,
+}
+
+/// How a feed-taking pass ended ([`run_feed`], [`batched_feed`]).
+#[derive(Debug)]
+pub enum Ended {
+    /// The feed ran out, and every item it gave ran.
+    Exhausted,
+    /// A stop request ended the pass. The items fetched and not run were sunk as [`Settled::Stopped`].
+    Stopped,
+    /// The sink returned false. No sink call follows it.
+    SinkStopped,
+    /// The feed failed, after the items in flight were sunk.
+    FeedFailed(Failed),
+}
+
+impl Ended {
+    /// The end as [`run`] reports it: a feed's failure is the pass's error, and no other end is.
+    pub fn into_result(self) -> Result<(), Failed> {
+        match self {
+            Ended::FeedFailed(failed) => Err(failed),
+            Ended::Exhausted | Ended::Stopped | Ended::SinkStopped => Ok(()),
+        }
+    }
+}
+
+/// The most rows an Index pass held in RAM at once, for the test of the window.
+#[cfg(test)]
+static RING_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// A failure's text, read back from a spilled row: its source when [`decode_failed`] makes one.
+#[derive(Debug)]
+struct Spilled(String);
+
+impl std::fmt::Display for Spilled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Spilled {}
+
+/// Writes a failure into `out`, for a [`SpillCodec`]: its class as a byte, then its text. [`decode_failed`] reads it back.
+pub fn encode_failed(failed: &Failed, out: &mut Vec<u8>) {
+    out.push(match failed.class() {
+        Class::Panic => 0,
+        Class::Read => 1,
+        Class::Data => 2,
+        Class::Other => 3,
+    });
+    out.extend_from_slice(failed.text().as_bytes());
+}
+
+/// The failure [`encode_failed`] wrote: the same class and text (its source is the text, not the error it was made of).
+pub fn decode_failed(bytes: &[u8]) -> Option<Failed> {
+    let (class, text) = bytes.split_first()?;
+    let text = String::from_utf8(text.to_vec()).ok()?;
+    Some(match *class {
+        0 => Failed::panic(text),
+        1 => Failed::new(Class::Read, Spilled(text)),
+        2 => Failed::new(Class::Data, Spilled(text)),
+        3 => Failed::new(Class::Other, Spilled(text)),
+        _ => return None,
+    })
+}
+
 /// What a per-file pass runs over and under: its items, its options and its control. [`run`] and [`batched`] take one.
 pub struct Pass<'a, T> {
     /// What the pass runs over: item `i` is read, processed and sunk by its index.
@@ -580,7 +776,8 @@ pub struct Pass<'a, T> {
 /// Read each item's file, run `process(state, i, bytes)` (with per-worker state from `init`), and call
 /// `sink(i, result, bytes read)` in completion order. `sink` returning false ends the pass at once. A stop request on
 /// `ctl` ends the reading, and the pass ends once the results of the items in flight are sunk: the items not yet started
-/// are dropped unrun, and reading waits while `ctl` is paused.
+/// are not run, and not reported either (a feed's pass reports them as stopped: [`run_feed`]). Reading waits while `ctl`
+/// is paused. A thin wrapper over [`run_feed`] with a [`SliceFeed`].
 ///
 /// `read(item, wide)` says how the item is read ([`Read`]); for a file, it writes the path into `wide`, the reader's
 /// buffer, reused from file to file, so no path is made per file.
@@ -594,7 +791,7 @@ pub fn run<T, S, R, I, P>(
     read: impl Fn(&T, &mut NativePath) -> Read + Sync,
     init: impl Fn() -> Result<S, I> + Sync,
     process: impl Fn(&mut S, usize, &[u8]) -> Result<R, P> + Sync,
-    sink: impl FnMut(usize, Result<R, Failed>, usize) -> Result<bool, Failed>,
+    mut sink: impl FnMut(usize, Result<R, Failed>, usize) -> Result<bool, Failed>,
 ) -> Result<(), Failed>
 where
     T: Sync,
@@ -603,13 +800,64 @@ where
     P: Into<Failed>,
 {
     let Pass { items, opts, ctl } = pass;
+    // The slice forms always deliver as the results complete (`Options::order` is for feeds). A stopped item has no result
+    // here, so it is not reported, as it never was.
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    let ended = run_feed(
+        FeedPass { feed: SliceFeed::new(items), opts: &completion, ctl },
+        move |item: &&T, wide: &mut NativePath| read(*item, wide),
+        init,
+        move |state: &mut S, i: usize, _item: &&T, bytes: &[u8]| process(state, i, bytes),
+        None,
+        move |sunk: Sunk<&T, Result<R, Failed>>| match sunk.settled {
+            Settled::Ran(result) => sink(sunk.index, result, sunk.read),
+            Settled::Stopped => Ok(true),
+        },
+    )?;
+    ended.into_result()
+}
+
+/// [`run`] over a feed ([`Feed`]), with the results delivered in the feed's order if `opts.order` says [`Order::Index`]
+/// (then `spill` must be given: its folder and codec). Each item goes to `sink` with its result, as a [`Sunk`], on every
+/// path: a failed open, a failed process, and an item a stop left unrun (as [`Settled::Stopped`], so that the caller's
+/// position in the feed can be kept).
+///
+/// `read(item, wide)` says how the item is read ([`Read`]); for a file, it writes the path into `wide`, the reader's
+/// buffer, reused from file to file. A panic in `read` or `process` is that item's failure ([`Class::Panic`]), and the pass
+/// goes on. A panic in `init`, or an error from it, fails the pass.
+///
+/// `sink` returning false ends the pass: no sink call follows it. A stop request ends the reading.
+///
+/// Shutdown, in order: (1) the readers stop claiming items from the feed when the pass is stopped, the feed has ended or
+/// failed, or the sink has said stop; (2) the readers finish the reads they have begun, and the workers the items they
+/// hold, each item sunk with its result or as stopped; (3) the sink gets the results as they complete, or in index order
+/// through the window; (4) the items the feed gave and no reader claimed are sunk as stopped, in index order; (5) an Index
+/// pass flushes its held and spilled rows in index order, and checks that none is missing; (6) the spill folder is removed
+/// as the pass returns, and a feed's failure is returned as [`Ended::FeedFailed`], after everything above.
+pub fn run_feed<F, S, R, C, P, K>(
+    pass: FeedPass<'_, F>,
+    read: impl Fn(&F::Item, &mut NativePath) -> Read + Sync,
+    init: impl Fn() -> Result<S, C> + Sync,
+    process: impl Fn(&mut S, usize, &F::Item, &[u8]) -> Result<R, P> + Sync,
+    spill: Option<Spilling<'_, F::Item, Result<R, Failed>>>,
+    sink: K,
+) -> Result<Ended, Failed>
+where
+    F: Feed,
+    R: Send,
+    C: Into<Failed>,
+    P: Into<Failed>,
+    K: FnMut(Sunk<F::Item, Result<R, Failed>>) -> Result<bool, Failed>,
+{
+    let (opts, ctl) = (pass.opts, pass.ctl);
+    let items = pass.feed.size_hint().unwrap_or(0);
     let timing = Timing::default();
     let started = Instant::now();
     let paused_before = ctl.paused_total();
-    start_record(items.len(), opts, false);
-    let result = run_timed(Pass { items, opts, ctl }, read, init, process, sink, &timing);
+    start_record(items, opts, false);
+    let result = run_timed(pass, read, init, process, spill, sink, &timing);
     timing.report(
-        items.len(),
+        items,
         started.elapsed(),
         ctl.paused_total().saturating_sub(paused_before),
         opts,
@@ -654,39 +902,293 @@ fn spawn_named<'scope, 'env, T: Send + 'scope>(
     spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
 }
 
-/// [`run`], keeping each stage's time in `timing`.
-fn run_timed<T, S, R, I, P>(
-    pass: Pass<'_, T>,
-    read: impl Fn(&T, &mut NativePath) -> Read + Sync,
-    init: impl Fn() -> Result<S, I> + Sync,
-    process: impl Fn(&mut S, usize, &[u8]) -> Result<R, P> + Sync,
-    mut sink: impl FnMut(usize, Result<R, Failed>, usize) -> Result<bool, Failed>,
-    timing: &Timing,
-) -> Result<(), Failed>
+/// The feed of a pass, with the items it has given that no reader has claimed. One lock: a reader claims under it, and asks
+/// the feed for the next page under it when the queue is empty, so the feed is never asked by two readers at once.
+struct Dispenser<F: Feed> {
+    feed: F,
+    /// The items given and not claimed, in index order.
+    queue: VecDeque<(usize, F::Item)>,
+    /// The index the next item given will have.
+    next: usize,
+    /// The size asked of each page.
+    want: usize,
+    /// The feed has no more pages.
+    fed_all: bool,
+    /// The feed failed.
+    error: Option<Failed>,
+}
+
+impl<F: Feed> Dispenser<F> {
+    /// The next item to run, with its index: the queued one, else the next from the feed's next page. `None` once `halted`
+    /// says so (checked before each page, so a stop never waits for more than one), or the feed has ended or failed.
+    fn claim(&mut self, halted: &dyn Fn() -> bool) -> Option<(usize, F::Item)> {
+        loop {
+            if halted() {
+                return None;
+            }
+            if let Some(given) = self.queue.pop_front() {
+                return Some(given);
+            }
+            if self.fed_all || self.error.is_some() {
+                return None;
+            }
+            match self.feed.next_page(self.want) {
+                Ok(Some(page)) => {
+                    for item in page {
+                        self.queue.push_back((self.next, item));
+                        self.next += 1;
+                    }
+                }
+                Ok(None) => self.fed_all = true,
+                Err(error) => self.error = Some(error),
+            }
+        }
+    }
+
+    /// An item claimed and not run (its reader stopped before it had its turn): back to the front of the queue.
+    fn unclaim(&mut self, index: usize, item: F::Item) {
+        self.queue.push_front((index, item));
+    }
+
+    /// The queue, whether the feed ended, its failure, and the count of items it gave, once the pass has no readers.
+    fn close(&mut self) -> (VecDeque<(usize, F::Item)>, bool, Option<Failed>, usize) {
+        (std::mem::take(&mut self.queue), self.fed_all, self.error.take(), self.next)
+    }
+}
+
+/// [`Dispenser::claim`] under the dispenser's lock.
+fn claim_item<F: Feed>(dispenser: &Mutex<Dispenser<F>>, halted: &dyn Fn() -> bool) -> Option<(usize, F::Item)> {
+    dispenser.lock().unwrap_or_else(PoisonError::into_inner).claim(halted)
+}
+
+/// The rows of an Index pass's reorder state: the head the sink is owed, the window of rows held in RAM (`held[k]` is the
+/// index `head + k`, and the window is `window` rows), and the rows past the window on disk.
+struct Ordered<'a, I, X> {
+    window: usize,
+    head: usize,
+    held: VecDeque<Option<Sunk<I, X>>>,
+    held_rows: usize,
+    spilled: ReorderSpill,
+    codec: &'a dyn SpillCodec<I, X>,
+}
+
+impl<I, X> Ordered<'_, I, X> {
+    /// Takes a settled item: into the window if its index is in it, else to disk.
+    fn place(&mut self, sunk: Sunk<I, X>) -> Result<(), Failed> {
+        let index = sunk.index;
+        let Some(offset) = index.checked_sub(self.head) else {
+            return Err(Failed::other(format!("item {index} settled after the sink had passed it")));
+        };
+        if offset >= self.window {
+            let row = encode_row(self.codec, &sunk);
+            return self.spilled.put(to_u64(index), &row).map_err(spill_failed);
+        }
+        while self.held.len() <= offset {
+            self.held.push_back(None);
+        }
+        let Some(slot) = self.held.get_mut(offset) else {
+            return Err(Failed::other(format!("no room in the window for item {index}")));
+        };
+        if slot.is_some() {
+            return Err(Failed::other(format!("item {index} settled twice")));
+        }
+        *slot = Some(sunk);
+        self.held_rows += 1;
+        #[cfg(test)]
+        RING_PEAK.fetch_max(self.held_rows, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The head's result, if it is held: the head moves on past it, and the window's new last index comes in from disk.
+    fn advance(&mut self) -> Result<Option<Sunk<I, X>>, Failed> {
+        if !matches!(self.held.front(), Some(Some(_))) {
+            return Ok(None);
+        }
+        let Some(Some(sunk)) = self.held.pop_front() else {
+            return Ok(None);
+        };
+        self.held_rows = self.held_rows.saturating_sub(1);
+        self.head = self.head.saturating_add(1);
+        self.admit()?;
+        Ok(Some(sunk))
+    }
+
+    /// The window's last index comes in as the head moves on: a row spilled while its index was past the window is read
+    /// back into it.
+    fn admit(&mut self) -> Result<(), Failed> {
+        if self.spilled.is_empty() {
+            return Ok(());
+        }
+        let offset = self.window.saturating_sub(1);
+        let index = self.head.saturating_add(offset);
+        let Some(row) = self.spilled.take(to_u64(index)).map_err(spill_failed)? else {
+            return Ok(());
+        };
+        let sunk = decode_row(self.codec, index, &row)?;
+        while self.held.len() <= offset {
+            self.held.push_back(None);
+        }
+        let Some(slot) = self.held.get_mut(offset) else {
+            return Err(Failed::other(format!("no room in the window for item {index}")));
+        };
+        if slot.is_some() {
+            return Err(Failed::other(format!("item {index} settled twice")));
+        }
+        *slot = Some(sunk);
+        self.held_rows += 1;
+        #[cfg(test)]
+        RING_PEAK.fetch_max(self.held_rows, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The index as a spill's key.
+fn to_u64(index: usize) -> u64 {
+    u64::try_from(index).unwrap_or(u64::MAX)
+}
+
+/// A spill's failure, as the pass's: a disk the spill can't use is the pass's failure.
+fn spill_failed(error: pg_spill::Error) -> Failed {
+    Failed::new(Class::Other, error)
+}
+
+/// A settled item as a spilled row: the bytes it counts as read, then the codec's bytes for the item and what became of it.
+fn encode_row<I, X>(codec: &dyn SpillCodec<I, X>, sunk: &Sunk<I, X>) -> Vec<u8> {
+    let mut row = Vec::new();
+    row.extend_from_slice(&to_u64(sunk.read).to_le_bytes());
+    codec.encode(&sunk.item, &sunk.settled, &mut row);
+    row
+}
+
+/// The settled item a row was made from ([`encode_row`]), or a failure if the row does not decode.
+fn decode_row<I, X>(codec: &dyn SpillCodec<I, X>, index: usize, row: &[u8]) -> Result<Sunk<I, X>, Failed> {
+    let corrupt = || Failed::other(format!("the spilled row of item {index} does not decode"));
+    let (word, rest) = row.split_at_checked(8).ok_or_else(corrupt)?;
+    let Ok(word) = <[u8; 8]>::try_from(word) else {
+        return Err(corrupt());
+    };
+    let read = usize::try_from(u64::from_le_bytes(word)).unwrap_or(usize::MAX);
+    let Some((item, settled)) = codec.decode(index, rest) else {
+        return Err(corrupt());
+    };
+    Ok(Sunk { index, item, settled, read })
+}
+
+/// The sink of a feed-taking pass, with the reorder state of an Index pass in front of it.
+struct Deliver<'a, I, X, K> {
+    sink: K,
+    order: Option<Ordered<'a, I, X>>,
+}
+
+impl<'a, I, X, K> Deliver<'a, I, X, K>
 where
-    T: Sync,
-    R: Send,
-    I: Into<Failed>,
-    P: Into<Failed>,
+    K: FnMut(Sunk<I, X>) -> Result<bool, Failed>,
 {
-    let Pass { items, opts, ctl } = pass;
+    /// The sink for `order`; an Index order needs the spill it writes to.
+    fn new(sink: K, order: Order, spill: Option<Spilling<'a, I, X>>) -> Result<Self, Failed> {
+        let order = match order {
+            Order::Completion => None,
+            Order::Index { window_rows } => {
+                let Some(Spilling { dir, codec }) = spill else {
+                    return Err(Failed::other("an Index order needs the folder and codec it spills to".to_string()));
+                };
+                let spilled = ReorderSpill::new(dir).map_err(spill_failed)?;
+                Some(Ordered {
+                    window: window_rows.get(),
+                    head: 0,
+                    held: VecDeque::new(),
+                    held_rows: 0,
+                    spilled,
+                    codec,
+                })
+            }
+        };
+        Ok(Deliver { sink, order })
+    }
+
+    /// Settles an item: at once in Completion order, else into the reorder state, which sinks what is in index order.
+    /// `Ok(false)` once the sink has said stop.
+    fn deliver(&mut self, sunk: Sunk<I, X>) -> Result<bool, Failed> {
+        let Some(ordered) = self.order.as_mut() else {
+            return (self.sink)(sunk);
+        };
+        ordered.place(sunk)?;
+        self.release()
+    }
+
+    /// Sinks the results the head can now move past, in index order. `Ok(false)` once the sink has said stop.
+    fn release(&mut self) -> Result<bool, Failed> {
+        let Some(ordered) = self.order.as_mut() else {
+            return Ok(true);
+        };
+        while let Some(sunk) = ordered.advance()? {
+            if !(self.sink)(sunk)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Sinks what is still held, once every item given has settled: the head must have reached `granted`, or an item is
+    /// missing its result, which is the pass's failure.
+    fn finish(&mut self, granted: usize) -> Result<bool, Failed> {
+        if !self.release()? {
+            return Ok(false);
+        }
+        if let Some(ordered) = self.order.as_ref() {
+            if ordered.head < granted {
+                return Err(Failed::other(format!("item {} has no result", ordered.head)));
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// [`run_feed`], keeping each stage's time in `timing`.
+fn run_timed<F, S, R, C, P, K>(
+    pass: FeedPass<'_, F>,
+    read: impl Fn(&F::Item, &mut NativePath) -> Read + Sync,
+    init: impl Fn() -> Result<S, C> + Sync,
+    process: impl Fn(&mut S, usize, &F::Item, &[u8]) -> Result<R, P> + Sync,
+    spill: Option<Spilling<'_, F::Item, Result<R, Failed>>>,
+    sink: K,
+    timing: &Timing,
+) -> Result<Ended, Failed>
+where
+    F: Feed,
+    R: Send,
+    C: Into<Failed>,
+    P: Into<Failed>,
+    K: FnMut(Sunk<F::Item, Result<R, Failed>>) -> Result<bool, Failed>,
+{
+    let FeedPass { feed, opts, ctl } = pass;
     // The span the pass runs in: every thread it spawns is adopted into it, so its records and movement are the pass's.
     let span = tracing::Span::current();
-    let next = AtomicUsize::new(0);
+    let hint = feed.size_hint();
+    let dispenser = Mutex::new(Dispenser {
+        feed,
+        queue: VecDeque::new(),
+        next: 0,
+        want: opts.slots.get(),
+        fed_all: false,
+        error: None,
+    });
+    let dispenser = &dispenser;
+    let mut deliver = Deliver::new(sink, opts.order, spill)?;
     // The items the readers handed to the workers, to check that each came back with a result. The counters and the
     // stop flag here are SeqCst: each is set by one thread and read by another (or after the scope joins), so the
     // file uses one ordering for them; only the statistic (`Clock`) and the index claim are Relaxed.
     let sent = AtomicUsize::new(0);
-    // The items a stopped pass dropped unrun: each was sent, and has no result.
-    let dropped = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    // Set when the feed ran out, failed, or the readers stopped: the readers parked at the gate need not wait.
+    let ran_out = AtomicBool::new(false);
     let pool = Pool::new(opts.slots);
     // A place per slot (an array, made once): a read file waits for the workers, never for the channel.
-    let (raw_tx, raw_rx) = bounded::<(usize, Result<Lease, Failed>, usize)>(pool.slots);
-    let (res_tx, res_rx) = bounded::<Outcome<R>>(opts.workers.get().saturating_mul(4));
-    // The readers are started up to their most, and no more than the items: a pass of three files starts three. The
-    // gate lets the target through: all of them for a fixed count, the tuner's for a tuned one.
-    let started = opts.readers.max().get().min(items.len());
+    let (raw_tx, raw_rx) = bounded::<(usize, F::Item, Result<Lease, Failed>, usize)>(pool.slots);
+    let (res_tx, res_rx) = bounded::<Outcome<F::Item, R>>(opts.workers.get().saturating_mul(4));
+    // The readers are started up to their most, and no more than the items the feed says it has: a pass of three files
+    // starts three. The gate lets the target through: all of them for a fixed count, the tuner's for a tuned one.
+    let started = opts.readers.max().get().min(hint.unwrap_or(usize::MAX));
     let first = match &opts.readers {
         Readers::Fixed(n) => n.get(),
         Readers::Auto(tuning) => tuning.tuner.lock().unwrap_or_else(PoisonError::into_inner).target().get(),
@@ -714,7 +1216,8 @@ where
         }
         for id in 0..started {
             let raw_tx = raw_tx.clone();
-            let (next, sent, stop, read, pool, timing) = (&next, &sent, &stop, &read, &pool, timing);
+            let (dispenser, sent, stop, ran_out, read, pool, timing) =
+                (dispenser, &sent, &stop, &ran_out, &read, &pool, timing);
             let (gate, flight) = (&gate, &flight);
             spawn_named(s, format!("pipeline-rd{id}"), span, move || {
                 let _role = pg_span::pg_span!(tracing::Level::DEBUG, "pipeline.reader", reader = id).entered();
@@ -722,24 +1225,21 @@ where
                 let mut wide = NativePath::default();
                 // The gate comes before the checkpoint and the claim: a reader never parks holding a claimed index, which
                 // the pool's in-order grants would wait for; and one released after a pause claims no item it may not.
-                let done = || {
-                    stop.load(Ordering::SeqCst) || ctl.stop_requested() || next.load(Ordering::Relaxed) >= items.len()
-                };
+                let halted = || stop.load(Ordering::SeqCst) || ctl.stop_requested();
+                let done = || halted() || ran_out.load(Ordering::SeqCst);
                 while gate.enter(id, done) && ctl.checkpoint_until(stop) {
                     let _active = Active::new(&timing.active);
                     pg_span::tick();
-                    // Relaxed: the index only makes each item go to one reader; the item's data reaches the reader
-                    // through `items`, and the hand-off to the workers goes through the channel.
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else {
-                        // The items ran out: the readers parked at the gate need not wait for a target.
+                    let Some((i, item)) = claim_item(dispenser, &halted) else {
+                        // The feed has no more items (or the pass stops): the readers parked at the gate need not wait.
+                        ran_out.store(true, Ordering::SeqCst);
                         gate.close();
                         break;
                     };
                     let started = Instant::now();
                     flight.begin(id);
                     let reader = Reader { pool, source, timing, i };
-                    let outcome = match panics::catch(AssertUnwindSafe(|| read(item, &mut wide))) {
+                    let outcome = match panics::catch(AssertUnwindSafe(|| read(&item, &mut wide))) {
                         Ok(Read::File) => reader.whole(&wide).map(|bytes| (bytes.map_err(read_error), 0)),
                         Ok(Read::Gather { hint, gather }) => {
                             reader.gather(&wide, hint, gather).map(|bytes| (bytes.map_err(read_error), 0))
@@ -757,15 +1257,24 @@ where
                         }
                     };
                     flight.end(id);
-                    let Some((bytes, streamed)) = outcome else { break }; // stopped
+                    let Some((bytes, streamed)) = outcome else {
+                        // Stopped at its turn in the pool: the item is not run, and goes back to the feed's queue to be sunk.
+                        dispenser.lock().unwrap_or_else(PoisonError::into_inner).unclaim(i, item);
+                        break;
+                    };
                     timing.read.add(started);
                     let handing = Instant::now();
                     let sending = {
                         let _idle = pg_span::idle();
-                        raw_tx.send((i, bytes, streamed))
+                        raw_tx.send((i, item, bytes, streamed))
                     };
-                    if sending.is_err() {
-                        break;
+                    match sending {
+                        Ok(()) => {}
+                        Err(SendError((i, item, _, _))) => {
+                            // The workers have ended, so the item is not run: back to the queue, as above.
+                            dispenser.lock().unwrap_or_else(PoisonError::into_inner).unclaim(i, item);
+                            break;
+                        }
                     }
                     timing.read_send.add(handing);
                     sent.fetch_add(1, Ordering::SeqCst);
@@ -776,8 +1285,7 @@ where
 
         for id in 0..opts.workers.get() {
             let (raw_rx, res_tx) = (raw_rx.clone(), res_tx.clone());
-            let (init, process, timing, stop, dropped, processing) =
-                (&init, &process, timing, &stop, &dropped, &processing);
+            let (init, process, timing, stop, processing) = (&init, &process, timing, &stop, &processing);
             spawn_named(s, format!("pipeline-wk{id}"), span, move || {
                 let _role = pg_span::pg_span!(tracing::Level::DEBUG, "pipeline.worker", worker = id).entered();
                 priority::set_current_thread(opts.priority);
@@ -796,13 +1304,16 @@ where
                         let _idle = pg_span::idle();
                         raw_rx.recv()
                     };
-                    let Ok((i, read, streamed)) = received else { break };
+                    let Ok((i, item, read, streamed)) = received else { break };
                     pg_span::tick();
                     timing.work_wait.add(waiting);
-                    // A stopped pass runs nothing it has not started: the item's buffer goes back to the pool (`read` drops
-                    // here), and the item has no result.
+                    // A stopped pass runs nothing it has not started: the item goes back unrun (with its buffer, to the pool),
+                    // and is sunk as stopped.
                     if stop.load(Ordering::SeqCst) {
-                        dropped.fetch_add(1, Ordering::SeqCst);
+                        drop(read);
+                        if res_tx.send(Outcome::Stopped { index: i, item }).is_err() {
+                            break;
+                        }
                         continue;
                     }
                     let (out, len, rebuild) = match read {
@@ -815,7 +1326,7 @@ where
                             timing.permit_wait.add(asking);
                             let working = Instant::now();
                             processing.begin(id);
-                            let out = panics::guard(AssertUnwindSafe(|| process(&mut state, i, &lease.bytes)));
+                            let out = panics::guard(AssertUnwindSafe(|| process(&mut state, i, &item, &lease.bytes)));
                             processing.end(id);
                             timing.work.add(working);
                             drop(permit);
@@ -830,7 +1341,7 @@ where
                     let handing = Instant::now();
                     let sending = {
                         let _idle = pg_span::idle();
-                        res_tx.send(Outcome::Done { index: i, result: out, read: len })
+                        res_tx.send(Outcome::Ran { index: i, item, result: out, read: len })
                     };
                     if sending.is_err() {
                         break;
@@ -851,6 +1362,7 @@ where
         // The receiver is this closure's: an early return drops it, which ends the workers' waits before the scope joins them.
         let results = res_rx;
         let mut received = 0usize;
+        let mut stopped = false;
         let mut halted = false;
         loop {
             let waiting = Instant::now();
@@ -861,35 +1373,58 @@ where
             let Ok(outcome) = message else { break };
             pg_span::tick();
             timing.sink_wait.add(waiting);
-            let (i, out, len) = match outcome {
-                Outcome::Done { index, result, read } => (index, result, read),
+            let sunk = match outcome {
+                Outcome::Ran { index, item, result, read } => {
+                    received += 1;
+                    Sunk { index, item, settled: Settled::Ran(result), read }
+                }
+                Outcome::Stopped { index, item } => {
+                    received += 1;
+                    stopped = true;
+                    Sunk { index, item, settled: Settled::Stopped, read: 0 }
+                }
                 Outcome::SetupFailed(error) => return Err(error.context("worker setup")),
             };
-            received += 1;
             let working = Instant::now();
-            let go_on = sink(i, out, len)?;
+            let go_on = deliver.deliver(sunk)?;
             timing.sink.add(working);
             if !go_on {
-                return Ok(());
+                return Ok(Ended::SinkStopped);
             }
             // A stop ends the reading, and the results still due are sunk: the items in flight finish, their results
-            // included, and the queued ones are dropped. The loop goes on until the workers have ended.
+            // included. The loop goes on until the workers have ended.
             if !halted && ctl.stop_requested() {
                 halted = true;
                 ender.halt();
             }
         }
-        // Every worker has ended, and every reader before them: what was sent is final, and each item has a result or was
-        // dropped by a stopped pass.
+        // Every worker has ended, and every reader before them: each item sent has its result (run or stopped).
         let sent = sent.load(Ordering::SeqCst);
-        let dropped = dropped.load(Ordering::SeqCst);
-        if received + dropped < sent {
+        if received < sent {
             return Err(Failed::other(format!(
                 "the workers ended with {} of the {sent} items read and no result for them",
-                sent - received - dropped
+                sent - received
             )));
         }
-        Ok(())
+        // The items the feed gave that no reader claimed (a stop left them) are sunk as stopped, in index order.
+        let (queued, fed_all, error, granted) = {
+            let mut feed = dispenser.lock().unwrap_or_else(PoisonError::into_inner);
+            feed.close()
+        };
+        for (index, item) in queued {
+            stopped = true;
+            if !deliver.deliver(Sunk { index, item, settled: Settled::Stopped, read: 0 })? {
+                return Ok(Ended::SinkStopped);
+            }
+        }
+        if !deliver.finish(granted)? {
+            return Ok(Ended::SinkStopped);
+        }
+        match error {
+            Some(error) => Ok(Ended::FeedFailed(error)),
+            None if fed_all && !stopped => Ok(Ended::Exhausted),
+            None => Ok(Ended::Stopped),
+        }
     })
 }
 
@@ -981,7 +1516,7 @@ pub fn batched<'a, T, S, R, W, E>(
     process: impl Fn(&mut S, &T, &[u8]) -> Result<R, ItemError<E>> + Sync,
     batch: Batch,
     writer: W,
-    flush: impl FnMut(&mut W, &mut Vec<Done<'a, T, R, E>>) -> Result<bool, E> + Send,
+    mut flush: impl FnMut(&mut W, &mut Vec<Done<'a, T, R, E>>) -> Result<bool, E> + Send,
 ) -> (W, Result<(), Halt<E>>)
 where
     T: Sync,
@@ -990,6 +1525,64 @@ where
     E: Send,
 {
     let Pass { items, opts, ctl } = pass;
+    // The slice forms always deliver as the results complete (`Options::order` is for feeds).
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    // A stopped item is left out of the flush, as a stopped slice pass never counted the items it did not run.
+    let flush = move |writer: &mut W, kept: &mut Vec<(&'a T, Settled<Result<R, ItemError<E>>>)>| -> Result<bool, E> {
+        let mut done: Vec<Done<'a, T, R, E>> = kept
+            .drain(..)
+            .filter_map(|(item, settled)| match settled {
+                Settled::Ran(result) => Some((item, result)),
+                Settled::Stopped => None,
+            })
+            .collect();
+        flush(writer, &mut done)
+    };
+    let (writer, result) = batched_feed(
+        FeedPass { feed: SliceFeed::new(items), opts: &completion, ctl },
+        move |item: &&T, wide: &mut NativePath| read(*item, wide),
+        init,
+        move |state: &mut S, item: &&T, bytes: &[u8]| process(state, *item, bytes),
+        batch,
+        None,
+        writer,
+        flush,
+    );
+    let result = match result {
+        Ok(Ended::FeedFailed(failed)) => Err(Halt::Pipeline(failed)),
+        Ok(_) => Ok(()),
+        Err(halt) => Err(halt),
+    };
+    (writer, result)
+}
+
+/// What the flush of a [`batched_feed`] gets for a batch: each settled item with its result.
+pub type Kept<I, R, E> = Vec<(I, Settled<Result<R, ItemError<E>>>)>;
+
+/// [`run_feed`] for a pass that writes its results in batches, with the errors typed as [`batched`]'s. The flush gets each
+/// settled item, a stopped one included (as [`Settled::Stopped`]), so a batch holds the feed's items in the order they
+/// settled, and a caller with a cursor sees its position. With an [`Order::Index`] the results settle in index order (see
+/// [`run_feed`]). A feed's failure is `Ok(Ended::FeedFailed)`, after the batch of the items in flight is written. A flush that
+/// asks for a stop (it returns false) ends the pass there: the results after that batch are not written, so a feed that had
+/// run out ends as `Ended::Stopped` rather than `Ended::Exhausted` (its items were run, but not all stored).
+pub fn batched_feed<F, S, R, W, E>(
+    pass: FeedPass<'_, F>,
+    read: impl Fn(&F::Item, &mut NativePath) -> Read + Sync,
+    init: impl Fn() -> Result<S, E> + Sync,
+    process: impl Fn(&mut S, &F::Item, &[u8]) -> Result<R, ItemError<E>> + Sync,
+    batch: Batch,
+    spill: Option<Spilling<'_, F::Item, Result<Result<R, ItemError<E>>, Failed>>>,
+    writer: W,
+    flush: impl FnMut(&mut W, &mut Kept<F::Item, R, E>) -> Result<bool, E> + Send,
+) -> (W, Result<Ended, Halt<E>>)
+where
+    F: Feed,
+    R: Send,
+    W: Send,
+    E: Send,
+{
+    let FeedPass { feed, opts, ctl } = pass;
+    let items = feed.size_hint().unwrap_or(0);
     let size = batch.size.max(1);
     // The first error of a worker's setup, typed: the pipeline sees a failure, and the pass returns this.
     let setup_error: Mutex<Option<E>> = Mutex::new(None);
@@ -1000,16 +1593,14 @@ where
             Failed::other("the pass's worker couldn't be set up".to_string())
         })
     };
-    // Each item's own result: never a failure of the pipeline's own (`Ok` around the item's result), but for an index the
-    // list doesn't hold, which no reader hands out.
-    let process = |state: &mut S, i: usize, bytes: &[u8]| -> Result<Result<R, ItemError<E>>, Failed> {
-        let item = items.get(i).ok_or_else(|| Failed::other(format!("no item {i} in the pass")))?;
+    // Each item's own result, as the pipeline's: `Ok` around it, so the pipeline's own failure of the item is the file's.
+    let process = |state: &mut S, _i: usize, item: &F::Item, bytes: &[u8]| -> Result<Result<R, ItemError<E>>, Failed> {
         Ok(process(state, item, bytes))
     };
     // A rendezvous: the sink hands a batch over only to a writer that is waiting for one. The vectors the writer is done
     // with come back on the other channel, to be kept again.
-    let (to_writer, from_sink) = bounded::<Vec<Done<'a, T, R, E>>>(0);
-    let (recycled_tx, recycled_rx) = unbounded::<Vec<Done<'a, T, R, E>>>();
+    let (to_writer, from_sink) = bounded::<Kept<F::Item, R, E>>(0);
+    let (recycled_tx, recycled_rx) = unbounded::<Kept<F::Item, R, E>>();
     // Set when the writer failed or stopped: the pass ends, and nothing more is handed over.
     let failed = AtomicBool::new(false);
     let failed = &failed;
@@ -1017,7 +1608,7 @@ where
     let timing = &timing;
     let started = Instant::now();
     let paused_before = ctl.paused_total();
-    start_record(items.len(), opts, true);
+    start_record(items, opts, true);
 
     let span = tracing::Span::current();
     let out = std::thread::scope(|s| {
@@ -1030,6 +1621,8 @@ where
             let mut flush = flush;
             let mut outcome: Result<(), Halt<E>> = Ok(());
             let mut stopped = false;
+            // The results of the batches received after the writer stopped: they are not written, so they stay owed.
+            let mut discarded = 0usize;
             loop {
                 let waiting = Instant::now();
                 let received = {
@@ -1057,6 +1650,8 @@ where
                     if stopped {
                         failed.store(true, Ordering::SeqCst);
                     }
+                } else {
+                    discarded += kept.len();
                 }
                 written += kept.len();
                 writing_span.items(count_u64(written));
@@ -1064,22 +1659,29 @@ where
                 // Nothing waits for the vector once the sink has ended.
                 let _ = recycled_tx.send(kept);
             }
-            (writer, outcome)
+            (writer, outcome, discarded)
         });
 
-        let mut kept: Vec<Done<'a, T, R, E>> = Vec::with_capacity(size);
+        let mut kept: Kept<F::Item, R, E> = Vec::with_capacity(size);
         let mut since = Instant::now();
         let ran = run_timed(
-            Pass { items, opts, ctl },
+            FeedPass { feed, opts, ctl },
             read,
             init,
             process,
-            |i, result, len| -> Result<bool, Failed> {
-                let item = items.get(i).ok_or_else(|| Failed::other(format!("a result for no item {i}")))?;
+            spill,
+            |sunk: Sunk<F::Item, Result<Result<R, ItemError<E>>, Failed>>| -> Result<bool, Failed> {
+                let Sunk { item, settled, read: len, .. } = sunk;
                 // The pipeline's own failure of the item (its read, a panic) is the file's.
-                let result = result.unwrap_or_else(|failed| Err(ItemError::File(failed)));
-                ctl.add(len, result.is_err());
-                kept.push((item, result));
+                let settled = match settled {
+                    Settled::Ran(Ok(result)) => Settled::Ran(result),
+                    Settled::Ran(Err(error)) => Settled::Ran(Err(ItemError::File(error))),
+                    Settled::Stopped => Settled::Stopped,
+                };
+                if let Settled::Ran(result) = &settled {
+                    ctl.add(len, result.is_err());
+                }
+                kept.push((item, settled));
                 if failed.load(Ordering::SeqCst) {
                     return Ok(false);
                 }
@@ -1105,16 +1707,21 @@ where
             let _idle = pg_span::idle();
             writing.join()
         };
-        let (writer, outcome) = match joined {
+        let (writer, outcome, discarded) = match joined {
             Ok(done) => done,
             Err(panic) => std::panic::resume_unwind(panic),
         };
+        // A stop the writer made on a batch leaves unwritten the results after it (the batches it discarded, and the last
+        // kept ones it did not hand over). The feed may have run out before the stop was seen: such a pass is stopped, not
+        // exhausted, so the files those results are for are still owed.
+        let unwritten = discarded > 0 || (failed.load(Ordering::SeqCst) && !kept.is_empty());
         // A worker's setup that failed with the pass's error is that error; the writer's own comes next.
         let setup = setup_error.lock().unwrap_or_else(PoisonError::into_inner).take();
         let result = match (ran, outcome, setup) {
-            (Ok(()), Ok(()), _) => Ok(()),
+            (Ok(Ended::Exhausted), Ok(()), _) if unwritten => Ok(Ended::Stopped),
+            (Ok(ended), Ok(()), _) => Ok(ended),
             (Err(_), _, Some(e)) => Err(Halt::Pass(e)),
-            (Ok(()), Err(halt), _) | (Err(_), Err(halt @ Halt::Pass(_)), None) => Err(halt),
+            (Ok(_), Err(halt), _) | (Err(_), Err(halt @ Halt::Pass(_)), None) => Err(halt),
             (Err(e), Ok(()), None) => Err(Halt::Pipeline(e)),
             (Err(e), Err(Halt::Pipeline(w)), None) => {
                 Err(Halt::Pipeline(e.context(&format!("and the writer ended with: {w}"))))
@@ -1123,7 +1730,7 @@ where
         (writer, result)
     });
     timing.report(
-        items.len(),
+        items,
         started.elapsed(),
         ctl.paused_total().saturating_sub(paused_before),
         opts,
@@ -1521,6 +2128,7 @@ mod tests {
             readers: Readers::Fixed(NonZeroUsize::new(readers).unwrap()),
             workers: NonZeroUsize::new(workers).unwrap(),
             slots: Slots::new(slots).unwrap(),
+            order: Order::Completion,
             priority: Priority::Normal,
             source: Arc::new(OsFiles),
         }
@@ -2410,5 +3018,392 @@ mod batched_tests {
         result.unwrap();
         assert!(largest <= 100, "a batch of {largest} results");
         assert!(largest >= 50);
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use std::path::PathBuf;
+
+    use crate::source::Opened;
+
+    use super::*;
+
+    /// Options of `workers` workers, at the default readers and slots.
+    fn options(workers: usize) -> Options {
+        let mut opts = Options::new(Priority::Normal);
+        opts.workers = NonZeroUsize::new(workers).unwrap();
+        opts
+    }
+
+    /// Options of `workers` workers, delivering by index through a window of `window` rows.
+    fn indexed(workers: usize, window: usize) -> Options {
+        let mut opts = options(workers);
+        opts.order = Order::Index { window_rows: NonZeroUsize::new(window).unwrap() };
+        opts
+    }
+
+    /// A folder for a test's spill, under the test's scratch root. It does not exist yet: the spill makes it.
+    fn spill_folder(name: &str) -> PathBuf {
+        pg_testkit::run_folder("jobs", name).unwrap().join("spill")
+    }
+
+    /// The numbers `0..count` in pages of `page`, counting the items given in `given`.
+    struct Numbers {
+        next: usize,
+        count: usize,
+        page: usize,
+        given: Arc<AtomicUsize>,
+    }
+
+    impl Feed for Numbers {
+        type Item = usize;
+
+        fn next_page(&mut self, want: usize) -> Result<Option<Vec<usize>>, FeedError> {
+            if self.next >= self.count {
+                return Ok(None);
+            }
+            let end = (self.next + self.page.min(want)).min(self.count);
+            let page: Vec<usize> = (self.next..end).collect();
+            self.next = end;
+            self.given.fetch_add(page.len(), Ordering::SeqCst);
+            Ok(Some(page))
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            Some(self.count - self.next)
+        }
+    }
+
+    /// A feed of empty pages, which asks for a stop at its 1000th fetch and ends at its millionth.
+    struct Empty<'c> {
+        fetches: Arc<AtomicUsize>,
+        ctl: &'c Control,
+    }
+
+    impl Feed for Empty<'_> {
+        type Item = usize;
+
+        fn next_page(&mut self, _want: usize) -> Result<Option<Vec<usize>>, FeedError> {
+            let fetch = self.fetches.fetch_add(1, Ordering::SeqCst) + 1;
+            if fetch == 1000 {
+                self.ctl.request_stop();
+            }
+            if fetch >= 1_000_000 {
+                return Ok(None);
+            }
+            Ok(Some(Vec::new()))
+        }
+    }
+
+    /// A feed of one item a page, which fails once it has given `after` items.
+    struct Breaks {
+        given: usize,
+        after: usize,
+    }
+
+    impl Feed for Breaks {
+        type Item = usize;
+
+        fn next_page(&mut self, _want: usize) -> Result<Option<Vec<usize>>, FeedError> {
+            if self.given >= self.after {
+                return Err(Failed::other("the feed broke".to_string()));
+            }
+            let item = self.given;
+            self.given += 1;
+            Ok(Some(vec![item]))
+        }
+    }
+
+    /// A source that refuses every file: every open fails.
+    struct Refuse;
+
+    impl FileSource for Refuse {
+        fn open(&self, _path: &NativePath, _access: Access) -> std::io::Result<Opened> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "refused"))
+        }
+    }
+
+    fn put_u64(out: &mut Vec<u8>, n: usize) {
+        out.extend_from_slice(&u64::try_from(n).unwrap().to_le_bytes());
+    }
+
+    fn get_u64(bytes: &[u8]) -> Option<usize> {
+        let word = <[u8; 8]>::try_from(bytes.get(..8)?).ok()?;
+        usize::try_from(u64::from_le_bytes(word)).ok()
+    }
+
+    /// The codec of these tests' rows: the item, then what became of it (a tag, then a `u64` or a failure).
+    struct NumCodec;
+
+    impl SpillCodec<usize, Result<usize, Failed>> for NumCodec {
+        fn encode(&self, item: &usize, settled: &Settled<Result<usize, Failed>>, out: &mut Vec<u8>) {
+            put_u64(out, *item);
+            match settled {
+                Settled::Stopped => out.push(0),
+                Settled::Ran(Ok(n)) => {
+                    out.push(1);
+                    put_u64(out, *n);
+                }
+                Settled::Ran(Err(failed)) => {
+                    out.push(2);
+                    encode_failed(failed, out);
+                }
+            }
+        }
+
+        fn decode(&self, _index: usize, bytes: &[u8]) -> Option<(usize, Settled<Result<usize, Failed>>)> {
+            let item = get_u64(bytes)?;
+            let tag = *bytes.get(8)?;
+            let rest = bytes.get(9..)?;
+            let settled = match tag {
+                0 => Settled::Stopped,
+                1 => Settled::Ran(Ok(get_u64(rest)?)),
+                2 => Settled::Ran(Err(decode_failed(rest)?)),
+                _ => return None,
+            };
+            Some((item, settled))
+        }
+    }
+
+    #[test]
+    fn a_spilled_row_decodes_to_what_was_encoded() {
+        let codec = NumCodec;
+        for settled in [Settled::Ran(Ok(7)), Settled::Stopped, Settled::Ran(Err(Failed::other("gone".to_string())))] {
+            let mut row = Vec::new();
+            codec.encode(&42, &settled, &mut row);
+            let (item, back) = codec.decode(0, &row).unwrap();
+            assert_eq!(item, 42);
+            match (settled, back) {
+                (Settled::Stopped, Settled::Stopped) => {}
+                (Settled::Ran(Ok(a)), Settled::Ran(Ok(b))) => assert_eq!(a, b),
+                (Settled::Ran(Err(a)), Settled::Ran(Err(b))) => {
+                    assert_eq!((a.class(), a.text()), (b.class(), b.text()))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_feed_is_read_in_pages_each_item_once_and_sunk_in_grant_order() {
+        let count = 1000;
+        let folder = spill_folder("paged");
+        let dir = SpillDir::create(&folder).unwrap();
+        let codec = NumCodec;
+        let opts = indexed(4, 16);
+        let ctl = Control::new();
+        let given = Arc::new(AtomicUsize::new(0));
+        let reads: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let mut next = 0usize;
+        let ended = run_feed(
+            FeedPass { feed: Numbers { next: 0, count, page: 7, given: given.clone() }, opts: &opts, ctl: &ctl },
+            |item: &usize, _wide: &mut NativePath| {
+                reads[*item].fetch_add(1, Ordering::SeqCst);
+                Read::Streamed { bytes: 0 }
+            },
+            || Ok::<(), Failed>(()),
+            |_: &mut (), _: usize, item: &usize, _: &[u8]| Ok::<usize, Failed>(*item),
+            Some(Spilling { dir, codec: &codec }),
+            |sunk: Sunk<usize, Result<usize, Failed>>| {
+                assert_eq!(sunk.index, next);
+                assert!(matches!(sunk.settled, Settled::Ran(Ok(n)) if n == sunk.index));
+                next += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::Exhausted));
+        assert_eq!(next, count);
+        assert_eq!(given.load(Ordering::SeqCst), count);
+        assert!(reads.iter().all(|r| r.load(Ordering::SeqCst) == 1), "each item is read once");
+        assert!(!folder.exists(), "the spill is removed when the pass returns");
+    }
+
+    /// A 500 ms head among 10^5 fast items: the ring holds at most the window, the workers keep running while the head is
+    /// slow (their results wait on disk, not on the sink), the sink's indices strictly increase, and the spill is removed.
+    /// Slow, so it is ignored by default: run it with `--ignored`.
+    #[test]
+    #[ignore = "a 500 ms head among 10^5 items is slow: run with --ignored"]
+    fn a_slow_head_holds_a_window_and_the_workers_stay_busy() {
+        const COUNT: usize = 100_000;
+        const WINDOW: usize = 1000;
+        RING_PEAK.store(0, Ordering::SeqCst);
+        let folder = spill_folder("slow_head");
+        let dir = SpillDir::create(&folder).unwrap();
+        let codec = NumCodec;
+        let opts = indexed(4, WINDOW);
+        let ctl = Control::new();
+        let given = Arc::new(AtomicUsize::new(0));
+        let fast_done = AtomicUsize::new(0);
+        let fast_before_head = AtomicUsize::new(0);
+        let mut next = 0usize;
+        let ended = run_feed(
+            FeedPass {
+                feed: Numbers { next: 0, count: COUNT, page: 1000, given: given.clone() },
+                opts: &opts,
+                ctl: &ctl,
+            },
+            |_: &usize, _: &mut NativePath| Read::Streamed { bytes: 0 },
+            || Ok::<(), Failed>(()),
+            |_: &mut (), _: usize, item: &usize, _: &[u8]| {
+                if *item == 0 {
+                    std::thread::sleep(Duration::from_millis(500));
+                } else {
+                    fast_done.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok::<usize, Failed>(*item)
+            },
+            Some(Spilling { dir, codec: &codec }),
+            |sunk: Sunk<usize, Result<usize, Failed>>| {
+                assert_eq!(sunk.index, next, "indices strictly increase");
+                if sunk.index == 0 {
+                    fast_before_head.store(fast_done.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+                next += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::Exhausted));
+        assert_eq!(next, COUNT);
+        assert!(RING_PEAK.load(Ordering::SeqCst) <= WINDOW, "the ring held more than the window");
+        assert!(fast_before_head.load(Ordering::SeqCst) > WINDOW, "the workers waited on the slow head");
+        assert!(!folder.exists(), "the spill is removed when the pass returns");
+    }
+
+    #[test]
+    fn a_run_of_failed_opens_with_a_window_of_one_sinks_each_in_order() {
+        let count = 300;
+        let folder = spill_folder("failed_opens");
+        let dir = SpillDir::create(&folder).unwrap();
+        let codec = NumCodec;
+        let mut opts = indexed(3, 1);
+        opts.source = Arc::new(Refuse);
+        let ctl = Control::new();
+        let given = Arc::new(AtomicUsize::new(0));
+        let mut next = 0usize;
+        let ended = run_feed(
+            FeedPass { feed: Numbers { next: 0, count, page: 5, given }, opts: &opts, ctl: &ctl },
+            |_: &usize, _: &mut NativePath| Read::File,
+            || Ok::<(), Failed>(()),
+            |_: &mut (), _: usize, item: &usize, _: &[u8]| Ok::<usize, Failed>(*item),
+            Some(Spilling { dir, codec: &codec }),
+            |sunk: Sunk<usize, Result<usize, Failed>>| {
+                assert_eq!(sunk.index, next);
+                assert!(matches!(sunk.settled, Settled::Ran(Err(ref failed)) if failed.is_read()));
+                next += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::Exhausted));
+        assert_eq!(next, count, "every failed open is sunk, with its item");
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_stop_during_a_run_of_empty_fetches_ends_within_one_fetch() {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let opts = options(2);
+        let ctl = Control::new();
+        let mut sinks = 0usize;
+        let ended = run_feed(
+            FeedPass { feed: Empty { fetches: fetches.clone(), ctl: &ctl }, opts: &opts, ctl: &ctl },
+            |_: &usize, _: &mut NativePath| Read::Streamed { bytes: 0 },
+            || Ok::<(), Failed>(()),
+            |_: &mut (), _: usize, item: &usize, _: &[u8]| Ok::<usize, Failed>(*item),
+            None,
+            |_: Sunk<usize, Result<usize, Failed>>| {
+                sinks += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::Stopped));
+        assert!(fetches.load(Ordering::SeqCst) <= 1001, "no fetch after the stop: {}", fetches.load(Ordering::SeqCst));
+        assert_eq!(sinks, 0);
+    }
+
+    #[test]
+    fn no_sink_call_follows_a_false() {
+        let opts = options(4);
+        let ctl = Control::new();
+        let given = Arc::new(AtomicUsize::new(0));
+        let mut calls = 0usize;
+        let ended = run_feed(
+            FeedPass { feed: Numbers { next: 0, count: 500, page: 3, given }, opts: &opts, ctl: &ctl },
+            |_: &usize, _: &mut NativePath| Read::Streamed { bytes: 0 },
+            || Ok::<(), Failed>(()),
+            |_: &mut (), _: usize, item: &usize, _: &[u8]| Ok::<usize, Failed>(*item),
+            None,
+            |_: Sunk<usize, Result<usize, Failed>>| {
+                calls += 1;
+                Ok(calls < 5)
+            },
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::SinkStopped));
+        assert_eq!(calls, 5);
+    }
+
+    #[test]
+    fn a_feed_failure_comes_after_the_in_flight_sinks() {
+        let opts = options(3);
+        let ctl = Control::new();
+        let mut calls = 0usize;
+        let ended = run_feed(
+            FeedPass { feed: Breaks { given: 0, after: 10 }, opts: &opts, ctl: &ctl },
+            |_: &usize, _: &mut NativePath| Read::Streamed { bytes: 0 },
+            || Ok::<(), Failed>(()),
+            |_: &mut (), _: usize, item: &usize, _: &[u8]| Ok::<usize, Failed>(*item),
+            None,
+            |sunk: Sunk<usize, Result<usize, Failed>>| {
+                assert!(matches!(sunk.settled, Settled::Ran(Ok(_))));
+                calls += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        match ended {
+            Ended::FeedFailed(failed) => assert_eq!(failed.text(), "the feed broke"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(calls, 10, "every item the feed gave was sunk before the pass returned");
+    }
+
+    #[test]
+    fn a_stop_sinks_the_items_the_feed_gave_as_stopped() {
+        let given = Arc::new(AtomicUsize::new(0));
+        let opts = options(4);
+        let ctl = Control::new();
+        let mut seen = Vec::new();
+        let mut stopped = 0usize;
+        let ended = run_feed(
+            FeedPass { feed: Numbers { next: 0, count: 1000, page: 10, given: given.clone() }, opts: &opts, ctl: &ctl },
+            |_: &usize, _: &mut NativePath| Read::Streamed { bytes: 0 },
+            || Ok::<(), Failed>(()),
+            |_: &mut (), _: usize, item: &usize, _: &[u8]| {
+                std::thread::sleep(Duration::from_millis(1));
+                Ok::<usize, Failed>(*item)
+            },
+            None,
+            |sunk: Sunk<usize, Result<usize, Failed>>| {
+                if matches!(sunk.settled, Settled::Stopped) {
+                    stopped += 1;
+                }
+                seen.push(sunk.index);
+                if seen.len() == 3 {
+                    ctl.request_stop();
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(matches!(ended, Ended::Stopped));
+        seen.sort_unstable();
+        let handed = given.load(Ordering::SeqCst);
+        assert_eq!(seen, (0..handed).collect::<Vec<_>>(), "every item the feed gave reached the sink once");
+        assert!(stopped > 0, "items in flight at the stop are sunk as stopped");
     }
 }

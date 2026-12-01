@@ -1,21 +1,64 @@
 //! Borders (`pg_analysis::borders`): the pass after the import that looks for them in the files it analyzed, and in
-//! every file after a new detector (`analysis.borders_due`), each decoded at full size. The tools that report on
+//! every file after a new detector (`files.borders_due`), each decoded at full size. The tools that report on
 //! borders, or take review marks into the catalog, were the command line's, which is gone; the borders' eval tools went with it.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pg_analysis::analyze::{Analyzer, FileBorders};
 use pg_catalog::Catalog;
 use pg_catalog::ledger::Failure;
+use pg_catalog::{Cursor, PAGE_ROWS, WorkItem};
 use pg_jobs::control::Control;
 use pg_jobs::failure::{Class, Failed};
-use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
+use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Options, Order, Read, Settled};
 use pg_model::ids::FileId;
 use pg_model::notice::FilePass;
 use pg_model::progress::PassPhase;
 use pg_span::Counts;
+
+/// A due file as the pass's feed gives it: the item, and whether the failure ledger held a borders failure for it when its
+/// page was read. Only those files have a row for the flush to clear, so the others are not written to the ledger.
+struct Due {
+    item: WorkItem,
+    failed: bool,
+}
+
+/// The borders' list (a `pg_catalog::Cursor`) as a pipeline's feed: each page's totals go to the pass's control (a known
+/// total is left as it is, since a skipped row never lowers it: D6; an unknown one goes up by the items it found), and the
+/// items are given at most as many as the pipeline asks for. Each page is probed once for the ledger's rows of its files
+/// (plan 4.2), so the pass never reads the whole ledger.
+struct BordersFeed<'a> {
+    cursor: Cursor<WorkItem>,
+    ctl: &'a Control,
+}
+
+impl Feed for BordersFeed<'_> {
+    type Item = Due;
+
+    fn next_page(&mut self, want: usize) -> std::result::Result<Option<Vec<Due>>, FeedError> {
+        let Some(page) = self.cursor.take(want.min(PAGE_ROWS)).map_err(|e| Failed::new(Class::Other, e))? else {
+            return Ok(None);
+        };
+        self.ctl.raise_total(page.found);
+        let ids: Vec<FileId> = page.items.iter().map(|item| item.id).collect();
+        let held = self.cursor.failures_among(FilePass::Borders, &ids).map_err(|e| Failed::new(Class::Other, e))?;
+        let due: Vec<Due> = page
+            .items
+            .into_iter()
+            .map(|item| {
+                let failed = held.contains(&item.id);
+                Due { item, failed }
+            })
+            .collect();
+        Ok(Some(due))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.cursor.size_hint()
+    }
+}
 
 #[cfg(feature = "fault")]
 pub mod fault;
@@ -115,20 +158,27 @@ pub fn find_while(
     );
     let _pass = pass.enter();
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.borders");
-    let work = pending_span.in_scope(|| catalog.pending_borders(volumes))?;
-    let items = &work.items;
+    // The list is a cursor: its total is the counts' borders due when every volume is listed (else unknown, and the items
+    // it finds make it).
+    // Gated on the Upgrade's import and borders steps (D32): while they wait, nothing is looked for, and it is not complete.
+    let Some(cursor) = pending_span.in_scope(|| pg_catalog::skip_while_upgrading(catalog.borders_cursor(volumes)))?
+    else {
+        return Ok(Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: false });
+    };
+    let total = cursor.total();
     let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: true };
-    if items.is_empty() {
+    if cursor.total_known() && total == 0 {
         return Ok(stats);
     }
-    let known: BTreeSet<FileId> = catalog.recorded_failures(FilePass::Borders)?;
     // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(PassPhase::Borders, u64::try_from(items.len()).unwrap_or(u64::MAX));
+    let _phase = ctl.begin(PassPhase::Borders, total);
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    let feed = BordersFeed { cursor, ctl };
     // The pass's failed files by class, for its one warn per class at the end; a batch's count joins it once the batch
     // is in, as its stats do.
     let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
     let flush = |catalog: &mut Catalog,
-                 batch: &mut Vec<Done<'_, pg_catalog::WorkItem, FileBorders, Error>>,
+                 batch: &mut Kept<Due, FileBorders, Error>,
                  stats: &mut Stats,
                  by_class: &mut BTreeMap<&'static str, usize>|
      -> Result<()> {
@@ -138,7 +188,13 @@ pub fn find_while(
         let changed = {
             let mut writer = tx.borders_writer()?;
             let (mut failures, mut found_known) = (Vec::new(), Vec::new());
-            for (item, result) in batch.drain(..) {
+            for (due, settled) in batch.drain(..) {
+                let Due { item, failed: in_ledger } = due;
+                // A stopped item was not run: it has no result, and is not counted (its cursor keeps its place).
+                let result = match settled {
+                    Settled::Ran(result) => result,
+                    Settled::Stopped => continue,
+                };
                 done.files += 1;
                 let result = match result {
                     Ok(b) => Ok(b),
@@ -149,7 +205,7 @@ pub fn find_while(
                 let (size, found) = match result {
                     Ok(b) => {
                         done.jpeg_fallbacks += usize::from(b.jpeg_fallback);
-                        if known.contains(&item.id) {
+                        if in_ledger {
                             found_known.push(item.id);
                         }
                         tracing::trace!(
@@ -188,7 +244,7 @@ pub fn find_while(
                         (None, None)
                     }
                 };
-                if writer.store_borders(item, size, found.as_ref())? {
+                if writer.store_borders(&item, size, found.as_ref())? {
                     done.stored += 1;
                 }
             }
@@ -211,29 +267,40 @@ pub fn find_while(
         }
         Ok(())
     };
-    let (state, result) = pipeline::batched(
-        pipeline::Pass { items, opts, ctl },
-        |item, wide| {
-            let [folder, name] = work.parts(item.path);
+    // The flush gets the batch in flight on every end, a stop included: `batched_feed` hands over its last batch unless
+    // the writer has stopped (a `still_wanted` false, or a failed write), so `complete` is the only thing an end decides.
+    let (state, result) = pipeline::batched_feed(
+        pipeline::FeedPass { feed, opts: &completion, ctl },
+        |due: &Due, wide| {
+            let [folder, name] = due.item.parts();
             pg_platform::names::set_file(wide, folder, name);
             Read::File
         },
         || Analyzer::new().map_err(Error::Analysis),
-        |analyzer, item, bytes| {
+        |analyzer, due: &Due, bytes| {
             #[cfg(feature = "fault")]
-            fault::in_detector(item.id);
+            fault::in_detector(due.item.id);
             // A file the detector refuses is the file's failure (`Data`, recorded): section 10, D4.
             analyzer
-                .borders(bytes, item.turns)
+                .borders(bytes, due.item.turns)
                 .map_err(|e| ItemError::File(Failed::new(Class::Data, Error::Analysis(e))))
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
+        None,
         (catalog, stats, &mut failed_by_class),
         |(catalog, stats, by_class), batch| flush(catalog, batch, stats, by_class).map(|()| still_wanted()),
     );
-    result.map_err(Halt::into_pass)?;
+    let ended = match result {
+        Ok(ended) => ended,
+        Err(halt) => return Err(halt.into_pass()),
+    };
+    // Every due file ended as one of the outcomes counted, or was skipped by its cursor; a stopped pass is not complete.
+    let complete = matches!(ended, pipeline::Ended::Exhausted);
+    if let pipeline::Ended::FeedFailed(failed) = ended {
+        return Err(Halt::<Error>::Pipeline(failed).into_pass());
+    }
     let (_, mut stats, _) = state;
-    stats.complete = stats.files == items.len();
+    stats.complete = complete;
     pass.items(u64::try_from(stats.stored).unwrap_or(u64::MAX));
     pass.record("jpeg_fallbacks", pg_model::num::count_u64(stats.jpeg_fallbacks));
     for (class, count) in &failed_by_class {

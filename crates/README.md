@@ -27,6 +27,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   folder ending in a dot or a space); `names::path_buf` is private to the crate.
 - `trace` (`pg-trace`): the startup stages, as plain C-named functions, for measuring them; the stage times are written to the run file as one `startup` record (`docs/reference/PROFILING.md`).
 - `span` (`pg-span`): the emitting side of the logging pipeline: the `pg_span!` macro (a span with the standard counters `items`, `bytes`, `failed`, `paused_ms` and `total`), each thread's pulse (the movement counters the watchdog reads), tallies, gauges and `adopt`. Emitters use `tracing`'s macros directly for everything else. On `platform` alone.
+- `spill` (`pg-spill`): the disk-backed working storage of the passes: the external sort (`extsort`, fan-in 64, a fixed buffer), the spill queue and stack (`spill`), the paged file (`paged`), the walk frames' block codec (`codec`), the reorder buffer of ordered results (`reorder`), and the scratch root `<catalog>.scratch/` with its disk reservations and owners (`scratch`). On `platform` alone.
 - `log` (`pg-log`): the subscriber side of the pipeline (`pg_log::pipeline`): the file layer and its filter, the run file and its writer, install and attach, the panic hook, the watchdog and the readers of the run files. Only an entry point starts it. Each run writes `<home>/logs/<start>-<pid>.log`, always on; the format and the levels are in [LOGGING.md](../docs/reference/LOGGING.md). The driver prints to stdout and stderr; the window's log view reads the same file.
 - `container` (`pg-container`): a file's containers walked without allocating: JPEG segments, PNG, RIFF (WebP) and
   GIF chunks, extended XMP packets, as byte ranges; and what the edit and the metadata read of them, written once (a
@@ -415,7 +416,7 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
   A pass of its own after the import (`pg-driver run --passes borders`, or the background job after the thumbnails, the hashes and the
   pairs; with border detection off in the Library panel the pass does not run and the files stay due) reads and
   decodes each still image the import analyzed at full size: the import's decode is reduced, and the detector
-  is calibrated on every pixel. The import marks the file due (`analysis.borders_due`); a re-analysis drops its
+  is calibrated on every pixel. The import marks the file due (`files.borders_due`); a re-analysis drops its
   old borders. Every side found is kept (`border_sides`), the rejected candidates too with why; the cut is in
   `analysis.cut_*`. The detector has its own version (`pg_model::versions::BORDERS_VERSION`): a new one makes every file due again,
   without importing the files again.- **Library**: the folders added (`roots` table). None is inside another: adding a parent replaces

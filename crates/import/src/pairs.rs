@@ -172,9 +172,13 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     // freed) as soon as the pictures are read.
     let workers = opts.workers.get();
     let parts = settings.load_parts.unwrap_or(workers);
-    let mut work = {
+    // Gated on the Upgrade's pairing step (D32): while it waits, the pass has nothing to pair and is not complete.
+    let read = {
         let _load = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.load").entered();
-        catalog.reader(settings.cache_kib)?.pairing_work_split(parts, &start)?
+        pg_catalog::skip_while_upgrading(catalog.reader(settings.cache_kib)?.pairing_work_split(parts, &start))?
+    };
+    let Some(mut work) = read else {
+        return Ok(PairStats { complete: false, ..PairStats::default() });
     };
     if settings.guard {
         // An epoch no catalog has: every write finds another.

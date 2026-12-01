@@ -21,13 +21,13 @@ use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
 use crate::error::{Error, Result};
 use crate::lease::HeldLease;
 use crate::lifecycle::{
-    check_rules, ensure_room_to_migrate, in_use, mark_unheld_missing, meta_text, newer_mark, refuse_read_only,
-    set_borders_version, set_import_version, set_key_version, set_pairing_version, set_taken_zone, set_thumbs_version,
-    take_lock, take_shared, try_exclusive, vacuum_if_owed,
+    check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
+    try_exclusive, vacuum_if_owed,
 };
 use crate::pair::{Coverage, Pairing, PairingFailed};
 use crate::progress::{FreeSpace, NO_PROGRESS, PreparePhase, PrepareProgress};
-use crate::rebuild::{back_up, backup_path, db_file, rebuild};
+use crate::rebuild::{back_up, backup_path, db_file, pending, rebuild, resume};
+use crate::role::Role;
 use crate::schema::{
     Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, mismatch,
     register, version_in, version_of,
@@ -46,6 +46,8 @@ pub struct Catalog {
     pub(crate) conn: Connection,
     /// The path rules the catalog's paths are stored under (`meta.path_rules`, checked when it opens).
     pub(crate) rules: PathRules,
+    /// What this connection is for ([`Role`]): its cache was set from it, and the census labels it with it.
+    role: Role,
     /// The catalog this build moved aside to make this one, when [`Catalog::prepare`] made one.
     rebuilt: Option<Rebuilt>,
     /// The shared hold on the file (`pg_dbfile::Live`) for as long as the catalog is open: a rebuild elsewhere waits
@@ -109,7 +111,8 @@ impl Catalog {
     /// judged before anything is written to it: its schema (every object, and the keys its creation seeds) must be the
     /// one this build makes for its version. One that isn't (an earlier layout, another build's, or not a database at
     /// all) is rebuilt: a new catalog in this build's layout is made beside it, the old rows are copied into it with
-    /// their ids (`carry_rows`), and the old file is moved aside (`pg_dbfile::move_aside`; see [`Catalog::rebuilt`]). A
+    /// their ids in batches (`rebuild`, a resumable state machine: a rebuild stopped part way is finished by the next
+    /// preparation, see [`Catalog::rebuilt`]), and the old file is moved aside to a `.replaced` name. A
     /// row the copy can't take (a column the new layout needs that the old one lacks) fails the copy, and the new catalog
     /// is made empty, with the reason said. A catalog at a version after this build's is refused (made by another build),
     /// and so is one whose integer mark (`import_version`, `borders_version`, `pairing_version`, `thumbs_version`) is above
@@ -178,6 +181,15 @@ impl<'a> Prepare<'a> {
         }
         let _lock = if memory { None } else { Some(take_lock(path)?) };
         let current = version_in(set)?;
+        // A rebuild that was under way (its manifest beside the catalog) is finished before the file is judged: the phase its
+        // manifest names is run on, and the file at the path is then the replacement (or the old file is still to be moved
+        // aside, which the rebuild does first). Under the exclusive hold, as a rebuild is made.
+        let mut rebuilt: Option<Rebuilt> = None;
+        if !memory && pending(path)? {
+            let exclusive = try_exclusive(path)?.ok_or_else(|| in_use(path))?;
+            rebuilt = Some(resume(path, set, rules, free_space, progress)?);
+            drop(exclusive);
+        }
         let mut conn = Connection::open(db_file(path)?)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
@@ -243,13 +255,11 @@ impl<'a> Prepare<'a> {
         if changes && !memory && exclusive.is_none() {
             return Err(in_use(path));
         }
-        let mut rebuilt = None;
         if let Some(why) = why {
-            // The replacement is written beside the catalog before the old file is moved aside: a volume without the room
-            // for it is refused first, so the catalog is left as it is.
-            ensure_room_to_migrate(path, free_space)?;
+            // The rebuild checks its room before it moves the old file aside (`NoSpace`), with the manifest kept for the
+            // next start where the room is short.
             pg_span::note("rebuilding the catalog");
-            rebuilt = Some(rebuild(conn, path, set, rules, why, version.is_some(), progress)?);
+            rebuilt = Some(rebuild(conn, path, set, rules, why, version.is_some(), free_space, progress)?);
             pg_span::note("reopening the rebuilt catalog");
             conn = Connection::open(db_file(path)?)
                 .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;
@@ -303,27 +313,17 @@ impl<'a> Prepare<'a> {
             return Err(refused(path, &conn, Refusal::Drift { found: current, why: why.to_string() }));
         }
         check_rules(&conn, path, rules)?;
-        // The keys follow this build's key algorithm and toolchain (a copy carried the old file's mark; a change of it
-        // recomputes them, under the exclusive hold taken above).
-        pg_span::note("setting the key version");
-        set_key_version(&conn, rules)
-            .map_err(|e| Error::step(format!("catalog {}: its key version", path.display()), e))?;
         // The one-time compaction (incremental auto-vacuum's conversion) only under the exclusive hold: it writes the whole
         // file, and a start that holds it shared must not make every other process wait for it.
         pg_span::note("compacting the catalog after its migration");
         vacuum_if_owed(&conn, (!memory).then_some(path), exclusive.is_some() || memory, progress)?;
-        pg_span::note("marking the missing files");
-        mark_unheld_missing(&conn)
-            .map_err(|e| Error::step(format!("catalog {}: its missing files", path.display()), e))?;
-        // The marks are this build's or older (a later build's were refused above, before anything was written).
+        // The marks are this build's or older (a later build's were refused above, before anything was written). Each mark
+        // that moved starts its Upgrade step (`upgrade`), whose batches make the rows follow: the keys' algorithm (under
+        // the exclusive hold taken above, a copy carried the old file's mark), the missing files (`held_exts`), the taken
+        // zone, the import, the borders, the pairing and the thumbnails. The cost here does not depend on the library.
         pg_span::note("setting the version marks");
-        let context = || format!("catalog {}: its version marks", path.display());
-        set_import_version(&conn, versions.import).map_err(|e| Error::step(context(), e))?;
-        set_borders_version(&conn, versions.borders).map_err(|e| Error::step(context(), e))?;
-        set_pairing_version(&conn, versions.pairing).map_err(|e| Error::step(context(), e))?;
-        set_thumbs_version(&conn, versions.thumbs, crate::ledger::failure::relist_thumbs_panics)
-            .map_err(|e| Error::step(context(), e))?;
-        set_taken_zone(&conn).map_err(|e| Error::step(format!("catalog {}: its taken zone", path.display()), e))?;
+        crate::upgrade::begin_marks(&conn, versions)
+            .map_err(|e| Error::step(format!("catalog {}: its version marks", path.display()), e))?;
         // The build that last changed the catalog is named by it, so a later refusal can say which build to open it with.
         if changes {
             conn.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")]).map_err(
@@ -343,6 +343,7 @@ impl<'a> Prepare<'a> {
             _cache: cache,
             conn,
             rules,
+            role: Role::Keeper,
             rebuilt,
             _live: live,
             passive: AtomicU64::new(0),
@@ -372,8 +373,16 @@ impl Catalog {
     /// threads, the background job, the writer) runs this, so the check is the schema's itself, against the cached
     /// expected schema, and is not repeated for the marks. An error if the catalog isn't there, or its schema isn't this
     /// build's (another program changed it since it was prepared).
-    pub fn open(path: &Path, rules: PathRules) -> Result<Catalog> {
-        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "open").entered();
+    ///
+    /// `role` says what the connection is for ([`Role`]); its page cache is the role's, fixed for the connection's life
+    /// (BOUNDED_MEMORY_PLAN D3). A read-only role opens the file read-only, so it cannot write by accident.
+    pub fn open(path: &Path, rules: PathRules, role: Role) -> Result<Catalog> {
+        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "open", role = role.key()).entered();
+        // A rebuild under way (its manifest is there) is named, not waited for: the file at the path is not yet the catalog,
+        // or is the old one still, and `Catalog::prepare` finishes the rebuild.
+        if path != Path::new(":memory:") && pending(path)? {
+            return Err(Error::Rebuilding { path: path.display().to_string() });
+        }
         // Held before the file is looked at: a rebuild in progress is waited for, not read half-made.
         // A catalog that isn't there is the open's error below, and no marker is made for it.
         // A file that can't be checked for is not taken as absent: the open would then go on without the shared hold.
@@ -381,11 +390,13 @@ impl Catalog {
             .try_exists()
             .map_err(|e| Error::step(format!("catalog {}: checking it is there", path.display()), e))?;
         let live = if path == Path::new(":memory:") || !present { None } else { Some(take_shared(path)?) };
-        let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+        let access = if role.writes() { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
+        let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE - OpenFlags::SQLITE_OPEN_READ_WRITE) | access;
         let mut conn = Connection::open_with_flags(db_file(path)?, flags)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
         apply_settings(&conn)?;
+        conn.pragma_update(None, "cache_size", -i64::from(role.cache_kib()))?;
         let current = current_version()?;
         let version = pg_dbfile::user_version(&conn)?;
         // The conditions `prepare` refuses by, each with its one text (`Refusal`): this build's schema is opened as it is.
@@ -407,6 +418,7 @@ impl Catalog {
             _cache: cache,
             conn,
             rules,
+            role,
             rebuilt: None,
             _live: live,
             passive: AtomicU64::new(0),
@@ -417,6 +429,11 @@ impl Catalog {
     /// The path rules the catalog's paths are stored under.
     pub fn rules(&self) -> PathRules {
         self.rules
+    }
+
+    /// What this connection is for ([`Role`]): the census and the log name it by this.
+    pub fn role(&self) -> Role {
+        self.role
     }
 
     /// The catalog this build moved aside to make this one, when [`Catalog::prepare`] did; `None` when the catalog was
@@ -955,10 +972,12 @@ mod tests {
         assert_eq!(c.files_under(&p(rules, r"D:\x")).unwrap().len(), 3);
         assert!(c.files_under(&p(rules, r"D:\q")).unwrap().is_empty());
 
-        // Marked: due, whatever their analysis, the missing one left; the change number doesn't move.
+        // Marked: due, whatever their analysis, the missing one left. A file that becomes due is stamped at a new change
+        // number (`files_pending_stamp`, D8), so its seq moves up.
         let seq = raw::file_seq(&c, FileId::new(2));
         assert_eq!(c.mark_pending(&[FileId::new(2), FileId::new(4), FileId::new(5)]).unwrap(), 2);
-        assert_eq!(state(&c, FileId::new(2)), (true, seq));
+        let (pending, stamped) = state(&c, FileId::new(2));
+        assert!(pending && stamped > seq, "due at a new change number: {stamped} after {seq}");
         assert!(due(&c, FileId::new(4)) && !due(&c, FileId::new(5)) && !due(&c, FileId::new(1)));
         let work = c.pending_import(&crate::VolumeSet::All).unwrap();
         assert_eq!(work.items.iter().map(|i| i.id).collect::<Vec<_>>(), [FileId::new(2), FileId::new(4)]);

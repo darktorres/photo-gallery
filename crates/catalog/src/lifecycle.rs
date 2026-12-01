@@ -6,14 +6,19 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
-use pg_model::media::Ext;
 use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
 
+use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::progress::{FreeSpace, PreparePhase, PrepareProgress};
 use crate::transaction::{checkpoint_truncate, write_transaction};
-use crate::types::{TAKEN_ZONE_QUERY, Versions, key_version_text, rules_name};
+use crate::types::{SWEEP_BATCH, Versions, rules_name};
+#[cfg(test)]
+use crate::types::{TAKEN_ZONE_QUERY, key_version_text};
+#[cfg(test)]
+use pg_model::media::Ext;
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 /// Why the paths of the catalog on `conn` don't read as paths under `rules` (`meta.path_rules`): they were stored under
@@ -83,6 +88,7 @@ pub(crate) fn take_shared(path: &Path) -> Result<pg_dbfile::Live> {
 /// Which way an integer mark moved, against this build's: `Raised` when the catalog's mark is older (or missing), `Same`
 /// when it is this build's. A newer mark is refused before any mark is set ([`newer_mark`], by `prepare`), so none is
 /// set back here: a newer one seen by [`direction`] is `Same`, and nothing is written for it.
+#[cfg(any(test, feature = "fixture"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MarkChange {
     Same,
@@ -90,6 +96,7 @@ pub(crate) enum MarkChange {
 }
 
 /// The direction of a stored integer mark (`None`: not there) against `current`.
+#[cfg(any(test, feature = "fixture"))]
 fn direction(stored: Option<i64>, current: i64) -> MarkChange {
     match stored {
         Some(stored) if stored >= current => MarkChange::Same,
@@ -125,6 +132,7 @@ pub(crate) fn newer_mark(conn: &Connection, versions: Versions) -> Option<NewerM
 }
 
 /// The stored value of the `meta` row `key`, or `None` when there is no row for it.
+#[cfg(any(test, feature = "fixture"))]
 fn stored_mark<T: rusqlite::types::FromSql>(conn: &Connection, key: &str) -> Result<Option<T>> {
     match conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)) {
         Ok(value) => Ok(Some(value)),
@@ -134,6 +142,7 @@ fn stored_mark<T: rusqlite::types::FromSql>(conn: &Connection, key: &str) -> Res
 }
 
 /// Write the `meta` row `key` as `value`, made when there is none.
+#[cfg(any(test, feature = "fixture"))]
 fn write_mark<T: rusqlite::ToSql>(conn: &Connection, key: &str, value: &T) -> Result<()> {
     conn.execute(
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -144,6 +153,7 @@ fn write_mark<T: rusqlite::ToSql>(conn: &Connection, key: &str, value: &T) -> Re
 
 /// Set the integer mark `key` to `current` and, when it moved, make the rows follow it: `recompute` runs in the same
 /// transaction. Checked before and again inside one immediate write transaction, as [`set_mark`] is.
+#[cfg(any(test, feature = "fixture"))]
 fn set_mark_i64(
     conn: &Connection,
     key: &str,
@@ -168,6 +178,7 @@ fn set_mark_i64(
 /// catalog, or a build that analyzes differently), every file's is computed again, and every file's `seq` moves on, so
 /// the thumbnail pass looks at all of them once. A newer one is refused before this runs ([`newer_mark`]). Checked and
 /// set in one write transaction.
+#[cfg(any(test, feature = "fixture"))]
 pub(crate) fn set_import_version(conn: &Connection, current: i64) -> Result<MarkChange> {
     set_mark_i64(conn, "import_version", current, |tx| {
         Ok(tx.execute_batch(concat!(
@@ -184,6 +195,7 @@ pub(crate) fn set_import_version(conn: &Connection, current: i64) -> Result<Mark
 
 /// Set the mark `key` of `meta` to `current`, and when it was another, make the rows follow it (`recompute`): checked
 /// before and again inside one immediate write transaction, so two processes opening the catalog at once do it once.
+#[cfg(test)]
 fn set_mark<T>(
     conn: &Connection,
     key: &str,
@@ -212,18 +224,29 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
 
 /// A folder row as the key recomputation reads it: its id, its path, its stored path key, and its merged folder's
 /// stored key.
+#[cfg(test)]
 type StoredFolder = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// A folder with the keys it is recomputed to: its id, its new and its stored path key, and its new and its stored merged
 /// key (see [`recompute_keys`]).
+#[cfg(test)]
 type SettledFolder = (i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// The placeholder a row's key holds while [`recompute_keys`] moves the keys of the rows that change: unique to the row
 /// (its id, in a namespace of its own), so no two rows hold it at once and the unique key can't be violated mid-pass.
+#[cfg(test)]
 fn placeholder(namespace: u8, id: i64) -> Vec<u8> {
     std::iter::once(namespace).chain(id.to_be_bytes()).collect()
 }
 
+/// The folders' keys follow this build's key algorithm, in full, in the caller's transaction: the rebuild's copy calls it. It
+/// is the Upgrade's keys step run to its end, paged (`upgrade::recompute_keys_all`): no page of folders is held past its
+/// batch, so the recompute's memory does not grow with the library. The name index is the caller's to rebuild.
+pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
+    crate::upgrade::recompute_keys_all(tx, rules)
+}
+
+/// The whole-table recompute of the keys, as it was (the oracle of the Upgrade's keys step, and of [`recompute_keys`]).
 /// Make the stored keys of the folders, the merged folders and the folder ledger follow this build's key algorithm (the
 /// `key_version` mark changed, or a carried catalog's rows are made): each folder's `path_key` and merged key from its
 /// path, then folders that now share a `path_key` merged ([`merge_folder`]: the lowest id is kept), each folder moved to
@@ -236,7 +259,8 @@ fn placeholder(namespace: u8, id: i64) -> Vec<u8> {
 /// Paths stored outside the folder rows are not re-keyed: a queued write's temp file (`file_writes.temp`), the paths in
 /// a notice's JSON (`notices.data`), and the `folder` column of the `thumb_sources` view, which names the survivor's
 /// spelling for a merged folder's files. Nothing looks a folder up by one of them: a file's folder is its `folder_id`.
-pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
     let folders: Vec<StoredFolder> = tx
         .prepare(
             "SELECT fo.id, fo.path, fo.path_key, m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid ORDER BY fo.id",
@@ -322,6 +346,7 @@ pub(crate) fn merged_folder(tx: &Connection, key: &[u8]) -> Result<i64> {
 /// and its row is deleted. The files keep their rows and their names, so two files of one name may now share a folder
 /// (no key forbids it, and each file has its own identity). Returns the files moved. A merged folder left with no folder
 /// is the caller's to delete.
+#[cfg(test)]
 pub(crate) fn merge_folder(tx: &Transaction<'_>, keep: i64, drop: i64) -> Result<u64> {
     let moved = tx.execute(
         "UPDATE files SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
@@ -333,6 +358,7 @@ pub(crate) fn merge_folder(tx: &Transaction<'_>, keep: i64, drop: i64) -> Result
 
 /// The folder ledger's keys (`folder_failures.path_key`) follow the folders' paths, the same way the folders' do: one
 /// row per folder, the lowest id kept, and a row whose path doesn't parse keeps its key.
+#[cfg(test)]
 fn recompute_failure_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
     let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = tx
         .prepare("SELECT id, path, path_key FROM folder_failures ORDER BY id")?
@@ -367,9 +393,10 @@ fn recompute_failure_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> 
 /// Set the catalog's `key_version` mark to this build's, and recompute the keys when it was another ([`recompute_keys`]),
 /// with the name index (`files_mn`): its entries are the name key function's values, which the algorithm changed, so it
 /// is rebuilt from the rows by this build's function (on the connection's registration, `schema::register`).
+#[cfg(test)]
 pub(crate) fn set_key_version(conn: &Connection, rules: PathRules) -> Result<()> {
     set_mark(conn, "key_version", &key_version_text(), |tx| {
-        recompute_keys(tx, rules)?;
+        recompute_keys_oracle(tx, rules)?;
         Ok(tx.execute_batch("REINDEX files_mn")?)
     })
 }
@@ -492,6 +519,7 @@ pub(crate) fn vacuum_if_owed(
 /// [`set_import_version`], one [`set_mark`], so a start of the same build reads no file. A scan's writes stamp the set
 /// of the build that made them ([`stamp_held_exts`]), so the rows a build with more extensions records after this one
 /// started are looked at again at this build's next start.
+#[cfg(test)]
 pub(crate) fn mark_unheld_missing(conn: &Connection) -> Result<()> {
     set_mark(conn, "held_exts", &pg_model::media::held_exts(), |tx| {
         // The codes stored (`Ext::code`): a later build's table is this one's with more after it, so a code past this
@@ -518,12 +546,17 @@ pub(crate) fn stamp_held_exts(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Make `analysis.borders_due` mean this build's detector: when the catalog's `meta.borders_version` is another,
-/// every analysis that can have borders is due. Like [`set_import_version`], one [`set_mark`].
+/// Make `files.borders_due` mean this build's detector: when the catalog's `meta.borders_version` is another, every file
+/// whose analysis can have borders is due. Like [`set_import_version`], one [`set_mark`].
+#[cfg(any(test, feature = "fixture"))]
 pub(crate) fn set_borders_version(conn: &Connection, current: i64) -> Result<MarkChange> {
     // A change recomputes: a borders detection of another version is not this build's (a newer one is refused before this).
     set_mark_i64(conn, "borders_version", current, |tx| {
-        tx.execute_batch(concat!("UPDATE analysis SET borders_due = coalesce(", has_borders!(), ", 0)"))?;
+        tx.execute_batch(concat!(
+            "UPDATE files SET borders_due = coalesce((SELECT 1 FROM analysis WHERE file_id = files.id AND ",
+            has_borders!(),
+            "), 0)"
+        ))?;
         // Every file is looked at again by the new detector: what the old one failed on is not known to fail.
         tx.execute("DELETE FROM file_failures WHERE pass = 'borders'", [])?;
         Ok(())
@@ -532,6 +565,7 @@ pub(crate) fn set_borders_version(conn: &Connection, current: i64) -> Result<Mar
 
 /// Make the pairs this build's: when the catalog's `meta.pairing_version` is another, every eligible analysis is due again
 /// (the pairing pass makes all of them) and the pairs go, with the changes stamped so the views read them again. A newer
+#[cfg(test)]
 pub(crate) fn set_pairing_version(conn: &Connection, current: i64) -> Result<MarkChange> {
     set_mark_i64(conn, "pairing_version", current, |tx| owe_pairs_again(tx).map(|_| ()))
 }
@@ -557,6 +591,7 @@ pub(crate) fn owe_pairs_again(tx: &Transaction) -> Result<u64> {
 /// still fails. The cache's checkpoint holds the panicked files back too, and keeps a mark of its own
 /// (`pg_thumbcache::ThumbCache::open`). Like [`set_import_version`], one [`set_mark`]. `relist` does the listing: the
 /// caller passes `ledger::failure::relist_thumbs_panics`, so this module does not depend on the ledger.
+#[cfg(any(test, feature = "fixture"))]
 pub(crate) fn set_thumbs_version(
     conn: &Connection,
     current: i64,
@@ -569,6 +604,7 @@ pub(crate) fn set_thumbs_version(
 /// or the catalog was made under another), every UTC-sourced `taken` is computed again from its `taken_utc` instant.
 /// Like [`set_import_version`], one [`set_mark`]. The stored instants are what make this possible: the wall
 /// clock alone would lose the instant of a repeated hour.
+#[cfg(test)]
 pub(crate) fn set_taken_zone(conn: &Connection) -> Result<()> {
     let current: String = conn.query_row(TAKEN_ZONE_QUERY, [], |r| r.get(0))?;
     set_mark(conn, "taken_zone", &current, |tx| {
@@ -576,6 +612,109 @@ pub(crate) fn set_taken_zone(conn: &Connection) -> Result<()> {
             "UPDATE analysis SET taken = unixepoch(taken_utc, 'unixepoch', 'localtime') WHERE taken_utc IS NOT NULL",
         )?)
     })
+}
+
+/// The rows `files_log` may hold before a prune runs (3.7, `LOG_KEEP`), and the rows a prune leaves (`LOG_PRUNED_TO`): a log
+/// over the first is pruned, oldest first, down to the second.
+pub(crate) const LOG_KEEP: i64 = 1_000_000;
+/// The rows a prune of `files_log` leaves (see [`LOG_KEEP`]).
+pub(crate) const LOG_PRUNED_TO: i64 = 512_000;
+
+impl Catalog {
+    /// Prunes the oldest rows of `files_log` (3.7): once it holds more than [`LOG_KEEP`], it is cut down to
+    /// [`LOG_PRUNED_TO`], in pages of [`SWEEP_BATCH`] rows, each page a write transaction of its own. The newest seq a page
+    /// deletes is `meta.log_horizon` (see [`prune_log`]). Returns the rows deleted.
+    ///
+    /// Nothing calls it yet: the Scans pass of the library (`crates/library`) runs it at the end of each pass, once the
+    /// grid's log reader (7.1) is in place. Until then the log grows as it did.
+    pub fn prune_files_log(&self) -> Result<u64> {
+        prune_log(&self.conn, LOG_KEEP, LOG_PRUNED_TO, SWEEP_BATCH)
+    }
+}
+
+/// [`Catalog::prune_files_log`] with its numbers: a log of more than `keep` rows loses its oldest rows down to `to`, in pages
+/// of `page` rows, each page one write transaction. Each page moves `meta.log_horizon` to the newest seq it deleted (the
+/// largest seen, so it never moves back), so a client whose list is at a number at or above the horizon has every change
+/// after that number in the log: a change older than the horizon may have left the log. Returns the rows deleted.
+fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> {
+    let rows: i64 = conn.query_row("SELECT count(*) FROM files_log", [], |r| r.get(0))?;
+    if rows <= keep {
+        return Ok(0);
+    }
+    let page = i64::try_from(page).unwrap_or(i64::MAX).max(1);
+    let mut left = rows - to;
+    let mut pruned: u64 = 0;
+    while left > 0 {
+        let tx = write_transaction(conn)?;
+        // The oldest rows of this page: the page's newest seq is the largest of them, and every row at or below it is one of them.
+        let newest: Option<i64> = tx.query_row(
+            "SELECT max(seq) FROM (SELECT seq FROM files_log ORDER BY seq LIMIT ?1)",
+            [page.min(left)],
+            |r| r.get(0),
+        )?;
+        let Some(newest) = newest else { break };
+        let deleted = tx.execute("DELETE FROM files_log WHERE seq <= ?1", [newest])?;
+        tx.execute("UPDATE meta SET value = max(value, ?1) WHERE key = 'log_horizon'", [newest])?;
+        tx.commit()?;
+        pruned += count_u64(deleted);
+        left -= i64::try_from(deleted).unwrap_or(i64::MAX);
+    }
+    Ok(pruned)
+}
+
+#[cfg(test)]
+mod log_prune_tests {
+    use super::*;
+    use crate::test_support::rooted;
+    use pg_model::rules::PathRules;
+
+    /// A log of the seqs `1..=n`, each a removal of file 1.
+    fn log_of(conn: &Connection, n: i64) {
+        conn.execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO files_log(seq, file_id, kind) SELECT i, 1, 'removed' FROM k",
+            [n],
+        )
+        .unwrap();
+    }
+
+    fn horizon(conn: &Connection) -> i64 {
+        conn.query_row("SELECT value FROM meta WHERE key = 'log_horizon'", [], |r| r.get(0)).unwrap()
+    }
+
+    fn seqs(conn: &Connection) -> Vec<i64> {
+        conn.prepare("SELECT seq FROM files_log ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A log at or under its keep is not touched, and the horizon stays where it was seeded.
+    #[test]
+    fn a_log_at_or_under_keep_is_not_pruned() {
+        let c = rooted(PathRules::Posix);
+        assert_eq!(horizon(&c.conn), 0, "seeded at 0");
+        log_of(&c.conn, 10);
+        assert_eq!(prune_log(&c.conn, 10, 5, 3).unwrap(), 0);
+        assert_eq!(seqs(&c.conn).len(), 10);
+        assert_eq!(horizon(&c.conn), 0);
+    }
+
+    /// A log over its keep loses its oldest rows, a page at a time, down to its target; the horizon is the newest seq deleted,
+    /// and the rows left are the newest, unchanged.
+    #[test]
+    fn a_log_over_keep_is_pruned_oldest_first_to_its_target() {
+        let c = rooted(PathRules::Posix);
+        log_of(&c.conn, 25);
+        assert_eq!(prune_log(&c.conn, 20, 12, 4).unwrap(), 13, "25 rows down to 12");
+        assert_eq!(seqs(&c.conn), (14..=25).collect::<Vec<i64>>());
+        assert_eq!(horizon(&c.conn), 13, "a client at 13 or above has every change after it");
+        // A later prune under the keep does nothing, and the horizon does not move back.
+        assert_eq!(prune_log(&c.conn, 20, 12, 4).unwrap(), 0);
+        assert_eq!(horizon(&c.conn), 13);
+    }
 }
 
 #[cfg(test)]
@@ -679,6 +818,8 @@ mod key_version_tests {
         .unwrap();
         drop(raw);
         let c = Catalog::prepare(&path, versions(), PATH_RULES).unwrap();
+        // The preparation only starts the keys step: its batches make the keys this build's.
+        c.run_upgrades(&|| false).unwrap();
         assert_eq!(keys_of(&c), keys, "the keys are this build's again");
         assert_eq!(super::meta_text(&c.conn, "key_version").as_deref(), Some(key_version_text().as_str()));
         let stale: i64 = c.conn.query_row("SELECT count(*) FROM mfolders WHERE key = x'00'", [], |r| r.get(0)).unwrap();
@@ -745,6 +886,7 @@ mod key_version_tests {
             .unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), PATH_RULES).unwrap();
+        c.run_upgrades(&|| false).unwrap();
         let wrong: i64 = c
             .conn
             .query_row(
@@ -782,6 +924,7 @@ mod room_tests {
 #[cfg(test)]
 mod tests {
     use super::set_taken_zone;
+    use crate::Role;
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, raw};
     use crate::schema::{
@@ -905,7 +1048,7 @@ mod tests {
     fn opening_a_catalog_that_is_not_there_makes_no_marker() {
         let dir = run_folder(SCRATCH, "not-there").unwrap();
         let path = dir.join("catalog.sqlite");
-        assert!(Catalog::open(&path, pg_platform::native::PATH_RULES).is_err());
+        assert!(Catalog::open(&path, pg_platform::native::PATH_RULES, Role::Keeper).is_err());
         assert!(!dir.join("catalog.sqlite.live").exists(), "no marker for a catalog that isn't there");
     }
 
@@ -1073,7 +1216,7 @@ mod tests {
         assert_ne!(alias, folder, "SQLite can't name the folder: it is opened through an alias");
         let path = alias.join("catalog.sqlite");
         drop(Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).unwrap());
-        drop(Catalog::open(&path, pg_platform::native::PATH_RULES).unwrap());
+        drop(Catalog::open(&path, pg_platform::native::PATH_RULES, Role::Keeper).unwrap());
         // The layout of before the queued temps were bytes: the rebuild carries the old file's rows, attached by name.
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
@@ -1253,7 +1396,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         drop(Catalog::prepare(&path, versions(), PathRules::Windows).unwrap());
         // Another build's rules: its paths would read as other paths. The catalog is valid, so it is refused, not moved.
-        let e = Catalog::open(&path, PathRules::Posix).err().expect("refused");
+        let e = Catalog::open(&path, PathRules::Posix, Role::Keeper).err().expect("refused");
         assert!(matches!(e.refusal(), Some((_, pg_model::refusal::CatalogRefusal::PathRules { .. }))), "{e:?}");
         assert!(e.to_string().contains("on the platform that made it"), "{e}");
         let again = Catalog::prepare(&path, versions(), PathRules::Posix).err().expect("refused");
@@ -1261,7 +1404,7 @@ mod tests {
         assert!(!dir.join("catalog.sqlite.replaced").exists());
         // Its rules row gone is not this build's schema: it is moved aside, and the new catalog is made.
         raw::on_disk(&path).execute("DELETE FROM meta WHERE key = 'path_rules'", []).unwrap();
-        assert!(Catalog::open(&path, PathRules::Windows).is_err());
+        assert!(Catalog::open(&path, PathRules::Windows, Role::Keeper).is_err());
         let c = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
         assert!(c.rebuilt().is_some());
         drop(c);
@@ -1410,6 +1553,7 @@ mod tests {
             c.conn.execute("UPDATE meta SET value = 'jpg,xyz;mp4' WHERE key = 'held_exts'", []).unwrap();
         }
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
+        c.run_upgrades(&|| false).unwrap();
         let missing: i64 =
             c.conn.query_row("SELECT missing FROM files WHERE ext = ?1", [LATER_EXT], |r| r.get(0)).unwrap();
         assert_eq!(missing, 1);
@@ -1485,6 +1629,7 @@ mod tests {
         c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
+        c.run_upgrades(&|| false).unwrap();
         assert!(!present(&c, "b.jpg") && present(&c, "a.jpg"), "another build's set: looked for, and marked missing");
         assert_eq!(mark(&c), pg_model::media::held_exts());
         // With this build's set as the mark, a start reads no file: a row it doesn't hold is left as it is.
@@ -1566,7 +1711,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         drop(Catalog::prepare(&path, versions(), rules).unwrap());
         raw::on_disk(&path).execute_batch("CREATE TABLE extra(x INTEGER);").unwrap();
-        let e = Catalog::open(&path, rules).err().expect("refused");
+        let e = Catalog::open(&path, rules, Role::Keeper).err().expect("refused");
         assert!(e.to_string().contains("extra"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }

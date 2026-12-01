@@ -4,6 +4,8 @@
 //!
 //! [`get`]: FileId::get
 
+use alloc::string::{String, ToString};
+
 /// A file's row in the catalog (`files.id`). Serialized as the number (the preferences' last file, the controller's
 /// recordings).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize)]
@@ -19,6 +21,31 @@ impl FileId {
     /// The row number, for binding it in a statement or reading it from a row.
     pub const fn get(self) -> i64 {
         self.0
+    }
+
+    /// The decimal text of the id, the form a file id crosses the Qt edge in (D29): a string, so it is exact at any
+    /// size. [`FileId::parse_decimal`] reads it back.
+    pub fn to_decimal(self) -> String {
+        self.0.to_string()
+    }
+
+    /// The id a decimal text names, if the text is exactly what [`FileId::to_decimal`] gives: an optional `-`, then
+    /// digits with no leading zero (`0` alone, never `-0`), in `i64`'s range. Any other form (a `+`, a space, a zero
+    /// before the digits) is `None`.
+    pub fn parse_decimal(text: &str) -> Option<FileId> {
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let no_leading_zero = digits.bytes().next().is_some_and(|first| first != b'0');
+        let canonical = match digits {
+            "0" => !negative,
+            _ => no_leading_zero && digits.bytes().all(|b| b.is_ascii_digit()),
+        };
+        if !canonical {
+            return None;
+        }
+        text.parse::<i64>().ok().map(FileId)
     }
 }
 
@@ -106,5 +133,45 @@ impl RootId {
     /// The row number, for binding it in a statement or reading it from a row.
     pub const fn get(self) -> i64 {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The round-trip values of the numeric contract (0, 2^31 ± 1, 2^32 + 7, 2^46, 2^48 − 1), and the `i64` edges.
+    const VALUES: [i64; 11] = [
+        0,
+        1,
+        2_147_483_647,
+        2_147_483_648,
+        2_147_483_649,
+        4_294_967_303,
+        70_368_744_177_664,
+        281_474_976_710_655,
+        -1,
+        i64::MIN,
+        i64::MAX,
+    ];
+
+    #[test]
+    fn a_file_id_is_its_decimal_text_and_back() {
+        for v in VALUES {
+            let id = FileId::new(v);
+            let text = id.to_decimal();
+            assert_eq!(text, v.to_string());
+            assert_eq!(FileId::parse_decimal(&text), Some(id));
+        }
+    }
+
+    #[test]
+    fn a_decimal_id_is_only_the_canonical_text() {
+        for text in ["", "-", "+5", " 5", "05", "-05", "-0", "1x", "1.0", "9223372036854775808", "-9223372036854775809"]
+        {
+            assert_eq!(FileId::parse_decimal(text), None, "{text:?}");
+        }
+        assert_eq!(FileId::parse_decimal("0"), Some(FileId::new(0)));
+        assert_eq!(FileId::parse_decimal("-9223372036854775808"), Some(FileId::new(i64::MIN)));
     }
 }

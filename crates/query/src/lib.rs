@@ -10,6 +10,9 @@
 
 #![forbid(unsafe_code)]
 
+// The exact readers of the Upgrade's flags (`pending_now!`, `taken_now!`, `upgrade_cursor!`): exported at the crate root.
+mod exact;
+
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
@@ -69,13 +72,6 @@ macro_rules! border_class {
     };
 }
 
-macro_rules! present_analysis {
-    () => {
-        "SELECT 1 FROM analysis d JOIN files df ON df.id = d.file_id
-        WHERE d.file_id != f.id AND d.error IS NULL AND df.missing = 0"
-    };
-}
-
 macro_rules! pair {
     ($this:literal, $other:literal) => {
         concat!(
@@ -130,16 +126,18 @@ fn shape_sql(shape: Shape) -> &'static str {
     }
 }
 
-/// The condition of a status's value. Every file is one of the three: pending (`files.pending`, what the import does
-/// next), else imported or failed by its current analysis.
+/// The condition of a status's value. Every file is one of the three: pending (what the import does next: not ready, by
+/// `pending_now!`, the exact flag), else imported or failed by its current analysis.
 fn status_sql(status: ImportStatus) -> &'static str {
     match status {
         // `a` is joined without an error (the module's aliases), so its presence is the analysis without one.
-        ImportStatus::Imported => "(f.pending = 0 AND a.file_id IS NOT NULL)",
-        ImportStatus::Pending => "f.pending = 1",
-        ImportStatus::Failed => {
-            "(f.pending = 0 AND EXISTS (SELECT 1 FROM analysis s WHERE s.file_id = f.id AND s.error IS NOT NULL))"
-        }
+        ImportStatus::Imported => concat!("(NOT ", crate::pending_now!("f"), " AND a.file_id IS NOT NULL)"),
+        ImportStatus::Pending => crate::pending_now!("f"),
+        ImportStatus::Failed => concat!(
+            "(NOT ",
+            crate::pending_now!("f"),
+            " AND EXISTS (SELECT 1 FROM analysis s WHERE s.file_id = f.id AND s.error IS NOT NULL))"
+        ),
     }
 }
 
@@ -301,8 +299,8 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
         format!("f.mtime {cmp} ((({}) + {}) * 10000000)", local_start_sql(), pg_model::filetime_unix_seconds!())
     };
     let bounds = [
-        (query.taken.from, "a.taken >= ?".to_string(), 0),
-        (query.taken.to, "a.taken < ?".to_string(), 86_400),
+        (query.taken.from, format!("{} >= ?", crate::taken_now!("a")), 0),
+        (query.taken.to, format!("{} < ?", crate::taken_now!("a")), 86_400),
         (query.modified.from, modified(">="), 0),
         (query.modified.to, modified("<"), 86_400),
     ];
@@ -355,17 +353,34 @@ pub fn from_json<T: DeserializeOwned>(json: &str) -> serde_json::Result<T> {
     serde_json::from_str(json)
 }
 
+/// A file that shares its hash of `$kind` (`hash_runs.kind`: 0 the file hash, 1 the pixel hash), `$column` of its
+/// analysis, with another present file. The run's key is the probe: `present` counts the present analyses holding the
+/// hash, the file's own among them when the file is present, so the others are `present - (f.missing = 0)`. The EXISTS
+/// forms it replaces (`analysis` joined on the hash) counted a partner without an error; a failed analysis has no hashes
+/// (`writers`' failure row), so every analysis a run counts is one of them. A file without the hash matches no run.
+macro_rules! hash_run {
+    ($kind:literal, $column:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM hash_runs hr WHERE hr.kind = ",
+            $kind,
+            " AND hr.hash = a.",
+            $column,
+            " AND hr.present - (f.missing = 0) >= 1)"
+        )
+    };
+}
+
 /// A duplicate among the present files: identical bytes (tier 0a), identical pixels (0b) or a tier-1 pair within
-/// `GROUP_DISTANCE`. The pair table's primary key is (a, b) and it has an index on b, hence one EXISTS per side.
+/// `GROUP_DISTANCE`. The hashes are `hash_run` lookups (the run's primary key); the pairs are not yet (`pdq_near` is
+/// step 5.0). The pair table's primary key is (a, b) and it has an index on b, hence one EXISTS per side.
 macro_rules! duplicates {
     () => {
         concat!(
-            "(EXISTS (",
-            present_analysis!(),
-            " AND d.file_hash = a.file_hash)
-          OR EXISTS (",
-            present_analysis!(),
-            " AND d.pixel_hash = a.pixel_hash) OR ",
+            "(",
+            hash_run!(0, "file_hash"),
+            " OR ",
+            hash_run!(1, "pixel_hash"),
+            " OR ",
             pair!("a", "b"),
             " OR ",
             pair!("b", "a"),
@@ -383,9 +398,13 @@ const NOT_DUPLICATES: &str = concat!(
     "a.file_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM hashes_owed h WHERE h.file_id = a.file_id) AND NOT ",
     duplicates!(),
     " AND NOT EXISTS (SELECT 1 FROM hashes_owed owed_hash CROSS JOIN files hashed_file
-        WHERE hashed_file.id = owed_hash.file_id AND hashed_file.missing = 0 AND hashed_file.pending = 0)
+        WHERE hashed_file.id = owed_hash.file_id AND hashed_file.missing = 0 AND NOT ",
+    crate::pending_now!("hashed_file"),
+    ")
       AND NOT EXISTS (SELECT 1 FROM pairs_owed owed CROSS JOIN files owed_file
-        WHERE owed_file.id = owed.file_id AND owed_file.missing = 0 AND owed_file.pending = 0)"
+        WHERE owed_file.id = owed.file_id AND owed_file.missing = 0 AND NOT ",
+    crate::pending_now!("owed_file"),
+    ")"
 );
 
 /// The value a sort orders by, as an integer expression over the file `f` and its analysis `a` (NULL: none, which
@@ -401,7 +420,9 @@ pub fn key_sql(sort: Sort) -> Option<&'static str> {
         SortKey::Size => Some("f.size"),
         SortKey::Modified => Some("f.mtime"),
         SortKey::Taken => Some(concat!(
-            "coalesce(a.taken, unixepoch(f.mtime / 10000000 - ",
+            "coalesce(",
+            crate::taken_now!("a"),
+            ", unixepoch(f.mtime / 10000000 - ",
             pg_model::filetime_unix_seconds!(),
             ", 'unixepoch', 'localtime'))"
         )),

@@ -10,7 +10,7 @@ use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
 use crate::Result;
-use pg_catalog::{Catalog, VolumeSet};
+use pg_catalog::{Catalog, Role, VolumeSet};
 use pg_jobs::panics;
 use pg_jobs::schedule::{self, Pass, Step};
 use pg_jobs::service::{Waker, Woke};
@@ -236,7 +236,7 @@ impl Inner {
         let open = pg_span::pg_span!(tracing::Level::DEBUG, "round.open").entered();
         let mut catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES)?,
+            None => Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Lane)?,
         };
         drop(open);
         #[cfg(test)]

@@ -9,9 +9,9 @@
 
 use crate::{Error, Result};
 use pg_catalog::ledger::Failure as LedgerFailure;
-use pg_catalog::{Catalog, PlaceholderWork, WorkItem};
+use pg_catalog::{Catalog, Cursor, PAGE_ROWS, PlaceholderWork, WorkItem};
 use pg_jobs::control::Control;
-use pg_jobs::pipeline::{self, Batch, Done, Halt, ItemError, Options, Read};
+use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Options, Order, Read, Settled};
 use pg_model::analysis::ThumbHash;
 use pg_model::media::Kind;
 use pg_model::notice::FilePass;
@@ -48,6 +48,33 @@ pub struct PlaceholderStats {
     pub changed: usize,
     /// Every file owed was looked at (the pass wasn't stopped).
     pub complete: bool,
+}
+
+/// The placeholders' list (a `pg_catalog::Cursor`) as a pipeline's feed: each page's totals go to the pass's control (the
+/// total is unknown, so the items the cursor finds raise it), and the items are given at most as many as asked for.
+struct PlaceholdersFeed<'a> {
+    cursor: Cursor<PlaceholderWork>,
+    ctl: &'a Control,
+}
+
+impl Feed for PlaceholdersFeed<'_> {
+    type Item = PlaceholderWork;
+
+    fn next_page(&mut self, want: usize) -> std::result::Result<Option<Vec<PlaceholderWork>>, FeedError> {
+        let page = self
+            .cursor
+            .take(want.min(PAGE_ROWS))
+            .map_err(|e| pg_jobs::failure::Failed::new(pg_jobs::failure::Class::Other, e))?;
+        let Some(page) = page else {
+            return Ok(None);
+        };
+        self.ctl.raise_total(page.found);
+        Ok(Some(page.items))
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.cursor.size_hint()
+    }
 }
 
 /// A worker's maker, and the bytes of the cached thumbnail it reads a placeholder from, kept from file to file.
@@ -88,7 +115,7 @@ pub fn run_while(
     // caused (`pg_catalog` credits the write transactions to the nearest scope).
     let pass = pass_span(level);
     let _pass = pass.enter();
-    let mut stats = PlaceholderStats {
+    let stats = PlaceholderStats {
         needed: 0,
         files: 0,
         made: 0,
@@ -99,29 +126,20 @@ pub fn run_while(
         complete: true,
     };
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.placeholders");
-    let work =
-        pending_span.in_scope(|| catalog.pending_placeholders(volumes)).map_err(Error::from).map_err(stopped(stats))?;
-    let items = &work.items;
-    // The pending query's count: work owed says so at info, none at debug, and the pass's total is the count.
-    let owed = u64::try_from(items.len()).unwrap_or(u64::MAX);
-    if owed > 0 {
-        tracing::info!(count = owed, "pending.placeholders");
-    } else {
-        tracing::debug!(count = owed, "pending.placeholders");
-    }
-    pass.total(owed);
+    // The list is a cursor. Its total is not known before the pass (no counts row holds the owed set): the items it finds
+    // make the total, so the phase starts at 0 and grows.
+    let cursor =
+        pending_span.in_scope(|| catalog.placeholders_cursor(volumes)).map_err(Error::from).map_err(stopped(stats))?;
     let sep = catalog.rules().sep_byte();
-    stats.needed = items.len();
-    if items.is_empty() {
-        return Ok(stats);
-    }
     // The phase ends when this is dropped, however the pass leaves.
-    let _phase = ctl.begin(PassPhase::Placeholders, u64::try_from(items.len()).unwrap_or(u64::MAX));
+    let _phase = ctl.begin(PassPhase::Placeholders, 0);
     // The render steps of this pass's pictures, counted into the pass's span.
     let tallies = RenderTallies::new(&pass);
-    let (state, result) = pipeline::batched(
-        pipeline::Pass { items, opts, ctl },
-        |pw, wide| {
+    let completion = Options { order: Order::Completion, ..opts.clone() };
+    let feed = PlaceholdersFeed { cursor, ctl };
+    let (state, result) = pipeline::batched_feed(
+        pipeline::FeedPass { feed, opts: &completion, ctl },
+        |pw: &PlaceholderWork, wide| {
             let item = &pw.item;
             // A video's frame is read by FFmpeg from its path, and a file whose thumbnail is cached is not read at all.
             let cache_holds = || {
@@ -133,7 +151,7 @@ pub fn run_while(
             if item.kind == Kind::Video || cache_holds() {
                 return Read::Streamed { bytes: 0 };
             }
-            let [folder, name] = work.parts(item.path);
+            let [folder, name] = item.parts();
             pg_platform::names::set_file(wide, folder, name);
             Read::File
         },
@@ -144,7 +162,7 @@ pub fn run_while(
             let item = &pw.item;
             if item.kind == Kind::Video {
                 // FFmpeg opens the file by its disk path, as the import does.
-                let disk = pg_platform::names::disk_path_of(&work.path(item.path, sep));
+                let disk = pg_platform::names::disk_path_of(&item.path(sep));
                 let hash = worker
                     .maker
                     .placeholder_of_frame_with(&disk, pw.poster_ms, item.turns, &tallies)
@@ -165,7 +183,7 @@ pub fn run_while(
             // The reader did not read this file (its thumbnail was cached when it looked, and is not now): read it here.
             let read;
             let whole = if bytes.is_empty() {
-                let disk = pg_platform::names::disk_path_of(&work.path(item.path, sep));
+                let disk = pg_platform::names::disk_path_of(&item.path(sep));
                 read = std::fs::read(&disk).map_err(|source| {
                     file_failed(Error::Read { what: format!("can't read {}", disk.display()), source })
                 })?;
@@ -178,18 +196,29 @@ pub fn run_while(
             Ok((hash, false))
         },
         Batch { size: BATCH, every: None },
+        None,
         (catalog, stats),
         |(catalog, stats), batch| flush(catalog, batch, stats, ctl).map(|()| still_wanted()),
     );
     let (_, mut stats) = state;
-    if let Err(halt) = result {
-        let error = match halt {
-            Halt::Pass(e) => e,
-            Halt::Pipeline(failed) => Error::Pipeline(failed),
-        };
-        return Err(stopped(stats)(error));
+    let ended = match result {
+        Ok(ended) => ended,
+        Err(halt) => {
+            let error = match halt {
+                Halt::Pass(e) => e,
+                Halt::Pipeline(failed) => Error::Pipeline(failed),
+            };
+            return Err(stopped(stats)(error));
+        }
+    };
+    // Every owed file was looked at, or skipped by its cursor: the pass ran to the end of its list.
+    let complete = matches!(ended, pipeline::Ended::Exhausted);
+    if let pipeline::Ended::FeedFailed(failed) = ended {
+        return Err(stopped(stats)(Error::Pipeline(failed)));
     }
-    stats.complete = stats.files == items.len();
+    stats.complete = complete;
+    // The files listed: each was looked at, unless the pass stopped (then the rest stay owed).
+    stats.needed = stats.files;
     pass.items(u64::try_from(stats.files).unwrap_or(u64::MAX));
     pass.failed(u64::try_from(stats.failed).unwrap_or(0));
     Ok(stats)
@@ -219,14 +248,14 @@ fn read_cached(cache: &ThumbCache, item: &WorkItem, jpeg: &mut Vec<u8>) -> Resul
 
 /// One file of a batch: the file, and what making its placeholder came to (the placeholder, and whether it was read from
 /// the cache).
-type Made<'a> = Done<'a, PlaceholderWork, (ThumbHash, bool), Error>;
+type Made = Kept<PlaceholderWork, (ThumbHash, bool), Error>;
 
 /// Stores a batch: the placeholders made, and the failures recorded in the Thumbs ledger, in one transaction. A file that
 /// changed since it was listed, or is being written, is left as it is (`PlaceholderWriter::store`). The pass's own error,
 /// met on a file, stores nothing of the batch and ends the pass.
-fn flush(catalog: &mut Catalog, batch: &mut Vec<Made<'_>>, stats: &mut PlaceholderStats, ctl: &Control) -> Result<()> {
-    if let Some(at) = batch.iter().position(|(_, result)| matches!(result, Err(ItemError::Pass(_))))
-        && let Some((_, Err(ItemError::Pass(e)))) = batch.drain(..).nth(at)
+fn flush(catalog: &mut Catalog, batch: &mut Made, stats: &mut PlaceholderStats, ctl: &Control) -> Result<()> {
+    if let Some(at) = batch.iter().position(|(_, settled)| matches!(settled, Settled::Ran(Err(ItemError::Pass(_)))))
+        && let Some((_, Settled::Ran(Err(ItemError::Pass(e))))) = batch.drain(..).nth(at)
     {
         return Err(e);
     }
@@ -234,7 +263,12 @@ fn flush(catalog: &mut Catalog, batch: &mut Vec<Made<'_>>, stats: &mut Placehold
     let mut writer = tx.placeholder_writer()?;
     let mut done = *stats;
     let mut failures = Vec::new();
-    for (pw, result) in batch.drain(..) {
+    for (pw, settled) in batch.drain(..) {
+        // A stopped item was not run: it has no result, and is not counted (its cursor keeps its place).
+        let result = match settled {
+            Settled::Ran(result) => result,
+            Settled::Stopped => continue,
+        };
         // A pulse per file of the batch: each is a placeholder stored or a failure recorded.
         pg_span::tick();
         done.files += 1;

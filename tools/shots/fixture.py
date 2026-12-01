@@ -112,7 +112,7 @@ def views(catalog: Path) -> None:
 def settled(catalog: Path) -> None:
     """Exit with an error when the catalog still has background work the app would do at startup."""
     conn = sqlite3.connect(catalog)
-    due = conn.execute("select count(*) from analysis where borders_due = 1").fetchone()[0]
+    due = conn.execute("select count(*) from files where borders_due = 1").fetchone()[0]
     writes = conn.execute("select count(*) from file_writes").fetchone()[0]
     conn.close()
     print(f"borders due: {due}, pending file writes: {writes}")

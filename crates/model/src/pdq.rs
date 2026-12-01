@@ -1,5 +1,9 @@
-//! PDQ's model types (tier 1): the 256-bit hash, its quality, and the thresholds the catalog and the grouping use.
-//! The hasher that makes them is pg-analysis's `pdq` module.
+//! PDQ's model types (tier 1): the 256-bit hash, its quality, the thresholds the catalog and the grouping use, the key
+//! of a pair of pictures and the bands its distance falls in. The hasher that makes them is pg-analysis's `pdq` module.
+
+use core::cmp::Ordering;
+
+use crate::ids::FileId;
 
 /// The size of a PDQ hash, in bytes.
 pub const HASH_BYTES: usize = 32;
@@ -134,6 +138,96 @@ pub fn from_blob(blob: &[u8]) -> Option<[Hash; ORIENTATIONS]> {
     Some(hashes.map(Hash))
 }
 
+/// A PDQ pair: two different pictures, by file id, the lower id first. `pdq_pairs` keeps each pair once with `a < b`, so
+/// a pair has one key whichever picture owes it (D25).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PairKey {
+    lo: FileId,
+    hi: FileId,
+}
+
+impl PairKey {
+    /// The pair of two pictures, in id order; `None` for a picture with itself, which is not a pair.
+    pub fn new(a: FileId, b: FileId) -> Option<PairKey> {
+        match a.cmp(&b) {
+            Ordering::Less => Some(PairKey { lo: a, hi: b }),
+            Ordering::Greater => Some(PairKey { lo: b, hi: a }),
+            Ordering::Equal => None,
+        }
+    }
+
+    /// The picture with the lower id.
+    pub fn lo(self) -> FileId {
+        self.lo
+    }
+
+    /// The picture with the higher id.
+    pub fn hi(self) -> FileId {
+        self.hi
+    }
+}
+
+/// A band of PDQ distances. The `counts` row holds the present pairs by band (`band_0` to `band_3`, D22), so every
+/// distance in 0..=[`MATCH_DISTANCE`] is in exactly one of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Band {
+    /// Distances 0 to 7.
+    Band0,
+    /// Distances 8 to 15.
+    Band1,
+    /// Distances 16 to [`GROUP_DISTANCE`]: the same picture, as the grouping counts it.
+    Band2,
+    /// Distances from one past [`GROUP_DISTANCE`] to [`MATCH_DISTANCE`].
+    Band3,
+}
+
+impl Band {
+    /// Every band, from the lowest distances up.
+    pub const ALL: [Band; 4] = [Band::Band0, Band::Band1, Band::Band2, Band::Band3];
+
+    /// The smallest distance in the band.
+    pub const fn lowest(self) -> u32 {
+        match self {
+            Band::Band0 => 0,
+            Band::Band1 => 8,
+            Band::Band2 => 16,
+            Band::Band3 => GROUP_DISTANCE + 1,
+        }
+    }
+
+    /// The largest distance in the band.
+    pub const fn highest(self) -> u32 {
+        match self {
+            Band::Band0 => 7,
+            Band::Band1 => 15,
+            Band::Band2 => GROUP_DISTANCE,
+            Band::Band3 => MATCH_DISTANCE,
+        }
+    }
+
+    /// The band a distance is in; `None` past [`MATCH_DISTANCE`].
+    pub fn of(distance: u32) -> Option<Band> {
+        Band::ALL.into_iter().find(|band| (band.lowest()..=band.highest()).contains(&distance))
+    }
+}
+
+/// The bands partition 0..=[`MATCH_DISTANCE`]: the first starts at 0, the last ends at [`MATCH_DISTANCE`], and each band
+/// starts the value after the one before it ends, so no distance is in two bands and none is in no band.
+const fn bands_partition_the_distances() -> bool {
+    Band::Band0.lowest() == 0
+        && Band::Band0.lowest() <= Band::Band0.highest()
+        && Band::Band0.highest() + 1 == Band::Band1.lowest()
+        && Band::Band1.lowest() <= Band::Band1.highest()
+        && Band::Band1.highest() + 1 == Band::Band2.lowest()
+        && Band::Band2.lowest() <= Band::Band2.highest()
+        && Band::Band2.highest() + 1 == Band::Band3.lowest()
+        && Band::Band3.lowest() <= Band::Band3.highest()
+        && Band::Band3.highest() == MATCH_DISTANCE
+}
+const _: () = assert!(bands_partition_the_distances(), "the bands partition 0..=MATCH_DISTANCE");
+// The stored pairs' distance is at most 31 (`pdq_pairs` is checked to it, D25): the radius stays exactly 31.
+const _: () = assert!(MATCH_DISTANCE == 31, "the PDQ radius of a stored pair is 31");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,5 +265,35 @@ mod tests {
         let mut moved = [0u8; 32];
         moved[10] = 0b0010_0000;
         assert_eq!(Hash(one).transpose(), Hash(moved));
+    }
+
+    #[test]
+    fn a_pair_is_two_pictures_lower_id_first() {
+        let (a, b) = (FileId::new(9), FileId::new(-4));
+        let key = PairKey::new(a, b).unwrap();
+        assert_eq!((key.lo(), key.hi()), (b, a));
+        assert_eq!(PairKey::new(b, a), Some(key));
+        assert_eq!(PairKey::new(a, a), None);
+    }
+
+    #[test]
+    fn a_distance_is_in_the_band_the_partition_gives() {
+        for (distance, band) in [
+            (0, Some(Band::Band0)),
+            (7, Some(Band::Band0)),
+            (8, Some(Band::Band1)),
+            (15, Some(Band::Band1)),
+            (16, Some(Band::Band2)),
+            (22, Some(Band::Band2)),
+            (23, Some(Band::Band3)),
+            (31, Some(Band::Band3)),
+            (32, None),
+        ] {
+            assert_eq!(Band::of(distance), band, "{distance}");
+        }
+        for d in 0..=MATCH_DISTANCE {
+            let holding = Band::ALL.iter().filter(|band| (band.lowest()..=band.highest()).contains(&d)).count();
+            assert_eq!(holding, 1, "distance {d}");
+        }
     }
 }

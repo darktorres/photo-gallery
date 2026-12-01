@@ -113,7 +113,7 @@ pub struct Stats {
     /// The first failures, each with its file, up to `FAILURES_KEPT`; `failed` counts them all. A panic on a file is a
     /// failure of that file (`Cause::Panicked`), which is not queued again.
     pub failures: Vec<FileFailure>,
-    /// What a stop left (to queue again).
+    /// What a stop left, and what waits for an Upgrade step (D32), to queue again.
     pub remaining: Vec<FileId>,
 }
 
@@ -152,9 +152,15 @@ pub fn save_with(
     let mut stats =
         Stats { saved: 0, skipped: 0, changed: 0, missing: 0, failed: 0, failures: Vec::new(), remaining: Vec::new() };
     let mut jobs = Vec::with_capacity(ids.len());
+    // The files whose borders' flags the Upgrade is still recomputing (D32): not done, so queued again, not skipped.
+    let mut waiting = Vec::new();
     let mut paths = PathArena::default();
     for &id in ids {
-        let Some(source) = catalog.crop_source(id, &mut paths)? else {
+        let Some(read) = pg_catalog::skip_while_upgrading(catalog.crop_source(id, &mut paths))? else {
+            waiting.push(id);
+            continue;
+        };
+        let Some(source) = read else {
             // No source: the file went or changed since its borders were found, or it has nothing to crop (no borders, or
             // marked). Only the last is "nothing to crop".
             let gap = catalog.crop_gap(id)?;
@@ -204,6 +210,7 @@ pub fn save_with(
         jobs.push(Job { id, source, out });
     }
     if jobs.is_empty() {
+        stats.remaining = waiting;
         return Ok(stats);
     }
 
@@ -256,6 +263,7 @@ pub fn save_with(
         tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.save.failed");
     }
     stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
+    stats.remaining.extend(waiting);
     Ok(stats)
 }
 
@@ -286,7 +294,7 @@ pub struct CutStats {
     pub failures: Vec<FileFailure>,
     /// The files whose originals were rewritten, or may have been part-written (a failed write): their thumbnails are forgotten.
     pub cut: Vec<FileId>,
-    /// What a stop left to do (queue it again).
+    /// What a stop left to do, and what waits for an Upgrade step (D32): queue it again.
     pub remaining: Vec<FileId>,
 }
 
@@ -355,9 +363,15 @@ pub fn cut_with(
     let rules = catalog.rules();
     let mut stats = CutStats::default();
     let mut jobs = Vec::with_capacity(ids.len());
+    // The originals whose borders' flags the Upgrade is still recomputing (D32): not cut yet, so queued again, not skipped.
+    let mut waiting = Vec::new();
     let mut paths = PathArena::default();
     for &id in ids {
-        let Some(source) = catalog.crop_source(id, &mut paths)? else {
+        let Some(read) = pg_catalog::skip_while_upgrading(catalog.crop_source(id, &mut paths))? else {
+            waiting.push(id);
+            continue;
+        };
+        let Some(source) = read else {
             stats.skipped += 1;
             tracing::trace!(file = id.get(), outcome = "skipped", "crop.cut.file");
             continue;
@@ -365,6 +379,7 @@ pub fn cut_with(
         jobs.push(CutJob { id, source });
     }
     if jobs.is_empty() {
+        stats.remaining = waiting;
         return Ok(stats);
     }
 
@@ -436,6 +451,7 @@ pub fn cut_with(
         tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.cut.failed");
     }
     stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
+    stats.remaining.extend(waiting);
     Ok(stats)
 }
 

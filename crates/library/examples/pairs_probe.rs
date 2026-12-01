@@ -27,7 +27,7 @@ use std::time::Instant;
 
 /// The probe's result: any error of the crates it uses.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
 use pg_jobs::pipeline::Options;
 use pg_model::rules::PathRules;
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
         // is merged by `pairs_again` itself.
         let owed = catalog.pairs_again()?;
         catalog.close()?;
-        catalog = Catalog::open(&path, PathRules::Windows)?;
+        catalog = Catalog::open(&path, PathRules::Windows, Role::Keeper)?;
         owed
     };
     let mut opts = Options::new(Priority::Normal);

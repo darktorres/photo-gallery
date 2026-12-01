@@ -58,6 +58,17 @@ pub enum PassPhase {
     /// A folder's removal from the library: its files, and their thumbnails, going from the catalog
     /// (`pg_library::removals`).
     Removing,
+    /// The catalog's upgrade: the version recomputes it runs as paged steps before a pass reads the catalog (the Upgrade
+    /// service, plan 2.5).
+    Upgrade,
+    /// The catalog's rebuild into a new file, when the layout or the schema changed (plan 2.2).
+    Rebuild,
+    /// The scan of a volume's change journal, instead of a walk of its folders (plan 3.9).
+    ScanJournal,
+    /// The access reprobe: the files' access is checked again, after a change that may have altered it.
+    AccessReprobe,
+    /// The names pass: the file names indexed for the name search (plan 7.16).
+    Names,
 }
 
 /// The count at a time into a phase: where a rate's window starts.

@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileStamp};
 use pg_model::root::Root;
@@ -93,7 +93,7 @@ impl Shared {
 /// The lane's connection: the catalog opened for reading (`Catalog::open`, as the other read connections are). The lane
 /// makes no write, so it takes no part in the writer's queue.
 fn open(path: &Path) -> std::result::Result<Catalog, String> {
-    Catalog::open(path, pg_platform::native::PATH_RULES).map_err(|e| format!("{e:#}"))
+    Catalog::open(path, pg_platform::native::PATH_RULES, Role::Pool).map_err(|e| format!("{e:#}"))
 }
 
 /// The point lane, held by the app for its life. See the module comment.

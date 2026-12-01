@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use pg_app::{App, Config, StartConfig};
-use pg_catalog::{Catalog, CatalogCounts};
+use pg_catalog::{Catalog, CatalogCounts, Role};
 use pg_library::layout::Layout;
 use pg_library::mask::PassMask;
 use pg_library::runner::RunnerConfig;
@@ -287,6 +287,28 @@ impl Headless {
     /// setup's passes. Each folder is scanned first. A pass left out owes its work, which a later run does.
     pub fn run(&self, passes: PassMask, timeout: Duration) -> Result<Duration> {
         self.start()?;
+        // The version recomputes first (D32): a pass whose list waits for one is refused until it lands, so the run takes
+        // the steps itself up to its timeout (a step another instance's lease holds is waited for, as the app's own job
+        // would run it).
+        let deadline = Instant::now() + timeout;
+        let catalog = self.catalog()?;
+        // The folders' keys come first, before any scan (`upgrade.rs`): a folder inserted under a stale key can collide on
+        // `folders_path_key`. The start has run them already (`Lanes::start`); this waits out another instance's lease on
+        // them, and never rescans while they are pending.
+        while catalog.run_keys(&|| Instant::now() >= deadline)? != pg_catalog::Progress::Done {
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout { seconds: timeout.as_secs() });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // The other steps: the scan does not need them (the passes that do are gated, D32), but the run takes them too.
+        while catalog.run_upgrades(&|| Instant::now() >= deadline)? != pg_catalog::Progress::Done {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(catalog);
         self.app.library().set_passes(passes);
         self.app.library().rescan()?;
         let result = self.wait_quiet(timeout);
@@ -387,7 +409,7 @@ impl Headless {
 
     /// The catalog, opened for reading: a fresh connection for each call.
     fn catalog(&self) -> Result<Catalog> {
-        Ok(Catalog::open(&self.layout.catalog_path(), PATH_RULES)?)
+        Ok(Catalog::open(&self.layout.catalog_path(), PATH_RULES, Role::Keeper)?)
     }
 
     /// The id of the library folder at `path`, if it is one.

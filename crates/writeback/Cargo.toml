@@ -27,8 +27,12 @@ pg-platform = { path = "../platform" }
 pg-thumbcache = { path = "../thumbcache" }
 thiserror.workspace = true
 tracing.workspace = true
+# The streamed hash of a write's temp (`file::hash_file`): the same BLAKE3 as `FileHash::of`, through a buffer.
+blake3.workspace = true
 
 # The notice sink that keeps what it is told (`RecordingSink`), and a run folder for the cache the writer's state holds.
+# The prober's tests build a catalog file and write its parked rows with raw SQL (`rusqlite`).
 [dev-dependencies]
 pg-jobs-testkit = { path = "../jobs-testkit" }
 pg-testkit = { path = "../testkit" }
+rusqlite.workspace = true

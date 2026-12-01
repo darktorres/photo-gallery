@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
-use pg_catalog::{Catalog, Versions};
+use pg_catalog::{Catalog, Role, Versions};
 use pg_testkit::holder::{Holder, spawn};
 use rusqlite::Connection;
 
@@ -25,7 +25,8 @@ fn holder() {
     let hold: Box<dyn std::any::Any> = if holder.mode == "exclusive" {
         Box::new(pg_dbfile::Live::exclusive(path).unwrap().expect("the holder gets the rebuild's hold"))
     } else {
-        let c = Catalog::open(path, pg_platform::native::PATH_RULES).expect("the holder opens the catalog");
+        let c =
+            Catalog::open(path, pg_platform::native::PATH_RULES, Role::Keeper).expect("the holder opens the catalog");
         if holder.mode == "post" {
             assert!(c.post_notice(&posted(), 10).unwrap());
         }
@@ -44,7 +45,7 @@ fn a_catalog_open_in_another_process_is_not_rebuilt() {
     pg_testkit::wait_for_path(&ready, Duration::from_secs(60));
 
     // Opened beside the other process: both hold it shared.
-    drop(Catalog::open(&path, pg_platform::native::PATH_RULES).unwrap());
+    drop(Catalog::open(&path, pg_platform::native::PATH_RULES, Role::Keeper).unwrap());
 
     // The file is edited on a raw connection, which holds nothing: it now needs a rebuild, which the other process
     // prevents.
@@ -107,7 +108,7 @@ fn open_waits_for_a_rebuild_in_another_process() {
         }
     });
     let start = Instant::now();
-    let opened = Catalog::open(&path, pg_platform::native::PATH_RULES);
+    let opened = Catalog::open(&path, pg_platform::native::PATH_RULES, Role::Keeper);
     assert!(opened.is_ok(), "opened once the rebuild let go");
     assert!(start.elapsed() >= Duration::from_secs(1), "it waited for the rebuild");
     releaser.join().unwrap();

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_model::rules::Path as RulePath;
 
 use crate::error::{Error, Result};
@@ -37,7 +37,7 @@ impl Catalogs {
     /// The window's reads do not come here: they go to the point lane (`Point`), which keeps its own connection.
     pub(crate) fn with_catalog<R>(&self, f: impl FnOnce(&Catalog) -> pg_catalog::Result<R>) -> Result<R> {
         self.pool.with(
-            || Catalog::open(&self.path, pg_platform::native::PATH_RULES).map_err(Error::from),
+            || Catalog::open(&self.path, pg_platform::native::PATH_RULES, Role::Keeper).map_err(Error::from),
             |c| f(c).map_err(Error::from),
         )
     }

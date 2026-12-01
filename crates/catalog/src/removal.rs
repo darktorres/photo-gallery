@@ -31,8 +31,10 @@ use pg_model::rules::{Path as RulePath, PathRules};
 
 use crate::core::Catalog;
 use crate::error::{Error, Result};
+use crate::keyset::{Dir, KeySeek};
+use crate::subtree::{FOLDER_PAGE, FolderPages};
 use crate::transaction::{checkpoint_truncate, durable_transaction, write_transaction};
-use crate::types::{SWEEP_BATCH, roots_on, stored_path};
+use crate::types::{SWEEP_BATCH, Subtree, roots_on, stored_path, under_params};
 
 /// What a drive of the removals did: the files deleted, the files kept for an unfinished write, and whether the drive
 /// was stopped before the end (the removal goes on at the next drive).
@@ -65,13 +67,13 @@ pub struct Discarded {
     pub temps: Vec<Vec<u8>>,
 }
 
-/// `SELECT` of the files a batch deletes: those under the folders, without a recorded write.
-const PAGE: &str =
-    concat!("SELECT id FROM files WHERE folder_id IN rarray(?1) AND ", not_being_written!(files), " LIMIT ");
+/// The files of one folder that a delete page may take: those with no recorded write, bound with the folder (`?1`). A file
+/// whose write is recorded is kept, and the keyset steps past it (it is read once per drive, not on every page).
+const FOLDER_DELETABLE: &str = concat!("folder_id = ?1 AND ", not_being_written!(files));
 
-/// The batch's files, deleted if they are still under the folders and still have no recorded write (a write recorded
-/// since the page was read keeps its file: its temp is the only copy of the edit).
-const DELETE_FILES: &str = "DELETE FROM files WHERE id IN rarray(?1) AND folder_id IN rarray(?2) AND NOT EXISTS \
+/// The batch's files, deleted if they are still in the folder and still have no recorded write (a write recorded since the
+/// page was read keeps its file: its temp is the only copy of the edit).
+const DELETE_FILES: &str = "DELETE FROM files WHERE id IN rarray(?1) AND folder_id = ?2 AND NOT EXISTS \
                             (SELECT 1 FROM file_writes w WHERE w.file_id = files.id AND w.temp IS NOT NULL)";
 
 impl Catalog {
@@ -113,28 +115,46 @@ impl Catalog {
     pub fn hide_pages(&self, path: &RulePath) -> Result<u64> {
         let rules = self.rules;
         let bytes = rules.join(path);
-        let folders = folder_ids_under(&self.conn, rules, path)?;
-        let ids: Vec<i64> = {
-            let mut stmt = self.conn.prepare("SELECT id FROM files WHERE missing = 0 AND folder_id IN rarray(?1)")?;
-            let rows = stmt.query_map([Rc::new(values(&folders))], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
+        // The folders of the removal a page at a time, and each folder's present files a page at a time by id: a page is
+        // read (no write transaction is open), then hidden in a transaction of its own. No list of ids is built.
+        let mut folders = FolderPages::new(&self.conn, rules, path, FOLDER_PAGE);
+        let keys = KeySeek::single("id", Dir::Asc);
         let mut hidden: u64 = 0;
-        for batch in ids.chunks(SWEEP_BATCH) {
-            let tx = durable_transaction(&self.conn)?;
-            if batch_skipped(&tx, rules, path, &bytes)? {
-                tx.commit()?;
-                break;
+        loop {
+            let page = folders.next_page()?;
+            if page.is_empty() {
+                return Ok(hidden);
             }
-            {
-                let mut hide = tx.prepare_cached("UPDATE files SET missing = 1 WHERE id = ?1 AND missing = 0")?;
-                for &id in batch {
-                    hidden += count_u64(hide.execute([id])?);
+            for (_, folder) in page {
+                let mut last: Option<Vec<Value>> = None;
+                loop {
+                    let rows = keys.next_page(
+                        &self.conn,
+                        "SELECT id FROM files",
+                        "missing = 0 AND folder_id = ?1",
+                        &[Value::Integer(folder)],
+                        last.as_deref(),
+                        SWEEP_BATCH,
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    let Some(next) = rows.last().map(|(key, _)| key.clone()) else { break };
+                    last = Some(next);
+                    let tx = durable_transaction(&self.conn)?;
+                    if batch_skipped(&tx, rules, path, &bytes)? {
+                        tx.commit()?;
+                        return Ok(hidden);
+                    }
+                    {
+                        let mut hide =
+                            tx.prepare_cached("UPDATE files SET missing = 1 WHERE id = ?1 AND missing = 0")?;
+                        for (_, id) in rows {
+                            hidden += count_u64(hide.execute([id])?);
+                        }
+                    }
+                    tx.commit()?;
                 }
             }
-            tx.commit()?;
         }
-        Ok(hidden)
     }
 
     /// Steps C and D for every marker, as far as they go (see [`Catalog::drive_removals_of`]).
@@ -298,7 +318,7 @@ impl Catalog {
             tx.execute("INSERT OR IGNORE INTO temp_leftovers(path) VALUES (?1)", [temp])?;
         }
         let rows = tx.execute("DELETE FROM files WHERE folder_id IN rarray(?1)", [Rc::new(values(&folders))])?;
-        finish_folders(&tx, rules, path, &folders)?;
+        finish_folders(&tx, rules, path)?;
         tx.commit()?;
         Ok(Some(Discarded { rows: count_u64(rows), temps }))
     }
@@ -353,56 +373,99 @@ fn drive_one(
 ) -> Result<bool> {
     let rules = catalog.rules;
     let bytes = rules.join(path);
-    let folders = folder_ids_under(&catalog.conn, rules, path)?;
-    let page = format!("{PAGE}{SWEEP_BATCH}");
+    // Step C, folder by folder in path-key order (`FolderPages`), resuming after the watermark when a drive stopped. Each
+    // folder's files go a page at a time by id (`KeySeek`); the files kept for a write are read once, as the keyset steps
+    // past them. The folder's rows are never listed whole, nor is the root's folder list bound on each page.
+    let mut folders = match resume_after(catalog, &bytes)? {
+        Some(key) => FolderPages::after(&catalog.conn, rules, path, FOLDER_PAGE, &key),
+        None => FolderPages::new(&catalog.conn, rules, path, FOLDER_PAGE),
+    };
+    let keys = KeySeek::single("id", Dir::Asc);
     loop {
-        let ids: Vec<i64> = {
-            let mut stmt = catalog.conn.prepare_cached(&page)?;
-            let rows = stmt.query_map([Rc::new(values(&folders))], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        if ids.is_empty() {
+        let page = folders.next_page()?;
+        if page.is_empty() {
             break;
         }
-        // A batch the checks skip is not shown to `before_page`, so it forgets only the thumbnails of files it deletes.
-        let tx = write_transaction(&catalog.conn)?;
-        let skipped = batch_skipped(&tx, rules, path, &bytes)?;
-        tx.commit()?;
-        if skipped {
-            return Ok(true);
+        for (_, folder) in page {
+            let mut last: Option<Vec<Value>> = None;
+            loop {
+                let rows = keys.next_page(
+                    &catalog.conn,
+                    "SELECT id FROM files",
+                    FOLDER_DELETABLE,
+                    &[Value::Integer(folder)],
+                    last.as_deref(),
+                    SWEEP_BATCH,
+                    |r| r.get::<_, i64>(0),
+                )?;
+                let Some(next) = rows.last().map(|(key, _)| key.clone()) else { break };
+                last = Some(next);
+                let ids: Vec<i64> = rows.into_iter().map(|(_, id)| id).collect();
+                // A batch the checks skip is not shown to `before_page`, so it forgets only the thumbnails of files it deletes.
+                let tx = write_transaction(&catalog.conn)?;
+                let skipped = batch_skipped(&tx, rules, path, &bytes)?;
+                tx.commit()?;
+                if skipped {
+                    return Ok(true);
+                }
+                if !before_page(&ids) {
+                    return Ok(false);
+                }
+                let tx = durable_transaction(&catalog.conn)?;
+                if batch_skipped(&tx, rules, path, &bytes)? {
+                    tx.commit()?;
+                    return Ok(true);
+                }
+                let deleted = tx.prepare_cached(DELETE_FILES)?.execute(params![Rc::new(values(&ids)), folder])?;
+                tx.commit()?;
+                driven.files += count_u64(deleted);
+            }
+            // The folder is finished: the watermark moves past it, so a drive that stops here resumes after it.
+            catalog.conn.execute("UPDATE root_removals SET cursor = ?2 WHERE path = ?1", params![bytes, folder])?;
         }
-        if !before_page(&ids) {
-            return Ok(false);
-        }
-        let tx = durable_transaction(&catalog.conn)?;
-        if batch_skipped(&tx, rules, path, &bytes)? {
-            tx.commit()?;
-            return Ok(true);
-        }
-        let deleted =
-            tx.prepare_cached(DELETE_FILES)?.execute(params![Rc::new(values(&ids)), Rc::new(values(&folders))])?;
-        tx.commit()?;
-        driven.files += count_u64(deleted);
     }
+    // Every folder has been visited: the next drive starts again from the first, so a file kept for a write that has since
+    // finished (in a folder this drive passed) is deleted by it.
+    catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE path = ?1", [&bytes])?;
     // Step D: the folders that hold no file, the walks under the folder, and the marker, once nothing is kept.
     let tx = durable_transaction(&catalog.conn)?;
     if !marker_present(&tx, &bytes)? {
         return Ok(true);
     }
-    let kept: u64 =
-        tx.query_row("SELECT count(*) FROM files WHERE folder_id IN rarray(?1)", [Rc::new(values(&folders))], |r| {
-            r.get(0)
-        })?;
+    let under = under_params(rules, path);
+    let kept: u64 = tx.query_row(
+        concat!("SELECT count(*) FROM files WHERE folder_id IN (", under_root!(), ")"),
+        params![under.key, under.upper],
+        |r| r.get(0),
+    )?;
     driven.deferred += kept;
     if kept == 0 {
-        finish_folders(&tx, rules, path, &folders)?;
+        finish_folders(&tx, rules, path)?;
     } else {
         // Folders that hold no file go even while files are kept.
-        delete_empty_folders(&tx, &folders)?;
+        delete_empty_folders(&tx, &under)?;
         tx.execute("UPDATE root_removals SET deferred = ?2 WHERE path = ?1", params![bytes, kept])?;
     }
     tx.commit()?;
     Ok(true)
+}
+
+/// The path key of the folder the watermark (`root_removals.cursor`, a folder id) names: the drive resumes after it. `None`
+/// when the marker has no watermark (the drive starts at the first folder), or its folder is gone (the drive starts over,
+/// which is idempotent).
+fn resume_after(catalog: &Catalog, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    let cursor: i64 = catalog
+        .conn
+        .query_row("SELECT cursor FROM root_removals WHERE path = ?1", [bytes], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+    if cursor == 0 {
+        return Ok(None);
+    }
+    Ok(catalog
+        .conn
+        .query_row("SELECT path_key FROM folders WHERE id = ?1", [cursor], |r| r.get::<_, Vec<u8>>(0))
+        .optional()?)
 }
 
 /// The ids of the folders at `path` or below it: folders are matched by the rules, not by the bytes of `path`, so under
@@ -492,8 +555,8 @@ fn release_leases(tx: &Transaction<'_>, rules: PathRules, path: &RulePath) -> Re
 }
 
 /// Step D's end: the folders under `path` with no file go, the walks' rows under it go, and the marker goes.
-fn finish_folders(tx: &Transaction<'_>, rules: PathRules, path: &RulePath, folders: &[i64]) -> Result<()> {
-    delete_empty_folders(tx, folders)?;
+fn finish_folders(tx: &Transaction<'_>, rules: PathRules, path: &RulePath) -> Result<()> {
+    delete_empty_folders(tx, &under_params(rules, path))?;
     let scans: Vec<(i64, Vec<u8>)> = tx
         .prepare("SELECT id, root FROM scans")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -508,20 +571,28 @@ fn finish_folders(tx: &Transaction<'_>, rules: PathRules, path: &RulePath, folde
     Ok(())
 }
 
-/// The folders in `folders` that no file is in, deleted, with the merged folders that no folder is in any more (those
-/// the deleted folders were in, each found by `folders_mid`).
-fn delete_empty_folders(tx: &Transaction<'_>, folders: &[i64]) -> Result<()> {
-    let mids: Vec<i64> = tx
-        .prepare("SELECT DISTINCT mid FROM folders WHERE id IN rarray(?1)")?
-        .query_map([Rc::new(values(folders))], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+/// The folders in `under` (the subtree's key range, bound, not listed) that no file is in are deleted, with the merged
+/// folders that no folder is in any more. A merged folder goes when every folder with its `mid` is one of those deleted:
+/// that is checked first, while the deleted folders still stand, so the folders go in one statement after it. Nothing the
+/// root holds is read into RAM.
+fn delete_empty_folders(tx: &Transaction<'_>, under: &Subtree) -> Result<()> {
+    // A merged folder is deleted before the folders that name it (the order the comment above gives): its reference from a
+    // folder is checked at commit instead, when the folders have gone (`defer_foreign_keys` lasts to the transaction's end).
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
     tx.execute(
-        "DELETE FROM folders WHERE id IN rarray(?1) AND NOT EXISTS (SELECT 1 FROM files WHERE folder_id = folders.id)",
-        [Rc::new(values(folders))],
+        "DELETE FROM mfolders WHERE id IN (
+            SELECT mid FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2)
+              AND NOT EXISTS (SELECT 1 FROM files WHERE folder_id = folders.id))
+         AND NOT EXISTS (
+            SELECT 1 FROM folders k WHERE k.mid = mfolders.id
+              AND NOT (k.path_key >= ?1 AND (?2 IS NULL OR k.path_key < ?2)
+                       AND NOT EXISTS (SELECT 1 FROM files WHERE folder_id = k.id)))",
+        params![under.key, under.upper],
     )?;
     tx.execute(
-        "DELETE FROM mfolders WHERE id IN rarray(?1) AND NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id)",
-        [Rc::new(values(&mids))],
+        "DELETE FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2)
+           AND NOT EXISTS (SELECT 1 FROM files WHERE folder_id = folders.id)",
+        params![under.key, under.upper],
     )?;
     Ok(())
 }
@@ -534,17 +605,20 @@ fn values(ids: &[i64]) -> Vec<Value> {
 /// The lanes a removal of `path` parks: the volumes of its present files. `all` is set when a present file has no volume,
 /// and when no file is present to tell the volumes by (the lanes that read the folder can't be told apart then).
 fn volumes_under(conn: &Connection, rules: PathRules, path: &RulePath) -> Result<Volumes> {
-    let folders = folder_ids_under(conn, rules, path)?;
-    // The serial of each file's volume (none for a file with no identity).
-    let mut stmt = conn.prepare(
-        "SELECT v.serial FROM files f LEFT JOIN volumes v ON v.id = f.volume
-         WHERE f.missing = 0 AND f.folder_id IN rarray(?1)",
-    )?;
-    let rows: Vec<Option<i64>> =
-        stmt.query_map([Rc::new(values(&folders))], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let mut out = Volumes { volumes: Default::default(), all: rows.is_empty() };
-    for row in rows {
-        match row {
+    let under = under_params(rules, path);
+    // The serial of each volume a present file is on, each once (none for a file with no identity): as many as there are
+    // volumes, not as many as there are files.
+    let mut stmt = conn.prepare(concat!(
+        "SELECT DISTINCT v.serial FROM files f LEFT JOIN volumes v ON v.id = f.volume
+         WHERE f.missing = 0 AND f.folder_id IN (",
+        under_root!(),
+        ")"
+    ))?;
+    let serials: Vec<Option<i64>> =
+        stmt.query_map(params![under.key, under.upper], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut out = Volumes { volumes: Default::default(), all: serials.is_empty() };
+    for serial in serials {
+        match serial {
             // A volume id is stored as the SQL integer of its bits (`work.rs`, `volumes_of`).
             Some(volume) => {
                 out.volumes.insert(volume.cast_unsigned());
@@ -812,7 +886,8 @@ mod tests {
             })
             .unwrap();
         assert_eq!((stopped.files, stopped.stopped), (0, true));
-        assert_eq!(batches, [2]);
+        // A batch is one folder's files (`drive_one` goes folder by folder), so the first folder's one file is the batch.
+        assert_eq!(batches, [1]);
         assert_eq!((rows(&c, "files"), c.removal_markers().unwrap().len()), (2, 1));
         assert_eq!(resume(&c, rules).files, 2);
         assert_eq!(rows(&c, "files"), 0);
@@ -1006,4 +1081,94 @@ mod tests {
         the_folders_under_a_path_are_the_same_by_the_range_and_by_the_scan_windows,
         the_folders_under_a_path_are_the_same_by_the_range_and_by_the_scan_posix
     );
+
+    /// A removal of a folder of 25 000 files deletes them a page at a time, and the holds of its writes are the pages' (two a
+    /// page: the check and the delete). The marker and the folder are gone at the end.
+    #[test]
+    fn a_removal_of_25000_files_in_one_folder_is_paged() {
+        const FILES: i64 = 25_000;
+        let rules = PathRules::Posix;
+        let c = rooted(rules);
+        crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
+        c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        c.conn
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing, turns)
+                 SELECT i, 1, i, 1, (SELECT mid FROM folders WHERE id = 1), CAST(i || '.jpg' AS BLOB), ?2, ?3, 10, 100, 0, 0
+                 FROM n",
+                [FILES, pg_model::media::Ext::of("jpg").unwrap().code(), pg_model::media::Kind::Image.code()],
+            )
+            .unwrap();
+        begin(&c, rules);
+        assert_eq!(c.hide_pages(&p(rules, r"D:\r")).unwrap(), 25_000);
+        let holds = crate::fixture::WriteHolds::watch();
+        let mut largest = 0;
+        let driven = c
+            .drive_removals(&mut |ids: &[i64]| {
+                largest = largest.max(ids.len());
+                true
+            })
+            .unwrap();
+        let held = holds.take();
+        assert!(largest <= SWEEP_BATCH, "a page is at most one batch: {largest}");
+        assert_eq!((driven.files, driven.deferred), (25_000, 0));
+        assert!(held.len() >= 50, "two transactions a page: {} holds", held.len());
+        assert_eq!((rows(&c, "files"), rows(&c, "folders")), (0, 0));
+        assert!(c.removal_markers().unwrap().is_empty());
+    }
+
+    /// A file with a recorded write is kept by a drive, which counts it and leaves the marker; the watermark is back at zero
+    /// for the next drive, which takes the file once its write has gone.
+    #[test]
+    fn a_file_with_a_recorded_write_is_kept_and_the_next_drive_takes_it() {
+        let rules = PathRules::Posix;
+        let c = library(rules);
+        crate::fixture::state::queue_finished_copy(&c, FileId::new(1), "rating", 3, &p(rules, r"D:\r\a.jpg.tmp"))
+            .unwrap();
+        begin(&c, rules);
+        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        let driven = c.drive_removals(&mut |_| true).unwrap();
+        assert_eq!((driven.files, driven.deferred), (1, 1), "b.jpg goes; a.jpg waits for its write");
+        assert_eq!(c.removal_markers().unwrap(), [Marker { path: p(rules, r"D:\r"), deferred: 1 }]);
+        let cursor: i64 = c.conn.query_row("SELECT cursor FROM root_removals", [], |r| r.get(0)).unwrap();
+        assert_eq!(cursor, 0, "a drive that visited every folder leaves the watermark at zero");
+        c.conn.execute("DELETE FROM file_writes", []).unwrap();
+        let driven = c.drive_removals(&mut |_| true).unwrap();
+        assert_eq!((driven.files, driven.deferred), (1, 0));
+        assert!(c.removal_markers().unwrap().is_empty());
+        assert_eq!(rows(&c, "files"), 0);
+    }
+
+    /// A drive stopped between two folders resumes after the folder it finished last: the watermark names it, and the next
+    /// drive begins with the folder after it.
+    #[test]
+    fn a_stopped_drive_resumes_after_the_folder_it_finished() {
+        let rules = PathRules::Posix;
+        let c = library(rules);
+        begin(&c, rules);
+        c.hide_pages(&p(rules, r"D:\r")).unwrap();
+        // The folders in path-key order: D:\r (id 1), then D:\r\sub (id 2). The drive stops at the second folder's page.
+        let mut calls = 0;
+        let driven = c
+            .drive_removals(&mut |_| {
+                calls += 1;
+                calls < 2
+            })
+            .unwrap();
+        assert!(driven.stopped);
+        assert_eq!(driven.files, 1, "a.jpg, in the first folder");
+        let cursor: i64 = c.conn.query_row("SELECT cursor FROM root_removals", [], |r| r.get(0)).unwrap();
+        assert_eq!(cursor, 1, "the watermark is the folder finished last");
+        let mut listed = Vec::new();
+        let driven = c
+            .drive_removals(&mut |ids: &[i64]| {
+                listed.extend_from_slice(ids);
+                true
+            })
+            .unwrap();
+        assert_eq!(listed, [2], "the next drive begins with the folder after the watermark");
+        assert_eq!(driven.files, 1);
+        assert!(c.removal_markers().unwrap().is_empty());
+    }
 }

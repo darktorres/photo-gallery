@@ -5,13 +5,16 @@
 //! from the folder's exact UTF-16 units; it points at the folder on any local NTFS volume. SQLite's own files (the
 //! journal, the `-wal`) are then made in the folder, through the junction. Nothing is made outside the alias folder.
 
-#![cfg_attr(
-    windows,
-    expect(unsafe_code, reason = "FFI: the Windows directory and handle calls behind the SQLite folder")
+#![expect(
+    unsafe_code,
+    reason = "FFI: the SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count), and the Windows directory and handle calls behind the SQLite folder"
 )]
 
+use std::ffi::c_int;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, ffi};
 
 /// The folder SQLite opens files of `folder` in: `folder` itself where SQLite can take its name; on Windows, for a
 /// folder with no UTF-8 form, a junction to it made (or reused) in `aliases`. The files in it are named by the app
@@ -72,6 +75,119 @@ pub fn attach_bytes(path: &Path) -> io::Result<Vec<u8>> {
             io::Error::new(io::ErrorKind::InvalidInput, "a path with no UTF-8 form, which SQLite can't take")
         })
     }
+}
+
+/// How an ATTACH opens the file it names ([`attach_uri`]). Neither mode creates the file: an ATTACH of an absent path fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachMode {
+    /// `mode=ro`: the file is read, and never written through this name.
+    Ro,
+    /// `mode=rw`: the file is read and written, but still never created.
+    Rw,
+}
+
+impl AttachMode {
+    /// The value of the URI's `mode` parameter.
+    fn query(self) -> &'static str {
+        match self {
+            AttachMode::Ro => "ro",
+            AttachMode::Rw => "rw",
+        }
+    }
+}
+
+/// The name an ATTACH takes for the file at `path`, as a `file:` URI with `mode` (BLOB-bound, as [`attach_bytes`] is). Its
+/// path is percent-encoded, so a `?`, `#`, `%` or space in a folder's name is part of the path and not of the URI. The
+/// connection must have URI processing on (rusqlite's default open flags do). On Windows the path must have a UTF-8 form,
+/// as [`attach_bytes`] needs; its separators are taken as `/`, which the URI form uses.
+pub fn attach_uri(path: &Path, mode: AttachMode) -> io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(windows)]
+    let bytes = {
+        let text = path.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "a path with no UTF-8 form, which SQLite can't take")
+        })?;
+        text.replace('\\', "/").into_bytes()
+    };
+    Ok(uri_for(&bytes, mode))
+}
+
+/// [`attach_uri`]'s encoding of a path whose separators are `/`: the scheme and the authority the path's form takes (a
+/// Unix absolute path, a drive path, a UNC path or a relative one), then the path itself, percent-encoded except for the
+/// unreserved characters, `/` and `:`. Pure, so the encoding is tested on every platform.
+fn uri_for(path: &[u8], mode: AttachMode) -> Vec<u8> {
+    let is_drive = path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':';
+    let prefix: &[u8] = if path.starts_with(b"/") && !path.starts_with(b"//") {
+        b"file://"
+    } else if is_drive {
+        b"file:///"
+    } else {
+        b"file:"
+    };
+    let mut out = prefix.to_vec();
+    for &byte in path {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(byte);
+        } else {
+            out.extend_from_slice(format!("%{byte:02X}").as_bytes());
+        }
+    }
+    out.extend_from_slice(b"?mode=");
+    out.extend_from_slice(mode.query().as_bytes());
+    out
+}
+
+/// Flushes the dirty pages of `conn`'s cache to its file (`sqlite3_db_cacheflush`). Inside a write transaction the pages go
+/// to the WAL, uncommitted: the transaction's frames are then counted by [`cache_writes`].
+pub fn flush_cache(conn: &Connection) -> rusqlite::Result<()> {
+    // SAFETY: `handle` is the open connection's handle, valid while `conn` is borrowed, and `sqlite3_db_cacheflush` takes
+    // only that handle. A `Connection` is not `Sync`, so no other thread uses it during the call.
+    let rc = unsafe { ffi::sqlite3_db_cacheflush(conn.handle()) };
+    result(rc)
+}
+
+/// The pages `conn`'s cache has written out since the connection opened (`SQLITE_DBSTATUS_CACHE_WRITE`), read without
+/// resetting the counter: a caller takes the difference between two reads with wrapping subtraction. It over-counts the
+/// frames a commit writes, since a spill is counted too.
+pub fn cache_writes(conn: &Connection) -> rusqlite::Result<u32> {
+    let mut current: c_int = 0;
+    let mut highwater: c_int = 0;
+    // SAFETY: the handle is valid while `conn` is borrowed; both out-pointers are locals that outlive the call, and the reset
+    // flag 0 leaves the counter as it is. No other thread uses the connection during the call (see `flush_cache`).
+    let rc = unsafe {
+        ffi::sqlite3_db_status(conn.handle(), ffi::SQLITE_DBSTATUS_CACHE_WRITE, &mut current, &mut highwater, 0)
+    };
+    result(rc)?;
+    Ok(current as u32)
+}
+
+/// The frames in `conn`'s WAL, the live log's size (`pnLog`), read by a checkpoint that does no work
+/// (`SQLITE_CHECKPOINT_NOOP`, on the main database). A connection that is not in WAL mode reads as 0.
+pub fn wal_frames(conn: &Connection) -> rusqlite::Result<u32> {
+    let mut log: c_int = -1;
+    let mut checkpointed: c_int = -1;
+    // SAFETY: the handle is valid while `conn` is borrowed; `c"main"` is a static NUL-terminated name, and both out-pointers
+    // are locals that outlive the call. A NOOP checkpoint moves no pages. No other thread uses the connection (see `flush_cache`).
+    let rc = unsafe {
+        ffi::sqlite3_wal_checkpoint_v2(
+            conn.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_CHECKPOINT_NOOP,
+            &mut log,
+            &mut checkpointed,
+        )
+    };
+    result(rc)?;
+    Ok(u32::try_from(log).unwrap_or(0))
+}
+
+/// The SQLite result code `rc` as the error a failed call returns; `SQLITE_OK` is `Ok`.
+fn result(rc: c_int) -> rusqlite::Result<()> {
+    if rc == ffi::SQLITE_OK { Ok(()) } else { Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None)) }
 }
 
 #[cfg(windows)]
@@ -439,5 +555,64 @@ mod length_tests {
         assert!(units_fit(259 - 35, 35));
         assert!(!units_fit(260 - 35, 35));
         assert!(units_fit(0, 0));
+    }
+}
+
+#[cfg(test)]
+mod attach_uri_tests {
+    use super::{AttachMode, uri_for};
+
+    /// A drive path: the three slashes, the drive's colon kept, and a space percent-encoded.
+    #[test]
+    fn a_drive_path_is_a_file_uri_with_the_mode() {
+        assert_eq!(
+            uri_for(b"D:/GitHub/a b/c.sqlite.replaced", AttachMode::Ro),
+            b"file:///D:/GitHub/a%20b/c.sqlite.replaced?mode=ro".to_vec()
+        );
+    }
+
+    /// A Unix absolute path: the path's own leading slash follows the two of the authority.
+    #[test]
+    fn a_unix_path_keeps_its_leading_slash() {
+        assert_eq!(uri_for(b"/tmp/catalog.sqlite", AttachMode::Rw), b"file:///tmp/catalog.sqlite?mode=rw".to_vec());
+    }
+
+    /// The characters that would end the path in a URI are percent-encoded: `?`, `#` and `%` itself.
+    #[test]
+    fn uri_delimiters_in_a_name_are_percent_encoded() {
+        assert_eq!(uri_for(b"/t/a?b#c%d.sqlite", AttachMode::Ro), b"file:///t/a%3Fb%23c%25d.sqlite?mode=ro".to_vec());
+    }
+
+    /// Non-ASCII bytes are percent-encoded byte by byte (the UTF-8 of `é` is two bytes).
+    #[test]
+    fn non_ascii_bytes_are_percent_encoded_by_byte() {
+        assert_eq!(uri_for("D:/é.sqlite".as_bytes(), AttachMode::Ro), b"file:///D:/%C3%A9.sqlite?mode=ro".to_vec());
+    }
+
+    /// A UNC path keeps its two leading slashes in the path after `file:`, so the server is the authority.
+    #[test]
+    fn a_unc_path_takes_the_server_as_its_authority() {
+        assert_eq!(
+            uri_for(b"//server/share/c.sqlite", AttachMode::Ro),
+            b"file://server/share/c.sqlite?mode=ro".to_vec()
+        );
+    }
+
+    /// A relative path has no authority and is written as it is.
+    #[test]
+    fn a_relative_path_is_written_as_it_is() {
+        assert_eq!(uri_for(b"data/c.sqlite", AttachMode::Ro), b"file:data/c.sqlite?mode=ro".to_vec());
+    }
+
+    /// An ATTACH of an absent path with `mode=ro` fails and creates nothing: the file is not there afterwards.
+    #[test]
+    fn an_attach_of_an_absent_path_read_only_creates_nothing() {
+        let dir = crate::testing::run_folder("scratch_platform", "attach-absent").unwrap();
+        let path = dir.join("absent.sqlite");
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let uri = super::attach_uri(&path, AttachMode::Ro).unwrap();
+        assert!(conn.execute("ATTACH DATABASE ?1 AS carried", [uri]).is_err(), "an absent file is not attached");
+        assert!(!path.exists(), "nothing was created");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

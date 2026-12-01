@@ -8,14 +8,29 @@ use crate::error::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::schema::CONNECTION_PRAGMAS;
+use crate::types::{CacheState, Walk, WalkKey};
+
+/// The cache's state now: its bytes and entries (`totals`) and its cap.
+pub(crate) fn cache_state(conn: &Connection) -> Result<CacheState> {
+    Ok(conn.query_row("SELECT t.bytes, t.count, l.cap FROM totals t, limits l", [], |r| {
+        Ok(CacheState { bytes: r.get(0)?, count: r.get(1)?, cap: r.get(2)? })
+    })?)
+}
+
+/// The text a memo of a rejected batch is stored as (`meta.full_memo`): the state it was made in, and the batch's digest.
+/// A memo matches when its text is this text for the state now.
+pub(crate) fn memo_text(state: CacheState, digest: u64) -> String {
+    format!("{} {} {} {digest}", state.bytes, state.count, state.cap)
+}
 
 /// The change number every one of `volumes` was checked up to at `height`: the least of their checkpoints, or `None`
-/// when one has none (the height is looked at whole), or there are no volumes.
+/// when one has none (the height is looked at whole), or there are no volumes. A walk that has not finished (its row's
+/// `walk` is set) is not a checkpoint.
 pub(crate) fn checkpoint_since(tx: &Connection, height: i64, volumes: &[i64]) -> Result<Option<i64>> {
     if volumes.is_empty() {
         return Ok(None);
     }
-    let mut stmt = tx.prepare("SELECT seq FROM checkpoints WHERE height = ?1 AND volume = ?2")?;
+    let mut stmt = tx.prepare("SELECT seq FROM checkpoints WHERE height = ?1 AND volume = ?2 AND walk IS NULL")?;
     let mut least: Option<i64> = None;
     for &volume in volumes {
         let Some(seq) = stmt.query_row(params![height, volume], |r| r.get::<_, i64>(0)).optional()? else {
@@ -24,6 +39,24 @@ pub(crate) fn checkpoint_since(tx: &Connection, height: i64, volumes: &[i64]) ->
         least = Some(least.map_or(seq, |l| l.min(seq)));
     }
     Ok(least)
+}
+
+/// The walks of `volumes` at `height` that stopped before they finished (rows whose `walk` is set): the change number each
+/// started at, and the key it read up to. A row whose key is not a key of this build's width is no walk (the volume is
+/// walked from its start, which is always right).
+pub(crate) fn walks_of(tx: &Connection, height: i64, volumes: &[i64]) -> Result<Vec<Walk>> {
+    let mut stmt =
+        tx.prepare("SELECT seq, walk FROM checkpoints WHERE height = ?1 AND volume = ?2 AND walk IS NOT NULL")?;
+    let mut walks = Vec::new();
+    for &volume in volumes {
+        let row: Option<(i64, Vec<u8>)> =
+            stmt.query_row(params![height, volume], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((seq, key)) = row else { continue };
+        if let Ok(after) = WalkKey::try_from(key.as_slice()) {
+            walks.push(Walk { volume, seq, after });
+        }
+    }
+    Ok(walks)
 }
 
 /// The read connections of one cache file, shared by every reader of the cache (on any thread): the idle ones, and how many
@@ -159,7 +192,7 @@ mod checkpoint_tests {
     fn checkpoints() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE checkpoints(height INTEGER, volume INTEGER, seq INTEGER, PRIMARY KEY (height, volume));",
+            "CREATE TABLE checkpoints(height INTEGER, volume INTEGER, seq INTEGER, walk BLOB, PRIMARY KEY (height, volume));",
         )
         .unwrap();
         conn
@@ -168,11 +201,29 @@ mod checkpoint_tests {
     #[test]
     fn a_height_is_checked_up_to_the_least_of_its_volumes_checkpoints() {
         let conn = checkpoints();
-        conn.execute_batch("INSERT INTO checkpoints VALUES (100, 1, 40), (100, 3, 25);").unwrap();
+        conn.execute_batch("INSERT INTO checkpoints(height, volume, seq) VALUES (100, 1, 40), (100, 3, 25);").unwrap();
         assert_eq!(checkpoint_since(&conn, 100, &[1, 3]).unwrap(), Some(25), "the least");
         assert_eq!(checkpoint_since(&conn, 100, &[1]).unwrap(), Some(40), "one volume: its own");
         assert_eq!(checkpoint_since(&conn, 100, &[1, 7]).unwrap(), None, "a volume with none is looked at whole");
         assert_eq!(checkpoint_since(&conn, 100, &[]).unwrap(), None);
         assert_eq!(checkpoint_since(&conn, 200, &[1]).unwrap(), None, "another height has none");
+    }
+
+    /// A walk that stopped is not a checkpoint: its volume is looked at whole, and its walk is read back with its start
+    /// and its key. A key of another width is no walk.
+    #[test]
+    fn a_walk_is_not_a_checkpoint_and_is_read_back() {
+        let conn = checkpoints();
+        let key: Vec<u8> = (0u8..16).collect();
+        conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 1, 40, ?1)", [&key]).unwrap();
+        conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 2, 30, ?1)", [&[1u8, 2][..]])
+            .unwrap();
+        conn.execute("INSERT INTO checkpoints(height, volume, seq, walk) VALUES (100, 3, 20, NULL)", []).unwrap();
+        assert_eq!(checkpoint_since(&conn, 100, &[1]).unwrap(), None, "a walk is not a checkpoint");
+        assert_eq!(checkpoint_since(&conn, 100, &[3]).unwrap(), Some(20), "a completed row is");
+        let walks = walks_of(&conn, 100, &[1, 2, 3]).unwrap();
+        assert_eq!(walks.len(), 1, "the key of the wrong width is no walk");
+        assert_eq!((walks[0].volume, walks[0].seq), (1, 40));
+        assert_eq!(walks[0].after.to_vec(), key);
     }
 }

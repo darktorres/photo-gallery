@@ -27,8 +27,17 @@ pub enum PreparePhase {
         /// How many steps the migration has.
         steps: usize,
     },
-    /// Carrying the old catalog's rows into a new layout (a rebuild).
+    /// Carrying the old catalog's rows into a new layout (a rebuild's copy, in batches).
     Carry,
+    /// Making the replacement's indexes, each from its saved text (a rebuild).
+    Index,
+    /// Checking the carried rows' foreign keys (a rebuild).
+    Verify,
+    /// Recomputing the derived state from the carried rows: the folders' present counts, the counts row and the duplicate
+    /// runs (a rebuild).
+    Derive,
+    /// Making the replacement's triggers and dropping its progress tables (a rebuild).
+    Finish,
     /// Merging the write-ahead log into the file before a copy or a swap.
     Checkpoint,
     /// Flushing a copy (the backup, or a rebuild's replacement) to disk before it is renamed into place.
@@ -61,6 +70,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::Role;
 
     /// Records the phases and the byte counts, each in the order reported.
     #[derive(Default)]
@@ -163,7 +173,17 @@ mod tests {
         let catalog = Catalog::preparing(&path, versions(), PATH_RULES).progress(&recorder).run().unwrap();
         drop(catalog);
         assert!(dir.join("catalog.sqlite.replaced").exists(), "the file is kept");
-        let expected = vec![PreparePhase::Check, PreparePhase::Checkpoint, PreparePhase::Fsync, PreparePhase::Swap];
+        // Nothing is carried from a file that is not a catalog, so there is no checkpoint; the phases are the rebuild's.
+        let expected = vec![
+            PreparePhase::Check,
+            PreparePhase::Carry,
+            PreparePhase::Index,
+            PreparePhase::Verify,
+            PreparePhase::Derive,
+            PreparePhase::Finish,
+            PreparePhase::Fsync,
+            PreparePhase::Swap,
+        ];
         assert_eq!(phases(&recorder), expected);
     }
 
@@ -180,15 +200,20 @@ mod tests {
         let catalog = Catalog::preparing(&path, versions(), PATH_RULES).progress(&recorder).run().unwrap();
         drop(catalog);
         assert!(dir.join("catalog.sqlite.replaced").exists(), "the old file is kept");
+        // The old file is checkpointed and moved aside (Start), its rows copied in batches (Carry), its indexes made, its
+        // keys checked, its derived state recomputed, its triggers made (Finish), and the replacement flushed and swapped
+        // in. A copy with no owed VACUUM has no compaction after it: the replacement was made incremental from its first page.
         let rebuild = [
             PreparePhase::Checkpoint,
             PreparePhase::Carry,
-            PreparePhase::Checkpoint,
+            PreparePhase::Index,
+            PreparePhase::Verify,
+            PreparePhase::Derive,
+            PreparePhase::Finish,
             PreparePhase::Fsync,
             PreparePhase::Swap,
         ];
-        let vacuum = [PreparePhase::Checkpoint, PreparePhase::Vacuum, PreparePhase::Checkpoint];
-        assert_eq!(phases(&recorder), [vec![PreparePhase::Check], rebuild.to_vec(), vacuum.to_vec()].concat());
+        assert_eq!(phases(&recorder), [vec![PreparePhase::Check], rebuild.to_vec()].concat());
     }
 
     /// A file owing its `VACUUM` (one made without incremental auto-vacuum) is compacted at its start, between the
@@ -222,6 +247,6 @@ mod tests {
         let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(message.contains("free some space"), "{message}");
         assert!(!crate::rebuild::backup_path(&path, 1).exists(), "nothing was copied aside");
-        assert!(Catalog::open(&path, PATH_RULES).is_ok(), "the catalog is still at the baseline");
+        assert!(Catalog::open(&path, PATH_RULES, Role::Keeper).is_ok(), "the catalog is still at the baseline");
     }
 }

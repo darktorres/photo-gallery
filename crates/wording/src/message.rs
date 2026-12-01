@@ -333,6 +333,16 @@ messages! {
     PassPlaceholders => "msg-pass-placeholders",
     /// The removal pass's name.
     PassRemoving => "msg-pass-removing",
+    /// The catalog upgrade's name.
+    PassUpgrade => "msg-pass-upgrade",
+    /// The catalog rebuild's name.
+    PassRebuild => "msg-pass-rebuild",
+    /// The change journal scan's name.
+    PassScanJournal => "msg-pass-scan-journal",
+    /// The access reprobe's name.
+    PassAccessReprobe => "msg-pass-access-reprobe",
+    /// The names pass's name.
+    PassNames => "msg-pass-names",
     /// A pass's progress, with its totals.
     PassWorking {
         /// The pass's name, as text.

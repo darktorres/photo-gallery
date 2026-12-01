@@ -246,6 +246,11 @@ fn phase_span(phase: &PassPhase, run: u64) -> tracing::Span {
         PassPhase::Thumbs { .. } => pg_span::pg_span!(tracing::Level::INFO, "phase.thumbs", run = run),
         PassPhase::Placeholders => pg_span::pg_span!(tracing::Level::INFO, "phase.placeholders", run = run),
         PassPhase::Removing => pg_span::pg_span!(tracing::Level::INFO, "phase.removing", run = run),
+        PassPhase::Upgrade => pg_span::pg_span!(tracing::Level::INFO, "phase.upgrade", run = run),
+        PassPhase::Rebuild => pg_span::pg_span!(tracing::Level::INFO, "phase.rebuild", run = run),
+        PassPhase::ScanJournal => pg_span::pg_span!(tracing::Level::INFO, "phase.scan_journal", run = run),
+        PassPhase::AccessReprobe => pg_span::pg_span!(tracing::Level::INFO, "phase.access_reprobe", run = run),
+        PassPhase::Names => pg_span::pg_span!(tracing::Level::INFO, "phase.names", run = run),
     }
 }
 
@@ -636,6 +641,18 @@ impl Control {
     /// Set the count directly (the scanner counts images found).
     pub fn set_done(&self, done: u64) {
         self.update(|p| p.done = done);
+    }
+
+    /// The expected total goes down by `skipped`: the items a feed skipped (a row it no longer lists, which the pass will
+    /// not run), so that `done` reaches `total` when the pass is exhausted. A total of 0 (unknown) stays 0.
+    pub fn lower_total(&self, skipped: u64) {
+        self.update(|p| p.total = p.total.saturating_sub(skipped));
+    }
+
+    /// The expected total goes up by `found`: the items a feed found past the total it started with (a row added during the
+    /// pass that the pass reads), so that `done` still reaches `total`.
+    pub fn raise_total(&self, found: u64) {
+        self.update(|p| p.total = p.total.saturating_add(found));
     }
 
     /// The folder a scan is on now (`PassPhase::Scan`); a no-op in any other phase.

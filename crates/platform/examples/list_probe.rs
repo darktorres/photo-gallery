@@ -6,6 +6,7 @@
 //! its own: run after emptying the file cache, it is the cold listing; the medians after it are warm.
 
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -69,11 +70,12 @@ fn list(folders: &[PathBuf]) -> io::Result<(usize, u64)> {
     let (mut files, mut bytes) = (0usize, 0u64);
     for folder in folders {
         let dir = lister.open(&units(folder))?;
-        lister.each(&dir, |e| {
+        let _listed = lister.each(&dir, |e| {
             if !e.folder {
                 files += 1;
                 bytes = bytes.wrapping_add(e.size);
             }
+            ControlFlow::Continue(())
         })?;
     }
     Ok((files, bytes))

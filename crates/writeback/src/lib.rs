@@ -27,16 +27,17 @@
 #![forbid(unsafe_code)]
 
 use pg_model::ids::FileId;
+use pg_model::orientation::Orientation;
 use pg_model::turns::Turns;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pg_catalog::queue::{Job, MAX_ATTEMPTS, Rewrite, TempRecord, WriteEffect};
-use pg_catalog::{Catalog, WriteTarget};
+use pg_catalog::{Catalog, Role, WriteTarget};
 use pg_edit::rotate::{Outcome, rotate};
 use pg_exiftool::ExifTool;
 use pg_jobs::NoticeSink;
@@ -52,6 +53,8 @@ use pg_model::notice::{ERROR_CAP, Notice, Trigger, tidy};
 use pg_model::rules::Path as RulePath;
 
 use pg_model::write::{Write, WriteError, WriteKind};
+use pg_platform::clock::unix_now;
+use pg_platform::file::Staged;
 use pg_platform::names::disk_path;
 use pg_platform::names::set_path;
 use pg_platform::native::NativePath;
@@ -63,17 +66,20 @@ pub mod fault;
 mod file;
 
 mod inplace;
+mod prober;
 
 pub use error::{Error, Result};
 use error::{copy_started_temp, io_kind};
 
+use file::{SNIFF_BYTES, copy_into, hash_file, read_head, remove_temp_file, stat, sync};
 pub use file::{discard_temps, temp_of};
-use file::{remove_temp_file, stat, sync, write_into};
 pub use inplace::{ReplaceError, replace};
+use prober::{PROBE_WAIT, Prober};
 
 /// A rating is written once it has been left alone this long, so quick changes (triage) coalesce.
 const SETTLE_SECS: i64 = 2;
-/// How often the queue is looked at without being woken (retries, offline drives).
+/// How often the queue is looked at without being woken when nothing is parked (retries, the probes' schedule). A
+/// parked job is looked at each [`PROBE_WAIT`] instead.
 const IDLE_CHECK: Duration = Duration::from_secs(30);
 
 /// What the app shows about the queue.
@@ -134,13 +140,15 @@ struct Original<'a> {
     shown: &'a str,
 }
 
-/// The copy of a fresh job into its original, once its temp is recorded: the original, open for the copy; the new
-/// content; the file's (size, mtime) as it was read; and the BLAKE3 of the new bytes (the temp's record).
+/// The copy of a fresh job into its original, once its temp is recorded: the original, open for the copy; the temp that
+/// holds the new content (streamed into the original, never held whole); the file's (size, mtime) as it was read; the
+/// BLAKE3 of the new bytes (the temp's record); and the EXIF tag the new bytes carry, for a turn (`None` for a rating).
 struct CopyInto<'a> {
     file: File,
-    data: &'a [u8],
+    temp: &'a Path,
     before: (u64, i64),
     hash: FileHash,
+    exif: Option<Orientation>,
 }
 
 struct Inner {
@@ -163,6 +171,9 @@ struct Inner {
     /// Whether a one-time fault has happened.
     #[cfg(any(test, feature = "fault"))]
     fault_fired: std::sync::atomic::AtomicBool,
+    /// The prober of the parked folders and library folders (`prober`): its probes run on threads of their own, and
+    /// it lives as long as the writer, so a probe in flight is not started again across drains.
+    prober: Mutex<Prober>,
 }
 
 impl Inner {
@@ -227,6 +238,7 @@ impl Writer {
             fault: None,
             #[cfg(any(test, feature = "fault"))]
             fault_fired: std::sync::atomic::AtomicBool::new(false),
+            prober: Mutex::new(Prober::new()),
         })
     }
 
@@ -251,6 +263,7 @@ impl Writer {
             notices,
             fault: Some(fault),
             fault_fired: std::sync::atomic::AtomicBool::new(false),
+            prober: Mutex::new(Prober::new()),
         })
     }
 
@@ -325,10 +338,12 @@ impl Inner {
     ) -> Result<()> {
         let c = match catalog.take() {
             Some(c) => c,
-            None => Catalog::open(&self.catalog_path, pg_platform::native::PATH_RULES)?,
+            None => Catalog::open(&self.catalog_path, pg_platform::native::PATH_RULES, Role::Pool)?,
         };
         if !*retried {
             c.retry_write_copies()?;
+            // A job parked on a folder whose row a cascade removed is offered again (`release_orphan_parks`).
+            c.release_orphan_parks()?;
             *retried = true;
         }
         self.drain(waker, &c, exiftool)?;
@@ -357,6 +372,12 @@ impl Inner {
     }
 
     /// [`Inner::drain`]'s loop, counting the writes it drops into `dropped` and its failures by class into `failed`.
+    ///
+    /// An offline write is parked on its folder (`Catalog::park_write`), and the prober (`prober`) releases it when the
+    /// folder is found again; the drain never holds a list of them. Deviations from the list it replaced (plan 4.3):
+    /// an online write never waits behind an offline one (the offline ones are not offered at all, where the old list was
+    /// re-tried at each settle time), and a share slower than `PROBE_WAIT` is parked, not counted as an attempt
+    /// (`folder_away`). A probe that hangs is taken as absent at `PROBE_WAIT` and never blocks a tick (`prober`).
     fn drain_queue(
         &self,
         waker: &Waker<'_>,
@@ -365,20 +386,21 @@ impl Inner {
         dropped: &mut Dropped,
         failed: &mut BTreeMap<&'static str, usize>,
     ) -> Result<()> {
-        // The files whose drive is away, failed this drain: their writes are not offered again until the drain has no
-        // other write to do, so the drain does not come round to them at each settle time.
-        let mut blocked: Vec<FileId> = Vec::new();
         loop {
             if waker.quitting() {
                 return Ok(());
             }
             #[cfg(any(test, feature = "fault"))]
             fault::in_drain(self.fault);
-            let queued = catalog.writes_remaining()?;
+            // The prober's tick, when one is due: the answers it has are applied, and its due probes are started. It
+            // never waits for a probe, so a probe that hangs holds nothing here.
+            self.tick_prober(catalog)?;
+            // The writes still to try (`counts.writes_left`, 2.6): an O(1) read, where it was a count of the queue per job.
+            let queued = catalog.left_to_write()?;
             self.update_status(|s| s.queued = queued);
             // Finishing interrupted copies first; then the oldest settled change (`Catalog::next_write`).
-            let Some(job) = catalog.next_write_skipping(SETTLE_SECS, &blocked)? else {
-                if catalog.writes_attemptable_skipping(&blocked)? {
+            let Some(job) = catalog.next_write(SETTLE_SECS)? else {
+                if catalog.writes_attemptable()? {
                     self.tell_dropped(dropped);
                     // Come back when the newest change has settled (or at once for a new one); a stop ends the wait.
                     let settle = u64::try_from(SETTLE_SECS).unwrap_or(u64::MAX);
@@ -387,13 +409,12 @@ impl Inner {
                     }
                     continue;
                 }
-                if !blocked.is_empty() {
-                    // Only the writes of a drive that is away are left: they are tried again after `IDLE_CHECK`, the
-                    // drive's recheck, not at each settle time (each try writes to the catalog). A wake of any kind
-                    // tries them at once.
+                if catalog.any_parked()? {
+                    // Only parked writes are left: their folders are probed by the ticks, at most PROBE_WAIT apart, so
+                    // the drain comes round at that pace (a wake of any kind comes at once). Each try writes nothing.
                     self.tell_dropped(dropped);
-                    blocked.clear();
-                    if waker.wait(Some(IDLE_CHECK)) == Woke::Quit {
+                    let every = u64::try_from(PROBE_WAIT.as_secs()).unwrap_or(u64::MAX);
+                    if waker.wait(Some(Duration::from_secs(every))) == Woke::Quit {
                         return Ok(());
                     }
                     continue;
@@ -417,7 +438,10 @@ impl Inner {
                         shown_file(catalog, &job),
                         catalog.rules().display(temp)
                     );
-                    catalog.write_failed(&job, &message, true)?;
+                    // Parked on its folder, so it is not offered at each settle time; a job that can't be parked counts as a
+                    // failure, which bounds its retries.
+                    let parked = catalog.park_write(&job, unix_now())?;
+                    catalog.write_failed(&job, &message, parked)?;
                     tracing::trace!(
                         file = job.file_id.get(),
                         kind = ?job.kind(),
@@ -428,11 +452,8 @@ impl Inner {
                         s.error = Some(WriteError::Failed(Cause::Error(message)));
                         s.error_file = Some(job.file_id);
                     });
-                    // Not returned from: the other jobs run now, and this one waits (`blocked`). Returning here would
-                    // starve every write behind it while the drive is away.
-                    if !blocked.contains(&job.file_id) {
-                        blocked.push(job.file_id);
-                    }
+                    // Not returned from: the other jobs run now, and this one waits parked. Returning here would starve
+                    // every write behind it while the drive is away.
                     continue;
                 }
                 tracing::trace!(file = job.file_id.get(), kind = ?job.kind(), outcome = "dropped", "writeback.file");
@@ -466,6 +487,8 @@ impl Inner {
                         outcome = "written",
                         "writeback.file"
                     );
+                    // The folder was there for it: the folder's other parked jobs are released (`release_folder_of`).
+                    catalog.release_folder_of(job.file_id)?;
                     self.update_status(|s| {
                         s.error = None;
                         s.error_file = None;
@@ -484,7 +507,7 @@ impl Inner {
                     let offline = !panicked
                         && io_kind(&e).is_some_and(|kind| {
                             matches!(kind, std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound)
-                                && !self.folder_present(catalog, job.file_id)
+                                && self.folder_away(catalog, job.file_id)
                         });
                     // A copy that may have started, whose original was deleted outside the app since its folder's removal
                     // began: there is nothing left to finish it into. Its temp is the only whole copy, so it stays where it
@@ -511,8 +534,11 @@ impl Inner {
                         });
                         continue;
                     }
+                    // An offline job is parked on its folder (`park_write`), and then its failure is not an attempt. One
+                    // that can't be parked counts as an attempt, as any failure does.
+                    let parked = offline && catalog.park_write(&job, unix_now())?;
                     let cause = Cause::from(&e);
-                    let at_cap = !offline && job.attempts.saturating_add(1) >= MAX_ATTEMPTS;
+                    let at_cap = !parked && job.attempts.saturating_add(1) >= MAX_ATTEMPTS;
                     // At the cap, a copy that may have started says so: the original may be incomplete, and its temp
                     // (kept, with its record) holds the whole new content.
                     let error = match copy_temp(catalog, &job, &e) {
@@ -521,8 +547,8 @@ impl Inner {
                         }
                         _ => WriteError::Failed(cause),
                     };
-                    catalog.write_failed(&job, &write_error_words(&error), offline)?;
-                    if offline {
+                    catalog.write_failed(&job, &write_error_words(&error), parked)?;
+                    if parked {
                         tracing::trace!(
                             file = job.file_id.get(),
                             kind = ?job.kind(),
@@ -547,28 +573,60 @@ impl Inner {
                         s.error = Some(error);
                         s.error_file = Some(job.file_id);
                     });
-                    if offline {
-                        // The other jobs go on meanwhile; this one waits for its drive (`blocked`).
-                        if !blocked.contains(&job.file_id) {
-                            blocked.push(job.file_id);
-                        }
+                    if parked {
+                        // The other jobs go on meanwhile; this one waits parked on its folder (`park_write`).
                         continue;
                     }
+                    // The write reached its folder, so the folder is there: its other parked jobs are released.
+                    catalog.release_folder_of(job.file_id)?;
                 }
             }
         }
     }
 
-    /// Whether the folder the file is in exists, so its drive is there. A catalog error is not an answer: the folder is
-    /// taken as there, so the failure counts as an attempt and the job is retried, instead of waiting as offline.
+    /// Whether the folder the file is in exists, so its drive is there (see [`Inner::folder_away`]).
     fn folder_present(&self, catalog: &Catalog, file_id: FileId) -> bool {
-        match catalog.file_folder(file_id) {
-            Ok(folder) => folder.is_some_and(|p| disk_path(catalog.rules(), &p).is_dir()),
+        !self.folder_away(catalog, file_id)
+    }
+
+    /// Whether the file's folder is away, for the offline rule: not there, or not answering within [`PROBE_WAIT`]. The check
+    /// runs on a thread of its own, so a share that has stopped answering is away at the wait and the drain goes on (the
+    /// check goes on, unwaited, on its thread). A slow share is parked, not counted as an attempt. A catalog error is not an
+    /// answer: the folder is taken as there, so the failure counts as an attempt and the job is retried, instead of
+    /// waiting as offline.
+    fn folder_away(&self, catalog: &Catalog, file_id: FileId) -> bool {
+        let folder = match catalog.file_folder(file_id) {
+            Ok(Some(folder)) => disk_path(catalog.rules(), &folder),
+            Ok(None) => return true,
             Err(e) => {
                 pg_platform::diag::failure("folder_check_failed", &e.to_string());
-                true
+                return false;
+            }
+        };
+        let (answer, answered) = std::sync::mpsc::channel();
+        let checked = std::thread::Builder::new().name("write-folder-check".into()).spawn(move || {
+            let _ = answer.send(prober::is_there(&folder));
+        });
+        match checked {
+            Ok(_) => match answered.recv_timeout(PROBE_WAIT) {
+                Ok(present) => !present,
+                Err(_) => true,
+            },
+            Err(e) => {
+                pg_platform::diag::failure("folder_check_not_started", &e.to_string());
+                false
             }
         }
+    }
+
+    /// The prober's tick, when one is due ([`Prober::due`]): the answers it has are applied and its due probes are
+    /// started. Never waits for a probe.
+    fn tick_prober(&self, catalog: &Catalog) -> Result<()> {
+        let mut prober = self.prober.lock().unwrap_or_else(PoisonError::into_inner);
+        if prober.due(Instant::now()) {
+            prober.tick(catalog, unix_now())?;
+        }
+        Ok(())
     }
 
     fn process(&self, catalog: &Catalog, job: &Job, exiftool: &mut Option<ExifTool>) -> Result<()> {
@@ -607,14 +665,21 @@ impl Inner {
         }
         // Taken before the read: a save by another program after it shows when the original is opened for the copy.
         let before = stat(&path)?;
-        // The original's bytes are read only where they are used: a turn rewrites them, and a format the analysis
-        // didn't give is sniffed from them. A rating's new content is ExifTool's, made from the file on disk.
-        let bytes = if known.is_none() || job.kind() == WriteKind::Rotation {
+        // The original is read whole only for a turn, whose pixels `rotate` turns in memory. A format the analysis didn't
+        // give is sniffed from the file's first bytes (`SNIFF_BYTES`), for either kind. A rating's new content is
+        // ExifTool's, made from the file on disk, and never held here.
+        let rotated = job.kind() == WriteKind::Rotation;
+        let bytes = if rotated {
             std::fs::read(&path).map_err(|e| Error::io(format!("reading {shown}"), e))?
         } else {
             Vec::new()
         };
-        let format = match known.or_else(|| Format::sniff(&bytes)) {
+        let head = match known {
+            Some(_) => Vec::new(),
+            None if rotated => bytes[..bytes.len().min(SNIFF_BYTES)].to_vec(),
+            None => read_head(&path).map_err(|e| Error::io(format!("reading {shown}"), e))?,
+        };
+        let format = match known.or_else(|| Format::sniff(&head)) {
             // Not a format the app reads (an analysis that failed, a file that isn't what its name says), or one that
             // can't hold a rating: a rating stays in the catalog, and the write is done. A turn can't be made.
             Some(f) if job.kind() == WriteKind::Rating && !pg_model::format::can_hold_rating(f) => {
@@ -634,25 +699,35 @@ impl Inner {
         // crash before it was recorded, or a removal that failed after a write), and goes.
         remove_temp_file(&temp);
 
-        // Step 1: the new content, complete, in the temp.
-        let data = match job.write {
+        // Step 1: the new content, complete, in the temp. Its effect's EXIF tag is what a turn's effect records: taken from
+        // the bytes a turn made in memory (`exif_tag`), and none for a rating.
+        let exif = match job.write {
             Write::Rating(rating) => {
                 let tool = ExifTool::running(exiftool, self.exiftool.as_os_str())?;
                 // Unrated is written as 0 stars, and reads back as no rating.
                 tool.write_rating(&path, &temp, rating.map_or(0, |stars| stars.get()))?;
+                // The read-back takes the temp whole (`Meta::read` reads a slice): the one whole-file read left in a
+                // rating's write, and it is dropped before the copy.
                 let written = std::fs::read(&temp).map_err(|e| Error::io(format!("reading {shown_temp}"), e))?;
                 if Meta::read(&written, format, &mut MetaScratch::default()).rating != rating {
                     remove_temp_file(&temp);
                     return Err(Error::invalid(format!("{shown}: the rating didn't read back after writing it")));
                 }
-                written
+                drop(written);
+                None
             }
             Write::Rotation(turns) => {
+                // The turned bytes are made in memory by `rotate` (pg_edit), and written to the temp through a staged
+                // file: complete and synced under the temp's name, or not there at all.
                 let write_temp = |new: Vec<u8>| -> Result<Vec<u8>> {
-                    std::fs::write(&temp, &new).map_err(|e| Error::io(format!("writing {shown_temp}"), e))?;
+                    let mut staged =
+                        Staged::create(&temp).map_err(|e| Error::io(format!("writing {shown_temp}"), e))?;
+                    std::io::Write::write_all(&mut staged, &new)
+                        .map_err(|e| Error::io(format!("writing {shown_temp}"), e))?;
+                    staged.commit().map_err(|e| Error::io(format!("writing {shown_temp}"), e))?;
                     Ok(new)
                 };
-                match rotate(&bytes, format, turns)? {
+                let data = match rotate(&bytes, format, turns)? {
                     Outcome::Rewritten(new) => write_temp(new)?,
                     Outcome::Orientation(o) => match patch_orientation(&bytes, format, o) {
                         Some(new) => write_temp(new)?,
@@ -681,10 +756,12 @@ impl Inner {
                         }
                     },
                     Outcome::Catalog => return self.keep_turn_in_catalog(catalog, job, turns),
-                }
+                };
+                Some(exif_tag(&data))
             }
         };
-        let hash = FileHash::of(&data);
+        // The new content's hash, streamed from the temp: the copy and its record check the same bytes.
+        let hash = hash_file(&temp).map_err(|e| Error::io(format!("reading {shown_temp}"), e))?;
 
         // Step 2: the original, open for the copy and as it was read, with the temp durable. Until it is recorded, a
         // failure leaves the original untouched: the temp goes, and the next attempt starts from the file.
@@ -718,7 +795,7 @@ impl Inner {
         // From here until `done` records the write, readers know the file may be part-written
         // (pg_model::state::FileState::writing), and a failure leaves the temp for the next attempt to finish from.
         // Every failure from here on is one where the copy may have started, so it is given the temp (`CopyStarted`).
-        let copy = CopyInto { file, data: &data, before, hash };
+        let copy = CopyInto { file, temp: &temp, before, hash, exif };
         self.copy_and_done(catalog, job, &path, copy).map_err(|e| Error::copy_started(rules.display(&temp_rule), e))?;
         // The write is recorded: the temp is a leftover now, and one that can't be removed is cleared by the next
         // write of the file.
@@ -745,28 +822,30 @@ impl Inner {
     fn copy_and_done(&self, catalog: &Catalog, job: &Job, path: &Path, copy: CopyInto<'_>) -> Result<()> {
         #[cfg(any(test, feature = "fault"))]
         fault::in_copy(self.fault, job.file_id).map_err(|e| Error::io("copying", e))?;
-        write_into(copy.file, copy.data)?;
+        let CopyInto { file, temp, before, hash, exif } = copy;
+        copy_into(temp, &file)?;
+        drop(file);
         let after = stat(path)?;
-        self.complete_write(catalog, job, copy.before, &copy.hash, copy.data, after)
+        self.complete_write(catalog, job, before, &hash, exif, after)
     }
 
     /// The tail of a write whose new content is in the original, which now has (size, mtime) `after`: the write is
     /// recorded as done with what it changed (`before`, the state the copy read, and for a rating the BLAKE3 `hash` of
     /// the new bytes, so the analysis follows the file), then the file's thumbnails follow it. A rating's pixels are the
     /// same, so its thumbnails take the file's new mtime; a turn changed the pixels, which the app reloads. A fresh copy and
-    /// a recovered one both end here.
+    /// a recovered one both end here. `exif` is the EXIF tag the new bytes carry, for a turn.
     fn complete_write(
         &self,
         catalog: &Catalog,
         job: &Job,
         before: (u64, i64),
         hash: &FileHash,
-        data: &[u8],
+        exif: Option<Orientation>,
         after: (u64, i64),
     ) -> Result<()> {
         let metadata_only = matches!(job.write, Write::Rating(_)).then_some(*hash);
         let rewrite = Rewrite { before: Some(before), after, metadata_only };
-        catalog.write_done(job, Self::rewrote(job, rewrite, data))?;
+        catalog.write_done(job, Self::rewrote(job, rewrite, exif))?;
         match job.write {
             Write::Rating(_) => {
                 // If the thumbnails can't follow the file (the cache busy or closing), they are only made again: the
@@ -801,23 +880,30 @@ impl Inner {
         let written = Job { write: carried, ..job.clone() };
         let temp_path = disk_path(rules, temp);
         let record = catalog.temp_record(job)?;
-        let copied = match (record, std::fs::read(&temp_path)) {
-            (Some(record), Ok(data)) if FileHash::of(&data) == record.hash => Some((record, data)),
-            (_, Ok(_)) => {
-                tracing::trace!(file = job.file_id.get(), outcome = "temp_unrecognized", "writeback.file");
-                None
-            }
-            // A temp that is gone is a copy that can't be made from; the original decides in `lost_temp`.
-            (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            (_, Err(e)) => return Err(Error::io(format!("reading {}", rules.display(temp)), e)),
+        // The temp is copied in only when it is the content its record hashes to. The check streams the temp, so the
+        // temp is not held here. A temp without a record can't be checked, so it is not copied from.
+        let copied = match record {
+            Some(record) => match hash_file(&temp_path) {
+                Ok(hash) if hash == record.hash => Some(record),
+                Ok(_) => {
+                    tracing::trace!(file = job.file_id.get(), outcome = "temp_unrecognized", "writeback.file");
+                    None
+                }
+                // A temp that is gone is a copy that can't be made from; the original decides in `lost_temp`.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(Error::io(format!("reading {}", rules.display(temp)), e)),
+            },
+            None => None,
         };
-        let Some((record, data)) = copied else {
+        let Some(verified) = copied else {
             return self.lost_temp(catalog, job, &written, record, (path, shown), &temp_path);
         };
         let file = inplace::open_original(native, shown)?;
-        write_into(file, &data)?;
+        copy_into(&temp_path, &file)?;
+        drop(file);
         let after = stat(path)?;
-        self.complete_write(catalog, &written, record.before, &record.hash, &data, after)?;
+        let exif = Self::tag_of(&written, &temp_path)?;
+        self.complete_write(catalog, &written, verified.before, &verified.hash, exif, after)?;
         remove_temp_file(&temp_path);
         Ok(())
     }
@@ -837,10 +923,11 @@ impl Inner {
         temp_path: &Path,
     ) -> Result<()> {
         let Some(record) = record else { return self.copy_lost(catalog, job, shown, temp_path) };
-        let data = std::fs::read(path).map_err(|e| Error::io(format!("reading {shown}"), e))?;
-        if FileHash::of(&data) == record.hash {
+        let now_hash = hash_file(path).map_err(|e| Error::io(format!("reading {shown}"), e))?;
+        if now_hash == record.hash {
             let after = stat(path)?;
-            self.complete_write(catalog, written, record.before, &record.hash, &data, after)?;
+            let exif = Self::tag_of(written, path)?;
+            self.complete_write(catalog, written, record.before, &record.hash, exif, after)?;
             remove_temp_file(temp_path);
             return Ok(());
         }
@@ -861,12 +948,28 @@ impl Inner {
         Ok(())
     }
 
-    /// The effect of a job that rewrote its file (`data`, the bytes it now holds): the rating it now holds, or the turns
-    /// it shows, with the EXIF orientation tag those bytes carry.
-    fn rewrote(job: &Job, rewrite: Rewrite, data: &[u8]) -> WriteEffect {
+    /// The effect of a job that rewrote its file: the rating it now holds, or the turns it shows, with the EXIF orientation
+    /// tag the new bytes carry (`exif`, given for a turn).
+    fn rewrote(job: &Job, rewrite: Rewrite, exif: Option<Orientation>) -> WriteEffect {
+        match (job.write, exif) {
+            (Write::Rating(rating), _) => WriteEffect::FileRating { rewrite, rating },
+            (Write::Rotation(turns), tag) => {
+                WriteEffect::TurnedBack { rewrite, turns, exif: tag.unwrap_or(Orientation::UPRIGHT) }
+            }
+        }
+    }
+
+    /// The EXIF orientation tag of the file at `path`, for a job's effect: `None` for a rating, which has none. A turn's
+    /// tag is read from the file's bytes, which are whole here: only the recovery paths come this way, as a fresh write has
+    /// its turned bytes in memory already.
+    fn tag_of(job: &Job, path: &Path) -> Result<Option<Orientation>> {
         match job.write {
-            Write::Rating(rating) => WriteEffect::FileRating { rewrite, rating },
-            Write::Rotation(turns) => WriteEffect::TurnedBack { rewrite, turns, exif: exif_tag(data) },
+            Write::Rating(_) => Ok(None),
+            Write::Rotation(_) => {
+                let data = std::fs::read(path)
+                    .map_err(|e| Error::io(format!("reading {}", pg_platform::names::shown(path)), e))?;
+                Ok(Some(exif_tag(&data)))
+            }
         }
     }
 
@@ -935,6 +1038,7 @@ mod tests {
             notices: sink,
             fault: None,
             fault_fired: std::sync::atomic::AtomicBool::new(false),
+            prober: Mutex::new(Prober::new()),
         };
         (inner, quiet)
     }
@@ -956,7 +1060,7 @@ mod tests {
         let counted = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let seen = counted.clone();
         let service = Service::start("writeback-checkpoint-probe", move |waker| {
-            let c = Catalog::open(&inner.catalog_path, pg_platform::native::PATH_RULES).unwrap();
+            let c = Catalog::open(&inner.catalog_path, pg_platform::native::PATH_RULES, Role::Pool).unwrap();
             let mut exiftool = None;
             inner.drain(waker, &c, &mut exiftool).unwrap();
             seen.store(c.passive_checkpoints(), std::sync::atomic::Ordering::SeqCst);

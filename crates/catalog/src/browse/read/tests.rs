@@ -11,6 +11,7 @@ use pg_query::condition;
 use rusqlite::types::Value;
 
 use super::scope::{SCOPE_FROM, scope};
+use crate::Role;
 use crate::core::Catalog;
 use crate::error::Result;
 use pg_model::analysis::{THUMBHASH_MAX, ThumbHash};
@@ -409,7 +410,7 @@ fn the_tree_is_built_as_before() {
 fn real_tree_is_built_as_before() {
     let path = std::env::var_os(pg_testkit::inputs::TEST_CATALOG).expect(pg_testkit::inputs::TEST_CATALOG);
     let rules = raw::recorded_rules(std::path::Path::new(&path));
-    let c = crate::core::Catalog::open(std::path::Path::new(&path), rules).unwrap();
+    let c = crate::core::Catalog::open(std::path::Path::new(&path), rules, Role::Keeper).unwrap();
     let rows: Vec<(i64, String, i64)> =
         raw::rows_of(&c, &FOLDER_COUNTS.replace("(SELECT path FROM", "(SELECT CAST(path AS TEXT) FROM"), [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -555,7 +556,7 @@ fn real_names_sort_and_scope_as_the_reference() {
     // The reference order and scopes below are Windows': case folding, drives merged. A POSIX catalog is checked by the
     // rule-generic tests instead.
     assert_eq!(rules, PathRules::Windows, "the reference order and scopes are Windows'");
-    let c = crate::core::Catalog::open(std::path::Path::new(&path), rules).unwrap();
+    let c = crate::core::Catalog::open(std::path::Path::new(&path), rules, Role::Keeper).unwrap();
     let files: Vec<(String, String)> = raw::rows_of(
         &c,
         "SELECT CAST(fo.path AS TEXT), CAST(f.name AS TEXT) FROM files f JOIN folders fo ON fo.id = f.folder_id",
@@ -726,9 +727,9 @@ fn lists_read_the_order_index(rules: PathRules) {
 
 under_both_rules!(lists_read_the_order_index, lists_read_the_order_index_windows, lists_read_the_order_index_posix);
 
-/// The Duplicates filter's hash probes use the partial hash indexes (which hold only hashed rows): its `x = y` terms
-/// imply `x IS NOT NULL`, so the planner takes them, in both directions of the filter.
-fn the_duplicates_filter_reads_the_partial_hash_indexes(rules: PathRules) {
+/// The Duplicates filter's hash probes are lookups of `hash_runs` by its key (kind, hash), in both directions of the
+/// filter: a run is found by the primary key of the table, which is clustered (`WITHOUT ROWID`).
+fn the_duplicates_filter_probes_hash_runs_by_its_key(rules: PathRules) {
     let c = library(rules);
     for wanted in [true, false] {
         let (scope, values) = scope(c.rules(), &folder_of(&c, ""), true);
@@ -738,15 +739,125 @@ fn the_duplicates_filter_reads_the_partial_hash_indexes(rules: PathRules) {
             &grid_sql(&scope, &duplicates.sql, Sort::default()),
             params_from_iter(values.into_iter().chain(duplicates.params)),
         );
-        assert!(plan.contains("INDEX analysis_file_hash (file_hash=?)"), "{wanted}: {plan}");
-        assert!(plan.contains("INDEX analysis_pixel_hash (pixel_hash=?)"), "{wanted}: {plan}");
+        assert!(plan.matches("(kind=? AND hash=?)").count() >= 2, "{wanted}: a run probe per hash kind: {plan}");
+        assert!(!plan.contains("SCAN hr"), "{wanted}: {plan}");
     }
 }
 
 under_both_rules!(
-    the_duplicates_filter_reads_the_partial_hash_indexes,
-    the_duplicates_filter_reads_the_partial_hash_indexes_windows,
-    the_duplicates_filter_reads_the_partial_hash_indexes_posix
+    the_duplicates_filter_probes_hash_runs_by_its_key,
+    the_duplicates_filter_probes_hash_runs_by_its_key_windows,
+    the_duplicates_filter_probes_hash_runs_by_its_key_posix
+);
+
+/// Today's Duplicates filter, the EXISTS forms over `analysis` (the hashes, a partner without an error and present) and
+/// over the pairs. The oracle: `hash_runs` must give the same answer for every file, present or not.
+const DUPLICATES_EXISTS_REFERENCE: &str = concat!(
+    "(EXISTS (SELECT 1 FROM analysis d JOIN files df ON df.id = d.file_id
+        WHERE d.file_id != f.id AND d.error IS NULL AND df.missing = 0 AND d.file_hash = a.file_hash)
+      OR EXISTS (SELECT 1 FROM analysis d JOIN files df ON df.id = d.file_id
+        WHERE d.file_id != f.id AND d.error IS NULL AND df.missing = 0 AND d.pixel_hash = a.pixel_hash)
+      OR EXISTS (SELECT 1 FROM pdq_pairs p JOIN files o ON o.id = p.b
+        WHERE p.a = f.id AND p.distance <= ",
+    pg_model::group_distance!(),
+    " AND o.missing = 0)
+      OR EXISTS (SELECT 1 FROM pdq_pairs p JOIN files o ON o.id = p.a
+        WHERE p.b = f.id AND p.distance <= ",
+    pg_model::group_distance!(),
+    " AND o.missing = 0))"
+);
+
+/// The Duplicates filter equals its EXISTS reference on every file, through the cases the `hash_runs` probe has to get
+/// right: duplicates by file hash and by pixel hash, a missing twin, a present file with a missing twin, cascade deletes
+/// of present and of missing files with twins, a hash with three members, a failed analysis and no analysis.
+fn the_duplicates_filter_equals_the_exists_reference(rules: PathRules) {
+    let c = library(rules);
+    let file = |id: i64, name: &'static str, missing: bool| fixture::File {
+        missing,
+        ..fixture::File::new(FileId::new(id), FolderId::new(1), name, 1, 1)
+    };
+    fixture::insert(
+        &c,
+        &[
+            file(5, "t5.jpg", false),
+            file(6, "t6.jpg", false),
+            file(7, "t7.jpg", false),
+            file(8, "t8.jpg", true),
+            file(9, "t9.jpg", false),
+            file(10, "t10.jpg", false),
+            file(11, "t11.jpg", false),
+            file(12, "t12.jpg", false),
+            file(13, "t13.jpg", false),
+            file(14, "t14.jpg", true),
+            file(15, "t15.jpg", true),
+            file(16, "t16.jpg", false),
+            file(17, "t17.jpg", false),
+            file(18, "t18.jpg", false),
+            file(19, "t19.jpg", true),
+        ],
+    )
+    .unwrap();
+    for id in [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 19] {
+        raw::insert_analysis(&c, &raw::AnalysisRow::image(id, 1, 1));
+    }
+    raw::insert_analysis(&c, &raw::AnalysisRow { error: Some("bad"), ..raw::AnalysisRow::image(16, 1, 1) });
+    // The hashes are set after the analyses are made, as the Hashes pass sets them: each set is a hash moving onto a row.
+    raw::set_file_hash(&c, &[5, 6], &[0xA]);
+    raw::set_file_hash(&c, &[7, 8], &[0xB]);
+    raw::set_file_hash(&c, &[11, 12, 13], &[0xC]);
+    raw::set_file_hash(&c, &[14, 15], &[0xD]);
+    raw::set_pixel_hash(&c, &[9, 10], &[0x1]);
+    raw::set_pixel_hash(&c, &[18, 19], &[0x2]);
+
+    // Both forms, for every file (missing ones too), as one statement: the filter's text and the reference's.
+    let check = |c: &crate::Catalog, step: &str| -> Vec<i64> {
+        let filter = condition(&Query { duplicates: Some(true), ..Query::default() }).sql;
+        let sql = format!(
+            "SELECT f.id, {filter}, {DUPLICATES_EXISTS_REFERENCE}
+             FROM files f LEFT JOIN analysis a ON a.file_id = f.id AND a.error IS NULL ORDER BY f.id"
+        );
+        let mut stmt = c.conn.prepare(&sql).unwrap();
+        let rows: Vec<(i64, bool, bool)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut duplicates = Vec::new();
+        for (id, by_runs, by_exists) in rows {
+            assert_eq!(by_runs, by_exists, "{step}: file {id}");
+            if by_runs {
+                duplicates.push(id);
+            }
+        }
+        duplicates
+    };
+    assert_eq!(check(&c, "the fixture"), [5, 6, 8, 9, 10, 11, 12, 13, 19]);
+    let mut listed = ids(&c, "", true, &Query { duplicates: Some(true), ..Query::default() }, Sort::default());
+    listed.sort_unstable();
+    assert_eq!(listed, [5, 6, 9, 10, 11, 12, 13], "the lists show the present ones");
+
+    raw::set_missing(&c, FileId::new(6));
+    assert_eq!(check(&c, "a present file's twin goes missing"), [6, 8, 9, 10, 11, 12, 13, 19]);
+    c.conn.execute("DELETE FROM files WHERE id = 5", []).unwrap();
+    assert_eq!(check(&c, "a present file with a missing twin is deleted"), [8, 9, 10, 11, 12, 13, 19]);
+    c.conn.execute("DELETE FROM files WHERE id = 8", []).unwrap();
+    assert_eq!(check(&c, "a missing file with a present twin is deleted"), [9, 10, 11, 12, 13, 19]);
+    c.conn.execute("DELETE FROM files WHERE id = 12", []).unwrap();
+    assert_eq!(check(&c, "one of three is deleted"), [9, 10, 11, 13, 19]);
+    c.conn.execute("UPDATE analysis SET file_hash = NULL WHERE file_id = 13", []).unwrap();
+    assert_eq!(check(&c, "a hash taken off an analysis"), [9, 10, 19]);
+    raw::set_missing(&c, FileId::new(18));
+    assert_eq!(check(&c, "both pixel twins missing"), [9, 10]);
+    c.conn.execute("UPDATE files SET missing = 0 WHERE id = 19", []).unwrap();
+    assert_eq!(check(&c, "a missing twin comes back"), [9, 10, 18]);
+    raw::set_missing(&c, FileId::new(10));
+    assert_eq!(check(&c, "a present twin goes missing"), [10, 18]);
+}
+
+under_both_rules!(
+    the_duplicates_filter_equals_the_exists_reference,
+    the_duplicates_filter_equals_the_exists_reference_windows,
+    the_duplicates_filter_equals_the_exists_reference_posix
 );
 
 fn facets_filter(rules: PathRules) {

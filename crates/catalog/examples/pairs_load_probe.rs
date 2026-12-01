@@ -20,7 +20,7 @@
 //! - `analysis`: `analysis` alone, scanned with the quality filter, file id, blob and quality read;
 //! - `files-sets`: what step 8 would read from `files` instead of a lookup per row: the displaced ids, the present ids
 //!   and the present pending ids, each from an index alone;
-//! - `identity`: the ids of every file with an identity (`volume IS NOT NULL`), from `UNIQUE(volume, file_ref)`'s
+//! - `identity`: the ids of every file with an identity (`volume IS NOT NULL`), from the `files_identity` index's
 //!   index alone: the analyses with a file, displaced ones left out;
 //! - `analysis-cached`: `analysis` on a warm connection, as `cached`;
 //! - `owed`: `pairs_owed`'s ids, in order.
@@ -106,7 +106,7 @@ fn main() -> Result<()> {
     }
     show_plans(&open(&db, cache_kib()?)?)?;
     // The pass opens it as the app's catalog: held open (untimed) while the variants run, as during a pass.
-    let catalog = pg_catalog::Catalog::open(&db, PATH_RULES)?;
+    let catalog = pg_catalog::Catalog::open(&db, PATH_RULES, pg_catalog::Role::Keeper)?;
 
     let mut times: BTreeMap<&str, Vec<Run>> = BTreeMap::new();
     for run in 0..runs {

@@ -32,12 +32,16 @@ pub mod ledger;
 pub mod pair;
 pub mod queue;
 
+mod batch;
 mod borders;
 mod cache;
 mod classify;
 mod convert;
 mod core;
+mod counts;
 mod current;
+mod cursors;
+mod keyset;
 mod lease;
 mod lifecycle;
 mod listing;
@@ -45,30 +49,40 @@ mod lookup;
 mod progress;
 pub use progress::{FreeSpace, NoProgress, PreparePhase, PrepareProgress};
 mod rebuild;
+mod role;
 mod roots;
 mod seen;
+mod subtree;
 mod transaction;
 mod types;
+mod upgrade;
 mod work;
 mod writers;
 
 mod error;
-pub use error::{Error, Result};
+pub use error::{Error, Result, skip_while_upgrading};
 mod removal;
 pub use removal::{Discarded, Driven, Marker};
 mod schema;
 
 pub use self::core::{BoundedCache, Catalog, Prepare, Reader, ScanLease, Tx};
+pub use batch::WriteBatch;
+pub use cursors::{Cursor, PAGE_ROWS, Page};
+pub use role::Role;
 pub use roots::FolderRowReader;
+pub use seen::{Probe, Relist};
 pub use transaction::{Patience, PatienceGuard, wait_for_writers};
 pub use types::{
     CatalogCounts, CropGap, CropSource, Folder, FolderRows, Listed, PairingMarks, PairingWork, PlaceholderWork, Prior,
     Rebuilt, Recorded, SCAN_LEASE_SECS, ScannedFile, Skip, SkipReason, Versions, VolumeSet, WorkItem, WriteTarget,
 };
-pub use work::{CandidateRead, ThumbCandidate};
+pub use upgrade::{Need, Progress, Step};
+pub use work::{CandidateRead, ThumbCandidate, WalkCandidate};
 // The writers are reached through `Tx`'s accessors, which name them in their signatures. Two of their argument types are
 // re-exported because callers outside the crate build them (the import's hashes and pairs passes).
 pub use writers::{OwedHashes, PairsBatch};
 
+#[cfg(test)]
+mod missing_writes;
 #[cfg(test)]
 mod test_support;

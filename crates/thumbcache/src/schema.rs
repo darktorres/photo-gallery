@@ -8,15 +8,17 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 use crate::error::{Error, Result};
-use crate::maintenance::{Drift, heal_if_due};
+use crate::maintenance::heal_is_due;
 use pg_model::notice::StartOverReason;
 use pg_model::versions::CACHE_VERSION;
 
 /// `PRAGMA auto_vacuum`'s value for incremental vacuum (0 none, 1 full, 2 incremental).
 const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
-/// A new cache file's tables, at [`CACHE_VERSION`].
-const SCHEMA: &str = "
+/// A new cache file's tables, at [`CACHE_VERSION`]. Read with the triggers below: every counter here is kept exact by
+/// them, in the statement that changes the entries, so a counter is never a sum taken over the entries (only the heal
+/// checks it, a chunk at a time).
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE entries(
     id        INTEGER PRIMARY KEY,
     file_id   INTEGER NOT NULL,  -- catalog files.id
@@ -27,18 +29,35 @@ CREATE TABLE entries(
     bytes     INTEGER NOT NULL,
     last_used INTEGER NOT NULL,  -- Unix seconds, to the hour (TOUCH_AGE)
     UNIQUE(file_id, height));
+-- A height's entries in file-id order: a pass's merge with the catalog reads only its height's (`with_entries`).
+CREATE INDEX entries_height ON entries(height, file_id);
+-- Eviction's order within a height: least recently used first, then bytes, then id (the rowid, the index's last key).
 -- Eviction reads only this index.
-CREATE INDEX entries_lru ON entries(last_used, height, bytes);
+CREATE INDEX entries_height_lru ON entries(height, last_used, bytes);
 -- The JPEG of entry `id`.
 CREATE TABLE data(
     id   INTEGER PRIMARY KEY,
     jpeg BLOB NOT NULL);
--- Sum and count of entries, kept by the triggers in the statements that change them.
+-- Sum and count of all entries, kept by the triggers.
 CREATE TABLE totals(
     one   INTEGER PRIMARY KEY CHECK (one = 1),
     bytes INTEGER NOT NULL,
     count INTEGER NOT NULL);
 INSERT INTO totals VALUES (1, 0, 0);
+-- Per height: the sum and count of its entries, kept by the triggers. A height with no entries has no row.
+CREATE TABLE height_totals(
+    height INTEGER PRIMARY KEY CHECK (height BETWEEN 16 AND 2048),
+    bytes  INTEGER NOT NULL,
+    count  INTEGER NOT NULL);
+-- Per height and chunk of 65,536 ids (`id >> 16`): the sum and count of those entries, kept by the triggers. The heal
+-- checks one chunk at a time against the entries (`maintenance::heal_chunk`), so it is exact while other writers run:
+-- each chunk's rows are changed in the same transaction that changes its entries. A chunk with no entries has no rows.
+CREATE TABLE chunk_heights(
+    chunk  INTEGER NOT NULL,
+    height INTEGER NOT NULL CHECK (height BETWEEN 16 AND 2048),
+    bytes  INTEGER NOT NULL,
+    count  INTEGER NOT NULL,
+    PRIMARY KEY (chunk, height));
 -- The size limit, in bytes, for every process that writes the file (the row is made with the file).
 CREATE TABLE limits(
     one INTEGER PRIMARY KEY CHECK (one = 1),
@@ -53,21 +72,45 @@ CREATE TABLE checked(
     height    INTEGER PRIMARY KEY CHECK (height BETWEEN 16 AND 2048),
     evictions INTEGER NOT NULL);
 -- Per height and catalog volume: the catalog's change number (files.seq) up to which every file of that volume was
--- checked for a current entry. No row: not known, so the height is looked at whole.
+-- checked for a current entry. No row: not known, so the height is looked at whole. A row whose `walk` is set is not a
+-- checkpoint: it is a walk of the volume (`thumbs::pending`) that stopped before it finished: `seq` is the change
+-- number the walk started at (the checkpoint it will make, when the round completes), and `walk` is the key
+-- the walk read up to (16 bytes, see `types::WalkKey`). A completed round clears `walk`; an eviction deletes the row.
 CREATE TABLE checkpoints(
     height INTEGER NOT NULL CHECK (height BETWEEN 16 AND 2048),
     volume INTEGER NOT NULL,
     seq    INTEGER NOT NULL,
+    walk   BLOB,
     PRIMARY KEY (height, volume));
 CREATE TRIGGER entries_added AFTER INSERT ON entries BEGIN
     UPDATE totals SET bytes = bytes + new.bytes, count = count + 1;
+    INSERT INTO height_totals(height, bytes, count) VALUES (new.height, new.bytes, 1)
+        ON CONFLICT(height) DO UPDATE SET bytes = bytes + excluded.bytes, count = count + 1;
+    INSERT INTO chunk_heights(chunk, height, bytes, count) VALUES (new.id >> 16, new.height, new.bytes, 1)
+        ON CONFLICT(chunk, height) DO UPDATE SET bytes = bytes + excluded.bytes, count = count + 1;
 END;
 CREATE TRIGGER entries_removed AFTER DELETE ON entries BEGIN
     UPDATE totals SET bytes = bytes - old.bytes, count = count - 1;
+    UPDATE height_totals SET bytes = bytes - old.bytes, count = count - 1 WHERE height = old.height;
+    DELETE FROM height_totals WHERE height = old.height AND count = 0;
+    UPDATE chunk_heights SET bytes = bytes - old.bytes, count = count - 1
+        WHERE chunk = old.id >> 16 AND height = old.height;
+    DELETE FROM chunk_heights WHERE chunk = old.id >> 16 AND height = old.height AND count = 0;
     DELETE FROM data WHERE id = old.id;
 END;
-CREATE TRIGGER entries_resized AFTER UPDATE OF bytes ON entries BEGIN
+-- An entry that changes its size or its height leaves its old height and chunk and joins the new ones. (Its bytes
+-- change in the totals alone, since the count stays; the height and chunk moves net out when they are the same.)
+CREATE TRIGGER entries_resized AFTER UPDATE OF bytes, height ON entries BEGIN
     UPDATE totals SET bytes = bytes - old.bytes + new.bytes;
+    UPDATE height_totals SET bytes = bytes - old.bytes, count = count - 1 WHERE height = old.height;
+    DELETE FROM height_totals WHERE height = old.height AND count = 0;
+    INSERT INTO height_totals(height, bytes, count) VALUES (new.height, new.bytes, 1)
+        ON CONFLICT(height) DO UPDATE SET bytes = bytes + excluded.bytes, count = count + 1;
+    UPDATE chunk_heights SET bytes = bytes - old.bytes, count = count - 1
+        WHERE chunk = old.id >> 16 AND height = old.height;
+    DELETE FROM chunk_heights WHERE chunk = old.id >> 16 AND height = old.height AND count = 0;
+    INSERT INTO chunk_heights(chunk, height, bytes, count) VALUES (new.id >> 16, new.height, new.bytes, 1)
+        ON CONFLICT(chunk, height) DO UPDATE SET bytes = bytes + excluded.bytes, count = count + 1;
 END;";
 
 /// The `application_id` header field of a cache file (`PGTC`), set when the file is made: with [`SEEDS`] and the schema,
@@ -99,8 +142,9 @@ enum Found {
     /// A cache this build can't use (of another catalog, another layout, or an earlier build's): started over, with
     /// the reason and the cap it had.
     Stale { why: Why, cap: Option<i64> },
-    /// Not a database, or one SQLite finds damaged (`NotADatabase`, `DatabaseCorrupt`): moved aside to
-    /// `<name>.bad` and made anew. Nothing in it can be trusted, its cap included, and it held derived data only.
+    /// Not a database, one SQLite finds damaged (`NotADatabase`, `DatabaseCorrupt`), or one whose check recorded damage
+    /// in its entries ([`record_damage`]): moved aside to `<name>.bad` and made anew. Nothing in it can be trusted, its
+    /// cap included, and it held derived data only.
     Damaged { why: Why },
     /// A database that is not a thumbnail cache: refused, and left as it is.
     Foreign { why: String },
@@ -124,8 +168,20 @@ fn damage(e: &rusqlite::Error) -> Option<Why> {
 }
 
 /// [`damage`] for the first SQLite error in `e`'s chain.
-fn damage_in(e: &Error) -> Option<Why> {
+pub(crate) fn damage_in(e: &Error) -> Option<Why> {
     Damage::in_chain(e).map(why_damaged)
+}
+
+/// The `meta` key a damage found by the day's check (`maintenance::heal_chunk`) is recorded under, with its account. The
+/// file is open when the check finds it, so it is not moved aside then: the next open reads the key ([`read_found`]) and
+/// moves the file aside, as an open that finds damage does, and makes a new one.
+const DAMAGE_KEY: &str = "damaged";
+
+/// Records, in the open file's `meta`, that the check met damage `detail` (see [`DAMAGE_KEY`]). A write that fails
+/// leaves nothing recorded: the check's walk is not done, so the next open runs it again and meets the damage again.
+pub(crate) fn record_damage(conn: &Connection, detail: &str) -> rusqlite::Result<()> {
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)", [DAMAGE_KEY, detail])?;
+    Ok(())
 }
 
 /// The cache's layout as the expectation makes it: the catalog's id is not part of the schema (only the keys of its
@@ -223,6 +279,17 @@ fn read_found(conn: &Connection, catalog_id: &str, expected: &Schema) -> rusqlit
     if let Some(output) = output.filter(|&output| output > pg_model::versions::THUMB_OUTPUT_VERSION) {
         return Ok(Found::Newer { why: output_version_text(Some(output)) });
     }
+    // Damage the day's check found in the entries' pages (`record_damage`) is acted on here, at the next open: the file is
+    // this build's layout and version, so its `meta` is read, and a recorded damage makes it [`Found::Damaged`] (moved
+    // aside, and made anew). Read before the owner, as the owner's own damage would be found the same way.
+    if shape.is_none() && version == CACHE_VERSION {
+        let recorded: Option<String> =
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [DAMAGE_KEY], |r| r.get(0)).optional()?;
+        if let Some(detail) = recorded {
+            let detail = format!("the day's check of its entries found damage: {detail}");
+            return Ok(Found::Damaged { why: Why { reason: StartOverReason::Damaged, detail } });
+        }
+    }
     let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
     // The owner is read last: an earlier layout may have no `meta` table at all.
     let other_build = |detail: String| Some(Why { reason: StartOverReason::OtherBuild, detail });
@@ -248,12 +315,13 @@ fn read_found(conn: &Connection, catalog_id: &str, expected: &Schema) -> rusqlit
 }
 
 /// What [`open_writer`] gives the cache: the writer's connection, why the file was started over and the path of
-/// [`Event::StartedOver`](crate::Event::StartedOver) (`None`: it was kept, or it is new), what the day's check of the totals fixed
-/// (`heal_if_due`), and the shared hold on the file (`pg_dbfile::Live`), kept for as long as the connection is.
+/// [`Event::StartedOver`](crate::Event::StartedOver) (`None`: it was kept, or it is new), whether the day's check of the
+/// totals is due (the writer runs it, `HealIfDue`), and the shared hold on the file (`pg_dbfile::Live`), kept for as long as
+/// the connection is.
 pub(crate) struct OpenedWriter {
     pub(crate) conn: Connection,
     pub(crate) started_over: Option<(Why, PathBuf)>,
-    pub(crate) drift: Option<Drift>,
+    pub(crate) heal_due: bool,
     pub(crate) live: pg_dbfile::Live,
 }
 
@@ -266,8 +334,9 @@ enum Attempt {
 /// The writer's connection to a cache of catalog `catalog_id`, with the cap set if one is given ([`OpenedWriter`]). A file
 /// this build can't use (of another catalog or layout) is deleted with its sidecars and made anew, keeping its cap:
 /// that needs the exclusive hold, so no other program or connection has the file open (a start over is refused
-/// otherwise, and nothing is deleted). A file that is not a database, or one SQLite finds damaged when it is judged,
-/// opened or has its totals checked (`heal_if_due`), is moved aside to `<name>.bad` with its sidecars
+/// otherwise, and nothing is deleted). A file that is not a database, or one SQLite finds damaged when it is judged or
+/// opened (its header and layout; the entries are not read here), or whose check recorded damage in the entries' pages
+/// at an earlier open ([`record_damage`]), is moved aside to `<name>.bad` with its sidecars
 /// (`pg_dbfile::move_aside`, which overwrites nothing) and made anew once; it holds derived data only. A database
 /// that is not a thumbnail cache is refused and left alone, and any other failure (busy, no permission, a full disk)
 /// stays an error. The lock beside the file is held while it is judged, checked and changed, so another process
@@ -345,7 +414,7 @@ fn open_once(path: &Path, catalog_id: &str, cap_bytes: Option<i64>, thumbs_versi
             ))
         })?;
     }
-    let (conn, drift) = match ready(path, catalog_id, cap_bytes.or(cap), thumbs_version, !usable) {
+    let (conn, heal_due) = match ready(path, catalog_id, cap_bytes.or(cap), thumbs_version, !usable) {
         Ok(ready) => ready,
         // The connection is closed (`ready` dropped it) and the exclusive hold goes with this return.
         Err(e) => return damage_in(&e).map(Attempt::Damaged).ok_or(e),
@@ -354,33 +423,32 @@ fn open_once(path: &Path, catalog_id: &str, cap_bytes: Option<i64>, thumbs_versi
     drop(exclusive);
     let live = hold_shared(path)?;
     let started_over = why.map(|why| (why, path.to_path_buf()));
-    Ok(Attempt::Opened(OpenedWriter { conn, started_over, drift, live }))
+    Ok(Attempt::Opened(OpenedWriter { conn, started_over, heal_due, live }))
 }
 
-/// The writer's connection to the judged file ([`open_file`]), and what the day's check of its totals fixed. A file
+/// The writer's connection to the judged file ([`open_file`]), and whether the day's check of its totals is due. A file
 /// made here (`made`) is judged again first, and must be this build's. The file's thumbnails are marked as made by
-/// `thumbs_version` ([`set_thumbs_version`]).
+/// `thumbs_version` ([`set_thumbs_version`]). Nothing here reads the entries: the check runs on the writer, between its
+/// ops, so opening costs the same at any size.
 fn ready(
     path: &Path,
     catalog_id: &str,
     cap_bytes: Option<i64>,
     thumbs_version: i64,
     made: bool,
-) -> Result<(Connection, Option<Drift>)> {
+) -> Result<(Connection, bool)> {
     let mut conn = open_file(path, catalog_id, cap_bytes)?;
     if made && !matches!(judge(path, catalog_id)?, Found::Usable) {
         return Err(Error::invalid(format!("{}: not usable even when made anew", path.display())));
     }
-    let drift = heal_if_due(&mut conn)?;
-    // After the day's check, not in `open_file`: a write before it would commit to a damaged file, which would then be
-    // moved aside changed. This write's failures are judged like the check's: damage moves the file aside
-    // (`open_once`), any other failure is an error. The row is there: a file judged usable has it, and a stale one was
-    // made anew above.
+    let heal_due = heal_is_due(&conn)?;
+    // This write's failures are judged like the open's: damage moves the file aside (`open_once`), any other failure
+    // is an error. The row is there: a file judged usable has it, and a stale one was made anew above.
     if let Some(cap) = cap_bytes {
         conn.execute("UPDATE limits SET cap = ?1", [cap])?;
     }
     set_thumbs_version(&mut conn, thumbs_version)?;
-    Ok((conn, drift))
+    Ok((conn, heal_due))
 }
 
 /// Make the passes' checkpoints this build's: when the file's `meta.thumbs_version` is another (a thumbnailer that may
@@ -439,7 +507,7 @@ fn open_file(path: &Path, catalog_id: &str, cap_bytes: Option<i64>) -> Result<Co
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
     // auto_vacuum must be set before the first table exists. Setting it writes page 1 even when the file already has
     // it, so it is set only when it differs: a cache judged usable has it, and its open must write nothing before the
-    // day's check (which may find the file damaged and move it aside as it was).
+    // judgement's damage is settled (a file found damaged is moved aside as it was).
     let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
     if auto_vacuum != 2 {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;

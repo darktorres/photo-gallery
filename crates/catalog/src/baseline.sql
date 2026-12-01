@@ -47,13 +47,12 @@ CREATE TABLE analysis(
     poster_ms   INTEGER,           -- videos: where the frame for the ThumbHash and the thumbnails is
     -- Borders (borders::detect) on the stored pixels, found after the import by a pass of their own: what a crop
     -- cuts from the left, top, right and bottom (detection::Detection::cut), all 0 for none. NULL until looked for,
-    -- and where they aren't (videos, animated and tiny images, failures). `borders_due`: to be looked for, by this
-    -- build's detector (the import sets it; Catalog::prepare too when meta.borders_version differs).
+    -- and where they aren't (videos, animated and tiny images, failures). Whether they are to be looked for is
+    -- `files.borders_due`.
     cut_left    INTEGER,
     cut_top     INTEGER,
     cut_right   INTEGER,
-    cut_bottom  INTEGER,
-    borders_due INTEGER NOT NULL DEFAULT 1
+    cut_bottom  INTEGER
 );
 
 CREATE TABLE border_sides(
@@ -170,6 +169,8 @@ CREATE TABLE file_writes(
     temp_hash    BLOB,
     before_size  INTEGER,
     before_mtime INTEGER,
+    -- The folder the write is parked under (step 4.3 sets it); NULL: not parked. No foreign key yet: its index is below.
+    parked_folder INTEGER,
     PRIMARY KEY(file_id, kind),
     CHECK (CASE kind WHEN 'rating' THEN value BETWEEN 0 AND 5 AND coalesce(temp_value BETWEEN 0 AND 5, 1)
                 ELSE value BETWEEN 0 AND 3 AND coalesce(temp_value BETWEEN 0 AND 3, 1) END)
@@ -180,7 +181,9 @@ CREATE TABLE folder_failures(
     root       INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
     path       BLOB NOT NULL,          -- exact bytes, as folders.path
     path_key   BLOB NOT NULL UNIQUE,   -- the folder's folders.path_key: one row per folder
-    reason     TEXT NOT NULL,          -- 'unreadable' | 'mount-refused' | 'refused'
+    -- 'unreadable' | 'mount-refused' | 'refused'. A reparse folder is no row: the walk does not fail on it, so its skip
+    -- reaches the sweep through the walk's own skip list (`temp.scan_skips`, roots.rs), not through this table.
+    reason     TEXT NOT NULL,
     error      TEXT NOT NULL,
     walk       INTEGER NOT NULL,       -- the scans row of the walk that last saw it
     serial     INTEGER NOT NULL DEFAULT 0,
@@ -215,13 +218,31 @@ CREATE TABLE root_removals(
     id       INTEGER PRIMARY KEY,
     path     BLOB NOT NULL UNIQUE,
     started  INTEGER NOT NULL,   -- Unix seconds
-    deferred INTEGER NOT NULL DEFAULT 0
+    deferred INTEGER NOT NULL DEFAULT 0,
+    -- The hide and delete steps' watermark (3.4); no step reads it yet.
+    cursor   INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE roots(
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     path  BLOB NOT NULL UNIQUE,
     added INTEGER NOT NULL
+);
+
+-- The write-back queue's parked roots and folders (step 4.3 uses them; `file_writes.parked_folder` names a parked folder).
+-- `recheck_at` is when the root is probed again; `state` is its state, whose values the queue defines.
+CREATE TABLE write_parked_roots(
+    root_id    INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
+    path       BLOB NOT NULL UNIQUE,
+    recheck_at INTEGER NOT NULL,
+    state      INTEGER NOT NULL
+);
+
+-- A folder parked under its root: probed again at `recheck_at`.
+CREATE TABLE write_parked_folders(
+    folder_id  INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+    root_id    INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
+    recheck_at INTEGER NOT NULL
 );
 
 -- The library folders whose scan was asked for and is not yet complete (a folder added, or rescanned): a request made
@@ -246,11 +267,15 @@ CREATE TABLE mfolders(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE);
 -- One row per folder, found by path_key: the spelling under the path rules (case-folded on Windows, so one folder is one
 -- row whatever its case). path is the spelling last seen, for display. mid is its merged folder (mfolders). See
 -- pg_model::rules::PathRules::path_key.
+-- The path key is unique by the named index `folders_path_key`. `present` is the count of this folder's present files
+-- (`files.missing = 0`), kept exact by the `folders_present_*` triggers. `folders_shown` is not here: its meaning is not
+-- defined in the plan yet (a column is added only with the change that needs it).
 CREATE TABLE folders(
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     path     BLOB NOT NULL,
-    path_key BLOB NOT NULL UNIQUE,
+    path_key BLOB NOT NULL,
     mid      INTEGER NOT NULL REFERENCES mfolders(id),
+    present  INTEGER NOT NULL DEFAULT 0,
     UNIQUE(id, mid)
 );
 
@@ -259,6 +284,12 @@ CREATE TABLE folders(
 -- extension and kind as codes (media::Ext::code, media::Kind::code). turns_queued counts the quarter turns queued for it in
 -- all: `queue_rotation` adds each press's turns in the same transaction that queues them, and no write lowers it. A grid
 -- read takes it with the file's pending turns, so the read says which queued turns it holds.
+-- The identity (volume, file_ref) is unique by the named index `files_identity`.
+-- `pending`: 0 imported and current, 1 to import (the import's queue, `files_to_import`), 2 stale since an Upgrade Pass A
+-- (D8, 2.5). Every test that a file is not ready is `pending <> 0`; `pending = 0` is the ready test.
+-- `borders_due`: 1 when the borders are to be looked for in this file, by this build's detector (the import sets it;
+-- `Catalog::prepare` too when `meta.borders_version` differs); 0 otherwise; 2 is reserved for the Upgrade pass (2.5) and
+-- nothing sets it yet. Its partial index is `files_borders_due`.
 CREATE TABLE files(
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     volume        INTEGER REFERENCES volumes(id),
@@ -278,7 +309,7 @@ CREATE TABLE files(
     changed       INTEGER NOT NULL DEFAULT 0,
     unpaired      INTEGER NOT NULL DEFAULT 0,
     turns_queued  INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(volume, file_ref),
+    borders_due   INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE
 );
 
@@ -291,6 +322,20 @@ CREATE TABLE files_log(
     kind     TEXT NOT NULL CHECK (kind IN ('removed', 'renamed'))
 );
 
+-- The duplicate runs (D27): per hash, `total` is the analyses holding it and `present` the ones whose file is present, with
+-- `present_xor` the XOR of those files' ids, so a run of one present file is that file (found in O(1)). Kind 0 is an
+-- analysis's `file_hash`, kind 1 its `pixel_hash`. The triggers below are the only writers. SQLite has no XOR operator:
+-- `x ^ y` is written `(x | y) - (x & y)`, exact for the ids. Derived, not carried: the rebuild recomputes it (step 2.2;
+-- `rebuild::NOT_CARRIED` lists it).
+CREATE TABLE hash_runs(
+    kind        INTEGER NOT NULL,
+    hash        BLOB NOT NULL,
+    total       INTEGER NOT NULL,
+    present     INTEGER NOT NULL,
+    present_xor INTEGER NOT NULL,
+    PRIMARY KEY(kind, hash)
+) WITHOUT ROWID;
+
 -- indexes
 -- The hash indexes hold only the hashed rows: a row with no hash (not hashed yet, a video's pixel hash) is never looked
 -- up by it, and an `x = ?` term implies `x IS NOT NULL`, so the lookups use them as they are.
@@ -300,7 +345,12 @@ CREATE INDEX analysis_pixel_hash ON analysis(pixel_hash) WHERE pixel_hash IS NOT
 
 CREATE INDEX analysis_failed ON analysis(file_id) WHERE error IS NOT NULL;
 
-CREATE INDEX analysis_borders_due ON analysis(file_id) WHERE borders_due = 1;
+-- The identity of a file, unique (a displaced row has none: its volume is NULL, and NULLs are distinct). A named index in
+-- place of the UNIQUE constraint, so the rebuild can drop and recreate it (D24).
+CREATE UNIQUE INDEX files_identity ON files(volume, file_ref);
+
+-- One row per folder (D24: a named index in place of the UNIQUE constraint).
+CREATE UNIQUE INDEX folders_path_key ON folders(path_key);
 
 CREATE INDEX border_sides_class ON border_sides(class, file_id) WHERE rejected IS NULL;
 
@@ -312,7 +362,17 @@ CREATE INDEX notices_root ON notices(root);
 
 CREATE INDEX file_failures_serial ON file_failures(pass, serial);
 
-CREATE INDEX file_writes_next ON file_writes((temp IS NULL), queued);
+-- `file_writes_next` is dropped (write-back follow-up A): the queue reads `file_writes_ready`, and no query names the old one.
+
+-- The write queue's ready rows, its failed rows and its parked rows (partial, so each serves only its own rows).
+CREATE INDEX file_writes_ready ON file_writes((temp IS NULL), attempts, queued)
+    WHERE attempts < 5 AND parked_folder IS NULL;
+
+CREATE INDEX file_writes_failed ON file_writes(queued, file_id, kind) WHERE error IS NOT NULL;
+
+CREATE INDEX file_writes_parked ON file_writes(parked_folder) WHERE parked_folder IS NOT NULL;
+
+CREATE INDEX write_parked_folders_root ON write_parked_folders(root_id, recheck_at);
 
 CREATE INDEX notices_kind_root ON notices(kind, root);
 
@@ -333,7 +393,18 @@ CREATE INDEX files_fm ON files(folder_id, mid, missing);
 
 CREATE INDEX files_seq ON files(seq);
 
+-- The import's queue: `pending = 1` only (2 is the Upgrade's stale mark, not the import's, §2.1).
 CREATE INDEX files_to_import ON files(volume, file_ref & 0xFFFFFFFFFFFF) WHERE missing = 0 AND pending = 1;
+
+-- The present files in the (volume, place) walk's order (the query's condition is the index's, so the planner uses it).
+CREATE INDEX files_present_order ON files(volume, file_ref & 0xFFFFFFFFFFFF) WHERE missing = 0;
+
+-- The files whose borders are due: the borders pass's list, in the same order as `files_to_import`.
+CREATE INDEX files_borders_due ON files(volume, file_ref & 0xFFFFFFFFFFFF)
+    WHERE missing = 0 AND pending = 0 AND borders_due = 1;
+
+-- The unpaired rows, for the `unpaired_with_data` count (3.2).
+CREATE INDEX files_unpaired ON files(id) WHERE unpaired = 1;
 
 -- views
 CREATE VIEW thumb_clock AS SELECT value AS seq FROM meta WHERE key = 'seq';
@@ -376,8 +447,9 @@ BEGIN
         AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind), seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
 END;
 
+-- The file's borders go with its analysis (D7): what the borders pass had to look for in it is not due any more.
 CREATE TRIGGER analysis_removed AFTER DELETE ON analysis BEGIN
-    UPDATE files SET pending = 1 WHERE id = old.file_id;
+    UPDATE files SET pending = 1, borders_due = 0 WHERE id = old.file_id;
 END;
 
 CREATE TRIGGER ratings_stamp_insert AFTER INSERT ON ratings BEGIN
@@ -470,7 +542,7 @@ BEGIN
         AND (new.error IS NULL OR mtime IS NOT new.mtime OR size IS NOT new.size OR rotation IS NOT new.rotation);
     INSERT INTO file_failures(file_id, pass, mtime, size, rotation, error, retry, first_seen, hidden)
         SELECT new.file_id, 'import', new.mtime, new.size, new.rotation, new.error, 0, new.analyzed,
-               (f.missing OR f.pending)
+               (f.missing <> 0 OR f.pending <> 0)
         FROM files f WHERE new.error IS NOT NULL AND f.id = new.file_id
         ON CONFLICT(file_id, pass) DO UPDATE SET error = excluded.error, hidden = excluded.hidden
         WHERE file_failures.error IS NOT excluded.error OR file_failures.hidden IS NOT excluded.hidden;
@@ -555,8 +627,8 @@ END;
 CREATE TRIGGER file_failures_hidden AFTER UPDATE OF pending, missing ON files
 WHEN old.pending IS NOT new.pending OR old.missing IS NOT new.missing
 BEGIN
-    UPDATE file_failures SET hidden = (new.missing OR (pass = 'import' AND new.pending))
-    WHERE file_id = new.id AND hidden IS NOT (new.missing OR (pass = 'import' AND new.pending));
+    UPDATE file_failures SET hidden = (new.missing <> 0 OR (pass = 'import' AND new.pending <> 0))
+    WHERE file_id = new.id AND hidden IS NOT (new.missing <> 0 OR (pass = 'import' AND new.pending <> 0));
 END;
 
 CREATE TRIGGER file_failures_stale AFTER UPDATE OF mtime, size, turns ON files
@@ -573,11 +645,333 @@ BEGIN
     UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
 END;
 
+-- D8: a file that becomes due (`pending` from 0 to 1 or 2) is stamped as changed at a new change number. Writers set
+-- `pending` only; this is the stamp of it. (Upgrade Pass A suppresses it, through `counts.bulk`, from 2.5.)
+CREATE TRIGGER files_pending_stamp AFTER UPDATE OF pending ON files
+WHEN old.pending = 0 AND new.pending <> 0
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq'), seq = (SELECT value FROM meta WHERE key = 'seq')
+    WHERE id = new.id;
+END;
+
+-- `folders.present` (2.1): each file's own contribution to its folder's count of present files, moved by its insert, its
+-- change of presence or folder, and its delete. The folder's own re-key does not touch it (the files keep their folder id).
+CREATE TRIGGER folders_present_insert AFTER INSERT ON files WHEN new.missing = 0 BEGIN
+    UPDATE folders SET present = present + 1 WHERE id = new.folder_id;
+END;
+
+CREATE TRIGGER folders_present_move AFTER UPDATE OF missing, folder_id ON files
+WHEN old.missing IS NOT new.missing OR old.folder_id IS NOT new.folder_id
+BEGIN
+    UPDATE folders SET present = present - 1 WHERE id = old.folder_id AND old.missing = 0;
+    UPDATE folders SET present = present + 1 WHERE id = new.folder_id AND new.missing = 0;
+END;
+
+CREATE TRIGGER folders_present_delete AFTER DELETE ON files WHEN old.missing = 0 BEGIN
+    UPDATE folders SET present = present - 1 WHERE id = old.folder_id;
+END;
+
+-- `hash_runs` (D27, 2.1; the layout is above). A contribution is one analysis's hash of one kind: `total` +1, and
+-- `present` and `present_xor` by its file's presence. The connection's `recursive_triggers` is off (its default, and no
+-- setting turns it on), so an `INSERT OR REPLACE` on analysis deletes the old row without firing its DELETE trigger: the
+-- BEFORE INSERT triggers take the old row's contribution out before the replacement. `hash_runs_analysis_deleted` skips a
+-- row whose file is already gone: a file's delete takes its analyses' contributions in `hash_runs_file_deleted` (a BEFORE
+-- trigger, so before the cascade removes the analyses).
+CREATE TRIGGER hash_runs_analysis_insert_file AFTER INSERT ON analysis WHEN new.file_hash IS NOT NULL
+BEGIN
+    INSERT INTO hash_runs(kind, hash, total, present, present_xor)
+        SELECT 0, new.file_hash, 1, f.missing = 0, f.id * (f.missing = 0) FROM files f WHERE f.id = new.file_id
+    ON CONFLICT(kind, hash) DO UPDATE SET total = total + 1, present = present + excluded.present,
+        present_xor = (present_xor | excluded.present_xor) - (present_xor & excluded.present_xor);
+END;
+
+CREATE TRIGGER hash_runs_analysis_insert_pixel AFTER INSERT ON analysis WHEN new.pixel_hash IS NOT NULL
+BEGIN
+    INSERT INTO hash_runs(kind, hash, total, present, present_xor)
+        SELECT 1, new.pixel_hash, 1, f.missing = 0, f.id * (f.missing = 0) FROM files f WHERE f.id = new.file_id
+    ON CONFLICT(kind, hash) DO UPDATE SET total = total + 1, present = present + excluded.present,
+        present_xor = (present_xor | excluded.present_xor) - (present_xor & excluded.present_xor);
+END;
+
+CREATE TRIGGER hash_runs_analysis_replace_file BEFORE INSERT ON analysis
+WHEN EXISTS (SELECT 1 FROM analysis WHERE file_id = new.file_id AND file_hash IS NOT NULL)
+BEGIN
+    UPDATE hash_runs SET total = total - 1,
+        present = present - (SELECT f.missing = 0 FROM files f WHERE f.id = new.file_id),
+        present_xor = (present_xor | (new.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = new.file_id)))
+            - (present_xor & (new.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = new.file_id)))
+    WHERE kind = 0 AND hash = (SELECT file_hash FROM analysis WHERE file_id = new.file_id);
+    DELETE FROM hash_runs WHERE kind = 0 AND total = 0 AND hash = (SELECT file_hash FROM analysis WHERE file_id = new.file_id);
+END;
+
+CREATE TRIGGER hash_runs_analysis_replace_pixel BEFORE INSERT ON analysis
+WHEN EXISTS (SELECT 1 FROM analysis WHERE file_id = new.file_id AND pixel_hash IS NOT NULL)
+BEGIN
+    UPDATE hash_runs SET total = total - 1,
+        present = present - (SELECT f.missing = 0 FROM files f WHERE f.id = new.file_id),
+        present_xor = (present_xor | (new.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = new.file_id)))
+            - (present_xor & (new.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = new.file_id)))
+    WHERE kind = 1 AND hash = (SELECT pixel_hash FROM analysis WHERE file_id = new.file_id);
+    DELETE FROM hash_runs WHERE kind = 1 AND total = 0 AND hash = (SELECT pixel_hash FROM analysis WHERE file_id = new.file_id);
+END;
+
+-- A direct delete of an analysis (its file still there: the WHEN). The cascade from a file's delete is skipped here.
+CREATE TRIGGER hash_runs_analysis_deleted AFTER DELETE ON analysis
+WHEN EXISTS (SELECT 1 FROM files WHERE id = old.file_id)
+BEGIN
+    UPDATE hash_runs SET total = total - 1,
+        present = present - (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id),
+        present_xor = (present_xor | (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+            - (present_xor & (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+    WHERE kind = 0 AND hash = old.file_hash;
+    DELETE FROM hash_runs WHERE kind = 0 AND total = 0 AND hash = old.file_hash;
+    UPDATE hash_runs SET total = total - 1,
+        present = present - (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id),
+        present_xor = (present_xor | (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+            - (present_xor & (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+    WHERE kind = 1 AND hash = old.pixel_hash;
+    DELETE FROM hash_runs WHERE kind = 1 AND total = 0 AND hash = old.pixel_hash;
+END;
+
+-- An analysis's hash, or the file it belongs to, changed: the old contribution goes, the new one is made.
+CREATE TRIGGER hash_runs_analysis_moved_file AFTER UPDATE OF file_hash, file_id ON analysis
+WHEN old.file_hash IS NOT new.file_hash OR old.file_id IS NOT new.file_id
+BEGIN
+    UPDATE hash_runs SET total = total - 1,
+        present = present - (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id),
+        present_xor = (present_xor | (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+            - (present_xor & (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+    WHERE kind = 0 AND hash = old.file_hash;
+    DELETE FROM hash_runs WHERE kind = 0 AND total = 0 AND hash = old.file_hash;
+    INSERT INTO hash_runs(kind, hash, total, present, present_xor)
+        SELECT 0, new.file_hash, 1, f.missing = 0, f.id * (f.missing = 0) FROM files f
+        WHERE f.id = new.file_id AND new.file_hash IS NOT NULL
+    ON CONFLICT(kind, hash) DO UPDATE SET total = total + 1, present = present + excluded.present,
+        present_xor = (present_xor | excluded.present_xor) - (present_xor & excluded.present_xor);
+END;
+
+CREATE TRIGGER hash_runs_analysis_moved_pixel AFTER UPDATE OF pixel_hash, file_id ON analysis
+WHEN old.pixel_hash IS NOT new.pixel_hash OR old.file_id IS NOT new.file_id
+BEGIN
+    UPDATE hash_runs SET total = total - 1,
+        present = present - (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id),
+        present_xor = (present_xor | (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+            - (present_xor & (old.file_id * (SELECT f.missing = 0 FROM files f WHERE f.id = old.file_id)))
+    WHERE kind = 1 AND hash = old.pixel_hash;
+    DELETE FROM hash_runs WHERE kind = 1 AND total = 0 AND hash = old.pixel_hash;
+    INSERT INTO hash_runs(kind, hash, total, present, present_xor)
+        SELECT 1, new.pixel_hash, 1, f.missing = 0, f.id * (f.missing = 0) FROM files f
+        WHERE f.id = new.file_id AND new.pixel_hash IS NOT NULL
+    ON CONFLICT(kind, hash) DO UPDATE SET total = total + 1, present = present + excluded.present,
+        present_xor = (present_xor | excluded.present_xor) - (present_xor & excluded.present_xor);
+END;
+
+-- A file's delete takes its analysis's contributions, before the cascade removes the analysis (see above).
+CREATE TRIGGER hash_runs_file_deleted BEFORE DELETE ON files
+BEGIN
+    UPDATE hash_runs SET total = total - 1, present = present - (old.missing = 0),
+        present_xor = (present_xor | (old.id * (old.missing = 0))) - (present_xor & (old.id * (old.missing = 0)))
+    WHERE kind = 0 AND hash = (SELECT file_hash FROM analysis WHERE file_id = old.id);
+    DELETE FROM hash_runs WHERE kind = 0 AND total = 0 AND hash = (SELECT file_hash FROM analysis WHERE file_id = old.id);
+    UPDATE hash_runs SET total = total - 1, present = present - (old.missing = 0),
+        present_xor = (present_xor | (old.id * (old.missing = 0))) - (present_xor & (old.id * (old.missing = 0)))
+    WHERE kind = 1 AND hash = (SELECT pixel_hash FROM analysis WHERE file_id = old.id);
+    DELETE FROM hash_runs WHERE kind = 1 AND total = 0 AND hash = (SELECT pixel_hash FROM analysis WHERE file_id = old.id);
+END;
+
+-- A file that goes missing or present again flips its contributions' presence (and its bit of each XOR).
+CREATE TRIGGER hash_runs_file_missing AFTER UPDATE OF missing ON files
+WHEN old.missing IS NOT new.missing
+BEGIN
+    UPDATE hash_runs SET present = present + ((new.missing = 0) - (old.missing = 0)),
+        present_xor = (present_xor | new.id) - (present_xor & new.id)
+    WHERE kind = 0 AND hash = (SELECT file_hash FROM analysis WHERE file_id = new.id);
+    UPDATE hash_runs SET present = present + ((new.missing = 0) - (old.missing = 0)),
+        present_xor = (present_xor | new.id) - (present_xor & new.id)
+    WHERE kind = 1 AND hash = (SELECT pixel_hash FROM analysis WHERE file_id = new.id);
+END;
+
+-- counts (2.6, D22): the one row of the catalog's counts, kept exact by the triggers after it. Each family has its own
+-- cursor: a row whose key is below the family's cursor is counted, and the triggers adjust the row for it; a row at or
+-- above the cursor is not counted yet (`counts.rs`'s recount steps count it when the cursor passes its key). 2^62 (idle)
+-- is every key. The keys are files.id (the files family), analysis.file_id (analysis), file_writes.file_id (writes) and
+-- file_failures.file_id (retry). Each column's meaning is the status's (`Catalog::status`) and the work totals' (`work.rs`):
+-- files = every file row; present = missing = 0; pending = present and pending = 1; borders_due = present, pending = 0 and
+-- borders_due = 1; analyzed and failed = the present files whose analysis has no error and has one; failed_retryable = the
+-- import's failure rows the pass tries again by itself (retry <> 0, not hidden); writes = the write queue's rows;
+-- writes_failed = those with an error; writes_left = those with attempts < 5 (queue::MAX_ATTEMPTS) that aren't failing
+-- without a temp (`queue::left_to_write`). The 5 is MAX_ATTEMPTS: a test pins the two together.
+-- `bulk` is the Upgrade's flag (2.5), set inside its transaction; nothing sets it yet and no trigger reads it.
+-- The PDQ band and identity counters of D22 are not here yet: their tables don't exist.
+CREATE TABLE counts(
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    files            INTEGER NOT NULL DEFAULT 0,
+    present          INTEGER NOT NULL DEFAULT 0,
+    pending          INTEGER NOT NULL DEFAULT 0,
+    borders_due      INTEGER NOT NULL DEFAULT 0,
+    analyzed         INTEGER NOT NULL DEFAULT 0,
+    failed           INTEGER NOT NULL DEFAULT 0,
+    failed_retryable INTEGER NOT NULL DEFAULT 0,
+    writes           INTEGER NOT NULL DEFAULT 0,
+    writes_failed    INTEGER NOT NULL DEFAULT 0,
+    writes_left      INTEGER NOT NULL DEFAULT 0,
+    cur_files        INTEGER NOT NULL DEFAULT 4611686018427387904,
+    cur_analysis     INTEGER NOT NULL DEFAULT 4611686018427387904,
+    cur_writes       INTEGER NOT NULL DEFAULT 4611686018427387904,
+    cur_retry        INTEGER NOT NULL DEFAULT 4611686018427387904,
+    bulk             INTEGER NOT NULL DEFAULT 0
+);
+
+-- The files family. A file's delete is a BEFORE trigger, so it subtracts first; its analyses (the cascade's) are subtracted
+-- here too, and the analysis triggers skip a row whose file is gone.
+CREATE TRIGGER counts_files_inserted AFTER INSERT ON files BEGIN
+    UPDATE counts SET files = files + 1,
+        present = present + (new.missing = 0),
+        pending = pending + (new.missing = 0 AND new.pending = 1),
+        borders_due = borders_due + (new.missing = 0 AND new.pending = 0 AND new.borders_due = 1)
+    WHERE id = 1 AND new.id < cur_files;
+END;
+
+CREATE TRIGGER counts_files_updated AFTER UPDATE OF missing, pending, borders_due ON files
+WHEN old.missing IS NOT new.missing OR old.pending IS NOT new.pending OR old.borders_due IS NOT new.borders_due
+BEGIN
+    UPDATE counts SET
+        present = present - (old.missing = 0) + (new.missing = 0),
+        pending = pending - (old.missing = 0 AND old.pending = 1) + (new.missing = 0 AND new.pending = 1),
+        borders_due = borders_due - (old.missing = 0 AND old.pending = 0 AND old.borders_due = 1)
+            + (new.missing = 0 AND new.pending = 0 AND new.borders_due = 1)
+    WHERE id = 1 AND new.id < cur_files;
+END;
+
+CREATE TRIGGER counts_files_deleted BEFORE DELETE ON files BEGIN
+    UPDATE counts SET
+        files = files - (old.id < cur_files),
+        present = present - (old.id < cur_files AND old.missing = 0),
+        pending = pending - (old.id < cur_files AND old.missing = 0 AND old.pending = 1),
+        borders_due = borders_due - (old.id < cur_files AND old.missing = 0 AND old.pending = 0 AND old.borders_due = 1),
+        analyzed = analyzed - (old.id < cur_analysis AND old.missing = 0)
+            * (SELECT count(*) FROM analysis WHERE file_id = old.id AND error IS NULL),
+        failed = failed - (old.id < cur_analysis AND old.missing = 0)
+            * (SELECT count(*) FROM analysis WHERE file_id = old.id AND error IS NOT NULL)
+    WHERE id = 1;
+END;
+
+-- The analysis family: an analysis counts for its file's presence. `INSERT OR REPLACE` deletes the old row without its
+-- DELETE trigger (`recursive_triggers` is off), so `counts_analysis_replaced` takes the old row out before the insert.
+CREATE TRIGGER counts_analysis_inserted AFTER INSERT ON analysis BEGIN
+    UPDATE counts SET
+        analyzed = analyzed + (new.error IS NULL) * coalesce((SELECT missing = 0 FROM files WHERE id = new.file_id), 0),
+        failed = failed + (new.error IS NOT NULL) * coalesce((SELECT missing = 0 FROM files WHERE id = new.file_id), 0)
+    WHERE id = 1 AND new.file_id < cur_analysis;
+END;
+
+CREATE TRIGGER counts_analysis_replaced BEFORE INSERT ON analysis
+WHEN EXISTS (SELECT 1 FROM analysis WHERE file_id = new.file_id)
+BEGIN
+    UPDATE counts SET
+        analyzed = analyzed - coalesce((SELECT missing = 0 FROM files WHERE id = new.file_id), 0)
+            * (SELECT count(*) FROM analysis WHERE file_id = new.file_id AND error IS NULL),
+        failed = failed - coalesce((SELECT missing = 0 FROM files WHERE id = new.file_id), 0)
+            * (SELECT count(*) FROM analysis WHERE file_id = new.file_id AND error IS NOT NULL)
+    WHERE id = 1 AND new.file_id < cur_analysis;
+END;
+
+CREATE TRIGGER counts_analysis_updated AFTER UPDATE OF error, file_id ON analysis
+WHEN old.error IS NOT new.error OR old.file_id IS NOT new.file_id
+BEGIN
+    UPDATE counts SET
+        analyzed = analyzed
+            - (old.file_id < cur_analysis) * (old.error IS NULL) * coalesce((SELECT missing = 0 FROM files WHERE id = old.file_id), 0)
+            + (new.file_id < cur_analysis) * (new.error IS NULL) * coalesce((SELECT missing = 0 FROM files WHERE id = new.file_id), 0),
+        failed = failed
+            - (old.file_id < cur_analysis) * (old.error IS NOT NULL) * coalesce((SELECT missing = 0 FROM files WHERE id = old.file_id), 0)
+            + (new.file_id < cur_analysis) * (new.error IS NOT NULL) * coalesce((SELECT missing = 0 FROM files WHERE id = new.file_id), 0)
+    WHERE id = 1;
+END;
+
+-- A direct delete (its file still there). The cascade from a file's delete is skipped: `counts_files_deleted` took it.
+CREATE TRIGGER counts_analysis_deleted AFTER DELETE ON analysis
+WHEN EXISTS (SELECT 1 FROM files WHERE id = old.file_id)
+BEGIN
+    UPDATE counts SET
+        analyzed = analyzed - (old.file_id < cur_analysis) * (old.error IS NULL)
+            * coalesce((SELECT missing = 0 FROM files WHERE id = old.file_id), 0),
+        failed = failed - (old.file_id < cur_analysis) * (old.error IS NOT NULL)
+            * coalesce((SELECT missing = 0 FROM files WHERE id = old.file_id), 0)
+    WHERE id = 1;
+END;
+
+CREATE TRIGGER counts_analysis_missing AFTER UPDATE OF missing ON files
+WHEN old.missing IS NOT new.missing
+BEGIN
+    UPDATE counts SET
+        analyzed = analyzed + ((new.missing = 0) - (old.missing = 0))
+            * (SELECT count(*) FROM analysis WHERE file_id = new.id AND error IS NULL),
+        failed = failed + ((new.missing = 0) - (old.missing = 0))
+            * (SELECT count(*) FROM analysis WHERE file_id = new.id AND error IS NOT NULL)
+    WHERE id = 1 AND new.id < cur_analysis;
+END;
+
+-- The write queue's family. Its cascade (a file's delete) needs no order: nothing here depends on the file's presence.
+CREATE TRIGGER counts_writes_inserted AFTER INSERT ON file_writes BEGIN
+    UPDATE counts SET
+        writes = writes + 1,
+        writes_failed = writes_failed + (new.error IS NOT NULL),
+        writes_left = writes_left + (new.attempts < 5 AND (new.error IS NULL OR new.temp IS NOT NULL))
+    WHERE id = 1 AND new.file_id < cur_writes;
+END;
+
+CREATE TRIGGER counts_writes_updated AFTER UPDATE OF attempts, error, temp, file_id ON file_writes
+WHEN old.attempts IS NOT new.attempts OR old.error IS NOT new.error OR old.temp IS NOT new.temp OR old.file_id IS NOT new.file_id
+BEGIN
+    UPDATE counts SET
+        writes = writes - (old.file_id < cur_writes) + (new.file_id < cur_writes),
+        writes_failed = writes_failed - (old.file_id < cur_writes) * (old.error IS NOT NULL)
+            + (new.file_id < cur_writes) * (new.error IS NOT NULL),
+        writes_left = writes_left
+            - (old.file_id < cur_writes) * (old.attempts < 5 AND (old.error IS NULL OR old.temp IS NOT NULL))
+            + (new.file_id < cur_writes) * (new.attempts < 5 AND (new.error IS NULL OR new.temp IS NOT NULL))
+    WHERE id = 1;
+END;
+
+CREATE TRIGGER counts_writes_deleted AFTER DELETE ON file_writes BEGIN
+    UPDATE counts SET
+        writes = writes - (old.file_id < cur_writes),
+        writes_failed = writes_failed - (old.file_id < cur_writes) * (old.error IS NOT NULL),
+        writes_left = writes_left - (old.file_id < cur_writes) * (old.attempts < 5 AND (old.error IS NULL OR old.temp IS NOT NULL))
+    WHERE id = 1;
+END;
+
+-- The retry family: the import's failure rows that the pass tries again by itself (none yet: the import stores retry 0).
+CREATE TRIGGER counts_retry_inserted AFTER INSERT ON file_failures BEGIN
+    UPDATE counts SET failed_retryable = failed_retryable + (new.pass = 'import' AND new.retry <> 0 AND new.hidden = 0)
+    WHERE id = 1 AND new.file_id < cur_retry;
+END;
+
+CREATE TRIGGER counts_retry_updated AFTER UPDATE OF pass, retry, hidden, file_id ON file_failures
+WHEN old.pass IS NOT new.pass OR old.retry IS NOT new.retry OR old.hidden IS NOT new.hidden OR old.file_id IS NOT new.file_id
+BEGIN
+    UPDATE counts SET failed_retryable = failed_retryable
+        - (old.file_id < cur_retry) * (old.pass = 'import' AND old.retry <> 0 AND old.hidden = 0)
+        + (new.file_id < cur_retry) * (new.pass = 'import' AND new.retry <> 0 AND new.hidden = 0)
+    WHERE id = 1;
+END;
+
+CREATE TRIGGER counts_retry_deleted AFTER DELETE ON file_failures BEGIN
+    UPDATE counts SET failed_retryable = failed_retryable
+        - (old.file_id < cur_retry) * (old.pass = 'import' AND old.retry <> 0 AND old.hidden = 0)
+    WHERE id = 1;
+END;
+
 -- seeds
 INSERT INTO meta(key, value) VALUES ('borders_version', 0);
 INSERT INTO meta(key, value) VALUES ('catalog_id', lower(hex(randomblob(16))));
 INSERT INTO meta(key, value) VALUES ('held_exts', '');
 INSERT INTO meta(key, value) VALUES ('import_version', 0);
+-- The newest `files_log` seq a prune has deleted (3.7, `Catalog::prune_files_log`): a client whose list is at a number at or
+-- above it has every change after that number in the log. 0 until the first prune.
+INSERT INTO meta(key, value) VALUES ('log_horizon', 0);
 INSERT INTO meta(key, value) VALUES ('pairing_epoch', 0);
 INSERT INTO meta(key, value) VALUES ('pairing_version', 1);
 INSERT INTO meta(key, value) VALUES ('seq', 0);
@@ -588,3 +982,98 @@ INSERT INTO meta(key, value) VALUES ('taken_zone', '');
 INSERT INTO meta(key, value) VALUES ('thumbs_version', 0);
 INSERT INTO meta(key, value) VALUES ('vacuum_owed', 0);
 INSERT INTO meta(key, value) VALUES ('written_by', '');
+-- The counts row of the empty catalog: every count 0, every family idle (2^62). `counts` is not a meta key, so its seed
+-- stands on its own.
+INSERT INTO counts(id, files, present, pending, borders_due, analyzed, failed, failed_retryable, writes, writes_failed,
+    writes_left, cur_files, cur_analysis, cur_writes, cur_retry, bulk)
+VALUES (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4611686018427387904, 4611686018427387904, 4611686018427387904,
+    4611686018427387904, 0);
+
+-- ---------------------------------------------------------------------------------------------------------------------
+-- Duplicate-status stamps (6.5, D27). A present file is a duplicate by its hash when its run's `present` is 2 or more
+-- (`query`'s `hash_run`). So within a run, a present file's status flips only at the crossings 1 -> 2 (the one present
+-- file, and the one that came present, both become duplicates) and 2 -> 1 (the one left is no longer one). Both are
+-- found in O(1): a run of one present file has it as `present_xor`. Each stamps `files.changed` on those files, as the
+-- other stamps do. A missing file's status flips at 0 <-> 1 and is not stamped: the lists show present files only, and a
+-- file that comes back is stamped by its own change (`files_source_changed`). A crossing inside one statement (a
+-- re-analysis's remove-then-add) can stamp a partner whose status ends as it was: a stamp is a superset of the flips.
+-- The pairs (PDQ) are not stamped here: their stamps come with `pdq_near` (5.0).
+CREATE TRIGGER hash_runs_status_up AFTER UPDATE OF present ON hash_runs
+WHEN old.present = 1 AND new.present = 2
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq')
+    WHERE id IN (old.present_xor, (old.present_xor | new.present_xor) - (old.present_xor & new.present_xor));
+END;
+
+CREATE TRIGGER hash_runs_status_down AFTER UPDATE OF present ON hash_runs
+WHEN old.present = 2 AND new.present = 1
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.present_xor;
+END;
+
+-- ---------------------------------------------------------------------------------------------------------------------
+-- The borders' snapshot stamp (plan 4.2, D6). A file whose borders become due (`borders_due` from 0 to 1) is stamped as
+-- changed at a new change number, as `files_pending_stamp` stamps a file that becomes due. So a borders row that became
+-- due after a cursor's start (S0) carries a change number past S0, and the cursor skips it (cursors.rs): the borders
+-- total is then exact. A row already due (`borders_due` 1 before the write) is not stamped again.
+CREATE TRIGGER files_borders_stamp AFTER UPDATE OF borders_due ON files
+WHEN old.borders_due IS NOT 1 AND new.borders_due = 1
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+END;
+
+-- ---------------------------------------------------------------------------------------------------------------------
+-- write-back follow-ups (outbox and allowlist worker)
+
+-- The roots due for a probe (`DUE_ROOTS`: `recheck_at <= ?1 ORDER BY recheck_at, root_id`) are read by their recheck time
+-- (write-back follow-up C).
+CREATE INDEX write_parked_roots_recheck ON write_parked_roots(recheck_at);
+
+-- A file that moves to another folder, or goes missing or present again, unparks its queued writes (write-back follow-up
+-- B). A job parked on its old folder is offered at once; if its folder is away, the write parks it again (`park_write`),
+-- on the file's folder as it is now.
+CREATE TRIGGER files_unpark_writes AFTER UPDATE OF folder_id, missing ON files
+WHEN old.folder_id IS NOT new.folder_id OR old.missing IS NOT new.missing
+BEGIN
+    UPDATE file_writes SET parked_folder = NULL WHERE file_id = new.id AND parked_folder IS NOT NULL;
+END;
+
+-- ---------------------------------------------------------------------------------------------------------------------
+-- The Upgrade (BOUNDED_MEMORY_PLAN 2.5, D8, D20), appended as a section of its own.
+--
+-- The two stamps below stand down while an Upgrade pass runs: its Pass A and B set `counts.bulk` inside their transaction
+-- (`upgrade.rs`), and nothing else sets it. Each is the trigger above with the `bulk` condition added, as a DROP and a CREATE.
+DROP TRIGGER files_pending_stamp;
+CREATE TRIGGER files_pending_stamp AFTER UPDATE OF pending ON files
+WHEN old.pending = 0 AND new.pending <> 0 AND (SELECT bulk FROM counts WHERE id = 1) = 0
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq'), seq = (SELECT value FROM meta WHERE key = 'seq')
+    WHERE id = new.id;
+END;
+
+DROP TRIGGER files_borders_stamp;
+CREATE TRIGGER files_borders_stamp AFTER UPDATE OF borders_due ON files
+WHEN old.borders_due IS NOT 1 AND new.borders_due = 1 AND (SELECT bulk FROM counts WHERE id = 1) = 0
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+END;
+
+-- The Upgrade's step keys (`upgrade.rs`): 2^62 when the step is not due, else `phase << 48 | cursor`. The preparation sets
+-- a step's key to 0 when its mark changes and the catalog has rows (else it stays 2^62). Seeded here and never added or
+-- deleted at run time.
+INSERT INTO meta(key, value) VALUES ('upgrade_import', 4611686018427387904);
+INSERT INTO meta(key, value) VALUES ('upgrade_borders', 4611686018427387904);
+INSERT INTO meta(key, value) VALUES ('upgrade_taken', 4611686018427387904);
+INSERT INTO meta(key, value) VALUES ('upgrade_pairing', 4611686018427387904);
+INSERT INTO meta(key, value) VALUES ('upgrade_keys', 4611686018427387904);
+INSERT INTO meta(key, value) VALUES ('upgrade_thumbs', 4611686018427387904);
+INSERT INTO meta(key, value) VALUES ('upgrade_held', 4611686018427387904);
+-- The Upgrade's lease between app instances (D16, in `meta` for now, see `upgrade.rs`): `holder epoch`, '' when free.
+INSERT INTO meta(key, value) VALUES ('upgrade_lease', '');
+-- Bumped by the preparation when the import mark changes (D20): the thumbnail pass's epoch.
+INSERT INTO meta(key, value) VALUES ('thumb_epoch', 0);

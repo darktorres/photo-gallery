@@ -28,6 +28,7 @@
 //! root out meanwhile.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pg_model::ids::FileId;
 use pg_model::media::{Ext, Kind};
@@ -36,14 +37,24 @@ use pg_model::rules::{Path as RulePath, PathRules};
 use pg_span::{Class, Counts, TallyHandle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::core::{Catalog, ScanLease};
 use crate::error::{Error, Result};
 use crate::lease::HeldLease;
+use crate::roots::ensure_seen;
 use crate::seen::SeenCount;
+use crate::subtree::SkipCover;
 use crate::transaction::write_transaction;
-use crate::types::{SWEEP_BATCH, Subtree, skipped_folders, stored_path, under_params};
+use crate::types::{SWEEP_BATCH, Subtree, stored_path, under_params};
 
 mod coverage;
 pub use coverage::Coverage;
+
+/// The ids a pairing keeps in RAM before it spills them to the outbox (3.5, `temp.pair_outbox`): one page of ids. A batch
+/// adds at most one page of them, so the lists hold at most two pages between two spills.
+pub(crate) const OUTBOX_SPILL: usize = SWEEP_BATCH;
+/// The `kind` of an outbox row: a replaced row (its thumbnail is stale), or a fresh row a rebind or a replacement deleted.
+const KIND_REPLACED: i64 = 0;
+const KIND_DELETED: i64 = 1;
 
 /// What the pairing did, for the scan's report.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -56,13 +67,18 @@ pub struct Pairing {
     pub ambiguous: u64,
     /// Unpaired rows with children, which no tier pairs; counted on every scan.
     pub unpaired_with_data: u64,
-    /// The rows whose content state was reset: their thumbnails are deleted by the caller, after the commit.
+    /// The rows whose content state was reset: their thumbnails are deleted by the caller, after the commit. Past one page
+    /// of ids (with `deleted_ids`), they move to the outbox, and [`Catalog::drain_pair_outbox`] hands them out instead.
     pub replaced_ids: Vec<FileId>,
     /// The temp files of queued writes that were dropped with a replacement: deleted by the caller, after the commit.
     pub temps: Vec<RulePath>,
     /// The fresh rows a rebind or a replacement deleted (their file is the old row's now): a thumbnail made for one is
-    /// forgotten by the caller, after the commit (section 10, D14).
+    /// forgotten by the caller, after the commit (section 10, D14). Spilled with `replaced_ids` (see there).
     pub deleted_ids: Vec<FileId>,
+    /// Whether a stop ended the pairing before its last page (3.2). The pages not reached are still fresh: the pairing is
+    /// resumed by calling [`ScanLease::pair_after_scan_stoppable`] again on the same walk, and nothing else is counted
+    /// meanwhile (the counts above are those of the pages that were reached, and the caller adds them up).
+    pub stopped: bool,
 }
 
 impl Pairing {
@@ -102,15 +118,22 @@ struct Fresh {
     mtime: i64,
     /// Its merged folder (`files.mid`), which the name lookups seek by (`files_mn`).
     mid: i64,
+    /// The path key of its folder: the walk's skip set is judged by it (`SkipCover`).
+    folder_key: Vec<u8>,
 }
 
-/// The inputs of a scan's pairing: the connection, and the walk's lease (its scan, the folder it walks, the rules). The
-/// pairing takes these rather than a `ScanLease`, so this module does not depend on the catalog's `core`.
+/// The inputs of a scan's pairing: the connection, the walk's lease (its scan, the folder it walks, the rules), the stop
+/// flag checked before each page, and the page size (`SWEEP_BATCH`; a test's own). The pairing takes these rather than a
+/// `ScanLease`, so this module does not depend on the catalog's `core`.
 struct PairScan<'a> {
     conn: &'a Connection,
     held: HeldLease<'a>,
     /// The walk's count of the rows it marked in its set: the fresh total is read from it.
     seen: &'a SeenCount,
+    /// Set to stop the pairing between two pages.
+    stop: &'a AtomicBool,
+    /// The fresh rows a page reads, and writes in one transaction.
+    page: usize,
 }
 
 /// The pairing at the end of the scan of the lease's folder, over what `coverage` says the scan saw (the lease's
@@ -129,7 +152,37 @@ pub(crate) fn after_scan(
     coverage: Coverage<'_>,
     seen: &SeenCount,
 ) -> std::result::Result<Pairing, Box<PairingFailed>> {
-    PairScan { conn, held, seen }.pair_after_scan(coverage)
+    let never = AtomicBool::new(false);
+    after_scan_stoppable(conn, held, coverage, seen, &never, SWEEP_BATCH)
+}
+
+/// [`after_scan`], stoppable (3.2): `stop` is checked before each page, and a stop returns the pairing so far with
+/// [`Pairing::stopped`] set. The position (the tier and the last id its batches reached) is kept on the connection
+/// (`temp.pair_cursor`) for as long as the walk's set lives, so calling this again on the same walk resumes it, and a
+/// resumed pairing skips the ids up to that position within its tier.
+pub(crate) fn after_scan_stoppable(
+    conn: &Connection,
+    held: HeldLease<'_>,
+    coverage: Coverage<'_>,
+    seen: &SeenCount,
+    stop: &AtomicBool,
+    page: usize,
+) -> std::result::Result<Pairing, Box<PairingFailed>> {
+    PairScan { conn, held, seen, stop, page }.pair_after_scan(coverage)
+}
+
+impl ScanLease<'_> {
+    /// The pairing at the end of the scan of the lease's folder, stoppable: [`ScanLease::pair_after_scan`], with `stop`
+    /// checked before each page. A stop returns what was done, with [`Pairing::stopped`] set, and the walk's lease and set
+    /// stay as they are: calling this again on the same lease resumes the pairing where it stopped. A walk that is abandoned
+    /// (its lease dropped, or another walk begun) loses the position with its set.
+    pub fn pair_after_scan_stoppable(
+        &self,
+        coverage: Coverage<'_>,
+        stop: &AtomicBool,
+    ) -> std::result::Result<Pairing, Box<PairingFailed>> {
+        after_scan_stoppable(&self.conn, self.held(), coverage, &self.seen, stop, SWEEP_BATCH)
+    }
 }
 
 impl PairScan<'_> {
@@ -139,6 +192,17 @@ impl PairScan<'_> {
             Ok(()) => Ok(out),
             Err(error) => Err(Box::new(PairingFailed { error, done: out })),
         }
+    }
+
+    /// Where a pairing of this walk resumes: the tier and the last id its batches reached (`temp.pair_cursor`), when that
+    /// position is this walk's. `None`: a walk's first pairing.
+    fn resume_point(&self) -> Result<Option<(i64, i64)>> {
+        let row: Option<(i64, i64, i64)> = self
+            .conn
+            .prepare_cached("SELECT scan, tier, last_id FROM temp.pair_cursor WHERE id = 1")?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        Ok(row.filter(|(scan, _, _)| *scan == self.held.scan.get()).map(|(_, tier, after)| (tier, after)))
     }
 
     /// [`PairScan::pair_after_scan`], into `out`: each batch's counts and ids join it once the batch has committed.
@@ -158,21 +222,31 @@ impl PairScan<'_> {
         let held = self.held;
         let rules = held.rules;
         let conn = self.conn;
+        ensure_seen(conn)?;
         let under = under_params(rules, held.root);
-        // A row this scan saw was upserted in a folder it listed; one in a skipped folder is left out all the same.
+        // A row this scan saw was upserted in a folder it listed; one in a skipped folder is left out all the same. The
+        // skipped folders are judged from the walk's skip list in RAM (`SkipCover`, O(log skips) a folder), not as a set
+        // of folder ids that would grow with the folders under the skipped subtrees.
         let skipped = {
             let _setup = pg_span::pg_span!(tracing::Level::DEBUG, "rebind.setup").entered();
-            let snapshot = conn.unchecked_transaction()?;
-            let skipped = skipped_folders(&snapshot, rules, coverage.skipped)?;
-            snapshot.commit()?;
-            skipped
+            SkipCover::new(rules, coverage.skipped)
         };
         // The fresh rows this scan saw: the walk's own count of the unpaired rows it marked, read before the pairing changes
         // the set. Each tier's batches read them (the subtree and skip filters only lower what is read), so the tiers' spans
         // carry this as their total and the snapshot shows their progress against it.
         let fresh_total = self.seen.fresh();
-        // The fresh rows some tier found several candidates for; counted at the end, once each.
-        let mut ambiguous = BTreeSet::new();
+        // Where this pairing starts: at its position when it resumes this walk's, else at the first tier, with no ambiguous
+        // row noted yet. A tier starts at its first id, or at the position's id when the position is in that tier.
+        let (resume_tier, resume_after) = match self.resume_point()? {
+            Some(point) => point,
+            None => {
+                conn.execute("DELETE FROM temp.pair_ambiguous", [])?;
+                (1, i64::MIN)
+            }
+        };
+        let start = |tier: i64| if resume_tier == tier { resume_after } else { i64::MIN };
+        // Whether a stop ended a tier's pages: the later tiers are then not run, and the pairing returns with `stopped`.
+        let mut paused = false;
 
         // Tier 1: the same folder and name, on another volume. Each tier has its own steps and its own span, which carries
         // the rows it found and changed and its transactions.
@@ -189,34 +263,57 @@ impl PairScan<'_> {
         let mut found1 = 0u64;
         let rebound1 = out.rebound;
         let tier1_entered = tier1.enter();
-        in_batches(conn, held, &under, &skipped, &steps1, out, |tx, fresh, staged| {
-            let mut same_name = tx.prepare_cached(SAME_NAME)?;
-            for f in fresh {
-                pg_span::tick();
-                let ids: Vec<i64> = {
-                    let _query = steps1.query.timer();
-                    same_name
-                        .query_map(
-                            params![f.volume, f.file_ref, f.folder_id, f.name, f.size, f.mtime, f.created, f.id, f.mid],
-                            |r| r.get(0),
-                        )?
-                        .collect::<rusqlite::Result<_>>()?
-                };
-                match ids.as_slice() {
-                    [] => {}
-                    [only] => {
-                        let _write = steps1.write.timer();
-                        staged.deleted_ids.push(rebind(tx, *only, f)?);
-                        staged.rebound += 1;
+        paused = resume_tier <= 1
+            && in_batches(
+                conn,
+                held,
+                &under,
+                &skipped,
+                &steps1,
+                out,
+                1,
+                start(1),
+                self.stop,
+                self.page,
+                |tx, fresh, staged| {
+                    let mut same_name = tx.prepare_cached(SAME_NAME)?;
+                    for f in fresh {
+                        pg_span::tick();
+                        let ids: Vec<i64> = {
+                            let _query = steps1.query.timer();
+                            same_name
+                                .query_map(
+                                    params![
+                                        f.volume,
+                                        f.file_ref,
+                                        f.folder_id,
+                                        f.name,
+                                        f.size,
+                                        f.mtime,
+                                        f.created,
+                                        f.id,
+                                        f.mid
+                                    ],
+                                    |r| r.get(0),
+                                )?
+                                .collect::<rusqlite::Result<_>>()?
+                        };
+                        match ids.as_slice() {
+                            [] => {}
+                            [only] => {
+                                let _write = steps1.write.timer();
+                                staged.deleted_ids.push(rebind(tx, *only, f)?);
+                                staged.rebound += 1;
+                            }
+                            _ => {
+                                found1 += 1;
+                                note_ambiguous(tx, f.id)?;
+                            }
+                        }
                     }
-                    _ => {
-                        found1 += 1;
-                        ambiguous.insert(f.id);
-                    }
-                }
-            }
-            Ok(())
-        })?;
+                    Ok(())
+                },
+            )?;
         drop(tier1_entered);
         steps1.close(&tier1, &[("rebound", out.rebound.saturating_sub(rebound1)), ("ambiguous_found", found1)]);
 
@@ -243,69 +340,85 @@ impl PairScan<'_> {
             let mut found2 = 0u64;
             let rebound2 = out.rebound;
             let tier2_entered = tier2.enter();
-            in_batches(conn, held, &under, &skipped, &steps2, out, |tx, fresh, staged| {
-                if seen.is_none() {
-                    let _volumes = volumes.timer();
-                    let found = seen_volumes(tx)?;
-                    let others: Vec<rusqlite::types::Value> = all_volumes(tx)?
-                        .into_iter()
-                        .filter(|volume| !found.contains(volume))
-                        .map(rusqlite::types::Value::Integer)
-                        .collect();
-                    unseen = Some(std::rc::Rc::new(others));
-                    seen = Some(found);
-                }
-                let (Some(seen), Some(unseen)) = (seen.as_mut(), unseen.as_ref()) else { return Ok(()) };
-                if unseen.is_empty() {
-                    // Every volume with files was seen by this scan: no file moved here from an unseen one.
-                    return Ok(());
-                }
-                let mut moved = tx.prepare_cached(MOVED)?;
-                for f in fresh {
-                    pg_span::tick();
-                    // Each fresh row is unpaired when it is read (`fresh_rows`), and no rebind in the batch takes a
-                    // fresh row: a candidate is an old row (the walk did not see it), and a rebind deletes only
-                    // its own fresh row.
-                    let query = steps2.query.timer();
-                    let candidates: Vec<(i64, i64, i64)> = moved
-                        .query_map(
-                            params![
-                                under.key,
-                                under.upper,
-                                std::rc::Rc::clone(unseen),
-                                f.file_ref,
-                                f.size,
-                                f.mtime,
-                                f.ext.code(),
-                                f.created,
-                                f.id
-                            ],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                        )?
-                        .collect::<rusqlite::Result<_>>()?;
-                    drop(query);
-                    let ids: Vec<i64> = candidates
-                        .into_iter()
-                        .filter(|(_, volume, folder)| !seen.contains(volume) && !skipped.contains(folder))
-                        .map(|(id, _, _)| id)
-                        .collect();
-                    match ids.as_slice() {
-                        [] => {}
-                        [only] => {
-                            let _write = steps2.write.timer();
-                            staged.deleted_ids.push(rebind(tx, *only, f)?);
-                            // The rebound row is on this scan's volume now: seen, as a row this scan saw would be.
-                            seen.insert(f.volume);
-                            staged.rebound += 1;
-                        }
-                        _ => {
-                            found2 += 1;
-                            ambiguous.insert(f.id);
-                        }
-                    }
-                }
-                Ok(())
-            })?;
+            paused = paused
+                || (resume_tier <= 2
+                    && in_batches(
+                        conn,
+                        held,
+                        &under,
+                        &skipped,
+                        &steps2,
+                        out,
+                        2,
+                        start(2),
+                        self.stop,
+                        self.page,
+                        |tx, fresh, staged| {
+                            if seen.is_none() {
+                                let _volumes = volumes.timer();
+                                let found = seen_volumes(tx)?;
+                                let others: Vec<rusqlite::types::Value> = all_volumes(tx)?
+                                    .into_iter()
+                                    .filter(|volume| !found.contains(volume))
+                                    .map(rusqlite::types::Value::Integer)
+                                    .collect();
+                                unseen = Some(std::rc::Rc::new(others));
+                                seen = Some(found);
+                            }
+                            let (Some(seen), Some(unseen)) = (seen.as_mut(), unseen.as_ref()) else { return Ok(()) };
+                            if unseen.is_empty() {
+                                // Every volume with files was seen by this scan: no file moved here from an unseen one.
+                                return Ok(());
+                            }
+                            let mut moved = tx.prepare_cached(MOVED)?;
+                            for f in fresh {
+                                pg_span::tick();
+                                // Each fresh row is unpaired when it is read (`fresh_rows`), and no rebind in the batch takes a
+                                // fresh row: a candidate is an old row (the walk did not see it), and a rebind deletes only
+                                // its own fresh row.
+                                let query = steps2.query.timer();
+                                let candidates: Vec<(i64, i64, Vec<u8>)> = moved
+                                    .query_map(
+                                        params![
+                                            under.key,
+                                            under.upper,
+                                            std::rc::Rc::clone(unseen),
+                                            f.file_ref,
+                                            f.size,
+                                            f.mtime,
+                                            f.ext.code(),
+                                            f.created,
+                                            f.id
+                                        ],
+                                        |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?)),
+                                    )?
+                                    .collect::<rusqlite::Result<_>>()?;
+                                drop(query);
+                                let ids: Vec<i64> = candidates
+                                    .into_iter()
+                                    .filter(|(_, volume, folder_key)| {
+                                        !seen.contains(volume) && !skipped.covers(folder_key)
+                                    })
+                                    .map(|(id, _, _)| id)
+                                    .collect();
+                                match ids.as_slice() {
+                                    [] => {}
+                                    [only] => {
+                                        let _write = steps2.write.timer();
+                                        staged.deleted_ids.push(rebind(tx, *only, f)?);
+                                        // The rebound row is on this scan's volume now: seen, as a row this scan saw would be.
+                                        seen.insert(f.volume);
+                                        staged.rebound += 1;
+                                    }
+                                    _ => {
+                                        found2 += 1;
+                                        note_ambiguous(tx, f.id)?;
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    )?);
             drop(tier2_entered);
             steps2.close(&tier2, &[("rebound", out.rebound.saturating_sub(rebound2)), ("ambiguous_found", found2)]);
 
@@ -334,52 +447,68 @@ impl PairScan<'_> {
             let mut found_r = 0u64;
             let replaced0 = out.replaced;
             let replace_entered = replace_clear.enter();
-            in_batches(conn, held, &under, &skipped, &steps_r, out, |tx, fresh, staged| {
-                let mut replaced_by = tx.prepare_cached(REPLACED_BY)?;
-                // The fresh rows this batch leaves unpaired. A replaced row is gone (its row took the file), so it is
-                // not among them. The clearing is one statement for the batch, after the matches.
-                let mut to_clear: Vec<i64> = Vec::new();
-                for f in fresh {
-                    pg_span::tick();
-                    let ids: Vec<i64> = {
-                        let _query = steps_r.query.timer();
-                        replaced_by
-                            .query_map(params![f.folder_id, f.name, f.id, f.created, f.mid], |r| r.get(0))?
-                            .collect::<rusqlite::Result<_>>()?
-                    };
-                    match ids.as_slice() {
-                        [] => to_clear.push(f.id),
-                        [only] => {
-                            let _write = steps_r.write.timer();
-                            staged.deleted_ids.push(replace(tx, rules, *only, f, &mut staged.temps)?);
-                            staged.replaced += 1;
-                            staged.replaced_ids.push(FileId::new(*only));
-                        }
-                        _ => {
-                            found_r += 1;
-                            ambiguous.insert(f.id);
-                            to_clear.push(f.id);
-                        }
-                    }
-                }
-                let json = serde_json::to_string(&to_clear).map_err(Error::bare)?;
-                // An ambiguous row is counted as it is cleared (while it is still unpaired): the rows this returns.
-                let clear = steps_r.clear.timer();
-                let cleared: Vec<i64> = tx
+            paused = paused
+                || (resume_tier <= 3
+                    && in_batches(
+                        conn,
+                        held,
+                        &under,
+                        &skipped,
+                        &steps_r,
+                        out,
+                        3,
+                        start(3),
+                        self.stop,
+                        self.page,
+                        |tx, fresh, staged| {
+                            let mut replaced_by = tx.prepare_cached(REPLACED_BY)?;
+                            // The fresh rows this batch leaves unpaired. A replaced row is gone (its row took the file), so it is
+                            // not among them. The clearing is one statement for the batch, after the matches.
+                            let mut to_clear: Vec<i64> = Vec::new();
+                            for f in fresh {
+                                pg_span::tick();
+                                let ids: Vec<i64> = {
+                                    let _query = steps_r.query.timer();
+                                    replaced_by
+                                        .query_map(params![f.folder_id, f.name, f.id, f.created, f.mid], |r| r.get(0))?
+                                        .collect::<rusqlite::Result<_>>()?
+                                };
+                                match ids.as_slice() {
+                                    [] => to_clear.push(f.id),
+                                    [only] => {
+                                        let _write = steps_r.write.timer();
+                                        staged.deleted_ids.push(replace(tx, rules, *only, f, &mut staged.temps)?);
+                                        staged.replaced += 1;
+                                        staged.replaced_ids.push(FileId::new(*only));
+                                    }
+                                    _ => {
+                                        found_r += 1;
+                                        note_ambiguous(tx, f.id)?;
+                                        to_clear.push(f.id);
+                                    }
+                                }
+                            }
+                            let json = serde_json::to_string(&to_clear).map_err(Error::bare)?;
+                            // An ambiguous row is counted as it is cleared (while it is still unpaired): the rows this returns.
+                            let clear = steps_r.clear.timer();
+                            let cleared: Vec<i64> = tx
                     .prepare_cached(
                         "UPDATE files SET unpaired = 0 WHERE unpaired = 1 AND id IN (SELECT value FROM json_each(?1))
                          RETURNING id",
                     )?
                     .query_map([json], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
-                drop(clear);
-                for id in cleared {
-                    if ambiguous.remove(&id) {
-                        staged.ambiguous += 1;
-                    }
-                }
-                Ok(())
-            })?;
+                            drop(clear);
+                            // Each cleared row that was noted as ambiguous is counted once, as it leaves the table.
+                            for id in cleared {
+                                let removed = tx
+                                    .prepare_cached("DELETE FROM temp.pair_ambiguous WHERE id = ?1")?
+                                    .execute([id])?;
+                                staged.ambiguous += count_u64(removed);
+                            }
+                            Ok(())
+                        },
+                    )?);
             drop(replace_entered);
             steps_r.close(
                 &replace_clear,
@@ -387,43 +516,49 @@ impl PairScan<'_> {
             );
         }
 
+        if paused {
+            out.stopped = true;
+            return Ok(());
+        }
+
         // The ambiguous rows not counted as they were cleared: all of them on a scan that was not complete, which
         // clears nothing; on a complete one, those that stopped being fresh between the tiers (a rating given
         // meanwhile, say), still unpaired.
         let tail = pg_span::pg_span!(tracing::Level::INFO, "rebind.ambiguous");
-        {
+        let total: u64 = {
             let _tail = tail.enter();
-            let snapshot = conn.unchecked_transaction()?;
-            let mut stmt = snapshot.prepare_cached("SELECT unpaired FROM files WHERE id = ?1")?;
-            for id in &ambiguous {
-                pg_span::tick();
-                let unpaired: Option<i64> = stmt.query_row([id], |r| r.get(0)).optional()?;
-                if unpaired == Some(1) {
-                    out.ambiguous += 1;
-                }
-            }
-            drop(stmt);
-            snapshot.commit()?;
-        }
-        tail.items(count_u64(ambiguous.len()));
+            // One statement over the noted rows, in one snapshot: those still unpaired are counted now.
+            let (total, still): (u64, u64) = conn.query_row(
+                "SELECT (SELECT count(*) FROM temp.pair_ambiguous),
+                        (SELECT count(*) FROM temp.pair_ambiguous a JOIN files f ON f.id = a.id WHERE f.unpaired = 1)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            out.ambiguous += still;
+            total
+        };
+        tail.items(total);
         drop(tail);
 
         let close = pg_span::pg_span!(tracing::Level::INFO, "rebind.close").entered();
-        // The count walks the root's unpaired rows (an O(rows) B-tree walk the progress handler does not step through),
-        // so its statement is named for the watchdog.
+        // The count reads the unpaired index (`files_unpaired`, on `id` for `unpaired = 1`: the library's unpaired rows, which
+        // are few), joined to the root's folders by their path key, so it is not a scan of the root's files. Named for the
+        // watchdog all the same.
         out.unpaired_with_data = {
             let _statement = pg_span::in_statement("rebind.close count(*)");
             conn.query_row(
                 concat!(
-                    "SELECT count(*) FROM files WHERE unpaired = 1 AND folder_id IN (",
-                    under_root!(),
-                    ") AND ",
+                    "SELECT count(*) FROM files INDEXED BY files_unpaired JOIN folders ON folders.id = files.folder_id
+                     WHERE files.unpaired = 1 AND folders.path_key >= ?1 AND (?2 IS NULL OR folders.path_key < ?2) AND ",
                     has_children!()
                 ),
                 params![under.key, under.upper],
                 |r| r.get::<_, u64>(0),
             )?
         };
+        // The pairing is complete: its position and its ambiguous rows are done with.
+        conn.execute("DELETE FROM temp.pair_cursor", [])?;
+        conn.execute("DELETE FROM temp.pair_ambiguous", [])?;
         drop(close);
         pass.record("unpaired_with_data", out.unpaired_with_data);
         pass.record("ambiguous", out.ambiguous);
@@ -431,6 +566,90 @@ impl PairScan<'_> {
         pass.record("rebound", out.rebound);
         pass.items(out.rebound.saturating_add(out.replaced));
         Ok(())
+    }
+}
+
+/// Notes a fresh row as ambiguous, in `temp.pair_ambiguous` (inside the batch's transaction, so a rolled-back batch notes
+/// nothing): counted at the end, once each (3.2).
+fn note_ambiguous(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    tx.prepare_cached("INSERT OR IGNORE INTO temp.pair_ambiguous(id) VALUES (?1)")?.execute([id])?;
+    Ok(())
+}
+
+/// Moves the replaced and deleted ids `out` holds to the outbox (`temp.pair_outbox`, 3.5) once they pass the spill threshold
+/// ([`OUTBOX_SPILL`]): the lists are then empty, and [`Catalog::drain_pair_outbox`] hands the ids out a page at a time.
+/// Below the threshold nothing moves. The rows go in one transaction on the temporary database, which takes no write lock
+/// of the catalog. A row stays until a drain has handed its id out, so a thumbnail whose file went is not left behind.
+fn spill_outbox(conn: &Connection, out: &mut Pairing) -> Result<()> {
+    if out.replaced_ids.len() + out.deleted_ids.len() <= spill_threshold() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut insert = tx.prepare_cached("INSERT INTO temp.pair_outbox(kind, id) VALUES (?1, ?2)")?;
+        for id in &out.replaced_ids {
+            insert.execute(params![KIND_REPLACED, id.get()])?;
+        }
+        for id in &out.deleted_ids {
+            insert.execute(params![KIND_DELETED, id.get()])?;
+        }
+    }
+    tx.commit()?;
+    out.replaced_ids = Vec::new();
+    out.deleted_ids = Vec::new();
+    Ok(())
+}
+
+/// The threshold [`spill_outbox`] spills past: [`OUTBOX_SPILL`], or a test's lower one.
+#[cfg(not(test))]
+fn spill_threshold() -> usize {
+    OUTBOX_SPILL
+}
+
+#[cfg(test)]
+fn spill_threshold() -> usize {
+    fault::spill_threshold()
+}
+
+impl Catalog {
+    /// Hands out the outbox's ids (3.5) a page at a time, oldest first, to `forget` (the caller forgets their thumbnails, in
+    /// the cache's own chunks). A page's rows are deleted once `forget` has returned for it, so a row is handed out until
+    /// it has been acted on. `stop` is read before each page, as [`ScanLease::pair_after_scan_stoppable`] reads its own:
+    /// a set flag returns `true` with the rest still in the outbox, for the next drain. Returns `false` when it ran to the
+    /// end, with the outbox empty.
+    pub fn drain_pair_outbox(&self, stop: &AtomicBool, forget: impl FnMut(&[FileId])) -> Result<bool> {
+        drain_outbox_paged(&self.conn, stop, SWEEP_BATCH, forget)
+    }
+}
+
+/// [`Catalog::drain_pair_outbox`], at `page` ids a page.
+fn drain_outbox_paged(
+    conn: &Connection,
+    stop: &AtomicBool,
+    page: usize,
+    mut forget: impl FnMut(&[FileId]),
+) -> Result<bool> {
+    ensure_seen(conn)?;
+    let limit = i64::try_from(page).unwrap_or(i64::MAX);
+    loop {
+        // The stop flag is read between pages: a page that began is handed out whole.
+        if stop.load(Ordering::SeqCst) {
+            return Ok(true);
+        }
+        let rows: Vec<(i64, i64)> = conn
+            .prepare_cached("SELECT rowid, id FROM temp.pair_outbox ORDER BY rowid LIMIT ?1")?
+            .query_map([limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let ids: Vec<FileId> = rows.iter().map(|&(_, id)| FileId::new(id)).collect();
+        forget(&ids);
+        let mut delete = conn.prepare_cached("DELETE FROM temp.pair_outbox WHERE rowid = ?1")?;
+        for (rowid, _) in rows {
+            delete.execute([rowid])?;
+        }
+        pg_span::tick();
     }
 }
 
@@ -484,24 +703,32 @@ impl Steps {
     }
 }
 
-/// Run `tier` over the fresh rows of the root this scan saw ([`fresh_rows`]), outside the `skipped` folders, in
-/// batches of at most [`SWEEP_BATCH`] by id: each batch is read in a write transaction of its own, which holds the
-/// walk's lease first (`held`), which the tier's queries and writes run in (and `meta.held_exts` is stamped in), and
-/// which commits before the next. A row a batch bound or cleared is gone from the next one's read, and an id below the
-/// last read is never read again. A batch's tier writes what it did into a pairing of its own, which joins `out` only once
-/// the batch has committed: a batch rolled back adds nothing.
+/// Run `tier` over the fresh rows of the root this scan saw ([`fresh_rows`]), outside the `skipped` folders, in pages of
+/// `page` rows by id, from `after`: each page is read in a write transaction of its own, which holds the walk's lease
+/// first (`held`), which the tier's queries and writes run in (and `meta.held_exts` is stamped in), and which commits before
+/// the next. A row a page bound or cleared is gone from the next one's read, and an id below the last read is never read
+/// again. A page's tier writes what it did into a pairing of its own, which joins `out` only once the page has committed: a
+/// page rolled back adds nothing. The page's last id is saved as the position (`temp.pair_cursor`) in the same transaction,
+/// and `stop` is read before each page: a set flag returns `true` (stopped) with the pages committed so far counted.
 fn in_batches(
     conn: &Connection,
     held: HeldLease<'_>,
     under: &Subtree,
-    skipped: &BTreeSet<i64>,
+    skipped: &SkipCover,
     steps: &Steps,
     out: &mut Pairing,
+    tier_no: i64,
+    mut after: i64,
+    stop: &AtomicBool,
+    page: usize,
     mut tier: impl FnMut(&Transaction<'_>, &[Fresh], &mut Pairing) -> Result<()>,
-) -> Result<()> {
-    let mut after = i64::MIN;
+) -> Result<bool> {
     loop {
         pg_span::tick();
+        // The stop flag is read between pages: a page that began is committed whole, and the next one is not begun.
+        if stop.load(Ordering::SeqCst) {
+            return Ok(true);
+        }
         // A probe outside any write transaction: a root with no fresh row past `after` takes no write lock.
         let more = {
             let _probe = steps.probe.timer();
@@ -509,30 +736,39 @@ fn in_batches(
             !fresh_rows(conn, under, after, 1)?.is_empty()
         };
         if !more {
-            return Ok(());
+            return Ok(false);
         }
         let tx = write_transaction(conn)?;
         held.hold(&tx)?;
         let batch = {
             let mut read = steps.read.timer();
-            let rows = fresh_rows(&tx, under, after, SWEEP_BATCH)?;
+            let rows = fresh_rows(&tx, under, after, page)?;
             read.items(count_u64(rows.len()));
             rows
         };
-        let Some(last) = batch.last().map(|f| f.id) else { return Ok(()) };
+        let Some(last) = batch.last().map(|f| f.id) else { return Ok(false) };
         let read = batch.len();
         // A rebind or a replacement revives a row with the fresh row's extension, which this build holds.
         {
             let _stamp = steps.stamp.timer();
             crate::lifecycle::stamp_held_exts(&tx)?;
         }
-        let batch: Vec<Fresh> = batch.into_iter().filter(|f| !skipped.contains(&f.folder_id)).collect();
+        let batch: Vec<Fresh> = batch.into_iter().filter(|f| !skipped.covers(&f.folder_key)).collect();
         let mut staged = Pairing::default();
         tier(&tx, &batch, &mut staged)?;
+        // The position moves with the page, in its transaction: a stop after this commit resumes at `last`.
+        tx.prepare_cached(
+            "INSERT INTO temp.pair_cursor(id, scan, tier, last_id) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET scan = excluded.scan, tier = excluded.tier, last_id = excluded.last_id",
+        )?
+        .execute(params![held.scan.get(), tier_no, last])?;
         #[cfg(test)]
         fault::after_batch()?;
         tx.commit()?;
+        #[cfg(test)]
+        fault::after_commit();
         out.absorb(staged);
+        spill_outbox(conn, out)?;
         tracing::debug!(
             read = count_u64(read),
             tiered = count_u64(batch.len()),
@@ -547,13 +783,54 @@ fn in_batches(
 /// lost at its commit would.
 #[cfg(test)]
 mod fault {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use super::OUTBOX_SPILL;
     use crate::error::{Error, Result};
 
     thread_local! {
         /// The batches still to commit before the next one fails, when a test asked for a failure.
         static COMMITS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+        /// The batches still to commit before a test's stop flag is set, with the flag (`stop_after`).
+        static STOP_AFTER: RefCell<Option<(usize, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+        /// The outbox's spill threshold, when a test lowers it (`spill_at`); [`OUTBOX_SPILL`] otherwise.
+        static SPILL_AT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// On this thread, the outbox spills past `ids` ids in the lists (the threshold of [`super::spill_threshold`]).
+    pub(super) fn spill_at(ids: usize) {
+        SPILL_AT.with(|s| s.set(Some(ids)));
+    }
+
+    /// The threshold this thread's pairings spill past.
+    pub(super) fn spill_threshold() -> usize {
+        SPILL_AT.with(|s| s.get()).unwrap_or(OUTBOX_SPILL)
+    }
+
+    /// On this thread, `stop` is set once `commits` pairing batches have committed (the last one included): the pages after
+    /// it are not read.
+    pub(super) fn stop_after(commits: usize, stop: Arc<AtomicBool>) {
+        STOP_AFTER.with_borrow_mut(|s| *s = Some((commits, stop)));
+    }
+
+    /// Counts a committed batch against `stop_after`, and sets the flag when the count is reached.
+    pub(super) fn after_commit() {
+        STOP_AFTER.with_borrow_mut(|s| {
+            let reached = match s.as_mut() {
+                Some((left, _)) => {
+                    *left = left.saturating_sub(1);
+                    *left == 0
+                }
+                None => false,
+            };
+            if reached {
+                if let Some((_, stop)) = s.take() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+            }
+        });
     }
 
     /// On this thread, the pairing batch after `commits` committed batches fails, and so does every one after it.
@@ -564,6 +841,8 @@ mod fault {
     /// On this thread, no pairing batch fails.
     pub(super) fn clear() {
         COMMITS_LEFT.with(|left| left.set(None));
+        STOP_AFTER.with_borrow_mut(|s| *s = None);
+        SPILL_AT.with(|s| s.set(None));
     }
 
     /// The failure of this batch, if a test asked for one here.
@@ -622,7 +901,8 @@ const REPLACED_BY: &str = concat!(
 /// Tier 2's candidates: the rows with the fresh row's file ID, size, mtime and extension on the volumes this scan did not
 /// see (`?3`, a `rarray`), that the walk did not see either, under the root. A seek of the identity index per volume.
 const MOVED: &str = concat!(
-    "SELECT id, volume, folder_id FROM files WHERE volume IN rarray(?3) AND file_ref = ?4
+    "SELECT id, volume, folder_id, (SELECT path_key FROM folders WHERE id = files.folder_id) FROM files
+     WHERE volume IN rarray(?3) AND file_ref = ?4
      AND size = ?5 AND mtime = ?6 AND ext = ?7 AND (created IS NULL OR ?8 IS NULL OR created = ?8)
      AND ",
     not_seen!(),
@@ -660,7 +940,8 @@ fn all_volumes(tx: &Transaction) -> Result<Vec<i64>> {
 fn fresh_rows(conn: &Connection, under: &Subtree, after: i64, limit: usize) -> Result<Vec<Fresh>> {
     let mut stmt = conn.prepare_cached(concat!(
         "SELECT files.id, files.volume, files.file_ref, files.created, files.folder_id, files.name, files.ext,
-                files.kind, files.size, files.mtime, files.mid
+                files.kind, files.size, files.mtime, files.mid,
+                (SELECT path_key FROM folders WHERE id = files.folder_id)
          FROM temp.scan_seen s CROSS JOIN files ON files.id = s.id
          WHERE s.unpaired = 1 AND files.unpaired = 1 AND files.volume IS NOT NULL AND s.id > ?3
            AND files.folder_id IN (",
@@ -684,6 +965,7 @@ fn fresh_rows(conn: &Connection, under: &Subtree, after: i64, limit: usize) -> R
                 size: r.get(8)?,
                 mtime: r.get(9)?,
                 mid: r.get(10)?,
+                folder_key: r.get(11)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -785,8 +1067,11 @@ fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::test_support::lease;
+    use crate::types::skipped_folders;
     use crate::{Catalog, Recorded, ScannedFile, Versions};
     use pg_model::ids::FileIdentity;
     use pg_model::ids::ScanId;
@@ -954,6 +1239,73 @@ mod tests {
         let paired = pair(&mut c, second, true);
         assert_eq!((paired.rebound, paired.replaced), (1, 1));
         assert_eq!(paired.deleted_ids, vec![FileId::new(fresh_a), FileId::new(fresh_b)]);
+    }
+
+    /// The same two files, with the outbox's threshold lowered to one id (3.5): the replacement's ids spill, so the pairing
+    /// keeps none in its lists, and the drain hands them out in the order they were spilled (the replaced row, then the
+    /// fresh rows the rebind and the replacement deleted).
+    #[test]
+    fn a_pairing_past_one_page_spills_its_ids_and_the_drain_hands_them_out() {
+        let rules = PathRules::Windows;
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        found(&mut c, first, 1, 8, "b.jpg", 10, Some(5));
+        pair(&mut c, first, true);
+        let old_b = id_of(&c, 1, 8);
+        let second = begin(&mut c);
+        found(&mut c, second, 2, 7, "a.jpg", 10, Some(5));
+        found(&mut c, second, 1, 9, "b.jpg", 12, Some(6));
+        let (fresh_a, fresh_b) = (id_of(&c, 2, 7), id_of(&c, 1, 9));
+        fault::spill_at(1);
+        let paired = pair(&mut c, second, true);
+        fault::clear();
+        assert_eq!((paired.rebound, paired.replaced), (1, 1));
+        assert!(paired.replaced_ids.is_empty() && paired.deleted_ids.is_empty(), "{paired:?}");
+        let never = AtomicBool::new(false);
+        let mut handed: Vec<FileId> = Vec::new();
+        let stopped = c.drain_pair_outbox(&never, |page| handed.extend_from_slice(page)).unwrap();
+        assert!(!stopped);
+        assert_eq!(handed, vec![FileId::new(old_b), FileId::new(fresh_a), FileId::new(fresh_b)]);
+        let left: i64 = c.conn.query_row("SELECT count(*) FROM temp.pair_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "the drain deletes the rows it handed out");
+    }
+
+    /// The drain's stop is read between pages (as the pairing's is): a stop after the first page leaves the rest in the
+    /// outbox, and the next drain hands out what is left, in order.
+    #[test]
+    fn a_drain_stopped_between_pages_hands_out_the_rest_on_the_next() {
+        let rules = PathRules::Windows;
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        found(&mut c, first, 1, 8, "b.jpg", 10, Some(5));
+        pair(&mut c, first, true);
+        let old_b = id_of(&c, 1, 8);
+        let second = begin(&mut c);
+        found(&mut c, second, 2, 7, "a.jpg", 10, Some(5));
+        found(&mut c, second, 1, 9, "b.jpg", 12, Some(6));
+        let (fresh_a, fresh_b) = (id_of(&c, 2, 7), id_of(&c, 1, 9));
+        fault::spill_at(1);
+        pair(&mut c, second, true);
+        fault::clear();
+        let stop = AtomicBool::new(false);
+        let mut pages: Vec<Vec<FileId>> = Vec::new();
+        let stopped = drain_outbox_paged(&c.conn, &stop, 1, |page| {
+            pages.push(page.to_vec());
+            stop.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        assert!(stopped, "the stop is read before the second page");
+        assert_eq!(pages, vec![vec![FileId::new(old_b)]]);
+        stop.store(false, Ordering::SeqCst);
+        let stopped = drain_outbox_paged(&c.conn, &stop, 1, |page| pages.push(page.to_vec())).unwrap();
+        assert!(!stopped);
+        assert_eq!(
+            pages,
+            vec![vec![FileId::new(old_b)], vec![FileId::new(fresh_a)], vec![FileId::new(fresh_b)]],
+            "one page of one id each, in the order they were spilled"
+        );
     }
 
     /// The rebind's batches tick the thread's pulse: two new files (two fresh rows, read in one batch, then the batch
@@ -1649,4 +2001,292 @@ mod tests {
         an_inode_reused_under_the_same_name_takes_the_rating_windows,
         an_inode_reused_under_the_same_name_takes_the_rating_posix
     );
+
+    /// One pass of the tiers, in pages of `page` fresh rows, each page's transaction holding the lease: the shape of
+    /// `in_batches` before it could stop, with the skipped folders' ids in a set (the oracle's `skipped`).
+    fn reference_batches(
+        conn: &Connection,
+        held: HeldLease<'_>,
+        under: &Subtree,
+        skipped: &BTreeSet<i64>,
+        page: usize,
+        out: &mut Pairing,
+        mut tier: impl FnMut(&Transaction<'_>, &[Fresh], &mut Pairing) -> Result<()>,
+    ) -> Result<()> {
+        let mut after = i64::MIN;
+        loop {
+            if fresh_rows(conn, under, after, 1)?.is_empty() {
+                return Ok(());
+            }
+            let tx = write_transaction(conn)?;
+            held.hold(&tx)?;
+            let batch = fresh_rows(&tx, under, after, page)?;
+            let Some(last) = batch.last().map(|f| f.id) else { return Ok(()) };
+            let batch: Vec<Fresh> = batch.into_iter().filter(|f| !skipped.contains(&f.folder_id)).collect();
+            let mut staged = Pairing::default();
+            tier(&tx, &batch, &mut staged)?;
+            tx.commit()?;
+            out.absorb(staged);
+            after = last;
+        }
+    }
+
+    /// The pairing as it was before its pages were stoppable and its sets were tables (3.2's oracle): the same tiers over
+    /// the same statements and helpers, in pages of `page` fresh rows, with the skipped folders as the set of their ids
+    /// (`skipped_folders`) and the ambiguous rows in a `BTreeSet`. It stops nothing and keeps no position.
+    fn reference_pair(c: &Catalog, scan: ScanId, root: &RulePath, coverage: Coverage<'_>, page: usize) -> Pairing {
+        let rules = c.rules();
+        let conn = &c.conn;
+        let held = HeldLease { scan, rules, root };
+        let under = under_params(rules, root);
+        let skipped = skipped_folders(conn, rules, coverage.skipped).unwrap();
+        let mut ambiguous: BTreeSet<i64> = BTreeSet::new();
+        let mut out = Pairing::default();
+
+        reference_batches(conn, held, &under, &skipped, page, &mut out, |tx, fresh, staged| {
+            let mut same_name = tx.prepare_cached(SAME_NAME)?;
+            for f in fresh {
+                let ids: Vec<i64> = same_name
+                    .query_map(
+                        params![f.volume, f.file_ref, f.folder_id, f.name, f.size, f.mtime, f.created, f.id, f.mid],
+                        |r| r.get(0),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?;
+                match ids.as_slice() {
+                    [] => {}
+                    [only] => {
+                        staged.deleted_ids.push(rebind(tx, *only, f)?);
+                        staged.rebound += 1;
+                    }
+                    _ => {
+                        ambiguous.insert(f.id);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        if coverage.complete {
+            let mut seen: Option<BTreeSet<i64>> = None;
+            let mut unseen: Option<std::rc::Rc<Vec<rusqlite::types::Value>>> = None;
+            reference_batches(conn, held, &under, &skipped, page, &mut out, |tx, fresh, staged| {
+                if seen.is_none() {
+                    let found = seen_volumes(tx)?;
+                    let others: Vec<rusqlite::types::Value> = all_volumes(tx)?
+                        .into_iter()
+                        .filter(|volume| !found.contains(volume))
+                        .map(rusqlite::types::Value::Integer)
+                        .collect();
+                    unseen = Some(std::rc::Rc::new(others));
+                    seen = Some(found);
+                }
+                let (Some(seen), Some(unseen)) = (seen.as_mut(), unseen.as_ref()) else { return Ok(()) };
+                if unseen.is_empty() {
+                    return Ok(());
+                }
+                let mut moved = tx.prepare_cached(MOVED)?;
+                for f in fresh {
+                    let candidates: Vec<(i64, i64, i64)> = moved
+                        .query_map(
+                            params![
+                                under.key,
+                                under.upper,
+                                std::rc::Rc::clone(unseen),
+                                f.file_ref,
+                                f.size,
+                                f.mtime,
+                                f.ext.code(),
+                                f.created,
+                                f.id
+                            ],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let ids: Vec<i64> = candidates
+                        .into_iter()
+                        .filter(|(_, volume, folder)| !seen.contains(volume) && !skipped.contains(folder))
+                        .map(|(id, _, _)| id)
+                        .collect();
+                    match ids.as_slice() {
+                        [] => {}
+                        [only] => {
+                            staged.deleted_ids.push(rebind(tx, *only, f)?);
+                            seen.insert(f.volume);
+                            staged.rebound += 1;
+                        }
+                        _ => {
+                            ambiguous.insert(f.id);
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            reference_batches(conn, held, &under, &skipped, page, &mut out, |tx, fresh, staged| {
+                let mut replaced_by = tx.prepare_cached(REPLACED_BY)?;
+                let mut to_clear: Vec<i64> = Vec::new();
+                for f in fresh {
+                    let ids: Vec<i64> = replaced_by
+                        .query_map(params![f.folder_id, f.name, f.id, f.created, f.mid], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    match ids.as_slice() {
+                        [] => to_clear.push(f.id),
+                        [only] => {
+                            staged.deleted_ids.push(replace(tx, rules, *only, f, &mut staged.temps)?);
+                            staged.replaced += 1;
+                            staged.replaced_ids.push(FileId::new(*only));
+                        }
+                        _ => {
+                            ambiguous.insert(f.id);
+                            to_clear.push(f.id);
+                        }
+                    }
+                }
+                let json = serde_json::to_string(&to_clear).map_err(Error::bare)?;
+                let cleared: Vec<i64> = tx
+                    .prepare_cached(
+                        "UPDATE files SET unpaired = 0 WHERE unpaired = 1 AND id IN (SELECT value FROM json_each(?1))
+                         RETURNING id",
+                    )?
+                    .query_map([json], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for id in cleared {
+                    if ambiguous.remove(&id) {
+                        staged.ambiguous += 1;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        for id in &ambiguous {
+            let unpaired: Option<i64> =
+                conn.query_row("SELECT unpaired FROM files WHERE id = ?1", [id], |r| r.get(0)).optional().unwrap();
+            if unpaired == Some(1) {
+                out.ambiguous += 1;
+            }
+        }
+        out.unpaired_with_data = conn
+            .query_row(
+                concat!(
+                    "SELECT count(*) FROM files WHERE unpaired = 1 AND folder_id IN (",
+                    under_root!(),
+                    ") AND ",
+                    has_children!()
+                ),
+                params![under.key, under.upper],
+                |r| r.get::<_, u64>(0),
+            )
+            .unwrap();
+        out
+    }
+
+    /// The scenario of the pairing's equivalence and resume tests: a first walk of `D:\x` that saw six files (in `D:\x`,
+    /// `D:\x\ok` and `D:\x\locked`), completed and paired; then a second walk that saw some of them again, renumbered (a
+    /// rebind), moved (tier 2), replaced (a save over a name) and listed twice, and that did not list `D:\x\locked`. Built the
+    /// same way each time. Returns the catalog and the second walk.
+    fn two_walks(rules: PathRules) -> (Catalog, ScanId) {
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        for (folder, file, name, size, created) in [
+            (r"D:\x", 1, "a.jpg", 10, Some(5)),
+            (r"D:\x", 2, "b.jpg", 20, None),
+            (r"D:\x\ok", 3, "c.jpg", 30, Some(7)),
+            (r"D:\x\locked", 4, "d.jpg", 40, None),
+            (r"D:\x\ok", 5, "e.jpg", 50, None),
+            (r"D:\x\ok", 6, "f.jpg", 60, Some(9)),
+        ] {
+            found_in(&mut c, first, folder, Found { volume: 1, file, name, size, created });
+        }
+        pair(&mut c, first, true);
+        let second = begin(&mut c);
+        for (folder, file, name, size, created) in [
+            (r"D:\x", 1, "a.jpg", 10, Some(5)),
+            (r"D:\x", 3, "c.jpg", 30, Some(7)),
+            (r"D:\x\ok", 9, "e.jpg", 50, None),
+            (r"D:\x\ok", 10, "f.jpg", 60, Some(9)),
+            (r"D:\x\ok", 11, "f.jpg", 60, Some(9)),
+        ] {
+            found_in(&mut c, second, folder, Found { volume: 2, file, name, size, created });
+        }
+        (c, second)
+    }
+
+    /// Every row of `files`, as the pairing leaves it: its id, identity, folder, pairing and presence.
+    fn file_rows(c: &Catalog) -> Vec<(i64, i64, i64, i64, i64, i64)> {
+        c.conn
+            .prepare("SELECT id, volume, file_ref, folder_id, unpaired, missing FROM files ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The pairing of the second walk of [`two_walks`] skips `D:\x\locked` (its files were not listed).
+    fn locked_skip(rules: PathRules) -> Vec<crate::Skip> {
+        vec![crate::Skip { path: p(rules, r"D:\x\locked"), reason: crate::SkipReason::Unreadable }]
+    }
+
+    /// The pairing equals the reference at every page size, and leaves the rows as the reference does, under both rules.
+    #[test]
+    fn the_pairing_equals_the_reference_at_pages_of_one_two_and_a_thousand() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let root = p(rules, r"D:\x");
+            let skipped = locked_skip(rules);
+            let coverage = Coverage { complete: true, skipped: &skipped };
+            let (want_c, second) = two_walks(rules);
+            let want = reference_pair(&want_c, second, &root, coverage, 1000);
+            let want_rows = file_rows(&want_c);
+            for page in [1, 2, 1000] {
+                let (c, second) = two_walks(rules);
+                let held = HeldLease { scan: second, rules, root: &root };
+                let never = AtomicBool::new(false);
+                let got = after_scan_stoppable(&c.conn, held, coverage, &c.seen, &never, page).unwrap();
+                assert_eq!(got, want, "{rules:?}: the pages of {page}");
+                assert_eq!(file_rows(&c), want_rows, "{rules:?}: the rows at pages of {page}");
+            }
+        }
+    }
+
+    /// A stop between two pages, then a resume on the same walk, makes the pairing the uninterrupted one: the counts of the
+    /// two calls add up, and the rows are the same.
+    #[test]
+    fn a_stop_between_pages_then_a_resume_equals_the_uninterrupted_pairing() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let root = p(rules, r"D:\x");
+            let skipped = locked_skip(rules);
+            let coverage = Coverage { complete: true, skipped: &skipped };
+            let never = AtomicBool::new(false);
+
+            let (whole, second) = two_walks(rules);
+            let held = HeldLease { scan: second, rules, root: &root };
+            let uninterrupted = after_scan_stoppable(&whole.conn, held, coverage, &whole.seen, &never, 1).unwrap();
+
+            let (c, second) = two_walks(rules);
+            let held = HeldLease { scan: second, rules, root: &root };
+            let stop = Arc::new(AtomicBool::new(false));
+            fault::stop_after(2, stop.clone());
+            let first = after_scan_stoppable(&c.conn, held, coverage, &c.seen, &stop, 1).unwrap();
+            assert!(first.stopped, "{rules:?}: the stop lands between two pages");
+            stop.store(false, Ordering::SeqCst);
+            let rest = after_scan_stoppable(&c.conn, held, coverage, &c.seen, &stop, 1).unwrap();
+            assert!(!rest.stopped, "{rules:?}: the resumed pairing runs to its end");
+
+            assert_eq!(first.rebound + rest.rebound, uninterrupted.rebound, "{rules:?}: rebound");
+            assert_eq!(first.replaced + rest.replaced, uninterrupted.replaced, "{rules:?}: replaced");
+            assert_eq!(first.ambiguous + rest.ambiguous, uninterrupted.ambiguous, "{rules:?}: ambiguous");
+            assert_eq!(rest.unpaired_with_data, uninterrupted.unpaired_with_data, "{rules:?}: unpaired with data");
+            let mut deleted = first.deleted_ids.clone();
+            deleted.extend(rest.deleted_ids.iter().cloned());
+            assert_eq!(deleted, uninterrupted.deleted_ids, "{rules:?}: the rows deleted, in order");
+            let mut replaced = first.replaced_ids.clone();
+            replaced.extend(rest.replaced_ids.iter().cloned());
+            assert_eq!(replaced, uninterrupted.replaced_ids, "{rules:?}: the rows replaced, in order");
+            assert_eq!(file_rows(&c), file_rows(&whole), "{rules:?}: the rows");
+        }
+    }
 }

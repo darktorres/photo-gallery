@@ -8,6 +8,8 @@
 use pg_model::refusal::CatalogRefusal;
 use pg_model::rules::Path as RulePath;
 
+use crate::upgrade::{Step, steps_text};
+
 /// A library folder's path as the errors show it, under this platform's path rules.
 fn root_text(root: &RulePath) -> String {
     pg_platform::native::PATH_RULES.display(root)
@@ -68,6 +70,14 @@ pub enum Error {
     /// A statement stopped before it finished: the reader gave up on it (its cancel flag was set).
     #[error("interrupted")]
     Interrupted,
+    /// A pass needs an Upgrade step (`upgrade`, BOUNDED_MEMORY_PLAN 2.5, D32) that has not landed: its list is not read yet.
+    /// `steps` are the ones still due. Nothing was read or written; the pass is skipped for this run (`skip_while_upgrading`),
+    /// and the lane runs it again once the steps have landed.
+    #[error("the catalog is being upgraded ({} still to run)", steps_text(.steps))]
+    UpgradePending {
+        /// The steps still due, in the order the Upgrade runs them.
+        steps: Vec<Step>,
+    },
     /// A value read from a row that its column can't hold (a `FromSqlError`).
     #[error(transparent)]
     Value(#[from] rusqlite::types::FromSqlError),
@@ -153,6 +163,52 @@ pub enum Error {
         needed: u64,
         /// The room free on the disk, in MB.
         free: u64,
+    },
+    /// The catalog at `path` is being rebuilt: its rebuild's manifest is there, and the file is not yet in its place. Try again
+    /// when the rebuild is finished (the next start resumes it).
+    #[error("catalog {path}: it is being rebuilt; try again when the rebuild is finished")]
+    Rebuilding {
+        /// The catalog's path.
+        path: String,
+    },
+    /// A file of the rebuild's own name is in the way of `path` (a building file no rebuild made, or a file at the path that
+    /// is not the rebuilt catalog). The rebuild can't take the name, and the file is left as it is.
+    #[error("catalog {path}: a file the rebuild can't take is in the way (the rebuild's name is taken)")]
+    RebuildBlocked {
+        /// The path the rebuild can't take.
+        path: String,
+    },
+    /// The old catalog kept beside `path` (at `kept`) changed while the rebuild was under way (`why` says how): the copy starts
+    /// again from the file as it is now, and the next start resumes it.
+    #[error("catalog {path}: the old catalog kept at {kept} changed ({why}), so its rebuild starts again from it")]
+    KeptChanged {
+        /// The catalog's path.
+        path: String,
+        /// The kept file's path.
+        kept: String,
+        /// What changed.
+        why: String,
+    },
+    /// The volume of `path` has `free` MB where its rebuild needs `needed` MB (the rows it writes, the largest index, and a GiB).
+    #[error(
+        "catalog {path}: its rebuild needs {needed} MB free on its drive, but only {free} MB are free; free some space and \
+         start again (the rebuild resumes)"
+    )]
+    NoSpace {
+        /// The catalog's path.
+        path: String,
+        /// The room the rebuild needs, in MB.
+        needed: u64,
+        /// The room free on the drive, in MB.
+        free: u64,
+    },
+    /// The disk filled while the catalog at `path` was rebuilt: its manifest is kept, and the next start resumes the rebuild.
+    #[error(
+        "catalog {path}: the disk filled during its rebuild; free some space and start again (the rebuild resumes)"
+    )]
+    OutOfSpace {
+        /// The catalog's path.
+        path: String,
     },
     /// A library folder whose removal was under way is a library folder again: the removal is not discarded.
     #[error("{path} is a library folder again: its removal is not discarded")]
@@ -259,6 +315,24 @@ impl Error {
             Error::Refused { path, reason } => Some((path, reason.as_ref())),
             _ => None,
         }
+    }
+
+    /// Whether this is a gated read waiting for an Upgrade step (`UpgradePending`, D32): the pass that asked is skipped for
+    /// this run, not failed. Use [`skip_while_upgrading`], which is the one place that rule is applied.
+    pub fn is_upgrade_pending(&self) -> bool {
+        matches!(self, Error::UpgradePending { .. })
+    }
+}
+
+/// A pass's gated read (D32) as the pass sees it: `Ok(None)` when the read waits for an Upgrade step, so the pass returns as
+/// if it had nothing to do (no failure notice, no checkpoint moved; the lane runs it again once the step has landed), and
+/// every other result unchanged. Every caller of a gated reader (`import_cursor`, `hashes_cursor`, `borders_cursor`,
+/// `crop_source`, `pairing_work_split`) reads through this, so the skip is decided in one place.
+pub fn skip_while_upgrading<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.is_upgrade_pending() => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

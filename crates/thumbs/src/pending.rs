@@ -1,42 +1,171 @@
-//! The thumbs pass's work (section 10, D10): the catalog's candidates and the cache's entries at the height, each read on
-//! its owner's connection, merged as two streams in file-id order. No file is attached to the other, so a failure says
-//! whose it was: the catalog's is a round error, the cache's is `CacheRead`. The order of the reads is fixed: the
-//! catalog's volumes, the cache's marks for them, then the merge, whose catalog read gives the change number the pass's
-//! checkpoint is written at (never a later one). No shared snapshot is needed: a made thumbnail is checked against the
-//! catalog before it is kept (`Catalog::currents`), so a stale candidate costs work only.
+//! The thumbs pass's work (section 10, D10; plan 4.6, D35): the files a pass at a height has to make, as a feed of pages the
+//! pipeline reads as its slots free up. Two sources, chosen by the marks the cache has (`ThumbCache::pending_marks`):
+//!
+//! - **A walk** (some volume has no checkpoint at the height: a first pass, or a height reset by an eviction or a new
+//!   thumbnailer). Each volume's present files are read a page at a time in place order (`Catalog::thumb_walk_page`, a keyset
+//!   seek on `files_present_order`). Each page is probed against the cache's entries at the height (`ThumbCache::entries_at`),
+//!   and the owed files are fed. A walk that stops resumes from its last key, which the cache keeps (`checkpoints.walk`).
+//! - **The changes** (every volume has a checkpoint). The candidates changed since it (`Catalog::thumb_candidates`, in id order)
+//!   are merged with the cache's entries at the height (`ThumbCache::with_entries`, in id order). The owed files are kept in
+//!   RAM while they fit one page; beyond a page they go through an external sort by (volume, place, id), and are read back in
+//!   that order a page at a time.
+//!
+//! Every page is also checked against a memo (`ThumbCache::full_memo_matches`): a batch the cache rejected for want of room
+//! in the same state is not decoded again, and the feed ends (the pass stops as cache-full, as the rejection would make it).
+//!
+//! No file is attached to the other: the catalog's reads and the cache's are each on its owner's connection, so a failure says
+//! whose it was. The order of the reads is fixed: the catalog's change number first (a change made after it is past the
+//! snapshot, so the next pass lists it), then the marks, then the pages or the merge.
 
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Mutex, PoisonError};
 
-use pg_catalog::{Catalog, ThumbCandidate, VolumeSet};
+use pg_catalog::{Catalog, Role, ThumbCandidate, VolumeSet};
+use pg_jobs::control::Control;
+use pg_jobs::failure::Failed as JobFailed;
+use pg_jobs::pipeline::{Feed, FeedError};
 use pg_model::ids::FileId;
-use pg_model::path::WorkList;
+use pg_model::num::count_u64;
 use pg_model::size::ThumbHeight;
 use pg_model::turns::Turns;
-use pg_thumbcache::{EntryRow, Pending, Snapshot, Source, ThumbCache, ThumbWork};
+use pg_spill::SpillDir;
+use pg_spill::extsort::{DEFAULT_SORT_BUFFER, ExtSort, Sorted};
+use pg_thumbcache::{EntryRow, Marks, Snapshot, Source, ThumbCache, ThumbWork, WalkKey};
 
+use crate::BATCH;
 use crate::error::{Error, Result};
 
-/// The pending work of a pass at `height` over `volumes`: the candidates that have no current entry, sorted by volume and
-/// place on it (the order the files are read in), with the snapshot its checkpoint is written from. A cache entry whose
-/// values don't read is a miss, and is forgotten (D8).
-pub(crate) fn work(cache: &ThumbCache, catalog: &Catalog, height: ThumbHeight, volumes: &VolumeSet) -> Result<Pending> {
-    // 1. The volumes the checkpoints are kept for.
+/// The rows a pass reads at a time: a walk's page of catalog rows, and the changes' read-back page. Fixed, whatever the
+/// library holds (the catalog's cursors read at most this many rows a fetch).
+pub(crate) const PAGE: usize = pg_catalog::PAGE_ROWS;
+
+/// The place of a file on its volume: its record, the `file_ref`'s low 48 bits (the order the walk and the sort read by).
+const PLACE_MASK: i64 = 0xFFFF_FFFF_FFFF;
+
+/// The start of a volume's walk: before every place, so no row is at or before it.
+const START: (i64, i64) = (i64::MIN, i64::MIN);
+
+/// The bytes of a sort record's key: the volume, the place and the id, each eight bytes, in order.
+const KEY_BYTES: usize = 24;
+
+/// A file the pass makes, as the feed gives it: its work, its volume, its place on the volume, and the walk position its page
+/// was read after (`page`: the place and id a walk that stops before this file resumes from; `None` for a changes item,
+/// whose list is read again from its checkpoint).
+pub(crate) struct Item {
+    pub(crate) work: ThumbWork,
+    pub(crate) volume: i64,
+    pub(crate) place: i64,
+    pub(crate) page: Option<(i64, i64)>,
+}
+
+/// What a pass at a height has to make: the feed of its items, the snapshot its checkpoint is written from, and how many
+/// items there are when that is known (`None` while a walk is open: its count is a join across the catalog and the cache,
+/// R-TH2).
+pub(crate) struct Pending<'a> {
+    pub(crate) feed: Owed<'a>,
+    pub(crate) snapshot: Snapshot,
+    pub(crate) needed: Option<usize>,
+}
+
+/// What a feed shares with its pass: the stop request (set by the pass; no item after it), the first error a read gave (the
+/// pass returns it, with its kind), and each walked volume's resume point, published as the feed hands items out (the
+/// pass saves them when it ends short of the end, `ThumbCache::save_walks`).
+#[derive(Default)]
+pub(crate) struct Shared {
+    pub(crate) stop: AtomicBool,
+    pub(crate) error: Mutex<Option<Error>>,
+    pub(crate) resume: Mutex<Vec<(i64, (i64, i64))>>,
+    /// The memo ended the feed: the cache rejected the next batch in this state, so the pass is cache-full.
+    pub(crate) memo_full: AtomicBool,
+}
+
+/// The pass's work at `height` over `volumes`, as the cache's marks say it starts: the changes since the checkpoints when
+/// every volume has one, else a walk of every volume (resuming the walks that stopped). `shared` is the feed's link to the
+/// pass, and `ctl` gets a walk's totals. `rows` is the page size (`PAGE` for a pass; a test's smaller).
+pub(crate) fn work<'a>(
+    cache: &'a ThumbCache,
+    catalog: &Catalog,
+    height: ThumbHeight,
+    volumes: &VolumeSet,
+    shared: &'a Shared,
+    ctl: &'a Control,
+    rows: usize,
+) -> Result<Pending<'a>> {
     let volumes: Vec<i64> = match volumes {
         VolumeSet::All => catalog.thumb_volumes()?,
         // A volume id is stored as the SQL integer of its bits (the catalog's identity edge).
         VolumeSet::Only(volumes) => volumes.iter().map(|&v| v.cast_signed()).collect(),
     };
-    // 2. The cache's marks for them.
-    let (since, evictions) = cache.pending_marks(height, &volumes).map_err(Error::CacheRead)?;
-    // 3. The merge: the candidates stream from the catalog, the entries from the cache, both in file-id order.
-    let mut work: WorkList<ThumbWork> = WorkList::with_capacity(0);
-    let mut kept: Vec<(i64, i64, ThumbWork)> = Vec::new();
+    let marks = cache.pending_marks(height, &volumes).map_err(Error::CacheRead)?;
+    let since = marks.since;
+    match since {
+        Some(since) => changes(cache, catalog, height, &volumes, since, marks.evictions, shared, ctl, rows),
+        None => walk(cache, catalog, height, volumes, marks, shared, ctl, rows),
+    }
+}
+
+/// A walk of `volumes` at `height`, resuming the walks that stopped (`marks.walks`).
+#[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
+fn walk<'a>(
+    cache: &'a ThumbCache,
+    catalog: &Catalog,
+    height: ThumbHeight,
+    volumes: Vec<i64>,
+    marks: Marks,
+    shared: &'a Shared,
+    ctl: &'a Control,
+    rows: usize,
+) -> Result<Pending<'a>> {
+    // The change number first: a change after it is past the snapshot, so the next pass lists it.
+    let seq = catalog.thumb_seq()?;
+    let resume: Vec<Option<(i64, i64)>> = volumes
+        .iter()
+        .map(|volume| marks.walks.iter().find(|w| w.volume == *volume).map(|w| key_parts(&w.after)))
+        .collect();
+    // A resumed walk's round checkpoints at the change number its walk started at (or earlier): the part it did not walk
+    // again may have changed since, and the next pass must list those.
+    let seq = marks.walks.iter().fold(seq, |seq, walk| seq.min(walk.seq));
+    let snapshot = Snapshot { height, seq, evictions: marks.evictions, since_checked: false, volumes: volumes.clone() };
+    let walker = Walker {
+        catalog: own_catalog(catalog)?,
+        after: resume.first().copied().flatten(),
+        at: 0,
+        resume,
+        volumes,
+        examined: 0,
+    };
+    let feed = Owed::new(cache, height, ctl, shared, Reading::Walk(walker), rows);
+    Ok(Pending { feed, snapshot, needed: None })
+}
+
+/// The changes at `height` since `since` over `volumes`: the candidates merged with the cache's entries, the owed ones kept
+/// in order (in RAM, or in an external sort beyond a page).
+#[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
+fn changes<'a>(
+    cache: &'a ThumbCache,
+    catalog: &Catalog,
+    height: ThumbHeight,
+    volumes: &[i64],
+    since: i64,
+    evictions: i64,
+    shared: &'a Shared,
+    ctl: &'a Control,
+    rows: usize,
+) -> Result<Pending<'a>> {
+    let mut kept = Kept::new(sort_root(catalog), rows);
+    // A failure found in the callback is the merge's, and is returned after it: the callback has no way to return one.
+    let mut push_error: Option<Error> = None;
     let mut bad: Vec<FileId> = Vec::new();
     let mut entry_error: Option<pg_thumbcache::Error> = None;
     let read = cache
         .with_entries(height, |next| {
             let mut entry = pull(next, &mut entry_error);
-            catalog.thumb_candidates(&volumes, since, &mut |candidate| {
+            catalog.thumb_candidates(volumes, Some(since), &mut |candidate| {
                 // A pulse per candidate, and per cache entry the merge steps over: the query is one loop over both streams.
                 pg_span::tick();
                 while let Some(e) = entry
@@ -58,8 +187,9 @@ pub(crate) fn work(cache: &ThumbCache, catalog: &Catalog, height: ThumbHeight, v
                     }
                     _ => false,
                 };
-                if !current {
-                    kept.push(owed(&mut work, candidate));
+                if !current && let Err(e) = kept.push(owed(candidate)) {
+                    push_error = Some(e);
+                    return ControlFlow::Break(());
                 }
                 ControlFlow::Continue(())
             })
@@ -69,17 +199,20 @@ pub(crate) fn work(cache: &ThumbCache, catalog: &Catalog, height: ThumbHeight, v
         return Err(Error::CacheRead(e));
     }
     let read = read?;
+    if let Some(e) = push_error {
+        return Err(e);
+    }
     // Best effort, as a touch is: an entry that can't be forgotten now is a miss again at the next pass.
     for file_id in bad {
         if let Err(e) = cache.forget_height(file_id, height) {
             pg_platform::diag::failure("forget_dropped", &e.to_string());
         }
     }
-    // In the order the files are read: by volume, then by their place on it.
-    kept.sort_by_key(|&(volume, place, _)| (volume, place));
-    work.items = kept.into_iter().map(|(_, _, item)| item).collect();
-    let snapshot = Snapshot { height, seq: read.seq, evictions, since_checked: read.since_checked, volumes };
-    Ok(Pending { work, snapshot })
+    let needed = kept.count;
+    let snapshot =
+        Snapshot { height, seq: read.seq, evictions, since_checked: read.since_checked, volumes: volumes.to_vec() };
+    let feed = Owed::new(cache, height, ctl, shared, Reading::Changes(kept.finish()?), rows);
+    Ok(Pending { feed, snapshot, needed: Some(needed) })
 }
 
 /// The next entry of the cache's stream; an error ends the stream, and is kept for the merge to return.
@@ -96,22 +229,487 @@ fn pull(
     }
 }
 
-/// A candidate with no current entry, as a work item of `work` (its path in the list's arenas), with its volume and its
-/// place on the volume for the sort.
-fn owed(work: &mut WorkList<ThumbWork>, c: &ThumbCandidate<'_>) -> (i64, i64, ThumbWork) {
-    let path = match work.file(c.folder_id, c.name, |arena| Ok::<_, std::convert::Infallible>(arena.push(c.folder))) {
-        Ok(path) => path,
-        Err(never) => match never {},
+/// A candidate with no current entry, as a changes item.
+fn owed(c: &ThumbCandidate<'_>) -> Item {
+    Item {
+        work: ThumbWork {
+            id: c.id,
+            folder: c.folder.into(),
+            name: c.name.into(),
+            source: Source { mtime: c.mtime, turns: Turns::new(c.turns) },
+            size: c.size,
+            poster_ms: c.poster_ms,
+            seq: c.seq,
+        },
+        volume: c.volume,
+        place: c.file_ref & PLACE_MASK,
+        page: None,
+    }
+}
+
+/// A walk key as its place and id (the order-preserving words of [`key_of`]).
+pub(crate) fn key_parts(key: &WalkKey) -> (i64, i64) {
+    let (place, id) = key.split_at(8);
+    (unordered(word(place)), unordered(word(id)))
+}
+
+/// A walk key of `place` and `id`: each an order-preserving big-endian word, so the keys compare as the (place, id) pairs do.
+pub(crate) fn key_of(place: i64, id: i64) -> WalkKey {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&ordered(place).to_be_bytes());
+    out[8..].copy_from_slice(&ordered(id).to_be_bytes());
+    out
+}
+
+/// An eight-byte big-endian word (zero for a slice of another length: a key is written by this code only).
+fn word(bytes: &[u8]) -> u64 {
+    <[u8; 8]>::try_from(bytes).map_or(0, u64::from_be_bytes)
+}
+
+/// An integer as an unsigned word whose order is the integer's.
+fn ordered(v: i64) -> u64 {
+    v.cast_unsigned() ^ (1 << 63)
+}
+
+/// The inverse of [`ordered`].
+fn unordered(u: u64) -> i64 {
+    (u ^ (1 << 63)).cast_signed()
+}
+
+/// The digest of a batch: its files' ids and change numbers, sorted, hashed. The memo of a rejected batch is keyed by it
+/// (`ThumbCache::record_full`): a batch with the same files at the same change numbers is the same batch.
+pub(crate) fn batch_digest(files: impl Iterator<Item = (FileId, i64)>) -> u64 {
+    let mut pairs: Vec<(i64, i64)> = files.map(|(id, seq)| (id.get(), seq)).collect();
+    pairs.sort_unstable();
+    let mut hasher = DefaultHasher::new();
+    pairs.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The page-sized folder a changes sort is made in (`sort_root`), unique to this process and moment.
+fn sort_folder_name() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("thumbs-sort-{}-{nanos}", std::process::id())
+}
+
+/// The folder the changes sort is made in: the catalog's own folder (as the hashes pass's is), or the system's temporary
+/// folder for a catalog in memory.
+fn sort_root(catalog: &Catalog) -> PathBuf {
+    catalog
+        .file()
+        .and_then(|file| Path::new(file).parent())
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+}
+
+/// A catalog connection of the feed's own: the walk's pages are read while the pass writes through the pass's catalog.
+fn own_catalog(catalog: &Catalog) -> Result<Catalog> {
+    let Some(file) = catalog.file() else {
+        return Err(Error::Read {
+            what: "the thumbnail pass reads its catalog's file, and this catalog is in memory".to_string(),
+            source: std::io::Error::other("the catalog is in memory"),
+        });
     };
-    let item = ThumbWork {
-        id: c.id,
-        path,
-        source: Source { mtime: c.mtime, turns: Turns::new(c.turns) },
-        size: c.size,
-        poster_ms: c.poster_ms,
-        seq: c.seq,
-    };
-    (c.volume, c.file_ref & 0xFFFF_FFFF_FFFF, item)
+    Ok(Catalog::open(Path::new(file), pg_platform::native::PATH_RULES, Role::Pool)?)
+}
+
+/// Maps a sort's error into the pass's.
+fn sort_error(e: impl std::fmt::Display) -> Error {
+    Error::Sort(e.to_string())
+}
+
+/// The record's bytes of the external sort's comparison: its key (`KEY_BYTES`).
+fn by_key(a: &[u8], b: &[u8]) -> Ordering {
+    a.get(..KEY_BYTES).cmp(&b.get(..KEY_BYTES))
+}
+
+/// The sort's combine: none (a changes item is one record).
+type Reduce = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+
+fn no_reduce(_: &[u8], _: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// The changes' owed items, as the merge finds them: in RAM while they fit one page, then in an external sort by (volume,
+/// place, id) beyond it (the sort's folder is made when it is needed).
+struct Kept {
+    memory: Vec<Item>,
+    sort: Option<ExtSort>,
+    root: PathBuf,
+    rows: usize,
+    count: usize,
+}
+
+/// The changes' items, in order: in RAM, or read back from the sort.
+enum Stored {
+    Memory(Vec<Item>),
+    Sorted(Sorted<Reduce>),
+}
+
+impl Kept {
+    fn new(root: PathBuf, rows: usize) -> Kept {
+        Kept { memory: Vec::new(), sort: None, root, rows: rows.max(1), count: 0 }
+    }
+
+    /// Adds an owed item. The RAM holds at most one page of them; the one past it moves them all to the sort.
+    fn push(&mut self, item: Item) -> Result<()> {
+        self.count += 1;
+        if let Some(sort) = self.sort.as_mut() {
+            return sort.push(&encode(&item)).map_err(sort_error);
+        }
+        self.memory.push(item);
+        if self.memory.len() > self.rows {
+            let dir = SpillDir::create(&self.root.join(sort_folder_name())).map_err(sort_error)?;
+            let mut sort = ExtSort::new(dir, DEFAULT_SORT_BUFFER, by_key);
+            for item in self.memory.drain(..) {
+                sort.push(&encode(&item)).map_err(sort_error)?;
+            }
+            self.sort = Some(sort);
+        }
+        Ok(())
+    }
+
+    /// The merge is over: the items in order, sorted in RAM or by the sort's merge.
+    fn finish(mut self) -> Result<Stored> {
+        match self.sort.take() {
+            None => {
+                self.memory.sort_by_key(|item| (item.volume, item.place, item.work.id.get()));
+                Ok(Stored::Memory(self.memory))
+            }
+            Some(sort) => Ok(Stored::Sorted(sort.merge_reduce(no_reduce as Reduce).map_err(sort_error)?)),
+        }
+    }
+}
+
+/// An item as a sort record: its key (the volume, the place and the id, order-preserving, `KEY_BYTES`), then the work's
+/// fields. Read back by [`decode`].
+fn encode(item: &Item) -> Vec<u8> {
+    let mut out = Vec::with_capacity(KEY_BYTES + 48 + item.work.folder.len() + item.work.name.len());
+    out.extend_from_slice(&ordered(item.volume).to_be_bytes());
+    out.extend_from_slice(&ordered(item.place).to_be_bytes());
+    out.extend_from_slice(&ordered(item.work.id.get()).to_be_bytes());
+    out.extend_from_slice(&item.work.source.mtime.to_le_bytes());
+    out.push(item.work.source.turns.get());
+    out.extend_from_slice(&item.work.size.to_le_bytes());
+    out.push(u8::from(item.work.poster_ms.is_some()));
+    out.extend_from_slice(&item.work.poster_ms.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&item.work.seq.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(item.work.folder.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&item.work.folder);
+    out.extend_from_slice(&u32::try_from(item.work.name.len()).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&item.work.name);
+    out
+}
+
+/// The item of a sort record ([`encode`]), or `None` for a record that does not decode.
+fn decode(record: &[u8]) -> Option<Item> {
+    let mut fields = Fields { rest: record };
+    let volume = unordered(word(fields.take(8)?));
+    let place = unordered(word(fields.take(8)?));
+    let id = unordered(word(fields.take(8)?));
+    let mtime = i64::from_le_bytes(fields.array()?);
+    let turns = fields.array::<1>()?[0];
+    let size = u64::from_le_bytes(fields.array()?);
+    let has_poster = fields.array::<1>()?[0] == 1;
+    let poster = i64::from_le_bytes(fields.array()?);
+    let seq = i64::from_le_bytes(fields.array()?);
+    let folder_len = usize::try_from(u32::from_le_bytes(fields.array()?)).ok()?;
+    let folder: Box<[u8]> = fields.take(folder_len)?.into();
+    let name_len = usize::try_from(u32::from_le_bytes(fields.array()?)).ok()?;
+    let name: Box<[u8]> = fields.take(name_len)?.into();
+    Some(Item {
+        work: ThumbWork {
+            id: FileId::new(id),
+            folder,
+            name,
+            source: Source { mtime, turns: Turns::new(turns) },
+            size,
+            poster_ms: has_poster.then_some(poster),
+            seq,
+        },
+        volume,
+        place,
+        page: None,
+    })
+}
+
+/// A sort record's bytes, read from the front.
+struct Fields<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Fields<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.rest.len() < n {
+            return None;
+        }
+        let (head, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        Some(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        <[u8; N]>::try_from(self.take(N)?).ok()
+    }
+}
+
+/// Where a walk is: the volumes in order, the volume being read and the place and id read up to on it, and each volume's
+/// resume point (where its walk last read to, or where it stopped).
+struct Walker {
+    catalog: Catalog,
+    volumes: Vec<i64>,
+    /// The index of the volume being read.
+    at: usize,
+    /// The last row read on the volume being read (`None`: from its start).
+    after: Option<(i64, i64)>,
+    /// Each volume's resume point, in `volumes`' order: its last row read, or its walk's start.
+    resume: Vec<Option<(i64, i64)>>,
+    /// The catalog rows the walk examined (each once: a page's rows are the ones after the last).
+    examined: u64,
+}
+
+impl Walker {
+    /// The next page of owed items: a page of rows of the volume being read, probed against the cache at `height`, or `None`
+    /// when every volume has been read. A page may hold no owed item (all current), which is not the end.
+    fn page(&mut self, cache: &ThumbCache, height: ThumbHeight, rows: usize) -> Result<Option<Vec<Item>>> {
+        loop {
+            let Some(&volume) = self.volumes.get(self.at) else {
+                return Ok(None);
+            };
+            let read = self.catalog.thumb_walk_page(volume, self.after, rows)?;
+            let Some(last) = read.last() else {
+                // The volume is read: the next one starts at its own resume point.
+                self.at += 1;
+                self.after = self.resume.get(self.at).copied().flatten();
+                continue;
+            };
+            let last = (last.place, last.id.get());
+            // The page starts after the last row read (`after`, or the volume's start): an item of it is resumed from there.
+            let page = self.after.unwrap_or(START);
+            self.examined += u64::try_from(read.len()).unwrap_or(u64::MAX);
+            self.after = Some(last);
+            self.resume[self.at] = Some(last);
+            let ids: Vec<FileId> = read.iter().map(|row| row.id).collect();
+            let entries = cache.entries_at(height, &ids).map_err(Error::CacheRead)?;
+            let mut items = Vec::with_capacity(read.len());
+            for (row, entry) in read.into_iter().zip(entries) {
+                match entry {
+                    Some(EntryRow::Current { mtime, rotation, .. })
+                        if mtime == row.mtime && rotation == i64::from(row.turns) =>
+                    {
+                        continue;
+                    }
+                    Some(EntryRow::Bad { file_id }) => {
+                        if let Err(e) = cache.forget_height(file_id, height) {
+                            pg_platform::diag::failure("forget_dropped", &e.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                items.push(Item {
+                    work: ThumbWork {
+                        id: row.id,
+                        folder: row.folder,
+                        name: row.name,
+                        source: Source { mtime: row.mtime, turns: Turns::new(row.turns) },
+                        size: row.size,
+                        poster_ms: row.poster_ms,
+                        seq: row.seq,
+                    },
+                    volume,
+                    place: row.place,
+                    page: Some(page),
+                });
+            }
+            return Ok(Some(items));
+        }
+    }
+}
+
+/// What a feed reads from: a walk, or the sorted changes (or the changes held in RAM, which are read all at once).
+enum Reading {
+    Walk(Walker),
+    Changes(Stored),
+}
+
+/// The pass's feed (`pipeline::Feed`): its items in the order they are made. It reads a page ahead as it needs one, and
+/// holds a batch back when the memo says the cache would reject it (see the module's docs).
+pub(crate) struct Owed<'a> {
+    cache: &'a ThumbCache,
+    height: ThumbHeight,
+    ctl: &'a Control,
+    /// The pass's link: its stop request (no item after it), the first error (published here), and the resume points.
+    shared: &'a Shared,
+    walk: Option<Walker>,
+    sorted: Option<Sorted<Reduce>>,
+    /// Every item is read: nothing is left to read.
+    finished: bool,
+    /// Items read and not yet handed out, in order.
+    ready: VecDeque<Item>,
+    /// Items handed out so far.
+    handed: usize,
+    /// The handed count at which the next memo check is due (one per batch).
+    memo_due: usize,
+    /// The memo ended the feed: the cache rejected the next batch, so the pass stops as cache-full.
+    memo_full: bool,
+    /// The rows of a page.
+    rows: usize,
+}
+
+impl<'a> Owed<'a> {
+    fn new(
+        cache: &'a ThumbCache,
+        height: ThumbHeight,
+        ctl: &'a Control,
+        shared: &'a Shared,
+        reading: Reading,
+        rows: usize,
+    ) -> Owed<'a> {
+        let (walk, sorted, finished, ready) = match reading {
+            Reading::Walk(walker) => (Some(walker), None, false, VecDeque::new()),
+            Reading::Changes(Stored::Memory(items)) => (None, None, true, VecDeque::from(items)),
+            Reading::Changes(Stored::Sorted(sorted)) => (None, Some(sorted), false, VecDeque::new()),
+        };
+        Owed {
+            cache,
+            height,
+            ctl,
+            shared,
+            walk,
+            sorted,
+            finished,
+            ready,
+            handed: 0,
+            memo_due: 0,
+            memo_full: false,
+            rows: rows.max(1),
+        }
+    }
+
+    /// The catalog rows a walk has examined so far (a test's check that each row is read once).
+    #[cfg(test)]
+    pub(crate) fn examined(&self) -> u64 {
+        self.walk.as_ref().map_or(0, |walk| walk.examined)
+    }
+
+    /// Where each volume of a walk resumes, for a walk that did not finish: the place and id of its earliest item not yet
+    /// handed out (that item's page start), else its last row read. Empty for the changes, whose list is read again.
+    pub(crate) fn resume(&self) -> Vec<(i64, (i64, i64))> {
+        let Some(walk) = self.walk.as_ref() else {
+            return Vec::new();
+        };
+        walk.volumes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &volume)| {
+                let earliest = self.ready.iter().find(|item| item.volume == volume).and_then(|item| item.page);
+                earliest.or(walk.resume[index]).map(|at| (volume, at))
+            })
+            .collect()
+    }
+
+    /// Reads one page into `ready`: a page of the walk, or the next run of the sorted changes. Sets `finished` when there is
+    /// nothing left to read.
+    fn refill(&mut self) -> Result<()> {
+        if let Some(walker) = self.walk.as_mut() {
+            match walker.page(self.cache, self.height, self.rows)? {
+                Some(items) => {
+                    self.ctl.raise_total(count_u64(items.len()));
+                    self.ready.extend(items);
+                }
+                None => self.finished = true,
+            }
+        } else if let Some(sorted) = self.sorted.as_mut() {
+            let mut read = 0;
+            while read < self.rows {
+                match sorted.next() {
+                    Some(Ok(record)) => {
+                        let item = decode(&record)
+                            .ok_or_else(|| Error::Sort("a sorted record does not decode".to_string()))?;
+                        self.ready.push_back(item);
+                        read += 1;
+                    }
+                    Some(Err(e)) => return Err(sort_error(e)),
+                    None => {
+                        self.finished = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.finished = true;
+        }
+        Ok(())
+    }
+
+    /// Reads pages until `ready` holds `at_least` items, or nothing is left to read.
+    fn fill(&mut self, at_least: usize) -> Result<()> {
+        while self.ready.len() < at_least && !self.finished {
+            self.refill()?;
+        }
+        Ok(())
+    }
+
+    /// The next page, at most `want` items. At each batch boundary the batch is checked against the memo first: a batch the
+    /// cache rejected in this state is not handed out, and the feed ends.
+    fn read_page(&mut self, want: usize) -> Result<Option<Vec<Item>>> {
+        if self.handed >= self.memo_due {
+            self.fill(BATCH)?;
+            self.memo_due = self.handed + BATCH;
+            if !self.ready.is_empty() {
+                let digest = batch_digest(self.ready.iter().take(BATCH).map(|item| (item.work.id, item.work.seq)));
+                if self.cache.full_memo_matches(digest).map_err(Error::CacheRead)? {
+                    self.memo_full = true;
+                    self.shared.memo_full.store(true, AtomicOrdering::Relaxed);
+                    self.ready.clear();
+                    return Ok(None);
+                }
+            }
+        }
+        if self.ready.is_empty() {
+            if self.finished {
+                return Ok(None);
+            }
+            self.refill()?;
+            if self.ready.is_empty() {
+                // A page of nothing owed is not the end: the pipeline asks again.
+                return Ok(Some(Vec::new()));
+            }
+        }
+        let n = want.max(1).min(self.ready.len());
+        self.handed += n;
+        Ok(Some(self.ready.drain(..n).collect()))
+    }
+}
+
+impl Owed<'_> {
+    /// Publishes the feed's resume points to the pass (`Shared::resume`), as the feed stands now. The pass saves them when a
+    /// walk ends short of its end: an item the pass stopped on resumes its page, and nothing before it is read again.
+    fn publish(&self) {
+        let resume = self.resume();
+        *self.shared.resume.lock().unwrap_or_else(PoisonError::into_inner) = resume;
+    }
+}
+
+impl Feed for Owed<'_> {
+    type Item = Item;
+
+    fn next_page(&mut self, want: usize) -> std::result::Result<Option<Vec<Item>>, FeedError> {
+        if self.memo_full || self.shared.stop.load(AtomicOrdering::Relaxed) {
+            self.publish();
+            return Ok(None);
+        }
+        let page = self.read_page(want);
+        self.publish();
+        match page {
+            Ok(page) => Ok(page),
+            Err(e) => {
+                let failed = JobFailed::other(e.to_string());
+                *self.shared.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                Err(failed)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,19 +779,36 @@ mod tests {
         }
     }
 
-    /// The ids of the files the work lists, in its order.
-    fn ids(p: &Pending) -> Vec<i64> {
-        p.work.items.iter().map(|w| w.id.get()).collect()
+    /// The pass's work at `height` over every volume, read at `rows` a page, drained: its items in order, and its snapshot.
+    fn listed_at(cache: &ThumbCache, c: &Catalog, height: ThumbHeight, rows: usize) -> (Vec<Item>, Snapshot) {
+        let shared = Shared::default();
+        let ctl = Control::new();
+        let mut pending = work(cache, c, height, &VolumeSet::All, &shared, &ctl, rows).unwrap();
+        let items = drain(&mut pending.feed);
+        (items, pending.snapshot)
     }
 
-    /// Thumbnails of `bytes` bytes for the work `which` picks, as a pass makes them.
-    fn made(p: &Pending, which: impl Fn(&ThumbWork) -> bool, bytes: usize) -> Vec<Thumb> {
-        let height = p.snapshot.height;
-        p.work
-            .items
+    /// Every item of a feed, read to its end.
+    fn drain(feed: &mut Owed<'_>) -> Vec<Item> {
+        let mut items = Vec::new();
+        while let Some(page) = feed.next_page(3).unwrap() {
+            items.extend(page);
+        }
+        items
+    }
+
+    /// The ids of the items, in their order.
+    fn ids(items: &[Item]) -> Vec<i64> {
+        items.iter().map(|item| item.work.id.get()).collect()
+    }
+
+    /// Thumbnails of `bytes` bytes for the items `which` picks, as a pass makes them.
+    fn made(items: &[Item], height: u32, which: impl Fn(&Item) -> bool, bytes: usize) -> Vec<Thumb> {
+        let height = ThumbHeight::new(height).expect("a height the cache holds");
+        items
             .iter()
-            .filter(|w| which(w))
-            .map(|w| Thumb { file_id: w.id, height, source: w.source, data: vec![0; bytes] })
+            .filter(|item| which(item))
+            .map(|item| Thumb { file_id: item.work.id, height, source: item.work.source, data: vec![0; bytes] })
             .collect()
     }
 
@@ -205,11 +820,11 @@ mod tests {
         let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
         // File 1 is current at 100 px; file 3 was turned since its thumbnail; file 4 is missing.
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(3, 100, 5, 10)], None).unwrap();
-        let p = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        // In on-disk order (file_ref).
-        assert_eq!(ids(&p), vec![2, 3]);
-        assert!(!p.snapshot.since_checked);
-        assert_eq!(work(&cache, &c, ThumbHeight::of::<200>(), &VolumeSet::All).unwrap().work.len(), 3);
+        let (items, snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        // In on-disk order (file_ref), as a walk reads a volume.
+        assert_eq!(ids(&items), vec![2, 3]);
+        assert!(!snapshot.since_checked);
+        assert_eq!(listed_at(&cache, &c, ThumbHeight::of::<200>(), PAGE).0.len(), 3);
     }
 
     /// Once a pass is complete, the next one lists only the files changed since its snapshot, and a catalog behind the
@@ -219,27 +834,29 @@ mod tests {
         let dir = run_folder(SCRATCH, "pending-watermark").unwrap();
         let c = catalog_of_four(&dir);
         let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
-        let first = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
+        let (first, first_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
         assert_eq!(ids(&first), vec![2, 3, 1]);
         // Done, but file 2 couldn't be made: it stays in the work.
         assert!(
-            cache.put_batch(&mut made(&first, |w| w.id != FileId::new(2), 10), Some(ThumbHeight::of::<100>())).unwrap()
+            cache
+                .put_batch(&mut made(&first, 100, |w| w.work.id != FileId::new(2), 10), Some(ThumbHeight::of::<100>()))
+                .unwrap()
         );
-        let failed = first.work.items.iter().find(|w| w.id == FileId::new(2)).unwrap().seq;
-        cache.checked(&first.snapshot, Some(failed)).unwrap();
-        let second = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(second.snapshot.since_checked);
+        let failed = first.iter().find(|w| w.work.id == FileId::new(2)).unwrap().work.seq;
+        cache.checked(&first_snapshot, Some(failed)).unwrap();
+        let (second, second_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(second_snapshot.since_checked);
         assert_eq!(ids(&second), vec![2]);
-        cache.checked(&second.snapshot, None).unwrap();
-        let third = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(third.snapshot.since_checked && third.work.is_empty(), "{:?}", ids(&third));
+        cache.checked(&second_snapshot, None).unwrap();
+        let (third, third_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(third_snapshot.since_checked && third.is_empty(), "{:?}", ids(&third));
         // A change in the catalog after it: only that file. (The analysis follows, as a metadata write's does.)
         state::change_mtime(&c, FileId::new(1), 6).unwrap();
-        assert_eq!(ids(&work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap()), vec![1]);
+        assert_eq!(ids(&listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE).0), vec![1]);
         // A catalog behind the cache (restored from a copy): every file again.
         state::set_meta_seq(&c, 1).unwrap();
-        let behind = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(!behind.snapshot.since_checked);
+        let (behind, behind_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(!behind_snapshot.since_checked);
         assert_eq!(ids(&behind), vec![2, 1]);
     }
 
@@ -250,14 +867,14 @@ mod tests {
         let dir = run_folder(SCRATCH, "pending-forget-height").unwrap();
         let c = catalog_of_four(&dir);
         let (cache, _quiet) = cache_of(&dir, &c, 1_000_000);
-        let pass = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(ThumbHeight::of::<100>())).unwrap());
-        cache.checked(&pass.snapshot, None).unwrap();
-        assert!(work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().work.is_empty());
-        let file = pass.work.items[0].id;
+        let (pass, pass_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(cache.put_batch(&mut made(&pass, 100, |_| true, 95), Some(ThumbHeight::of::<100>())).unwrap());
+        cache.checked(&pass_snapshot, None).unwrap();
+        assert!(listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE).0.is_empty());
+        let file = pass[0].work.id;
         cache.forget_height(file, ThumbHeight::of::<100>()).unwrap();
-        let after = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(!after.snapshot.since_checked, "the height is looked at whole");
+        let (after, after_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(!after_snapshot.since_checked, "the height is looked at whole");
         assert_eq!(ids(&after), vec![file.get()]);
     }
 
@@ -268,8 +885,8 @@ mod tests {
         let dir = run_folder(SCRATCH, "pending-thumbs-version").unwrap();
         let c = catalog_of_four(&dir);
         let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
-        let pass = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        cache.checked(&pass.snapshot, None).unwrap();
+        let (_, pass_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        cache.checked(&pass_snapshot, None).unwrap();
         drop(cache);
         let reopen = |version: i64| {
             let (events, watch) = Quiet::bus();
@@ -278,18 +895,15 @@ mod tests {
             (cache, watch)
         };
         let (same, _same_watch) = reopen(THUMBS_VERSION);
-        assert!(work(&same, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked);
+        assert!(listed_at(&same, &c, ThumbHeight::of::<100>(), PAGE).1.since_checked);
         drop(same);
         let (newer, _newer_watch) = reopen(THUMBS_VERSION + 1);
-        let after = work(&newer, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(!after.snapshot.since_checked);
-        newer.checked(&after.snapshot, None).unwrap();
+        let (_, after_snapshot) = listed_at(&newer, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(!after_snapshot.since_checked);
+        newer.checked(&after_snapshot, None).unwrap();
         drop(newer);
         let (again, _again_watch) = reopen(THUMBS_VERSION + 1);
-        assert!(
-            work(&again, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked,
-            "forgotten once"
-        );
+        assert!(listed_at(&again, &c, ThumbHeight::of::<100>(), PAGE).1.since_checked, "forgotten once");
     }
 
     /// Evicting entries of a height forgets how far it was checked, and a pass that was evicted under is not stored.
@@ -299,20 +913,222 @@ mod tests {
         let c = catalog_of_four(&dir);
         // Room for three of these.
         let (cache, _quiet) = cache_of(&dir, &c, 300);
-        let pass = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(cache.put_batch(&mut made(&pass, |_| true, 95), Some(ThumbHeight::of::<100>())).unwrap());
-        cache.checked(&pass.snapshot, None).unwrap();
-        assert!(work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked);
+        let (pass, pass_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(cache.put_batch(&mut made(&pass, 100, |_| true, 95), Some(ThumbHeight::of::<100>())).unwrap());
+        cache.checked(&pass_snapshot, None).unwrap();
+        assert!(listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE).1.since_checked);
         // Another height's pass evicts from this one: it is looked at whole again.
         assert!(cache.put_batch(&mut vec![thumb(1, 200, 5, 95)], Some(ThumbHeight::of::<200>())).unwrap());
-        let after = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
-        assert!(!after.snapshot.since_checked);
-        assert_eq!(after.work.len(), 1, "the evicted file");
+        let (after, after_snapshot) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        assert!(!after_snapshot.since_checked);
+        assert_eq!(after.len(), 1, "the evicted file");
         // Evicted while a pass ran: that pass's watermark isn't stored.
-        let during = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap();
+        let shared = Shared::default();
+        let ctl = Control::new();
+        let during = work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All, &shared, &ctl, PAGE).unwrap();
         cache.put(thumb(9, 300, 5, 290));
         cache.flush();
         cache.checked(&during.snapshot, None).unwrap();
-        assert!(!work(&cache, &c, ThumbHeight::of::<100>(), &VolumeSet::All).unwrap().snapshot.since_checked);
+        assert!(!listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE).1.since_checked);
+    }
+
+    /// Today's merge, as the oracle of the feed's order and membership: the candidates (since `since`, or all of them) in id
+    /// order, merged with the cache's entries at `height` in id order, the owed ones sorted by (volume, place, id).
+    fn merge_oracle(cache: &ThumbCache, c: &Catalog, height: ThumbHeight, since: Option<i64>) -> Vec<i64> {
+        let volumes = c.thumb_volumes().unwrap();
+        let mut owed: Vec<(i64, i64, i64)> = Vec::new();
+        cache
+            .with_entries(height, |next| {
+                let mut entry = next().unwrap();
+                c.thumb_candidates(&volumes, since, &mut |candidate| {
+                    while let Some(e) = entry
+                        && e.file_id() < candidate.id
+                    {
+                        entry = next().unwrap();
+                    }
+                    let current = matches!(
+                        entry,
+                        Some(EntryRow::Current { file_id, mtime, rotation })
+                            if file_id == candidate.id
+                                && mtime == candidate.mtime
+                                && rotation == i64::from(candidate.turns)
+                    );
+                    if !current {
+                        owed.push((candidate.volume, candidate.file_ref & PLACE_MASK, candidate.id.get()));
+                    }
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            })
+            .unwrap();
+        owed.sort();
+        owed.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// The walk and the changes are today's merge: with no checkpoint, the walk lists the owed files in the order the merge
+    /// sorts them (volume, then place, then id), at any page size. With a checkpoint, the changes list what the merge lists
+    /// since it, in the same order, at any page size.
+    #[test]
+    fn the_walk_and_the_changes_are_todays_merge_at_any_page_size() {
+        let dir = run_folder(SCRATCH, "pending-differential").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let height = ThumbHeight::of::<100>();
+        let (whole, snapshot) = listed_at(&cache, &c, height, PAGE);
+        assert_eq!(ids(&whole), vec![2, 3, 1], "file_ref order: 10, 20, 30");
+        assert_eq!(ids(&whole), merge_oracle(&cache, &c, height, None), "the merge, with no checkpoint");
+        for rows in [1, 2, 3] {
+            assert_eq!(ids(&listed_at(&cache, &c, height, rows).0), ids(&whole), "a walk of {rows} rows per page");
+        }
+        // A thumbnail made for file 3 (current): the walk leaves it out, at any page size.
+        cache.put_batch(&mut made(&whole, 100, |w| w.work.id == FileId::new(3), 10), Some(height)).unwrap();
+        for rows in [1, 2, PAGE] {
+            assert_eq!(ids(&listed_at(&cache, &c, height, rows).0), vec![2, 1], "the walk at {rows} rows per page");
+        }
+        // With a checkpoint: nothing changed, so nothing is owed; after a change, the changed file alone, at any page size,
+        // as the merge lists it since the checkpoint.
+        cache.checked(&snapshot, None).unwrap();
+        state::change_mtime(&c, FileId::new(1), 6).unwrap();
+        let since = snapshot.seq;
+        assert_eq!(merge_oracle(&cache, &c, height, Some(since)), vec![1], "the merge since the checkpoint");
+        for rows in [1, PAGE] {
+            assert_eq!(ids(&listed_at(&cache, &c, height, rows).0), vec![1], "the changes at {rows} rows per page");
+        }
+    }
+
+    /// A walk that stops resumes after the last item it made, not from its start: the files it made are not listed again,
+    /// and the files it did not reach are. A walk that completes leaves nothing to resume.
+    #[test]
+    fn a_stopped_walk_resumes_where_it_stopped() {
+        let dir = run_folder(SCRATCH, "pending-walk-resume").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let height = ThumbHeight::of::<100>();
+        let shared = Shared::default();
+        let ctl = Control::new();
+        let mut pass = work(&cache, &c, height, &VolumeSet::All, &shared, &ctl, 1).unwrap();
+        // One page of one row: file 2 (the first in place order), made; then the pass stops.
+        let first = pass.feed.next_page(1).unwrap().unwrap();
+        assert_eq!(ids(&first), vec![2]);
+        assert!(cache.put_batch(&mut made(&first, 100, |_| true, 10), Some(height)).unwrap());
+        let resume = pass.feed.resume();
+        assert_eq!(resume.len(), 1, "the one volume resumes");
+        let key = key_of(resume[0].1.0, resume[0].1.1);
+        cache.save_walks(&pass.snapshot, &[(resume[0].0, key)]).unwrap();
+        cache.flush();
+        drop(pass);
+        let (rest, rest_snapshot) = listed_at(&cache, &c, height, 1);
+        assert_eq!(ids(&rest), vec![3, 1], "file 2 is not listed again");
+        assert!(!rest_snapshot.since_checked, "a walk that did not finish is not a checkpoint");
+    }
+
+    /// An eviction deletes the height's walks along with its checkpoints, so the next pass walks each file once from the start.
+    #[test]
+    fn an_eviction_reset_walks_once() {
+        let dir = run_folder(SCRATCH, "pending-evict-walks").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 300);
+        let height = ThumbHeight::of::<100>();
+        // A pass makes the files, and completes its round: the checkpoint is at the height.
+        let (pass, snapshot) = listed_at(&cache, &c, height, PAGE);
+        assert!(cache.put_batch(&mut made(&pass, 100, |_| true, 95), Some(height)).unwrap());
+        cache.checked(&snapshot, None).unwrap();
+        // Another height's pass evicts from this one: its checkpoints (and any walk) are gone, so the next pass walks every
+        // present file, once, from the start.
+        assert!(cache.put_batch(&mut vec![thumb(1, 200, 5, 95)], Some(ThumbHeight::of::<200>())).unwrap());
+        let shared = Shared::default();
+        let ctl = Control::new();
+        let mut once = work(&cache, &c, height, &VolumeSet::All, &shared, &ctl, PAGE).unwrap();
+        assert!(!once.snapshot.since_checked, "the height is looked at whole");
+        drain(&mut once.feed);
+        assert_eq!(once.feed.examined(), 3, "each present file is read once, from the start");
+    }
+
+    /// A stop after every page still advances: each resumed walk reads at least one new row, so the walk ends.
+    #[test]
+    fn a_stop_after_every_page_still_advances() {
+        let dir = run_folder(SCRATCH, "pending-stop-every-page").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 1 << 30);
+        let height = ThumbHeight::of::<100>();
+        let mut rounds = 0;
+        let mut seen = Vec::new();
+        loop {
+            rounds += 1;
+            assert!(rounds <= 10, "the walk does not end");
+            let shared = Shared::default();
+            let ctl = Control::new();
+            let mut pass = work(&cache, &c, height, &VolumeSet::All, &shared, &ctl, 1).unwrap();
+            let page = pass.feed.next_page(1).unwrap();
+            let Some(page) = page else { break };
+            seen.extend(ids(&page));
+            if page.is_empty() {
+                break;
+            }
+            let resume = pass.feed.resume();
+            if let Some(&(volume, at)) = resume.first() {
+                cache.save_walks(&pass.snapshot, &[(volume, key_of(at.0, at.1))]).unwrap();
+            }
+            cache.flush();
+        }
+        assert!(seen.len() <= 3, "{seen:?}");
+    }
+
+    /// The memo: a batch the cache rejected for want of room, in a state, is not decoded again in that state. The memo is
+    /// matched by the batch's digest and the cache's state, so a changed cache (or another batch) is decoded again.
+    #[test]
+    fn a_memoized_rejection_is_matched_by_the_batch_and_the_state() {
+        let dir = run_folder(SCRATCH, "pending-memo").unwrap();
+        let c = catalog_of_four(&dir);
+        let (cache, _quiet) = cache_of(&dir, &c, 300);
+        let (items, _) = listed_at(&cache, &c, ThumbHeight::of::<100>(), PAGE);
+        let digest = batch_digest(items.iter().map(|item| (item.work.id, item.work.seq)));
+        assert!(!cache.full_memo_matches(digest).unwrap());
+        cache.record_full(digest).unwrap();
+        assert!(cache.full_memo_matches(digest).unwrap(), "the same batch in the same state");
+        assert!(!cache.full_memo_matches(digest ^ 1).unwrap(), "another batch");
+        cache.put(thumb(9, 300, 5, 10));
+        cache.flush();
+        assert!(!cache.full_memo_matches(digest).unwrap(), "the cache changed");
+    }
+
+    /// The sort record round-trips every field of an item, a video's poster time included.
+    #[test]
+    fn a_sort_record_decodes_to_what_was_encoded() {
+        let item = Item {
+            work: ThumbWork {
+                id: FileId::new(7),
+                folder: Box::from(&b"D:\\photos"[..]),
+                name: Box::from(&b"clip.mp4"[..]),
+                source: Source { mtime: -3, turns: Turns::new(2) },
+                size: 123_456,
+                poster_ms: Some(1500),
+                seq: 42,
+            },
+            volume: -9,
+            place: 0xFFFF_FFFF_FFFF,
+            page: None,
+        };
+        let back = decode(&encode(&item)).expect("it decodes");
+        assert_eq!(back.work.id, item.work.id);
+        assert_eq!(back.work.folder, item.work.folder);
+        assert_eq!(back.work.name, item.work.name);
+        assert_eq!(back.work.source, item.work.source);
+        assert_eq!((back.work.size, back.work.poster_ms, back.work.seq), (123_456, Some(1500), 42));
+        assert_eq!((back.volume, back.place), (-9, 0xFFFF_FFFF_FFFF));
+        assert!(decode(&encode(&item)[..10]).is_none(), "a truncated record does not decode");
+    }
+
+    /// A walk key orders as its (place, id) pair does, and reads back.
+    #[test]
+    fn a_walk_key_orders_as_its_place_and_id_do() {
+        let pairs = [(i64::MIN, i64::MIN), (-1, 5), (0, 0), (0, 1), (1, -1), (1, 0), (i64::MAX, i64::MAX)];
+        for window in pairs.windows(2) {
+            let (a, b) = (key_of(window[0].0, window[0].1), key_of(window[1].0, window[1].1));
+            assert!(a < b, "{window:?}");
+        }
+        for &(place, id) in &pairs {
+            assert_eq!(key_parts(&key_of(place, id)), (place, id));
+        }
     }
 }

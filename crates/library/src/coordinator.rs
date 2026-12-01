@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
-use pg_catalog::{Catalog, VolumeSet};
+use pg_catalog::{Catalog, Role, VolumeSet};
 use pg_jobs::control::{Control, Hold};
 use pg_jobs::panics;
 use pg_jobs::pipeline::Options;
@@ -153,10 +153,16 @@ pub(crate) struct Lanes {
     hide: OnceLock<Arc<Service>>,
     /// The delete job: deletes the files of the removals the hide job has hidden.
     deletes: OnceLock<Arc<Service>>,
+    /// The Upgrade job: runs the version recomputes' batches while a step is due (`run_upgrades`, BOUNDED_MEMORY_PLAN 2.5).
+    upgrader: OnceLock<Arc<Service>>,
 }
 
 /// How often the removals are looked at without a wake: a removal kept for an unfinished write is tried again then.
 const REMOVAL_RECHECK: Duration = Duration::from_secs(30);
+
+/// How often the Upgrade is looked at without a wake: a step that is due runs at the first look, and one that a run ended
+/// early (another instance's lease, an error) is tried again at the next.
+const UPGRADE_RECHECK: Duration = Duration::from_secs(30);
 
 /// One crop or cut, as the crop thread takes it from the queues.
 enum Job {
@@ -172,11 +178,13 @@ enum Done {
 
 impl Lanes {
     /// Starts the coordinator and the crop thread. No lane yet: the coordinator makes them when it has the roots' places.
+    /// The folders' keys are current before any of it starts (`keys_first`).
     pub(crate) fn start(
         shared: Arc<Shared>,
         root: Arc<Control>,
         drives: Arc<dyn Drives + Send + Sync>,
     ) -> Result<Arc<Lanes>> {
+        keys_first(&shared)?;
         let crop_ctl = root.lane();
         let removal_ctl = root.lane();
         // The lanes' CPU is shared: their workers take permits, so two drives' decoders share the cores.
@@ -195,6 +203,7 @@ impl Lanes {
             cropper: OnceLock::new(),
             hide: OnceLock::new(),
             deletes: OnceLock::new(),
+            upgrader: OnceLock::new(),
         });
         // The removals an earlier run left are parked before any lane starts (D5), and released by the hide job once hidden.
         park_earlier_removals(&lanes.shared);
@@ -214,6 +223,10 @@ impl Lanes {
         let deletes = Service::start("del-job", move |waker| delete_removals(&weak, waker))
             .map_err(|e| Error::step("start the delete job", e))?;
         let _ = lanes.deletes.set(Arc::new(deletes));
+        let weak = Arc::downgrade(&lanes);
+        let upgrader = Service::start("upgrade-job", move |waker| run_upgrades(&weak, waker))
+            .map_err(|e| Error::step("start the upgrade job", e))?;
+        let _ = lanes.upgrader.set(Arc::new(upgrader));
         Ok(lanes)
     }
 
@@ -384,7 +397,8 @@ impl Lanes {
         let deadline = Instant::now() + timeout;
         let mut stopped = true;
         self.root.request_stop();
-        let services = [self.coordinator.get(), self.cropper.get(), self.hide.get(), self.deletes.get()];
+        let services =
+            [self.coordinator.get(), self.cropper.get(), self.hide.get(), self.deletes.get(), self.upgrader.get()];
         for service in services.into_iter().flatten() {
             service.quit();
             self.root.wake();
@@ -408,7 +422,7 @@ impl Lanes {
     fn route(self: &Arc<Self>, catalog: &mut Option<Catalog>) -> Result<Option<Duration>> {
         let conn = match catalog.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES)?,
+            None => Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator)?,
         };
         let rules = conn.rules();
         // The requests are taken before the roots are read (section 2): the app adds a root before it asks for its scan, so
@@ -693,7 +707,7 @@ impl Lanes {
     fn job(&self, conn: &mut Option<Catalog>, job: Job) -> Result<Done> {
         let catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES)?,
+            None => Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator)?,
         };
         let ids = match &job {
             Job::Save(ids, _) | Job::Cut(ids) => ids,
@@ -728,7 +742,7 @@ impl Lanes {
             },
             // The presence check runs on its own connection, shared by the cut's writers: a folder removed while the cut runs
             // is not written to.
-            Job::Cut(ids) => match Catalog::open(&self.shared.catalog_path, PATH_RULES)
+            Job::Cut(ids) => match Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator)
                 .map(Mutex::new)
                 .map_err(Error::from)
                 .and_then(|checker| {
@@ -894,6 +908,67 @@ fn coordinate(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     }
 }
 
+/// The Upgrade's thread: runs the version recomputes' batches (`Catalog::run_upgrades`, BOUNDED_MEMORY_PLAN 2.5) while a step is
+/// due, and looks again every [`UPGRADE_RECHECK`] otherwise. It takes no lane: a pass whose list waits for a step is skipped
+/// for the run (the catalog's `Error::UpgradePending`, D32, read through `skip_while_upgrading`) until the step lands. A run
+/// another instance holds, or one that errs, is tried again at the next look. The catalog is opened once and kept, as the
+/// other jobs keep theirs.
+fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
+    let mut catalog: Option<Catalog> = None;
+    // The first look is at once: a step the preparation started runs without waiting for a recheck.
+    let mut first = true;
+    loop {
+        if std::mem::take(&mut first) {
+            if waker.quitting() {
+                return;
+            }
+        } else if waker.wait(Some(UPGRADE_RECHECK)) == Woke::Quit {
+            return;
+        }
+        let Some(lanes) = weak.upgrade() else { return };
+        if catalog.is_none() {
+            catalog = Catalog::open(&lanes.shared.catalog_path, PATH_RULES, Role::Upgrade).ok();
+        }
+        if let Some(open) = &catalog {
+            // The passes a due step gated were skipped (not failed): when this run lands the steps, the lanes and the crop
+            // thread are woken to run them. A failed check of what is due counts as due (a wake is cheap).
+            let due = open.upgrade_due().unwrap_or(true);
+            match open.run_upgrades(&|| waker.quitting()) {
+                Ok(pg_catalog::Progress::Done) if due => {
+                    lanes.wake_all(false);
+                    lanes.wake_cropper();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "the catalog's upgrade stopped; it is tried again at the next look");
+                }
+            }
+        }
+        drop(lanes);
+    }
+}
+
+/// How often the start waits again for another instance's lease on the keys (its keys run meanwhile).
+const KEYS_RECHECK: Duration = Duration::from_millis(100);
+
+/// The folders' keys, run to their end before any lane or scan starts (BOUNDED_MEMORY_PLAN 2.5, `upgrade.rs`). A scan inserts
+/// folders under this build's keys, and a folder whose key is stale can collide with another's on the unique index
+/// (`folders_path_key`), which the keys step's placeholders prevent only when it has finished first. Synchronous: the start
+/// waits for the keys, and for another instance's lease on them (held a batch at a time, and expired if its holder dies).
+/// Nothing when the catalog file is not there yet: then no folder is there to collide with.
+fn keys_first(shared: &Shared) -> Result<()> {
+    if !shared.catalog_path.exists() {
+        return Ok(());
+    }
+    let catalog = Catalog::open(&shared.catalog_path, PATH_RULES, Role::Upgrade)?;
+    loop {
+        if catalog.run_keys(&|| false)? == pg_catalog::Progress::Done {
+            return Ok(());
+        }
+        std::thread::sleep(KEYS_RECHECK);
+    }
+}
+
 /// The crop thread: the queued crops and cuts, each time it is woken.
 fn crop(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     let mut catalog: Option<Catalog> = None;
@@ -1001,7 +1076,9 @@ impl Lanes {
         let _try = self.removal_ctl.begin_round(&|| false, &|| false);
         let catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES).map_err(|e| error_text(&e))?,
+            None => {
+                Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator).map_err(|e| error_text(&e))?
+            }
         };
         let result = self.hide_markers(&catalog, adopted);
         if matches!(result, Ok(true)) {
@@ -1045,7 +1122,9 @@ impl Lanes {
     fn run_deletes(&self, conn: &mut Option<Catalog>) -> std::result::Result<(), String> {
         let catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES).map_err(|e| error_text(&e))?,
+            None => {
+                Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator).map_err(|e| error_text(&e))?
+            }
         };
         let result = self.delete_hidden(&catalog);
         *conn = Some(catalog);
@@ -1086,7 +1165,7 @@ impl Lanes {
     fn startup_sweep(&self, conn: &mut Option<Catalog>) -> bool {
         let catalog = match conn.take() {
             Some(c) => c,
-            None => match Catalog::open(&self.shared.catalog_path, PATH_RULES) {
+            None => match Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator) {
                 Ok(c) => c,
                 Err(e) => {
                     self.swept(&Err(e.into()));
@@ -1148,7 +1227,7 @@ const STARTUP_KEY: &str = "startup removals";
 /// whose files are not hidden yet. A marker whose volumes can't be read parks every lane, under [`STARTUP_KEY`], until the
 /// removals are hidden. No catalog yet means no removal.
 fn park_earlier_removals(shared: &Shared) {
-    let Ok(catalog) = Catalog::open(&shared.catalog_path, PATH_RULES) else { return };
+    let Ok(catalog) = Catalog::open(&shared.catalog_path, PATH_RULES, Role::Coordinator) else { return };
     match catalog.removal_markers() {
         Ok(markers) => {
             for marker in markers {

@@ -1,6 +1,7 @@
 //! Faults the tests put in the writer ([`Writer::start_with_fault`](crate::Writer::start_with_fault)), with the
 //! `fault` feature (or in this crate's own tests).
 
+use pg_catalog::Role;
 use pg_model::ids::FileId;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,7 +149,7 @@ pub(crate) fn before_record(
         && forgotten == job.file_id
         && !fired.swap(true, Ordering::SeqCst)
     {
-        let catalog = pg_catalog::Catalog::open(catalog_path, pg_platform::native::PATH_RULES)?;
+        let catalog = pg_catalog::Catalog::open(catalog_path, pg_platform::native::PATH_RULES, Role::Pool)?;
         catalog.drop_gone_write(job)?;
     }
     Ok(())

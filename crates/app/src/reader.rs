@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use pg_catalog::Catalog;
+use pg_catalog::{Catalog, Role};
 use pg_model::details::Details;
 use pg_model::facets::Facets;
 use pg_model::grid::Entry;
@@ -34,10 +34,6 @@ use pg_model::tree::FolderTree;
 
 use crate::catalogs::Catalogs;
 use crate::error::{Error, ReadError, Result};
-
-/// The page cache of the reader's connection, in KiB: its reads touch most of the catalog, so it is the one connection
-/// with a large cache. The writers' and the thumbs' connections keep the catalog's small one (`Catalog::open`).
-const GRID_CACHE_KIB: u32 = 256 * 1024;
 
 /// What a request is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -204,11 +200,12 @@ impl Reader {
             // Opened by the first request, and again by the next one if that failed.
             let opened = match catalog.take() {
                 Some(c) => Ok(c),
-                None => Catalog::open(&self.catalog_path, pg_platform::native::PATH_RULES).and_then(|mut c| {
-                    c.set_cache_kib(GRID_CACHE_KIB)?;
-                    c.cancel_when(self.cancel.clone())?;
-                    Ok(c)
-                }),
+                None => {
+                    Catalog::open(&self.catalog_path, pg_platform::native::PATH_RULES, Role::Grid).and_then(|mut c| {
+                        c.cancel_when(self.cancel.clone())?;
+                        Ok(c)
+                    })
+                }
             };
             job(opened.as_ref());
             // The pages a job read aren't kept for the next: listing the whole library (189,518 files) fills the page cache

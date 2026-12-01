@@ -3,9 +3,9 @@
 //!
 //! - A file and its analysis: the record (`analysis`), the borders found (`detection`), the EXIF orientation and the
 //!   catalog's turns (`orientation`, `turns`), PDQ (`pdq`), formats and media kinds (`format`, `media`), civil dates
-//!   (`date`), ratings (`rating`), and the numeric conversions (`num`).
+//!   (`date`), ratings (`rating`), the numeric conversions and the Qt edge's numbers (`num`).
 //! - Names and paths: exact names (`name`), the path rules (`rules`) and the upcase table of their Windows keys
-//!   (`upcase`), the catalog's row ids (`ids`) and the passes' work lists (`path`).
+//!   (`upcase`), the catalog's row ids (`ids`), the passes' work lists and folder cache (`path`).
 //! - What the catalog's reads and the front ends exchange: the grid's entries (`grid`), the folder tree (`tree`), a
 //!   file's details (`details`), the images of a file and their keys (`image`), what a reader checks a file against
 //!   (`state`), the query (`query`), the listing and the saved views (`view`), and the queued writes (`write`).

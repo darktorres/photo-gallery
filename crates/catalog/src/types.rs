@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, Row, params};
@@ -13,7 +14,7 @@ use pg_model::ids::{FileId, FileIdentity, FolderId, RootId};
 use pg_model::media::{Ext, Kind};
 use pg_model::name::Name;
 use pg_model::notice::{Carried, ERROR_CAP, Notice, tidy};
-use pg_model::path::{FilePath, PathArena, PathRef};
+use pg_model::path::PathRef;
 use pg_model::root::Root;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::turns::Turns;
@@ -273,7 +274,7 @@ pub(crate) fn key_version_text() -> String {
     )
 }
 
-/// The versions of what the build makes, which `files.pending`, `analysis.borders_due` and the failure ledger are kept
+/// The versions of what the build makes, which `files.pending`, `files.borders_due` and the failure ledger are kept
 /// against (`pg_model::versions::IMPORT_VERSION`, `pg_model::versions::BORDERS_VERSION`, `pg_model::versions::THUMBS_VERSION`).
 /// The library passes them to `Catalog::prepare`: the catalog doesn't depend on the analysis or the renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,16 +307,6 @@ pub(crate) const TAKEN_ZONE_QUERY: &str = "SELECT (unixepoch('2000-01-01', 'loca
 
 /// A folder's path by its id.
 pub(crate) const FOLDER_PATH: &str = "SELECT path FROM folders WHERE id = ?1";
-
-/// The path of the folder of row `r` (its column 1), read with `folder` ([`FOLDER_PATH`]) into `arena`.
-pub(crate) fn folder_path(
-    folder: &mut rusqlite::Statement,
-    r: &rusqlite::Row,
-    arena: &mut PathArena,
-) -> rusqlite::Result<PathRef> {
-    let id: i64 = r.get(1)?;
-    folder.query_row([id], |f| Ok(arena.push(f.get_ref(0)?.as_blob()?)))
-}
 
 /// A file as the scanner saw it.
 pub struct ScannedFile<'a> {
@@ -408,13 +399,17 @@ pub struct Folder {
     pub mid: i64,
 }
 
-/// A file the import (or the borders pass) still has to analyze.
-#[derive(Clone, Copy, Debug)]
+/// A file a pass has to work on: the import, the borders, the hashes or the placeholders (a work cursor's item). It carries
+/// its own path, so a page of the cursor is read without the list's arenas: its folder's path is shared with the other
+/// files of the folder (`FolderCache`), and its name is its own.
+#[derive(Clone, Debug)]
 pub struct WorkItem {
     /// The file's id.
     pub id: FileId,
-    /// In its list.
-    pub path: FilePath,
+    /// The folder's path, as the rules join it (without the separator that joins it to the name).
+    pub folder: Arc<[u8]>,
+    /// The file's name, as stored.
+    pub name: Box<[u8]>,
     /// The size the work was listed with.
     pub size: u64,
     /// The modification time the work was listed with.
@@ -426,6 +421,17 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
+    /// The folder's path and the name, as bytes: the two parts a file is opened by (`pg_platform::names::set_file`).
+    pub fn parts(&self) -> [&[u8]; 2] {
+        [&self.folder[..], &self.name[..]]
+    }
+
+    /// The path, joined by `sep` (the separator of its rules, `PathRules::sep_byte`), for the programs it is handed to and
+    /// for messages.
+    pub fn path(&self, sep: u8) -> Vec<u8> {
+        [&self.folder[..], &[sep][..], &self.name[..]].concat()
+    }
+
     /// The file as it was listed, to check against before what was read from it is kept ([`Catalog::is_current`]).
     ///
     /// [`Catalog::is_current`]: crate::core::Catalog::is_current

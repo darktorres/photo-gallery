@@ -13,11 +13,10 @@ use std::path::{Path, PathBuf};
 use pg_model::facets::Facets;
 use pg_model::versions::IMPORT_VERSION;
 use pg_catalog::ledger::Summary;
-use pg_catalog::{Catalog, Driven, Versions, WorkItem};
+use pg_catalog::{Catalog, Driven, Role, Versions, WorkItem};
 use pg_model::removal::Begun;
 use pg_jobs::control::Control;
 use pg_model::grid::Entry;
-use pg_model::path::WorkList;
 use pg_model::query::{Query, RatingFilter, Sort, SortKey};
 use pg_model::rules::Path as RulePath;
 use pg_model::size::ThumbHeight;
@@ -25,7 +24,7 @@ use pg_model::tree::FolderTree;
 use pg_scan::ScanStats;
 use pg_scan::fake::TreeListing;
 use pg_scan::synthetic;
-use pg_thumbcache::Pending;
+use pg_thumbcache::ThumbWork;
 
 // The data is the folder `PG_BENCH_DATA` names when the benches are built (tools/profiling/bench.py sets it to the
 // container's bench volume). Without it, the benches that need the data stop with the message, and the data-free benches
@@ -155,19 +154,29 @@ fn facets(catalog: Catalog) -> (Catalog, Facets) {
 // The import's check for work, every round of the background job (nothing is pending in this catalog).
 #[library_benchmark]
 #[bench::empty(setup = open_catalog)]
-fn pending_import(catalog: Catalog) -> (Catalog, WorkList<WorkItem>) {
-    let work = or_stop(catalog.pending_import(&pg_catalog::VolumeSet::All), "the import's check");
+fn pending_import(catalog: Catalog) -> (Catalog, Vec<WorkItem>) {
+    let work = import_list(&catalog);
     (catalog, black_box(work))
 }
 
-// The thumbnail pass's check for work, on its own connections like the job's: the catalog's candidates merged with the
-// cache's entries (`pg_thumbs::pending_work`, which opens the cache).
+// The import's list as its cursor gives it, every page (the list the job's pass reads, page by page).
+fn import_list(catalog: &Catalog) -> Vec<WorkItem> {
+    let mut cursor = or_stop(catalog.import_cursor(&pg_catalog::VolumeSet::All), "the import's work");
+    let mut items = Vec::new();
+    while let Some(page) = or_stop(cursor.take(pg_catalog::PAGE_ROWS), "the import's work") {
+        items.extend(page.items);
+    }
+    items
+}
+
+// The thumbnail pass's check for work, on its own connections like the job's: the files the pass would make, read to the end
+// a page at a time (`pg_thumbs::pending_work`, which opens the cache and drains `pending::work`'s feed).
 #[library_benchmark]
 #[bench::at_height(setup = copy_data)]
-fn pending_thumbs(run: PathBuf) -> Pending {
+fn pending_thumbs(run: PathBuf) -> Vec<ThumbWork> {
     // The bench's height is a literal, checked when the bench is built: one the thumbnail cache does not hold does not compile.
     let height = ThumbHeight::of::<THUMB_HEIGHT>();
-    let catalog = or_stop(Catalog::open(&run.join("catalog.sqlite"), RULES), "the catalog");
+    let catalog = or_stop(Catalog::open(&run.join("catalog.sqlite"), RULES, Role::Keeper), "the catalog");
     black_box(or_stop(
         pg_thumbs::pending_work(&run.join("thumbs.sqlite"), &catalog, height),
         "the thumbnail pass's check",
@@ -186,7 +195,7 @@ fn for_import_flush() -> (Catalog, Vec<WorkItem>, Analysis) {
     let mut ids = or_stop(catalog.files_under(&root.path), "the library's files");
     ids.truncate(IMPORT_BATCH);
     or_stop(catalog.mark_pending(&ids), "the files made due");
-    let mut items = or_stop(catalog.pending_import(&pg_catalog::VolumeSet::All), "the import's work").items;
+    let mut items = import_list(&catalog);
     items.truncate(IMPORT_BATCH);
     let mut analyzer = or_stop(Analyzer::new(), "the analyzer");
     let analyzed = or_stop(analyzer.analyze(&read_sample(), Turns::NONE), "the sample's analysis");

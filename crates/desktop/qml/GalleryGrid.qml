@@ -26,6 +26,9 @@ Item {
     // True while the list is reloaded, laid out again or positioned (set by Main.qml): its rows are made without their
     // cells until it is where it is going (see GridRow). Scrolling does not set it.
     property bool settling: false
+    // Whether animated images may play at all. The screenshots turn this off: a playing animation draws a frame every
+    // tick, so the window would never settle (the settle check: no animation), and each cell shows its still instead.
+    property bool animate: true
     // The width the rows are laid out for (the list's, inside its margins).
     readonly property real gridWidth: grid.width
 
@@ -109,7 +112,7 @@ Item {
             // Animations play only with the viewer closed, the list settled and at rest (a scroll stops them).
             viewTop: grid.contentY
             viewHeight: grid.height
-            mayPlay: root.gallery.viewing < 0 && !root.settling && !grid.moving
+            mayPlay: root.animate && root.gallery.viewing < 0 && !root.settling && !grid.moving
             aboveWaiting: root.pendingRevision >= 0 && root.waitsForAbove(index)
             onPendingLoadChanged: root.pendingRevision++
             onIndexChanged: root.pendingRevision++

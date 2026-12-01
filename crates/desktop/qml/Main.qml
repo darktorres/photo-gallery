@@ -673,6 +673,8 @@ ApplicationWindow {
             }
 
             GalleryGrid {
+                // The screenshots photograph the stills: a playing animation would never let the window settle.
+                animate: !testHooks.screenshot
                 id: grid
                 SplitView.fillWidth: true
                 gallery: galleryModel

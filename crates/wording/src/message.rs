@@ -553,6 +553,8 @@ messages! {
     } => "msg-yandex-panicked",
     /// The folder list changed, as the panel shows it.
     FolderListChanged => "msg-folder-list-changed",
+    /// The folder list changed before a folder's rescan was asked, so nothing was scanned, and the list is read again.
+    FolderListChangedRescan => "msg-folder-list-changed-rescan",
     /// Yandex answered with an HTTP `status` other than success.
     YandexHttpStatus {
         /// The status, as text.

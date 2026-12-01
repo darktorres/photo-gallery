@@ -36,6 +36,8 @@ ModalOverlay {
     // The kept removal to be given up, by its row of keptRemovals (the library finds it by that row's exact path).
     signal discardRequested(int row)
     signal rescanRequested
+    // Scan the folder at this row of roots again (Main calls the library; the library finds it by its id).
+    signal rescanRootRequested(int row)
     signal writeBackToggled(bool on)
     signal detectBordersToggled(bool on)
     signal detectDuplicatesToggled(bool on)
@@ -81,6 +83,11 @@ ModalOverlay {
                             textFormat: Text.PlainText
                             elide: Text.ElideMiddle
                             Layout.fillWidth: true
+                        }
+                        Button {
+                            text: words.text("ui-rescan-folder")
+                            flat: true
+                            onClicked: panel.rescanRootRequested(rootRow.index)
                         }
                         Button {
                             text: words.text("ui-remove")

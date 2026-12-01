@@ -95,6 +95,7 @@ ui-options-borders-disabled = A view or a start option uses borders, and border 
 ui-nothing-to-crop = No file in the list has borders to crop.
 ui-add-folder = Add folder…
 ui-rescan-all = Rescan all
+ui-rescan-folder = Rescan
 ui-close = Close
 # The status bar's button that opens the inbox, with how many of its entries are unread (none: no count)
 ui-inbox = { $count ->

@@ -766,6 +766,7 @@ ApplicationWindow {
                     onRemoveRequested: row => win.askRemoveFolder(row)
                     onDiscardRequested: row => win.askDiscardRemoval(row)
                     onRescanRequested: library.rescan()
+                    onRescanRootRequested: row => library.rescanRoot(row)
                     onWriteBackToggled: on => {
                         appSettings.writeBack = on;
                     }

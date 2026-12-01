@@ -447,6 +447,34 @@ impl qobject::Library {
         });
     }
 
+    /// Scans the library folder at `row` of the list (as the window showed it) again. The folder is found in a fresh read on
+    /// the point lane by its id and exact path: when it is not there as shown, nothing is scanned, the list is read again,
+    /// and that is said. The scan itself runs on the worker, as `rescan` does.
+    pub(crate) fn rescan_root(self: Pin<&mut Self>, row: i32) {
+        let folder = usize::try_from(row).ok().and_then(|index| {
+            let id = self.rust().root_ids.get(index).copied()?;
+            let path = self.rust().root_paths.get(index).cloned()?;
+            Some((id, path))
+        });
+        let Some((id, path)) = folder else { return };
+        let window = self.qt_thread();
+        app::get().point().roots(move |read| {
+            let roots = match read {
+                Ok(roots) => roots,
+                Err(e) => return app::post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
+            };
+            if !roots.iter().any(|root| root.id == id && root.path == path) {
+                app::post(Notice::RescanFailed { error: pg_wording::render(&Message::FolderListChangedRescan) });
+                return crate::pump::deliver(&window, |window| window.load_roots());
+            }
+            crate::worker::run(move || match app::get().library().scan_roots(vec![path]) {
+                // The job has been asked to scan: the window waits for it from here (`scanPending`).
+                Ok(()) => crate::pump::deliver(&window, |window| window.set_scan_pending(true)),
+                Err(e) => app::post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
+            });
+        });
+    }
+
     /// Pauses (`paused`) or resumes the lane numbered `number`, as its row showed it: a command, not a toggle, so a click on
     /// a row that has since changed sets the state the user asked for. The crop's -1 and a lane that has retired do nothing.
     pub(crate) fn set_lane_paused(mut self: Pin<&mut Self>, number: i32, paused: bool) {

@@ -86,6 +86,12 @@ pub mod qobject {
         #[qinvokable]
         fn rescan(self: Pin<&mut Library>);
 
+        /// Scan the library folder at `row` of `roots` again (its new, changed, moved and deleted files). The folder is found in a
+        /// fresh read by its id and exact path, so a list that changed since it was shown scans nothing (it is read again, and said).
+        #[qinvokable]
+        #[cxx_name = "rescanRoot"]
+        fn rescan_root(self: Pin<&mut Library>, row: i32);
+
         /// Pauses (`paused`) or resumes the lane numbered `number` (a row's `number`), leaving the other drives running.
         #[qinvokable]
         #[cxx_name = "setLanePaused"]

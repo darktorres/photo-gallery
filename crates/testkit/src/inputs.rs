@@ -67,6 +67,9 @@ pub const TEST_CATALOG: &str = "PG_TEST_CATALOG";
 pub const REHEARSAL_CATALOG: &str = "PG_REHEARSAL_CATALOG";
 /// An input a test or a rehearsal reads: the folder of real JPEGs the ignored comparison decodes with both decoders.
 pub const JPEG_COMPARE_DIR: &str = "PG_JPEG_COMPARE_DIR";
+/// The restart test's child process: the home it attaches to. Its presence makes the test the child's scenario, and its
+/// absence makes the test the parent that runs the child (crates/log/tests/restart_at_attach.rs).
+pub const RESTART_CHILD_HOME: &str = "PG_LOG_RESTART_SHUTDOWN_HOME";
 
 /// An input's text is not a value it takes: the input's name and the text it was given, for the message (which names
 /// both, so a typo is reported and not defaulted).

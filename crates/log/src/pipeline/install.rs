@@ -12,7 +12,6 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Once;
-use std::time::Duration;
 
 use pg_platform::append;
 use pg_platform::live;
@@ -21,7 +20,6 @@ use serde_json::json;
 use tracing_subscriber::layer::{Identity, Layer, SubscriberExt};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
-use super::driver;
 use super::file::{self, lock};
 use super::filter::{self, Floor, Union};
 use super::layer::{self, FileLayer, exit_hook};
@@ -38,7 +36,7 @@ const LATE_DEADLINE_MS: u64 = 60_000;
 /// marks, so a healthy folder finishes well inside this: a command that exits right after its work then still lets the
 /// pass mark the dead runs. The bound keeps a slow folder or a stuck disk from holding the process's exit; a pass still
 /// running at the bound is left to the next start, as it was before the wait.
-const SHUTDOWN_WAIT_MS: u64 = 2_000;
+pub(super) const SHUTDOWN_WAIT_MS: u64 = 2_000;
 
 /// When the run file can be made, as the caller knows it. The buffer holds the records until then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +159,7 @@ where
 /// log returns `Ok` at once. An error (no home, or the file can't be made) leaves the buffer as it was, so a later attach
 /// can still flush it. The first successful attach also starts the background pass (the retention sweep and the restart
 /// story) on its own thread, so the pass does not wait for the watchdog's tick.
-pub fn attach(home: &Path) -> io::Result<()> {
+pub(super) fn attach(home: &Path) -> io::Result<()> {
     let mut guard = lock(&STATE);
     let Some(state) = guard.as_mut() else {
         return Err(io::Error::other("the log is not installed"));
@@ -189,7 +187,6 @@ pub fn attach(home: &Path) -> io::Result<()> {
         file::write_line(&record.to_line());
     }
     drop(guard);
-    driver::start_background();
     Ok(())
 }
 
@@ -209,11 +206,9 @@ fn session_record(about: &str, home: &Path, pid: u32, process_start_ms: u64) -> 
 /// Ends the run cleanly: writes the `session_end` record (the run then has an end, and records may still follow it). An
 /// unattached buffer is dropped, except its warnings and errors, which go to the fallback file. Call it once, at exit.
 ///
-/// Then it waits for the restart pass (the background thread the attach started) for at most `SHUTDOWN_WAIT_MS`, so a
-/// process that exits right after this call has marked its dead runs. A pass that finishes in the bound is joined; one that
-/// does not is left running and detached, and the next start marks what it did not reach. The state's lock is released
-/// before the wait: the pass submits its warnings through that lock, so waiting under it would hold the pass to the bound.
-pub fn shutdown() {
+/// The public `shutdown` (pipeline/mod.rs) then waits for the restart pass, for at most `SHUTDOWN_WAIT_MS`. This function
+/// releases the state's lock before it returns, which the wait needs: the pass submits its warnings through that lock.
+pub(super) fn shutdown() {
     {
         let mut guard = lock(&STATE);
         let Some(state) = guard.as_mut() else { return };
@@ -224,7 +219,6 @@ pub fn shutdown() {
             write_outs(outs);
         }
     }
-    driver::wait_background(Duration::from_millis(SHUTDOWN_WAIT_MS));
 }
 
 /// Records that a dead run ended without its session end, by appending `session_end` with `died` set. Only the caller that

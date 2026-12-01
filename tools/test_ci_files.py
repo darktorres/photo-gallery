@@ -627,8 +627,9 @@ class AnyhowAllowlist(unittest.TestCase):
 
 
 # The crates whose code holds unsafe: each unsafe item says why with `#[expect(unsafe_code, reason)]`, and every other
-# crate root forbids it (CU-005). `desktop` is the cxx-qt bridge crate, `platform` the system-call wrappers.
-UNSAFE_CRATES = {"dedup", "desktop", "platform", "trace", "video"}
+# crate root forbids it (CU-005). `desktop` is the cxx-qt bridge crate, `platform` the system-call wrappers, `dbfile` the
+# one call into SQLite's C API that rusqlite does not wrap (the page cache's db status, crates/dbfile/src/cache.rs).
+UNSAFE_CRATES = {"dbfile", "dedup", "desktop", "platform", "trace", "video"}
 FORBID = "#![forbid(unsafe_code)]"
 
 

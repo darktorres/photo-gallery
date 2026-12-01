@@ -187,6 +187,11 @@ impl Yandex {
         self.search.mark(id)
     }
 
+    /// The marks folder the user's marks are kept in (`None` when they are kept in memory only).
+    pub fn marks_dir(&self) -> Option<PathBuf> {
+        self.search.marks.dir().map(Path::to_path_buf)
+    }
+
     /// Unmarks every picture, removing their files from the marks folder (see [`Search::clear_marks`]). The results already
     /// taken off the grid come back with the next search.
     pub fn clear_marks(&self) {

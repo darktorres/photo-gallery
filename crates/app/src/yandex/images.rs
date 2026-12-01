@@ -190,6 +190,11 @@ impl Marks {
         Ok(())
     }
 
+    /// The folder the user's marks are kept in; `None` when they are kept in memory only (`new`).
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     /// Unmarks every user mark: each one's file is removed from the marks folder. The committed list stays. A file that
     /// cannot be removed stays marked (it is still in the folder, where a start would read it as a mark), and the failure
     /// is logged.

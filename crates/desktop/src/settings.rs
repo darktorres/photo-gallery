@@ -7,6 +7,8 @@ use crate::bridges::settings_bridge::qobject;
 
 use core::pin::Pin;
 
+use cxx_qt_lib::QString;
+
 use crate::app;
 use crate::worker;
 
@@ -97,6 +99,14 @@ impl qobject::Settings {
 
     pub(crate) fn read_yandex_mark_count(&self) -> i32 {
         crate::rows::qt_int(app::get().yandex().mark_count())
+    }
+
+    /// The marked pictures' folder as the disk has it: empty when the marks are kept in memory.
+    pub(crate) fn read_yandex_marks_folder(&self) -> QString {
+        match app::get().yandex().marks_dir() {
+            Some(dir) => QString::from(&dir.display().to_string()),
+            None => QString::default(),
+        }
     }
 
     pub(crate) fn clear_yandex_marks(self: Pin<&mut Self>) {

@@ -5,6 +5,11 @@ use crate::bridges::settings_state::SettingsRust;
 
 #[cxx_qt::bridge]
 pub mod qobject {
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+    }
+
     extern "RustQt" {
         #[qobject]
         #[qml_element]
@@ -18,8 +23,10 @@ pub mod qobject {
         #[qproperty(bool, detect_duplicates, cxx_name = "detectDuplicates", READ = read_detect_duplicates, WRITE = set_detect_duplicates_saved, NOTIFY, FINAL)]
         /// Keep the grid's thumbnails in the thumbnail cache (on by default). Off: every thumbnail is decoded from its original.
         #[qproperty(bool, thumb_cache, cxx_name = "thumbCache", READ = read_thumb_cache, WRITE = set_thumb_cache_saved, NOTIFY, FINAL)]
-        /// How many pictures are marked unavailable on Yandex's results. Unmarking them is the Library panel's button.
+        /// How many pictures are marked unavailable on Yandex's results.
         #[qproperty(i32, yandex_mark_count, cxx_name = "yandexMarkCount", READ = read_yandex_mark_count, NOTIFY, FINAL)]
+        /// The folder the marked unavailable pictures are kept in, as the path the disk has (empty when they are kept in memory).
+        #[qproperty(QString, yandex_marks_folder, cxx_name = "yandexMarksFolder", READ = read_yandex_marks_folder, FINAL)]
         type Settings = super::SettingsRust;
     }
 
@@ -30,6 +37,7 @@ pub mod qobject {
         fn read_detect_duplicates(self: &Settings) -> bool;
         fn read_thumb_cache(self: &Settings) -> bool;
         fn read_yandex_mark_count(self: &Settings) -> i32;
+        fn read_yandex_marks_folder(self: &Settings) -> QString;
 
         /// Unmark every picture: the results they hid are shown again in the searches after this one.
         #[qinvokable]

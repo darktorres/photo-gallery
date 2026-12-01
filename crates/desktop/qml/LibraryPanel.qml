@@ -30,8 +30,8 @@ ModalOverlay {
 
     // Add a folder (Main asks the picker, then the library takes what it chose).
     signal addRequested
-    // Show the Yandex results of unavailable pictures again: every picture is unmarked (Main calls the settings).
-    signal stopHidingUnavailableRequested
+    // Open the folder of the pictures marked unavailable in Yandex searches (Main opens it in the file manager).
+    signal openUnavailableFolderRequested
     signal removeRequested(int row)
     // The kept removal to be given up, by its row of keptRemovals (the library finds it by that row's exact path).
     signal discardRequested(int row)
@@ -197,9 +197,9 @@ ModalOverlay {
                     onClicked: panel.rescanRequested()
                 }
                 Button {
-                    text: words.text("ui-stop-hiding-unavailable")
+                    text: words.text("ui-open-unavailable-folder")
                     visible: panel.yandexMarkCount > 0
-                    onClicked: panel.stopHidingUnavailableRequested()
+                    onClicked: panel.openUnavailableFolderRequested()
                 }
                 Item {
                     Layout.fillWidth: true

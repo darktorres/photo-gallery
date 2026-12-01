@@ -34,6 +34,25 @@ How this version treats the old text:
   the first form of 7.1).
 - Indeterminate progress: a total of 0 means unknown, and the lane row draws it (Q10).
 
+**Measured 2026-12-01, on the live catalog** (`D:\PhotoGallery\catalog\catalog.sqlite`: roots `E:\Wow!™` and
+`C:\...\Nova pasta`; 97,553,199 `files`, 4,646,789 `analysis` rows, 4,646,789 `hashes_owed`, 559,138 `folders`, 92,903,584
+pending imports). Each statement ran once, read-only, with a 120 s cap. The app was not running. The Python stand-ins for
+the app's `path_name_key`, `pg_ext` and `pg_contains` functions mean the plans are real but the name ordering was not
+recomputed. The app's bundled SQLite, not 3.49.1 with no statistics, may choose other plans. The figures:
+
+- Folder tree: `FOLDER_COUNTS` (a full scan of the files index for present-file counts per folder) 53.6 s cold, 13 s
+  warm (the app's log). `FOLDER_SIZES` (folders only) 0.38 s.
+- Pending import: count 23.4 s; the list did not finish in 120 s (46 M rows).
+- Thumbnail candidates (`thumb_candidates`): 66.8 s over 4,646,789 rows.
+- Owed placeholders: 23.0 s. Hashes list: 16.2 s (count 3.7 s). Borders list: 16.4 s (count 3.9 s).
+- Pairing: the identity id set 46.3 s over 97,553,199 ids; the present sets 6.7 s and 3.3 s.
+- Recursive grid of the E: root (bound and list) and its facets: neither finished in 120 s.
+- Library start, the missing-file scan: 5.7 s to find 2,818 rows.
+- `status()` (the driver's command, not the window's): 6.3 s, 6.0 s and 26.0 s for its three counts.
+- Not timed: the name search (a per-row function, so a scan of the scope on every edit), the duplicates filter (a correlated
+  check per row), `mark_missing` on a whole root, and the one-off version recomputes (they write).
+- Fine: ledger counts and lists, failures, inbox, and indexed lookups by id, path or stamp, all under 10 ms.
+
 ## 1. Context, rules and decisions
 
 ### 1.1 Problem
@@ -859,6 +878,10 @@ built (it needs Shadow).
   - Triggers keep the `counts` row exact under INSERT, upsert, REPLACE (analysis, through BEFORE INSERT) and cascades
     (files BEFORE DELETE subtracts first). Each adjusts only when its row key is below its family's cursor.
   - `status()` reads one row instead of 8 `count(*)`.
+  - **Per-folder present counts (new, from the 2026-12-01 measurement).** `folders` gets a `present` column that the same
+    triggers keep exact: a files INSERT adds one to its folder when `missing = 0`, an UPDATE of `missing` or `folder_id`
+    moves it, and a DELETE subtracts. The folder tree reads `folders.present` (559,138 rows) instead of grouping the whole
+    files index (`FOLDER_COUNTS`, 53.6 s cold). Counts are exact, so the tree shows the same numbers.
   - `drain_queue` reads `counts.writes_left` instead of `writes_remaining()` per job.
   - Totals: borders total = `counts.borders_due`; import total = `counts.pending + counts.failed_retryable`, read with S0
     in the cursor's first transaction.
@@ -940,6 +963,10 @@ usn.rs, token.rs}`, `crates/catalog/src/{roots.rs, pair.rs, removal.rs, subtree.
   one page per read.
 
 **3.4 Root removal.**
+
+- Measured 2026-12-01: the library-start scan for missing files (`crates/catalog/src/removal.rs`, the `missing = 1`
+  query) took 5.7 s over the files index to find 2,818 rows. A partial index on `missing = 1` makes it proportional to
+  the missing rows, not to the library.
 
 - Today (`crates/catalog/src/removal.rs`): steps A to E. `begin_removal` takes the root and its leases; `hide_pages` reads
   every present id under the root into a `Vec`, then writes `missing = 1` per row; `drive_one` deletes in `LIMIT 1000`
@@ -1045,6 +1072,9 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
     rows (2.5), merged in key order.
   - Rows with `seq > S0` are skipped and lower the total (D6). The total comes from `counts` (2.6).
   - The Pairing pass's list is Phase 5's.
+  - Measured 2026-12-01 (the baseline these pages must beat): the import list did not finish in 120 s (its count took
+    23.4 s); the hashes list 16.2 s, the borders list 16.4 s, the placeholders list 23.0 s. Each is a sort or a scan over
+    the whole owed set (4.6 M rows), so a keyset page of 4,096 is the target for each.
 - **Tests:** drains equal the old SQL at page sizes 1, 2, 7 and 1024, including bulk flags and a stop at every fetch;
   total examined ≤ n + stops × 4096; `done == total` at Exhausted; a mutation yields each id at most once.
 
@@ -1100,6 +1130,10 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
 
 **4.6 Thumbnail rounds, paged** (D35)
 
+- Measured 2026-12-01: the thumbnail candidates query (`thumb_candidates`, `crates/catalog/src/work.rs`) scans all 4.6 M
+  analysed rows with per-row lookups, and takes 66.8 s. The target is a page per round, driven by `analysis` with an
+  anti-join on the failures.
+
 - **Files:** `crates/thumbs/src/{pending.rs, lib.rs, placeholders.rs}`, `crates/catalog/src/work.rs`
   (`thumb_candidates`), `crates/thumbcache/src/{lib.rs, reader.rs}`.
 - Today: `pending::work` reads the volumes and the cache's marks, streams the candidates by id (through `files_seq` above
@@ -1143,7 +1177,9 @@ transactions of 4,000 under the `pairing_epoch` guard. RAM is about 270 B per pi
 **5.0 Design round (before build).** The goal stands: RAM O(slice), the 268M cap gone, results equal to today's join. The
 2026-11-07 tier-1 design (thin and fat sheets, EVEN31 and FULL31 layouts, the sparse and sweep join modes, the heavy core,
 merges and debt, calibration) is the starting point, but it was designed for 8 × 32-bit chunks and an import-time clock.
-Re-derive against the shipped join:
+Measured 2026-12-01: the identity id set (`WITH_IDENTITY`, `crates/catalog/src/work.rs`) loads all 97,553,199 ids in
+46.3 s, and its memory is O(N) (about 0.8 GB at that count, computed, not measured). The present sets take 6.7 s and
+3.3 s. Re-derive against the shipped join:
 
 - the stored side on disk, in the join's own per-chunk sorted order, written incrementally in `pdq_indexed` seq order and
   merged (4-way, ratio 4) as it grows;
@@ -1211,12 +1247,17 @@ grid results, the cursor-paged feed with the converging read (D31), and the beha
 `crates/model/src/job.rs`), and nothing reads `changed` outside tests.
 
 **7.2 Facets** as chunked steps, plus a contribution log. Today: one `GROUP BY` over the scope
-(`crates/catalog/src/browse/read/facets.rs`).
+(`crates/catalog/src/browse/read/facets.rs`). Measured 2026-12-01: the recursive facets of the E: root, with an empty
+query, did not finish in 120 s.
 
 **7.3 Reader lanes,** with List coalescing. Today `crates/app/src/reader.rs` is one thread that keeps the newest request
 per kind and cancels the running one. Every catalog-sourced result carries its snapshot stamp s = max(changed) (D33).
 
 **7.4 build_run.**
+
+- Measured 2026-12-01: the recursive grid of the E: root did not finish in 120 s for its bound, and its list reached
+  25.9 M rows in that time. A build over a root is a scan of the whole scope, so it needs the paged build the step
+  describes.
 
 - Today `list_grid` builds a `Vec<Entry>` (56 B per entry); a sorted view builds `(Value, Entry)` pairs and sorts them in
   RAM. After the MFT plan's step 1 an entry is a link, and a run is built over `links_order`.
@@ -1330,6 +1371,9 @@ Repeater. Typed scalar signals; doubles throughout; `'f',0` formatting; `file` s
 `Tree` (`expanded` and `visible`, `crates/client/src/tree.rs`) and the Qt model (`crates/desktop/src/folders.rs`), whose
 ListView owns `currentIndex`.
 
+- Measured 2026-12-01: the tree's count query (`FOLDER_COUNTS`, `crates/catalog/src/browse/read/tree.rs`) took 53.6 s
+  cold, scanning the whole files index for the present-file counts. The folder rows alone (`FOLDER_SIZES`) take 0.38 s.
+  With the per-folder counts of 2.6 the build reads 559,138 rows, which is how the 10-30 s build target is reached.
 - Streaming per-generation tree files; FolderModel as a `SlotWindow<Uniform>`; a model-owned `currentRow` with the ported
   rules and a native attached bar; a row LRU of at least 2·S. The tree stays merged across drives.
 
@@ -1348,7 +1392,8 @@ Today the ids come from the client's entries (`crates/desktop/src/gallery/edits.
 FIFO cap of 1,024, and an ack carrying the commit stamp c, so the overlay (7.7) folds until c is covered. Deviation: an edit
 shows at once and reverts if the write fails.
 
-**7.16 Name index.** The `names.sqlite` FTS5 trigram file (contentless, detail=none), with names padded with two U+0001,
+**7.16 Name index.** Measured 2026-12-01: not timed. The name filter is a per-row function with no index, so every search
+reads the whole scope. The `names.sqlite` FTS5 trigram file (contentless, detail=none), with names padded with two U+0001,
 opened as the Names role. Fed by the ChangeFeed in the Names pass (D17). Needles of 1 or 2 characters go through
 `fts5vocab` term-range prefix expansion. It is used when Σ doc < scope/8; otherwise the build scans. Today every edit scans
 the scope with `pg_contains` (`crates/query/src/lib.rs`).

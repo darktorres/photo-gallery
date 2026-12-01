@@ -130,10 +130,10 @@ impl ReorderSpill {
 
     /// Closes the segment being written (deleting it if all its rows are taken) and starts the next.
     fn open_next_segment(&mut self) -> Result<()> {
-        if let Some(old) = self.current {
-            if self.live_count(old)? == 0 {
-                self.delete_segment(old)?;
-            }
+        if let Some(old) = self.current
+            && self.live_count(old)? == 0
+        {
+            self.delete_segment(old)?;
         }
         let seg = self.next_segment;
         self.next_segment += 1;

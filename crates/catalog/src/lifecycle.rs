@@ -88,7 +88,7 @@ pub(crate) fn take_shared(path: &Path) -> Result<pg_dbfile::Live> {
 /// Which way an integer mark moved, against this build's: `Raised` when the catalog's mark is older (or missing), `Same`
 /// when it is this build's. A newer mark is refused before any mark is set ([`newer_mark`], by `prepare`), so none is
 /// set back here: a newer one seen by [`direction`] is `Same`, and nothing is written for it.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MarkChange {
     Same,
@@ -96,7 +96,7 @@ pub(crate) enum MarkChange {
 }
 
 /// The direction of a stored integer mark (`None`: not there) against `current`.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 fn direction(stored: Option<i64>, current: i64) -> MarkChange {
     match stored {
         Some(stored) if stored >= current => MarkChange::Same,
@@ -132,7 +132,7 @@ pub(crate) fn newer_mark(conn: &Connection, versions: Versions) -> Option<NewerM
 }
 
 /// The stored value of the `meta` row `key`, or `None` when there is no row for it.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 fn stored_mark<T: rusqlite::types::FromSql>(conn: &Connection, key: &str) -> Result<Option<T>> {
     match conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)) {
         Ok(value) => Ok(Some(value)),
@@ -142,7 +142,7 @@ fn stored_mark<T: rusqlite::types::FromSql>(conn: &Connection, key: &str) -> Res
 }
 
 /// Write the `meta` row `key` as `value`, made when there is none.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 fn write_mark<T: rusqlite::ToSql>(conn: &Connection, key: &str, value: &T) -> Result<()> {
     conn.execute(
         "INSERT INTO meta(key, value) VALUES (?2, ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -153,7 +153,7 @@ fn write_mark<T: rusqlite::ToSql>(conn: &Connection, key: &str, value: &T) -> Re
 
 /// Set the integer mark `key` to `current` and, when it moved, make the rows follow it: `recompute` runs in the same
 /// transaction. Checked before and again inside one immediate write transaction, as [`set_mark`] is.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 fn set_mark_i64(
     conn: &Connection,
     key: &str,
@@ -178,7 +178,7 @@ fn set_mark_i64(
 /// catalog, or a build that analyzes differently), every file's is computed again, and every file's `seq` moves on, so
 /// the thumbnail pass looks at all of them once. A newer one is refused before this runs ([`newer_mark`]). Checked and
 /// set in one write transaction.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn set_import_version(conn: &Connection, current: i64) -> Result<MarkChange> {
     set_mark_i64(conn, "import_version", current, |tx| {
         Ok(tx.execute_batch(concat!(
@@ -394,6 +394,7 @@ fn recompute_failure_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> 
 /// with the name index (`files_mn`): its entries are the name key function's values, which the algorithm changed, so it
 /// is rebuilt from the rows by this build's function (on the connection's registration, `schema::register`).
 #[cfg(test)]
+#[expect(dead_code, reason = "the key_version mark's writer (CATALOG_SIZE_PLAN); no caller yet, see the ledger")]
 pub(crate) fn set_key_version(conn: &Connection, rules: PathRules) -> Result<()> {
     set_mark(conn, "key_version", &key_version_text(), |tx| {
         recompute_keys_oracle(tx, rules)?;
@@ -548,7 +549,7 @@ pub(crate) fn stamp_held_exts(tx: &Connection) -> Result<()> {
 
 /// Make `files.borders_due` mean this build's detector: when the catalog's `meta.borders_version` is another, every file
 /// whose analysis can have borders is due. Like [`set_import_version`], one [`set_mark`].
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn set_borders_version(conn: &Connection, current: i64) -> Result<MarkChange> {
     // A change recomputes: a borders detection of another version is not this build's (a newer one is refused before this).
     set_mark_i64(conn, "borders_version", current, |tx| {
@@ -591,7 +592,7 @@ pub(crate) fn owe_pairs_again(tx: &Transaction) -> Result<u64> {
 /// still fails. The cache's checkpoint holds the panicked files back too, and keeps a mark of its own
 /// (`pg_thumbcache::ThumbCache::open`). Like [`set_import_version`], one [`set_mark`]. `relist` does the listing: the
 /// caller passes `ledger::failure::relist_thumbs_panics`, so this module does not depend on the ledger.
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(test)]
 pub(crate) fn set_thumbs_version(
     conn: &Connection,
     current: i64,

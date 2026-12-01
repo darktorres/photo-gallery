@@ -197,8 +197,9 @@ pub fn run_while(
         },
         Batch { size: BATCH, every: None },
         None,
-        (catalog, stats),
-        |(catalog, stats), batch| flush(catalog, batch, stats, ctl).map(|()| still_wanted()),
+        pipeline::Sink::new((catalog, stats), |(catalog, stats), batch| {
+            flush(catalog, batch, stats, ctl).map(|()| still_wanted())
+        }),
     );
     let (_, mut stats) = state;
     let ended = match result {

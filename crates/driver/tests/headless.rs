@@ -70,6 +70,30 @@ fn a_pass_left_out_owes_its_work_until_a_run_runs_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The status names the Upgrade's steps that a catalog from an older build leaves due, and no step is due once a run has taken
+/// them.
+#[test]
+fn a_status_names_the_upgrade_steps_due_until_a_run_takes_them() {
+    let (dir, home, images) = library("dev-upgrade-due", &["a.png"]).unwrap();
+    let headless = Headless::open(&setup(&home)).unwrap();
+    headless.add_folder(&images).unwrap();
+    headless.run(PassMask::ALL, WAIT).unwrap();
+    assert!(headless.status().unwrap().upgrade.is_empty(), "no step is due after a run");
+    drop(headless);
+
+    // A catalog an older build left: its import mark is one behind this build's, so this build's open raises it and makes the
+    // import step due (a newer mark would be refused at open, so the mark is lowered instead).
+    let conn = rusqlite::Connection::open(Layout::in_home(&home).catalog_path()).unwrap();
+    conn.execute("UPDATE meta SET value = value - 1 WHERE key = 'import_version'", []).unwrap();
+    drop(conn);
+    let headless = Headless::open(&setup(&home)).unwrap();
+    let due = headless.status().unwrap();
+    assert!(due.upgrade.contains(&pg_catalog::Step::Import), "{due:?}");
+    headless.run(PassMask::ALL, WAIT).unwrap();
+    assert!(headless.status().unwrap().upgrade.is_empty(), "the run took the steps");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_run_without_a_writer_refuses_to_write() {
     let (dir, home, _images) = library("dev-no-writer", &[]).unwrap();

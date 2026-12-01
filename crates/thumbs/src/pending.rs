@@ -288,7 +288,7 @@ pub(crate) fn batch_digest(files: impl Iterator<Item = (FileId, i64)>) -> u64 {
 
 /// The page-sized folder a changes sort is made in (`sort_root`), unique to this process and moment.
 fn sort_folder_name() -> String {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = pg_platform::clock::unix_now_nanos();
     format!("thumbs-sort-{}-{nanos}", std::process::id())
 }
 
@@ -299,7 +299,7 @@ fn sort_root(catalog: &Catalog) -> PathBuf {
         .file()
         .and_then(|file| Path::new(file).parent())
         .filter(|folder| !folder.as_os_str().is_empty())
-        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+        .map_or_else(pg_platform::dirs::temp_folder, Path::to_path_buf)
 }
 
 /// A catalog connection of the feed's own: the walk's pages are read while the pass writes through the pass's catalog.
@@ -376,7 +376,7 @@ impl Kept {
                 self.memory.sort_by_key(|item| (item.volume, item.place, item.work.id.get()));
                 Ok(Stored::Memory(self.memory))
             }
-            Some(sort) => Ok(Stored::Sorted(sort.merge_reduce(no_reduce as Reduce).map_err(sort_error)?)),
+            Some(sort) => Ok(Stored::Sorted(sort.merge_reduce::<Reduce>(no_reduce).map_err(sort_error)?)),
         }
     }
 }
@@ -488,7 +488,10 @@ impl Walker {
             let page = self.after.unwrap_or(START);
             self.examined += u64::try_from(read.len()).unwrap_or(u64::MAX);
             self.after = Some(last);
-            self.resume[self.at] = Some(last);
+            // One resume point per volume (`resume` is built with `volumes`): the volume being read has its slot.
+            if let Some(slot) = self.resume.get_mut(self.at) {
+                *slot = Some(last);
+            }
             let ids: Vec<FileId> = read.iter().map(|row| row.id).collect();
             let entries = cache.entries_at(height, &ids).map_err(Error::CacheRead)?;
             let mut items = Vec::with_capacity(read.len());
@@ -603,7 +606,7 @@ impl<'a> Owed<'a> {
             .enumerate()
             .filter_map(|(index, &volume)| {
                 let earliest = self.ready.iter().find(|item| item.volume == volume).and_then(|item| item.page);
-                earliest.or(walk.resume[index]).map(|at| (volume, at))
+                earliest.or(walk.resume.get(index).copied().flatten()).map(|at| (volume, at))
             })
             .collect()
     }

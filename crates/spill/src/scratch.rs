@@ -253,10 +253,10 @@ fn has_ended(folder: &Path) -> bool {
 
 /// Removes a folder and everything in it. A folder that can't be removed (another process holds a file in it) is counted.
 fn remove_quietly(folder: &Path) {
-    if let Err(error) = fs::remove_dir_all(folder) {
-        if error.kind() != io::ErrorKind::NotFound {
-            diag::failure("scratch_not_removed", &format!("{}: {error}", folder.display()));
-        }
+    if let Err(error) = fs::remove_dir_all(folder)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        diag::failure("scratch_not_removed", &format!("{}: {error}", folder.display()));
     }
 }
 

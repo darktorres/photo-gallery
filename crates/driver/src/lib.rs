@@ -83,6 +83,9 @@ pub struct Status {
     pub removals: usize,
     /// The folders the scan could not walk, which the folder ledger keeps (up to 1000 are counted).
     pub folder_failures: usize,
+    /// The Upgrade's steps still due, in the order they run (empty when none is). While one is due, `counts.pending` under-
+    /// reports (the stale files are not in it yet), so the output names the steps and leaves `pending` out.
+    pub upgrade: Vec<pg_catalog::Step>,
 }
 
 /// One lane's reader decision, as a run reads it back ([`Headless::lane_readers`]).
@@ -360,6 +363,7 @@ impl Headless {
             roots,
             removals: catalog.removal_markers()?.len(),
             folder_failures: catalog.failed_folders(1000)?.len(),
+            upgrade: catalog.upgrade_steps_due()?,
         })
     }
 

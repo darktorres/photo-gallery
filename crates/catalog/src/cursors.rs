@@ -151,8 +151,8 @@ struct Reads<T> {
 enum Walk {
     /// An index walk: the volumes in order, and the position in the current one.
     Index(IndexWalk),
-    /// The hashes list: the owed set read by file id, then in key order.
-    Owed(OwedWalk),
+    /// The hashes list: the owed set read by file id, then in key order. Boxed: it is much larger than an index walk.
+    Owed(Box<OwedWalk>),
 }
 
 /// An index walk's position.
@@ -393,7 +393,7 @@ impl OwedWalk {
                 self.keys.sort_unstable();
                 Ok(Ready::Memory(std::mem::take(&mut self.keys).into_iter()))
             }
-            Some(sort) => Ok(Ready::Sorted(sort.merge_reduce(no_reduce as Reduce).map_err(Error::bare)?)),
+            Some(sort) => Ok(Ready::Sorted(sort.merge_reduce::<Reduce>(no_reduce).map_err(Error::bare)?)),
         }
     }
 }
@@ -594,7 +594,7 @@ fn no_reduce(_: &[u8], _: &[u8]) -> Option<Vec<u8>> {
 
 /// A name for a sort's folder under the scratch folder: unique to this process and moment.
 fn sort_folder_name() -> String {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = pg_platform::clock::unix_now_nanos();
     format!("hashes-sort-{}-{nanos}", std::process::id())
 }
 
@@ -667,7 +667,7 @@ impl Catalog {
             _ => (false, 0),
         };
         let walk = match shape {
-            Shape::Hashes => Walk::Owed(OwedWalk { after: None, keys: Vec::new(), sort: None, ready: None }),
+            Shape::Hashes => Walk::Owed(Box::new(OwedWalk { after: None, keys: Vec::new(), sort: None, ready: None })),
             _ => Walk::Index(IndexWalk {
                 seek: index_seek(),
                 select: index_select(shape),
@@ -702,6 +702,7 @@ mod tests {
     use crate::fixture::{File, insert, raw, state};
     use crate::test_support::{store_taken, versions};
     use pg_model::ids::FolderId;
+    use pg_model::num::count_u64;
     use pg_model::rules::PathRules;
 
     /// A catalog in a file of its own (a cursor reads a file), with six files on volumes 1, 3 and 7 whose records are out of
@@ -824,7 +825,7 @@ mod tests {
             sorted.sort_unstable();
             sorted.dedup();
             assert_eq!(sorted.len(), done.len(), "each id once, page {page}");
-            assert!(examined <= want.len() as u64 + stops * page as u64, "page {page}: {examined} examined");
+            assert!(examined <= count_u64(want.len()) + stops * count_u64(page), "page {page}: {examined} examined");
         }
     }
 

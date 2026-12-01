@@ -137,6 +137,12 @@ pub fn unix_now_ms() -> u64 {
     system_now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// The Unix time in nanoseconds, for a name that must differ from every other one this process makes (a sort's folder).
+/// A clock before the epoch reads as 0.
+pub fn unix_now_nanos() -> u128 {
+    system_now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+}
+
 /// The Unix time in whole seconds, as the database and the notices store it (`i64`), from [`unix_now_ms`]. A clock
 /// before the epoch reads as 0, and a time past `i64::MAX` seconds saturates; neither happens on a working clock.
 pub fn unix_now() -> i64 {

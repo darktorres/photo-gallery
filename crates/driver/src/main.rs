@@ -373,22 +373,74 @@ fn pass_names(mask: PassMask) -> Vec<&'static str> {
 /// A catalog status as JSON.
 fn status_json(status: &pg_driver::Status) -> Value {
     let counts = &status.counts;
-    json!({
+    // While an Upgrade step is due, `pending` under-reports (the stale files are not counted yet): it is null then, and the
+    // steps are named under `upgrade`. With none due, the output is as it was.
+    let due = !status.upgrade.is_empty();
+    let pending = if due { Value::Null } else { json!(counts.pending) };
+    let mut value = json!({
         "files": counts.files,
         "missing": counts.missing,
         "analyzed": counts.analyzed,
         "failed": counts.failed,
-        "pending": counts.pending,
+        "pending": pending,
         "pdq_pairs": counts.pdq_pairs,
         "queued_writes": counts.queued_writes,
         "failed_writes": counts.failed_writes,
         "roots": status.roots,
         "removals": status.removals,
-    })
+    });
+    if due {
+        let steps: Vec<&str> = status.upgrade.iter().map(|step| step.name()).collect();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("upgrade".to_string(), json!({ "steps": steps }));
+        }
+    }
+    value
 }
 
 /// One JSON object, on one line of stdout.
 fn print_json(value: &Value) -> Result<()> {
     stdout_line(serde_json::to_string(value).context("encoding the result")?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pg_catalog::{CatalogCounts, Step};
+
+    /// A status of the given counts and due steps, for the output's shape.
+    fn status(pending: u64, upgrade: Vec<Step>) -> pg_driver::Status {
+        pg_driver::Status {
+            counts: CatalogCounts {
+                files: 3,
+                missing: 0,
+                analyzed: 1,
+                failed: 0,
+                pending,
+                pdq_pairs: 0,
+                queued_writes: 0,
+                failed_writes: 0,
+            },
+            roots: vec!["D:\\Photos".to_owned()],
+            removals: 0,
+            folder_failures: 0,
+            upgrade,
+        }
+    }
+
+    #[test]
+    fn a_status_with_no_step_due_prints_its_pending_count_and_no_upgrade() {
+        let value = status_json(&status(2, Vec::new()));
+        assert_eq!(value["pending"], json!(2));
+        assert!(value.get("upgrade").is_none(), "{value}");
+    }
+
+    #[test]
+    fn a_status_with_a_step_due_names_the_steps_and_leaves_pending_out() {
+        let value = status_json(&status(0, vec![Step::Import, Step::Borders]));
+        assert!(value["pending"].is_null(), "{value}");
+        assert_eq!(value["upgrade"], json!({ "steps": ["import", "borders"] }), "{value}");
+        assert_eq!(value["files"], json!(3), "the other counts are printed as before: {value}");
+    }
 }

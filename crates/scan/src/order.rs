@@ -102,6 +102,9 @@ fn by_key(a: &[u8], b: &[u8]) -> Ordering {
     key_of(a).cmp(key_of(b))
 }
 
+/// The combine a sorted sink's merge makes of records with equal keys (`merge_reduce`'s `reduce`).
+type Combine = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+
 /// Keeps every record (no two are merged).
 fn keep_all(_: &[u8], _: &[u8]) -> Option<Vec<u8>> {
     None
@@ -125,8 +128,8 @@ impl SortedSink {
     }
 
     /// The records in walk-key order. Each is its key's record ([`record`]): [`key_of`] reads the key back.
-    pub(crate) fn finish(self) -> pg_spill::Result<Sorted<fn(&[u8], &[u8]) -> Option<Vec<u8>>>> {
-        let keep: fn(&[u8], &[u8]) -> Option<Vec<u8>> = keep_all;
+    pub(crate) fn finish(self) -> pg_spill::Result<Sorted<Combine>> {
+        let keep: Combine = keep_all;
         self.sort.merge_reduce(keep)
     }
 }
@@ -221,7 +224,7 @@ mod tests {
         let root = root();
         let mut visited = Vec::new();
         lifo(PathRules::Posix, &root, &root, &sample(), &mut visited);
-        let path = std::env::temp_dir().join(format!("pg-scan-order-test-{}", std::process::id()));
+        let path = pg_testkit::run_folder("scratch_scan", "scan-order").expect("a run folder").join("sorted");
         let _ = std::fs::remove_dir_all(&path);
         let dir = SpillDir::create(&path).expect("a spill folder");
         let mut sink = SortedSink::new(dir, 4096);

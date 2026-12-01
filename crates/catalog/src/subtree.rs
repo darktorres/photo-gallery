@@ -102,7 +102,8 @@ impl<'c> FolderPages<'c> {
         }
         let mut out = Vec::with_capacity(rows.len());
         for (key, id) in rows {
-            out.push((key_bytes(&key[0])?, id));
+            // The first value of a row is its path key (the keyset's first column); a row always has one.
+            out.push((key_bytes(key.first().unwrap_or(&Value::Null))?, id));
             self.last = Some(key);
         }
         Ok(out)
@@ -230,7 +231,7 @@ impl<'c> SkipMerge<'c> {
                 }
                 continue;
             }
-            let (start, upper) = &self.page[self.next];
+            let Some((start, upper)) = self.page.get(self.next) else { break };
             // The subtrees start in key order: the first one that starts after `key` holds it not, and nor does any later one.
             if start.as_slice() > key {
                 break;
@@ -275,7 +276,8 @@ impl<'c> SkipMerge<'c> {
         let sql = format!("SELECT path FROM temp.scan_skips WHERE path_key = ?1 AND {}", self.set.filter());
         let mut depth = cursor.parts.len();
         loop {
-            let ancestor = RulePath { anchor: cursor.anchor.clone(), parts: cursor.parts[..depth].to_vec() };
+            let ancestor =
+                RulePath { anchor: cursor.anchor.clone(), parts: cursor.parts.iter().take(depth).cloned().collect() };
             let key = self.rules.path_key(&ancestor);
             let row: Option<Vec<u8>> =
                 self.conn.prepare_cached(&sql)?.query_row(params![key], |r| r.get(0)).optional()?;
@@ -326,7 +328,7 @@ impl SkipCover {
     /// Whether the folder with path key `key` is in the skipped set: some subtree starts at or before it and reaches past it.
     pub(crate) fn covers(&self, key: &[u8]) -> bool {
         let folded = self.starts.partition_point(|start| start.as_slice() <= key);
-        folded > 0 && self.reach[folded - 1].covers(key)
+        folded.checked_sub(1).and_then(|i| self.reach.get(i)).is_some_and(|reach| reach.covers(key))
     }
 }
 
@@ -730,7 +732,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(walk, Walk { rows: want.len() as u64, stopped: false });
+            assert_eq!(walk, Walk { rows: pg_model::num::count_u64(want.len()), stopped: false });
             assert_eq!(applied, want, "page {page}");
         }
 

@@ -585,8 +585,7 @@ pub fn run_while(
         // The failures go to the ledger at least every `LEDGER_EVERY`, so the inbox follows a long pass.
         Batch { size: BATCH, every: Some(LEDGER_EVERY) },
         None,
-        writing,
-        flush,
+        pipeline::Sink { writer: writing, flush },
     );
     let Writing { catalog, mut unwritten, mut first_failed, resume_at, mut stats, .. } = writing;
     // The failures are written whatever ended the pass (an error, a stop, the cache full), before its checkpoint.

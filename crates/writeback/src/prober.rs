@@ -12,7 +12,7 @@
 //! test drives the schedule with its own clock. An answer is applied as of the time its probe started (a folder probed at
 //! 30 s and found away is due again at 60 s, whenever its answer arrives).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -33,7 +33,7 @@ pub(crate) const PROBE_ROOTS: usize = 16;
 pub(crate) const PROBE_FOLDERS: usize = 16;
 
 /// What a probe checks: a library folder, or a folder with parked jobs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Target {
     /// A library folder (`roots.id`).
     Root(RootId),
@@ -56,7 +56,7 @@ pub(crate) struct Prober {
     probe: Probe,
     answers: Sender<(Target, bool)>,
     received: Receiver<(Target, bool)>,
-    flights: HashMap<Target, Flight>,
+    flights: BTreeMap<Target, Flight>,
     next_tick: Instant,
 }
 
@@ -74,7 +74,7 @@ impl Prober {
     /// A prober that checks with `probe` (the tests': a probe that counts, or that hangs).
     pub(crate) fn with_probe(probe: Probe) -> Prober {
         let (answers, received) = channel();
-        Prober { probe, answers, received, flights: HashMap::new(), next_tick: Instant::now() }
+        Prober { probe, answers, received, flights: BTreeMap::new(), next_tick: Instant::now() }
     }
 
     /// Whether a tick is due at `at` (the writer asks before each job, so a tick comes at least every [`PROBE_WAIT`]).
@@ -182,7 +182,10 @@ fn apply(catalog: &Catalog, target: Target, present: bool, at: i64) -> Result<()
     Ok(())
 }
 
-#[cfg(all(test, windows))]
+// The tests drive the probes on Windows (the disk paths and their `\p` folders are Windows's); elsewhere the module is not
+// built. A plain `cfg(test)` ancestor is what makes the test code exempt from the panic-freedom lints (clippy.toml).
+#[cfg(test)]
+#[cfg(windows)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};

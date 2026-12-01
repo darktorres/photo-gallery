@@ -287,8 +287,9 @@ pub fn find_while(
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
         None,
-        (catalog, stats, &mut failed_by_class),
-        |(catalog, stats, by_class), batch| flush(catalog, batch, stats, by_class).map(|()| still_wanted()),
+        pipeline::Sink::new((catalog, stats, &mut failed_by_class), |(catalog, stats, by_class), batch| {
+            flush(catalog, batch, stats, by_class).map(|()| still_wanted())
+        }),
     );
     let ended = match result {
         Ok(ended) => ended,

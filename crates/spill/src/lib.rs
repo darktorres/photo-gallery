@@ -104,10 +104,10 @@ impl Drop for SpillDir {
     fn drop(&mut self) {
         // The liveness hold goes first: Windows does not remove a folder that holds an open file.
         drop(self.live.take());
-        if let Err(error) = fs::remove_dir_all(&self.path) {
-            if error.kind() != io::ErrorKind::NotFound {
-                diag::failure("spill_dir_not_removed", &format!("{}: {error}", self.path.display()));
-            }
+        if let Err(error) = fs::remove_dir_all(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            diag::failure("spill_dir_not_removed", &format!("{}: {error}", self.path.display()));
         }
         drop(self.claim.take());
     }

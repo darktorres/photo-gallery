@@ -902,6 +902,10 @@ fn spawn_named<'scope, 'env, T: Send + 'scope>(
     spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
 }
 
+/// What a [`Dispenser`] gives back when its pass has no readers: the items no reader claimed (with their indices), whether
+/// the feed ended, its failure, and the count of items it gave.
+type Closed<I> = (VecDeque<(usize, I)>, bool, Option<Failed>, usize);
+
 /// The feed of a pass, with the items it has given that no reader has claimed. One lock: a reader claims under it, and asks
 /// the feed for the next page under it when the queue is empty, so the feed is never asked by two readers at once.
 struct Dispenser<F: Feed> {
@@ -951,7 +955,7 @@ impl<F: Feed> Dispenser<F> {
     }
 
     /// The queue, whether the feed ended, its failure, and the count of items it gave, once the pass has no readers.
-    fn close(&mut self) -> (VecDeque<(usize, F::Item)>, bool, Option<Failed>, usize) {
+    fn close(&mut self) -> Closed<F::Item> {
         (std::mem::take(&mut self.queue), self.fed_all, self.error.take(), self.next)
     }
 }
@@ -1135,10 +1139,10 @@ where
         if !self.release()? {
             return Ok(false);
         }
-        if let Some(ordered) = self.order.as_ref() {
-            if ordered.head < granted {
-                return Err(Failed::other(format!("item {} has no result", ordered.head)));
-            }
+        if let Some(ordered) = self.order.as_ref()
+            && ordered.head < granted
+        {
+            return Err(Failed::other(format!("item {} has no result", ordered.head)));
         }
         Ok(true)
     }
@@ -1528,7 +1532,7 @@ where
     // The slice forms always deliver as the results complete (`Options::order` is for feeds).
     let completion = Options { order: Order::Completion, ..opts.clone() };
     // A stopped item is left out of the flush, as a stopped slice pass never counted the items it did not run.
-    let flush = move |writer: &mut W, kept: &mut Vec<(&'a T, Settled<Result<R, ItemError<E>>>)>| -> Result<bool, E> {
+    let flush = move |writer: &mut W, kept: &mut Kept<&'a T, R, E>| -> Result<bool, E> {
         let mut done: Vec<Done<'a, T, R, E>> = kept
             .drain(..)
             .filter_map(|(item, settled)| match settled {
@@ -1545,8 +1549,7 @@ where
         move |state: &mut S, item: &&T, bytes: &[u8]| process(state, *item, bytes),
         batch,
         None,
-        writer,
-        flush,
+        Sink { writer, flush },
     );
     let result = match result {
         Ok(Ended::FeedFailed(failed)) => Err(Halt::Pipeline(failed)),
@@ -1559,28 +1562,51 @@ where
 /// What the flush of a [`batched_feed`] gets for a batch: each settled item with its result.
 pub type Kept<I, R, E> = Vec<(I, Settled<Result<R, ItemError<E>>>)>;
 
+/// An item's result as the pipeline holds it: the item's own result, or the pipeline's failure of the item (its read, a panic).
+pub type ItemResult<R, E> = Result<Result<R, ItemError<E>>, Failed>;
+
+/// Where a [`batched_feed`] writes what it made: the writer, and the flush that writes each batch to it.
+pub struct Sink<W, Fl> {
+    /// The writer, which the flush gets with each batch.
+    pub writer: W,
+    /// Writes one batch; returning false asks the pass to stop after it.
+    pub flush: Fl,
+}
+
+impl<W, Fl> Sink<W, Fl> {
+    /// The sink of `writer` and `flush`. A function, not a struct literal: its bound lets a flush closure's parameters and
+    /// return type be inferred from the batch it is given.
+    pub fn new<I, R, E>(writer: W, flush: Fl) -> Self
+    where
+        Fl: FnMut(&mut W, &mut Kept<I, R, E>) -> Result<bool, E> + Send,
+    {
+        Sink { writer, flush }
+    }
+}
+
 /// [`run_feed`] for a pass that writes its results in batches, with the errors typed as [`batched`]'s. The flush gets each
 /// settled item, a stopped one included (as [`Settled::Stopped`]), so a batch holds the feed's items in the order they
 /// settled, and a caller with a cursor sees its position. With an [`Order::Index`] the results settle in index order (see
 /// [`run_feed`]). A feed's failure is `Ok(Ended::FeedFailed)`, after the batch of the items in flight is written. A flush that
 /// asks for a stop (it returns false) ends the pass there: the results after that batch are not written, so a feed that had
 /// run out ends as `Ended::Stopped` rather than `Ended::Exhausted` (its items were run, but not all stored).
-pub fn batched_feed<F, S, R, W, E>(
+pub fn batched_feed<F, S, R, W, E, Fl>(
     pass: FeedPass<'_, F>,
     read: impl Fn(&F::Item, &mut NativePath) -> Read + Sync,
     init: impl Fn() -> Result<S, E> + Sync,
     process: impl Fn(&mut S, &F::Item, &[u8]) -> Result<R, ItemError<E>> + Sync,
     batch: Batch,
-    spill: Option<Spilling<'_, F::Item, Result<Result<R, ItemError<E>>, Failed>>>,
-    writer: W,
-    flush: impl FnMut(&mut W, &mut Kept<F::Item, R, E>) -> Result<bool, E> + Send,
+    spill: Option<Spilling<'_, F::Item, ItemResult<R, E>>>,
+    sink: Sink<W, Fl>,
 ) -> (W, Result<Ended, Halt<E>>)
 where
     F: Feed,
     R: Send,
     W: Send,
     E: Send,
+    Fl: FnMut(&mut W, &mut Kept<F::Item, R, E>) -> Result<bool, E> + Send,
 {
+    let Sink { writer, flush } = sink;
     let FeedPass { feed, opts, ctl } = pass;
     let items = feed.size_hint().unwrap_or(0);
     let size = batch.size.max(1);
@@ -1670,7 +1696,7 @@ where
             init,
             process,
             spill,
-            |sunk: Sunk<F::Item, Result<Result<R, ItemError<E>>, Failed>>| -> Result<bool, Failed> {
+            |sunk: Sunk<F::Item, ItemResult<R, E>>| -> Result<bool, Failed> {
                 let Sunk { item, settled, read: len, .. } = sunk;
                 // The pipeline's own failure of the item (its read, a panic) is the file's.
                 let settled = match settled {

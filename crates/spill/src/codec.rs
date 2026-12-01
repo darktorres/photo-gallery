@@ -141,12 +141,11 @@ fn decode_frame(reader: &mut Reader<'_>, prev: &Prev) -> Result<Frame> {
     let suffix = reader.take(bytes)?;
     let mut name = prev.name.get(..prefix).ok_or(Error::Corrupt { what: "a frame's shared prefix" })?.to_vec();
     if utf16 {
-        let pairs = suffix.chunks_exact(2);
-        if !pairs.remainder().is_empty() {
+        let (pairs, rest) = suffix.as_chunks::<2>();
+        if !rest.is_empty() {
             return Err(Error::Corrupt { what: "a UTF-16 suffix of odd length" });
         }
-        for pair in pairs {
-            let &[lo, hi] = pair else { return Err(Error::Corrupt { what: "a UTF-16 suffix" }) };
+        for &[lo, hi] in pairs {
             name.push(u16::from_le_bytes([lo, hi]));
         }
     } else {

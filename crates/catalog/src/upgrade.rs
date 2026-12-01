@@ -39,7 +39,6 @@
 //! the version marks: a definition change of the counts is a schema change (the rebuild derives them).
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -154,8 +153,13 @@ impl Need {
 pub enum Progress {
     /// Every step is done.
     Done,
-    /// A batch of `step` ran, passing `rows` rows.
-    Batch { step: Step, rows: u64 },
+    /// A batch of a step ran, passing some rows.
+    Batch {
+        /// The step the batch belongs to.
+        step: Step,
+        /// The rows the batch passed.
+        rows: u64,
+    },
     /// Another app instance holds the upgrade's lease: nothing ran, and the caller tries again later.
     Busy,
     /// The caller asked to stop between batches: the steps stay due, and the next run resumes them.
@@ -218,6 +222,13 @@ impl Catalog {
     /// wake the passes it skipped once the run has landed their steps.
     pub fn upgrade_due(&self) -> Result<bool> {
         Ok(first_due(&self.conn)?.is_some())
+    }
+
+    /// The Upgrade's steps still due, in the order they run (empty when none is). `Catalog::status`'s `pending` counts only
+    /// the import's queue, so while a step is due it under-reports (the stale files are not in it): a run's output names the
+    /// steps instead.
+    pub fn upgrade_steps_due(&self) -> Result<Vec<Step>> {
+        steps_due(&self.conn)
     }
 
     /// One batch of `step` for `holder`: the Thumbs relist is its own transaction; every other step runs [`run_batch`].
@@ -349,7 +360,7 @@ fn pack(phase: i64, cursor: i64) -> i64 {
 
 /// The phase and cursor of a key, or `None` for a step that is not due (IDLE).
 fn unpack(value: i64) -> Option<(i64, i64)> {
-    (value < IDLE).then(|| (value >> PHASE_SHIFT, value & CURSOR_MASK))
+    (value < IDLE).then_some((value >> PHASE_SHIFT, value & CURSOR_MASK))
 }
 
 /// The key after a phase's batch that ended at `hi` (`more`: rows follow): the same phase at `hi`, else the next phase at 0,
@@ -383,19 +394,25 @@ fn key_value(conn: &Connection, step: Step) -> Result<i64> {
     Ok(conn.query_row("SELECT value FROM meta WHERE key = ?1", [step.key()], |r| r.get(0))?)
 }
 
-/// The first step (in [`Step::ALL`] order) whose key is not IDLE.
-fn first_due(conn: &Connection) -> Result<Option<Step>> {
+/// The steps whose key is not IDLE, in [`Step::ALL`] order.
+fn steps_due(conn: &Connection) -> Result<Vec<Step>> {
+    let mut due = Vec::new();
     for step in Step::ALL {
         if key_value(conn, step)? != IDLE {
-            return Ok(Some(step));
+            due.push(step);
         }
     }
-    Ok(None)
+    Ok(due)
+}
+
+/// The first step (in [`Step::ALL`] order) whose key is not IDLE.
+fn first_due(conn: &Connection) -> Result<Option<Step>> {
+    Ok(steps_due(conn)?.first().copied())
 }
 
 /// A token for one run's lease: the process and the time, with no space in it (the lease's value is `holder epoch`).
 fn holder_token() -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = pg_platform::clock::unix_now_nanos();
     format!("{:x}-{:x}", std::process::id(), nanos)
 }
 
@@ -630,7 +647,7 @@ fn keys_placeholders(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64
 /// into the lower id (the one kept): the lower one is already final (phase 0 left every changed key a placeholder).
 fn keys_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
     let (hi, more) = span(tx, "folders", "id", lo, batch)?;
-    let rows: Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = {
+    let rows: Vec<FolderKeyRow> = {
         let mut read = tx.prepare(
             "SELECT fo.id, fo.path, fo.path_key, m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid
              WHERE fo.id >= ?1 AND fo.id < ?2 ORDER BY fo.id",
@@ -717,14 +734,14 @@ fn keys_failure_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i
     Ok((after(4, hi, more, KEYS_LAST), count(dropped)))
 }
 
+/// A folder's id, its path, its path key and its merged folder's key, as one batch of the keys steps reads them.
+type FolderKeyRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// A row's id, path and stored key (the paths read by [`read_paths`]).
+type PathRow = (i64, Vec<u8>, Vec<u8>);
+
 /// The ids, paths and stored keys of `table`'s rows in `[lo, hi)`, in id order (a batch's page).
-fn read_paths(
-    tx: &Connection,
-    table: &str,
-    key_col: &str,
-    lo: i64,
-    hi: i64,
-) -> rusqlite::Result<Vec<(i64, Vec<u8>, Vec<u8>)>> {
+fn read_paths(tx: &Connection, table: &str, key_col: &str, lo: i64, hi: i64) -> rusqlite::Result<Vec<PathRow>> {
     let mut read =
         tx.prepare(&format!("SELECT id, path, {key_col} FROM {table} WHERE id >= ?1 AND id < ?2 ORDER BY id"))?;
     read.query_map(params![lo, hi], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)))?

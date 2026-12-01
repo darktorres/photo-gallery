@@ -319,6 +319,12 @@ impl WriteTx<'_> {
         // a struct's own drop takes them, and the turn last.
         drop(_holder);
         drop(_durable);
+        // `Hold` has a drop only in the test and fixture builds (the watch); elsewhere it is a unit value and the call
+        // marks the order all the same.
+        #[cfg_attr(
+            not(any(test, feature = "fixture")),
+            expect(clippy::drop_non_drop, reason = "Hold is a unit value outside the test and fixture builds")
+        )]
         drop(_hold);
         drop(_gate);
         result

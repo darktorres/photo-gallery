@@ -283,6 +283,9 @@ pub fn pass_status(p: &Progress, rules: PathRules) -> String {
     match p.phase {
         PassPhase::Idle => what,
         PassPhase::Scan { .. } => render(&Message::PassFound { what, count: group_digits(p.done) }),
+        // A pass whose total isn't known says its name only, as the paused line does (`lane_paused_status`): "0 of 0" would
+        // read as a finished pass.
+        _ if p.total == 0 => what,
         _ => render(&Message::PassWorking {
             what,
             done: group_digits(p.done),
@@ -646,6 +649,11 @@ mod tests {
         assert_eq!(pass_failed(&scan), "", "a scan's failures are its notice's");
         assert_eq!(pass_name(&scan.phase, rules), "Scanning D:\\Photos");
         assert_eq!(pass_status(&Progress { phase: PassPhase::Idle, ..p }, rules), "");
+        // A pass with no total known (the upgrade's) says its name only, not "0 of 0"; a total of its own shows its count.
+        let unknown = Progress { phase: PassPhase::Upgrade, done: 0, total: 0, failed: 0, ..p.clone() };
+        assert_eq!(pass_status(&unknown, rules), "Upgrading the catalog", "an unknown total says its name only");
+        let known = Progress { phase: PassPhase::Upgrade, ..p.clone() };
+        assert_eq!(pass_status(&known, rules), "Upgrading the catalog 1,500 of 4,000 · 100/s · 25 s left");
     }
 
     #[test]

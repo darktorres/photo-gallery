@@ -169,7 +169,7 @@ pub(crate) fn derive(conn: &Connection) -> rusqlite::Result<()> {
 /// Recounts `family` from the rows, `keys` keys to a step, each step a transaction of its own, until the cursor is idle.
 /// Between the steps the triggers keep the counted part exact, so other writes go on. The Upgrade's recount step (2.5)
 /// is this loop, with its own batches.
-#[allow(dead_code)] // The Upgrade's recount step (2.5) calls it; the tests do until then.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by the Upgrade's recount step (2.5); see the ledger"))]
 pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i64) -> crate::Result<()> {
     let spec = family.spec();
     let tx = write_transaction(conn)?;
@@ -189,7 +189,7 @@ pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i
 }
 
 /// [`recount_family_in_steps`] at the default step size.
-#[allow(dead_code)] // The Upgrade's recount step (2.5) calls it; the tests do until then.
+#[cfg_attr(not(test), expect(dead_code, reason = "wired by the Upgrade's recount step (2.5); see the ledger"))]
 pub(crate) fn recount_family(conn: &Connection, family: Family) -> crate::Result<()> {
     recount_family_in_steps(conn, family, 65_536)
 }

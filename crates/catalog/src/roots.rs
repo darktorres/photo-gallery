@@ -1357,7 +1357,7 @@ mod tests {
                     ))
                     .unwrap();
                 for &(id, folder) in batch {
-                    marked += mark.execute(params![id, folder]).unwrap() as u64;
+                    marked += pg_model::num::count_u64(mark.execute(params![id, folder]).unwrap());
                 }
             }
             tx.commit().unwrap();
@@ -1499,7 +1499,9 @@ mod tests {
     #[test]
     fn mark_missing_equals_the_reference_on_nested_sibling_unc_and_drive_roots() {
         use SkipReason::{RefusedMount, Reparse, Unreadable};
-        let cases: [(&str, &[(&str, SkipReason)], &[&str]); 6] = [
+        /// A case: a root, the folders the walk skipped (with the reason of each), and the paths to test.
+        type Case<'a> = (&'a str, &'a [(&'a str, SkipReason)], &'a [&'a str]);
+        let cases: [Case<'_>; 6] = [
             (
                 r"D:\r",
                 &[(r"D:\r\x", Unreadable), (r"D:\r\x\y", RefusedMount), (r"D:\r\xx", Reparse)],

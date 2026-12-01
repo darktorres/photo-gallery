@@ -2,7 +2,9 @@
 //! pass between them (the pairing pass's load, which its writer takes), the SQL constants they share, and the helpers for a folder's subtree. A leaf: it uses no module of
 //! the crate but `error` and `convert`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -93,6 +95,7 @@ pub(crate) fn folders_under(conn: &Connection, rules: PathRules, path: &RulePath
 /// The folders a scan did not list: each folder of `skipped` (whatever the reason: one it couldn't read, a mount it
 /// refused, or a reparse folder it did not follow) and every folder below it. The scan saw nothing there, so neither
 /// the missing marks nor the pairing judge their rows.
+#[cfg(test)]
 pub(crate) fn skipped_folders(conn: &Connection, rules: PathRules, skipped: &[Skip]) -> Result<BTreeSet<i64>> {
     let mut folders = BTreeSet::new();
     for skip in skipped {

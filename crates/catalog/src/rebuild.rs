@@ -28,7 +28,7 @@
 //! and the reason is the `Rebuilt` notice's. Corruption is retried once, then the rows are not carried (the salvage by key
 //! range is not built yet).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -155,18 +155,8 @@ pub(crate) fn pending(path: &Path) -> Result<bool> {
 /// `old` is the connection the change was found on; it is closed here. `why` is the first difference from this build's
 /// schema, for the notice. The name holds a catalog throughout: the old file is moved aside (Start) and the replacement
 /// takes the name last (Swap), with the manifest saying where the rebuild is at every point between.
-pub(crate) fn rebuild(
-    old: Connection,
-    path: &Path,
-    set: &SchemaSet<'_>,
-    rules: PathRules,
-    why: String,
-    readable: bool,
-    free_space: Option<&FreeSpace<'_>>,
-    progress: &dyn PrepareProgress,
-) -> Result<Rebuilt> {
+pub(crate) fn rebuild(old: Connection, why: String, readable: bool, mut run: Run<'_>) -> Result<Rebuilt> {
     let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", readable = readable).entered();
-    let mut run = Run::new(path, set, rules, free_space, progress);
     run.rebuild(old, why, readable)
 }
 
@@ -287,7 +277,7 @@ impl Manifest {
         if lines.next() != Some(header.as_str()) {
             return Err("not a rebuild's manifest of this format".to_string());
         }
-        let mut fields: HashMap<&str, &str> = HashMap::new();
+        let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
         for line in lines {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
             fields.insert(key, value);
@@ -316,12 +306,12 @@ impl Manifest {
 }
 
 /// The value of manifest line `key`, or the error that it is missing.
-fn manifest_field<'t>(fields: &HashMap<&str, &'t str>, key: &str) -> std::result::Result<&'t str, String> {
+fn manifest_field<'t>(fields: &BTreeMap<&str, &'t str>, key: &str) -> std::result::Result<&'t str, String> {
     fields.get(key).copied().ok_or_else(|| format!("no {key} line"))
 }
 
 /// The number of manifest line `key`.
-fn manifest_number(fields: &HashMap<&str, &str>, key: &str) -> std::result::Result<u64, String> {
+fn manifest_number(fields: &BTreeMap<&str, &str>, key: &str) -> std::result::Result<u64, String> {
     manifest_field(fields, key)?.parse::<u64>().map_err(|e| format!("{key}: {e}"))
 }
 
@@ -466,22 +456,22 @@ fn data_error(e: &Error) -> Option<String> {
 
 /// Whether `e` is SQLite's damage report for a file: not a database, or corrupt pages.
 fn corrupt(e: &Error) -> bool {
-    pg_dbfile::Damage::in_chain(e as &(dyn std::error::Error + 'static)).is_some()
+    pg_dbfile::Damage::in_chain(e).is_some()
 }
 
 /// Whether `e` is a full disk: SQLite's `SQLITE_FULL`, or the operating system's out-of-space error.
 fn out_of_space(e: &Error) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cause {
-        if let Some(sqlite) = err.downcast_ref::<rusqlite::Error>() {
-            if sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
-                return true;
-            }
+        if let Some(sqlite) = err.downcast_ref::<rusqlite::Error>()
+            && sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+        {
+            return true;
         }
-        if let Some(io) = err.downcast_ref::<std::io::Error>() {
-            if pg_platform::file::is_out_of_space(io) {
-                return true;
-            }
+        if let Some(io) = err.downcast_ref::<std::io::Error>()
+            && pg_platform::file::is_out_of_space(io)
+        {
+            return true;
         }
         cause = err.source();
     }
@@ -693,7 +683,7 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    fn new(
+    pub(crate) fn new(
         path: &'a Path,
         set: &SchemaSet<'a>,
         rules: PathRules,
@@ -819,11 +809,12 @@ impl<'a> Run<'a> {
                 Ok(rebuilt) => return Ok(rebuilt),
                 Err(failure) => failure,
             };
-            if m.carry == Carry::Rows && m.phase <= Phase::Verify {
-                if let Some(reason) = data_error(&failure) {
-                    self.restart_without_rows(m, reason)?;
-                    continue;
-                }
+            if m.carry == Carry::Rows
+                && m.phase <= Phase::Verify
+                && let Some(reason) = data_error(&failure)
+            {
+                self.restart_without_rows(m, reason)?;
+                continue;
             }
             if corrupt(&failure) {
                 if !retried {
@@ -2048,7 +2039,7 @@ mod tests {
             .unwrap();
         let mut resumed = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
         resumed.batch = 7;
-        let err = resumed.resume().err().expect("the changed kept file is refused");
+        let err = resumed.resume().expect_err("the changed kept file is refused");
         assert!(matches!(err, Error::KeptChanged { .. }), "{err}");
         // The copy starts again from the file as it is now, so the next resume finishes.
         m = Manifest::from_text(&std::fs::read_to_string(manifest_path(&path)).unwrap()).unwrap();
@@ -2081,7 +2072,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         drop(made(&path, true));
         std::fs::write(building_path(&path), b"someone else's").unwrap();
-        let err = rebuild_in_place(&path, BATCH_ROWS).err().expect("blocked");
+        let err = rebuild_in_place(&path, BATCH_ROWS).expect_err("blocked");
         assert!(matches!(err, Error::RebuildBlocked { .. }), "{err}");
         assert_eq!(std::fs::read(building_path(&path)).unwrap(), b"someone else's");
         let _ = std::fs::remove_dir_all(&dir);

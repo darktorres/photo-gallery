@@ -122,7 +122,7 @@ impl<D> Frames<D> {
                 break;
             };
             if let Some(frame) = self.ram.get(at) {
-                pool.withdraw(&[frame.job.key.clone()]);
+                pool.withdraw(std::slice::from_ref(&frame.job.key));
             }
             self.offered = self.offered.saturating_sub(1);
             self.lo = at + 1;
@@ -186,7 +186,7 @@ impl<D> Frames<D> {
             None => {
                 static SEQ: AtomicU64 = AtomicU64::new(0);
                 let n = SEQ.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir().join(format!("pg-scan-frames-{}-{n}", std::process::id()));
+                let path = pg_platform::dirs::temp_folder().join(format!("pg-scan-frames-{}-{n}", std::process::id()));
                 // A folder an earlier process left under this name is removed first.
                 let _ = std::fs::remove_dir_all(&path);
                 Ok(SpillDir::create(&path)?)

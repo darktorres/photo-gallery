@@ -26,7 +26,7 @@ use crate::lifecycle::{
 };
 use crate::pair::{Coverage, Pairing, PairingFailed};
 use crate::progress::{FreeSpace, NO_PROGRESS, PreparePhase, PrepareProgress};
-use crate::rebuild::{back_up, backup_path, db_file, pending, rebuild, resume};
+use crate::rebuild::{Run, back_up, backup_path, db_file, pending, rebuild, resume};
 use crate::role::Role;
 use crate::schema::{
     Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, mismatch,
@@ -259,7 +259,8 @@ impl<'a> Prepare<'a> {
             // The rebuild checks its room before it moves the old file aside (`NoSpace`), with the manifest kept for the
             // next start where the room is short.
             pg_span::note("rebuilding the catalog");
-            rebuilt = Some(rebuild(conn, path, set, rules, why, version.is_some(), free_space, progress)?);
+            let run = Run::new(path, set, rules, free_space, progress);
+            rebuilt = Some(rebuild(conn, why, version.is_some(), run)?);
             pg_span::note("reopening the rebuilt catalog");
             conn = Connection::open(db_file(path)?)
                 .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;

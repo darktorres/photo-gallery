@@ -256,7 +256,7 @@ pub(crate) fn gather<L: Listing>(
                         entries.push(entry);
                     } else {
                         overflow = true;
-                        entries = Vec::new();
+                        entries.clear();
                     }
                 }
             }
@@ -547,7 +547,7 @@ fn list_here<L: Listing>(
                 }
                 renewal.renewed();
             }
-            if seen % CHECK_EVERY != 0 {
+            if !seen.is_multiple_of(CHECK_EVERY) {
                 return ControlFlow::Continue(());
             }
             // The checkpoint, every CHECK_EVERY entries: a stop ends the listing, and a pause is waited out with the lease
@@ -1051,7 +1051,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 let verdict = match self.mounts.get(&volume) {
                     Some(verdict) => verdict.clone(),
                     None => {
-                        let Some(lister) = lister.as_deref_mut() else {
+                        let Some(lister) = lister else {
                             return Err(Error::invalid(
                                 "a mount on another device was met without the lister that checks it",
                             ));
@@ -1273,7 +1273,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                     if at < skip {
                         return ControlFlow::Continue(());
                     }
-                    if (at + 1) % CHECK_EVERY == 0 {
+                    if (at + 1).is_multiple_of(CHECK_EVERY) {
                         match self.in_listing(job) {
                             Ok(true) => {}
                             Ok(false) => {

@@ -120,7 +120,7 @@ mod tests {
         let bytes = text.as_bytes();
         let mut lines = Vec::new();
         let mut at = 0;
-        while let Some(found) = text[at..].find("UPDATE") {
+        while let Some(found) = text.get(at..).and_then(|rest| rest.find("UPDATE")) {
             let update = at + found;
             at = update + "UPDATE".len();
             if update > 0 && is_ident(bytes[update - 1]) {
@@ -130,7 +130,7 @@ mod tests {
             let Some(set) = word_after(bytes, files, b"SET") else { continue };
             let end = clause_end(bytes, set);
             if assigns(&bytes[set..end], b"missing") {
-                lines.push(text[..update].matches('\n').count() + 1);
+                lines.push(text.get(..update).map_or(0, |head| head.matches('\n').count()) + 1);
             }
         }
         lines

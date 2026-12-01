@@ -390,10 +390,10 @@ fn heal_step(conn: &mut Connection, healing: &mut bool, events: &Bus<Event>) {
         }
         Err(e) => {
             *healing = false;
-            if let Some(why) = damage_in(&e) {
-                if let Err(recording) = record_damage(conn, &why.detail) {
-                    pg_platform::diag::failure("damage_not_recorded", &format!("{recording:#}"));
-                }
+            if let Some(why) = damage_in(&e)
+                && let Err(recording) = record_damage(conn, &why.detail)
+            {
+                pg_platform::diag::failure("damage_not_recorded", &format!("{recording:#}"));
             }
             pg_platform::diag::failure("heal_failed", &format!("{e:#}"));
         }
@@ -920,12 +920,10 @@ mod tests {
         let conn = memory();
         let plan = |sql: &str, bound: &[i64]| -> Vec<String> {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bound.iter()), |r| r.get::<_, String>(3))
+            stmt.query_map(rusqlite::params_from_iter(bound.iter()), |r| r.get::<_, String>(3))
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            rows
+                .unwrap()
         };
         let first = plan(FIRST_VICTIM, &[16]);
         assert!(first.iter().any(|d| d.contains("INDEX entries_height_lru (")), "{first:?}");

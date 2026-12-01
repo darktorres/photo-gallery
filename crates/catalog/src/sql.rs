@@ -111,6 +111,7 @@ macro_rules! work_columns {
 }
 
 /// `Catalog::pending_import`'s query, with the volume and the record number for its order.
+#[cfg(test)]
 macro_rules! pending_files {
     () => {
         // `missing = 0 AND pending = 1` written out: the index's condition, and the index named (with no statistics the

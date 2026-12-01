@@ -114,11 +114,11 @@ impl Catalog {
         let tx = durable_transaction(&self.conn)?;
         let folder: Option<i64> =
             tx.query_row("SELECT folder_id FROM files WHERE id = ?1", [file.get()], |r| r.get(0)).optional()?;
-        if let Some(folder) = folder {
-            if is_parked_folder(&tx, folder)? {
-                tx.execute("UPDATE file_writes SET parked_folder = NULL WHERE parked_folder = ?1", [folder])?;
-                drop_folder_row(&tx, folder)?;
-            }
+        if let Some(folder) = folder
+            && is_parked_folder(&tx, folder)?
+        {
+            tx.execute("UPDATE file_writes SET parked_folder = NULL WHERE parked_folder = ?1", [folder])?;
+            drop_folder_row(&tx, folder)?;
         }
         tx.commit()?;
         Ok(())

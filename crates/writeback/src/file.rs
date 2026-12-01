@@ -35,7 +35,13 @@ pub(crate) fn hash_file(path: &Path) -> std::io::Result<FileHash> {
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        let Some(chunk) = buf.get(..n) else {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "a read reported more bytes than its buffer holds",
+            ));
+        };
+        hasher.update(chunk);
     }
     Ok(FileHash(*hasher.finalize().as_bytes()))
 }
@@ -56,7 +62,10 @@ pub(crate) fn copy_into(source: &Path, target: &File) -> Result<u64> {
         if n == 0 {
             break;
         }
-        pg_platform::file::write_at(target, &buf[..n], at).map_err(|e| Error::io("writing the copy", e))?;
+        let Some(chunk) = buf.get(..n) else {
+            return Err(Error::invalid("a read reported more bytes than its buffer holds"));
+        };
+        pg_platform::file::write_at(target, chunk, at).map_err(|e| Error::io("writing the copy", e))?;
         at += u64::try_from(n).map_err(|_| Error::invalid("the copy is too large for a file"))?;
     }
     target.set_len(at).map_err(|e| Error::io("sizing the copy", e))?;

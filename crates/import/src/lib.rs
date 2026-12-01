@@ -234,13 +234,12 @@ pub fn import_while(
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
         None,
-        (catalog, Counts::default()),
-        |(catalog, counts), batch| {
+        pipeline::Sink::new((catalog, Counts::default()), |(catalog, counts), batch| {
             // The writer runs on a thread of its own, with no span of its own: its transaction is the pass's while it
             // stores.
             let _in_pass = pass.enter();
             store(catalog, counts, batch, ctl, &store_tally).map(|()| still_wanted())
-        },
+        }),
     );
     let ended = match result {
         Ok(ended) => ended,

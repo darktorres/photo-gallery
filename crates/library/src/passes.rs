@@ -171,10 +171,8 @@ impl Pass<Cx<'_>> for Scans {
             let Some(path) = cx.inner.scans().pop_front() else {
                 // A pass that walked ends by pruning the change log (3.7). A prune that fails says so; the pass is done all
                 // the same, and the next pass that walks prunes again.
-                if walked {
-                    if let Err(e) = cx.catalog.prune_files_log() {
-                        tracing::warn!(lane = cx.inner.number, error = %e, "the change log was not pruned");
-                    }
+                if walked && let Err(e) = cx.catalog.prune_files_log() {
+                    tracing::warn!(lane = cx.inner.number, error = %e, "the change log was not pruned");
                 }
                 return Ok(Step::Done);
             };

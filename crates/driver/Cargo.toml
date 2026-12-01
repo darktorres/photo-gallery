@@ -42,3 +42,5 @@ tracing.workspace = true
 # The test helpers: scratch folders, and the synthetic pictures the tests import.
 pg-codec = { path = "../codec", features = ["fixture"] }
 pg-testkit = { path = "../testkit" }
+# A test writes a catalog mark an older build would have left (the Upgrade's due step).
+rusqlite.workspace = true

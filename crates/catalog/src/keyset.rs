@@ -132,8 +132,8 @@ impl KeySeek {
             });
         }
         // The one lower limit: every term implies the first key is at least the cursor's value, when that is not NULL.
-        let lower = match (self.keys[0].dir, &slot[0]) {
-            (Dir::Asc, Some(p)) => Some(format!("{} >= {p}", self.keys[0].column)),
+        let lower = match (self.keys.first(), slot.first()) {
+            (Some(key), Some(Some(p))) if key.dir == Dir::Asc => Some(format!("{} >= {p}", key.column)),
             _ => None,
         };
         let body = if terms.is_empty() { "0".to_string() } else { terms.join(" OR ") };
@@ -169,7 +169,9 @@ impl KeySeek {
     /// The statement of the page after `last` in the row-value form (the module's docs): `select`, then `WHERE (filter) AND
     /// (k1, k2, ..) > (?, ?, ..) ORDER BY <keys> LIMIT ?n`, with the same `base` and values as [`KeySeek::page_statement`].
     /// Every key is ascending, which the row comparison needs. A cursor with a NULL value has no row comparison (its
-    /// NULLs are ordered by the OR form), so it takes the OR form. `None` is the first page, as in the OR form.
+    /// NULLs are ordered by the OR form), so it takes the OR form. `None` is the first page, as in the OR form. Only the
+    /// tests read it (the index walks use the OR form, over their expression key).
+    #[cfg(test)]
     pub(crate) fn row_page_statement(
         &self,
         select: &str,
@@ -202,6 +204,10 @@ impl KeySeek {
     /// Reads the page of at most `limit` rows after `last` (`None`: the first page). Each row comes as its key values (its
     /// first columns, which [`KeySeek::page_statement`] requires) and what `row` reads from it. The last row's key is the
     /// next page's `last`. An empty page is the end of the list.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a page is its connection, the statement's parts, the cursor and the row reader; the parts are bound at each of its call sites"
+    )]
     pub(crate) fn next_page<T>(
         &self,
         conn: &Connection,
@@ -213,22 +219,6 @@ impl KeySeek {
         row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<(Vec<Value>, T)>> {
         let (sql, values) = self.page_statement(select, filter, base, last, limit);
-        self.read_page(conn, &sql, values, row)
-    }
-
-    /// [`KeySeek::next_page`] in the row-value form: the same rows, read by [`KeySeek::row_page_statement`]. The index walks
-    /// do not use it over their expression key (the module's docs say why), only over plain columns.
-    pub(crate) fn next_page_row<T>(
-        &self,
-        conn: &Connection,
-        select: &str,
-        filter: &str,
-        base: &[Value],
-        last: Option<&[Value]>,
-        limit: usize,
-        row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<(Vec<Value>, T)>> {
-        let (sql, values) = self.row_page_statement(select, filter, base, last, limit);
         self.read_page(conn, &sql, values, row)
     }
 
@@ -323,11 +313,8 @@ mod tests {
             let mut out = Vec::new();
             let mut last: Option<Vec<Value>> = None;
             loop {
-                let rows = keys
-                    .next_page_row(&conn, "SELECT a, b, id FROM t", "1", &[], last.as_deref(), page, |r| {
-                        r.get::<_, i64>(2)
-                    })
-                    .unwrap();
+                let (sql, values) = keys.row_page_statement("SELECT a, b, id FROM t", "1", &[], last.as_deref(), page);
+                let rows = keys.read_page(&conn, &sql, values, |r| r.get::<_, i64>(2)).unwrap();
                 let Some((key, _)) = rows.last() else { break };
                 last = Some(key.clone());
                 out.extend(rows.iter().map(|(_, id)| *id));

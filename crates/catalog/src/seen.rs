@@ -221,7 +221,7 @@ impl ScanLease<'_> {
                 return Ok(Probe::Unchanged { id, unpaired });
             }
         }
-        let prior = (found.changed <= relist.mark).then(|| Prior { size: found.row.size, mtime: found.row.mtime });
+        let prior = (found.changed <= relist.mark).then_some(Prior { size: found.row.size, mtime: found.row.mtime });
         Ok(Probe::Changed { prior })
     }
 }

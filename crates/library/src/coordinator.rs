@@ -140,6 +140,9 @@ pub(crate) struct Lanes {
     /// The removals' control: a child of the root too, shown as a job of its own (the delete job's progress, and its pause).
     /// The hide job waits on it as well: its stop stops both removal jobs.
     pub(crate) removal_ctl: Arc<Control>,
+    /// The Upgrade's control, a child of the root as the other jobs' are: its phase is `Upgrade` while a step is due and
+    /// running (`run_upgrades`), and it is shown with the other jobs' progress (`controls`).
+    upgrade_ctl: Arc<Control>,
     pub(crate) shared: Arc<Shared>,
     /// Where the roots' drives are asked (the system's, or a test's).
     drives: Arc<dyn Drives + Send + Sync>,
@@ -187,6 +190,7 @@ impl Lanes {
         keys_first(&shared)?;
         let crop_ctl = root.lane();
         let removal_ctl = root.lane();
+        let upgrade_ctl = root.lane();
         // The lanes' CPU is shared: their workers take permits, so two drives' decoders share the cores.
         let cpus = pg_jobs::pipeline::cpus();
         root.share_cpu(cpus);
@@ -195,6 +199,7 @@ impl Lanes {
             root,
             crop_ctl,
             removal_ctl,
+            upgrade_ctl,
             shared,
             drives,
             registry: Mutex::new(Registry::default()),
@@ -281,7 +286,7 @@ impl Lanes {
 
     /// The controls of the crop thread and the lanes, the crop's first: each one's progress is a line of its own.
     pub(crate) fn controls(&self) -> Vec<Arc<Control>> {
-        let mut controls = vec![self.crop_ctl.clone(), self.removal_ctl.clone()];
+        let mut controls = vec![self.crop_ctl.clone(), self.removal_ctl.clone(), self.upgrade_ctl.clone()];
         controls.extend(self.all().into_iter().map(|lane| lane.inner.ctl.clone()));
         controls
     }
@@ -933,7 +938,11 @@ fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
             // The passes a due step gated were skipped (not failed): when this run lands the steps, the lanes and the crop
             // thread are woken to run them. A failed check of what is due counts as due (a wake is cheap).
             let due = open.upgrade_due().unwrap_or(true);
-            match open.run_upgrades(&|| waker.quitting()) {
+            // The Upgrade's phase is shown while a step is due: it ends when the run returns (done, busy, stopped or failed).
+            let shown = due.then(|| lanes.upgrade_ctl.begin(PassPhase::Upgrade, 0));
+            let run = open.run_upgrades(&|| waker.quitting());
+            drop(shown);
+            match run {
                 Ok(pg_catalog::Progress::Done) if due => {
                     lanes.wake_all(false);
                     lanes.wake_cropper();

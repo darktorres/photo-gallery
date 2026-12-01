@@ -120,7 +120,7 @@ pub fn attach_uri(path: &Path, mode: AttachMode) -> io::Result<Vec<u8>> {
 /// Unix absolute path, a drive path, a UNC path or a relative one), then the path itself, percent-encoded except for the
 /// unreserved characters, `/` and `:`. Pure, so the encoding is tested on every platform.
 fn uri_for(path: &[u8], mode: AttachMode) -> Vec<u8> {
-    let is_drive = path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':';
+    let is_drive = matches!(path, [drive, b':', ..] if drive.is_ascii_alphabetic());
     let prefix: &[u8] = if path.starts_with(b"/") && !path.starts_with(b"//") {
         b"file://"
     } else if is_drive {
@@ -162,7 +162,8 @@ pub fn cache_writes(conn: &Connection) -> rusqlite::Result<u32> {
         ffi::sqlite3_db_status(conn.handle(), ffi::SQLITE_DBSTATUS_CACHE_WRITE, &mut current, &mut highwater, 0)
     };
     result(rc)?;
-    Ok(current as u32)
+    // A count of pages is never negative, so the conversion cannot fail; the fallback is the impossible case only.
+    Ok(u32::try_from(current).unwrap_or(0))
 }
 
 /// The frames in `conn`'s WAL, the live log's size (`pnLog`), read by a checkpoint that does no work

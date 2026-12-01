@@ -1308,6 +1308,12 @@ mod tests {
         });
         let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
         assert_eq!((stats.changed, stats.missing), (0, 0));
+        // The bump's steps are due, and the walk does not run them: the app's Upgrade job (or the driver's run) does, after the
+        // walk. Until then `pending` (which counts the 1s only) under-reports the stale files.
+        assert!(!c.upgrade_steps_due().unwrap().is_empty(), "the bump left a step due");
+        assert_eq!(c.run_upgrades(&|| false).unwrap(), pg_catalog::Progress::Done);
+        // Pass A set both files to 2 (stale, not yet listed), and Pass B turned them into 1s: the import's queue. Both are
+        // counted now, and the walk kept neither analysed.
         let pending = c.status().unwrap().pending;
         assert_eq!(pending, 2, "the bump made both files pending, and the walk kept neither analysed");
         // The stale analyses are kept, not deleted: they stay what the grid shows until the import redoes them, and the

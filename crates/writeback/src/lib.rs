@@ -413,7 +413,7 @@ impl Inner {
                     // Only parked writes are left: their folders are probed by the ticks, at most PROBE_WAIT apart, so
                     // the drain comes round at that pace (a wake of any kind comes at once). Each try writes nothing.
                     self.tell_dropped(dropped);
-                    let every = u64::try_from(PROBE_WAIT.as_secs()).unwrap_or(u64::MAX);
+                    let every = PROBE_WAIT.as_secs();
                     if waker.wait(Some(Duration::from_secs(every))) == Woke::Quit {
                         return Ok(());
                     }
@@ -676,7 +676,7 @@ impl Inner {
         };
         let head = match known {
             Some(_) => Vec::new(),
-            None if rotated => bytes[..bytes.len().min(SNIFF_BYTES)].to_vec(),
+            None if rotated => bytes.iter().take(SNIFF_BYTES).copied().collect(),
             None => read_head(&path).map_err(|e| Error::io(format!("reading {shown}"), e))?,
         };
         let format = match known.or_else(|| Format::sniff(&head)) {

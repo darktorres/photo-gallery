@@ -86,7 +86,7 @@ impl<'c> WriteBatch<'c> {
             Some(open) => open,
             None => Open::start(self.conn, self.foreground)?,
         };
-        let value = write(&*open.tx)?;
+        let value = write(&open.tx)?;
         open.rows += 1;
         if open.rows.is_multiple_of(FLUSH_EVERY) {
             open.count()?;
@@ -240,7 +240,7 @@ mod tests {
         }
         assert!(batch.commits() >= 1, "the 64th row counts the frames past the budget, and commits");
         batch.flush().unwrap();
-        assert_eq!(rows_seen(&path), FLUSH_EVERY as i64, "every row is committed");
+        assert_eq!(rows_seen(&path), FLUSH_EVERY.cast_signed(), "every row is committed");
     }
 
     #[test]

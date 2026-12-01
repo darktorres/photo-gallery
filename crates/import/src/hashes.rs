@@ -23,7 +23,7 @@ fn sort_root(catalog: &Catalog) -> PathBuf {
         .file()
         .and_then(|file| Path::new(file).parent())
         .filter(|folder| !folder.as_os_str().is_empty())
-        .map_or_else(std::env::temp_dir, Path::to_path_buf)
+        .map_or_else(pg_platform::dirs::temp_folder, Path::to_path_buf)
 }
 
 /// What the hashes pass did over its files: the counts its report states.
@@ -108,13 +108,12 @@ pub fn hash(
         },
         Batch { size: pg_catalog::PASS_BATCH, every: None },
         None,
-        (catalog, stats),
-        |(catalog, stats), batch| {
+        pipeline::Sink::new((catalog, stats), |(catalog, stats), batch| {
             // The writer runs on a thread of its own, with no span of its own: its transaction is the pass's while it
             // stores.
             let _in_pass = pass.enter();
             flush(catalog, batch, stats, ctl).map(|()| still_wanted())
-        },
+        }),
     );
     let ended = match result {
         Ok(ended) => ended,

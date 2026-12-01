@@ -18,14 +18,16 @@ Four parts, in this order:
    Emitters never write a record and never open a file. Loops call `tick` and emit nothing.
 2. **The subscriber.** The crate `log` (`pg-log`), in its `pipeline` module, is the only place that installs a
    `tracing` subscriber. `pg_log::pipeline::install` runs first in each entry point (the desktop's `pg_desktop::run`,
-   the driver's `main`, which calls `pg_log::pipeline::install_with_console`): it installs the panic hook, the `log` bridge and the watchdog thread, and buffers records until
-   the run file can be opened. `pg_log::pipeline::attach` opens the run file as soon as the home folder exists, before
-   the catalog opens. `pg_log::pipeline::shutdown` ends the run. `pg_log::pipeline::set_filter` replaces the detail
-   filter for the rest of the session.
+   the driver's `main`, which calls `pg_log::pipeline::install_with_console`): it installs the panic hook, the `log`
+   bridge and the watchdog thread, and buffers records until the run file can be opened. `pg_log::pipeline::attach`
+   opens the run file as soon as the home folder exists, before the catalog opens; once it has, the start-up pass starts
+   on its own thread (`pg-restart`, see "Retention"). `pg_log::pipeline::shutdown` ends the run, then waits up to 2 s for
+   that pass, so a process that exits right after it has marked its dead runs. `pg_log::pipeline::set_filter` replaces
+   the detail filter for the rest of the session.
 3. **The watchdog.** A thread in `pg-log` (`pipeline::watch` and `pipeline::driver`) reads the live counters every few
    seconds and writes the records that describe a run's state: `snapshot`s and stall verdicts. Its classifier is a pure
-   function of the readings, so its thresholds are tested without a clock. It also runs the start-up pass: the
-   retention sweep and the restart story (see "Retention" and "Reading a run file").
+   function of the readings, so its thresholds are tested without a clock. The start-up pass (the retention sweep and the
+   restart story, see "Retention") is not the watchdog's: it runs on its own thread, so a short command gets it too.
 4. **The file layers.** One file layer writes every record that passes the filter to the run file, one `write_all` per
    record under a short mutex (`pipeline::file`). A contended writer does not wait: it appends to a fixed overflow ring
    of 4096 records, and the next successful writer drains it. The driver adds a console layer: admitted events, one line each, to
@@ -268,9 +270,15 @@ the pairing and mark-missing passes name), and the write lock's holder is record
 
 No file has a size cap, and none is rotated. Each run has one file, so a run is never cut short.
 
-- At start, a background pass deletes the **dead** run files older than 90 days. It never deletes the newest 20 run
-  files, and never a file whose sidecar is held (`Live`) or whose state cannot be read (`Unknown`): an unreadable state
-  is skipped, never deleted.
+- At attach, a background pass (on the `pg-restart` thread) deletes the **dead** run files older than 90 days. It never
+  deletes the newest 20 run files, and never a file whose sidecar is held (`Live`) or whose state cannot be read
+  (`Unknown`): an unreadable state is skipped, never deleted.
+- The same pass is the **restart story**. For every run file without a `session_end` whose sidecar is `Dead` (the
+  current run excluded), it reads the run's last snapshot, appends `session_end` with `died` set (only the caller that
+  wins the sidecar's lock appends it), and writes one warning, "previous run ended with these spans open", listing the
+  spans the snapshot had open. A run is marked once: the next start finds its `session_end` and says nothing more.
+- Shutdown waits up to 2 s for the pass. A process that exits later than that leaves the pass to finish or not, and the
+  next start marks whatever it did not reach.
 - Fallback files in the platform's temp folder (`pg-gallery-fallback`, written when the log cannot be attached or a
   write blocks) are removed at install when they are older than 7 days.
 - Old `gallery.log` files from before this change are left untouched.

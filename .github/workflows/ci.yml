@@ -208,6 +208,10 @@ jobs:
         # --no-fail-fast: a red run names every failing test, not the first test binary's (cargo stops at that one otherwise).
         run: just test --no-fail-fast
 
+      # The Qt thread test is behind a feature, so `just test` skips it: this step runs it (the Justfile's test-qt).
+      - name: Qt thread test (feature qt-thread-test)
+        run: just test-qt
+
       - name: QML tests
         run: just qmltest
 

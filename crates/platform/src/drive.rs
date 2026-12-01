@@ -176,6 +176,21 @@ mod facts {
         let key = DriveKey::Disks(disks.iter().map(|disk| disk.disk).collect::<BTreeSet<u64>>());
         Ok(Drive { key, kind, label, identity: identity_of(disks) })
     }
+
+    /// Where a sysfs block device leads, from the answer of its `partition` check: `Some(disk)`, the disk it is a partition
+    /// of, when the check says it is one, and `None` for a whole disk. A check that failed is the probe's error, not a
+    /// disk and not a partition.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn partition_parent(
+        check: io::Result<bool>,
+        parent: Option<&std::path::Path>,
+    ) -> io::Result<Option<&std::path::Path>> {
+        if !check? {
+            return Ok(None);
+        }
+        let parent = parent.ok_or_else(|| io::Error::other("a partition with no disk"))?;
+        Ok(Some(parent))
+    }
 }
 
 /// Windows' facts as the bytes its calls return: the disk extents, a device descriptor's bus type and a seek-penalty
@@ -418,7 +433,7 @@ mod windows {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::facts::{DiskFact, drive_of_disks};
+    use super::facts::{DiskFact, drive_of_disks, partition_parent};
     use super::types::{Drive, Kind};
     use std::fs;
     use std::io;
@@ -481,8 +496,7 @@ mod linux {
             return Ok(());
         }
         // A partition is told from a disk by its sysfs entry; a check that fails is an error, as `read_dev` above is.
-        if real.join("partition").try_exists()? {
-            let parent = real.parent().ok_or_else(|| io::Error::other("a partition with no disk"))?;
+        if let Some(parent) = partition_parent(real.join("partition").try_exists(), real.parent())? {
             return facts_in(parent, depth + 1, out);
         }
         let rotational = match fs::read_to_string(real.join("queue").join("rotational")) {
@@ -719,7 +733,7 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
-    use super::facts::{DiskFact, drive_of_disks};
+    use super::facts::{DiskFact, drive_of_disks, partition_parent};
     use super::windows_facts as wf;
     use super::*;
 
@@ -803,6 +817,29 @@ mod tests {
     #[test]
     fn a_volume_with_no_disk_is_an_error() {
         assert!(drive_of_dev_facts(&[]).is_err());
+    }
+
+    #[test]
+    fn a_failed_partition_check_is_the_probes_error_not_a_disk_or_a_partition() {
+        let parent = Path::new("/sys/devices/pci/block/sda");
+        let error = partition_parent(Err(io::Error::from(io::ErrorKind::PermissionDenied)), Some(parent)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = partition_parent(Err(io::Error::from(io::ErrorKind::PermissionDenied)), None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "the check's error, not a missing parent's");
+    }
+
+    #[test]
+    fn a_partition_check_that_says_no_is_a_whole_disk() {
+        let parent = Path::new("/sys/devices/pci/block/sda");
+        assert_eq!(partition_parent(Ok(false), Some(parent)).unwrap(), None);
+        assert_eq!(partition_parent(Ok(false), None).unwrap(), None, "a disk needs no parent");
+    }
+
+    #[test]
+    fn a_partition_check_that_says_yes_is_on_its_disk() {
+        let parent = Path::new("/sys/devices/pci/block/sda");
+        assert_eq!(partition_parent(Ok(true), Some(parent)).unwrap(), Some(parent));
+        assert!(partition_parent(Ok(true), None).is_err(), "a partition with no disk is an error");
     }
 
     fn drive_of_dev_facts(facts: &[DiskFact]) -> io::Result<Drive> {

@@ -985,13 +985,15 @@ mod tests {
 
     /// A session's verbosity change reaches the run file: a debug event is dropped under the floor, and written once the
     /// verbosity the log view sends (`debug`) is in force. One scenario in this process, since the pipeline's install is
-    /// process-wide; it assumes `PG_LOG` is unset (the floor alone at install), as the test run has it.
+    /// process-wide. The floor alone is set before the first event (`""`, which replaces `PG_LOG`'s directives), so the
+    /// result does not depend on whether `PG_LOG` is set in the environment.
     #[test]
     fn a_session_verbosity_change_adds_the_debug_detail_to_the_run_file() {
         let home = pg_testkit::run_folder("pg_desktop_tests", "verbosity").unwrap();
         pg_log::pipeline::install("verbosity test", pg_log::pipeline::Attach::Now);
         pg_log::pipeline::attach(&home).unwrap();
 
+        apply_verbosity("").expect("the floor alone takes");
         tracing::debug!(target: "pg_desktop", marker = "v1", "before the verbosity change");
         apply_verbosity("debug").expect("the directives the log view sends take");
         tracing::debug!(target: "pg_desktop", marker = "v2", "after the verbosity change");

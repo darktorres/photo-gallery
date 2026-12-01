@@ -86,6 +86,12 @@ dev *args: _qt
 test *args: _qt
     cargo test --workspace --locked --features pg-driver/fault {{ args }}
 
+# The Qt thread test (crates/desktop/tests/qt_thread.rs). It needs the feature qt-thread-test (the test seam in
+# crates/desktop/cpp), so `just test` skips it without a message. Qt's bin is on PATH, as in `just test`.
+# CI runs it in the Windows job.
+test-qt: _qt
+    cargo test -p pg-desktop --locked --features qt-thread-test --test qt_thread
+
 # The eval tools' Python tests (stdlib unittest). The viewer imports Pillow. CI runs it in the Windows job.
 test-eval:
     {{ py }} -m unittest discover -s eval -p "test_*.py"

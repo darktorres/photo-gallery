@@ -53,7 +53,7 @@ pg-platform = { path = "../platform" }
 # never call the seam, so a build without this feature does not compile it.
 qt-thread-test = []
 
-# The Qt thread test needs the seam above, so it is built only with `--features qt-thread-test`.
+# The Qt thread test needs the seam above, so it is built only with `--features qt-thread-test`. `just test-qt` runs it.
 [[test]]
 name = "qt_thread"
 path = "tests/qt_thread.rs"

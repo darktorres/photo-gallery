@@ -248,13 +248,6 @@ ApplicationWindow {
         onVisibleChanged: shell.setPanelShown(PanelKind.Confirm, visible)
     }
 
-    // A folder's path as a file URL, for Qt.openUrlExternally: each part encoded, the drive's colon included, so a space or a
-    // '#' in a name is kept. Empty parts (the slashes' ends) are dropped.
-    function folderUrl(path: string): string {
-        const parts = path.replace(/\\/g, "/").split("/").filter(part => part !== "");
-        return "file:///" + parts.map(part => encodeURIComponent(part)).join("/");
-    }
-
     // Where the library panel's Remove starts: the folder is named, then the dialog confirms. The folder leaves the library
     // for good (its images and their ratings), so nothing is removed before the user's confirmation.
     function askRemoveFolder(row: int) {
@@ -761,7 +754,7 @@ ApplicationWindow {
                     detectDuplicates: appSettings.detectDuplicates
                     thumbCache: appSettings.thumbCache
                     yandexMarkCount: appSettings.yandexMarkCount
-                    onOpenUnavailableFolderRequested: Qt.openUrlExternally(win.folderUrl(appSettings.yandexMarksFolder))
+                    onOpenUnavailableFolderRequested: Qt.openUrlExternally(appSettings.yandexMarksFolderUrl)
                     onDismissed: {
                         win.libraryOpen = false;
                     }

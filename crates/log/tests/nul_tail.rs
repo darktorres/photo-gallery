@@ -2,6 +2,13 @@
 //! the NUL tail and read every record before it, whether or not the tail ends in a newline. The file is written directly, so
 //! no pipeline is installed here.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "an integration test: a failed read, write or lookup is the test failing, and says so"
+)]
+
 use std::path::{Path, PathBuf};
 
 use pg_log::pipeline::{read, summary};

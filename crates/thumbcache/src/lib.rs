@@ -1510,7 +1510,10 @@ mod tests {
     fn read_usage_of_a_file_that_cannot_be_checked_is_an_error() {
         let dir = run_folder(SCRATCH, "usage-unchecked").unwrap();
         // A NUL is a name the OS refuses: its check fails (not NotFound), so the file is not absent.
-        assert!(ThumbCache::read_usage(&dir.join("thumbs\0cache")).is_err(), "a file that can't be checked is no usage");
+        assert!(
+            ThumbCache::read_usage(&dir.join("thumbs\0cache")).is_err(),
+            "a file that can't be checked is no usage"
+        );
     }
 
     #[test]

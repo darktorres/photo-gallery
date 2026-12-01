@@ -122,8 +122,15 @@ fn exited(pulse: &Pulse) {
 fn install() {
     INSTALLED.get_or_init(|| {
         pg_span::set_exit_hook(exited);
-        tracing::subscriber::set_global_default(Frames).expect("this binary installs no other subscriber");
+        install_subscriber();
     });
+}
+
+/// Makes the test subscriber the process's global default. A second global default in this binary is a setup error, so
+/// that is a panic.
+#[expect(clippy::expect_used, reason = "a second global subscriber in this binary is a setup error")]
+fn install_subscriber() {
+    tracing::subscriber::set_global_default(Frames).expect("this binary installs no other subscriber");
 }
 
 /// Takes the gate for a test's whole length, and installs the subscriber.

@@ -474,7 +474,7 @@ static RESTART: std::sync::Mutex<Option<JoinHandle<()>>> = std::sync::Mutex::new
 /// Starts the background pass on its own thread (`pg-restart`), once per process. The attach calls it as soon as the run
 /// file exists, so the pass does not wait for a watchdog tick (a command that exits within a second never got one).
 ///
-/// The attach does not join the thread. Its handle is kept, and [`install::shutdown`](super::install::shutdown) waits for
+/// The attach does not join the thread. Its handle is kept, and [`install::shutdown`] waits for
 /// the pass for a bounded time (see [`wait_background`]), so a process that ends through `shutdown` lets the pass finish.
 /// A process that exits without `shutdown`, or whose pass is still running at the bound, cuts it short: the next start
 /// marks that dead run, since each dead run is marked by the first start after it died.

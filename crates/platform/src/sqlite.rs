@@ -367,7 +367,8 @@ mod windows {
         // NotFound) is not known to be gone: the sweep leaves it for a later one.
         #[test]
         fn a_junction_whose_target_cannot_be_checked_is_left() {
-            let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "unchecked").unwrap()).unwrap();
+            let dir =
+                std::path::absolute(crate::testing::run_folder("scratch_platform", "unchecked").unwrap()).unwrap();
             let root = dir.join("aliases");
             std::fs::create_dir_all(&root).unwrap();
             let target = dir.join("x".repeat(300));

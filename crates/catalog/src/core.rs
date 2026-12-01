@@ -377,7 +377,9 @@ impl Catalog {
         // Held before the file is looked at: a rebuild in progress is waited for, not read half-made.
         // A catalog that isn't there is the open's error below, and no marker is made for it.
         // A file that can't be checked for is not taken as absent: the open would then go on without the shared hold.
-        let present = path.try_exists().map_err(|e| Error::step(format!("catalog {}: checking it is there", path.display()), e))?;
+        let present = path
+            .try_exists()
+            .map_err(|e| Error::step(format!("catalog {}: checking it is there", path.display()), e))?;
         let live = if path == Path::new(":memory:") || !present { None } else { Some(take_shared(path)?) };
         let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
         let mut conn = Connection::open_with_flags(db_file(path)?, flags)

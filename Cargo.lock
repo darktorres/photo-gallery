@@ -1658,6 +1658,7 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "tree-sitter-qmljs",
+ "url",
 ]
 
 [[package]]

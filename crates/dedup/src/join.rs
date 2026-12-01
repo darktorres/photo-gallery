@@ -1695,10 +1695,11 @@ fn run_team<S: Schedule>(
             .map(|id| {
                 let thread_span = span.clone();
                 let shared = &team;
-                let spawned = std::thread::Builder::new().name(format!("dedup-{id}-team")).spawn_scoped(scope, move || {
-                    pg_span::adopt(&thread_span);
-                    member(shared, start, control, abort, work)
-                });
+                let spawned =
+                    std::thread::Builder::new().name(format!("dedup-{id}-team")).spawn_scoped(scope, move || {
+                        pg_span::adopt(&thread_span);
+                        member(shared, start, control, abort, work)
+                    });
                 // A thread the OS refuses to start is the failure `Scope::spawn` panics with.
                 spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
             })

@@ -12,6 +12,14 @@ use cxx_qt_lib::QString;
 use crate::app;
 use crate::worker;
 
+use std::path::Path;
+
+/// The file URL of an absolute folder path: `file:///C:/...`, each part percent-encoded, so a space or a `#` in a name is
+/// kept and the drive's colon is part of the path. `None` for a path that is not absolute.
+pub(crate) fn file_url(dir: &Path) -> Option<String> {
+    url::Url::from_file_path(dir).ok().map(|url| url.to_string())
+}
+
 /// Change the preferences and save them. The change is in memory at once, and the file is written on the window's
 /// writes (`worker`). A save that fails is a note on the app's bus (the window prints it), and the change holds in
 /// memory until the app closes.
@@ -109,6 +117,15 @@ impl qobject::Settings {
         }
     }
 
+    /// The same folder as a file URL, for `Qt.openUrlExternally` (see [`file_url`]); empty when the marks are kept in
+    /// memory.
+    pub(crate) fn read_yandex_marks_folder_url(&self) -> QString {
+        match app::get().yandex().marks_dir().as_deref().and_then(file_url) {
+            Some(url) => QString::from(&url),
+            None => QString::default(),
+        }
+    }
+
     pub(crate) fn clear_yandex_marks(self: Pin<&mut Self>) {
         app::get().yandex().clear_marks();
         self.yandex_mark_count_changed();
@@ -116,5 +133,26 @@ impl qobject::Settings {
 
     pub(crate) fn refresh_yandex_mark_count(self: Pin<&mut Self>) {
         self.yandex_mark_count_changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder whose name has a space and a `#` is a file URL that starts with `file:///` and keeps both, encoded.
+    #[test]
+    fn a_folder_path_is_a_file_url_with_each_part_encoded() {
+        let dir =
+            pg_testkit::run_folder("scratch_desktop", "file-url").expect("a scratch folder").join("marks folder #1");
+        let url = file_url(&dir).expect("an absolute path has a file URL");
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(url.ends_with("marks%20folder%20%231"), "{url}");
+    }
+
+    /// A relative path has no file URL: the property is then empty, and the open does nothing.
+    #[test]
+    fn a_relative_path_has_no_file_url() {
+        assert_eq!(file_url(Path::new("marks")), None);
     }
 }

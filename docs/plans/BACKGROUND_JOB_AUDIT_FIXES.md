@@ -1,6 +1,7 @@
 # Plan: background job, open items
 
-> Record: the design as of commit `3ee33730`, 2026-11-28, with the Built notes below.
+> Record: content as of commit `3ee33730`, 2026-11-28.
+> The Built notes below say what was built after that commit.
 > **Pruned 2026-12-01 (HEAD `5e5d0da9`).** Items the code does and whose named test exists were removed. Tests were not
 > run for this pass, so "complete" means the code and its test are present, not that the test was run and passed. What
 > remains is open, or was kept for context. Line cites are as of 2026-12-01 and drift; the file and the named symbol or

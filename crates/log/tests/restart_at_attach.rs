@@ -3,6 +3,8 @@
 //! marked the dead run. One scenario per process, since the pipeline's install and attach are process-wide: the shutdown
 //! scenario runs in a child process of this test binary (see [`shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short`]).
 
+#![expect(clippy::unwrap_used, reason = "an integration test: a failed read or write is the test failing, and says so")]
+
 use std::path::Path;
 
 use pg_log::pipeline::{Attach, attach, install, path, shutdown};

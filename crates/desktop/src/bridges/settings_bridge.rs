@@ -27,6 +27,8 @@ pub mod qobject {
         #[qproperty(i32, yandex_mark_count, cxx_name = "yandexMarkCount", READ = read_yandex_mark_count, NOTIFY, FINAL)]
         /// The folder the marked unavailable pictures are kept in, as the path the disk has (empty when they are kept in memory).
         #[qproperty(QString, yandex_marks_folder, cxx_name = "yandexMarksFolder", READ = read_yandex_marks_folder, FINAL)]
+        /// The same folder as a file URL, for `Qt.openUrlExternally` (empty when the marks are kept in memory).
+        #[qproperty(QString, yandex_marks_folder_url, cxx_name = "yandexMarksFolderUrl", READ = read_yandex_marks_folder_url, FINAL)]
         type Settings = super::SettingsRust;
     }
 
@@ -38,6 +40,7 @@ pub mod qobject {
         fn read_thumb_cache(self: &Settings) -> bool;
         fn read_yandex_mark_count(self: &Settings) -> i32;
         fn read_yandex_marks_folder(self: &Settings) -> QString;
+        fn read_yandex_marks_folder_url(self: &Settings) -> QString;
 
         /// Unmark every picture: the results they hid are shown again in the searches after this one.
         #[qinvokable]

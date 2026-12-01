@@ -209,7 +209,7 @@ fn session_record(about: &str, home: &Path, pid: u32, process_start_ms: u64) -> 
 /// Ends the run cleanly: writes the `session_end` record (the run then has an end, and records may still follow it). An
 /// unattached buffer is dropped, except its warnings and errors, which go to the fallback file. Call it once, at exit.
 ///
-/// Then it waits for the restart pass (the background thread the attach started) for at most [`SHUTDOWN_WAIT_MS`], so a
+/// Then it waits for the restart pass (the background thread the attach started) for at most `SHUTDOWN_WAIT_MS`, so a
 /// process that exits right after this call has marked its dead runs. A pass that finishes in the bound is joined; one that
 /// does not is left running and detached, and the next start marks what it did not reach. The state's lock is released
 /// before the wait: the pass submits its warnings through that lock, so waiting under it would hold the pass to the bound.

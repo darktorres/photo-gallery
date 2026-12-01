@@ -1003,7 +1003,12 @@ mod tests {
             .unwrap();
         lease(&mut c, scan, &p(rules, r"D:\x")).mark_seen(&ids).unwrap();
         let holds = crate::fixture::WriteHolds::watch();
+        let pulse = pg_span::current().expect("the test thread has a pulse");
+        let progress_before = pulse.loop_progress();
         pair(&mut c, scan, true);
+        // Each batch ticks the calling thread's pulse once (and the probe before it), so the batches move it at least as
+        // many times as there are batches.
+        assert!(pulse.loop_progress() >= progress_before + 3, "{progress_before} -> {}", pulse.loop_progress());
         let held = holds.take();
         assert!(held.len() >= 3, "{} holds", held.len());
         let unpaired: i64 =

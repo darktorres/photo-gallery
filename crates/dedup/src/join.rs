@@ -1689,11 +1689,16 @@ fn run_team<S: Schedule>(
 ) -> Option<(Vec<Pair>, Spent)> {
     let team = Team { shared: Mutex::new(Shared { schedule, stopped: false }), changed: Condvar::new() };
     let results: Vec<(Vec<Pair>, Spent)> = std::thread::scope(|scope| {
+        // A member adopts the span that spawned the team, so the join's work moves the pass that asked for it.
+        let span = tracing::Span::current();
         let members: Vec<_> = (0..threads.max(1))
             .map(|id| {
-                let spawned = std::thread::Builder::new()
-                    .name(format!("dedup-{id}-team"))
-                    .spawn_scoped(scope, || member(&team, start, control, abort, work));
+                let thread_span = span.clone();
+                let shared = &team;
+                let spawned = std::thread::Builder::new().name(format!("dedup-{id}-team")).spawn_scoped(scope, move || {
+                    pg_span::adopt(&thread_span);
+                    member(shared, start, control, abort, work)
+                });
                 // A thread the OS refuses to start is the failure `Scope::spawn` panics with.
                 spawned.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
             })

@@ -996,9 +996,12 @@ fn spawn_worker<'scope, 'env, L: Listing + 'scope>(
     mut lister: L,
     index: u64,
 ) {
-    let started = std::thread::Builder::new()
-        .name(format!("scan-worker-{index}"))
-        .spawn_scoped(scope, move || worker(&mut lister, pool, ctl, file, rules, index));
+    // The worker adopts the span that spawned it, so its listings move the walk's pass (and it is not seen as stalled).
+    let span = tracing::Span::current();
+    let started = std::thread::Builder::new().name(format!("scan-worker-{index}")).spawn_scoped(scope, move || {
+        pg_span::adopt(&span);
+        worker(&mut lister, pool, ctl, file, rules, index)
+    });
     if let Err(e) = started {
         tracing::warn!(class = "spawn_failed", worker = index, error = %e, "a scan worker can't start: the walk lists its folders itself");
     }

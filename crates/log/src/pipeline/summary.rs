@@ -2,10 +2,24 @@
 //! items and items per second, bytes per second, failures), sorted by total time, largest first. The tallies follow in
 //! their own table.
 //!
-//! It reads the `end` records only: the spans that closed, with their duration, self time, items, bytes, failures and
-//! tallies. Every other record (events, begins, snapshots, the session) is ignored. It does not read the file itself
-//! beyond [`summarize_path`]'s whole-file read, does not decide verdicts (those are the watchdog's), and does not
-//! print: the caller writes the returned text.
+//! It reads the `end` records only: the spans that closed, with their duration, `sid` and `parent_sid`, items, bytes,
+//! failures and tallies. Every other record (events, begins, snapshots, the session) is ignored. It does not read the
+//! file itself beyond [`summarize_path`]'s whole-file read, does not decide verdicts (those are the watchdog's), and does
+//! not print: the caller writes the returned text.
+//!
+//! The time columns are wall time, not thread time. A span can run on several threads at once, so its record's
+//! `self_ms` (busy time summed over its threads) is not used: summed over threads it can exceed the span's own wall time.
+//! The definitions:
+//!
+//! - `count`: every closed instance of the span name.
+//! - `total s`: the sum of the wall time (creation to close) of the name's instances. An instance with an ancestor of the
+//!   same name (a `parent_sid` chain reaches one) is already inside that ancestor's wall, so it adds nothing here.
+//! - `self s`: for each instance, its wall time less the wall time its children cover, with the children's intervals
+//!   clipped to its own and overlaps counted once. It is never below zero and never above the instance's own wall. A
+//!   span whose instances do not overlap in time has self at most its total.
+//! - `share`: the total over the run's wall time (the first span's creation to the last span's close). It exceeds 100%
+//!   only when instances of the span overlap in time, that is, run on several threads at once, and then total and self
+//!   can both exceed the wall.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -62,12 +76,37 @@ pub fn summarize_records(records: &[Value]) -> String {
     let end = ends.iter().copied().map(|v| num(v, "mono_ms")).fold(f64::NEG_INFINITY, f64::max);
     let top_ms = if end > start { end - start } else { 0.0 };
 
+    // The tree: each closed span's name and parent, by its number. The children's wall intervals, by their parent's number,
+    // sorted by start for `covered_ms`. A span's interval is [closed - duration, closed].
+    let tree: BTreeMap<u64, (&str, Option<u64>)> = ends
+        .iter()
+        .filter_map(|&v| Some((v.get("sid")?.as_u64()?, (name_of(v), v.get("parent_sid").and_then(Value::as_u64)))))
+        .collect();
+    let mut children: BTreeMap<u64, Vec<(f64, f64)>> = BTreeMap::new();
+    for &v in &ends {
+        if let Some(parent) = v.get("parent_sid").and_then(Value::as_u64) {
+            let closed = num(v, "mono_ms");
+            children.entry(parent).or_default().push((closed - num(v, "dur_ms"), closed));
+        }
+    }
+    for spans in children.values_mut() {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
     let mut by_name: BTreeMap<String, Agg> = BTreeMap::new();
     for &v in &ends {
         let agg = by_name.entry(name_of(v).to_string()).or_default();
         agg.count += 1;
-        agg.dur_ms += num(v, "dur_ms");
-        agg.self_ms += num(v, "self_ms");
+        let dur = num(v, "dur_ms");
+        if !has_same_name_ancestor(v, &tree) {
+            agg.dur_ms += dur;
+        }
+        let closed = num(v, "mono_ms");
+        let covered = match v.get("sid").and_then(Value::as_u64).and_then(|sid| children.get(&sid)) {
+            Some(spans) => covered_ms(spans, closed - dur, closed),
+            None => 0.0,
+        };
+        agg.self_ms += (dur - covered).max(0.0);
         // The counts come from the file, so a corrupt one saturates rather than overflowing the sum.
         agg.items = agg.items.saturating_add(int(v, "items"));
         agg.bytes = agg.bytes.saturating_add(int(v, "bytes"));
@@ -149,6 +188,32 @@ fn kind(v: &Value) -> Option<&str> {
     v.get("kind").and_then(Value::as_str)
 }
 
+/// Whether the span has an ancestor of its own name: the `parent_sid` chain, through the closed spans in `tree` (number to
+/// name and parent). The chain stops at a span that did not close, and is cut after as many steps as there are spans.
+fn has_same_name_ancestor(v: &Value, tree: &BTreeMap<u64, (&str, Option<u64>)>) -> bool {
+    let name = name_of(v);
+    let parent = v.get("parent_sid").and_then(Value::as_u64);
+    std::iter::successors(parent, |pid| tree.get(pid).and_then(|&(_, up)| up))
+        .take(tree.len())
+        .any(|pid| tree.get(&pid).is_some_and(|&(ancestor, _)| ancestor == name))
+}
+
+/// The wall time the intervals cover within `[lo, hi]`, each stretch counted once. `spans` is sorted by start, and each
+/// interval is `(start, end)` in ms.
+fn covered_ms(spans: &[(f64, f64)], lo: f64, hi: f64) -> f64 {
+    let mut covered = 0.0;
+    let mut cursor = lo;
+    for &(start, end) in spans {
+        let start = start.max(cursor);
+        let end = end.min(hi);
+        if end > start {
+            covered += end - start;
+            cursor = end;
+        }
+    }
+    covered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +268,7 @@ mod tests {
         let rows: Vec<Vec<&str>> =
             text.lines().skip(2).take(2).map(|line| line.split_whitespace().collect::<Vec<&str>>()).collect();
         let expected = [
-            vec!["pass.import", "2", "2.000", "1.000", "100.0%", "300", "150", "0", "1"],
+            vec!["pass.import", "2", "2.000", "2.000", "100.0%", "300", "150", "0", "1"],
             vec!["scan.walk", "1", "0.500", "0.500", "25.0%", "0", "0", "8192", "0"],
         ];
         assert_eq!(rows, expected, "{text}");
@@ -217,7 +282,7 @@ mod tests {
         // step, count, total, self, share, items, items/s, bytes/s, failed
         assert_eq!(fields.get(1), Some(&"2"), "count");
         assert_eq!(fields.get(2), Some(&"2.000"), "total s");
-        assert_eq!(fields.get(3), Some(&"1.000"), "self s");
+        assert_eq!(fields.get(3), Some(&"2.000"), "self s: no children in the file, so self is the wall");
         assert_eq!(fields.get(4), Some(&"100.0%"), "the share of the 2 s wall");
         assert_eq!(fields.get(5), Some(&"300"), "items");
         assert_eq!(fields.get(6), Some(&"150"), "items per second");
@@ -266,5 +331,68 @@ mod tests {
         let text = summarize_records(&parse_lines(&bytes));
         assert!(text.contains("pass.import"), "{text}");
         assert!(text.starts_with("run (pid 4242): 5 records"), "{text}");
+    }
+
+    /// A closed span with its number and its parent's, as the layer writes it: its wall interval is
+    /// `[closed_ms - dur_ms, closed_ms]`, and `self_ms` is its busy time on its threads (summed over them).
+    fn nested_end(name: &str, sid: u64, parent: Option<u64>, closed_ms: u64, dur_ms: f64, self_ms: f64) -> Value {
+        let mut v = end(name, closed_ms, dur_ms, self_ms, 0, 0, 0);
+        v["sid"] = json!(sid);
+        if let Some(parent) = parent {
+            v["parent_sid"] = json!(parent);
+        }
+        v
+    }
+
+    /// The step row of `name` in the summary's table, split into its cells.
+    fn row_of<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+        let line = text.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("the {name} row: {text}"));
+        line.split_whitespace().collect()
+    }
+
+    #[test]
+    fn a_parent_with_overlapping_children_on_two_threads_keeps_self_within_total() {
+        // The parent runs [0, 1000] ms and its busy time across its threads is 1500 ms. Two children overlap on two
+        // threads, [100, 600] and [400, 900] ms, so they cover [100, 900] of the parent's wall: self is 1000 - 800 = 200.
+        let records = vec![
+            nested_end("phase", 1, None, 1_000, 1_000.0, 1_500.0),
+            nested_end("child.a", 2, Some(1), 600, 500.0, 500.0),
+            nested_end("child.b", 3, Some(1), 900, 500.0, 500.0),
+        ];
+        let text = summarize_records(&records);
+        let row = row_of(&text, "phase");
+        assert_eq!(row.get(2), Some(&"1.000"), "total s: {text}");
+        assert_eq!(row.get(3), Some(&"0.200"), "self s is the wall time not covered by children: {text}");
+        assert_eq!(row.get(4), Some(&"100.0%"), "the parent is the run's whole wall: {text}");
+    }
+
+    #[test]
+    fn a_single_thread_span_has_self_equal_to_total_less_its_children() {
+        // The parent runs [0, 1000] ms on one thread, with children [100, 400] and [500, 600]: self is 1000 - 300 - 100.
+        let records = vec![
+            nested_end("parent", 1, None, 1_000, 1_000.0, 600.0),
+            nested_end("child.a", 2, Some(1), 400, 300.0, 300.0),
+            nested_end("child.b", 3, Some(1), 600, 100.0, 100.0),
+        ];
+        let text = summarize_records(&records);
+        let row = row_of(&text, "parent");
+        assert_eq!(row.get(2), Some(&"1.000"), "total s: {text}");
+        assert_eq!(row.get(3), Some(&"0.600"), "self s: {text}");
+    }
+
+    #[test]
+    fn a_span_nested_in_one_of_its_own_name_counts_its_wall_once() {
+        // pass.import runs [0, 1000] ms, and another pass.import runs inside it on the same thread, [100, 900] ms. The
+        // run's wall is 1000 ms: the name's total is its outer instance's 1000 ms, not 1800, and its share is 100%.
+        let records = vec![
+            nested_end("pass.import", 1, None, 1_000, 1_000.0, 0.0),
+            nested_end("pass.import", 2, Some(1), 900, 800.0, 800.0),
+        ];
+        let text = summarize_records(&records);
+        let row = row_of(&text, "pass.import");
+        assert_eq!(row.get(1), Some(&"2"), "both instances are counted: {text}");
+        assert_eq!(row.get(2), Some(&"1.000"), "total s counts the outer instance's wall once: {text}");
+        assert_eq!(row.get(3), Some(&"1.000"), "self s: the outer 200 ms and the inner 800 ms: {text}");
+        assert_eq!(row.get(4), Some(&"100.0%"), "share: {text}");
     }
 }

@@ -8,6 +8,8 @@
 model:
 # The operating system behind portable functions, and the failure classes every crate counts (`pg_platform::diag`).
 platform: model
+# The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
+span: platform
 container:
 # The tests' generator: no dependencies, so any crate may take it as a dev-dependency.
 testrng:
@@ -17,10 +19,8 @@ client: model
 # The words the front ends show: the client's text, in Fluent, on the client's logic and the model.
 wording: client model
 codec: container model platform
-dedup: model
+dedup: model span
 metadata: container model platform
-# The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
-span: platform
 testkit: platform span
 query: model
 yandex: model platform

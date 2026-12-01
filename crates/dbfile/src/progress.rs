@@ -115,4 +115,36 @@ mod tests {
         cancel.store(false, Ordering::SeqCst);
         assert_eq!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).unwrap(), 200_000);
     }
+
+    /// The check runs once per `STEPS_PER_CALL` virtual-machine steps, and a row of the statement takes at least one step: a
+    /// cancel set at row 1000 stops the statement before one more interval of rows has run. The rows evaluated after the
+    /// cancel are counted (a count, not a clock, so the bound does not depend on the machine's speed).
+    #[test]
+    fn a_cancel_stops_a_statement_within_one_check_interval_of_steps() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        install_progress(&mut conn, Some(cancel.clone())).unwrap();
+        let tripped = Arc::new(AtomicBool::new(false));
+        let after = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (flag, seen, counted) = (cancel.clone(), tripped.clone(), after.clone());
+        conn.create_scalar_function("trip", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+            let x: i64 = ctx.get(0)?;
+            if seen.load(Ordering::SeqCst) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            if x == 1_000 {
+                seen.store(true, Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(x)
+        })
+        .unwrap();
+        let long = concat!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000) ",
+            "SELECT count(trip(x)) FROM c"
+        );
+        assert!(conn.query_row(long, [], |r| r.get::<_, i64>(0)).is_err(), "the cancel stops the statement");
+        let rows_after = after.load(Ordering::SeqCst);
+        assert!(rows_after <= 1_000, "{rows_after} rows ran after the cancel: more than one check interval");
+    }
 }

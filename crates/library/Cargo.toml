@@ -34,6 +34,9 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The subscriber the pulse coverage test installs names `tracing_core::span::Current` in its `current_span` (the span a
+# thread is in, which an adopting thread reads); `tracing` does not re-export it.
+tracing-core = "0.1.36"
 # The catalog's test fixture (files as the scanner inserts them).
 pg-catalog = { path = "../catalog", features = ["fixture"] }
 # The codec's test fixtures (`fixtures::orient`).

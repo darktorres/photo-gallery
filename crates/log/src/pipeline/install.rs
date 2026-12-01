@@ -20,6 +20,7 @@ use serde_json::json;
 use tracing_subscriber::layer::{Identity, Layer, SubscriberExt};
 use tracing_subscriber::{EnvFilter, Registry, reload};
 
+use super::driver;
 use super::file::{self, lock};
 use super::filter::{self, Floor, Union};
 use super::layer::{self, FileLayer, exit_hook};
@@ -151,7 +152,8 @@ where
 /// first line, then the buffered records (each with its own time), then a warning with the count of records dropped before
 /// the attach, if any. Idempotent: an attached
 /// log returns `Ok` at once. An error (no home, or the file can't be made) leaves the buffer as it was, so a later attach
-/// can still flush it.
+/// can still flush it. The first successful attach also starts the background pass (the retention sweep and the restart
+/// story) on its own thread, so the pass does not wait for the watchdog's tick.
 pub fn attach(home: &Path) -> io::Result<()> {
     let mut guard = lock(&STATE);
     let Some(state) = guard.as_mut() else {
@@ -179,12 +181,9 @@ pub fn attach(home: &Path) -> io::Result<()> {
         let _ = record.fields.insert("dropped".to_string(), json!(dropped));
         file::write_line(&record.to_line());
     }
+    drop(guard);
+    driver::start_background();
     Ok(())
-}
-
-/// Whether the log is attached (its run file exists and records go to it).
-pub(crate) fn attached() -> bool {
-    matches!(lock(&STATE).as_ref().map(|state| &state.phase), Some(Phase::Attached))
 }
 
 /// The session record: the build, the data folder, the process, its creation time, the start and the local UTC offset.

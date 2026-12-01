@@ -721,6 +721,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_subscriber::layer::SubscriberExt;
 
     #[test]
     fn a_chain_credit_reaches_every_ancestor_and_stops_at_a_gap() {
@@ -774,6 +775,114 @@ mod tests {
         assert_eq!(name, "catalog.tx.wait");
         assert_eq!((totals.count, totals.items), (3, 3));
         assert!((totals.max_ms - 6.0).abs() < 1e-6, "the maximum is the larger");
+    }
+
+    /// The monotonic clock, read once it has moved past `after`: a bounded wait (the clock moves every millisecond), so a
+    /// reading taken after it is strictly later than `after`.
+    fn past(after: u64) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pg_span::mono_ms() <= after && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        pg_span::mono_ms()
+    }
+
+    /// The file layer as the process's default subscriber, as the install sets it (once per process). A thread's last span
+    /// releases its parent through the default subscriber when the thread ends, so a worker that adopts a child needs the
+    /// global default: a scoped one is gone by then.
+    fn global_file_layer() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(FileLayer));
+        });
+    }
+
+    /// The records the rollup test's layer routes (`set_submit` is set once, by this test).
+    static KEPT: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+
+    fn keep(record: Record) {
+        lock(&KEPT).push(record);
+    }
+
+    /// A worker that exits between two of the watchdog's readings still credits its spans: the adopted span stays entered
+    /// until the thread ends, its tick comes after the enter, and the parent's movement is credited by the thread's exit.
+    #[test]
+    fn a_worker_that_exits_between_ticks_still_credits_its_ancestors() {
+        pg_span::set_exit_hook(exit_hook);
+        global_file_layer();
+        let (entered_at, parent) = std::thread::spawn(move || {
+            let parent = tracing::info_span!("test.exit.parent");
+            let child = tracing::info_span!(parent: &parent, "test.exit.child");
+            pg_span::adopt(&child);
+            let entered_at = pg_span::mono_ms();
+            past(entered_at);
+            pg_span::tick();
+            (entered_at, parent)
+        })
+        .join()
+        .expect("the worker ends normally");
+        // The worker's pulse and its entered child are gone; the parent is kept alive here, so its row is still listed.
+        let rows = view(pg_span::mono_ms(), 0);
+        let row = rows.iter().find(|r| r.name == "test.exit.parent").expect("the parent is live");
+        assert!(row.last_moved_ms > entered_at, "the tick after the enter reached the parent: {entered_at}");
+        drop(parent);
+    }
+
+    /// A span the filter disables has no number and no frame: the thread's movement inside it is credited to the enabled
+    /// span it is nested in, so the enabled span is not stalled while its disabled child moves.
+    #[test]
+    fn a_span_disabled_by_the_filter_still_shows_movement() {
+        let filtered =
+            FileLayer.with_filter(tracing_subscriber::filter::filter_fn(|meta| meta.name() != "test.filter.disabled"));
+        let subscriber = tracing_subscriber::registry().with(filtered);
+        tracing::subscriber::with_default(subscriber, || {
+            let parent = tracing::info_span!("test.filter.parent");
+            let _entered = parent.enter();
+            let disabled = tracing::info_span!("test.filter.disabled");
+            let _inside = disabled.enter();
+            let entered_at = pg_span::mono_ms();
+            past(entered_at);
+            pg_span::tick();
+            credit_all(pg_span::mono_ms());
+            let rows = view(pg_span::mono_ms(), 0);
+            assert!(rows.iter().all(|r| r.name != "test.filter.disabled"), "the filtered span has no row");
+            let row = rows.iter().find(|r| r.name == "test.filter.parent").expect("the enabled parent is live");
+            assert!(row.last_moved_ms > entered_at, "the disabled child's movement reached its enabled parent");
+        });
+    }
+
+    /// Each child's rollup-flagged tally reaches every span above it exactly once: two steps under a batch under a
+    /// `pass.scan` total two occurrences at the pass, not four (the batch passes the steps' totals up, and does not
+    /// re-add its own).
+    #[test]
+    fn a_rolled_up_tally_reaches_the_span_above_it_once() {
+        set_submit(keep);
+        let class = Class { name: "test.rollup.wait", timed: false, rollup: true };
+        let subscriber = tracing_subscriber::registry().with(FileLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let pass = tracing::info_span!("pass.scan", tally_scope = true);
+            let _pass = pass.enter();
+            let batch = tracing::info_span!("test.rollup.batch", tally_scope = true);
+            let _batch = batch.enter();
+            for items in [3, 2] {
+                let step = tracing::info_span!("test.rollup.step", tally_scope = true);
+                let _step = step.enter();
+                pg_span::tally_here(class, None, items);
+            }
+        });
+        let kept = lock(&KEPT);
+        let tallies_of_end = |name: &str| -> Option<Map<String, Value>> {
+            kept.iter()
+                .rev()
+                .find(|r| r.kind == Kind::End && r.msg == name)
+                .and_then(|r| r.end.as_ref())
+                .map(|e| e.tallies.clone())
+        };
+        let pass = tallies_of_end("pass.scan").expect("the pass closed with an end record");
+        assert_eq!(pass["test.rollup.wait"]["count"], json!(2), "two steps, each rolled up once");
+        assert_eq!(pass["test.rollup.wait"]["items"], json!(5), "their items add up");
+        let batch = tallies_of_end("test.rollup.batch").expect("the batch closed with an end record");
+        assert_eq!(batch["test.rollup.wait"]["count"], json!(2), "the batch carries the same two occurrences");
     }
 
     /// A live span with no movement, entries or tallies, for the table's tests.

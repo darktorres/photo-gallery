@@ -1628,6 +1628,7 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-model",
  "pg-platform",
+ "pg-span",
  "pg-testkit",
  "pg-testrng",
  "thiserror 2.0.21",
@@ -1783,6 +1784,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-core",
 ]
 
 [[package]]

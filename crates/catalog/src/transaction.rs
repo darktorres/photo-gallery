@@ -325,6 +325,22 @@ mod tests {
         holder.execute_batch("COMMIT").unwrap();
     }
 
+    /// While a write transaction holds the database, the holder registry names the holding thread's pulse, and the name goes
+    /// when the transaction does. Only the catalog's own transactions are named: a foreign connection's `BEGIN IMMEDIATE` has
+    /// no marker, so the watchdog can say the lock is held there but not by whom.
+    #[test]
+    fn a_write_transaction_names_its_holder_while_it_holds_the_lock() {
+        let (_setup, _holder, mine) = two_connections("write-holder");
+        let path = mine.path().unwrap_or_default().to_string();
+        let named = || pg_span::write_lock_holders().into_iter().find(|(db, _)| db.as_str() == path).map(|(_, h)| h);
+        assert_eq!(named(), None, "no transaction, no holder");
+        let tx = write_transaction(&mine).unwrap();
+        let holder = named().expect("the holder is named while the transaction holds the lock");
+        assert!(holder.starts_with("held by pulse "), "{holder}");
+        drop(tx);
+        assert_eq!(named(), None, "the name goes with the transaction");
+    }
+
     /// A durable transaction commits at `synchronous = FULL` and the connection is back at `NORMAL` once it ends, committed
     /// or not; an ordinary write transaction never changes the level.
     #[test]

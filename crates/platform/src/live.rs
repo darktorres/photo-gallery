@@ -162,6 +162,26 @@ mod tests {
         assert!(claim_dead(&path).unwrap().is_some(), "the claim is released with its guard");
     }
 
+    // The sidecar is shared for reading and writing but not deleting (`open_sidecar`), so a held sidecar cannot be removed
+    // until its hold is dropped. Windows only: elsewhere the unlink succeeds with the lock held.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_sidecar_is_shared_for_read_and_write_but_cannot_be_deleted() {
+        let dir = run_folder("scratch_platform", "live-delete").unwrap();
+        let path = dir.join("run.live");
+        let held = LiveFile::hold(&path).unwrap();
+        let writer = OpenOptions::new().read(true).write(true).open(&path);
+        assert!(writer.is_ok(), "the held sidecar is not shared for writing: {writer:?}");
+        let reader = OpenOptions::new().read(true).open(&path);
+        assert!(reader.is_ok(), "the held sidecar is not shared for reading: {reader:?}");
+        drop((writer, reader));
+        assert!(std::fs::remove_file(&path).is_err(), "a held sidecar was deleted");
+        assert!(path.exists(), "the refused delete left the sidecar in place");
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists(), "a released sidecar is deleted");
+    }
+
     #[test]
     fn a_claim_on_a_missing_sidecar_is_an_error() {
         let dir = run_folder("scratch_platform", "live-missing").unwrap();

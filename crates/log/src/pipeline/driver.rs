@@ -2,8 +2,9 @@
 //! (every pulse, every live span, the process, the gauges, the write-lock holder), hands them to the pure classifier in
 //! [`watch`], and writes what it returns. It also checks the free space on the log's volume, reports a write that has run
 //! past five seconds or a write that failed (to the fallback file, since the run file is the thing that is stuck or
-//! failing), applies the attach deadline, and, once the log is attached, runs the background pass: the retention sweep
-//! and the restart story (the runs that died with spans open).
+//! failing), and applies the attach deadline. The background pass (the retention sweep and the restart story: the runs
+//! that died with spans open) is not on the tick: the attach starts it on its own thread (see [`start_background`]), so a
+//! command that exits within a second still gets it done.
 //!
 //! The clock and the free-space reader are traits, so the tests drive a tick with synthetic readings. The thread never
 //! panics by design (its ticks use no indexing and no unwrap), and it never emits through `tracing`: its records are made
@@ -13,8 +14,9 @@
 //! crate, so the catalog does not depend on this subscriber.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use pg_platform::live::{self, Liveness};
@@ -175,8 +177,6 @@ pub(crate) struct Watchdog {
     prev_cpu: Option<(u64, f64)>,
     /// The frames already reported as open for over an hour.
     stale_reported: BTreeSet<u64>,
-    /// The background pass (the sweeps and the restart story) has run.
-    background_done: bool,
 }
 
 impl Watchdog {
@@ -191,7 +191,6 @@ impl Watchdog {
             failures_seen: 0,
             prev_cpu: None,
             stale_reported: BTreeSet::new(),
-            background_done: false,
         }
     }
 
@@ -235,10 +234,6 @@ impl Watchdog {
         }
         self.blocked_write(mono);
         self.failures();
-        if install::attached() && !self.background_done {
-            self.background_done = true;
-            self.background(wall);
-        }
     }
 
     /// Whether the process used about half a core since the last tick (the snapshot cadence's busy hint). Updates the
@@ -338,22 +333,6 @@ impl Watchdog {
             let mut record = Record::new(Kind::Event, Level::Warn, "pg_log::writer", "log writes have failed");
             let _ = record.fields.insert("count".to_string(), serde_json::json!(total));
             let _ = file::write_fallback(&record.to_line());
-        }
-    }
-
-    /// The background pass, once the log is attached: the retention sweep, then the restart story (one warning per run
-    /// it claims).
-    fn background(&mut self, wall: u64) {
-        let Some(run) = file::run_path() else { return };
-        let Some(logs) = run.parent().map(Path::to_path_buf) else { return };
-        let _ = file::sweep_runs(&logs, wall);
-        let _ = file::sweep_fallback(wall);
-        for (name, spans) in restart_pass(&logs, &run) {
-            let mut record =
-                Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "previous run ended with these spans open");
-            let _ = record.fields.insert("file".to_string(), serde_json::json!(name));
-            let _ = record.fields.insert("spans".to_string(), spans);
-            install::submit(record);
         }
     }
 }
@@ -487,6 +466,42 @@ fn restart_pass(logs: &Path, current: &Path) -> Vec<(String, Value)> {
         }
     }
     claimed
+}
+
+/// Starts the background pass on its own thread (`pg-restart`), once per process. The attach calls it as soon as the run
+/// file exists, so the pass does not wait for a watchdog tick (a command that exits within a second never got one).
+///
+/// The thread is not joined. A process that ends before the pass is done cuts it short, and that is acceptable: a dead run
+/// the pass did not mark is marked by the next start, since each dead run is marked by the first start after it died.
+pub(crate) fn start_background() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Some(current) = file::run_path() else { return };
+        let Some(logs) = current.parent().map(Path::to_path_buf) else { return };
+        // A thread that can't be started leaves this process without the pass; the next start does it.
+        let _ = spawn_background(logs, current, true);
+    });
+}
+
+/// Spawns the background pass's thread over the run files in `logs`: the retention sweep of the run files, then (when
+/// `sweep_temp`) the sweep of the temp folder's fallback files, then the restart story, which writes one warning per run it
+/// marks through the install. `current` is this process's own run file, which the restart story never claims. The tests pass
+/// `sweep_temp` as false, since the temp folder is the machine's and a test leaves it alone.
+pub(crate) fn spawn_background(logs: PathBuf, current: PathBuf, sweep_temp: bool) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name("pg-restart".to_string()).spawn(move || {
+        let wall = pg_platform::clock::unix_now_ms();
+        let _ = file::sweep_runs(&logs, wall);
+        if sweep_temp {
+            let _ = file::sweep_fallback(wall);
+        }
+        for (name, spans) in restart_pass(&logs, &current) {
+            let mut record =
+                Record::new(Kind::Event, Level::Warn, "pg_log::watchdog", "previous run ended with these spans open");
+            let _ = record.fields.insert("file".to_string(), serde_json::json!(name));
+            let _ = record.fields.insert("spans".to_string(), spans);
+            install::submit(record);
+        }
+    })
 }
 
 /// Starts the watchdog thread (`pg-watchdog`), once per process: it runs until the process ends.
@@ -655,6 +670,39 @@ mod tests {
         drop(held);
     }
 
+    #[test]
+    fn the_background_pass_marks_a_dead_run_on_its_own_thread_without_a_watchdog_tick() {
+        let dir = pg_testkit::run_folder("scratch_log", "restart-at-attach").expect("a scratch folder");
+        let logs = file::logs_dir(&dir);
+        std::fs::create_dir_all(&logs).expect("the logs folder");
+        let dead = logs.join("20200101-000000-000-1.log");
+        std::fs::write(&dead, "{\"kind\":\"snapshot\",\"fields\":{\"spans\":[{\"name\":\"pass.scan\"}]}}\n")
+            .expect("a run");
+        std::fs::write(logs.join("20200101-000000-000-1.live"), "").expect("a free sidecar");
+        let current = logs.join("20200103-000000-000-3.log");
+        std::fs::write(&current, "{}\n").expect("the current run");
+        let held = live::LiveFile::hold(&current.with_extension("live")).expect("the current run is live");
+        // No watchdog tick runs here: the pass is started the way the attach starts it, and only the poll below waits.
+        let pass = spawn_background(logs.clone(), current.clone(), false).expect("the thread starts");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let marked = loop {
+            if file::has_session_end(&dead).unwrap_or(false) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(marked, "the background pass marks the dead run within 10 s, with no watchdog tick");
+        pass.join().expect("the pass ends without a panic");
+        let text = std::fs::read_to_string(&dead).expect("the dead run");
+        assert!(text.contains("\"died\":true"), "the mark says the run died: {text}");
+        let untouched = std::fs::read_to_string(&current).expect("the current run");
+        assert_eq!(untouched, "{}\n", "the current run is never claimed");
+        drop(held);
+    }
+
     /// A volume whose free space the test sets: the injected reader.
     struct Volume {
         total: u64,
@@ -667,9 +715,14 @@ mod tests {
         }
     }
 
+    /// The tests that drive the guard's floor and restore share the process's filter control and its directives in force
+    /// (`filter::floor_only` and `filter::restore`), so they run one at a time.
+    static FREE_SPACE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_free_space_guard_reads_at_most_every_thirty_seconds_and_follows_the_volume() {
         use std::sync::atomic::Ordering::SeqCst;
+        let _serial = FREE_SPACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * GIB) };
         let mut dog = Watchdog::new(Config::default());
         let dir = Path::new("scratch-logs");
@@ -686,5 +739,90 @@ mod tests {
         volume.free.store(16 * GIB, SeqCst);
         dog.free_space(90_000, dir, &volume);
         assert!(dog.guard.floored_since.is_none(), "above 1.5 times the threshold: the detail is back");
+    }
+
+    /// The file layer as the process's default subscriber, as the install sets it. A thread's last span releases its parent
+    /// through the default subscriber when the thread ends: a scoped default (`with_default`) is already gone by then, and the
+    /// parent would stay open, so the workers here use the global one.
+    fn global_file_layer() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer::FileLayer));
+        });
+    }
+
+    /// A worker thread under the file layer: it creates a parent span and a child of it, holds the child with `adopt` (so it
+    /// stays entered until the thread ends), and waits for `done`. With `idle`, the worker also marks itself as waiting.
+    /// Returns the worker's serial, the sender that ends its wait, and its handle.
+    fn spawned_worker(idle: bool) -> (u64, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        global_file_layer();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let parent = tracing::info_span!("test.group.parent");
+            let child = tracing::info_span!(parent: &parent, "test.group.child");
+            pg_span::adopt(&child);
+            let _wait = idle.then(pg_span::idle);
+            let serial = pg_span::current().map_or(0, |pulse| pulse.serial());
+            let _ = ready_tx.send(serial);
+            let _ = done_rx.recv();
+        });
+        let serial = ready_rx.recv().unwrap_or(0);
+        (serial, done_tx, handle)
+    }
+
+    /// The classifier's view of the live span named `name`: its threads, found through its number and the threads' frames.
+    fn classifier_view(name: &str) -> Option<SpanInput> {
+        let rows = layer::view(pg_span::mono_ms(), 0);
+        let threads = thread_inputs(&pg_span::snapshot(), false);
+        let spans = assemble(&rows, &threads);
+        // The newest span of that name: an older one may still be listed while its own last reference is held.
+        let sid = rows.iter().filter(|row| row.name == name).map(|row| row.sid).max()?;
+        spans.into_iter().find(|span| span.sid == sid)
+    }
+
+    /// A worker spawned inside a span is in the span's subtree by its number, and its idle wait is seen by the classifier:
+    /// a span whose only thread waits is all idle, and one with a busy thread is not.
+    #[test]
+    fn a_spawned_worker_is_grouped_under_its_span_and_its_idle_wait_is_seen() {
+        for (idle, all_idle) in [(false, false), (true, true)] {
+            let (serial, done, worker) = spawned_worker(idle);
+            let span = classifier_view("test.group.parent").expect("the parent is live while the worker is inside it");
+            assert!(span.threads.contains(&serial), "the worker is in its span's subtree: {:?}", span.threads);
+            assert_eq!(span.attached_threads_idle_all, all_idle, "idle wait {idle}");
+            let _ = done.send(());
+            worker.join().expect("the worker ends normally");
+        }
+    }
+
+    /// The free-space floor takes the session's directives off the file layer, and the way back restores them: the guard
+    /// drives the installed control (here over a reload handle of its own), so the filter itself is what changes.
+    #[test]
+    fn the_free_space_floor_takes_the_session_directives_off_and_restores_them() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _serial = FREE_SPACE_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::{EnvFilter, Registry, reload};
+        let (layer, handle) =
+            reload::Layer::<EnvFilter, Registry>::new(filter::build("pg_scan=debug").expect("valid directives"));
+        let _stack = Registry::default().with(layer);
+        filter::set_in_force("pg_scan=debug");
+        filter::install_control(handle.clone());
+        let directives = || handle.with_current(|env| env.to_string()).unwrap_or_default();
+        let volume = Volume { total: GIB_100, free: std::sync::atomic::AtomicU64::new(50 * GIB) };
+        let mut dog = Watchdog::new(Config::default());
+        let dir = Path::new("scratch-logs");
+        dog.free_space(0, dir, &volume);
+        assert!(directives().contains("pg_scan"), "plenty of space: the session's directives are in force");
+        volume.free.store(GIB, SeqCst);
+        dog.free_space(30_000, dir, &volume);
+        assert!(!directives().contains("pg_scan"), "under the threshold: the floor replaces the directives");
+        volume.free.store(12 * GIB, SeqCst);
+        dog.free_space(60_000, dir, &volume);
+        assert!(!directives().contains("pg_scan"), "above the threshold but under 1.5 times it: still the floor");
+        volume.free.store(16 * GIB, SeqCst);
+        dog.free_space(90_000, dir, &volume);
+        assert!(directives().contains("pg_scan"), "above 1.5 times the threshold: the directives come back");
     }
 }

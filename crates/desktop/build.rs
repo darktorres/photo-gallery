@@ -134,6 +134,7 @@ fn main() -> Result<(), String> {
     .cpp_file("cpp/player_error.cpp")
     .cpp_file("cpp/posted_events.cpp")
     .cpp_file("cpp/providers.cpp")
+    .cpp_file("cpp/qt_thread_test.cpp")
     .cpp_file("cpp/screenshot.cpp")
     .cpp_file("cpp/video_source.cpp")
     // The window icon, set in app_icon.cpp (drawn by tools/make_icon.py), and the mascots Mascot.qml picks from.

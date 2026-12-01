@@ -134,7 +134,6 @@ fn main() -> Result<(), String> {
     .cpp_file("cpp/player_error.cpp")
     .cpp_file("cpp/posted_events.cpp")
     .cpp_file("cpp/providers.cpp")
-    .cpp_file("cpp/qt_thread_test.cpp")
     .cpp_file("cpp/screenshot.cpp")
     .cpp_file("cpp/video_source.cpp")
     // The window icon, set in app_icon.cpp (drawn by tools/make_icon.py), and the mascots Mascot.qml picks from.
@@ -142,6 +141,11 @@ fn main() -> Result<(), String> {
     // Debug builds read the QML from the source folder and reload it when it changes (src/bridges/live_reload.rs).
     if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some() {
         builder = builder.file("src/bridges/live_reload.rs").cpp_file("cpp/live_reload.cpp");
+    }
+    // The Qt thread seam (tests/qt_thread.rs) is compiled only with its feature, which cargo announces as
+    // CARGO_FEATURE_QT_THREAD_TEST (the same kind of check as the debug build's above). No build without it carries the seam.
+    if std::env::var_os("CARGO_FEATURE_QT_THREAD_TEST").is_some() {
+        builder = builder.cpp_file("cpp/qt_thread_test.cpp");
     }
     // A static Qt (PG_QT_STATIC set): the modules the QML uses, the plugins' registration
     // (cpp/static_qt.cpp), and the libraries of the static link. Only that build sets the variable: the shared build is

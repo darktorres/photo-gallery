@@ -146,9 +146,16 @@ mod windows {
             let link = entry.path();
             let Ok(Some(substitute)) = read_mount_point(&link) else { continue };
             let Some(target) = substitute.strip_prefix(&NT_PREFIX[..]) else { continue };
-            if !Path::new(&OsString::from_wide(target)).exists()
-                && let Err(e) = remove_link(&link)
-            {
+            let target = PathBuf::from(OsString::from_wide(target));
+            // A target whose check fails is not known to be gone: its link stays for a later sweep.
+            let gone = match target.try_exists() {
+                Ok(present) => !present,
+                Err(e) => {
+                    tracing::trace!(link = %link.display(), error = %e, "sqlite.alias_target_unknown");
+                    continue;
+                }
+            };
+            if gone && let Err(e) = remove_link(&link) {
                 tracing::trace!(link = %link.display(), error = %e, "sqlite.alias_left_for_later");
             }
         }
@@ -317,8 +324,9 @@ mod windows {
 
     #[cfg(test)]
     mod tests {
-        use super::alias_under;
+        use super::{NT_PREFIX, alias_under, make_link, sweep};
         use crate::names::path_buf;
+        use std::os::windows::ffi::OsStrExt;
 
         /// A folder with a lone surrogate in its name (WTF-8 `ED A0 80`), in `parent`.
         fn odd_folder(parent: &std::path::Path, name: &[u8]) -> std::path::PathBuf {
@@ -352,6 +360,23 @@ mod windows {
             let kept = odd_folder(&dir, b"kept\xED\xA0\x80");
             alias_under(&root, &kept).unwrap();
             assert!(stale.symlink_metadata().is_err(), "{} is still there", stale.display());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // A junction whose target can't be checked (a name past the 255 units NTFS keeps, so its stat fails and is not
+        // NotFound) is not known to be gone: the sweep leaves it for a later one.
+        #[test]
+        fn a_junction_whose_target_cannot_be_checked_is_left() {
+            let dir = std::path::absolute(crate::testing::run_folder("scratch_platform", "unchecked").unwrap()).unwrap();
+            let root = dir.join("aliases");
+            std::fs::create_dir_all(&root).unwrap();
+            let target = dir.join("x".repeat(300));
+            let units: Vec<u16> = target.as_os_str().encode_wide().collect();
+            let substitute: Vec<u16> = NT_PREFIX.iter().copied().chain(units.iter().copied()).collect();
+            let link = root.join("stuck");
+            make_link(&link, &substitute, &units).unwrap();
+            sweep(&root);
+            assert!(link.symlink_metadata().is_ok(), "a link whose target can't be checked is kept");
             let _ = std::fs::remove_dir_all(&dir);
         }
 

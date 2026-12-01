@@ -156,7 +156,8 @@ fn make_layout(conn: &Connection, catalog_id: &str, cap_bytes: i64) -> rusqlite:
 /// What the file at `path` is, for a writer of catalog `catalog_id`. It reads only: a file that is not ours gets no
 /// pragma and no write, so it is left as it was. A read SQLite fails as damage ([`damage`]) is [`Found::Damaged`].
 fn judge(path: &Path, catalog_id: &str) -> Result<Found> {
-    if !path.exists() {
+    // A file whose check fails is not absent: it is not judged new (a new one is made in its place), so the error stands.
+    if !path.try_exists()? {
         return Ok(Found::New);
     }
     let expected = expected()?;
@@ -463,4 +464,17 @@ fn open_file(path: &Path, catalog_id: &str, cap_bytes: Option<i64>) -> Result<Co
         tx.commit()?;
     }
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::judge;
+    use std::path::Path;
+
+    // A file whose check fails is not absent: judging it is an error, not a new cache made in its place.
+    #[test]
+    fn a_file_that_cannot_be_checked_is_not_judged_new() {
+        // A NUL is a name the OS refuses: its check fails (not NotFound), so the file is not absent.
+        assert!(judge(Path::new("cache\0file"), "catalog").is_err());
+    }
 }

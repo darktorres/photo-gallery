@@ -181,18 +181,24 @@ pub fn normalize_path(root: &Path) -> Result<RulePath, NormalizeError> {
     parsed.ok_or(NormalizeError::NotAPath { path: real })
 }
 
+/// Whether `path` exists. A check that fails is `Unreadable`, not an absence: the walk up the parts must not step past a
+/// part it could not see.
+fn exists_or_unreadable(path: &Path) -> Result<bool, NormalizeError> {
+    path.try_exists().map_err(|error| NormalizeError::Unreadable { path: path.to_path_buf(), error })
+}
+
 /// The folder as the disk spells it, for a folder that may not exist yet (a path typed for a folder to be made): the
 /// longest part that does exist is resolved ([`normalize_path`]), and the rest is taken as typed. Errors when the path
 /// has no path form under the native rules, or when the part that exists can't be opened.
 pub fn real_path_lenient(folder: &Path) -> Result<RulePath, NormalizeError> {
     let mut missing = Vec::new();
     let mut existing = folder;
-    while !existing.exists() {
+    while !exists_or_unreadable(existing)? {
         let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { break };
         missing.push(name);
         existing = parent;
     }
-    if !existing.exists() {
+    if !exists_or_unreadable(existing)? {
         return typed_path(folder).ok_or(NormalizeError::NotAPath { path: folder.to_path_buf() });
     }
     let mut real = normalize_path(existing)?;
@@ -405,6 +411,16 @@ mod tests {
         let mut want = NativePath::default();
         set_path(&mut want, &joined);
         assert_eq!(path.units(), want.units());
+    }
+
+    // A folder whose check fails is unreadable, not a missing folder the walk up the parts steps past.
+    #[test]
+    fn a_folder_that_cannot_be_checked_is_unreadable_not_missing() {
+        let dir = crate::testing::run_folder("scratch_platform", "lenient-names").unwrap();
+        // A NUL is a name the OS refuses: its stat fails (not NotFound), which is an error and not an absent folder.
+        let folder = dir.join("missing\0folder");
+        assert!(matches!(real_path_lenient(&folder), Err(NormalizeError::Unreadable { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

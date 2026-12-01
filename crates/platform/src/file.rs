@@ -376,35 +376,46 @@ fn link_then_unlink(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// The first free `mark` name beside `path` for `parts` (suffixes beside it, such as `-wal`; `""` is `path` itself): `mark`,
-/// then `mark.1`, and so on. A name is taken when any part's name beside it exists. The name is returned as the suffix
-/// it adds beside `path` (`beside(path, &name)` is the file).
+/// then `mark.1`, and so on. A name is taken when any part's name beside it exists. A part that can't be checked (its
+/// stat fails) is not known to be absent, so the name is not taken as free: the error is returned. The name is returned
+/// as the suffix it adds beside `path` (`beside(path, &name)` is the file).
 pub fn free_mark(path: &Path, parts: &[&str], mark: &str) -> io::Result<String> {
-    (0..=u32::MAX)
-        .map(|n| if n == 0 { mark.to_string() } else { format!("{mark}.{n}") })
-        .find(|name| parts.iter().all(|part| !beside(path, &format!("{name}{part}")).exists()))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, format!("no free name beside {}", path.display())))
+    for n in 0..=u32::MAX {
+        let name = if n == 0 { mark.to_string() } else { format!("{mark}.{n}") };
+        let mut taken = false;
+        for part in parts {
+            if beside(path, &format!("{name}{part}")).try_exists()? {
+                taken = true;
+                break;
+            }
+        }
+        if !taken {
+            return Ok(name);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("no free name beside {}", path.display())))
 }
 
 /// Move each of `parts` of `path` that exists, from its name with `from` added to its name with `to` added (`""` is the
-/// name itself), in the order given: the sidecars go first. A part that isn't there is not moved. Each move never
+/// name itself), in the order given: the sidecars go first. A part that isn't there is not moved. A part whose presence
+/// can't be checked is not known to be absent, so it is not moved either: the move fails with the error. Each move never
 /// replaces a file (see [`rename_no_replace`]), so a file another program makes in between fails the move, and the error
 /// names the part. When a move fails, the parts already moved go back to their names, so nothing is left half moved.
 pub fn move_parts(path: &Path, parts: &[&str], from: &str, to: &str) -> io::Result<()> {
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for part in parts {
         let src = beside(path, &format!("{from}{part}"));
-        if src.exists() {
+        let present = match src.try_exists() {
+            Ok(present) => present,
+            Err(e) => {
+                move_back(&moved);
+                return Err(io::Error::new(e.kind(), format!("can't check {}: {e}", src.display())));
+            }
+        };
+        if present {
             let dst = beside(path, &format!("{to}{part}"));
             if let Err(e) = rename_no_replace(&src, &dst) {
-                // Each name moved back is free (its file was just moved off it), so the move back never replaces.
-                for (back_from, back_to) in moved.iter().rev() {
-                    if let Err(undo) = rename_no_replace(back_to, back_from) {
-                        crate::diag::failure(
-                            "move_back_failed",
-                            &format!("{} to {}: {undo}", back_to.display(), back_from.display()),
-                        );
-                    }
-                }
+                move_back(&moved);
                 return Err(io::Error::new(
                     e.kind(),
                     format!("can't move {} to {}: {e}", src.display(), dst.display()),
@@ -414,6 +425,19 @@ pub fn move_parts(path: &Path, parts: &[&str], from: &str, to: &str) -> io::Resu
         }
     }
     Ok(())
+}
+
+/// Moves each of the `moved` pairs back, newest first: each name moved back is free (its file was just moved off it), so
+/// the move back never replaces. A move back that fails is said (`move_back_failed`).
+fn move_back(moved: &[(PathBuf, PathBuf)]) {
+    for (back_from, back_to) in moved.iter().rev() {
+        if let Err(undo) = rename_no_replace(back_to, back_from) {
+            crate::diag::failure(
+                "move_back_failed",
+                &format!("{} to {}: {undo}", back_to.display(), back_from.display()),
+            );
+        }
+    }
 }
 
 /// Move `path` and each of its `parts` aside together, to the first free name beside `path` ([`free_mark`]):
@@ -528,6 +552,30 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(dir.join("gallery.json.bad")).unwrap(), "1", "the first one kept is kept");
         assert_eq!(std::fs::read_to_string(dir.join("gallery.json.bad.2")).unwrap(), "3");
+    }
+
+    // A name that can't be checked is no free name (an error), while a clean answer is as it was.
+    #[test]
+    fn a_name_that_cannot_be_checked_is_not_taken_as_free() {
+        let dir = crate::testing::run_folder("scratch_platform", "free-mark").unwrap();
+        // A NUL is a name the OS refuses: its stat fails (not NotFound), so it is an error and not an absent file.
+        assert!(free_mark(&dir.join("bad\0name"), &[""], ".bad").is_err(), "a name that can't be checked is not free");
+        assert_eq!(free_mark(&dir.join("gallery.json"), &[""], ".bad").unwrap(), ".bad", "a clean answer is as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A move whose part can't be checked moves nothing: the parts moved before it go back to their names.
+    #[test]
+    fn a_move_whose_part_cannot_be_checked_moves_nothing() {
+        let dir = crate::testing::run_folder("scratch_platform", "move-parts").unwrap();
+        let path = dir.join("db.sqlite");
+        std::fs::write(&path, b"main").unwrap();
+        // The file itself moves first; the next part's name is one the OS refuses, so the file goes back.
+        let err = move_parts(&path, &["", "\0-wal"], "", ".moved").unwrap_err();
+        assert!(err.to_string().contains("can't check"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"main", "the file is back at its name");
+        assert!(!dir.join("db.sqlite.moved").exists(), "nothing is left half moved");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // The video player's handle is the file, open for reading, through a folder whose name ends in a dot.

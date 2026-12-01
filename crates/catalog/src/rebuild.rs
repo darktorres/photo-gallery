@@ -33,7 +33,11 @@ pub(crate) fn backup_path(path: &Path, version: i64) -> PathBuf {
 /// it takes its name. A copy already there (from an earlier try of the same migration) is kept: it is the older one.
 pub(crate) fn back_up(conn: &Connection, path: &Path, version: i64, progress: &dyn PrepareProgress) -> Result<()> {
     let backup = backup_path(path, version);
-    if backup.exists() {
+    // A copy that can't be checked for is not taken as absent: the copy below would replace it.
+    let kept = backup
+        .try_exists()
+        .map_err(|e| Error::step(format!("checking for the copy at {} before it is migrated", backup.display()), e))?;
+    if kept {
         return Ok(());
     }
     progress.phase(PreparePhase::Checkpoint);

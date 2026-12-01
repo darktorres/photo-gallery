@@ -379,7 +379,8 @@ impl ThumbCache {
     /// What the cache file at `path` holds and may hold, read without opening it for writing (nothing created, nothing
     /// deleted); none if there is no cache file.
     pub fn read_usage(path: &Path) -> Result<Option<Usage>> {
-        if !path.exists() {
+        // A check that fails is an error, not "no cache file" (which would report no usage for a cache that is there).
+        if !path.try_exists()? {
             return Ok(None);
         }
         // Held shared for the read: a start over elsewhere waits for it, as it waits for the cache's own connections.
@@ -1502,6 +1503,14 @@ mod tests {
         assert!(ThumbCache::read_usage(&cache_path(&dir)).is_err(), "held for a start over: not read");
         drop(held);
         assert!(ThumbCache::read_usage(&cache_path(&dir)).unwrap().is_some(), "read once free");
+    }
+
+    /// A cache file whose check fails is not "no cache file": the read is an error, and no usage is reported for it.
+    #[test]
+    fn read_usage_of_a_file_that_cannot_be_checked_is_an_error() {
+        let dir = run_folder(SCRATCH, "usage-unchecked").unwrap();
+        // A NUL is a name the OS refuses: its check fails (not NotFound), so the file is not absent.
+        assert!(ThumbCache::read_usage(&dir.join("thumbs\0cache")).is_err(), "a file that can't be checked is no usage");
     }
 
     #[test]

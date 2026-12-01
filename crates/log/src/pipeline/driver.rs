@@ -468,19 +468,45 @@ fn restart_pass(logs: &Path, current: &Path) -> Vec<(String, Value)> {
     claimed
 }
 
+/// The background pass's thread, once started. Only [`wait_background`] takes it, to join it or to let it go.
+static RESTART: std::sync::Mutex<Option<JoinHandle<()>>> = std::sync::Mutex::new(None);
+
 /// Starts the background pass on its own thread (`pg-restart`), once per process. The attach calls it as soon as the run
 /// file exists, so the pass does not wait for a watchdog tick (a command that exits within a second never got one).
 ///
-/// The thread is not joined. A process that ends before the pass is done cuts it short, and that is acceptable: a dead run
-/// the pass did not mark is marked by the next start, since each dead run is marked by the first start after it died.
+/// The attach does not join the thread. Its handle is kept, and [`install::shutdown`](super::install::shutdown) waits for
+/// the pass for a bounded time (see [`wait_background`]), so a process that ends through `shutdown` lets the pass finish.
+/// A process that exits without `shutdown`, or whose pass is still running at the bound, cuts it short: the next start
+/// marks that dead run, since each dead run is marked by the first start after it died.
 pub(crate) fn start_background() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let Some(current) = file::run_path() else { return };
         let Some(logs) = current.parent().map(Path::to_path_buf) else { return };
         // A thread that can't be started leaves this process without the pass; the next start does it.
-        let _ = spawn_background(logs, current, true);
+        if let Ok(handle) = spawn_background(logs, current, true) {
+            *file::lock(&RESTART) = Some(handle);
+        }
     });
+}
+
+/// Waits for the background pass to finish, for at most `bound`: its thread's `is_finished` is polled every 10 ms. A pass
+/// that has finished is joined (a panic in it is ignored: the pass never panics by design). A pass still running at the
+/// bound is left: its handle is dropped, which detaches the thread, and the next start marks the runs it did not reach.
+///
+/// The handle is taken out of its lock before the wait, and the lock is released at the end of that statement, so no lock
+/// is held across the wait. The pass writes its warnings through the install's state, so the caller must not hold that
+/// state's lock here, or the pass would stall until the bound.
+pub(crate) fn wait_background(bound: Duration) {
+    let Some(handle) = file::lock(&RESTART).take() else { return };
+    let deadline = std::time::Instant::now() + bound;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
 }
 
 /// Spawns the background pass's thread over the run files in `logs`: the retention sweep of the run files, then (when

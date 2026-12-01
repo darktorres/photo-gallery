@@ -266,7 +266,7 @@ impl qobject::LogModel {
     /// Replaces the session's directives (`pg_log::pipeline::set_filter`, the verbosity): the error's text, or empty when
     /// they took. Session only: the floor and the file's levels are the same.
     pub(crate) fn set_verbosity(&self, directives: &QString) -> QString {
-        match pg_log::pipeline::set_filter(&directives.to_string()) {
+        match apply_verbosity(&directives.to_string()) {
             Ok(()) => QString::default(),
             Err(error) => QString::from(&error),
         }
@@ -837,6 +837,13 @@ fn delete_run(dir: &Path, name: &str) -> bool {
     true
 }
 
+/// The session's verbosity: `pg_log::pipeline::set_filter` with the directives the log view sends (`""` for the floor alone,
+/// `debug`, `trace`; see `LogPanel.qml`'s `verbosityDirectives`). The bridge's `setVerbosity` calls it. A test calls it too,
+/// since the QObject is built on the C++ side and cannot be made from Rust.
+pub(crate) fn apply_verbosity(directives: &str) -> Result<(), String> {
+    pg_log::pipeline::set_filter(directives)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,5 +981,27 @@ mod tests {
         let own = "20260102-000000-000-4.log";
         let runs = [state(own, Liveness::Dead)];
         assert!(older_dead_runs(&runs, Some(own)).is_empty());
+    }
+
+    /// A session's verbosity change reaches the run file: a debug event is dropped under the floor, and written once the
+    /// verbosity the log view sends (`debug`) is in force. One scenario in this process, since the pipeline's install is
+    /// process-wide; it assumes `PG_LOG` is unset (the floor alone at install), as the test run has it.
+    #[test]
+    fn a_session_verbosity_change_adds_the_debug_detail_to_the_run_file() {
+        let home = pg_testkit::run_folder("pg_desktop_tests", "verbosity").unwrap();
+        pg_log::pipeline::install("verbosity test", pg_log::pipeline::Attach::Now);
+        pg_log::pipeline::attach(&home).unwrap();
+
+        tracing::debug!(target: "pg_desktop", marker = "v1", "before the verbosity change");
+        apply_verbosity("debug").expect("the directives the log view sends take");
+        tracing::debug!(target: "pg_desktop", marker = "v2", "after the verbosity change");
+
+        let run = pg_log::pipeline::path().expect("the run file exists once attached");
+        pg_log::pipeline::shutdown();
+        let records = pg_log::pipeline::read::parse_lines(&std::fs::read(&run).unwrap());
+        let written = |marker: &str| records.iter().any(|r| r["kind"] == "event" && r["fields"]["marker"] == marker);
+
+        assert!(!written("v1"), "under the floor a debug event is dropped");
+        assert!(written("v2"), "after the verbosity change the debug event is written");
     }
 }

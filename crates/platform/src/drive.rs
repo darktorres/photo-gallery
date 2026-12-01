@@ -480,7 +480,8 @@ mod linux {
             out.push(DiskFact { disk: dev, opaque: true, kind: Kind::Unknown, identity: None });
             return Ok(());
         }
-        if real.join("partition").exists() {
+        // A partition is told from a disk by its sysfs entry; a check that fails is an error, as `read_dev` above is.
+        if real.join("partition").try_exists()? {
             let parent = real.parent().ok_or_else(|| io::Error::other("a partition with no disk"))?;
             return facts_in(parent, depth + 1, out);
         }

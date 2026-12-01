@@ -26,3 +26,12 @@ pg-testkit = { path = "../testkit" }
 # The write-cost example's variant with an open write transaction opens one on a scratch catalog. Nothing in the catalog's
 # graph depends on this crate, so the dev edge is not a cycle (tools/boundaries.py checks dev edges for cycles only).
 pg-catalog = { path = "../catalog" }
+# The attribution test runs the real scan and import passes, through the library's entry points (`pg_library::versions`
+# names the catalog's version), as the library's pulse coverage test does. Nothing in pg-library's graph depends on this
+# crate (only `desktop` and `driver` depend on it), so the dev edges are not a cycle (tools/boundaries.py checks that).
+pg-library = { path = "../library" }
+pg-scan = { path = "../scan" }
+pg-import = { path = "../import" }
+pg-jobs = { path = "../jobs" }
+# The test's picture bytes (`fixtures::encode`), as the library's tests make them.
+pg-codec = { path = "../codec", features = ["fixture"] }

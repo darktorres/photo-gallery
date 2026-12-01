@@ -204,7 +204,10 @@ pub(crate) fn set_counts(counts: Read<Counts, ()>) {
 /// The filter bar's query was edited: the listing takes it at once; the list is shown after the controller's pause
 /// (`Event::QueryEdited`, reported by the shell).
 pub(crate) fn query_changed(query: pg_model::query::Query) {
-    let _ = update(Event::Listing(Box::new(pg_client::controller::listing::Event::QueryChanged(query))));
+    // The commands are discarded on purpose: a query change alone gives none. The client's listing policy returns
+    // nothing for `QueryChanged` (`listing_event`, pg-client's controller), and the list is opened later by the pause
+    // that `QueryEdited` arms (`Timer::ApplyQuery`, which gives `listing_now`). So `_commands` is always empty here.
+    let _commands = update(Event::Listing(Box::new(pg_client::controller::listing::Event::QueryChanged(query))));
 }
 
 #[cfg(test)]

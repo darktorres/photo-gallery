@@ -85,6 +85,14 @@ fn a_lock_with_no_folder_is_removed_unless_something_holds_it() {
     drop(held);
 }
 
+// A lock whose folder can't be checked is kept: only a folder that is known to be absent makes its lock an orphan.
+#[test]
+fn a_lock_whose_folder_cannot_be_checked_is_kept() {
+    assert!(folder_gone(Ok(false)));
+    assert!(!folder_gone(Ok(true)));
+    assert!(!folder_gone(Err(io::Error::from(io::ErrorKind::PermissionDenied))), "an unknown folder is not gone");
+}
+
 #[test]
 fn a_folder_its_lock_holds_is_kept_until_the_lock_is_released() {
     let base = fixture("held-folder");

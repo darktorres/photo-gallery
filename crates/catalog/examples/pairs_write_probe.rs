@@ -107,7 +107,7 @@ fn main() -> Result<()> {
     std::fs::copy(source, &db).context("copy the catalog")?;
     // A WAL-mode catalog keeps its newest pages in its log until a checkpoint: the copy takes the log too.
     let log = wal_of(Path::new(source));
-    if log.exists() {
+    if log.try_exists().context("check the catalog's log")? {
         std::fs::copy(&log, wal_of(&db)).context("copy the catalog's log")?;
     }
 

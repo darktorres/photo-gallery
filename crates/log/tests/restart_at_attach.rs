@@ -1,5 +1,9 @@
 //! The attach starts the background pass: a dead run in the home is marked, and its warning lands in this process's run file,
-//! with no watchdog tick waited for. One scenario per test binary, since the pipeline's install is process-wide.
+//! with no watchdog tick waited for. The shutdown waits for that pass (bounded), so a process that exits right after it has
+//! marked the dead run. One scenario per process, since the pipeline's install and attach are process-wide: the shutdown
+//! scenario runs in a child process of this test binary (see [`shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short`]).
+
+use std::path::Path;
 
 use pg_log::pipeline::{Attach, attach, install, path, shutdown};
 
@@ -36,4 +40,50 @@ fn the_attach_starts_the_pass_that_marks_a_dead_run_and_warns_into_the_current_r
     assert!(marked.contains("\"died\":true"), "the mark says the run died");
     let text = std::fs::read_to_string(&current).unwrap();
     assert_eq!(text.matches("previous run ended with these spans open").count(), 1, "one warning for the one dead run");
+}
+
+/// The environment variable that names the home a child process attaches to. Its presence makes this test the child's
+/// scenario; its absence makes the test the parent that runs the child.
+const CHILD_HOME: &str = "PG_LOG_RESTART_SHUTDOWN_HOME";
+
+/// The shutdown waits for the pass, so a quick exit does not cut it short: a dead run is marked by the time `shutdown`
+/// returns, with no poll after it. The pipeline is process-wide, so the parent prepares the dead run and runs this same test
+/// in a child process, which installs, attaches and shuts down; the child's assertion is made the moment `shutdown` returns.
+#[test]
+fn shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short() {
+    match std::env::var_os(CHILD_HOME) {
+        Some(home) => shutdown_scenario(Path::new(&home)),
+        None => run_in_child(),
+    }
+}
+
+/// The parent: a dead run in a fresh home, then this test again in a child process with the home named.
+fn run_in_child() {
+    let home = pg_testkit::run_folder("pg_log_tests", "restart-shutdown").unwrap();
+    let logs = home.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let dead = logs.join("20200101-000000-000-1.log");
+    std::fs::write(&dead, "{\"kind\":\"snapshot\",\"fields\":{\"spans\":[{\"name\":\"pass.scan\"}]}}\n").unwrap();
+    std::fs::write(logs.join("20200101-000000-000-1.live"), "").unwrap();
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short", "--nocapture"])
+        .env(CHILD_HOME, &home)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child's scenario held: {status}");
+    let marked = std::fs::read_to_string(&dead).unwrap();
+    assert_eq!(marked.matches("\"kind\":\"session_end\"").count(), 1, "the dead run is marked once");
+    assert!(marked.contains("\"died\":true"), "the mark says the run died");
+}
+
+/// The child: attach starts the pass, and shutdown is called at once, with no wait for the pass. The dead run's mark must be
+/// there when shutdown returns.
+fn shutdown_scenario(home: &Path) {
+    install("restart-shutdown test", Attach::Now);
+    attach(home).unwrap();
+    shutdown();
+    let dead = home.join("logs").join("20200101-000000-000-1.log");
+    let text = std::fs::read_to_string(&dead).unwrap();
+    assert!(text.contains("\"died\":true"), "shutdown returned before the pass marked the dead run: {text}");
 }

@@ -12,6 +12,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Once;
+use std::time::Duration;
 
 use pg_platform::append;
 use pg_platform::live;
@@ -32,6 +33,12 @@ const BUFFER_CAP: usize = 10_000;
 
 /// How long a buffer waits for an attach under [`Attach::Later`], in milliseconds.
 const LATE_DEADLINE_MS: u64 = 60_000;
+
+/// The longest [`shutdown`] waits for the restart pass, in milliseconds. The pass is a sweep of the run files and a few
+/// marks, so a healthy folder finishes well inside this: a command that exits right after its work then still lets the
+/// pass mark the dead runs. The bound keeps a slow folder or a stuck disk from holding the process's exit; a pass still
+/// running at the bound is left to the next start, as it was before the wait.
+const SHUTDOWN_WAIT_MS: u64 = 2_000;
 
 /// When the run file can be made, as the caller knows it. The buffer holds the records until then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,15 +208,23 @@ fn session_record(about: &str, home: &Path, pid: u32, process_start_ms: u64) -> 
 
 /// Ends the run cleanly: writes the `session_end` record (the run then has an end, and records may still follow it). An
 /// unattached buffer is dropped, except its warnings and errors, which go to the fallback file. Call it once, at exit.
+///
+/// Then it waits for the restart pass (the background thread the attach started) for at most [`SHUTDOWN_WAIT_MS`], so a
+/// process that exits right after this call has marked its dead runs. A pass that finishes in the bound is joined; one that
+/// does not is left running and detached, and the next start marks what it did not reach. The state's lock is released
+/// before the wait: the pass submits its warnings through that lock, so waiting under it would hold the pass to the bound.
 pub fn shutdown() {
-    let mut guard = lock(&STATE);
-    let Some(state) = guard.as_mut() else { return };
-    if matches!(state.phase, Phase::Attached) {
-        file::write_line(&Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end").to_line());
-    } else if matches!(state.phase, Phase::Buffering { .. }) {
-        let outs = state.detach();
-        write_outs(outs);
+    {
+        let mut guard = lock(&STATE);
+        let Some(state) = guard.as_mut() else { return };
+        if matches!(state.phase, Phase::Attached) {
+            file::write_line(&Record::new(Kind::SessionEnd, Level::Info, "pg_log::session", "session end").to_line());
+        } else if matches!(state.phase, Phase::Buffering { .. }) {
+            let outs = state.detach();
+            write_outs(outs);
+        }
     }
+    driver::wait_background(Duration::from_millis(SHUTDOWN_WAIT_MS));
 }
 
 /// Records that a dead run ended without its session end, by appending `session_end` with `died` set. Only the caller that

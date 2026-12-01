@@ -1792,8 +1792,13 @@ name = "pg-log"
 version = "0.1.0-dev"
 dependencies = [
  "pg-catalog",
+ "pg-codec",
+ "pg-import",
+ "pg-jobs",
+ "pg-library",
  "pg-model",
  "pg-platform",
+ "pg-scan",
  "pg-span",
  "pg-testkit",
  "serde_json",

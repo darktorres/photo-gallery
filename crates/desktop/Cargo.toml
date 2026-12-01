@@ -47,3 +47,14 @@ tree-sitter-qmljs.workspace = true
 cxx-qt-build.workspace = true
 # The build's variables are read through the registry (`pg_platform::env`), so an empty value is unset as everywhere else.
 pg-platform = { path = "../platform" }
+
+[features]
+# Compiles the Qt thread seam (cpp/qt_thread_test.cpp) for tests/qt_thread.rs. Off in every build: the app and the library
+# never call the seam, so a build without this feature does not compile it.
+qt-thread-test = []
+
+# The Qt thread test needs the seam above, so it is built only with `--features qt-thread-test`.
+[[test]]
+name = "qt_thread"
+path = "tests/qt_thread.rs"
+required-features = ["qt-thread-test"]

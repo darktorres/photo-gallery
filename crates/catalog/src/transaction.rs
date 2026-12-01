@@ -264,6 +264,9 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Catalog;
+    use crate::test_support::versions;
+    use pg_model::rules::PathRules;
 
     /// A catalog file with a table, and a connection that doesn't wait on its own (`busy_timeout` 0), so only the
     /// patience can make a write wait.
@@ -325,20 +328,81 @@ mod tests {
         holder.execute_batch("COMMIT").unwrap();
     }
 
-    /// While a write transaction holds the database, the holder registry names the holding thread's pulse, and the name goes
-    /// when the transaction does. Only the catalog's own transactions are named: a foreign connection's `BEGIN IMMEDIATE` has
-    /// no marker, so the watchdog can say the lock is held there but not by whom.
+    /// The holder registry while a write waits. A first catalog's write transaction holds the lock; a second catalog on the
+    /// same file waits for it on its own thread, on a connection with no busy timeout of its own, so the wait is the
+    /// catalog's retry loop (`keep_waiting`). While the waiter waits, the registry names the first transaction's holder:
+    /// its pulse, and the time its hold began. The waiter's wait is one occurrence on its scope's tally. When the first
+    /// transaction ends, the waiter begins and is named in its turn, and the name goes when its transaction does. The
+    /// handshakes are channels, each received with a bound; nothing here sleeps for correctness.
     #[test]
     fn a_write_transaction_names_its_holder_while_it_holds_the_lock() {
-        let (_setup, _holder, mine) = two_connections("write-holder");
-        let path = mine.path().unwrap_or_default().to_string();
-        let named = || pg_span::write_lock_holders().into_iter().find(|(db, _)| db.as_str() == path).map(|(_, h)| h);
-        assert_eq!(named(), None, "no transaction, no holder");
-        let tx = write_transaction(&mine).unwrap();
-        let holder = named().expect("the holder is named while the transaction holds the lock");
-        assert!(holder.starts_with("held by pulse "), "{holder}");
-        drop(tx);
-        assert_eq!(named(), None, "the name goes with the transaction");
+        use std::sync::mpsc;
+
+        pg_testkit::capture(|| {
+            let dir = pg_testkit::run_folder("scratch_catalog", "write-holder").unwrap();
+            let path = dir.join("catalog.sqlite");
+            let first = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
+            let second = Catalog::open(&path, PathRules::Windows).unwrap();
+            second.set_busy_timeout(Duration::ZERO).unwrap();
+            let key = first.conn.path().unwrap_or_default().to_string();
+            let named = || {
+                pg_span::write_lock_holders().into_iter().find(|(db, _)| db.as_str() == key.as_str()).map(|(_, h)| h)
+            };
+            assert_eq!(named(), None, "no transaction, no holder");
+
+            // The waiter's span: its tally scope is where its wait is counted.
+            let scope = pg_span::pg_span!(tracing::Level::INFO, "pass.write-wait", tally_scope = true);
+            let waiter_scope = scope.clone();
+            let (waiting_tx, waiting_rx) = mpsc::channel::<()>();
+            let (begun_tx, begun_rx) = mpsc::channel::<u64>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+
+            let before = pg_span::mono_ms();
+            let holder = write_transaction(&first.conn).unwrap();
+            let after = pg_span::mono_ms();
+            let me = pg_span::current().expect("the test thread has a pulse").serial();
+
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let _entered = waiter_scope.enter();
+                    let _patience = wait_for_writers(Patience {
+                        stop: Arc::new(AtomicBool::new(false)),
+                        until: Instant::now() + Duration::from_secs(30),
+                    });
+                    let serial = pg_span::current().map_or(0, |pulse| pulse.serial());
+                    waiting_tx.send(()).unwrap();
+                    let tx = write_transaction(&second.conn).expect("the waiter begins once the holder lets go");
+                    begun_tx.send(serial).unwrap();
+                    // Holds its transaction until the test has read the registry; a dropped sender ends the hold too.
+                    let _ = release_rx.recv();
+                    drop(tx);
+                });
+
+                waiting_rx.recv_timeout(Duration::from_secs(30)).expect("the waiter reached its write");
+                let text = named().expect("the registry names the holder while it holds the lock");
+                let prefix = format!("held by pulse {me} since ");
+                let since = text
+                    .strip_prefix(prefix.as_str())
+                    .and_then(|rest| rest.strip_suffix(" ms"))
+                    .and_then(|ms| ms.parse::<u64>().ok());
+                assert!(
+                    since.is_some_and(|since| before <= since && since <= after),
+                    "{text}: the hold began between {before} and {after} ms"
+                );
+                assert!(begun_rx.try_recv().is_err(), "the waiter does not begin while the holder holds the lock");
+
+                drop(holder);
+                let waiter = begun_rx.recv_timeout(Duration::from_secs(30)).expect("the waiter begins");
+                assert_ne!(waiter, me, "the waiter is another thread");
+                let wait = pg_span::tally_handle(&scope, CLASS_TX_WAIT).totals().expect("the scope tallies its waits");
+                assert_eq!(wait.count, 1, "one wait, however many tries it took: {wait:?}");
+                assert!(wait.total_ms > 0.0, "the wait took time: {wait:?}");
+                let text = named().expect("the waiter's transaction is named");
+                assert!(text.starts_with(format!("held by pulse {waiter} since ").as_str()), "{text}");
+                release_tx.send(()).unwrap();
+            });
+            assert_eq!(named(), None, "the name goes with the waiter's transaction");
+        });
     }
 
     /// A durable transaction commits at `synchronous = FULL` and the connection is back at `NORMAL` once it ends, committed

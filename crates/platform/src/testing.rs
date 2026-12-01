@@ -230,6 +230,12 @@ fn classify(prefix: &str, name: &str, is_dir: bool) -> Option<Kind> {
     is_run_name(prefix, folder).then_some(Kind::Hidden)
 }
 
+/// Whether a lock's folder is gone, from the check of its name. A check that fails is not known to be gone: the lock is
+/// kept, as a lock whose folder is there is.
+fn folder_gone(check: io::Result<bool>) -> bool {
+    matches!(check, Ok(false))
+}
+
 /// The cleanup: removes the folders of `prefix` that no running process holds, with their locks, and the claims that
 /// were left. Errors are not reported: a folder that can't be removed is left for the next cleanup.
 fn sweep(base: &Path, prefix: &str) {
@@ -258,7 +264,11 @@ fn sweep(base: &Path, prefix: &str) {
     // has no lock left, and one that exists now has a claim's lock, which is not this lock's to remove).
     for name in &locks {
         let Some(folder) = name.strip_suffix(LOCK_SUFFIX) else { continue };
-        if base.join(folder).exists() {
+        let check = base.join(folder).try_exists();
+        if let Err(error) = &check {
+            crate::diag::failure("lock_folder_unchecked", &format!("{}: {error}", base.join(folder).display()));
+        }
+        if !folder_gone(check) {
             continue;
         }
         if let Ok(Some(lock)) = lock::take_for_delete(&base.join(name)) {

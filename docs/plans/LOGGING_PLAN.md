@@ -425,7 +425,10 @@ branches (work on `main`); python tools run under 3.13 via uv, cargo under Power
    blocked-in-I/O vs busy-quiet vs busy-in-sql verdicts; the straggler rule; the suspend rule and the overshoot record;
    a worker that exits between ticks still credits its ancestors; a span disabled by the filter still shows movement; a
    span re-entered briefly each second never stalls; real spawned-thread tests only for grouping by `sid` and the `idle()`
-   exemption. A held write lock via a second connection running `BEGIN IMMEDIATE` asserts the lock-holder note.
+   exemption. A write lock held by a second catalog connection in this process asserts the lock-holder note (the holder's pulse and the
+   time it began), and the waiter's wait tally records the wait. A lock held by another process is reported as "unknown (other
+   process)" (see the watchdog's holder text above): SQLite does not report its holder, so the waiter's wait is the only
+   evidence the design has of it.
    **Instrumentation-coverage tests** run each real long loop (`mark_missing` read and write, `in_batches`,
    `work_list_mapped`, the walk, `store`, `after_pairing`, the pairs join on its `adopt`ed threads) on a scratch catalog,
    reading pulses through a pg-span accessor (all pulses, including team threads), asserting strictly increasing values

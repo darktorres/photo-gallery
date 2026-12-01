@@ -15,7 +15,7 @@
 //! or skip rows. The columns are the caller's constants, named in code, never input. The values are bound. The text
 //! depends only on which cursor values are NULL, so there are at most 2^keys texts, and `prepare_cached` keeps each one.
 //!
-//! **The row-value form ([`KeySeek::row_page_statement`]).** `(k1, k2, ..) > (?, ?, ..)` is one comparison, which SQLite
+//! **The row-value form (`KeySeek::row_page_statement`).** `(k1, k2, ..) > (?, ?, ..)` is one comparison, which SQLite
 //! serves as a single range on an index whose key columns are plain columns (after the statement's equalities). Over an
 //! expression key it is not: measured on the walks' `file_ref & 0xFFFFFFFFFFFF`, the planner searches the volume alone
 //! and scans it from its start on every page, while the OR form's first key is a range there. So the index walks use the

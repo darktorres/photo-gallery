@@ -205,7 +205,7 @@ impl ScanLease<'_> {
     /// their rows stay (ratings, decisions). Files in `skipped` folders (and their subfolders) are left as they are: the
     /// walk didn't list them (it couldn't, they are mounts it refuses, or reparse folders it doesn't follow), so it saw
     /// nothing there to compare with. `skipped` is the walk's skip list; it is written to the skip set the sweep reads
-    /// ([`note_skips`]), so the sweep's judgement is the list's, whatever the folder ledger holds.
+    /// (`note_skips`), so the sweep's judgement is the list's, whatever the folder ledger holds.
     ///
     /// The sweep is paged (D31, 3.3): folders come a page at a time, each folder's unseen rows a page at a time, and the
     /// marks are written in batches of `SWEEP_BATCH` rows, each batch a write transaction of its own that holds the lease

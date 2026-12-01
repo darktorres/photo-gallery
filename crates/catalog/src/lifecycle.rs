@@ -539,7 +539,7 @@ pub(crate) fn mark_unheld_missing(conn: &Connection) -> Result<()> {
 
 /// Stamp `meta.held_exts` with this build's set, in the transaction of a write that records or revives files (the
 /// scan's [`crate::writers::ScanWriter`], the pairing after a scan): the rows it writes are of the extensions this build holds,
-/// so a build that holds fewer looks for them at its next start ([`mark_unheld_missing`]). Writes nothing when the set
+/// so a build that holds fewer looks for them at its next start (`mark_unheld_missing`). Writes nothing when the set
 /// is this build's already.
 pub(crate) fn stamp_held_exts(tx: &Connection) -> Result<()> {
     tx.prepare_cached("UPDATE meta SET value = ?1 WHERE key = 'held_exts' AND value IS NOT ?1")?
@@ -622,9 +622,9 @@ pub(crate) const LOG_KEEP: i64 = 1_000_000;
 pub(crate) const LOG_PRUNED_TO: i64 = 512_000;
 
 impl Catalog {
-    /// Prunes the oldest rows of `files_log` (3.7): once it holds more than [`LOG_KEEP`], it is cut down to
-    /// [`LOG_PRUNED_TO`], in pages of [`SWEEP_BATCH`] rows, each page a write transaction of its own. The newest seq a page
-    /// deletes is `meta.log_horizon` (see [`prune_log`]). Returns the rows deleted.
+    /// Prunes the oldest rows of `files_log` (3.7): once it holds more than `LOG_KEEP`, it is cut down to
+    /// `LOG_PRUNED_TO`, in pages of `SWEEP_BATCH` rows, each page a write transaction of its own. The newest seq a page
+    /// deletes is `meta.log_horizon` (see `prune_log`). Returns the rows deleted.
     ///
     /// Nothing calls it yet: the Scans pass of the library (`crates/library`) runs it at the end of each pass, once the
     /// grid's log reader (7.1) is in place. Until then the log grows as it did.

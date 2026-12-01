@@ -1,7 +1,7 @@
 //! The work the passes read: the pairing's rows (`pairing_work`), the thumbnail candidates, the counts the work lists'
 //! totals come from, the files made due again (methods of `Catalog`), and a file's work item (`work_item`). The work
 //! lists themselves are the cursors of `cursors.rs` (plan 4.1); the old whole-list queries are kept under `cfg(test)`
-//! as their oracle (`pending_import` and the rest, with [`Oracle`]). Its SQL macros are from `sql`.
+//! as their oracle (`pending_import` and the rest, with `Oracle`). Its SQL macros are from `sql`.
 
 use std::collections::BTreeSet;
 

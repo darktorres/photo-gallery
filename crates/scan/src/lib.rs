@@ -536,8 +536,8 @@ fn walk<L: Listing>(
     walk_in_batches(catalog, root, ctl, lister, BATCH, RENEW_EVERY)
 }
 
-/// [`walk`], writing a batch once it holds `batch_size` entries ([`BATCH`]; the tests use small ones, to cross it), and
-/// renewing the lease once `renew_every` has passed since the last renewal ([`RENEW_EVERY`]; the tests use a shorter one).
+/// `walk`, writing a batch once it holds `batch_size` entries (`BATCH`; the tests use small ones, to cross it), and
+/// renewing the lease once `renew_every` has passed since the last renewal (`RENEW_EVERY`; the tests use a shorter one).
 fn walk_in_batches<L: Listing>(
     catalog: &mut Catalog,
     root: &RulePath,

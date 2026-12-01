@@ -559,7 +559,7 @@ fn with_filter(keyset: &str, filter: Option<&str>) -> String {
 
 /// The columns a carried row of `table` takes, as `(column, value)` pairs: each column of the new layout that the old one has
 /// (or that a conversion makes, [`converted`]). The folders are copied with their paths as bytes and their keys as
-/// placeholders, which the keys' recompute replaces ([`copy_folder_rows`]); `placeholder` is the merged folder those rows
+/// placeholders, which the keys' recompute replaces (`copy_folder_rows`); `placeholder` is the merged folder those rows
 /// name until then.
 fn carry_columns(
     table: &str,

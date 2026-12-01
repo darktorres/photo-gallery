@@ -156,7 +156,7 @@ impl Catalog {
     /// that has settled for `settle_secs`. A failed job waits `settle_secs` longer for each attempt so far. A parked job
     /// (its folder is away, `park`) is not offered: the writer's prober releases it.
     ///
-    /// At most [`MAX_ATTEMPTS`] times 2 probes of the ready index ([`READY_PROBE`]): for each class (a temp, then none),
+    /// At most [`MAX_ATTEMPTS`] times 2 probes of the ready index (`READY_PROBE`): for each class (a temp, then none),
     /// the first settled job of each attempts count, and the earliest of those by (`queued`, `rowid`), which is the order
     /// the queue has always had. The first class with a job gives the answer, so a call reads at most ten index entries
     /// and never sorts the queue (checked against the old single query in the tests, `next_ready_reference`).

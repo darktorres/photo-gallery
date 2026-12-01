@@ -673,7 +673,7 @@ impl Renewal {
 }
 
 /// Renew the walk's lease. A lease that is gone ends the walk: its folder was removed from the library, which took it
-/// (`pg_catalog::Error::RootRemoved`, [`ScanError::Removed`]), or it expired while the walk was held up, and another
+/// (`pg_catalog::Error::RootRemoved`, `ScanError::Removed`), or it expired while the walk was held up, and another
 /// walk may have begun (`pg_catalog::Error::LeaseLost`): the walk can no longer tell that it is alone.
 fn renew(lease: &ScanLease<'_>, tallies: &WalkTallies) -> Result<()> {
     let _step = tallies.renew.timer();
@@ -936,7 +936,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
 
     /// The walk's checkpoint before each folder, with nothing of the catalog held across a wait: a pause or a stop first
     /// writes the batch built so far, and a pause renews the lease while it lasts (so does a walk held up anywhere, every
-    /// `renew_every`, [`RENEW_EVERY`] in production). A resumed walk wakes the workers, which wait on a pause too. False for
+    /// `renew_every`, `RENEW_EVERY` in production). A resumed walk wakes the workers, which wait on a pause too. False for
     /// a stop.
     fn checkpoint(&mut self) -> Result<bool> {
         if self.renewal.due() {

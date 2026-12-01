@@ -33,7 +33,7 @@ Features that the existing plans already cover are listed in §2 and are not des
 - The phone and browser client (`docs/webclient/`).
 - The video player choice (`OPEN_ITEMS.md`).
 - Translation (`LANGUAGES.md`).
-- Logs (`LOGGING_PLAN.md`) and the import-failure ledgers (`IMPORT_FAILURES_PLAN.md`).
+- Logs (the logging reference, `docs/reference/LOGGING.md`) and the import-failure ledgers (`IMPORT_FAILURES_PLAN.md`).
 - Stacking, which the features in §7 depend on (`MERGE_PLAN.md` §8). Upscale stacks are in `UPSCALE_PLAN.md`.
 - Waiting roots for drives that are not connected (`MOUNT_POINTS_PLAN.md`).
 - Notices and the inbox (`NOTIFICATIONS_PLAN.md`).
@@ -975,9 +975,9 @@ confirmation), what it writes to files (only through write-back, or a feature th
 A bug report needs the logs and the versions. A user should not have to find those files, or send photos, to report a problem.
 
 - One button, in the log panel or the settings, writes a zip with: the app version and build, the Windows version, the settings, the catalog's
-  counts and schema version, the recent logs (`LOGGING_PLAN.md`), and the recent failure ledgers (`IMPORT_FAILURES_PLAN.md`).
+  counts and schema version, the recent logs (`docs/reference/LOGGING.md`), and the recent failure ledgers (`IMPORT_FAILURES_PLAN.md`).
 - No photos are included. File names and folder paths are left out unless the user ticks "include paths". Logs can contain paths, so they are
-  scrubbed by default. The privacy rules in `LOGGING_PLAN.md` come first.
+  scrubbed by default. The privacy rules in `docs/reference/LOGGING.md` come first.
 - The zip goes where the user chooses, and the app sends it nowhere.
 
 **Decide:** whether paths are included (proposed: no); whether the catalog's counts are included (proposed: yes).

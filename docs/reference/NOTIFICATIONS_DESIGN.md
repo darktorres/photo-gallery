@@ -206,7 +206,7 @@ revision is re-grounded against `d2cbc13`, after the whole M-series (see Base).
 
 ## Decisions made with the user
 
-- Inbox and persistence go together; the log is a separate consumer. Log = JSON lines, no size cap on any file: dead run files older than 90 days are deleted at startup, never the newest 20 and never a live or unknown file (reversed from "size-capped, rotated" by the logging change's decision 1, `docs/plans/LOGGING_PLAN.md`; `LOGGING.md` has the retention).
+- Inbox and persistence go together; the log is a separate consumer. Log = JSON lines, no size cap on any file: dead run files older than 90 days are deleted at startup, never the newest 20 and never a live or unknown file (reversed from "size-capped, rotated" by the logging change's decision 1, in the logging plan, which is in git history up to commit `4edbffab`; `LOGGING.md` has the retention).
 - Dev mode: `dev_mode` pref (also `--dev=1` / `PG_DEV=1`, session-only) + shortcut; off by default; when on, a Log button appears.
 - Every user-visible warning and error is recorded in the inbox, including failures of actions the user just took (high-frequency sources coalesce). Internal diagnostics stay in the log (the per-site table records each site's level and reason; an audit at build time confirms none of the "log only" sites is user-visible).
 - Toasts: info auto-clears (~6 s); warnings/errors stay until dismissed or replaced; a new inbox entry raises one toast that opens the inbox.

@@ -1,4 +1,4 @@
-//! The exit benchmark of the logging pipeline (docs/plans/LOGGING_PLAN.md, Stage B2): what one record costs on the calling
+//! The exit benchmark of the logging pipeline (the logging plan, Stage B2, in git history up to 4edbffab): what one record costs on the calling
 //! thread, through the whole record path (the filter, the record, the synchronous write of its line to the run file).
 //!
 //! Run it with `cargo run -p pg-log --release --example write_cost`. With `--with-transaction` it is the plan's second

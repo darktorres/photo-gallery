@@ -2,8 +2,8 @@
 
 The app and the driver write one always-on log file per run. It records which step the run is in, whether the run is
 moving, and what the process is doing (CPU, I/O, blocked), so a stall can be read after the fact without anything having
-been switched on beforehand. `PG_LOG` raises the detail; it never switches the log on. The design and its decisions are
-in [`docs/plans/LOGGING_PLAN.md`](../plans/LOGGING_PLAN.md); this file is the reference for what the code does now.
+been switched on beforehand. `PG_LOG` raises the detail; it never switches the log on. The design and its decisions were in the logging plan, which is complete and removed; it is in git history up to commit
+`4edbffab`. This file is the reference for what the code does now.
 
 ## Pipeline
 
@@ -283,7 +283,7 @@ No file has a size cap, and none is rotated. Each run has one file, so a run is 
   write blocks) are removed at install when they are older than 7 days.
 - Old `gallery.log` files from before this change are left untouched.
 
-This is decision 1 of `docs/plans/LOGGING_PLAN.md`; the reversed notifications decision is in
+This is decision 1 of the logging plan (in git history up to commit `4edbffab`); the reversed notifications decision is in
 [`NOTIFICATIONS_DESIGN.md`](NOTIFICATIONS_DESIGN.md).
 
 ## Taking a process dump when a `busy-quiet` warn names no code

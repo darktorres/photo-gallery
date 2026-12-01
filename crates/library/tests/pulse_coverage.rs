@@ -1,4 +1,4 @@
-//! Instrumentation coverage (Verification 3 of docs/plans/LOGGING_PLAN.md): the long loops and the threads the passes
+//! Instrumentation coverage (Verification 3 of the logging plan, in git history up to 4edbffab): the long loops and the threads the passes
 //! spawn, run on a scratch catalog and read through `pg_span`'s pulses. A bump on a thread must resolve to the pass span
 //! the thread was spawned in: the thread enters it (`pg_span::adopt`, or its own span inside it).
 //!

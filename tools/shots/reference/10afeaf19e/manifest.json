@@ -1,0 +1,144 @@
+{
+  "commit": "10afeaf19e4aeecf7ae13eaa12e2e9fe77b5e5a3",
+  "recorded": "2026-11-30",
+  "fixtures": {
+    "default": "D41E63C5CB903C05CA1CD89CAC94FD7876D10FFC593E01BECD4C199E7EF8603C",
+    "broken": "6E2E698387BD9B50451FE5CBF3516A80E3880CCC0C2ECAE2EFABEF8332A15A31",
+    "shot.log": "0CB3434F737E3F7ED5520D1B954606DA094A9E2252E761E89DB44A4EA8425AA9",
+    "lanes.txt": "EA80CFC08D85B300C6F3848483FF157A654A6B0C5E91AABF667B1A3D6DD2E9B7"
+  },
+  "qt": "C:\\Qt\\6.12.1\\msvc2022_64\\bin\\qmake.exe",
+  "wait": 10.0,
+  "scenarios": [
+    {
+      "scenario": "default",
+      "crops": "",
+      "settle": "settled after 820 ms (695 ms since ready, quiet for 349 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "size120",
+      "crops": "",
+      "settle": "settled after 820 ms (692 ms since ready, quiet for 332 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "select5",
+      "crops": "",
+      "settle": "settled after 1127 ms (1005 ms since ready, quiet for 648 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "view0",
+      "crops": "",
+      "settle": "settled after 3493 ms (3378 ms since ready, quiet for 342 ms); 17 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "viewer-zoom",
+      "crops": "",
+      "settle": "settled after 4011 ms (3887 ms since ready, quiet for 331 ms); 17 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "viewer-loupe-borders",
+      "crops": "",
+      "settle": "settled after 3749 ms (3633 ms since ready, quiet for 359 ms); 17 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "viewer-zen",
+      "crops": "",
+      "settle": "settled after 3497 ms (3385 ms since ready, quiet for 305 ms); 17 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "viewer-one-to-one",
+      "crops": "",
+      "settle": "settled after 3674 ms (3559 ms since ready, quiet for 304 ms); 17 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "viewer-turn",
+      "crops": "",
+      "settle": "settled after 3937 ms (3823 ms since ready, quiet for 306 ms); 17 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "viewer-rate",
+      "crops": "",
+      "settle": "settled after 3753 ms (3632 ms since ready, quiet for 335 ms); 17 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "filters",
+      "crops": "",
+      "settle": "settled after 810 ms (697 ms since ready, quiet for 325 ms); 15 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "query",
+      "crops": "",
+      "settle": "settled after 808 ms (693 ms since ready, quiet for 333 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "sort",
+      "crops": "",
+      "settle": "settled after 818 ms (692 ms since ready, quiet for 329 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "menu-views",
+      "crops": "",
+      "settle": "settled after 625 ms (501 ms since ready, quiet for 355 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "library",
+      "crops": "",
+      "settle": "settled after 807 ms (687 ms since ready, quiet for 311 ms); 17 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "apply-view",
+      "crops": "",
+      "settle": "settled after 817 ms (691 ms since ready, quiet for 341 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "save-view",
+      "crops": "",
+      "settle": "settled after 611 ms (500 ms since ready, quiet for 337 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "borders",
+      "crops": "",
+      "settle": "settled after 805 ms (682 ms since ready, quiet for 308 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "find-similar",
+      "crops": "",
+      "settle": "settled after 817 ms (681 ms since ready, quiet for 325 ms); 18 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "save-crops",
+      "crops": "",
+      "settle": "settled after 4441 ms (4316 ms since ready, quiet for 340 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "filters-view0",
+      "crops": "",
+      "settle": "settled after 3746 ms (3616 ms since ready, quiet for 350 ms); 19 image(s) seen, 0 loading; 9 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "inbox",
+      "crops": "",
+      "settle": "settled after 813 ms (696 ms since ready, quiet for 328 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "inbox-expanded",
+      "crops": "",
+      "settle": "settled after 817 ms (691 ms since ready, quiet for 324 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "dev-mode",
+      "crops": "",
+      "settle": "settled after 806 ms (688 ms since ready, quiet for 312 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "log",
+      "crops": "",
+      "settle": "settled after 809 ms (687 ms since ready, quiet for 321 ms); 16 image(s) seen, 0 loading; 8 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    },
+    {
+      "scenario": "lanes",
+      "crops": "",
+      "settle": "settled after 802 ms (690 ms since ready, quiet for 357 ms); 13 image(s) seen, 0 loading; 6 timer(s) seen, 0 pending; 0 animating; library job running: 0, writes pending: 0; core pauses pending: 0"
+    }
+  ]
+}

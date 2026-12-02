@@ -42,62 +42,67 @@ Rectangle {
         interval: Application.styleHints.mouseDoubleClickInterval
     }
 
+    // The bar takes the clicks that miss its buttons: one between them must not reach the viewer, where a tap toggles zen
+    // and a double tap fit ↔ 1:1. Below the row, so the buttons still take theirs.
+    MouseArea {
+        anchors.fill: parent
+    }
+
+    // Every button of the bar is round: lit while hovered or focused by Tab, ringed while on (the current rating, the
+    // border mark).
+    component BarButton: ToolButton {
+        id: barButton
+        property bool ringed: false
+        font.pixelSize: 22
+        // The buttons take the keyboard by Tab only, not by a click: a click must not leave the focus on a button, where
+        // Space would press it (on the next picture) instead of the viewer stepping.
+        focusPolicy: Qt.TabFocus
+        ToolTip.visible: hovered
+        background: Rectangle {
+            radius: width / 2
+            color: barButton.hovered || barButton.visualFocus ? Theme.starHover : "transparent"
+            border.color: Theme.starRing
+            border.width: barButton.ringed ? 2 : 0
+        }
+    }
+
     RowLayout {
         id: barRow
         anchors.centerIn: parent
         spacing: 4
-        // The buttons take the keyboard by Tab only, not by a click: a click must not leave the focus on a button, where
-        // Space would press it (on the next picture) instead of the viewer stepping.
-        ToolButton {
+        BarButton {
             text: "≈"
             visible: bar.still
-            font.pixelSize: 22
-            focusPolicy: Qt.TabFocus
-            ToolTip.visible: hovered
             ToolTip.text: words.text("ui-find-similar-tooltip")
             onClicked: bar.findSimilarRequested()
         }
-        // Borders found: marked as not a border while checked. The checked state is the query's, not the button's own: a
+        // Borders found: marked as not a border while ringed. The ring is the query's state, not the button's own: a
         // refused or failed mark leaves the button as the photo is.
-        ToolButton {
+        BarButton {
             text: "▭"
             visible: bar.hasBorders
-            checked: bar.borderMarked
-            focusPolicy: Qt.TabFocus
+            ringed: bar.borderMarked
             font.family: Theme.symbolFamily
-            font.pixelSize: 22
             font.strikeout: bar.borderMarked
-            ToolTip.visible: hovered
             ToolTip.text: bar.borderMarked ? words.text("ui-unmark-not-border") : words.text("ui-not-a-border")
             onClicked: bar.borderMarkRequested()
         }
-        ToolButton {
+        BarButton {
             text: "⟲"
             font.family: Theme.symbolFamily
-            font.pixelSize: 22
-            focusPolicy: Qt.TabFocus
-            ToolTip.visible: hovered
             ToolTip.text: words.text("ui-turn-left")
             onClicked: bar.turnRequested(-1)
         }
         Repeater {
             model: 6
-            ToolButton {
+            BarButton {
                 id: star
                 required property int index
                 text: Ratings.symbol(index)
                 // ☆ (no rating) is a symbol; the other ratings are emoji.
                 font.family: index === 0 ? Theme.symbolFamily : Theme.emojiFamily
-                font.pixelSize: 22
-                focusPolicy: Qt.TabFocus
-                ToolTip.visible: hovered
+                ringed: bar.rating === index
                 ToolTip.text: words.phrase("ui-stars", index, words.count(index), "")
-                background: Rectangle {
-                    radius: width / 2
-                    color: star.hovered ? Theme.starHover : "transparent"
-                    border.color: Theme.starRing
-                    border.width: bar.rating === star.index ? 2 : 0
-                }
                 onClicked: {
                     if (starGuard.running && bar.lastStar === star.index)
                         return;
@@ -107,12 +112,9 @@ Rectangle {
                 }
             }
         }
-        ToolButton {
+        BarButton {
             text: "⟳"
             font.family: Theme.symbolFamily
-            font.pixelSize: 22
-            focusPolicy: Qt.TabFocus
-            ToolTip.visible: hovered
             ToolTip.text: words.text("ui-turn-right")
             onClicked: bar.turnRequested(1)
         }

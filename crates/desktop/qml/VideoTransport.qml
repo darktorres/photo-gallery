@@ -45,6 +45,12 @@ Rectangle {
     radius: 8
     color: Theme.scrimBacking
 
+    // The transport takes the clicks that miss its controls (the times, the gaps, a seek bar that cannot seek): they must
+    // not reach the viewer, where a tap toggles zen. Below the row, so the controls still take theirs.
+    MouseArea {
+        anchors.fill: parent
+    }
+
     RowLayout {
         id: transportRow
         anchors.fill: parent

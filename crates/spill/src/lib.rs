@@ -5,6 +5,8 @@
 //! The root holds only the modules and the names it re-exports: every item lives in its own module, and a module refers to
 //! the module that defines a name, never to the root, so the module graph has no cycle through the root.
 
+#![forbid(unsafe_code)]
+
 pub mod codec;
 pub mod extsort;
 pub mod paged;

@@ -726,7 +726,6 @@ mod tests {
     use pg_jobs_testkit::Quiet;
     use pg_model::cache::ThumbCap;
     use pg_model::ids::FolderId;
-    use pg_model::rules::PathRules;
     use pg_model::versions::THUMBS_VERSION;
     use pg_testkit::run_folder;
     use pg_thumbcache::{Event, Thumb};
@@ -738,8 +737,12 @@ mod tests {
 
     /// The catalog in `dir`: four analyzed files, 1–3 present (3 turned once in the catalog), 4 missing.
     fn catalog_of_four(dir: &Path) -> Catalog {
-        let c =
-            Catalog::prepare(&dir.join("catalog.sqlite"), pg_catalog::Versions::current(), PathRules::Windows).unwrap();
+        let c = Catalog::prepare(
+            &dir.join("catalog.sqlite"),
+            pg_catalog::Versions::current(),
+            pg_platform::native::PATH_RULES,
+        )
+        .unwrap();
         state::add_scan(&c, 1, "D:\\p").unwrap();
         state::add_folder(&c, 1, "D:\\p").unwrap();
         insert(

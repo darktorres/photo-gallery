@@ -1352,7 +1352,8 @@ pub(crate) fn walk_leased<L: Listing>(
         // the batches do: after the folder's removal, none of them writes.
         // What its committed batches did is kept in `partial` first, so a failure here or in the missing marks after it
         // still hands the caller the replaced rows and the temp files (section 5).
-        match lease.pair_after_scan(Coverage { complete, skipped: &skipped }) {
+        // The pairing stops when the pass is asked to (the stop is asked between its pages, `pair.rs`).
+        match lease.pair_after_scan_stoppable(Coverage { complete, skipped: &skipped }, &|| ctl.stop_requested()) {
             Ok(pairing) => *partial = pairing,
             Err(failed) => {
                 let failed = *failed;

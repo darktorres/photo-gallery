@@ -721,30 +721,24 @@ mod tests {
     #[test]
     fn a_borders_due_turning_on_stamps_its_file() {
         let conn = fresh_with_two_files();
-        // (changed, seq, borders_seq) of file 1.
-        let stamps = || -> (i64, i64, i64) {
-            conn.query_row("SELECT changed, seq, borders_seq FROM files WHERE id = 1", [], |r| {
-                Ok((r.get(0).unwrap(), r.get(1).unwrap(), r.get(2).unwrap()))
+        let stamps = || -> (i64, i64) {
+            conn.query_row("SELECT changed, seq FROM files WHERE id = 1", [], |r| {
+                Ok((r.get(0).unwrap(), r.get(1).unwrap()))
             })
             .unwrap()
         };
-        let meta = |key: &str| -> i64 {
-            conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).unwrap()
-        };
+        let meta_seq =
+            || -> i64 { conn.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap() };
         let before = stamps();
         conn.execute("UPDATE files SET borders_due = 1 WHERE id = 1", []).unwrap();
-        let (due, borders) = (meta("seq"), meta("borders_seq"));
-        assert_eq!(
-            stamps(),
-            (due, before.1, borders),
-            "due on: changed at the change number; the thumbnails' seq is not moved"
-        );
+        let due = meta_seq();
+        assert_eq!(stamps(), (due, due), "due on: changed and seq at the new change number");
         assert!(due > before.0);
         conn.execute("UPDATE files SET borders_due = 1 WHERE id = 1", []).unwrap();
-        assert_eq!(stamps(), (due, before.1, borders), "already due: a write that changes nothing stamps nothing");
-        assert_eq!((meta("seq"), meta("borders_seq")), (due, borders), "and moves no change number");
+        assert_eq!(stamps(), (due, due), "already due: a write that changes nothing stamps nothing");
+        assert_eq!(meta_seq(), due, "and moves no change number");
         conn.execute("UPDATE files SET borders_due = 0 WHERE id = 1", []).unwrap();
-        assert_eq!(stamps(), (due, before.1, borders), "due off stamps nothing");
+        assert_eq!(stamps(), (due, due), "due off stamps nothing");
     }
 
     /// `folders.present` counts each folder's present files: a file's going missing and present again, its move to another

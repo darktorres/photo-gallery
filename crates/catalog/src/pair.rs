@@ -131,8 +131,8 @@ struct PairScan<'a> {
     held: HeldLease<'a>,
     /// The walk's count of the rows it marked in its set: the fresh total is read from it.
     seen: &'a SeenCount,
-    /// Set to stop the pairing between two pages.
-    stop: &'a AtomicBool,
+    /// Asked before each page whether the pairing stops (`true`: it does).
+    stop: &'a (dyn Fn() -> bool + Sync),
     /// The fresh rows a page reads, and writes in one transaction.
     page: usize,
 }
@@ -153,8 +153,7 @@ pub(crate) fn after_scan(
     coverage: Coverage<'_>,
     seen: &SeenCount,
 ) -> std::result::Result<Pairing, Box<PairingFailed>> {
-    let never = AtomicBool::new(false);
-    after_scan_stoppable(conn, held, coverage, seen, &never, SWEEP_BATCH)
+    after_scan_stoppable(conn, held, coverage, seen, &|| false, SWEEP_BATCH)
 }
 
 /// [`after_scan`], stoppable (3.2): `stop` is checked before each page, and a stop returns the pairing so far with
@@ -166,7 +165,7 @@ pub(crate) fn after_scan_stoppable(
     held: HeldLease<'_>,
     coverage: Coverage<'_>,
     seen: &SeenCount,
-    stop: &AtomicBool,
+    stop: &(dyn Fn() -> bool + Sync),
     page: usize,
 ) -> std::result::Result<Pairing, Box<PairingFailed>> {
     PairScan { conn, held, seen, stop, page }.pair_after_scan(coverage)
@@ -186,7 +185,7 @@ impl ScanLease<'_> {
     pub fn pair_after_scan_stoppable(
         &self,
         coverage: Coverage<'_>,
-        stop: &AtomicBool,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> std::result::Result<Pairing, Box<PairingFailed>> {
         after_scan_stoppable(&self.conn, self.held(), coverage, &self.seen, stop, SWEEP_BATCH)
     }
@@ -510,7 +509,7 @@ impl PairScan<'_> {
         drop(tail);
 
         let close = pg_span::pg_span!(tracing::Level::INFO, "rebind.close").entered();
-        // The count reads the unpaired index (`files_unpaired`, on `id` for `unpaired = 1`: the library's unpaired rows, which
+        // The count reads the unpaired index (`files_unpaired`, on `folder_id` for `unpaired = 1`: the library's unpaired rows, which
         // are few), joined to the root's folders by their path key, so it is not a scan of the root's files. Named for the
         // watchdog all the same.
         out.unpaired_with_data = {
@@ -680,7 +679,7 @@ struct PagedWalk<'a> {
     held: HeldLease<'a>,
     under: &'a Subtree,
     skipped: &'a SkipCover,
-    stop: &'a AtomicBool,
+    stop: &'a (dyn Fn() -> bool + Sync),
     page: usize,
 }
 
@@ -702,8 +701,8 @@ fn in_batches(
     let PagedWalk { conn, held, under, skipped, stop, page } = walk;
     loop {
         pg_span::tick();
-        // The stop flag is read between pages: a page that began is committed whole, and the next one is not begun.
-        if stop.load(Ordering::SeqCst) {
+        // The stop is asked between pages: a page that began is committed whole, and the next one is not begun.
+        if stop() {
             return Ok(true);
         }
         // A probe outside any write transaction: a root with no fresh row past `after` takes no write lock.
@@ -2222,7 +2221,9 @@ mod tests {
                 let (c, second) = two_walks(rules);
                 let held = HeldLease { scan: second, rules, root: &root };
                 let never = AtomicBool::new(false);
-                let got = after_scan_stoppable(&c.conn, held, coverage, &c.seen, &never, page).unwrap();
+                let got =
+                    after_scan_stoppable(&c.conn, held, coverage, &c.seen, &|| never.load(Ordering::SeqCst), page)
+                        .unwrap();
                 assert_eq!(got, want, "{rules:?}: the pages of {page}");
                 assert_eq!(file_rows(&c), want_rows, "{rules:?}: the rows at pages of {page}");
             }
@@ -2241,16 +2242,20 @@ mod tests {
 
             let (whole, second) = two_walks(rules);
             let held = HeldLease { scan: second, rules, root: &root };
-            let uninterrupted = after_scan_stoppable(&whole.conn, held, coverage, &whole.seen, &never, 1).unwrap();
+            let uninterrupted =
+                after_scan_stoppable(&whole.conn, held, coverage, &whole.seen, &|| never.load(Ordering::SeqCst), 1)
+                    .unwrap();
 
             let (c, second) = two_walks(rules);
             let held = HeldLease { scan: second, rules, root: &root };
             let stop = Arc::new(AtomicBool::new(false));
             fault::stop_after(2, stop.clone());
-            let first = after_scan_stoppable(&c.conn, held, coverage, &c.seen, &stop, 1).unwrap();
+            let first =
+                after_scan_stoppable(&c.conn, held, coverage, &c.seen, &|| stop.load(Ordering::SeqCst), 1).unwrap();
             assert!(first.stopped, "{rules:?}: the stop lands between two pages");
             stop.store(false, Ordering::SeqCst);
-            let rest = after_scan_stoppable(&c.conn, held, coverage, &c.seen, &stop, 1).unwrap();
+            let rest =
+                after_scan_stoppable(&c.conn, held, coverage, &c.seen, &|| stop.load(Ordering::SeqCst), 1).unwrap();
             assert!(!rest.stopped, "{rules:?}: the resumed pairing runs to its end");
 
             assert_eq!(first.rebound + rest.rebound, uninterrupted.rebound, "{rules:?}: rebound");

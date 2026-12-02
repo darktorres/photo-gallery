@@ -22,10 +22,9 @@
 //! (`files_pending_stamp`, `files_borders_stamp`: the two triggers of `baseline.sql`'s Upgrade section). Pass B turns the 2s
 //! into 1s. The lists these flags feed are gated (D32) until both passes have run ([`Catalog::gate`]).
 //!
-//! **The lease** (D16). A runner takes `meta.upgrade_lease` in its first statement of each batch (`holder epoch`, a
-//! heartbeat in Unix seconds, expiring with `SCAN_LEASE_SECS` as a scan's does). It lives in `meta`, not `scan_leases`, because
-//! `scan_leases`' readers (`roots::begin_scan`, `removal`'s release) take every row of the table as a walk, so a lease row of
-//! another kind would refuse scans; the table can take the kind when those readers do (see the report of this step).
+//! **The lease** (D16). A runner takes the upgrade's row of `scan_leases` (`kind = 'upgrade'`, id -1) in its first statement of
+//! each batch: a heartbeat in Unix seconds, expiring with `SCAN_LEASE_SECS` as a scan's does. The scan readers (`roots::begin_scan`,
+//! `removal`'s release) read only the `scan` rows.
 //!
 //! **The keys step runs before any scan.** It is the one step no gate covers. A scan, or any other writer that inserts a
 //! folder, that runs while the keys are stale inserts its folder under the old key, which can collide with another folder's
@@ -359,27 +358,39 @@ fn holder_token() -> String {
     format!("{:x}-{:x}", std::process::id(), nanos)
 }
 
+/// The upgrade's row in `scan_leases` (`kind = 'upgrade'`). No scan takes a negative id, so the row cannot collide with one.
+const UPGRADE_LEASE: i64 = -1;
+
 /// Takes the upgrade's lease for `holder` as the first statement of a batch: free, or its own, or expired (its heartbeat is
 /// older than `SCAN_LEASE_SECS`). Renews it. `false` when another holder has it.
 fn hold(conn: &Connection, holder: &str) -> rusqlite::Result<bool> {
-    let (value, now): (String, i64) =
-        conn.query_row("SELECT value, unixepoch() FROM meta WHERE key = 'upgrade_lease'", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    let (who, at) = value.split_once(' ').unwrap_or(("", "0"));
-    let at: i64 = at.parse().unwrap_or(0);
-    if !who.is_empty() && who != holder && now - at <= SCAN_LEASE_SECS {
+    let now: i64 = conn.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let held: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT holder, heartbeat FROM scan_leases WHERE id = ?1 AND kind = 'upgrade'",
+            [UPGRADE_LEASE],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((who, at)) = held
+        && who != holder
+        && now - at <= SCAN_LEASE_SECS
+    {
         return Ok(false);
     }
-    conn.execute("UPDATE meta SET value = ?1 WHERE key = 'upgrade_lease'", [format!("{holder} {now}")])?;
+    conn.execute(
+        "INSERT INTO scan_leases(id, root, holder, heartbeat, kind) VALUES (?1, x'', ?2, ?3, 'upgrade')
+         ON CONFLICT(id) DO UPDATE SET holder = excluded.holder, heartbeat = excluded.heartbeat",
+        params![UPGRADE_LEASE, holder, now],
+    )?;
     Ok(true)
 }
 
 /// Gives the upgrade's lease back, when `holder` has it.
 fn release(conn: &Connection, holder: &str) -> Result<()> {
     conn.execute(
-        "UPDATE meta SET value = '' WHERE key = 'upgrade_lease' AND instr(value, ?1) = 1",
-        [format!("{holder} ")],
+        "DELETE FROM scan_leases WHERE id = ?1 AND kind = 'upgrade' AND holder = ?2",
+        params![UPGRADE_LEASE, holder],
     )?;
     Ok(())
 }
@@ -920,9 +931,14 @@ mod tests {
     fn a_held_lease_is_not_run_over() {
         let c = library(3);
         begin_marks(&c.conn, import_bumped()).unwrap();
-        c.conn.execute("UPDATE meta SET value = 'elsewhere ' || unixepoch() WHERE key = 'upgrade_lease'", []).unwrap();
+        c.conn
+            .execute(
+                "INSERT INTO scan_leases(id, root, holder, heartbeat, kind) VALUES (-1, x'', 'elsewhere', unixepoch(), 'upgrade')",
+                [],
+            )
+            .unwrap();
         assert_eq!(c.upgrade_step_sized("mine", 1).unwrap(), Progress::Busy);
-        c.conn.execute("UPDATE meta SET value = '' WHERE key = 'upgrade_lease'", []).unwrap();
+        c.conn.execute("DELETE FROM scan_leases WHERE id = -1", []).unwrap();
         run_to_end(&c, 1);
     }
 

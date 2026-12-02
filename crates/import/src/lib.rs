@@ -28,7 +28,7 @@ use pg_model::progress::PassPhase;
 use pg_span::Counts as _;
 
 /// A work cursor as a pipeline's feed: each page's totals go to the pass's control (a known total is left as it is, since a
-/// skipped row never lowers it: D6; an unknown one goes up by the items it found), and the items are given at most as many
+/// skipped row lowers a known total: D6; an unknown one goes up by the items it found), and the items are given at most as many
 /// as the pipeline asks for.
 /// The import's list and the hashes' are both cursors of work items (`pg_catalog::Cursor`).
 pub(crate) struct ListFeed<'a> {
@@ -45,6 +45,7 @@ impl Feed for ListFeed<'_> {
         let Some(page) = self.cursor.take(want.min(PAGE_ROWS)).map_err(feed_failure)? else {
             return Ok(None);
         };
+        self.ctl.lower_total(page.skipped);
         self.ctl.raise_total(page.found);
         Ok(Some(page.items))
     }

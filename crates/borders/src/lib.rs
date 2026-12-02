@@ -26,7 +26,7 @@ struct Due {
 }
 
 /// The borders' list (a `pg_catalog::Cursor`) as a pipeline's feed: each page's totals go to the pass's control (a known
-/// total is left as it is, since a skipped row never lowers it: D6; an unknown one goes up by the items it found), and the
+/// total goes down by its skipped rows: D6; an unknown one goes up by the items it found), and the
 /// items are given at most as many as the pipeline asks for. Each page is probed once for the ledger's rows of its files
 /// (plan 4.2), so the pass never reads the whole ledger.
 struct BordersFeed<'a> {
@@ -41,6 +41,7 @@ impl Feed for BordersFeed<'_> {
         let Some(page) = self.cursor.take(want.min(PAGE_ROWS)).map_err(|e| Failed::new(Class::Other, e))? else {
             return Ok(None);
         };
+        self.ctl.lower_total(page.skipped);
         self.ctl.raise_total(page.found);
         let ids: Vec<FileId> = page.items.iter().map(|item| item.id).collect();
         let held = self.cursor.failures_among(FilePass::Borders, &ids).map_err(|e| Failed::new(Class::Other, e))?;

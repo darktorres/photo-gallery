@@ -69,6 +69,7 @@ impl Feed for PlaceholdersFeed<'_> {
         let Some(page) = page else {
             return Ok(None);
         };
+        self.ctl.lower_total(page.skipped);
         self.ctl.raise_total(page.found);
         Ok(Some(page.items))
     }

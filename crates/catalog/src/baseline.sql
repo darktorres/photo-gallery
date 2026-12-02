@@ -191,10 +191,11 @@ CREATE TABLE folder_failures(
 );
 
 CREATE TABLE scan_leases(
-    id        INTEGER PRIMARY KEY,     -- the walk's scans row
-    root      BLOB NOT NULL,           -- the folder it walks, as scans.root
+    id        INTEGER PRIMARY KEY,     -- the walk's scans row; -1 for the upgrade's lease (`kind = 'upgrade'`, D16)
+    root      BLOB NOT NULL,           -- the folder it walks, as scans.root (empty for the upgrade)
     holder    TEXT NOT NULL,           -- who walks it, for the refusal's words
-    heartbeat INTEGER NOT NULL         -- Unix seconds: renewed with each batch the walk writes
+    heartbeat INTEGER NOT NULL,        -- Unix seconds: renewed with each batch the walk writes
+    kind      TEXT NOT NULL DEFAULT 'scan' CHECK (kind IN ('scan', 'upgrade'))
 );
 
 CREATE TABLE pairs_owed(
@@ -310,15 +311,15 @@ CREATE TABLE files(
     unpaired      INTEGER NOT NULL DEFAULT 0,
     turns_queued  INTEGER NOT NULL DEFAULT 0,
     borders_due   INTEGER NOT NULL DEFAULT 0,
-    -- The change number of the borders' flag (its own clock, `meta.borders_seq`): the borders cursor's snapshot compares it,
-    -- so a borders flip moves neither `seq` (the thumbnails' source) nor the thumbnails with it.
-    borders_seq   INTEGER NOT NULL DEFAULT 0,
+    -- A row with no volume has no identity: it is a displaced row, and it is missing (the writers' DISPLACE sets both).
+    CHECK (volume IS NOT NULL OR missing = 1),
     FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE
 );
 
 -- Each removal and rename of a file, at the change number it made (RV-0529). A client that kept its list as of an older
--- number reads these to learn of a file that left its list. Never pruned: a retention floor was not chosen, so the table
--- grows with every removal and rename.
+-- number reads these to learn of a file that left its list. Pruned at the end of each Scans pass once it holds more than
+-- `LOG_KEEP` rows, down to the newest `LOG_PRUNED_TO` (`lifecycle::prune_files_log`, plan §3.7): a client whose number is
+-- older than the oldest kept row reloads its list.
 CREATE TABLE files_log(
     seq      INTEGER PRIMARY KEY,
     file_id  INTEGER NOT NULL,
@@ -407,7 +408,7 @@ CREATE INDEX files_borders_due ON files(volume, file_ref & 0xFFFFFFFFFFFF)
     WHERE missing = 0 AND pending = 0 AND borders_due = 1;
 
 -- The unpaired rows, for the `unpaired_with_data` count (3.2).
-CREATE INDEX files_unpaired ON files(id) WHERE unpaired = 1;
+CREATE INDEX files_unpaired ON files(folder_id) WHERE unpaired = 1;
 
 -- views
 CREATE VIEW thumb_clock AS SELECT value AS seq FROM meta WHERE key = 'seq';
@@ -978,7 +979,6 @@ INSERT INTO meta(key, value) VALUES ('log_horizon', 0);
 INSERT INTO meta(key, value) VALUES ('pairing_epoch', 0);
 INSERT INTO meta(key, value) VALUES ('pairing_version', 1);
 INSERT INTO meta(key, value) VALUES ('seq', 0);
-INSERT INTO meta(key, value) VALUES ('borders_seq', 0);
 -- How many Retries of a pass's failed files have been made (`relist_failures`): a pass's failures found before one are
 -- not recorded after it (`Catalog::record_failures_since`).
 INSERT INTO meta(key, value) VALUES ('failure_retries', 0);
@@ -1026,9 +1026,7 @@ CREATE TRIGGER files_borders_stamp AFTER UPDATE OF borders_due ON files
 WHEN old.borders_due IS NOT 1 AND new.borders_due = 1
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
-    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
-    UPDATE meta SET value = value + 1 WHERE key = 'borders_seq';
-    UPDATE files SET borders_seq = (SELECT value FROM meta WHERE key = 'borders_seq') WHERE id = new.id;
+    UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
 END;
 
 -- ---------------------------------------------------------------------------------------------------------------------
@@ -1066,9 +1064,7 @@ CREATE TRIGGER files_borders_stamp AFTER UPDATE OF borders_due ON files
 WHEN old.borders_due IS NOT 1 AND new.borders_due = 1 AND (SELECT bulk FROM counts WHERE id = 1) = 0
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
-    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
-    UPDATE meta SET value = value + 1 WHERE key = 'borders_seq';
-    UPDATE files SET borders_seq = (SELECT value FROM meta WHERE key = 'borders_seq') WHERE id = new.id;
+    UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
 END;
 
 -- The Upgrade's step keys (`upgrade.rs`): 2^62 when the step is not due, else `phase << 48 | cursor`. The preparation sets
@@ -1082,6 +1078,5 @@ INSERT INTO meta(key, value) VALUES ('upgrade_keys', 4611686018427387904);
 INSERT INTO meta(key, value) VALUES ('upgrade_thumbs', 4611686018427387904);
 INSERT INTO meta(key, value) VALUES ('upgrade_held', 4611686018427387904);
 -- The Upgrade's lease between app instances (D16, in `meta` for now, see `upgrade.rs`): `holder epoch`, '' when free.
-INSERT INTO meta(key, value) VALUES ('upgrade_lease', '');
 -- Bumped by the preparation when the import mark changes (D20): the thumbnail pass's epoch.
 INSERT INTO meta(key, value) VALUES ('thumb_epoch', 0);

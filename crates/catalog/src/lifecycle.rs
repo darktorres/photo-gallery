@@ -627,8 +627,8 @@ impl Catalog {
     /// `LOG_PRUNED_TO`, in pages of `SWEEP_BATCH` rows, each page a write transaction of its own. The newest seq a page
     /// deletes is `meta.log_horizon` (see `prune_log`). Returns the rows deleted.
     ///
-    /// Nothing calls it yet: the Scans pass of the library (`crates/library`) runs it at the end of each pass, once the
-    /// grid's log reader (7.1) is in place. Until then the log grows as it did.
+    /// The Scans pass of the library runs it after each complete walk (`crates/library/src/passes.rs`). The grid's log reader
+    /// (7.1) is not built yet, so nothing reads the log's older rows.
     pub fn prune_files_log(&self) -> Result<u64> {
         prune_log(&self.conn, LOG_KEEP, LOG_PRUNED_TO, SWEEP_BATCH)
     }

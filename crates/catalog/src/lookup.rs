@@ -389,7 +389,7 @@ mod stamp_tests {
     #[test]
     fn a_displaced_row_has_no_stamp() {
         let (c, _) = one_file(PathRules::Windows);
-        c.conn.execute("UPDATE files SET volume = NULL, file_ref = NULL WHERE id = 1", []).unwrap();
+        c.conn.execute("UPDATE files SET volume = NULL, file_ref = NULL, missing = 1 WHERE id = 1", []).unwrap();
         assert_eq!(c.stamp_of(FileId::new(1)).unwrap(), None);
         assert_eq!(c.find_by_stamp(the_file()).unwrap(), None);
     }

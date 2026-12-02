@@ -174,7 +174,7 @@ impl Catalog {
         }
         tx.execute("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1", [SCAN_LEASE_SECS])?;
         let held: Vec<(Vec<u8>, String)> = tx
-            .prepare("SELECT root, holder FROM scan_leases ORDER BY id")?
+            .prepare("SELECT root, holder FROM scan_leases WHERE kind = 'scan' ORDER BY id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (other, holder) in held {

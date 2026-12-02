@@ -544,7 +544,7 @@ fn marker_present(conn: &Connection, bytes: &[u8]) -> Result<bool> {
 /// Deletes the leases of the walks under `path`, as `begin_scan` matches them (by the rules).
 fn release_leases(tx: &Transaction<'_>, rules: PathRules, path: &RulePath) -> Result<()> {
     let leases: Vec<(i64, Vec<u8>)> = tx
-        .prepare("SELECT id, root FROM scan_leases")?
+        .prepare("SELECT id, root FROM scan_leases WHERE kind = 'scan'")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, walked) in leases {

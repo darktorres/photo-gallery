@@ -163,7 +163,8 @@ fn changes<'a>(
     let mut kept = Kept::new(sort_root(catalog), rows);
     // A failure found in the callback is the merge's, and is returned after it: the callback has no way to return one.
     let mut push_error: Option<Error> = None;
-    let mut bad: Vec<FileId> = Vec::new();
+    let mut bad = Bad::new(sort_root(catalog), rows);
+    let mut bad_error: Option<Error> = None;
     let mut entry_error: Option<pg_thumbcache::Error> = None;
     let read = cache
         .with_entries(height, |next| {
@@ -185,7 +186,10 @@ fn changes<'a>(
                         mtime == candidate.mtime && rotation == i64::from(candidate.turns)
                     }
                     Some(EntryRow::Bad { file_id }) if file_id == candidate.id => {
-                        bad.push(file_id);
+                        if let Err(e) = bad.push(file_id) {
+                            bad_error = Some(e);
+                            return ControlFlow::Break(());
+                        }
                         false
                     }
                     _ => false,
@@ -205,12 +209,15 @@ fn changes<'a>(
     if let Some(e) = push_error {
         return Err(e);
     }
+    if let Some(e) = bad_error {
+        return Err(e);
+    }
     // Best effort, as a touch is: an entry that can't be forgotten now is a miss again at the next pass.
-    for file_id in bad {
+    bad.each(|file_id| {
         if let Err(e) = cache.forget_height(file_id, height) {
             pg_platform::diag::failure("forget_dropped", &e.to_string());
         }
-    }
+    })?;
     let needed = kept.count;
     let snapshot =
         Snapshot { height, seq: read.seq, evictions, since_checked: read.since_checked, volumes: volumes.to_vec() };
@@ -331,6 +338,64 @@ type Reduce = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
 
 fn no_reduce(_: &[u8], _: &[u8]) -> Option<Vec<u8>> {
     None
+}
+
+/// The malformed entries the changes merge meets, whose rows are forgotten once the merge is over. In RAM while they fit one
+/// page, then in an external sort beyond it (plan §4.6), so the merge keeps no list that grows with them.
+struct Bad {
+    memory: Vec<i64>,
+    sort: Option<ExtSort>,
+    root: PathBuf,
+    rows: usize,
+}
+
+/// A file id as the sort holds it: 8 big-endian bytes, which order as the ids do (they are not negative).
+fn by_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    a.cmp(b)
+}
+
+impl Bad {
+    fn new(root: PathBuf, rows: usize) -> Bad {
+        Bad { memory: Vec::new(), sort: None, root, rows: rows.max(1) }
+    }
+
+    /// Records a malformed entry's file.
+    fn push(&mut self, file_id: FileId) -> Result<()> {
+        let id = file_id.get();
+        if let Some(sort) = self.sort.as_mut() {
+            return sort.push(&id.to_be_bytes()).map_err(sort_error);
+        }
+        self.memory.push(id);
+        if self.memory.len() > self.rows {
+            let dir = SpillDir::create(&self.root.join(sort_folder_name())).map_err(sort_error)?;
+            let mut sort = ExtSort::new(dir, DEFAULT_SORT_BUFFER, by_bytes);
+            for id in self.memory.drain(..) {
+                sort.push(&id.to_be_bytes()).map_err(sort_error)?;
+            }
+            self.sort = Some(sort);
+        }
+        Ok(())
+    }
+
+    /// Calls `forget` with each recorded file once; beyond a page the ids are read back from the sort, in order.
+    fn each(self, mut forget: impl FnMut(FileId)) -> Result<()> {
+        match self.sort {
+            None => {
+                for id in self.memory {
+                    forget(FileId::new(id));
+                }
+            }
+            Some(sort) => {
+                for record in sort.merge_reduce(no_reduce).map_err(sort_error)? {
+                    let record = record.map_err(sort_error)?;
+                    // Every record is the 8 bytes `push` wrote, so a record of another length is skipped, not forgotten.
+                    let Ok(bytes) = <[u8; 8]>::try_from(record.as_slice()) else { continue };
+                    forget(FileId::new(i64::from_be_bytes(bytes)));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The changes' owed items, as the merge finds them: in RAM while they fit one page, then in an external sort by (volume,
@@ -776,6 +841,19 @@ mod tests {
         )
         .unwrap();
         (cache, watch)
+    }
+
+    /// Beyond a page the malformed entries go to the sort, and each comes back once, in order.
+    #[test]
+    fn the_malformed_entries_beyond_a_page_are_spilled_and_come_back_in_order() {
+        let dir = pg_testkit::run_folder(SCRATCH, "bad-spill").unwrap();
+        let mut bad = Bad::new(dir, 2);
+        for id in [9_i64, 3, 7, 3, 1] {
+            bad.push(FileId::new(id)).unwrap();
+        }
+        let mut got = Vec::new();
+        bad.each(|file| got.push(file.get())).unwrap();
+        assert_eq!(got, vec![1, 3, 3, 7, 9]);
     }
 
     /// A thumbnail of `bytes` bytes for file `file_id` at `height` px, as of `mtime`.

@@ -126,8 +126,10 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 - [x] `files_identity`, `folders_path_key`, `files_present_order`, `folders.present` and its triggers.
 - [x] `file_writes` parked columns and their partial indexes; `write_parked_roots`, `write_parked_folders`; `root_removals.cursor`; `hash_runs` and its triggers; `counts` and its 14 triggers; `log_horizon`; the status-crossing triggers.
 - [x] `files_unpark_writes` trigger.
-- [ ] `files_unpaired` is keyed on `id` (`baseline.sql`). The plan now says `folder_id` (decision in §3.2). The index needs changing.
-- [ ] `files.borders_seq` and `meta.borders_seq` (added by `b9f9da06`). Decision 10 says to revert to one `seq`.
+- [x] `files_unpaired` is keyed on `folder_id` (plan §2.1 and §3.2; `baseline.sql`).
+- [x] The borders clock is reverted: `files.borders_seq` and `meta.borders_seq` are gone, and the trigger stamps `seq` (decision 10).
+- [x] `scan_leases` takes a `kind` column; the upgrade's lease is its row (`kind = 'upgrade'`, id -1). The scan readers read only `kind = 'scan'`; the `meta.upgrade_lease` seed is gone (decision 15).
+- [x] `CHECK (volume IS NOT NULL OR missing = 1)` on `files`: a row without a volume is a displaced, missing row (decision 13).
 - [ ] `links`, `links_present`, `links_order`, `folders.volume/file_ref/parent_id`. Needs MFT step 1.
 - [ ] `scans.kind`, `scans.usn_state`, `files.own_from/own_usn/content_gen`, the USN journal tables, `folder_journal`. Needs §3.9.
 - [ ] `pdq_indexed`, `pdq_near`, the PDQ tables. Needs §5.0.
@@ -166,7 +168,7 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 - [x] Counts, option C (the user's choice): the progress line and the driver's status show the due steps.
 - [x] The Upgrade's held step tags its write (`upgrade.held`).
 - [ ] Verify the GUI rendering of the progress line. The Qt crates are not built.
-- [ ] The upgrade lease moves from `meta.upgrade_lease` to a kind in `scan_leases` (decision 15, D16).
+- [x] The upgrade lease is a kind in `scan_leases` (decision 15, D16).
 - [ ] The bulk walk's second stream, which returns flag-2 rows. Pass B stands in for it (decision 14).
 - [ ] Remove Pass B once the stream exists.
 - [ ] Counter-family recounts (no mark yet), shadow steps, the concurrent-writes proptest.
@@ -200,9 +202,9 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 
 - [x] `pair_after_scan_stoppable` (stop flag, resume position in `temp.pair_cursor`).
 - [x] Ambiguous-set spills, `SkipCover`, the `reference_pair` oracle.
-- [ ] The scan calls the non-stoppable `pair_after_scan` (`scan/src/lib.rs`). Wiring needs a stop handle from `pg-jobs` `Control`, which only exposes `stop_requested()`. The plan (§3.2) says `in_batches` checks the Control between pages.
-- [ ] `files_unpaired` keyed on `folder_id` (plan §2.1 and §3.2). The schema has it on `id` (see §2.1).
-- [ ] `unpaired_with_data` reads through that index, joined with the root's folders.
+- [x] The scan calls the stoppable pairing (`pair_after_scan_stoppable`, `scan/src/walk.rs`) with the pass's `Control` stop check. The pairing takes a stop predicate, as the thumbs pass does.
+- [x] `files_unpaired` keyed on `folder_id` (plan §2.1 and §3.2).
+- [x] `unpaired_with_data` reads through that index, joined with the root's folders (its count query names the index).
 
 ### 3.3 mark_missing: Built
 
@@ -231,7 +233,7 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 ### 3.7 Housekeeping (`prune_files_log`): Built
 
 - [x] `prune_files_log`, `LOG_KEEP` 1M, `LOG_PRUNED_TO` 512k; called from the Scans pass's `Done` arm.
-- [ ] The `files_log` comment in `baseline.sql` still says "Never pruned". Fix the comment.
+- [x] The `files_log` comment in `baseline.sql` describes the pruning that exists (§3.7).
 
 ### 3.8 Missing-writer allowlist and fan-out: Built
 
@@ -257,7 +259,7 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 - [x] `FolderCache` returns `Arc<[u8]>`.
 - [x] The pending-import oracles end in `f.id` (a total tiebreak).
 - [ ] Hashes resume rebuilds the owed set after a stop. The 4,096 bound holds per fetch, not across starts.
-- [ ] The NULL-volume walk under `VolumeSet::All` (decision 13). Today's statement is the oracle.
+- [x] NULL-volume rows cannot be pending: the `CHECK` on `files` makes a row without a volume missing (decision 13). No separate walk is needed.
 - [ ] The bulk walk's second stream (decision 14). Stays a hook until §2.5 builds it.
 
 ### 4.2 Borders pass on the cursor: Built, with a pending revert
@@ -266,7 +268,7 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 - [x] `files_borders_stamp` trigger and its schema test.
 - [x] The no-op `lower_total` calls are removed from import, borders and thumbs (this was wrong: see decision 12).
 - [ ] Revert the separate borders clock: `files.borders_seq`, `meta.borders_seq`, the trigger's `borders_seq` write, and the cursor's clock (decision 10). A borders flip stamps `changed` and `seq`.
-- [ ] Change the borders test to assert the stamp, not its absence.
+- [x] The borders trigger test asserts the stamp: a flip to due stamps `changed` and `seq`, and nothing else moves.
 - [ ] Restore `lower_total` for skipped rows (decision 12, D6).
 
 ### 4.3 Write-back queue: Built (tests pass at `fe136ad9`)
@@ -294,7 +296,7 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 - [x] Keyset walk per volume over `files_present_order`, with no checkpoint; id-order merge with a checkpoint, and `ExtSort` beyond one page.
 - [x] `thumb_walk_page`, `thumb_failures_among`, `checkpoints.walk`, `meta.full_memo`.
 - [x] The pending tests' fixture uses the native path rules (`fe136ad9`).
-- [ ] The changes merge's `bad` Vec spills through `pg-spill` (plan §4.6).
+- [x] The changes merge's `bad` list spills through `pg-spill` beyond a page (plan §4.6). Test: `the_malformed_entries_beyond_a_page_are_spilled_and_come_back_in_order`.
 - [ ] `thumb_candidates(None)` (66.8 s) is reached only when a checkpoint is ahead of the catalog. Guard it.
 - [ ] A plan guard on `entries_at`.
 
@@ -455,24 +457,24 @@ These were taken by a worker or by a reading of the plan. Each outcome is applie
 7. **`LayoutY` conversions are base-relative.** **Outcome:** confirmed and tested.
 8. **`merge_reduce` requires an associative reduce.** **Outcome:** written into §1.6; a grouping test exists.
 9. **Priority headroom** (pass 64 MiB, maintenance 256 MiB, interactive none). **Outcome:** written into §1.6.
-10. **`files_pending_stamp` shifts `seq`.** **Outcome:** D8 says so. Code pending: revert the borders clock (§4.2), so a borders flip stamps `seq` as well.
+10. **`files_pending_stamp` shifts `seq`.** **Outcome:** D8 says so. Done: the borders clock is reverted (§4.2), so a borders flip stamps `seq` as well.
 11. **Rebuild carry of `analysis.borders_due`.** **Outcome:** kept; the plan moves the flag to `files` (§2.1), and the rebuild's Derive fills it.
-12. **Cursor total rule.** **Outcome:** D6 says skipped rows lower the total. Code pending: restore the `lower_total` calls (§4.2). The earlier decision was wrong.
-13. **NULL-volume rows under `VolumeSet::All`.** **Outcome:** keep the old behaviour; rows with a NULL volume are walked. Code pending (§4.1).
+12. **Cursor total rule.** **Outcome:** D6 says skipped rows lower the total. Done: the import, borders and placeholder feeds call `lower_total` for each page's skipped rows (§4.2). The earlier decision was wrong.
+13. **NULL-volume rows under `VolumeSet::All`.** **Outcome:** done differently: a `CHECK` on `files` makes a row without a volume missing, so no NULL-volume row is ever pending, and the old statement and the cursor agree (§4.1).
 14. **Upgrade Pass B.** **Outcome:** the plan has no second pass. A flag-2 row returns through the exit triggers and the bulk walk's second stream. Pass B stands in until the stream exists. Code pending (§2.5).
-15. **Upgrade lease in `meta`.** **Outcome:** D16 says a kind in `scan_leases`. Code pending (§2.5).
+15. **Upgrade lease in `meta`.** **Outcome:** D16 says a kind in `scan_leases`. Done (§2.5): the lease is the `kind = 'upgrade'` row.
 16. **Authorizer statement tags.** **Decided:** (a), a thread-local tag set around each allowed write, with the authorizer denying untagged writes. **Done** under `instrumented`: `pg_dbfile::write_tag`, `guard_writes`, and `execute_write` (which compiles each run, so the check covers every execution, and the app keeps its statement cache). The seven production sites are tagged. Checked: the instrumented driver's scan, deletion, touch and rescan exit 0 with no denials, and `pg-catalog`'s 550 tests pass in both configurations.
 
 Decided by the user: the Upgrade's pending count (§2.5) is option C. `CatalogCounts` keeps its meaning; the progress line and the driver's status show the due steps.
 
 ## Known gaps and follow-ups
 
-- [ ] Wire the scan to `pair_after_scan_stoppable`, with a stop handle from `pg-jobs` `Control` (§3.2).
-- [ ] The `files_unpaired(folder_id)` index (§3.2, Q-S2 (a)); the schema has it on `id`.
-- [ ] The `files_log` comment that says it is never pruned (§3.7).
+- [x] The scan runs `pair_after_scan_stoppable` with the pass's stop check (§3.2).
+- [x] The `files_unpaired(folder_id)` index (§3.2, Q-S2 (a)).
+- [x] The `files_log` comment that said it is never pruned (§3.7).
 - [ ] The `set_rating` test (§1.4), which needs the desktop app.
-- [ ] `Control::lower_total` needs its callers back for skipped rows (decision 12).
-- [ ] The thumbs changes merge's `bad` Vec spills through `pg-spill` (§4.6).
+- [x] `Control::lower_total` has its callers back for skipped rows (decision 12).
+- [x] The thumbs changes merge's `bad` list spills through `pg-spill` (§4.6).
 
 ## Validation
 
@@ -489,6 +491,8 @@ Since then (2026-12-02), in the tests that were run:
 - [x] `tools/boundaries.py` passes, including the `no_memory_temp` check.
 - [x] The workspace compiles without the Qt crates, all targets.
 - [x] The instrumented driver's scan, deletion, touch and rescan exit 0 on a 2,000-file library.
+- [x] This round's test runs: `pg-catalog`'s lookup, schema, writers, pair, upgrade, roots, removal and lifecycle tests (142, 135, 98 and 47 in the groups run); `pg-scan` (76); `pg-thumbs` (25, with the new spill test).
+- [x] `pg-library`'s library tests: 79 of 80 passed. `park_tests::a_stop_while_the_removal_waits_keeps_the_folder_parked` failed once and passed on two reruns: flaky, not explained.
 - [ ] `just lint` and `check-linux` have not run since `fe136ad9`.
 - [ ] The Qt crates (`pg-desktop`, `pg-gallery`, `qt_thread`) have not been built or linted.
 

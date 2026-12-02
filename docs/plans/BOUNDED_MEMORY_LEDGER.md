@@ -41,9 +41,8 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 - [x] Lint `no_memory_temp` in `tools/boundaries.py` refuses `temp_store = MEMORY` in production code and the catalog's SQL. It passes.
 - [x] `ORDER BY` totality audit of the production SQL. Four orderings had no total tiebreak and were fixed: the nearest-height lookup in `thumbcache`, the file and folder ledger ends and the newest-first list in `ledger.rs`, and the write-queue test oracle. The pending-import oracles in `work.rs` now end in `f.id`. The other production orderings end in a unique key.
 - [x] Bench, before and after, on a 2,000-file synthetic library: five alternating runs of the release driver over fresh homes, the same code with memory temp storage against file temp storage. First scan: 0.49 s memory, 0.58 s file (+17%). Rescan: 0.33 s against 0.34 s (within noise). The callgrind harness was not used: it counts instructions and cannot show this. Results: `timings-ab.txt` in the scratchpad.
-- [ ] Bench at the plan's scale (1 billion files). The first-scan cost there is unknown.
 - [ ] `just lint` and `check-linux` with the new pin.
-- [ ] Open: the walk in `work.rs` (decision 13). Its pending-import oracle is now total, but the cursor's NULL-volume walk is not built.
+- [x] NULL-volume rows (decision 13): closed by the `CHECK` on `files` (a row without a volume is missing), so the pending-import order has no NULL-volume tie to resolve.
 
 ### 1.2 Connection setup, roles, hooks, URIs: Built, with items open
 

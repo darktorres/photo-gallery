@@ -3,12 +3,55 @@
 //! or checks. Production code reads through the catalog's functions. Each returns the statement's error, so a test
 //! fails with it.
 
+use std::path::Path;
+
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::queue::MAX_ATTEMPTS;
 use pg_model::ids::FileId;
 use pg_model::turns::Turns;
 use rusqlite::{OptionalExtension, params};
+
+/// Lowers the import version mark of the catalog file at `path` by one, as an older build would have left it: this build's
+/// open then finds the import step due. For the driver's tests of the upgrade's status.
+pub fn lower_import_version_on_disk(path: &Path) -> rusqlite::Result<()> {
+    rusqlite::Connection::open(path)?
+        .execute("UPDATE meta SET value = value - 1 WHERE key = 'import_version'", [])
+        .map(|_| ())
+}
+
+/// Writes the parked rows of the write-back's prober tests into the catalog file at `path` (made by `Catalog::prepare`):
+/// library root 1 at `root` in state `root_state`, and `folders` folders under it (ids 2 and up), each parked at `recheck`.
+pub fn park_tree_on_disk(
+    path: &Path,
+    root: &[u8],
+    folders: i64,
+    root_state: i64,
+    recheck: i64,
+) -> rusqlite::Result<()> {
+    let raw = rusqlite::Connection::open(path)?;
+    raw.execute("INSERT INTO roots(id, path, added) VALUES (1, ?1, 0)", [root])?;
+    raw.execute("INSERT INTO mfolders(id, key) VALUES (1, X'01')", [])?;
+    raw.execute(
+        "INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('D:\\p' AS BLOB), CAST('d:\\p' AS BLOB), 1)",
+        [],
+    )?;
+    raw.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO folders(id, path, path_key, mid)
+         SELECT i, CAST('D:\\p\\f' || i AS BLOB), CAST('d:\\p\\f' || i AS BLOB), 1 FROM n",
+        [folders + 1],
+    )?;
+    raw.execute(
+        "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at) SELECT id, 1, ?1 FROM folders WHERE id > 1",
+        [recheck],
+    )?;
+    raw.execute(
+        "INSERT INTO write_parked_roots(root_id, path, recheck_at, state) VALUES (1, ?1, 0, ?2)",
+        params![root, root_state],
+    )?;
+    Ok(())
+}
 
 /// A scan row. Ids are the test's own: [`super::insert`] needs scan 1, and the folders its files name.
 pub fn add_scan(c: &Catalog, id: i64, root: &str) -> Result<()> {

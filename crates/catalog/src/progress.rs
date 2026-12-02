@@ -70,7 +70,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::Role;
+    use crate::role::Role;
 
     /// Records the phases and the byte counts, each in the order reported.
     #[derive(Default)]
@@ -112,7 +112,7 @@ mod tests {
 
     use pg_platform::native::PATH_RULES;
 
-    use crate::Catalog;
+    use crate::core::Catalog;
     use crate::schema::{BASELINE, Migration, SchemaSet, Step};
     use crate::test_support::versions;
 

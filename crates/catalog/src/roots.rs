@@ -43,13 +43,15 @@ use pg_model::rules::{Path as RulePath, PathRules};
 use pg_span::Counts;
 
 use crate::convert::identity_to_sql;
-use crate::core::{Catalog, ScanLease};
+use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::keyset::{Dir, KeySeek};
 use crate::lease::HeldLease;
 use crate::ledger::failure::kept_error;
 use crate::removal::overlapping_marker;
-use crate::seen::Marks;
+use crate::scan_lease::ScanLease;
+use crate::seen::folder_rows_upto_on;
+use crate::seen_count::Marks;
 use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::types::{
@@ -58,6 +60,14 @@ use crate::types::{
 };
 use pg_model::ledger::FolderFailure;
 use pg_model::removal::Begun;
+
+impl Catalog {
+    /// The rows of `folder`, as [`Catalog::folder_rows`] gives them, unless it has more than `cap` of them: then `None`,
+    /// and the folder is relisted instead. The read is bounded by `cap` rows in RAM, in one snapshot.
+    pub fn folder_rows_upto(&self, folder: &RulePath, cap: usize) -> Result<Option<FolderRows>> {
+        folder_rows_upto_on(&self.conn, self.rules, folder, cap)
+    }
+}
 
 impl Catalog {
     /// The library folders, by path, with their ids.
@@ -281,14 +291,14 @@ impl Catalog {
     /// The rows of `folder` as they are now, with the change number now as their mark ([`FolderRows`]), read in one
     /// snapshot outside any transaction of a walk's. A walk reads them just before it lists the folder: so a write-back
     /// that commits after the read, while the folder is listed or later, leaves a row that no longer equals what was
-    /// read, and the batch only marks the file seen ([`crate::ScannedFile::prior`]). Read after the listing, they
+    /// read, and the batch only marks the file seen ([`crate::types::ScannedFile::prior`]). Read after the listing, they
     /// would be the write-back's, and the batch would write the older listing over them.
     pub fn folder_rows(&self, folder: &RulePath) -> Result<FolderRows> {
         folder_rows_on(&self.conn, self.rules, folder)
     }
 
     /// The rows of `identities`, the files a walk listed in the folder whose rows are `rows` (read before the listing,
-    /// [`Catalog::folder_rows`]), as the batch is to compare them ([`crate::ScannedFile::prior`]): `None` for an
+    /// [`Catalog::folder_rows`]), as the batch is to compare them ([`crate::types::ScannedFile::prior`]): `None` for an
     /// identity with no row.
     ///
     /// A listed file's row is among the folder's but for a file new to the folder (or to the catalog); those are looked
@@ -926,7 +936,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_catalog", &format!("scan-lease-{}", rules_name(rules))).unwrap();
         let path = dir.join("catalog.sqlite");
         let mut a = Catalog::prepare(&path, versions(), rules).unwrap();
-        let mut b = Catalog::open(&path, rules, crate::Role::Keeper).unwrap();
+        let mut b = Catalog::open(&path, rules, crate::role::Role::Keeper).unwrap();
         a.add_root(&p(rules, r"D:\r")).unwrap();
         let scans = |c: &Catalog| raw::rows_of(c, "SELECT count(*) FROM scans", [], |r| r.get::<_, i64>(0)).remove(0);
         // The holder's folder when `b`'s walk of `text` is refused; `None` when it may begin (it ends at once).

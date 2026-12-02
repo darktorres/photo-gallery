@@ -25,7 +25,7 @@ use pg_model::ids::{FileId, FolderId, RootId};
 use pg_model::rules::Path as RulePath;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::Job;
+use super::job::Job;
 use crate::core::Catalog;
 use crate::error::Result;
 use crate::transaction::durable_transaction;

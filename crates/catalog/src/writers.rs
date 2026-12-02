@@ -23,7 +23,7 @@ use pg_model::versions::PLACEHOLDER_VERSION;
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 use crate::ledger::failure::{Failure, kept_error};
-use crate::seen::Marks;
+use crate::seen_count::Marks;
 use crate::types::PairingWork;
 use crate::types::{
     DELETE_FILE_RATING, DELETE_RATING, DELETE_SIDES, FOLDER_FAILED, Folder, Hit, Recorded, SET_FILE_RATING, SET_RATING,
@@ -165,7 +165,7 @@ pub struct ScanWriter<'tx> {
 impl<'tx> ScanWriter<'tx> {
     /// The writer of the walk `scan` of `root`, in `tx`: the walk's lease is renewed (the heartbeat of each batch), and
     /// must still be the walk's. One that is gone (the folder removed from the library, which took it, or expired) is
-    /// [`crate::Error::RootRemoved`] or [`crate::Error::LeaseLost`], with nothing written: the batch would bring a
+    /// [`crate::error::Error::RootRemoved`] or [`crate::error::Error::LeaseLost`], with nothing written: the batch would bring a
     /// removed folder's files back as present, or interleave with another walk's.
     pub(crate) fn new(
         tx: &'tx Transaction,
@@ -1248,7 +1248,7 @@ mod tests {
         for &(index, text, created) in files {
             let name = Name::from(text);
             let ext = Ext::of_name(text).unwrap();
-            let file = crate::ScannedFile {
+            let file = crate::types::ScannedFile {
                 identity: FileIdentity::new(1, index),
                 name: &name,
                 ext,
@@ -1418,7 +1418,7 @@ mod tests {
         tx.commit().unwrap();
         // The import leaves them to the borders pass.
         assert_eq!(raw::cut_sides(&c), [None; 4]);
-        let due = c.pending_borders(&crate::VolumeSet::All).unwrap();
+        let due = c.pending_borders(&crate::types::VolumeSet::All).unwrap();
         assert_eq!(due.items.iter().map(|d| d.id).collect::<Vec<_>>(), [item.id]);
         let (_, since) = changed_since(&c, 0);
         let tx = c.tx().unwrap();
@@ -1429,7 +1429,7 @@ mod tests {
         // its list.
         assert_eq!(changed_since(&c, since).0, [item.id], "the borders name their file");
         assert_eq!(c.border_sides(item.id).unwrap(), found.sides);
-        assert!(c.pending_borders(&crate::VolumeSet::All).unwrap().is_empty());
+        assert!(c.pending_borders(&crate::types::VolumeSet::All).unwrap().is_empty());
 
         // The grid's entry, the filters and the sort.
         let list = |c: &Catalog, q: Query| -> Vec<pg_model::grid::Entry> {
@@ -1456,8 +1456,8 @@ mod tests {
         // A new detector: due again, without a new import; the mark stays.
         raw::older_borders_version(&c);
         raw::start_borders_version(&c);
-        assert!(c.pending_import(&crate::VolumeSet::All).unwrap().is_empty());
-        let due = c.pending_borders(&crate::VolumeSet::All).unwrap();
+        assert!(c.pending_import(&crate::types::VolumeSet::All).unwrap().is_empty());
+        let due = c.pending_borders(&crate::types::VolumeSet::All).unwrap();
         assert_eq!(due.len(), 1);
         let tx = c.tx().unwrap();
         tx.borders_writer()
@@ -1467,7 +1467,7 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(raw::cut_sides(&c), [Some(0); 4]);
         assert!(c.border_sides(item.id).unwrap().is_empty());
-        assert!(c.pending_borders(&crate::VolumeSet::All).unwrap().is_empty());
+        assert!(c.pending_borders(&crate::types::VolumeSet::All).unwrap().is_empty());
         assert_eq!(list(&c, Query::default())[0].borders, pg_model::grid::Borders::None);
         assert_eq!(raw::border_marks(&c), 1);
 
@@ -1478,7 +1478,7 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(raw::cut_sides(&c), [None; 4]);
         assert!(c.border_sides(item.id).unwrap().is_empty());
-        assert_eq!(c.pending_borders(&crate::VolumeSet::All).unwrap().len(), 1);
+        assert_eq!(c.pending_borders(&crate::types::VolumeSet::All).unwrap().len(), 1);
     }
 
     under_both_rules!(
@@ -1507,7 +1507,7 @@ mod tests {
         tx.commit().unwrap();
         assert!(!stored, "a later build's mark refuses the store");
         assert_eq!(raw::cut_sides(&c), [None; 4], "nothing was written");
-        let due = c.pending_borders(&crate::VolumeSet::All).unwrap();
+        let due = c.pending_borders(&crate::types::VolumeSet::All).unwrap();
         assert_eq!(due.items.iter().map(|d| d.id).collect::<Vec<_>>(), [item.id], "the file stays due");
     }
 
@@ -1619,7 +1619,7 @@ mod tests {
             writer.record_file(&folder, &file).unwrap();
             drop(writer);
             tx.commit().unwrap();
-            let item = c.pending_import(&crate::VolumeSet::All).unwrap().items.remove(0);
+            let item = c.pending_import(&crate::types::VolumeSet::All).unwrap().items.remove(0);
             let [l, t, r, b] = cut.unwrap_or([0; 4]);
             let mut borders = Detection::none(400, 300);
             borders.content = [l, t, 400 - r, 300 - b];
@@ -1753,7 +1753,7 @@ mod tests {
         assert!(
             tx.analysis_writer(versions().import)
                 .unwrap()
-                .store_hashes(&item, &crate::OwedHashes::Image(stored.hashes.clone()))
+                .store_hashes(&item, &crate::writers::OwedHashes::Image(stored.hashes.clone()))
                 .unwrap()
         );
         tx.commit().unwrap();
@@ -1822,7 +1822,7 @@ mod tests {
     }
 
     /// The catalog's pairing marks now.
-    fn marks(c: &Catalog) -> crate::PairingMarks {
+    fn marks(c: &Catalog) -> crate::types::PairingMarks {
         crate::types::pairing_marks(&c.conn).unwrap()
     }
 
@@ -2009,7 +2009,7 @@ mod tests {
         let mut c = pictures(rules, 1);
         store_analysis_for(&mut c, 1, &picture([7; 32], 100).analysis);
         assert_eq!(c.owed_hashes().unwrap(), 1, "stored without its hashes, it owes them");
-        let hashes = || crate::OwedHashes::Image(picture([7; 32], 100).hashes);
+        let hashes = || crate::writers::OwedHashes::Image(picture([7; 32], 100).hashes);
         let stored = |c: &mut Catalog| {
             let item = item_of(c, 1);
             let tx = c.tx().unwrap();
@@ -2188,7 +2188,7 @@ mod tests {
     );
 
     /// [`PairingWork`]'s columns, to compare two reads.
-    fn columns(w: &crate::PairingWork) -> (Vec<FileId>, Vec<bool>, Vec<[pg_model::pdq::Hash; 4]>, u64) {
+    fn columns(w: &crate::types::PairingWork) -> (Vec<FileId>, Vec<bool>, Vec<[pg_model::pdq::Hash; 4]>, u64) {
         (w.ids.clone(), w.owed.clone(), w.hashes.clone(), w.legacy)
     }
 

@@ -1538,6 +1538,7 @@ dependencies = [
  "pg-render",
  "pg-span",
  "pg-spill",
+ "pg-sqlite",
  "pg-testkit",
  "pg-testrng",
  "rusqlite",
@@ -1679,7 +1680,6 @@ dependencies = [
  "pg-span",
  "pg-testkit",
  "pg-writeback",
- "rusqlite",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -1846,7 +1846,6 @@ dependencies = [
  "libc",
  "libloading 0.9.1",
  "pg-model",
- "rusqlite",
  "tracing",
  "windows",
  "windows-sys",
@@ -1913,6 +1912,13 @@ dependencies = [
  "pg-testkit",
  "proptest",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "pg-sqlite"
+version = "0.1.0-dev"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]
@@ -2018,7 +2024,6 @@ dependencies = [
  "pg-platform",
  "pg-testkit",
  "pg-thumbcache",
- "rusqlite",
  "thiserror 2.0.21",
  "tracing",
 ]

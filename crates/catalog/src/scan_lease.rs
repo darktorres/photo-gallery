@@ -1,0 +1,103 @@
+//! A walk's lease of the folder it walks ([`ScanLease`], which `Catalog::begin_scan` takes), and the release of its
+//! hold in the catalog. The walk's other methods are in the modules of their concern (`seen` for the identity set and
+//! the probes, `roots` for the folder's rows and the sweeps, `pair` for the pairing), each an `impl ScanLease` there.
+
+use std::ops::{Deref, DerefMut};
+
+use rusqlite::Connection;
+
+use pg_model::ids::ScanId;
+use pg_model::rules::Path as RulePath;
+
+use crate::core::Catalog;
+use crate::error::Result;
+use crate::lease::HeldLease;
+use crate::seen_count::SeenCount;
+
+/// A walk's lease of the folder it walks, which [`Catalog::begin_scan`] takes: while it holds, no other walk of a
+/// folder that overlaps it begins (one is inside the other), in this process or another, so two walks never interleave
+/// their writes. The walk renews it with each write transaction (the transactions' `scan_writer`, the pairing's batches
+/// and the missing marks', [`ScanLease::pair_after_scan`] and [`ScanLease::mark_missing`]), and with [`ScanLease::renew`] while
+/// it waits; a lease with no heartbeat for `SCAN_LEASE_SECS` is taken to be a crashed walk's, and expires. Removing
+/// the library folder takes the leases of the walks under it (`Catalog::remove_root`). Each of the walk's write
+/// transactions begins with the heartbeat, which must find the lease: one that doesn't writes nothing, and fails as
+/// [`crate::error::Error::RootRemoved`] or [`crate::error::Error::LeaseLost`].
+///
+/// It is released at the end of a complete walk, in [`ScanLease::mark_missing`]'s last transaction, or by
+/// [`ScanLease::release`], and in any case when it is dropped (a stop, an error or a panic leaves through here). It
+/// borrows the catalog and is used as it: the walk reads and writes through the lease.
+pub struct ScanLease<'c> {
+    catalog: &'c mut Catalog,
+    scan: ScanId,
+    /// The folder walked.
+    root: RulePath,
+}
+
+impl<'c> ScanLease<'c> {
+    pub(crate) fn new(catalog: &'c mut Catalog, scan: ScanId, root: RulePath) -> ScanLease<'c> {
+        ScanLease { catalog, scan, root }
+    }
+
+    /// The walk's `scans` row, which its writes are stamped with.
+    pub fn id(&self) -> ScanId {
+        self.scan
+    }
+
+    /// The folder the walk walks.
+    pub fn root(&self) -> &RulePath {
+        &self.root
+    }
+
+    /// The walk is alive: its heartbeat is now. One short write, outside any transaction of the walk's. A lease that
+    /// is gone (its folder removed from the library, or expired and taken by another walk) is
+    /// [`crate::error::Error::RootRemoved`] or [`crate::error::Error::LeaseLost`]: the walk can no longer tell that it is alone.
+    pub fn renew(&self) -> Result<()> {
+        self.held().hold(&self.catalog.conn)
+    }
+
+    /// The check of this lease that each of the walk's write transactions begins with ([`HeldLease::hold`]).
+    pub(crate) fn held(&self) -> HeldLease<'_> {
+        HeldLease { scan: self.scan, rules: self.catalog.rules, root: &self.root }
+    }
+
+    /// Give the lease back now, with the error if it can't be (dropping it gives it back too, but says nothing).
+    pub fn release(self) -> Result<()> {
+        release_lease(&self.catalog.conn, &self.catalog.seen, self.scan)
+    }
+}
+
+impl Deref for ScanLease<'_> {
+    type Target = Catalog;
+
+    fn deref(&self) -> &Catalog {
+        &*self.catalog
+    }
+}
+
+impl DerefMut for ScanLease<'_> {
+    fn deref_mut(&mut self) -> &mut Catalog {
+        &mut *self.catalog
+    }
+}
+
+impl Drop for ScanLease<'_> {
+    /// A lease that can't be given back now (the catalog locked past the busy timeout) expires in `SCAN_LEASE_SECS`.
+    fn drop(&mut self) {
+        let _ = release_lease(&self.catalog.conn, &self.catalog.seen, self.scan);
+    }
+}
+
+/// Give back the lease of walk `scan`, on `conn` (whose walk's count is `seen`); nothing is written when it is gone
+/// already (a complete walk gave it back in its last transaction).
+pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -> Result<()> {
+    // The walk's rows seen go with its lease: the next walk starts with none.
+    conn.execute("DELETE FROM temp.scan_seen", [])?;
+    seen.reset();
+    let held: bool = conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM scan_leases WHERE id = ?1)")?
+        .query_row([scan.get()], |r| r.get(0))?;
+    if held {
+        conn.prepare_cached("DELETE FROM scan_leases WHERE id = ?1")?.execute([scan.get()])?;
+    }
+    Ok(())
+}

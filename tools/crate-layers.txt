@@ -6,6 +6,9 @@
 
 # Leaves: the shared model and the file formats.
 model:
+# The SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count). A leaf: it
+# depends on no workspace crate.
+sqlite:
 # The operating system behind portable functions, and the failure classes every crate counts (`pg_platform::diag`).
 platform: model
 # The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
@@ -31,7 +34,7 @@ yandex: model platform
 # A database file's lifecycle, the catalog, the codecs' users and the job layer.
 dbfile: platform span
 log: model platform span
-catalog: dbfile model platform query span spill
+catalog: dbfile model platform query span spill sqlite
 edit: codec metadata model platform
 exiftool: platform
 jobs: model platform span spill

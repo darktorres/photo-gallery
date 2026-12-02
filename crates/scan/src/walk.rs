@@ -43,8 +43,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use pg_catalog::pair::{Coverage, Pairing};
@@ -64,11 +64,14 @@ use pg_platform::names::{name_from_native, units_of};
 use pg_platform::priority::{self, Priority};
 use pg_span::{Class, Counts, TallyHandle};
 
+use crate::error::{Error, Result};
 use crate::frames::Frames;
-use crate::{
-    DirEntry, Error, LOCK_WAIT_WARN, LOCK_WAITS_WARNED, LONG_WAIT, Listing, Pacing, RefusedMount, Result, SEEN_ROWS,
-    ScanStats, SeenCount, Start, WARNED_FOLDERS, millis, open_folder, other_device, skipped_name,
-};
+use crate::job::{Frame, Job, Key, Listed, Outcome};
+use crate::listing::{DirEntry, Listing, open_folder, other_device};
+use crate::pace::{LOCK_WAIT_WARN, LOCK_WAITS_WARNED, LONG_WAIT, Pacing, Start, WARNED_FOLDERS, millis};
+use crate::pool::{AHEAD, Pool};
+use crate::skip::skipped_name;
+use crate::stats::{RefusedMount, SEEN_ROWS, ScanStats, SeenCount};
 
 /// The most entries (and rows) a folder is kept with inline (`Pacing::inline_entries`): a folder with more is listed twice
 /// and streamed. Production uses this; the tests lower it, to stream a few entries.
@@ -76,9 +79,6 @@ pub(crate) const INLINE_ENTRIES: usize = 16_384;
 
 /// The workers that list folders ahead of the walk, on a catalog that is a file (`walk_paced`).
 pub(crate) const WORKERS: usize = 4;
-
-/// The look-ahead window: the most folders the workers may have offered at once (the pool holds at most this many jobs).
-pub(crate) const AHEAD: usize = 50_000;
 
 /// The frames held in RAM before they spill to the scratch disk.
 pub(crate) const FRAMES_RAM: usize = 16_384;
@@ -91,36 +91,6 @@ const MARK_EVERY: usize = 1_024;
 
 /// How often the walk, waiting for a worker's listing, looks at its progress.
 const POLL: Duration = Duration::from_millis(100);
-
-/// A folder's key in the walk: its place (see the module docs).
-pub(crate) type Key = Vec<u64>;
-
-/// A folder to list: its place in the walk, its path, its device and volume as the walk has them, and the folders it is
-/// under (with itself last), as `(volume, file ID)`, which a folder met again is looked for in (a cycle).
-#[derive(Clone)]
-pub(crate) struct Job {
-    /// The folder's key (see the module docs).
-    pub(crate) key: Key,
-    /// The folder's path.
-    pub(crate) path: RulePath,
-    /// The folder's device as its listing numbers it (`None` where there is one volume per folder).
-    pub(crate) device: Option<u64>,
-    /// The folder's volume.
-    pub(crate) volume: u64,
-    /// The folders above it, with itself last, as `(volume, file ID)`.
-    pub(crate) chain: Vec<(u64, u64)>,
-}
-
-/// A folder the walk has yet to consume: its job, its listing when it is already open (the root's), and whether a worker
-/// may list it (it was not on another device, whose mount is checked first).
-pub(crate) struct Frame<D> {
-    /// The folder's job.
-    pub(crate) job: Job,
-    /// The folder's open listing: the root's, which the walk lists without opening it again.
-    pub(crate) dir: Option<D>,
-    /// Whether a worker may list the folder.
-    pub(crate) pooled: bool,
-}
 
 /// A media file a listing gave, with the catalog's row for its identity as it was then (`prior`).
 struct ListedFile {
@@ -154,38 +124,6 @@ struct Batch {
 impl Batch {
     fn is_empty(&self) -> bool {
         self.folders.is_empty() && self.reparse.is_empty() && self.failed.is_empty()
-    }
-}
-
-/// A folder's listing kept inline: its rows read before the listing, and its entries in listing order.
-pub(crate) struct Listed {
-    rows: FolderRows,
-    entries: Vec<DirEntry>,
-}
-
-/// What listing a folder gave.
-pub(crate) enum Outcome {
-    /// The folder's rows and entries, both within the inline bound.
-    Inline(Listed),
-    /// The folder is too big to keep: it was listed to check it, and the walk relists it.
-    Streamed,
-    /// The folder can't be opened or listed: it is unreadable, and the walk records it.
-    Unreadable(io::Error),
-    /// The catalog couldn't be read for the folder: the walk fails.
-    Failed(Error),
-    /// The listing panicked: the walk raises the panic again, with its payload.
-    Panicked(Box<dyn std::any::Any + Send>),
-    /// The walk was stopped inside the listing.
-    Stopped,
-}
-
-impl Outcome {
-    /// How much of the bound on the listing ahead a delivered outcome holds: its entries.
-    fn weight(&self) -> usize {
-        match self {
-            Outcome::Inline(listed) => listed.entries.len() + 1,
-            _ => 1,
-        }
     }
 }
 
@@ -302,130 +240,6 @@ fn unit<L: Listing>(
         Ok(Gathered::Overflow) => Outcome::Streamed,
         Ok(Gathered::Stopped) => Outcome::Stopped,
         Err(e) => Outcome::Unreadable(e),
-    }
-}
-
-/// The workers' pool: the folders the walk offers for listing ahead, and what they have listed. Only the pool's own state is
-/// under its lock: no catalog read or write is made under it.
-pub(crate) struct Pool {
-    state: Mutex<PoolState>,
-    /// Signalled when a folder is offered, a listing is delivered, the walk resumes, or the pool stops.
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct PoolState {
-    /// The offered folders no worker has taken, in walk order.
-    pending: BTreeMap<Key, Job>,
-    /// The folders a worker is listing, with its progress (the entries it has listed).
-    taken: BTreeMap<Key, Arc<AtomicU64>>,
-    /// The listings delivered and not yet consumed by the walk.
-    results: BTreeMap<Key, Outcome>,
-    /// The weight of `results`.
-    held: usize,
-    stopped: bool,
-}
-
-impl Pool {
-    pub(crate) fn new() -> Pool {
-        Pool { state: Mutex::new(PoolState::default()), changed: Condvar::new() }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, PoolState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Folders the workers may take, offered by the walk.
-    pub(crate) fn add(&self, jobs: Vec<Job>) {
-        if jobs.is_empty() {
-            return;
-        }
-        let mut st = self.lock();
-        for job in jobs {
-            st.pending.insert(job.key.clone(), job);
-        }
-        drop(st);
-        self.changed.notify_all();
-    }
-
-    /// Withdraws the offers of `keys` that no worker has taken: the walk lists those folders itself. A folder a worker is
-    /// listing, or has listed, keeps its listing: the walk takes it when it comes to the folder.
-    pub(crate) fn withdraw(&self, keys: &[Key]) {
-        let mut st = self.lock();
-        for key in keys {
-            st.pending.remove(key);
-        }
-    }
-
-    /// Drops every trace of folders the walk will never take (its frames a failed relist pushed): their offers, their
-    /// listings held, and any listing a worker is making (which `deliver` then drops).
-    pub(crate) fn discard(&self, keys: &[Key]) {
-        let mut st = self.lock();
-        for key in keys {
-            st.pending.remove(key);
-            st.taken.remove(key);
-            if let Some(outcome) = st.results.remove(key) {
-                st.held = st.held.saturating_sub(outcome.weight());
-            }
-        }
-        drop(st);
-        self.changed.notify_all();
-    }
-
-    fn pending_len(&self) -> usize {
-        self.lock().pending.len()
-    }
-
-    /// The next folder for a worker: the first in walk order that no worker has taken, once the walk isn't paused and
-    /// the listings held are under [`AHEAD`]. Waits for that. `None` once the pool or the walk has stopped.
-    fn claim(&self, ctl: &Control) -> Option<(Job, Arc<AtomicU64>)> {
-        let mut st = self.lock();
-        loop {
-            if st.stopped || ctl.stop_requested() {
-                return None;
-            }
-            if !ctl.is_paused()
-                && st.held < AHEAD
-                && let Some((key, job)) = st.pending.pop_first()
-            {
-                let progress = Arc::new(AtomicU64::new(0));
-                st.taken.insert(key, Arc::clone(&progress));
-                return Some((job, progress));
-            }
-            let idle = pg_span::idle();
-            st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
-            drop(idle);
-        }
-    }
-
-    /// A worker's listing of `key`, for the walk. Dropped once the pool stopped, or when the folder was discarded while it
-    /// was listed (`discard` takes its `taken` mark).
-    fn deliver(&self, key: &Key, outcome: Outcome) {
-        let mut st = self.lock();
-        let still_wanted = st.taken.remove(key).is_some();
-        if st.stopped || !still_wanted {
-            return;
-        }
-        st.held += outcome.weight();
-        st.results.insert(key.clone(), outcome);
-        drop(st);
-        self.changed.notify_all();
-    }
-
-    /// Wakes the workers: the walk resumed, so they may take folders again.
-    fn kick(&self) {
-        self.changed.notify_all();
-    }
-
-    fn stop(&self) {
-        self.lock().stopped = true;
-        self.changed.notify_all();
-    }
-
-    /// The keys of the offers no worker has taken (the tests' reading).
-    #[cfg(test)]
-    pub(crate) fn offered_keys(&self) -> Vec<Key> {
-        self.lock().pending.keys().cloned().collect()
     }
 }
 

@@ -7,19 +7,23 @@
 //! much free room a claim leaves for the claims above it: interactive claims may use all of it, pass claims leave
 //! [`PASS_HEADROOM`], and maintenance claims leave [`MAINTENANCE_HEADROOM`].
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use pg_platform::diag;
 use pg_platform::file::beside;
 use pg_platform::live::{LiveFile, Liveness, liveness};
 use pg_platform::volume;
 
-use crate::{Error, Result, SpillDir};
+use crate::claim::{Claim, Ledger, lock};
+use crate::dir::SpillDir;
+use crate::error::{Error, Result};
+
+/// The named users of scratch disk (see `crate::owner`): the scratch root's folders and claims name them.
+use crate::owner::Owner;
 
 /// The suffix of the scratch root, beside the catalog.
 const SCRATCH_SUFFIX: &str = ".scratch";
@@ -35,62 +39,6 @@ pub const MAINTENANCE_HEADROOM: u64 = 256 * 1024 * 1024;
 
 /// The folder names of claims, numbered within the process by this counter (with the process id, across processes).
 static CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// The bytes each owner holds in this process's claims. Its size is the number of owners, which is fixed.
-type Ledger = BTreeMap<Owner, u64>;
-
-/// The named users of scratch disk. Each has its own folder under the root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Owner {
-    /// The catalog's SQLite temporary files.
-    Sqlite,
-    /// The scan's frames: the walk's pending folders.
-    ScanFrames,
-    /// The journal's runs.
-    JournalRuns,
-    /// The reorder buffer of ordered results.
-    Reorder,
-    /// The picker's runs.
-    Picker,
-    /// The tier-1 pass's runs.
-    Tier1,
-    /// The grid's runs.
-    GridRuns,
-    /// The tree's generations.
-    TreeGenerations,
-    /// The facet log.
-    FacetLog,
-}
-
-impl Owner {
-    /// Every owner.
-    pub const ALL: [Owner; 9] = [
-        Owner::Sqlite,
-        Owner::ScanFrames,
-        Owner::JournalRuns,
-        Owner::Reorder,
-        Owner::Picker,
-        Owner::Tier1,
-        Owner::GridRuns,
-        Owner::TreeGenerations,
-        Owner::FacetLog,
-    ];
-
-    /// The owner's folder name under the root.
-    pub fn folder(self) -> &'static str {
-        match self {
-            Owner::Sqlite => "sqlite",
-            Owner::ScanFrames => "scan_frames",
-            Owner::JournalRuns => "journal_runs",
-            Owner::Reorder => "reorder",
-            Owner::Picker => "picker",
-            Owner::Tier1 => "tier1",
-            Owner::GridRuns => "grid_runs",
-            Owner::TreeGenerations => "tree_generations",
-            Owner::FacetLog => "facet_log",
-        }
-    }
-}
 
 /// How much a claim may crowd the disk. Interactive work comes first, then passes, then maintenance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,30 +103,6 @@ impl ScratchRoot {
         let claim = Claim { ledger: Arc::clone(&self.ledger), owner, bytes };
         Ok(SpillDir::claimed(folder, live, claim))
     }
-}
-
-/// One claim's share of the ledger, released when the claim's folder is dropped.
-#[derive(Debug)]
-pub(crate) struct Claim {
-    ledger: Arc<Mutex<Ledger>>,
-    owner: Owner,
-    bytes: u64,
-}
-
-impl Drop for Claim {
-    fn drop(&mut self) {
-        let mut ledger = lock(&self.ledger);
-        if let Some(held) = ledger.get_mut(&self.owner) {
-            *held = held.saturating_sub(self.bytes);
-            if *held == 0 {
-                ledger.remove(&self.owner);
-            }
-        }
-    }
-}
-
-fn lock(ledger: &Mutex<Ledger>) -> MutexGuard<'_, Ledger> {
-    ledger.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Refuses a claim the free space can't hold, with the headroom of its priority. A volume whose free space the platform

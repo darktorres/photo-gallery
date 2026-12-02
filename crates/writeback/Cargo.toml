@@ -31,8 +31,8 @@ tracing.workspace = true
 blake3.workspace = true
 
 # The notice sink that keeps what it is told (`RecordingSink`), and a run folder for the cache the writer's state holds.
-# The prober's tests build a catalog file and write its parked rows with raw SQL (`rusqlite`).
+# The prober's tests write a catalog's parked rows through the catalog's test fixture.
 [dev-dependencies]
+pg-catalog = { path = "../catalog", features = ["fixture"] }
 pg-jobs-testkit = { path = "../jobs-testkit" }
 pg-testkit = { path = "../testkit" }
-rusqlite.workspace = true

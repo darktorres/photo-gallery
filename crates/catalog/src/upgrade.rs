@@ -38,8 +38,6 @@
 //! flag-2 rows are never listed by a pass. The shadow steps (2.3) and the counter families' recounts (2.6) are not steps of
 //! the version marks: a definition change of the counts is a schema change (the rebuild derives them).
 
-use std::fmt;
-
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use pg_model::media::Ext;
@@ -65,62 +63,7 @@ const KEYS_LAST: i64 = 5;
 const PLACEHOLDER_FOLDER: u8 = 0xFE;
 const PLACEHOLDER_FAILURE: u8 = 0xFD;
 
-/// One of the Upgrade's steps: one version mark's recompute, or one count's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// The folders' keys follow this build's key algorithm (`key_version`), and the name index is rebuilt.
-    Keys,
-    /// The files the held extensions exclude are missing (`held_exts`).
-    Held,
-    /// The import's flags follow this build's import version (`import_version`).
-    Import,
-    /// The borders' flags follow this build's detector (`borders_version`).
-    Borders,
-    /// The taken values follow this system's zone (`taken_zone`).
-    Taken,
-    /// The owed pairs follow this build's pairing (`pairing_version`).
-    Pairing,
-    /// The thumbnails' failures are listed again (`thumbs_version`).
-    Thumbs,
-}
-
-impl Step {
-    /// The steps, in the order the service runs them: the folders' keys first, then the flags the lists read.
-    pub const ALL: [Step; 7] =
-        [Step::Keys, Step::Held, Step::Import, Step::Borders, Step::Taken, Step::Pairing, Step::Thumbs];
-
-    /// The step's name, for the messages and the status line.
-    pub fn name(self) -> &'static str {
-        match self {
-            Step::Keys => "keys",
-            Step::Held => "held",
-            Step::Import => "import",
-            Step::Borders => "borders",
-            Step::Taken => "taken",
-            Step::Pairing => "pairing",
-            Step::Thumbs => "thumbs",
-        }
-    }
-
-    /// The step's seeded `meta` key (`baseline.sql`).
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Step::Keys => "upgrade_keys",
-            Step::Held => "upgrade_held",
-            Step::Import => "upgrade_import",
-            Step::Borders => "upgrade_borders",
-            Step::Taken => "upgrade_taken",
-            Step::Pairing => "upgrade_pairing",
-            Step::Thumbs => "upgrade_thumbs",
-        }
-    }
-}
-
-impl fmt::Display for Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
+use crate::step::Step;
 
 /// The steps a pass waits for (D32). The lists of the import and the hashes wait for the import's flags; the borders and
 /// the crops wait for the borders' too; the pairing waits for its own.
@@ -805,11 +748,6 @@ pub(crate) fn recompute_keys_all(tx: &Transaction<'_>, rules: PathRules) -> crat
         }
     }
     Ok(())
-}
-
-/// The steps' names, joined, for the message of [`Error::UpgradePending`].
-pub(crate) fn steps_text(steps: &[Step]) -> String {
-    steps.iter().map(|step| step.name()).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]

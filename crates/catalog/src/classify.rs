@@ -233,7 +233,7 @@ mod tests {
 /// The decisions as `Catalog::prepare` makes them, on real files.
 #[cfg(test)]
 mod prepare_tests {
-    use crate::Catalog;
+    use crate::core::Catalog;
     use crate::test_support::versions;
     use pg_model::refusal::CatalogRefusal as Refusal;
     use pg_model::rules::PathRules;

@@ -725,8 +725,8 @@ mod key_version_tests {
     use pg_platform::native::PATH_RULES;
     use rusqlite::{Connection, params};
 
-    use crate::Catalog;
     use crate::browse::fixtures::spelled;
+    use crate::core::Catalog;
     use crate::fixture::{File, insert, state};
     use crate::test_support::versions;
     use crate::types::key_version_text;
@@ -781,7 +781,7 @@ mod key_version_tests {
         use pg_model::versions::IMPORT_VERSION;
         let dir = pg_testkit::run_folder("scratch_catalog", "newer-import").unwrap();
         let path = dir.join("catalog.sqlite");
-        let newer = crate::Versions { import: IMPORT_VERSION + 1, ..versions() };
+        let newer = crate::types::Versions { import: IMPORT_VERSION + 1, ..versions() };
         drop(Catalog::prepare(&path, newer, PATH_RULES).unwrap());
         let err = Catalog::prepare(&path, versions(), PATH_RULES).err().expect("refused");
         let (_, reason) = err.refusal().expect("a typed refusal");
@@ -925,9 +925,9 @@ mod room_tests {
 #[cfg(test)]
 mod tests {
     use super::set_taken_zone;
-    use crate::Role;
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, raw};
+    use crate::role::Role;
     use crate::schema::{
         BASELINE, Hooks, MIGRATIONS, SchemaSet, bring_to, current_expected, current_version, mismatch,
     };

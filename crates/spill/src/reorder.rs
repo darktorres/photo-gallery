@@ -8,8 +8,10 @@ use std::path::PathBuf;
 
 use pg_platform::file::{read_at, write_at};
 
+use crate::dir::SpillDir;
+use crate::error::{Error, Result};
 use crate::paged::PagedFile;
-use crate::{Error, Result, SpillDir, advance, read_len, record_len, widen};
+use crate::record::{advance, read_len, record_len, widen};
 
 /// The size a segment reaches before it is closed and the next one begun.
 const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;

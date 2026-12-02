@@ -202,7 +202,7 @@ impl Catalog {
     ///
     /// Gated (D32) on the import's and the borders' steps: its flags (`pending`, `borders_due`) are read as they stand.
     pub fn crop_source(&self, file_id: FileId, paths: &mut PathArena) -> Result<Option<CropSource>> {
-        self.gate(crate::Need::Crops)?;
+        self.gate(crate::upgrade::Need::Crops)?;
         Ok(self
             .conn
             .prepare_cached(

@@ -46,14 +46,19 @@ mod lease;
 mod lifecycle;
 mod listing;
 mod lookup;
+mod open;
 mod progress;
 pub use progress::{FreeSpace, NoProgress, PreparePhase, PrepareProgress};
 mod rebuild;
 mod role;
 mod roots;
+mod scan_lease;
 mod seen;
+mod seen_count;
+mod step;
 mod subtree;
 mod transaction;
+mod tx;
 mod types;
 mod upgrade;
 mod work;
@@ -65,18 +70,22 @@ mod removal;
 pub use removal::{Discarded, Driven, Marker};
 mod schema;
 
-pub use self::core::{BoundedCache, Catalog, Prepare, Reader, ScanLease, Tx};
+pub use self::core::{BoundedCache, Catalog, Reader};
 pub use batch::WriteBatch;
 pub use cursors::{Cursor, PAGE_ROWS, Page};
+pub use open::Prepare;
 pub use role::Role;
 pub use roots::FolderRowReader;
+pub use scan_lease::ScanLease;
 pub use seen::{Probe, Relist};
+pub use step::Step;
 pub use transaction::{Patience, PatienceGuard, wait_for_writers};
+pub use tx::Tx;
 pub use types::{
     CatalogCounts, CropGap, CropSource, Folder, FolderRows, Listed, PairingMarks, PairingWork, PlaceholderWork, Prior,
     Rebuilt, Recorded, SCAN_LEASE_SECS, ScannedFile, Skip, SkipReason, Versions, VolumeSet, WorkItem, WriteTarget,
 };
-pub use upgrade::{Need, Progress, Step};
+pub use upgrade::{Need, Progress};
 pub use work::{CandidateRead, ThumbCandidate, WalkCandidate};
 // The writers are reached through `Tx`'s accessors, which name them in their signatures. Two of their argument types are
 // re-exported because callers outside the crate build them (the import's hashes and pairs passes).

@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use pg_platform::sqlite::{cache_writes, flush_cache, wal_frames};
+use pg_sqlite::{cache_writes, flush_cache, wal_frames};
 use rusqlite::{Connection, Transaction};
 
 use crate::error::Result;

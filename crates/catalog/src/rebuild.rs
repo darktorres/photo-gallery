@@ -1731,6 +1731,17 @@ mod tests {
     use pg_platform::native::PATH_RULES;
     use pg_testkit::run_folder;
 
+    #[test]
+    fn an_attach_of_an_absent_path_read_only_creates_nothing() {
+        let dir = run_folder("scratch_catalog", "attach-absent").unwrap();
+        let path = dir.join("absent.sqlite");
+        let conn = Connection::open_in_memory().unwrap();
+        let uri = pg_platform::sqlite::attach_uri(&path, pg_platform::sqlite::AttachMode::Ro).unwrap();
+        assert!(conn.execute("ATTACH DATABASE ?1 AS carried", [uri]).is_err(), "an absent file is not attached");
+        assert!(!path.exists(), "nothing was created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A fresh catalog file at `path`, made as `prepare` makes one: with incremental auto-vacuum when `incremental`, and
     /// without it otherwise (then the file owes a VACUUM).
     fn made(path: &Path, incremental: bool) -> Connection {
@@ -1896,7 +1907,7 @@ mod tests {
     /// a drifted index so that it is rebuilt. Built with the triggers on, as the app builds one.
     fn populated_old(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
-        drop(crate::Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
+        drop(crate::core::Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
         let conn = Connection::open(&path).unwrap();
         // The files' name index is `path_name_key(name)`: a connection that writes `files` needs the function.
         pg_query::register_functions(&conn, PATH_RULES).unwrap();

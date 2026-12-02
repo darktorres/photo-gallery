@@ -870,7 +870,7 @@ mod tests {
     fn a_new_catalog_is_the_baseline_with_no_vacuum_owed() {
         let dir = pg_testkit::run_folder("scratch_catalog", "fresh-catalog").unwrap();
         let path = dir.join("catalog.sqlite");
-        let c = crate::Catalog::prepare(&path, crate::test_support::versions(), PathRules::Windows).unwrap();
+        let c = crate::core::Catalog::prepare(&path, crate::test_support::versions(), PathRules::Windows).unwrap();
         assert_eq!(version(&c.conn), BASELINE_SCHEMA);
         let mode: i64 = c.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
         assert_eq!(mode, AUTO_VACUUM_INCREMENTAL, "incremental");
@@ -886,7 +886,7 @@ mod tests {
     fn the_application_id_is_checked_at_version_zero_too() {
         let dir = pg_testkit::run_folder("scratch_catalog", "application-id-any-version").unwrap();
         let path = dir.join("catalog.sqlite");
-        let c = crate::Catalog::prepare(&path, crate::test_support::versions(), PathRules::Windows).unwrap();
+        let c = crate::core::Catalog::prepare(&path, crate::test_support::versions(), PathRules::Windows).unwrap();
         let want = current_expected().unwrap();
         assert_eq!(mismatch(&c.conn, want).unwrap(), None);
         c.conn.pragma_update(None, "application_id", 42).unwrap();

@@ -501,10 +501,10 @@ pub(crate) fn dismiss_ledger_on(conn: &Connection, kind: LedgerKind, seen: i64, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Role;
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, File, Plan, assert_bounded, assert_temps, raw, steps_of};
     use crate::queue;
+    use crate::role::Role;
     use crate::test_support::versions;
     use pg_model::ids::FolderId;
     use pg_model::rules::PathRules;
@@ -746,7 +746,7 @@ mod tests {
         c.retry_failures(FilePass::Import).unwrap();
         assert_eq!((1..=4).map(|id| pending(&c, id)).collect::<Vec<_>>(), [true, false, false, true]);
         let mut listed: Vec<i64> =
-            c.pending_import(&crate::VolumeSet::All).unwrap().items.iter().map(|item| item.id.get()).collect();
+            c.pending_import(&crate::types::VolumeSet::All).unwrap().items.iter().map(|item| item.id.get()).collect();
         listed.sort_unstable();
         assert_eq!(listed, [1, 4], "the next import lists the present failed files");
         assert!(!state(&c, IMPORT).live, "their rows are hidden while they wait");

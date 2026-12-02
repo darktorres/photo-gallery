@@ -32,7 +32,7 @@ mod error;
 mod pending;
 pub mod placeholders;
 
-use pending::{Item, Pending};
+use pending::{BATCH, Item, Pending};
 
 pub use error::{Error, Result, Stopped};
 
@@ -66,9 +66,6 @@ pub type MakerSource = dyn Fn() -> Result<Maker> + Sync;
 pub fn new_maker() -> Result<Maker> {
     Maker::new().map_err(Error::Render)
 }
-
-/// The files one batch of a pass takes: the thumbnail pass's and the placeholder pass's (`placeholders`).
-pub(crate) const BATCH: usize = 200;
 
 /// The failures found are written to the ledger at least this often, so the inbox follows a long pass.
 const LEDGER_EVERY: Duration = Duration::from_secs(2);

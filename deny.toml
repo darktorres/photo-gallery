@@ -77,9 +77,10 @@ deny = [
     { crate = "zune-jpeg", wrappers = ["pg-codec", "image", "tiff"] },
     { crate = "zune-core", wrappers = ["pg-codec", "image", "zune-jpeg"] },
     # SQLite is the owners' alone: pg-catalog's, pg-dbfile's (the shared file lifecycle, and the copies a bench opens in
-    # WAL), pg-thumbcache's (its own file and its test-only fault trigger), and pg-query's (it registers the SQL
-    # functions on a connection). Other crates reach a database through these.
-    { crate = "rusqlite", wrappers = ["pg-catalog", "pg-query", "pg-dbfile", "pg-thumbcache"] },
+    # WAL), pg-thumbcache's (its own file and its test-only fault trigger), pg-query's (it registers the SQL functions on
+    # a connection), and pg-sqlite's (the FFI calls the safe API lacks: the only `unsafe` for SQLite). Other crates reach
+    # a database through these.
+    { crate = "rusqlite", wrappers = ["pg-catalog", "pg-query", "pg-dbfile", "pg-thumbcache", "pg-sqlite"] },
     # ureq (the HTTP client) is pg-yandex's alone: the search and the downloads.
     { crate = "ureq", wrappers = ["pg-yandex"] },
     # The logging subscriber stack: `tracing-subscriber` is the registry the span layer and the tallies downcast, so

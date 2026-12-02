@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use pg_platform::file::{read_at, write_at};
 
-use crate::{Error, Result, SpillDir, advance, read_len, record_len, widen};
+use crate::dir::SpillDir;
+use crate::error::{Error, Result};
+use crate::record::{advance, read_len, record_len, widen};
 
 /// The size a queue's segment reaches before it is closed and the next one begun. Its file is deleted once it is read through.
 const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;

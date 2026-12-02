@@ -8,7 +8,7 @@
 use pg_model::refusal::CatalogRefusal;
 use pg_model::rules::Path as RulePath;
 
-use crate::upgrade::{Step, steps_text};
+use crate::step::{Step, steps_text};
 
 /// A library folder's path as the errors show it, under this platform's path rules.
 fn root_text(root: &RulePath) -> String {

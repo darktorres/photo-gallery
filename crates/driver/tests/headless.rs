@@ -83,9 +83,7 @@ fn a_status_names_the_upgrade_steps_due_until_a_run_takes_them() {
 
     // A catalog an older build left: its import mark is one behind this build's, so this build's open raises it and makes the
     // import step due (a newer mark would be refused at open, so the mark is lowered instead).
-    let conn = rusqlite::Connection::open(Layout::in_home(&home).catalog_path()).unwrap();
-    conn.execute("UPDATE meta SET value = value - 1 WHERE key = 'import_version'", []).unwrap();
-    drop(conn);
+    pg_catalog::fixture::state::lower_import_version_on_disk(&Layout::in_home(&home).catalog_path()).unwrap();
     let headless = Headless::open(&setup(&home)).unwrap();
     let due = headless.status().unwrap();
     assert!(due.upgrade.contains(&pg_catalog::Step::Import), "{due:?}");

@@ -8,7 +8,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::{Error, Result, SpillDir, read_len, record_len};
+use crate::dir::SpillDir;
+use crate::error::{Error, Result};
+use crate::record::{read_len, record_len};
 
 /// The runs one merge reads at once. A sort with more runs merges them in groups of this many, level by level.
 pub const FAN_IN: usize = 64;

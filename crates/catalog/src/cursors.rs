@@ -68,7 +68,23 @@ use crate::counts;
 use crate::error::{Error, Result};
 use crate::keyset::{Dir, Key, KeySeek};
 use crate::types::{FOLDER_PATH, PlaceholderWork, VolumeSet, WorkItem, kind_at};
-use crate::work::OWED_PLACEHOLDERS;
+
+/// The placeholder work (`Catalog::pending_placeholders`, `Catalog::owed_placeholders`): the present, non-pending files
+/// whose analysis is good and whose placeholder is not at their identity and the current version (`?1`). A file the app
+/// is writing is left out until the write is done, and a file the Thumbs pass failed at its identity is left out until
+/// it changes or Retry clears its row. The placeholder cursor reads it, and so do the work lists' queries (`work`).
+pub(crate) const OWED_PLACEHOLDERS: &str = concat!(
+    "FROM files f
+     JOIN analysis a ON a.file_id = f.id AND a.error IS NULL
+     LEFT JOIN placeholders p ON p.file_id = f.id AND p.size = f.size AND p.mtime = f.mtime
+         AND p.rotation = f.turns AND p.version = ?1
+     WHERE ",
+    present_ready!(f),
+    " AND p.file_id IS NULL
+       AND NOT EXISTS (SELECT 1 FROM file_writes w WHERE w.file_id = f.id AND w.temp IS NOT NULL)
+       AND ",
+    thumbs_not_failed!("f")
+);
 
 /// The most rows a page examines: the bound of a fetch, whatever the list. A feed asks for at most this many.
 pub const PAGE_ROWS: usize = 4096;
@@ -605,14 +621,14 @@ impl Catalog {
     ///
     /// Gated (D32): `Error::UpgradePending` while the import's Upgrade step has not landed (`upgrade`).
     pub fn import_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<WorkItem>> {
-        self.gate(crate::Need::Import)?;
+        self.gate(crate::upgrade::Need::Import)?;
         self.open_cursor(Shape::Import, volumes, PathBuf::new(), |item, _| item)
     }
 
     /// The borders' list: the borders due in `volumes` (`files_borders_due`), not failed by the thumbnails. The total is
     /// `counts.borders_due` when every volume is listed; otherwise unknown. Gated (D32) on the import's and the borders' steps.
     pub fn borders_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<WorkItem>> {
-        self.gate(crate::Need::Borders)?;
+        self.gate(crate::upgrade::Need::Borders)?;
         self.open_cursor(Shape::Borders, volumes, PathBuf::new(), |item, _| item)
     }
 
@@ -630,7 +646,7 @@ impl Catalog {
     ///
     /// Gated (D32) on the import's step.
     pub fn hashes_cursor(&self, volumes: &VolumeSet, scratch: &Path) -> Result<Cursor<WorkItem>> {
-        self.gate(crate::Need::Hashes)?;
+        self.gate(crate::upgrade::Need::Hashes)?;
         self.open_cursor(Shape::Hashes, volumes, scratch.to_path_buf(), |item, _| item)
     }
 

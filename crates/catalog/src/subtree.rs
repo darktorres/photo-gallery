@@ -372,8 +372,8 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    use crate::Catalog;
     use crate::browse::fixtures::spelled;
+    use crate::core::Catalog;
     use crate::fixture::raw;
     use crate::fixture::{self, File, state};
     use crate::keyset::Key;

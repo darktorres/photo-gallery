@@ -1028,7 +1028,13 @@ mod listing_tests {
         assert_ne!(lister.folder_volume(&root).unwrap(), proc_volume);
         let proc_dev = std::fs::metadata("/proc").unwrap().dev();
         let mut seen = Vec::new();
-        lister.each(&proc, |e| seen.push((e.name.to_vec(), e.device))).unwrap();
+        let walked = lister
+            .each(&proc, |e| {
+                seen.push((e.name.to_vec(), e.device));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(walked, std::ops::ControlFlow::Continue(()), "the listing ran to its end");
         assert!(!seen.is_empty());
         let mut by_device = BTreeMap::new();
         for (name, device) in &seen {

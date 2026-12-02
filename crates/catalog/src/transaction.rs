@@ -396,7 +396,7 @@ impl Hold {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Catalog;
+    use crate::core::Catalog;
     use crate::test_support::versions;
     use pg_model::rules::PathRules;
 
@@ -474,7 +474,7 @@ mod tests {
             let dir = pg_testkit::run_folder("scratch_catalog", "write-holder").unwrap();
             let path = dir.join("catalog.sqlite");
             let first = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
-            let second = Catalog::open(&path, PathRules::Windows, crate::Role::Keeper).unwrap();
+            let second = Catalog::open(&path, PathRules::Windows, crate::role::Role::Keeper).unwrap();
             second.set_busy_timeout(Duration::ZERO).unwrap();
             let key = first.conn.path().unwrap_or_default().to_string();
             let named = || {

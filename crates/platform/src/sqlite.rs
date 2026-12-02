@@ -5,16 +5,10 @@
 //! from the folder's exact UTF-16 units; it points at the folder on any local NTFS volume. SQLite's own files (the
 //! journal, the `-wal`) are then made in the folder, through the junction. Nothing is made outside the alias folder.
 
-#![expect(
-    unsafe_code,
-    reason = "FFI: the SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count), and the Windows directory and handle calls behind the SQLite folder"
-)]
+#![cfg_attr(windows, expect(unsafe_code, reason = "the Windows directory and handle calls behind the SQLite folder"))]
 
-use std::ffi::c_int;
 use std::io;
 use std::path::{Path, PathBuf};
-
-use rusqlite::{Connection, ffi};
 
 /// The folder SQLite opens files of `folder` in: `folder` itself where SQLite can take its name; on Windows, for a
 /// folder with no UTF-8 form, a junction to it made (or reused) in `aliases`. The files in it are named by the app
@@ -139,56 +133,6 @@ fn uri_for(path: &[u8], mode: AttachMode) -> Vec<u8> {
     out.extend_from_slice(b"?mode=");
     out.extend_from_slice(mode.query().as_bytes());
     out
-}
-
-/// Flushes the dirty pages of `conn`'s cache to its file (`sqlite3_db_cacheflush`). Inside a write transaction the pages go
-/// to the WAL, uncommitted: the transaction's frames are then counted by [`cache_writes`].
-pub fn flush_cache(conn: &Connection) -> rusqlite::Result<()> {
-    // SAFETY: `handle` is the open connection's handle, valid while `conn` is borrowed, and `sqlite3_db_cacheflush` takes
-    // only that handle. A `Connection` is not `Sync`, so no other thread uses it during the call.
-    let rc = unsafe { ffi::sqlite3_db_cacheflush(conn.handle()) };
-    result(rc)
-}
-
-/// The pages `conn`'s cache has written out since the connection opened (`SQLITE_DBSTATUS_CACHE_WRITE`), read without
-/// resetting the counter: a caller takes the difference between two reads with wrapping subtraction. It over-counts the
-/// frames a commit writes, since a spill is counted too.
-pub fn cache_writes(conn: &Connection) -> rusqlite::Result<u32> {
-    let mut current: c_int = 0;
-    let mut highwater: c_int = 0;
-    // SAFETY: the handle is valid while `conn` is borrowed; both out-pointers are locals that outlive the call, and the reset
-    // flag 0 leaves the counter as it is. No other thread uses the connection during the call (see `flush_cache`).
-    let rc = unsafe {
-        ffi::sqlite3_db_status(conn.handle(), ffi::SQLITE_DBSTATUS_CACHE_WRITE, &mut current, &mut highwater, 0)
-    };
-    result(rc)?;
-    // A count of pages is never negative, so the conversion cannot fail; the fallback is the impossible case only.
-    Ok(u32::try_from(current).unwrap_or(0))
-}
-
-/// The frames in `conn`'s WAL, the live log's size (`pnLog`), read by a checkpoint that does no work
-/// (`SQLITE_CHECKPOINT_NOOP`, on the main database). A connection that is not in WAL mode reads as 0.
-pub fn wal_frames(conn: &Connection) -> rusqlite::Result<u32> {
-    let mut log: c_int = -1;
-    let mut checkpointed: c_int = -1;
-    // SAFETY: the handle is valid while `conn` is borrowed; `c"main"` is a static NUL-terminated name, and both out-pointers
-    // are locals that outlive the call. A NOOP checkpoint moves no pages. No other thread uses the connection (see `flush_cache`).
-    let rc = unsafe {
-        ffi::sqlite3_wal_checkpoint_v2(
-            conn.handle(),
-            c"main".as_ptr(),
-            ffi::SQLITE_CHECKPOINT_NOOP,
-            &mut log,
-            &mut checkpointed,
-        )
-    };
-    result(rc)?;
-    Ok(u32::try_from(log).unwrap_or(0))
-}
-
-/// The SQLite result code `rc` as the error a failed call returns; `SQLITE_OK` is `Ok`.
-fn result(rc: c_int) -> rusqlite::Result<()> {
-    if rc == ffi::SQLITE_OK { Ok(()) } else { Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None)) }
 }
 
 #[cfg(windows)]
@@ -603,17 +547,5 @@ mod attach_uri_tests {
     #[test]
     fn a_relative_path_is_written_as_it_is() {
         assert_eq!(uri_for(b"data/c.sqlite", AttachMode::Ro), b"file:data/c.sqlite?mode=ro".to_vec());
-    }
-
-    /// An ATTACH of an absent path with `mode=ro` fails and creates nothing: the file is not there afterwards.
-    #[test]
-    fn an_attach_of_an_absent_path_read_only_creates_nothing() {
-        let dir = crate::testing::run_folder("scratch_platform", "attach-absent").unwrap();
-        let path = dir.join("absent.sqlite");
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        let uri = super::attach_uri(&path, AttachMode::Ro).unwrap();
-        assert!(conn.execute("ATTACH DATABASE ?1 AS carried", [uri]).is_err(), "an absent file is not attached");
-        assert!(!path.exists(), "nothing was created");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

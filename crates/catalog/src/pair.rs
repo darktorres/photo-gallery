@@ -37,11 +37,12 @@ use pg_model::rules::{Path as RulePath, PathRules};
 use pg_span::{Class, Counts, TallyHandle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::core::{Catalog, ScanLease};
+use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::lease::HeldLease;
 use crate::roots::ensure_seen;
-use crate::seen::SeenCount;
+use crate::scan_lease::ScanLease;
+use crate::seen_count::SeenCount;
 use crate::subtree::SkipCover;
 use crate::transaction::write_transaction;
 use crate::types::{SWEEP_BATCH, Subtree, stored_path, under_params};
@@ -142,9 +143,9 @@ struct PairScan<'a> {
 /// looked through: they leave out the folders it skipped, whose rows were not seen, and pair only the fresh rows this
 /// scan saw.
 ///
-/// Each batch's transaction holds the lease first ([`crate::ScanLease::renew`]'s check): one that is gone (the folder
-/// removed from the library, which took it) writes nothing, and the pairing ends with [`crate::Error::RootRemoved`]
-/// or [`crate::Error::LeaseLost`]. A rebind or a replacement would otherwise bring a removed folder's rows back as
+/// Each batch's transaction holds the lease first ([`crate::scan_lease::ScanLease::renew`]'s check): one that is gone (the folder
+/// removed from the library, which took it) writes nothing, and the pairing ends with [`crate::error::Error::RootRemoved`]
+/// or [`crate::error::Error::LeaseLost`]. A rebind or a replacement would otherwise bring a removed folder's rows back as
 /// present. A pairing that fails returns what its committed batches did with its error ([`PairingFailed`]).
 pub(crate) fn after_scan(
     conn: &Connection,
@@ -172,6 +173,12 @@ pub(crate) fn after_scan_stoppable(
 }
 
 impl ScanLease<'_> {
+    /// The pairing at the end of the scan of the lease's folder, over what `coverage` says the scan saw: the pass itself
+    /// is `after_scan`, which is crate-private.
+    pub fn pair_after_scan(&self, coverage: Coverage<'_>) -> std::result::Result<Pairing, Box<PairingFailed>> {
+        after_scan(&self.conn, self.held(), coverage, &self.seen)
+    }
+
     /// The pairing at the end of the scan of the lease's folder, stoppable: [`ScanLease::pair_after_scan`], with `stop`
     /// checked before each page. A stop returns what was done, with [`Pairing::stopped`] set, and the walk's lease and set
     /// stay as they are: calling this again on the same lease resumes the pairing where it stopped. A walk that is abandoned
@@ -895,7 +902,7 @@ fn all_volumes(tx: &Transaction) -> Result<Vec<i64>> {
 
 /// The fresh rows of the root that this scan saw (the walk's set, unpaired), with an identity and no children: the rows to
 /// pair, the next batch of them, at most [`SWEEP_BATCH`] with an id after `after`, by id. A row with children is counted
-/// by [`crate::ScanLease::pair_after_scan`] and left alone. A fresh row the scan did not see may be in a folder it did not list,
+/// by [`crate::scan_lease::ScanLease::pair_after_scan`] and left alone. A fresh row the scan did not see may be in a folder it did not list,
 /// so it is not paired until a scan sees it.
 ///
 /// Read from the set's unpaired index (`scan_seen_unpaired`): the scan's fresh rows in id order, so a batch is a seek from
@@ -1110,9 +1117,9 @@ mod tests {
     /// The pairing of a complete scan of D:\x that did not list `skipped` (the folders' texts).
     fn pair_skipping(c: &mut Catalog, scan: ScanId, skipped: &[&str]) -> Pairing {
         let rules = c.rules();
-        let skipped: Vec<crate::Skip> = skipped
+        let skipped: Vec<crate::types::Skip> = skipped
             .iter()
-            .map(|text| crate::Skip { path: p(rules, text), reason: crate::SkipReason::Unreadable })
+            .map(|text| crate::types::Skip { path: p(rules, text), reason: crate::types::SkipReason::Unreadable })
             .collect();
         lease(c, scan, &p(rules, r"D:\x")).pair_after_scan(Coverage { complete: true, skipped: &skipped }).unwrap()
     }
@@ -2195,8 +2202,8 @@ mod tests {
     }
 
     /// The pairing of the second walk of [`two_walks`] skips `D:\x\locked` (its files were not listed).
-    fn locked_skip(rules: PathRules) -> Vec<crate::Skip> {
-        vec![crate::Skip { path: p(rules, r"D:\x\locked"), reason: crate::SkipReason::Unreadable }]
+    fn locked_skip(rules: PathRules) -> Vec<crate::types::Skip> {
+        vec![crate::types::Skip { path: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable }]
     }
 
     /// The pairing equals the reference at every page size, and leaves the rows as the reference does, under both rules.

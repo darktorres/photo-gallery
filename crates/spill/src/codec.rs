@@ -12,7 +12,8 @@
 //! The fixed parts are at most 25 bytes and the name at most 2 bytes per unit, so a worst frame is 27 + 2·units bytes, and
 //! a name of at most [`MAX_NAME_UNITS`] units always fits a block by itself.
 
-use crate::{Error, Result, widen};
+use crate::error::{Error, Result};
+use crate::record::widen;
 
 /// The size of a block: a block closes before a frame would take it past this.
 pub const BLOCK_BYTES: usize = 64 * 1024;

@@ -21,8 +21,6 @@ libc.workspace = true
 [dependencies]
 pg-model = { path = "../model" }
 libloading.workspace = true
-# The SQLite calls the safe rusqlite API lacks (`sqlite`: the cache flush, the cache-write count, the WAL frame count).
-rusqlite.workspace = true
 # The platform's decisions are traced as events, and its failure classes counted (`diag`). Events only: no spans or pulses,
 # since `pg-span` depends on this crate.
 tracing.workspace = true

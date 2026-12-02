@@ -1,0 +1,15 @@
+[package]
+name = "pg-sqlite"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The SQLite calls the safe rusqlite API lacks: the cache flush, the cache-write count and the WAL frame count. This is
+# the one crate that calls SQLite's C interface for them. It is a database wrapper (`deny.toml` lists it with the others
+# that may use rusqlite), so the platform crate needs no SQLite dependency.
+[dependencies]
+rusqlite.workspace = true

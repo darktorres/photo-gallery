@@ -13,6 +13,7 @@ use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::core::{Catalog, ReadOnly, Reader};
+use crate::cursors::OWED_PLACEHOLDERS;
 use crate::error::Result;
 use crate::keyset::{Dir, Key, KeySeek};
 use crate::transaction::{checkpoint_truncate, write_transaction};
@@ -368,23 +369,6 @@ impl<T> Oracle<T> {
     }
 }
 
-/// The placeholder work (`Catalog::pending_placeholders`, `Catalog::owed_placeholders`): the present, non-pending files
-/// whose analysis is good and whose placeholder is not at their identity and the current version (`?1`). A file the app
-/// is writing is left out until the write is done, and a file the Thumbs pass failed at its identity is left out until
-/// it changes or Retry clears its row.
-pub(crate) const OWED_PLACEHOLDERS: &str = concat!(
-    "FROM files f
-     JOIN analysis a ON a.file_id = f.id AND a.error IS NULL
-     LEFT JOIN placeholders p ON p.file_id = f.id AND p.size = f.size AND p.mtime = f.mtime
-         AND p.rotation = f.turns AND p.version = ?1
-     WHERE ",
-    present_ready!(f),
-    " AND p.file_id IS NULL
-       AND NOT EXISTS (SELECT 1 FROM file_writes w WHERE w.file_id = f.id AND w.temp IS NOT NULL)
-       AND ",
-    thumbs_not_failed!("f")
-);
-
 /// The work item of a row of `work_columns!()` (its first seven columns), its folder's path read from the catalog.
 fn work_item_of(conn: &Connection, r: &rusqlite::Row<'_>) -> Result<WorkItem> {
     let folder_id: i64 = r.get(1)?;
@@ -578,7 +562,7 @@ fn pairing_work_on(
     start: &(dyn Fn() + Sync),
 ) -> Result<PairingWork> {
     // Gated (D32): the pairs' flags and the owed set are read as they stand, which only the Upgrade's steps make exact.
-    crate::upgrade::gate_at(conn, crate::Need::Pairing)?;
+    crate::upgrade::gate_at(conn, crate::upgrade::Need::Pairing)?;
     let tx = conn.unchecked_transaction()?;
     let marks = pairing_marks(&tx)?;
     // Another build prepared the catalog's pairing (section 6): its rows may be in its layout, and its pairing owes the

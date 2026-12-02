@@ -7,7 +7,8 @@ use std::path::Path;
 
 use pg_platform::file::{read_at, write_at};
 
-use crate::{Error, Result, widen};
+use crate::error::{Error, Result};
+use crate::record::widen;
 
 /// A file of `page_size`-byte pages. The file is the caller's (inside its spill folder), and it stays until that folder goes.
 #[derive(Debug)]

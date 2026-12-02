@@ -71,12 +71,10 @@ test = false
 doc = false
 bench = false
 
-# The workspace's vendored crates: the root Cargo.toml's [patch.crates-io] minus the three its graph never reaches
-# (cxx-qt-build and qt-build-utils, which are Qt's, and thumbhash, which the catalog uses). Keep the rest in step with the
-# root. rusqlite is here because pg-platform's SQLite calls (`pg_platform::sqlite`) reach it through pg-codec, and the fork
-# supplies the `photo-gallery-defaults` feature that pg-platform asks for. Without these, this crate's graph would take the
-# upstream quick-xml, which pg-metadata does not compile against. parajpeg is a git dependency of pg-codec, not a patch, so
-# it is not listed here.
+# The workspace's vendored crates: the root Cargo.toml's [patch.crates-io] minus the four its graph never reaches
+# (cxx-qt-build and qt-build-utils, which are Qt's, and rusqlite and thumbhash, which the catalog uses). Keep the rest
+# in step with the root. Without these, this crate's graph would take the upstream quick-xml, which pg-metadata does not
+# compile against. parajpeg is a git dependency of pg-codec, not a patch, so it is not listed here.
 [patch.crates-io]
 fast_image_resize = { git = "https://github.com/darktorres/fast_image_resize", rev = "32516f40454e1b227e24d7834cba5ca51076b921" }
 fdeflate = { git = "https://github.com/darktorres/fdeflate", rev = "0994863ac0a3728982885e0b32521c1d88266820" }
@@ -84,7 +82,6 @@ gif = { git = "https://github.com/darktorres/image-gif", rev = "c79564c1cdf86e67
 image-webp = { git = "https://github.com/darktorres/image-webp", rev = "1e9023c914f8f0793544a34b2c02525ff183863e" }
 png = { git = "https://github.com/darktorres/image-png", rev = "2f176edb0a07b488d2b0236685f9ec184b91434e" }
 quick-xml = { git = "https://github.com/darktorres/quick-xml", rev = "eb2fa71d72e974bbd9e7fa6723326a8933b62dbd" }
-rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "ac441bb8a2d679d9b6d11b25f845631cd1e7c827" }
 tiff = { git = "https://github.com/darktorres/image-tiff", rev = "7157618eaabddd2245223d5ec1899a624e005476" }
 turbojpeg-sys = { git = "https://github.com/darktorres/rust-turbojpeg", rev = "28b8b86af795d5e6f1402c978e62facd61952da2" }
 zune-core = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }

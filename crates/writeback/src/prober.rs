@@ -160,8 +160,8 @@ impl Prober {
         }
     }
 
-    /// The number of probes in flight (started, not answered).
-    #[cfg(test)]
+    /// The number of probes in flight (started, not answered). Read by the Windows-only tests.
+    #[cfg(all(test, windows))]
     pub(crate) fn in_flight(&self) -> usize {
         self.flights.len()
     }
@@ -197,39 +197,15 @@ mod tests {
 
     /// A catalog file in a run folder, with the library folder `D:` (id 1), the folder `D:\p` (id 1, its own mid), and
     /// `folders` more folders under it (ids from 2), each parked under `D:` with `recheck_at` `recheck`. The library
-    /// folder's row is `present` or not. The catalog is made and written to with raw SQL, as the catalog's own fixtures
-    /// are not reachable from here.
+    /// folder's row is `present` or not. The catalog is made by `prepare`, and its parked rows are written by the catalog's
+    /// test fixture (the write-back has no SQLite access of its own).
     fn parked_tree(name: &str, folders: i64, present: bool, recheck: i64) -> Catalog {
         let dir = pg_testkit::run_folder("scratch_writeback", name).unwrap();
         let path = dir.join("catalog.sqlite");
         drop(Catalog::prepare(&path, pg_catalog::Versions::current(), PathRules::Windows).unwrap());
-        let raw = rusqlite::Connection::open(&path).unwrap();
         let root = PathRules::Windows.join(&PathRules::Windows.parse("D:").unwrap());
-        raw.execute("INSERT INTO roots(id, path, added) VALUES (1, ?1, 0)", [&root]).unwrap();
-        raw.execute("INSERT INTO mfolders(id, key) VALUES (1, X'01')", []).unwrap();
-        raw.execute(
-            "INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('D:\\p' AS BLOB), CAST('d:\\p' AS BLOB), 1)",
-            [],
-        )
-        .unwrap();
-        raw.execute(
-            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-             INSERT INTO folders(id, path, path_key, mid)
-             SELECT i, CAST('D:\\p\\f' || i AS BLOB), CAST('d:\\p\\f' || i AS BLOB), 1 FROM n",
-            [folders + 1],
-        )
-        .unwrap();
-        raw.execute(
-            "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at) SELECT id, 1, ?1 FROM folders WHERE id > 1",
-            [recheck],
-        )
-        .unwrap();
-        raw.execute(
-            "INSERT INTO write_parked_roots(root_id, path, recheck_at, state) VALUES (1, ?1, 0, ?2)",
-            rusqlite::params![root, if present { ROOT_PRESENT } else { 1 }],
-        )
-        .unwrap();
-        drop(raw);
+        let state = if present { ROOT_PRESENT } else { 1 };
+        pg_catalog::fixture::state::park_tree_on_disk(&path, &root, folders, state, recheck).unwrap();
         Catalog::open(&path, PathRules::Windows, pg_catalog::Role::Pool).unwrap()
     }
 

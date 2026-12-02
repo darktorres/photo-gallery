@@ -20,7 +20,8 @@ use pg_model::size::ThumbHeight;
 use pg_render::maker::{Maker, PLACEHOLDER_DECODE_SIDE, RenderTallies};
 use pg_thumbcache::{Source, ThumbCache};
 
-use crate::{BATCH, Failed, MakerSource, PassLevel, Ran, file_failed, stopped};
+use crate::pending::BATCH;
+use crate::{Failed, MakerSource, PassLevel, Ran, file_failed, stopped};
 use pg_platform::clock::unix_now;
 use pg_span::Counts;
 

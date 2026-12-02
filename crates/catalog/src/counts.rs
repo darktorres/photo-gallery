@@ -170,7 +170,7 @@ pub(crate) fn derive(conn: &Connection) -> rusqlite::Result<()> {
 /// Between the steps the triggers keep the counted part exact, so other writes go on. The Upgrade's recount step (2.5)
 /// is this loop, with its own batches.
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by the Upgrade's recount step (2.5); see the ledger"))]
-pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i64) -> crate::Result<()> {
+pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i64) -> crate::error::Result<()> {
     let spec = family.spec();
     let tx = write_transaction(conn)?;
     reset(&tx, family)?;
@@ -190,14 +190,14 @@ pub(crate) fn recount_family_in_steps(conn: &Connection, family: Family, keys: i
 
 /// [`recount_family_in_steps`] at the default step size.
 #[cfg_attr(not(test), expect(dead_code, reason = "wired by the Upgrade's recount step (2.5); see the ledger"))]
-pub(crate) fn recount_family(conn: &Connection, family: Family) -> crate::Result<()> {
+pub(crate) fn recount_family(conn: &Connection, family: Family) -> crate::error::Result<()> {
     recount_family_in_steps(conn, family, 65_536)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Catalog;
+    use crate::core::Catalog;
     use crate::fixture::{self, File};
     use crate::queue::MAX_ATTEMPTS;
     use crate::test_support::{one_file, versions};

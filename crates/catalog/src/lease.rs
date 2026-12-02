@@ -1,4 +1,4 @@
-//! A walk's lease as its write transactions check it ([`HeldLease`]): `core` hands it out (`ScanLease::held`), and the
+//! A walk's lease as its write transactions check it ([`HeldLease`]): `scan_lease` hands it out (`ScanLease::held`), and the
 //! scan's writer (`writers`) and the pairing of moved files (`pair`) check it. Below all three, so none of them reaches
 //! back into another for it.
 

@@ -14,7 +14,7 @@ use pg_platform::dir::Entry;
 use pg_platform::names::units_of;
 use pg_platform::native::Unit;
 
-use crate::Listing;
+use crate::listing::Listing;
 
 /// One entry of a fake folder.
 #[derive(Clone)]

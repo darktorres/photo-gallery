@@ -1,0 +1,355 @@
+//! The catalog's preparation and opening: [`Catalog::prepare`] (a [`Prepare`] builder with its options) judges the file at a
+//! path, rebuilds or migrates it when it must, and makes the [`Catalog`] on it; [`Catalog::open`] opens a catalog that a
+//! preparation has brought to this build's schema, for every connection after the first.
+
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+
+use rusqlite::{Connection, OpenFlags};
+
+use pg_dbfile::Schema;
+use pg_model::rules::PathRules;
+
+use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
+use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
+use crate::core::Catalog;
+use crate::error::{Error, Result};
+use crate::lifecycle::{
+    check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
+    try_exclusive, vacuum_if_owed,
+};
+use crate::progress::{FreeSpace, NO_PROGRESS, PreparePhase, PrepareProgress};
+use crate::rebuild::{Run, back_up, backup_path, db_file, pending, rebuild, resume};
+use crate::role::Role;
+use crate::schema::{
+    Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, mismatch,
+    register, version_in, version_of,
+};
+use crate::seen_count::{SeenCount, register_gauges};
+use crate::types::{PREPARE_CACHE_KIB, Rebuilt, Versions, key_version_text};
+use pg_model::refusal::CatalogRefusal as Refusal;
+
+impl Catalog {
+    /// Prepare the catalog at `path` for this build, creating it when new. A file that is not this build's catalog is
+    /// judged before anything is written to it: its schema (every object, and the keys its creation seeds) must be the
+    /// one this build makes for its version. One that isn't (an earlier layout, another build's, or not a database at
+    /// all) is rebuilt: a new catalog in this build's layout is made beside it, the old rows are copied into it with
+    /// their ids in batches (`rebuild`, a resumable state machine: a rebuild stopped part way is finished by the next
+    /// preparation, see [`Catalog::rebuilt`]), and the old file is moved aside to a `.replaced` name. A
+    /// row the copy can't take (a column the new layout needs that the old one lacks) fails the copy, and the new catalog
+    /// is made empty, with the reason said. A catalog at a version after this build's is refused (made by another build),
+    /// and so is one whose integer mark (`import_version`, `borders_version`, `pairing_version`, `thumbs_version`) is above
+    /// this build's: a later build touched it, and an older one does not set its marks back. Both refusals are made before
+    /// anything is written. So a downgrade is a backup restored by hand, the only way back to an older build's catalog.
+    /// Its version marks are set to `versions`. The library calls this once, before anything else opens the catalog. A
+    /// change to the file (a rebuild, or a migration) needs no other process or connection to have it open: otherwise
+    /// it fails with the catalog untouched, and the one that has it open is left as it is.
+    pub fn prepare(path: &Path, versions: Versions, rules: PathRules) -> Result<Catalog> {
+        Catalog::preparing(path, versions, rules).run()
+    }
+
+    /// A preparation of the catalog at `path`, to be configured and then run ([`Prepare::run`]): the progress it reports,
+    /// the schema it is brought to, and the free space its volume is taken to have. [`Catalog::prepare`] is this with the
+    /// defaults.
+    pub fn preparing(path: &Path, versions: Versions, rules: PathRules) -> Prepare<'_> {
+        Prepare { path, versions, rules, schemas: None, progress: &NO_PROGRESS, free_space: None }
+    }
+
+    /// Open a catalog this process has prepared ([`Catalog::prepare`], which makes it, brings it to this build's schema
+    /// and sets the build's version marks): the settings and the SQL functions. Every connection to it (the app's
+    /// threads, the background job, the writer) runs this, so the check is the schema's itself, against the cached
+    /// expected schema, and is not repeated for the marks. An error if the catalog isn't there, or its schema isn't this
+    /// build's (another program changed it since it was prepared).
+    ///
+    /// `role` says what the connection is for ([`Role`]); its page cache is the role's, fixed for the connection's life
+    /// (BOUNDED_MEMORY_PLAN D3). A read-only role opens the file read-only, so it cannot write by accident.
+    pub fn open(path: &Path, rules: PathRules, role: Role) -> Result<Catalog> {
+        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "open", role = role.key()).entered();
+        // A rebuild under way (its manifest is there) is named, not waited for: the file at the path is not yet the catalog,
+        // or is the old one still, and `Catalog::prepare` finishes the rebuild.
+        if path != Path::new(":memory:") && pending(path)? {
+            return Err(Error::Rebuilding { path: path.display().to_string() });
+        }
+        // Held before the file is looked at: a rebuild in progress is waited for, not read half-made.
+        // A catalog that isn't there is the open's error below, and no marker is made for it.
+        // A file that can't be checked for is not taken as absent: the open would then go on without the shared hold.
+        let present = path
+            .try_exists()
+            .map_err(|e| Error::step(format!("catalog {}: checking it is there", path.display()), e))?;
+        let live = if path == Path::new(":memory:") || !present { None } else { Some(take_shared(path)?) };
+        let access = if role.writes() { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
+        let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE - OpenFlags::SQLITE_OPEN_READ_WRITE) | access;
+        let mut conn = Connection::open_with_flags(db_file(path)?, flags)
+            .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+        pg_dbfile::install_progress(&mut conn, None)?;
+        apply_settings(&conn)?;
+        conn.pragma_update(None, "cache_size", -i64::from(role.cache_kib()))?;
+        let current = current_version()?;
+        let version = pg_dbfile::user_version(&conn)?;
+        // The conditions `prepare` refuses by, each with its one text (`Refusal`): this build's schema is opened as it is.
+        if version > current {
+            return Err(refused(path, &conn, Refusal::NewerSchema { found: version, current, written_by: None }));
+        }
+        if version < current {
+            return Err(refused(path, &conn, Refusal::OlderSchema { found: version, current }));
+        }
+        if let Some(why) = mismatch(&conn, current_expected()?)? {
+            return Err(refused(path, &conn, Refusal::Drift { found: version, why: why.to_string() }));
+        }
+        check_rules(&conn, path, rules)?;
+        register(&conn, rules)?;
+        register_gauges();
+        register_cache_gauge();
+        let cache = CacheTally::new(&conn);
+        Ok(Catalog {
+            _cache: cache,
+            conn,
+            rules,
+            role,
+            rebuilt: None,
+            _live: live,
+            passive: AtomicU64::new(0),
+            seen: SeenCount::default(),
+        })
+    }
+}
+
+/// A preparation of a catalog ([`Catalog::preparing`]): the work [`Catalog::prepare`] does, with its options.
+pub struct Prepare<'a> {
+    path: &'a Path,
+    versions: Versions,
+    rules: PathRules,
+    /// The schema the catalog is brought to; the build's own when `None`.
+    schemas: Option<&'a SchemaSet<'a>>,
+    progress: &'a dyn PrepareProgress,
+    free_space: Option<&'a FreeSpace<'a>>,
+}
+
+impl<'a> Prepare<'a> {
+    /// Reports the preparation's progress to `progress` (report only: see [`PrepareProgress`]).
+    pub fn progress(mut self, progress: &'a dyn PrepareProgress) -> Self {
+        self.progress = progress;
+        self
+    }
+
+    /// Takes the free bytes of the catalog's volume from `space`, in place of the volume's own report. A test's room for a
+    /// migration.
+    pub fn free_space(mut self, space: &'a FreeSpace<'a>) -> Self {
+        self.free_space = Some(space);
+        self
+    }
+
+    /// Brings the catalog to `set`, rather than the build's own schema. Test-only until the crash tests need it
+    /// from outside the crate, which is when `SchemaSet` becomes public behind the `fixture` feature.
+    #[cfg(test)]
+    pub(crate) fn schemas(mut self, set: &'a SchemaSet<'a>) -> Self {
+        self.schemas = Some(set);
+        self
+    }
+
+    /// Prepares the catalog as [`Catalog::prepare`] describes.
+    pub fn run(self) -> Result<Catalog> {
+        let Prepare { path, versions, rules, schemas, progress, free_space } = self;
+        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "prepare").entered();
+        progress.phase(PreparePhase::Check);
+        pg_span::note("checking the catalog");
+        let set = schemas.unwrap_or(&SCHEMA);
+        let memory = path == Path::new(":memory:");
+        // A path too long for its files is refused before the lock file or the database is named: SQLite would fail on it
+        // with no words for why. It is a fact of the path, not of the file, so it is not `classify`'s.
+        if !memory && !pg_platform::sqlite::fits_beside(path, LONGEST_NAME_SUFFIX) {
+            return Err(Error::Refused { path: path.display().to_string(), reason: Box::new(Refusal::PathTooLong) });
+        }
+        let _lock = if memory { None } else { Some(take_lock(path)?) };
+        let current = version_in(set)?;
+        // A rebuild that was under way (its manifest beside the catalog) is finished before the file is judged: the phase its
+        // manifest names is run on, and the file at the path is then the replacement (or the old file is still to be moved
+        // aside, which the rebuild does first). Under the exclusive hold, as a rebuild is made.
+        let mut rebuilt: Option<Rebuilt> = None;
+        if !memory && pending(path)? {
+            let exclusive = try_exclusive(path)?.ok_or_else(|| in_use(path))?;
+            rebuilt = Some(resume(path, set, rules, free_space, progress)?);
+            drop(exclusive);
+        }
+        let mut conn = Connection::open(db_file(path)?)
+            .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
+        pg_dbfile::install_progress(&mut conn, None)?;
+        // The functions before anything reads or writes the files: the name index (`files_mn`) is on one, so the schema's
+        // creation, a migration, a key recompute and every write of a file row call it.
+        register(&conn, rules)?;
+        let version = version_of(&conn)?;
+        // The build's current schema is built once per process; a custom one, and an earlier version, are built here.
+        let custom;
+        let current_schema: &Schema = match schemas {
+            None => current_expected()?,
+            Some(_) => {
+                custom = expected_for(set, current)?;
+                &custom
+            }
+        };
+        // How the file's schema compares with the one this build expects for its version. A later build's schema has none
+        // here, and a file that is not a database has no version: `classify` decides those, not this comparison.
+        let drift = match version {
+            None => None,
+            Some(found) if found > current => None,
+            Some(found) if found == current => mismatch(&conn, current_schema)?,
+            Some(found) => mismatch(&conn, &expected_for(set, found)?)?,
+        }
+        .map(|m| m.to_string());
+        // The lock order of a change: the exclusive hold first, kept through the change. Without it a change is refused
+        // before anything is moved; a catalog that needs no change is held shared, below, as any open catalog is.
+        // A catalog whose `key_version` mark is another's (or missing) has its keys recomputed under the lock: a change.
+        let key_text = key_version_text();
+        let stored_key_version = meta_text(&conn, "key_version");
+        // What `classify` decides from the file's facts. A refusal is made before anything is written; a drift is carried
+        // only while nothing is released, and only from a catalog whose `key_version` says which keys its rows have.
+        let facts = Facts {
+            version,
+            current,
+            drift: drift.as_deref(),
+            has_key_version: stored_key_version.is_some(),
+            newer_mark: newer_mark(&conn, versions),
+        };
+        let action = match classify(&facts, RELEASED) {
+            Action::Refuse(refusal) => return Err(refused(path, &conn, refusal)),
+            action => action,
+        };
+        // A catalog of this build's schema whose paths were stored under other rules is refused before anything is
+        // written to it: its migrations would convert its rows under these rules (a rebuild checks them itself).
+        if matches!(action, Action::Open | Action::Upgrade { .. }) {
+            check_rules(&conn, path, rules)?;
+        }
+        let why = match &action {
+            Action::MoveAsideThenCreate => Some("not a catalog".to_string()),
+            Action::RebuildCarry { why } => Some(why.clone()),
+            _ => None,
+        };
+        let key_stale =
+            version.is_some_and(|found| found > 0) && stored_key_version.as_deref() != Some(key_text.as_str());
+        let changes = why.is_some() || key_stale || version.is_some_and(|found| found != current);
+        // A catalog marked read-only is not changed: refused by name before the hold is taken (the lock file may be made
+        // beside it, but nothing of the catalog is).
+        if changes && !memory && std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(refuse_read_only(path));
+        }
+        let exclusive = if memory { None } else { try_exclusive(path)? };
+        if changes && !memory && exclusive.is_none() {
+            return Err(in_use(path));
+        }
+        if let Some(why) = why {
+            // The rebuild checks its room before it moves the old file aside (`NoSpace`), with the manifest kept for the
+            // next start where the room is short.
+            pg_span::note("rebuilding the catalog");
+            let run = Run::new(path, set, rules, free_space, progress);
+            rebuilt = Some(rebuild(conn, why, version.is_some(), run)?);
+            pg_span::note("reopening the rebuilt catalog");
+            conn = Connection::open(db_file(path)?)
+                .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;
+            pg_dbfile::install_progress(&mut conn, None)?;
+            register(&conn, rules)?;
+        }
+        // An empty file takes incremental auto-vacuum before its first table (where it is a page-1 change, at once).
+        if version == Some(0) && rebuilt.is_none() {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
+        apply_settings(&conn)?;
+        // What follows is one-off work over whole tables (the copy aside, a migration, its `VACUUM`, a mark's
+        // recompute), which reads each page once or twice: on a small cache, so it does not fill the cache with the whole
+        // file (a migration's peak commit was 438 MiB with it). `SETTINGS` restores the connection's at the end.
+        conn.pragma_update(None, "cache_size", -PREPARE_CACHE_KIB)?;
+        // A catalog of this build's schema at an earlier version is copied aside before it is migrated (a rebuilt one
+        // was: the old file is kept as it was).
+        let mut upgraded_from = None;
+        let upgrade = match action {
+            Action::Upgrade { from } if !memory => Some(from),
+            _ => None,
+        };
+        // The migration's span: the copy aside and the steps that bring the file forward. Entered only for an upgrade.
+        let migrate = upgrade.map(|found| {
+            pg_span::pg_span!(tracing::Level::INFO, "catalog.migrate", from = found, to = current).entered()
+        });
+        if let Some(found) = upgrade {
+            ensure_room_to_migrate(path, free_space)?;
+            progress.phase(PreparePhase::Backup);
+            pg_span::note("copying the catalog aside before its migration");
+            back_up(&conn, path, found, progress)?;
+            note_upgrade(found, current, &backup_path(path, found));
+            upgraded_from = Some(found);
+        }
+        pg_span::note("bringing the catalog to this build's schema");
+        let brought = bring_to(&conn, set, rules, current, &Hooks::reporting(progress)).map_err(|e| {
+            let what = match upgraded_from {
+                Some(found) => format!(
+                    "catalog {}: the upgrade from version {found} failed; the catalog as it was is kept at {}",
+                    path.display(),
+                    backup_path(path, found).display()
+                ),
+                None => format!("catalog {}: bringing it to this build's schema", path.display()),
+            };
+            Error::step(what, e)
+        });
+        drop(migrate);
+        brought?;
+        pg_span::note("checking the schema");
+        if let Some(why) = mismatch(&conn, current_schema)? {
+            return Err(refused(path, &conn, Refusal::Drift { found: current, why: why.to_string() }));
+        }
+        check_rules(&conn, path, rules)?;
+        // The one-time compaction (incremental auto-vacuum's conversion) only under the exclusive hold: it writes the whole
+        // file, and a start that holds it shared must not make every other process wait for it.
+        pg_span::note("compacting the catalog after its migration");
+        vacuum_if_owed(&conn, (!memory).then_some(path), exclusive.is_some() || memory, progress)?;
+        // The marks are this build's or older (a later build's were refused above, before anything was written). Each mark
+        // that moved starts its Upgrade step (`upgrade`), whose batches make the rows follow: the keys' algorithm (under
+        // the exclusive hold taken above, a copy carried the old file's mark), the missing files (`held_exts`), the taken
+        // zone, the import, the borders, the pairing and the thumbnails. The cost here does not depend on the library.
+        pg_span::note("setting the version marks");
+        crate::upgrade::begin_marks(&conn, versions)
+            .map_err(|e| Error::step(format!("catalog {}: its version marks", path.display()), e))?;
+        // The build that last changed the catalog is named by it, so a later refusal can say which build to open it with.
+        if changes {
+            conn.execute("UPDATE meta SET value = ?1 WHERE key = 'written_by'", [env!("CARGO_PKG_VERSION")]).map_err(
+                |e| Error::step(format!("catalog {}: recording the build that changed it", path.display()), e),
+            )?;
+        }
+        apply_settings(&conn)?;
+        conn.release_memory()?;
+        // The change is made: the catalog's own shared hold takes the exclusive one's place (no other holder can have
+        // come in meanwhile, since the preparer's lock is still held).
+        drop(exclusive);
+        let live = if memory { None } else { Some(take_shared(path)?) };
+        register_gauges();
+        register_cache_gauge();
+        let cache = CacheTally::new(&conn);
+        Ok(Catalog {
+            _cache: cache,
+            conn,
+            rules,
+            role: Role::Keeper,
+            rebuilt,
+            _live: live,
+            passive: AtomicU64::new(0),
+            seen: SeenCount::default(),
+        })
+    }
+}
+
+/// The error for a file `prepare` refuses (`classify`'s reason). A newer schema or mark names the build that last changed
+/// the file (`meta.written_by`), so the user knows which build to open it with; nothing suggests deleting the file.
+fn refused(path: &Path, conn: &Connection, refusal: Refusal) -> Error {
+    let refusal = match refusal {
+        Refusal::NewerSchema { found, current, .. } => {
+            Refusal::NewerSchema { found, current, written_by: meta_text(conn, "written_by") }
+        }
+        Refusal::NewerMark { mark, found, current, .. } => {
+            Refusal::NewerMark { mark, found, current, written_by: meta_text(conn, "written_by") }
+        }
+        other => other,
+    };
+    Error::Refused { path: path.display().to_string(), reason: Box::new(refusal) }
+}
+
+/// Records a one-time upgrade of the catalog: the versions, and the copy of the old file that is kept.
+pub(crate) fn note_upgrade(from: i64, to: i64, copy: &Path) {
+    tracing::info!(from, to, copy = %copy.display(), "catalog: one-time upgrade; the old file is kept");
+}

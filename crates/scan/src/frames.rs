@@ -6,7 +6,7 @@
 //! it. The record carries the whole job, so it is larger than the 8-20 B the plan estimates for a frame; that estimate
 //! needs one record per group of siblings, which this does not build.
 //!
-//! The workers' look-ahead (the pool, `walk::Pool`) holds jobs for the frames nearest the top of the RAM part only. A
+//! The workers' look-ahead (the pool, `pool::Pool`) holds jobs for the frames nearest the top of the RAM part only. A
 //! pooled frame is offered when it is pushed and withdrawn once `window` newer offers sit above it, so the pool holds at
 //! most `window` jobs however many folders are pending: the look-ahead holds the next frames, not a second copy of every
 //! pending folder (3.1). The walk takes frames in the same order either way: the pool only changes who lists a folder.
@@ -16,11 +16,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pg_model::name::Name;
 use pg_model::rules::Path as RulePath;
-use pg_spill::scratch::{Owner, Priority, ScratchRoot};
+use pg_spill::owner::Owner;
+use pg_spill::scratch::{Priority, ScratchRoot};
 use pg_spill::{SpillDir, SpillStack};
 
-use crate::walk::{Frame, Job, Key, Pool};
-use crate::{Error, Result};
+use crate::error::{Error, Result};
+use crate::job::{Frame, Job, Key};
+use crate::pool::Pool;
 
 /// The frames of a walk: the RAM part (`ram`, from `lo` up offered, within the window) and the spilled part below it.
 pub(crate) struct Frames<D> {

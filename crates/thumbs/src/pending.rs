@@ -37,8 +37,11 @@ use pg_spill::SpillDir;
 use pg_spill::extsort::{DEFAULT_SORT_BUFFER, ExtSort, Sorted};
 use pg_thumbcache::{EntryRow, Marks, Snapshot, Source, ThumbCache, ThumbWork, WalkKey};
 
-use crate::BATCH;
 use crate::error::{Error, Result};
+
+/// The files one batch of a pass takes: the thumbnail pass's and the placeholder pass's (`placeholders`). It lives here, with
+/// the work the batches are cut from, so the crate root and the placeholder pass both name it without a cycle through the root.
+pub(crate) const BATCH: usize = 200;
 
 /// The rows a pass reads at a time: a walk's page of catalog rows, and the changes' read-back page. Fixed, whatever the
 /// library holds (the catalog's cursors read at most this many rows a fetch).

@@ -297,6 +297,47 @@ impl io::Write for Staged {
     }
 }
 
+/// Whether `name` is a temporary [`Staged::create`] gives: `.<pid>-<seq>.staged`, both numbers decimal.
+fn is_staged_name(name: &str) -> bool {
+    let Some(core) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".staged")) else { return false };
+    let Some((pid, seq)) = core.split_once('-') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(pid) && digits(seq)
+}
+
+/// Whether no other handle is open on `path`. It is opened with no sharing, which Windows refuses while any other handle is
+/// open on the file. Without sharing rules (Unix), nothing tells a live writer's temporary from a crashed one, so none is
+/// judged free.
+#[cfg(windows)]
+fn no_handle_open(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_ok()
+}
+
+#[cfg(not(windows))]
+fn no_handle_open(_path: &Path) -> bool {
+    false
+}
+
+/// Removes the temporaries a crash left in `folder`: the `.<pid>-<seq>.staged` files [`Staged::create`] makes. A temporary
+/// another handle has open (a writer still at work) is left alone. Returns how many were removed; a folder that cannot be
+/// read is an error, and nothing is removed from it.
+pub fn sweep_staged(folder: &Path) -> io::Result<usize> {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+        if !is_staged_name(&name) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if no_handle_open(&path) && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// A file's last write time in FILETIME ticks: 100 ns since 1601-01-01 UTC, as the catalog stores it.
 #[cfg(windows)]
 pub fn last_write_time(meta: &Metadata) -> i64 {
@@ -783,6 +824,24 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"whole", "persisted: kept");
         drop(TempFile::new(&dir.join("never-made.tmp")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A crashed temporary is swept; a temporary another handle holds is not, and nothing else in the folder is touched.
+    #[cfg(windows)]
+    #[test]
+    fn the_sweep_removes_a_crashed_temporary_and_keeps_a_held_one() {
+        let dir = crate::testing::run_folder("scratch_platform", "sweep-staged").unwrap();
+        // A writer at work holds its temporary open.
+        let held = Staged::create(&dir.join("catalog.rebuild")).unwrap();
+        let crashed = dir.join(".4242-7.staged");
+        std::fs::write(&crashed, b"left by a crash").unwrap();
+        let other = dir.join("notes.txt");
+        std::fs::write(&other, b"not a temporary").unwrap();
+        assert_eq!(sweep_staged(&dir).unwrap(), 1, "only the crashed temporary goes");
+        assert!(!crashed.exists());
+        assert!(held.temp.path().exists(), "a temporary another handle holds is kept");
+        assert!(other.exists(), "a file that is not a temporary is kept");
+        drop(held);
     }
 
     // A staged write replaces its target only when committed; one dropped uncommitted leaves the target and no temporary.

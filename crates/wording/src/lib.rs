@@ -19,7 +19,7 @@ use pg_model::media::MediaType;
 use pg_model::name::Name;
 use pg_model::notice::Notice;
 use pg_model::player::PlayerError;
-use pg_model::progress::{PassPhase, Progress};
+use pg_model::progress::{PassPhase, PreparePhase, Progress};
 use pg_model::query::{BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape};
 use pg_model::rules::PathRules;
 use pg_model::yandex::{RequestError, SaveFailure, Saved, SearchError, SimilarNote, YandexStatus};
@@ -273,6 +273,26 @@ pub fn pass_name(phase: &PassPhase, rules: PathRules) -> String {
         PassPhase::ScanJournal => render(&Message::PassScanJournal),
         PassPhase::AccessReprobe => render(&Message::PassAccessReprobe),
         PassPhase::Names => render(&Message::PassNames),
+        PassPhase::PreparingCatalog => render(&Message::PreparingCatalog),
+        PassPhase::PreparingPhase { phase } => render(&prepare_step(*phase)),
+    }
+}
+
+/// The wording of a preparation step: one message per phase. A migration's step count is not in its wording.
+fn prepare_step(phase: PreparePhase) -> Message {
+    match phase {
+        PreparePhase::Check => Message::PrepareCheck,
+        PreparePhase::Backup => Message::PrepareBackup,
+        PreparePhase::Migrate { .. } => Message::PrepareMigrate,
+        PreparePhase::Carry => Message::PrepareCarry,
+        PreparePhase::Index => Message::PrepareIndex,
+        PreparePhase::Verify => Message::PrepareVerify,
+        PreparePhase::Derive => Message::PrepareDerive,
+        PreparePhase::Finish => Message::PrepareFinish,
+        PreparePhase::Checkpoint => Message::PrepareCheckpoint,
+        PreparePhase::Fsync => Message::PrepareFsync,
+        PreparePhase::Swap => Message::PrepareSwap,
+        PreparePhase::Vacuum => Message::PrepareVacuum,
     }
 }
 

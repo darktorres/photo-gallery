@@ -167,7 +167,7 @@ cxx-qt-build = { git = "https://github.com/darktorres/cxx-qt", rev = "dea8556313
 cxx-qt-gen = { git = "https://github.com/darktorres/cxx-qt", rev = "dea85563130476d4cba64e3a48d8d6f7211ff29b" }
 qt-build-utils = { git = "https://github.com/darktorres/cxx-qt", rev = "dea85563130476d4cba64e3a48d8d6f7211ff29b" }
 quick-xml = { git = "https://github.com/darktorres/quick-xml", rev = "eb2fa71d72e974bbd9e7fa6723326a8933b62dbd" }
-rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "ac441bb8a2d679d9b6d11b25f845631cd1e7c827" }
+rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "6f5c6dabe091ff96a521670f0f831ee8689743ba" }
 thumbhash = { git = "https://github.com/darktorres/thumbhash", rev = "a7bc11b868583c513ab3a5f0a1a37b93668adcbf" }
 tiff = { git = "https://github.com/darktorres/image-tiff", rev = "7157618eaabddd2245223d5ec1899a624e005476" }
 turbojpeg-sys = { git = "https://github.com/darktorres/rust-turbojpeg", rev = "28b8b86af795d5e6f1402c978e62facd61952da2" }

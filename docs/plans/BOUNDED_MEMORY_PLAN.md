@@ -343,7 +343,7 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
 - Why: the 2026-11-07 reason (one coordinated edit, then a freeze, because three areas each claimed `MIGRATIONS[0]`)
   is gone with the migration chain. `files.last_scan`, whose FK forced a 12-step rebuild, no longer exists.
 
-**D2. Temp policy. Not done.** `SQLITE_TEMP_STORE=0` in the fork's `photo-gallery-defaults` feature, and
+**D2. Temp policy. Fork change pushed** (`6f5c6da` on the fork's `photo-gallery-0.43.0`; this repo's pin moved to it, not yet validated). `SQLITE_TEMP_STORE=0` in the fork's `photo-gallery-defaults` feature, and
 `temp_store = MEMORY` removed from `SETTINGS` and from the thumbnail cache's legacy read
 (`crates/thumbcache/src/reader.rs`). Why: temp data must not occupy RAM; today that includes the scan's seen set.
 
@@ -596,7 +596,7 @@ The steps below name today's tables where they describe today's code, and that c
 - **Files:** `crates/catalog/src/batch.rs` (new), `crates/catalog/src/transaction.rs`.
 - **Change:**
   - **Gate:** a FIFO ticket per catalog path, so lanes, the coordinator and services take the write lock in arrival
-    order. Today's `Patience` loop retries BEGIN IMMEDIATE every 50 ms, which is not FIFO. A waiter keeps its ticket until its turn and does not give up: the only bound on the wait is the connection's `busy_timeout` (`SETTINGS`, 5 s), and a gated caller skips on the busy result (§2.5).
+    order. Today's `Patience` loop retries BEGIN IMMEDIATE every 50 ms, which is not FIFO. A waiter keeps its ticket until its turn. Two things end a gate wait, and no others: the connection's `busy_timeout` (`SETTINGS`, 5 s), and a stop set for the waiting thread, which cancels the wait. The caller then gets busy, and a gated caller skips on it (§2.5). A `Patience` deadline does not extend a gate wait.
   - **WriteBatch** opens lazily and commits at `rows`, at 250 ms, or when the transaction's frames reach F. Every 64
     driving rows it calls `sqlite3_db_cacheflush` and reads the CACHE_WRITE delta, which over-counts frames, so commits come
     early, never late. Bound: at most (F + 64·P) pages, about 26 MiB, with P (pages per row) pinned in 3.8. It replaces the
@@ -705,7 +705,9 @@ The steps below name today's tables where they describe today's code, and that c
   - Control gains `lower_total` and `raise_total` (today only `begin`, `add` and `set_done`).
   - `Phase` (`pg_model::progress`) gains `Upgrade`, `Rebuild`, `ScanJournal`, `AccessReprobe`, `Names`, and the tier-1
     phases of 5.0. `Pairing` and `Removing` exist.
-  - Messages: the passes and notices above, `PreparingCatalog`, `PreparingPhase`, and the journal notices
+  - Messages: the passes and notices above. `PreparingCatalog` and `PreparingPhase{phase}` are `PassPhase` values (the
+    progress channel: the preparation is transient, so it is not a notice); `PreparePhase` is `pg_model::progress`'s type.
+    The journal notices are deferred to 3.9, which produces them:
     (`JournalInactive`, `JournalWrapped`, `JournalBaseWrapped{needed}`).
 - **Tests:** paged items are read once, in grant order; one 500 ms-slow head among 10^5 fast items: RAM holds at most
   `window_rows` results, the spill is deleted afterwards, sink indices strictly increase, workers stay busy; a run of

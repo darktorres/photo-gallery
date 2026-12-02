@@ -2,5 +2,5 @@
 # compiler. Change the channel on purpose: a new stable can add a clippy lint, and CI's clippy runs with -D warnings.
 [toolchain]
 channel = "nightly-2026-11-26"
-components = ["clippy", "rustfmt", "rust-analyzer"]
+components = ["clippy", "rustfmt", "rust-analyzer", "llvm-tools-preview"]
 targets = ["wasm32-unknown-unknown"]

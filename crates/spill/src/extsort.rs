@@ -376,6 +376,43 @@ mod tests {
     }
 
     // The reduce joins adjacent equal-key records as the merge reaches them: each key comes out once, with its count.
+    /// The precondition of `merge_reduce` (an associative `reduce`): the same records give the same sums however the runs
+    /// group, here many small runs against one.
+    #[test]
+    fn merge_reduce_gives_the_same_sums_however_the_runs_group() {
+        let base = pg_testkit::run_folder("spill", "extsort-groups").unwrap();
+        let sums = |buffer: usize, dir: &str| -> Vec<(u16, u32)> {
+            let dir = SpillDir::create(&base.join(dir)).unwrap();
+            let mut sort = ExtSort::new(dir, buffer, by_key);
+            for seq in 0u32..30_000 {
+                let key = u16::try_from(seq % 50).unwrap();
+                let mut record = key.to_be_bytes().to_vec();
+                record.extend_from_slice(&1u32.to_be_bytes());
+                sort.push(&record).unwrap();
+            }
+            let sum = |a: &[u8], b: &[u8]| {
+                (a.get(..2) == b.get(..2)).then(|| {
+                    let count = u32::from_be_bytes(a[2..6].try_into().unwrap())
+                        + u32::from_be_bytes(b[2..6].try_into().unwrap());
+                    let mut joined = a[..2].to_vec();
+                    joined.extend_from_slice(&count.to_be_bytes());
+                    joined
+                })
+            };
+            sort.merge_reduce(sum)
+                .unwrap()
+                .map(|r| {
+                    let r = r.unwrap();
+                    (u16::from_be_bytes([r[0], r[1]]), u32::from_be_bytes([r[2], r[3], r[4], r[5]]))
+                })
+                .collect()
+        };
+        let many_runs = sums(4096, "many");
+        let one_run = sums(1 << 24, "one");
+        assert_eq!(many_runs.len(), 50);
+        assert_eq!(many_runs, one_run);
+    }
+
     #[test]
     fn merge_reduce_joins_equal_keys_across_runs() {
         let base = pg_testkit::run_folder("spill", "extsort-reduce").unwrap();

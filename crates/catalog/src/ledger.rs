@@ -278,7 +278,7 @@ impl Catalog {
                     l.serial > ?1
              FROM file_failures l JOIN files f ON f.id = l.file_id WHERE l.pass = ?3 AND l.",
             live_failures!(),
-            " ORDER BY l.serial DESC LIMIT ?2"
+            " ORDER BY l.serial DESC, l.id DESC LIMIT ?2"
         ))?;
         let rows = stmt
             .query_map(params![seen_to, limit, pass.key()], |r| {
@@ -373,6 +373,8 @@ macro_rules! file_ledger_end {
             live_failures!(),
             " ORDER BY serial ",
             $order,
+            ", id ",
+            $order,
             " LIMIT 1"
         )
     };
@@ -381,7 +383,7 @@ macro_rules! file_ledger_end {
 /// The newest and oldest rows of the scans' ledger: one seek each on `folder_failures_serial`.
 macro_rules! folder_ledger_end {
     ($order:literal) => {
-        concat!("SELECT serial, first_seen FROM folder_failures ORDER BY serial ", $order, " LIMIT 1")
+        concat!("SELECT serial, first_seen FROM folder_failures ORDER BY serial ", $order, ", id ", $order, " LIMIT 1")
     };
 }
 

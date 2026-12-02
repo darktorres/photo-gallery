@@ -48,7 +48,7 @@ mod listing;
 mod lookup;
 mod open;
 mod progress;
-pub use progress::{FreeSpace, NoProgress, PreparePhase, PrepareProgress};
+pub use progress::{FreeSpace, NoProgress, PrepareProgress};
 mod rebuild;
 mod role;
 mod roots;

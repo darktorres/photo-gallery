@@ -173,13 +173,12 @@ fn take_turn(conn: &Connection) -> rusqlite::Result<Option<GateTurn>> {
     Ok(Some(GateTurn { gate, path, since: Instant::now() }))
 }
 
-/// Whether a waiter for a gate, which began waiting at `waited`, is still patient: its [`Patience`] holds, or, without one,
-/// the connection's busy timeout has not run out (the wait a busy `BEGIN IMMEDIATE` would have given).
+/// Whether a waiter for a gate, which began waiting at `waited`, is still waiting. Two things end the wait (plan §1.4): a
+/// stop set for this thread's [`Patience`] cancels it, and the connection's busy timeout runs out (the wait a busy
+/// `BEGIN IMMEDIATE` would have given). A [`Patience`] deadline does not extend a gate wait.
 fn gate_patient(waited: Instant) -> bool {
-    PATIENCE.with_borrow(|p| match p {
-        Some(p) => !p.stop.load(Ordering::SeqCst) && Instant::now() < p.until,
-        None => waited.elapsed() < pg_dbfile::BUSY_TIMEOUT,
-    })
+    let stopped = PATIENCE.with_borrow(|p| p.as_ref().is_some_and(|p| p.stop.load(Ordering::SeqCst)));
+    !stopped && waited.elapsed() < pg_dbfile::BUSY_TIMEOUT
 }
 
 fn busy(message: &str) -> rusqlite::Error {

@@ -337,6 +337,32 @@ messages! {
     PassUpgrade => "msg-pass-upgrade",
     /// The catalog rebuild's name.
     PassRebuild => "msg-pass-rebuild",
+    /// The catalog's preparation before the app reads it.
+    PreparingCatalog => "msg-preparing-catalog",
+    /// A preparation step: checking the file.
+    PrepareCheck => "msg-prepare-check",
+    /// A preparation step: copying the catalog aside.
+    PrepareBackup => "msg-prepare-backup",
+    /// A preparation step: a schema migration.
+    PrepareMigrate => "msg-prepare-migrate",
+    /// A preparation step: carrying rows into a new layout.
+    PrepareCarry => "msg-prepare-carry",
+    /// A preparation step: making the new catalog's indexes.
+    PrepareIndex => "msg-prepare-index",
+    /// A preparation step: checking the carried rows.
+    PrepareVerify => "msg-prepare-verify",
+    /// A preparation step: recomputing the derived counts.
+    PrepareDerive => "msg-prepare-derive",
+    /// A preparation step: finishing the new catalog's triggers and tables.
+    PrepareFinish => "msg-prepare-finish",
+    /// A preparation step: merging the write-ahead log.
+    PrepareCheckpoint => "msg-prepare-checkpoint",
+    /// A preparation step: writing the catalog to disk.
+    PrepareFsync => "msg-prepare-fsync",
+    /// A preparation step: putting the new catalog in place.
+    PrepareSwap => "msg-prepare-swap",
+    /// A preparation step: compacting the catalog.
+    PrepareVacuum => "msg-prepare-vacuum",
     /// The change journal scan's name.
     PassScanJournal => "msg-pass-scan-journal",
     /// The access reprobe's name.

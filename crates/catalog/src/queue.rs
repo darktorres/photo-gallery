@@ -451,7 +451,7 @@ struct Ready {
 #[cfg(test)]
 const NEXT_READY_REFERENCE: &str = "SELECT file_id, kind, value, temp, temp_value, attempts FROM file_writes
      WHERE attempts < ?1 AND queued <= unixepoch() - ?2 * (attempts + 1) AND file_id NOT IN rarray(?3)
-     ORDER BY temp IS NULL, queued LIMIT 1";
+     ORDER BY temp IS NULL, queued, rowid LIMIT 1";
 
 /// Record what the file holds now (the rating it was last written with, or the import's reads).
 pub(crate) fn set_file_rating(conn: &Connection, file_id: FileId, value: Option<Rating>) -> Result<()> {

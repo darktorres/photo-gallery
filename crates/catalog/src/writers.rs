@@ -2413,10 +2413,10 @@ mod tests {
     /// Each of the load's id sets is read from an index alone, never from `files`' rows.
     #[test]
     fn the_loads_id_sets_are_read_from_indexes_alone() {
+        use crate::fixture::plan::{Plan, steps_of};
         let (c, _) = one_file(PathRules::Windows);
         for sql in [crate::work::WITH_IDENTITY, crate::work::PRESENT, crate::work::PRESENT_PENDING] {
-            let plan: Vec<String> =
-                raw::rows_of(&c, &format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get::<_, String>(3));
+            let plan = steps_of(&Plan::of(&c.conn, sql).unwrap());
             assert!(plan.len() == 1 && plan.iter().all(|p| p.contains("COVERING INDEX")), "{sql}: {plan:?}");
         }
     }

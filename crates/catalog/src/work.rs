@@ -267,7 +267,7 @@ fn borders_statement(from: &str) -> String {
                AND ",
             thumbs_not_failed!("f"),
             "
-             ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF"
+             ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id"
         ),
         work_columns!(),
         from,
@@ -301,7 +301,7 @@ impl Catalog {
 /// The import oracle's query (`Catalog::pending_import`), for `volumes`: the old whole-list statement.
 #[cfg(test)]
 pub(crate) fn pending_import_sql(volumes: &VolumeSet) -> String {
-    format!("{}{} ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF", pending_files!(), volumes.and_in("f.volume"))
+    format!("{}{} ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id", pending_files!(), volumes.and_in("f.volume"))
 }
 
 /// The files whose borders are due, for `volumes`: the partial index `files_borders_due` (the condition written out as
@@ -743,7 +743,7 @@ impl Catalog {
     /// The owed hashes of present, non-pending files, in on-disk order: the hashes oracle.
     pub(crate) fn pending_hashes(&self, volumes: &VolumeSet) -> Result<Oracle<WorkItem>> {
         let sql = format!(
-            "SELECT {} {} AND f.missing = 0 AND f.pending = 0 ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF",
+            "SELECT {} {} AND f.missing = 0 AND f.pending = 0 ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id",
             work_columns!(),
             hashes_from(volumes),
         );
@@ -755,7 +755,7 @@ impl Catalog {
         let and = volumes.and_in("f.volume");
         let sql = format!(
             "SELECT {}, CASE WHEN f.kind = {} THEN coalesce(a.poster_ms, 0) END AS poster_ms {OWED_PLACEHOLDERS}{and}
-             ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF",
+             ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id",
             work_columns!(),
             pg_model::kind_video!(),
         );
@@ -907,7 +907,7 @@ mod tests {
     /// The statement `pending_hashes` runs for `volumes`, as it is written there (its FROM clause is `hashes_from`).
     fn hashes_statement(volumes: &VolumeSet) -> String {
         format!(
-            "SELECT {} {} AND f.missing = 0 AND f.pending = 0 ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF",
+            "SELECT {} {} AND f.missing = 0 AND f.pending = 0 ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id",
             work_columns!(),
             hashes_from(volumes),
         )
@@ -990,7 +990,7 @@ mod tests {
         let sql = pending_import_sql(&VolumeSet::Only(vec![3]));
         assert_eq!(sql.matches("serial IN (3)").count(), 1, "{sql}");
         assert!(!pending_import_sql(&VolumeSet::All).contains("IN ("));
-        assert!(pending_import_sql(&VolumeSet::All).ends_with("ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF"));
+        assert!(pending_import_sql(&VolumeSet::All).ends_with("ORDER BY f.volume, f.file_ref & 0xFFFFFFFFFFFF, f.id"));
     }
 
     #[test]

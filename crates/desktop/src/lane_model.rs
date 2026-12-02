@@ -70,7 +70,9 @@ fn failed_pass_of(phase: &PassPhase) -> i32 {
         | PassPhase::Rebuild
         | PassPhase::ScanJournal
         | PassPhase::AccessReprobe
-        | PassPhase::Names => None,
+        | PassPhase::Names
+        | PassPhase::PreparingCatalog
+        | PassPhase::PreparingPhase { .. } => None,
     };
     kind_code(pass.map(LedgerKind::File))
 }

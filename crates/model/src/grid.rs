@@ -56,7 +56,8 @@ const _: () = assert!(size_of::<Entry>() == 64, "Entry's size, in its doc");
 
 /// A row of the whole grid, counted from the first (0). A row holds several files, so a row's index and a file's
 /// [`Rank`] are different numbers. A row's y is a `crate::num::LayoutY`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct GlobalRow(u64);
 
 impl GlobalRow {
@@ -73,7 +74,8 @@ impl GlobalRow {
 
 /// Which build of a file list a reference was made from. A build bumps it, so a reference from an earlier build is
 /// recognised and dropped, not applied to the rows that replaced its own.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct ListEpoch(u64);
 
 impl ListEpoch {
@@ -90,7 +92,7 @@ impl ListEpoch {
 
 /// A file in a list as the Qt edge names it (D29): its rank in the list, the list's epoch, and its id. A reference from
 /// an older epoch is dropped, and the id says which file the rank was meant for.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ItemRef {
     /// The file's rank in the list.
     pub rank: Rank,

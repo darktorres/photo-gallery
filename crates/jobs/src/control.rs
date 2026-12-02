@@ -251,6 +251,8 @@ fn phase_span(phase: &PassPhase, run: u64) -> tracing::Span {
         PassPhase::ScanJournal => pg_span::pg_span!(tracing::Level::INFO, "phase.scan_journal", run = run),
         PassPhase::AccessReprobe => pg_span::pg_span!(tracing::Level::INFO, "phase.access_reprobe", run = run),
         PassPhase::Names => pg_span::pg_span!(tracing::Level::INFO, "phase.names", run = run),
+        PassPhase::PreparingCatalog => pg_span::pg_span!(tracing::Level::INFO, "phase.preparing_catalog", run = run),
+        PassPhase::PreparingPhase { .. } => pg_span::pg_span!(tracing::Level::INFO, "phase.preparing_phase", run = run),
     }
 }
 

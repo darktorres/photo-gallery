@@ -22,7 +22,8 @@ use rusqlite::{Connection, Transaction};
 
 use crate::convert::Source;
 use crate::error::{Error, Result};
-use crate::progress::{NO_PROGRESS, PreparePhase, PrepareProgress};
+use crate::progress::{NO_PROGRESS, PrepareProgress};
+use pg_model::progress::PreparePhase;
 use crate::transaction::write_transaction;
 
 /// `PRAGMA auto_vacuum`'s value for incremental vacuum (0 none, 1 full, 2 incremental).

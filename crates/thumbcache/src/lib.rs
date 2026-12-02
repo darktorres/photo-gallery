@@ -98,7 +98,7 @@ macro_rules! nearest_from {
     () => {
         "FROM entries e WHERE e.file_id = ?1 AND e.mtime = ?3 AND e.rotation = ?4
          AND EXISTS (SELECT 1 FROM data WHERE id = e.id)
-         ORDER BY e.height < ?2, abs(e.height - ?2) LIMIT 1"
+         ORDER BY e.height < ?2, abs(e.height - ?2), e.height LIMIT 1"
     };
 }
 

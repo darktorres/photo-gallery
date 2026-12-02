@@ -11,7 +11,8 @@ use pg_model::rules::PathRules;
 
 use crate::core::Catalog;
 use crate::error::{Error, Result};
-use crate::progress::{FreeSpace, PreparePhase, PrepareProgress};
+use crate::progress::{FreeSpace, PrepareProgress};
+use pg_model::progress::PreparePhase;
 use crate::transaction::{checkpoint_truncate, write_transaction};
 use crate::types::{SWEEP_BATCH, Versions, rules_name};
 #[cfg(test)]

@@ -437,6 +437,21 @@ def check_stdio(files):
     return failures
 
 
+TEMP_IN_MEMORY = re.compile(r"\btemp_store\s*=\s*(?:MEMORY|2)\b", re.IGNORECASE)
+
+
+def check_temp_store(files):
+    """Temporary storage is on disk (plan §1.1, `no_memory_temp`): no `temp_store = MEMORY` in production code or in the
+    catalog's SQL. Comments are blanked in `files`, so a comment that names the setting is not a use of it."""
+    failures = []
+    sql = {path: path.read_text(encoding="utf-8") for path in sorted(REPO.glob("crates/*/src/**/*.sql"))}
+    for path, text in {**files, **sql}.items():
+        for m in TEMP_IN_MEMORY.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            failures.append(f"{rel(path)}:{line}: temp_store = MEMORY (temporary storage is on disk; plan §1.1)")
+    return failures
+
+
 def main():
     graph = metadata()
     files = production_files()
@@ -448,6 +463,7 @@ def main():
         ("platform code outside pg-platform", check_platform(files)),
         ("environment reads through pg-platform", check_env(files)),
         ("Windows modules of pg-platform named windows", check_windows_modules(files)),
+        ("temporary storage on disk (no temp_store = MEMORY)", check_temp_store(files)),
         ("verbatim prefix only in pg-platform's native module", check_verbatim(files)),
         ("PG_ variables read through pg-platform (build scripts included)", check_raw_pg_reads(files)),
         ("tracing_subscriber only in span, log and testkit", check_subscriber(files)),

@@ -59,7 +59,13 @@ mod tests {
     /// `1..=files`) in the folder.
     fn one_folder(files: i64) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
-        bring_to(&conn, &SCHEMA, pg_platform::native::PATH_RULES, current_version().unwrap(), &Hooks::none()).unwrap();
+        folder_of(&conn, files);
+        conn
+    }
+
+    /// The schema brought to this build's version on `conn`, with the folder and its present files (see [`one_folder`]).
+    fn folder_of(conn: &Connection, files: i64) {
+        bring_to(conn, &SCHEMA, pg_platform::native::PATH_RULES, current_version().unwrap(), &Hooks::none()).unwrap();
         conn.execute_batch(
             "INSERT INTO scans(id, root, started) VALUES (1, x'00', 0);
              INSERT INTO volumes(id, serial) VALUES (1, 1);
@@ -76,8 +82,51 @@ mod tests {
         for id in 1..=files {
             insert.execute([id]).unwrap();
         }
-        drop(insert);
-        conn
+    }
+
+    /// P, the pages a driving row writes (plan §1.4 and §3.8): the page writes of a batch of driving rows, in one
+    /// transaction and flushed, over the rows. Its bound is `F + 64·P`, so P is pinned here at the worst shape measured.
+    /// The pin is twice the worst measured shape, in whole pages per row (a margin of 2, the plan's "with the margin the
+    /// test states"). The measurement is the test below: a value above the pin fails there.
+    const P_PIN: u64 = 2;
+
+    /// The pages a 64-row batch of flips writes per row, measured on a file (pages reach the disk there, and the cache
+    /// flush makes the count final), for the two shapes that differ: a flip of rows with nothing queued, and a flip of
+    /// rows each with a parked write (its unpark and its stamp, see [`a_parked_write_adds_its_unpark_and_its_stamp_to_the_flip`]).
+    #[test]
+    fn a_driving_row_writes_no_more_pages_than_the_pin() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "pages-per-row").unwrap();
+        let conn = Connection::open(dir.join("pages.sqlite")).unwrap();
+        folder_of(&conn, 64);
+        // The flush comes inside the transaction, before its commit: a commit's own writes are not cache writes, so a
+        // count taken after the commit would be 0.
+        // Returns the pages the batch wrote, in total.
+        let flip_batch = |conn: &Connection| -> u64 {
+            let before = pg_sqlite::cache_writes(conn).unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            conn.execute(FLIP_FOLDER, [64_i64]).unwrap();
+            pg_sqlite::flush_cache(conn).unwrap();
+            let pages = u64::from(pg_sqlite::cache_writes(conn).unwrap().wrapping_sub(before));
+            conn.execute_batch("COMMIT").unwrap();
+            pages
+        };
+        let plain_pages = flip_batch(&conn);
+        conn.execute_batch("UPDATE files SET missing = 0").unwrap();
+        conn.execute_batch(
+            "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder)
+                 SELECT id, 'rating', 3, 0, 1 FROM files",
+        )
+        .unwrap();
+        let parked_pages = flip_batch(&conn);
+        // A count of zero is the measure failing, not a cheap batch: the batch's pages must show.
+        assert!(plain_pages > 0 && parked_pages > 0, "no pages counted (plain {plain_pages}, parked {parked_pages})");
+        // Whole pages per row, rounded up: the bound is in pages, and a fraction of a page still costs one.
+        let (plain, parked) = (plain_pages.div_ceil(64), parked_pages.div_ceil(64));
+        let worst = plain.max(parked);
+        eprintln!(
+            "P measured: {plain_pages} pages over 64 rows plain ({plain}/row), {parked_pages} parked ({parked}/row), pin {P_PIN}"
+        );
+        assert!(worst <= P_PIN, "{worst} pages per row (plain {plain}, parked {parked}): above the pin of {P_PIN}");
     }
 
     /// The missing-flip of a folder's rows changes [`ROWS_PER_FLIP`] rows per row it flips, at every degree: none at 0, and

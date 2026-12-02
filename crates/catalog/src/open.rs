@@ -18,7 +18,8 @@ use crate::lifecycle::{
     check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
     try_exclusive, vacuum_if_owed,
 };
-use crate::progress::{FreeSpace, NO_PROGRESS, PreparePhase, PrepareProgress};
+use crate::progress::{FreeSpace, NO_PROGRESS, PrepareProgress};
+use pg_model::progress::PreparePhase;
 use crate::rebuild::{Run, back_up, backup_path, db_file, pending, rebuild, resume};
 use crate::role::Role;
 use crate::schema::{
@@ -161,6 +162,13 @@ impl<'a> Prepare<'a> {
             return Err(Error::Refused { path: path.display().to_string(), reason: Box::new(Refusal::PathTooLong) });
         }
         let _lock = if memory { None } else { Some(take_lock(path)?) };
+        // The temporaries a crash left beside the catalog, swept under its lock (`pg_platform::file::sweep_staged`). A folder
+        // that cannot be read is logged; the preparation goes on.
+        if let Some(folder) = path.parent().filter(|f| !memory && !f.as_os_str().is_empty()) {
+            if let Err(error) = pg_platform::file::sweep_staged(folder) {
+                tracing::warn!(folder = %folder.display(), %error, "catalog.sweep_staged_failed");
+            }
+        }
         let current = version_in(set)?;
         // A rebuild that was under way (its manifest beside the catalog) is finished before the file is judged: the phase its
         // manifest names is run on, and the file at the path is then the replacement (or the old file is still to be moved

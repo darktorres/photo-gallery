@@ -27,6 +27,47 @@ pub struct LaneProgress {
     pub readers: Option<usize>,
 }
 
+/// A phase of preparing a catalog, in the order a change makes them. Each phase is reported by the step that makes it, when
+/// that step starts; a step that makes no change reports nothing. (The catalog reports them: `pg_catalog::PreparePhase`
+/// re-exports this type.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparePhase {
+    /// Judging the file: its version, its schema and its path rules. Nothing is written yet.
+    Check,
+    /// Copying the catalog aside before a migration changes it.
+    Backup,
+    /// Step `step` (0-based) of `steps` of the migration that takes the catalog from `from` to `to`.
+    Migrate {
+        /// The schema version the migration starts from.
+        from: i64,
+        /// The schema version it takes the catalog to.
+        to: i64,
+        /// The step, from 0.
+        step: usize,
+        /// How many steps the migration has.
+        steps: usize,
+    },
+    /// Carrying the old catalog's rows into a new layout (a rebuild's copy, in batches).
+    Carry,
+    /// Making the replacement's indexes, each from its saved text (a rebuild).
+    Index,
+    /// Checking the carried rows' foreign keys (a rebuild).
+    Verify,
+    /// Recomputing the derived state from the carried rows: the folders' present counts, the counts row and the duplicate
+    /// runs (a rebuild).
+    Derive,
+    /// Making the replacement's triggers and dropping its progress tables (a rebuild).
+    Finish,
+    /// Merging the write-ahead log into the file before a copy or a swap.
+    Checkpoint,
+    /// Flushing a copy (the backup, or a rebuild's replacement) to disk before it is renamed into place.
+    Fsync,
+    /// Putting the new file in the old one's place (a rebuild keeps the old file under another name first).
+    Swap,
+    /// Rewriting the file to reclaim its free pages (the compaction an earlier change owes).
+    Vacuum,
+}
+
 /// The phase a pass is in, and what it works on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PassPhase {
@@ -69,6 +110,13 @@ pub enum PassPhase {
     AccessReprobe,
     /// The names pass: the file names indexed for the name search (plan 7.16).
     Names,
+    /// The catalog is being prepared before the app reads it: judged, copied, migrated or rebuilt (plan 1.8).
+    PreparingCatalog,
+    /// The catalog's preparation is in `phase` now (plan 1.8).
+    PreparingPhase {
+        /// The step the preparation is on.
+        phase: PreparePhase,
+    },
 }
 
 /// The count at a time into a phase: where a rate's window starts.

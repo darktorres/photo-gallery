@@ -917,19 +917,15 @@ mod tests {
     /// height's least recently used entries (`entries_height_lru`).
     #[test]
     fn the_eviction_lookups_use_the_height_indexes() {
+        use pg_catalog::fixture::plan::{Plan, steps_of};
         let conn = memory();
-        let plan = |sql: &str, bound: &[i64]| -> Vec<String> {
-            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-            stmt.query_map(rusqlite::params_from_iter(bound.iter()), |r| r.get::<_, String>(3))
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap()
-        };
-        let first = plan(FIRST_VICTIM, &[16]);
+        // The catalog's plan guard (`Plan::of`), which binds NULL to each parameter: a plan does not depend on the values.
+        let plan = |sql: &str| -> Vec<String> { steps_of(&Plan::of(&conn, sql).unwrap()) };
+        let first = plan(FIRST_VICTIM);
         assert!(first.iter().any(|d| d.contains("INDEX entries_height_lru (")), "{first:?}");
-        let next = plan(NEXT_VICTIM, &[16, 1, 1, 1]);
+        let next = plan(NEXT_VICTIM);
         assert!(next.iter().any(|d| d.contains("INDEX entries_height_lru (")), "{next:?}");
-        let merged = plan(crate::ENTRIES_OF_HEIGHT, &[16]);
+        let merged = plan(crate::ENTRIES_OF_HEIGHT);
         assert!(merged.iter().any(|d| d.contains("INDEX entries_height (")), "{merged:?}");
     }
 

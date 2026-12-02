@@ -390,6 +390,18 @@ pub fn run_while(
     // failures recorded; false once the cache is full.
     let flush = |writing: &mut Writing, batch: &mut Kept<Item, Vec<u8>, Error>| -> Result<bool> {
         let Writing { catalog, thumbs, unwritten, first_failed, resume_at, stats } = writing;
+        // A batch that comes after the stop was asked for is read-ahead: its files were decoded before the stop was seen, and
+        // a stopped pass keeps none of them. They stay changed, and their walk resumes before the earliest of their pages (as
+        // for a stopped item, below); the sink's `false` ends the pass at once.
+        if shared.stop.load(Ordering::Relaxed) {
+            for (item, _) in batch.drain(..) {
+                if let Some(page) = item.page {
+                    let at = resume_at.entry(item.volume).or_insert(page);
+                    *at = (*at).min(page);
+                }
+            }
+            return Ok(false);
+        }
         let rules = catalog.rules();
         // The pass's own error, met on an item (section 10, D2): nothing of the batch is kept, and the pass ends with it.
         if let Some(at) = batch.iter().position(|(_, settled)| matches!(settled, Settled::Ran(Err(ItemError::Pass(_)))))

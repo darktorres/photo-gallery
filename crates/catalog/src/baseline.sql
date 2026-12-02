@@ -310,6 +310,9 @@ CREATE TABLE files(
     unpaired      INTEGER NOT NULL DEFAULT 0,
     turns_queued  INTEGER NOT NULL DEFAULT 0,
     borders_due   INTEGER NOT NULL DEFAULT 0,
+    -- The change number of the borders' flag (its own clock, `meta.borders_seq`): the borders cursor's snapshot compares it,
+    -- so a borders flip moves neither `seq` (the thumbnails' source) nor the thumbnails with it.
+    borders_seq   INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE
 );
 
@@ -975,6 +978,7 @@ INSERT INTO meta(key, value) VALUES ('log_horizon', 0);
 INSERT INTO meta(key, value) VALUES ('pairing_epoch', 0);
 INSERT INTO meta(key, value) VALUES ('pairing_version', 1);
 INSERT INTO meta(key, value) VALUES ('seq', 0);
+INSERT INTO meta(key, value) VALUES ('borders_seq', 0);
 -- How many Retries of a pass's failed files have been made (`relist_failures`): a pass's failures found before one are
 -- not recorded after it (`Catalog::record_failures_since`).
 INSERT INTO meta(key, value) VALUES ('failure_retries', 0);
@@ -1022,7 +1026,9 @@ CREATE TRIGGER files_borders_stamp AFTER UPDATE OF borders_due ON files
 WHEN old.borders_due IS NOT 1 AND new.borders_due = 1
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
-    UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+    UPDATE meta SET value = value + 1 WHERE key = 'borders_seq';
+    UPDATE files SET borders_seq = (SELECT value FROM meta WHERE key = 'borders_seq') WHERE id = new.id;
 END;
 
 -- ---------------------------------------------------------------------------------------------------------------------
@@ -1060,7 +1066,9 @@ CREATE TRIGGER files_borders_stamp AFTER UPDATE OF borders_due ON files
 WHEN old.borders_due IS NOT 1 AND new.borders_due = 1 AND (SELECT bulk FROM counts WHERE id = 1) = 0
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
-    UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+    UPDATE meta SET value = value + 1 WHERE key = 'borders_seq';
+    UPDATE files SET borders_seq = (SELECT value FROM meta WHERE key = 'borders_seq') WHERE id = new.id;
 END;
 
 -- The Upgrade's step keys (`upgrade.rs`): 2^62 when the step is not due, else `phase << 48 | cursor`. The preparation sets

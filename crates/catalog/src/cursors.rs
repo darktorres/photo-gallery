@@ -122,6 +122,16 @@ enum Shape {
     Hashes,
 }
 
+/// The change clock a shape's snapshot is taken on: the `meta` key of the counter its rows' change number comes from. The
+/// borders have their own (`meta.borders_seq`, `files.borders_seq`): a borders flip moves neither the thumbnails' source
+/// (`files.seq`) nor their change number, so the borders list's snapshot is not the thumbnails' (see `files_borders_stamp`).
+fn clock(shape: Shape) -> &'static str {
+    match shape {
+        Shape::Borders => "borders_seq",
+        Shape::Import | Shape::Placeholders | Shape::Hashes => "seq",
+    }
+}
+
 /// A work list read a page at a time, in keyset order (the module's docs). A [`Cursor`] is a value of its own, so a
 /// pass's feed owns it.
 pub struct Cursor<T> {
@@ -540,7 +550,7 @@ fn probe_text(shape: Shape, volumes: &VolumeSet) -> String {
             format!("SELECT {columns}, f.seq, NULL FROM files f WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 1")
         }
         Shape::Borders => format!(
-            "SELECT {columns}, f.seq, NULL FROM files f WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0
+            "SELECT {columns}, f.borders_seq, NULL FROM files f WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0
                AND f.borders_due = 1 AND {}",
             thumbs_not_failed!("f")
         ),
@@ -666,7 +676,8 @@ impl Catalog {
         };
         let conn = read_only(file, self.rules(), CACHE_KIB)?;
         let tx = conn.unchecked_transaction()?;
-        let s0: i64 = tx.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0))?;
+        let s0: i64 =
+            tx.query_row(&format!("SELECT value FROM meta WHERE key = '{}'", clock(shape)), [], |r| r.get(0))?;
         let totals = counts::read(&tx)?;
         let volume_ids: Vec<i64> = if shape == Shape::Hashes {
             Vec::new()

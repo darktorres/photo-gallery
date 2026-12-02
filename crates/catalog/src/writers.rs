@@ -1583,7 +1583,10 @@ mod tests {
         let pending: i64 =
             c.conn.query_row("SELECT pending FROM files WHERE id = ?1", [item.id.get()], |r| r.get(0)).unwrap();
         assert_eq!(pending, 1, "a deleted analysis leaves its file pending");
-        stamped(&c, now);
+        // Pending is a change of the thumbnails' source, not of the borders: the file is changed and its `seq` moves too.
+        let (changed, _) = changed_since(&c, now);
+        assert_eq!(changed, [item.id]);
+        assert!(seq(&c) > thumbs, "a file made pending again moves its thumbnails' source");
     }
 
     under_both_rules!(

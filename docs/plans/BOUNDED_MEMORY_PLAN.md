@@ -236,7 +236,8 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
   - Time: a no-change rescan walk reads every listed entry and probes the catalog once per entry: 200-400 GB of reads,
     1-4 h on NVMe (R-SCAN). A folder with more than 16K entries is listed twice. Full walks run for: a first scan, a 3.9
     fallback, a verification walk (Q-S5), a requested Full rescan, Linux roots, and detachable volumes; where the helper
-    can elevate, a first scan and a Full rescan take the MFT read instead (`docs/plans/NTFS_MFT_SCAN_PLAN.md`).
+    can elevate, a volume root's first scan and Full rescan take the MFT read instead, and every other root is walked
+    (`docs/plans/NTFS_MFT_SCAN_PLAN.md`, Unit of work).
   - With the MFT plan's model (§1.3) the walk also writes a folder row for every directory (once, on a first scan) and a
     link row per name.
 - **Journal rescan (NTFS, 3.9).**
@@ -1272,12 +1273,14 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
   a stop plus a rescan (Q6). The 24 h sealed-file adoption is dropped.
 - **Fallbacks.** On Windows only local NTFS roots exist (non-NTFS and SMB are refused), so the walk fallback list is:
   a first scan, a ladder failure, a verification walk, a requested Full rescan, Linux roots, detachable volumes. Where the
-  helper can elevate, a first scan and a Full rescan take the MFT read instead of the walk (the MFT plan's source choice).
+  helper can elevate, a volume root's first scan and Full rescan take the MFT read instead of the walk; every other root
+  is walked, since the read costs the whole volume whatever the root covers (the MFT plan's source choice).
 - **Offline volumes** are skipped: their lane has nothing to run, and the cursor waits until the volume returns; the
   ladder's journal-id and LowestValidUsn checks then decide between a journal pass and a walk.
 - **Runner and app.** The Scans pass tries J and walks on `NeedWalk(reason)` in the same pass, recording the reason in
-  `usn_roots.last_reason` and the log. Rescan uses the journal; a Full rescan action forces the walk. `pg-driver run
-  --passes scans` gains `--walk`. The journal status and size commands become driver subcommands, not CLI ones.
+  `usn_roots.last_reason` and the log. Rescan uses the journal; a Full rescan action skips the journal: the MFT read
+  for a volume root where the helper can elevate, else the walk (the Fallbacks bullet). `pg-driver run --passes scans`
+  gains `--walk` (and `--full`, the MFT plan's step 5). The journal status and size commands become driver subcommands, not CLI ones.
 - **Journal sizing with consent (Q-S6)** stands: the app offers an enlarge once per volume per size bucket, through the
   per-session helper's `ResizeJournal` request; it never resizes silently.
 

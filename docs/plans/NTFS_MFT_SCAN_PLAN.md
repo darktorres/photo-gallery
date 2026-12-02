@@ -106,8 +106,8 @@ Which source a scan uses:
   (`pg-driver run --passes`, `crates/driver/src/main.rs:61`, exists; the two flags are step 5's):
   `pg-driver run --passes scans --full` forces the MFT read, and `--walk` forces the walker (the differential test). In the
   app, "Full rescan" of a volume root takes the MFT read where the helper can elevate, else the walk; a Full rescan of
-  any other root is a walk. The bounded-memory plan's step 3.9 is to say the same (its fallbacks bullet and its
-  "Runner and app" bullet, which today disagree). `--full` on a root that is not a volume root is refused with a
+  any other root is a walk. The bounded-memory plan's step 3.9 says the same (its Fallbacks and "Runner and app"
+  bullets, aligned 2026-12-02). `--full` on a root that is not a volume root is refused with a
   message, not widened to the volume. A verification walk (its Q-S5) stays a walk, since its purpose is an independent
   source.
 

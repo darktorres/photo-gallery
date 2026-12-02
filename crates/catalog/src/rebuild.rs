@@ -46,10 +46,10 @@ use crate::counts;
 use crate::error::{Error, Result};
 use crate::lifecycle::{in_use, recompute_keys, rules_mismatch};
 use crate::progress::{FreeSpace, PrepareProgress};
-use pg_model::progress::PreparePhase;
 use crate::schema::{Hooks, SchemaSet, Step, bring_to, register, version_in};
 use crate::transaction::checkpoint_truncate;
 use crate::types::{Rebuilt, key_version_text, rules_name};
+use pg_model::progress::PreparePhase;
 
 /// The rows one copy batch moves, at most (one transaction each). A fixed size: a batch's rows are streamed, never held.
 pub(crate) const BATCH_ROWS: i64 = 100_000;

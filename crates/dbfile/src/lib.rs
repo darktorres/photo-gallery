@@ -20,12 +20,18 @@ mod progress;
 mod remove;
 mod schema;
 mod wal;
+mod write_tag;
 
 pub use cache::{cache_used, connection_id};
 pub use copy::open_copy_wal;
 pub use judge::{Damage, Expected, Found, judge_conn};
 pub use lock::{BUSY_TIMEOUT, Live, Lock};
-pub use progress::install_progress;
+#[cfg(feature = "instrumented")]
+pub use progress::progress_calls;
+pub use progress::{install_progress, wal_high_water};
 pub use remove::{move_aside, remove_database, replace_database};
 pub use schema::{Difference, Schema, application_id, canonical, user_version};
 pub use wal::{Merge, merge_wal};
+#[cfg(feature = "instrumented")]
+pub use write_tag::missing_writes_by_tag;
+pub use write_tag::{WriteTag, execute_write, guard_writes, write_tag};

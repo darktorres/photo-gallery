@@ -34,6 +34,9 @@ use crate::error::{Error, Result};
 use crate::keyset::{Dir, KeySeek};
 use crate::subtree::{FOLDER_PAGE, FolderPages};
 use crate::transaction::{checkpoint_truncate, durable_transaction, write_transaction};
+
+/// One row a removal hides: still present (`missing = 0`), marked missing. A tagged write (`removal.hide`).
+const HIDE: &str = "UPDATE files SET missing = 1 WHERE id = ?1 AND missing = 0";
 use crate::types::{SWEEP_BATCH, Subtree, roots_on, stored_path, under_params};
 
 /// What a drive of the removals did: the files deleted, the files kept for an unfinished write, and whether the drive
@@ -145,10 +148,9 @@ impl Catalog {
                         return Ok(hidden);
                     }
                     {
-                        let mut hide =
-                            tx.prepare_cached("UPDATE files SET missing = 1 WHERE id = ?1 AND missing = 0")?;
                         for (_, id) in rows {
-                            hidden += count_u64(hide.execute([id])?);
+                            let _tag = pg_dbfile::write_tag("removal.hide");
+                            hidden += count_u64(pg_dbfile::execute_write(&tx, HIDE, [id])?);
                         }
                     }
                     tx.commit()?;

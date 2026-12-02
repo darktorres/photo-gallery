@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The verification build's instruments (plan §1.2): the step counter of the progress handler. Off in the app.
+instrumented = []
+
 # A SQLite database file's lifecycle, which the catalog and the thumbnail cache share: its shape compared with the shape
 # a build creates (by what the file defines rather than by its names or a version number), the judgement of what a file
 # is before anything is written to it, the lock that orders the processes changing its layout and the holds on an open

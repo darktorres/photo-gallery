@@ -19,7 +19,6 @@ use crate::lifecycle::{
     try_exclusive, vacuum_if_owed,
 };
 use crate::progress::{FreeSpace, NO_PROGRESS, PrepareProgress};
-use pg_model::progress::PreparePhase;
 use crate::rebuild::{Run, back_up, backup_path, db_file, pending, rebuild, resume};
 use crate::role::Role;
 use crate::schema::{
@@ -28,6 +27,7 @@ use crate::schema::{
 };
 use crate::seen_count::{SeenCount, register_gauges};
 use crate::types::{PREPARE_CACHE_KIB, Rebuilt, Versions, key_version_text};
+use pg_model::progress::PreparePhase;
 use pg_model::refusal::CatalogRefusal as Refusal;
 
 impl Catalog {
@@ -83,6 +83,9 @@ impl Catalog {
         let mut conn = Connection::open_with_flags(db_file(path)?, flags)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
+        // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
+        #[cfg(not(test))]
+        pg_dbfile::guard_writes(&mut conn)?;
         apply_settings(&conn)?;
         conn.pragma_update(None, "cache_size", -i64::from(role.cache_kib()))?;
         let current = current_version()?;
@@ -182,6 +185,9 @@ impl<'a> Prepare<'a> {
         let mut conn = Connection::open(db_file(path)?)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
+        // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
+        #[cfg(not(test))]
+        pg_dbfile::guard_writes(&mut conn)?;
         // The functions before anything reads or writes the files: the name index (`files_mn`) is on one, so the schema's
         // creation, a migration, a key recompute and every write of a file row call it.
         register(&conn, rules)?;
@@ -254,6 +260,9 @@ impl<'a> Prepare<'a> {
             conn = Connection::open(db_file(path)?)
                 .map_err(|e| Error::step(format!("catalog {}: reopening it after its rebuild", path.display()), e))?;
             pg_dbfile::install_progress(&mut conn, None)?;
+            // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
+            #[cfg(not(test))]
+            pg_dbfile::guard_writes(&mut conn)?;
             register(&conn, rules)?;
         }
         // An empty file takes incremental auto-vacuum before its first table (where it is a page-1 change, at once).

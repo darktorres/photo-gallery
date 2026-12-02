@@ -526,6 +526,7 @@ fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
         let mut read = tx.prepare("SELECT id FROM files WHERE id >= ?1 AND id < ?2 AND missing = 0 AND ext >= ?3")?;
         read.query_map(params![lo, hi, unheld_from()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
+    let _tag = pg_dbfile::write_tag("upgrade.held");
     for id in &ids {
         tx.execute("UPDATE files SET missing = 1 WHERE id = ?1", [id])?;
     }

@@ -13,6 +13,9 @@ workspace = true
 # `fixture` feature, for the other crates' tests.
 [features]
 fixture = []
+# The verification build (plan §1.2): the authorizer that allows `files.missing` writes only in tagged scopes, and the step
+# counter. Off in the app.
+instrumented = ["pg-dbfile/instrumented"]
 
 [dependencies]
 thiserror.workspace = true

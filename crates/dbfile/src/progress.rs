@@ -1,8 +1,12 @@
 //! The progress handler every connection to a database file installs: the cancel check, and the statement ticks that show a
 //! long statement moving.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
+use std::ffi::c_int;
+#[cfg(feature = "instrumented")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
 
@@ -17,11 +21,14 @@ const CALLS_PER_TICK: u32 = 100;
 /// statement shows that it moves (the watchdog's `busy-in-sql` verdict reads it). When `cancel` is given and set, the
 /// handler stops the statement, which then fails as interrupted.
 pub fn install_progress(conn: &mut Connection, cancel: Option<Arc<AtomicBool>>) -> rusqlite::Result<()> {
+    install_wal_hook(conn)?;
     let mut calls: u32 = 0;
     conn.progress_handler(
         STEPS_PER_CALL,
         Some(move || {
             calls = calls.wrapping_add(1);
+            #[cfg(feature = "instrumented")]
+            PROGRESS_CALLS.fetch_add(1, Ordering::Relaxed);
             if calls.is_multiple_of(CALLS_PER_TICK) {
                 pg_span::sql_tick();
             }
@@ -30,12 +37,65 @@ pub fn install_progress(conn: &mut Connection, cancel: Option<Arc<AtomicBool>>) 
     )
 }
 
+/// The largest write-ahead log, in pages, that a commit has left on each database file. Keyed by the file's path: every
+/// connection to a file shares its WAL. The map grows with the files opened, not with the library.
+static WAL_HIGH: Mutex<BTreeMap<String, Arc<AtomicU32>>> = Mutex::new(BTreeMap::new());
+
+/// The high-water slot of the file at `path`, made when the file is new.
+fn high_water_of(path: &str) -> Arc<AtomicU32> {
+    let mut map = WAL_HIGH.lock().unwrap_or_else(PoisonError::into_inner);
+    map.entry(path.to_owned()).or_default().clone()
+}
+
+/// The largest write-ahead log, in pages, a commit has left on the database at `path` since the process started: 0 when no
+/// connection to it has committed in WAL mode. The sampler of the verification harness reads it (plan §1.2, D18).
+pub fn wal_high_water(path: &str) -> u32 {
+    let map = WAL_HIGH.lock().unwrap_or_else(PoisonError::into_inner);
+    map.get(path).map_or(0, |high| high.load(Ordering::Relaxed))
+}
+
+/// Records each commit's log size (SQLite's `nLog`, the pages the log holds) as the file's high-water. A connection with no
+/// path (in memory) has no log to record.
+fn install_wal_hook(conn: &mut Connection) -> rusqlite::Result<()> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()).map(str::to_owned) else { return Ok(()) };
+    let high = high_water_of(&path);
+    conn.wal_hook(Some(move |_wal: &mut rusqlite::hooks::Wal, pages: c_int| {
+        high.fetch_max(u32::try_from(pages).unwrap_or(0), Ordering::Relaxed);
+        Ok(())
+    }))
+}
+
+/// The progress calls every connection's handler has made since the process started: the step counter of the `instrumented`
+/// build (plan §1.2). A test reads it to see a statement move.
+#[cfg(feature = "instrumented")]
+static PROGRESS_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The progress calls made so far (the `instrumented` build's step counter).
+#[cfg(feature = "instrumented")]
+pub fn progress_calls() -> u64 {
+    PROGRESS_CALLS.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::functions::FunctionFlags;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    /// A commit in WAL mode leaves its log's size as the file's high-water, which any connection to the file reads back.
+    #[test]
+    fn a_commit_records_the_wal_high_water_of_its_file() {
+        let dir = pg_testkit::run_folder("scratch_dbfile", "wal-high").unwrap();
+        let path = dir.join("wal.sqlite");
+        let path_text = path.to_str().unwrap().to_owned();
+        let mut conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        install_progress(&mut conn, None).unwrap();
+        conn.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1), (2), (3);").unwrap();
+        assert!(wal_high_water(&path_text) > 0, "a commit in WAL mode left its log recorded");
+        assert_eq!(wal_high_water(&dir.join("never-opened.sqlite").to_string_lossy()), 0);
+    }
 
     /// A long statement is stopped while the cancel flag is set, and runs to its end once the flag is cleared.
     #[test]

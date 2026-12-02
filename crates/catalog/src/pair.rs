@@ -980,6 +980,8 @@ const REPLACE: &str = take_identity!("?4", ", turns = 0");
 /// Runs `sql` (a take of [`take_identity!`]) for the row `id` and the fresh row `from`. The taken row is seen by the walk,
 /// and paired (`unpaired = 0`), so it joins the walk's set as paired.
 fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh) -> Result<()> {
+    // REBIND and REPLACE: the row takes its new identity and is no longer missing (`missing = 0`).
+    let _tag = pg_dbfile::write_tag("pair.identity");
     tx.execute(
         sql,
         params![

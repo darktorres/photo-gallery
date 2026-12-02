@@ -39,6 +39,7 @@ mod tests {
             "probe: the writer's statements, measured with a displace and a changed-file write",
         ),
         ("catalog/src/missing_writes.rs", "test: this module's fan-out pin and the scanner's own samples"),
+        ("dbfile/src/write_tag.rs", "test: the authorizer's own test, an untagged and a tagged write of missing"),
     ];
 
     /// The rows one flip of `files.missing` changes, per row it flips (`sqlite3_total_changes`, the flipped row included),

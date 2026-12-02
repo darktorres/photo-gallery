@@ -12,13 +12,13 @@ use pg_model::rules::PathRules;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::progress::{FreeSpace, PrepareProgress};
-use pg_model::progress::PreparePhase;
 use crate::transaction::{checkpoint_truncate, write_transaction};
 use crate::types::{SWEEP_BATCH, Versions, rules_name};
 #[cfg(test)]
 use crate::types::{TAKEN_ZONE_QUERY, key_version_text};
 #[cfg(test)]
 use pg_model::media::Ext;
+use pg_model::progress::PreparePhase;
 #[cfg(test)]
 use std::collections::BTreeMap;
 

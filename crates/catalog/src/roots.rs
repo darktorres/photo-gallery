@@ -525,6 +525,10 @@ fn sweep_unseen(conn: &Connection, rules: PathRules, root: &RulePath, held: Held
 /// The rows of a folder the walk did not see, and are present: its `files` rows, by id.
 const FOLDER_UNSEEN: &str = concat!("folder_id = ?1 AND missing = 0 AND ", not_seen!());
 
+/// One row the sweep marks missing (`write_marks`): still present, unseen and in its folder. A tagged write (`roots.mark_missing`).
+const MARK_MISSING: &str =
+    concat!("UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ", not_seen!());
+
 /// One batch of the sweep's marks: `(id, folder)` rows, each marked missing if it is still present, unseen and in its folder,
 /// in one write transaction that holds the lease first. The predicate repeats the read's, so a row seen or changed since the
 /// read is left alone. Nothing is written for an empty batch (no transaction either).
@@ -536,13 +540,11 @@ fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)]) -> 
     held.hold(&tx)?;
     let mut marked: u64 = 0;
     {
-        let mut mark = tx.prepare_cached(concat!(
-            "UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ",
-            not_seen!()
-        ))?;
+        // Each row the walk did not see is marked missing here, and nowhere else in `roots`: a tagged write per row.
         for &(id, folder) in marks {
             pg_span::tick();
-            marked += count_u64(mark.execute(params![id, folder])?);
+            let _tag = pg_dbfile::write_tag("roots.mark_missing");
+            marked += count_u64(pg_dbfile::execute_write(&tx, MARK_MISSING, params![id, folder])?);
         }
     }
     tx.commit()?;

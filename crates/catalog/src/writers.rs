@@ -61,22 +61,41 @@ fn write_new(
     ])?)
 }
 
+/// The row goes missing: its folder's `present` count follows (`folders_present_move`). A tagged write (`scan.displace`).
+const DISPLACE: &str = "UPDATE files SET volume = NULL, file_ref = NULL, missing = 1, unpaired = 1 WHERE id = ?1";
+
+/// A known row is updated only while it is as the walk read it when it listed the folder (`?10`, `?11`: NULL for none), and
+/// no write of the app's into it is in progress: `current::IS_CURRENT`'s size and mtime rule (a listing has no rotation).
+/// The values are compared, not a stamp: `files.seq` moves with imports and retries, which change nothing on disk. The
+/// triggers that depend on size, mtime and missing keep the file's pending and change numbers, whoever writes them.
+const CHANGED_FILE: &str = concat!(
+    "UPDATE files SET folder_id = ?2, mid = ?3, name = ?4, ext = ?5, kind = ?6, size = ?7, mtime = ?8,
+        missing = 0, created = coalesce(created, ?9)
+     WHERE id = ?1 AND size IS ?10 AND mtime IS ?11 AND ",
+    not_being_written!(files)
+);
+
 /// Write the changed fields of the known row `id`, while it is as the walk read it when it listed the folder (`f.prior`;
-/// see `changed_file`'s guard). The rows written: 0 when the row changed since the listing.
-fn write_changed(changed_file: &mut Statement<'_>, f: &ScannedFile, folder: &Folder, id: i64) -> Result<usize> {
-    Ok(changed_file.execute(params![
-        id,
-        folder.id.get(),
-        folder.mid,
-        f.name.as_bytes(),
-        f.ext.code(),
-        f.ext.kind().code(),
-        f.size,
-        f.mtime,
-        f.created,
-        f.prior.map(|p| p.size),
-        f.prior.map(|p| p.mtime)
-    ])?)
+/// see `CHANGED_FILE`'s guard). The rows written: 0 when the row changed since the listing. A tagged write (`scan.changed`).
+fn write_changed(conn: &Connection, f: &ScannedFile, folder: &Folder, id: i64) -> Result<usize> {
+    let _tag = pg_dbfile::write_tag("scan.changed");
+    Ok(pg_dbfile::execute_write(
+        conn,
+        CHANGED_FILE,
+        params![
+            id,
+            folder.id.get(),
+            folder.mid,
+            f.name.as_bytes(),
+            f.ext.code(),
+            f.ext.kind().code(),
+            f.size,
+            f.mtime,
+            f.created,
+            f.prior.map(|p| p.size),
+            f.prior.map(|p| p.mtime)
+        ],
+    )?)
 }
 
 /// The interned volumes a writer has resolved: a volume's serial (as stored, `identity_to_sql`) to its `volumes.id`,
@@ -145,10 +164,8 @@ pub struct ScanWriter<'tx> {
     /// The id of the row the last insert made.
     last_id: CachedStatement<'tx>,
     backfill: CachedStatement<'tx>,
-    displace: CachedStatement<'tx>,
-    /// A new file's row (`write_new`), and a known file's changed fields (`write_changed`).
+    /// A new file's row (`write_new`); a known file's changed fields and a displaced row are written by `execute_write`.
     new_file: CachedStatement<'tx>,
-    changed_file: CachedStatement<'tx>,
     /// The next change number (`change_number`), and this batch's once taken.
     bump: CachedStatement<'tx>,
     change: Option<i64>,
@@ -201,10 +218,6 @@ impl<'tx> ScanWriter<'tx> {
             marks,
             last_id: tx.prepare_cached("SELECT last_insert_rowid()")?,
             backfill: tx.prepare_cached("UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL")?,
-            // The row goes missing: its folder's `present` count follows (`folders_present_move`).
-            displace: tx.prepare_cached(
-                "UPDATE files SET volume = NULL, file_ref = NULL, missing = 1, unpaired = 1 WHERE id = ?1",
-            )?,
             // A new row is unpaired: the pairing at the end of the scan decides what it is. It is pending, and changed at
             // the batch's number, which the insert sets itself (no trigger does). The row is not
             // known to the writer, so the insert cannot conflict: the identity was looked up in this transaction.
@@ -213,17 +226,6 @@ impl<'tx> ScanWriter<'tx> {
                     unpaired, pending, seq, changed)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 1, ?11, ?11)",
             )?,
-            // A known row is updated only while it is as the walk read it when it listed the folder (`?10`, `?11`: NULL
-            // for none), and no write of the app's into it is in progress: `current::IS_CURRENT`'s size and mtime rule
-            // (a listing has no rotation). The values are compared, not a stamp: `files.seq` moves with imports and
-            // retries, which change nothing on disk. The triggers that depend on size, mtime and missing keep the
-            // file's pending and change numbers, whoever writes them.
-            changed_file: tx.prepare_cached(concat!(
-                "UPDATE files SET folder_id = ?2, mid = ?3, name = ?4, ext = ?5, kind = ?6, size = ?7, mtime = ?8,
-                    missing = 0, created = coalesce(created, ?9)
-                 WHERE id = ?1 AND size IS ?10 AND mtime IS ?11 AND ",
-                not_being_written!(files)
-            ))?,
             bump: tx.prepare_cached(BUMP_SEQ)?,
             folder_failed: tx.prepare_cached(FOLDER_FAILED)?,
             change: None,
@@ -299,9 +301,8 @@ impl<'tx> ScanWriter<'tx> {
             marks,
             last_id,
             backfill,
-            displace,
             new_file,
-            changed_file,
+            conn,
             bump,
             change,
             volumes,
@@ -342,7 +343,10 @@ impl<'tx> ScanWriter<'tx> {
             return Ok(Recorded::Foreign);
         }
         if matches!((hit.created, f.created), (Some(a), Some(b)) if a != b) {
-            displace.execute(params![hit.id])?;
+            {
+                let _tag = pg_dbfile::write_tag("scan.displace");
+                pg_dbfile::execute_write(conn, DISPLACE, params![hit.id])?;
+            }
             let volume = volumes.id(volume)?;
             write_new(new_file, f, folder, volume, change_number(bump, change)?)?;
             mark_new_seen(last_id, insert_seen, marks)?;
@@ -351,7 +355,7 @@ impl<'tx> ScanWriter<'tx> {
         if hit.created.is_none() && f.created.is_some() {
             backfill.execute(params![hit.id, f.created])?;
         }
-        if hit.same || write_changed(changed_file, f, folder, hit.id)? == 0 {
+        if hit.same || write_changed(conn, f, folder, hit.id)? == 0 {
             mark_row(insert_seen, marks, hit.id, hit.unpaired)?;
             return Ok(Recorded::Same);
         }

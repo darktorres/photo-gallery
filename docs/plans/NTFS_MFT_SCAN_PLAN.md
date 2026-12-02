@@ -12,6 +12,12 @@
 > `mid` and name-key order; the counter triggers on `files` stay; cloud folders come from the OS's registered sync
 > roots. Each is stated where it applies.
 >
+> **Open points designed, 2026-12-02,** with probes run that day (sync roots, a VHD's host, `EaSize` on placeholders,
+> the insert cost): the MFT read's access check evaluates the security descriptors (`AccessCheck` per distinct
+> descriptor) instead of opening each directory; a directory with a reparse entry is listed live; live following is a
+> `ReadDirectoryChangesW` doorbell per root; `ScanWriter`'s inserts are set-based; W2 is closed by the copy's sharing
+> mode; the library excludes only placeholders (registered roots and the cloud tag). See Open for the full list.
+>
 > **Journal passes moved (user decision, 2026-11-25).** The app has one journal pass: step 3.9 of
 > `docs/plans/BOUNDED_MEMORY_PLAN.md` (its Q-N1). It takes directory-index values as the truth (that plan's §1.3, value
 > truth), keeps a cursor per root (an MFT read stores its U0 as the cursor of the root it read), and adopts three
@@ -58,8 +64,12 @@ Which source a scan uses:
   fixed, a folder that is a link or really elsewhere, and a volume on an opaque disk (step 7 of its checks).
 - **A file-backed virtual disk is placed on its host's disk, not refused (decided 2026-12-02).** Today a mounted VHD is
   `BusTypeFileBackedVirtual` (15), one of `OPAQUE_BUSES` (`crates/platform/src/drive.rs:219`), so `check_ntfs` refuses
-  it as `OpaqueDisk` (`refusal.rs:71–75`). But its backing can be seen: `GetStorageDependencyInformation` gives the
-  volume its backing file is on, and the VHD's reads land on that volume's disk. So `pg_platform::drive` resolves a
+  it as `OpaqueDisk` (`refusal.rs:71–75`). But its backing can be seen: `GetStorageDependencyInformation`
+  (`GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES`) gives the volume its backing file is on, and the VHD's reads land on that
+  volume's disk. Measured 2026-12-02 on a 64 MB VHDX in a scratch folder on C:: the disk reported `BusType = File Backed
+  Virtual`, and the call gave the same one entry from the VHD's volume handle and from its `\\.\PhysicalDriveN` handle
+  (with `GET_STORAGE_DEPENDENCY_FLAG_DISK_HANDLE`): `HostVolumeName` C:'s `\\?\Volume{GUID}` and
+  `DependentVolumeRelativePath` the VHDX's path on it. So `pg_platform::drive` resolves a
   file-backed virtual disk to its host's disk, recursively (a VHD inside a VHD), and the VHD's root goes on the host
   disk's lane. A VHD whose host is opaque stays opaque, and so does `BUS_VIRTUAL` (14, a disk a hypervisor presents).
   This is what makes the test VHD (Testing) a library root on the production path, with no test seam. The bounded-memory
@@ -123,7 +133,7 @@ with the filtered token. The raw MFT read needs an elevated handle, so the desig
 
 **Journal reads.**
 
-- Every journal read, the journal pass's and live following's, runs in the parent through `pg_platform::usn` (the
+- Every journal read runs in the parent through `pg_platform::usn` (the
   bounded-memory plan's step 1.6): **`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`**, and the privileged `FSCTL_READ_USN_JOURNAL`
   only when the process is already elevated, gated by its `unpriv_selftest` (D37). The helper reads no journal
   (superseded 2026-12-02; that plan's §5 rejects an elevated helper for scanning). The unprivileged read is not on
@@ -148,7 +158,8 @@ with the filtered token. The raw MFT read needs an elevated handle, so the desig
 - **Its OS calls live in `pg-platform`,** as the repository requires (`tools/boundaries.py`: `windows_sys` and
   `cfg(windows)` only in `pg-platform`): the volume geometry (`FSCTL_GET_NTFS_VOLUME_DATA`), the unbuffered overlapped
   reads, the flush, the IO priority hint, the pipe server and client, the `ShellExecuteExW` launch, the PID checks, and
-  `OpenFileById`. A new module, `pg_platform::mft` (Windows only; every other OS returns Unsupported).
+  the parent's `AccessCheck` against a descriptor (Access). A new module, `pg_platform::mft` (Windows only; every other
+  OS returns Unsupported).
 - **Its layer line** (`tools/crate-layers.txt`) is `volume: model platform spill`: it uses `pg-spill`'s ExtSort for the
   spills (Streaming) rather than a copy of it. It needs no `UNSAFE_CRATES` entry (`tools/test_ci_files.py`).
 - The progress count is a plain counter the caller reads.
@@ -169,7 +180,7 @@ The media extensions come in the request (`pg_model::media` keeps the list). An 
 - A user who isn't an admin gets the walker for a full scan. A rescan with a valid journal cursor still gets a journal
   pass, run unprivileged by the parent, since every journal read is the parent's (the bounded-memory plan's step 3.9).
 - On a machine that would prompt, the helper starts only for a scan the user asked for, or a journal resize the user
-  accepted. Live following is the parent's unprivileged read, so it never prompts.
+  accepted. Live following is the parent's, unelevated (a doorbell per root, then a journal pass), so it never prompts.
 
 **The pipe (prototype, not in the tree).**
 
@@ -205,7 +216,9 @@ there is one path to test.
 The helper sends every directory of the volume (the catalog keeps them all) and the media files in them, and nothing
 else; NTFS's own metadata directories (`$Extend` and the system records), which no listing of the volume returns, are
 not sent. Wire format: length-prefixed little-endian frames, 1 MiB writes; pipe backpressure is the pause. Each file frame
-carries its values and reparse tag as its index entry holds them (see The MFT read, Index sweep). The parent applies the
+carries its values and reparse tag as its index entry holds them (see The MFT read, Index sweep). Each folder frame
+carries the directory's security ID, and a `Descriptor { security_id, bytes }` frame carries each distinct security
+descriptor once, before the first folder that names it (see Access). The parent applies the
 same filter as the walker (the entry filter, `kept` in `crates/scan/src/walk.rs`, which step 2 moves to
 `crates/scan/src/filter.rs`) and the walker's access rule (see Access), so the MFT and walk paths agree; the helper
 applies no filter of its own.
@@ -253,7 +266,8 @@ rounds of 200 new files, read raw right after the files closed, before the flush
 `present` (the name on disk); the rest were `free`, `in-use-other-name` or `unreadable`, and the probe does not separate
 a deleted name from a free record. After the flush: 200 of 200 `present` in every round; the flush took 149–190 ms.
 Control: the same files with no flush and a 160 ms wait left the disk state unchanged in all 4 rounds. That excludes the
-lazy writer for a 160 ms window only. A longer-wait control is step 4's test.
+lazy writer for a 160 ms window only. A longer-wait control is not run (2026-12-02): the read always flushes, so no
+decision depends on what the lazy writer does without it. Step 4's flush-consistency test is the one that matters.
 
 **A record or index block that can't be read is never a missing file.** That covers a fixup mismatch, a parse error, a
 read error, and a parent cycle. Since files come from their folders' index entries (Index sweep), what can be unreadable
@@ -294,19 +308,25 @@ Per directory record (layout checked by a prototype on C: and E:):
 - `$REPARSE_POINT`: the tag (a reparse folder is not descended, as in the walk);
 - `$INDEX_ROOT` (`$I30`): its resident index entries;
 - `$INDEX_ALLOCATION` (`$I30`): its data runs, the index blocks to read in the index sweep;
-- `$BITMAP` (`$I30`): which index blocks are in use. A block not in use is never read, since its entries are stale.
+- `$BITMAP` (`$I30`): which index blocks are in use. A block not in use is never read, since its entries are stale;
+- `$STANDARD_INFORMATION`: the security ID only (offset 0x34, NTFS 3.0 and later), for the access check (Access). A
+  record with its own `$SECURITY_DESCRIPTOR` attribute (a volume from before NTFS 3.0) has its descriptor sent with it.
+
+The record sweep also reads `$Secure`'s `$SDS` stream (record 9; a few MB, through its data runs, with the same
+unbuffered reads), which holds each distinct security descriptor once, keyed by security ID.
 
 Extension records are merged into their base at the end. Attribute lists are never read, since every extension record
-names its base. `$STANDARD_INFORMATION` and unnamed `$DATA` are not read: they hold the live values, which no listing
-returns. (The 2026-11-14 prototype's check that `$STANDARD_INFORMATION` mtime and `$DATA` size equal the live values
-stands as a measurement; they are not what the catalog records.)
+names its base. `$STANDARD_INFORMATION`'s times and the unnamed `$DATA` are not read: they hold the live values, which no
+listing returns. (The 2026-11-14 prototype's check that `$STANDARD_INFORMATION` mtime and `$DATA` size equal the live
+values stands as a measurement; they are not what the catalog records.)
 
 **The index sweep.** The in-use index blocks of every directory reachable from the volume's root directory (`INDX`, the
 volume's index block size, 4 KiB on these volumes; not those of NTFS's metadata directories, nor those below a reparse
 folder, which the walk does not descend) are collected as (LCN, cluster count, directory), sorted by LCN, and read in
-that order: an elevator sweep, with
-the same unbuffered overlapped reads as the record sweep. Gaps between runs below a threshold are read through rather
-than skipped; the threshold is measured in step 8. Each block's update sequence fixups are applied, and its magic and
+that order: an elevator sweep, with the same unbuffered overlapped reads as the record sweep. A gap between runs is read
+through rather than skipped when reading it costs less than a seek: the threshold is the drive's bandwidth × its
+positioning time (decided 2026-12-02), per kind of drive (`pg_platform::drive` knows the seek penalty), with both
+figures from step 8's measurement. Each block's update sequence fixups are applied, and its magic and
 virtual cluster number are checked, before its entries are parsed. Per index entry:
 
 - the file reference (record number and sequence);
@@ -314,16 +334,23 @@ virtual cluster number are checked, before its entries are parsed. Per index ent
   listing returns in `EaSize` when the reparse attribute is set), namespace and name. These are the fields
   `FileIdBothDirectoryInfo` returns, so the read records what the walk would. Not yet checked on a real block: that
   every field, the reparse tag included, equals the listing's for the same entry. Step 3's capture checks it, entry by
-  entry, against `FileIdBothDirectoryInfo` of the same folder.
+  entry, against `FileIdBothDirectoryInfo` of the same folder. The likely exception to look for is a file open while
+  it is written: a listing may report the file system's in-memory values before the index copy is updated. Whatever
+  differs, the listing's value is the truth, and the case joins the live-listing rule below. (A listing does carry the
+  tag in `EaSize`: measured 2026-12-02 on Dropbox's placeholders, `0x9000E01A` on folders and `0x9000601A` on files.)
 
 An entry whose namespace is DOS (2) is skipped, as in the record sweep. An entry for a subdirectory is matched to its
 record from the record sweep by reference, sequence included; a mismatch means the entry is stale, and the directory goes
 on the unknown list.
 
-- **Filter-hidden tags.** The WOF filter hides its reparse point from enumeration (see WOF below), so the walk sees a WOF
-  file as a plain file. The raw index may still carry the reparse attribute and the tag. For the two sources to agree, a
-  tag the filter stack hides from listings is treated as absent: WOF `0x80000017` (measured), and dedup `0x80000013` if a
-  machine with dedup shows the same. Step 4's differential test is what finds any other.
+- **Reparse entries are taken from a live listing (decided 2026-12-02).** A filter can change what a listing shows of a
+  reparse point: WOF hides its reparse point from enumeration (see WOF below), so the walk sees a WOF file as a plain
+  file, while the raw index may still carry the attribute and the tag. Rather than keep a list of the tags each filter
+  hides (WOF `0x80000017` measured, dedup `0x80000013` likely, others unknown), the parent makes agreement hold by
+  construction: when a directory's index entries include any entry with the reparse attribute, the parent lists that
+  directory live, with the walker's own lister as the unelevated user, and takes every entry's attributes and tag from
+  the listing. Such directories are rare in a photo library, and the result is what the walk sees, whatever the filter.
+  Step 4's differential test still runs, as the check.
 - **Cost:** not measured. The index holds one entry per link (~100 B with a short name), so on E: (~97.6M records) the
   blocks in use are likely 10-20 GB, spread over the disk in one or a few runs per directory. On an SSD the sweep is
   bandwidth-bound; on the Exos HDD the elevator order bounds the seeks to one pass across the platter, but how close that
@@ -331,23 +358,32 @@ on the unknown list.
 
 **Access: the client's view.** The walk runs as the unelevated user, so it never lists a folder that user may not list:
 the folder is recorded as failed and not descended, and its files are not marked missing. The MFT read runs elevated, so
-the parent applies the same rule. When the first entry of a directory arrives, the parent opens that directory by ID
-(`OpenFileById` on the root's handle) with `FILE_LIST_DIRECTORY` and makes one listing call, with the user's unelevated
-token. That is the walker's own access check: `first_call(dir)` in `pg_platform::usn` (`docs/plans/BOUNDED_MEMORY_PLAN.md`
-step 1.6; planned, not built at `dc815d67`), which this plan extends with a by-ID form, `first_call_by_id(root, file_ref)`,
-sharing its listing call. So step 4 comes after that step's `first_call`.
+the parent applies the same rule, **from the security descriptors, with no I/O per directory (decided 2026-12-02).**
 
-- If it fails, the directory is treated as the walk treats it: recorded as a failed folder, its subtree dropped, and its
-  path on the scan's skip list, so nothing under it is marked missing.
-- The answer is cached per directory, so each is checked once. The checks run on a few threads beside the stream. On E:
-  that is ~3.2M opens; their cost is measured in step 8.
-- Opening by ID skips the traverse check on the path. The walk does not pay it either while SeChangeNotifyPrivilege is
-  enabled (bypass traverse checking, on for every user by default). A token without it enabled takes the walk instead
-  of the MFT read (decided 2026-12-02; Unit of work), so the two sources never disagree on a folder reached only through
-  a folder the user may not traverse. The source choice reads the privilege from the parent's token. (The previous text
-  said the bounded-memory plan's ladder already requires the privilege; it does not: its `access_projection` only hashes
-  the privilege's state, step 1.6.) Checking each ancestor's traverse right from `$Secure` instead was weighed and not
-  taken: it is a security-descriptor evaluator for a privilege every account holds by default.
+- **Why not open each directory.** The 2026-11-25 design opened each directory by ID as the user and made one listing
+  call. Each open makes NTFS read that directory's file record through its own cache, and the helper's unbuffered read
+  left none of them there, so every open is a random read: on E:, ~3.2M of them, about one seek per directory on the
+  Exos HDD, which is the cost a walk pays and the MFT read exists to avoid.
+- **The check.** NTFS keeps each distinct descriptor once, in `$Secure:$SDS`, and each record's `$STANDARD_INFORMATION`
+  names its descriptor by security ID. The helper sends each directory's security ID and each distinct descriptor once
+  (a volume has thousands of distinct descriptors against millions of directories). The parent duplicates its own
+  unelevated token as an impersonation token and runs `AccessCheck(descriptor, token, FILE_LIST_DIRECTORY)` with the file
+  generic mapping, once per security ID, cached. That is the check the kernel makes when the walk opens the folder: the
+  stored descriptor already holds the inherited entries and the integrity label. A token with SeBackupPrivilege enabled
+  would be granted regardless; the parent's unelevated token has it disabled, and the check reads that from the token.
+- **What it cannot see:** a filter driver that refuses an open the descriptor allows. Step 4's differential test is the
+  guard; a disagreement there is settled against the walk.
+- If the check denies, the directory is treated as the walk treats it: recorded as a failed folder, its subtree dropped,
+  and its path on the scan's skip list, so nothing under it is marked missing.
+- Traverse: the check is per directory, as the walk's open is while SeChangeNotifyPrivilege is enabled (bypass traverse
+  checking, on for every user by default). A token without it enabled takes the walk instead of the MFT read (decided
+  2026-12-02; Unit of work), so the two sources never disagree on a folder reached only through a folder the user may
+  not traverse. The source choice reads the privilege from the parent's token. (The previous text said the
+  bounded-memory plan's ladder already requires the privilege; it does not: its `access_projection` only hashes the
+  privilege's state, step 1.6.) Evaluating each ancestor's traverse right as well was weighed and not taken: it would
+  serve only a token that lacks a privilege every account holds by default.
+- `first_call` (`pg_platform::usn`, the bounded-memory plan's step 1.6) stays the journal pass's check for the few
+  folders it relists; the MFT read does not use it, and step 4 no longer waits for it.
 - The helper sends everything and checks nothing; the elevated process makes no access decision.
 
 **Tree:** directories by record number → `(parent, sequence, name)`: ~3.2M on E:, a few hundred MB. Each directory's place
@@ -382,11 +418,14 @@ The filter moves to a module of its own, `crates/scan/src/filter.rs`, so the wal
   and WSL links `0xA000001D`.
 - The cloud tags (`0x9000001A`, with the provider index in bits 12–15), WOF `0x80000017` and dedup `0x80000013` are not
   surrogates, so this rule keeps them. The cloud rule (below) excludes the cloud tags.
-- Keep the other reparse files, but skip ones not local (`OFFLINE`, `RECALL_ON_DATA_ACCESS`). That is not in the tree.
+- Keep the other reparse files as plain files (WOF, dedup, and any tag not a surrogate and not cloud), but skip ones not
+  local (`OFFLINE`, `RECALL_ON_DATA_ACCESS`). That is not in the tree, and today's rule loses files for it: a
+  deduplicated photo shows the reparse attribute in a listing, and the walk adds no new reparse file (below), so a
+  photo on a dedup volume is never added. The keep rule fixes that (step 2).
 - The tag is **not** read yet. The walker takes only the reparse attribute (`crates/platform/src/dir.rs:625`, into
   `Entry::reparse`, `crates/platform/src/dir/listing.rs:14`). MS-FSCC `FileIdBothDirectoryInformation` carries the tag in
-  `EaSize` when the reparse attribute is set; nothing reads it. The MFT read gets the tag from the index entry (Index
-  sweep).
+  `EaSize` when the reparse attribute is set (measured 2026-12-02 on Dropbox's placeholders, Cloud folders); nothing
+  reads it. The MFT read takes the tag of a reparse entry from a live listing of its folder (Index sweep).
 - The reparse branch is `crates/scan/src/walk.rs:836–850` (checked 2026-12-02): a reparse folder is not descended (it
   goes on the skip list as `SkipReason::Reparse`), and a reparse file gets a row only if it already has one, so a new
   placeholder is not added. The name-surrogate filter is not in the tree.
@@ -400,8 +439,9 @@ and algorithm tried.
 
 The WOF filter hides the reparse point from directory enumeration, `GetFileAttributes` and `fsutil reparsepoint query`.
 So the listing can't see WOF. `fsutil file layout` still shows the reparse attribute, a 24-byte `$REPARSE_POINT` and the
-`WofCompressedData` stream, so a raw read sees it. Since the walk can't, the MFT read treats the WOF tag as absent (Index
-sweep, filter-hidden tags), and both record a WOF file as a plain file with the size its index entry holds.
+`WofCompressedData` stream, so a raw read sees it. Since the walk can't, the MFT read takes a reparse entry's attributes
+from a live listing of its folder (Index sweep), and both record a WOF file as a plain file with the size its index
+entry holds.
 
 **Hard links are modelled, not collapsed.** Every name of a file under a root is a link (see Catalog). A hard-linked photo
 appears in each of its folders, as in Explorer; ratings and analysis stay per file. Every pass, journal passes included,
@@ -417,43 +457,56 @@ FAT32 too.
 
 ### Cloud folders (decided 2026-11-13)
 
-**Decision: cloud folders are excluded from the library.** Cloud entries are recognised by the reparse tag, and the sync
-roots themselves, which the tag can't see, by the OS's list of registered sync roots (decided 2026-12-02, replacing the
-environment variables).
+**Decision: cloud placeholders are excluded from the library** (re-scoped 2026-12-02). The reason is that reading a
+placeholder downloads it. So what is excluded is exactly what can be a placeholder: the Cloud Files sync roots the OS
+has registered, and any entry with the cloud tag. A folder that a sync client keeps as ordinary local files (OneDrive
+or Dropbox without placeholders) is not excluded: its files are real, and reading them downloads nothing.
+
+**Measured 2026-12-02 on this machine** (`GetCurrentSyncRoots` from Windows PowerShell, the `SyncRootManager` registry
+key, and a `FileIdBothDirectoryInfo` listing):
+
+- one registered sync root, Dropbox (`C:\Users\Torres\Dropbox`); the registry agrees;
+- `C:\Users\Torres\OneDrive` is not registered, and holds plain folders and files (`0x10`, `0x21`): OneDrive is not
+  syncing with placeholders here, so the folder is ordinary local files;
+- the Dropbox root itself is not a reparse point (`0x100031`: read-only, directory, archive, unpinned); its entries are:
+  folders `0x430` with tag `0x9000E01A`, files `0x420` with `0x9000601A`, unpinned ones with `0x100000` added. Both tags
+  match `tag & !0xF000 == 0x9000001A` (the provider field differs), and **a listing carries the tag in `EaSize`**;
+- **a hydrated placeholder keeps the reparse attribute**: `0x420` is reparse with neither `OFFLINE` nor
+  `RECALL_ON_DATA_ACCESS` set, a file whose content is local.
+
+The rules:
 
 - **Classification by the tag.** The listing reads the tag from `EaSize` of `FILE_ID_BOTH_DIR_INFO` when the reparse
   attribute is set (today `platform/src/dir.rs` keeps only the bool). An entry is a cloud entry when
-  `tag & !0x0000F000 == 0x9000001A` (the Cloud Files tags, `IO_REPARSE_TAG_CLOUD`). This is from the Windows SDK and has
-  not been seen on a real placeholder. Open: whether a placeholder carries the tag in `EaSize` at all.
+  `tag & !0x0000F000 == 0x9000001A` (the Cloud Files tags, `IO_REPARSE_TAG_CLOUD`), hydrated or not.
 - **Excluded from the walk.** A cloud file is not added and gets no row. A cloud folder is not descended. The scan reports
   them as "cloud" (for example "N cloud files excluded"), apart from links and junctions, which get their own count. The
   message no longer says "indexed."
-- **The sync roots are a path check, from the OS's list.** The OneDrive folder is not a reparse point
-  (`C:\Users\Torres\OneDrive` has attributes `ReadOnly, Directory, Archive`), so the tag can't exclude it. On 2026-11-14 it
-  held 1 hidden file and 6 directories and no `.url` files; its reparse status was not re-checked.
+- **The sync roots are a path check, from the OS's list.** A sync root itself is not a reparse point (Dropbox's root
+  above), so the tag can't exclude it.
   - **The source:** `StorageProviderSyncRootManager::GetCurrentSyncRoots` (WinRT, through the `windows` crate in
-    `pg-platform`), the sync roots registered for the user by every Cloud Files provider (OneDrive, Dropbox, iCloud and
-    the others that use the Cloud Files API), each with its path. That one list serves the root refusal and the walk
-    skip. Which providers register on this machine is not checked yet (step 2).
-  - **`pg_platform::dir::sync_folder`** (`crates/platform/src/dir.rs:188`) exists today: it matches `OneDrive`,
-    `OneDriveConsumer`, `OneDriveCommercial` and `%USERPROFILE%\Dropbox` against an injected environment, for the catalog
-    folder's caution only (`crates/app/src/app.rs`). It is changed to read the registered sync roots too, so the caution
-    and the library agree. The environment variables stay as its fallback where the list can't be read (an older
-    Windows, or the call failing), since a provider that predates the Cloud Files API registers nothing.
+    `pg-platform`), the sync roots registered for the user by every Cloud Files provider, each with its path. A
+    placeholder can only exist under one, so the list is the whole set. Where the list can't be read (the call failing),
+    the tag rule alone still excludes every placeholder entry.
   - Refuse adding a root inside a sync root, with a message.
 - **The walk skips them too.** A root above a sync root (the profile, say) still reaches it, since it is not a reparse
-  point. So the walk also skips any directory whose path is a sync root (the list, read at scan time). Before step 1
-  that is a full-path comparison; after it, the volume-relative form of the same folder. Decided 2026-12-02 with the
-  rest (it was unconfirmed before).
-- **Not decided here:** rows already indexed under a cloud folder stay as they are. Whether a hydrated placeholder keeps the
-  reparse attribute is open: if it does, the listing's `FILE_ATTRIBUTE_OFFLINE` and `RECALL_ON_DATA_ACCESS` would be needed
-  to tell online-only from downloaded files.
+  point. So the walk also skips any directory whose path is a registered sync root (the list, read at scan time).
+  Before step 1 that is a full-path comparison; after it, the volume-relative form of the same folder. Decided
+  2026-12-02 with the rest (it was unconfirmed before).
+- **The catalog folder's caution is a different question, and keeps its own list.** `pg_platform::dir::sync_folder`
+  (`crates/platform/src/dir.rs:188`) warns when the catalog folder is inside a sync folder (`crates/app/src/app.rs`):
+  there the question is "does a sync client rewrite files here?", true of every sync folder, placeholders or not. So it
+  keeps its environment list (`OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`, `%USERPROFILE%\Dropbox`) and adds
+  the registered sync roots to it (a union), while the library uses the registered roots and the tag only.
+- **Not decided here:** rows already indexed under a cloud folder stay as they are.
 - **Tests:** the scan's fake listing (`crates/scan/src/fake.rs`, whose `TreeEntry` has only `reparse: bool` today)
   gets cloud, symlink and junction tags, and the reparse cases in `crates/scan/src/tests.rs` (beside
   `a_reparse_file_keeps_its_row_and_gets_no_content`) check the counts. The sync-root refusal and walk skip are unit
-  tests with a fake sync-root list (the list behind a trait, as `sync_folder` takes its environment today), plus
-  `sync_folder`'s fallback with a fake environment (its test pattern exists, `dir.rs:1100`). The real-placeholder check
-  needs a machine with a placeholder; it is not in the tree's tests. These tests are new work in step 2.
+  tests with a fake sync-root list (the list behind a trait, as `sync_folder` takes its environment today); a folder of
+  plain files under an unregistered sync client's path is scanned; `sync_folder`'s union is a unit test with a fake
+  environment and a fake list (its test pattern exists, `dir.rs:1100`). A real-placeholder check runs on this machine's
+  Dropbox folder (an ignored test, not in CI): its folders and files are excluded by tag and by root. These tests are
+  new work in step 2.
 
 ### Catalog
 
@@ -717,11 +770,20 @@ It keeps the rules of `docs/plans/SCAN_OPTIMIZATION_PLAN.md`, whose Phases 1-5 l
     break. So they stay, and `links` gets its own (`folders.present`).
   - The cost they bring is SCAN_OPTIMIZATION's measurement: a trigger makes every INSERT multi-write, so SQLite opens a
     statement journal for each row, and removing the trigger and that journal together cut a first scan by 43%.
-  - So step 1 measures it, as a definite step: `stmt_journal_probe` (`crates/catalog/examples/stmt_journal_probe.rs`)
-    runs on the schema with links and the triggers. If the per-row statement journal shows, `ScanWriter`'s inserts
-    become set-based in that step: the batch's new rows go to a temp staging table, and one
-    `INSERT … SELECT … RETURNING` per batch writes them, so one statement journal covers the batch. Removing the
-    triggers is not the fix.
+  - **Measured 2026-12-02** (`stmt_journal_probe`, `crates/catalog/examples/stmt_journal_probe.rs`, release, 4,000 new
+    files in one transaction with the writer's known lookup before each, three runs, the schema at `dc815d67`):
+    one plain INSERT per file with today's triggers (variant `c`) 318–332 ms; one upsert per file with today's
+    triggers (`a`, the app's path) 308–329 ms; one upsert per file with every trigger on `files` dropped (`g`)
+    252–266 ms; one INSERT for the whole batch with today's triggers (`k2`) 36–55 ms. The triggers cost about 20% of a
+    per-row write; the per-row statement is the cost, and one statement per batch is about 7× faster than per-row
+    writes with no triggers at all.
+  - **So `ScanWriter`'s inserts become set-based in step 1 (decided 2026-12-02):** the batch's new rows (files, then
+    links) go to a temp staging table, and one `INSERT … SELECT … RETURNING` per table per batch writes them, so one
+    statement and one statement journal cover the batch, the triggers included. Removing the triggers is not the fix.
+  - **The UPDATEs and the seen marks stay per row** (measured the same day, same probe): a seen mark costs 1–4 ms per
+    4,000 rows per row or for the whole batch (`e`, `e3`), so there is nothing to gain; a changed row's guarded UPDATE
+    costs 86–103 ms per 4,000 (`j`, the upsert `i` 96–120 ms), and changed rows are few: a first scan has none, and a
+    rescan is a journal pass that rewrites only what changed.
   - The writer sets `pending`, `seq`, `changed` and `content_gen` on the rows it inserts; those columns have no
     defaults (Catalog, the column defaults).
   - `seq` and `changed` take one change number per batch.
@@ -833,7 +895,12 @@ Without this test, every rating write would re-import the file.
 the root handle): a write made after a position was taken lands in a journal record at or above that position, for writes
 through a handle that is still open. One handle, two writes in one session, then one write in a new session: the record for
 the first write sits below the position, and the later writes sit at or above it. Folding a write into an older record from
-another handle is not reproduced. Open: a test in step 6 settles the cross-handle case.
+another handle is not reproduced, and it cannot hide an external write (settled 2026-12-02, by the sharing rule): the
+copy's handle is opened denying other writers (`open_for_copy`, below), so no external write happens while it is open,
+and an open by a program that already holds a write handle fails. A fold before or after that span can only make an
+external write show up later, never not at all: with a reader still holding the file open, the reasons accumulate and
+the close record that reports the external write is written when the last handle closes, above `own_usn`, so it counts
+as external. Step 6 keeps a cross-handle test as a regression check.
 
 **What the bracket does not cover.** The bracket closes the span before the write. The windows left are listed below. None is
 a journal issue.
@@ -845,21 +912,26 @@ The line numbers below are `crates/writeback/src/lib.rs` at `dc815d67` unless na
   is read as early as the code allows, but the gap is not zero.
 - **W1, from the stat at `:667` to the check (`inplace::open_unchanged`, called at `:815` through `open_for_copy`).** A
   change that restores size and mtime is not seen by the check. For a rating it is copied in, and the analysis carry-over
-  keeps it as ours (`file_rewritten`'s metadata-only branch, `queue.rs:473–481`). For a turn the copy overwrites it, as in
-  W2.
-- **W2, from the check at `:815` to the end of the copy's `sync_all` (inside `copy_into`, `crates/writeback/src/file.rs:72`).**
-  It spans the temp's own sync too (`:816`). A writer that already holds a write handle with share-write can still change
-  the file, and the copy overwrites it. A turn's copy streams the staged temp made from the bytes read at `:673` (`:722–728`;
-  or, when ExifTool writes the orientation, the temp it made from the file by path in `write_orientation`, `:738`). A
-  rating's copy writes the temp ExifTool made in `write_rating` (`:708`). Nothing detects it. `FILE_SHARE_READ` blocks only
-  new writers. This limit of writeback predates this plan.
-  - **Accepted as a limit (2026-11-14), recorded here;** a code comment at the copy site is added in step 6.
-  - An atomic replace is ruled out as the fix. `ReplaceFile` gives the original path the replacement's file index, and a hard
+  keeps it as ours (`file_rewritten`'s metadata-only branch, `queue.rs:473–481`). For a turn the copy overwrites it.
+- **W2, while the copy's handle is open: from the open at `:815` to its drop at `:827` (the copy's `sync_all` inside
+  `copy_into`, `crates/writeback/src/file.rs:72`, and the temp's sync at `:816` included). Closed by the sharing rule
+  (corrected 2026-12-02).** The 2026-11-14 text said a writer that already holds a write handle can still change the
+  file, since `FILE_SHARE_READ` "blocks only new writers". It does not: sharing is checked against the handles already
+  open too. `open_for_copy` (`crates/platform/src/file.rs:166`) opens with `GENERIC_WRITE` and `FILE_SHARE_READ` only, so
+  the open fails while any other handle has write access, and no new one can be opened until the copy's handle closes
+  (its doc says so). A turn's copy streams the staged temp made from the bytes read at `:673` (`:722–728`; or, when
+  ExifTool writes the orientation, the temp it made from the file by path in `write_orientation`, `:738`); a rating's
+  copy writes the temp ExifTool made in `write_rating` (`:708`); neither can be interleaved with another program's save.
+  - **What is left, accepted as a limit:** a writer through a memory-mapped view whose last handle is already closed
+    (share access is released when the last handle closes, the mapped view can still write), and kernel-mode writers.
+    Nothing at user level can detect them. Step 6 puts a comment at the copy site naming exactly this.
+  - An atomic replace is ruled out anyway. `ReplaceFile` gives the original path the replacement's file index, and a hard
     link keeps the old content (measured 2026-11-14, `ReplaceIdProbe.cs`, session scratchpad). That breaks the identity the
-    catalog keys on (`crates/writeback/src/inplace.rs:1–3`). No fix that keeps identity is designed here.
-- **W3, from the copy's end to the after-stat at `:828`.** An external write here is included in `after`. The catalog records it as
-  ours and carries the analysis over with our hash. The journal sees the stored size and mtime and ignores the record. It is
-  narrow, a few milliseconds, and USN reasons cannot separate it from our write.
+    catalog keys on (`crates/writeback/src/inplace.rs:1–3`).
+- **W3, from the copy handle's drop at `:827` to the after-stat at `:828`.** Until the drop, the handle denies writers
+  (W2). An external write in this gap of a few microseconds is included in `after`: the catalog records it as ours and
+  carries the analysis over with our hash, the journal sees the stored size and mtime and ignores the record, and USN
+  reasons cannot separate it from our write.
 - **W4, after the stat at `:828`.** A write after the `own_usn` read has a larger USN, so it counts as external and is caught,
   whatever its size and mtime. Only a write between the stat at `:828` and the `own_usn` read can be ignored, and only if it
   restores both size and mtime. Then it is ignored like W3. Otherwise the size or mtime differs from what was stored, and the
@@ -881,12 +953,22 @@ next file, on the lane of its folder (`crates/library/src/runner.rs` module doc,
 A non-resumable ~14 min read would restart each time. So requests that only add work queue behind a running volume read
 on that lane. Only a removed root, quitting or the user's stop end it.
 
-**Live following (step 7).** Following is the parent's unprivileged read on every machine (decided 2026-12-02), so it
-never prompts and has one path: `pg_platform::usn`'s `wait_read` (overlapped, cancellable; the bounded-memory plan's
-step 1.6), one per volume with a root. Whether `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` can wait for new records
-(`BytesToWaitFor`) is not verified; step 7 checks it first, and if it can't, the parent polls at an interval. The
-read tells the job a volume changed; the runner debounces and runs a journal pass. The rescan button becomes a
-fallback; "full rescan" forces the MFT read where the helper can elevate.
+**Live following (step 7; decided 2026-12-02).** Following runs in the parent, unelevated, on every machine, so it never
+prompts and has one path. The journal stays the source of what changed; what wakes the pass is a doorbell per root:
+`ReadDirectoryChangesW` on the root, watching its subtree (file and folder names, size, last write).
+
+- **Why a doorbell, not a journal wait.** A wait on the journal (`BytesToWaitFor`) wakes on every change to the volume:
+  on a busy C:, every temp file and log write, each followed by a read and a filter. The doorbell wakes only for changes
+  under the root. It is documented, where a wait on `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, itself undocumented, is not
+  verified to work. So the wait is not needed, and is not probed.
+- **It is only a doorbell.** Its records are not read for content: a buffer overflow (`ERROR_NOTIFY_ENUM_DIR`) or any
+  notification just means "changed". The runner debounces and runs a journal pass from the root's cursor, which finds
+  what changed.
+- **Its handle never pins a volume.** The root's handle is opened with every share mode, and registered for device
+  notifications (`RegisterDeviceNotification` on the handle), so it is closed on `DBT_DEVICEQUERYREMOVE` and opened
+  again on `DBT_DEVICEREMOVEFAILED` or the volume's return; ejecting a drive is never refused because of it.
+- The rescan button becomes a fallback; "full rescan" of a volume root forces the MFT read where the helper can
+  elevate, and of any other root, the walk.
 
 ## Steps
 
@@ -934,9 +1016,9 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
    - the `files`/`links` split, with every reader moved to it (`crates/catalog`, `dups.rs`, `writeback.rs`, the import,
      and the name filter `pg_contains` in `crates/query/src/lib.rs`), the per-link values and the file's values by the
      greatest (mtime, size) rule, the link's `missing` and the pairing on links;
-   - `ScanWriter` writes files and links (the walker of step 2 and the read of step 4 both write through it), and
-     `stmt_journal_probe` measures its inserts with the triggers (set-based inserts if the statement journal shows;
-     ScanWriter, under Catalog);
+   - `ScanWriter` writes files and links (the walker of step 2 and the read of step 4 both write through it), with
+     set-based inserts, one statement per table per batch (ScanWriter, under Catalog), and `stmt_journal_probe` gains
+     the variants of the new layout (links, the set-based writer) to keep the measurement current;
    - `content_gen` in `files`, `analysis` and the thumbnail cache;
    - volume-relative paths, roots by volume, mounts resolved at run time and refreshed on device arrival and removal, offline
      volumes, `volumes.guid_path` and `label` (no journal columns: the cursors are per root, in the bounded-memory plan),
@@ -953,7 +1035,7 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
 2. **The walker records links and every directory; `filter.rs`.** Files: `crates/scan/src/` (`filter.rs`: the entry
    filter, moved out of `walk.rs`, with the reparse tag rules; `walk.rs`; `listing.rs` and `fake.rs`: the tag on an
    entry), `crates/platform/src/dir.rs` and `dir/listing.rs` (the tag from `EaSize`; the registered sync roots, and
-   `sync_folder` reading them), `crates/library/src/folders.rs` (the sync-root refusal at add). It holds the unknown
+   `sync_folder`'s union with them), `crates/library/src/folders.rs` (the sync-root refusal at add). It holds the unknown
    list, the duplicate-serial refusal and the cloud rule (see Cloud folders). The non-NTFS and share refusals already
    exist (`crates/scan/src/refusal.rs`; `NetworkPath` returned at `:47`) and stay, and so does the `FileId == 0` rule
    (`walk.rs:152`).
@@ -971,10 +1053,10 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
      scan tests and its dev-dependency, and no `pg_scan` reference or log target changes.
    - Tests: the existing `crates/scan/src/tests.rs` and `crates/library/tests/*.rs`, plus hard-link, reparse and
      unreadable-folder cases (a folder with a deny-list ACL). New: the cloud tags on a fake listing, the sync-root
-     refusal and walk skip with a fake sync-root list, `sync_folder`'s fallback with a fake environment, duplicate
-     serials on two fake volumes, the value-truth walker test (after editing a file through its second link, the walker
-     records what the first link's listing returns, the index's stale copy, not the live size and mtime), and the dedup
-     keep-rule unit test (tag `0x80000013` on a fake listing). On this machine: which providers register sync roots.
+     refusal and walk skip with a fake sync-root list, `sync_folder`'s union, duplicate serials on two fake volumes, the
+     value-truth walker test (after editing a file through its second link, the walker records what the first link's
+     listing returns, the index's stale copy, not the live size and mtime), and the dedup keep-rule unit test (tag
+     `0x80000013` on a fake listing: a new deduplicated photo is added as a plain file).
 
 3. **`crates/volume`: the parser (`record.rs`, `index.rs`, `runs.rs`).** Files: `crates/volume/Cargo.toml`,
    `crates/volume/src/{lib.rs, record.rs, index.rs, runs.rs}` (`#![forbid(unsafe_code)]`), and its line in
@@ -990,20 +1072,23 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
      it pulls in must pass them, or the oracle is replaced by records cross-checked with `GetFileInformationByHandle`.
 
 4. **The MFT reader (`mft.rs`),** in-process when elevated: the record sweep, the index sweep and the parent's access check,
-   storing U0 as the volume root's cursor (`docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9). It comes after that plan's
-   step 1.6 `first_call` (Access). Files: `crates/volume/src/mft.rs` (the sweeps over the I/O trait);
+   storing U0 as the volume root's cursor (`docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9). Files:
+   `crates/volume/src/mft.rs` (the sweeps over the I/O trait, the security IDs and `$Secure:$SDS`);
    `crates/platform/src/mft.rs` (the volume geometry, the unbuffered overlapped reads, the flush, the IO priority hint,
-   `OpenFileById`, `first_call_by_id`; `Win32_System_Ioctl` is already among the workspace's `windows-sys` features);
-   `crates/scan/src/` (the consumer of the stream: the filter, the access check, the writes through `ScanWriter`, the
+   `AccessCheck` with the parent's token as an impersonation token; `Win32_System_Ioctl` is already among the
+   workspace's `windows-sys` features); `crates/scan/src/` (the consumer of the stream: the filter, the access check
+   cached per security ID, the live listing of directories with reparse entries, the writes through `ScanWriter`, the
    `VolumeRead` progress phases); `crates/model/src/progress.rs` (`PassPhase::VolumeRead`). The journal code is the
    bounded-memory plan's `pg_platform::usn`. The `--full`/`--walk` flags arrive in step 5, so step 4's differential test
    drives the reader through a test entry point.
    Tests: a parent loop goes to the unknown list, not followed (a tree unit test); the flush-consistency test (a file created
-   just before the read, and a folder whose index gained an entry just before it); a longer-wait flush control; the
+   just before the read, and a folder whose index gained an entry just before it); the
    bounded-memory test (with a spill threshold of a few KiB, the tree and the run list spill and give the same catalog); an
-   unused index block whose stale entries are not read; a WOF file recorded as a plain file, as the walk records it; the
-   access test (a folder denied to the user by its ACL is recorded as failed, its subtree is absent and nothing under it is
-   marked missing, exactly as the walk records it); the unreadable-record test (a directory record or index block made
+   unused index block whose stale entries are not read; a WOF file recorded as a plain file, as the walk records it (a
+   directory with a reparse entry is listed live); the access tests (a folder denied to the user by its ACL, one denied
+   by an inherited entry, and one with a higher integrity label are each recorded as failed, their subtrees absent and
+   nothing under them marked missing, exactly as the walk records them; the descriptors are checked once per security
+   ID); the unreadable-record test (a directory record or index block made
    unreadable in the image is listed live, and goes to the unknown list if that fails too); the token test (a token
    without SeChangeNotifyPrivilege enabled takes the walk); the progress test, in `pg-scan` (the record sweep against
    `MftValidDataLength / record size`, then the index sweep against the blocks in use, each through `Control::begin`
@@ -1030,23 +1115,30 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
    (`files.own_usn` and `own_from`, an edit in place, no migration), `crates/catalog/src/queue.rs` (`file_rewritten`
    records them), `crates/catalog/src/borders.rs` (`borders_cut` records them), `crates/writeback/src/lib.rs` and
    `crates/writeback/src/inplace.rs` (the bracket start and the `own_usn` read, through `pg_platform::usn`),
-   `crates/crop/src/lib.rs` (the `borders_cut` call), and the W2 comment at the copy site. The pass's side of the rule
-   (a record inside the bracket with the stored size and mtime is ours) is applied in step 3.9's pass, which reads
-   these columns. Tests: the bracket rule's tests listed under Our own writes; the cross-handle fold test (Open); the
+   `crates/crop/src/lib.rs` (the `borders_cut` call), and the W2 comment at the copy site (the mapped-view and
+   kernel-mode writers the sharing rule can't refuse). The pass's side of the rule (a record inside the bracket with the
+   stored size and mtime is ours) is applied in step 3.9's pass, which reads these columns. Tests: the bracket rule's
+   tests listed under Our own writes; the sharing test (a program holding the original open for writing makes the
+   copy's open fail, and one that tries to open it during the copy is refused); the cross-handle regression test (an
+   external write while a reader holds the file open is reported by its close record, above `own_usn`); the
    content change without mtime (rewrite at the same size, restore the mtime: the thumbnails are made again; a rating
    written by the app is not pending again), with step 3.9's pass.
 
-7. **Live following.** Checks first whether `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` can wait for new records (`BytesToWaitFor`),
-   with the polling fallback if not. Test: a journal change while following gives one debounced journal pass.
+7. **Live following.** Files: `crates/platform/src/` (the doorbell: `ReadDirectoryChangesW` on a root, overlapped and
+   cancellable, and the device notifications on its handle), `crates/library/src/` (one doorbell per root, the debounce,
+   the journal pass it starts). Tests: a change under a root while following gives one debounced journal pass; a change
+   outside every root gives none; a burst that overflows the doorbell's buffer gives one pass that finds every change;
+   the test VHD's root is ejected while followed (the eject succeeds, following resumes when it is attached again).
 
 8. **Measure once, at the end.**
-   - On E:, a cold walk vs a warm walk vs the MFT read (1 vs 2 in flight) vs a journal pass (the bounded-memory plan's
-     step 3.9), and the helper's peak memory. The journal pass is measured on C: as well, since most changed refs there
-     lie outside the roots, so the cost of setting them aside shows.
-   - The MFT read's parts, each on its own: the record sweep, the index sweep (its bytes in use, its runs, and the
-     read-through gap threshold that minimizes its time on the HDD and on an SSD), and the parent's access checks (~3.2M
-     opens on E:, against the thread count). If the index sweep on the HDD is not clearly faster than a cold walk, the
-     source choice (Unit of work) prefers the walk there, and the measurement says so.
+   - On E:, a cold walk vs a warm walk vs the MFT read (1 vs 2 in flight), and the helper's peak memory. The journal
+     pass's cost is the bounded-memory plan's to measure (its Phase 8), since that plan owns the pass.
+   - The MFT read's parts, each on its own: the record sweep (with `$Secure:$SDS`), the index sweep (its bytes in use,
+     its runs, and each drive kind's bandwidth and positioning time, from which the read-through gap threshold is
+     computed), the parent's access checks (the distinct descriptors on E:, and their `AccessCheck` time), and the live
+     listings of directories with reparse entries (how many on each volume). If the index sweep on the HDD is not
+     clearly faster than a cold walk, the source choice (Unit of work) prefers the walk there, and the measurement says
+     so.
    - The index sweep's share of the progress bar is checked against its measured time (Progress).
    - Results go to `docs/reference/IO.md` ("I/O"), `docs/reference/STORAGE.md`, PLAN M1 (`docs/plans/PLAN.md:303`) and
      `crates/README.md`.
@@ -1090,22 +1182,26 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
 
 Each item says which step settles it.
 
-- Whether a cloud placeholder carries the cloud tag in `EaSize`, and whether a hydrated placeholder keeps the reparse attribute
-  (the cloud rule's real-placeholder check; step 2, on a machine with a placeholder).
-- OneDrive files: whether they are reparse points when local (not re-checked; the 2026-11-14 check found 1 hidden file and 6
-  directories; step 2).
-- Whether `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` can wait for new records (`BytesToWaitFor`) (step 7).
-- Throughput with 2 reads in flight, warm-walk time, the helper's peak memory, and the journal-pass cost on a busy volume (step 8).
-- The index sweep's size and time, its gap threshold, and the cost of the access checks; whether the MFT read still beats a
-  cold walk on the HDD once it reads the index (step 8).
-- Whether every field of an index entry, the reparse tag included, equals the listing's (step 3's capture).
-- Which reparse tags the filter stack hides from listings besides WOF (dedup at least; step 4's differential test).
-- Whether a write folds into an older journal record across handles (not reproduced; step 6).
-- The longer-wait flush control (step 4).
-- The W2 code comment at the copy site (step 6).
-- Which providers register sync roots on this machine, and whether `GetCurrentSyncRoots` lists them all (step 2).
-- Whether `ScanWriter`'s inserts need to become set-based with the triggers kept (`stmt_journal_probe`, step 1).
-- `GetStorageDependencyInformation` on a test VHD: that it gives the backing file's volume as the plan assumes (step 1).
+- Throughput with 2 reads in flight, warm-walk time and the helper's peak memory (step 8).
+- The index sweep's size and time, each drive kind's bandwidth and positioning time (the gap threshold's inputs), the
+  distinct descriptors and the access checks' time, the live listings of reparse directories; whether the MFT read
+  still beats a cold walk on the HDD once it reads the index (step 8).
+- Whether every field of an index entry equals the listing's, a file open while written above all (step 3's capture).
 
-Settled 2026-12-02: the `thumbs` dev-cycle (no fold, so no cycle); the cloud walk's skip rule (decided, from the
-registered sync roots).
+**Settled 2026-12-02** (by decision, by argument or by a probe run that day; each is written where it applies):
+
+- the `thumbs` dev-cycle: no fold, so no cycle;
+- the cloud walk's skip rule, and which providers register sync roots here (Dropbox only; OneDrive's folder is plain
+  files): the library excludes the registered roots and the cloud tag, the catalog folder's caution keeps its own list;
+- whether a placeholder carries the cloud tag in `EaSize`, and whether a hydrated placeholder keeps the reparse
+  attribute: yes and yes, measured on Dropbox's placeholders; whether OneDrive's local files are reparse points: not
+  here, and no rule depends on it;
+- whether the unprivileged journal read can wait for records: not needed, live following uses a doorbell per root;
+- which reparse tags the filter stack hides: no list kept, a directory with a reparse entry is listed live;
+- the cost of the access checks: no per-directory open, `AccessCheck` per distinct descriptor;
+- whether a write folds into an older journal record across handles: it can delay an external write's record, never
+  hide it, since the copy's handle denies other writers;
+- the longer-wait flush control: not run, no decision depends on it;
+- W2: closed by the sharing rule, but for mapped-view and kernel-mode writers (the step 6 comment names those);
+- set-based inserts: yes, about 7× per batch with the triggers kept; UPDATEs and seen marks stay per row;
+- `GetStorageDependencyInformation` on a VHD: gives the host volume, from the volume handle and from the disk handle.

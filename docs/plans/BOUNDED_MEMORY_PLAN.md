@@ -596,7 +596,7 @@ The steps below name today's tables where they describe today's code, and that c
 - **Files:** `crates/catalog/src/batch.rs` (new), `crates/catalog/src/transaction.rs`.
 - **Change:**
   - **Gate:** a FIFO ticket per catalog path, so lanes, the coordinator and services take the write lock in arrival
-    order. Today's `Patience` loop retries BEGIN IMMEDIATE every 50 ms, which is not FIFO.
+    order. Today's `Patience` loop retries BEGIN IMMEDIATE every 50 ms, which is not FIFO. A waiter keeps its ticket until its turn and does not give up: the only bound on the wait is the connection's `busy_timeout` (`SETTINGS`, 5 s), and a gated caller skips on the busy result (§2.5).
   - **WriteBatch** opens lazily and commits at `rows`, at 250 ms, or when the transaction's frames reach F. Every 64
     driving rows it calls `sqlite3_db_cacheflush` and reads the CACHE_WRITE delta, which over-counts frames, so commits come
     early, never late. Bound: at most (F + 64·P) pages, about 26 MiB, with P (pages per row) pinned in 3.8. It replaces the
@@ -627,7 +627,7 @@ The steps below name today's tables where they describe today's code, and that c
   process.rs (peak_private_bytes)}`; `crates/platform/src/usn.rs` and `token.rs` (new; the MFT plan's `crates/volume/src/usn.rs` becomes this, Q-N1);
   `crates/platform/src/dir.rs` (`probe_entry`, `first_call`).
 - **Change:**
-  - **ExtSort:** stable, fan-in 64, `merge_reduce`, a fixed sort buffer per user (D14).
+  - **ExtSort:** stable, fan-in 64, `merge_reduce` (its `reduce` must be associative, so a run can be reduced in any grouping), a fixed sort buffer per user (D14).
   - **SpillQueue and SpillStack** (`mark` and `truncate_to` in O(1)).
   - **PagedFile.**
   - **Codec:** 64 KiB blocks that decode independently. A frame record holds the name in WTF-8 or UTF-16LE (the shorter),
@@ -635,7 +635,7 @@ The steps below name today's tables where they describe today's code, and that c
     27 + 2·units B.
   - **ReorderSpill:** 64 MiB segments with live counts, plus a PagedFile offset table of 12 B per index.
   - **ScratchRoot** `<catalog>.scratch/`: a disk reservation ledger, checked against free space
-    (`pg_platform::volume::space`) before any work, with priorities interactive > pass > maintenance. Every owner is named
+    (`pg_platform::volume::space`) before any work, with priorities interactive > pass > maintenance, and the free space a claim must leave: pass 64 MiB, maintenance 256 MiB, interactive none. Every owner is named
     (SQLite temp, scan frames, journal runs, reorder, picker, tier-1, grid runs, tree generations, facet log). Startup
     sweeps owners that are not live.
   - **Staged** (write, fsync, rename).
@@ -683,7 +683,7 @@ The steps below name today's tables where they describe today's code, and that c
     `LayoutY(u128)` in 2^-32 px with `from_local` and `to_local`; `MAX_CATALOG_BYTES = 2^48` (u32 page numbers, page size
     at most 65536); `rank_to_qml`, `rank_from_qml`; `FileId::to_decimal` and `parse_decimal`.
   - **PDQ:** `PairKey`, `Band`, and the band partition of 0..=31 as a const assertion. `MIN_QUALITY` and `MATCH_DISTANCE`
-    exist (`crates/model/src/pdq.rs`). The heavy threshold waits on 5.0.
+    exist (`crates/model/src/pdq.rs`). The heavy threshold waits on 5.0. The four bands' edges are not fixed here: §5.0 sets them with the join that uses them. Until then the provisional edges are 0–7, 8–15, 16–22 and 23–31, and the const assertion checks only the partition.
 - **Tests:** round trips at 0, 2^31 ± 1, 2^32 + 7, 2^46 and 2^48 − 1; `rank_from_qml` rejects NaN, infinity, fractions
   and 2^53; LayoutY associativity is exact.
 
@@ -722,11 +722,12 @@ The steps below name today's tables where they describe today's code, and that c
   - `borders_due INTEGER NOT NULL DEFAULT 0` (0, 1 or 2) moves here from `analysis`, with
     `files_borders_due(volume, file_ref & 0xFFFFFFFFFFFF) WHERE missing = 0 AND pending = 0 AND borders_due = 1`, in the
     form of today's `files_to_import`. `analysis.borders_due` and `analysis_borders_due` go.
+  - A flip of `borders_due` to 1 is a change of the file: a trigger stamps `changed` and `seq`, which the borders cursor's snapshot reads (D6). The file is then also a thumbnail candidate; the thumbnail merge finds its source unchanged and decodes nothing.
   - `pending` is documented as 0, 1 or 2 (D8). `files_to_import` stays `WHERE missing = 0 AND pending = 1`.
   - `UNIQUE(volume, file_ref)` becomes the named index `files_identity` (D24).
   - `files_present_order(volume, file_ref & 0xFFFFFFFFFFFF) WHERE missing = 0`. Today's `files_present` is keyed by
     `folder_id`, and `files_order` by `order_key`, so neither serves the (volume, place) walk.
-  - `files_unpaired(id) WHERE unpaired = 1`, for the `unpaired_with_data` count (3.2), joined to the root's links.
+  - `files_unpaired(folder_id) WHERE unpaired = 1`, for the `unpaired_with_data` count (3.2), joined to the root's links.
 - **links** (from the MFT plan's step 1): `links_present(folder_id) WHERE` the file is present, for the tree and the
   removal's pages; `links_order` (the grid's name order, today's `files_order`).
 - **folders:** `present` (a count of present links, maintained by three triggers), and `folders_shown`. The path key
@@ -752,7 +753,7 @@ The steps below name today's tables where they describe today's code, and that c
   `pdq_pairs` gains `CHECK(distance BETWEEN 0 AND 31)`. `pdq_near(file_id PK → files CASCADE, n)`.
 - **Dups:** `hash_runs(kind, hash, total, present, present_xor, PK(kind, hash)) WITHOUT ROWID`. Group tables are deferred with M3 (Q-N2).
 - **Shared:** the `counts` row (D22): files, present, pending, borders_due, analyzed, failed, failed_retryable, writes,
-  writes_failed, writes_left, band_0 to band_3, the identity counters, the per-family recount cursors, and `bulk`.
+  writes_failed, writes_left, band_0 to band_3, the identity counters, the per-family recount cursors, and `bulk`. `failed_retryable` counts the import failures whose retry is set (the import total reads it, §2.5). `writes_left` is the write queue's count, which `drain_queue` reads.
 - **Meta seeds:** `view_epoch`, `log_horizon`, `thumb_epoch`, `upgrade_<step>` per D20 step, `bulk_walk_import`,
   `bulk_walk_borders`. Every key is seeded and never added or deleted at run time.
 - **Triggers:** grid (`files_removed`, `files_renamed`, `analysis_cut_changed`, `analysis_shape_changed`); D8's
@@ -849,7 +850,7 @@ built (it needs Shadow).
   - **The Upgrade service** runs the steps in id-keyset batches through WriteBatch, under a lease kind for exclusivity
     between app instances (D16).
   - **Import Pass A:** `UPDATE files SET pending = CASE WHEN <stale> THEN (CASE WHEN missing = 0 AND pending <> 1 THEN 2
-    ELSE 1 END) ELSE 0 END ...`, with `counts.bulk = 1` inside the transaction. No index writes, no seq or changed stamps.
+    ELSE 1 END) ELSE 0 END ...`, with `counts.bulk = 1` inside the transaction. No index writes, no seq or changed stamps. Flag 2 rows return to 1 through the exit triggers of §2.1 (a key change or a missing flip) and through the bulk walk's second stream (§4.1), which is the only return for a row that is stale by version alone. The plan has no second pass.
   - **Borders Pass A:** missing rows and rows with pending ≠ 0 get `borders_due = coalesce(has_borders, 0)`; present rows
     with pending = 0 go to 2 or 0.
   - **Taken step:** batches over the taken index; the zone fingerprint is re-read each batch.
@@ -1000,7 +1001,7 @@ the end of each Scans pass (→ 7.1). `begin_scan` already empties `temp.scan_se
   the paged held-extensions step (2.5); fixture-only statements in `fixture/raw.rs` and `fixture/state.rs`.
 - A source test matches only SET clauses: `UPDATE\s+files\s+SET[^;]*?\bmissing\s*=`.
 - The fan-out c = Δ`sqlite3_total_changes` per toggle, at degree 0, 1, 10 and 1000, is pinned to the derivation from the
-  trigger text. P (pages per row) is pinned.
+  trigger text. P (pages per row) is pinned by measurement on the synthetic catalog (8.1), not by inference: the worst CACHE_WRITE delta per row over the toggles above, with the margin the test states. `c` counts rows (`sqlite3_total_changes`), and P is a page count, as the §1.4 bound uses it.
 
 **3.9 Journal rescan** (D37, D38; Q-S1 (b); Q-N1)
 
@@ -1071,6 +1072,7 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
   - While `bulk_walk_<kind> ≠ 'done'`, a second stream walks `files_present_order` from the frontier and returns flag-2
     rows (2.5), merged in key order.
   - Rows with `seq > S0` are skipped and lower the total (D6). The total comes from `counts` (2.6).
+  - Under `VolumeSet::All`, rows with a NULL `volume` are walked too: `files.volume` is nullable (§2.1), and the old `pending_import` walks them. Today's statement is the oracle.
   - The Pairing pass's list is Phase 5's.
   - Measured 2026-12-01 (the baseline these pages must beat): the import list did not finish in 120 s (its count took
     23.4 s); the hashes list 16.2 s, the borders list 16.4 s, the placeholders list 23.0 s. Each is a sort or a scan over
@@ -1145,6 +1147,7 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
     ids through `entries_height`, and feeds the owed ones to the pipeline (1.8).
   - **A checkpoint:** the candidates above it are the changes. When they fit one page, merge and sort as today; beyond a
     page, the owed items go through ExtSort by (volume, place) before the feed.
+  - Malformed cache entries that the merge finds are written to the ExtSort spill as they are found, not collected in a Vec: nothing in the merge grows with the library.
   - The checkpoint advances as today: only when a round completes (`ThumbCache::checked`), and held back to the lowest
     change number of a file that must be tried again (`first_failed`). Today a stopped first pass starts over; with
     paging it resumes from a walk position kept in the cache (`checkpoints` gains a `walk` column for that height and

@@ -30,7 +30,7 @@ codec: container model platform
 dedup: model span
 metadata: container model platform
 testkit: platform span
-query: model
+query: model platform
 yandex: model platform
 
 # A database file's lifecycle, the catalog, the codecs' users and the job layer.

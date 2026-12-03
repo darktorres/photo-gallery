@@ -592,6 +592,23 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
   offline, by volume label. Today the bits are drive letters: `anchors: u64` in `crates/model/src/tree.rs:30`, one bit
   per anchor by its rank in text order, the 64th and later sharing bit 63 (`bit()`, `tree.rs:72–75`), from
   `crates/catalog/src/browse/read/tree.rs`. The `u64` and the shared-bit rule stay.
+- **The build's decisions (2026-12-03, from a survey of every full-path site).**
+  - The drive letter is the only thing that tells two volumes' folders apart today: it leads `path_key`
+    (`PathRules::path_key`, `crates/model/src/rules.rs:335`), and `is_under`/`same` compare anchors. So the volume joins
+    every key and comparison in the same commit that drops the letter: `UNIQUE(volume, path_key)` on `folders` and
+    `folder_failures`, `UNIQUE(volume, path)` on `roots`, `root_removals`, `write_parked_roots` and `temp_leftovers`,
+    `under_range!`/`under_root!` bound by volume, and the orders by path (`roots_on`, the ledger's, the removal's
+    adoption) by `(volume, path)`.
+  - Besides the plan's four, these store full paths and become `(volume, rel_path)`: `scan_leases.root`,
+    `root_removals.path`, `write_parked_roots.path`, `temp_leftovers.path` and `file_writes.temp`. `notices.data` keeps
+    the path as it was shown: it is the notice's text, not a place.
+  - The catalog's API keeps full paths: what it takes (`add_root`, `file_by_path`, the scan's root and folders) is
+    resolved to `(volume, rel_path)` through the mount table, and what it returns is built by `pg_path`. A path on no
+    mounted volume is refused where it is taken; a file on an offline volume has no full path, and its readers say so
+    (`Offline`) instead of a path.
+  - The mount table is a value (`pg_platform::mounts::MountTable`): the system's, read at start and on device changes,
+    or a test's, made from `(mount point, serial, label)` triples. A catalog holds the `Arc` it was opened with, and its
+    `pg_path` reads that, so a test's catalog never sees the machine's drives.
 - **Offline volumes.** A volume that isn't mounted is offline: its files show as unavailable, not missing, and come back
   as they were when it returns, under whatever letter. The grid and viewer show cached thumbnails with an "offline"
   mark, opening the original says the drive is offline, and the import, borders, thumbnail and writeback passes skip it

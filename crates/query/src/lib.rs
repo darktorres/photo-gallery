@@ -13,6 +13,9 @@
 // The exact readers of the Upgrade's flags (`pending_now!`, `taken_now!`, `upgrade_cursor!`): exported at the crate root.
 mod exact;
 
+use std::sync::Arc;
+
+use pg_platform::mounts::{MountTable, Mounts};
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
@@ -460,8 +463,20 @@ pub fn key_sql(sort: Sort) -> Option<&'static str> {
 /// - `pg_ext(code)`: an extension's name from its stored code (`Ext::from_code`); NULL for a code this build doesn't
 ///   hold.
 /// - `pg_contains(name, text)`: the name filter.
-pub fn register_functions(conn: &Connection, rules: PathRules) -> rusqlite::Result<()> {
+/// - `pg_path(serial, place, name)`: the full path of a place on a volume (a stored volume-relative path, and a name in
+///   it, or NULL for the place itself), as the system opens it now: the volume's current mount point from `mounts`
+///   (`pg_platform::mounts`), then the place, then the name, in the stored form (`PathRules::join`). NULL when the volume
+///   is offline, or the place doesn't read as a path. Not deterministic: a drive can be mounted elsewhere between two
+///   calls, so no index or view holds it.
+pub fn register_functions(conn: &Connection, rules: PathRules, mounts: Arc<Mounts>) -> rusqlite::Result<()> {
     let pure = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("pg_path", 3, FunctionFlags::SQLITE_UTF8, move |ctx| {
+        let (ValueRef::Integer(serial), ValueRef::Blob(place)) = (ctx.get_raw(0), ctx.get_raw(1)) else {
+            return Ok(Value::Null);
+        };
+        Ok(full_path(rules, &mounts.table(), serial.cast_unsigned(), place, ctx.get_raw(2).as_blob_or_null()?)
+            .map_or(Value::Null, Value::Blob))
+    })?;
     conn.create_scalar_function("path_name_key", 1, pure, move |ctx| {
         Ok(match ctx.get_raw(0) {
             ValueRef::Blob(name) | ValueRef::Text(name) => {
@@ -497,6 +512,21 @@ pub fn register_functions(conn: &Connection, rules: PathRules) -> rusqlite::Resu
             Ok(needle.found_in(&String::from_utf8_lossy(name)))
         },
     )
+}
+
+/// `pg_path`'s value: the full path of `place` (stored volume-relative bytes) on the volume `serial`, with `name` after it
+/// when there is one, in the stored form; `None` when the volume is offline or the place doesn't read.
+pub fn full_path(rules: PathRules, table: &MountTable, serial: u64, place: &[u8], name: Option<&[u8]>) -> Option<Vec<u8>> {
+    let place = rules.parse_bytes(place)?;
+    let full = table.full(serial, &place)?;
+    let mut out = rules.join(&full);
+    if let Some(name) = name {
+        if out.last() != Some(&rules.sep_byte()) {
+            out.push(rules.sep_byte());
+        }
+        out.extend_from_slice(name);
+    }
+    Some(out)
 }
 
 /// Whether `name` contains `text`, both in lower case (Unicode): `name.to_lowercase().contains(&text.to_lowercase())`.
@@ -584,7 +614,7 @@ mod tests {
         let mut texts = strings(2);
         texts.extend(["σσ", "ΣΣΕ", "ος", "i\u{307}st", "STRASS", "ße_s", "kelvin"].map(String::from));
         let conn = Connection::open_in_memory().unwrap();
-        register_functions(&conn, PathRules::Windows).unwrap();
+        register_functions(&conn, PathRules::Windows, Mounts::fixed(MountTable::default())).unwrap();
         let mut stmt = conn.prepare("SELECT pg_contains(CAST(value AS BLOB), ?1) FROM json_each(?2)").unwrap();
         let names_json = serde_json::to_string(&names).unwrap();
         for text in &texts {
@@ -611,7 +641,7 @@ mod tests {
     #[test]
     fn a_name_that_is_no_utf8_is_matched_by_its_valid_parts() {
         let conn = Connection::open_in_memory().unwrap();
-        register_functions(&conn, PathRules::Windows).unwrap();
+        register_functions(&conn, PathRules::Windows, Mounts::fixed(MountTable::default())).unwrap();
         let found = |name: &[u8], text: &str| -> bool {
             conn.query_row("SELECT pg_contains(?1, ?2)", (name, text), |r| r.get::<_, bool>(0)).unwrap()
         };
@@ -629,7 +659,7 @@ mod tests {
     fn the_key_and_extension_functions_are_the_models() {
         for rules in [PathRules::Windows, PathRules::Posix] {
             let conn = Connection::open_in_memory().unwrap();
-            register_functions(&conn, rules).unwrap();
+            register_functions(&conn, rules, Mounts::fixed(MountTable::default())).unwrap();
             for name in [&b"Plain.JPG"[..], "ΑΣ ας.png".as_bytes(), b"a\xED\xA0\x80b", b"x\xFF"] {
                 let sql: Vec<u8> = conn.query_row("SELECT path_name_key(?1)", [name], |r| r.get(0)).unwrap();
                 assert_eq!(sql, rules.name_key(&Name::from_raw(name)), "{rules:?} {name:?}");
@@ -657,10 +687,41 @@ mod tests {
             assert!(plan.contains("USING INDEX t_key"), "{plan}");
         }
         let conn = Connection::open_in_memory().unwrap();
-        register_functions(&conn, PathRules::Windows).unwrap();
+        register_functions(&conn, PathRules::Windows, Mounts::fixed(MountTable::default())).unwrap();
         let ext = |code: i64| -> Option<String> { conn.query_row("SELECT pg_ext(?1)", [code], |r| r.get(0)).unwrap() };
         assert_eq!(ext(Ext::of("png").unwrap().code()).as_deref(), Some("png"));
         assert_eq!(ext(-1), None);
+    }
+
+    /// `pg_path` makes a place's full path at its volume's mount point now: a drive given another letter gives the new
+    /// one, and an offline volume, or a place that doesn't read, gives NULL.
+    #[test]
+    fn a_full_path_is_made_at_the_volumes_mount_point_now() {
+        use pg_platform::mounts::Mount;
+        let w = PathRules::Windows;
+        let mounted = |letter: &str| {
+            MountTable::new(vec![Mount {
+                volume: u64::MAX,
+                label: "Photos".into(),
+                guid_path: String::new(),
+                points: vec![w.parse(letter).unwrap()],
+            }])
+        };
+        let mounts = Mounts::fixed(mounted("D:"));
+        let conn = Connection::open_in_memory().unwrap();
+        register_functions(&conn, w, mounts.clone()).unwrap();
+        // The serial is stored signed: u64::MAX is -1.
+        let path = |place: &[u8], name: Option<&[u8]>| -> Option<Vec<u8>> {
+            conn.query_row("SELECT pg_path(-1, ?1, ?2)", rusqlite::params![place, name], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(path(br"\a\b", Some(b"x.jpg")).as_deref(), Some(&br"D:\a\b\x.jpg"[..]));
+        assert_eq!(path(br"\", Some(b"x.jpg")).as_deref(), Some(&br"D:\x.jpg"[..]), "a file at the volume's root");
+        assert_eq!(path(br"\a", None).as_deref(), Some(&br"D:\a"[..]));
+        assert_eq!(path(b"a\0b", None), None, "a place that doesn't read");
+        mounts.set(mounted("F:"));
+        assert_eq!(path(br"\a", None).as_deref(), Some(&br"F:\a"[..]), "the drive's new letter");
+        mounts.set(MountTable::default());
+        assert_eq!(path(br"\a", None), None, "offline");
     }
 
     /// The border facets' SQL literals are the classes' stored codes, and the kind literals the kinds'.

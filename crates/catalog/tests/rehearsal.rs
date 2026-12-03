@@ -48,7 +48,7 @@ fn sequences(path: &Path) -> rusqlite::Result<Vec<(String, i64)>> {
 /// functions, which its name index is on), foreign keys, sequences and the auto-vacuum.
 fn check(path: &Path, label: &str) -> rusqlite::Result<()> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    pg_query::register_functions(&conn, pg_platform::native::PATH_RULES)?;
+    pg_query::register_functions(&conn, pg_platform::native::PATH_RULES, pg_platform::mounts::Mounts::system())?;
     let problems: Vec<String> =
         conn.prepare("PRAGMA integrity_check")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     assert_eq!(problems, ["ok"], "{label}: integrity_check");

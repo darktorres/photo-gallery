@@ -15,6 +15,7 @@ pub mod file;
 pub mod live;
 pub mod message;
 pub mod mft;
+pub mod mounts;
 pub mod names;
 pub mod native;
 pub mod picker;

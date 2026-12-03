@@ -2026,7 +2026,7 @@ mod tests {
         drop(crate::core::Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
         let conn = Connection::open(&path).unwrap();
         // The links' name index is `path_name_key(name)`: a connection that writes `links` needs the function.
-        pg_query::register_functions(&conn, PATH_RULES).unwrap();
+        pg_query::register_functions(&conn, PATH_RULES, pg_platform::mounts::Mounts::system()).unwrap();
         conn.execute_batch(
             "INSERT INTO volumes(serial) VALUES (1);
              INSERT INTO mfolders(key) VALUES (x'01'), (x'02');

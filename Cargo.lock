@@ -1975,6 +1975,7 @@ name = "pg-query"
 version = "0.1.0-dev"
 dependencies = [
  "pg-model",
+ "pg-platform",
  "rusqlite",
  "serde",
  "serde_json",

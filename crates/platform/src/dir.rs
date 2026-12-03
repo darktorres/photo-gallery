@@ -551,6 +551,11 @@ mod windows {
             dir.volume()
         }
 
+        /// The stable identity of the volume a folder is on: its serial, which a volume always has here.
+        pub fn stable_volume(&mut self, dir: &Dir) -> io::Result<Option<u64>> {
+            dir.volume().map(Some)
+        }
+
         /// The device a folder is on, as a listing numbers it: none here, where each entry is on the folder's volume.
         pub fn device(&self, dir: &Dir) -> Option<u64> {
             let _ = dir;
@@ -694,6 +699,14 @@ mod unix {
         /// The volume a folder is on: its stable identity (see `Lister::identify`).
         pub fn folder_volume(&mut self, dir: &Dir) -> io::Result<u64> {
             Ok(self.identify(dir.dev, &dir.path.join("")))
+        }
+
+        /// The stable identity of the volume a folder is on (its file system's UUID, or an ext `f_fsid`), `None` when it
+        /// has none and its device number, which a restart can change, is all there is. Not kept for the listing, so a
+        /// clone's device is not told apart here: two mounted volumes with one identity are refused (the duplicate-serial
+        /// rule), not merged.
+        pub fn stable_volume(&mut self, dir: &Dir) -> io::Result<Option<u64>> {
+            Ok(volume_id(dir.dev, &dir.path.join("")))
         }
 
         /// The stable identity of device `device`, from a path on it (a probe: an entry's path, or the folder's). A walk

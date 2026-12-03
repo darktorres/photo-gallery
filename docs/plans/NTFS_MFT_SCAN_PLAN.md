@@ -49,6 +49,10 @@ of the bounded-memory plan.
   merge two drives' files. No duplicate serials among the mounted volumes here (checked 2026-11-01,
   `Get-CimInstance Win32_Volume`).
 - **A folder inside a registered sync root** (Cloud folders).
+- **A volume with no stable identity** (decided 2026-12-03): a Linux file system with no UUID the kernel, udev or an
+  ext `f_fsid` gives (`pg_platform::dir`'s `volume_id`), whose device number is all there is and changes at a restart.
+  A root is kept by its volume (Paths relative to their volume), so a root on such a volume would be lost at every
+  restart. Every NTFS volume has a stable serial, so nothing on Windows is refused by this.
 
 **A file-backed virtual disk is placed on its host's disk (decided 2026-12-02).** A mounted VHD is
 `BusTypeFileBackedVirtual` (15), one of `OPAQUE_BUSES` (`crates/platform/src/drive.rs:219`), so `check_ntfs` refuses it
@@ -374,10 +378,19 @@ The filter moves to its own module, `crates/scan/src/filter.rs`, so the walk and
 
 **Reparse points.**
 
-- Name surrogates are skipped: `IsReparseTagNameSurrogate`, bit 29, which covers mount points `0xA0000003`, symlinks
-  `0xA000000C` and WSL links `0xA000001D`. A skipped folder is not descended, and its subtree is on the skip list.
+- **Links are followed when they point to NTFS** (the owner's decision 10 of `docs/plans/MOUNT_POINTS_PLAN.md`, D-061,
+  2026-11-23, confirmed 2026-12-03; an earlier draft of this plan skipped every name surrogate, which contradicted it).
+  A junction or volume mount (`0xA0000003`) or a symbolic link (`0xA000000C`), folder or file, is followed when its
+  target passes the checks a root passes (local, fixed, NTFS; on Linux an allowed file system), as that plan's work
+  package 8 builds it: the tag from the listing decides with no open, a followed folder is listed under the link's path
+  inside the root, its files take the target's identity, and the target's identity goes on the walk's chain so a cycle
+  ends as a loop. A link whose target is refused is recorded (`LinkRefused`) and skipped. A WSL link (`0xA000001D`)
+  has no target Windows resolves, and is skipped.
+- **The MFT read doesn't resolve links.** Its tree is one volume's records, and a link's target can be anywhere, on
+  that volume or another. A followed link's subtree is listed by the walk within the same scan, under the link's path,
+  as a reparse file's attributes come from a live listing (The MFT read, Reparse files).
 - Cloud tags are excluded (Cloud folders).
-- Every other reparse file is kept as a plain file (WOF `0x80000017`, dedup `0x80000013`, any tag neither a surrogate
+- Every other reparse file is kept as a plain file (WOF `0x80000017`, dedup `0x80000013`, any tag neither a link
   nor cloud), unless it is not local (`OFFLINE`, `RECALL_ON_DATA_ACCESS`). Today's rule loses such files: a
   deduplicated photo shows the reparse attribute in a listing, and the walk adds no new reparse file, so a photo on a
   dedup volume is never added.
@@ -388,7 +401,7 @@ The filter moves to its own module, `crates/scan/src/filter.rs`, so the walk and
   read, Reparse files).
 - Today's reparse branch is `crates/scan/src/walk.rs:836–852`: a reparse folder is not descended (on the skip list as
   `SkipReason::Reparse`), and a reparse file gets a row only if it already has one. Step 2 replaces it with the rules
-  above.
+  above, the link following included (it is that plan's work package 8, built here).
 
 **WOF (measured 2026-11-14).** `C:\Windows\System32\notepad.exe` has the WOF tag `0x80000017`, the named `$DATA`
 `WofCompressedData`, and an unnamed `$DATA` in extension record `0x1516D`, non-resident, with a real size of 200704,
@@ -561,21 +574,11 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
 - `folders.path` and `folders.path_key` become the path inside the volume (spelling and key), and `roots` becomes
   `(volume, rel_path)`. The merged folder key (`mfolders.key`, `PathRules::folder_key`) is drive-free already.
 - Where each volume is mounted is resolved from its GUID path at start, at each run, and on device arrival or removal
-  (`WM_DEVICECHANGE`; `GetVolumePathNamesForVolumeNameW`).
-- A full path is the current mount + `rel_path` + name, built in one place: an SQL function `pg_path(volume, rel_path,
-  name)` over a process-wide mount table, registered in `pg_query::register_functions`
-  (`crates/query/src/lib.rs:463`), whose one caller, `pg_catalog::schema::register` (`crates/catalog/src/schema.rs:363`),
-  every catalog connection runs: `Catalog::prepare` and `Catalog::open` (`crates/catalog/src/open.rs:48`, `:67`), the
-  read-only connections (`core.rs`), `bring_to`, the rebuild's building connection (`open_building`, `rebuild.rs`),
-  and the fixtures. Full paths are built in Rust today (no `|| '\' ||` concatenation in the tree), so `pg_path`
-  replaces the Rust joins; their call sites are listed by grep at the start of step 1. The thumbnail cache needs no
-  `pg_path`: no cache connection attaches the catalog (`crates/thumbs/src/pending.rs`), and the catalog's
-  `thumb_sources` reads run on catalog connections (`crates/catalog/src/work.rs`).
-- The mount table lives in `pg-platform`, which calls the mount APIs; `pg-query` depends on `pg-platform` and owns
-  `pg_path` (its layer line becomes `query: model platform`). `pg-platform` depends only on `pg-model`, so the graph
-  stays acyclic.
-- `file_by_path` (`crates/catalog/src/lookup.rs:162`; its callers are tests) resolves a full path to
-  `(volume, rel_path)` first.
+  (`WM_DEVICECHANGE`; `GetVolumePathNamesForVolumeNameW`), by the mount table (`pg_platform::mounts`, below).
+- A full path is the current mount + `rel_path` + name, built in one place: `MountTable::full`, at the edges that open
+  a file or show a path. An earlier draft built it in SQL (`pg_path`, over a process-wide table); the validation of
+  2026-12-03 dropped that (below).
+- `file_by_path` (`crates/catalog/src/lookup.rs:162`; its callers are tests) takes a location.
 - Roots by `(volume, rel_path)`: `Catalog::roots`, `add_root` and `remove_root` (`crates/catalog/src/roots.rs:74`,
   `:122`, `:149`). `is_under` (`PathRules::is_under`, `crates/model/src/rules.rs:356`) has these users:
   `crates/catalog/src/roots.rs:131`, `:134`, `:182`; `crates/catalog/src/types.rs:124`;
@@ -592,23 +595,45 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
   offline, by volume label. Today the bits are drive letters: `anchors: u64` in `crates/model/src/tree.rs:30`, one bit
   per anchor by its rank in text order, the 64th and later sharing bit 63 (`bit()`, `tree.rs:72–75`), from
   `crates/catalog/src/browse/read/tree.rs`. The `u64` and the shared-bit rule stay.
-- **The build's decisions (2026-12-03, from a survey of every full-path site).**
-  - The drive letter is the only thing that tells two volumes' folders apart today: it leads `path_key`
-    (`PathRules::path_key`, `crates/model/src/rules.rs:335`), and `is_under`/`same` compare anchors. So the volume joins
-    every key and comparison in the same commit that drops the letter: `UNIQUE(volume, path_key)` on `folders` and
-    `folder_failures`, `UNIQUE(volume, path)` on `roots`, `root_removals`, `write_parked_roots` and `temp_leftovers`,
-    `under_range!`/`under_root!` bound by volume, and the orders by path (`roots_on`, the ledger's, the removal's
-    adoption) by `(volume, path)`.
-  - Besides the plan's four, these store full paths and become `(volume, rel_path)`: `scan_leases.root`,
-    `root_removals.path`, `write_parked_roots.path`, `temp_leftovers.path` and `file_writes.temp`. `notices.data` keeps
-    the path as it was shown: it is the notice's text, not a place.
-  - The catalog's API keeps full paths: what it takes (`add_root`, `file_by_path`, the scan's root and folders) is
-    resolved to `(volume, rel_path)` through the mount table, and what it returns is built by `pg_path`. A path on no
-    mounted volume is refused where it is taken; a file on an offline volume has no full path, and its readers say so
-    (`Offline`) instead of a path.
-  - The mount table is a value (`pg_platform::mounts::MountTable`): the system's, read at start and on device changes,
-    or a test's, made from `(mount point, serial, label)` triples. A catalog holds the `Arc` it was opened with, and its
-    `pg_path` reads that, so a test's catalog never sees the machine's drives.
+- **The build's design (decided 2026-12-03, from a survey of every full-path site, validated against this plan and
+  `docs/plans/MOUNT_POINTS_PLAN.md`).**
+  - **A location is a volume and a place on it.** One type in `pg-model` (a volume serial and a path with no anchor) is
+    what every crate above the system calls holds and passes: roots, folders, a file's folder, removals, parked writes,
+    temps, the failure ledger, scan leases and the notices that name a folder. Containment is the same volume and
+    `is_under` on the places; keys are `(volume, path_key)`. An earlier draft kept full paths in the catalog's API to
+    spare its ~100 call sites; that kept a root's identity on its letter, left an offline file no location, and put
+    live system state in SQL, so it was dropped.
+  - **Full paths are made only at the edges**, by `MountTable::full`: opening a file (the import, hashes, thumbs,
+    placeholders, borders, crop, writeback, the app's image serving and its file actions) and showing a path. An
+    unmounted volume is the offline case there: the passes skip its files, the UI shows the volume's label with the
+    offline mark. A path comes in as a location where it is taken: the app and the CLI locate a picked or typed folder,
+    and refuse one that is on no mounted volume. The catalog holds no mount table and no SQL function reads one, so its
+    tests need no drives.
+  - **A folder's location is its root's volume and the path the walk lists it by**, not the volume its directory is
+    on: a followed link (Reparse points) and a Linux nested mount are listed under the root, and their files keep the
+    identity of the volume they are on (`files.volume`). A root's folders are one key range on one volume.
+  - **The drive letter is the only thing that tells two volumes' folders apart today**: it leads `path_key`
+    (`PathRules::path_key`, `crates/model/src/rules.rs:335`), and `is_under`/`same` compare anchors. So the volume
+    joins every key and comparison in the same commit that drops the letter: `UNIQUE(volume, path_key)` on `folders`
+    and `folder_failures`, `UNIQUE(volume, path)` on `roots`, `root_removals`, `write_parked_roots` and
+    `temp_leftovers`, `under_range!`/`under_root!` bound by volume, and the orders by path (`roots_on`, the ledger's,
+    the removal's adoption) by `(volume, path)`.
+  - **Besides the four above, these store full paths and become locations**: `scan_leases.root`,
+    `root_removals.path`, `write_parked_roots.path`, `temp_leftovers.path` and `file_writes.temp`; and the notices that
+    name a folder hold a location (the carry converts the stored ones it can locate, and keeps the rest as text).
+  - **The mount table** (`pg_platform::mounts`, built 2026-12-03) is the listing of `MOUNT_POINTS_PLAN.md`'s work
+    package 7 (its `Volumes`), built once for both: each volume once, by its stable identity, with every point it is
+    mounted at and, for each point, the place on the volume it shows (a Linux bind mount of a subfolder shows that
+    subfolder; a Windows mount always shows the root); pseudo file systems, file mount points and volumes with no
+    stable identity are left out. The system's table is read at start and on device changes; a test makes its own.
+  - **The carry takes the mount table as an argument**: a carried root or folder with no files finds its volume by
+    where its old path is mounted now.
+  - **A replaced disk.** A root on a volume that isn't mounted waits (offline). `MOUNT_POINTS_PLAN.md`'s "Use this
+    disk" moves a root's locations to the volume its folder is on now, and the pairing re-binds its files (tier 1). Its
+    known limit "a disk remounted at a different folder breaks its stored root" is gone: a location has no letter.
+  - **Crop's copies** go under the chosen folder, then a part that names the drive, then the root's place. The part is
+    the volume's label, or its serial in hex when the label is empty or another mounted volume has it (decided
+    2026-12-03; today it is the drive letter, which a re-lettered drive would change).
 - **Offline volumes.** A volume that isn't mounted is offline: its files show as unavailable, not missing, and come back
   as they were when it returns, under whatever letter. The grid and viewer show cached thumbnails with an "offline"
   mark, opening the original says the drive is offline, and the import, borders, thumbnail and writeback passes skip it
@@ -620,6 +645,12 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
 (the volume-relative `path` and `path_key`) is derived and indexed for `under_root!` range queries. The key is `volume`,
 `file_ref`, `parent_id`, with `UNIQUE(volume, file_ref)`, `UNIQUE(parent_id, name)` and the derived
 `UNIQUE(volume, path_key)` (today `folders_path_key`, on `path_key` alone, `baseline.sql:357`).
+
+- **Open (found 2026-12-03, for step 1's folder-tree commit):** with links followed (Reparse points), one directory can
+  be listed at two places (through a link, and where it is, both under roots), so `UNIQUE(volume, file_ref)` can't
+  hold; and the `volume` of `(volume, file_ref)` is the directory's own, which differs from its location's volume under
+  a link. The identity and the place need their own columns, and what a move found by ref does to a directory listed
+  twice is to be decided before that commit.
 
 - A rename or move is found by ref → **`Catalog::move_folder(old, new)`**: it changes one `parent_id`/`name`, merges a
   stale row already at the new place first, then rewrites the derived `path`, `path_key` and `mid` of the folders under
@@ -958,7 +989,8 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    entry filter out of `walk.rs`, with the reparse and cloud rules; `walk.rs`; `listing.rs` and `fake.rs`: the tag on an
    entry), `crates/platform/src/dir.rs` (the registered sync roots, and `sync_folder`'s union with them),
    `crates/library/src/folders.rs` (the sync-root refusal at add). The walker records links and a folder row for every
-   directory, keeps the listing's values, adds the unknown list to its report, and refuses duplicate serials. The
+   directory, keeps the listing's values, adds the unknown list to its report, refuses duplicate serials, and follows
+   links whose target passes the root checks (`docs/plans/MOUNT_POINTS_PLAN.md` work package 8). The
    non-NTFS and share refusals exist (`crates/scan/src/refusal.rs`; `NetworkPath` at `:47`), and so does the
    `FileId == 0` rule (`walk.rs:152`). `pg-scan` stays its own crate (decided 2026-12-02): it keeps the walk, the
    filter, the refusals, the MFT read's consumer (step 4) and the synthetic bench tree; `pg-library` keeps the
@@ -1065,7 +1097,8 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
 - **Test VHD** (elevated, made by the test with `diskpart`, detached at the end), on the production path since a
   file-backed virtual disk is placed on its host's disk; the scratch folder that holds it must be on a physical disk. It
   holds paths over 260 characters and non-BMP names; hard links across folders (enough for an `$ATTRIBUTE_LIST`); a
-  fragmented file whose `$DATA` spills into extension records; junctions, symlinks and a mount point (skipped); WOF
+  fragmented file whose `$DATA` spills into extension records; junctions, symlinks and a mount point (followed, the
+  MFT read handing their subtrees to the walk), and one whose target is refused (skipped as `LinkRefused`); WOF
   (made with `FSCTL_SET_EXTERNAL_BACKING`) and sparse files (kept); a file being written; a file created and closed just
   before the read.
 - **Elevated tests** are `#[ignore = "elevated shell and a test VHD"]` and named `elevated_*`. Steps 3–4's are in

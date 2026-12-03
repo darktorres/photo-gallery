@@ -31,6 +31,14 @@ Owner decisions:
 9. `form_of` stays as it is: a verbatim volume path already opens (verified: `std::fs::metadata` and `read_dir` open `\\?\Volume{…}\` and its folders).
 10. Links are allowed wherever they appear, as long as they point to NTFS: a junction, symbolic link or mount point inside a root is followed when its target passes the checks a root passes (local, fixed, NTFS; on Linux, an allowed file system), folders and files alike. A link whose target is refused is recorded and skipped; a cloud-sync placeholder (it resolves to itself) stays unfollowed. (The owner's earlier instruction: "we should allow links as long that they point to NTFS". An earlier draft applied it to roots only and called nested links a boundary; that was wrong.)
 
+**Since 2026-12-03, `docs/plans/NTFS_MFT_SCAN_PLAN.md` step 1 builds part of this plan differently** (its "Paths
+relative to their volume"): a root is a location, its volume and its place on it, so the root's volume is the key, not
+a nullable `roots.volume` beside a path (work package 4's column, its `Unrecorded` backfill and `add_root_on` are not
+built); a root on a volume with no stable identity is refused when it is added and when it is scanned (the owner's
+decision of 2026-12-03), so the no-check state for such roots is gone; the mounted-volumes listing of work package 7 is
+`pg_platform::mounts`; and decision 10 (links followed when they point to NTFS) stands over that plan's earlier draft,
+which skipped them. "Use this disk" and the waiting states keep their meaning, over locations.
+
 Known limits, kept on purpose: a disk remounted at a different folder breaks its stored root (roots are stored by path; re-keying a root is a separate feature, and the stored volume makes it possible later); a reformatted, cloned or restored disk has a new volume identity, so its root waits until the user accepts the new disk (work packages 4, 5 and 7). That action is required, not optional: the pairing rebinds files by folder, name, size and mtime across volumes (tier 1 in `catalog/src/pair.rs`, verified) and keeps their ratings, so a cloned disk works today; the only other way out of the wait, removing the root, deletes its files' ratings and analyses; a root on a volume with no stable identity (Linux without a UUID) has no volume check and no changed-volume state, and the pairing keeps handling a renumbered volume as it does today; a volume path is never stored, since a root needs a drive letter or a mount folder; a followed link whose target is later unplugged leaves its rows unresolved (kept, listed in the failed folders), and a link removed from the listing makes its files missing, as any deleted folder does.
 
 ## Work, in dependency order

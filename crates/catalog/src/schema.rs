@@ -360,7 +360,7 @@ pub(crate) fn mismatch(conn: &Connection, want: &Schema) -> Result<Option<Mismat
 /// catalog's `rules`'), and `rarray`, which binds a list of ids as one parameter (the pairing pass's writes,
 /// `PairsWriter`).
 pub(crate) fn register(conn: &Connection, rules: PathRules) -> Result<()> {
-    pg_query::register_functions(conn, rules, pg_platform::mounts::Mounts::system())?;
+    pg_query::register_functions(conn, rules)?;
     rusqlite::vtab::array::load_module(conn)?;
     // The scan's writer and the import's statements are prepared once and reused across batches (`prepare_cached`), so
     // the cache holds all of them with room to spare (rusqlite's default is 16).

@@ -1,12 +1,12 @@
 //! Where each volume is mounted now: the mount table. The catalog stores no drive letter
-//! (`docs/plans/NTFS_MFT_SCAN_PLAN.md`, Catalog, "Paths relative to their volume"): a folder is its volume and its place
-//! on it, and a volume keeps its identity (its serial, as [`crate::dir::Lister::folder_volume`] reads it from a folder on
-//! it) under whatever letter it is given. The table turns the one into the other: the volume and place of a path the user
-//! gives ([`MountTable::locate`]), and the path the system opens for a place on a volume ([`MountTable::full`]). A volume
-//! in no mount is offline.
+//! (`docs/plans/NTFS_MFT_SCAN_PLAN.md`, Catalog, "Paths relative to their volume"): a folder is a location, its volume and
+//! its place on the volume, and a volume keeps its identity (its stable serial, [`crate::dir::Lister::stable_volume`])
+//! under whatever letter it is given. The table turns the one into the other at the edges: the location of a path the
+//! user gives ([`MountTable::locate`]), and the path the system opens for a location ([`MountTable::full`]). A volume in
+//! no mount is offline. This is also the mounted-volumes listing of `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
 //!
 //! A table is a value: the system's ([`read_system`], read at start and again when a device comes or goes), or one a test
-//! makes ([`MountTable::new`]). [`Mounts`] holds the table a catalog reads, and is changed in place when the drives
+//! makes ([`MountTable::new`]). [`Mounts`] holds the table the app reads, and is changed in place when the drives
 //! change, so every reader sees the new one.
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows volume enumeration calls"))]
@@ -17,42 +17,69 @@ use std::sync::{Arc, OnceLock, RwLock};
 use pg_model::name::Name;
 use pg_model::rules::{Path as RulePath, PathRules};
 
+/// A place a volume is mounted at, and the place on the volume it shows there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountPoint {
+    /// Where it is mounted: a drive (`D:`, no parts) or a folder of another volume.
+    pub at: RulePath,
+    /// The place on the volume the mount shows (no anchor): the volume's root, except for a Linux bind mount of one of
+    /// its folders.
+    pub shows: RulePath,
+}
+
+impl MountPoint {
+    /// A mount of the whole volume at `at`.
+    pub fn whole(at: RulePath) -> MountPoint {
+        MountPoint { at, shows: RulePath { anchor: Name::from_raw(b""), parts: Vec::new() } }
+    }
+}
+
 /// One volume, as it is mounted now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
-    /// The volume's serial: its identity, as a scan reads it from a folder on it.
+    /// The volume's stable identity: its serial, as a scan reads it from a folder on it.
     pub volume: u64,
     /// The volume's label (empty when it has none): what names it while it is offline.
     pub label: String,
     /// The system's name of the volume, whatever its letter (`\\?\Volume{GUID}\` on Windows; empty elsewhere).
     pub guid_path: String,
-    /// Where it is mounted: a drive (`D:`, no parts) or a folder of another volume. The first is the one full paths are
-    /// made with: [`MountTable::new`] puts the shortest first.
-    pub points: Vec<RulePath>,
+    /// Where it is mounted, in the order full paths are made with them ([`MountTable::new`]).
+    pub points: Vec<MountPoint>,
 }
 
-/// The mounted volumes. A volume that is in none of them is offline.
+/// The mounted volumes, each once. A volume that is in none of them is offline.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MountTable {
     mounts: Vec<Mount>,
 }
 
 impl MountTable {
-    /// The table of `mounts`. Each mount's points are put in order, the fewest parts first (a drive before a folder mount),
-    /// then by their bytes, so a volume's full paths are made the same way whatever order the system listed them in. A
-    /// mount with no point is dropped: it is not mounted.
+    /// The table of `mounts`. Two mounts of one volume (a Linux bind mount, a volume at a drive and a folder) are one,
+    /// with every point, its label and GUID path the first non-empty ones. Each volume's points are put in order: those
+    /// that show more of the volume first (its root before a folder of it), then the fewest parts (a drive before a folder
+    /// mount), then by their bytes, so a location's full path is made the same way whatever order the system listed them
+    /// in. A mount with no point is dropped: it is not mounted.
     pub fn new(mounts: Vec<Mount>) -> MountTable {
-        let mounts = mounts
-            .into_iter()
-            .filter(|m| !m.points.is_empty())
-            .map(|mut m| {
-                m.points.sort_by(|a, b| {
-                    (a.parts.len(), a.anchor.as_bytes(), &a.parts).cmp(&(b.parts.len(), b.anchor.as_bytes(), &b.parts))
-                });
-                m
-            })
-            .collect();
-        MountTable { mounts }
+        let mut merged: Vec<Mount> = Vec::new();
+        for m in mounts.into_iter().filter(|m| !m.points.is_empty()) {
+            match merged.iter_mut().find(|known| known.volume == m.volume) {
+                Some(known) => {
+                    if known.label.is_empty() {
+                        known.label = m.label;
+                    }
+                    if known.guid_path.is_empty() {
+                        known.guid_path = m.guid_path;
+                    }
+                    known.points.extend(m.points);
+                }
+                None => merged.push(m),
+            }
+        }
+        for m in &mut merged {
+            m.points.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+            m.points.dedup();
+        }
+        MountTable { mounts: merged }
     }
 
     /// The mounted volumes.
@@ -65,32 +92,38 @@ impl MountTable {
         self.mounts.iter().find(|m| m.volume == volume)
     }
 
-    /// The volume `path` is on and its place on it (a path with no anchor), under `rules`: the deepest mount point the path
-    /// is under, so a folder mounted inside another volume is its own volume's. `None` when no mounted volume holds it.
+    /// The location of `path` under `rules`: the volume and place of the deepest mount point the path is under (so a
+    /// folder mounted inside another volume is its own volume's), the place being what that point shows followed by the
+    /// rest of the path. `None` when no mounted volume holds it.
     pub fn locate(&self, rules: PathRules, path: &RulePath) -> Option<(u64, RulePath)> {
         let (volume, point) = self
             .mounts
             .iter()
             .flat_map(|m| m.points.iter().map(move |p| (m.volume, p)))
-            .filter(|(_, p)| rules.is_under(path, p))
-            .max_by_key(|(_, p)| p.parts.len())?;
-        let parts = path.parts.get(point.parts.len()..).unwrap_or_default().to_vec();
+            .filter(|(_, p)| rules.is_under(path, &p.at))
+            .max_by_key(|(_, p)| p.at.parts.len())?;
+        let rest = path.parts.get(point.at.parts.len()..).unwrap_or_default();
+        let parts = point.shows.parts.iter().chain(rest).cloned().collect();
         Some((volume, RulePath { anchor: Name::from_raw(b""), parts }))
     }
 
-    /// The path the system opens for the place `place` (a path with no anchor) on `volume`, at the volume's first mount
-    /// point. `None` when the volume is offline.
-    pub fn full(&self, volume: u64, place: &RulePath) -> Option<RulePath> {
-        let point = self.mount_of(volume)?.points.first()?;
-        Some(RulePath {
-            anchor: point.anchor.clone(),
-            parts: point.parts.iter().chain(&place.parts).cloned().collect(),
-        })
+    /// The path the system opens for the place `place` on `volume`, under `rules`: through the first of the volume's
+    /// points that shows it. `None` when the volume is offline, or no mount of it shows that place (a Linux volume only
+    /// bind-mounted elsewhere).
+    pub fn full(&self, rules: PathRules, volume: u64, place: &RulePath) -> Option<RulePath> {
+        let point = self.mount_of(volume)?.points.iter().find(|p| rules.is_under(place, &p.shows))?;
+        let rest = place.parts.get(point.shows.parts.len()..).unwrap_or_default();
+        Some(RulePath { anchor: point.at.anchor.clone(), parts: point.at.parts.iter().chain(rest).cloned().collect() })
     }
 }
 
-/// The table a catalog reads: the system's ([`Mounts::system`]), or one a test holds. Changed in place ([`Mounts::set`]),
-/// so every connection that reads it sees the drives as they are now.
+/// The order of a volume's points: the most of the volume shown first, then the shortest mount point, then its bytes.
+fn order_key(p: &MountPoint) -> (usize, usize, &[u8], &[Name]) {
+    (p.shows.parts.len(), p.at.parts.len(), p.at.anchor.as_bytes(), &p.at.parts)
+}
+
+/// The table the app reads: the system's ([`Mounts::system`]), or one a test holds. Changed in place ([`Mounts::set`]),
+/// so every reader sees the drives as they are now.
 #[derive(Debug, Default)]
 pub struct Mounts {
     table: RwLock<Arc<MountTable>>,
@@ -134,24 +167,40 @@ impl Mounts {
     }
 }
 
-/// The system's mounted volumes, each with the serial a scan reads from a folder on it. A volume whose serial can't be
-/// read (a file system without file IDs, a drive not ready) is left out: no catalog folder can be on it.
+/// A mount as the system lists it, before its volume's identity is read.
+struct Listed {
+    guid_path: String,
+    label: String,
+    points: Vec<MountPoint>,
+}
+
+/// The system's mounted volumes, each with the stable identity a scan reads from a folder on it. A mount whose identity
+/// can't be read (a file system without file IDs, a drive not ready, a mount point that is a file) or is not stable (a
+/// Linux file system with no UUID: no root can be on it) is left out, as are the pseudo file systems (`/proc`, `/sys`).
 pub fn read_system() -> io::Result<MountTable> {
     let rules = crate::native::PATH_RULES;
     let mut lister = crate::dir::Lister::new();
     let mut mounts = Vec::new();
-    for (guid_path, label, points) in volumes()? {
+    for Listed { guid_path, label, points } in listed()? {
         let Some(first) = points.first() else { continue };
         // The point as the lister opens a folder: without a trailing separator (`D:` for `D:\`, which it adds back),
         // except the POSIX root, which is only its separator.
-        let mut bytes = rules.join(first);
+        let mut bytes = rules.join(&first.at);
         if bytes.len() > 1 && bytes.last() == Some(&rules.sep_byte()) {
             bytes.pop();
         }
-        let volume = match lister.open(&crate::names::units_of(&bytes)).and_then(|dir| lister.folder_volume(&dir)) {
-            Ok(volume) => volume,
+        let units = crate::names::units_of(&bytes);
+        if pseudo(&units) {
+            continue;
+        }
+        let volume = match lister.open(&units).and_then(|dir| lister.stable_volume(&dir)) {
+            Ok(Some(volume)) => volume,
+            Ok(None) => {
+                tracing::trace!(point = %rules.display(&first.at), "mounts.no_stable_identity");
+                continue;
+            }
             Err(e) => {
-                tracing::trace!(volume = %guid_path, error = %e, "mounts.serial_unreadable");
+                tracing::trace!(point = %rules.display(&first.at), error = %e, "mounts.identity_unreadable");
                 continue;
             }
         };
@@ -160,30 +209,43 @@ pub fn read_system() -> io::Result<MountTable> {
     Ok(MountTable::new(mounts))
 }
 
+/// Whether the mount at `units` is a pseudo file system (Linux: the kernel's own entries, not files).
+#[cfg(target_os = "linux")]
+fn pseudo(units: &[crate::native::Unit]) -> bool {
+    crate::dir::fs_type(units).is_ok_and(|t| matches!(crate::dir::fs_kind(t), Some(crate::dir::FsKind::Pseudo(_))))
+}
+
+/// Elsewhere every mount the system lists is a volume.
+#[cfg(not(target_os = "linux"))]
+fn pseudo(_units: &[crate::native::Unit]) -> bool {
+    false
+}
+
 #[cfg(windows)]
-use self::windows::volumes;
+use self::windows::listed;
 
 #[cfg(target_os = "linux")]
-use self::linux::volumes;
+use self::linux::listed;
 
 #[cfg(not(any(windows, target_os = "linux")))]
-use self::unsupported::volumes;
+use self::unsupported::listed;
 
-/// Windows: every volume (`FindFirstVolumeW`), its mount points (`GetVolumePathNamesForVolumeNameW`) and its label
-/// (`GetVolumeInformationW`).
+/// Windows: every volume (`FindFirstVolumeW`), its mount points (`GetVolumePathNamesForVolumeNameW`), each showing the
+/// whole volume, and its label (`GetVolumeInformationW`).
 #[cfg(windows)]
 mod windows {
     use std::io;
 
     use pg_model::name::Name;
-    use pg_model::rules::{Path as RulePath, PathRules};
+    use pg_model::rules::PathRules;
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
     };
 
-    /// Each volume as `(GUID path, label, mount points)`.
-    pub(super) fn volumes() -> io::Result<Vec<(String, String, Vec<RulePath>)>> {
+    use super::{Listed, MountPoint};
+
+    pub(super) fn listed() -> io::Result<Vec<Listed>> {
         let mut name = vec![0u16; 64];
         let len = u32::try_from(name.len()).map_err(io::Error::other)?;
         // SAFETY: `name` is writable for its length.
@@ -198,15 +260,11 @@ mod windows {
                 Ok(points) => points,
                 Err(e) => break Err(e),
             };
-            out.push((String::from_utf16_lossy(&guid), label(&guid), points));
+            out.push(Listed { guid_path: String::from_utf16_lossy(&guid), label: label(&guid), points });
             // SAFETY: `find` is the open search; `name` is writable for its length.
             if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), len) } == 0 {
                 let e = io::Error::last_os_error();
-                break if e.raw_os_error() == Some(i32::try_from(ERROR_NO_MORE_FILES).unwrap_or(18)) {
-                    Ok(out)
-                } else {
-                    Err(e)
-                };
+                break if e.raw_os_error() == i32::try_from(ERROR_NO_MORE_FILES).ok() { Ok(out) } else { Err(e) };
             }
         };
         // SAFETY: `find` came from FindFirstVolumeW and is closed only here.
@@ -214,8 +272,8 @@ mod windows {
         result
     }
 
-    /// The mount points of the volume `guid` (its GUID path, with its trailing backslash), as paths.
-    fn mount_points(guid: &[u16]) -> io::Result<Vec<RulePath>> {
+    /// The mount points of the volume `guid` (its GUID path, with its trailing backslash).
+    fn mount_points(guid: &[u16]) -> io::Result<Vec<MountPoint>> {
         let wide: Vec<u16> = guid.iter().copied().chain([0]).collect();
         let mut buf = vec![0u16; 256];
         loop {
@@ -226,7 +284,7 @@ mod windows {
                 break;
             }
             let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(i32::try_from(ERROR_MORE_DATA).unwrap_or(234)) {
+            if e.raw_os_error() != i32::try_from(ERROR_MORE_DATA).ok() {
                 return Err(e);
             }
             buf.resize(usize::try_from(needed).map_err(io::Error::other)?.max(buf.len() * 2), 0);
@@ -236,6 +294,7 @@ mod windows {
             .split(|&u| u == 0)
             .take_while(|s| !s.is_empty())
             .filter_map(|s| PathRules::Windows.parse_bytes(Name::from_wide(s).as_bytes()))
+            .map(MountPoint::whole)
             .collect())
     }
 
@@ -264,44 +323,54 @@ mod windows {
     }
 }
 
-/// Linux: the mount points of `/proc/self/mountinfo`, each its own volume's (two mounts of one device are one volume,
-/// as the serial says). No GUID path and no label.
+/// Linux: the mounts of `/proc/self/mountinfo`, each with the place on its file system it shows (the root field: a bind
+/// mount of a subfolder shows that subfolder). Two mounts of one file system are merged by its identity
+/// ([`MountTable::new`]). No GUID path and no label.
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io;
 
-    use pg_model::rules::{Path as RulePath, PathRules};
+    use super::{Listed, parse_mountinfo};
 
-    /// Each mount point as `(GUID path, label, mount points)`: both empty, one point each.
-    pub(super) fn volumes() -> io::Result<Vec<(String, String, Vec<RulePath>)>> {
-        let text = std::fs::read("/proc/self/mountinfo")?;
-        Ok(text
-            .split(|&b| b == b'\n')
-            .filter_map(|line| line.split(|&b| b == b' ').nth(4))
-            .filter_map(|point| PathRules::Posix.parse_bytes(&unescape(point)))
-            .map(|point| (String::new(), String::new(), vec![point]))
-            .collect())
+    pub(super) fn listed() -> io::Result<Vec<Listed>> {
+        Ok(parse_mountinfo(&std::fs::read("/proc/self/mountinfo")?))
     }
+}
 
-    /// A mountinfo field with its octal escapes (`\040` for a space) read back.
-    fn unescape(field: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(field.len());
-        let mut i = 0;
-        while let Some(&b) = field.get(i) {
-            let code = field.get(i + 1..i + 4).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
-            match code {
-                Some(d) if b == b'\\' => {
-                    out.push(d.iter().fold(0u8, |acc, c| acc.wrapping_mul(8).wrapping_add(c - b'0')));
-                    i += 4;
-                }
-                _ => {
-                    out.push(b);
-                    i += 1;
-                }
+/// The mounts a `/proc/self/mountinfo` text lists: each line's mount point (field 5) showing its root (field 4), both
+/// with their octal escapes (`\040` for a space) read back. A line that doesn't read is left out.
+#[cfg(any(target_os = "linux", test))]
+fn parse_mountinfo(text: &[u8]) -> Vec<Listed> {
+    let posix = PathRules::Posix;
+    text.split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|&b| b == b' ');
+            let shows = posix.parse_bytes(&unescape(fields.nth(3)?))?;
+            let at = posix.parse_bytes(&unescape(fields.next()?))?;
+            Some(Listed { guid_path: String::new(), label: String::new(), points: vec![MountPoint { at, shows }] })
+        })
+        .collect()
+}
+
+/// A mountinfo field with its octal escapes (`\040` for a space) read back.
+#[cfg(any(target_os = "linux", test))]
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut i = 0;
+    while let Some(&b) = field.get(i) {
+        let code = field.get(i + 1..i + 4).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match code {
+            Some(d) if b == b'\\' => {
+                out.push(d.iter().fold(0u8, |acc, c| acc.wrapping_mul(8).wrapping_add(c - b'0')));
+                i += 4;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
             }
         }
-        out
     }
+    out
 }
 
 /// Elsewhere there is no table to read.
@@ -309,9 +378,9 @@ mod linux {
 mod unsupported {
     use std::io;
 
-    use pg_model::rules::Path as RulePath;
+    use super::Listed;
 
-    pub(super) fn volumes() -> io::Result<Vec<(String, String, Vec<RulePath>)>> {
+    pub(super) fn listed() -> io::Result<Vec<Listed>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "not supported on this platform"))
     }
 }
@@ -329,7 +398,7 @@ mod tests {
             volume,
             label: format!("v{volume}"),
             guid_path: String::new(),
-            points: points.iter().map(|p| path(PathRules::Windows, p)).collect(),
+            points: points.iter().map(|p| MountPoint::whole(path(PathRules::Windows, p))).collect(),
         }
     }
 
@@ -343,23 +412,65 @@ mod tests {
         assert_eq!(table.locate(w, &path(w, r"C:\mnt")).map(|(v, _)| v), Some(2));
         assert_eq!(table.locate(w, &path(w, r"E:\x")), None, "no mounted volume holds it");
         // The drive is volume 1's first point, so its paths are made with it.
-        assert_eq!(table.full(1, &place).map(|p| w.join(&p)), Some(br"D:\photos\2019".to_vec()));
-        assert_eq!(table.full(3, &place), None, "offline");
+        assert_eq!(table.full(w, 1, &place).map(|p| w.join(&p)), Some(br"D:\photos\2019".to_vec()));
+        assert_eq!(table.full(w, 3, &place), None, "offline");
         let root = RulePath { anchor: Name::from_raw(b""), parts: Vec::new() };
-        assert_eq!(table.full(2, &root).map(|p| w.join(&p)), Some(br"C:\".to_vec()));
+        assert_eq!(table.full(w, 2, &root).map(|p| w.join(&p)), Some(br"C:\".to_vec()));
     }
 
     #[test]
-    fn a_posix_path_is_on_the_deepest_mount_point() {
+    fn two_mounts_of_one_volume_are_one_volume_with_both_points() {
+        let w = PathRules::Windows;
+        let table = MountTable::new(vec![mount(1, &[r"C:\mnt\d"]), mount(2, &["C:"]), mount(1, &["D:"])]);
+        assert_eq!(table.mounts().len(), 2);
+        let points: Vec<Vec<u8>> = table.mount_of(1).unwrap().points.iter().map(|p| w.join(&p.at)).collect();
+        assert_eq!(points, [br"D:\".to_vec(), br"C:\mnt\d".to_vec()], "the drive first");
+    }
+
+    /// A bind mount of a subfolder shows that subfolder: a path under it is that subfolder's, and a place under the
+    /// subfolder is made through the whole volume's mount when there is one, else through the bind mount.
+    #[test]
+    fn a_bind_mount_shows_its_subfolder() {
         let p = PathRules::Posix;
-        let table = MountTable::new(vec![
-            Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![path(p, "/")] },
-            Mount { volume: 2, label: String::new(), guid_path: String::new(), points: vec![path(p, "/mnt/x")] },
+        let bind = |at: &str, shows: &str| MountPoint { at: path(p, at), shows: path(p, shows) };
+        let whole = MountTable::new(vec![
+            Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![bind("/", "/")] },
+            Mount {
+                volume: 2,
+                label: String::new(),
+                guid_path: String::new(),
+                points: vec![bind("/srv/photos", "/data/photos"), bind("/mnt/x", "/")],
+            },
         ]);
-        let (volume, place) = table.locate(p, &path(p, "/mnt/x/a")).unwrap();
-        assert_eq!((volume, p.join(&place)), (2, b"/a".to_vec()));
-        assert_eq!(table.locate(p, &path(p, "/home/a")).map(|(v, _)| v), Some(1));
-        assert_eq!(table.full(2, &place).map(|q| p.join(&q)), Some(b"/mnt/x/a".to_vec()));
+        let (volume, place) = whole.locate(p, &path(p, "/srv/photos/2019")).unwrap();
+        assert_eq!((volume, p.join(&place)), (2, b"/data/photos/2019".to_vec()));
+        assert_eq!(whole.full(p, 2, &place).map(|q| p.join(&q)), Some(b"/mnt/x/data/photos/2019".to_vec()));
+        assert_eq!(whole.locate(p, &path(p, "/home/a")).map(|(v, _)| v), Some(1));
+
+        let only_bind = MountTable::new(vec![Mount {
+            volume: 2,
+            label: String::new(),
+            guid_path: String::new(),
+            points: vec![bind("/srv/photos", "/data/photos")],
+        }]);
+        assert_eq!(only_bind.full(p, 2, &place).map(|q| p.join(&q)), Some(b"/srv/photos/2019".to_vec()));
+        assert_eq!(only_bind.full(p, 2, &path(p, "/data/other")), None, "no mount shows it");
+    }
+
+    #[test]
+    fn mountinfo_gives_each_point_with_the_place_it_shows() {
+        let text = b"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                     36 22 8:2 /data/photos /srv/my\\040photos rw - ext4 /dev/sdb1 rw\n\
+                     bad line\n";
+        let p = PathRules::Posix;
+        let listed = parse_mountinfo(text);
+        let points: Vec<(Vec<u8>, Vec<u8>)> =
+            listed.iter().flat_map(|l| &l.points).map(|m| (p.join(&m.at), p.join(&m.shows))).collect();
+        assert_eq!(
+            points,
+            [(b"/".to_vec(), b"/".to_vec()), (b"/srv/my photos".to_vec(), b"/data/photos".to_vec())],
+            "the octal escape read back, the bad line left out"
+        );
     }
 
     /// The system's table holds the volume the test runs on, and gives its folder back as it is.
@@ -372,8 +483,8 @@ mod tests {
         let (volume, place) = table.locate(rules, &here).expect("the test's folder is on a mounted volume");
         let mut lister = crate::dir::Lister::new();
         let dir = lister.open(&crate::names::units_of(&rules.join(&here))).unwrap();
-        assert_eq!(lister.folder_volume(&dir).unwrap(), volume, "the serial a scan reads");
-        let back = table.full(volume, &place).unwrap();
+        assert_eq!(lister.stable_volume(&dir).unwrap(), Some(volume), "the identity a scan reads");
+        let back = table.full(rules, volume, &place).unwrap();
         assert!(rules.same(&back, &here), "{} is not {}", rules.display(&back), rules.display(&here));
     }
 

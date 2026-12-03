@@ -462,6 +462,10 @@ pub(crate) fn set_file_rating(conn: &Connection, file_id: FileId, value: Option<
     Ok(())
 }
 
+/// A file rewritten in place (`?1`), with its new size (`?2`) and mtime (`?3`): every link of it takes them. The file's
+/// own values follow from its present links (`links_file_updated`); a file has no values of its own to write.
+pub(crate) const REWRITTEN_LINKS: &str = "UPDATE links SET size = ?2, mtime = ?3 WHERE file_id = ?1";
+
 /// The file was rewritten in place: record its new size and mtime, so the scanner and the import see it as the file
 /// it is. `before` is the (size, mtime) the file had on disk just before the write, when it is known. After a
 /// metadata-only change (`metadata_only` = the new BLAKE3) an analysis made from exactly those bytes stays valid and
@@ -469,7 +473,9 @@ pub(crate) fn set_file_rating(conn: &Connection, file_id: FileId, value: Option<
 /// left stale, so the import redoes it (new upright size, hashes, PDQ).
 fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result<()> {
     let Rewrite { before, after, metadata_only } = rewrite;
-    tx.execute("UPDATE files SET size = ?2, mtime = ?3 WHERE id = ?1", params![file_id.get(), after.0, after.1])?;
+    // The file's links are its names, so each holds the new values; the file takes them from its present ones
+    // (`links_file_updated`).
+    tx.execute(REWRITTEN_LINKS, params![file_id.get(), after.0, after.1])?;
     if let (Some(file_hash), Some(before)) = (metadata_only, before) {
         // An analysis stored without its duplicate hashes (`hashes_owed`) follows the file's size and mtime, but takes no
         // hash here: a file hash alone would make it look hashed while its pixel hashes are missing. The Hashes pass makes
@@ -579,7 +585,7 @@ mod tests {
         assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(2)).unwrap(), (Turns::new(2), 6));
         let job = c.next_write(0).unwrap().unwrap();
         c.write_done(&job, WriteEffect::KeptInCatalog(Turns::new(2))).unwrap();
-        assert_eq!(c.grid_entry(FileId::new(1)).unwrap().unwrap().turns_queued, 6);
+        assert_eq!(c.grid_entry(pg_model::ids::LinkId::new(1)).unwrap().unwrap().turns_queued, 6);
     }
 
     #[test]

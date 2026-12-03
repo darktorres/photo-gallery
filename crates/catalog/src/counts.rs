@@ -307,15 +307,15 @@ mod tests {
         analyze(&c, 1, None);
         assert_exact(&c, "a REPLACE that makes it an analysis again");
 
-        c.conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert_exact(&c, "a file goes missing");
-        c.conn.execute("UPDATE files SET missing = 0 WHERE id = 2", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
         assert_exact(&c, "the file is back");
         c.conn.execute("UPDATE files SET pending = 0 WHERE id = 3", []).unwrap();
         assert_exact(&c, "a file's import is done");
         c.conn.execute("UPDATE files SET borders_due = 1 WHERE id = 3", []).unwrap();
         assert_exact(&c, "its borders are due");
-        c.conn.execute("UPDATE files SET missing = 1 WHERE id = 3", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 3", []).unwrap();
         assert_exact(&c, "a file with borders due goes missing");
 
         queue(&c, 1, "rating", 3, 0, None, None);
@@ -418,7 +418,7 @@ mod tests {
         step(&c.conn, Family::Files, 0, 3).unwrap();
         reset(&c.conn, Family::Analysis).unwrap();
         step(&c.conn, Family::Analysis, 0, 3).unwrap();
-        c.conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         c.conn.execute("UPDATE files SET pending = 0 WHERE id = 5", []).unwrap();
         fixture::insert(&c, &[File::new(FileId::new(6), FolderId::new(1), "f.jpg", 10, 100)]).unwrap();
         analyze(&c, 2, None);

@@ -1,6 +1,8 @@
-//! The missing-writer rule (plan 3.8, D10). A folder-wide write of `files.missing` fans out through every trigger on `files`
-//! in one transaction, so the writes that set `missing` are per row, and the few that are not are named here. This module
-//! holds the source test that enforces the rule, and the fan-out pin of a missing flip. Tests only.
+//! The missing-writer rule (plan 3.8, D10). The stored flag is a link's (`links.missing`); a file's (`files.missing`) is
+//! derived from its links by the triggers (`links_file_*`). A folder-wide write of `links.missing` fans out through every
+//! trigger on `links`, and through them on `files`, in one transaction, so the writes that set it are per row, and the few
+//! that are not are named here; no statement writes `files.missing` at all. This module holds the source tests that
+//! enforce both, and the fan-out pin of a missing flip. Tests only.
 
 #[cfg(test)]
 mod tests {
@@ -12,52 +14,57 @@ mod tests {
     use crate::fixture::{Fanout, assert_write_fanout};
     use crate::schema::{Hooks, SCHEMA, bring_to, current_version};
 
-    /// The files that may assign `missing` in the SET clause of an UPDATE of `files`, each with the tag of its sites, as paths
+    /// The files that may assign `missing` in the SET clause of an UPDATE of `links`, each with the tag of its sites, as paths
     /// under `crates/`. A file is listed once, and every listed file must still assign it (a stale entry fails the test).
     const ALLOWED: &[(&str, &str)] = &[
         (
             "catalog/src/writers.rs",
-            "production: ScanWriter's displace (a row goes missing) and its changed-file UPDATE; tests",
+            "production: ScanWriter's displace (the file's links go missing) and its changed and moved link UPDATEs; tests",
         ),
-        ("catalog/src/pair.rs", "production: take_identity, a rebind and a replacement; no test sets it"),
+        ("catalog/src/pair.rs", "production: the take of a place (a rebind and a replacement); no test sets it"),
         ("catalog/src/roots.rs", "production: write_marks, mark_missing per row in batches of SWEEP_BATCH; tests"),
         ("catalog/src/removal.rs", "production: the removal's hide, per row in pages of its own; tests"),
-        ("catalog/src/lifecycle.rs", "test: mark_unheld_missing, the whole-table oracle of the held step"),
+        ("catalog/src/lifecycle.rs", "test: mark_unheld_missing, the whole-table oracle of the held step; tests"),
         (
             "catalog/src/upgrade.rs",
-            "production: the held step, one row at a time in id pages of BATCH_ROWS (plan 2.5, D10); tests",
+            "production: the held step, one row at a time in id pages of BATCH_ROWS (plan 2.5, D10)",
         ),
-        ("catalog/src/fixture/raw.rs", "fixture: the rows as the scanner writes them, for the catalog's tests"),
+        ("catalog/src/fixture/raw.rs", "fixture: a file set missing through its links, for the catalog's tests"),
         ("catalog/src/fixture/state.rs", "fixture: the state a test sets (mark_missing, a file moved to a volume)"),
         ("catalog/src/counts.rs", "test: the counts oracle sets missing per file"),
         ("catalog/src/ledger.rs", "test: the ledger tests set missing per file"),
         ("catalog/src/lookup.rs", "test: a lookup test sets missing per file"),
         ("catalog/src/schema.rs", "test: the trigger tests set missing per file"),
         ("catalog/src/browse/read/tests.rs", "test: a browse test sets missing per file"),
-        (
-            "catalog/examples/stmt_journal_probe.rs",
-            "probe: the writer's statements, measured with a displace and a changed-file write",
-        ),
+        ("catalog/examples/stmt_journal_probe.rs", "probe: the writer's statements, measured with its changed-link write"),
         ("catalog/src/missing_writes.rs", "test: this module's fan-out pin and the scanner's own samples"),
         ("dbfile/src/write_tag.rs", "test: the authorizer's own test, an untagged and a tagged write of missing"),
     ];
 
-    /// The rows one flip of `files.missing` changes, per row it flips (`sqlite3_total_changes`, the flipped row included),
-    /// for a present file with no analysis, no failure and no queued write, in a folder (the fixture of these tests). Six:
-    /// the file's own row (1); `files_source_changed`, which bumps `meta.seq` and the file's `seq` and `changed` (2);
-    /// `folders_present_move`, which takes the folder's present count (1); `counts_files_updated` and
-    /// `counts_analysis_missing`, which both move the one counts row (2). `file_failures_hidden`, `hash_runs_file_missing`
-    /// and `files_unpark_writes` change no row for this file, since it has no failure, no analysis and no queued write. The
-    /// count is per row (the plan's P), not per page: the statement's rows times this.
-    const ROWS_PER_FLIP: u64 = 6;
+    /// The files that may assign `files.missing`, which only the triggers write: none but tests of the rule itself.
+    const FILES_ALLOWED: &[(&str, &str)] = &[
+        ("catalog/src/missing_writes.rs", "test: the scanner's own samples"),
+        ("dbfile/src/write_tag.rs", "test: the authorizer refuses a statement's write of the files' flag"),
+    ];
 
-    /// The flip of the present files of folder 1 up to id `?1`: the degree of the write is the rows it selects.
-    const FLIP_FOLDER: &str = "UPDATE files SET missing = 1 WHERE folder_id = 1 AND missing = 0 AND id <= ?1";
-    /// The flip of one file (`?1`), as the scan's per-row writes make it (`roots.rs`'s `write_marks`).
-    const FLIP_ONE: &str = "UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = 1 AND missing = 0";
+    /// The rows one flip of `links.missing` changes, per row it flips (`sqlite3_total_changes`, the flipped row included),
+    /// for the one link of a present file with no analysis, no failure and no queued write, in a folder (the fixture of
+    /// these tests). Nine: the link's own row (1); `links_listing_changed`, which bumps `meta.seq` and the link's `changed`
+    /// (2); `folders_present_move`, which takes the folder's present count (1); `links_file_updated`, which sets the file's
+    /// `missing` (1), and through it `files_source_changed`, which bumps `meta.seq` and the file's `seq` and `changed` (2),
+    /// and `counts_files_updated` and `counts_analysis_missing`, which both move the one counts row (2).
+    /// `file_failures_hidden`, `hash_runs_file_missing` and `files_unpark_writes` change no row for this file, since it has
+    /// no failure, no analysis and no queued write. The count is per row (the plan's P), not per page: the statement's rows
+    /// times this.
+    const ROWS_PER_FLIP: u64 = 9;
+
+    /// The flip of the present links of folder 1 up to id `?1`: the degree of the write is the rows it selects.
+    const FLIP_FOLDER: &str = "UPDATE links SET missing = 1 WHERE folder_id = 1 AND missing = 0 AND id <= ?1";
+    /// The flip of one link (`?1`), as the scan's per-row writes make it (`roots.rs`'s `write_marks`).
+    const FLIP_ONE: &str = "UPDATE links SET missing = 1 WHERE id = ?1 AND folder_id = 1 AND missing = 0";
 
     /// A catalog's schema, with one scan, volume, merged folder and folder (all id 1), and `files` present files (ids
-    /// `1..=files`) in the folder.
+    /// `1..=files`) in the folder, each with one link of its id.
     fn one_folder(files: i64) -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         folder_of(&conn, files);
@@ -74,14 +81,21 @@ mod tests {
              INSERT INTO folders(id, path, path_key, mid) VALUES (1, x'01', x'01', 1);",
         )
         .unwrap();
-        let mut insert = conn
+        let mut file = conn
             .prepare(
-                "INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-                      VALUES (?1, 1, ?1, 1, 1, x'61', 0, 0, 1, 1)",
+                "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
+                      VALUES (?1, 1, ?1, 0, 1, 1, 0, 0)",
+            )
+            .unwrap();
+        let mut link = conn
+            .prepare(
+                "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                      VALUES (?1, ?1, 1, 1, x'61', 0, 1, 1, 0, 0)",
             )
             .unwrap();
         for id in 1..=files {
-            insert.execute([id]).unwrap();
+            file.execute([id]).unwrap();
+            link.execute([id]).unwrap();
         }
     }
 
@@ -112,7 +126,7 @@ mod tests {
             pages
         };
         let plain_pages = flip_batch(&conn);
-        conn.execute_batch("UPDATE files SET missing = 0").unwrap();
+        conn.execute_batch("UPDATE links SET missing = 0").unwrap();
         conn.execute_batch(
             "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder)
                  SELECT id, 'rating', 3, 0, 1 FROM files",
@@ -130,10 +144,10 @@ mod tests {
         assert!(worst <= P_PIN, "{worst} pages per row (plain {plain}, parked {parked}): above the pin of {P_PIN}");
     }
 
-    /// The missing-flip of a folder's rows changes [`ROWS_PER_FLIP`] rows per row it flips, at every degree: none at 0, and
-    /// the same per row at 1, 10 and 1000, whether the rows are one statement or the scan's one per row.
+    /// The missing-flip of a folder's links changes [`ROWS_PER_FLIP`] rows per link it flips, at every degree: none at 0,
+    /// and the same per link at 1, 10 and 1000, whether the links are one statement or the scan's one per row.
     #[test]
-    fn a_missing_flip_changes_six_rows_per_row_at_every_degree() {
+    fn a_missing_flip_changes_nine_rows_per_row_at_every_degree() {
         let conn = one_folder(1000);
         for degree in [0_i64, 1, 10, 1000] {
             let fanout = assert_write_fanout(&conn, FLIP_FOLDER, [degree], ROWS_PER_FLIP).unwrap();
@@ -163,10 +177,10 @@ mod tests {
         assert_eq!(parked, 1, "the measured flip is rolled back, with its unpark");
     }
 
-    /// The UPDATEs of `files` in `text` whose SET clause assigns `missing`, as the 1-based lines they start on. A SET clause
+    /// The UPDATEs of `table` in `text` whose SET clause assigns `missing`, as the 1-based lines they start on. A SET clause
     /// runs to the statement's `WHERE` or `RETURNING`, a `;`, or the `)` that closes the expression it is in. Only the
     /// clause's own level counts: a subquery's `missing` (inside parentheses) is not an assignment of the row.
-    fn missing_assignments(text: &str) -> Vec<usize> {
+    fn missing_assignments(text: &str, table: &[u8]) -> Vec<usize> {
         let bytes = text.as_bytes();
         let mut lines = Vec::new();
         let mut at = 0;
@@ -176,8 +190,8 @@ mod tests {
             if update > 0 && is_ident(bytes[update - 1]) {
                 continue;
             }
-            let Some(files) = word_after(bytes, at, b"files") else { continue };
-            let Some(set) = word_after(bytes, files, b"SET") else { continue };
+            let Some(named) = word_after(bytes, at, table) else { continue };
+            let Some(set) = word_after(bytes, named, b"SET") else { continue };
             let end = clause_end(bytes, set);
             if assigns(&bytes[set..end], b"missing") {
                 lines.push(text.get(..update).map_or(0, |head| head.matches('\n').count()) + 1);
@@ -226,26 +240,38 @@ mod tests {
         bytes.len()
     }
 
-    /// Whether `clause` assigns `column` at its own level: the word, then `=` (not `==`).
+    /// Whether `clause` assigns `column` at its own level: an assignment (the clause's start, or past a `,` at depth 0)
+    /// that opens with the word, then `=` (not `==`). A `missing = 0` inside an assigned expression (a `CASE WHEN`) is a
+    /// test of the column, not an assignment of it.
     fn assigns(clause: &[u8], column: &[u8]) -> bool {
         let mut depth = 0usize;
-        for i in 0..clause.len() {
-            match clause[i] {
+        let mut start = 0usize;
+        let mut starts = Vec::new();
+        for (i, &b) in clause.iter().enumerate() {
+            match b {
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
-                _ if depth == 0 && keyword_at(clause, i, column) => {
-                    let mut j = i + column.len();
-                    while j < clause.len() && clause[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if clause.get(j) == Some(&b'=') && clause.get(j + 1) != Some(&b'=') {
-                        return true;
-                    }
+                b',' if depth == 0 => {
+                    starts.push(start);
+                    start = i + 1;
                 }
                 _ => {}
             }
         }
-        false
+        starts.push(start);
+        starts.into_iter().any(|mut i| {
+            while i < clause.len() && clause[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= clause.len() || !keyword_at(clause, i, column) {
+                return false;
+            }
+            let mut j = i + column.len();
+            while j < clause.len() && clause[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            clause.get(j) == Some(&b'=') && clause.get(j + 1) != Some(&b'=')
+        })
     }
 
     /// Every `.rs` file under `dir`, except those in a `target` or a hidden folder.
@@ -269,11 +295,9 @@ mod tests {
         rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
     }
 
-    /// Every assignment of `missing` in the workspace's Rust sources is one of [`ALLOWED`]'s files, and every listed file
-    /// still has one. A write that sets `missing` in a new place fails here: it is a per-row write, or it is listed with
-    /// the reason.
-    #[test]
-    fn every_assignment_of_missing_is_on_the_allowlist() {
+    /// The workspace's Rust sources that assign `table`'s `missing` are exactly `allowed`'s files: an unlisted one fails, and
+    /// so does a listed one that no longer assigns it.
+    fn assignments_are_listed(table: &[u8], allowed: &[(&str, &str)]) {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates folder");
         let mut files = Vec::new();
         rust_files(crates, &mut files);
@@ -281,27 +305,43 @@ mod tests {
         let mut unlisted = Vec::new();
         for path in &files {
             let text = std::fs::read_to_string(path).unwrap();
-            let lines = missing_assignments(&text);
+            let lines = missing_assignments(&text, table);
             if lines.is_empty() {
                 continue;
             }
             let rel = relative(path, crates);
-            match ALLOWED.iter().find(|(file, _)| *file == rel.as_str()) {
+            match allowed.iter().find(|(file, _)| *file == rel.as_str()) {
                 Some((file, _)) => {
                     used.insert(*file);
                 }
                 None => unlisted.push(format!("{rel}, at lines {lines:?}")),
             }
         }
-        assert!(unlisted.is_empty(), "these sources assign missing and are not on the allowlist: {unlisted:?}");
-        let stale: Vec<&str> = ALLOWED.iter().map(|(file, _)| *file).filter(|file| !used.contains(file)).collect();
-        assert!(stale.is_empty(), "these allowlisted sources no longer assign missing: {stale:?}");
+        let table = String::from_utf8_lossy(table);
+        assert!(unlisted.is_empty(), "these sources assign {table}.missing and are not on the allowlist: {unlisted:?}");
+        let stale: Vec<&str> = allowed.iter().map(|(file, _)| *file).filter(|file| !used.contains(file)).collect();
+        assert!(stale.is_empty(), "these allowlisted sources no longer assign {table}.missing: {stale:?}");
+    }
+
+    /// Every assignment of `links.missing` in the workspace's Rust sources is one of [`ALLOWED`]'s files, and every listed
+    /// file still has one. A write that sets it in a new place fails here: it is a per-row write, or it is listed with the
+    /// reason.
+    #[test]
+    fn every_assignment_of_missing_is_on_the_allowlist() {
+        assignments_are_listed(b"links", ALLOWED);
+    }
+
+    /// No statement assigns `files.missing`: the triggers derive it from the links (`links_file_*`), and the only sources
+    /// that name such a write are the tests of the rule ([`FILES_ALLOWED`]).
+    #[test]
+    fn only_the_triggers_assign_the_files_flag() {
+        assignments_are_listed(b"files", FILES_ALLOWED);
     }
 
     /// The scanner reads the SET clause of an UPDATE of `files`, at its own level, and nothing else.
     #[test]
     fn the_scanner_reads_set_clauses_and_not_wheres() {
-        let assigns_missing = |text: &str| !missing_assignments(text).is_empty();
+        let assigns_missing = |text: &str| !missing_assignments(text, b"files").is_empty();
         assert!(assigns_missing("UPDATE files SET missing = 1 WHERE id = ?1"));
         assert!(assigns_missing(
             "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2), missing = 1 WHERE id = ?1"
@@ -318,10 +358,15 @@ mod tests {
             "a subquery's"
         );
         assert!(!assigns_missing("UPDATE file_writes SET parked_folder = NULL WHERE file_id = 1"), "another table");
+        assert!(
+            !assigns_missing("UPDATE files SET borders_due = CASE WHEN missing = 0 THEN 2 ELSE 0 END WHERE id = 1"),
+            "a test in an assigned expression"
+        );
         assert_eq!(
-            missing_assignments("x\n\nUPDATE files SET missing = 1 WHERE id = 1"),
+            missing_assignments("x\n\nUPDATE files SET missing = 1 WHERE id = 1", b"files"),
             vec![3],
             "the line it starts on"
         );
+        assert!(missing_assignments("UPDATE files SET missing = 1", b"links").is_empty(), "the table named");
     }
 }

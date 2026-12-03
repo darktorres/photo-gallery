@@ -124,8 +124,8 @@ fn kind_code(name: &str) -> Result<i64> {
     }
 }
 
-/// Insert the files (scan 1 must exist), each on volume 1 (interned as a writer interns it) and in its folder's merged
-/// folder.
+/// Insert the files (scan 1 must exist), each on volume 1 (interned as a writer interns it) with one link, in its folder
+/// and its folder's merged folder. The link's id is the file's, so a test names a file's one grid entry by the file's id.
 pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
     let conn = &catalog.conn;
     conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (1)", [])?;
@@ -144,35 +144,28 @@ pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
         let change: i64 =
             conn.query_row("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?;
         conn.execute(
-            "INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing,
-                               turns, pending, seq, changed)
-             VALUES (?1, (SELECT id FROM volumes WHERE serial = 1), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)",
-            params![
-                f.id.get(),
-                f.file_ref,
-                f.folder.get(),
-                mid,
-                f.name,
-                ext.code(),
-                kind_code(f.kind)?,
-                f.size,
-                f.mtime,
-                f.missing,
-                f.turns.get(),
-                change
-            ],
+            "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed)
+             VALUES (?1, (SELECT id FROM volumes WHERE serial = 1), ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)",
+            params![f.id.get(), f.file_ref, kind_code(f.kind)?, f.size, f.mtime, f.missing, f.turns.get(), change],
         )
         .map_err(|e| Error::step(format!("insert {}", name.display()), e))?;
+        conn.execute(
+            "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![f.id.get(), f.folder.get(), mid, f.name, ext.code(), f.size, f.mtime, f.missing, change],
+        )
+        .map_err(|e| Error::step(format!("link {}", name.display()), e))?;
     }
     Ok(())
 }
 
 /// A file's size and mtime as a scan that found it changed records them: the state the thumbnail and failure keys name,
 /// so a file rewritten on disk is seen as changed only once this has run (the `files_pending_changed` trigger fires as it would).
+/// Written to its links, which the file takes its values from (`links_file_updated`).
 pub fn set_state(catalog: &Catalog, id: FileId, size: i64, mtime: i64) -> Result<()> {
     catalog
         .conn
-        .execute("UPDATE files SET size = ?2, mtime = ?3 WHERE id = ?1", params![id.get(), size, mtime])
+        .execute(crate::queue::REWRITTEN_LINKS, params![id.get(), size, mtime])
         .map_err(|e| Error::step(format!("set the state of file {}", id.get()), e))?;
     Ok(())
 }

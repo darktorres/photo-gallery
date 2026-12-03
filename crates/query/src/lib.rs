@@ -3,9 +3,9 @@
 //! Both become SQL here, with every value the user typed bound as a parameter. The JSON they are saved and sessioned as
 //! is read and written here too (`from_json`, `to_json`).
 //!
-//! The SQL expects the browse query's aliases: `f` the file, `a` its analysis (joined only without an error), `r`
-//! its rating, `m` its border mark, `mf` its folder's merged key (`mfolders`); the name order is
-//! `(mf.key, path_name_key(f.name), f.id)`. The stored kind, extension and border class are codes
+//! The SQL expects the browse query's aliases: `l` the link (a grid entry: the file at one of its names), `f` its file,
+//! `a` the file's analysis (joined only without an error), `r` its rating, `m` its border mark, `mf` the link's folder's
+//! merged key (`mfolders`); the name order is `(mf.key, path_name_key(l.name), l.id)`. The stored kind, extension and border class are codes
 //! (`pg_model::media::Kind::code`, `Ext::code`, `detection::Class::code`).
 
 #![forbid(unsafe_code)]
@@ -244,7 +244,7 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
         any(&mut sql, query.types.iter().map(|&t| media_sql(t)));
     }
     if !query.exts.is_empty() && skip != Some(Counted::Exts) {
-        among(and(&mut sql), "f.ext", query.exts.len());
+        among(and(&mut sql), "l.ext", query.exts.len());
         // The stored codes of the extensions typed; one the library doesn't hold matches no file (no code is -1).
         params.extend(
             query
@@ -331,7 +331,7 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
     }
     let name = query.name.trim();
     if !name.is_empty() {
-        and(&mut sql).push_str("pg_contains(f.name, ?)");
+        and(&mut sql).push_str("pg_contains(l.name, ?)");
         params.push(Value::Text(name.to_string()));
     }
 
@@ -416,7 +416,7 @@ pub fn key_sql(sort: Sort) -> Option<&'static str> {
         SortKey::Name => None,
         // Text, not a number: the extension's name (`pg_ext` of its stored code), which the grid compares as SQLite
         // does (`compare_keys`). Every stored file has an extension the library holds.
-        SortKey::Extension => Some("pg_ext(f.ext)"),
+        SortKey::Extension => Some("pg_ext(l.ext)"),
         SortKey::Size => Some("f.size"),
         SortKey::Modified => Some("f.mtime"),
         SortKey::Taken => Some(concat!(
@@ -454,9 +454,9 @@ pub fn key_sql(sort: Sort) -> Option<&'static str> {
 /// SQL functions the conditions use, registered on every catalog connection (`Catalog::prepare`, `Catalog::open`, its
 /// readers and the rebuild's), under the catalog's path rules:
 ///
-/// - `path_name_key(name)`: a stored name's key under the rules (`PathRules::push_name_key`), which the `files_mn`
+/// - `path_name_key(name)`: a stored name's key under the rules (`PathRules::push_name_key`), which the `links_mn`
 ///   expression index holds. Deterministic and innocuous, as an index's function must be; a NULL is NULL. A connection
-///   without it can read every table and index, but not write `files` or check or rebuild the index.
+///   without it can read every table and index, but not write `links` or check or rebuild the index.
 /// - `pg_ext(code)`: an extension's name from its stored code (`Ext::from_code`); NULL for a code this build doesn't
 ///   hold.
 /// - `pg_contains(name, text)`: the name filter.

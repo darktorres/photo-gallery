@@ -74,8 +74,9 @@ use crate::types::{FOLDER_PATH, PlaceholderWork, VolumeSet, WorkItem, kind_at};
 /// is writing is left out until the write is done, and a file the Thumbs pass failed at its identity is left out until
 /// it changes or Retry clears its row. The placeholder cursor reads it, and so do the work lists' queries (`work`).
 pub(crate) const OWED_PLACEHOLDERS: &str = concat!(
-    "FROM files f
-     JOIN analysis a ON a.file_id = f.id AND a.error IS NULL
+    "FROM files f",
+    work_link!(),
+    "JOIN analysis a ON a.file_id = f.id AND a.error IS NULL
      LEFT JOIN placeholders p ON p.file_id = f.id AND p.size = f.size AND p.mtime = f.mtime
          AND p.rotation = f.turns AND p.version = ?1
      WHERE ",
@@ -536,13 +537,22 @@ fn index_filter(shape: Shape) -> &'static str {
 fn probe_text(shape: Shape, volumes: &VolumeSet) -> String {
     let columns = work_columns!();
     match shape {
-        Shape::Import => {
-            format!("SELECT {columns}, f.seq, NULL FROM files f WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 1")
-        }
+        Shape::Import => format!(
+            concat!(
+                "SELECT {columns}, f.seq, NULL FROM files f",
+                work_link!(),
+                "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 1"
+            ),
+            columns = columns
+        ),
         Shape::Borders => format!(
-            "SELECT {columns}, f.seq, NULL FROM files f WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0
-               AND f.borders_due = 1 AND {}",
-            thumbs_not_failed!("f")
+            concat!(
+                "SELECT {columns}, f.seq, NULL FROM files f",
+                work_link!(),
+                "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 1 AND {}"
+            ),
+            thumbs_not_failed!("f"),
+            columns = columns
         ),
         Shape::Placeholders => format!(
             "SELECT {columns}, f.seq, CASE WHEN f.kind = {} THEN coalesce(a.poster_ms, 0) END {OWED} AND f.id = ?2",
@@ -550,10 +560,14 @@ fn probe_text(shape: Shape, volumes: &VolumeSet) -> String {
             OWED = OWED_PLACEHOLDERS,
         ),
         Shape::Hashes => format!(
-            "SELECT {columns}, f.seq, NULL FROM hashes_owed h JOIN files f ON f.id = h.file_id
-               JOIN analysis a ON a.file_id = f.id
-               WHERE h.file_id = ?1 AND f.missing = 0 AND f.pending = 0{}",
-            volumes.and_in("f.volume")
+            concat!(
+                "SELECT {columns}, f.seq, NULL FROM hashes_owed h JOIN files f ON f.id = h.file_id",
+                work_link!(),
+                "JOIN analysis a ON a.file_id = f.id
+               WHERE h.file_id = ?1 AND f.missing = 0 AND f.pending = 0{}"
+            ),
+            volumes.and_in("f.volume"),
+            columns = columns
         ),
     }
 }

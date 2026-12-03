@@ -6,7 +6,7 @@ use crate::fixture::{self, raw};
 use crate::{Catalog, Prior, Recorded, ScanLease, ScannedFile, Versions, WorkItem, queue};
 use pg_model::analysis::{Analysis, ImageFacts, Media, Taken};
 use pg_model::format::Format;
-use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
+use pg_model::ids::{FileId, FileIdentity, FolderId, LinkId, ScanId};
 use pg_model::media::Ext;
 use pg_model::name::Name;
 use pg_model::orientation::Orientation;
@@ -74,6 +74,7 @@ pub(crate) fn begin(c: &mut Catalog, root: &RulePath) -> ScanId {
     crate::roots::ensure_seen(&c.conn).unwrap();
     // As `begin_scan` does: a walk starts with no rows seen (the previous walk's set went with its lease).
     c.conn.execute("DELETE FROM temp.scan_seen", []).unwrap();
+    c.conn.execute("DELETE FROM temp.scan_seen_links", []).unwrap();
     c.seen.reset();
     crate::roots::open_walk(&c.conn, &bytes, "a test").unwrap()
 }
@@ -156,18 +157,40 @@ pub(crate) fn local_of(c: &Catalog, instant: i64) -> i64 {
     c.conn.query_row("SELECT unixepoch(?1, 'unixepoch', 'localtime')", [instant], |r| r.get(0)).unwrap()
 }
 
-/// The files whose `files.changed` stamp is after `since`, in id order, and the catalog's change number now (`meta.seq`),
-/// read in one snapshot: what a client that kept its list as of `since` would fetch again. The stamps are the schema's
-/// triggers; nothing in the app reads them yet; a planned change will.
-pub(crate) fn changed_since(c: &Catalog, since: i64) -> (Vec<FileId>, i64) {
+/// The entries (links) whose change number is after `since`, in id order, and the catalog's change number now
+/// (`meta.seq`), read in one snapshot: what a client that kept its list as of `since` would fetch again. An entry's change
+/// number is the greater of its link's `changed` and its file's. The stamps are the schema's triggers; nothing in the app
+/// reads them yet; a planned change will.
+pub(crate) fn changed_since(c: &Catalog, since: i64) -> (Vec<LinkId>, i64) {
     let snapshot = c.conn.unchecked_transaction().unwrap();
     let now: i64 = snapshot.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap();
-    let files = snapshot
-        .prepare("SELECT id FROM files WHERE changed > ?1 ORDER BY id")
+    let links = snapshot
+        .prepare("SELECT l.id FROM links l JOIN files f ON f.id = l.file_id WHERE max(l.changed, f.changed) > ?1 ORDER BY l.id")
         .unwrap()
-        .query_map([since], |r| Ok(FileId::new(r.get(0)?)))
+        .query_map([since], |r| Ok(LinkId::new(r.get(0)?)))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
+    (links, now)
+}
+
+/// The rows a walk marks seen, for files of a fixture catalog (`fixture::insert`, where a file's one link has the file's
+/// id): each `(file, unpaired)` at its link.
+pub(crate) fn fixture_seen(rows: &[(i64, bool)]) -> Vec<crate::SeenRow> {
+    rows.iter().map(|&(file, unpaired)| crate::SeenRow { link: file, file, unpaired }).collect()
+}
+
+/// [`changed_since`]'s entries as their files, in id order, each once: for a test that names the file a change is of.
+pub(crate) fn changed_files_since(c: &Catalog, since: i64) -> (Vec<FileId>, i64) {
+    let (links, now) = changed_since(c, since);
+    let mut files: Vec<FileId> = links
+        .iter()
+        .map(|link| {
+            c.conn.query_row("SELECT file_id FROM links WHERE id = ?1", [link.get()], |r| Ok(FileId::new(r.get(0)?)))
+        })
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    files.sort_unstable();
+    files.dedup();
     (files, now)
 }

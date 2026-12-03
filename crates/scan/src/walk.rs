@@ -48,7 +48,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use pg_catalog::pair::{Coverage, Pairing};
-use pg_catalog::{FolderRowReader, FolderRows, Probe, Recorded, Relist, ScanLease, ScannedFile, Skip, SkipReason};
+use pg_catalog::{
+    FolderRowReader, FolderRows, Probe, Recorded, Relist, ScanLease, ScannedFile, SeenRow, Skip, SkipReason,
+};
 use pg_jobs::control::{Checkpoint, Control};
 use pg_jobs::failure::{FAILURES_KEPT, keep_failure};
 use pg_jobs::panics;
@@ -716,7 +718,7 @@ pub(crate) struct Walker<'a, 'c, L: Listing> {
     /// The changed files of the streamed folder being relisted, not yet in the batch.
     relisted: Vec<ListedFile>,
     /// The rows of the relisted folder that are unchanged, not yet marked seen in the catalog's set.
-    unchanged_rows: Vec<(i64, bool)>,
+    unchanged_rows: Vec<SeenRow>,
 }
 
 impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
@@ -1013,8 +1015,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             self.lease.probe(relist, &scanned)?
         };
         match decided {
-            Probe::Unchanged { id, unpaired } => {
-                self.unchanged_rows.push((id, unpaired));
+            Probe::Unchanged(row) => {
+                self.unchanged_rows.push(row);
                 if self.unchanged_rows.len() >= MARK_EVERY {
                     self.flush_unchanged()?;
                 }

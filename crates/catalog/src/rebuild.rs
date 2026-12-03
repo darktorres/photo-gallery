@@ -593,15 +593,30 @@ fn carry_columns(
             pairs.push((column.clone(), column.clone()));
         }
     }
-    // An extension the old file named and this build doesn't hold leaves its file missing ([`converted`]'s -1), as
-    // `lifecycle::mark_unheld_missing` leaves a later build's: the copy sets it with the row, not in a pass over the table.
-    if table == "files" && old.iter().any(|c| c == "missing") && old.iter().any(|c| c == "ext") {
-        let ext = converted("files", "ext", old, old_has_volumes).unwrap_or_else(|| "ext".to_string());
+    // An extension the old file named and this build doesn't hold leaves its link missing ([`converted`]'s -1), and the
+    // file of an old layout's row with it (its one link), as `lifecycle::mark_unheld_missing` leaves a later build's: the
+    // copy sets it with the row, not in a pass over the table.
+    if matches!(table, "files" | "links") && old.iter().any(|c| c == "missing") && old.iter().any(|c| c == "ext") {
+        let ext = converted(table, "ext", old, old_has_volumes).unwrap_or_else(|| "ext".to_string());
         if let Some(pair) = pairs.iter_mut().find(|pair| pair.0 == "missing") {
             pair.1 = format!("CASE WHEN ({ext}) < 0 THEN 1 ELSE missing END");
         }
     }
     Ok(pairs)
+}
+
+/// The old table a carried table's rows are read from, with its columns: the table itself, or for `links` in a layout
+/// that had none (its files held their folder and name), the old `files`, each row of which is its file's one link
+/// ([`converted`]).
+fn carry_source<'t>(conn: &Connection, table: &'t str) -> Result<(&'t str, Vec<String>)> {
+    let old = table_columns(conn, "carried", table)?;
+    if table == "links" && old.is_empty() {
+        let files = table_columns(conn, "carried", "files")?;
+        if files.iter().any(|c| c == "folder_id") {
+            return Ok(("files", files));
+        }
+    }
+    Ok((table, old))
 }
 
 /// The merged folder the folders' copy names until the keys are made: the placeholder row of `mfolders` (key `x'00'`).
@@ -622,8 +637,10 @@ pub(crate) const CARRIED: &[&str] = &[
     "mfolders",
     "folders",
     "files",
-    // The removals and renames by change number (`files_removed_log`): the rebuild keeps the file ids and the change number,
-    // so the log it carries means the same thing.
+    // After the files and folders they name; made from the old files when the old layout had none ([`carry_source`]).
+    "links",
+    // The removals and renames by change number (`links_removed_log`, `links_listing_changed`): the rebuild keeps the link
+    // ids and the change number, so the log it carries means the same thing.
     "files_log",
     // Keyed to `files` alone: its rows (each file's placeholder) are its own, and outlive a re-analysis.
     "placeholders",
@@ -1087,7 +1104,7 @@ impl<'a> Run<'a> {
     /// its last key is the cursor the next batch starts after.
     fn copy_batches(&mut self, conn: &mut Connection, table: &str, old_has_volumes: bool, step: &str) -> Result<()> {
         let new = table_columns(conn, "main", table)?;
-        let old = table_columns(conn, "carried", table)?;
+        let (source, old) = carry_source(conn, table)?;
         if old.is_empty() {
             // The old file has no such table: nothing to carry, as the one-transaction copy had.
             return self.once(conn, step, |_| Ok(()));
@@ -1102,7 +1119,7 @@ impl<'a> Run<'a> {
         }
         let columns: Vec<&str> = pairs.iter().map(|(column, _)| column.as_str()).collect();
         let values: Vec<&str> = pairs.iter().map(|(_, value)| value.as_str()).collect();
-        let keys = key_columns(conn, "carried", table)?;
+        let keys = key_columns(conn, "carried", source)?;
         let keys_sql = keys.join(", ");
         // A row filter the table's own rules hold it to: `pdq_pairs` keeps the distances its CHECK admits.
         let filter = (table == "pdq_pairs").then_some("distance BETWEEN 0 AND 31");
@@ -1113,7 +1130,7 @@ impl<'a> Run<'a> {
             let clause = with_filter(&keyset, filter);
             let inserted = i64::try_from(tx.execute(
                 &format!(
-                    "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table} {clause} ORDER BY {keys_sql} LIMIT {}",
+                    "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source} {clause} ORDER BY {keys_sql} LIMIT {}",
                     columns.join(", "),
                     values.join(", "),
                     self.batch
@@ -1125,7 +1142,7 @@ impl<'a> Run<'a> {
                 // The batch's last key, in the kept table's order: the rows it appended are the first `inserted` after the cursor.
                 let last: Vec<Value> = tx.query_row(
                     &format!(
-                        "SELECT {keys_sql} FROM carried.{table} {clause} ORDER BY {keys_sql} LIMIT 1 OFFSET {}",
+                        "SELECT {keys_sql} FROM carried.{source} {clause} ORDER BY {keys_sql} LIMIT 1 OFFSET {}",
                         inserted - 1
                     ),
                     params_from_iter(params.iter()),
@@ -1268,7 +1285,7 @@ impl<'a> Run<'a> {
                 break;
             };
             tx.execute(
-                "UPDATE folders SET present = (SELECT count(*) FROM files AS f WHERE f.folder_id = folders.id AND f.missing = 0) \
+                "UPDATE folders SET present = (SELECT count(*) FROM links AS l WHERE l.folder_id = folders.id AND l.missing = 0) \
                  WHERE id > ?1 AND id <= ?2",
                 params![after, upto],
             )?;
@@ -1480,16 +1497,18 @@ fn carry_sequences(tx: &Transaction<'_>) -> Result<()> {
     if old_has_sequences == 0 {
         return Ok(());
     }
-    for table in ["scans", "files", "folders", "roots"] {
+    // The links of a layout that had none were made with their files' ids ([`carry_source`]): their sequence is the files'.
+    let links_from: &str = if table_columns(tx, "carried", "links")?.is_empty() { "files" } else { "links" };
+    for (table, from) in [("scans", "scans"), ("files", "files"), ("links", links_from), ("folders", "folders"), ("roots", "roots")] {
         tx.execute(
-            "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?1)) \
-             WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?1)",
-            [table],
+            "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?2)) \
+             WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?2)",
+            [table, from],
         )?;
         tx.execute(
-            "INSERT INTO main.sqlite_sequence(name, seq) SELECT ?1, seq FROM carried.sqlite_sequence WHERE name = ?1 \
+            "INSERT INTO main.sqlite_sequence(name, seq) SELECT ?1, seq FROM carried.sqlite_sequence WHERE name = ?2 \
              AND NOT EXISTS (SELECT 1 FROM main.sqlite_sequence WHERE name = ?1)",
-            [table],
+            [table, from],
         )?;
     }
     Ok(())
@@ -1501,9 +1520,13 @@ fn carry_sequences(tx: &Transaction<'_>) -> Result<()> {
 /// through them unchanged.
 ///
 /// - `files.volume`: the id of the volume of the old file's serial, when the old file had no `volumes` table.
-/// - `files.mid`: the merged folder of the row's folder (the placeholder until the keys are made).
-/// - `files.ext`: the extension's code ([`pg_model::media::Ext::code`]) for its old name; -1 for a name this build
-///   doesn't hold.
+/// - `links.file_id`: the old file row's id, when the links are made from a layout that had none ([`carry_source`]):
+///   each old file row is its file's one link, with the file's id.
+/// - `files_log.link_id`: the old log's `file_id`, which is that link's id.
+/// - `links.mid` (and an old layout's `files.mid`): the merged folder of the row's folder (the placeholder until the keys
+///   are made).
+/// - `links.ext` (and an old layout's `files.ext`): the extension's code ([`pg_model::media::Ext::code`]) for its old
+///   name; -1 for a name this build doesn't hold.
 /// - `files.kind`, `analysis.kind`: the kind's code for `image` and `video`.
 /// - `analysis.format`, `analysis.codec`: an image's format code for its old name; a video's old `format` (its codec's
 ///   name) is its `codec`.
@@ -1525,8 +1548,10 @@ fn converted(table: &str, column: &str, old: &[String], old_has_volumes: bool) -
         ("files", "volume") if has("volume") && !old_has_volumes => {
             Some("(SELECT id FROM main.volumes WHERE serial = volume)".to_string())
         }
-        ("files", "mid") => Some("(SELECT mid FROM main.folders WHERE id = folder_id)".to_string()),
-        ("files", "ext") if has("ext") => Some(format!(
+        ("links", "file_id") if !has("file_id") => Some("id".to_string()),
+        ("files_log", "link_id") if has("file_id") => Some("file_id".to_string()),
+        ("files" | "links", "mid") => Some("(SELECT mid FROM main.folders WHERE id = folder_id)".to_string()),
+        ("files" | "links", "ext") if has("ext") => Some(format!(
             "CASE WHEN typeof(ext) = 'text' THEN {} ELSE ext END",
             names("lower(ext)", Ext::from_code, Ext::key, "-1")
         )),
@@ -1628,7 +1653,7 @@ mod oracle {
         let mut placeholder = None;
         for table in CARRIED {
             let new_columns = table_columns(&tx, "main", table)?;
-            let old_columns = table_columns(&tx, "carried", table)?;
+            let (source, old_columns) = carry_source(&tx, table)?;
             if *table == "mfolders" {
                 placeholder =
                     Some(tx.query_row("INSERT INTO main.mfolders(key) VALUES (x'00') RETURNING id", [], |r| {
@@ -1675,7 +1700,7 @@ mod oracle {
             } else {
                 tx.execute(
                     &format!(
-                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table}",
+                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source}",
                         columns.join(", "),
                         values.join(", ")
                     ),
@@ -1689,7 +1714,12 @@ mod oracle {
                 [],
             )?;
         }
-        tx.execute("UPDATE main.files SET missing = 1 WHERE ext < 0 AND missing = 0", [])?;
+        tx.execute("UPDATE main.links SET missing = 1 WHERE ext < 0 AND missing = 0", [])?;
+        tx.execute(
+            "UPDATE main.files SET missing = 1 WHERE missing = 0 \
+             AND NOT EXISTS (SELECT 1 FROM main.links WHERE file_id = files.id AND missing = 0)",
+            [],
+        )?;
         recompute_keys(&tx, rules)?;
         for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
             if let Step::Rust(convert) = *step {
@@ -1707,10 +1737,10 @@ mod oracle {
         Ok(())
     }
 
-    /// Sets every folder's `present` to its count of present files, in one pass.
+    /// Sets every folder's `present` to its count of present links, in one pass.
     fn derive_folder_presence(tx: &Transaction<'_>) -> Result<()> {
         tx.execute(
-            "UPDATE main.folders SET present = (SELECT count(*) FROM main.files f WHERE f.folder_id = folders.id AND f.missing = 0)",
+            "UPDATE main.folders SET present = (SELECT count(*) FROM main.links l WHERE l.folder_id = folders.id AND l.missing = 0)",
             [],
         )?;
         Ok(())
@@ -1891,8 +1921,10 @@ mod tests {
                  INSERT INTO volumes(serial) VALUES (1);
                  INSERT INTO mfolders(key) VALUES (x'01');
                  INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1);
-                 INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-                     VALUES (1, 5, 1, 1, x'61', 1, 0, 1, 1), (1, 5, 1, 1, x'62', 1, 0, 1, 1);",
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
+                     VALUES (1, 1, 5, 0, 1, 1, 0, 0), (2, 1, 5, 0, 1, 1, 0, 0);
+                 INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                     VALUES (1, 1, 1, x'61', 1, 1, 1, 0, 0), (2, 1, 1, x'62', 1, 1, 1, 0, 0);",
             )
             .unwrap();
         }
@@ -1904,13 +1936,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A catalog of the layout before links (its files held their folder, merged folder, name and extension, and its log
+    /// named files) is carried with each file row as its file and its one link, of the file's id, so the log's rows name
+    /// those links; the links' sequence starts where the files' was, and the folders count the links.
+    #[test]
+    fn a_layout_without_links_carries_each_file_as_its_one_link() {
+        let dir = run_folder("scratch_catalog", "pre-links").unwrap();
+        let path = dir.join("catalog.sqlite");
+        {
+            let old = made(&path, true);
+            // The current layout taken back to the old one: no links (nor the view that reads them), the files' place
+            // columns, and the log by file.
+            old.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP VIEW thumb_sources;
+                 DROP TABLE links;
+                 ALTER TABLE files ADD COLUMN folder_id INTEGER;
+                 ALTER TABLE files ADD COLUMN mid INTEGER;
+                 ALTER TABLE files ADD COLUMN name BLOB;
+                 ALTER TABLE files ADD COLUMN ext INTEGER;
+                 ALTER TABLE files_log RENAME COLUMN link_id TO file_id;
+                 INSERT INTO volumes(serial) VALUES (1);
+                 INSERT INTO mfolders(key) VALUES (x'01');
+                 INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1);
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed, folder_id, mid, name, ext)
+                     VALUES (1, 1, 11, 0, 10, 100, 0, 3, 1, 1, x'61', 1), (2, 1, 12, 0, 20, 200, 1, 4, 1, 1, x'62', 1),
+                            (7, 1, 17, 0, 70, 700, 0, 5, 1, 1, x'63', 1);
+                 INSERT INTO files_log(seq, file_id, kind) VALUES (4, 2, 'renamed');
+                 UPDATE sqlite_sequence SET seq = 9 WHERE name = 'files';",
+            )
+            .unwrap();
+        }
+        // Batches of two: the links' copy crosses a batch.
+        let rebuilt = rebuild_in_place(&path, 2).unwrap();
+        assert_eq!(carried_rows(&rebuilt), Some(3));
+        let conn = Connection::open(&path).unwrap();
+        let rows = |sql: &str| -> Vec<Vec<Value>> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let width = stmt.column_count();
+            stmt.query_map([], |r| (0..width).map(|i| r.get::<_, Value>(i)).collect::<rusqlite::Result<Vec<Value>>>())
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let ints = |values: &[i64]| -> Vec<Value> { values.iter().map(|&v| Value::Integer(v)).collect() };
+        let link = |id: i64, name: &[u8], size: i64, mtime: i64, missing: i64, changed: i64| -> Vec<Value> {
+            let mut row = ints(&[id, id, 1]);
+            row.push(Value::Blob(name.to_vec()));
+            row.extend(ints(&[1, size, mtime, missing, changed]));
+            row
+        };
+        assert_eq!(
+            rows("SELECT id, file_id, folder_id, name, ext, size, mtime, missing, changed FROM links ORDER BY id"),
+            [link(1, b"a", 10, 100, 0, 3), link(2, b"b", 20, 200, 1, 4), link(7, b"c", 70, 700, 0, 5)],
+            "each file is its one link, of the file's id"
+        );
+        assert_eq!(
+            rows("SELECT id, size, mtime, missing FROM files ORDER BY id"),
+            [ints(&[1, 10, 100, 0]), ints(&[2, 20, 200, 1]), ints(&[7, 70, 700, 0])]
+        );
+        assert_eq!(
+            rows("SELECT count(*) FROM links l JOIN folders f ON f.id = l.folder_id WHERE l.mid <> f.mid"),
+            [ints(&[0])],
+            "each link is in its folder's merged folder"
+        );
+        assert_eq!(
+            rows("SELECT seq, link_id, kind FROM files_log"),
+            [vec![Value::Integer(4), Value::Integer(2), Value::Text("renamed".to_string())]],
+            "the log names the file's link"
+        );
+        assert_eq!(rows("SELECT seq FROM sqlite_sequence WHERE name = 'links'"), [ints(&[9])], "the files' sequence");
+        assert_eq!(rows("SELECT present FROM folders WHERE id = 1"), [ints(&[2])], "the folder counts its present links");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The old catalog's rows for the oracle: a catalog with folders, files (some missing), analyses with duplicate hashes, and
     /// a drifted index so that it is rebuilt. Built with the triggers on, as the app builds one.
     fn populated_old(dir: &Path, name: &str) -> PathBuf {
         let path = dir.join(name);
         drop(crate::core::Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
         let conn = Connection::open(&path).unwrap();
-        // The files' name index is `path_name_key(name)`: a connection that writes `files` needs the function.
+        // The links' name index is `path_name_key(name)`: a connection that writes `links` needs the function.
         pg_query::register_functions(&conn, PATH_RULES).unwrap();
         conn.execute_batch(
             "INSERT INTO volumes(serial) VALUES (1);
@@ -1918,9 +2025,13 @@ mod tests {
              INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1),
                  (2, CAST('/b' AS BLOB), x'0202', 2);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
-             INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing, pending)
-                 SELECT 1, i, 1 + (i % 2), 1 + (i % 2), CAST('f' || i AS BLOB), 1, 0, i * 10, 1000 + i,
-                        CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0 FROM n;
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, changed)
+                 SELECT i, 1, i, 0, i * 10, 1000 + i, CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0, 0 FROM n;
+             INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT id, 1 + (id % 2), 1 + (id % 2), CAST('f' || id AS BLOB), 1, size, mtime, missing, 0 FROM files;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10)
+             INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT i * 3, 1, 1, CAST('g' || i AS BLOB), 1, i, 1, i % 2, 0 FROM n;
              INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash)
                  SELECT id, 1, size, mtime, 0, 0, 1, CAST('h' || (id % 5) AS BLOB) FROM files;
              CREATE INDEX drift_extra ON files(size);",

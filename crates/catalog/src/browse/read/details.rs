@@ -16,11 +16,12 @@ impl Catalog {
         // One read snapshot: the file's row and its border sides are one moment's (a re-analysis may write meanwhile).
         let snapshot = self.conn.unchecked_transaction()?;
         let row = snapshot
-            .prepare_cached(
-                "SELECT fo.path, f.name, f.size, f.kind, a.format, a.error IS NOT NULL FROM files f
-                 JOIN folders fo ON fo.id = f.folder_id LEFT JOIN analysis a ON a.file_id = f.id
-                 WHERE f.id = ?1",
-            )?
+            .prepare_cached(concat!(
+                "SELECT fo.path, l.name, f.size, f.kind, a.format, a.error IS NOT NULL FROM files f",
+                work_link!(),
+                "JOIN folders fo ON fo.id = l.folder_id LEFT JOIN analysis a ON a.file_id = f.id
+                 WHERE f.id = ?1"
+            ))?
             .query_row([file_id.get()], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,

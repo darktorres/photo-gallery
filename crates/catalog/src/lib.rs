@@ -83,7 +83,8 @@ pub use transaction::{Patience, PatienceGuard, wait_for_writers};
 pub use tx::Tx;
 pub use types::{
     CatalogCounts, CropGap, CropSource, Folder, FolderRows, Listed, PairingMarks, PairingWork, PlaceholderWork, Prior,
-    Rebuilt, Recorded, SCAN_LEASE_SECS, ScannedFile, Skip, SkipReason, Versions, VolumeSet, WorkItem, WriteTarget,
+    Rebuilt, Recorded, SCAN_LEASE_SECS, ScannedFile, SeenRow, Skip, SkipReason, Versions, VolumeSet, WorkItem,
+    WriteTarget,
 };
 pub use upgrade::{Need, Progress};
 pub use work::{CandidateRead, ThumbCandidate, WalkCandidate};

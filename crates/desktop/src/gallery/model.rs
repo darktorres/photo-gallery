@@ -169,7 +169,7 @@ impl qobject::GalleryModel {
     fn reloaded(
         mut self: Pin<&mut Self>,
         generation: u64,
-        read: pg_app::Result<Vec<(FileId, pg_app::Result<Option<Entry>>)>>,
+        read: pg_app::Result<Vec<(FileId, pg_app::Result<Vec<Entry>>)>>,
     ) {
         let read = match read {
             Ok(read) => read,
@@ -178,13 +178,13 @@ impl qobject::GalleryModel {
                 Vec::new()
             }
         };
-        let fresh: Vec<(FileId, Option<Entry>)> = read
+        let fresh: Vec<Entry> = read
             .into_iter()
-            .map(|(id, entry)| match entry {
-                Ok(entry) => (id, entry),
+            .flat_map(|(_, entries)| match entries {
+                Ok(entries) => entries,
                 Err(e) => {
                     app::post(Notice::ReloadFailed { error: pg_model::notice::error_text(&e) });
-                    (id, None)
+                    Vec::new()
                 }
             })
             .collect();

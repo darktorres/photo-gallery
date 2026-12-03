@@ -5,10 +5,10 @@ use crate::core::Catalog;
 use crate::error::{Error, Result};
 use pg_model::tree::{FolderTree, TreeBuilder};
 
-/// The present files of each folder, counted from the `files_fm` index alone (it is in folder order and holds
-/// `missing`: no sort, no table), and each folder's path.
+/// The present links of each folder (its grid entries), counted from the `links_fm` index alone (it is in folder order
+/// and holds `missing`: no sort, no table), and each folder's path.
 pub(super) const FOLDER_COUNTS: &str = "SELECT c.folder_id, (SELECT path FROM folders WHERE id = c.folder_id), c.n
-    FROM (SELECT folder_id, count(*) AS n FROM files WHERE missing = 0 GROUP BY folder_id) c";
+    FROM (SELECT folder_id, count(*) AS n FROM links WHERE missing = 0 GROUP BY folder_id) c";
 
 /// What the tree's strings take at most: every folder's row, path bytes and components (separators + 1), from the
 /// `folders` table (a few thousand rows, read in a millisecond). The tree has the folders with present files: no

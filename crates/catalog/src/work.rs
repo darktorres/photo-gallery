@@ -237,10 +237,13 @@ fn walk_keys() -> KeySeek {
 /// has none; a picture has none (NULL).
 fn walk_select() -> String {
     format!(
-        "SELECT (f.file_ref & 0xFFFFFFFFFFFF), f.id, f.folder_id, (SELECT path FROM folders WHERE id = f.folder_id),
-                f.name, f.mtime, f.turns, f.size, f.seq,
+        concat!(
+            "SELECT (f.file_ref & 0xFFFFFFFFFFFF), f.id, l.folder_id, (SELECT path FROM folders WHERE id = l.folder_id),
+                l.name, f.mtime, f.turns, f.size, f.seq,
                 CASE WHEN f.kind = {video} THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0) END
          FROM files f",
+            work_link!()
+        ),
         video = pg_model::kind_video!()
     )
 }
@@ -309,9 +312,12 @@ pub(crate) fn pending_import_sql(volumes: &VolumeSet) -> String {
 #[cfg(test)]
 fn borders_from(volumes: &VolumeSet) -> String {
     match volumes {
-        VolumeSet::All => "FROM files f WHERE f.missing = 0 AND f.pending = 0 AND f.borders_due = 1".to_string(),
+        VolumeSet::All => {
+            concat!("FROM files f", work_link!(), "WHERE f.missing = 0 AND f.pending = 0 AND f.borders_due = 1")
+                .to_string()
+        }
         VolumeSet::Only(_) => format!(
-            "FROM files f WHERE f.missing = 0 AND f.pending = 0 AND f.borders_due = 1{}",
+            concat!("FROM files f", work_link!(), "WHERE f.missing = 0 AND f.pending = 0 AND f.borders_due = 1{}"),
             volumes.and_in("f.volume")
         ),
     }
@@ -321,12 +327,18 @@ fn borders_from(volumes: &VolumeSet) -> String {
 #[cfg(test)]
 fn hashes_from(volumes: &VolumeSet) -> String {
     match volumes {
-        VolumeSet::All => {
-            "FROM hashes_owed h CROSS JOIN analysis a CROSS JOIN files f WHERE h.file_id = a.file_id AND f.id = a.file_id"
-                .to_string()
-        }
+        VolumeSet::All => concat!(
+            "FROM hashes_owed h CROSS JOIN analysis a CROSS JOIN files f",
+            work_link!(),
+            "WHERE h.file_id = a.file_id AND f.id = a.file_id"
+        )
+        .to_string(),
         VolumeSet::Only(_) => format!(
-            "FROM files f CROSS JOIN hashes_owed h CROSS JOIN analysis a WHERE h.file_id = f.id AND a.file_id = f.id{}",
+            concat!(
+                "FROM files f CROSS JOIN hashes_owed h CROSS JOIN analysis a",
+                work_link!(),
+                "WHERE h.file_id = f.id AND a.file_id = f.id{}"
+            ),
             volumes.and_in("f.volume")
         ),
     }
@@ -385,7 +397,8 @@ fn work_item_of(conn: &Connection, r: &rusqlite::Row<'_>) -> Result<WorkItem> {
 
 /// The item of file `id` as the work lists have it (`work_columns!`), or `None` when it isn't in the catalog.
 pub(crate) fn work_item(conn: &Connection, id: FileId) -> Result<Option<WorkItem>> {
-    let mut stmt = conn.prepare_cached(concat!("SELECT ", work_columns!(), " FROM files f WHERE f.id = ?1"))?;
+    let mut stmt =
+        conn.prepare_cached(concat!("SELECT ", work_columns!(), " FROM files f", work_link!(), "WHERE f.id = ?1"))?;
     let mut rows = stmt.query([id.get()])?;
     match rows.next()? {
         Some(r) => Ok(Some(work_item_of(conn, r)?)),
@@ -412,9 +425,9 @@ pub(crate) const PICTURES: &str = "SELECT file_id, pdq_dihedral, pdq_quality FRO
 /// The files with an identity, from the `files_identity` index alone (NULLs sort first, so this is one range).
 pub(crate) const WITH_IDENTITY: &str = "SELECT id FROM files WHERE volume IS NOT NULL";
 /// The present files, and the present ones the import has yet to analyze: those of the first and not the second make
-/// their pairs ([`OWED`]'s rule), and only they count as legacy. The present files are read from `files_fm`'s entries
-/// (the index holds `missing`, so no row is read), in the index's order; the caller sorts them.
-pub(crate) const PRESENT: &str = "SELECT id FROM files INDEXED BY files_fm WHERE missing = 0";
+/// their pairs ([`OWED`]'s rule), and only they count as legacy. The present files are read from `files_present_order`'s
+/// entries (a partial index of the present files, so no row is read), in the index's order; the caller sorts them.
+pub(crate) const PRESENT: &str = "SELECT id FROM files INDEXED BY files_present_order WHERE missing = 0";
 pub(crate) const PRESENT_PENDING: &str =
     "SELECT id FROM files INDEXED BY files_to_import WHERE missing = 0 AND pending = 1";
 /// The pictures that owe their pairs.

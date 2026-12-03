@@ -105,19 +105,20 @@ pub struct PairingFailed {
     pub done: Pairing,
 }
 
-/// A fresh row, as the pairing reads it.
+/// A fresh row, as the pairing reads it: the new file, with its link (its only one: the walk made it with the file).
 struct Fresh {
     id: i64,
     volume: i64,
     file_ref: i64,
     created: Option<i64>,
+    /// The link's folder, name, extension, size and mtime.
     folder_id: i64,
     name: Vec<u8>,
     ext: Ext,
     kind: Kind,
     size: i64,
     mtime: i64,
-    /// Its merged folder (`files.mid`), which the name lookups seek by (`files_mn`).
+    /// Its link's merged folder (`links.mid`), which the name lookups seek by (`links_mn`).
     mid: i64,
     /// The path key of its folder: the walk's skip set is judged by it (`SkipCover`).
     folder_key: Vec<u8>,
@@ -509,15 +510,17 @@ impl PairScan<'_> {
         drop(tail);
 
         let close = pg_span::pg_span!(tracing::Level::INFO, "rebind.close").entered();
-        // The count reads the unpaired index (`files_unpaired`, on `folder_id` for `unpaired = 1`: the library's unpaired rows, which
-        // are few), joined to the root's folders by their path key, so it is not a scan of the root's files. Named for the
-        // watchdog all the same.
+        // The count reads the unpaired index (`files_unpaired`, `unpaired = 1`: the library's unpaired rows, which are few),
+        // joined to the root's folders through their links by the folders' path key, so it is not a scan of the root's
+        // files. Named for the watchdog all the same.
         out.unpaired_with_data = {
             let _statement = pg_span::in_statement("rebind.close count(*)");
             conn.query_row(
                 concat!(
-                    "SELECT count(*) FROM files INDEXED BY files_unpaired JOIN folders ON folders.id = files.folder_id
-                     WHERE files.unpaired = 1 AND folders.path_key >= ?1 AND (?2 IS NULL OR folders.path_key < ?2) AND ",
+                    "SELECT count(*) FROM files INDEXED BY files_unpaired
+                     WHERE files.unpaired = 1
+                       AND EXISTS (SELECT 1 FROM links l JOIN folders ON folders.id = l.folder_id WHERE l.file_id = files.id
+                                   AND folders.path_key >= ?1 AND (?2 IS NULL OR folders.path_key < ?2)) AND ",
                     has_children!()
                 ),
                 params![under.key, under.upper],
@@ -842,47 +845,51 @@ fn seen_volumes(tx: &Transaction) -> Result<std::collections::BTreeSet<i64>> {
     Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Tier 1's candidates: the rows with the fresh row's folder (`?3`) and name (`?4`, exact bytes), file ID, size and mtime
-/// on another volume, that the walk did not see. The name is sought in the merged folder's name index (`files_mn`:
-/// `?9` the merged folder, both `missing` states, the name's key), then compared exactly; unpinned, the planner took the
-/// folder index and read the whole folder for each probe.
+/// Tier 1's candidates: the files with a link at the fresh row's folder (`?3`) and name (`?4`, exact bytes) whose size and
+/// mtime are the fresh row's, with its file ID on another volume, that the walk did not see. The name is sought in the
+/// merged folder's name index (`links_mn`: `?9` the merged folder, both `missing` states, the name's key), then compared
+/// exactly; unpinned, the planner took the folder index and read the whole folder for each probe.
 const SAME_NAME: &str = concat!(
-    "SELECT id FROM files INDEXED BY files_mn
-     WHERE mid = ?9 AND missing IN (0, 1) AND path_name_key(name) = path_name_key(?4)
-       AND volume IS NOT NULL AND volume <> ?1 AND file_ref = ?2 AND folder_id = ?3
-       AND name = ?4 AND size = ?5 AND mtime = ?6 AND (created IS NULL OR ?7 IS NULL OR created = ?7)
+    "SELECT DISTINCT files.id FROM links l INDEXED BY links_mn JOIN files ON files.id = l.file_id
+     WHERE l.mid = ?9 AND l.missing IN (0, 1) AND path_name_key(l.name) = path_name_key(?4)
+       AND l.folder_id = ?3 AND l.name = ?4 AND l.size = ?5 AND l.mtime = ?6
+       AND files.volume IS NOT NULL AND files.volume <> ?1 AND files.file_ref = ?2
+       AND (files.created IS NULL OR ?7 IS NULL OR files.created = ?7)
        AND ",
     not_seen!(),
-    " AND id <> ?8 ORDER BY id"
+    " AND files.id <> ?8 ORDER BY files.id"
 );
 
-/// The replacement's candidates: the rows of the fresh row's folder (`?1`) under its exact name (`?2`) that are displaced
-/// or unpaired and unseen, or live and unseen, with a changed or unknown creation time. Sought as [`SAME_NAME`] is, in
-/// `files_mn` (`?5` the merged folder).
+/// The replacement's candidates: the files with a link at the fresh row's folder (`?1`) under its exact name (`?2`) that
+/// are displaced or unpaired and unseen, or whose link there is live and unseen, with a changed or unknown creation time.
+/// Sought as [`SAME_NAME`] is, in `links_mn` (`?5` the merged folder).
 const REPLACED_BY: &str = concat!(
-    "SELECT id FROM files INDEXED BY files_mn
-     WHERE mid = ?5 AND missing IN (0, 1) AND path_name_key(name) = path_name_key(?2)
-       AND folder_id = ?1 AND name = ?2 AND id <> ?3
-       AND ((unpaired = 1 AND (volume IS NULL OR ",
+    "SELECT DISTINCT files.id FROM links l INDEXED BY links_mn JOIN files ON files.id = l.file_id
+     WHERE l.mid = ?5 AND l.missing IN (0, 1) AND path_name_key(l.name) = path_name_key(?2)
+       AND l.folder_id = ?1 AND l.name = ?2 AND files.id <> ?3
+       AND ((files.unpaired = 1 AND (files.volume IS NULL OR ",
     not_seen!(),
-    ")) OR (missing = 0 AND volume IS NOT NULL AND ",
+    ")) OR (l.missing = 0 AND files.volume IS NOT NULL AND ",
     not_seen!(),
     "))
-       AND (created IS NULL OR ?4 IS NULL OR created <> ?4)
-     ORDER BY id"
+       AND (files.created IS NULL OR ?4 IS NULL OR files.created <> ?4)
+     ORDER BY files.id"
 );
 
-/// Tier 2's candidates: the rows with the fresh row's file ID, size, mtime and extension on the volumes this scan did not
-/// see (`?3`, a `rarray`), that the walk did not see either, under the root. A seek of the identity index per volume.
+/// Tier 2's candidates: the files with the fresh row's file ID, size, mtime and extension (their link's, `file_link!`) on
+/// the volumes this scan did not see (`?3`, a `rarray`), that the walk did not see either, under the root. A seek of the
+/// identity index per volume.
 const MOVED: &str = concat!(
-    "SELECT id, volume, folder_id, (SELECT path_key FROM folders WHERE id = files.folder_id) FROM files
-     WHERE volume IN rarray(?3) AND file_ref = ?4
-     AND size = ?5 AND mtime = ?6 AND ext = ?7 AND (created IS NULL OR ?8 IS NULL OR created = ?8)
+    "SELECT files.id, files.volume, l.folder_id, (SELECT path_key FROM folders WHERE id = l.folder_id)
+     FROM files JOIN links l ON l.id = ",
+    file_link!("files"),
+    " WHERE files.volume IN rarray(?3) AND files.file_ref = ?4
+     AND files.size = ?5 AND files.mtime = ?6 AND l.ext = ?7 AND (files.created IS NULL OR ?8 IS NULL OR files.created = ?8)
      AND ",
     not_seen!(),
-    " AND id <> ?9 AND folder_id IN (",
+    " AND files.id <> ?9 AND l.folder_id IN (",
     under_root!(),
-    ") ORDER BY id"
+    ") ORDER BY files.id"
 );
 
 /// Every volume with a file row, by an index seek per volume on the identity index (volume, file_ref): the cost is
@@ -913,12 +920,13 @@ fn all_volumes(tx: &Transaction) -> Result<Vec<i64>> {
 /// in 172 batches of 500, the batch size of that run, against 0.27 s with the set outside).
 fn fresh_rows(conn: &Connection, under: &Subtree, after: i64, limit: usize) -> Result<Vec<Fresh>> {
     let mut stmt = conn.prepare_cached(concat!(
-        "SELECT files.id, files.volume, files.file_ref, files.created, files.folder_id, files.name, files.ext,
-                files.kind, files.size, files.mtime, files.mid,
-                (SELECT path_key FROM folders WHERE id = files.folder_id)
-         FROM temp.scan_seen s CROSS JOIN files ON files.id = s.id
-         WHERE s.unpaired = 1 AND files.unpaired = 1 AND files.volume IS NOT NULL AND s.id > ?3
-           AND files.folder_id IN (",
+        "SELECT files.id, files.volume, files.file_ref, files.created, l.folder_id, l.name, l.ext,
+                files.kind, l.size, l.mtime, l.mid,
+                (SELECT path_key FROM folders WHERE id = l.folder_id)
+         FROM temp.scan_seen s CROSS JOIN files ON files.id = s.id JOIN links l ON l.id = ",
+        file_link!("files"),
+        " WHERE s.unpaired = 1 AND files.unpaired = 1 AND files.volume IS NOT NULL AND s.id > ?3
+           AND l.folder_id IN (",
         under_root!(),
         ") AND NOT ",
         has_children!(),
@@ -949,22 +957,31 @@ fn fresh_rows(conn: &Connection, under: &Subtree, after: i64, limit: usize) -> R
 /// Give the old row `id` the identity and the place of the fresh row `from`, which is deleted: the old row keeps its
 /// id, ratings, rotation, analysis and content. The fresh row's id, which is gone (its thumbnail is the caller's to forget).
 fn rebind(tx: &Transaction, id: i64, from: &Fresh) -> Result<FileId> {
-    tx.execute("DELETE FROM files WHERE id = ?1", [from.id])?;
-    tx.execute("DELETE FROM temp.scan_seen WHERE id = ?1", [from.id])?;
+    forget_fresh(tx, from)?;
     take_identity(tx, REBIND, id, from)?;
     Ok(FileId::new(from.id))
 }
 
-/// The row `?1` takes the identity and the place of a new file: its volume, reference, creation time (`created`: kept
-/// when the new file has none, or the new file's), folder, name, kind, size, time and scan, present and paired. `reset`
-/// is what else the take resets (a replacement's rotation).
+/// The fresh row `from` goes, with its link (the cascade), out of the walk's sets: its file is the old row's now.
+fn forget_fresh(tx: &Transaction, from: &Fresh) -> Result<()> {
+    tx.execute(
+        "DELETE FROM temp.scan_seen_links WHERE id IN (SELECT id FROM links WHERE file_id = ?1)",
+        [from.id],
+    )?;
+    tx.execute("DELETE FROM files WHERE id = ?1", [from.id])?;
+    tx.execute("DELETE FROM temp.scan_seen WHERE id = ?1", [from.id])?;
+    Ok(())
+}
+
+/// The row `?1` takes the identity of a new file: its volume, reference, creation time (`created`: kept when the new file
+/// has none, or the new file's) and kind, and is paired. `reset` is what else the take resets (a replacement's rotation).
+/// Its place is `TAKE_PLACE`'s.
 macro_rules! take_identity {
     ($created:literal, $reset:literal) => {
         concat!(
             "UPDATE files SET volume = ?2, file_ref = ?3, created = ",
             $created,
-            ", folder_id = ?5, mid = ?11, name = ?6, ext = ?7, kind = ?8, size = ?9, mtime = ?10, missing = 0,
-            unpaired = 0",
+            ", kind = ?5, unpaired = 0",
             $reset,
             " WHERE id = ?1"
         )
@@ -976,28 +993,29 @@ const REBIND: &str = take_identity!("coalesce(?4, created)", "");
 /// [`replace`]'s take: the new file's creation time, and no rotation (the old file's turns are not the new one's).
 const REPLACE: &str = take_identity!("?4", ", turns = 0");
 
-/// Runs `sql` (a take of [`take_identity!`]) for the row `id` and the fresh row `from`. The taken row is seen by the walk,
-/// and paired (`unpaired = 0`), so it joins the walk's set as paired.
+/// The place of a new file, taken by the old row `?1`: its link at the new file's folder (`?2`) and name (`?4`) if it has
+/// one (tier 1, a replacement), else the link it is read through, moved there (tier 2, a file moved while closed). The
+/// link is present, with the new link's values; the file's values and presence follow it (`links_file_updated`).
+/// Returns the link.
+const TAKE_PLACE: &str = "UPDATE links SET folder_id = ?2, mid = ?3, name = ?4, ext = ?5, size = ?6, mtime = ?7,
+        created = coalesce(?8, created), missing = 0
+     WHERE id = coalesce((SELECT id FROM links WHERE file_id = ?1 AND folder_id = ?2 AND name = ?4 ORDER BY missing LIMIT 1),
+                         (SELECT id FROM links WHERE file_id = ?1 ORDER BY missing, id LIMIT 1))
+     RETURNING id";
+
+/// Runs `sql` (a take of [`take_identity!`]) for the row `id` and the fresh row `from`, and moves its place
+/// (`TAKE_PLACE`). The taken row and its link are seen by the walk, and the row is paired (`unpaired = 0`), so it joins the
+/// walk's set as paired.
 fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh) -> Result<()> {
-    // REBIND and REPLACE: the row takes its new identity and is no longer missing (`missing = 0`).
     let _tag = pg_dbfile::write_tag("pair.identity");
-    tx.execute(
-        sql,
-        params![
-            id,
-            from.volume,
-            from.file_ref,
-            from.created,
-            from.folder_id,
-            from.name,
-            from.ext.code(),
-            from.kind.code(),
-            from.size,
-            from.mtime,
-            from.mid
-        ],
+    tx.execute(sql, params![id, from.volume, from.file_ref, from.created, from.kind.code()])?;
+    let link: i64 = tx.query_row(
+        TAKE_PLACE,
+        params![id, from.folder_id, from.mid, from.name, from.ext.code(), from.size, from.mtime, from.created],
+        |r| r.get(0),
     )?;
     tx.execute("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 0)", [id])?;
+    tx.execute("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)", [link])?;
     Ok(())
 }
 
@@ -1034,8 +1052,7 @@ fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mu
     // Another file's content now: what failed on the old one is not known to fail (the file's own trigger misses a
     // replacement with the same size, time and turn).
     tx.execute("DELETE FROM file_failures WHERE file_id = ?1", [id])?;
-    tx.execute("DELETE FROM files WHERE id = ?1", [from.id])?;
-    tx.execute("DELETE FROM temp.scan_seen WHERE id = ?1", [from.id])?;
+    forget_fresh(tx, from)?;
     take_identity(tx, REPLACE, id, from)?;
     Ok(FileId::new(from.id))
 }
@@ -1312,20 +1329,25 @@ mod tests {
         c.conn
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-                 INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing,
-                                   turns, unpaired)
-                 SELECT i, 1, i, 1, (SELECT mid FROM folders WHERE id = 1), CAST(i || '.jpg' AS BLOB), ?2, ?3, 10, 100,
-                        0, 0, 1
-                 FROM n",
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, unpaired)
+                 SELECT i, 1, i, ?3, 10, 100, 0, 0, 1 FROM n",
                 params![FILES, Ext::of("jpg").unwrap().code(), Kind::Image.code()],
             )
             .unwrap();
+        c.conn
+            .execute(
+                "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT id, id, 1, (SELECT mid FROM folders WHERE id = 1), CAST(id || '.jpg' AS BLOB), ?1, 10, 100, 0, 0
+                 FROM files",
+                [Ext::of("jpg").unwrap().code()],
+            )
+            .unwrap();
         // The walk saw every row (its set, marked through the lease, as a listing marks them, so the count is kept).
-        let ids: Vec<(i64, bool)> = c
+        let ids: Vec<crate::SeenRow> = c
             .conn
-            .prepare("SELECT id FROM files")
+            .prepare("SELECT id, file_id FROM links")
             .unwrap()
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, true)))
+            .query_map([], |r| Ok(crate::SeenRow { link: r.get(0)?, file: r.get(1)?, unpaired: true }))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
@@ -1344,11 +1366,13 @@ mod tests {
         assert_eq!(unpaired, 0, "each new file is settled");
     }
 
-    /// The row of the file called `name`: its id, its volume, and whether it is unpaired.
+    /// The row of the file called `name` (the lowest id of the files with a link of that name): its id, its volume, and
+    /// whether it is unpaired.
     fn row(c: &Catalog, name: &str) -> (i64, Option<i64>, bool) {
         c.conn
             .query_row(
-                "SELECT f.id, v.serial, f.unpaired FROM files f LEFT JOIN volumes v ON v.id = f.volume WHERE f.name = ?1",
+                "SELECT f.id, v.serial, f.unpaired FROM files f LEFT JOIN volumes v ON v.id = f.volume
+                 WHERE f.id IN (SELECT file_id FROM links WHERE name = ?1) ORDER BY f.id LIMIT 1",
                 [name.as_bytes()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? == 1)),
             )
@@ -1673,12 +1697,14 @@ mod tests {
         c.conn.execute("INSERT INTO ratings(file_id, rating, updated) VALUES (?1, ?2, 0)", [id, stars]).unwrap();
     }
 
-    /// The row `id`'s file ID and name.
+    /// The row `id`'s file ID and name (its link's, `file_link!`).
     fn identity_of(c: &Catalog, id: i64) -> (Option<i64>, String) {
         c.conn
-            .query_row("SELECT file_ref, name FROM files WHERE id = ?1", [id], |r| {
-                Ok((r.get(0)?, String::from_utf8(r.get(1)?).unwrap()))
-            })
+            .query_row(
+                concat!("SELECT f.file_ref, l.name FROM files f JOIN links l ON l.id = ", file_link!("f"), " WHERE f.id = ?1"),
+                [id],
+                |r| Ok((r.get(0)?, String::from_utf8(r.get(1)?).unwrap())),
+            )
             .unwrap()
     }
 
@@ -1786,7 +1812,7 @@ mod tests {
         assert!(plan.contains("SEARCH files USING COVERING INDEX"), "{plan}");
     }
 
-    /// Tier 1's and the replacement's name lookups seek the merged folder's name index (`files_mn`), by its key, for
+    /// Tier 1's and the replacement's name lookups seek the merged folder's name index (`links_mn`), by its key, for
     /// both `missing` states, and not the folder's rows: a probe costs the names that share the key, not the folder.
     #[test]
     fn the_name_lookups_seek_the_name_index() {
@@ -1796,9 +1822,9 @@ mod tests {
         found(&mut c, scan, 1, 7, "a.jpg", 10, Some(5));
         let name = b"a.jpg".to_vec();
         let plan = raw::query_plan(&c, SAME_NAME, params![2, 7, 1, name, 10, 100, 5, 0, 1]);
-        assert!(plan.contains("files_mn (mid=? AND missing=? AND <expr>=?)"), "{plan}");
+        assert!(plan.contains("links_mn (mid=? AND missing=? AND <expr>=?)"), "{plan}");
         let plan = raw::query_plan(&c, REPLACED_BY, params![1, name, 0, 5, 1]);
-        assert!(plan.contains("files_mn (mid=? AND missing=? AND <expr>=?)"), "{plan}");
+        assert!(plan.contains("links_mn (mid=? AND missing=? AND <expr>=?)"), "{plan}");
     }
 
     /// Two files that swapped names while their volume was renumbered: each row follows its file (its file ID), not
@@ -2148,9 +2174,10 @@ mod tests {
         out.unpaired_with_data = conn
             .query_row(
                 concat!(
-                    "SELECT count(*) FROM files WHERE unpaired = 1 AND folder_id IN (",
+                    "SELECT count(*) FROM files WHERE unpaired = 1
+                       AND EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND folder_id IN (",
                     under_root!(),
-                    ") AND ",
+                    ")) AND ",
                     has_children!()
                 ),
                 params![under.key, under.upper],
@@ -2191,10 +2218,15 @@ mod tests {
         (c, second)
     }
 
-    /// Every row of `files`, as the pairing leaves it: its id, identity, folder, pairing and presence.
+    /// Every row of `files`, as the pairing leaves it: its id, identity, folder (its link's, `file_link!`), pairing and
+    /// presence.
     fn file_rows(c: &Catalog) -> Vec<(i64, i64, i64, i64, i64, i64)> {
         c.conn
-            .prepare("SELECT id, volume, file_ref, folder_id, unpaired, missing FROM files ORDER BY id")
+            .prepare(concat!(
+                "SELECT f.id, f.volume, f.file_ref, l.folder_id, f.unpaired, f.missing FROM files f JOIN links l ON l.id = ",
+                file_link!("f"),
+                " ORDER BY f.id"
+            ))
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
             .unwrap()

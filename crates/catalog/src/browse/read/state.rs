@@ -51,9 +51,11 @@ impl Catalog {
         let conn = &self.conn;
         let row = conn
             .prepare_cached(concat!(
-                "SELECT fo.path, f.name, f.kind, a.poster_ms, ",
+                "SELECT fo.path, l.name, f.kind, a.poster_ms, ",
                 file_state_columns!(),
-                " FROM files f JOIN folders fo ON fo.id = f.folder_id LEFT JOIN analysis a ON a.file_id = f.id
+                " FROM files f",
+                work_link!(),
+                "JOIN folders fo ON fo.id = l.folder_id LEFT JOIN analysis a ON a.file_id = f.id
                  WHERE f.id = ?1"
             ))?
             .query_row([file_id.get()], |r| {

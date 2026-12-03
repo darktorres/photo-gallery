@@ -529,17 +529,18 @@ fn pairing(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)>
     Ok((after(0, hi, more, 0), count(dropped)))
 }
 
-/// The held extensions: a present file whose extension this build does not hold is missing, a row at a time in each
-/// batch (D10). The codes this build does not hold are those from [`unheld_from`] up.
+/// The held extensions: a present link whose extension this build does not hold is missing (and its file with it, when it
+/// has no other present link: `links_file_updated`), a row at a time in each batch (D10). The codes this build does not
+/// hold are those from [`unheld_from`] up.
 fn held(tx: &Connection, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
-    let (hi, more) = span(tx, "files", "id", lo, batch)?;
+    let (hi, more) = span(tx, "links", "id", lo, batch)?;
     let ids: Vec<i64> = {
-        let mut read = tx.prepare("SELECT id FROM files WHERE id >= ?1 AND id < ?2 AND missing = 0 AND ext >= ?3")?;
+        let mut read = tx.prepare("SELECT id FROM links WHERE id >= ?1 AND id < ?2 AND missing = 0 AND ext >= ?3")?;
         read.query_map(params![lo, hi, unheld_from()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     let _tag = pg_dbfile::write_tag("upgrade.held");
     for id in &ids {
-        tx.execute("UPDATE files SET missing = 1 WHERE id = ?1", [id])?;
+        tx.execute("UPDATE links SET missing = 1 WHERE id = ?1", [id])?;
     }
     Ok((after(0, hi, more, 0), count(ids.len())))
 }
@@ -572,7 +573,7 @@ fn keys(tx: &Transaction<'_>, rules: PathRules, phase: i64, lo: i64, batch: i64)
         3 => keys_failure_placeholders(tx, rules, lo, batch),
         4 => keys_failure_finals(tx, rules, lo, batch),
         _ => {
-            tx.execute_batch("REINDEX files_mn")?;
+            tx.execute_batch("REINDEX links_mn")?;
             Ok((IDLE, 0))
         }
     }
@@ -634,7 +635,7 @@ fn keys_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> r
         if merged != stored_merged {
             let mid = merged_id(tx, &merged)?;
             tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", params![mid, id])?;
-            tx.execute("UPDATE files SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", params![mid, id])?;
+            tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", params![mid, id])?;
         }
     }
     Ok((after(1, hi, more, KEYS_LAST), count(moved)))
@@ -719,11 +720,11 @@ fn failure_holder(tx: &Connection, key: &[u8], id: i64) -> rusqlite::Result<Opti
         .optional()
 }
 
-/// Merges folder `drop` into `keep`, the same folder: its files move to `keep` (with its merged folder), and its row goes.
-/// Returns the files moved.
+/// Merges folder `drop` into `keep`, the same folder: its links move to `keep` (with its merged folder), and its row goes.
+/// Returns the links moved.
 fn merge(tx: &Connection, keep: i64, drop: i64) -> rusqlite::Result<u64> {
     let moved = tx.execute(
-        "UPDATE files SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
+        "UPDATE links SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
         params![keep, drop],
     )?;
     tx.execute("DELETE FROM folders WHERE id = ?1", [drop])?;
@@ -964,7 +965,7 @@ mod tests {
         {
             let tx = b.conn.unchecked_transaction().unwrap();
             lifecycle::recompute_keys_oracle(&tx, rules).unwrap();
-            tx.execute_batch("REINDEX files_mn").unwrap();
+            tx.execute_batch("REINDEX links_mn").unwrap();
             tx.commit().unwrap();
         }
         begin_marks(&a.conn, versions()).unwrap();
@@ -1030,7 +1031,7 @@ mod tests {
         let a = library(6);
         let b = library(6);
         for c in [&a, &b] {
-            c.conn.execute("UPDATE files SET ext = 250 WHERE id = 2", []).unwrap();
+            c.conn.execute("UPDATE links SET ext = 250 WHERE file_id = 2", []).unwrap();
             c.conn.execute("UPDATE meta SET value = 'older' WHERE key = 'held_exts'", []).unwrap();
         }
         lifecycle::mark_unheld_missing(&b.conn).unwrap();

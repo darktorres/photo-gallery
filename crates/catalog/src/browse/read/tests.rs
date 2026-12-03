@@ -18,7 +18,7 @@ use pg_model::analysis::{THUMBHASH_MAX, ThumbHash};
 use pg_model::date::Day;
 use pg_model::detection;
 use pg_model::grid::{Borders, Entry};
-use pg_model::ids::{FileId, FolderId};
+use pg_model::ids::{FileId, FolderId, LinkId};
 use pg_model::media::Ext;
 use pg_model::media::MediaType;
 use pg_model::name::Name;
@@ -76,6 +76,7 @@ fn the_cut_is_described_as_shown() {
     // Stored 736 × 1593 with bars of 163 at the top and 131 at the bottom, shown turned a quarter clockwise
     // (orientation 6: upright 1593 × 736): the top bar is on the right.
     let mut e = Entry {
+        link: LinkId::new(1),
         id: FileId::new(1),
         mtime: 0,
         turns_queued: 0,
@@ -559,7 +560,7 @@ fn real_names_sort_and_scope_as_the_reference() {
     let c = crate::core::Catalog::open(std::path::Path::new(&path), rules, Role::Keeper).unwrap();
     let files: Vec<(String, String)> = raw::rows_of(
         &c,
-        "SELECT CAST(fo.path AS TEXT), CAST(f.name AS TEXT) FROM files f JOIN folders fo ON fo.id = f.folder_id",
+        "SELECT CAST(fo.path AS TEXT), CAST(l.name AS TEXT) FROM links l JOIN folders fo ON fo.id = l.folder_id",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     );
@@ -591,10 +592,10 @@ fn real_names_sort_and_scope_as_the_reference() {
     for (a, b) in &changed {
         eprintln!("order changed: {a:?} now before {b:?}");
     }
-    // The grid's SQL order of every present file is the Rust sort of the keys (`order_key_of`, then the id).
+    // The grid's SQL order of every present link is the Rust sort of the keys (`order_key_of`, then the link's id).
     let present: Vec<(i64, Vec<u8>, Vec<u8>)> = raw::rows_of(
         &c,
-        "SELECT f.id, fo.path, f.name FROM files f JOIN folders fo ON fo.id = f.folder_id WHERE f.missing = 0",
+        "SELECT l.id, fo.path, l.name FROM links l JOIN folders fo ON fo.id = l.folder_id WHERE l.missing = 0",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     );
@@ -607,7 +608,13 @@ fn real_names_sort_and_scope_as_the_reference() {
         .collect();
     by_rust.sort();
     let rust: Vec<i64> = by_rust.into_iter().map(|(_, _, id)| id).collect();
-    let sql: Vec<i64> = ids(&c, "", true, &Query::default(), Sort::default());
+    let all = folder_of(&c, "");
+    let sql: Vec<i64> = c
+        .list_grid(&all, true, &Query::default(), Sort::default())
+        .unwrap()
+        .iter()
+        .map(|e| e.link.get())
+        .collect();
     assert_eq!(sql, rust, "the SQL order is the Rust sort");
     // Every folder against every scope, recursive and not: the reference match (the parts, each upcased) and the range.
     let folders: Vec<String> = raw::rows_of(&c, "SELECT CAST(path AS TEXT) FROM folders", [], |r| r.get(0));
@@ -708,7 +715,7 @@ fn lists_read_the_order_index(rules: PathRules) {
                 &grid_sql(&scope, &unrated.sql, sort),
                 params_from_iter(values.into_iter().chain(unrated.params)),
             );
-            assert!(plan.contains("USING INDEX files_mn"), "{plan}");
+            assert!(plan.contains("USING INDEX links_mn"), "{plan}");
             assert!(plan.contains("SEARCH mf USING COVERING INDEX sqlite_autoindex_mfolders_1"), "{plan}");
             assert!(!plan.contains("TEMP B-TREE"), "sorted: {plan}");
         }
@@ -716,13 +723,16 @@ fn lists_read_the_order_index(rules: PathRules) {
         let (scope, values) = scope(c.rules(), &folder_of(&c, text), recursive);
         let plan = raw::query_plan(
             &c,
-            &format!("SELECT count(*) FROM {SCOPE_FROM} WHERE f.missing = 0 AND {scope}"),
+            &format!(
+                "SELECT count(*) FROM mfolders mf CROSS JOIN links l INDEXED BY links_mn ON l.mid = mf.id
+                 WHERE l.missing = 0 AND {scope}"
+            ),
             params_from_iter(values),
         );
-        assert!(plan.contains("COVERING INDEX files_mn"), "{plan}");
+        assert!(plan.contains("COVERING INDEX links_mn"), "{plan}");
     }
     let plan = raw::query_plan(&c, FOLDER_COUNTS, []);
-    assert!(plan.contains("COVERING INDEX files_fm") && !plan.contains("TEMP B-TREE"), "{plan}");
+    assert!(plan.contains("COVERING INDEX links_fm") && !plan.contains("TEMP B-TREE"), "{plan}");
 }
 
 under_both_rules!(lists_read_the_order_index, lists_read_the_order_index_windows, lists_read_the_order_index_posix);
@@ -848,7 +858,7 @@ fn the_duplicates_filter_equals_the_exists_reference(rules: PathRules) {
     assert_eq!(check(&c, "a hash taken off an analysis"), [9, 10, 19]);
     raw::set_missing(&c, FileId::new(18));
     assert_eq!(check(&c, "both pixel twins missing"), [9, 10]);
-    c.conn.execute("UPDATE files SET missing = 0 WHERE id = 19", []).unwrap();
+    c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 19", []).unwrap();
     assert_eq!(check(&c, "a missing twin comes back"), [9, 10, 18]);
     raw::set_missing(&c, FileId::new(10));
     assert_eq!(check(&c, "a present twin goes missing"), [10, 18]);
@@ -927,9 +937,9 @@ fn no_duplicates_waits_for_the_pairing_pass(rules: PathRules) {
     c.conn.execute("INSERT INTO pairs_owed(file_id) VALUES (2)", []).unwrap();
     assert!(waits(&c));
     // Owed by a missing file, or a pending one: the pass can't pair it yet, so it does not hold the list back.
-    c.conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+    c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
     assert!(!waits(&c));
-    c.conn.execute("UPDATE files SET missing = 0 WHERE id = 2", []).unwrap();
+    c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
     c.mark_pending(&[pg_model::ids::FileId::new(2)]).unwrap();
     assert!(!waits(&c));
     c.conn.execute("UPDATE files SET pending = 0 WHERE id = 2", []).unwrap();
@@ -991,7 +1001,7 @@ fn grid_lists_sort_as_sqlite_did(rules: PathRules) {
     }
     // Each entry as read alone.
     for e in c.list_grid(&folder_of(&c, ""), true, &Query::default(), Sort::default()).unwrap() {
-        assert_eq!(c.grid_entry(e.id).unwrap(), Some(e));
+        assert_eq!(c.grid_entry(e.link).unwrap(), Some(e));
     }
     let entries = c.list_grid(&folder_of(&c, ""), true, &Query::default(), Sort::default()).unwrap();
     let get = |id: i64| *entries.iter().find(|e| e.id == FileId::new(id)).unwrap();
@@ -1000,7 +1010,7 @@ fn grid_lists_sort_as_sqlite_did(rules: PathRules) {
     assert_eq!((gif.media_type(), gif.duration_ms(), gif.ext.key()), (MediaType::Animated, None, "gif"));
     // Not imported (its analysis failed): no size yet, square.
     assert_eq!((broken.shown_size(), broken.aspect()), ((0, 0), 1.0));
-    assert_eq!(c.grid_entry(FileId::new(99)).unwrap(), None);
+    assert_eq!(c.grid_entry(LinkId::new(99)).unwrap(), None);
 }
 
 under_both_rules!(
@@ -1036,7 +1046,7 @@ fn facets_by_statements(catalog: &Catalog, merged: &Merged, recursive: bool, que
     let count = |skip: Option<Counted>, select: &str, group: &str| -> Result<Vec<(String, i64)>> {
         let cond = condition_without(query, skip);
         let sql = format!(
-            "SELECT {select}, count(*) FROM {SCOPE_FROM} {FILE_JOINS} WHERE f.missing = 0 AND {scope} AND {} {group}",
+            "SELECT {select}, count(*) FROM {SCOPE_FROM} {FILE_JOINS} WHERE l.missing = 0 AND {scope} AND {} {group}",
             cond.sql
         );
         let values = scope_values.iter().cloned().chain(cond.params);
@@ -1045,7 +1055,7 @@ fn facets_by_statements(catalog: &Catalog, merged: &Merged, recursive: bool, que
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     };
     let total: i64 = conn.query_row(
-        &format!("SELECT count(*) FROM {SCOPE_FROM} WHERE f.missing = 0 AND {scope}"),
+        &format!("SELECT count(*) FROM {SCOPE_FROM} WHERE l.missing = 0 AND {scope}"),
         rusqlite::params_from_iter(&scope_values),
         |r| r.get(0),
     )?;
@@ -1055,12 +1065,12 @@ fn facets_by_statements(catalog: &Catalog, merged: &Merged, recursive: bool, que
         .filter_map(|(t, n)| Some((MediaType::from_key(&t)?, n)))
         .collect();
     types.sort();
-    let exts = count(Some(Counted::Exts), "pg_ext(f.ext)", "GROUP BY 1 ORDER BY 2 DESC, 1")?;
+    let exts = count(Some(Counted::Exts), "pg_ext(l.ext)", "GROUP BY 1 ORDER BY 2 DESC, 1")?;
     let cond = condition_without(query, Some(Counted::Borders));
     let mut borders = Vec::new();
     for b in BorderFacet::iter() {
         let sql = format!(
-            "SELECT count(*) FROM {SCOPE_FROM} {FILE_JOINS} WHERE f.missing = 0 AND {scope} AND ({}) AND {}",
+            "SELECT count(*) FROM {SCOPE_FROM} {FILE_JOINS} WHERE l.missing = 0 AND {scope} AND ({}) AND {}",
             cond.sql,
             border_sql(b)
         );
@@ -1172,7 +1182,7 @@ fn a_file_keeps_its_exact_name(rules: PathRules) {
     // A name with no UTF-8 form: a lone surrogate (WTF-8, as Windows holds it; the same bytes are a non-UTF-8 name
     // on Unix). The path the readers give is that name, exactly.
     let name = Name::from_raw(b"x\xED\xA0\x80.jpg");
-    c.conn.execute("UPDATE files SET name = ?1 WHERE id = 1", [name.as_bytes()]).unwrap();
+    c.conn.execute("UPDATE links SET name = ?1 WHERE file_id = 1", [name.as_bytes()]).unwrap();
     let path = c.file_path(FileId::new(1)).unwrap().unwrap();
     assert_eq!(path.parts.last(), Some(&name));
     assert_eq!(c.file_source(FileId::new(1)).unwrap().unwrap().path, path);

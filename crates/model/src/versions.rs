@@ -65,7 +65,7 @@ pub const THUMB_OUTPUT_VERSION: i64 = 1;
 
 /// The version of the key algorithm (`pg_model::rules`'s keys: `folders.path_key`, the spelling a folder is found by;
 /// `mfolders.key`, the drive-free folder key the grid orders by; and the name key of the `path_name_key` SQL function,
-/// which the `files_mn` index holds). `path_key` is the folder's identity (one row per spelling in any case under the
+/// which the `links_mn` index holds). `path_key` is the folder's identity (one row per spelling in any case under the
 /// Windows rules); the Windows fold is NTFS's per-unit upcase through an embedded table (`pg_model::upcase`), and the
 /// Posix keys are the exact bytes. Bump it when a key changes for the same name, or when a key's meaning does. The
 /// catalog's `key_version` mark is this with the table's hash (`upcase::TABLE_HASH`): either changing recomputes the

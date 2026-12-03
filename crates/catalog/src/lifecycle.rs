@@ -254,12 +254,12 @@ pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<(
 /// the merged folder of its key (made when there is none; its files follow, `ON UPDATE CASCADE`), the merged folders no
 /// folder has deleted, and the folder ledger's keys likewise (a folder's failure is one row, the lowest id kept). Only
 /// the rows whose key changed are written. A row whose path doesn't parse under the catalog's rules keeps its keys,
-/// which is logged, not an error. The files hold no key: their name index (`files_mn`, on the name key's function) is
+/// which is logged, not an error. The links hold no key: their name index (`links_mn`, on the name key's function) is
 /// rebuilt by the caller that changed the algorithm ([`set_key_version`]).
 ///
 /// Paths stored outside the folder rows are not re-keyed: a queued write's temp file (`file_writes.temp`), the paths in
 /// a notice's JSON (`notices.data`), and the `folder` column of the `thumb_sources` view, which names the survivor's
-/// spelling for a merged folder's files. Nothing looks a folder up by one of them: a file's folder is its `folder_id`.
+/// spelling for a merged folder's files. Nothing looks a folder up by one of them: a link's folder is its `folder_id`.
 #[cfg(test)]
 pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
     let folders: Vec<StoredFolder> = tx
@@ -317,11 +317,11 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
             tx.execute("UPDATE folders SET path_key = ?1 WHERE id = ?2", rusqlite::params![path_key, id])?;
         }
         if merged_key != stored_merged {
-            // The merged folder of the new key, found or made: the folder moves to it, and its files with it (the cascade;
+            // The merged folder of the new key, found or made: the folder moves to it, and its links with it (the cascade;
             // written out too, for a connection whose foreign keys are off, where it is the only move).
             let mid = merged_folder(tx, merged_key)?;
             tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", rusqlite::params![mid, id])?;
-            tx.execute("UPDATE files SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?;
+            tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?;
         }
     }
     // The merged folders no folder is in any more: a key of the old algorithm, or a merged folder's last folder merged.
@@ -331,7 +331,7 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
 }
 
 /// The id of the merged folder whose key is `key` (`mfolders`), made if there is none: a folder's row takes it, and so do
-/// its files (`files.mid`). The writers take it too (`writers::ScanWriter`).
+/// its links (`links.mid`). The writers take it too (`writers::ScanWriter`).
 pub(crate) fn merged_folder(tx: &Connection, key: &[u8]) -> Result<i64> {
     let found: Option<i64> =
         tx.prepare_cached("SELECT id FROM mfolders WHERE key = ?1")?.query_row([key], |r| r.get(0)).optional()?;
@@ -343,14 +343,14 @@ pub(crate) fn merged_folder(tx: &Connection, key: &[u8]) -> Result<i64> {
     }
 }
 
-/// Merge the folder `drop` into `keep`, the same folder: its files are re-pointed to `keep` (and to its merged folder),
-/// and its row is deleted. The files keep their rows and their names, so two files of one name may now share a folder
-/// (no key forbids it, and each file has its own identity). Returns the files moved. A merged folder left with no folder
+/// Merge the folder `drop` into `keep`, the same folder: its links are re-pointed to `keep` (and to its merged folder),
+/// and its row is deleted. The links keep their rows and their names, so two links of one name may now share a folder
+/// (no key forbids it, and each file has its own identity). Returns the links moved. A merged folder left with no folder
 /// is the caller's to delete.
 #[cfg(test)]
 pub(crate) fn merge_folder(tx: &Transaction<'_>, keep: i64, drop: i64) -> Result<u64> {
     let moved = tx.execute(
-        "UPDATE files SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
+        "UPDATE links SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
         rusqlite::params![keep, drop],
     )?;
     tx.execute("DELETE FROM folders WHERE id = ?1", [drop])?;
@@ -392,14 +392,14 @@ fn recompute_failure_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> 
 }
 
 /// Set the catalog's `key_version` mark to this build's, and recompute the keys when it was another ([`recompute_keys`]),
-/// with the name index (`files_mn`): its entries are the name key function's values, which the algorithm changed, so it
+/// with the name index (`links_mn`): its entries are the name key function's values, which the algorithm changed, so it
 /// is rebuilt from the rows by this build's function (on the connection's registration, `schema::register`).
 #[cfg(test)]
 #[expect(dead_code, reason = "the key_version mark's writer (CATALOG_SIZE_PLAN); no caller yet, see the ledger")]
 pub(crate) fn set_key_version(conn: &Connection, rules: PathRules) -> Result<()> {
     set_mark(conn, "key_version", &key_version_text(), |tx| {
         recompute_keys_oracle(tx, rules)?;
-        Ok(tx.execute_batch("REINDEX files_mn")?)
+        Ok(tx.execute_batch("REINDEX links_mn")?)
     })
 }
 
@@ -527,10 +527,10 @@ pub(crate) fn mark_unheld_missing(conn: &Connection) -> Result<()> {
         // The codes stored (`Ext::code`): a later build's table is this one's with more after it, so a code past this
         // build's is an extension it doesn't hold.
         let exts: Vec<i64> = tx
-            .prepare("SELECT DISTINCT ext FROM files WHERE missing = 0")?
+            .prepare("SELECT DISTINCT ext FROM links WHERE missing = 0")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut mark = tx.prepare("UPDATE files SET missing = 1 WHERE ext = ?1 AND missing = 0")?;
+        let mut mark = tx.prepare("UPDATE links SET missing = 1 WHERE ext = ?1 AND missing = 0")?;
         for ext in exts.iter().filter(|&&ext| Ext::from_code(ext).is_none()) {
             mark.execute([ext])?;
         }
@@ -670,11 +670,11 @@ mod log_prune_tests {
     use crate::test_support::rooted;
     use pg_model::rules::PathRules;
 
-    /// A log of the seqs `1..=n`, each a removal of file 1.
+    /// A log of the seqs `1..=n`, each a removal of link 1.
     fn log_of(conn: &Connection, n: i64) {
         conn.execute(
             "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
-             INSERT INTO files_log(seq, file_id, kind) SELECT i, 1, 'removed' FROM k",
+             INSERT INTO files_log(seq, link_id, kind) SELECT i, 1, 'removed' FROM k",
             [n],
         )
         .unwrap();
@@ -742,16 +742,16 @@ mod key_version_tests {
             .unwrap();
     }
 
-    /// The stored keys: each folder's path key and its merged folder's key, by id, then each file's merged folder's key
-    /// (which the file's `mid` names), by id.
+    /// The stored keys: each folder's path key and its merged folder's key, by id, then each link's merged folder's key
+    /// (which the link's `mid` names), by id.
     fn keys_of(c: &Catalog) -> Vec<Vec<u8>> {
         let column = |sql: &str| -> Vec<Vec<u8>> {
             c.conn.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
         };
         let folders = column("SELECT fo.path_key FROM folders fo ORDER BY fo.id");
         let merged = column("SELECT m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid ORDER BY fo.id");
-        let files = column("SELECT m.key FROM files f JOIN mfolders m ON m.id = f.mid ORDER BY f.id");
-        folders.into_iter().chain(merged).chain(files).collect()
+        let links = column("SELECT m.key FROM links l JOIN mfolders m ON m.id = l.mid ORDER BY l.id");
+        folders.into_iter().chain(merged).chain(links).collect()
     }
 
     /// A catalog at `name` with one folder and two files, and the keys they were stored with.
@@ -863,14 +863,21 @@ mod key_version_tests {
         tx.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
         {
             let jpg = pg_model::media::Ext::of("jpg").unwrap().code();
-            let mut insert = tx
+            let mut file = tx
                 .prepare(
-                    "INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-                     VALUES (1, ?1, 1, (SELECT mid FROM folders WHERE id = 1), ?2, ?3, 0, 1, 1)",
+                    "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
+                     VALUES (?1, 1, ?1, 0, 1, 1, 0, 0)",
+                )
+                .unwrap();
+            let mut link = tx
+                .prepare(
+                    "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                     VALUES (?1, ?1, 1, (SELECT mid FROM folders WHERE id = 1), ?2, ?3, 1, 1, 0, 0)",
                 )
                 .unwrap();
             for n in 0..FILES {
-                insert.execute(params![n + 1, format!("f{n:06}.jpg").as_bytes(), jpg]).unwrap();
+                file.execute([n + 1]).unwrap();
+                link.execute(params![n + 1, format!("f{n:06}.jpg").as_bytes(), jpg]).unwrap();
             }
         }
         tx.commit().unwrap();
@@ -892,12 +899,12 @@ mod key_version_tests {
         let wrong: i64 = c
             .conn
             .query_row(
-                "SELECT count(*) FROM files f JOIN mfolders m ON m.id = f.mid WHERE m.key <> ?1",
+                "SELECT count(*) FROM links l JOIN mfolders m ON m.id = l.mid WHERE m.key <> ?1",
                 [&folder_key],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(wrong, 0, "every file is in its folder's merged folder after the recompute");
+        assert_eq!(wrong, 0, "every link is in its folder's merged folder after the recompute");
         // The file is `f123456.jpg`. Windows compares names without case (NTFS), so the lookup spells it in capitals there;
         // POSIX compares the exact bytes, so it spells the name as stored. Each is spelled for the rules in use.
         let typed = if PATH_RULES == PathRules::Windows { r"D:\p\F123456.JPG" } else { r"D:\p\f123456.jpg" };
@@ -1005,7 +1012,7 @@ mod tests {
             "SELECT count(*) FROM thumb_volumes",
             "SELECT count(*) FROM file_failures",
             "SELECT seq FROM thumb_clock",
-            "SELECT count(*) FROM files INDEXED BY files_mn WHERE mid = 1 AND missing = 0",
+            "SELECT count(*) FROM links INDEXED BY links_mn WHERE mid = 1 AND missing = 0",
         ] {
             let n: i64 = bare.query_row(sql, [], |r| r.get(0)).unwrap_or_else(|e| panic!("{sql}: {e}"));
             assert!(n >= 0, "{sql}");
@@ -1014,8 +1021,8 @@ mod tests {
         assert_eq!(check, "ok");
         let refused = bare
             .execute(
-                "INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-                 SELECT volume, file_ref + 1, folder_id, mid, x'622e6a7067', ext, kind, size, mtime FROM files",
+                "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT file_id, folder_id, mid, x'622e6a7067', ext, size, mtime, missing, changed FROM links",
                 [],
             )
             .unwrap_err()
@@ -1062,7 +1069,7 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         let open = Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).unwrap();
         let edited = Connection::open(&path).unwrap();
-        edited.execute_batch("CREATE INDEX extra_names ON files(name);").unwrap();
+        edited.execute_batch("CREATE INDEX extra_names ON links(name);").unwrap();
         drop(edited);
 
         let err = Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).err().expect("refused");
@@ -1151,7 +1158,7 @@ mod tests {
         assert!(c.add_root(&p(rules, r"D:\p")).unwrap());
         drop(c);
         let edited = Connection::open(&path).unwrap();
-        edited.execute_batch("CREATE INDEX extra_names ON files(name);").unwrap();
+        edited.execute_batch("CREATE INDEX extra_names ON links(name);").unwrap();
         drop(edited);
 
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
@@ -1161,7 +1168,7 @@ mod tests {
         let disk = raw::on_disk(&path);
         assert!(is_current(&disk).unwrap());
         let names: Vec<(i64, String)> = disk
-            .prepare("SELECT id, CAST(name AS TEXT) FROM files ORDER BY id")
+            .prepare("SELECT file_id, CAST(name AS TEXT) FROM links ORDER BY file_id")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap()
@@ -1198,7 +1205,7 @@ mod tests {
         assert!(c.add_root(&p(rules, "/p")).unwrap());
         drop(c);
         let edited = Connection::open(&path).unwrap();
-        edited.execute_batch("CREATE INDEX extra_names ON files(name);").unwrap();
+        edited.execute_batch("CREATE INDEX extra_names ON links(name);").unwrap();
         drop(edited);
 
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
@@ -1478,7 +1485,7 @@ mod tests {
         // The same object names: an added column, an index on other columns, an object this build doesn't make.
         for (name, sql, named) in [
             ("edited-column", "ALTER TABLE files ADD COLUMN extra INTEGER;", "files"),
-            ("edited-index", "DROP INDEX files_seq; CREATE INDEX files_seq ON files(name);", "files_seq"),
+            ("edited-index", "DROP INDEX files_seq; CREATE INDEX files_seq ON files(size);", "files_seq"),
             ("edited-table", "CREATE TABLE extra(x INTEGER);", "extra"),
         ] {
             let dir = run_folder(SCRATCH, &format!("{name}-{}", rules_name(rules))).unwrap();
@@ -1551,14 +1558,20 @@ mod tests {
             }
             // What a build that holds `xyz` leaves: its row (its code, past this build's table), and its set in the mark
             // (its scan stamped it).
-            c.conn.execute("UPDATE files SET ext = ?2 WHERE name = ?1", params![b"b.jpg".to_vec(), LATER_EXT]).unwrap();
+            c.conn.execute("UPDATE links SET ext = ?2 WHERE name = ?1", params![b"b.jpg".to_vec(), LATER_EXT]).unwrap();
             c.conn.execute("UPDATE meta SET value = 'jpg,xyz;mp4' WHERE key = 'held_exts'", []).unwrap();
         }
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
         c.run_upgrades(&|| false).unwrap();
-        let missing: i64 =
-            c.conn.query_row("SELECT missing FROM files WHERE ext = ?1", [LATER_EXT], |r| r.get(0)).unwrap();
-        assert_eq!(missing, 1);
+        let missing: (i64, i64) = c
+            .conn
+            .query_row(
+                "SELECT l.missing, f.missing FROM links l JOIN files f ON f.id = l.file_id WHERE l.ext = ?1",
+                [LATER_EXT],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(missing, (1, 1), "the link, and its file with it");
         let mark: String =
             c.conn.query_row("SELECT value FROM meta WHERE key = 'held_exts'", [], |r| r.get(0)).unwrap();
         assert_eq!(mark, pg_model::media::held_exts());
@@ -1592,7 +1605,7 @@ mod tests {
         let present = |c: &Catalog, name: &str| -> bool {
             let missing: i64 = c
                 .conn
-                .query_row("SELECT missing FROM files WHERE name = ?1", [name.as_bytes().to_vec()], |r| r.get(0))
+                .query_row("SELECT missing FROM links WHERE name = ?1", [name.as_bytes().to_vec()], |r| r.get(0))
                 .unwrap();
             missing == 0
         };
@@ -1627,7 +1640,7 @@ mod tests {
         lease(&mut c, scan, &p(rules, r"D:\x")).pair_after_scan(coverage).unwrap();
         assert_eq!(mark(&c), pg_model::media::held_exts(), "the pairing after the scan stamps the mark");
         // The other build records a row of an extension this one doesn't hold, and stamps its set.
-        c.conn.execute("UPDATE files SET ext = ?2 WHERE name = ?1", params![b"b.jpg".to_vec(), LATER_EXT]).unwrap();
+        c.conn.execute("UPDATE links SET ext = ?2 WHERE name = ?1", params![b"b.jpg".to_vec(), LATER_EXT]).unwrap();
         c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), rules).unwrap();
@@ -1636,7 +1649,7 @@ mod tests {
         assert_eq!(mark(&c), pg_model::media::held_exts());
         // With this build's set as the mark, a start reads no file: a row it doesn't hold is left as it is.
         c.conn
-            .execute("UPDATE files SET ext = ?2, missing = 0 WHERE name = ?1", params![b"a.jpg".to_vec(), LATER_EXT])
+            .execute("UPDATE links SET ext = ?2, missing = 0 WHERE name = ?1", params![b"a.jpg".to_vec(), LATER_EXT])
             .unwrap();
         drop(c);
         let c = Catalog::prepare(&path, versions(), rules).unwrap();

@@ -475,12 +475,18 @@ NOT_CARRIED side table of `folders`, which has a row for every directory (below)
 
 - `files` keeps identity (`volume`, `file_ref`, `created`), `size`, `mtime`, `kind`, `missing`, `pending`, `seq`,
   `changed`, `unpaired`, `turns` and the rest of the per-file state, and the per-file data (analysis, ratings, writes).
-- **`links(id, file_id, folder_id, mid, name, ext, size, mtime, ctime, missing)`**, `UNIQUE(folder_id, name)` on the exact
-  name bytes (an NTFS folder can hold two names that differ only in case, through POSIX-namespace links),
-  `FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE` (as `files` has it today), and `file_id`
+- **`links(id, file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)`** (built 2026-12-03,
+  `baseline.sql`; `created` is the listing's creation time, the column `files` has), with
+  `FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE` (as `files` had it), and `file_id`
   referencing `files` with `ON DELETE CASCADE`. It takes `folder_id`, `mid`, `name` and `ext` off `files`.
+  - **Names are not unique.** `links_name ON links(folder_id, name)` indexes the exact name bytes (an NTFS folder can hold
+    two names that differ only in case, through POSIX-namespace links) but is not `UNIQUE`: a file that replaced another
+    under the same name has its link there while the other's stays until the walk's sweep, and the pairing's replacement
+    tier reads the two together (`REPLACED_BY`, `crates/catalog/src/pair.rs`).
   - **Indexes move with them:** `files_mn` becomes `links_mn`, `files_fm` (`folder_id, mid, missing`) becomes
-    `links_fm`, and `links_file` on `file_id` is new. `files_identity` and `files_present_order` stay on `files`.
+    `links_fm`, and `links_file` on `(file_id, missing)` is new. `files_identity` and `files_present_order` stay on
+    `files`. The link a file is read and written through is its first present link by id (`file_link!`,
+    `crates/catalog/src/sql.rs`).
     `files_unpaired`, keyed on `folder_id` today (`baseline.sql:411`, for `unpaired_with_data`,
     `crates/catalog/src/pair.rs`), becomes `files(id) WHERE unpaired = 1`, and that count joins to the root's folders
     through `links`.
@@ -507,9 +513,31 @@ NOT_CARRIED side table of `folders`, which has a row for every directory (below)
   are those of its present link with the greatest (mtime, size), a rule that does not depend on the order the links are
   met; the stale copy has the older mtime, so the rule picks the copy closest to the live file. A link write that
   changes the file's values goes through the same rule, and only a change of the file's values bumps `content_gen`.
+  - **Built as triggers (2026-12-03).** `links_file_inserted`, `links_file_updated` (on `size`, `mtime`, `missing`) and
+    `links_file_deleted` derive the file's `size`, `mtime` and `missing` from its links: missing when no link is present,
+    and a file with no present link keeps the values it had. No statement writes those three columns of `files`: the
+    writers write links, and a rewrite of the app's writes every link of the file (`REWRITTEN_LINKS`,
+    `crates/catalog/src/queue.rs`). The stored flag a writer sets is the link's, so the missing-writer rule
+    (`crates/catalog/src/missing_writes.rs`) and the verification build's write guard (`crates/dbfile/src/write_tag.rs`)
+    are on `links.missing`; both refuse a statement's write of `files.missing`, which only the triggers make.
 - **Order by link.** The grid shows one entry per present link, ordered by `(mfolders.key, path_name_key(name), id)` of
   the link (today the file's, `crates/catalog/src/browse/read/grid.rs:187`). The Duplicates filter is per file: two
   links of one file are not duplicates of each other.
+- **Grid entries are keyed by link (user decision, 2026-12-03).** Every grid consumer keys entries by `FileId` today
+  (`pg_model::grid::Entry::id`; the app, the desktop, the web client, selection, the change feed), so two links of one
+  file would collide. An entry gets a `LinkId` and carries its file's `FileId`: the grid, selection, keyset paging and
+  the change feed (the `changed` stamps and `files_log`) are per link; ratings, turns, thumbnails, analysis and writes
+  go to the file. An entry's change number is the greater of its link's `changed` and its file's (built 2026-12-03): a
+  link's own changes (a new link, a rename, a move, a missing flip) stamp the link, the file's changes stamp the file as
+  they do today, so a change to a file needs no write to its links. `files_log` logs link ids (`link_id`).
+  - Step 1 moves the catalog, the app's replies and the grid models to links (`Entry::link`,
+    `Catalog::grid_entry(LinkId)`, `grid_entries` giving every present link of the files asked for). The desktop's and
+    the web client's selection, `edited` and `pending` sets still key by `FileId`, so two entries of one file select
+    together; the walk already writes a second link when it lists two names of one file under one root, so their move
+    to `LinkId` is step 1's.
+  - **A file under another root is still `Recorded::Foreign` in step 1** (`crates/catalog/src/writers.rs`): a file whose
+    present links are all under another root is that root's, and this root's walk writes no link of it. Step 2 gives it
+    a link in every root that lists it.
 - **Root removal** deletes the root's links (today `remove_root` takes the root's files out for good,
   `crates/catalog/src/roots.rs:149`); a file with a link under another root stays, and a file left with no link is
   deleted.
@@ -671,11 +699,12 @@ writes through it, unelevated. It keeps the rules of `docs/plans/SCAN_OPTIMIZATI
   batch. UPDATE triggers stay where many writers change a column (`files_listing_changed`, `files_source_changed`).
 - **"Seen by this pass" is a set the pass holds, not a column it writes.** Today's `temp.scan_seen(id INTEGER PRIMARY
   KEY, unpaired)` with its partial index `scan_seen_unpaired` (`crates/catalog/src/roots.rs:420–421`) becomes two sets,
-  for one scan at a time: `temp.scan_seen_links(id INTEGER PRIMARY KEY)` and `temp.scan_seen_files(id INTEGER PRIMARY
-  KEY, unpaired)` with a partial index on `id WHERE unpaired = 1`. They are made by the first pass on a connection,
-  outside any transaction, and emptied when its lease ends. The link sweep reads the link set; `mark_missing` and the
-  identity pairing read the file set (a file is seen when any of its links is), so a pass that changes nothing writes
-  nothing, and `links` has no `last_scan`.
+  for one scan at a time: `temp.scan_seen_links(id INTEGER PRIMARY KEY)` and the file set, which keeps its name
+  `temp.scan_seen(id INTEGER PRIMARY KEY, unpaired)` with its partial index on `id WHERE unpaired = 1` (built
+  2026-12-03, `ensure_seen`). They are made by the first pass on a connection, outside any transaction, and emptied when
+  a walk begins and when its lease ends. The sweep (`mark_missing`) reads the link set; the identity pairing reads the
+  file set (a file is seen when any of its links is), so a pass that changes nothing writes nothing, and `links` has no
+  `last_scan`.
   - The pairing's fresh rows are the file set's unpaired entries, through its own partial index, joined to `files` with
     `unpaired = 1` checked again (`crates/catalog/src/pair.rs`). `files_unpaired` serves another read, the
     `unpaired_with_data` count over a root.

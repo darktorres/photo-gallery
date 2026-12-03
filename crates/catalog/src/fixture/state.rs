@@ -100,16 +100,17 @@ pub fn age_leases(c: &Catalog, secs: i64) -> Result<()> {
     Ok(())
 }
 
-/// A file changed on disk: its mtime is `mtime`, and its analysis follows, as a metadata write's does.
+/// A file changed on disk: its mtime is `mtime` (on its links, which the file takes it from), and its analysis follows,
+/// as a metadata write's does.
 pub fn change_mtime(c: &Catalog, id: FileId, mtime: i64) -> Result<()> {
-    c.conn.execute("UPDATE files SET mtime = ?2 WHERE id = ?1", params![id.get(), mtime])?;
+    c.conn.execute("UPDATE links SET mtime = ?2 WHERE file_id = ?1", params![id.get(), mtime])?;
     c.conn.execute("UPDATE analysis SET mtime = ?2 WHERE file_id = ?1", params![id.get(), mtime])?;
     Ok(())
 }
 
-/// The files the catalog lists and has not found missing, by name.
+/// The files the catalog lists and has not found missing, by name: each at each of its present links.
 pub fn present_files(c: &Catalog) -> Result<Vec<(FileId, String)>> {
-    let mut stmt = c.conn.prepare("SELECT id, name FROM files WHERE missing = 0 ORDER BY name")?;
+    let mut stmt = c.conn.prepare("SELECT file_id, name FROM links WHERE missing = 0 ORDER BY name")?;
     // A name with no UTF-8 form is shown lossily (its display form), so the listing never fails on one.
     let rows = stmt.query_map([], |r| {
         let name: Vec<u8> = r.get(1)?;
@@ -118,28 +119,33 @@ pub fn present_files(c: &Catalog) -> Result<Vec<(FileId, String)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The id of the file called `name`.
+/// The id of the file called `name` (the file of the first link of that name).
 pub fn file_id(c: &Catalog, name: &str) -> Result<FileId> {
-    Ok(FileId::new(c.conn.query_row("SELECT id FROM files WHERE name = ?1", [name.as_bytes()], |r| r.get(0))?))
+    Ok(FileId::new(c.conn.query_row(
+        "SELECT file_id FROM links WHERE name = ?1 ORDER BY id LIMIT 1",
+        [name.as_bytes()],
+        |r| r.get(0),
+    )?))
 }
 
 /// The id and the full path the database has for the file called `name` (its folder's path, the separator, the
 /// name, as the catalog's rules display it).
 pub fn file_and_path(c: &Catalog, name: &str) -> Result<(FileId, pg_model::rules::Path)> {
-    let id: i64 = c.conn.query_row("SELECT id FROM files WHERE name = ?1", [name.as_bytes()], |r| r.get(0))?;
-    let path = c.file_path(FileId::new(id))?.ok_or(Error::NotInCatalog { id })?;
-    Ok((FileId::new(id), path))
+    let id = file_id(c, name)?;
+    let path = c.file_path(id)?.ok_or(Error::NotInCatalog { id: id.get() })?;
+    Ok((id, path))
 }
 
 /// The turn the file holds in the catalog (`files.turns`), by name.
 pub fn file_rotation(c: &Catalog, name: &str) -> Result<Turns> {
-    let stored: i64 = c.conn.query_row("SELECT turns FROM files WHERE name = ?1", [name.as_bytes()], |r| r.get(0))?;
+    let id = file_id(c, name)?;
+    let stored: i64 = c.conn.query_row("SELECT turns FROM files WHERE id = ?1", [id.get()], |r| r.get(0))?;
     Ok(Turns::of(stored))
 }
 
-/// Marks the file missing, as a scan that doesn't find it does.
+/// Marks the file missing, as a scan that doesn't find it does: its links go missing, and it follows them.
 pub fn mark_missing(c: &Catalog, id: FileId) -> Result<()> {
-    c.conn.execute("UPDATE files SET missing = 1 WHERE id = ?1", [id.get()])?;
+    c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = ?1", [id.get()])?;
     Ok(())
 }
 
@@ -155,13 +161,14 @@ pub fn file_rating_of(c: &Catalog, id: FileId) -> Result<Option<u8>> {
 
 /// The `borders_due` flag of the file called `name`: 1 while the borders pass still has to read it.
 pub fn borders_due(c: &Catalog, name: &str) -> Result<i64> {
-    Ok(c.conn.query_row("SELECT borders_due FROM files WHERE name = ?1", [name.as_bytes()], |r| r.get(0))?)
+    let id = file_id(c, name)?;
+    Ok(c.conn.query_row("SELECT borders_due FROM files WHERE id = ?1", [id.get()], |r| r.get(0))?)
 }
 
 /// Whether the file called `name` owes its pairs (a `pairs_owed` row): true until the pairing pass has paired it.
 pub fn owes_pairs(c: &Catalog, name: &str) -> Result<bool> {
     Ok(c.conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pairs_owed o JOIN files f ON f.id = o.file_id WHERE f.name = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM pairs_owed o JOIN links l ON l.file_id = o.file_id WHERE l.name = ?1)",
         [name.as_bytes()],
         |r| r.get(0),
     )?)
@@ -190,8 +197,12 @@ pub fn on_lost_volume(c: &Catalog, id: FileId, volume: i64, name: &str) -> Resul
     // The volume's serial, interned as a writer interns it.
     c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [volume])?;
     c.conn.execute(
-        "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2), name = ?3, missing = 1 WHERE id = ?1",
-        params![id.get(), volume, name.as_bytes()],
+        "UPDATE links SET name = ?2, missing = 1 WHERE file_id = ?1",
+        params![id.get(), name.as_bytes()],
+    )?;
+    c.conn.execute(
+        "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2) WHERE id = ?1",
+        params![id.get(), volume],
     )?;
     Ok(())
 }
@@ -216,14 +227,15 @@ pub fn allow_pair_writes(c: &Catalog) -> Result<()> {
 
 /// Make the borders of the file called `name` due again, its file unchanged (as an analysis made again does).
 pub fn make_borders_due(c: &Catalog, name: &str) -> Result<()> {
-    c.conn.execute("UPDATE files SET borders_due = 1 WHERE name = ?1", [name.as_bytes()])?;
+    let id = file_id(c, name)?;
+    c.conn.execute("UPDATE files SET borders_due = 1 WHERE id = ?1", [id.get()])?;
     Ok(())
 }
 
 /// The width and height the analysis holds for each present file, by name.
 pub fn analysis_sizes(c: &Catalog) -> Result<Vec<(u32, u32)>> {
     let mut stmt =
-        c.conn.prepare("SELECT a.width, a.height FROM analysis a JOIN files f ON f.id = a.file_id ORDER BY f.name")?;
+        c.conn.prepare("SELECT a.width, a.height FROM analysis a JOIN links l ON l.file_id = a.file_id ORDER BY l.name")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -250,8 +262,8 @@ pub type StoredHashes = (String, Option<Vec<u8>>, Option<Vec<u8>>);
 /// Every present file's stored hashes, by name.
 pub fn stored_hashes(c: &Catalog) -> Result<Vec<StoredHashes>> {
     let mut stmt = c.conn.prepare(
-        "SELECT CAST(f.name AS TEXT), a.file_hash, a.pixel_hash
-             FROM files f JOIN analysis a ON a.file_id = f.id ORDER BY f.name",
+        "SELECT CAST(l.name AS TEXT), a.file_hash, a.pixel_hash
+             FROM links l JOIN analysis a ON a.file_id = l.file_id ORDER BY l.name",
     )?;
     Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
 }
@@ -259,10 +271,10 @@ pub fn stored_hashes(c: &Catalog) -> Result<Vec<StoredHashes>> {
 /// The media rows of the present files (see [`MediaRow`]).
 pub fn media_rows(c: &Catalog) -> Result<Vec<MediaRow>> {
     let mut stmt = c.conn.prepare(concat!(
-        "SELECT CAST(f.name AS TEXT), CASE f.kind WHEN ",
+        "SELECT CAST(l.name AS TEXT), CASE f.kind WHEN ",
         pg_model::kind_video!(),
         " THEN 'video' ELSE 'image' END, a.width, a.height, a.duration_ms, a.poster_ms, a.pixel_hash IS NULL
-             FROM files f JOIN analysis a ON a.file_id = f.id ORDER BY f.name"
+             FROM files f JOIN links l ON l.file_id = f.id JOIN analysis a ON a.file_id = f.id ORDER BY l.name"
     ))?;
     let rows =
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
@@ -272,7 +284,7 @@ pub fn media_rows(c: &Catalog) -> Result<Vec<MediaRow>> {
 /// The capture time the analysis holds for the file called `name`, if it has one.
 pub fn taken_of(c: &Catalog, name: &str) -> Result<Option<i64>> {
     Ok(c.conn.query_row(
-        "SELECT taken FROM analysis a JOIN files f ON f.id = a.file_id WHERE f.name = ?1",
+        "SELECT taken FROM analysis a JOIN links l ON l.file_id = a.file_id WHERE l.name = ?1",
         [name.as_bytes()],
         |r| r.get(0),
     )?)

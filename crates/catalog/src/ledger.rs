@@ -274,9 +274,11 @@ impl Catalog {
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare_cached(concat!(
-            "SELECT f.id, (SELECT path FROM folders WHERE id = f.folder_id), f.name, l.error, l.retry, l.first_seen,
+            "SELECT f.id, (SELECT path FROM folders WHERE id = k.folder_id), k.name, l.error, l.retry, l.first_seen,
                     l.serial > ?1
-             FROM file_failures l JOIN files f ON f.id = l.file_id WHERE l.pass = ?3 AND l.",
+             FROM file_failures l JOIN files f ON f.id = l.file_id JOIN links k ON k.id = ",
+            file_link!("f"),
+            " WHERE l.pass = ?3 AND l.",
             live_failures!(),
             " ORDER BY l.serial DESC, l.id DESC LIMIT ?2"
         ))?;
@@ -873,7 +875,7 @@ mod tests {
         assert_eq!(hidden(&c), 1, "pending now: hidden");
         c.conn.execute("UPDATE files SET pending = 0 WHERE id = 1", []).unwrap();
         assert_eq!(hidden(&c), 0, "not pending: listed");
-        c.conn.execute("UPDATE files SET missing = 1 WHERE id = 1", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 1", []).unwrap();
         assert_eq!(hidden(&c), 1, "missing: hidden");
     }
 
@@ -914,7 +916,7 @@ mod tests {
         raw::set_missing(&c, FileId::new(1));
         assert!(!state(&c, IMPORT).live);
         assert!(c.failed_files(FilePass::Import, 10).unwrap().is_empty());
-        c.conn.execute("UPDATE files SET missing = 0 WHERE id = 1", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 1", []).unwrap();
         quiet(&c, "back from missing");
         // A new IMPORT_VERSION: pending, so not listed; failing again on the same bytes, listed as it was.
         raw::older_import_version(&c);
@@ -975,7 +977,7 @@ mod tests {
         c.mark_ledger_read(THUMBS, newest(&c, THUMBS), 11).unwrap();
         raw::set_missing(&c, FileId::new(1));
         assert!(!state(&c, THUMBS).shown);
-        c.conn.execute("UPDATE files SET missing = 0 WHERE id = 1", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 0 WHERE file_id = 1", []).unwrap();
         assert_eq!(serials(&c, "thumbs"), before);
         let back = state(&c, THUMBS);
         assert!(back.shown && !back.new && !back.unread, "{back:?}");

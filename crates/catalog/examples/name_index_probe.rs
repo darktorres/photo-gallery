@@ -1,9 +1,9 @@
 //! Gate G1 of `docs/plans/CATALOG_SIZE_PLAN.md`: what the name index's key function costs against an index of the exact
 //! bytes. `name_index_probe <catalog.sqlite>` copies a catalog of this layout (a carried one) and, on the copy, times:
 //!
-//! - building each index: `files_mn(mid, missing, path_name_key(name))`, the catalog's, and `(mid, missing, name)`;
-//! - 100,000 inserts of file rows with one of the two indexes on the table (the other dropped), in one transaction
-//!   rolled back;
+//! - building each index: `links_mn(mid, missing, path_name_key(name))`, the catalog's, and `(mid, missing, name)`;
+//! - 100,000 inserts of links with one of the two indexes on the table (the other dropped), in one transaction rolled
+//!   back;
 //! - 200,000 pinned name lookups through each, the pairing's shape (the key's probe with the exact name as the
 //!   residual, or the exact name alone), cycling over the catalog's own names.
 //!
@@ -31,8 +31,8 @@ const INSERTS: i64 = 100_000;
 const LOOKUPS: usize = 200_000;
 
 /// The exact-bytes index the function's is compared with: the same columns, the name's bytes in the key's place.
-const EXACT: &str = "CREATE INDEX probe_exact ON files(mid, missing, name)";
-const KEYED: &str = "CREATE INDEX files_mn ON files(mid, missing, path_name_key(name))";
+const EXACT: &str = "CREATE INDEX probe_exact ON links(mid, missing, name)";
+const KEYED: &str = "CREATE INDEX links_mn ON links(mid, missing, path_name_key(name))";
 
 fn main() -> Result<()> {
     let Some(source) = std::env::args().nth(1) else { bail!("usage: name_index_probe <catalog.sqlite>") };
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
     let mut out = std::io::stdout().lock();
 
     // The builds, each on a table without the other.
-    conn.execute_batch("DROP INDEX files_mn")?;
+    conn.execute_batch("DROP INDEX links_mn")?;
     let exact_build = timed(|| Ok(conn.execute_batch(EXACT)?))?;
     conn.execute_batch("DROP INDEX probe_exact")?;
     let keyed_build = timed(|| Ok(conn.execute_batch(KEYED)?))?;
@@ -63,7 +63,7 @@ fn main() -> Result<()> {
     let (mut keyed_inserts, mut exact_inserts) = (Duration::MAX, Duration::MAX);
     for _ in 0..2 {
         keyed_inserts = keyed_inserts.min(inserts(&conn)?);
-        conn.execute_batch(&format!("DROP INDEX files_mn; {EXACT}"))?;
+        conn.execute_batch(&format!("DROP INDEX links_mn; {EXACT}"))?;
         exact_inserts = exact_inserts.min(inserts(&conn)?);
         conn.execute_batch(&format!("DROP INDEX probe_exact; {KEYED}"))?;
     }
@@ -72,12 +72,12 @@ fn main() -> Result<()> {
     // The lookups, with both indexes there, each pinned, each run twice (the better run).
     conn.execute_batch(EXACT)?;
     let names: Vec<(i64, i64, Vec<u8>)> = conn
-        .prepare("SELECT id, mid, name FROM files ORDER BY id")?
+        .prepare("SELECT id, mid, name FROM links ORDER BY id")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let keyed_sql = "SELECT id FROM files INDEXED BY files_mn WHERE mid = ?1 AND missing IN (0, 1)
+    let keyed_sql = "SELECT id FROM links INDEXED BY links_mn WHERE mid = ?1 AND missing IN (0, 1)
          AND path_name_key(name) = path_name_key(?2) AND name = ?2 AND id <> ?3";
-    let exact_sql = "SELECT id FROM files INDEXED BY probe_exact WHERE mid = ?1 AND missing IN (0, 1) AND name = ?2
+    let exact_sql = "SELECT id FROM links INDEXED BY probe_exact WHERE mid = ?1 AND missing IN (0, 1) AND name = ?2
          AND id <> ?3";
     let (mut keyed_lookups, mut exact_lookups) = (Duration::MAX, Duration::MAX);
     let (mut keyed_found, mut exact_found) = (0, 0);
@@ -127,17 +127,18 @@ fn ms(d: Duration) -> u128 {
     d.as_millis()
 }
 
-/// `INSERTS` new rows, each a copy of an existing one (its folder, name and codes) with an identity no file has, in one
-/// transaction that is rolled back.
+/// `INSERTS` new links, each a copy of an existing one (its file, folder and codes) under a name no link has, in one
+/// transaction that is rolled back. A link id with no row (ids reused after a delete) copies nothing.
 fn inserts(conn: &Connection) -> Result<Duration> {
     conn.execute_batch("BEGIN")?;
     let elapsed = timed(|| {
         let mut insert = conn.prepare(
-            "INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-             SELECT volume, ?1, folder_id, mid, CAST(name || CAST(?1 AS TEXT) AS BLOB), ext, kind, size, mtime
-             FROM files WHERE id = ?2",
+            "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
+             SELECT file_id, folder_id, mid, CAST(name || CAST(?1 AS TEXT) AS BLOB), ext, size, mtime, created, missing,
+                 changed
+             FROM links WHERE id = ?2",
         )?;
-        let high: i64 = conn.query_row("SELECT max(id) FROM files", [], |r| r.get(0))?;
+        let high: i64 = conn.query_row("SELECT max(id) FROM links", [], |r| r.get(0))?;
         for n in 0..INSERTS {
             insert.execute(params![(1_i64 << 60) + n, 1 + n % high])?;
         }

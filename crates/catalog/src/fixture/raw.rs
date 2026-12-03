@@ -71,15 +71,44 @@ pub(crate) fn slow_count(c: &Catalog) -> rusqlite::Result<i64> {
     c.conn.query_row(long, [], |r| r.get(0))
 }
 
-pub(crate) fn set_missing(c: &Catalog, id: FileId) {
-    c.conn.execute("UPDATE files SET missing = 1 WHERE id = ?1", [id.get()]).unwrap();
+/// Many files at once, for the tests that need many: files `first..=last` (each number is the file's id and file ID),
+/// present JPEG images of size 10 and mtime 100 on the volume of serial 1, with the import's `pending` flag, each with one
+/// link of the file's id in the folder `folder`, named `name` (SQL expressions of the file's number, `i`).
+pub(crate) fn bulk_files(c: &Catalog, first: i64, last: i64, folder: &str, name: &str, pending: i64) {
+    c.conn
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, changed)
+             SELECT i, (SELECT id FROM volumes WHERE serial = 1), i, ?3, 10, 100, 0, 0, ?4, 0 FROM n",
+            params![first, last, pg_model::media::Kind::Image.code(), pending],
+        )
+        .unwrap();
+    c.conn
+        .execute(
+            &format!(
+                "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                 INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 SELECT i, i, {folder}, (SELECT mid FROM folders WHERE id = {folder}), {name}, ?3, 10, 100, 0, 0 FROM n"
+            ),
+            params![first, last, pg_model::media::Ext::of("jpg").unwrap().code()],
+        )
+        .unwrap();
 }
 
-/// A file's volume by its serial as the catalog stores it (`None` for a displaced row), interned as a writer interns it:
-/// the fixture inserts every file on volume 1, so a test that spreads files over volumes moves them here.
+/// A file goes missing: its links do, and it follows them (`links_file_updated`).
+pub(crate) fn set_missing(c: &Catalog, id: FileId) {
+    c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = ?1", [id.get()]).unwrap();
+}
+
+/// A file's volume by its serial as the catalog stores it (`None` for a displaced row, which is missing: its links go
+/// missing first, as the writers' displace does), interned as a writer interns it: the fixture inserts every file on
+/// volume 1, so a test that spreads files over volumes moves them here.
 pub(crate) fn set_volume(c: &Catalog, id: FileId, volume: Option<i64>) {
-    if let Some(serial) = volume {
-        c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [serial]).unwrap();
+    match volume {
+        Some(serial) => {
+            c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [serial]).unwrap();
+        }
+        None => set_missing(c, id),
     }
     c.conn
         .execute(
@@ -100,9 +129,9 @@ pub(crate) fn volume_of(c: &Catalog, id: FileId) -> Option<i64> {
         .unwrap()
 }
 
-/// A file's size changed in the catalog alone (the triggers move it in the thumbnail source).
+/// A file's size changed in the catalog alone, on its links (the triggers move it to the file and the thumbnail source).
 pub(crate) fn set_size(c: &Catalog, id: FileId, size: i64) {
-    c.conn.execute("UPDATE files SET size = ?2 WHERE id = ?1", params![id.get(), size]).unwrap();
+    c.conn.execute("UPDATE links SET size = ?2 WHERE file_id = ?1", params![id.get(), size]).unwrap();
 }
 
 /// The turns the catalog keeps for a file (its `files.turns`).
@@ -125,11 +154,13 @@ pub(crate) fn rotation_and_width(c: &Catalog, id: FileId) -> (i64, i64) {
         .unwrap()
 }
 
-/// The only file's row as the scan leaves it: name, size, mtime, missing, and its merged folder's key.
+/// The only file's row as the scan leaves it: its link's name, its size, mtime and missing, and its link's merged folder's
+/// key.
 pub(crate) fn file_row(c: &Catalog) -> (String, i64, i64, i64, Vec<u8>) {
     c.conn
         .query_row(
-            "SELECT CAST(f.name AS TEXT), f.size, f.mtime, f.missing, m.key FROM files f JOIN mfolders m ON m.id = f.mid",
+            "SELECT CAST(l.name AS TEXT), f.size, f.mtime, f.missing, m.key
+             FROM files f JOIN links l ON l.file_id = f.id JOIN mfolders m ON m.id = l.mid",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )

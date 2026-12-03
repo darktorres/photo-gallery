@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use pg_model::grid::{Borders, Entry};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, LinkId};
 use pg_model::turns::Turns;
 
 use crate::layout::{self, Placement, Row, RowChange, RowUpdate};
@@ -382,9 +382,12 @@ impl Grid {
         let mut edited = core::mem::take(&mut self.edited);
         edited.sort_unstable();
         edited.dedup();
-        // The edited files the list holds: one pass over the list, each entry looked up among the sorted ids.
-        let reads: Vec<FileId> =
+        // The edited files the list holds: one pass over the list, each entry looked up among the sorted ids; a file at
+        // two links (two entries) is read once.
+        let mut reads: Vec<FileId> =
             entries.iter().map(|slot| slot.id).filter(|id| edited.binary_search(id).is_ok()).collect();
+        reads.sort_unstable();
+        reads.dedup();
         if reads.is_empty() {
             return Arrival::Ready(entries);
         }
@@ -392,17 +395,18 @@ impl Grid {
         Arrival::Reloading(reads)
     }
 
-    /// The edited files' entries as the catalog has them now (`fresh`: each one, `None` where it is gone or unreadable),
-    /// for the list `arrive` made waiting: the list is then ready, or held while the viewer is open (`viewing`). A list
+    /// The edited files' entries as the catalog has them now (`fresh`: an entry for each present link of each file read;
+    /// none for a file gone or unreadable), for the list `arrive` made waiting: each entry of the list is replaced by its
+    /// link's, and kept where there is none. The list is then ready, or held while the viewer is open (`viewing`). A list
     /// that is no longer waiting (a newer one was asked for) is stale.
-    pub fn reloaded(&mut self, generation: u64, fresh: Vec<(FileId, Option<Entry>)>, viewing: bool) -> Arrival {
+    pub fn reloaded(&mut self, generation: u64, fresh: Vec<Entry>, viewing: bool) -> Arrival {
         let Some(Reloading { generation: waiting, mut entries }) = self.reloading.take() else { return Arrival::Stale };
         if waiting != generation || generation != self.generation {
             return Arrival::Stale;
         }
-        let fresh: BTreeMap<FileId, Entry> = fresh.into_iter().filter_map(|(id, entry)| Some((id, entry?))).collect();
+        let fresh: BTreeMap<LinkId, Entry> = fresh.into_iter().map(|entry| (entry.link, entry)).collect();
         for slot in entries.iter_mut() {
-            if let Some(entry) = fresh.get(&slot.id) {
+            if let Some(entry) = fresh.get(&slot.link) {
                 *slot = *entry;
             }
         }
@@ -558,9 +562,10 @@ mod tests {
     use pg_model::orientation::Orientation;
     use pg_model::rating::Rating;
 
-    /// A landscape image (or portrait, when `h > w`) of file `id`.
+    /// A landscape image (or portrait, when `h > w`) of file `id`, at its one link (of the same id).
     fn entry(id: i64, w: u32, h: u32) -> Entry {
         Entry {
+            link: LinkId::new(id),
             id: FileId::new(id),
             mtime: 0,
             turns_queued: 0,
@@ -709,11 +714,32 @@ mod tests {
             panic!("the list waits for the edited file");
         };
         assert_eq!(reads, [FileId::new(2)]);
-        let Arrival::Ready(list) = g.reloaded(generation, vec![(FileId::new(2), Some(fresh))], false) else {
+        let Arrival::Ready(list) = g.reloaded(generation, vec![fresh], false) else {
             panic!("the list is ready");
         };
         assert_eq!(list[1], fresh);
         assert_eq!(list[0], entry(1, 1, 1));
+    }
+
+    /// A file shown at two links (two entries of one file) is read again once, and each entry takes its own link's read.
+    #[test]
+    fn a_file_at_two_links_takes_each_links_read() {
+        let mut g = Grid::default();
+        let generation = 3;
+        g.request(false, false, generation);
+        let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
+        let list = vec![entry(1, 1, 1), entry(2, 1, 1), second];
+        g.swap_entries(list.clone());
+        g.edit(1, true, |e| e.rating = Rating::new(5));
+        let Arrival::Reloading(reads) = g.arrive(generation, list, false) else {
+            panic!("the list waits for the edited file");
+        };
+        assert_eq!(reads, [FileId::new(2)], "the file is read once for its two entries");
+        let fresh = [Entry { rating: Rating::new(5), ..entry(2, 1, 1) }, Entry { rating: Rating::new(5), ..second }];
+        let Arrival::Ready(shown) = g.reloaded(generation, fresh.to_vec(), false) else {
+            panic!("the list is ready");
+        };
+        assert_eq!(shown[1..], fresh, "each entry is its own link's");
     }
 
     #[test]
@@ -724,7 +750,7 @@ mod tests {
         g.edit(0, true, |e| e.rating = Rating::new(5));
         assert!(matches!(g.arrive(1, vec![entry(1, 1, 1)], false), Arrival::Reloading(_)));
         g.request(false, false, 2);
-        assert!(matches!(g.reloaded(1, vec![(FileId::new(1), None)], false), Arrival::Stale));
+        assert!(matches!(g.reloaded(1, Vec::new(), false), Arrival::Stale));
     }
 
     #[test]

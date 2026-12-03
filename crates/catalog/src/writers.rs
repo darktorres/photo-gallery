@@ -26,8 +26,8 @@ use crate::ledger::failure::{Failure, kept_error};
 use crate::seen_count::Marks;
 use crate::types::PairingWork;
 use crate::types::{
-    DELETE_FILE_RATING, DELETE_RATING, DELETE_SIDES, FOLDER_FAILED, Folder, Hit, Recorded, SET_FILE_RATING, SET_RATING,
-    ScannedFile, Subtree, WorkItem, covering_root, under_params,
+    DELETE_FILE_RATING, DELETE_RATING, DELETE_SIDES, FOLDER_FAILED, Folder, Hit, HitLink, Recorded, SET_FILE_RATING,
+    SET_RATING, ScannedFile, SeenRow, Subtree, WorkItem, covering_root, under_params,
 };
 use pg_model::ledger::FolderFailure;
 
@@ -35,60 +35,102 @@ use pg_model::ledger::FolderFailure;
 // connection's cache is sized to hold them all, `schema::register`), so a writer made for each batch reuses them rather
 // than preparing them again. A writer borrows its transaction, so it is dropped before the transaction commits.
 
-/// Write a file as a new row: unpaired, pending (it has no analysis, so it is due), and changed at `change`, the batch's
-/// change number ([`change_number`]): the columns the insert sets itself, no trigger does. `volume` is the volume's
-/// interned id ([`Volumes::id`]).
+/// Write a file as a new row, with its link at `folder`: the file unpaired, pending (it has no analysis, so it is due),
+/// and both changed at `change`, the batch's change number ([`change_number`]): the columns the inserts set themselves, no
+/// trigger does. `volume` is the volume's interned id ([`Volumes::id`]). Returns the file's id and the link's.
 fn write_new(
-    new_file: &mut Statement<'_>,
+    stmts: &mut LinkStatements<'_>,
     f: &ScannedFile,
     folder: &Folder,
     volume: i64,
     change: i64,
-) -> Result<usize> {
+) -> Result<(i64, i64)> {
     let file_ref = identity_to_sql(f.identity.file_index);
-    Ok(new_file.execute(params![
-        volume,
-        file_ref,
-        f.created,
-        folder.id.get(),
-        folder.mid,
-        f.name.as_bytes(),
-        f.ext.code(),
-        f.ext.kind().code(),
-        f.size,
-        f.mtime,
-        change
-    ])?)
+    let file: i64 = stmts
+        .new_file
+        .query_row(params![volume, file_ref, f.created, f.ext.kind().code(), f.size, f.mtime, change], |r| r.get(0))?;
+    let link = write_link(stmts, f, folder, file, change)?;
+    Ok((file, link))
 }
 
-/// The row goes missing: its folder's `present` count follows (`folders_present_move`). A tagged write (`scan.displace`).
-const DISPLACE: &str = "UPDATE files SET volume = NULL, file_ref = NULL, missing = 1, unpaired = 1 WHERE id = ?1";
+/// Write a new present link of file `file` at `folder`, changed at `change`. Another file's link that holds the same name
+/// stays until the walk's sweep, which the pairing's replacement tier reads first. Returns the link's id.
+fn write_link(stmts: &mut LinkStatements<'_>, f: &ScannedFile, folder: &Folder, file: i64, change: i64) -> Result<i64> {
+    Ok(stmts.new_link.query_row(
+        params![file, folder.id.get(), folder.mid, f.name.as_bytes(), f.ext.code(), f.size, f.mtime, f.created, change],
+        |r| r.get(0),
+    )?)
+}
 
-/// A known row is updated only while it is as the walk read it when it listed the folder (`?10`, `?11`: NULL for none), and
-/// no write of the app's into it is in progress: `current::IS_CURRENT`'s size and mtime rule (a listing has no rotation).
-/// The values are compared, not a stamp: `files.seq` moves with imports and retries, which change nothing on disk. The
-/// triggers that depend on size, mtime and missing keep the file's pending and change numbers, whoever writes them.
-const CHANGED_FILE: &str = concat!(
-    "UPDATE files SET folder_id = ?2, mid = ?3, name = ?4, ext = ?5, kind = ?6, size = ?7, mtime = ?8,
-        missing = 0, created = coalesce(created, ?9)
-     WHERE id = ?1 AND size IS ?10 AND mtime IS ?11 AND ",
-    not_being_written!(files)
+/// The statements a file's link is written with ([`ScanWriter::record_file`]).
+struct LinkStatements<'tx> {
+    new_file: CachedStatement<'tx>,
+    new_link: CachedStatement<'tx>,
+}
+
+/// The file's links go missing first (the file follows them, `links_file_updated`, as the CHECK on `files` needs of a row
+/// with no identity), then the file loses its identity. A tagged write (`scan.displace`).
+const DISPLACE_LINKS: &str = "UPDATE links SET missing = 1 WHERE file_id = ?1 AND missing = 0";
+const DISPLACE: &str = "UPDATE files SET volume = NULL, file_ref = NULL, unpaired = 1 WHERE id = ?1";
+
+/// A known link is updated only while it is as the walk read it when it listed the folder (`?7`, `?8`: NULL for none), and
+/// no write of the app's into its file is in progress: `current::IS_CURRENT`'s size and mtime rule (a listing has no
+/// rotation). The values are compared, not a stamp: `files.seq` moves with imports and retries, which change nothing on
+/// disk. The file's values follow its links (`links_file_updated`), and the triggers that depend on them keep the file's
+/// pending and change numbers, whoever writes them.
+const CHANGED_LINK: &str = concat!(
+    "UPDATE links SET ext = ?2, mid = ?3, size = ?4, mtime = ?5, created = coalesce(created, ?6), missing = 0
+     WHERE id = ?1 AND size IS ?7 AND mtime IS ?8 AND ",
+    not_being_written!(links)
 );
 
-/// Write the changed fields of the known row `id`, while it is as the walk read it when it listed the folder (`f.prior`;
-/// see `CHANGED_FILE`'s guard). The rows written: 0 when the row changed since the listing. A tagged write (`scan.changed`).
-fn write_changed(conn: &Connection, f: &ScannedFile, folder: &Folder, id: i64) -> Result<usize> {
+/// A file's only link moved here (a move or a rename within the root, or a missing file found elsewhere): updated in
+/// place, so the entry keeps its id, under `CHANGED_LINK`'s guard (`?9`, `?10`).
+const MOVED_LINK: &str = concat!(
+    "UPDATE links SET folder_id = ?2, mid = ?3, name = ?4, ext = ?5, size = ?6, mtime = ?7,
+        created = coalesce(created, ?8), missing = 0
+     WHERE id = ?1 AND size IS ?9 AND mtime IS ?10 AND ",
+    not_being_written!(links)
+);
+
+/// The file's only link, when no walk has seen it yet: the link a file listed at a new name moves (`MOVED_LINK`). A file
+/// with several links keeps them, and the listed name is a new one.
+const SOLE_LINK: &str = "SELECT id FROM links WHERE file_id = ?1 AND (SELECT count(*) FROM links WHERE file_id = ?1) = 1
+     AND NOT EXISTS (SELECT 1 FROM temp.scan_seen_links s WHERE s.id = links.id)";
+
+/// Write a known link's changed fields (`CHANGED_LINK`), while it is as the walk read it when it listed the folder
+/// (`f.prior`). The rows written: 0 when the link changed since the listing. A tagged write (`scan.changed`).
+fn write_changed(conn: &Connection, f: &ScannedFile, folder: &Folder, link: i64) -> Result<usize> {
     let _tag = pg_dbfile::write_tag("scan.changed");
     Ok(pg_dbfile::execute_write(
         conn,
-        CHANGED_FILE,
+        CHANGED_LINK,
         params![
-            id,
+            link,
+            f.ext.code(),
+            folder.mid,
+            f.size,
+            f.mtime,
+            f.created,
+            f.prior.map(|p| p.size),
+            f.prior.map(|p| p.mtime)
+        ],
+    )?)
+}
+
+/// Move a file's only link `link` to the listed folder and name (`MOVED_LINK`), under the same guard as `write_changed`.
+/// The rows written. A tagged write (`scan.moved`).
+fn write_moved(conn: &Connection, f: &ScannedFile, folder: &Folder, link: i64) -> Result<usize> {
+    let _tag = pg_dbfile::write_tag("scan.moved");
+    Ok(pg_dbfile::execute_write(
+        conn,
+        MOVED_LINK,
+        params![
+            link,
             folder.id.get(),
             folder.mid,
             f.name.as_bytes(),
             f.ext.code(),
-            f.ext.kind().code(),
             f.size,
             f.mtime,
             f.created,
@@ -157,15 +199,18 @@ pub struct ScanWriter<'tx> {
     respell: CachedStatement<'tx>,
     known: CachedStatement<'tx>,
     identity_row: CachedStatement<'tx>,
-    /// Marks a row seen by this walk (`temp.scan_seen`), with whether it is unpaired.
+    /// Marks a file seen by this walk (`temp.scan_seen`), with whether it is unpaired, and a link (`temp.scan_seen_links`).
     insert_seen: CachedStatement<'tx>,
+    insert_seen_link: CachedStatement<'tx>,
     /// This transaction's marks of the walk, counted as `insert_seen` takes rows (`crate::seen`).
     marks: &'tx Marks,
-    /// The id of the row the last insert made.
-    last_id: CachedStatement<'tx>,
     backfill: CachedStatement<'tx>,
-    /// A new file's row (`write_new`); a known file's changed fields and a displaced row are written by `execute_write`.
-    new_file: CachedStatement<'tx>,
+    /// A file whose listed extension is of another kind takes the kind.
+    set_kind: CachedStatement<'tx>,
+    sole_link: CachedStatement<'tx>,
+    /// A new file's row and a new link (`write_new`, `write_link`); a known link's changed fields, a moved link and a
+    /// displaced row are written by `execute_write`.
+    links: LinkStatements<'tx>,
     /// The next change number (`change_number`), and this batch's once taken.
     bump: CachedStatement<'tx>,
     change: Option<i64>,
@@ -203,29 +248,44 @@ impl<'tx> ScanWriter<'tx> {
             folder_id: tx.prepare_cached("SELECT id, path, mid FROM folders WHERE path_key = ?1")?,
             new_folder: tx.prepare_cached("INSERT INTO folders(path, path_key, mid) VALUES (?1, ?2, ?3) RETURNING id")?,
             respell: tx.prepare_cached("UPDATE folders SET path = ?2 WHERE id = ?1")?,
-            // The row of the identity (`?1` the volume's serial, `?2` the reference), and whether its folder is under the
-            // root (`?3`, `?4`: `under_params`).
+            // The file of the identity (`?1` the volume's serial, `?2` the reference); whether its kind is the listing's
+            // (`?5`); whether a present link of it is under the root (`?3`, `?4`: `under_params`); and its link at the
+            // listed folder and name (`?6`, `?7`), a present one before a missing one, with whether it equals the listing
+            // (`?8` the extension, `?9` the size, `?10` the mtime, `?11` the merged folder).
             known: tx.prepare_cached(
-                "SELECT f.id, f.folder_id, f.name, f.ext, f.kind, f.size, f.mtime, f.missing, f.mid, f.created,
-                    f.unpaired, (d.path_key >= ?3 AND (?4 IS NULL OR d.path_key < ?4))
-                 FROM files f JOIN folders d ON d.id = f.folder_id
+                "SELECT f.id, f.created, f.missing, f.unpaired, f.kind = ?5,
+                    EXISTS (SELECT 1 FROM links o JOIN folders d ON d.id = o.folder_id
+                            WHERE o.file_id = f.id AND o.missing = 0
+                              AND d.path_key >= ?3 AND (?4 IS NULL OR d.path_key < ?4)),
+                    l.id, (l.missing = 0 AND l.ext = ?8 AND l.size = ?9 AND l.mtime = ?10 AND l.mid = ?11)
+                 FROM files f
+                 LEFT JOIN links l ON l.id = (SELECT id FROM links WHERE file_id = f.id AND folder_id = ?6 AND name = ?7
+                                              ORDER BY missing LIMIT 1)
                  WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = ?2",
             )?,
             identity_row: tx.prepare_cached(
                 "SELECT id, unpaired FROM files WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND file_ref = ?2",
             )?,
             insert_seen: tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?,
+            insert_seen_link: tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?,
             marks,
-            last_id: tx.prepare_cached("SELECT last_insert_rowid()")?,
             backfill: tx.prepare_cached("UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL")?,
-            // A new row is unpaired: the pairing at the end of the scan decides what it is. It is pending, and changed at
-            // the batch's number, which the insert sets itself (no trigger does). The row is not
-            // known to the writer, so the insert cannot conflict: the identity was looked up in this transaction.
-            new_file: tx.prepare_cached(
-                "INSERT INTO files(volume, file_ref, created, folder_id, mid, name, ext, kind, size, mtime,
-                    unpaired, pending, seq, changed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 1, ?11, ?11)",
-            )?,
+            set_kind: tx.prepare_cached("UPDATE files SET kind = ?2 WHERE id = ?1 AND kind <> ?2")?,
+            sole_link: tx.prepare_cached(SOLE_LINK)?,
+            links: LinkStatements {
+                // A new file is unpaired: the pairing at the end of the scan decides what it is. It is pending, and changed
+                // at the batch's number, which the insert sets itself (no trigger does). The file is not known to the
+                // writer, so the insert cannot conflict: the identity was looked up in this transaction. Its values are
+                // its first link's, which the link's insert then keeps (`links_file_inserted`).
+                new_file: tx.prepare_cached(
+                    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, ?7) RETURNING id",
+                )?,
+                new_link: tx.prepare_cached(
+                    "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9) RETURNING id",
+                )?,
+            },
             bump: tx.prepare_cached(BUMP_SEQ)?,
             folder_failed: tx.prepare_cached(FOLDER_FAILED)?,
             change: None,
@@ -286,22 +346,25 @@ impl<'tx> ScanWriter<'tx> {
         Ok(Folder { id: FolderId::new(id), mid })
     }
 
-    /// Record a file the scan found, by identity. A file moved or renamed keeps its row, and so
-    /// does one whose `created` is unknown on either side; a missing row of another root counts as moved here;
-    /// a present one is [`Recorded::Foreign`]. A hit whose `created` differs is a different file: the row
-    /// is displaced (it keeps its id, folder, name, ratings and content, and loses its identity), and a new row is
-    /// made for the identity. A new row is `unpaired` until the pairing at the end of the scan. A row that changed
-    /// since the folder was listed (`f.prior`), or that the app is writing into, is only marked seen
-    /// ([`Recorded::Same`]): the listing is older than the row.
+    /// Record a file the scan found at `folder`, by identity. A file moved or renamed keeps its row, and so does one whose
+    /// `created` is unknown on either side; its only link moves with it (the entry keeps its id), and a file with several
+    /// links gets a new one for the listed name (the sweep deletes the names not seen). A missing file of another root
+    /// counts as moved here; a present file whose present links are all under another root is [`Recorded::Foreign`]. A
+    /// hit whose `created` differs is a different file: the row is displaced (it keeps its id, its links as missing, its
+    /// ratings and content, and loses its identity), and a new row is made for the identity. A new row is `unpaired`
+    /// until the pairing at the end of the scan. A link that changed since the folder was listed (`f.prior`), or whose
+    /// file the app is writing into, is only marked seen ([`Recorded::Same`]): the listing is older than the row.
     pub fn record_file(&mut self, folder: &Folder, f: &ScannedFile) -> Result<Recorded> {
         let ScanWriter {
             under,
             known,
             insert_seen,
+            insert_seen_link,
             marks,
-            last_id,
             backfill,
-            new_file,
+            set_kind,
+            sole_link,
+            links,
             conn,
             bump,
             change,
@@ -309,62 +372,97 @@ impl<'tx> ScanWriter<'tx> {
             ..
         } = self;
         let (volume, file_ref) = (identity_to_sql(f.identity.volume), identity_to_sql(f.identity.file_index));
-        let (ext, kind, size) = (f.ext.code(), f.ext.kind().code(), f.size);
+        let kind = f.ext.kind().code();
         let hit = known
-            .query_row(params![volume, file_ref, under.key, under.upper], |r| {
-                let same = r.get::<_, i64>(1)? == folder.id.get()
-                    && r.get_ref(2)?.as_blob()? == f.name.as_bytes()
-                    && r.get::<_, i64>(3)? == ext
-                    && r.get::<_, i64>(4)? == kind
-                    && r.get::<_, u64>(5)? == size
-                    && r.get::<_, i64>(6)? == f.mtime
-                    && r.get::<_, i64>(7)? == 0
-                    && r.get::<_, i64>(8)? == folder.mid;
-                Ok(Hit {
-                    id: r.get(0)?,
-                    same,
-                    created: r.get(9)?,
-                    missing: r.get::<_, i64>(7)? != 0,
-                    unpaired: r.get::<_, i64>(10)? != 0,
-                    in_root: r.get::<_, i64>(11)? != 0,
-                })
-            })
+            .query_row(
+                params![
+                    volume,
+                    file_ref,
+                    under.key,
+                    under.upper,
+                    kind,
+                    folder.id.get(),
+                    f.name.as_bytes(),
+                    f.ext.code(),
+                    f.size,
+                    f.mtime,
+                    folder.mid
+                ],
+                |r| {
+                    let link: Option<i64> = r.get(6)?;
+                    Ok(Hit {
+                        id: r.get(0)?,
+                        created: r.get(1)?,
+                        missing: r.get::<_, i64>(2)? != 0,
+                        unpaired: r.get::<_, i64>(3)? != 0,
+                        kind_same: r.get::<_, i64>(4)? != 0,
+                        in_root: r.get::<_, i64>(5)? != 0,
+                        link: match link {
+                            Some(id) => Some(HitLink { id, same: r.get::<_, i64>(7)? != 0 }),
+                            None => None,
+                        },
+                    })
+                },
+            )
             .optional()?;
         let Some(hit) = hit else {
             let volume = volumes.id(volume)?;
-            write_new(new_file, f, folder, volume, change_number(bump, change)?)?;
-            mark_new_seen(last_id, insert_seen, marks)?;
+            let (file, link) = write_new(links, f, folder, volume, change_number(bump, change)?)?;
+            mark_row(insert_seen, insert_seen_link, marks, SeenRow { link, file, unpaired: true })?;
             return Ok(Recorded::Changed);
         };
-        // A present row of another root is that root's (a second path to its file). A missing one does not keep the
-        // identity from this root: its file is here now, so the row is this root's hit, moved here with its data as a
-        // move within the root would be (or displaced, if the creation times say it is another file).
+        // A present file whose present links are all under another root is that root's (a second path to its file). A
+        // missing one does not keep the identity from this root: its file is here now, so the row is this root's hit,
+        // moved here with its data as a move within the root would be (or displaced, if the creation times say it is
+        // another file).
         if !hit.missing && !hit.in_root {
             return Ok(Recorded::Foreign);
         }
         if matches!((hit.created, f.created), (Some(a), Some(b)) if a != b) {
             {
                 let _tag = pg_dbfile::write_tag("scan.displace");
+                pg_dbfile::execute_write(conn, DISPLACE_LINKS, params![hit.id])?;
                 pg_dbfile::execute_write(conn, DISPLACE, params![hit.id])?;
             }
             let volume = volumes.id(volume)?;
-            write_new(new_file, f, folder, volume, change_number(bump, change)?)?;
-            mark_new_seen(last_id, insert_seen, marks)?;
+            let (file, link) = write_new(links, f, folder, volume, change_number(bump, change)?)?;
+            mark_row(insert_seen, insert_seen_link, marks, SeenRow { link, file, unpaired: true })?;
             return Ok(Recorded::Changed);
         }
         if hit.created.is_none() && f.created.is_some() {
             backfill.execute(params![hit.id, f.created])?;
         }
-        if hit.same || write_changed(conn, f, folder, hit.id)? == 0 {
-            mark_row(insert_seen, marks, hit.id, hit.unpaired)?;
-            return Ok(Recorded::Same);
-        }
-        mark_row(insert_seen, marks, hit.id, hit.unpaired)?;
-        Ok(Recorded::Changed)
+        let seen = |link| SeenRow { link, file: hit.id, unpaired: hit.unpaired };
+        let kind_changed = !hit.kind_same && set_kind.execute(params![hit.id, kind])? > 0;
+        let recorded = match hit.link {
+            // The file's link at the listed name: as listed, or changed since the walk read it (only marked seen).
+            Some(HitLink { id, same }) => {
+                let written = !same && write_changed(conn, f, folder, id)? > 0;
+                mark_row(insert_seen, insert_seen_link, marks, seen(id))?;
+                written
+            }
+            None => match sole_link.query_row([hit.id], |r| r.get::<_, i64>(0)).optional()? {
+                // The file's only link, not seen by this walk: moved here, or only marked seen when it changed since the
+                // listing (so the sweep leaves it, and the next walk records the move).
+                Some(id) => {
+                    let written = write_moved(conn, f, folder, id)? > 0;
+                    mark_row(insert_seen, insert_seen_link, marks, seen(id))?;
+                    written
+                }
+                // Another name of a file with several links, or of one whose only link this walk saw already.
+                None => {
+                    let link = write_link(links, f, folder, hit.id, change_number(bump, change)?)?;
+                    mark_row(insert_seen, insert_seen_link, marks, seen(link))?;
+                    true
+                }
+            },
+        };
+        Ok(if recorded || kind_changed { Recorded::Changed } else { Recorded::Same })
     }
 
-    /// Mark the row with this identity as seen by this walk, changing nothing else. A reparse point is recorded this
-    /// way: its listing gives no content to analyze, and a row that is there is kept.
+    /// Mark the file with this identity as seen by this walk, changing nothing else. A reparse point is recorded this
+    /// way: its listing gives no content to analyze, and a row that is there is kept. Its present links are marked too,
+    /// since the walk does not know which name it listed.
     pub fn seen_identity(&mut self, identity: FileIdentity) -> Result<()> {
         let row: Option<(i64, i64)> = self
             .identity_row
@@ -373,21 +471,22 @@ impl<'tx> ScanWriter<'tx> {
             })
             .optional()?;
         if let Some((id, unpaired)) = row {
-            mark_row(&mut self.insert_seen, self.marks, id, unpaired != 0)?;
+            self.marks.count(self.insert_seen.execute(params![id, unpaired != 0])?, unpaired != 0);
+            self.conn.execute(
+                "INSERT OR IGNORE INTO temp.scan_seen_links(id) SELECT id FROM links WHERE file_id = ?1 AND missing = 0",
+                [id],
+            )?;
         }
         Ok(())
     }
 }
 
-/// Marks the row the last insert made as seen by the walk. A new row is unpaired, as the insert made it.
-fn mark_new_seen(last_id: &mut Statement<'_>, insert_seen: &mut Statement<'_>, marks: &Marks) -> Result<()> {
-    let id: i64 = last_id.query_row([], |r| r.get(0))?;
-    mark_row(insert_seen, marks, id, true)
-}
-
-/// Marks row `id` as seen by the walk in its set (`insert_seen`), counting the mark in `marks` when the set took the row.
-fn mark_row(insert_seen: &mut Statement<'_>, marks: &Marks, id: i64, unpaired: bool) -> Result<()> {
-    marks.count(insert_seen.execute(params![id, unpaired])?, unpaired);
+/// Marks a row as seen by the walk in its sets (`insert_seen` for the file, `insert_seen_link` for the link), counting the
+/// file's mark in `marks` when the set took it.
+fn mark_row(insert_seen: &mut Statement<'_>, insert_seen_link: &mut Statement<'_>, marks: &Marks, row: SeenRow)
+-> Result<()> {
+    marks.count(insert_seen.execute(params![row.file, row.unpaired])?, row.unpaired);
+    insert_seen_link.execute([row.link])?;
     Ok(())
 }
 
@@ -1081,25 +1180,26 @@ mod tests {
         c.add_root(&p(rules, r"D:\x")).unwrap();
         // The file's merged folder is the folder's key (`mfolders.key`).
         let key = rules.merged_key(&rules.merge(&p(rules, r"D:\x")));
-        let scans: Vec<ScanId> = (0..8).map(|_| begin(&mut c, &p(rules, r"D:\x"))).collect();
-        assert!(scanned(&mut c, scans[0], "a.jpg", 10, 100), "new");
+        // Each scan begins just before it lists, as a walk does: a rename is then the file's only link, unseen, moved.
+        let next = |c: &mut Catalog| -> ScanId { begin(c, &p(rules, r"D:\x")) };
+        let scan = next(&mut c);
+        assert!(scanned(&mut c, scan, "a.jpg", 10, 100), "new");
         // As it was: only marked seen by the scan.
-        assert!(!scanned(&mut c, scans[1], "a.jpg", 10, 100));
+        let scan = next(&mut c);
+        assert!(!scanned(&mut c, scan, "a.jpg", 10, 100));
         assert_eq!(raw::file_row(&c), ("a.jpg".into(), 10, 100, 0, key.clone()));
-        for (scan, name, size, mtime) in [
-            (scans[2], "A.jpg", 10, 100),
-            (scans[3], "b.jpg", 10, 100),
-            (scans[4], "b.jpg", 11, 100),
-            (scans[5], "b.jpg", 11, 101),
-        ] {
+        for (name, size, mtime) in [("A.jpg", 10, 100), ("b.jpg", 10, 100), ("b.jpg", 11, 100), ("b.jpg", 11, 101)] {
+            let scan = next(&mut c);
             assert!(scanned(&mut c, scan, name, size, mtime), "{name} {size} {mtime}");
             assert_eq!(raw::file_row(&c), (name.into(), i64::try_from(size).unwrap(), mtime, 0, key.clone()));
         }
         // Back from missing.
         raw::set_missing(&c, FileId::new(1));
-        assert!(scanned(&mut c, scans[6], "b.jpg", 11, 101));
+        let scan = next(&mut c);
+        assert!(scanned(&mut c, scan, "b.jpg", 11, 101));
         assert_eq!(raw::file_row(&c).3, 0);
-        assert!(!scanned(&mut c, scans[7], "b.jpg", 11, 101));
+        let scan = next(&mut c);
+        assert!(!scanned(&mut c, scan, "b.jpg", 11, 101));
     }
 
     under_both_rules!(
@@ -1424,14 +1524,14 @@ mod tests {
         assert_eq!(raw::cut_sides(&c), [None; 4]);
         let due = c.pending_borders(&crate::types::VolumeSet::All).unwrap();
         assert_eq!(due.items.iter().map(|d| d.id).collect::<Vec<_>>(), [item.id]);
-        let (_, since) = changed_since(&c, 0);
+        let (_, since) = changed_files_since(&c, 0);
         let tx = c.tx().unwrap();
         tx.borders_writer().unwrap().store_borders(&due.items[0], Some((400, 300)), Some(&found)).unwrap();
         tx.commit().unwrap();
         assert_eq!(raw::cut_sides(&c), [Some(0), Some(41), Some(0), Some(41)]);
         // The cut and its sides (`analysis_cut_stamp`, `border_sides_stamp_insert`) name the file to a client that keeps
         // its list.
-        assert_eq!(changed_since(&c, since).0, [item.id], "the borders name their file");
+        assert_eq!(changed_files_since(&c, since).0, [item.id], "the borders name their file");
         assert_eq!(c.border_sides(item.id).unwrap(), found.sides);
         assert!(c.pending_borders(&crate::types::VolumeSet::All).unwrap().is_empty());
 
@@ -1550,12 +1650,12 @@ mod tests {
         let thumbs = seq(&c);
         // Each step is a change of the file, after the change number before it.
         let stamped = |c: &Catalog, since: i64| -> i64 {
-            let (changed, now) = changed_since(c, since);
+            let (changed, now) = changed_files_since(c, since);
             assert_eq!(changed, [item.id]);
             assert_eq!(seq(c), thumbs, "the thumbnails' source is not changed");
             now
         };
-        let (_, before) = changed_since(&c, 0);
+        let (_, before) = changed_files_since(&c, 0);
 
         let top = Side {
             pass: 0,
@@ -1577,7 +1677,7 @@ mod tests {
 
         // The same cut written again changes nothing.
         c.conn.execute("UPDATE analysis SET cut_top = cut_top WHERE file_id = ?1", [item.id.get()]).unwrap();
-        assert_eq!(changed_since(&c, now), (vec![], now));
+        assert_eq!(changed_files_since(&c, now), (vec![], now));
         c.conn.execute("UPDATE analysis SET cut_top = 7 WHERE file_id = ?1", [item.id.get()]).unwrap();
         let now = stamped(&c, now);
         c.conn.execute("DELETE FROM border_sides WHERE file_id = ?1", [item.id.get()]).unwrap();
@@ -1588,7 +1688,7 @@ mod tests {
             c.conn.query_row("SELECT pending FROM files WHERE id = ?1", [item.id.get()], |r| r.get(0)).unwrap();
         assert_eq!(pending, 1, "a deleted analysis leaves its file pending");
         // Pending is a change of the thumbnails' source, not of the borders: the file is changed and its `seq` moves too.
-        let (changed, _) = changed_since(&c, now);
+        let (changed, _) = changed_files_since(&c, now);
         assert_eq!(changed, [item.id]);
         assert!(seq(&c) > thumbs, "a file made pending again moves its thumbnails' source");
     }
@@ -1996,7 +2096,7 @@ mod tests {
         // What the pairs are not made from: the analysis's borders and turn, the file's state, a rating.
         assert!(!moves(&mut c, &sql("UPDATE files SET borders_due = 1 WHERE id = 4")));
         assert!(!moves(&mut c, &sql("UPDATE analysis SET rotation = 1, width = 7 WHERE file_id = 4")));
-        assert!(!moves(&mut c, &sql("UPDATE files SET missing = 1, mtime = mtime + 1 WHERE id = 4")));
+        assert!(!moves(&mut c, &sql("UPDATE links SET missing = 1, mtime = mtime + 1 WHERE file_id = 4")));
         assert!(!moves(&mut c, &|c| c.set_rating(FileId::new(4), Rating::new(3), false).unwrap()));
         // The pass's own writes.
         let mut c = pictures(rules, 2);
@@ -2096,7 +2196,7 @@ mod tests {
             }
             // Its file missing, or pending.
             5 => {
-                c.conn.execute("UPDATE files SET missing = 1 WHERE id = ?1", [id]).unwrap();
+                c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = ?1", [id]).unwrap();
             }
             6 => {
                 c.mark_pending(&[FileId::new(id)]).unwrap();
@@ -2238,13 +2338,16 @@ mod tests {
         c.conn.execute("DELETE FROM pairs_owed WHERE file_id = 4", []).unwrap();
         // Missing, and pending: partners like any other (their analyses are stored), though they owe their pairs too.
         store_for(&mut c, 5, &picture([5; 32], 100));
-        c.conn.execute("UPDATE files SET missing = 1 WHERE id = 5", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 5", []).unwrap();
         store_for(&mut c, 6, &picture([6; 32], 100));
         c.mark_pending(&[FileId::new(6)]).unwrap();
         // Displaced (no identity, as `ScanWriter::record_file` leaves a row whose identity is another file's): left out.
         store_for(&mut c, 7, &picture([7; 32], 100));
         c.conn
-            .execute("UPDATE files SET volume = NULL, file_ref = NULL, missing = 1, unpaired = 1 WHERE id = 7", [])
+            .execute_batch(
+                "UPDATE links SET missing = 1 WHERE file_id = 7;
+                 UPDATE files SET volume = NULL, file_ref = NULL, unpaired = 1 WHERE id = 7;",
+            )
             .unwrap();
         // Legacy rows of a missing and a pending file: not counted, as a re-import does not reach them.
         for id in [8, 9] {
@@ -2252,7 +2355,7 @@ mod tests {
             c.conn.execute("UPDATE analysis SET pdq_dihedral = NULL WHERE file_id = ?1", [id]).unwrap();
             c.conn.execute("DELETE FROM pairs_owed WHERE file_id = ?1", [id]).unwrap();
         }
-        c.conn.execute("UPDATE files SET missing = 1 WHERE id = 8", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 8", []).unwrap();
         c.mark_pending(&[FileId::new(9)]).unwrap();
         let work = c.pairing_work().unwrap();
         let read = c.reader(1024).unwrap().pairing_work().unwrap();
@@ -2375,16 +2478,18 @@ mod tests {
                     }
                     _ => {}
                 }
-                let state = match mix.below(6) {
-                    0 => Some("UPDATE files SET missing = 1 WHERE id = ?1"),
-                    1 => Some("UPDATE files SET pending = 1 WHERE id = ?1"),
-                    2 => Some("UPDATE files SET missing = 1, pending = 1 WHERE id = ?1"),
-                    3 => {
-                        Some("UPDATE files SET volume = NULL, file_ref = NULL, missing = 1, unpaired = 1 WHERE id = ?1")
-                    }
-                    _ => None,
+                // A file goes missing through its links; a displaced one loses its identity once it is missing.
+                const MISSING: &str = "UPDATE links SET missing = 1 WHERE file_id = ?1";
+                const PENDING: &str = "UPDATE files SET pending = 1 WHERE id = ?1";
+                const DISPLACED: &str = "UPDATE files SET volume = NULL, file_ref = NULL, unpaired = 1 WHERE id = ?1";
+                let state: &[&str] = match mix.below(6) {
+                    0 => &[MISSING],
+                    1 => &[PENDING],
+                    2 => &[MISSING, PENDING],
+                    3 => &[MISSING, DISPLACED],
+                    _ => &[],
                 };
-                if let Some(sql) = state {
+                for sql in state {
                     c.conn.execute(sql, [id]).unwrap();
                 }
                 let owed = if mix.below(3) == 0 {

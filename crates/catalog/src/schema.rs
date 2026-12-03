@@ -173,8 +173,8 @@ pub(crate) fn bring_to(
     target: i64,
     hooks: &Hooks<'_>,
 ) -> Result<()> {
-    // The schema's name index is on a registered function (`files_mn`, the rules' name key): the baseline's creation and a
-    // migration's writes of the files need it on the connection, whoever opened it.
+    // The schema's name index is on a registered function (`links_mn`, the rules' name key): the baseline's creation and a
+    // migration's writes of the links need it on the connection, whoever opened it.
     register(conn, rules)?;
     loop {
         // The version is read outside the transaction first, so a migration that needs foreign keys off has them off
@@ -378,7 +378,7 @@ mod tests {
     use crate::browse::fixtures::under_both_rules;
     use crate::test_support::changed_since;
     use pg_dbfile::Difference;
-    use pg_model::ids::FileId;
+    use pg_model::ids::{FileId, LinkId};
     use pg_model::rating::Rating;
     use pg_model::rules::PathRules;
     use pg_model::turns::Turns;
@@ -466,11 +466,17 @@ mod tests {
         ("analysis_pairing_removed", "writers::the_pairing_epoch_moves_with_what_the_pairs_are_made_from"),
         ("analysis_pairing_changed", "writers::the_pairing_epoch_moves_with_what_the_pairs_are_made_from"),
         ("files_listing_changed", "schema::each_listed_column_stamps_its_file"),
-        ("files_removed_log", "schema::a_removal_and_a_rename_are_logged"),
+        ("links_listing_changed", "schema::each_listed_column_stamps_its_file"),
+        ("links_removed_log", "schema::a_removal_and_a_rename_are_logged"),
+        ("links_file_inserted", "schema::a_file_takes_its_values_from_its_present_links"),
+        ("links_file_updated", "schema::a_file_takes_its_values_from_its_present_links"),
+        ("links_file_deleted", "schema::a_file_takes_its_values_from_its_present_links"),
         ("analysis_listing_changed", "schema::each_listed_column_stamps_its_file"),
         ("files_pending_stamp", "schema::a_pending_change_stamps_its_file"),
         ("files_borders_stamp", "schema::a_borders_due_turning_on_stamps_its_file"),
         ("files_unpark_writes", "schema::a_move_or_missing_flip_unparks_the_queued_writes"),
+        ("links_unpark_writes", "schema::a_move_or_missing_flip_unparks_the_queued_writes"),
+        ("links_unpark_writes_new", "schema::a_move_or_missing_flip_unparks_the_queued_writes"),
         ("folders_present_insert", "schema::folders_count_their_present_files"),
         ("folders_present_move", "schema::folders_count_their_present_files"),
         ("folders_present_delete", "schema::folders_count_their_present_files"),
@@ -597,8 +603,10 @@ mod tests {
         bring_to(&conn, &SCHEMA, pg_platform::native::PATH_RULES, current_version().unwrap(), &Hooks::none()).unwrap();
         conn.execute_batch(&format!(
             "{ONE_FOLDER}
-             INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-                 VALUES (1, 1, 1, 1, 1, x'61', 0, 0, 1, 1), (2, 1, 2, 1, 1, x'62', 0, 0, 1, 1);"
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
+                 VALUES (1, 1, 1, 0, 1, 1, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0);
+             INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (1, 1, 1, 1, x'61', 0, 1, 1, 0, 0), (2, 2, 1, 1, x'62', 0, 1, 1, 0, 0);"
         ))
         .unwrap();
         conn
@@ -611,13 +619,20 @@ mod tests {
         let conn = fresh_with_two_files();
         conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
         conn.execute(
-            "INSERT INTO files(volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-             VALUES (1, 3, 1, 1, x'63', 0, 0, 1, 1)",
+            "INSERT INTO files(volume, file_ref, kind, size, mtime, missing, changed) VALUES (1, 3, 0, 1, 1, 0, 0)",
             [],
         )
         .unwrap();
         let file: i64 = conn.query_row("SELECT max(id) FROM files", [], |r| r.get(0)).unwrap();
         assert_eq!(file, 3, "file 2 is not reissued");
+        conn.execute(
+            "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+             VALUES (3, 1, 1, x'63', 0, 1, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let link: i64 = conn.query_row("SELECT max(id) FROM links", [], |r| r.get(0)).unwrap();
+        assert_eq!(link, 3, "link 2 (gone with its file) is not reissued");
 
         conn.execute("INSERT INTO roots(path, added) VALUES (x'01', 0), (x'02', 0)", []).unwrap();
         conn.execute("DELETE FROM roots WHERE id = 2", []).unwrap();
@@ -656,13 +671,13 @@ mod tests {
         let conn = fresh_with_two_files();
         conn.execute("INSERT INTO pdq_pairs(a, b, distance) VALUES (1, 2, 5)", []).unwrap();
         assert_eq!(count(&conn, "present_pdq_pairs"), 1);
-        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert_eq!(count(&conn, "present_pdq_pairs"), 0);
     }
 
-    /// A file that moves to another folder, or goes missing, unparks its queued writes (`files_unpark_writes`, write-back
-    /// follow-up B): their `parked_folder` is cleared, and the writes stay queued. A change to neither the folder nor the
-    /// presence leaves them parked.
+    /// A file whose link moves to another folder (`links_unpark_writes`), or that goes missing (`files_unpark_writes`),
+    /// unparks its queued writes (write-back follow-up B): their `parked_folder` is cleared, and the writes stay queued. A
+    /// change to neither the folder nor the presence leaves them parked.
     #[test]
     fn a_move_or_missing_flip_unparks_the_queued_writes() {
         let conn = fresh_with_two_files();
@@ -681,15 +696,62 @@ mod tests {
             )
             .unwrap()
         };
-        conn.execute("UPDATE files SET size = 2 WHERE id = 1", []).unwrap();
+        conn.execute("UPDATE links SET size = 2 WHERE file_id = 1", []).unwrap();
         assert_eq!(parked(1), 2, "a size change moves neither the folder nor the presence");
-        conn.execute("UPDATE files SET folder_id = 2 WHERE id = 1", []).unwrap();
+        conn.execute("UPDATE links SET folder_id = 2 WHERE file_id = 1", []).unwrap();
         assert_eq!(parked(1), 0, "a move unparks the file's writes");
         assert_eq!(parked(2), 1, "another file's write stays parked");
         conn.execute("UPDATE file_writes SET parked_folder = 1 WHERE file_id = 2", []).unwrap();
-        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert_eq!(parked(2), 0, "a missing flip unparks the file's writes");
+        conn.execute("UPDATE file_writes SET parked_folder = 1 WHERE file_id = 1", []).unwrap();
+        conn.execute(
+            "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+             VALUES (1, 1, 1, x'7a', 0, 2, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(parked(1), 0, "a new link of the file unparks its writes");
         assert_eq!(count(&conn, "file_writes"), 3, "unparking keeps every write queued");
+    }
+
+    /// A file's `missing`, `size` and `mtime` are its links' (`links_file_*`): it is missing when none of its links is
+    /// present, and its size and mtime are those of its present link with the greatest (mtime, size), whatever order the
+    /// links were written in. A file with no present link keeps the values it had; a link's delete counts as its going.
+    #[test]
+    fn a_file_takes_its_values_from_its_present_links() {
+        let conn = fresh_with_two_files();
+        let file = || -> (i64, i64, i64) {
+            conn.query_row("SELECT missing, size, mtime FROM files WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+        };
+        let link = |id: i64, size: i64, mtime: i64, missing: i64| {
+            conn.execute(
+                "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (?1, 1, 1, 1, CAST(?1 AS BLOB), 0, ?2, ?3, ?4, 0)",
+                [id, size, mtime, missing],
+            )
+            .unwrap();
+        };
+        assert_eq!(file(), (0, 1, 1));
+        link(10, 5, 9, 0);
+        assert_eq!(file(), (0, 5, 9), "a newer present link gives its values");
+        link(11, 7, 3, 0);
+        assert_eq!(file(), (0, 5, 9), "an older one doesn't, though written last");
+        link(12, 9, 99, 1);
+        assert_eq!(file(), (0, 5, 9), "a missing link gives nothing");
+        conn.execute("UPDATE links SET mtime = 9, size = 6 WHERE id = 11", []).unwrap();
+        assert_eq!(file(), (0, 6, 9), "at the same mtime, the greater size");
+        conn.execute("UPDATE links SET missing = 1 WHERE id IN (1, 10, 11)", []).unwrap();
+        assert_eq!(file(), (1, 6, 9), "no present link: missing, with the values it had");
+        conn.execute("UPDATE links SET missing = 0 WHERE id = 12", []).unwrap();
+        assert_eq!(file(), (0, 9, 99), "present again at the link that came back");
+        conn.execute("DELETE FROM links WHERE id = 12", []).unwrap();
+        assert_eq!(file(), (1, 9, 99), "its last present link deleted: missing");
+        conn.execute("UPDATE links SET missing = 0 WHERE id = 1", []).unwrap();
+        assert_eq!(file(), (0, 1, 1), "present again, at its first link's values");
     }
 
     /// A file that becomes due (`pending` from 0) is stamped as changed at a new change number (`files_pending_stamp`, D8);
@@ -741,8 +803,8 @@ mod tests {
         assert_eq!(stamps(), (due, due), "due off stamps nothing");
     }
 
-    /// `folders.present` counts each folder's present files: a file's going missing and present again, its move to another
-    /// folder and its delete each move the count by the file's own contribution (2.1).
+    /// `folders.present` counts each folder's present links: a link's going missing and present again, its move to another
+    /// folder and its delete (with its file's, the cascade) each move the count by the link's own contribution (2.1).
     #[test]
     fn folders_count_their_present_files() {
         let conn = fresh_with_two_files();
@@ -751,11 +813,11 @@ mod tests {
             conn.query_row("SELECT present FROM folders WHERE id = ?1", [id], |r| r.get(0)).unwrap()
         };
         assert_eq!(present(1), 2, "both files are present");
-        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert_eq!(present(1), 1, "a missing file is not counted");
-        conn.execute("UPDATE files SET missing = 0 WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
         assert_eq!(present(1), 2, "and counted again once present");
-        conn.execute("UPDATE files SET folder_id = 2 WHERE id = 1", []).unwrap();
+        conn.execute("UPDATE links SET folder_id = 2 WHERE file_id = 1", []).unwrap();
         assert_eq!((present(1), present(2)), (1, 1), "a present file moves its count to its new folder");
         conn.execute("DELETE FROM files WHERE id = 1", []).unwrap();
         assert_eq!((present(1), present(2)), (1, 0), "a deleted present file takes its count away");
@@ -781,7 +843,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(run(), Some((2, 2, 1 ^ 2)), "two present files share the hash");
-        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert_eq!(run(), Some((2, 1, 1)), "a file that goes missing leaves the present count");
         conn.execute(
             "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed)
@@ -804,10 +866,10 @@ mod tests {
     #[test]
     fn a_duplicate_run_crossing_one_stamps_its_present_files() {
         let conn = fresh_with_two_files();
-        conn.execute(
-            "INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-                 VALUES (3, 1, 3, 1, 1, x'63', 0, 0, 1, 1)",
-            [],
+        conn.execute_batch(
+            "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed) VALUES (3, 1, 3, 0, 1, 1, 0, 0);
+             INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (3, 3, 1, 1, x'63', 0, 1, 1, 0, 0);",
         )
         .unwrap();
         let changed =
@@ -826,12 +888,12 @@ mod tests {
         let stamped = (changed(1), changed(2));
         conn.execute(&hash_of(3), []).unwrap();
         assert_eq!((changed(1), changed(2)), stamped, "2 -> 3 flips no status: nothing is stamped");
-        conn.execute("UPDATE files SET missing = 1 WHERE id = 3", []).unwrap();
+        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 3", []).unwrap();
         assert_eq!((changed(1), changed(2)), stamped, "3 -> 2 (a missing third) flips no status either");
-        conn.execute("UPDATE files SET missing = 1 WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert!(changed(1) > stamped.0, "2 -> 1: the one left present is no longer a duplicate, so it is stamped");
         let left = changed(1);
-        conn.execute("UPDATE files SET missing = 0 WHERE id = 2", []).unwrap();
+        conn.execute("UPDATE links SET missing = 0 WHERE file_id = 2", []).unwrap();
         assert!(changed(1) > left, "1 -> 2 again: the present one is stamped");
         assert!(changed(2) > left, "and the one come back");
         let before_delete = changed(1);
@@ -930,16 +992,16 @@ mod tests {
         // queued turn is changed again and written.
         c.set_rating(FileId::new(1), Rating::new(4), false).unwrap();
         let (changed, now) = changed_since(&c, now);
-        assert_eq!(changed, [FileId::new(1)], "a rating's update");
+        assert_eq!(changed, [LinkId::new(1)], "a rating's update");
         c.set_rating(FileId::new(1), None, false).unwrap();
         let (changed, now) = changed_since(&c, now);
-        assert_eq!(changed, [FileId::new(1)], "a rating's delete");
+        assert_eq!(changed, [LinkId::new(1)], "a rating's delete");
         c.set_border_mark(FileId::new(2), false).unwrap();
         let (changed, now) = changed_since(&c, now);
-        assert_eq!(changed, [FileId::new(2)], "a border mark's delete");
+        assert_eq!(changed, [LinkId::new(2)], "a border mark's delete");
         c.queue_rotation(FileId::new(3), Turns::new(2)).unwrap();
         let (changed, now) = changed_since(&c, now);
-        assert_eq!(changed, [FileId::new(3)], "a queued write's update");
+        assert_eq!(changed, [LinkId::new(3)], "a queued write's update");
         // Written: the turn is taken off the row, which a zero deletes (`write_done`).
         let job = crate::queue::Job {
             file_id: FileId::new(3),
@@ -949,24 +1011,24 @@ mod tests {
         };
         c.write_done(&job, crate::queue::WriteEffect::Nothing).unwrap();
         let (changed, _) = changed_since(&c, now);
-        assert_eq!(changed, [FileId::new(3)], "a queued write's delete");
+        assert_eq!(changed, [LinkId::new(3)], "a queued write's delete");
     }
 
-    /// The listing's columns (a file's name, extension, creation time, kind and folder, and an analysis's orientation, taken
-    /// time, frame count and duration) move their file in the change feed when an update changes them, and an update that
-    /// writes the same value moves nothing (RV-0529).
+    /// The listing's columns (a link's name, extension and folder, its file's creation time and kind, and an analysis's
+    /// orientation, taken time, frame count and duration) move their entry in the change feed when an update changes them,
+    /// and an update that writes the same value moves nothing (RV-0529).
     #[test]
     fn each_listed_column_stamps_its_file() {
         let c = library(PathRules::Windows);
         let (_, mut now) = changed_since(&c, 0);
         let steps = [
-            ("a rename", "UPDATE files SET name = x'6E65772E6A7067' WHERE id = 1"),
-            ("an extension", "UPDATE files SET ext = ext + 1 WHERE id = 1"),
+            ("a rename", "UPDATE links SET name = x'6E65772E6A7067' WHERE id = 1"),
+            ("an extension", "UPDATE links SET ext = ext + 1 WHERE id = 1"),
             ("a creation time", "UPDATE files SET created = 7 WHERE id = 1"),
             ("a kind", "UPDATE files SET kind = 1 - kind WHERE id = 1"),
             (
                 "a move to another folder",
-                "UPDATE files SET folder_id = 3, mid = (SELECT mid FROM folders WHERE id = 3) WHERE id = 1",
+                "UPDATE links SET folder_id = 3, mid = (SELECT mid FROM folders WHERE id = 3) WHERE id = 1",
             ),
             ("an analysis's orientation", "UPDATE analysis SET orientation = 6 WHERE file_id = 1"),
             ("an analysis's taken time", "UPDATE analysis SET taken = 1700000000 WHERE file_id = 1"),
@@ -976,24 +1038,25 @@ mod tests {
         for (what, sql) in steps {
             c.conn.execute_batch(sql).unwrap();
             let (changed, next) = changed_since(&c, now);
-            assert_eq!(changed, [FileId::new(1)], "{what} stamps its file");
+            assert_eq!(changed, [LinkId::new(1)], "{what} stamps its entry");
             now = next;
         }
-        c.conn.execute_batch("UPDATE files SET name = x'6E65772E6A7067' WHERE id = 1").unwrap();
+        c.conn.execute_batch("UPDATE links SET name = x'6E65772E6A7067' WHERE id = 1").unwrap();
         assert_eq!(changed_since(&c, now), (vec![], now), "a same-value update stamps nothing");
     }
 
-    /// A file's removal and its rename are logged in `files_log` at the change number they made, and a change that is not
-    /// a rename (its kind) is not logged. The log is never pruned (RV-0529).
+    /// A link's removal and its rename are logged in `files_log` at the change number they made, and a change that is not
+    /// a rename (its file's kind) is not logged. A file's delete removes its links (the cascade), which logs them. The log
+    /// is never pruned (RV-0529).
     #[test]
     fn a_removal_and_a_rename_are_logged() {
         let c = library(PathRules::Windows);
-        c.conn.execute_batch("UPDATE files SET name = x'72656E616D6564' WHERE id = 1").unwrap();
+        c.conn.execute_batch("UPDATE links SET name = x'72656E616D6564' WHERE id = 1").unwrap();
         c.conn.execute_batch("UPDATE files SET kind = 1 - kind WHERE id = 2").unwrap();
         c.conn.execute_batch("DELETE FROM files WHERE id = 3").unwrap();
         let rows: Vec<(i64, String)> = c
             .conn
-            .prepare("SELECT file_id, kind FROM files_log ORDER BY seq")
+            .prepare("SELECT link_id, kind FROM files_log ORDER BY seq")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
@@ -1016,7 +1079,7 @@ mod tests {
         c.set_border_mark(FileId::new(2), true).unwrap();
         c.queue_rotation(FileId::new(3), Turns::new(1)).unwrap();
         let (changed, after) = changed_since(&c, now);
-        assert_eq!(changed, [FileId::new(1), FileId::new(2), FileId::new(3)]);
+        assert_eq!(changed, [LinkId::new(1), LinkId::new(2), LinkId::new(3)]);
         assert!(after > now);
         // What was seen at `after` is not reported again.
         assert_eq!(changed_since(&c, after), (vec![], after));
@@ -1033,9 +1096,8 @@ mod tests {
         assert_eq!(changed_since(&c, after), (vec![], after));
     }
 
-    /// No trigger on a `files` insert but the folder's count (`folders_present_insert`) and the counts row (`counts_files_inserted`,
-    /// D22): a new row's `pending`, `seq` and `changed` are set by the insert itself
-    /// (`writers::a_scans_new_files_are_pending_and_unpaired_under_one_change_number`).
+    /// No trigger on a `files` insert but the counts row (`counts_files_inserted`, D22): a new row's `pending`, `seq` and
+    /// `changed` are set by the insert itself (`writers::a_scans_new_files_are_pending_and_unpaired_under_one_change_number`).
     #[test]
     fn no_trigger_on_files_inserts() {
         let c = library(PathRules::Windows);
@@ -1043,7 +1105,7 @@ mod tests {
             .conn
             .query_row(
                 "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'files' AND sql LIKE '%AFTER INSERT%'
-                 AND name NOT IN ('folders_present_insert', 'counts_files_inserted')",
+                 AND name <> 'counts_files_inserted'",
                 [],
                 |r| r.get(0),
             )
@@ -1058,8 +1120,9 @@ mod tests {
         bring_to(&conn, &SCHEMA, rules, current_version().unwrap(), &Hooks::none()).unwrap();
         conn.execute_batch(&format!(
             "{ONE_FOLDER}
-             INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime)
-                 VALUES (1, 1, 1, 1, 1, x'61', 0, 0, 1, 1);"
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed) VALUES (1, 1, 1, 0, 1, 1, 0, 0);
+             INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (1, 1, 1, 1, x'61', 0, 1, 1, 0, 0);"
         ))
         .unwrap();
         let state = || -> (i64, i64) {

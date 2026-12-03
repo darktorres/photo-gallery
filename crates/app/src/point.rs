@@ -200,15 +200,18 @@ impl Point {
         self.query(|c| c.roots(), reply);
     }
 
-    /// The grid entries of `files` as the catalog has them now (`Catalog::grid_entry`), each with its own result: `None`
-    /// where the file is gone, and an error where it can't be read. One unreadable file doesn't fail the others.
+    /// The grid entries of `files` as the catalog has them now (`Catalog::grid_entries`: one for each present link of a
+    /// file), each file with its own result: none where the file is gone, and an error where it can't be read. One
+    /// unreadable file doesn't fail the others.
     pub fn entries(
         &self,
         files: Vec<FileId>,
-        reply: impl FnOnce(Result<Vec<(FileId, Result<Option<Entry>>)>>) + Send + 'static,
+        reply: impl FnOnce(Result<Vec<(FileId, Result<Vec<Entry>>)>>) + Send + 'static,
     ) {
         self.query(
-            move |c| Ok(files.into_iter().map(|id| (id, c.grid_entry(id).map_err(Error::from))).collect::<Vec<_>>()),
+            move |c| {
+                Ok(files.into_iter().map(|id| (id, c.grid_entries(&[id]).map_err(Error::from))).collect::<Vec<_>>())
+            },
             reply,
         );
     }

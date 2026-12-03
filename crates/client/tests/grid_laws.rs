@@ -3,7 +3,7 @@
 
 use pg_client::grid::{Changed, Grid};
 use pg_model::grid::{Borders, Entry};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, LinkId};
 use pg_model::media::Ext;
 use pg_model::orientation::Orientation;
 use pg_model::turns::Turns;
@@ -11,6 +11,7 @@ use proptest::prelude::*;
 
 fn entry(id: i64, w: u32, h: u32, ext: Ext) -> Entry {
     Entry {
+        link: LinkId::new(id),
         id: FileId::new(id),
         mtime: 0,
         turns_queued: 0,

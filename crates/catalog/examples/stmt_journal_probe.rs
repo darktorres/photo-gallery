@@ -8,20 +8,19 @@
 //! Each variant makes a fresh catalog (`Catalog::prepare`, so the schema and its triggers are the app's), opens it through
 //! `pg_catalog::fixture::open_raw` (the catalog's connection settings), sets only the page cache (256 MiB here, the
 //! catalog's 8 MiB) and the automatic checkpoint, which the probe leaves at SQLite's default (the catalog turns it off),
-//! then adds the rows the writes need (two scans rows, 80 folders), changes the
-//! schema or the settings as the variant says, then writes 4,000 files in one `BEGIN IMMEDIATE` transaction as
-//! `pg_scan::write_batch` does: with `ScanWriter`'s statements prepared and held, and its `known` lookup before each
-//! write. The rows are those of the scan probe's library (`folder-NN/IMG_NN_MMMM.jpg` under `/bench-lib`), in their
-//! folders' merged folders as the writer makes them, with made-up identities (one interned volume), sizes and times. A
-//! row seen by a walk is marked in the walk's set (`temp.scan_seen`), as the writer marks it.
+//! then adds the rows the writes need (two scans rows, 80 folders), changes the schema or the settings as the variant
+//! says, then writes 4,000 new files in one `BEGIN IMMEDIATE` transaction as `pg_scan::write_batch` does: with
+//! `ScanWriter`'s statements prepared and held, its `known` lookup before each write, and one change number for the
+//! batch. A new file is two rows, its `files` row and its link (`links`), as the writer writes them; the set-based
+//! variants stage the batch in a temporary table and write each table with one `INSERT … SELECT … RETURNING`, the shape
+//! the MFT plan gives the writer. The rows are those of the scan probe's library (`folder-NN/IMG_NN_MMMM.jpg` under
+//! `/bench-lib`), in their folders' merged folders as the writer makes them, with made-up identities (one interned
+//! volume), sizes and times. A link seen by a walk is marked in the walk's sets (`temp.scan_seen` for its file,
+//! `temp.scan_seen_links` for the link), as the writer marks it.
 
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::time::Instant;
 
-#[macro_use]
-#[path = "probe/bail.rs"]
-mod bail;
 #[macro_use]
 #[path = "probe/ensure.rs"]
 mod ensure;
@@ -37,7 +36,6 @@ use pg_catalog::{Catalog, Versions};
 use pg_model::media::Ext;
 use pg_platform::native::PATH_RULES;
 use result::Result;
-use rusqlite::types::ToSql;
 use rusqlite::{Connection, Statement, ffi, params};
 use variants::chosen;
 
@@ -50,34 +48,61 @@ const ROOT: &str = "/bench-lib";
 /// The files' volume serial; the rows hold its interned id (`Ctx::volume`).
 const SERIAL: i64 = 2049;
 
-const GUARD: &str = "NOT EXISTS(SELECT 1 FROM file_writes WHERE file_id = files.id AND temp IS NOT NULL)";
-/// The insert's columns: ten values (`?1`–`?10`), then `unpaired` and whatever a variant adds.
-const COLUMNS: &str =
-    "INSERT INTO files(volume, file_ref, created, folder_id, mid, name, ext, kind, size, mtime, unpaired";
-const DO_UPDATE: &str = "ON CONFLICT(volume, file_ref) DO UPDATE SET
-    folder_id = excluded.folder_id, mid = excluded.mid, name = excluded.name, ext = excluded.ext, kind = excluded.kind,
-    size = excluded.size, mtime = excluded.mtime, missing = 0, created = coalesce(files.created, excluded.created)";
-/// The writer's `known` lookup, with the root's range bound as no bound (`?3`, `?4`).
-const KNOWN: &str = "SELECT f.id, f.folder_id, f.name, f.ext, f.kind, f.size, f.mtime, f.missing, f.mid, f.created,
-        f.unpaired, (d.path_key >= ?3 AND (?4 IS NULL OR d.path_key < ?4))
-     FROM files f JOIN folders d ON d.id = f.folder_id
+/// The writer's new file (`ScanWriter`'s `new_file`): unpaired, pending, and changed at the batch's number (`?7`).
+const NEW_FILE: &str = "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, ?7) RETURNING id";
+/// The writer's new link (`ScanWriter`'s `new_link`), of the file `?1`.
+const NEW_LINK: &str = "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9) RETURNING id";
+/// The writer's `known` lookup (`ScanWriter`'s `known`), with the root's range bound as no bound (`?3`, `?4`).
+const KNOWN: &str = "SELECT f.id, f.created, f.missing, f.unpaired, f.kind = ?5,
+        EXISTS (SELECT 1 FROM links o JOIN folders d ON d.id = o.folder_id
+                WHERE o.file_id = f.id AND o.missing = 0
+                  AND d.path_key >= ?3 AND (?4 IS NULL OR d.path_key < ?4)),
+        l.id, (l.missing = 0 AND l.ext = ?8 AND l.size = ?9 AND l.mtime = ?10 AND l.mid = ?11)
+     FROM files f
+     LEFT JOIN links l ON l.id = (SELECT id FROM links WHERE file_id = f.id AND folder_id = ?6 AND name = ?7
+                                  ORDER BY missing LIMIT 1)
      WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = ?2";
-/// The walk's seen set, as the scan makes it (`roots.rs`).
-const SEEN_SET: &str = "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
-     CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;";
+/// The writer's changed link (`writers.rs`'s `CHANGED_LINK`), guarded by the link's size and mtime as listed (`?7`, `?8`).
+const CHANGED_LINK: &str = "UPDATE links SET ext = ?2, mid = ?3, size = ?4, mtime = ?5, created = coalesce(created, ?6),
+        missing = 0
+     WHERE id = ?1 AND size IS ?7 AND mtime IS ?8
+       AND NOT EXISTS(SELECT 1 FROM file_writes WHERE file_id = links.file_id AND temp IS NOT NULL)";
+/// The walk's seen sets, as the scan makes them (`roots.rs`'s `ensure_seen`), and the set-based variants' staging table:
+/// the batch's new files in listing order (`n`), each with its folder and name.
+const TEMP_TABLES: &str = "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
+     CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;
+     CREATE TEMP TABLE IF NOT EXISTS scan_seen_links(id INTEGER PRIMARY KEY);
+     CREATE TEMP TABLE IF NOT EXISTS stage(n INTEGER PRIMARY KEY, file_ref INTEGER NOT NULL, folder_id INTEGER NOT NULL,
+         mid INTEGER NOT NULL, name BLOB NOT NULL, ext INTEGER NOT NULL, kind INTEGER NOT NULL, size INTEGER NOT NULL,
+         mtime INTEGER NOT NULL);";
+/// The batch's one change number (`writers.rs`'s `BUMP_SEQ`).
+const BUMP: &str = "UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value";
 /// The rest of `ScanWriter`'s statements, prepared and held through the batch as the writer holds them.
-const HELD: [&str; 8] = [
+const HELD: [&str; 9] = [
     "SELECT id, path, mid FROM folders WHERE path_key = ?1",
     "INSERT INTO folders(path, path_key, mid) VALUES (?1, ?2, ?3) RETURNING id",
     "UPDATE folders SET path = ?2 WHERE id = ?1",
     "SELECT id, unpaired FROM files WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND file_ref = ?2",
     "INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)",
+    "INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)",
     "UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL",
-    "UPDATE files SET volume = NULL, file_ref = NULL, missing = 1, unpaired = 1 WHERE id = ?1",
+    "UPDATE files SET kind = ?2 WHERE id = ?1 AND kind <> ?2",
     "SELECT id FROM volumes WHERE serial = ?1",
 ];
-/// The indexes on `files` a variant can drop (the identity's unique index can't be).
-const INDEXES: [&str; 4] = ["files_mn", "files_fm", "files_to_import", "files_seq"];
+/// The indexes on `files` and `links` a variant can drop (the identity's unique index can't be).
+const INDEXES: [&str; 9] = [
+    "links_mn",
+    "links_fm",
+    "links_name",
+    "links_file",
+    "files_seq",
+    "files_to_import",
+    "files_present_order",
+    "files_borders_due",
+    "files_unpaired",
+];
 
 #[derive(Clone)]
 struct File {
@@ -102,45 +127,23 @@ struct Ctx {
 #[derive(Clone, Copy)]
 enum Removed {
     Nothing,
-    /// `files_added`.
-    Added,
-    /// Every trigger on `files`.
-    AllOnFiles,
-    /// `files_added` replaced by a trigger of only its n-th statement.
-    AddedPart(usize),
-    /// `files_added`, and this index.
-    AddedAndIndex(&'static str),
-    /// The `files_added` trigger, installed (a fresh catalog has none).
-    Kept,
+    /// Every trigger on `files` and on `links`.
+    Triggers,
+    /// This index.
+    Index(&'static str),
 }
-
-/// The `files_added` trigger's SQL, with its macros expanded. The variants that keep, split or drop it install it first,
-/// so each one measures the work with the trigger in place.
-const FILES_ADDED: &str = "CREATE TRIGGER files_added AFTER INSERT ON files BEGIN
-    UPDATE meta SET value = value + 1 WHERE key = 'seq';
-    UPDATE files SET pending = NOT EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = files.id
-        AND a.version >= (SELECT value FROM meta WHERE key = 'import_version')
-        AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind),
-        seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq')
-        WHERE id = new.id;
-END;";
 
 /// The timed part.
 #[derive(Clone, Copy)]
 enum Action {
-    /// The app's upsert, one statement per file.
-    Upsert,
-    /// A plain INSERT per file; `folded` sets `files_added`'s values in it (one `meta.seq` bump for the batch).
-    Plain {
-        folded: bool,
-    },
-    /// One statement for the whole batch (`json_each`): the upsert, or the folded plain INSERT.
-    SetUpsert,
-    SetFolded,
-    /// Every file changed (one more byte), as the upsert writes it, or as a plain UPDATE of the known row.
-    ChangedUpsert,
-    ChangedUpdate,
-    /// Every row marked seen, one UPDATE per file, or one for the batch.
+    /// The writer's: each new file's `known` lookup, then its file and its link, two INSERTs per file.
+    PerFile,
+    /// The batch staged (one temporary row per file, after its `known` lookup), then one INSERT of the files and one of
+    /// the links, each for the whole batch.
+    Set,
+    /// Every link changed (one more byte), as the writer writes it: the `known` lookup, then the guarded UPDATE.
+    Changed,
+    /// Every link marked seen with its file, two set inserts per file, or two for the batch.
     Seen,
     SeenSet,
 }
@@ -150,7 +153,7 @@ struct Variant {
     about: String,
     fk: bool,
     removed: Removed,
-    /// The batch written by the upsert first, untimed (for the paths that need existing rows).
+    /// The batch written first by the writer's path, untimed (for the paths that need existing rows).
     prefill: bool,
     /// Lookaside slot size and count, set as the connection opens.
     lookaside: Option<(i32, i32)>,
@@ -168,49 +171,33 @@ fn variants() -> Vec<Variant> {
         action,
     };
     let mut all = vec![
-        v("a", "upsert (the app's; the default lookaside, 1200 x 200)", true, Removed::Nothing, false, Action::Upsert),
-        v("b", "plain insert, trigger kept", true, Removed::Kept, false, Action::Plain { folded: false }),
-        v(
-            "c",
-            "plain insert, trigger folded (the default lookaside, 1200 x 200)",
-            true,
-            Removed::Added,
-            false,
-            Action::Plain { folded: true },
-        ),
-        v("d", "upsert, files_added dropped", true, Removed::Added, false, Action::Upsert),
-        v("f", "upsert, files_added dropped, foreign keys off", false, Removed::Added, false, Action::Upsert),
-        v("g", "upsert, every files trigger dropped", true, Removed::AllOnFiles, false, Action::Upsert),
-        v("h", "upsert, no files trigger, foreign keys off", false, Removed::AllOnFiles, false, Action::Upsert),
-        v("t1", "upsert, files_added with its meta bump only", true, Removed::AddedPart(0), false, Action::Upsert),
-        v("t2", "upsert, files_added with its files update only", true, Removed::AddedPart(1), false, Action::Upsert),
-        v("k", "one upsert for the batch, trigger kept", true, Removed::Kept, false, Action::SetUpsert),
-        v("k2", "one folded insert for the batch, trigger dropped", true, Removed::Added, false, Action::SetFolded),
-        v("i", "changed files, upsert", true, Removed::Nothing, true, Action::ChangedUpsert),
-        v("j", "changed files, plain update of the known row", true, Removed::Nothing, true, Action::ChangedUpdate),
-        v("e", "seen mark (rescan)", true, Removed::Nothing, true, Action::Seen),
-        v("e2", "seen mark, foreign keys off", false, Removed::Nothing, true, Action::Seen),
-        v("e3", "one seen mark for the batch", true, Removed::Nothing, true, Action::SeenSet),
+        v("a", "file and link per file (the writer's)", true, Removed::Nothing, false, Action::PerFile),
+        v("b", "as a, every files and links trigger dropped", true, Removed::Triggers, false, Action::PerFile),
+        v("b2", "as b, foreign keys off", false, Removed::Triggers, false, Action::PerFile),
+        v("k", "staged, one insert per table for the batch, triggers kept", true, Removed::Nothing, false, Action::Set),
+        v("k2", "as k, every files and links trigger dropped", true, Removed::Triggers, false, Action::Set),
+        v("i", "changed links, the guarded update", true, Removed::Nothing, true, Action::Changed),
+        v("e", "seen marks (rescan)", true, Removed::Nothing, true, Action::Seen),
+        v("e2", "seen marks, foreign keys off", false, Removed::Nothing, true, Action::Seen),
+        v("e3", "one seen mark per set for the batch", true, Removed::Nothing, true, Action::SeenSet),
     ];
     for index in INDEXES {
         all.push(v(
             &format!("x-{index}"),
-            &format!("as c, without {index}"),
+            &format!("as a, without {index}"),
             true,
-            Removed::AddedAndIndex(index),
+            Removed::Index(index),
             false,
-            Action::Plain { folded: true },
+            Action::PerFile,
         ));
     }
-    for (base, action, removed) in
-        [("a", Action::Upsert, Removed::Nothing), ("c", Action::Plain { folded: true }, Removed::Added)]
-    {
+    for (base, action) in [("a", Action::PerFile), ("k", Action::Set)] {
         for count in [200, 500, 1000] {
             let mut variant = v(
                 &format!("la-{base}-{count}"),
                 &format!("as {base}, lookaside 1200 x {count}"),
                 true,
-                removed,
+                Removed::Nothing,
                 false,
                 action,
             );
@@ -250,7 +237,7 @@ fn main() -> Result<()> {
 fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> {
     std::mem::drop(Catalog::prepare(path, Versions::current(), PATH_RULES)?);
     // The catalog's own opener: its connection settings, and its functions (the name index is on one of them, which every
-    // write of a file row calls).
+    // write of a link calls).
     let conn = pg_catalog::fixture::open_raw(path, PATH_RULES)?;
     if let Some((size, count)) = variant.lookaside {
         // SAFETY: the handle is this open connection's, used on this thread and not closed here; no statement is
@@ -271,7 +258,7 @@ fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> 
     conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
     let ctx = setup(&conn, files)?;
     if variant.prefill {
-        timed_rows(&conn, &ctx, Action::Upsert)?;
+        timed_rows(&conn, &ctx, Action::PerFile)?;
     }
     remove(&conn, variant.removed)?;
     if !variant.fk {
@@ -282,11 +269,14 @@ fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> 
     timed_part(&conn, &ctx, variant.action)?;
     let millis = start.elapsed().as_millis();
     let [hit, size, full, used] = lookaside(&conn)?;
-    let rows: i64 = conn.query_row("SELECT count(*) FROM files", [], |r| r.get(0))?;
+    let (files, links): (i64, i64) =
+        conn.query_row("SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM links)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
     writeln!(
         std::io::stdout(),
-        "{}\t{}\t{rows} rows\t{millis} ms\tlookaside hits {hit}, misses for size {size}, misses with slots full {full}, \
-         slots used at most {used}",
+        "{}\t{}\t{files} files, {links} links\t{millis} ms\tlookaside hits {hit}, misses for size {size}, misses with \
+         slots full {full}, slots used at most {used}",
         variant.key,
         variant.about
     )?;
@@ -296,32 +286,16 @@ fn run(path: &std::path::Path, variant: &Variant, files: &[File]) -> Result<()> 
 fn remove(conn: &Connection, removed: Removed) -> Result<()> {
     match removed {
         Removed::Nothing => {}
-        Removed::Added => conn.execute_batch("DROP TRIGGER IF EXISTS files_added")?,
-        Removed::AddedAndIndex(index) => {
-            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS files_added; DROP INDEX {index}"))?
-        }
-        Removed::Kept => conn.execute_batch(&format!("DROP TRIGGER IF EXISTS files_added; {FILES_ADDED}"))?,
-        Removed::AllOnFiles => {
+        Removed::Index(index) => conn.execute_batch(&format!("DROP INDEX {index}"))?,
+        Removed::Triggers => {
             let names: Vec<String> = conn
-                .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'files'")?
+                .prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('files', 'links')")?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
+            ensure!(!names.is_empty(), "no trigger on files or links");
             for n in names {
                 conn.execute_batch(&format!("DROP TRIGGER \"{n}\""))?;
             }
-        }
-        Removed::AddedPart(part) => {
-            let body = FILES_ADDED
-                .split_once("BEGIN")
-                .and_then(|(_, rest)| rest.rsplit_once("END"))
-                .map(|(body, _)| body)
-                .context("files_added's body")?;
-            let statements: Vec<&str> = body.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
-            ensure!(statements.len() == 2, "files_added has {} statements", statements.len());
-            let kept = statements.get(part).context("the statement kept")?;
-            conn.execute_batch(&format!(
-                "DROP TRIGGER IF EXISTS files_added; CREATE TRIGGER files_added AFTER INSERT ON files BEGIN {kept}; END;"
-            ))?;
         }
     }
     Ok(())
@@ -349,9 +323,10 @@ fn library() -> Result<Vec<File>> {
     Ok(files)
 }
 
-/// The files' volume, the folders' rows (each in its own merged folder) and the walk's seen set, untimed.
+/// The files' volume, the folders' rows (each in its own merged folder), the walk's seen sets and the staging table,
+/// untimed.
 fn setup(conn: &Connection, files: &[File]) -> Result<Ctx> {
-    conn.execute_batch(SEEN_SET)?;
+    conn.execute_batch(TEMP_TABLES)?;
     let volume = conn.query_row("INSERT INTO volumes(serial) VALUES (?1) RETURNING id", [SERIAL], |r| r.get(0))?;
     let mut folders = Vec::with_capacity(FOLDERS);
     for f in 1..=FOLDERS {
@@ -381,63 +356,90 @@ fn timed_rows(conn: &Connection, ctx: &Ctx, action: Action) -> Result<()> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let held: Vec<Statement<'_>> = HELD.iter().map(|s| conn.prepare(s)).collect::<rusqlite::Result<_>>()?;
     match action {
-        Action::Upsert => each_file(conn, ctx, &upsert_sql(), None, false)?,
-        Action::Plain { folded: false } => {
-            each_file(conn, ctx, &format!("{COLUMNS}) VALUES ({}, 1)", marks(10)), None, false)?
+        Action::PerFile => {
+            let change: i64 = conn.query_row(BUMP, [], |r| r.get(0))?;
+            let mut known = conn.prepare(KNOWN)?;
+            let mut new_file = conn.prepare(NEW_FILE)?;
+            let mut new_link = conn.prepare(NEW_LINK)?;
+            let none: Option<i64> = None;
+            for f in &ctx.files {
+                let (folder_id, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
+                ensure!(lookup(&mut known, ctx, f, false)?.is_none(), "the known lookup of {} found a row", f.file_ref);
+                let file: i64 = new_file.query_row(
+                    params![ctx.volume, f.file_ref, none, f.kind, f.size, f.mtime, change],
+                    |r| r.get(0),
+                )?;
+                let _link: i64 = new_link.query_row(
+                    params![file, folder_id, mid, f.name, f.ext, f.size, f.mtime, none, change],
+                    |r| r.get(0),
+                )?;
+            }
         }
-        Action::Plain { folded: true } => {
-            let seq = bump(conn)?;
-            let sql = format!("{COLUMNS}, pending, seq, changed) VALUES ({}, 1, 1, ?11, ?11)", marks(10));
-            each_file(conn, ctx, &sql, Some(seq), false)?;
+        Action::Set => {
+            let change: i64 = conn.query_row(BUMP, [], |r| r.get(0))?;
+            let mut known = conn.prepare(KNOWN)?;
+            let mut stage = conn.prepare(
+                "INSERT INTO temp.stage(file_ref, folder_id, mid, name, ext, kind, size, mtime)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for f in &ctx.files {
+                let (folder_id, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
+                ensure!(lookup(&mut known, ctx, f, false)?.is_none(), "the known lookup of {} found a row", f.file_ref);
+                stage.execute(params![f.file_ref, folder_id, mid, f.name, f.ext, f.kind, f.size, f.mtime])?;
+            }
+            let files: Vec<i64> = conn
+                .prepare(
+                    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
+                     SELECT ?1, file_ref, NULL, kind, size, mtime, 1, 1, ?2, ?2 FROM temp.stage WHERE true ORDER BY n
+                     RETURNING id",
+                )?
+                .query_map(params![ctx.volume, change], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ensure!(files.len() == ctx.files.len(), "{} files written", files.len());
+            let links: Vec<i64> = conn
+                .prepare(
+                    "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
+                     SELECT f.id, s.folder_id, s.mid, s.name, s.ext, s.size, s.mtime, NULL, 0, ?2
+                     FROM temp.stage s JOIN files f ON f.volume = ?1 AND f.file_ref = s.file_ref ORDER BY s.n
+                     RETURNING id",
+                )?
+                .query_map(params![ctx.volume, change], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ensure!(links.len() == ctx.files.len(), "{} links written", links.len());
+            conn.execute("DELETE FROM temp.stage", [])?;
         }
-        Action::ChangedUpsert => each_file(conn, ctx, &upsert_sql(), None, true)?,
-        Action::ChangedUpdate => each_file(
-            conn,
-            ctx,
-            &format!(
-                "UPDATE files SET folder_id = ?4, mid = ?5, name = ?6, ext = ?7, kind = ?8, size = ?9, mtime = ?10,
-                    missing = 0, created = coalesce(created, ?3)
-                 WHERE id = ?13 AND size IS ?11 AND mtime IS ?12 AND {GUARD}"
-            ),
-            None,
-            true,
-        )?,
-        Action::SetUpsert | Action::SetFolded => {
-            let folded = matches!(action, Action::SetFolded);
-            known_each(conn, ctx, false)?;
-            let json = batch_json(ctx)?;
-            let select = "SELECT j.value->>0, j.value->>1, NULL, j.value->>2, j.value->>3, unhex(j.value->>4),
-                j.value->>5, j.value->>6, j.value->>7, j.value->>8, 1";
-            let n = if folded {
-                let seq = bump(conn)?;
-                conn.execute(
-                    &format!("{COLUMNS}, pending, seq, changed) {select}, 1, ?2, ?2 FROM json_each(?1) AS j"),
-                    params![json, seq],
-                )?
-            } else {
-                conn.execute(
-                    &format!(
-                        "{COLUMNS}) {select} FROM json_each(?1) AS j WHERE true {DO_UPDATE}
-                         WHERE files.size IS excluded.size AND {GUARD}"
-                    ),
-                    [json],
-                )?
-            };
-            ensure!(n == ctx.files.len(), "{n} rows written");
+        Action::Changed => {
+            let mut known = conn.prepare(KNOWN)?;
+            let mut changed = conn.prepare(CHANGED_LINK)?;
+            let none: Option<i64> = None;
+            for f in &ctx.files {
+                let (_, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
+                let link = lookup(&mut known, ctx, f, true)?.context("the known lookup found no link")?;
+                let n = changed.execute(params![link, f.ext, mid, f.size + 1, f.mtime, none, f.size, f.mtime])?;
+                ensure!(n == 1, "{n} links written");
+            }
         }
         Action::Seen => {
             let mut seen = conn.prepare("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 0)")?;
-            for id in ids(conn)? {
-                ensure!(seen.execute([id])? == 1, "one row seen");
+            let mut seen_link = conn.prepare("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
+            for (link, file) in links(conn)? {
+                ensure!(seen.execute([file])? == 1, "one file seen");
+                ensure!(seen_link.execute([link])? == 1, "one link seen");
             }
         }
         Action::SeenSet => {
-            let json = serde_json::to_string(&ids(conn)?)?;
+            let rows = links(conn)?;
+            let (links, files): (Vec<i64>, Vec<i64>) = rows.into_iter().unzip();
             let n = conn.execute(
                 "INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) SELECT value, 0 FROM json_each(?1)",
-                [json],
+                [serde_json::to_string(&files)?],
             )?;
-            ensure!(n == ctx.files.len(), "{n} rows seen");
+            ensure!(n == ctx.files.len(), "{n} files seen");
+            let n = conn.execute(
+                "INSERT OR IGNORE INTO temp.scan_seen_links(id) SELECT value FROM json_each(?1)",
+                [serde_json::to_string(&links)?],
+            )?;
+            ensure!(n == ctx.files.len(), "{n} links seen");
         }
     }
     drop(held);
@@ -445,112 +447,38 @@ fn timed_rows(conn: &Connection, ctx: &Ctx, action: Action) -> Result<()> {
     Ok(())
 }
 
-fn upsert_sql() -> String {
-    format!(
-        "{COLUMNS}) VALUES ({}, 1) {DO_UPDATE} WHERE files.size IS ?11 AND files.mtime IS ?12 AND {GUARD}",
-        marks(10)
-    )
-}
-
-fn marks(n: usize) -> String {
-    (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(", ")
-}
-
-/// The batch's one `meta.seq` bump, for the folded writes.
-fn bump(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?)
-}
-
-fn ids(conn: &Connection) -> Result<Vec<i64>> {
-    Ok(conn
-        .prepare("SELECT id FROM files ORDER BY id")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// The `known` lookup of each file, as the writer makes it before each write: each finds a row when `exists`.
-fn known_each(conn: &Connection, ctx: &Ctx, exists: bool) -> Result<Vec<i64>> {
-    let mut known = conn.prepare(KNOWN)?;
-    let mut found = Vec::with_capacity(ctx.files.len());
-    let none: Option<Vec<u8>> = None;
-    for f in &ctx.files {
-        let id: Option<i64> =
-            known.query(params![SERIAL, f.file_ref, b"".to_vec(), none])?.next()?.map(|r| r.get(0)).transpose()?;
-        match (id, exists) {
-            (Some(id), true) => found.push(id),
-            (None, false) => {}
-            _ => bail!("the known lookup of {} found {id:?}", f.file_ref),
-        }
-    }
-    Ok(found)
-}
-
-/// Every file written by `sql`, one statement each, after its `known` lookup. `seq` is bound as `?11` (the folded
-/// insert); `changed` writes each file one byte larger, guarded by its old size and mtime (`?11`, `?12`), with its row's
-/// id as `?13`.
-fn each_file(conn: &Connection, ctx: &Ctx, sql: &str, seq: Option<i64>, changed: bool) -> Result<()> {
-    let mut known = conn.prepare(KNOWN)?;
-    let mut write = conn.prepare(sql)?;
-    let none: Option<i64> = None;
+/// The `known` lookup of `f`, as the writer makes it before each write: the file's link at the listed folder and name
+/// (`None` when the file is not known). The file is known exactly when `exists`.
+fn lookup(known: &mut Statement<'_>, ctx: &Ctx, f: &File, exists: bool) -> Result<Option<i64>> {
+    let (folder_id, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
     let no_bound: Option<Vec<u8>> = None;
-    for f in &ctx.files {
-        let id: Option<i64> =
-            known.query(params![SERIAL, f.file_ref, b"".to_vec(), no_bound])?.next()?.map(|r| r.get(0)).transpose()?;
-        ensure!(id.is_some() == changed, "the known lookup of {} found {id:?}", f.file_ref);
-        let (folder_id, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
-        let size = if changed { f.size + 1 } else { f.size };
-        let (old_size, old_mtime) = (changed.then_some(f.size), changed.then_some(f.mtime));
-        let seq_or_old_size: &dyn ToSql = if let Some(seq) = &seq { seq } else { &old_size };
-        let values: [&dyn ToSql; 13] = [
-            &ctx.volume,
-            &f.file_ref,
-            &none,
-            &folder_id,
-            &mid,
-            &f.name,
-            &f.ext,
-            &f.kind,
-            &size,
-            &f.mtime,
-            seq_or_old_size,
-            &old_mtime,
-            &id,
-        ];
-        let bound = values.get(..write.parameter_count()).context("more parameters than values")?;
-        ensure!(write.execute(bound)? == 1, "one row written");
-    }
-    Ok(())
-}
-
-/// The batch as `json_each` reads it: `[volume, file_ref, folder_id, mid, name (hex), ext, kind, size, mtime]`.
-fn batch_json(ctx: &Ctx) -> Result<String> {
-    let mut json = String::from("[");
-    for (i, f) in ctx.files.iter().enumerate() {
-        let (folder_id, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
-        if i > 0 {
-            json.push(',');
-        }
-        write!(
-            json,
-            "[{},{},{folder_id},{mid},\"{}\",{},{},{},{}]",
-            ctx.volume,
+    let row: Option<Option<i64>> = known
+        .query(params![
+            SERIAL,
             f.file_ref,
-            hex(&f.name),
-            f.ext,
+            b"".to_vec(),
+            no_bound,
             f.kind,
+            folder_id,
+            f.name,
+            f.ext,
             f.size,
             f.mtime,
-        )?;
-    }
-    json.push(']');
-    Ok(json)
+            mid
+        ])?
+        .next()?
+        .map(|r| r.get(6))
+        .transpose()?;
+    ensure!(row.is_some() == exists, "the known lookup of {} found {row:?}", f.file_ref);
+    Ok(row.flatten())
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+/// Every link with its file, by the link's id.
+fn links(conn: &Connection) -> Result<Vec<(i64, i64)>> {
+    Ok(conn
+        .prepare("SELECT id, file_id FROM links ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The connection's lookaside counters since the last call (each read resets it): hits, misses because the

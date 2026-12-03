@@ -15,9 +15,9 @@
 //! [`FOLDER_RECHECK_SECS`].
 //!
 //! Unparking on a change: the producers (`set_rating`, `queue_rotation`) clear `parked_folder` in their upserts, so a
-//! changed file is tried at once. The schema has no trigger that unparks on a file's move or presence (`files AFTER
-//! UPDATE OF folder_id, missing`); a parked job whose file moves to another folder stays parked until its old folder is
-//! probed. That is the open item for step 4.3's schema.
+//! changed file is tried at once; and the schema unparks a file's jobs when the file goes missing or present again
+//! (`files_unpark_writes`), or a link of it moves to another folder or is new (`links_unpark_writes`,
+//! `links_unpark_writes_new`). A file is parked on the folder of the link it is written through (`file_link!`).
 //!
 //! Nothing here reads the clock: every time is the caller's, in Unix seconds, so a test drives the schedule.
 
@@ -81,7 +81,11 @@ impl Catalog {
         let tx = durable_transaction(&self.conn)?;
         let row: Option<(i64, Vec<u8>)> = tx
             .query_row(
-                "SELECT fo.id, fo.path FROM files f JOIN folders fo ON fo.id = f.folder_id WHERE f.id = ?1",
+                concat!(
+                    "SELECT fo.id, fo.path FROM files f JOIN links l ON l.id = ",
+                    file_link!("f"),
+                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1"
+                ),
                 [job.file_id.get()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -112,8 +116,13 @@ impl Catalog {
     /// a read of one row and nothing else.
     pub fn release_folder_of(&self, file: FileId) -> Result<()> {
         let tx = durable_transaction(&self.conn)?;
-        let folder: Option<i64> =
-            tx.query_row("SELECT folder_id FROM files WHERE id = ?1", [file.get()], |r| r.get(0)).optional()?;
+        let folder: Option<i64> = tx
+            .query_row(
+                concat!("SELECT l.folder_id FROM files f JOIN links l ON l.id = ", file_link!("f"), " WHERE f.id = ?1"),
+                [file.get()],
+                |r| r.get(0),
+            )
+            .optional()?;
         if let Some(folder) = folder
             && is_parked_folder(&tx, folder)?
         {

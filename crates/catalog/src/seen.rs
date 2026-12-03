@@ -11,7 +11,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 use crate::scan_lease::ScanLease;
-use crate::types::{FolderRow, FolderRows, Prior, ScannedFile, ext_at, kind_at};
+use crate::roots::folder_row_at;
+use crate::types::{FolderRow, FolderRows, Prior, ScannedFile, SeenRow};
 
 /// The walk's identity set (`temp.scan_ids`, 3.1): the identities the walk has claimed, so that a second path to a file
 /// is skipped. It replaces the walk's in-RAM `BTreeSet`, which held 25-35 B per file of the root. A temporary table of
@@ -99,39 +100,29 @@ impl ScanLease<'_> {
     /// listing, as before.
     pub fn probe(&self, relist: &Relist, f: &ScannedFile<'_>) -> Result<Probe> {
         let key = (identity_to_sql(f.identity.volume), identity_to_sql(f.identity.file_index));
+        // The file's link at the listed folder and name if it has one, else the link it is read through (`file_link!`),
+        // which the batch moves; the change number is the greater of the link's and the file's.
         let found = self
             .conn
-            .prepare_cached(
-                "SELECT f.id, f.folder_id, f.unpaired, f.missing, f.name, f.ext, f.kind, f.size, f.mtime, f.mid, f.created,
-                        f.changed
-                 FROM files f
-                 WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = ?2",
-            )?
-            .query_row(params![key.0, key.1], |r| {
-                Ok(Probed {
-                    folder: r.get(1)?,
-                    changed: r.get(11)?,
-                    row: FolderRow {
-                        id: r.get(0)?,
-                        unpaired: r.get::<_, i64>(2)? != 0,
-                        missing: r.get::<_, i64>(3)? != 0,
-                        name: r.get(4)?,
-                        ext: ext_at(r, 5)?,
-                        kind: kind_at(r, 6)?,
-                        size: r.get(7)?,
-                        mtime: r.get(8)?,
-                        mid: r.get(9)?,
-                        created: r.get(10)?,
-                    },
-                })
+            .prepare_cached(concat!(
+                "SELECT l.folder_id, max(l.changed, f.changed), ",
+                folder_row_columns!(),
+                " FROM files f JOIN links l ON l.id = coalesce(
+                     (SELECT id FROM links WHERE file_id = f.id AND folder_id = ?3 AND name = ?4 ORDER BY missing LIMIT 1),
+                     ",
+                file_link!("f"),
+                ") WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = ?2"
+            ))?
+            .query_row(params![key.0, key.1, relist.folder, f.name.as_bytes()], |r| {
+                Ok(Probed { folder: r.get(0)?, changed: r.get(1)?, row: folder_row_at(r, 2)? })
             })
             .optional()?;
         let Some(found) = found else { return Ok(Probe::Changed { prior: None }) };
         if found.folder == relist.folder {
             let rows =
                 FolderRows { mark: relist.mark, mid: relist.mid, rows: BTreeMap::from([(key, found.row.clone())]) };
-            if let Some((id, unpaired)) = rows.unchanged(f) {
-                return Ok(Probe::Unchanged { id, unpaired });
+            if let Some(row) = rows.unchanged(f) {
+                return Ok(Probe::Unchanged(row));
             }
         }
         let prior = (found.changed <= relist.mark).then_some(Prior { size: found.row.size, mtime: found.row.mtime });
@@ -160,13 +151,8 @@ pub struct Relist {
 /// What a relist's probe makes of one listed file (see [`ScanLease::probe`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
-    /// The row is in the folder and equals the listing: the batch only marks it seen. Its id, and whether it is unpaired.
-    Unchanged {
-        /// The row's id.
-        id: i64,
-        /// Whether the row is unpaired.
-        unpaired: bool,
-    },
+    /// The link is in the folder and equals the listing: the batch only marks it seen.
+    Unchanged(SeenRow),
     /// The file is new to the catalog, or its row must be checked against the listing. `prior` is the row's size and
     /// mtime when it did not change since the relist's mark (the batch writes only while the row still has them), and
     /// `None` otherwise (the batch only marks the row seen).
@@ -194,7 +180,7 @@ pub(crate) fn folder_rows_upto_on(
     let (folder_id, mid) = row.unwrap_or((0, 0));
     // A row past the cap (the cap'th row, counted from zero) means more than `cap` rows: the folder is not read whole.
     let more: Option<i64> = snapshot
-        .prepare_cached("SELECT 1 FROM files WHERE folder_id = ?1 LIMIT 1 OFFSET ?2")?
+        .prepare_cached("SELECT 1 FROM links WHERE folder_id = ?1 LIMIT 1 OFFSET ?2")?
         .query_row(params![folder_id, cap], |r| r.get(0))
         .optional()?;
     let rows = if more.is_some() {
@@ -207,30 +193,16 @@ pub(crate) fn folder_rows_upto_on(
     Ok(rows)
 }
 
-/// The rows of the folder with id `folder_id`, by identity (the shape [`FolderRows`] keeps).
+/// The links of the folder with id `folder_id`, by their file's identity (the shape [`FolderRows`] keeps).
 fn folder_rows_of(conn: &Connection, folder_id: i64) -> Result<BTreeMap<(i64, i64), FolderRow>> {
     let rows = conn
-        .prepare_cached(
-            "SELECT v.serial, f.file_ref, f.id, f.unpaired, f.missing, f.name, f.ext, f.kind, f.size, f.mtime, f.mid,
-                    f.created
-             FROM files f JOIN volumes v ON v.id = f.volume
-             WHERE f.folder_id = ?1",
-        )?
-        .query_map([folder_id], |r| {
-            let row = FolderRow {
-                id: r.get(2)?,
-                unpaired: r.get::<_, i64>(3)? != 0,
-                missing: r.get::<_, i64>(4)? != 0,
-                name: r.get(5)?,
-                ext: ext_at(r, 6)?,
-                kind: kind_at(r, 7)?,
-                size: r.get(8)?,
-                mtime: r.get(9)?,
-                mid: r.get(10)?,
-                created: r.get(11)?,
-            };
-            Ok(((r.get(0)?, r.get(1)?), row))
-        })?
+        .prepare_cached(concat!(
+            "SELECT v.serial, f.file_ref, ",
+            folder_row_columns!(),
+            " FROM links l JOIN files f ON f.id = l.file_id JOIN volumes v ON v.id = f.volume
+             WHERE l.folder_id = ?1"
+        ))?
+        .query_map([folder_id], |r| Ok(((r.get(0)?, r.get(1)?), folder_row_at(r, 2)?)))?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     Ok(rows)
 }

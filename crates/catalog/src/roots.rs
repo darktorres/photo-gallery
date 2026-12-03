@@ -55,8 +55,8 @@ use crate::seen_count::Marks;
 use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::types::{
-    FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, Skip, covering_root, ext_at, kind_at,
-    roots_on, stored_path, under_params,
+    FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, SeenRow, Skip, covering_root, ext_at,
+    kind_at, roots_on, stored_path, under_params,
 };
 use pg_model::ledger::FolderFailure;
 use pg_model::removal::Begun;
@@ -187,6 +187,7 @@ impl Catalog {
         // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already). Its skip set and
         // the pairing's position and ambiguous rows are the walk's too, and go with it.
         tx.execute("DELETE FROM temp.scan_seen", [])?;
+        tx.execute("DELETE FROM temp.scan_seen_links", [])?;
         tx.execute("DELETE FROM temp.scan_skips", [])?;
         tx.execute("DELETE FROM temp.pair_ambiguous", [])?;
         tx.execute("DELETE FROM temp.pair_cursor", [])?;
@@ -251,6 +252,7 @@ impl ScanLease<'_> {
             // A clear of the whole set, which the progress handler does not step through: named for the watchdog.
             let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen");
             tx.execute("DELETE FROM temp.scan_seen", [])?;
+            tx.execute("DELETE FROM temp.scan_seen_links", [])?;
         }
         tx.execute("DELETE FROM temp.scan_skips", [])?;
         tx.commit()?;
@@ -317,10 +319,13 @@ impl Catalog {
         }
         let snapshot = self.conn.unchecked_transaction()?;
         {
-            let mut by_identity = snapshot.prepare_cached(
-                "SELECT size, mtime, changed FROM files
-                 WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND file_ref = ?2",
-            )?;
+            // The file's link (`file_link!`): the one a batch moves when the file is listed at a new name. Its change
+            // number is the greater of the link's and the file's.
+            let mut by_identity = snapshot.prepare_cached(concat!(
+                "SELECT l.size, l.mtime, max(l.changed, f.changed) FROM files f JOIN links l ON l.id = ",
+                file_link!("f"),
+                " WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = ?2"
+            ))?;
             for (identity, prior) in identities.iter().zip(out.iter_mut()).filter(|(_, prior)| prior.is_none()) {
                 let (volume, file_ref) = key(identity);
                 let row = by_identity
@@ -349,34 +354,41 @@ pub(crate) fn folder_rows_on(conn: &Connection, rules: PathRules, folder: &RuleP
             .query_row([&path_key], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
-        // The rows by identity: the volume's serial (the interned id's), and the reference.
+        // The folder's links by their file's identity: the volume's serial (the interned id's), and the reference.
         let rows = snapshot
-            .prepare_cached(
-                "SELECT v.serial, f.file_ref, f.id, f.unpaired, f.missing, f.name, f.ext, f.kind, f.size, f.mtime, f.mid,
-                        f.created
-                 FROM files f JOIN volumes v ON v.id = f.volume
-                 WHERE f.folder_id = (SELECT id FROM folders WHERE path_key = ?1)",
-            )?
-            .query_map([&path_key], |r| {
-                let row = FolderRow {
-                    id: r.get(2)?,
-                    unpaired: r.get::<_, i64>(3)? != 0,
-                    missing: r.get::<_, i64>(4)? != 0,
-                    name: r.get(5)?,
-                    ext: ext_at(r, 6)?,
-                    kind: kind_at(r, 7)?,
-                    size: r.get(8)?,
-                    mtime: r.get(9)?,
-                    mid: r.get(10)?,
-                    created: r.get(11)?,
-                };
-                Ok(((r.get(0)?, r.get(1)?), row))
-            })?
+            .prepare_cached(FOLDER_LINKS)?
+            .query_map([&path_key], |r| Ok(((r.get(0)?, r.get(1)?), folder_row_at(r, 2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         FolderRows { mark, mid, rows }
     };
     snapshot.commit()?;
     Ok(rows)
+}
+
+/// A folder's links (`?1` its path key), each with its file's identity first: the volume's serial and the reference,
+/// then `FOLDER_ROW_COLUMNS`.
+pub(crate) const FOLDER_LINKS: &str = concat!(
+    "SELECT v.serial, f.file_ref, ",
+    folder_row_columns!(),
+    " FROM links l JOIN files f ON f.id = l.file_id JOIN volumes v ON v.id = f.volume
+     WHERE l.folder_id = (SELECT id FROM folders WHERE path_key = ?1)"
+);
+
+/// A [`FolderRow`] from its columns (`folder_row_columns!`), the first at `first`.
+pub(crate) fn folder_row_at(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<FolderRow> {
+    Ok(FolderRow {
+        link: r.get(first)?,
+        id: r.get(first + 1)?,
+        unpaired: r.get::<_, i64>(first + 2)? != 0,
+        missing: r.get::<_, i64>(first + 3)? != 0,
+        name: r.get(first + 4)?,
+        ext: ext_at(r, first + 5)?,
+        kind: kind_at(r, first + 6)?,
+        size: r.get(first + 7)?,
+        mtime: r.get(first + 8)?,
+        mid: r.get(first + 9)?,
+        created: r.get(first + 10)?,
+    })
 }
 
 /// The page cache of a [`FolderRowReader`], in KiB: a folder's rows, read a folder at a time.
@@ -412,13 +424,14 @@ impl FolderRowReader {
     }
 }
 
-/// The walk's set of the rows it has seen (`temp.scan_seen`): a temporary table of this connection, made here by the first
-/// walk on it and kept. Its partial index holds the unpaired rows, which the pairing reads. Emptied when a walk begins and
-/// when its lease is given back.
+/// The walk's sets of the rows it has seen: its files (`temp.scan_seen`) and its links (`temp.scan_seen_links`), temporary
+/// tables of this connection, made here by the first walk on it and kept. The files' partial index holds the unpaired
+/// rows, which the pairing reads; the sweep reads the links. Emptied when a walk begins and when its lease is given back.
 pub(crate) fn ensure_seen(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;
+         CREATE TEMP TABLE IF NOT EXISTS scan_seen_links(id INTEGER PRIMARY KEY);
          -- The walk's skip list (`subtree::note_skips`): one row per skipped folder, by its path key; `failure` is 1 for the
          -- two reasons a ledger row records (unreadable, mount-refused), 0 for a reparse folder.
          CREATE TEMP TABLE IF NOT EXISTS scan_skips(path_key BLOB PRIMARY KEY, path BLOB NOT NULL, failure INTEGER NOT NULL);
@@ -435,19 +448,21 @@ pub(crate) fn ensure_seen(conn: &Connection) -> Result<()> {
 }
 
 impl ScanLease<'_> {
-    /// Records rows as seen by this walk, in the set (`(id, unpaired)`), in one deferred transaction that touches only the
-    /// temporary database: it neither waits for nor holds the catalog's write lock.
-    pub fn mark_seen(&self, rows: &[(i64, bool)]) -> Result<()> {
+    /// Records rows as seen by this walk, in the sets (each row's file and link), in one deferred transaction that touches
+    /// only the temporary database: it neither waits for nor holds the catalog's write lock.
+    pub fn mark_seen(&self, rows: &[SeenRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         let tx = self.conn.unchecked_transaction()?;
-        // The rows the set took (`INSERT OR IGNORE` takes none of a row it has), counted once the set has them.
+        // The files the set took (`INSERT OR IGNORE` takes none of a row it has), counted once the set has them.
         let marks = Marks::default();
         {
             let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
-            for &(id, unpaired) in rows {
-                marks.count(insert.execute(params![id, unpaired])?, unpaired);
+            let mut insert_link = tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
+            for row in rows {
+                marks.count(insert.execute(params![row.file, row.unpaired])?, row.unpaired);
+                insert_link.execute([row.link])?;
             }
         }
         tx.commit()?;
@@ -473,12 +488,14 @@ pub(crate) fn open_walk(conn: &Connection, bytes: &[u8], holder: &str) -> rusqli
     Ok(scan)
 }
 
-/// The folder-mark sweep of [`ScanLease::mark_missing`]: the present rows of every folder under `root` that the walk did not
-/// skip and did not see, marked missing. The folders come a page at a time from [`FolderPages`]; a folder the skip set
-/// holds ([`SkipMerge`], `SkipSet::All`) is passed over with its subtree. Each folder's unseen rows are read a page at a
-/// time by id (`SWEEP_BATCH`), each read with no write transaction open, and their marks are written in batches of
-/// `SWEEP_BATCH` rows, a folder's rows batched together with the next folder's (so a batch is a full page, not a folder).
-/// The rows read and not yet written are at most two pages, whatever the root holds. Returns the rows marked.
+/// The folder-mark sweep of [`ScanLease::mark_missing`]: the present links of every folder under `root` that the walk did
+/// not skip and did not see go: deleted where their file has another present link (that name is gone, the file is not),
+/// else kept and marked missing as the file's last place (its file goes missing with it, `links_file_updated`). The
+/// folders come a page at a time from [`FolderPages`]; a folder the skip set holds ([`SkipMerge`], `SkipSet::All`) is
+/// passed over with its subtree. Each folder's unseen links are read a page at a time by id (`SWEEP_BATCH`), each read
+/// with no write transaction open, and their marks are written in batches of `SWEEP_BATCH` rows, a folder's rows batched
+/// together with the next folder's (so a batch is a full page, not a folder). The rows read and not yet written are at
+/// most two pages, whatever the root holds. Returns the links marked missing: the files that went missing.
 fn sweep_unseen(conn: &Connection, rules: PathRules, root: &RulePath, held: HeldLease<'_>) -> Result<u64> {
     let mut skips = SkipMerge::new(conn, rules, SkipSet::All);
     let mut folders = FolderPages::new(conn, rules, root, FOLDER_PAGE);
@@ -500,7 +517,7 @@ fn sweep_unseen(conn: &Connection, rules: PathRules, root: &RulePath, held: Held
             loop {
                 let rows = keys.next_page(
                     conn,
-                    "SELECT id FROM files",
+                    "SELECT id FROM links",
                     FOLDER_UNSEEN,
                     &[Value::Integer(folder)],
                     last.as_deref(),
@@ -522,16 +539,25 @@ fn sweep_unseen(conn: &Connection, rules: PathRules, root: &RulePath, held: Held
     Ok(marked)
 }
 
-/// The rows of a folder the walk did not see, and are present: its `files` rows, by id.
-const FOLDER_UNSEEN: &str = concat!("folder_id = ?1 AND missing = 0 AND ", not_seen!());
+/// The links of a folder the walk did not see, and are present: its `links` rows, by id.
+const FOLDER_UNSEEN: &str = concat!("folder_id = ?1 AND missing = 0 AND ", not_seen!(links));
 
-/// One row the sweep marks missing (`write_marks`): still present, unseen and in its folder. A tagged write (`roots.mark_missing`).
+/// One link the sweep deletes (`write_marks`): still present, unseen and in its folder, and its file has another present
+/// link. A tagged write (`roots.mark_missing`).
+const DELETE_UNSEEN: &str = concat!(
+    "DELETE FROM links WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ",
+    not_seen!(links),
+    " AND EXISTS (SELECT 1 FROM links o WHERE o.file_id = links.file_id AND o.missing = 0 AND o.id <> links.id)"
+);
+
+/// One link the sweep marks missing (`write_marks`), its file's last present one: still present, unseen and in its folder.
 const MARK_MISSING: &str =
-    concat!("UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ", not_seen!());
+    concat!("UPDATE links SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ", not_seen!(links));
 
-/// One batch of the sweep's marks: `(id, folder)` rows, each marked missing if it is still present, unseen and in its folder,
-/// in one write transaction that holds the lease first. The predicate repeats the read's, so a row seen or changed since the
-/// read is left alone. Nothing is written for an empty batch (no transaction either).
+/// One batch of the sweep's marks: `(id, folder)` links, each deleted or marked missing (`DELETE_UNSEEN`, `MARK_MISSING`)
+/// if it is still present, unseen and in its folder, in one write transaction that holds the lease first. The predicate
+/// repeats the read's, so a link seen or changed since the read is left alone. Nothing is written for an empty batch (no
+/// transaction either). Returns the links marked missing.
 fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)]) -> Result<u64> {
     if marks.is_empty() {
         return Ok(0);
@@ -540,11 +566,13 @@ fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)]) -> 
     held.hold(&tx)?;
     let mut marked: u64 = 0;
     {
-        // Each row the walk did not see is marked missing here, and nowhere else in `roots`: a tagged write per row.
+        // Each link the walk did not see goes here, and nowhere else in `roots`: a tagged write per link.
         for &(id, folder) in marks {
             pg_span::tick();
             let _tag = pg_dbfile::write_tag("roots.mark_missing");
-            marked += count_u64(pg_dbfile::execute_write(&tx, MARK_MISSING, params![id, folder])?);
+            if pg_dbfile::execute_write(&tx, DELETE_UNSEEN, params![id, folder])? == 0 {
+                marked += count_u64(pg_dbfile::execute_write(&tx, MARK_MISSING, params![id, folder])?);
+            }
         }
     }
     tx.commit()?;
@@ -599,7 +627,7 @@ mod tests {
     use crate::fixture::{self, WriteHolds, raw};
     use crate::fixture::{File, state};
     use crate::ledger::Failure;
-    use crate::test_support::{begin, lease, listed, p, rooted, versions};
+    use crate::test_support::{begin, fixture_seen, lease, listed, p, rooted, versions};
     use crate::transaction::write_transaction;
     use crate::types::rules_name;
     use crate::types::{
@@ -610,7 +638,6 @@ mod tests {
     use pg_model::ids::{FileIdentity, ScanId};
     use pg_model::ledger::FolderFailure;
     use pg_model::media::Ext;
-    use pg_model::media::Kind;
     use pg_model::name::Name;
     use pg_model::notice::{FilePass, LedgerCounts, LedgerKind, Notice};
     use pg_model::rules::{Path as RulePath, PathRules};
@@ -1033,18 +1060,18 @@ mod tests {
         assert_eq!(elsewhere, [Some(Prior { size: 10, mtime: 100 }), None]);
         // Unless that row changed after the folder's rows were read, its listing begun: a write-back through the row's
         // own name can have rewritten the file the folder listed. It has no row to compare with then, and is only seen.
-        c.conn.execute("UPDATE files SET mtime = 101 WHERE id = ?1", [id.get()]).unwrap();
+        c.conn.execute("UPDATE links SET mtime = 101 WHERE file_id = ?1", [id.get()]).unwrap();
         assert_eq!(c.prior_states(&rows, &[identity]).unwrap(), [None]);
         assert_eq!(found(&mut c, scan, 10, 100, None), Recorded::Same);
         assert_eq!(raw::file_row(&c).2, 101, "the write-back's row is kept");
         // A row of the folder itself was read before the listing, so it is as it was then, whatever changed since.
         let rows = c.folder_rows(&root).unwrap();
-        c.conn.execute("UPDATE files SET mtime = 100 WHERE id = ?1", [id.get()]).unwrap();
+        c.conn.execute("UPDATE links SET mtime = 100 WHERE file_id = ?1", [id.get()]).unwrap();
         assert_eq!(c.prior_states(&rows, &[identity]).unwrap(), [Some(Prior { size: 10, mtime: 101 })]);
         // Listed, then rewritten by the app before the batch: the row is the newer.
         let prior = listed(&c);
         assert_eq!(prior, Some(Prior { size: 10, mtime: 100 }));
-        c.conn.execute("UPDATE files SET size = 12, mtime = 102 WHERE id = ?1", [id.get()]).unwrap();
+        c.conn.execute("UPDATE links SET size = 12, mtime = 102 WHERE file_id = ?1", [id.get()]).unwrap();
         assert_eq!(found(&mut c, scan, 10, 100, prior), Recorded::Same);
         assert_eq!(raw::file_size(&c, id), 12);
         // Listed, then imported, retried and a new import version: none is a change on disk.
@@ -1084,16 +1111,7 @@ mod tests {
             fixture::state::add_folder(&c, id, &format!("/r/f{id}")).unwrap();
         }
         c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
-        c.conn
-            .execute(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-                 INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing, turns)
-                 SELECT i, 1, i, i % ?2 + 1, (SELECT mid FROM folders WHERE id = i % ?2 + 1), CAST(i || '.jpg' AS BLOB),
-                        ?3, ?4, 10, 100, 0, 0
-                 FROM n",
-                [FILES, FOLDERS, Ext::of("jpg").unwrap().code(), pg_model::media::Kind::Image.code()],
-            )
-            .unwrap();
+        fixture::raw::bulk_files(&c, 1, FILES, &format!("(i % {FOLDERS} + 1)"), "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);
         let holds = WriteHolds::watch();
@@ -1150,9 +1168,9 @@ mod tests {
         let mut c = rooted(rules);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);
-        lease(&mut c, scan, &root).mark_seen(&[(1, true), (2, true), (3, false)]).unwrap();
+        lease(&mut c, scan, &root).mark_seen(&fixture_seen(&[(1, true), (2, true), (3, false)])).unwrap();
         assert_eq!((c.seen.seen(), c.seen.fresh()), (3, 2));
-        lease(&mut c, scan, &root).mark_seen(&[(1, true), (4, false)]).unwrap();
+        lease(&mut c, scan, &root).mark_seen(&fixture_seen(&[(1, true), (4, false)])).unwrap();
         assert_eq!((c.seen.seen(), c.seen.fresh()), (4, 2), "a row the set has takes nothing");
         ScanLease::new(&mut c, scan, root.clone()).release().unwrap();
         assert_eq!((c.seen.seen(), c.seen.fresh()), (0, 0), "given back: the set and its count are emptied");
@@ -1253,7 +1271,7 @@ mod tests {
             |c: &Catalog| -> i64 { c.conn.query_row("SELECT count(*) FROM temp.scan_seen", [], |r| r.get(0)).unwrap() };
         {
             let lease = ScanLease::new(&mut c, scan, root.clone());
-            lease.mark_seen(&[(1, false), (2, true)]).unwrap();
+            lease.mark_seen(&fixture_seen(&[(1, false), (2, true)])).unwrap();
         }
         assert_eq!(seen(&c), 0, "the set went with the lease");
     }
@@ -1348,7 +1366,7 @@ mod tests {
         let mut unseen = Vec::new();
         {
             let mut read = snapshot
-                .prepare_cached(concat!("SELECT id FROM files WHERE folder_id = ?1 AND missing = 0 AND ", not_seen!()))
+                .prepare_cached(&format!("SELECT id FROM links WHERE {}", super::FOLDER_UNSEEN))
                 .unwrap();
             for folder in &folders {
                 for id in read.query_map([folder], |r| r.get::<_, i64>(0)).unwrap() {
@@ -1362,14 +1380,13 @@ mod tests {
             let tx = write_transaction(conn).unwrap();
             held.hold(&tx).unwrap();
             {
-                let mut mark = tx
-                    .prepare_cached(concat!(
-                        "UPDATE files SET missing = 1 WHERE id = ?1 AND folder_id = ?2 AND missing = 0 AND ",
-                        not_seen!()
-                    ))
-                    .unwrap();
+                // A link whose file has another present link goes; a file's last present link is marked missing.
+                let mut delete = tx.prepare_cached(super::DELETE_UNSEEN).unwrap();
+                let mut mark = tx.prepare_cached(super::MARK_MISSING).unwrap();
                 for &(id, folder) in batch {
-                    marked += pg_model::num::count_u64(mark.execute(params![id, folder]).unwrap());
+                    if delete.execute(params![id, folder]).unwrap() == 0 {
+                        marked += pg_model::num::count_u64(mark.execute(params![id, folder]).unwrap());
+                    }
                 }
             }
             tx.commit().unwrap();
@@ -1474,7 +1491,7 @@ mod tests {
         let root = p(rules, walk_root);
         let scan = begin(&mut c, &root);
         let seen: Vec<(i64, bool)> = (1..next).filter(|id| id % 3 == 1).map(|id| (id, false)).collect();
-        lease(&mut c, scan, &root).mark_seen(&seen).unwrap();
+        lease(&mut c, scan, &root).mark_seen(&fixture_seen(&seen)).unwrap();
         let mut skip = Vec::new();
         for &(text, reason) in skips {
             let path = p(rules, text);
@@ -1553,7 +1570,7 @@ mod tests {
             assert!(marked > 0, "{rules:?}: the other folders' unseen rows are marked");
             let in_reparse: i64 = c
                 .conn
-                .query_row("SELECT count(*) FROM files WHERE folder_id = 4 AND missing = 0", [], |r| r.get(0))
+                .query_row("SELECT count(*) FROM links WHERE folder_id = 4 AND missing = 0", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(in_reparse, 3, "{rules:?}: the reparse folder's rows stay present");
             let rows: i64 = c.conn.query_row("SELECT count(*) FROM folder_failures", [], |r| r.get(0)).unwrap();
@@ -1570,15 +1587,7 @@ mod tests {
         let mut c = rooted(rules);
         state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
         c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
-        c.conn
-            .execute(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-                 INSERT INTO files(id, volume, file_ref, folder_id, mid, name, ext, kind, size, mtime, missing, turns)
-                 SELECT i, 1, i, 1, (SELECT mid FROM folders WHERE id = 1), CAST(i || '.jpg' AS BLOB), ?2, ?3, 10, 100, 0, 0
-                 FROM n",
-                [FILES, Ext::of("jpg").unwrap().code(), Kind::Image.code()],
-            )
-            .unwrap();
+        crate::fixture::raw::bulk_files(&c, 1, FILES, "1", "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);
         let holds = WriteHolds::watch();

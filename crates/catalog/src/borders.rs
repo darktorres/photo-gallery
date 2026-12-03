@@ -38,7 +38,7 @@ impl Catalog {
         if !present {
             return Ok(());
         }
-        tx.execute("UPDATE files SET size = ?2, mtime = ?3 WHERE id = ?1", params![file_id.get(), after.0, after.1])?;
+        tx.execute(crate::queue::REWRITTEN_LINKS, params![file_id.get(), after.0, after.1])?;
         // The file as it is now, which the detection is stored for, and the stored size its analysis has (a detection of
         // none has no cut, whatever that size is).
         let item = work_item(&tx, file_id)?.ok_or(Error::NotInCatalog { id: file_id.get() })?;

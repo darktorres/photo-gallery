@@ -268,8 +268,8 @@ CREATE TABLE mfolders(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE);
 -- One row per folder, found by path_key: the spelling under the path rules (case-folded on Windows, so one folder is one
 -- row whatever its case). path is the spelling last seen, for display. mid is its merged folder (mfolders). See
 -- pg_model::rules::PathRules::path_key.
--- The path key is unique by the named index `folders_path_key`. `present` is the count of this folder's present files
--- (`files.missing = 0`), kept exact by the `folders_present_*` triggers. `folders_shown` is not here: its meaning is not
+-- The path key is unique by the named index `folders_path_key`. `present` is the count of this folder's present links
+-- (`links.missing = 0`), kept exact by the `folders_present_*` triggers. `folders_shown` is not here: its meaning is not
 -- defined in the plan yet (a column is added only with the change that needs it).
 CREATE TABLE folders(
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -280,11 +280,13 @@ CREATE TABLE folders(
     UNIQUE(id, mid)
 );
 
--- A file: its identity (volume: volumes.id), its folder and merged folder (the composite key makes the database keep
--- mid equal to its folder's, and a folder's re-key carries to its files: ON UPDATE CASCADE), its exact name, its
--- extension and kind as codes (media::Ext::code, media::Kind::code). turns_queued counts the quarter turns queued for it in
--- all: `queue_rotation` adds each press's turns in the same transaction that queues them, and no write lowers it. A grid
--- read takes it with the file's pending turns, so the read says which queued turns it holds.
+-- A file: its identity (volume: volumes.id), its kind as a code (media::Kind::code), and the per-file state. Its names
+-- are its links (`links`, below): a file is in a folder through a link, and has one for each of its hard links the scans
+-- found. Its `size` and `mtime` are those of its present link with the greatest (mtime, size), and it is `missing` when no
+-- link of it is present: the `links_file_*` triggers keep both, and no writer sets them on a file with links.
+-- turns_queued counts the quarter turns queued for it in all: `queue_rotation` adds each press's turns in the same
+-- transaction that queues them, and no write lowers it. A grid read takes it with the file's pending turns, so the read
+-- says which queued turns it holds.
 -- The identity (volume, file_ref) is unique by the named index `files_identity`.
 -- `pending`: 0 imported and current, 1 to import (the import's queue, `files_to_import`), 2 stale since an Upgrade Pass A
 -- (D8, 2.5). Every test that a file is not ready is `pending <> 0`; `pending = 0` is the ready test.
@@ -296,10 +298,6 @@ CREATE TABLE files(
     volume        INTEGER REFERENCES volumes(id),
     file_ref      INTEGER,
     created       INTEGER,
-    folder_id     INTEGER NOT NULL,
-    mid           INTEGER NOT NULL,
-    name          BLOB NOT NULL,
-    ext           INTEGER NOT NULL,
     kind          INTEGER NOT NULL CHECK (kind IN (0, 1)),
     size          INTEGER NOT NULL,
     mtime         INTEGER NOT NULL,
@@ -312,17 +310,39 @@ CREATE TABLE files(
     turns_queued  INTEGER NOT NULL DEFAULT 0,
     borders_due   INTEGER NOT NULL DEFAULT 0,
     -- A row with no volume has no identity: it is a displaced row, and it is missing (the writers' DISPLACE sets both).
-    CHECK (volume IS NOT NULL OR missing = 1),
+    CHECK (volume IS NOT NULL OR missing = 1)
+);
+
+-- A file's name: the folder and merged folder it is reached in (the composite key makes the database keep mid equal to
+-- its folder's, and a folder's re-key carries to its links: ON UPDATE CASCADE), its exact name, and its extension as a
+-- code (media::Ext::code). A grid entry is a present link. `size`, `mtime` and `created` are the values the link's source
+-- gave (a listing's copy for the walk, the file record's for the MFT read): two links of one file can differ, and the
+-- file takes its values from them (`links_file_*`). A link not seen by a complete scan is deleted when its file has
+-- another present link, and kept as missing when it was the file's last (`ScanLease::mark_missing`): a missing file's
+-- last place is what the pairing matches it by. `changed` is the link's change number: a grid entry's change number is
+-- the greater of its link's and its file's.
+CREATE TABLE links(
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id   INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    folder_id INTEGER NOT NULL,
+    mid       INTEGER NOT NULL,
+    name      BLOB NOT NULL,
+    ext       INTEGER NOT NULL,
+    size      INTEGER NOT NULL,
+    mtime     INTEGER NOT NULL,
+    created   INTEGER,
+    missing   INTEGER NOT NULL,
+    changed   INTEGER NOT NULL,
     FOREIGN KEY(folder_id, mid) REFERENCES folders(id, mid) ON UPDATE CASCADE
 );
 
--- Each removal and rename of a file, at the change number it made (RV-0529). A client that kept its list as of an older
--- number reads these to learn of a file that left its list. Pruned at the end of each Scans pass once it holds more than
--- `LOG_KEEP` rows, down to the newest `LOG_PRUNED_TO` (`lifecycle::prune_files_log`, plan §3.7): a client whose number is
--- older than the oldest kept row reloads its list.
+-- Each removal and rename of a grid entry (a link), at the change number it made (RV-0529). A client that kept its list
+-- as of an older number reads these to learn of an entry that left its list. Pruned at the end of each Scans pass once it
+-- holds more than `LOG_KEEP` rows, down to the newest `LOG_PRUNED_TO` (`lifecycle::prune_files_log`, plan §3.7): a
+-- client whose number is older than the oldest kept row reloads its list.
 CREATE TABLE files_log(
     seq      INTEGER PRIMARY KEY,
-    file_id  INTEGER NOT NULL,
+    link_id  INTEGER NOT NULL,
     kind     TEXT NOT NULL CHECK (kind IN ('removed', 'renamed'))
 );
 
@@ -388,12 +408,20 @@ CREATE INDEX folder_failures_root ON folder_failures(root);
 
 CREATE INDEX folders_mid ON folders(mid);
 
--- The grid's order (both directions) and the name lookups: a merged folder's files by their name key (the registered
+-- The grid's order (both directions) and the name lookups: a merged folder's links by their name key (the registered
 -- function path_name_key, the rules' name key), present and missing apart.
-CREATE INDEX files_mn ON files(mid, missing, path_name_key(name));
+CREATE INDEX links_mn ON links(mid, missing, path_name_key(name));
 
--- A folder's files, present and missing apart; its leading (folder_id, mid) is the composite foreign key's child index.
-CREATE INDEX files_fm ON files(folder_id, mid, missing);
+-- A folder's links, present and missing apart; its leading (folder_id, mid) is the composite foreign key's child index.
+CREATE INDEX links_fm ON links(folder_id, mid, missing);
+
+-- A folder's names by their exact bytes (an NTFS folder can hold two names that differ only in case). Not unique: a file
+-- that replaced another under the same name has its link there while the other's stays until the walk's sweep, which the
+-- pairing's replacement tier reads (`REPLACED_BY`).
+CREATE INDEX links_name ON links(folder_id, name);
+
+-- A file's links, present first, then by id: the link a file is read and written through (`file_link!`) is the first.
+CREATE INDEX links_file ON links(file_id, missing);
 
 CREATE INDEX files_seq ON files(seq);
 
@@ -407,21 +435,24 @@ CREATE INDEX files_present_order ON files(volume, file_ref & 0xFFFFFFFFFFFF) WHE
 CREATE INDEX files_borders_due ON files(volume, file_ref & 0xFFFFFFFFFFFF)
     WHERE missing = 0 AND pending = 0 AND borders_due = 1;
 
--- The unpaired rows, for the `unpaired_with_data` count (3.2).
-CREATE INDEX files_unpaired ON files(folder_id) WHERE unpaired = 1;
+-- The unpaired rows, for the `unpaired_with_data` count (3.2): few, so the count joins them to the root's folders
+-- through their links.
+CREATE INDEX files_unpaired ON files(id) WHERE unpaired = 1;
 
 -- views
 CREATE VIEW thumb_clock AS SELECT value AS seq FROM meta WHERE key = 'seq';
 
 -- volume is the serial (a present file has one: a displaced row is missing). A filter on it seeks the volume by its
--- serial, then its files by the identity index; `+volume` leaves the planner on another index (`files_seq`).
+-- serial, then its files by the identity index; `+volume` leaves the planner on another index (`files_seq`). The folder
+-- and name are the file's first present link's (`file_link!`), the one a file is read through.
 CREATE VIEW thumb_sources AS
-    SELECT f.id, v.serial AS volume, f.file_ref, f.folder_id,
-           (SELECT path FROM folders WHERE id = f.folder_id) AS folder,
-           f.name, f.mtime, f.turns, f.size, f.seq,
+    SELECT f.id, v.serial AS volume, f.file_ref, l.folder_id,
+           (SELECT path FROM folders WHERE id = l.folder_id) AS folder,
+           l.name, f.mtime, f.turns, f.size, f.seq,
            CASE WHEN f.kind = 1 THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0)
            END AS poster_ms
     FROM files f JOIN volumes v ON v.id = f.volume
+        JOIN links l ON l.id = (SELECT id FROM links WHERE file_id = f.id ORDER BY missing, id LIMIT 1)
     WHERE f.missing = 0
       AND EXISTS (SELECT 1 FROM analysis WHERE file_id = f.id AND error IS NULL AND mtime = f.mtime);
 
@@ -602,21 +633,70 @@ BEGIN
     UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
 END;
 
-CREATE TRIGGER files_listing_changed AFTER UPDATE OF name, folder_id, mid, ext, created, kind ON files
-WHEN old.name IS NOT new.name OR old.folder_id IS NOT new.folder_id OR old.mid IS NOT new.mid
-    OR old.ext IS NOT new.ext OR old.created IS NOT new.created OR old.kind IS NOT new.kind
+CREATE TRIGGER files_listing_changed AFTER UPDATE OF created, kind ON files
+WHEN old.created IS NOT new.created OR old.kind IS NOT new.kind
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
     UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
-    INSERT INTO files_log (seq, file_id, kind)
+END;
+
+-- A link's place, name, extension or presence changed: the entry moves in the change feed (`links.changed`), and a new
+-- place or name is logged as the entry's rename.
+CREATE TRIGGER links_listing_changed AFTER UPDATE OF name, folder_id, mid, ext, missing ON links
+WHEN old.name IS NOT new.name OR old.folder_id IS NOT new.folder_id OR old.mid IS NOT new.mid
+    OR old.ext IS NOT new.ext OR old.missing IS NOT new.missing
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE links SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;
+    INSERT INTO files_log (seq, link_id, kind)
         SELECT (SELECT value FROM meta WHERE key = 'seq'), new.id, 'renamed'
         WHERE old.name IS NOT new.name OR old.folder_id IS NOT new.folder_id OR old.mid IS NOT new.mid;
 END;
 
-CREATE TRIGGER files_removed_log AFTER DELETE ON files
+-- A link's delete (its own, or its file's, through the cascade) is the entry's removal.
+CREATE TRIGGER links_removed_log AFTER DELETE ON links
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
-    INSERT INTO files_log (seq, file_id, kind) VALUES ((SELECT value FROM meta WHERE key = 'seq'), old.id, 'removed');
+    INSERT INTO files_log (seq, link_id, kind) VALUES ((SELECT value FROM meta WHERE key = 'seq'), old.id, 'removed');
+END;
+
+-- A file's values from its links (`links_file_*`): its `missing` is whether no link of it is present, and its `size` and
+-- `mtime` are those of its present link with the greatest (mtime, size), a rule that does not depend on the order the
+-- links were written in. A file with no present link keeps the values it had. Each write is guarded, so a write that
+-- changes nothing stamps nothing (`files_source_changed` and the rest fire only on a change).
+CREATE TRIGGER links_file_inserted AFTER INSERT ON links BEGIN
+    UPDATE files SET missing = 0 WHERE id = new.file_id AND missing <> 0 AND new.missing = 0;
+    UPDATE files SET (size, mtime) = (SELECT size, mtime FROM links WHERE file_id = new.file_id AND missing = 0
+                                      ORDER BY mtime DESC, size DESC LIMIT 1)
+    WHERE id = new.file_id AND new.missing = 0
+      AND (size, mtime) IS NOT (SELECT size, mtime FROM links WHERE file_id = new.file_id AND missing = 0
+                                ORDER BY mtime DESC, size DESC LIMIT 1);
+END;
+
+CREATE TRIGGER links_file_updated AFTER UPDATE OF size, mtime, missing, file_id ON links
+WHEN old.size IS NOT new.size OR old.mtime IS NOT new.mtime OR old.missing IS NOT new.missing
+    OR old.file_id IS NOT new.file_id
+BEGIN
+    UPDATE files SET missing = NOT EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND missing = 0)
+    WHERE id IN (old.file_id, new.file_id)
+      AND missing IS NOT (NOT EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND missing = 0));
+    UPDATE files SET (size, mtime) = (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
+                                      ORDER BY mtime DESC, size DESC LIMIT 1)
+    WHERE id IN (old.file_id, new.file_id)
+      AND EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND missing = 0)
+      AND (size, mtime) IS NOT (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
+                                ORDER BY mtime DESC, size DESC LIMIT 1);
+END;
+
+CREATE TRIGGER links_file_deleted AFTER DELETE ON links WHEN old.missing = 0 BEGIN
+    UPDATE files SET missing = 1
+    WHERE id = old.file_id AND missing = 0 AND NOT EXISTS (SELECT 1 FROM links WHERE file_id = old.file_id AND missing = 0);
+    UPDATE files SET (size, mtime) = (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
+                                      ORDER BY mtime DESC, size DESC LIMIT 1)
+    WHERE id = old.file_id
+      AND EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND missing = 0)
+      AND (size, mtime) IS NOT (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
+                                ORDER BY mtime DESC, size DESC LIMIT 1);
 END;
 
 CREATE TRIGGER files_pending_changed AFTER UPDATE OF size, mtime, turns, kind ON files
@@ -659,20 +739,20 @@ BEGIN
     WHERE id = new.id;
 END;
 
--- `folders.present` (2.1): each file's own contribution to its folder's count of present files, moved by its insert, its
--- change of presence or folder, and its delete. The folder's own re-key does not touch it (the files keep their folder id).
-CREATE TRIGGER folders_present_insert AFTER INSERT ON files WHEN new.missing = 0 BEGIN
+-- `folders.present` (2.1): each link's own contribution to its folder's count of present links, moved by its insert, its
+-- change of presence or folder, and its delete. The folder's own re-key does not touch it (the links keep their folder id).
+CREATE TRIGGER folders_present_insert AFTER INSERT ON links WHEN new.missing = 0 BEGIN
     UPDATE folders SET present = present + 1 WHERE id = new.folder_id;
 END;
 
-CREATE TRIGGER folders_present_move AFTER UPDATE OF missing, folder_id ON files
+CREATE TRIGGER folders_present_move AFTER UPDATE OF missing, folder_id ON links
 WHEN old.missing IS NOT new.missing OR old.folder_id IS NOT new.folder_id
 BEGIN
     UPDATE folders SET present = present - 1 WHERE id = old.folder_id AND old.missing = 0;
     UPDATE folders SET present = present + 1 WHERE id = new.folder_id AND new.missing = 0;
 END;
 
-CREATE TRIGGER folders_present_delete AFTER DELETE ON files WHEN old.missing = 0 BEGIN
+CREATE TRIGGER folders_present_delete AFTER DELETE ON links WHEN old.missing = 0 BEGIN
     UPDATE folders SET present = present - 1 WHERE id = old.folder_id;
 END;
 
@@ -1036,13 +1116,24 @@ END;
 -- (write-back follow-up C).
 CREATE INDEX write_parked_roots_recheck ON write_parked_roots(recheck_at);
 
--- A file that moves to another folder, or goes missing or present again, unparks its queued writes (write-back follow-up
--- B). A job parked on its old folder is offered at once; if its folder is away, the write parks it again (`park_write`),
--- on the file's folder as it is now.
-CREATE TRIGGER files_unpark_writes AFTER UPDATE OF folder_id, missing ON files
-WHEN old.folder_id IS NOT new.folder_id OR old.missing IS NOT new.missing
+-- A file that goes missing or present again, or whose link moves to another folder or is new, unparks its queued writes
+-- (write-back follow-up B). A job parked on its old folder is offered at once; if its folder is away, the write parks it
+-- again (`park_write`), on the folder of the file's link as it is now.
+CREATE TRIGGER files_unpark_writes AFTER UPDATE OF missing ON files
+WHEN old.missing IS NOT new.missing
 BEGIN
     UPDATE file_writes SET parked_folder = NULL WHERE file_id = new.id AND parked_folder IS NOT NULL;
+END;
+
+CREATE TRIGGER links_unpark_writes AFTER UPDATE OF folder_id ON links
+WHEN old.folder_id IS NOT new.folder_id
+BEGIN
+    UPDATE file_writes SET parked_folder = NULL WHERE file_id = new.file_id AND parked_folder IS NOT NULL;
+END;
+
+CREATE TRIGGER links_unpark_writes_new AFTER INSERT ON links
+BEGIN
+    UPDATE file_writes SET parked_folder = NULL WHERE file_id = new.file_id AND parked_folder IS NOT NULL;
 END;
 
 -- ---------------------------------------------------------------------------------------------------------------------

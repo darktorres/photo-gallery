@@ -1,5 +1,5 @@
-//! The grid's entries: what a list of files shows of each (`Entry`, 64 bytes), a single file's entry, and a
-//! folder's file list, filtered and sorted.
+//! The grid's entries: what a list shows of each file at each of its present links (`Entry`, 72 bytes), a single
+//! entry, and a folder's entry list, filtered and sorted.
 
 use std::cmp::Ordering;
 
@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, params_from_iter};
 
 use super::scope::{SCOPE_FROM, scope};
 use pg_model::grid::{Borders, Entry};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, LinkId};
 use pg_model::orientation::Orientation;
 use pg_model::query::{Query, Sort};
 use pg_model::rating::Rating;
@@ -18,11 +18,11 @@ use pg_model::rules::Merged;
 use pg_model::turns::Turns;
 use pg_query::{condition, key_sql};
 
-/// What an `Entry` is read from (`entry_from_row`), with `f` the file. Macros for the statements that are constants,
-/// constants for those made at run time.
+/// What an `Entry` is read from (`entry_from_row`), with `l` the link and `f` its file. Macros for the statements that are
+/// constants, constants for those made at run time.
 macro_rules! entry_columns {
     () => {
-        "f.id, f.mtime, coalesce(a.width, 0), coalesce(a.height, 0), a.duration_ms, f.ext,
+        "l.id, f.id, f.mtime, coalesce(a.width, 0), coalesce(a.height, 0), a.duration_ms, l.ext,
     f.turns, coalesce(w.value, 0), r.rating, coalesce(a.frames, 1), coalesce(a.orientation, 1),
     a.cut_left, a.cut_top, a.cut_right, a.cut_bottom, m.file_id IS NOT NULL, f.turns_queued,
     coalesce(a.exif_orientation, a.orientation, 1)"
@@ -32,7 +32,7 @@ macro_rules! entry_columns {
 const ENTRY_COLUMNS: &str = entry_columns!();
 
 /// The column after `ENTRY_COLUMNS`: a sort key (`list_grid`).
-const SORT_COLUMN: usize = 18;
+const SORT_COLUMN: usize = 19;
 
 /// What the entries and the filters read besides the file.
 macro_rules! file_joins {
@@ -51,34 +51,35 @@ macro_rules! file_joins {
 pub(crate) const FILE_JOINS: &str = file_joins!();
 
 fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
-    let sides: [Option<u32>; 4] = [r.get(11)?, r.get(12)?, r.get(13)?, r.get(14)?];
+    let sides: [Option<u32>; 4] = [r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?];
     let cut = sides.map(Option::unwrap_or_default);
     let cut_found = sides[0].map(|_| cut.iter().any(|&c| c > 0));
     Ok(Entry {
-        id: FileId::new(r.get(0)?),
-        mtime: r.get(1)?,
-        turns_queued: r.get(16)?,
-        width: r.get(2)?,
-        height: r.get(3)?,
-        duration_ms: match r.get::<_, Option<i64>>(4)? {
+        link: LinkId::new(r.get(0)?),
+        id: FileId::new(r.get(1)?),
+        mtime: r.get(2)?,
+        turns_queued: r.get(17)?,
+        width: r.get(3)?,
+        height: r.get(4)?,
+        duration_ms: match r.get::<_, Option<i64>>(5)? {
             None => Entry::NO_DURATION,
             // A length past `u32`'s range (49 days) is held just below the sentinel: the clamp keeps it in range.
             Some(ms) => u32::try_from(ms.clamp(0, i64::from(Entry::NO_DURATION) - 1))
-                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(4, ms))?,
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, ms))?,
         },
         // The scan records only files with these extensions.
-        ext: crate::types::ext_at(r, 5)?,
-        turns: Turns::new(r.get(6)?),
-        pending_turns: Turns::new(r.get(7)?),
-        rating: r.get::<_, Option<u8>>(8)?.and_then(Rating::new),
-        animated: r.get::<_, i64>(9)? > 1,
-        orientation: Orientation::from_tag(r.get(10)?),
-        exif_orientation: Orientation::from_tag(r.get(17)?),
+        ext: crate::types::ext_at(r, 6)?,
+        turns: Turns::new(r.get(7)?),
+        pending_turns: Turns::new(r.get(8)?),
+        rating: r.get::<_, Option<u8>>(9)?.and_then(Rating::new),
+        animated: r.get::<_, i64>(10)? > 1,
+        orientation: Orientation::from_tag(r.get(11)?),
+        exif_orientation: Orientation::from_tag(r.get(18)?),
         cut,
         borders: match cut_found {
             None => Borders::Unknown,
             Some(false) => Borders::None,
-            Some(true) if r.get(15)? => Borders::Marked,
+            Some(true) if r.get(16)? => Borders::Marked,
             Some(true) => Borders::Found,
         },
     })
@@ -101,16 +102,22 @@ fn compare_keys(a: &Value, b: &Value, descending: bool) -> Ordering {
 
 impl Catalog {
     /// Read an entry again (after its file was rated or turned), keeping its place in the list. `None` if it is gone.
-    pub fn grid_entry(&self, file_id: FileId) -> Result<Option<Entry>> {
+    pub fn grid_entry(&self, link: LinkId) -> Result<Option<Entry>> {
         let conn = &self.conn;
         Ok(conn
-            .prepare_cached(concat!("SELECT ", entry_columns!(), " FROM files f ", file_joins!(), " WHERE f.id = ?1"))?
-            .query_row([file_id.get()], entry_from_row)
+            .prepare_cached(concat!(
+                "SELECT ",
+                entry_columns!(),
+                " FROM links l JOIN files f ON f.id = l.file_id ",
+                file_joins!(),
+                " WHERE l.id = ?1"
+            ))?
+            .query_row([link.get()], entry_from_row)
             .optional()?)
     }
 
-    /// Read these files' entries again, in one read (after their files were turned): the ones the catalog still has,
-    /// in no particular order (each entry names its file).
+    /// Read these files' entries again, in one read (after their files were turned): the entries of their present links
+    /// that the catalog still has, in no particular order (each entry names its link and its file).
     pub fn grid_entries(&self, file_ids: &[FileId]) -> Result<Vec<Entry>> {
         let ids: Vec<i64> = file_ids.iter().map(|id| id.get()).collect();
         let json = serde_json::to_string(&ids).map_err(Error::bare)?;
@@ -118,27 +125,31 @@ impl Catalog {
         let mut stmt = conn.prepare_cached(concat!(
             "SELECT ",
             entry_columns!(),
-            " FROM files f ",
+            " FROM links l JOIN files f ON f.id = l.file_id ",
             file_joins!(),
-            " WHERE f.id IN (SELECT value FROM json_each(?1))"
+            " WHERE l.file_id IN (SELECT value FROM json_each(?1)) AND l.missing = 0"
         ))?;
         Ok(stmt.query_map([json], entry_from_row)?.collect::<rusqlite::Result<Vec<Entry>>>()?)
     }
 
-    /// The present files of a view: a merged folder (optionally with everything below it), filtered and ordered.
+    /// The present entries of a view (a file at each of its present links): a merged folder (optionally with everything
+    /// below it), filtered and ordered.
     ///
-    /// They are read in name order (the merged folder's key, then the name's, then the id) from the merged folders' key
-    /// index and the `files_mn` index, so SQLite never sorts. Another order is a stable sort here on that key alone,
-    /// files without it last: files with the same key stay in name order.
+    /// They are read in name order (the merged folder's key, then the name's, then the link's id) from the merged
+    /// folders' key index and the `links_mn` index, so SQLite never sorts. Another order is a stable sort here on that
+    /// key alone, entries without it last: entries with the same key stay in name order.
     ///
-    /// The list is sized by a count of the scope's files, read from the same indexes alone in the same read transaction
+    /// The list is sized by a count of the scope's links, read from the same indexes alone in the same read transaction
     /// (the background job writes meanwhile): exact without filters, an upper bound with them.
     pub fn list_grid(&self, folder: &Merged, recursive: bool, query: &Query, sort: Sort) -> Result<Vec<Entry>> {
         let conn = &self.conn;
         let (scope, mut values) = scope(self.rules(), folder, recursive);
         let tx = conn.unchecked_transaction()?;
         let bound: usize = tx.query_row(
-            &format!("SELECT count(*) FROM {SCOPE_FROM} WHERE f.missing = 0 AND {scope}"),
+            &format!(
+                "SELECT count(*) FROM mfolders mf CROSS JOIN links l INDEXED BY links_mn ON l.mid = mf.id
+                 WHERE l.missing = 0 AND {scope}"
+            ),
             params_from_iter(&values),
             |r| r.get(0),
         )?;
@@ -179,11 +190,11 @@ pub(crate) fn grid_sql(scope: &str, cond: &str, sort: Sort) -> String {
     let key = key_sql(sort);
     // Name order backwards for "by name, descending"; the other keys take their ties in name order.
     let dir = if key.is_none() && sort.descending { "DESC" } else { "ASC" };
-    // `missing = 0` is written out, not bound: it's the second column of `files_mn`, which the order follows.
+    // `missing = 0` is written out, not bound: it's the second column of `links_mn`, which the order follows.
     let (comma, key) = key.map_or(("", ""), |k| (", ", k));
     format!(
         "SELECT {ENTRY_COLUMNS}{comma}{key} FROM {SCOPE_FROM} {FILE_JOINS}
-         WHERE f.missing = 0 AND {scope} AND {cond}
-         ORDER BY mf.key {dir}, path_name_key(f.name) {dir}, f.id {dir}"
+         WHERE l.missing = 0 AND {scope} AND {cond}
+         ORDER BY mf.key {dir}, path_name_key(l.name) {dir}, l.id {dir}"
     )
 }

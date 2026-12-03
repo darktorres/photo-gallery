@@ -188,8 +188,8 @@ impl<'a> Prepare<'a> {
         // The verification build guards the app's writes of `files.missing` (plan §1.2). A test's connections are not guarded.
         #[cfg(not(test))]
         pg_dbfile::guard_writes(&mut conn)?;
-        // The functions before anything reads or writes the files: the name index (`files_mn`) is on one, so the schema's
-        // creation, a migration, a key recompute and every write of a file row call it.
+        // The functions before anything reads or writes the links: the name index (`links_mn`) is on one, so the schema's
+        // creation, a migration, a key recompute and every write of a link call it.
         register(&conn, rules)?;
         let version = version_of(&conn)?;
         // The build's current schema is built once per process; a custom one, and an earlier version, are built here.

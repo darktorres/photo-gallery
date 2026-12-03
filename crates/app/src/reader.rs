@@ -24,7 +24,7 @@ use pg_catalog::{Catalog, Role};
 use pg_model::details::Details;
 use pg_model::facets::Facets;
 use pg_model::grid::Entry;
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, LinkId};
 use pg_model::inbox::InboxCounts as Counts;
 use pg_model::ledger::{FailedFile, FailedFolder};
 use pg_model::notice::LedgerKind;
@@ -407,9 +407,9 @@ impl Reading {
         self.reader.stop();
     }
 
-    /// A file's grid entry as the catalog has it now; `None` when it is gone.
-    pub fn entry(&self, file_id: FileId) -> Result<Option<Entry>> {
-        self.catalogs.with_catalog(|c| c.grid_entry(file_id))
+    /// A grid entry (a file at one of its links) as the catalog has it now; `None` when the link is gone.
+    pub fn entry(&self, link: LinkId) -> Result<Option<Entry>> {
+        self.catalogs.with_catalog(|c| c.grid_entry(link))
     }
 }
 

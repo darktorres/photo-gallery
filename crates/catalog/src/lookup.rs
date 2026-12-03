@@ -58,13 +58,18 @@ impl Catalog {
         )?)
     }
 
-    /// The folder the file is in, as the catalog has it; `None` if there is no such file. A failed query is an error, and
-    /// so is a stored folder path that does not read (a damaged row), which is not the same as no folder.
+    /// The folder the file is in, as the catalog has it (the folder of the link it is read through, `file_link!`); `None`
+    /// if there is no such file. A failed query is an error, and so is a stored folder path that does not read (a damaged
+    /// row), which is not the same as no folder.
     pub fn file_folder(&self, file_id: FileId) -> Result<Option<RulePath>> {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT fo.path FROM files f JOIN folders fo ON fo.id = f.folder_id WHERE f.id = ?1",
+                concat!(
+                    "SELECT fo.path FROM files f JOIN links l ON l.id = ",
+                    file_link!("f"),
+                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1"
+                ),
                 [file_id.get()],
                 |r| r.get(0),
             )
@@ -77,7 +82,11 @@ impl Catalog {
         let bytes: Option<Vec<u8>> = self
             .conn
             .query_row(
-                "SELECT fo.path FROM files f JOIN folders fo ON fo.id = f.folder_id WHERE f.id = ?1 AND f.missing = 0",
+                concat!(
+                    "SELECT fo.path FROM files f JOIN links l ON l.id = ",
+                    file_link!("f"),
+                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1 AND f.missing = 0"
+                ),
                 [file_id.get()],
                 |r| r.get(0),
             )
@@ -85,12 +94,17 @@ impl Catalog {
         bytes.map(|bytes| stored_path(self.rules, &bytes)).transpose()
     }
 
-    /// Where a file is: its folder and name, exact. `None` when the catalog has no such file.
+    /// Where a file is: the folder and name of the link it is read through (`file_link!`), exact. `None` when the catalog
+    /// has no such file.
     pub fn file_path(&self, file_id: FileId) -> Result<Option<RulePath>> {
         let row: Option<(Vec<u8>, Vec<u8>)> = self
             .conn
             .query_row(
-                "SELECT fo.path, f.name FROM files f JOIN folders fo ON fo.id = f.folder_id WHERE f.id = ?1",
+                concat!(
+                    "SELECT fo.path, l.name FROM files f JOIN links l ON l.id = ",
+                    file_link!("f"),
+                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1"
+                ),
                 [file_id.get()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -149,8 +163,11 @@ impl Catalog {
     /// format or a kind that doesn't read is a damaged row, and an error).
     pub fn write_target(&self, file_id: FileId) -> Result<WriteTarget> {
         let (folder, name, format, kind): (Vec<u8>, Vec<u8>, Option<Format>, Kind) = self.conn.query_row(
-            "SELECT fo.path, f.name, a.format, f.kind FROM files f JOIN folders fo ON fo.id = f.folder_id
-             LEFT JOIN analysis a ON a.file_id = f.id WHERE f.id = ?1",
+            concat!(
+                "SELECT fo.path, l.name, a.format, f.kind FROM files f JOIN links l ON l.id = ",
+                file_link!("f"),
+                " JOIN folders fo ON fo.id = l.folder_id LEFT JOIN analysis a ON a.file_id = f.id WHERE f.id = ?1"
+            ),
             [file_id.get()],
             |r| Ok((r.get(0)?, r.get(1)?, crate::types::format_at(r, 2)?, crate::types::kind_at(r, 3)?)),
         )?;
@@ -161,13 +178,14 @@ impl Catalog {
     /// spellings in one folder, a case-sensitive folder) give the lowest id.
     pub fn file_by_path(&self, path: &RulePath) -> Result<Option<FileId>> {
         let Some((folder, name)) = self.rules.split_file_name(path) else { return Ok(None) };
-        // The present files of the folder's merged key (every drive's copy of it) whose name has this name's key (equal
-        // under the rules: `files_mn`), by id; then the one in this path's folder by the rules (the same drive).
+        // The present links of the folder's merged key (every drive's copy of it) whose name has this name's key (equal
+        // under the rules: `links_mn`), by their file's id; then the one in this path's folder by the rules (the same
+        // drive).
         let mut stmt = self.conn.prepare_cached(
-            "SELECT f.id, fo.path FROM files f INDEXED BY files_mn JOIN folders fo ON fo.id = f.folder_id
-             WHERE f.mid = (SELECT id FROM mfolders WHERE key = ?1) AND f.missing = 0
-               AND path_name_key(f.name) = ?2
-             ORDER BY f.id",
+            "SELECT l.file_id, fo.path FROM links l INDEXED BY links_mn JOIN folders fo ON fo.id = l.folder_id
+             WHERE l.mid = (SELECT id FROM mfolders WHERE key = ?1) AND l.missing = 0
+               AND path_name_key(l.name) = ?2
+             ORDER BY l.file_id",
         )?;
         let rows = stmt.query_map(params![self.rules.folder_key(&folder.parts), self.rules.name_key(&name)], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -186,7 +204,7 @@ impl Catalog {
     /// separator).
     pub fn files_under(&self, folder: &RulePath) -> Result<Vec<FileId>> {
         let mut stmt = self.conn.prepare(concat!(
-            "SELECT id FROM files WHERE missing = 0 AND folder_id IN (",
+            "SELECT DISTINCT file_id FROM links WHERE missing = 0 AND folder_id IN (",
             under_root!(),
             ")"
         ))?;
@@ -205,15 +223,16 @@ impl Catalog {
         self.gate(crate::upgrade::Need::Crops)?;
         Ok(self
             .conn
-            .prepare_cached(
-                "SELECT (SELECT path FROM folders WHERE id = f.folder_id), f.name, f.size, f.mtime,
+            .prepare_cached(concat!(
+                "SELECT (SELECT path FROM folders WHERE id = l.folder_id), l.name, f.size, f.mtime,
                         a.format, a.orientation, a.width, a.height, a.cut_left, a.cut_top, a.cut_right, a.cut_bottom
-                 FROM files f JOIN analysis a ON a.file_id = f.id
-                 WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 0
+                 FROM files f JOIN analysis a ON a.file_id = f.id",
+                work_link!(),
+                "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 0
                    AND a.size = f.size AND a.mtime = f.mtime
                    AND a.cut_left + a.cut_top + a.cut_right + a.cut_bottom > 0
-                   AND NOT EXISTS(SELECT 1 FROM border_marks WHERE file_id = f.id)",
-            )?
+                   AND NOT EXISTS(SELECT 1 FROM border_marks WHERE file_id = f.id)"
+            ))?
             .query_row([file_id.get()], |r| {
                 let (orientation, w, h): (Orientation, u32, u32) =
                     (Orientation::from_tag(r.get(5)?), r.get(6)?, r.get(7)?);
@@ -375,21 +394,26 @@ mod stamp_tests {
     #[test]
     fn a_renamed_file_keeps_its_stamp() {
         let (c, _) = one_file(PathRules::Windows);
-        c.conn.execute("UPDATE files SET name = ?1 WHERE id = 1", [&b"renamed.jpg"[..]]).unwrap();
+        c.conn.execute("UPDATE links SET name = ?1 WHERE file_id = 1", [&b"renamed.jpg"[..]]).unwrap();
         assert_eq!(c.find_by_stamp(the_file()).unwrap(), Some(FileId::new(1)));
     }
 
     #[test]
     fn a_missing_file_is_not_selected() {
         let (c, _) = one_file(PathRules::Windows);
-        c.conn.execute("UPDATE files SET missing = 1 WHERE id = 1", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1 WHERE file_id = 1", []).unwrap();
         assert_eq!(c.find_by_stamp(the_file()).unwrap(), None);
     }
 
     #[test]
     fn a_displaced_row_has_no_stamp() {
         let (c, _) = one_file(PathRules::Windows);
-        c.conn.execute("UPDATE files SET volume = NULL, file_ref = NULL, missing = 1 WHERE id = 1", []).unwrap();
+        c.conn
+            .execute_batch(
+                "UPDATE links SET missing = 1 WHERE file_id = 1;
+                 UPDATE files SET volume = NULL, file_ref = NULL WHERE id = 1;",
+            )
+            .unwrap();
         assert_eq!(c.stamp_of(FileId::new(1)).unwrap(), None);
         assert_eq!(c.find_by_stamp(the_file()).unwrap(), None);
     }

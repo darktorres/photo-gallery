@@ -102,11 +102,25 @@ macro_rules! has_children {
     };
 }
 
-/// What a `WorkItem` is read from, with `f` the file: its folder's id and its name, which
-/// `work_list` makes its path from.
+/// What a `WorkItem` is read from, with `f` the file and `l` its link (`file_link!`): the link's folder id and name,
+/// which `work_list` makes its path from.
 macro_rules! work_columns {
     () => {
-        "f.id, f.folder_id, f.name, f.size, f.mtime, f.turns, f.kind"
+        "f.id, l.folder_id, l.name, f.size, f.mtime, f.turns, f.kind"
+    };
+}
+
+/// A `FolderRow`'s columns (`roots::folder_row_at`), with `l` the link and `f` its file.
+macro_rules! folder_row_columns {
+    () => {
+        "l.id, f.id, f.unpaired, l.missing, l.name, l.ext, f.kind, l.size, l.mtime, l.mid, f.created"
+    };
+}
+
+/// The join of a file's link (`file_link!`) as `l`, for the statements that read `work_columns!`.
+macro_rules! work_link {
+    () => {
+        concat!(" JOIN links l ON l.id = ", file_link!("f"), " ")
     };
 }
 
@@ -120,7 +134,9 @@ macro_rules! pending_files {
             "SELECT ",
             work_columns!(),
             ", f.volume AS volume, f.file_ref & 0xFFFFFFFFFFFF AS record
-             FROM files f INDEXED BY files_to_import WHERE f.missing = 0 AND f.pending = 1"
+             FROM files f INDEXED BY files_to_import",
+            work_link!(),
+            "WHERE f.missing = 0 AND f.pending = 1"
         )
     };
 }
@@ -137,6 +153,19 @@ macro_rules! not_being_written {
     (files) => {
         "NOT EXISTS(SELECT 1 FROM file_writes WHERE file_id = files.id AND temp IS NOT NULL)"
     };
+    // The same rule for the file of the `links` row a statement is writing (the scan's link writes).
+    (links) => {
+        "NOT EXISTS(SELECT 1 FROM file_writes WHERE file_id = links.file_id AND temp IS NOT NULL)"
+    };
+}
+
+/// The link a file is read and written through, as a scalar subquery on the `files` alias `$f`: its first present link
+/// by id, else its first missing one (`links_file` serves it). A file reads and writes through any present link; this is
+/// the one every reader takes, so they agree.
+macro_rules! file_link {
+    ($f:literal) => {
+        concat!("(SELECT id FROM links WHERE file_id = ", $f, ".id ORDER BY missing, id LIMIT 1)")
+    };
 }
 
 /// A file is present and not pending: the rule its owed work (pairs, hashes, placeholders) waits on. `$alias` is the
@@ -152,6 +181,10 @@ macro_rules! present_ready {
 macro_rules! not_seen {
     () => {
         "NOT EXISTS (SELECT 1 FROM temp.scan_seen s WHERE s.id = files.id)"
+    };
+    // The row of `links` the walk has not seen (`temp.scan_seen_links`).
+    (links) => {
+        "NOT EXISTS (SELECT 1 FROM temp.scan_seen_links s WHERE s.id = links.id)"
     };
 }
 

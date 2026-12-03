@@ -14,12 +14,15 @@ use std::path::{Path, PathBuf};
 
 use pg_catalog::{Catalog, CropSource};
 use pg_edit::crop::{self, crop};
+use pg_model::location::{Location, ShowLocation};
+use pg_model::name::Name;
 use pg_model::path::{PathArena, PathRef};
-use pg_model::rules::Path as RulePath;
+use pg_model::rules::{Path as RulePath, PathRules};
+use pg_platform::mounts::MountTable;
 
 use pg_exiftool::{ExifTool, Program};
 use pg_jobs::control::Control;
-use pg_jobs::failure::{Class, FAILURES_KEPT, Failed, file_failure, shown_path};
+use pg_jobs::failure::{Class, FAILURES_KEPT, Failed, file_failure};
 use pg_jobs::pipeline::{self, Options, Read};
 use pg_model::notice::FileFailure;
 use pg_model::progress::PassPhase;
@@ -120,13 +123,79 @@ pub struct Stats {
 struct Job {
     id: FileId,
     source: CropSource,
-    /// Where its copy goes. Both paths are in the jobs' arena.
+    /// The file, as the catalog holds it (for its failure's words).
+    location: Location,
+    /// Its full path where its volume is mounted, in the jobs' arena.
+    full: PathRef,
+    /// Where its copy goes, in the jobs' arena.
     out: PathRef,
 }
 
-/// Save cropped copies of `ids` under `folder`, their tags copied by the ExifTool the environment names.
-pub fn save(catalog: &Catalog, ids: &[FileId], folder: &Path, opts: &Options, ctl: &Control) -> Result<Stats> {
-    save_with(Program::from_env().as_os_str(), catalog, ids, folder, opts, ctl)
+/// The location of `source` and its full path where `mounts` puts it, pushed into `paths`: `None` for the path when its
+/// volume is mounted nowhere (its drive isn't connected).
+fn located(
+    rules: PathRules,
+    mounts: &MountTable,
+    source: &CropSource,
+    paths: &mut PathArena,
+) -> Result<(Location, Option<PathRef>)> {
+    let location = rules
+        .parse_location(source.volume, paths.get(source.place))
+        .ok_or_else(|| Error::Invalid(pg_model::rules::DAMAGED_PATH.to_string()))?;
+    let full = mounts.full(&location).map(|full| paths.push(&rules.join(&full)));
+    Ok((location, full))
+}
+
+/// The name of each volume's folder under the copies' folder ([`save`]), by serial: the volume's label, or its serial in
+/// hex ([`VolumeFolders::of`]) when it has no label, its label is another volume's too, or its label is no name (a
+/// separator in it, `.`, `..`). The labels are the mount table's for the volumes mounted now, else the catalog's.
+struct VolumeFolders(BTreeMap<u64, Name>);
+
+impl VolumeFolders {
+    fn read(catalog: &Catalog, mounts: &MountTable) -> Result<VolumeFolders> {
+        let rules = catalog.rules();
+        let mut labels: BTreeMap<u64, String> = catalog.volume_labels()?.into_iter().collect();
+        for m in mounts.mounts() {
+            labels.insert(m.volume, m.label.clone());
+        }
+        let key = |label: &str| rules.name_key(&Name::from(label));
+        let mut uses: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        for label in labels.values().filter(|label| !label.is_empty()) {
+            *uses.entry(key(label)).or_default() += 1;
+        }
+        let named = |label: &str| {
+            !label.is_empty()
+                && label != "."
+                && label != ".."
+                && !label.as_bytes().contains(&rules.sep_byte())
+                && uses.get(&key(label)) == Some(&1)
+        };
+        Ok(VolumeFolders(
+            labels
+                .into_iter()
+                .filter(|(_, label)| named(label))
+                .map(|(serial, label)| (serial, Name::from(label.as_str())))
+                .collect(),
+        ))
+    }
+
+    /// The folder of the volume `serial`: its label when that names it alone, else its serial in hex.
+    fn of(&self, serial: u64) -> Name {
+        self.0.get(&serial).cloned().unwrap_or_else(|| Name::from(format!("{serial:016X}").as_str()))
+    }
+}
+
+/// Save cropped copies of `ids` under `folder`, their tags copied by the ExifTool the environment names; each file is
+/// read where `mounts` puts it.
+pub fn save(
+    catalog: &Catalog,
+    mounts: &MountTable,
+    ids: &[FileId],
+    folder: &Path,
+    opts: &Options,
+    ctl: &Control,
+) -> Result<Stats> {
+    save_with(Program::from_env().as_os_str(), catalog, mounts, ids, folder, opts, ctl)
 }
 
 /// [`save`], with the ExifTool program named (a path, or a name on PATH): the tests name a program that cannot run, to
@@ -134,6 +203,7 @@ pub fn save(catalog: &Catalog, ids: &[FileId], folder: &Path, opts: &Options, ct
 pub fn save_with(
     program: &OsStr,
     catalog: &Catalog,
+    mounts: &MountTable,
     ids: &[FileId],
     folder: &Path,
     opts: &Options,
@@ -148,7 +218,8 @@ pub fn save_with(
     // The copies' folder may not exist yet: its real part is resolved, and the rest is taken as typed (names::real_path_lenient).
     let folder = pg_platform::names::real_path_lenient(folder)
         .map_err(|e| Error::Invalid(format!("the folder for the copies isn't a path: {e}")))?;
-    let roots: Vec<RulePath> = catalog.roots()?.into_iter().map(|r| r.path).collect();
+    let roots: Vec<Location> = catalog.roots()?.into_iter().map(|r| r.location).collect();
+    let volume_folders = VolumeFolders::read(catalog, mounts)?;
     let mut stats =
         Stats { saved: 0, skipped: 0, changed: 0, missing: 0, failed: 0, failures: Vec::new(), remaining: Vec::new() };
     let mut jobs = Vec::with_capacity(ids.len());
@@ -177,37 +248,56 @@ pub fn save_with(
             tracing::trace!(file = id.get(), outcome, "crop.save.file");
             continue;
         };
-        let path = rules.parse_stored(paths.get(source.path)).map_err(|e| Error::Invalid(e.to_string()))?;
+        let (location, full) = located(rules, mounts, &source, &mut paths)?;
+        let Some(full) = full else {
+            // Its drive isn't connected: not here to copy, as a missing file.
+            stats.missing += 1;
+            tracing::trace!(file = id.get(), outcome = "offline", "crop.save.file");
+            continue;
+        };
         // The deepest library folder holding it (library folders don't nest; a removed one can be inside another).
-        let Some(root) = roots.iter().filter(|r| rules.is_under(&path, r)).max_by_key(|r| r.parts.len()) else {
+        let Some(root) = roots.iter().filter(|r| rules.location_under(&location, r)).max_by_key(|r| r.parts().len())
+        else {
             // Not in the library any more: missing.
             stats.missing += 1;
             tracing::trace!(file = id.get(), outcome = "missing", "crop.save.file");
             continue;
         };
-        // The copies' folder: the chosen folder, then the library folder's place (its drive as a part, so
-        // `D:\Photos\2019` is `D\Photos\2019`). Two library folders can't share a place, whatever their last names.
+        // The copies' folder: the chosen folder, then the library folder's volume (its folder named by its label, or by
+        // its serial: `VolumeFolders`) and its place (`D:\Photos\2019` on the volume labelled `Archive` is
+        // `Archive\Photos\2019`). Two library folders can't share a place, whatever their last names.
         let tree = RulePath {
             anchor: folder.anchor.clone(),
-            parts: folder.parts.iter().cloned().chain(root.drive_letter()).chain(root.parts.iter().cloned()).collect(),
+            parts: folder
+                .parts
+                .iter()
+                .cloned()
+                .chain(std::iter::once(volume_folders.of(root.volume())))
+                .chain(root.parts().iter().cloned())
+                .collect(),
         };
-        if let Some(r) = roots.iter().find(|r| rules.is_under(&tree, r) || rules.is_under(r, &tree)) {
+        // The copies' folder may not be in a library folder (where it is mounted now), nor hold one.
+        let inside_library = roots
+            .iter()
+            .filter_map(|r| mounts.full(r).map(|at| (r, at)))
+            .find(|(_, at)| rules.is_under(&tree, at) || rules.is_under(at, &tree));
+        if let Some((r, _)) = inside_library {
             return Err(Error::Invalid(format!(
                 "The copies of {} would go into {}, in the library folder {}: choose a folder outside it",
-                rules.display(root),
+                mounts.show(root),
                 rules.display(&tree),
-                rules.display(r)
+                mounts.show(r)
             )));
         }
         let mut parts = tree.parts.clone();
-        let inside = path
-            .parts
-            .get(root.parts.len()..)
+        let inside = location
+            .parts()
+            .get(root.parts().len()..)
             .ok_or_else(|| Error::Invalid("a file isn't inside its library folder".into()))?;
         parts.extend(inside.iter().cloned());
         let out = rules.join(&RulePath { anchor: tree.anchor.clone(), parts });
         let out = paths.push(&out);
-        jobs.push(Job { id, source, out });
+        jobs.push(Job { id, source, location, full, out });
     }
     if jobs.is_empty() {
         stats.remaining = waiting;
@@ -221,7 +311,7 @@ pub fn save_with(
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
         |job, native| {
-            set_path(native, paths.get(job.source.path));
+            set_path(native, paths.get(job.full));
             Read::File
         },
         || Ok::<CopyWorker, Error>(CopyWorker { exiftool: None, program: program.to_os_string() }),
@@ -251,7 +341,7 @@ pub fn save_with(
                     tracing::trace!(file = job.id.get(), outcome = "failed", "crop.save.file");
                     if stats.failures.len() < FAILURES_KEPT {
                         let failed = Failed::from(e);
-                        stats.failures.push(file_failure(shown_path(rules, paths.get(job.source.path)), &failed));
+                        stats.failures.push(file_failure(job.location.clone(), &failed));
                     }
                 }
             }
@@ -301,6 +391,10 @@ pub struct CutStats {
 struct CutJob {
     id: FileId,
     source: CropSource,
+    /// The file, as the catalog holds it (for its failure's words).
+    location: Location,
+    /// Its full path where its volume is mounted, in the jobs' arena.
+    full: PathRef,
 }
 
 /// What writing one original came to.
@@ -333,21 +427,26 @@ struct CutWorker {
 /// `present` says whether a file is still in the library. It is asked before each original is written, since a folder
 /// can be removed while the pass runs: a file that is not is skipped, and its original is left as it is. A check that
 /// fails fails that file instead: it is counted with the reason, and its original is not written.
+#[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 pub fn cut(
     catalog: &Catalog,
+    mounts: &MountTable,
     ids: &[FileId],
     confirmed: bool,
     opts: &Options,
     ctl: &Control,
     present: &(dyn Fn(FileId) -> pg_catalog::Result<bool> + Sync),
 ) -> Result<CutStats> {
-    cut_with(Program::from_env().as_os_str(), catalog, ids, confirmed, opts, ctl, present)
+    cut_with(Program::from_env().as_os_str(), catalog, mounts, ids, confirmed, opts, ctl, present)
 }
 
-/// [`cut`], with the ExifTool program named (see [`save_with`]).
+/// [`cut`], with the ExifTool program named (see [`save_with`]). Each original is read and written where `mounts` puts
+/// it; one whose volume is mounted nowhere is skipped (it is cut when its drive is back and it is asked again).
+#[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 pub fn cut_with(
     program: &OsStr,
     catalog: &Catalog,
+    mounts: &MountTable,
     ids: &[FileId],
     confirmed: bool,
     opts: &Options,
@@ -376,7 +475,13 @@ pub fn cut_with(
             tracing::trace!(file = id.get(), outcome = "skipped", "crop.cut.file");
             continue;
         };
-        jobs.push(CutJob { id, source });
+        let (location, full) = located(rules, mounts, &source, &mut paths)?;
+        let Some(full) = full else {
+            stats.skipped += 1;
+            tracing::trace!(file = id.get(), outcome = "offline", "crop.cut.file");
+            continue;
+        };
+        jobs.push(CutJob { id, source, location, full });
     }
     if jobs.is_empty() {
         stats.remaining = waiting;
@@ -389,7 +494,7 @@ pub fn cut_with(
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
         |job, native| {
-            set_path(native, paths.get(job.source.path));
+            set_path(native, paths.get(job.full));
             Read::File
         },
         || Ok::<CutWorker, Error>(CutWorker { exiftool: None, program: program.to_os_string() }),
@@ -439,7 +544,7 @@ pub fn cut_with(
                     tracing::trace!(file = job.id.get(), outcome = "failed", "crop.cut.file");
                     if stats.failures.len() < FAILURES_KEPT {
                         let failed = Failed::from(e);
-                        stats.failures.push(file_failure(shown_path(rules, paths.get(job.source.path)), &failed));
+                        stats.failures.push(file_failure(job.location.clone(), &failed));
                     }
                 }
             }
@@ -471,7 +576,7 @@ fn cut_original(
         return Ok(CutWritten::Skipped);
     }
     let s = &job.source;
-    let path = disk_path_of(paths.get(s.path));
+    let path = disk_path_of(paths.get(job.full));
     if !still_listed(&path, s, bytes.len())? {
         return Ok(CutWritten::Skipped);
     }
@@ -482,7 +587,7 @@ fn cut_original(
         with_tags(&path, &cropped.bytes, &mut worker.exiftool, &worker.program)?
     };
     let mut native = NativePath::default();
-    set_path(&mut native, paths.get(s.path));
+    set_path(&mut native, paths.get(job.full));
     let temp = temp_beside(&path, ".cut.pg-write").ok_or_else(|| Error::Invalid("a file without a name".into()))?;
     match replace(&path, &native, &temp, &new, (s.size, s.mtime)) {
         Ok(after) => Ok(CutWritten::Saved { after }),
@@ -551,7 +656,7 @@ fn still_listed(path: &Path, source: &CropSource, read_len: usize) -> Result<boo
 /// earlier save left at the output.
 fn write_copy(job: &Job, paths: &PathArena, bytes: &[u8], worker: &mut CopyWorker) -> Result<Written> {
     let s = &job.source;
-    let (source, out) = (paths.get(s.path), paths.get(job.out));
+    let (source, out) = (paths.get(job.full), paths.get(job.out));
     // Each by its disk path, which reaches it exactly: a folder whose name ends in a dot or a space is the one read and
     // written, not a sibling without it.
     let (source_path, out_path) = (disk_path_of(source), disk_path_of(out));

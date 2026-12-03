@@ -37,9 +37,10 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use pg_model::ids::{FileIdentity, RootId, ScanId};
+use pg_model::location::Location;
 use pg_model::num::count_u64;
 use pg_model::root::Root;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::rules::PathRules;
 use pg_span::Counts;
 
 use crate::convert::identity_to_sql;
@@ -56,87 +57,114 @@ use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::types::{
     FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, SeenRow, Skip, covering_root, ext_at,
-    kind_at, roots_on, stored_path, under_params,
+    kind_at, roots_on, stored_location, under_params, volume_id,
 };
+
+/// The library folder at a location (`?1` its volume's serial, as stored; `?2` its stored place), as a subquery.
+const ROOT_AT: &str = "SELECT id FROM roots WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND path = ?2";
 use pg_model::ledger::FolderFailure;
 use pg_model::removal::Begun;
 
 impl Catalog {
     /// The rows of `folder`, as [`Catalog::folder_rows`] gives them, unless it has more than `cap` of them: then `None`,
     /// and the folder is relisted instead. The read is bounded by `cap` rows in RAM, in one snapshot.
-    pub fn folder_rows_upto(&self, folder: &RulePath, cap: usize) -> Result<Option<FolderRows>> {
+    pub fn folder_rows_upto(&self, folder: &Location, cap: usize) -> Result<Option<FolderRows>> {
         folder_rows_upto_on(&self.conn, self.rules, folder, cap)
     }
 }
 
 impl Catalog {
-    /// The library folders, by path, with their ids.
+    /// The library folders, by location (volume serial, then place), with their ids.
     pub fn roots(&self) -> Result<Vec<Root>> {
         roots_on(&self.conn, self.rules)
     }
 
-    /// The id of a library folder, by its path; `None` when the path is not one.
-    pub fn root_id(&self, path: &RulePath) -> Result<Option<RootId>> {
+    /// The id of a library folder, by its location; `None` when the location is not one.
+    pub fn root_id(&self, root: &Location) -> Result<Option<RootId>> {
         let id: Option<i64> = self
             .conn
-            .query_row("SELECT id FROM roots WHERE path = ?1", [self.rules.join(path)], |r| r.get(0))
+            .query_row(ROOT_AT, params![identity_to_sql(root.volume()), self.rules.join(root.place())], |r| r.get(0))
             .optional()?;
         Ok(id.map(RootId::new))
     }
 
     /// Asks for library folder `root` to be walked, and keeps the request until its complete walk ends
     /// ([`Catalog::finish_scan_request`]), so a scan asked for before the app quits runs at the next start
-    /// ([`Catalog::pending_scans`]). A path that is not a library folder asks for nothing.
-    pub fn request_scan(&self, root: &RulePath) -> Result<()> {
+    /// ([`Catalog::pending_scans`]). A location that is not a library folder asks for nothing.
+    pub fn request_scan(&self, root: &Location) -> Result<()> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO scan_requests(root) SELECT id FROM roots WHERE path = ?1",
-            [self.rules.join(root)],
+            &format!("INSERT OR IGNORE INTO scan_requests(root) {ROOT_AT}"),
+            params![identity_to_sql(root.volume()), self.rules.join(root.place())],
         )?;
         Ok(())
     }
 
     /// The library folders whose scan was asked for and has not completed, in the order they were asked for.
-    pub fn pending_scans(&self) -> Result<Vec<RulePath>> {
+    pub fn pending_scans(&self) -> Result<Vec<Location>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT roots.path FROM scan_requests JOIN roots ON roots.id = scan_requests.root ORDER BY scan_requests.root",
+            "SELECT v.serial, r.path FROM scan_requests q JOIN roots r ON r.id = q.root JOIN volumes v ON v.id = r.volume
+             ORDER BY q.root",
         )?;
-        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
-        let mut paths = Vec::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut roots = Vec::new();
         for row in rows {
-            paths.push(stored_path(self.rules, &row?)?);
+            let (serial, place) = row?;
+            roots.push(stored_location(self.rules, serial, &place)?);
         }
-        Ok(paths)
+        Ok(roots)
     }
 
     /// The scan request of library folder `root` is done: its complete walk ended. A folder with no request is no change.
-    pub fn finish_scan_request(&self, root: &RulePath) -> Result<()> {
+    pub fn finish_scan_request(&self, root: &Location) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM scan_requests WHERE root = (SELECT id FROM roots WHERE path = ?1)",
-            [self.rules.join(root)],
+            &format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"),
+            params![identity_to_sql(root.volume()), self.rules.join(root.place())],
         )?;
         Ok(())
     }
 
-    /// Add a folder to the library. A folder already inside the library adds nothing (returns false); one that
-    /// contains library folders replaces them (their notices and their folder ledger's rows go with them).
-    pub fn add_root(&self, root: &RulePath) -> Result<bool> {
+    /// Add a folder to the library, by its location. A folder already inside the library adds nothing (returns false);
+    /// one that contains library folders replaces them (their notices and their folder ledger's rows go with them).
+    pub fn add_root(&self, root: &Location) -> Result<bool> {
         // One transaction: the roots it replaces go only with the insert that replaces them (a crash between the two
         // would lose them), and the check reads what the replacement will see. Durable: the folder is what a rerun can't remake.
         let tx = durable_transaction(&self.conn)?;
         // A folder whose removal is not finished can't come back until it is (its files are still going).
         if let Some(removing) = overlapping_marker(&tx, self.rules, root)? {
-            return Err(Error::RemovalPending { path: self.rules.display(&removing) });
+            return Err(Error::RemovalPending { location: removing });
         }
         let roots = roots_on(&tx, self.rules)?;
-        if roots.iter().any(|r| self.rules.is_under(root, &r.path)) {
+        if roots.iter().any(|r| self.rules.location_under(root, &r.location)) {
             return Ok(false);
         }
-        for r in roots.iter().filter(|r| self.rules.is_under(&r.path, root)) {
+        for r in roots.iter().filter(|r| self.rules.location_under(&r.location, root)) {
             tx.execute("DELETE FROM roots WHERE id = ?1", [r.id.get()])?;
         }
-        tx.execute("INSERT INTO roots(path, added) VALUES (?1, unixepoch())", [self.rules.join(root)])?;
+        let volume = volume_id(&tx, root.volume())?;
+        tx.execute(
+            "INSERT INTO roots(volume, path, added) VALUES (?1, ?2, unixepoch())",
+            params![volume, self.rules.join(root.place())],
+        )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The volume `serial`'s label and GUID path as the mount table read them now (what names it while it is offline).
+    /// A volume the catalog holds nothing of gets no row.
+    pub fn name_volume(&self, serial: u64, label: &str, guid_path: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE volumes SET label = ?2, guid_path = ?3 WHERE serial = ?1 AND (label, guid_path) IS NOT (?2, ?3)",
+            params![identity_to_sql(serial), label, guid_path],
+        )?;
+        Ok(())
+    }
+
+    /// The labels the catalog keeps of its volumes (by serial), as the mount table last read them: what names a volume
+    /// while it is offline. A volume with no label is left out.
+    pub fn volume_labels(&self) -> Result<Vec<(u64, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT serial, label FROM volumes WHERE label <> ''")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?.cast_unsigned(), r.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Take a folder out of the library, and its files out of the catalog for good: the removal run to its end
@@ -147,11 +175,13 @@ impl Catalog {
     /// The walks of the folder, or of folders inside it, end: their leases go in the same transaction as the root, so
     /// each walk's next write finds its lease gone and writes nothing ([`Error::RootRemoved`]).
     pub fn remove_root(&self, root: RootId) -> Result<Option<u64>> {
-        let Some(path) = self.roots()?.into_iter().find(|r| r.id == root).map(|r| r.path) else { return Ok(None) };
-        match self.begin_removal(root, &path)? {
-            Begun::Started { path, .. } => {
-                self.hide_pages(&path)?;
-                Ok(Some(self.drive_removal(&path, &mut |_| true)?.files))
+        let Some(location) = self.roots()?.into_iter().find(|r| r.id == root).map(|r| r.location) else {
+            return Ok(None);
+        };
+        match self.begin_removal(root, &location)? {
+            Begun::Started { location, .. } => {
+                self.hide_pages(&location)?;
+                Ok(Some(self.drive_removal(&location, &mut |_| true)?.files))
             }
             Begun::NotFound | Begun::Changed | Begun::Pending(_) => Ok(None),
         }
@@ -162,9 +192,8 @@ impl Catalog {
     /// `root` (either is inside the other, by the rules) holds an unexpired lease, in this process or another; a lease
     /// with no heartbeat for [`SCAN_LEASE_SECS`] is a crashed walk's, and goes. The walk reads and writes through the
     /// lease, which gives itself back when the walk ends however it ends ([`ScanLease`]).
-    pub fn begin_scan(&mut self, root: &RulePath) -> Result<ScanLease<'_>> {
+    pub fn begin_scan(&mut self, root: &Location) -> Result<ScanLease<'_>> {
         let rules = self.rules;
-        let bytes = rules.join(root);
         ensure_seen(&self.conn)?;
         let tx = write_transaction(&self.conn)?;
         // A walk is of a library folder, or of one below it: a folder the library no longer holds (removed, or never
@@ -173,17 +202,20 @@ impl Catalog {
             return Err(Error::RootRemoved { root: root.clone() });
         }
         tx.execute("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1", [SCAN_LEASE_SECS])?;
-        let held: Vec<(Vec<u8>, String)> = tx
-            .prepare("SELECT root, holder FROM scan_leases WHERE kind = 'scan' ORDER BY id")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let held: Vec<(i64, Vec<u8>, String)> = tx
+            .prepare(
+                "SELECT v.serial, l.root, l.holder FROM scan_leases l JOIN volumes v ON v.id = l.volume
+                 WHERE l.kind = 'scan' ORDER BY l.id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (other, holder) in held {
-            let other = stored_path(rules, &other)?;
-            if rules.is_under(root, &other) || rules.is_under(&other, root) {
+        for (serial, other, holder) in held {
+            let other = stored_location(rules, serial, &other)?;
+            if rules.location_under(root, &other) || rules.location_under(&other, root) {
                 return Err(Error::ScanBusy { root: other, holder });
             }
         }
-        let scan = open_walk(&tx, &bytes, &lease_holder())?;
+        let scan = open_walk(&tx, rules, root, &lease_holder())?;
         // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already). Its skip set and
         // the pairing's position and ambiguous rows are the walk's too, and go with it.
         tx.execute("DELETE FROM temp.scan_seen", [])?;
@@ -270,20 +302,21 @@ impl Catalog {
     /// is the newest `scans` row: any later walk has a larger id, so the next complete walk of the folder (or of one
     /// above it) sweeps the row, and a walk already running never does. Nothing is written when no library folder holds
     /// it. Whether a row was written.
-    pub fn folder_refused(&self, path: &RulePath, error: &str) -> Result<bool> {
+    pub fn folder_refused(&self, folder: &Location, error: &str) -> Result<bool> {
         let tx = write_transaction(&self.conn)?;
-        let Some(root) = covering_root(&tx, self.rules, path)? else { return Ok(false) };
+        let Some(root) = covering_root(&tx, self.rules, folder)? else { return Ok(false) };
         let walk: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM scans", [], |r| r.get(0))?;
         let written = tx.execute(
             FOLDER_FAILED,
             params![
                 root.id.get(),
-                self.rules.join(&root.path),
-                self.rules.join(path),
-                self.rules.path_key(path),
+                self.rules.join(root.location.place()),
+                self.rules.join(folder.place()),
+                self.rules.location_key(folder),
                 FolderFailure::Refused.key(),
                 kept_error(error),
-                walk
+                walk,
+                identity_to_sql(root.location.volume())
             ],
         )?;
         tx.commit()?;
@@ -295,7 +328,7 @@ impl Catalog {
     /// that commits after the read, while the folder is listed or later, leaves a row that no longer equals what was
     /// read, and the batch only marks the file seen ([`crate::types::ScannedFile::prior`]). Read after the listing, they
     /// would be the write-back's, and the batch would write the older listing over them.
-    pub fn folder_rows(&self, folder: &RulePath) -> Result<FolderRows> {
+    pub fn folder_rows(&self, folder: &Location) -> Result<FolderRows> {
         folder_rows_on(&self.conn, self.rules, folder)
     }
 
@@ -342,12 +375,12 @@ impl Catalog {
 }
 
 /// The rows of `folder` on `conn`, read in one snapshot with the change number as their mark ([`Catalog::folder_rows`]).
-pub(crate) fn folder_rows_on(conn: &Connection, rules: PathRules, folder: &RulePath) -> Result<FolderRows> {
+pub(crate) fn folder_rows_on(conn: &Connection, rules: PathRules, folder: &Location) -> Result<FolderRows> {
     let snapshot = conn.unchecked_transaction()?;
     let rows = {
         let mark: i64 =
             snapshot.prepare_cached("SELECT value FROM meta WHERE key = 'seq'")?.query_row([], |r| r.get(0))?;
-        let path_key = rules.path_key(folder);
+        let path_key = rules.location_key(folder);
         // A folder new to the catalog has no row, and no files: its merged folder is none (0, no `mfolders` id).
         let mid: i64 = snapshot
             .prepare_cached("SELECT mid FROM folders WHERE path_key = ?1")?
@@ -414,12 +447,12 @@ impl FolderRowReader {
     }
 
     /// The rows of `folder` as they are now, with their mark ([`Catalog::folder_rows`]).
-    pub fn folder_rows(&self, folder: &RulePath) -> Result<FolderRows> {
+    pub fn folder_rows(&self, folder: &Location) -> Result<FolderRows> {
         folder_rows_on(&self.conn, self.rules, folder)
     }
 
     /// The rows of `folder`, unless it has more than `cap` of them: then `None` ([`Catalog::folder_rows_upto`]).
-    pub fn folder_rows_upto(&self, folder: &RulePath, cap: usize) -> Result<Option<FolderRows>> {
+    pub fn folder_rows_upto(&self, folder: &Location, cap: usize) -> Result<Option<FolderRows>> {
         crate::seen::folder_rows_upto_on(&self.conn, self.rules, folder, cap)
     }
 }
@@ -441,7 +474,8 @@ pub(crate) fn ensure_seen(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS temp.scan_new_identity ON scan_new(volume, file_ref) WHERE new_file = 1;
          -- The walk's skip list (`subtree::note_skips`): one row per skipped folder, by its path key; `failure` is 1 for the
          -- two reasons a ledger row records (unreadable, mount-refused), 0 for a reparse folder.
-         CREATE TEMP TABLE IF NOT EXISTS scan_skips(path_key BLOB PRIMARY KEY, path BLOB NOT NULL, failure INTEGER NOT NULL);
+         CREATE TEMP TABLE IF NOT EXISTS scan_skips(path_key BLOB PRIMARY KEY, volume INTEGER NOT NULL, path BLOB NOT NULL,
+             failure INTEGER NOT NULL);
          -- The pairing's ambiguous fresh rows (3.2), and its position: the tier and the last id its batches reached, for the
          -- walk `scan` (a resumed pairing skips to it; a walk that begins empties both).
          CREATE TEMP TABLE IF NOT EXISTS pair_ambiguous(id INTEGER PRIMARY KEY);
@@ -483,14 +517,16 @@ fn lease_holder() -> String {
     format!("process {}", std::process::id())
 }
 
-/// Opens a walk of the folder `bytes` (as stored): its `scans` row, and its lease held by `holder`, on `conn` (a
-/// transaction, for `begin_scan`, or the connection in a test). Returns the walk's id.
-pub(crate) fn open_walk(conn: &Connection, bytes: &[u8], holder: &str) -> rusqlite::Result<ScanId> {
-    conn.execute("INSERT INTO scans(root, started) VALUES (?1, unixepoch())", [bytes])?;
+/// Opens a walk of the folder `root`: its `scans` row, and its lease held by `holder`, on `conn` (a transaction, for
+/// `begin_scan`, or the connection in a test). Returns the walk's id.
+pub(crate) fn open_walk(conn: &Connection, rules: PathRules, root: &Location, holder: &str) -> Result<ScanId> {
+    let volume = volume_id(conn, root.volume())?;
+    let place = rules.join(root.place());
+    conn.execute("INSERT INTO scans(volume, root, started) VALUES (?1, ?2, unixepoch())", params![volume, place])?;
     let scan = ScanId::new(conn.last_insert_rowid());
     conn.execute(
-        "INSERT INTO scan_leases(id, root, holder, heartbeat) VALUES (?1, ?2, ?3, unixepoch())",
-        params![scan.get(), bytes, holder],
+        "INSERT INTO scan_leases(id, volume, root, holder, heartbeat) VALUES (?1, ?2, ?3, ?4, unixepoch())",
+        params![scan.get(), volume, place, holder],
     )?;
     Ok(scan)
 }
@@ -503,7 +539,7 @@ pub(crate) fn open_walk(conn: &Connection, bytes: &[u8], holder: &str) -> rusqli
 /// with no write transaction open, and their marks are written in batches of `SWEEP_BATCH` rows, a folder's rows batched
 /// together with the next folder's (so a batch is a full page, not a folder). The rows read and not yet written are at
 /// most two pages, whatever the root holds. Returns the links marked missing: the files that went missing.
-fn sweep_unseen(conn: &Connection, rules: PathRules, root: &RulePath, held: HeldLease<'_>) -> Result<u64> {
+fn sweep_unseen(conn: &Connection, rules: PathRules, root: &Location, held: HeldLease<'_>) -> Result<u64> {
     let mut skips = SkipMerge::new(conn, rules, SkipSet::All);
     let mut folders = FolderPages::new(conn, rules, root, FOLDER_PAGE);
     let keys = KeySeek::single("id", Dir::Asc);
@@ -590,7 +626,7 @@ fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)]) -> 
 /// before it), except those strictly below a folder the walk could not read or mount-refused (`SkipSet::Failures`: it never
 /// looked there, so it can't say they resolved). A reparse folder spares nothing. Read a page at a time by path key; each
 /// page's rows that go are deleted in one transaction that holds the lease first.
-fn sweep_ledger(conn: &Connection, rules: PathRules, root: &RulePath, scan: ScanId, held: HeldLease<'_>) -> Result<()> {
+fn sweep_ledger(conn: &Connection, rules: PathRules, root: &Location, scan: ScanId, held: HeldLease<'_>) -> Result<()> {
     let under = under_params(rules, root);
     let base = [
         Value::Blob(under.key.clone()),
@@ -647,7 +683,8 @@ mod tests {
     use pg_model::media::Ext;
     use pg_model::name::Name;
     use pg_model::notice::{FilePass, LedgerCounts, LedgerKind, Notice};
-    use pg_model::rules::{Path as RulePath, PathRules};
+    use pg_model::location::Location;
+    use pg_model::rules::PathRules;
     use pg_model::turns::Turns;
     use rusqlite::params;
 
@@ -670,7 +707,7 @@ mod tests {
                 FolderFailure::MountRefused => SkipReason::RefusedMount,
                 FolderFailure::Unreadable | FolderFailure::Refused => SkipReason::Unreadable,
             };
-            skipped.push(Skip { path: p(rules, folder), reason });
+            skipped.push(Skip { location: p(rules, folder), reason });
         }
         drop(writer);
         tx.commit().unwrap();
@@ -691,9 +728,14 @@ mod tests {
         ledger(c).into_iter().map(|row| row.0).collect()
     }
 
-    /// The paths, as `rules` store them, in the ledger's order (their bytes').
+    /// The place of a test path, as `rules` store it (the ledger's `path`, as text).
+    fn place(rules: PathRules, text: &str) -> String {
+        String::from_utf8(rules.join(p(rules, text).place())).unwrap()
+    }
+
+    /// The places of these test paths (all on one volume), as `rules` store them, in the ledger's order (their bytes').
     fn stored(rules: PathRules, texts: &[&str]) -> Vec<String> {
-        let mut paths: Vec<String> = texts.iter().map(|t| spelled(rules, t)).collect();
+        let mut paths: Vec<String> = texts.iter().map(|t| place(rules, t)).collect();
         paths.sort();
         paths
     }
@@ -756,8 +798,8 @@ mod tests {
             PathRules::Windows => r"D:\r\A",
             PathRules::Posix => r"D:\r\a",
         };
-        let kept = first.iter().find(|row| row.0 == spelled(rules, seen)).unwrap();
-        assert_eq!(ledger(&c), [(spelled(rules, r"D:\r\a"), "mount-refused".to_string(), kept.2)]);
+        let kept = first.iter().find(|row| row.0 == place(rules, seen)).unwrap();
+        assert_eq!(ledger(&c), [(place(rules, r"D:\r\a"), "mount-refused".to_string(), kept.2)]);
     }
 
     under_both_rules!(
@@ -776,8 +818,8 @@ mod tests {
         assert!(first[0].2 > 0, "the insert is stamped: {first:?}");
         walk(&mut c, r"D:\r", &[(r"D:\r\a", UNREADABLE), (r"D:\r\b", UNREADABLE)], &[], true);
         let both = ledger(&c);
-        let a = both.iter().find(|row| row.0 == spelled(rules, r"D:\r\a")).unwrap();
-        let b = both.iter().find(|row| row.0 == spelled(rules, r"D:\r\b")).unwrap();
+        let a = both.iter().find(|row| row.0 == place(rules, r"D:\r\a")).unwrap();
+        let b = both.iter().find(|row| row.0 == place(rules, r"D:\r\b")).unwrap();
         assert_eq!(a.2, first[0].2, "a folder recorded again keeps its serial");
         assert!(b.2 > a.2, "a new folder is stamped past the older one: {both:?}");
     }
@@ -796,7 +838,7 @@ mod tests {
         walk(&mut c, r"D:\r", &[(r"D:\r\a\b", UNREADABLE), (r"D:\r\j\k", UNREADABLE)], &[], true);
         walk(&mut c, r"D:\r", &[], &[], false);
         assert_eq!(paths(&c).len(), 2, "a stopped walk resolves nothing");
-        let reparse = Skip { path: p(rules, r"D:\r\j"), reason: SkipReason::Reparse };
+        let reparse = Skip { location: p(rules, r"D:\r\j"), reason: SkipReason::Reparse };
         walk(&mut c, r"D:\r", &[(r"D:\r\a", UNREADABLE)], &[reparse], true);
         assert_eq!(paths(&c), stored(rules, &[r"D:\r\a", r"D:\r\a\b"]));
         let root = c.root_id(&p(rules, r"D:\r")).unwrap().unwrap();
@@ -917,7 +959,7 @@ mod tests {
         let rows = ledger(&lease);
         assert_eq!(
             rows.iter().map(|r| (r.0.as_str(), r.1.as_str())).collect::<Vec<_>>(),
-            [(spelled(rules, r"D:\r").as_str(), "refused")]
+            [(place(rules, r"D:\r").as_str(), "refused")]
         );
         lease.mark_missing(&[]).unwrap();
         assert_eq!(ledger(&lease).len(), 1, "the walk running when it was refused doesn't resolve it");
@@ -943,12 +985,12 @@ mod tests {
         assert_eq!(entry.counts.map(|n| (n.total, n.new)), Some((2, 2)));
         assert_eq!(entry.notice(), Notice::ScanFoldersFailed { counts: None });
         let listed = c.failed_folders(10).unwrap();
-        let seen: Vec<_> = listed.iter().map(|f| (f.path.clone(), f.failure, f.new)).collect();
+        let seen: Vec<_> = listed.iter().map(|f| (f.location.clone(), f.failure, f.new)).collect();
         assert_eq!(
             seen,
             [(p(rules, r"D:\r\a"), UNREADABLE, true), (p(rules, r"D:\r\m"), FolderFailure::MountRefused, true)]
         );
-        assert_eq!((&listed[0].root_path, listed[0].error.as_str()), (&p(rules, r"D:\r"), "access is denied"));
+        assert_eq!((&listed[0].root_location, listed[0].error.as_str()), (&p(rules, r"D:\r"), "access is denied"));
         assert!(c.mark_ledger_read(LedgerKind::ScanFolders, entry.newest, 1).unwrap());
         assert!(c.failed_folders(10).unwrap().iter().all(|f| !f.new));
         let again = [(r"D:\r\a", UNREADABLE), (r"D:\r\m", FolderFailure::MountRefused), (r"D:\r\n", UNREADABLE)];
@@ -976,7 +1018,7 @@ mod tests {
         a.add_root(&p(rules, r"D:\r")).unwrap();
         let scans = |c: &Catalog| raw::rows_of(c, "SELECT count(*) FROM scans", [], |r| r.get::<_, i64>(0)).remove(0);
         // The holder's folder when `b`'s walk of `text` is refused; `None` when it may begin (it ends at once).
-        let busy = |b: &mut Catalog, text: &str| -> Option<pg_model::rules::Path> {
+        let busy = |b: &mut Catalog, text: &str| -> Option<pg_model::location::Location> {
             let before = scans(&*b);
             // The lease of a walk that may begin is dropped at once (given back).
             let began = b.begin_scan(&p(rules, text)).map(drop);
@@ -1094,7 +1136,8 @@ mod tests {
         assert_eq!(raw::file_size(&c, id), 20);
         // A write into the file in progress: its temp is beside it, and the row is the writer's to change.
         let prior = listed(&c);
-        fixture::state::queue_finished_copy(&c, id, "rating", 3, &p(rules, r"D:\r\a.jpg.tmp")).unwrap();
+        let mounts = fixture::test_mounts(rules);
+        fixture::state::queue_finished_copy(&c, id, "rating", 3, &p(rules, r"D:\r\a.jpg.tmp"), &mounts).unwrap();
         assert_eq!(found(&mut c, scan, 30, 300, prior), Recorded::Same);
         assert_eq!(raw::file_size(&c, id), 20);
     }
@@ -1117,7 +1160,8 @@ mod tests {
         for id in 1..=FOLDERS {
             fixture::state::add_folder(&c, id, &format!("/r/f{id}")).unwrap();
         }
-        c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
+        c.conn.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
         fixture::raw::bulk_files(&c, 1, FILES, &format!("(i % {FOLDERS} + 1)"), "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);
@@ -1414,7 +1458,7 @@ mod tests {
         let subtrees: Vec<Subtree> = skipped
             .iter()
             .filter(|s| matches!(s.reason, SkipReason::Unreadable | SkipReason::RefusedMount))
-            .map(|s| under_params(rules, &s.path))
+            .map(|s| under_params(rules, &s.location))
             .collect();
         let tx = write_transaction(conn).unwrap();
         held.hold(&tx).unwrap();
@@ -1432,7 +1476,7 @@ mod tests {
     }
 
     /// Records `folder` in the folder ledger as the walk `walk` found it, as the walk's writer does (`FOLDER_FAILED`).
-    fn record_failure(c: &Catalog, rules: PathRules, folder: &RulePath, failure: FolderFailure, walk: i64) {
+    fn record_failure(c: &Catalog, rules: PathRules, folder: &Location, failure: FolderFailure, walk: i64) {
         let root = covering_root(&c.conn, rules, folder).unwrap().expect("a library folder holds it");
         let written = c
             .conn
@@ -1440,12 +1484,13 @@ mod tests {
                 FOLDER_FAILED,
                 params![
                     root.id.get(),
-                    rules.join(&root.path),
-                    rules.join(folder),
-                    rules.path_key(folder),
+                    rules.join(root.location.place()),
+                    rules.join(folder.place()),
+                    rules.location_key(folder),
                     failure.key(),
                     "access is denied",
-                    walk
+                    walk,
+                    crate::convert::identity_to_sql(root.location.volume())
                 ],
             )
             .unwrap();
@@ -1462,7 +1507,7 @@ mod tests {
         walk_root: &str,
         skips: &[(&str, SkipReason)],
         old: &[&str],
-    ) -> (Catalog, ScanId, RulePath, Vec<Skip>) {
+    ) -> (Catalog, ScanId, Location, Vec<Skip>) {
         let mut c = rooted(rules);
         for root in [r"D:\rr", r"E:\s", r"\\srv\share\u"] {
             assert!(c.add_root(&p(rules, root)).unwrap());
@@ -1502,7 +1547,7 @@ mod tests {
         let mut skip = Vec::new();
         for &(text, reason) in skips {
             let path = p(rules, text);
-            skip.push(Skip { path: path.clone(), reason });
+            skip.push(Skip { location: path.clone(), reason });
             if reason != SkipReason::Reparse {
                 let failure = match reason {
                     SkipReason::RefusedMount => FolderFailure::MountRefused,
@@ -1593,7 +1638,8 @@ mod tests {
         let rules = PathRules::Posix;
         let mut c = rooted(rules);
         state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
-        c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        // Volume 1 (serial 1): the POSIX test root's, which the library folder interned first.
+        c.conn.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
         crate::fixture::raw::bulk_files(&c, 1, FILES, "1", "CAST(i || '.jpg' AS BLOB)", 1);
         let root = p(rules, r"D:\r");
         let scan = begin(&mut c, &root);

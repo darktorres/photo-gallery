@@ -14,9 +14,11 @@ mod notice;
 mod test_support;
 mod words;
 
+use std::sync::Arc;
+
 use pg_model::detection::Class;
+use pg_model::location::{Location, ShowLocation};
 use pg_model::media::MediaType;
-use pg_model::name::Name;
 use pg_model::notice::Notice;
 use pg_model::player::PlayerError;
 use pg_model::progress::{PassPhase, PreparePhase, Progress};
@@ -29,10 +31,50 @@ use pg_client::input::day_text;
 use pg_client::keys::Hint;
 pub use words::{set_pseudo, ui};
 
-/// The drive anchors a folder is on, joined for its tree row: `D: E:`. The model gives the names; the space between them
-/// is the front end's to write.
-pub fn anchors<'a>(names: impl IntoIterator<Item = &'a Name>) -> String {
-    names.into_iter().map(|name| name.display()).collect::<Vec<_>>().join(" ")
+/// The volumes a folder is on, by their names (the mount table's: a drive, a label, or a serial), joined for its tree
+/// row: `D: E:`. The mount table gives the names; the space between them is the front end's to write.
+pub fn volume_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    names.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+/// How the words show a location ([`ShowLocation`]): the mount table, or the rules alone (a test, a log). Owned, so a
+/// [`Message`] holds it; two are equal when they are the same table (a message compares its notice's words, not the
+/// table's contents).
+#[derive(Clone)]
+pub struct Places(Arc<dyn ShowLocation + Send + Sync>);
+
+impl Places {
+    /// The locations shown by `show` (the mount table the app holds).
+    pub fn new(show: Arc<dyn ShowLocation + Send + Sync>) -> Places {
+        Places(show)
+    }
+
+    /// The locations shown with no mount table (`PathRules::display_location`): a test's, or a log's.
+    pub fn rules(rules: PathRules) -> Places {
+        Places(Arc::new(rules))
+    }
+
+    /// `loc` as text.
+    pub fn show(&self, loc: &Location) -> String {
+        self.0.show(loc)
+    }
+
+    /// A full path as text, under the rules the locations are shown under.
+    pub fn show_path(&self, path: &pg_model::rules::Path) -> String {
+        self.0.rules().display(path)
+    }
+}
+
+impl std::fmt::Debug for Places {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Places")
+    }
+}
+
+impl PartialEq for Places {
+    fn eq(&self, other: &Places) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The rating symbols, by rating (0 unrated, 5 best).
@@ -255,11 +297,11 @@ pub fn info(
 }
 
 /// The name of the pass in `phase`, as the status line and the command line's progress say it ("Importing",
-/// "Scanning D:\Photos"); empty when idle. A scanned folder is shown under `rules`, the catalog's.
-pub fn pass_name(phase: &PassPhase, rules: PathRules) -> String {
+/// "Scanning D:\Photos"); empty when idle. A scanned folder is shown by `places`.
+pub fn pass_name(phase: &PassPhase, places: &Places) -> String {
     match phase {
         PassPhase::Idle => String::new(),
-        PassPhase::Scan { folder } => render(&Message::PassScan { folder: rules.display(folder) }),
+        PassPhase::Scan { folder } => render(&Message::PassScan { folder: places.show(folder) }),
         PassPhase::Import => render(&Message::PassImport),
         PassPhase::Hashes => render(&Message::PassHashes),
         PassPhase::Pairing => render(&Message::PassPairing),
@@ -298,8 +340,8 @@ fn prepare_step(phase: PreparePhase) -> Message {
 
 /// The status line's text for a pass's progress; empty when idle. A scan counts what it found; the other passes how
 /// far they are, their rate and the time left. What failed is said apart ([`pass_failed`]).
-pub fn pass_status(p: &Progress, rules: PathRules) -> String {
-    let what = pass_name(&p.phase, rules);
+pub fn pass_status(p: &Progress, places: &Places) -> String {
+    let what = pass_name(&p.phase, places);
     match p.phase {
         PassPhase::Idle => what,
         PassPhase::Scan { .. } => render(&Message::PassFound { what, count: group_digits(p.done) }),
@@ -318,8 +360,8 @@ pub fn pass_status(p: &Progress, rules: PathRules) -> String {
 
 /// A lane's row while the lane is paused by itself, or the background work is: the pass's name and how far it is, with
 /// no rate or time left (they don't move while it is paused). The drive's label is the row's own, not this line's.
-pub fn lane_paused_status(p: &Progress, rules: PathRules) -> String {
-    let what = pass_name(&p.phase, rules);
+pub fn lane_paused_status(p: &Progress, places: &Places) -> String {
+    let what = pass_name(&p.phase, places);
     match p.phase {
         PassPhase::Idle => render(&Message::LanePaused),
         PassPhase::Scan { .. } => render(&Message::LanePausedFound { what, count: group_digits(p.done) }),
@@ -382,19 +424,19 @@ pub fn write_status(queued: u64, error: Option<&str>) -> String {
 }
 
 /// A notice as one line, its title then its details: the command line's, and the inbox's toasts and rows.
-pub fn notice_line(notice: &Notice, rules: PathRules) -> String {
-    notice_line_with(notice, rules, false)
+pub fn notice_line(notice: &Notice, places: &Places) -> String {
+    notice_line_with(notice, places, false)
 }
 
 /// A notice as one line of plain text, for the clipboard: the same words, with no bidi isolation marks in the paths (another
 /// program pastes the text, and the marks would go with it).
-pub fn notice_line_plain(notice: &Notice, rules: PathRules) -> String {
-    notice_line_with(notice, rules, true)
+pub fn notice_line_plain(notice: &Notice, places: &Places) -> String {
+    notice_line_with(notice, places, true)
 }
 
-fn notice_line_with(notice: &Notice, rules: PathRules, plain: bool) -> String {
-    let title = render(&Message::NoticeTitle { notice: notice.clone(), rules, plain });
-    let body = render(&Message::NoticeBody { notice: notice.clone(), rules, plain });
+fn notice_line_with(notice: &Notice, places: &Places, plain: bool) -> String {
+    let title = render(&Message::NoticeTitle { notice: notice.clone(), places: places.clone(), plain });
+    let body = render(&Message::NoticeBody { notice: notice.clone(), places: places.clone(), plain });
     render(&Message::NoticeLine { title, body })
 }
 
@@ -544,6 +586,7 @@ pub fn internal_error(message: &str, log: &str, log_error: Option<&str>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{at, drives};
     use pg_model::notice::Source;
     use pg_model::notice::{LedgerCounts, ScanNote, StartOverReason};
     use pg_model::refusal::RefusedReason;
@@ -594,12 +637,12 @@ mod tests {
         assert_eq!(write_status(0, Some("denied")), "A change couldn't be written into its file: denied");
     }
 
-    /// A rendered notice's title and body, under the Windows rules.
+    /// A rendered notice's title and body, its locations on a test's drives (`test_support::drives`).
     fn worded(notice: &Notice) -> (String, String) {
-        let rules = PathRules::Windows;
+        let places = drives();
         (
-            render(&Message::NoticeTitle { notice: notice.clone(), rules, plain: false }),
-            render(&Message::NoticeBody { notice: notice.clone(), rules, plain: false }),
+            render(&Message::NoticeTitle { notice: notice.clone(), places: places.clone(), plain: false }),
+            render(&Message::NoticeBody { notice: notice.clone(), places, plain: false }),
         )
     }
 
@@ -653,7 +696,7 @@ mod tests {
     }
     #[test]
     fn a_pass_line_says_how_far_it_is() {
-        let rules = PathRules::Windows;
+        let rules = &drives();
         let elapsed = std::time::Duration::from_secs(15);
         let since = Default::default();
         let p = Progress { phase: PassPhase::Import, done: 1500, total: 4000, failed: 2, bytes: 0, elapsed, since };
@@ -663,7 +706,7 @@ mod tests {
         let thumbs = Progress { phase: PassPhase::Thumbs { height }, failed: 0, ..p.clone() };
         assert_eq!(pass_status(&thumbs, rules), "Thumbnails at 256 px 1,500 of 4,000 · 100/s · 25 s left");
         assert_eq!(pass_failed(&thumbs), "");
-        let folder = rules.parse(r"D:\Photos").unwrap();
+        let folder = at(r"D:\Photos");
         let scan = Progress { phase: PassPhase::Scan { folder }, done: 1234, total: 0, ..p.clone() };
         assert_eq!(pass_status(&scan, rules), "Scanning D:\\Photos · 1,234 images found");
         assert_eq!(pass_failed(&scan), "", "a scan's failures are its notice's");
@@ -678,13 +721,13 @@ mod tests {
 
     #[test]
     fn a_paused_lane_says_its_pass_with_its_count_and_no_rate_or_time_left() {
-        let rules = PathRules::Windows;
+        let rules = &drives();
         assert_eq!(lane_paused_status(&Progress::idle(), rules), "Paused");
         let working = Progress { phase: PassPhase::Import, done: 10, total: 40, ..Progress::idle() };
         assert_eq!(lane_paused_status(&working, rules), "Paused · Importing 10 of 40");
         let unknown = Progress { phase: PassPhase::Import, done: 10, total: 0, ..Progress::idle() };
         assert_eq!(lane_paused_status(&unknown, rules), "Paused · Importing", "an unknown total says its name only");
-        let folder = rules.parse(r"D:\Photos").unwrap();
+        let folder = at(r"D:\Photos");
         let scan = Progress { phase: PassPhase::Scan { folder }, done: 1234, total: 0, ..Progress::idle() };
         assert_eq!(lane_paused_status(&scan, rules), "Paused · Scanning D:\\Photos · 1,234 images found");
     }
@@ -693,10 +736,10 @@ mod tests {
     #[test]
     fn a_plain_notice_line_has_no_isolation_marks() {
         let notice = Notice::FolderAlreadyAdded { folder: PathRules::Windows.parse(r"D:\Photos").unwrap() };
-        let plain = notice_line_plain(&notice, PathRules::Windows);
+        let plain = notice_line_plain(&notice, &drives());
         assert!(plain.contains(r"D:\Photos"), "{plain}");
         assert!(!plain.contains('\u{2068}') && !plain.contains('\u{2069}'), "{plain}");
-        let isolated = notice_line(&notice, PathRules::Windows);
+        let isolated = notice_line(&notice, &drives());
         assert!(isolated.contains('\u{2068}'), "{isolated}");
         assert_eq!(plain, isolated.replace(['\u{2068}', '\u{2069}'], ""));
     }
@@ -716,7 +759,7 @@ mod tests {
         let out = iso("D:/out");
         assert_eq!(worded(&cropped(0, Vec::new())).1, format!("2 saved in {out}; 1 had nothing to crop; none failed"));
         let first = pg_model::notice::FileFailure {
-            path: PathRules::Windows.parse(r"D:\a.jpg").unwrap(),
+            path: at(r"D:\a.jpg"),
             error: "disk full".into(),
             panicked: false,
         };
@@ -779,7 +822,7 @@ mod tests {
             "Nothing is scanned, imported or written into the files: no thread"
         );
         assert_eq!(
-            worded(&Notice::ScanNote { root: d(rules, r"D:\p"), note: ScanNote::Duplicates, count: 2 }),
+            worded(&Notice::ScanNote { root: at(r"D:\p"), note: ScanNote::Duplicates, count: 2 }),
             (
                 "Duplicate paths skipped".to_string(),
                 format!("{}: 2 files were skipped as duplicates (another path to the same file)", iso(r"D:\p"))
@@ -796,7 +839,7 @@ mod tests {
             "Some folders couldn't be read, or the scan refuses them, so their files aren't in the library"
         );
         assert_eq!(
-            notice_line(&Notice::RoundFailed { error: "disk full".into() }, rules),
+            notice_line(&Notice::RoundFailed { error: "disk full".into() }, &drives()),
             "The background job failed: disk full"
         );
         assert_eq!(render(&Message::SourceLabel { source: Source::Thumbs }), "Thumbnails");
@@ -828,6 +871,9 @@ mod tests {
             RefusedReason::ExFat,
             RefusedReason::Pseudo { file_system: "proc".into() },
             RefusedReason::UnsupportedSystem,
+            RefusedReason::NoStableIdentity,
+            RefusedReason::VolumeOffline,
+            RefusedReason::VolumeChanged,
         ];
         let fallback =
             render(&Message::RefusedReason { code: "no-such-code".into(), file_system: "".into(), error: "".into() });

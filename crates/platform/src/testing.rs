@@ -127,6 +127,18 @@ pub fn short_path(path: &Path) -> Option<PathBuf> {
     (!short.as_os_str().eq_ignore_ascii_case(path.as_os_str())).then_some(short)
 }
 
+/// The folder at `path` (a test's run folder, or one in it) as the catalog holds it: its location on the volume the
+/// system's mount table has it on (`names::normalize_path`, then `MountTable::locate`), with that table, by which a scan,
+/// a pass or the writer reaches it. An error when it can't be normalized or no mounted volume has it.
+pub fn located(path: &Path) -> io::Result<(std::sync::Arc<crate::mounts::MountTable>, pg_model::location::Location)> {
+    let full = crate::names::normalize_path(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
+    let mounts = crate::mounts::Mounts::system().table();
+    let location = mounts
+        .locate(&full)
+        .ok_or_else(|| io::Error::other(format!("{}: on no mounted volume", path.display())))?;
+    Ok((mounts, location))
+}
+
 /// `dir` with its forward slashes made the native separator. On Windows this is done on the UTF-16 units, so every other
 /// unit is kept, a lone surrogate included. On Unix a forward slash is already the separator: the path is kept as it is.
 #[cfg(windows)]

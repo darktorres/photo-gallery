@@ -29,7 +29,6 @@ use pg_model::ids::FileId;
 use pg_model::notice::Notice;
 use pg_model::size::RowHeight;
 use pg_model::yandex::{YandexPhase, YandexStatus};
-use pg_platform::native::PATH_RULES;
 use pg_wording::{Message, notice_line, render};
 
 /// A status line's text. A panic's line names the log's file as it is on disk: the log is open before the window is made.
@@ -529,7 +528,7 @@ impl qobject::YandexSearch {
                 dropped: u64::try_from(total_dropped).unwrap_or(u64::MAX),
                 found: u64::try_from(poll.total).unwrap_or(u64::MAX),
             };
-            self.as_mut().set_status(QString::from(&notice_line(&notice, PATH_RULES)));
+            self.as_mut().set_status(QString::from(&notice_line(&notice, &crate::app::places())));
         }
         // Not the panel's photo's search: the panel is not busy with it.
         self.set_busy(poll.busy && ours);

@@ -14,6 +14,7 @@ use pg_jobs::pipeline::{self, Batch, Halt, ItemError, Kept, Options, Order, Read
 use pg_model::media::Kind;
 use pg_model::num::count_u64;
 use pg_model::progress::PassPhase;
+use pg_platform::mounts::MountTable;
 use pg_span::Counts as _;
 
 /// The folder the owed set's sort is made in, when it outgrows a page: the catalog's own folder (the scratch root is not
@@ -44,10 +45,11 @@ pub struct Stats {
     pub complete: bool,
 }
 
-/// Makes the owed hashes, committing in batches. `still_wanted` is asked after each batch: false ends the pass there, and
-/// what is left stays owed for the next round.
+/// Makes the owed hashes, committing in batches, each file read where `mounts` puts it. `still_wanted` is asked after
+/// each batch: false ends the pass there, and what is left stays owed for the next round.
 pub fn hash(
     catalog: &mut Catalog,
+    mounts: &MountTable,
     opts: &Options,
     volumes: &pg_catalog::VolumeSet,
     still_wanted: &(dyn Fn() -> bool + Sync),
@@ -69,7 +71,6 @@ pub fn hash(
         return Ok(Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: false });
     };
     let stats = Stats { files: 0, failed: 0, unreadable: 0, stored: 0, jpeg_fallbacks: 0, complete: true };
-    let sep = catalog.rules().sep_byte();
     // The phase ends when this is dropped, however the pass leaves.
     let _phase = ctl.begin(PassPhase::Hashes, cursor.total());
     let completion = Options { order: Order::Completion, ..opts.clone() };
@@ -81,8 +82,7 @@ pub fn hash(
                 // A video is read by FFmpeg, from its path, and streamed for its hash: its size is counted as read.
                 return Read::Streamed { bytes: item.size };
             }
-            let [folder, name] = item.parts();
-            pg_platform::names::set_file(wide, folder, name);
+            pg_platform::names::set_full(wide, item.full(mounts).as_deref());
             Read::File
         },
         || Analyzer::new().map_err(Error::Analysis),
@@ -93,7 +93,7 @@ pub fn hash(
             if item.kind == Kind::Video {
                 // The hash opens the file by its disk path, as the import does. It is read in chunks, the stop looked for
                 // between them (section 7): a stop is "not hashed yet", not a failure.
-                let disk = video_disk_path(item, sep);
+                let disk = video_disk_path(item, mounts);
                 let stopped = || ctl.stop_requested();
                 analyzer
                     .video_file_hash(&disk, &stopped)

@@ -18,6 +18,7 @@ use pg_model::features::Features;
 use pg_model::job::Change;
 use pg_model::removal::Volumes;
 use pg_model::size::ThumbHeight;
+use pg_platform::mounts::Mounts;
 use pg_platform::priority::Priority;
 use pg_thumbcache::ThumbCache;
 
@@ -176,16 +177,16 @@ type RoundHook = Arc<dyn Fn(&VolumeSet) + Send + Sync>;
 
 /// A hook at a removal's hide, before its park, with the marker's folder.
 #[cfg(test)]
-type HideHook = Arc<dyn Fn(&pg_model::rules::Path) + Send + Sync>;
+type HideHook = Arc<dyn Fn(&pg_model::location::Location) + Send + Sync>;
 
 /// A hook once a removal's lanes are parked (its holds taken), before its files are hidden, with the marker's folder. An
 /// error fails the hide there, with the park held, as a hide that fails for real does.
 #[cfg(test)]
-type ParkedHook = Arc<dyn Fn(&pg_model::rules::Path) -> std::result::Result<(), String> + Send + Sync>;
+type ParkedHook = Arc<dyn Fn(&pg_model::location::Location) -> std::result::Result<(), String> + Send + Sync>;
 
 /// A hook at each folder the scans pass takes from its queue, before it reads the roots, with the folder.
 #[cfg(test)]
-type PopHook = Arc<dyn Fn(&pg_model::rules::Path) + Send + Sync>;
+type PopHook = Arc<dyn Fn(&pg_model::location::Location) + Send + Sync>;
 
 /// A hook at each batch the delete job is about to delete (its thumbnails forgotten, its rows still there).
 #[cfg(test)]
@@ -204,12 +205,12 @@ pub(crate) struct TestHooks {
 #[cfg(test)]
 impl TestHooks {
     /// Runs `hook` at each folder the scans pass takes from its queue, before it reads the roots.
-    pub(crate) fn on_pop(&self, hook: impl Fn(&pg_model::rules::Path) + Send + Sync + 'static) {
+    pub(crate) fn on_pop(&self, hook: impl Fn(&pg_model::location::Location) + Send + Sync + 'static) {
         *self.pop.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
     /// The pop hook, if one is set.
-    pub(crate) fn at_pop(&self, path: &pg_model::rules::Path) {
+    pub(crate) fn at_pop(&self, path: &pg_model::location::Location) {
         let hook = self.pop.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(hook) = hook {
             hook(path);
@@ -222,7 +223,7 @@ impl TestHooks {
     }
 
     /// Runs `hook` in the removal job before each marker's park, with the marker's folder.
-    pub(crate) fn on_hide(&self, hook: impl Fn(&pg_model::rules::Path) + Send + Sync + 'static) {
+    pub(crate) fn on_hide(&self, hook: impl Fn(&pg_model::location::Location) + Send + Sync + 'static) {
         *self.hide.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
@@ -230,13 +231,13 @@ impl TestHooks {
     /// hide, with the park still held.
     pub(crate) fn on_parked(
         &self,
-        hook: impl Fn(&pg_model::rules::Path) -> std::result::Result<(), String> + Send + Sync + 'static,
+        hook: impl Fn(&pg_model::location::Location) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) {
         *self.parked.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
     }
 
     /// The parked hook, if one is set (called by the removal job once its lanes are held).
-    pub(crate) fn at_parked(&self, path: &pg_model::rules::Path) -> std::result::Result<(), String> {
+    pub(crate) fn at_parked(&self, path: &pg_model::location::Location) -> std::result::Result<(), String> {
         let hook = self.parked.lock().unwrap_or_else(PoisonError::into_inner).clone();
         match hook {
             Some(hook) => hook(path),
@@ -253,7 +254,7 @@ impl TestHooks {
     }
 
     /// The hide hook, if one is set (called by the removal job before a marker's park).
-    pub(crate) fn at_hide(&self, path: &pg_model::rules::Path) {
+    pub(crate) fn at_hide(&self, path: &pg_model::location::Location) {
         let hook = self.hide.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if let Some(hook) = hook {
             hook(path);
@@ -304,6 +305,9 @@ pub(crate) struct Shared {
     pub(crate) features: FeatureCell,
     pub(crate) notices: Arc<dyn NoticeSink>,
     pub(crate) changes: Arc<Bus<Change>>,
+    /// Where the volumes are mounted: a folder's full path is made from its location by the table as it is when the
+    /// folder is walked or its files read.
+    pub(crate) mounts: Arc<Mounts>,
     pub(crate) tally: Tally,
     pub(crate) pairing: PairGate,
     /// The volumes the removals have parked: the lanes on them wait at the start of their rounds.
@@ -336,6 +340,7 @@ impl Shared {
         features: FeatureCell,
         notices: Arc<dyn NoticeSink>,
         changes: Arc<Bus<Change>>,
+        mounts: Arc<Mounts>,
     ) -> Shared {
         let tally = Tally::new(notices.clone());
         Shared {
@@ -345,6 +350,7 @@ impl Shared {
             features,
             notices,
             changes,
+            mounts,
             tally,
             parks: Parks::default(),
             passes: PassCell::new(PassMask::ALL),

@@ -3,7 +3,7 @@
 //! comparisons of these values.
 
 use crate::analysis::ThumbHash;
-use crate::rules;
+use crate::location::Location;
 use crate::turns::Turns;
 
 /// What a file's images are made from, as the catalog has it now. What is made from the file (a thumbnail, a
@@ -33,8 +33,8 @@ pub struct FileState {
 /// What the image providers need to make a file's images.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FileSource {
-    /// The file's path, exact: what the image providers open (through the app's `file_path`).
-    pub path: rules::Path,
+    /// The file's location, exact: what the image providers open (its path made by the app's mount table).
+    pub location: Location,
     /// The file's state, as the catalog keeps it.
     pub state: FileState,
     /// For a video, the time of the frame that stands for it (`video::poster_ms`; `None` before the import).

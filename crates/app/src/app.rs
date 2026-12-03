@@ -111,8 +111,10 @@ impl App {
         let keeper = pg_library::open_catalog(&layout)?;
         let catalog_id = keeper.catalog_id()?;
         let rebuilt = keeper.rebuilt().cloned();
-        let catalogs = Arc::new(Catalogs::new(catalog_path.clone(), keeper));
-        let point = Point::start(catalog_path.clone())?;
+        // Where the volumes are mounted: the one table every part of the app opens the catalog's locations by.
+        let mounts = config.mounts.clone();
+        let catalogs = Arc::new(Catalogs::new(catalog_path.clone(), keeper, mounts.clone()));
+        let point = Point::start(catalog_path.clone(), mounts)?;
         // The journal of the user's inbox writes is in the home, beside the preferences: it does not depend on the catalog,
         // which may be locked or on a drive that is not connected.
         let inbox = Inbox::start(catalog_path.clone(), config.layout.home().join(JOURNAL_FILE))?;
@@ -159,6 +161,7 @@ impl App {
         let library = Arc::new(LibraryService::new(
             catalog_path,
             catalogs.clone(),
+            catalogs.mounts().clone(),
             thumbs.clone(),
             inbox.clone(),
             inbox.retries_replayed(),
@@ -335,9 +338,15 @@ mod tests {
         let text: &[u8] = if cfg!(windows) { b"D:\\a\\x\xED\xA0\x80.jpg" } else { b"/a/x\xED\xA0\x80.jpg" };
         let path = pg_platform::native::PATH_RULES.parse_bytes(text).unwrap();
         assert_eq!(pg_platform::native::PATH_RULES.join(&path), text);
-        assert_eq!(path_of(&path), pg_platform::names::disk_path_of(text));
+        let mounts = pg_catalog::fixture::test_mounts(pg_platform::native::PATH_RULES);
+        let location = mounts.locate(&path).expect("the test's drive is mounted");
+        let opened = path_of(&mounts, &location).unwrap();
+        assert_eq!(opened, pg_platform::names::disk_path_of(text));
         let disk: &[u8] = if cfg!(windows) { b"\\\\?\\D:\\a\\x\xED\xA0\x80.jpg" } else { text };
-        assert_eq!(pg_platform::names::canonical_of(&path_of(&path)), disk);
+        assert_eq!(pg_platform::names::canonical_of(&opened), disk);
+        // A location whose volume is mounted nowhere has no path: it is offline, not opened relative to anything.
+        let offline = pg_model::location::Location::new(0xDEAD, location.parts().to_vec());
+        assert!(path_of(&mounts, &offline).is_err());
     }
 
     // A file the catalog holds opens by its exact path, through the app's catalog connections: a folder and a name with
@@ -347,7 +356,9 @@ mod tests {
         use pg_catalog::fixture::{self, File};
         use pg_model::ids::FolderId;
         let dir = pg_testkit::run_folder("scratch_app", "file-path").unwrap();
-        let app = App::open(Config::in_home(&dir)).unwrap();
+        // The fixture's drives: its `D:` (or `/`) is mounted where the folder's text says.
+        let mounts = pg_platform::mounts::Mounts::fixed(fixture::test_mounts(pg_platform::native::PATH_RULES));
+        let app = App::open(Config { mounts, ..Config::in_home(&dir) }).unwrap();
         let folder = if cfg!(windows) { r"D:\a" } else { "/a" };
         let name: &'static [u8] = b"x\xED\xA0\x80.jpg";
         app.catalogs()

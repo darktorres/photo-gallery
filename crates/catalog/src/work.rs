@@ -35,7 +35,9 @@ pub struct ThumbCandidate<'r> {
     pub id: FileId,
     /// Its folder's id.
     pub folder_id: i64,
-    /// Its folder's path, as stored.
+    /// Its folder's volume (the serial; the folder's, which a file under a followed link need not share).
+    pub folder_volume: u64,
+    /// Its folder's place on that volume, as stored.
     pub folder: &'r [u8],
     /// Its name, as stored.
     pub name: &'r [u8],
@@ -94,7 +96,7 @@ impl Catalog {
         let sql = format!(
             concat!(
                 "SELECT f.id, f.folder_id, f.folder, f.name, f.mtime, f.turns, f.size, f.poster_ms, f.seq, f.volume, f.file_ref,
-                        f.content_gen
+                        f.content_gen, f.folder_volume
                  FROM thumb_sources f
                  WHERE {changed}+f.volume IN ({})
                    AND ",
@@ -115,6 +117,7 @@ impl Catalog {
                 let candidate = ThumbCandidate {
                     id: FileId::new(r.get(0)?),
                     folder_id: r.get(1)?,
+                    folder_volume: r.get::<_, i64>(12)?.cast_unsigned(),
                     folder: r.get_ref(2)?.as_blob()?,
                     name: r.get_ref(3)?.as_blob()?,
                     mtime: r.get(4)?,
@@ -183,6 +186,7 @@ impl Catalog {
                 Ok(WalkCandidate {
                     place: r.get(0)?,
                     id: FileId::new(r.get(1)?),
+                    folder_volume: r.get::<_, i64>(11)?.cast_unsigned(),
                     folder: r.get_ref(3)?.as_blob()?.into(),
                     name: r.get_ref(4)?.as_blob()?.into(),
                     mtime: r.get(5)?,
@@ -213,7 +217,9 @@ pub struct WalkCandidate {
     pub place: i64,
     /// The file.
     pub id: FileId,
-    /// Its folder's path, as stored.
+    /// Its folder's volume (the serial; the folder's, which a file under a followed link need not share).
+    pub folder_volume: u64,
+    /// Its folder's place on that volume, as stored.
     pub folder: Box<[u8]>,
     /// Its name, as stored.
     pub name: Box<[u8]>,
@@ -248,7 +254,8 @@ fn walk_select() -> String {
             "SELECT (f.file_ref & 0xFFFFFFFFFFFF), f.id, l.folder_id, (SELECT path FROM folders WHERE id = l.folder_id),
                 l.name, f.mtime, f.turns, f.size, f.seq,
                 CASE WHEN f.kind = {video} THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0) END,
-                f.content_gen
+                f.content_gen,
+                (SELECT v.serial FROM folders fo JOIN volumes v ON v.id = fo.volume WHERE fo.id = l.folder_id)
          FROM files f",
             work_link!()
         ),
@@ -395,6 +402,7 @@ fn work_item_of(conn: &Connection, r: &rusqlite::Row<'_>) -> Result<WorkItem> {
     let folder_id: i64 = r.get(1)?;
     Ok(WorkItem {
         id: FileId::new(r.get(0)?),
+        folder_volume: crate::cursors::folder_volume(conn, folder_id)?,
         folder: std::sync::Arc::from(crate::cursors::folder_bytes(conn, folder_id)?),
         name: Box::from(r.get_ref(2)?.as_blob()?),
         size: r.get(3)?,

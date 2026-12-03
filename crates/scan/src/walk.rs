@@ -71,6 +71,7 @@ use crate::frames::Frames;
 use crate::job::{Frame, Job, Key, Listed, Outcome};
 use crate::listing::{DirEntry, Listing, open_folder, other_device};
 use crate::pace::{LOCK_WAIT_WARN, LOCK_WAITS_WARNED, LONG_WAIT, Pacing, Start, WARNED_FOLDERS, millis};
+use crate::place::RootAt;
 use crate::pool::{AHEAD, Pool};
 use crate::skip::skipped_name;
 use crate::stats::{RefusedMount, SEEN_ROWS, ScanStats, SeenCount};
@@ -344,6 +345,7 @@ fn list_here<L: Listing>(
     renewal: &mut Renewal,
     lister: &mut L,
     rules: PathRules,
+    at: &RootAt,
     job: &Job,
     dir: Option<L::Dir>,
     inline: usize,
@@ -384,7 +386,7 @@ fn list_here<L: Listing>(
         };
         let rows = |folder: &RulePath| -> Result<Option<FolderRows>> {
             let _step = tallies.folder_rows.timer();
-            Ok(lease.folder_rows_upto(folder, inline)?)
+            Ok(lease.folder_rows_upto(&at.of(folder), inline)?)
         };
         unit(lister, rules, job, dir, inline, &rows, &mut beat)
     };
@@ -397,12 +399,14 @@ fn list_here<L: Listing>(
 /// A worker thread's loop: it lists the folders the pool gives it, each with its rows read first, until the pool stops. A
 /// listing that panics is delivered as such, for the walk to raise. A worker that can't open the catalog's file takes no
 /// folders: the walk lists them itself.
+#[expect(clippy::too_many_arguments, reason = "the walk's state: each part is its own argument")]
 fn worker<L: Listing>(
     lister: &mut L,
     pool: &Pool,
     ctl: &Control,
     file: &str,
     rules: PathRules,
+    at: &RootAt,
     index: u64,
     inline: usize,
 ) {
@@ -425,7 +429,7 @@ fn worker<L: Listing>(
         listed = listed.saturating_add(1);
         let key = job.key.clone();
         let rows = |folder: &RulePath| -> Result<Option<FolderRows>> {
-            reader.folder_rows_upto(folder, inline).map_err(Error::from)
+            reader.folder_rows_upto(&at.of(folder), inline).map_err(Error::from)
         };
         let mut beat = || -> ControlFlow<()> {
             pg_span::tick();
@@ -451,6 +455,7 @@ fn spawn_worker<'scope, 'env, L: Listing + 'scope>(
     ctl: &'env Control,
     file: &'env str,
     rules: PathRules,
+    at: &'env RootAt,
     mut lister: L,
     index: u64,
     inline: usize,
@@ -459,7 +464,7 @@ fn spawn_worker<'scope, 'env, L: Listing + 'scope>(
     let span = tracing::Span::current();
     let started = std::thread::Builder::new().name(format!("scan-worker-{index}")).spawn_scoped(scope, move || {
         pg_span::adopt(&span);
-        worker(&mut lister, pool, ctl, file, rules, index, inline)
+        worker(&mut lister, pool, ctl, file, rules, at, index, inline)
     });
     if let Err(e) = started {
         tracing::warn!(class = "spawn_failed", worker = index, error = %e, "a scan worker can't start: the walk lists its folders itself");
@@ -502,7 +507,7 @@ fn renew(lease: &ScanLease<'_>, tallies: &WalkTallies) -> Result<()> {
 /// which rolls the batch back.
 fn write_batch(
     lease: &mut ScanLease<'_>,
-    root: &RulePath,
+    at: &RootAt,
     batch: &mut Batch,
     stats: &mut ScanStats,
     ctl: &Control,
@@ -535,15 +540,15 @@ fn write_batch(
     }
     let mut ledger = false;
     {
-        let mut writer = tx.scan_writer(scan_id, root)?;
+        let mut writer = tx.scan_writer(scan_id, at.location())?;
         for (path, failure, error) in &batch.failed {
-            ledger |= writer.folder_failed(path, *failure, error)?;
+            ledger |= writer.folder_failed(&at.of(path), *failure, error)?;
         }
         for identity in &batch.reparse {
             writer.seen_identity(*identity)?;
         }
         for listed in &batch.folders {
-            let folder = writer.folder(&listed.path)?;
+            let folder = writer.folder(&at.of(&listed.path))?;
             for f in &listed.files {
                 let file = ScannedFile {
                     identity: f.identity,
@@ -585,11 +590,12 @@ fn unreadable(
     skipped: &mut Vec<Skip>,
     batch: &mut Batch,
     rules: PathRules,
+    at: &RootAt,
     path: RulePath,
     error: &io::Error,
 ) {
     let error = format!("{error:#}");
-    keep_failure(&mut stats.failures, path.clone(), error.clone());
+    keep_failure(&mut stats.failures, at.of(&path), error.clone());
     stats.errors += 1;
     if stats.errors <= WARNED_FOLDERS {
         tracing::warn!(
@@ -599,8 +605,8 @@ fn unreadable(
             "a folder can't be read: its files are skipped and its rows are kept"
         );
     }
-    batch.failed.push((path.clone(), FolderFailure::Unreadable, error));
-    skipped.push(Skip { path, reason: SkipReason::Unreadable });
+    skipped.push(Skip { location: at.of(&path), reason: SkipReason::Unreadable });
+    batch.failed.push((path, FolderFailure::Unreadable, error));
 }
 
 /// The walk's tallies, one per step: the time the walk's thread spent in each (thread time), created with the `scan.walk`
@@ -702,6 +708,8 @@ enum Halt {
 pub(crate) struct Walker<'a, 'c, L: Listing> {
     lease: &'a mut ScanLease<'c>,
     root: &'a RulePath,
+    /// The root's location: what the walk's folders are, as the catalog holds them.
+    at: &'a RootAt,
     ctl: &'a Control,
     pool: &'a Pool,
     tallies: &'a WalkTallies,
@@ -724,7 +732,7 @@ pub(crate) struct Walker<'a, 'c, L: Listing> {
 impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     fn new(
         lease: &'a mut ScanLease<'c>,
-        root: &'a RulePath,
+        (root, at): (&'a RulePath, &'a RootAt),
         ctl: &'a Control,
         pool: &'a Pool,
         tallies: &'a WalkTallies,
@@ -734,6 +742,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         Walker {
             lease,
             root,
+            at,
             ctl,
             pool,
             tallies,
@@ -794,7 +803,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
 
     /// Writes the batch (see [`write_batch`]).
     fn write_batch(&mut self) -> Result<()> {
-        write_batch(&mut *self.lease, self.root, &mut self.batch, &mut self.stats, self.ctl, self.tallies)
+        write_batch(&mut *self.lease, self.at, &mut self.batch, &mut self.stats, self.ctl, self.tallies)
     }
 
     /// After a folder: a full batch is written at the folder's end, and the progress is shown.
@@ -810,7 +819,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     /// A folder the walk could not read, recorded (see [`unreadable`]).
     fn unreadable_folder(&mut self, path: RulePath, error: &io::Error) {
         let rules = self.lease.rules();
-        unreadable(&mut self.stats, &mut self.skipped, &mut self.batch, rules, path, error);
+        unreadable(&mut self.stats, &mut self.skipped, &mut self.batch, rules, self.at, path, error);
     }
 
     /// Decides one kept entry of folder `job`, at place `at` of its listing. A folder is pushed as a frame (a child, or
@@ -842,7 +851,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 None => {
                     let child = job.path.child(&e.name);
                     tracing::trace!(folder = %rules.display(&child), reason = "reparse", "scan skips a folder");
-                    self.skipped.push(Skip { path: child, reason: SkipReason::Reparse });
+                    self.skipped.push(Skip { location: self.at.of(&child), reason: SkipReason::Reparse });
                 }
                 // A reparse file keeps its row if it has one: its listing gives no content, so none is queued.
                 Some(_) => {
@@ -892,8 +901,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                             "a folder under the library is on a file system that is refused: not walked"
                         );
                     }
-                    self.batch.failed.push((child.clone(), FolderFailure::MountRefused, reason.to_string()));
-                    self.skipped.push(Skip { path: child, reason: SkipReason::RefusedMount });
+                    self.skipped.push(Skip { location: self.at.of(&child), reason: SkipReason::RefusedMount });
+                    self.batch.failed.push((child, FolderFailure::MountRefused, reason.to_string()));
                     return Ok(None);
                 }
             }
@@ -1071,7 +1080,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     /// unreadable, and drops the frames the relist pushed (`truncate_to`): nothing below it is walked.
     fn relist(&mut self, lister: &mut L, job: &Job) -> Result<Relisted> {
         let rules = self.lease.rules();
-        let relist = self.lease.relist(&job.path)?;
+        let relist = self.lease.relist(&self.at.of(&job.path))?;
         let mark = self.frames.count();
         self.stats.folders += 1;
         let mut skip: u64 = 0;
@@ -1218,7 +1227,8 @@ pub(crate) fn walk_leased<L: Listing>(
     pacing: Pacing,
     partial: &mut Pairing,
 ) -> Result<ScanStats> {
-    let Start { path: root, dir: root_dir, device: root_device, volume: root_volume } = start;
+    let Start { path: root, at, dir: root_dir, device: root_device, volume: root_volume } = start;
+    let at = &at;
     let rules = lease.rules();
     let scan_id = lease.id();
     let file = lease.file().map(str::to_owned);
@@ -1229,7 +1239,7 @@ pub(crate) fn walk_leased<L: Listing>(
         // delivered.
         let _stop = PoolStop(&pool);
         // The phase ends when this is dropped, however the walk leaves.
-        let _phase = ctl.begin(PassPhase::Scan { folder: root.clone() }, 0);
+        let _phase = ctl.begin(PassPhase::Scan { folder: at.location().clone() }, 0);
         // The walk's span owns its tallies (the steps, and the volume probe, folder rows and renewals nested in them). A
         // write made during a pause is inside both `checkpoint` and `write_batch`, so the unaccounted time is understated
         // by it.
@@ -1252,7 +1262,8 @@ pub(crate) fn walk_leased<L: Listing>(
         .entered();
         let tallies = WalkTallies::new(&walk);
         let walk_began = Instant::now();
-        let mut walker: Walker<'_, '_, L> = Walker::new(lease, root, ctl, &pool, &tallies, pacing, file.as_deref());
+        let mut walker: Walker<'_, '_, L> =
+            Walker::new(lease, (root, at), ctl, &pool, &tallies, pacing, file.as_deref());
         let root_job =
             Job { key: Vec::new(), path: root.clone(), device: root_device, volume: root_volume, chain: Vec::new() };
         walker.frames.push(&pool, Frame { job: root_job, dir: Some(root_dir), pooled: false })?;
@@ -1272,7 +1283,7 @@ pub(crate) fn walk_leased<L: Listing>(
             }
             let Frame { job, dir, pooled } = frame;
             // The status line shows the folder the walk is on: the one it takes up here.
-            ctl.set_scan_folder(job.path.clone());
+            ctl.set_scan_folder(at.of(&job.path));
             pg_span::note(&rules.display(&job.path));
             let outcome = if pooled {
                 let taken = {
@@ -1289,6 +1300,7 @@ pub(crate) fn walk_leased<L: Listing>(
                             &mut walker.renewal,
                             lister,
                             rules,
+                            at,
                             &job,
                             None,
                             inline,
@@ -1304,7 +1316,7 @@ pub(crate) fn walk_leased<L: Listing>(
             } else {
                 let _listing = tallies.list_here.timer();
                 let inline = pacing.inline_entries;
-                list_here(&*walker.lease, &mut walker.renewal, lister, rules, &job, dir, inline, ctl, &tallies)?
+                list_here(&*walker.lease, &mut walker.renewal, lister, rules, at, &job, dir, inline, ctl, &tallies)?
             };
             match outcome {
                 Outcome::Inline(listed) => walker.consume(lister, &job, listed)?,
@@ -1330,7 +1342,8 @@ pub(crate) fn walk_leased<L: Listing>(
                 spawned += 1;
                 let _spawn_step = tallies.spawn.timer();
                 let index = u64::try_from(spawned).unwrap_or(u64::MAX);
-                spawn_worker(scope, &pool, ctl, file.as_str(), rules, lister.fresh(), index, pacing.inline_entries);
+                let inline = pacing.inline_entries;
+                spawn_worker(scope, &pool, ctl, file.as_str(), rules, at, lister.fresh(), index, inline);
             }
         }
         let (mut stats, skipped) = walker.finish()?;

@@ -136,6 +136,9 @@ msg-refused-reason = { $code ->
     [ex-fat] its file system is exFAT, whose file numbers change when it is mounted again
     [pseudo] it is the kernel's { $file_system } file system, not a disk
     [unsupported-system] scanning is supported on Windows and Linux only
+    [no-stable-identity] its file system has no UUID, so the library couldn't find it again after a restart
+    [volume-offline] its drive isn't connected
+    [volume-changed] another disk is mounted where its drive was
    *[other] it can't be scanned for its files' identities
 }
 # A file a job panicked on (caught: the job went on with the next file), as a crop's or a write's failure

@@ -223,10 +223,10 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).ok()
 }
 
-/// A folder row as the key recomputation reads it: its id, its path, its stored path key, and its merged folder's
-/// stored key.
+/// A folder row as the key recomputation reads it: its id, its volume's serial, its place, its stored path key, and its
+/// merged folder's stored key.
 #[cfg(test)]
-type StoredFolder = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+type StoredFolder = (i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// A folder with the keys it is recomputed to: its id, its new and its stored path key, and its new and its stored merged
 /// key (see [`recompute_keys`]).
@@ -264,17 +264,19 @@ pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<(
 pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
     let folders: Vec<StoredFolder> = tx
         .prepare(
-            "SELECT fo.id, fo.path, fo.path_key, m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid ORDER BY fo.id",
+            "SELECT fo.id, v.serial, fo.path, fo.path_key, m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid
+               JOIN volumes v ON v.id = fo.volume
+             ORDER BY fo.id",
         )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     // The new keys, by path key: the folders that share one are one folder.
     let mut by_key: BTreeMap<Vec<u8>, Vec<i64>> = BTreeMap::new();
     let mut settled: Vec<SettledFolder> = Vec::with_capacity(folders.len());
-    for (id, path, stored_path_key, stored_merged) in folders {
+    for (id, serial, path, stored_path_key, stored_merged) in folders {
         pg_span::tick();
-        let (path_key, merged_key) = match rules.parse_bytes(&path) {
-            Some(parsed) => (rules.path_key(&parsed), rules.folder_key(&parsed.parts)),
+        let (path_key, merged_key) = match rules.parse_location(serial.cast_unsigned(), &path) {
+            Some(location) => (rules.location_key(&location), rules.folder_key(location.parts())),
             None => {
                 tracing::warn!(folder = id, "a folder's path doesn't parse under the path rules; its keys are kept");
                 (stored_path_key.clone(), stored_merged.clone())
@@ -361,14 +363,19 @@ pub(crate) fn merge_folder(tx: &Transaction<'_>, keep: i64, drop: i64) -> Result
 /// row per folder, the lowest id kept, and a row whose path doesn't parse keeps its key.
 #[cfg(test)]
 fn recompute_failure_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
-    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = tx
-        .prepare("SELECT id, path, path_key FROM folder_failures ORDER BY id")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let rows: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = tx
+        .prepare(
+            "SELECT l.id, v.serial, l.path, l.path_key FROM folder_failures l JOIN volumes v ON v.id = l.volume
+             ORDER BY l.id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut keys: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::with_capacity(rows.len());
     let mut seen = std::collections::BTreeSet::new();
-    for (id, path, stored) in rows {
-        let key = rules.parse_bytes(&path).map_or(stored.clone(), |parsed| rules.path_key(&parsed));
+    for (id, serial, path, stored) in rows {
+        let key = rules
+            .parse_location(serial.cast_unsigned(), &path)
+            .map_or(stored.clone(), |location| rules.location_key(&location));
         if !seen.insert(key.clone()) {
             tx.execute("DELETE FROM folder_failures WHERE id = ?1", [id])?;
             continue;
@@ -908,7 +915,7 @@ mod key_version_tests {
         // The file is `f123456.jpg`. Windows compares names without case (NTFS), so the lookup spells it in capitals there;
         // POSIX compares the exact bytes, so it spells the name as stored. Each is spelled for the rules in use.
         let typed = if PATH_RULES == PathRules::Windows { r"D:\p\F123456.JPG" } else { r"D:\p\f123456.jpg" };
-        let found = c.file_by_path(&PATH_RULES.parse(&spelled(PATH_RULES, typed)).unwrap()).unwrap();
+        let found = c.file_by_location(&crate::fixture::location(PATH_RULES, &spelled(PATH_RULES, typed)).unwrap()).unwrap();
         assert!(found.is_some(), "a file is found by its name key, through the rebuilt index");
         let check: String = c.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
         assert_eq!(check, "ok");
@@ -1437,14 +1444,14 @@ mod tests {
             ],
         )
         .unwrap();
-        let root = |text: &str| rules.parse(text).expect("a test path");
+        let root = |text: &str| crate::fixture::location(rules, text).expect("a test path");
         assert!(c.add_root(&root("/photos")).unwrap());
         assert!(!c.add_root(&root("/photos/Pics")).unwrap(), "inside a root");
         assert!(c.add_root(&root("/Photos/x")).unwrap(), "case is significant on POSIX");
-        assert_eq!(rules.display(&c.file_path(FileId::new(2)).unwrap().unwrap()), "/photos/Pics/b.jpg");
+        assert_eq!(c.file_location(FileId::new(2)).unwrap().unwrap(), root("/photos/Pics/b.jpg"));
         // Folders that differ only in case are two folders, and their files are two files.
-        assert_eq!(c.file_by_path(&root("/photos/Pics/b.jpg")).unwrap(), Some(FileId::new(2)));
-        assert_eq!(c.file_by_path(&root("/photos/pics/b.jpg")).unwrap(), Some(FileId::new(3)));
+        assert_eq!(c.file_by_location(&root("/photos/Pics/b.jpg")).unwrap(), Some(FileId::new(2)));
+        assert_eq!(c.file_by_location(&root("/photos/pics/b.jpg")).unwrap(), Some(FileId::new(3)));
         assert_eq!(c.files_under(&root("/photos/Pics")).unwrap().len(), 1);
     }
 

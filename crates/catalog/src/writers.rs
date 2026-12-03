@@ -18,7 +18,8 @@ use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
 use pg_model::notice::FilePass;
 use pg_model::rating::Rating;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::location::Location;
+use pg_model::rules::PathRules;
 use pg_model::versions::PLACEHOLDER_VERSION;
 
 use crate::convert::identity_to_sql;
@@ -244,9 +245,12 @@ pub struct ScanWriter<'tx> {
     rules: PathRules,
     /// The scanned root's subtree (`under_params`): a row's folder is in it when its `path_key` is in the range.
     under: Subtree,
-    /// The library folder that holds the walked one (its id and its stored path), resolved once when the writer is
-    /// made; `None` when no library folder holds it (the folder ledger then records nothing).
-    covering: Option<(i64, Vec<u8>)>,
+    /// The library folder that holds the walked one (its id, its stored place and its volume's serial as stored),
+    /// resolved once when the writer is made; `None` when no library folder holds it (the folder ledger then records
+    /// nothing).
+    covering: Option<(i64, Vec<u8>, i64)>,
+    /// The walked folder's volume: its serial and its interned id (`volumes.id`), which the folders it records are on.
+    volume: (u64, i64),
     folder_id: CachedStatement<'tx>,
     new_folder: CachedStatement<'tx>,
     /// A folder found again under another spelling: its stored `path` follows the scan's (the key is the same).
@@ -287,21 +291,26 @@ impl<'tx> ScanWriter<'tx> {
         tx: &'tx Transaction,
         scan: ScanId,
         rules: PathRules,
-        root: &RulePath,
+        root: &Location,
         marks: &'tx Marks,
         staged: &'tx Cell<bool>,
     ) -> Result<ScanWriter<'tx>> {
         crate::lease::HeldLease { scan, rules, root }.hold(tx)?;
         crate::lifecycle::stamp_held_exts(tx)?;
-        let covering = covering_root(tx, rules, root)?.map(|r| (r.id.get(), rules.join(&r.path)));
+        let covering = covering_root(tx, rules, root)?.map(|r| {
+            (r.id.get(), rules.join(r.location.place()), crate::convert::identity_to_sql(r.location.volume()))
+        });
         Ok(ScanWriter {
             folder_ids: BTreeMap::new(),
             scan: scan.get(),
             rules,
             under: under_params(rules, root),
             covering,
+            volume: (root.volume(), crate::types::volume_id(tx, root.volume())?),
             folder_id: tx.prepare_cached("SELECT id, path, mid FROM folders WHERE path_key = ?1")?,
-            new_folder: tx.prepare_cached("INSERT INTO folders(path, path_key, mid) VALUES (?1, ?2, ?3) RETURNING id")?,
+            new_folder: tx.prepare_cached(
+                "INSERT INTO folders(volume, path, path_key, mid) VALUES (?4, ?1, ?2, ?3) RETURNING id",
+            )?,
             respell: tx.prepare_cached("UPDATE folders SET path = ?2 WHERE id = ?1")?,
             // The file of the identity (`?1` the volume's serial, `?2` the reference); whether its kind is the listing's
             // (`?5`); whether a present link of it is under the root (`?3`, `?4`: `under_params`); and its link at the
@@ -345,26 +354,29 @@ impl<'tx> ScanWriter<'tx> {
     /// didn't see (`ScanLease::mark_missing`). One already recorded keeps its serial, so it is not news again. Nothing is
     /// written when no library folder holds the walked one, or it was removed since the writer was made. Whether a row
     /// was written.
-    pub fn folder_failed(&mut self, path: &RulePath, failure: FolderFailure, error: &str) -> Result<bool> {
-        let Some((root, root_bytes)) = &self.covering else { return Ok(false) };
+    pub fn folder_failed(&mut self, folder: &Location, failure: FolderFailure, error: &str) -> Result<bool> {
+        let Some((root, root_bytes, root_volume)) = &self.covering else { return Ok(false) };
         let written = self.folder_failed.execute(params![
             root,
             root_bytes,
-            self.rules.join(path),
-            self.rules.path_key(path),
+            self.rules.join(folder.place()),
+            self.rules.location_key(folder),
             failure.key(),
             kept_error(error),
-            self.scan
+            self.scan,
+            root_volume
         ])?;
         Ok(written > 0)
     }
 
-    /// The folder's row, made if it's new.
+    /// The folder's row, made if it's new. A folder a walk lists is on the walked folder's volume (its location is
+    /// the library folder's volume and the path it is listed by, even below a followed link).
     ///
     /// The folder is found by its `path_key` (one row per folder, whatever its case under the Windows rules). A folder
     /// found under another spelling keeps its row and takes the spelling the scan has now; a new one is made.
-    pub fn folder(&mut self, path: &RulePath) -> Result<Folder> {
-        let path_key = self.rules.path_key(path);
+    pub fn folder(&mut self, folder: &Location) -> Result<Folder> {
+        let path_key = self.rules.location_key(folder);
+        let path = folder.place();
         let (id, mid) = match self.folder_ids.get(&path_key) {
             Some(&found) => found,
             None => {
@@ -381,8 +393,12 @@ impl<'tx> ScanWriter<'tx> {
                         (id, mid)
                     }
                     None => {
+                        let volume = match self.volume {
+                            (serial, id) if serial == folder.volume() => id,
+                            _ => crate::types::volume_id(self.conn, folder.volume())?,
+                        };
                         let mid = crate::lifecycle::merged_folder(self.conn, &self.rules.folder_key(&path.parts))?;
-                        (self.new_folder.query_row(params![bytes, path_key, mid], |r| r.get(0))?, mid)
+                        (self.new_folder.query_row(params![bytes, path_key, mid, volume], |r| r.get(0))?, mid)
                     }
                 };
                 self.folder_ids.insert(path_key, found);
@@ -1233,7 +1249,7 @@ mod tests {
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
         c.add_root(&p(rules, r"D:\x")).unwrap();
         // The file's merged folder is the folder's key (`mfolders.key`).
-        let key = rules.merged_key(&rules.merge(&p(rules, r"D:\x")));
+        let key = rules.merged_key(&rules.merge(&full(rules, r"D:\x")));
         // Each scan begins just before it lists, as a walk does: a rename is then the file's only link, unseen, moved.
         let next = |c: &mut Catalog| -> ScanId { begin(c, &p(rules, r"D:\x")) };
         let scan = next(&mut c);
@@ -1407,7 +1423,7 @@ mod tests {
         // A write of the app's into it in progress: it may have been read part-written.
         c.queue_rotation(item.id, Turns::new(3)).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
-        let temp = rules.parse(&spelled(rules, r"D:\x\a.jpg.tmp")).unwrap();
+        let temp = p(rules, r"D:\x\a.jpg.tmp");
         let record = queue::TempRecord { hash: pg_model::analysis::FileHash([3; 32]), before: (10, 1) };
         c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(3)), record).unwrap();
         assert!(!stored(&mut c, &item));
@@ -1464,7 +1480,7 @@ mod tests {
     );
 
     /// One batch of the walk `scan` of `root`: each `(file index, name, creation time)` is recorded as the walk records it.
-    fn record_batch(c: &mut Catalog, scan: ScanId, root: &pg_model::rules::Path, files: &[(u64, &str, Option<i64>)]) {
+    fn record_batch(c: &mut Catalog, scan: ScanId, root: &pg_model::location::Location, files: &[(u64, &str, Option<i64>)]) {
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, root).unwrap();
         let folder = writer.folder(root).unwrap();
@@ -1572,7 +1588,7 @@ mod tests {
             &c,
             &raw::AnalysisRow { error: Some("unreadable"), ..raw::AnalysisRow::image(2, 10, 100) },
         );
-        assert_eq!(raw::thumb_sources(&c), [(1, spelled(rules, r"D:\x"))]);
+        assert_eq!(raw::thumb_sources(&c), [(1, p(rules, r"D:\x"))]);
         // An image has no poster time.
         let poster: Option<i64> = c.conn.query_row("SELECT poster_ms FROM thumb_sources", [], |r| r.get(0)).unwrap();
         assert_eq!(poster, None);
@@ -1871,7 +1887,7 @@ mod tests {
         let names = |descending: bool| -> Vec<String> {
             let sort = Sort { key: SortKey::Borders, descending };
             let entries = c.list_grid(&pg_model::rules::Merged::default(), true, &Query::default(), sort).unwrap();
-            let name = |id| c.details(id).unwrap().unwrap().path.parts.last().map(|n| n.display().into_owned());
+            let name = |id| c.details(id).unwrap().unwrap().location.parts().last().map(|n| n.display().into_owned());
             entries.iter().map(|e| name(e.id).unwrap_or_default()).collect()
         };
         // Without a border (none found, or marked) last, by name, either way.
@@ -1956,6 +1972,22 @@ mod tests {
     fn item_of(c: &Catalog, id: i64) -> WorkItem {
         crate::work::work_item(&c.conn, FileId::new(id)).unwrap().unwrap()
     }
+
+    /// A work item names its file's location: its folder's volume, its folder's place and its name, as the catalog has
+    /// them, whichever reader made it (the cursor's or the item's own).
+    fn a_work_item_is_its_files_location(rules: PathRules) {
+        let (c, id) = one_file(rules);
+        let want = p(rules, r"D:\x\a.jpg");
+        assert_eq!(item_of(&c, id).location(rules), want);
+        assert_eq!(next_work(&c).location(rules), want);
+        assert_eq!(item_of(&c, id).folder_volume, want.volume());
+    }
+
+    under_both_rules!(
+        a_work_item_is_its_files_location,
+        a_work_item_is_its_files_location_windows,
+        a_work_item_is_its_files_location_posix
+    );
 
     /// Stores the analysis of `stored` as the import of file `id` stores it (no hashes: they are owed).
     fn store_analysis_for(c: &mut Catalog, id: i64, stored: &Analysis) {

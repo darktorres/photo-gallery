@@ -17,12 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use pg_model::location::Location;
 use pg_model::num::count_u64;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::rules::PathRules;
 
+use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 use crate::keyset::{Dir, KeySeek};
-use crate::types::{Skip, SkipReason, Subtree, stored_path, under_params};
+use crate::types::{Skip, SkipReason, Subtree, stored_location, under_params};
 
 /// The folders a `FolderPages` page reads, at most.
 pub(crate) const FOLDER_PAGE: usize = 4096;
@@ -55,7 +57,7 @@ pub(crate) struct FolderPages<'c> {
 
 impl<'c> FolderPages<'c> {
     /// The folders of `root`'s subtree under `rules`, read `page` at a time.
-    pub(crate) fn new(conn: &'c Connection, rules: PathRules, root: &RulePath, page: usize) -> FolderPages<'c> {
+    pub(crate) fn new(conn: &'c Connection, rules: PathRules, root: &Location, page: usize) -> FolderPages<'c> {
         FolderPages {
             conn,
             keys: KeySeek::single("path_key", Dir::Asc),
@@ -71,7 +73,7 @@ impl<'c> FolderPages<'c> {
     pub(crate) fn after(
         conn: &'c Connection,
         rules: PathRules,
-        root: &RulePath,
+        root: &Location,
         page: usize,
         after: &[u8],
     ) -> FolderPages<'c> {
@@ -166,11 +168,18 @@ pub(crate) fn note_skips(conn: &Connection, rules: PathRules, skipped: &[Skip]) 
     let tx = conn.unchecked_transaction()?;
     tx.execute("DELETE FROM temp.scan_skips", [])?;
     {
-        let mut insert =
-            tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_skips(path_key, path, failure) VALUES (?1, ?2, ?3)")?;
+        let mut insert = tx.prepare_cached(
+            "INSERT OR IGNORE INTO temp.scan_skips(path_key, volume, path, failure) VALUES (?1, ?2, ?3, ?4)",
+        )?;
         for skip in skipped {
             let failure = matches!(skip.reason, SkipReason::Unreadable | SkipReason::RefusedMount);
-            insert.execute(params![rules.path_key(&skip.path), rules.join(&skip.path), failure])?;
+            let location = &skip.location;
+            insert.execute(params![
+                rules.location_key(location),
+                identity_to_sql(location.volume()),
+                rules.join(location.place()),
+                failure
+            ])?;
         }
     }
     tx.commit()?;
@@ -246,12 +255,12 @@ impl<'c> SkipMerge<'c> {
     fn refill(&mut self) -> Result<()> {
         let rows = self.keys.next_page(
             self.conn,
-            "SELECT path_key, path FROM temp.scan_skips",
+            "SELECT path_key, volume, path FROM temp.scan_skips",
             self.set.filter(),
             &[],
             self.last.as_deref(),
             SKIP_PAGE,
-            |r| r.get::<_, Vec<u8>>(1),
+            |r| Ok((r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
         )?;
         self.page.clear();
         self.next = 0;
@@ -259,8 +268,8 @@ impl<'c> SkipMerge<'c> {
             self.exhausted = true;
             return Ok(());
         }
-        for (key, bytes) in rows {
-            let subtree = under_params(self.rules, &stored_path(self.rules, &bytes)?);
+        for (key, (serial, bytes)) in rows {
+            let subtree = under_params(self.rules, &stored_location(self.rules, serial, &bytes)?);
             self.page.push((subtree.key, subtree.upper));
             self.last = Some(key);
         }
@@ -271,18 +280,17 @@ impl<'c> SkipMerge<'c> {
     /// starts before `cursor` and holds a folder at or after it also holds `cursor`, so it is one of `cursor`'s ancestors
     /// or `cursor` itself: those are looked up by their keys, one read per level (O(depth)). The rows read after are those
     /// whose keys are after `cursor`'s, as the merge reads them.
-    pub(crate) fn reseed(&mut self, cursor: &RulePath) -> Result<()> {
+    pub(crate) fn reseed(&mut self, cursor: &Location) -> Result<()> {
         self.reach = Reach::Below(Vec::new());
-        let sql = format!("SELECT path FROM temp.scan_skips WHERE path_key = ?1 AND {}", self.set.filter());
-        let mut depth = cursor.parts.len();
+        let sql = format!("SELECT volume, path FROM temp.scan_skips WHERE path_key = ?1 AND {}", self.set.filter());
+        let mut depth = cursor.parts().len();
         loop {
-            let ancestor =
-                RulePath { anchor: cursor.anchor.clone(), parts: cursor.parts.iter().take(depth).cloned().collect() };
-            let key = self.rules.path_key(&ancestor);
-            let row: Option<Vec<u8>> =
-                self.conn.prepare_cached(&sql)?.query_row(params![key], |r| r.get(0)).optional()?;
-            if let Some(bytes) = row {
-                let subtree = under_params(self.rules, &stored_path(self.rules, &bytes)?);
+            let ancestor = Location::new(cursor.volume(), cursor.parts().iter().take(depth).cloned().collect());
+            let key = self.rules.location_key(&ancestor);
+            let row: Option<(i64, Vec<u8>)> =
+                self.conn.prepare_cached(&sql)?.query_row(params![key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((serial, bytes)) = row {
+                let subtree = under_params(self.rules, &stored_location(self.rules, serial, &bytes)?);
                 self.reach.fold(subtree.upper);
             }
             if depth == 0 {
@@ -293,7 +301,7 @@ impl<'c> SkipMerge<'c> {
         self.page.clear();
         self.next = 0;
         self.exhausted = false;
-        self.last = Some(vec![Value::Blob(self.rules.path_key(cursor))]);
+        self.last = Some(vec![Value::Blob(self.rules.location_key(cursor))]);
         Ok(())
     }
 }
@@ -312,7 +320,7 @@ pub(crate) struct SkipCover {
 impl SkipCover {
     /// The skipped set of the skip list `skipped` under `rules`.
     pub(crate) fn new(rules: PathRules, skipped: &[Skip]) -> SkipCover {
-        let mut subtrees: Vec<Subtree> = skipped.iter().map(|s| under_params(rules, &s.path)).collect();
+        let mut subtrees: Vec<Subtree> = skipped.iter().map(|s| under_params(rules, &s.location)).collect();
         subtrees.sort_by(|a, b| a.key.cmp(&b.key));
         let mut reach = Reach::Below(Vec::new());
         let mut cover =
@@ -417,19 +425,24 @@ mod tests {
 
     /// The walk's skips: each folder of `failed` with its reason, as the walk's skip list holds them.
     fn skips(rules: PathRules, failed: &[(&str, SkipReason)]) -> Vec<Skip> {
-        failed.iter().map(|&(text, reason)| Skip { path: p(rules, text), reason }).collect()
+        failed.iter().map(|&(text, reason)| Skip { location: p(rules, text), reason }).collect()
     }
 
-    /// The paths of every folder, by id.
-    fn folder_paths(c: &Catalog, rules: PathRules) -> BTreeMap<i64, RulePath> {
-        raw::rows_of(c, "SELECT id, path FROM folders", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
-            .into_iter()
-            .map(|(id, bytes)| (id, stored_path(rules, &bytes).unwrap()))
-            .collect()
+    /// The locations of every folder, by id.
+    fn folder_paths(c: &Catalog, rules: PathRules) -> BTreeMap<i64, Location> {
+        raw::rows_of(
+            c,
+            "SELECT fo.id, v.serial, fo.path FROM folders fo JOIN volumes v ON v.id = fo.volume",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
+        )
+        .into_iter()
+        .map(|(id, serial, bytes)| (id, crate::types::stored_location(rules, serial, &bytes).unwrap()))
+        .collect()
     }
 
     /// Every folder of `root`'s subtree from `FolderPages` at `page` rows a page, concatenated: (key, id) in order.
-    fn pages_of(c: &Catalog, rules: PathRules, root: &RulePath, page: usize) -> Vec<(Vec<u8>, i64)> {
+    fn pages_of(c: &Catalog, rules: PathRules, root: &Location, page: usize) -> Vec<(Vec<u8>, i64)> {
         let mut pages = FolderPages::new(&c.conn, rules, root, page);
         let mut out = Vec::new();
         loop {
@@ -484,7 +497,8 @@ mod tests {
         let root = p(rules, r"D:\r");
         let got = pages_of(&c, rules, &root, 2);
         assert!(got.windows(2).all(|w| w[0].0 < w[1].0), "keys strictly increase");
-        assert!(got.iter().all(|(_, id)| paths[id].parts.first().is_some_and(|x| x.as_bytes() == b"r")));
+        assert!(got.iter().all(|(_, id)| paths[id].parts().first().is_some_and(|x| x.as_bytes() == b"r")));
+        assert!(got.iter().all(|(_, id)| paths[id].volume() == root.volume()), "on the root's volume");
         assert!(!got.iter().any(|(_, id)| *id == 9), "D:\\rr is a sibling of the root's name, not below it");
         assert!(!got.iter().any(|(_, id)| *id == 11), "E:\\s is another drive's");
     }
@@ -534,7 +548,7 @@ mod tests {
                 let expected = |id: i64| want.contains(&id);
                 // A Vec-free cross-check: the skipped subtrees' own paths.
                 for (_, id) in &folders {
-                    let by_path = skipped.iter().any(|s| rules.is_under(&paths[id], &s.path));
+                    let by_path = skipped.iter().any(|s| rules.location_under(&paths[id], &s.location));
                     assert_eq!(by_path, expected(*id), "{rules:?}: folder {id} against its skip subtrees");
                 }
                 // One pass from the start.
@@ -552,7 +566,7 @@ mod tests {
                 // A reseed to a path that is no folder of the catalog: the folders at or after its key.
                 for text in [r"D:\r\a\zz", r"D:\r\b\cc", r"D:\r\a2\x", r"\\srv\share\u\kz"] {
                     let cursor = p(rules, text);
-                    let cursor_key = rules.path_key(&cursor);
+                    let cursor_key = rules.location_key(&cursor);
                     merge.reseed(&cursor).unwrap();
                     for (key, id) in folders.iter().filter(|(key, _)| *key >= cursor_key) {
                         assert_eq!(
@@ -613,10 +627,10 @@ mod tests {
             let cover = SkipCover::new(rules, &skipped);
             let paths = folder_paths(&c, rules);
             for (id, path) in &paths {
-                assert_eq!(cover.covers(&rules.path_key(path)), want.contains(id), "{rules:?} folder {id}");
+                assert_eq!(cover.covers(&rules.location_key(path)), want.contains(id), "{rules:?} folder {id}");
             }
             assert!(
-                !SkipCover::new(rules, &[]).covers(&rules.path_key(&p(rules, r"D:\r"))),
+                !SkipCover::new(rules, &[]).covers(&rules.location_key(&p(rules, r"D:\r"))),
                 "an empty cover covers nothing"
             );
         }
@@ -642,7 +656,7 @@ mod tests {
         ensure_seen(&c.conn).unwrap();
         let root = under_params(rules, &p(rules, r"D:\r"));
         let base = [Value::Blob(root.key.clone()), root.upper.clone().map_or(Value::Null, Value::Blob)];
-        let after = [Value::Blob(rules.path_key(&p(rules, r"D:\r\a")))];
+        let after = [Value::Blob(rules.location_key(&p(rules, r"D:\r\a")))];
         let folders = KeySeek::single("path_key", Dir::Asc);
         let (sql, values) = folders.page_statement(
             "SELECT path_key, id FROM folders",

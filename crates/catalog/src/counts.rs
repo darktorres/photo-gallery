@@ -257,7 +257,8 @@ mod tests {
     fn queue(c: &Catalog, file: i64, kind: &str, value: i64, attempts: i64, error: Option<&str>, temp: Option<&[u8]>) {
         c.conn
             .execute(
-                "INSERT INTO file_writes(file_id, kind, value, queued, attempts, error, temp) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
+                "INSERT INTO file_writes(file_id, kind, value, queued, attempts, error, temp, temp_volume)
+                 VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, CASE WHEN ?6 IS NOT NULL THEN (SELECT min(id) FROM volumes) END)",
                 params![file, kind, value, attempts, error, temp],
             )
             .unwrap();

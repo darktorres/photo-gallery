@@ -1,13 +1,14 @@
-//! The folder tree, merged across drives: its nodes in key order, each with its count and size, and the
-//! lookups the tree panel makes of it. Built from the folders' paths (`TreeBuilder`); the catalog reads the rows. The
-//! paths are typed ([`crate::rules::Path`]): a folder's parts and its key come from the rules the tree is built under.
+//! The folder tree, merged across volumes: its nodes in key order, each with its count and size, and the
+//! lookups the tree panel makes of it. Built from the folders' locations (`TreeBuilder`); the catalog reads the rows. A
+//! folder's parts and its key come from the rules the tree is built under; the volumes it is on are its marks, which
+//! the front end names by the volume's letter or label now.
 
-use alloc::format;
 use alloc::vec::Vec;
 
+use crate::location::Location;
 use crate::name::Name;
 use crate::num;
-use crate::rules::{Merged, Path, PathRules};
+use crate::rules::{Merged, PathRules};
 
 /// A folder of the merged tree. Its bytes are in its [`FolderTree`].
 #[derive(Clone, Debug)]
@@ -26,8 +27,8 @@ pub struct FolderNode {
     end: u32,
     /// The folder ids its spelling comes from: the smallest of its subtree (the first that reached it).
     first: i64,
-    /// One bit per anchor it is on: the anchor's rank in `anchor_names` (see [`bit`]).
-    anchors: u64,
+    /// One bit per volume it is on: the volume's rank in `volumes` (see [`bit`]).
+    volumes: u64,
     /// The number of folders above it in the tree.
     pub depth: u32,
     /// Present files directly in this folder, and in it plus everything below.
@@ -47,30 +48,22 @@ pub struct FolderTree {
     paths: Vec<u8>,
     /// Each folder's `folder_key`, one after the other.
     keys: Vec<u8>,
-    /// The anchors the folders are on, in text order (`D:`, `E:`): a Windows drive's root, uppercased. A folder with
-    /// no anchor (a UNC or a Unix path) is on none.
-    anchor_names: Vec<Name>,
-    /// Present files directly in a drive root (a folder with no parts: `D:\`, or `/`), which no node holds. They are
-    /// the merged folder `""` without its subfolders.
+    /// The volumes the folders are on (their serials), in ascending order.
+    volumes: Vec<u64>,
+    /// Present files directly in a volume's root (a folder with no parts), which no node holds. They are the merged
+    /// folder `""` without its subfolders.
     root_files: i64,
 }
 
 impl FolderTree {
     /// A tree with no folders, under `rules` (a catalog's, before its first tree is read).
     pub fn empty(rules: PathRules) -> Self {
-        FolderTree {
-            rules,
-            nodes: Vec::new(),
-            paths: Vec::new(),
-            keys: Vec::new(),
-            anchor_names: Vec::new(),
-            root_files: 0,
-        }
+        FolderTree { rules, nodes: Vec::new(), paths: Vec::new(), keys: Vec::new(), volumes: Vec::new(), root_files: 0 }
     }
 }
 
-/// The bit of an anchor by its rank in text order. The 64th and later anchors share bit 63: no machine has that many
-/// drive letters, and a node that shares it shows each of them ([`FolderTree::anchors`]).
+/// The bit of a volume by its rank in serial order. The 64th and later volumes share bit 63: few machines have held that
+/// many, and a node that shares it shows each of them ([`FolderTree::volumes`]).
 fn bit(rank: usize) -> u64 {
     1 << rank.min(63)
 }
@@ -86,18 +79,15 @@ fn node_u32(n: usize) -> u32 {
 pub struct TreeBuilder {
     tree: FolderTree,
     rows: Vec<TreeRow>,
-    /// The anchors the rows name, interned in the order they came.
-    interned: Vec<Name>,
-    /// Each drive letter's index in `interned` (`A` at 0), once a folder on that drive has named it. A fixed table, so
-    /// a folder's anchor is found without building its name.
-    letters: [Option<u32>; 26],
+    /// The volumes the rows name, interned in the order they came (few: the volumes the library has held).
+    interned: Vec<u64>,
 }
 
 struct TreeRow {
     id: i64,
     count: i64,
-    /// Its anchor's index in `interned`.
-    anchor: Option<u32>,
+    /// Its volume's index in `interned`.
+    volume: Option<u32>,
     /// Its parts' range in `paths`, and its key's in `keys`.
     path: (u32, u32),
     key: (u32, u32),
@@ -111,52 +101,47 @@ impl TreeBuilder {
             nodes: Vec::new(),
             paths: Vec::with_capacity(bytes),
             keys: Vec::with_capacity(bytes + components),
-            anchor_names: Vec::new(),
+            volumes: Vec::new(),
             root_files: 0,
         };
-        TreeBuilder { tree, rows: Vec::with_capacity(rows), interned: Vec::new(), letters: [None; 26] }
+        TreeBuilder { tree, rows: Vec::with_capacity(rows), interned: Vec::new() }
     }
 
-    /// The index in `interned` of drive `letter`'s anchor (`C:`), named the first time a folder on that drive is added.
-    /// `None` for a letter outside `A`..=`Z`, or when the index does not fit a `u32`.
-    fn anchor_index(&mut self, letter: u8) -> Option<u32> {
-        let slot = self.letters.get_mut(usize::from(letter.wrapping_sub(b'A')))?;
-        if let Some(index) = *slot {
-            return Some(index);
+    /// The index in `interned` of `volume`, interned the first time a folder on it is added. `None` when the index does
+    /// not fit a `u32`.
+    fn volume_index(&mut self, volume: u64) -> Option<u32> {
+        if let Some(index) = self.interned.iter().position(|&v| v == volume) {
+            return u32::try_from(index).ok();
         }
         let index = u32::try_from(self.interned.len()).ok()?;
-        self.interned.push(Name::from(format!("{}:", char::from(letter)).as_str()));
-        *slot = Some(index);
+        self.interned.push(volume);
         Some(index)
     }
 
-    /// A folder (`folders.id`, its path) holding `count` present files. A drive root (no parts) is in no node: its
-    /// files are counted in [`FolderTree::root_files`] (and so in [`FolderTree::total`]). Only a drive counts as an
-    /// anchor: a UNC root or a Unix path's empty anchor is on none.
+    /// A folder (`folders.id`, its location) holding `count` present files. A volume's root (no parts) is in no node:
+    /// its files are counted in [`FolderTree::root_files`] (and so in [`FolderTree::total`]).
     ///
     /// # Errors
     /// [`TreeFull`] when the folder's path or key is past the `u32` offsets; the builder is not used after that.
-    pub fn add(&mut self, id: i64, path: &Path, count: i64) -> Result<(), TreeFull> {
-        if path.parts.is_empty() {
+    pub fn add(&mut self, id: i64, folder: &Location, count: i64) -> Result<(), TreeFull> {
+        let parts = folder.parts();
+        if parts.is_empty() {
             self.tree.root_files = self.tree.root_files.saturating_add(count);
             return Ok(());
         }
         let rules = self.tree.rules;
-        let anchor = match (rules, path.anchor.as_bytes()) {
-            (PathRules::Windows, &[d, b':']) if d.is_ascii_alphabetic() => self.anchor_index(d.to_ascii_uppercase()),
-            _ => None,
-        };
+        let volume = self.volume_index(folder.volume());
         let FolderTree { paths, keys, .. } = &mut self.tree;
         let path_start = paths.len();
-        rules.push_parts(paths, &path.parts);
+        rules.push_parts(paths, parts);
         let key_start = keys.len();
-        rules.push_folder_key(keys, &path.parts);
+        rules.push_folder_key(keys, parts);
         // The strings are addressed by `u32` offsets: past them, the folder cannot be in the tree, and that is an error.
         let range = |start: usize, end: usize| u32::try_from(start).ok().zip(u32::try_from(end).ok());
         let (Some(path), Some(key)) = (range(path_start, paths.len()), range(key_start, keys.len())) else {
             return Err(TreeFull);
         };
-        self.rows.push(TreeRow { id, count, anchor, path, key });
+        self.rows.push(TreeRow { id, count, volume, path, key });
         Ok(())
     }
 
@@ -169,13 +154,13 @@ impl TreeBuilder {
         // Every row's range was cut from `keys` when it was added.
         let key = |k: (u32, u32)| tree.keys.get(num::index(k.0)..num::index(k.1)).unwrap_or_default();
         rows.sort_unstable_by(|a, b| key(a.key).cmp(key(b.key)));
-        // The anchors in text order (a drive's letter, so `D:` before `E:`), and each interned anchor's rank: how
-        // many of them sort before it (they are distinct).
+        // The volumes in serial order, and each interned volume's rank: how many of them sort before it (they are
+        // distinct).
         let rank: Vec<usize> = interned.iter().map(|a| interned.iter().filter(|&b| b < a).count()).collect();
-        let mut anchor_names = interned;
-        anchor_names.sort();
-        tree.anchor_names = anchor_names;
-        let row_bit = |row: &TreeRow| row.anchor.and_then(|a| rank.get(num::index(a))).map_or(0, |&r| bit(r));
+        let mut volumes = interned;
+        volumes.sort_unstable();
+        tree.volumes = volumes;
+        let row_bit = |row: &TreeRow| row.volume.and_then(|v| rank.get(num::index(v))).map_or(0, |&r| bit(r));
         // The nodes, counted: in this order each row adds the components past those it shares with the row before
         // it (whole components, each ending with 0x01, which none holds), as the stack below finds them open.
         let components = |k: &[u8]| k.iter().filter(|&&b| b == 0x01).count();
@@ -226,7 +211,7 @@ impl TreeBuilder {
                             parent: open.last().map_or(u32::MAX, |&p| node_u32(p)),
                             end: 0,
                             first: row.id,
-                            anchors: 0,
+                            volumes: 0,
                             depth: node_u32(depth),
                             direct: 0,
                             total: 0,
@@ -241,7 +226,7 @@ impl TreeBuilder {
                     continue;
                 };
                 node.total += row.count;
-                node.anchors |= row_bit(row);
+                node.volumes |= row_bit(row);
                 // Spelled as the first folder that reached it (the old tree's order: by folder id).
                 if row.id < node.first {
                     (node.first, node.path_start, node.path_end, node.name_start) =
@@ -266,7 +251,7 @@ impl TreeBuilder {
 }
 
 impl FolderTree {
-    /// The rules the tree was built under: its parts, keys and anchors follow them.
+    /// The rules the tree was built under: its parts and keys follow them.
     pub fn rules(&self) -> PathRules {
         self.rules
     }
@@ -286,8 +271,7 @@ impl FolderTree {
         self.nodes.get(n)
     }
 
-    /// Its folder, as one of its drives spells it: its parts, the anchor dropped. The empty folder for a node past the
-    /// tree's end.
+    /// Its folder, as one of its volumes spells it: its parts. The empty folder for a node past the tree's end.
     pub fn merged(&self, n: usize) -> Merged {
         let Some(node) = self.nodes.get(n) else { return Merged::default() };
         let bytes = self.paths.get(num::index(node.path_start)..num::index(node.path_end)).unwrap_or_default();
@@ -337,25 +321,25 @@ impl FolderTree {
         })
     }
 
-    /// The anchors it is on, in text order (the names, for the front end to show). Past 63 anchors a node shows every
-    /// anchor of the shared bit 63. Empty for a node past the tree's end.
-    pub fn anchors(&self, n: usize) -> impl Iterator<Item = &Name> + '_ {
-        let bits = self.nodes.get(n).map_or(0, |node| node.anchors);
-        self.anchor_names.iter().enumerate().filter(move |(rank, _)| bits & bit(*rank) != 0).map(|(_, name)| name)
+    /// The volumes it is on (their serials, in ascending order), for the front end to name by their letters or labels.
+    /// Past 63 volumes a node shows every volume of the shared bit 63. Empty for a node past the tree's end.
+    pub fn volumes(&self, n: usize) -> impl Iterator<Item = u64> + '_ {
+        let bits = self.nodes.get(n).map_or(0, |node| node.volumes);
+        self.volumes.iter().enumerate().filter(move |(rank, _)| bits & bit(*rank) != 0).map(|(_, &volume)| volume)
     }
 
-    /// Whether it is on more than one anchor (a drive folder merged across drives).
-    pub fn multi_anchor(&self, n: usize) -> bool {
-        self.nodes.get(n).is_some_and(|node| node.anchors.count_ones() > 1)
+    /// Whether it is on more than one volume (a folder merged across volumes).
+    pub fn multi_volume(&self, n: usize) -> bool {
+        self.nodes.get(n).is_some_and(|node| node.volumes.count_ones() > 1)
     }
 
-    /// Present files in every folder of the tree, the drive roots' own files included: the files "All folders" lists.
+    /// Present files in every folder of the tree, the volume roots' own files included: the files "All folders" lists.
     pub fn total(&self) -> i64 {
         let folders: i64 = self.children(None).filter_map(|n| self.nodes.get(n)).map(|node| node.total).sum();
         folders.saturating_add(self.root_files)
     }
 
-    /// Present files directly in a drive root, which no node holds: the files the merged folder `""` lists without its
+    /// Present files directly in a volume's root, which no node holds: the files the merged folder `""` lists without its
     /// subfolders (the "Drive roots" row).
     pub fn root_files(&self) -> i64 {
         self.root_files
@@ -389,56 +373,72 @@ impl core::error::Error for TreeFull {}
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
     use alloc::vec;
 
     use super::*;
+
+    /// The folder `place` (its parts, separated by `\`) on `volume`.
+    fn at(volume: u64, place: &str) -> Location {
+        Location::new(volume, place.split('\\').filter(|p| !p.is_empty()).map(Name::from).collect())
+    }
 
     /// The strings and the nodes are made at the size they are reserved at: a tree built from rows whose paths are
     /// `bytes` long in all, with `components` components, never grows them.
     #[test]
     fn the_strings_and_nodes_are_sized_up_front() {
-        let rows = [(1, r"D:\p\sub", 2), (2, r"E:\p", 1), (3, r"D:\p-x", 4)];
-        let bytes: usize = rows.iter().map(|r| r.1.len()).sum();
-        let mut builder = TreeBuilder::with_capacity(PathRules::Windows, rows.len(), bytes, 6);
-        for (id, path, count) in rows {
-            builder.add(id, &PathRules::Windows.parse(path).unwrap(), count).unwrap();
+        let rows = [(1, 4, r"p\sub", 2), (2, 5, "p", 1), (3, 4, "p-x", 4)];
+        let bytes: usize = rows.iter().map(|r| r.2.len()).sum();
+        let mut builder = TreeBuilder::with_capacity(PathRules::Windows, rows.len(), bytes, 4);
+        for (id, volume, place, count) in rows {
+            builder.add(id, &at(volume, place), count).unwrap();
         }
         let tree = builder.build();
         assert_eq!(tree.len(), 3);
         assert_eq!(tree.paths.capacity(), bytes);
-        assert_eq!(tree.keys.capacity(), bytes + 6);
+        assert_eq!(tree.keys.capacity(), bytes + 4);
         assert_eq!(tree.nodes.capacity(), tree.nodes.len());
     }
 
-    /// A folder's anchors are the drives it is on, in text order; a folder on one anchor is not merged, and a UNC
-    /// folder is on none.
+    /// A folder's marks are the volumes it is on, in serial order; a folder on one volume is not merged.
     #[test]
-    fn a_folder_shows_each_anchor_it_is_on_in_text_order() {
-        let mut builder = TreeBuilder::with_capacity(PathRules::Windows, 4, 0, 0);
-        for (id, path) in [(1, r"E:\p"), (2, r"D:\p"), (3, r"F:\q"), (4, r"\\nas\share\p")] {
-            builder.add(id, &PathRules::Windows.parse(path).unwrap(), 1).unwrap();
+    fn a_folder_shows_each_volume_it_is_on_in_serial_order() {
+        let mut builder = TreeBuilder::with_capacity(PathRules::Windows, 3, 0, 0);
+        for (id, volume, place) in [(1, 9, "p"), (2, 3, "p"), (3, 7, "q")] {
+            builder.add(id, &at(volume, place), 1).unwrap();
         }
         let tree = builder.build();
         let node = |folder: &str| {
             (0..tree.len()).find(|&n| PathRules::Windows.display_merged(&tree.merged(n)) == folder).unwrap()
         };
-        let names = |n: usize| tree.anchors(n).map(|name| name.display().into_owned()).collect::<Vec<String>>();
-        assert_eq!(names(node("p")), ["D:", "E:"]);
-        assert!(tree.multi_anchor(node("p")));
-        assert_eq!(names(node("q")), ["F:"]);
-        assert!(!tree.multi_anchor(node("q")));
-        assert!(names(node(r"nas\share\p")).is_empty());
-        assert!(!tree.multi_anchor(node(r"nas\share\p")));
+        let volumes = |n: usize| tree.volumes(n).collect::<Vec<u64>>();
+        assert_eq!(volumes(node("p")), [3, 9]);
+        assert!(tree.multi_volume(node("p")));
+        assert_eq!(volumes(node("q")), [7]);
+        assert!(!tree.multi_volume(node("q")));
     }
 
-    /// Files directly in drive roots are in no node, but they are counted: `root_files` holds them, and `total` (what
+    /// Past 63 volumes the later ones share bit 63, and a node on one of them shows each of them.
+    #[test]
+    fn the_volumes_past_the_63rd_share_its_bit() {
+        let mut builder = TreeBuilder::with_capacity(PathRules::Windows, 65, 0, 0);
+        for volume in 0..65 {
+            builder.add(i64::try_from(volume).unwrap() + 1, &at(volume, &alloc::format!("f{volume}")), 1).unwrap();
+        }
+        let tree = builder.build();
+        let node = |folder: &str| {
+            (0..tree.len()).find(|&n| PathRules::Windows.display_merged(&tree.merged(n)) == folder).unwrap()
+        };
+        assert_eq!(tree.volumes(node("f0")).collect::<Vec<u64>>(), [0]);
+        assert_eq!(tree.volumes(node("f64")).collect::<Vec<u64>>(), [63, 64], "the shared bit shows both");
+    }
+
+    /// Files directly in volume roots are in no node, but they are counted: `root_files` holds them, and `total` (what
     /// "All folders" lists) includes them.
     #[test]
-    fn drive_root_files_alone_are_counted_but_make_no_node() {
+    fn volume_root_files_alone_are_counted_but_make_no_node() {
         let mut builder = TreeBuilder::with_capacity(PathRules::Windows, 2, 0, 0);
-        builder.add(1, &PathRules::Windows.parse("D:").unwrap(), 3).unwrap();
-        builder.add(2, &PathRules::Windows.parse(r"E:\").unwrap(), 2).unwrap();
+        builder.add(1, &Location::volume_root(4), 3).unwrap();
+        builder.add(2, &Location::volume_root(5), 2).unwrap();
         let tree = builder.build();
         assert!(tree.is_empty());
         assert_eq!(tree.root_files(), 5);
@@ -446,12 +446,12 @@ mod tests {
         assert_eq!(TreeBuilder::with_capacity(PathRules::Posix, 0, 0, 0).build().root_files(), 0);
     }
 
-    /// With folders beside them, the drive roots' files add to the folders' total and to no node.
+    /// With folders beside them, the volume roots' files add to the folders' total and to no node.
     #[test]
-    fn drive_root_files_beside_folders_add_to_the_total_only() {
+    fn volume_root_files_beside_folders_add_to_the_total_only() {
         let mut builder = TreeBuilder::with_capacity(PathRules::Windows, 4, 0, 0);
-        for (id, path, count) in [(1, "D:", 3), (2, r"D:\p", 2), (3, r"E:\p\sub", 4), (4, "E:", 1)] {
-            builder.add(id, &PathRules::Windows.parse(path).unwrap(), count).unwrap();
+        for (id, volume, place, count) in [(1, 4, "", 3), (2, 4, "p", 2), (3, 5, r"p\sub", 4), (4, 5, "", 1)] {
+            builder.add(id, &at(volume, place), count).unwrap();
         }
         let tree = builder.build();
         assert_eq!(tree.len(), 2);
@@ -459,11 +459,6 @@ mod tests {
         assert_eq!(tree.total(), 10);
         let folders: i64 = tree.children(None).map(|n| tree.node(n).unwrap().total).sum();
         assert_eq!(folders, 6);
-        let mut posix = TreeBuilder::with_capacity(PathRules::Posix, 2, 0, 0);
-        posix.add(1, &PathRules::Posix.parse("/").unwrap(), 2).unwrap();
-        posix.add(2, &PathRules::Posix.parse("/home").unwrap(), 1).unwrap();
-        let posix = posix.build();
-        assert_eq!((posix.len(), posix.root_files(), posix.total()), (1, 2, 3));
     }
 
     /// A node's folder and name come back exactly, with a lone surrogate, and `find` takes the typed folder in any case.
@@ -472,8 +467,7 @@ mod tests {
         let wide = Name::from_wide(&[0x61, 0xD800]);
         let folder = Merged::from(vec![Name::from("Pics"), wide.clone()]);
         let mut builder = TreeBuilder::with_capacity(PathRules::Posix, 1, 0, 0);
-        let path = Path { anchor: Name::from(""), parts: folder.parts().to_vec() };
-        builder.add(7, &path, 3).unwrap();
+        builder.add(7, &Location::new(1, folder.parts().to_vec()), 3).unwrap();
         let tree = builder.build();
         // Two nodes: `Pics` (depth 0) and `Pics\<wide>` (depth 1, the folder itself).
         assert_eq!(tree.len(), 2);

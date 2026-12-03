@@ -479,14 +479,14 @@ mod tests {
     use crate::ledger;
     use crate::test_support::{p, versions};
     use pg_model::notice::{EditOp, FilePass, LedgerKind, ScanNote};
-    use pg_model::rules::Path as RulePath;
+    use pg_model::location::Location;
 
     fn catalog(rules: PathRules) -> Catalog {
         Catalog::prepare(std::path::Path::new(":memory:"), versions(), rules).unwrap()
     }
 
-    /// `D:\<parts>` (spelled for `rules`).
-    fn path(rules: PathRules, parts: &[&str]) -> RulePath {
+    /// `D:\<parts>` (spelled for `rules`), on the test drive's volume.
+    fn path(rules: PathRules, parts: &[&str]) -> Location {
         p(rules, &format!(r"D:\{}", parts.join(r"\")))
     }
 
@@ -658,7 +658,7 @@ mod tests {
         // `_` and `%` match any character in a LIKE: the folder is found by its id, not by a pattern.
         let under = path(rules, &["p", "q_%x"]);
         // Not in the library yet: not kept.
-        let note = |root: &RulePath, note| Notice::ScanNote { root: root.clone(), note, count: 1 };
+        let note = |root: &Location, note| Notice::ScanNote { root: root.clone(), note, count: 1 };
         assert!(!c.post_notice(&note(&root, ScanNote::Duplicates), 1).unwrap());
         assert!(c.add_root(&root).unwrap());
         assert!(c.post_notice(&note(&under, ScanNote::Duplicates), 2).unwrap());

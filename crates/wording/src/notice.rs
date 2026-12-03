@@ -8,11 +8,13 @@
 
 use fluent_bundle::FluentArgs;
 use pg_model::notice::{Carried, FileFailure, LedgerCounts, Notice, Source};
+use pg_model::location::Location;
 use pg_model::refusal::RefusedReason;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::rules::Path as RulePath;
 use pg_model::write::WriteKind;
 
 use super::words::plural_args;
+use crate::Places;
 
 /// Opens a path's isolation (U+2068 FIRST STRONG ISOLATE): the path takes its direction from its own first strong
 /// character, and the words around it keep theirs.
@@ -26,9 +28,14 @@ fn isolated(path: &str, isolate: bool) -> String {
     if path.is_empty() || !isolate { path.to_string() } else { format!("{ISOLATE}{path}{POP}") }
 }
 
-/// A library path, displayed under `rules`, as a value.
-fn shown(rules: PathRules, path: &RulePath, isolate: bool) -> String {
-    isolated(&rules.display(path), isolate)
+/// A location, shown by `places` (the path it is mounted at, or its volume's name and its place), as a value.
+fn shown(places: &Places, location: &Location, isolate: bool) -> String {
+    isolated(&places.show(location), isolate)
+}
+
+/// A full path the user picked (a folder not yet located), shown under the rules of `places`, as a value.
+fn shown_path(places: &Places, path: &RulePath, isolate: bool) -> String {
+    isolated(&places.show_path(path), isolate)
 }
 
 /// An optional path as a value: isolated, or `none` (a selector, not a path) when there is none.
@@ -65,15 +72,15 @@ pub(super) fn source_id(source: Source) -> &'static str {
 }
 
 /// Set the values of `notice`'s entries in `a`. The title and the body take the same values; each uses those it needs.
-pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &mut FluentArgs<'_>) {
+pub(super) fn args(notice: &Notice, places: &Places, nested: &Nested<'_>, a: &mut FluentArgs<'_>) {
     let isolate = nested.isolate;
     match notice {
         Notice::ScanFailed { root, error, .. } => {
-            a.set("root", shown(rules, root, isolate));
+            a.set("root", shown(places, root, isolate));
             a.set("error", error.clone());
         }
         Notice::ScanNote { root, note, count } => {
-            a.set("root", shown(rules, root, isolate));
+            a.set("root", shown(places, root, isolate));
             a.set("kind", note.key());
             plural_args(a, "count", *count);
         }
@@ -117,7 +124,7 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("failed", *failed);
             // A number too: the entry says "not reached" only when there are some.
             a.set("unfinished", *unfinished);
-            first_failure(a, rules, failures, isolate);
+            first_failure(a, places, failures, isolate);
         }
         Notice::Cropped { folder, saved, skipped, failed, failures, unfinished, changed, missing } => {
             a.set("folder", isolated(folder, isolate));
@@ -129,7 +136,7 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             // Numbers too: the entry says them only when there are some.
             a.set("changed", *changed);
             a.set("missing", *missing);
-            first_failure(a, rules, failures, isolate);
+            first_failure(a, places, failures, isolate);
         }
         Notice::CatalogRebuilt { kept, why, carried } => {
             a.set("kept", isolated(kept, isolate));
@@ -184,10 +191,10 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("what", what.key());
         }
         Notice::TempLeftBehind { path } => {
-            a.set("path", shown(rules, path, isolate));
+            a.set("path", shown(places, path, isolate));
         }
         Notice::RevealRefusedRoot { folder } => {
-            a.set("folder", shown(rules, folder, isolate));
+            a.set("folder", shown(places, folder, isolate));
         }
         Notice::ThumbnailForgetFailed { count } => plural_args(a, "count", *count),
         Notice::InboxWriteFailed { action } => {
@@ -215,15 +222,15 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
             a.set("kind", kind);
         }
         Notice::FolderAlreadyAdded { folder } => {
-            a.set("folder", shown(rules, folder, isolate));
+            a.set("folder", shown_path(places, folder, isolate));
         }
         Notice::FolderRefused { folder, reason } => {
-            a.set("folder", shown(rules, folder, isolate));
+            a.set("folder", shown_path(places, folder, isolate));
             a.set("reason", (nested.refused)(reason));
         }
         Notice::FolderRemovalUnfinished { folder, temp } => {
-            a.set("folder", shown(rules, folder, isolate));
-            a.set("temp", shown(rules, temp, isolate));
+            a.set("folder", shown(places, folder, isolate));
+            a.set("temp", shown(places, temp, isolate));
         }
         Notice::ViewsFailed { op, error } => {
             a.set("op", op.key());
@@ -272,9 +279,9 @@ pub(super) fn args(notice: &Notice, rules: PathRules, nested: &Nested<'_>, a: &m
 
 /// The first of a notice's failures, as the entry's `path` and `error`: the entry shows the first; the list is kept for
 /// the rest. Empty for none.
-fn first_failure(a: &mut FluentArgs<'_>, rules: PathRules, failures: &[FileFailure], isolate: bool) {
+fn first_failure(a: &mut FluentArgs<'_>, places: &Places, failures: &[FileFailure], isolate: bool) {
     let (path, error) = match failures.first() {
-        Some(FileFailure { path, error, .. }) => (shown(rules, path, isolate), error.clone()),
+        Some(FileFailure { path, error, .. }) => (shown(places, path, isolate), error.clone()),
         None => (String::new(), String::new()),
     };
     a.set("path", path);
@@ -294,7 +301,7 @@ mod tests {
         let panicked = |e: &str| e.to_string();
         let nested = Nested { refused: &refused, panicked: &panicked, isolate: true };
         let mut a = FluentArgs::new();
-        args(notice, PathRules::Windows, &nested, &mut a);
+        args(notice, &crate::test_support::drives(), &nested, &mut a);
         a
     }
 
@@ -313,10 +320,11 @@ mod tests {
     /// counts and the errors are not.
     #[test]
     fn a_notices_paths_are_bidi_isolated() {
-        let folder = PathRules::Windows.parse(r"D:\صور").unwrap();
-        let a = values(&Notice::FolderAlreadyAdded { folder: folder.clone() });
+        let folder = pg_model::rules::PathRules::Windows.parse(r"D:\صور").unwrap();
+        let a = values(&Notice::FolderAlreadyAdded { folder });
         assert_eq!(text(&a, "folder"), isolate(r"D:\صور"));
-        let a = values(&Notice::ScanFailed { root: folder, error: "denied".into(), walk: true });
+        let root = crate::test_support::at(r"D:\صور");
+        let a = values(&Notice::ScanFailed { root, error: "denied".into(), walk: true });
         assert_eq!(text(&a, "root"), isolate(r"D:\صور"));
         assert_eq!(text(&a, "error"), "denied");
 

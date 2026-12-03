@@ -4,13 +4,15 @@
 //!
 //! This module decides the grouping, from each root's drive (`pg_platform::drive`). The grouping itself (`plan`, `assign`,
 //! `place_on_volume`) is pure, so it is tested without a disk. The probes that ask the disks are `probe_place` (the
-//! root's volume through `pg_scan::root_volume`, its drive through a `Drives`) and `groups`, which uses the system's
-//! drives; they run on the calling thread, and then their answers are grouped here.
+//! root's folder where the mount table puts its volume, its drive through a `Drives`) and `groups`, which uses the
+//! system's drives; they run on the calling thread, and then their answers are grouped here.
 
 use std::collections::BTreeMap;
 
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::location::Location;
+use pg_model::rules::PathRules;
 use pg_platform::drive::{Drive, DriveKey, Drives, same_drive, unplugged};
+use pg_platform::mounts::MountTable;
 
 /// A root's drive, when it could be told. `None` is an unknown drive.
 pub type RootDrive = Option<Drive>;
@@ -36,16 +38,16 @@ pub enum Place {
 /// A root whose place is [`Place::Unknown`] puts every other root that is not unplugged in one lane: fail closed, the
 /// one-lane behaviour, since the unknown root's files could be on any drive. A root that isn't probed yet (`None`) has no
 /// lane until it is, unless an unknown root collapses the rest. An unplugged root has none at all.
-pub fn plan(roots: &[(RulePath, Option<Place>)]) -> Vec<Vec<RulePath>> {
+pub fn plan<R: Clone>(roots: &[(R, Option<Place>)]) -> Vec<Vec<R>> {
     if roots.iter().any(|(_, place)| matches!(place, Some(Place::Unknown))) {
-        let all: Vec<RulePath> = roots
+        let all: Vec<R> = roots
             .iter()
             .filter(|(_, place)| !matches!(place, Some(Place::Unplugged)))
             .map(|(root, _)| root.clone())
             .collect();
         return if all.is_empty() { Vec::new() } else { vec![all] };
     }
-    let mounted: Vec<(&RulePath, &Drive)> = roots
+    let mounted: Vec<(&R, &Drive)> = roots
         .iter()
         .filter_map(|(root, place)| match place {
             Some(Place::Mounted { drive, .. }) => Some((root, drive)),
@@ -55,7 +57,7 @@ pub fn plan(roots: &[(RulePath, Option<Place>)]) -> Vec<Vec<RulePath>> {
     let drives: Vec<RootDrive> = mounted.iter().map(|(_, drive)| Some((*drive).clone())).collect();
     let lane_of = assign(&drives);
     let count = lane_of.iter().copied().max().map_or(0, |most| most + 1);
-    let mut lanes: Vec<Vec<RulePath>> = vec![Vec::new(); count];
+    let mut lanes: Vec<Vec<R>> = vec![Vec::new(); count];
     for ((root, _), lane) in mounted.iter().zip(lane_of) {
         if let Some(members) = lanes.get_mut(lane) {
             members.push((*root).clone());
@@ -72,9 +74,9 @@ pub(crate) fn lane_volumes(single: bool, volumes: impl Iterator<Item = u64>) -> 
 
 /// The drive for people of a lane's roots: the drive of the first of them whose place is known (`E:`), empty when none
 /// is. The one rule the planner and the coordinator both apply.
-pub(crate) fn drive_label<'a>(
-    roots: impl IntoIterator<Item = &'a RulePath>,
-    place_of: impl Fn(&RulePath) -> Option<Place>,
+pub(crate) fn drive_label<'a, R: 'a>(
+    roots: impl IntoIterator<Item = &'a R>,
+    place_of: impl Fn(&R) -> Option<Place>,
 ) -> String {
     roots
         .into_iter()
@@ -87,9 +89,9 @@ pub(crate) fn drive_label<'a>(
 
 /// The drive of a lane's roots, as its tuners are bound to it: the drive of the first of them whose place is known, `None`
 /// when none is. The lane's roots are on one drive (`assign`), so the first known is the lane's.
-pub(crate) fn lane_drive<'a>(
-    roots: impl IntoIterator<Item = &'a RulePath>,
-    place_of: impl Fn(&RulePath) -> Option<Place>,
+pub(crate) fn lane_drive<'a, R: 'a>(
+    roots: impl IntoIterator<Item = &'a R>,
+    place_of: impl Fn(&R) -> Option<Place>,
 ) -> Option<Drive> {
     roots.into_iter().find_map(|root| match place_of(root) {
         Some(Place::Mounted { drive, .. }) => Some(drive),
@@ -120,14 +122,15 @@ pub fn assign(drives: &[RootDrive]) -> Vec<usize> {
         .collect()
 }
 
-/// Where `root` is, as the lanes need it: its volume (as the catalog stores it) and its drive, or that it is not there, or
-/// that it can't be told.
-pub(crate) fn probe_place(rules: PathRules, root: &RulePath, drives: &dyn Drives) -> Place {
-    let folder = pg_platform::names::disk_path(rules, root);
-    let volume = match pg_scan::root_volume(rules, root) {
-        Ok(volume) => volume,
-        Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
-    };
+/// Where `root` is, as the lanes need it: its volume (its location's) and its drive, or that it is not there (its volume
+/// mounted nowhere, or its folder not on it), or that it can't be told.
+pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable, drives: &dyn Drives) -> Place {
+    let Some(full) = mounts.full(root) else { return Place::Unplugged };
+    let folder = pg_platform::names::disk_path(rules, &full);
+    if let Err(e) = std::fs::metadata(&folder) {
+        return if unplugged(&e) { Place::Unplugged } else { Place::Unknown };
+    }
+    let volume = root.volume();
     let drive = match drives.of(&folder) {
         Ok(drive) => drive,
         Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
@@ -199,12 +202,12 @@ mod tests {
         assert!(assign(&[]).is_empty());
     }
 
-    fn plan_of(roots: &[(RulePath, Option<Place>)]) -> Vec<Vec<RulePath>> {
+    fn plan_of(roots: &[(Location, Option<Place>)]) -> Vec<Vec<Location>> {
         plan(roots)
     }
 
-    fn root(path: &str) -> RulePath {
-        pg_model::rules::PathRules::Posix.parse(path).unwrap()
+    fn root(path: &str) -> Location {
+        Location::new(1, pg_model::rules::PathRules::Posix.parse(path).unwrap().parts)
     }
 
     fn mounted(volume: u64, numbers: &[u64]) -> Option<Place> {

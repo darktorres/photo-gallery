@@ -592,10 +592,10 @@ mod tests {
     }
 
     /// The rows every fixture of these tests hangs its files from: one scan, volume, `mfolders` row and folder, all id 1.
-    const ONE_FOLDER: &str = "INSERT INTO scans(id, root, started) VALUES (1, x'00', 0);
-         INSERT INTO volumes(id, serial) VALUES (1, 1);
+    const ONE_FOLDER: &str = "INSERT INTO volumes(id, serial) VALUES (1, 1);
+         INSERT INTO scans(id, volume, root, started) VALUES (1, 1, x'00', 0);
          INSERT INTO mfolders(id, key) VALUES (1, x'01');
-         INSERT INTO folders(id, path, path_key, mid) VALUES (1, x'01', x'01', 1);";
+         INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, x'01', x'01', 1);";
 
     /// A fresh catalog with two files (ids 1 and 2) in one folder, for the tests of the layout's own rules.
     fn fresh_with_two_files() -> Connection {
@@ -635,15 +635,15 @@ mod tests {
         let link: i64 = conn.query_row("SELECT max(id) FROM links", [], |r| r.get(0)).unwrap();
         assert_eq!(link, 3, "link 2 (gone with its file) is not reissued");
 
-        conn.execute("INSERT INTO roots(path, added) VALUES (x'01', 0), (x'02', 0)", []).unwrap();
+        conn.execute("INSERT INTO roots(volume, path, added) VALUES (1, x'01', 0), (1, x'02', 0)", []).unwrap();
         conn.execute("DELETE FROM roots WHERE id = 2", []).unwrap();
-        conn.execute("INSERT INTO roots(path, added) VALUES (x'03', 0)", []).unwrap();
+        conn.execute("INSERT INTO roots(volume, path, added) VALUES (1, x'03', 0)", []).unwrap();
         let root: i64 = conn.query_row("SELECT max(id) FROM roots", [], |r| r.get(0)).unwrap();
         assert_eq!(root, 3, "root 2 is not reissued");
 
-        conn.execute("INSERT INTO folders(path, path_key, mid) VALUES (x'02', x'02', 1)", []).unwrap();
+        conn.execute("INSERT INTO folders(volume, path, path_key, mid) VALUES (1, x'02', x'02', 1)", []).unwrap();
         conn.execute("DELETE FROM folders WHERE id = 2", []).unwrap();
-        conn.execute("INSERT INTO folders(path, path_key, mid) VALUES (x'03', x'03', 1)", []).unwrap();
+        conn.execute("INSERT INTO folders(volume, path, path_key, mid) VALUES (1, x'03', x'03', 1)", []).unwrap();
         let folder: i64 = conn.query_row("SELECT max(id) FROM folders", [], |r| r.get(0)).unwrap();
         assert_eq!(folder, 3, "folder 2 is not reissued");
     }
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn a_move_or_missing_flip_unparks_the_queued_writes() {
         let conn = fresh_with_two_files();
-        conn.execute("INSERT INTO folders(id, path, path_key, mid) VALUES (2, x'02', x'02', 1)", []).unwrap();
+        conn.execute("INSERT INTO folders(id, volume, path, path_key, mid) VALUES (2, 1, x'02', x'02', 1)", []).unwrap();
         conn.execute(
             "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder) VALUES
                  (1, 'rating', 3, 0, 1), (1, 'rotation', 1, 0, 1), (2, 'rating', 4, 0, 1)",
@@ -810,7 +810,7 @@ mod tests {
     #[test]
     fn folders_count_their_present_files() {
         let conn = fresh_with_two_files();
-        conn.execute_batch("INSERT INTO folders(id, path, path_key, mid) VALUES (2, x'02', x'02', 1);").unwrap();
+        conn.execute_batch("INSERT INTO folders(id, volume, path, path_key, mid) VALUES (2, 1, x'02', x'02', 1);").unwrap();
         let present = |id: i64| -> i64 {
             conn.query_row("SELECT present FROM folders WHERE id = ?1", [id], |r| r.get(0)).unwrap()
         };

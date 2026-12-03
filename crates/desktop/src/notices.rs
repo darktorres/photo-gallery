@@ -96,8 +96,7 @@ use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex
 use pg_app::{FailedItems, InboxEvent, InboxListing};
 use pg_model::inbox::{InboxEntry, InboxEntryId};
 use pg_model::notice::{Action, LedgerKind, Level, Notice};
-use pg_model::rules::PathRules;
-use pg_wording::Message;
+use pg_wording::{Message, Places};
 
 use crate::app;
 use crate::ledgers::{kind_code, kind_of};
@@ -235,14 +234,14 @@ fn passes_of(entries: &[InboxEntry]) -> i32 {
 /// or its folders under the library folder that holds them. `read` is the items read with how many the ledger holds in
 /// all; a read that holds fewer ends with the "newest N of M" line (`Notice::CopyTruncated`). The notice lines are plain
 /// (`notice_line_plain`): the clipboard gets no bidi isolate characters around a path.
-fn copy_words(notice: &Notice, rules: PathRules, read: Option<(&FailedItems, u64)>) -> String {
-    let mut words = pg_wording::notice_line_plain(notice, rules);
+fn copy_words(notice: &Notice, places: &Places, read: Option<(&FailedItems, u64)>) -> String {
+    let mut words = pg_wording::notice_line_plain(notice, places);
     let Some((items, total)) = read else { return words };
     match items {
         FailedItems::Files(files) => {
             for file in files {
                 words.push('\n');
-                let path = rules.display(&file.path);
+                let path = places.show(&file.location);
                 words.push_str(&pg_wording::render(&Message::FailedFileLine { path, error: file.error.clone() }));
             }
         }
@@ -252,12 +251,12 @@ fn copy_words(notice: &Notice, rules: PathRules, read: Option<(&FailedItems, u64
                 if root != Some(folder.root) {
                     root = Some(folder.root);
                     words.push('\n');
-                    let root = rules.display(&folder.root_path);
+                    let root = places.show(&folder.root_location);
                     words.push_str(&pg_wording::render(&Message::FailedFolderGroup { root }));
                 }
                 words.push_str("\n  ");
                 words.push_str(&pg_wording::render(&Message::FailedFolderLine {
-                    path: rules.display(&folder.path),
+                    path: places.show(&folder.location),
                     why: pg_wording::render(&Message::FailedFolderReason { reason: folder.failure.key().to_string() }),
                     error: folder.error.clone(),
                 }));
@@ -267,7 +266,7 @@ fn copy_words(notice: &Notice, rules: PathRules, read: Option<(&FailedItems, u64
     let shown = pg_model::num::count_u64(items.len());
     if shown < total {
         words.push('\n');
-        words.push_str(&pg_wording::notice_line_plain(&Notice::CopyTruncated { shown, total }, rules));
+        words.push_str(&pg_wording::notice_line_plain(&Notice::CopyTruncated { shown, total }, places));
     }
     words
 }
@@ -284,17 +283,17 @@ impl qobject::Notices {
         let Some(entry) = usize::try_from(index.row()).ok().and_then(|row| self.rows.get(row)) else {
             return QVariant::default();
         };
-        let rules = pg_platform::native::PATH_RULES;
+        let places = crate::app::places();
         let notice = &entry.notice;
         match role {
             ROLE_TITLE => QVariant::from(&QString::from(&pg_wording::render(&Message::NoticeTitle {
                 notice: notice.clone(),
-                rules,
+                places: places.clone(),
                 plain: false,
             }))),
             ROLE_BODY => QVariant::from(&QString::from(&pg_wording::render(&Message::NoticeBody {
                 notice: notice.clone(),
-                rules,
+                places,
                 plain: false,
             }))),
             ROLE_SOURCE => {
@@ -402,11 +401,8 @@ impl qobject::Notices {
         if let Some(e) = error {
             tracing::error!("the inbox view has no follower, so its changes don't reach it: {e:#}");
             let notice = Notice::ToastFollowerFailed;
-            let words = pg_wording::render(&Message::NoticeTitle {
-                notice: notice.clone(),
-                rules: pg_platform::native::PATH_RULES,
-                plain: false,
-            });
+            let words =
+                pg_wording::render(&Message::NoticeTitle { notice: notice.clone(), places: app::places(), plain: false });
             TOAST_NOTICE.with_borrow_mut(|toast| *toast = None);
             self.as_mut().set_toast_shown(QString::from(&words), notice.level().code());
         }
@@ -419,11 +415,8 @@ impl qobject::Notices {
             self.as_mut().show(&listing);
         }
         if let Some(notice) = toasts.last() {
-            let words = pg_wording::render(&Message::NoticeTitle {
-                notice: notice.clone(),
-                rules: pg_platform::native::PATH_RULES,
-                plain: false,
-            });
+            let words =
+                pg_wording::render(&Message::NoticeTitle { notice: notice.clone(), places: app::places(), plain: false });
             TOAST_NOTICE.with_borrow_mut(|toast| *toast = Some(notice.clone()));
             self.as_mut().set_toast_shown(QString::from(&words), notice.level().code());
             // Read already (the window marks what it shows as the user sees it): the toast is no news.
@@ -653,7 +646,7 @@ impl qobject::Notices {
         }
         let shown = match row.and_then(|at| self.rows.get(at).map(|entry| (at, entry))) {
             Some((at, entry)) => {
-                let rules = pg_platform::native::PATH_RULES;
+                let places = app::places();
                 let notice = &entry.notice;
                 let serial = match entry.id {
                     InboxEntryId::Ledger { seen, .. } => pg_model::num::signed(seen),
@@ -663,7 +656,7 @@ impl qobject::Notices {
                     qt_int(at),
                     QString::from(&pg_wording::render(&Message::NoticeBody {
                         notice: notice.clone(),
-                        rules,
+                        places,
                         plain: false,
                     })),
                     kind_code(ledger_kind(entry.id)),
@@ -721,14 +714,14 @@ impl qobject::Notices {
         else {
             return;
         };
-        let rules = pg_platform::native::PATH_RULES;
+        let places = app::places();
         // This copy is the latest asked for: a ledger copy still reading does not write the clipboard after it.
         let seq = COPY_SEQ.with(|seq| {
             seq.set(seq.get() + 1);
             seq.get()
         });
         let Some(kind) = ledger else {
-            crate::bridges::clipboard::ffi::copy_text(&QString::from(&copy_words(&notice, rules, None)));
+            crate::bridges::clipboard::ffi::copy_text(&QString::from(&copy_words(&notice, &places, None)));
             self.as_mut().set_copying(false);
             self.as_mut().copied();
             return;
@@ -758,7 +751,7 @@ impl qobject::Notices {
                 // A copy asked for after this one writes the clipboard (and ends the wait) itself.
                 if COPY_SEQ.with(Cell::get) == seq {
                     let read = items.as_ref().map(|(items, total)| (items, *total));
-                    let words = copy_words(&notice, rules, read);
+                    let words = copy_words(&notice, &places, read);
                     crate::bridges::clipboard::ffi::copy_text(&QString::from(&words));
                     notices.as_mut().set_copying(false);
                     notices.copied();
@@ -805,11 +798,8 @@ impl qobject::Notices {
     /// The clipboard was written: a toast says so. It is the window's own (`Notice::Copied`), not an entry of the inbox.
     fn copied(mut self: Pin<&mut Self>) {
         let notice = Notice::Copied;
-        let words = pg_wording::render(&Message::NoticeTitle {
-            notice: notice.clone(),
-            rules: pg_platform::native::PATH_RULES,
-            plain: false,
-        });
+        let words =
+            pg_wording::render(&Message::NoticeTitle { notice: notice.clone(), places: app::places(), plain: false });
         TOAST_NOTICE.with_borrow_mut(|toast| *toast = None);
         self.as_mut().set_toast_shown(QString::from(&words), notice.level().code());
     }
@@ -823,9 +813,30 @@ impl qobject::Notices {
 mod tests {
     use pg_model::ids::{FileId, RootId};
     use pg_model::ledger::{FailedFile, FailedFolder, FolderFailure};
+    use pg_model::location::Location;
     use pg_model::notice::{FilePass, LedgerCounts};
+    use pg_model::rules::PathRules;
+    use pg_platform::mounts::{Mount, MountPoint, MountTable};
 
     use super::*;
+
+    /// Two drives under the Windows rules: volume 1 mounted at `D:`, volume 2 at `E:`.
+    fn drives() -> Places {
+        let rules = PathRules::Windows;
+        let mount = |volume: u64, at: &str| Mount {
+            volume,
+            label: String::new(),
+            guid_path: String::new(),
+            points: vec![MountPoint::whole(rules.parse(at).unwrap())],
+        };
+        Places::new(std::sync::Arc::new(MountTable::new(rules, vec![mount(1, "D:"), mount(2, "E:")])))
+    }
+
+    /// The location a path on [`drives`] names.
+    fn at(text: &str) -> Location {
+        let volume = if text.starts_with('E') { 2 } else { 1 };
+        Location::new(volume, PathRules::Windows.parse(text).unwrap().parts)
+    }
 
     fn entry(id: InboxEntryId, notice: Notice) -> InboxEntry {
         InboxEntry { id, notice, counts: None, created: 0, updated: 0, read: false, decode_error: None, seen_to: None }
@@ -889,28 +900,26 @@ mod tests {
     /// Copy puts a ledger's files one a line, and its folders under the library folder that holds them.
     #[test]
     fn copy_lists_a_ledgers_files_and_its_folders_by_library_folder() {
-        let rules = PathRules::Windows;
-        let p = |text: &str| rules.parse(text).unwrap();
+        let places = drives();
         let notice = LedgerKind::File(FilePass::Thumbs).notice(None);
         let file = FailedFile {
             file_id: FileId::new(1),
-            path: p(r"D:\p\a.jpg"),
+            location: at(r"D:\p\a.jpg"),
             error: "not a JPEG".into(),
             retry: false,
             first_seen: 0,
             new: true,
         };
-        let words = copy_words(&notice, rules, Some((&FailedItems::Files(vec![file]), 1)));
+        let words = copy_words(&notice, &places, Some((&FailedItems::Files(vec![file]), 1)));
         let mut lines = words.lines();
-        assert_eq!(lines.next(), Some(pg_wording::notice_line_plain(&notice, rules).as_str()));
-        let shown = format!("{}: not a JPEG", rules.display(&p(r"D:\p\a.jpg")));
-        assert_eq!(lines.next(), Some(shown.as_str()));
+        assert_eq!(lines.next(), Some(pg_wording::notice_line_plain(&notice, &places).as_str()));
+        assert_eq!(lines.next(), Some(r"D:\p\a.jpg: not a JPEG"), "the file at its full path");
         assert_eq!(lines.next(), None);
 
         let folder = |root: i64, root_path: &str, path: &str| FailedFolder {
             root: RootId::new(root),
-            root_path: p(root_path),
-            path: p(path),
+            root_location: at(root_path),
+            location: at(path),
             failure: FolderFailure::Unreadable,
             error: "denied".into(),
             first_seen: 0,
@@ -918,7 +927,7 @@ mod tests {
         };
         let folders = vec![folder(1, r"D:\p", r"D:\p\x"), folder(1, r"D:\p", r"D:\p\y"), folder(2, r"E:\q", r"E:\q\z")];
         let notice = LedgerKind::ScanFolders.notice(None);
-        let words = copy_words(&notice, rules, Some((&FailedItems::Folders(folders), 3)));
+        let words = copy_words(&notice, &places, Some((&FailedItems::Folders(folders), 3)));
         let lines: Vec<&str> = words.lines().skip(1).collect();
         assert_eq!(
             lines,
@@ -931,26 +940,26 @@ mod tests {
             ]
         );
         // A kept notice, or a ledger whose read failed: the notice alone.
-        assert_eq!(copy_words(&notice, rules, None), pg_wording::notice_line_plain(&notice, rules));
+        assert_eq!(copy_words(&notice, &places, None), pg_wording::notice_line_plain(&notice, &places));
     }
 
     /// A read that holds fewer than the ledger does ends with the "newest N of M" line; a whole one has none.
     #[test]
     fn a_cut_short_copy_says_how_much_of_the_ledger_it_has() {
-        let rules = PathRules::Windows;
+        let places = drives();
         let notice = LedgerKind::File(FilePass::Thumbs).notice(None);
         let file = FailedFile {
             file_id: FileId::new(1),
-            path: rules.parse(r"D:\p\a.jpg").unwrap(),
+            location: at(r"D:\p\a.jpg"),
             error: "not a JPEG".into(),
             retry: false,
             first_seen: 0,
             new: true,
         };
         let items = FailedItems::Files(vec![file]);
-        let cut = copy_words(&notice, rules, Some((&items, 3)));
+        let cut = copy_words(&notice, &places, Some((&items, 3)));
         let last = cut.lines().last().unwrap();
-        assert_eq!(last, pg_wording::notice_line_plain(&Notice::CopyTruncated { shown: 1, total: 3 }, rules));
-        assert_eq!(copy_words(&notice, rules, Some((&items, 1))).lines().count(), 2);
+        assert_eq!(last, pg_wording::notice_line_plain(&Notice::CopyTruncated { shown: 1, total: 3 }, &places));
+        assert_eq!(copy_words(&notice, &places, Some((&items, 1))).lines().count(), 2);
     }
 }

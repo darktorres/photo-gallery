@@ -14,7 +14,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QModelIndex, QString, QVariant};
 use pg_app::{Failed, FailedItems};
 use pg_client::revision::Ticket;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 
 use crate::bridges::failed_files_state::Shown;
 use crate::rows::qt_int;
@@ -36,11 +36,11 @@ const ROLE_IS_FOLDER: i32 = 264;
 thread_local! {
     /// The folders the list shows, row for row (none while it shows files): what a folder's Reveal opens the parent of
     /// (`Shell::reveal_folder`), which reaches the list only through this. Only the GUI thread touches it.
-    static FOLDERS: RefCell<Vec<RulePath>> = const { RefCell::new(Vec::new()) };
+    static FOLDERS: RefCell<Vec<Location>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The folder the list shows at `row`, if it shows folders.
-pub(crate) fn shown_folder(row: usize) -> Option<RulePath> {
+pub(crate) fn shown_folder(row: usize) -> Option<Location> {
     FOLDERS.with(|folders| folders.borrow().get(row).cloned())
 }
 
@@ -67,10 +67,10 @@ impl qobject::FailedFiles {
         let Some(row) = usize::try_from(index.row()).ok().and_then(|row| self.rows.get(row)) else {
             return QVariant::default();
         };
-        let rules = pg_platform::native::PATH_RULES;
+        let places = crate::app::places();
         match (row, role) {
-            (Shown::File(file), ROLE_PATH) => QVariant::from(&QString::from(&rules.display(&file.path))),
-            (Shown::Folder(folder), ROLE_PATH) => QVariant::from(&QString::from(&rules.display(&folder.path))),
+            (Shown::File(file), ROLE_PATH) => QVariant::from(&QString::from(&places.show(&file.location))),
+            (Shown::Folder(folder), ROLE_PATH) => QVariant::from(&QString::from(&places.show(&folder.location))),
             (Shown::File(file), ROLE_ERROR) => QVariant::from(&QString::from(&file.error)),
             (Shown::Folder(folder), ROLE_ERROR) => QVariant::from(&QString::from(&folder.error)),
             // A real, which QML holds exactly for a file id (a whole number below 2^53; `rows::file_id_of` takes it back); a
@@ -87,7 +87,7 @@ impl qobject::FailedFiles {
             (Shown::Folder(_), ROLE_RETRIED) => QVariant::from(&true),
             // The library folder a folder is listed under (the list's sections); none for a file.
             (Shown::File(_), ROLE_ROOT | ROLE_REASON) => QVariant::from(&QString::default()),
-            (Shown::Folder(folder), ROLE_ROOT) => QVariant::from(&QString::from(&rules.display(&folder.root_path))),
+            (Shown::Folder(folder), ROLE_ROOT) => QVariant::from(&QString::from(&places.show(&folder.root_location))),
             (Shown::Folder(folder), ROLE_REASON) => {
                 let reason = pg_wording::Message::FailedFolderReason { reason: folder.failure.key().to_string() };
                 QVariant::from(&QString::from(&pg_wording::render(&reason)))
@@ -184,7 +184,7 @@ impl qobject::FailedFiles {
         let folders = rows
             .iter()
             .filter_map(|row| match row {
-                Shown::Folder(folder) => Some(folder.path.clone()),
+                Shown::Folder(folder) => Some(folder.location.clone()),
                 Shown::File(_) => None,
             })
             .collect();

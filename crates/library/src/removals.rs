@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 use crate::{Error, Result};
 use pg_catalog::{Catalog, Driven};
 use pg_model::ids::FileId;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_thumbcache::ThumbCache;
 
 /// What [`finish`] and [`drive`] did: the removals' deletes, and apart from them the sweep of the cache's orphans
@@ -40,9 +40,9 @@ impl std::ops::Deref for Finished {
 pub fn finish(catalog: &Catalog, thumbs: &ThumbCache, progress: &mut dyn FnMut(usize) -> bool) -> Result<Finished> {
     let markers = catalog.removal_markers()?;
     for marker in &markers {
-        catalog.hide_pages(&marker.path)?;
+        catalog.hide_pages(&marker.location)?;
     }
-    let folders: Vec<RulePath> = markers.into_iter().map(|marker| marker.path).collect();
+    let folders: Vec<Location> = markers.into_iter().map(|marker| marker.location).collect();
     drive(catalog, thumbs, &folders, progress)
 }
 
@@ -53,7 +53,7 @@ pub fn finish(catalog: &Catalog, thumbs: &ThumbCache, progress: &mut dyn FnMut(u
 pub fn drive(
     catalog: &Catalog,
     thumbs: &ThumbCache,
-    folders: &[RulePath],
+    folders: &[Location],
     progress: &mut dyn FnMut(usize) -> bool,
 ) -> Result<Finished> {
     let mut forget_failed = None;

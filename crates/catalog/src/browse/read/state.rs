@@ -52,11 +52,12 @@ impl Catalog {
         let conn = &self.conn;
         let row = conn
             .prepare_cached(concat!(
-                "SELECT fo.path, l.name, f.kind, a.poster_ms, ",
+                "SELECT fo.path, l.name, f.kind, a.poster_ms, v.serial, ",
                 file_state_columns!(),
                 " FROM files f",
                 work_link!(),
-                "JOIN folders fo ON fo.id = l.folder_id LEFT JOIN analysis a ON a.file_id = f.id
+                "JOIN folders fo ON fo.id = l.folder_id JOIN volumes v ON v.id = fo.volume
+                 LEFT JOIN analysis a ON a.file_id = f.id
                  WHERE f.id = ?1"
             ))?
             .query_row([file_id.get()], |r| {
@@ -65,15 +66,16 @@ impl Catalog {
                     r.get::<_, Vec<u8>>(1)?,
                     crate::types::kind_at(r, 2)?,
                     r.get::<_, Option<i64>>(3)?,
-                    file_state_at(r, 4)?,
+                    r.get::<_, i64>(4)?,
+                    file_state_at(r, 5)?,
                 ))
             })
             .optional()?;
         Ok(match row {
-            Some((folder, name, kind, poster_ms, state)) => {
+            Some((folder, name, kind, poster_ms, serial, state)) => {
                 let video = kind == Kind::Video;
                 Some(FileSource {
-                    path: self.file_path_of(&folder, &name)?,
+                    location: self.file_location_of(serial, &folder, &name)?,
                     state,
                     poster_ms: if video { Some(poster_ms.unwrap_or(0)) } else { None },
                 })

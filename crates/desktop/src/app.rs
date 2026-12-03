@@ -76,6 +76,13 @@ pub(crate) fn get() -> &'static App {
     app
 }
 
+/// How the window's words show a location: the app's mount table, as it is when they are rendered. One for the process,
+/// so two messages made from it compare equal (`Places` compares by the table it shows by). Only after [`open`].
+pub(crate) fn places() -> pg_wording::Places {
+    static PLACES: OnceLock<pg_wording::Places> = OnceLock::new();
+    PLACES.get_or_init(|| pg_wording::Places::new(get().catalogs().mounts().clone())).clone()
+}
+
 /// The reader's session, which the window's catalog reads go through (`App::reading`, then `session`).
 pub(crate) fn session() -> pg_app::Session {
     get().reading().session()

@@ -5,14 +5,15 @@
 //! another connection past the busy timeout. Every other failure is one of the sources the catalog reads or writes
 //! through (SQLite, a stored value, a file), or a [`Error::Step`]: the step that failed, with the error under it.
 
+use pg_model::location::Location;
 use pg_model::refusal::CatalogRefusal;
-use pg_model::rules::Path as RulePath;
 
 use crate::step::{Step, steps_text};
 
-/// A library folder's path as the errors show it, under this platform's path rules.
-fn root_text(root: &RulePath) -> String {
-    pg_platform::native::PATH_RULES.display(root)
+/// A library folder's location as the errors' own text shows it (a log's): its volume's serial and its place, under this
+/// platform's path rules. The front ends show the location from the typed error, through their mount table.
+fn root_text(root: &Location) -> String {
+    pg_platform::native::PATH_RULES.display_location(root)
 }
 
 /// The text of a refusal of `prepare` for the catalog at `path`: the words are the catalog's own (the front ends word a
@@ -87,7 +88,7 @@ pub enum Error {
     #[error("a scan of {} is running ({holder})", root_text(.root))]
     ScanBusy {
         /// The folder the other walk holds.
-        root: RulePath,
+        root: Location,
         /// Who holds the other walk.
         holder: String,
     },
@@ -105,14 +106,14 @@ pub enum Error {
     #[error("{} was removed from the library while it was scanned", root_text(.root))]
     RootRemoved {
         /// The library folder that was removed.
-        root: RulePath,
+        root: Location,
     },
-    /// A library folder overlapping `path` is being removed (its marker is there, `Catalog::begin_removal`): it can't be
-    /// added until the removal is finished (or discarded), since its files are still going.
-    #[error("{path} is still being removed from the library: try again when it is gone")]
+    /// A library folder overlapping `location` is being removed (its marker is there, `Catalog::begin_removal`): it can't
+    /// be added until the removal is finished (or discarded), since its files are still going.
+    #[error("{} is still being removed from the library: try again when it is gone", root_text(.location))]
     RemovalPending {
-        /// The folder still being removed, as its path text.
-        path: String,
+        /// The folder still being removed.
+        location: Location,
     },
     /// A file the catalog holds no row for (`id`): nothing was done to it.
     #[error("file {id} isn't in the catalog")]
@@ -211,10 +212,10 @@ pub enum Error {
         path: String,
     },
     /// A library folder whose removal was under way is a library folder again: the removal is not discarded.
-    #[error("{path} is a library folder again: its removal is not discarded")]
+    #[error("{} is a library folder again: its removal is not discarded", root_text(.location))]
     RootAgain {
-        /// The library folder's path.
-        path: String,
+        /// The library folder.
+        location: Location,
     },
     /// A migration that drops tables is refused while foreign keys are on: it is refused, and the catalog is unchanged.
     #[error("foreign keys are on for a migration that drops tables: it is refused, and the catalog is unchanged")]

@@ -8,7 +8,7 @@ use std::io;
 
 use pg_catalog::pair::Pairing;
 use pg_model::refusal::RefusedReason;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_platform::native::PATH_RULES;
 
 /// What a scan's own steps couldn't do: the catalog failed (`Catalog`, with the words of the step it was on, when a step
@@ -72,10 +72,11 @@ pub enum ScanError {
     /// The folder is refused: its file system, or where it is, keeps the scan out (the reason says which).
     Refused(RefusedReason),
     /// Another walk of `root` (a folder that overlaps the one asked for) is running; `holder` says whose
-    /// (`pg_catalog::Error::ScanBusy`). The root is kept as its path, so it is shown and compared as the catalog holds it.
+    /// (`pg_catalog::Error::ScanBusy`). The root is kept as its location, so it is shown and compared as the catalog holds
+    /// it.
     Busy {
-        /// The folder the other walk holds, as the catalog holds its path.
-        root: RulePath,
+        /// The folder the other walk holds, as the catalog holds it.
+        root: Location,
         /// Who holds the other walk, as the catalog records it.
         holder: String,
     },
@@ -154,7 +155,7 @@ impl std::fmt::Display for ScanError {
         match self {
             ScanError::Refused(reason) => write!(f, "refused: {reason}"),
             ScanError::Busy { root, holder } => {
-                write!(f, "a scan of {} is running ({holder})", PATH_RULES.display(root))
+                write!(f, "a scan of {} is running ({holder})", PATH_RULES.display_location(root))
             }
             ScanError::Removed { root, .. } => write!(f, "{root} was removed from the library while it was scanned"),
             ScanError::LeaseLost { root, .. } => {
@@ -188,7 +189,7 @@ pub(crate) fn out_of_space(e: &Error) -> Option<Space> {
 /// chain), if that is what ended it.
 pub(crate) fn removed(e: &Error) -> Option<String> {
     catalog_cause(e, |cause| match cause {
-        pg_catalog::Error::RootRemoved { root } => Some(pg_platform::native::PATH_RULES.display(root)),
+        pg_catalog::Error::RootRemoved { root } => Some(pg_platform::native::PATH_RULES.display_location(root)),
         _ => None,
     })
 }

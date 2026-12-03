@@ -21,7 +21,7 @@ use pg_library::mask::PassMask;
 use pg_library::runner::RunnerConfig;
 use pg_model::features::Features;
 use pg_model::ids::RootId;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::{Location, ShowLocation};
 use pg_model::size::ThumbHeight;
 use pg_model::write::WriteError;
 use pg_platform::native::PATH_RULES;
@@ -248,11 +248,12 @@ impl Headless {
     /// did, then the folder is added. While the job is running, the job owns removals, so the add is refused instead
     /// (`Error::RemovalPending`), as the app refuses it. A removal kept for unfinished writes is refused the same way
     /// (`Error::RemovalKept`): nothing is added over it.
-    pub fn add_folder(&self, path: &Path) -> Result<(RulePath, bool)> {
+    pub fn add_folder(&self, path: &Path) -> Result<pg_app::Added> {
         match self.app.library().add_folder(path) {
-            Err(pg_app::Error::Catalog(pg_catalog::Error::RemovalPending { path: folder }))
+            Err(pg_app::Error::Catalog(pg_catalog::Error::RemovalPending { location }))
                 if self.app.library().running().is_none() =>
             {
+                let folder = self.shown(&location);
                 let catalog = self.catalog()?;
                 // A sweep that failed is not the removal's failure (section 10, D12): the folder is gone, and the next
                 // sweep (the library's at its start) drops the thumbnails this one couldn't.
@@ -262,8 +263,8 @@ impl Headless {
                 }
                 Ok(self.app.library().add_folder(path)?)
             }
-            Err(pg_app::Error::Catalog(pg_catalog::Error::RemovalPending { path: folder })) => {
-                Err(Error::RemovalPending { folder })
+            Err(pg_app::Error::Catalog(pg_catalog::Error::RemovalPending { location })) => {
+                Err(Error::RemovalPending { folder: self.shown(&location) })
             }
             other => Ok(other?),
         }
@@ -281,8 +282,7 @@ impl Headless {
 
     /// Gives up a removal kept for its unfinished writes, as the app's dialog does. `Ok(false)` when none is pending.
     pub fn discard_removal(&self, path: &str) -> Result<bool> {
-        let rules = self.catalog()?.rules();
-        let folder = rules.parse(path).ok_or_else(|| Error::NotAFolder { path: path.to_string() })?;
+        let folder = self.location_of(path)?;
         Ok(self.app.library().discard_removal(&folder)?)
     }
 
@@ -356,8 +356,7 @@ impl Headless {
     /// The catalog's counts and folders, read back now.
     pub fn status(&self) -> Result<Status> {
         let catalog = self.catalog()?;
-        let rules = catalog.rules();
-        let roots = catalog.roots()?.iter().map(|root| rules.display(&root.path)).collect();
+        let roots = catalog.roots()?.iter().map(|root| self.shown(&root.location)).collect();
         Ok(Status {
             counts: catalog.status()?,
             roots,
@@ -418,21 +417,33 @@ impl Headless {
 
     /// The id of the library folder at `path`, if it is one.
     fn folder_id(&self, path: &str) -> Result<Option<RootId>> {
+        let folder = self.location_of(path)?;
         let catalog = self.catalog()?;
-        let folder = catalog.rules().parse(path).ok_or_else(|| Error::NotAFolder { path: path.to_string() })?;
         let rules = catalog.rules();
-        Ok(catalog.roots()?.into_iter().find(|root| rules.same(&root.path, &folder)).map(|root| root.id))
+        Ok(catalog.roots()?.into_iter().find(|root| rules.same_location(&root.location, &folder)).map(|root| root.id))
     }
 
-    /// The path of the library folder `id`, as the catalog has it.
-    fn folder_path(&self, id: RootId) -> Result<RulePath> {
+    /// The location of the library folder `id`, as the catalog has it.
+    fn folder_path(&self, id: RootId) -> Result<Location> {
         let catalog = self.catalog()?;
         catalog
             .roots()?
             .into_iter()
             .find(|root| root.id == id)
-            .map(|root| root.path)
+            .map(|root| root.location)
             .ok_or_else(|| Error::NotAFolder { path: format!("root {}", id.get()) })
+    }
+
+    /// The location of the folder at the full path `path`, as it was typed: on the volume mounted there now.
+    fn location_of(&self, path: &str) -> Result<Location> {
+        let not_a_folder = || Error::NotAFolder { path: path.to_string() };
+        let full = PATH_RULES.parse(path).ok_or_else(not_a_folder)?;
+        self.app.catalogs().mounts().table().locate(&full).ok_or_else(not_a_folder)
+    }
+
+    /// `location` in words: its full path where its volume is mounted, else its volume's name and its place.
+    fn shown(&self, location: &Location) -> String {
+        self.app.catalogs().mounts().table().show(location)
     }
 }
 

@@ -29,7 +29,8 @@ use pg_model::inbox::InboxCounts as Counts;
 use pg_model::ledger::{FailedFile, FailedFolder};
 use pg_model::notice::LedgerKind;
 use pg_model::query::{Query, Sort};
-use pg_model::rules::{Merged, Path as RulePath};
+use pg_model::location::Location;
+use pg_model::rules::Merged;
 use pg_model::tree::FolderTree;
 
 use crate::catalogs::Catalogs;
@@ -360,7 +361,7 @@ impl Session {
     /// The folder of `file_id` where a Reveal opens it, if the library shows the file (present); `None` for one gone or
     /// missing (the front end says the file is no longer in the library). A newer Reveal supersedes it: its delivery is
     /// dropped.
-    pub fn reveal_folder(&self, file_id: FileId, deliver: impl FnOnce(Result<Option<RulePath>>) + Send + 'static) {
+    pub fn reveal_folder(&self, file_id: FileId, deliver: impl FnOnce(Result<Option<Location>>) + Send + 'static) {
         self.submit(
             Kind::RevealFolder,
             move |c| c.present_file_folder(file_id),
@@ -532,7 +533,7 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [1, 2]);
         let folder = got(&revealed_got).unwrap().expect("a present file's folder");
-        assert_eq!(folder, pg_platform::native::PATH_RULES.split_file_name(&files[0].path).unwrap().0);
+        assert_eq!(Some(folder), files[0].location.split_last().map(|(folder, _)| folder));
         // The scans' ledger is listed by its folders (none here).
         let (folders, folders_got) = channel();
         session.failed_files(LedgerKind::ScanFolders, 10, None, move |r| folders.send(r).unwrap());

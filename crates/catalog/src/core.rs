@@ -309,8 +309,8 @@ mod tests {
         assert!(!c.add_root(&p(rules, same_folder)).unwrap(), "inside an existing root");
         assert!(c.add_root(&p(rules, r"D:\a")).unwrap(), "replaces both");
         let paths =
-            |c: &Catalog| c.roots().unwrap().into_iter().map(|r| c.rules().display(&r.path)).collect::<Vec<_>>();
-        assert_eq!(paths(&c), [spelled(rules, r"D:\a")]);
+            |c: &Catalog| c.roots().unwrap().into_iter().map(|r| r.location).collect::<Vec<_>>();
+        assert_eq!(paths(&c), [p(rules, r"D:\a")]);
         let id = c.root_id(&p(rules, r"D:\a")).unwrap().expect("a library folder has an id");
         assert_eq!(c.remove_root(id).unwrap(), Some(0));
         assert!(paths(&c).is_empty());
@@ -435,7 +435,7 @@ mod tests {
         let next = begin(&mut c, &p(rules, r"D:\x"));
         put(&mut c, next, r"D:\x\ok", "a.jpg", 1);
         let locked =
-            crate::types::Skip { path: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable };
+            crate::types::Skip { location: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable };
         assert_eq!(lease(&mut c, next, &p(rules, r"D:\x")).mark_missing(&[locked]).unwrap(), 0);
         assert_eq!(raw::missing_count(&c), 0);
 

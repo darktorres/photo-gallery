@@ -67,6 +67,7 @@ mod job;
 mod listing;
 mod order;
 mod pace;
+mod place;
 mod pool;
 mod refusal;
 mod run;
@@ -85,4 +86,4 @@ pub use stats::{RefusedMount, ScanStats, seen_rows};
 
 #[cfg(feature = "bench")]
 pub use run::scan_with;
-pub use run::{check_folder, root_volume, scan};
+pub use run::{check_folder, scan};

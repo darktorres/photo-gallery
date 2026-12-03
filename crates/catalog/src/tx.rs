@@ -4,7 +4,8 @@
 use std::cell::Cell;
 
 use pg_model::ids::ScanId;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::location::Location;
+use pg_model::rules::PathRules;
 
 use crate::core::Catalog;
 use crate::error::Result;
@@ -42,7 +43,7 @@ impl Tx<'_> {
     /// The writer of the scan `scan` of `root`, in this transaction. Making it renews the walk's lease (the heartbeat
     /// of each batch the walk writes), which must still be the walk's ([`crate::error::Error::RootRemoved`],
     /// [`crate::error::Error::LeaseLost`]), and resolves the library folder that holds `root`, once, for the folder ledger.
-    pub fn scan_writer(&self, scan: ScanId, root: &RulePath) -> Result<ScanWriter<'_>> {
+    pub fn scan_writer(&self, scan: ScanId, root: &Location) -> Result<ScanWriter<'_>> {
         ScanWriter::new(&self.inner, scan, self.rules, root, &self.marks, &self.staged)
     }
 

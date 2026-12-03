@@ -13,12 +13,13 @@ use rusqlite::{Connection, Row, params};
 
 use pg_model::format::Format;
 use pg_model::ids::{FileId, FileIdentity, FolderId, RootId};
+use pg_model::location::Location;
 use pg_model::media::{Ext, Kind};
 use pg_model::name::Name;
 use pg_model::notice::{Carried, ERROR_CAP, Notice, tidy};
 use pg_model::path::PathRef;
 use pg_model::root::Root;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::rules::PathRules;
 use pg_model::turns::Turns;
 
 use crate::convert::identity_to_sql;
@@ -72,7 +73,8 @@ pub struct PlaceholderWork {
 }
 
 /// The subtree of a folder, bound to `under_root!` as `?1` (the folder's own key) and `?2` (the least key above its
-/// subtree, `None` when every key is in it: the POSIX root). See [`PathRules::subtree`].
+/// subtree, `None` when no key is above it). The keys are locations' (`PathRules::location_key`), so a subtree is one
+/// volume's. See [`PathRules::location_subtree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Subtree {
     pub(crate) key: Vec<u8>,
@@ -80,16 +82,24 @@ pub(crate) struct Subtree {
 }
 
 /// The subtree of `root` under `rules`: the bounds `under_root!` takes for it.
-pub(crate) fn under_params(rules: PathRules, root: &pg_model::rules::Path) -> Subtree {
-    let (key, upper) = rules.subtree(root);
+pub(crate) fn under_params(rules: PathRules, root: &Location) -> Subtree {
+    let (key, upper) = rules.location_subtree(root);
     Subtree { key, upper }
 }
 
-/// The ids of the folders at `path` or below it (`under_root!`), on `conn` (a transaction's too).
-pub(crate) fn folders_under(conn: &Connection, rules: PathRules, path: &RulePath) -> Result<Vec<i64>> {
+/// The ids of the folders at `loc` or below it (`under_root!`), on `conn` (a transaction's too).
+pub(crate) fn folders_under(conn: &Connection, rules: PathRules, loc: &Location) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(under_root!())?;
-    let under = under_params(rules, path);
+    let under = under_params(rules, loc);
     Ok(stmt.query_map(params![under.key, under.upper], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The interned id of the volume `serial` (`volumes.id`) on `conn` (a transaction's too), its row made when the volume
+/// is first written.
+pub(crate) fn volume_id(conn: &Connection, serial: u64) -> Result<i64> {
+    let serial = identity_to_sql(serial);
+    conn.prepare_cached("INSERT INTO volumes(serial) VALUES (?1) ON CONFLICT(serial) DO NOTHING")?.execute([serial])?;
+    Ok(conn.prepare_cached("SELECT id FROM volumes WHERE serial = ?1")?.query_row([serial], |r| r.get(0))?)
 }
 
 /// The folders a scan did not list: each folder of `skipped` (whatever the reason: one it couldn't read, a mount it
@@ -99,29 +109,31 @@ pub(crate) fn folders_under(conn: &Connection, rules: PathRules, path: &RulePath
 pub(crate) fn skipped_folders(conn: &Connection, rules: PathRules, skipped: &[Skip]) -> Result<BTreeSet<i64>> {
     let mut folders = BTreeSet::new();
     for skip in skipped {
-        folders.extend(folders_under(conn, rules, &skip.path)?);
+        folders.extend(folders_under(conn, rules, &skip.location)?);
     }
     Ok(folders)
 }
 
-/// The library folders on `conn` (a transaction's too), by path, with their ids.
+/// The library folders on `conn` (a transaction's too), by location (volume serial, then place), with their ids.
 pub(crate) fn roots_on(conn: &Connection, rules: PathRules) -> Result<Vec<Root>> {
-    let mut stmt = conn.prepare_cached("SELECT id, path FROM roots ORDER BY path")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+    // Ordered here, not in SQL: a serial is stored signed, and the order is the unsigned one.
+    let mut stmt = conn.prepare_cached("SELECT r.id, v.serial, r.path FROM roots r JOIN volumes v ON v.id = r.volume")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
     let mut roots = Vec::new();
     for row in rows {
-        let (id, bytes) = row?;
-        let path = stored_path(rules, &bytes)?;
-        roots.push(Root { id: RootId::new(id), path });
+        let (id, serial, bytes) = row?;
+        let location = stored_location(rules, serial, &bytes)?;
+        roots.push(Root { id: RootId::new(id), location });
     }
+    roots.sort_by_cached_key(|r| (r.location.volume(), rules.join(r.location.place())));
     Ok(roots)
 }
 
-/// The library folder `path` is, or is in, on `conn`: `None` when no folder of the library holds it. Library folders
-/// never nest (`Catalog::add_root`), so there is at most one. Resolved by the rules (`PathRules::is_under`), not in
+/// The library folder `loc` is, or is in, on `conn`: `None` when no folder of the library holds it. Library folders
+/// never nest (`Catalog::add_root`), so there is at most one. Resolved by the rules (`PathRules::location_under`), not in
 /// SQL: under the Windows rules names compare Unicode-lowercased, and SQLite's `lower()` is ASCII-only.
-pub(crate) fn covering_root(conn: &Connection, rules: PathRules, path: &RulePath) -> Result<Option<Root>> {
-    Ok(roots_on(conn, rules)?.into_iter().find(|r| rules.is_under(path, &r.path)))
+pub(crate) fn covering_root(conn: &Connection, rules: PathRules, loc: &Location) -> Result<Option<Root>> {
+    Ok(roots_on(conn, rules)?.into_iter().find(|r| rules.location_under(loc, &r.location)))
 }
 
 /// The most cheap rows a sweep of a walk's results (`ScanLease::mark_missing`, `ScanLease::pair_after_scan`, the removal's
@@ -141,7 +153,7 @@ pub const SCAN_LEASE_SECS: i64 = 60;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skip {
     /// The folder that was skipped.
-    pub path: RulePath,
+    pub location: Location,
     /// Why it was skipped.
     pub reason: SkipReason,
 }
@@ -161,15 +173,17 @@ pub enum SkipReason {
 }
 
 /// The folder ledger's write (`ScanWriter::folder_failed`, `Catalog::folder_refused`): `?1` the covering library
-/// folder's id, `?2` its stored path (checked with the id, so a removed folder writes nothing and a reused id never
-/// binds a row to the wrong folder), `?3` the folder's stored path, `?4` its `path_key` (the row's identity: one row per
-/// folder, whatever the spelling), `?5` the reason, `?6` the error, `?7` the walk. A folder already recorded keeps its
-/// serial and its first sighting.
+/// folder's id, `?2` its stored place and `?8` its volume's serial (checked with the id, so a removed folder writes
+/// nothing and a reused id never binds a row to the wrong folder), `?3` the folder's stored place (on the library
+/// folder's volume), `?4` its `path_key` (its location's: the row's identity, one row per folder, whatever the
+/// spelling), `?5` the reason, `?6` the error, `?7` the walk. A folder already recorded keeps its serial and its first
+/// sighting.
 pub(crate) const FOLDER_FAILED: &str =
-    "INSERT INTO folder_failures(root, path, path_key, reason, error, walk, first_seen)
-     SELECT ?1, ?3, ?4, ?5, ?6, ?7, unixepoch() WHERE EXISTS (SELECT 1 FROM roots WHERE id = ?1 AND path = ?2)
-     ON CONFLICT(path_key) DO UPDATE SET root = excluded.root, path = excluded.path, reason = excluded.reason,
-         error = excluded.error, walk = excluded.walk";
+    "INSERT INTO folder_failures(root, volume, path, path_key, reason, error, walk, first_seen)
+     SELECT ?1, r.volume, ?3, ?4, ?5, ?6, ?7, unixepoch() FROM roots r
+     WHERE r.id = ?1 AND r.path = ?2 AND r.volume = (SELECT id FROM volumes WHERE serial = ?8)
+     ON CONFLICT(path_key) DO UPDATE SET root = excluded.root, volume = excluded.volume, path = excluded.path,
+         reason = excluded.reason, error = excluded.error, walk = excluded.walk";
 
 /// A catalog that `Catalog::prepare` moved aside, and why: its schema differed from this
 /// build's, or it was not a database. The new catalog is made from this build's schema and takes the old one's rows
@@ -218,10 +232,11 @@ pub(crate) fn bad_value(index: usize, ty: Type, column: &'static str, value: &st
     rusqlite::Error::FromSqlConversionFailure(index, ty, Box::new(BadValue { column, value: value.to_string() }))
 }
 
-/// A stored path's bytes read under `rules` (`PathRules::parse_stored`), or the damaged-row error, worded by the model
-/// (`pg_model::rules::DAMAGED_PATH`). Every catalog read of a stored path that must succeed goes through here.
-pub(crate) fn stored_path(rules: PathRules, bytes: &[u8]) -> Result<RulePath> {
-    rules.parse_stored(bytes).map_err(|_| Error::Stored { what: pg_model::rules::DAMAGED_PATH })
+/// A stored location: the volume's serial as stored (`volumes.serial`) and the place's bytes, read under `rules`
+/// (`PathRules::parse_location`), or the damaged-row error when the place doesn't read as one (a NUL, or an anchor).
+/// Every catalog read of a stored location that must succeed goes through here.
+pub(crate) fn stored_location(rules: PathRules, serial: i64, bytes: &[u8]) -> Result<Location> {
+    rules.parse_location(serial.cast_unsigned(), bytes).ok_or(Error::Stored { what: pg_model::rules::DAMAGED_PATH })
 }
 
 /// The kind in column `i` (`files.kind`, a `Kind::code`): an error for one that doesn't read, as an unknown extension is.
@@ -245,12 +260,12 @@ pub(crate) fn format_at(r: &Row<'_>, i: usize) -> rusqlite::Result<Option<Format
     Format::from_code(code).map(Some).ok_or_else(|| bad_value(i, Type::Integer, "analysis.format", &code.to_string()))
 }
 
-/// What a queued write needs of its file ([`crate::core::Catalog::write_target`]): its path, its analyzed format (`None`
-/// before the import, or when it failed), and its kind.
+/// What a queued write needs of its file ([`crate::core::Catalog::write_target`]): its location, its analyzed format
+/// (`None` before the import, or when it failed), and its kind.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteTarget {
-    /// The file's path.
-    pub path: RulePath,
+    /// The file's location.
+    pub location: Location,
     /// Its format, if the catalog knows it.
     pub format: Option<Format>,
     /// Its kind: an image or a video.
@@ -430,7 +445,9 @@ pub struct Folder {
 pub struct WorkItem {
     /// The file's id.
     pub id: FileId,
-    /// The folder's path, as the rules join it (without the separator that joins it to the name).
+    /// The volume of the file's folder (its serial); with `folder`, the file's location ([`WorkItem::location`]).
+    pub folder_volume: u64,
+    /// The folder's place on that volume, as the rules join it (without the separator that joins it to the name).
     pub folder: Arc<[u8]>,
     /// The file's name, as stored.
     pub name: Box<[u8]>,
@@ -447,15 +464,28 @@ pub struct WorkItem {
 }
 
 impl WorkItem {
-    /// The folder's path and the name, as bytes: the two parts a file is opened by (`pg_platform::names::set_file`).
-    pub fn parts(&self) -> [&[u8]; 2] {
-        [&self.folder[..], &self.name[..]]
+    /// The file's full path's bytes where `mounts` has its volume: what a pass opens it by (`pg_platform::names::set_path`)
+    /// and hands to the programs it runs. `None` when its volume is mounted nowhere (its drive isn't connected): the file
+    /// is not read, at no path, and never at its place alone, which would be read relative to the working folder.
+    pub fn full(&self, mounts: &pg_platform::mounts::MountTable) -> Option<Vec<u8>> {
+        mounts.full_bytes(self.folder_volume, &self.folder, &self.name)
     }
 
-    /// The path, joined by `sep` (the separator of its rules, `PathRules::sep_byte`), for the programs it is handed to and
-    /// for messages.
-    pub fn path(&self, sep: u8) -> Vec<u8> {
+    /// The file's place on its volume, joined by `sep` (the separator of its rules, `PathRules::sep_byte`): with
+    /// `folder_volume`, its location, for messages.
+    pub fn place(&self, sep: u8) -> Vec<u8> {
         [&self.folder[..], &[sep][..], &self.name[..]].concat()
+    }
+
+    /// The file's location under `rules`: its folder's volume, and its folder's place with its name. A stored place that
+    /// doesn't read under the rules (none is stored so: no name holds a NUL) is kept whole as one name, so the file is
+    /// still named, as a failure names it (`pg_jobs::failure::shown_location`).
+    pub fn location(&self, rules: PathRules) -> Location {
+        let name = Name::from_raw(&self.name);
+        match rules.parse_location(self.folder_volume, &self.folder) {
+            Some(folder) => folder.child(&name),
+            None => Location::new(self.folder_volume, vec![Name::from_raw(&self.place(rules.sep_byte()))]),
+        }
     }
 
     /// The file as it was listed, to check against before what was read from it is kept ([`Catalog::is_current`]).
@@ -491,8 +521,11 @@ pub struct CropGap {
 
 /// A file with borders to crop off (`Catalog::crop_source`).
 pub struct CropSource {
-    /// In the arena `crop_source` was given.
-    pub path: PathRef,
+    /// The volume of the file's folder (its serial).
+    pub volume: u64,
+    /// The file's place on that volume (its folder's place, the separator, its name), in the arena `crop_source` was
+    /// given.
+    pub place: PathRef,
     /// The file as analyzed.
     pub size: u64,
     /// The modification time the analysis read.

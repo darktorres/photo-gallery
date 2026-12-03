@@ -53,11 +53,11 @@ fn borders_due_now(c: &Catalog) -> Result<Vec<pg_catalog::WorkItem>> {
 #[test]
 fn an_import_stops_after_its_batch_and_leaves_the_rest_pending() -> Result<()> {
     let (mut c, ctl, _dir) = pictures("import")?;
-    let stats = pg_import::import_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| false, &ctl).unwrap();
+    let stats = pg_import::import_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| false, &ctl).unwrap();
     assert!(stats.files > 0 && stats.files < N, "one batch was imported: {}", stats.files);
     let rest = import_now(&c)?.len();
     assert_eq!(stats.files + rest, N, "the files not reached stay pending");
-    pg_import::import_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
+    pg_import::import_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
     assert!(import_now(&c)?.is_empty(), "the next run imports the rest");
     Ok(())
 }
@@ -65,13 +65,13 @@ fn an_import_stops_after_its_batch_and_leaves_the_rest_pending() -> Result<()> {
 #[test]
 fn the_hashes_pass_stops_after_its_batch_and_keeps_the_rest_owed() -> Result<()> {
     let (mut c, ctl, _dir) = pictures("hashes")?;
-    pg_import::import_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
+    pg_import::import_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
     assert_eq!(c.owed_hashes().unwrap(), u64::try_from(N).unwrap(), "every picture owes its hashes");
-    let stats = pg_import::hashes::hash(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| false, &ctl).unwrap();
+    let stats = pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| false, &ctl).unwrap();
     assert!(!stats.complete, "a stopped pass is not complete");
     assert!(stats.stored > 0 && stats.stored < N, "one batch was hashed: {}", stats.stored);
     assert_eq!(c.owed_hashes().unwrap(), u64::try_from(N - stats.stored).unwrap(), "the files not reached stay owed");
-    let done = pg_import::hashes::hash(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
+    let done = pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
     assert!(done.complete);
     assert_eq!(c.owed_hashes().unwrap(), 0, "the next run hashes the rest");
     Ok(())
@@ -80,13 +80,13 @@ fn the_hashes_pass_stops_after_its_batch_and_keeps_the_rest_owed() -> Result<()>
 #[test]
 fn the_borders_pass_stops_after_its_batch_and_keeps_the_rest_due() -> Result<()> {
     let (mut c, ctl, _dir) = pictures("borders")?;
-    pg_import::import_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
+    pg_import::import_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
     assert_eq!(borders_due_now(&c)?.len(), N, "every picture is due its borders");
-    let stats = pg_borders::find_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| false, &ctl).unwrap();
+    let stats = pg_borders::find_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| false, &ctl).unwrap();
     assert!(!stats.complete, "a stopped pass is not complete");
     let rest = borders_due_now(&c)?.len();
     assert!(rest > 0 && rest < N, "one batch was looked at; {rest} are still due");
-    pg_borders::find_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
+    pg_borders::find_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
     assert!(borders_due_now(&c)?.is_empty(), "the next run looks at the rest");
     Ok(())
 }
@@ -97,13 +97,13 @@ fn the_borders_pass_stops_after_its_batch_and_keeps_the_rest_due() -> Result<()>
 #[test]
 fn a_stop_during_the_borders_pass_writes_the_files_it_ran() -> Result<()> {
     let (mut c, ctl, _dir) = pictures("borders-stop-flush")?;
-    pg_import::import_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
+    pg_import::import_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl).unwrap();
     let stop_in_first_flush = || {
         ctl.request_stop();
         true
     };
     let stats =
-        pg_borders::find_while(&mut c, &opts(), &pg_catalog::VolumeSet::All, &stop_in_first_flush, &ctl).unwrap();
+        pg_borders::find_while(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &stop_in_first_flush, &ctl).unwrap();
     let rest = borders_due_now(&c)?.len();
     assert!(stats.stored >= pg_catalog::PASS_BATCH, "the first batch was written: {}", stats.stored);
     assert_eq!(stats.stored + rest, N, "each file the pass ran is stored, and each it did not run is still due");

@@ -21,7 +21,7 @@ use pg_render::display::{self, Rgba, Shown};
 use pg_render::maker::MakeError;
 use pg_thumbcache::{self as thumbs, ThumbCache};
 
-use crate::catalogs::{Catalogs, path_of};
+use crate::catalogs::Catalogs;
 use crate::error::{Error, Result, failed, made_error, original};
 use crate::inbox::Inbox;
 use crate::makers::Makers;
@@ -250,8 +250,12 @@ impl Images {
             if let Some(text) = self.recent_failure(file_id, src) {
                 return Ok(Found::Unavailable(Error::Undecodable(text), kept_smaller));
             }
-            // The file's disk path, which std and FFmpeg reach exactly.
-            let path = path_of(&src.path);
+            // The file's disk path, which std and FFmpeg reach exactly. A file whose drive isn't connected is unreadable
+            // as it is now, as a file gone is: an original's failure, no undecodable one.
+            let path = match self.catalogs.path_of(&src.location) {
+                Ok(path) => path,
+                Err(e) => return Ok(Found::Unavailable(e, kept_smaller)),
+            };
             // The maker's failures are the original's (gone, offline, not decodable), so the variant is made here:
             // `with_maker` would make any error its closure returns an `Error::Failed`.
             let made = if let Some(at) = src.poster_ms {
@@ -373,14 +377,15 @@ impl Images {
                 return Ok((d.image.clone(), None));
             }
         }
+        // A file whose drive isn't connected fails as the original's failure (`path_of`).
+        let path = self.catalogs.path_of(&src.location)?;
         let image = if let Some(at) = src.poster_ms {
             // A video: its poster frame stands for it until it plays.
-            Arc::new(display::poster(&path_of(&src.path), at, rotation).map_err(original)?)
+            Arc::new(display::poster(&path, at, rotation).map_err(original)?)
         } else {
             // The read's and the decode's failures are the original's (gone, offline, not decodable), so the variant is
             // made here: `with_maker` would make any error its closure returns an `Error::Failed`. A maker that can't
             // be made is still that.
-            let path = path_of(&src.path);
             let decoded = self.makers.with_maker(|m| m.decode_of_file(&path, view, rotation).map_err(made_error))??;
             Arc::new(decoded)
         };
@@ -405,12 +410,19 @@ mod tests {
     use pg_catalog::fixture::{self, File};
     use pg_model::ids::FolderId;
 
+    /// The app over the home `dir`, on the fixture's drives: a folder the fixture writes by its path text
+    /// (`fixture::state::add_folder`) is opened at that path.
+    fn open_app(dir: &std::path::Path) -> App {
+        let mounts = pg_platform::mounts::Mounts::fixed(fixture::test_mounts(pg_platform::native::PATH_RULES));
+        App::open(Config { mounts, ..Config::in_home(dir) }).unwrap()
+    }
+
     // A file the catalog holds whose original is gone (deleted, or on a drive that is offline) is `Error::Original`,
     // which a caller can branch on, for the viewer's original and for a thumbnail alike; its text says so once.
     #[test]
     fn an_original_that_is_gone_is_error_original() {
         let dir = pg_testkit::run_folder("scratch_app", "original-gone").unwrap();
-        let app = App::open(Config::in_home(&dir)).unwrap();
+        let app = open_app(&dir);
         let folder = if cfg!(windows) { r"D:\pg-test-no-such-folder" } else { "/pg-test-no-such-folder" };
         app.catalogs()
             .with_catalog(|c| {
@@ -463,7 +475,7 @@ mod tests {
         std::fs::create_dir_all(&images).unwrap();
         let file = images.join("bad.png");
         std::fs::write(&file, b"not a picture").unwrap();
-        let app = App::open(Config::in_home(&dir)).unwrap();
+        let app = open_app(&dir);
         let folder = images.to_str().unwrap();
         app.catalogs()
             .with_catalog(|c| {
@@ -504,7 +516,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_app", name).unwrap();
         let images = dir.join("images");
         std::fs::create_dir_all(&images).unwrap();
-        let app = App::open(Config::in_home(&dir)).unwrap();
+        let app = open_app(&dir);
         let folder = images.to_str().unwrap();
         app.catalogs()
             .with_catalog(|c| {
@@ -540,10 +552,12 @@ mod tests {
         assert!(matches!(thumb(2), Err(Error::UnknownFile(_))));
         // A write of the app's whose copy is in progress (its temp recorded): the request waits, then gives up.
         std::fs::write(images.join("gone.jpg"), b"not a picture").unwrap();
-        let temp = pg_platform::native::PATH_RULES.parse(images.join("gone.jpg.tmp").to_str().unwrap()).unwrap();
+        let rules = pg_platform::native::PATH_RULES;
+        let temp = fixture::location(rules, images.join("gone.jpg.tmp").to_str().unwrap()).unwrap();
+        let mounts = fixture::test_mounts(rules);
         app.catalogs()
             .with_catalog(|c| {
-                fixture::state::queue_finished_copy(c, FileId::new(1), "rating", 3, &temp).unwrap();
+                fixture::state::queue_finished_copy(c, FileId::new(1), "rating", 3, &temp, &mounts).unwrap();
                 Ok(())
             })
             .unwrap();

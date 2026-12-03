@@ -5,7 +5,8 @@
 use rusqlite::Connection;
 
 use pg_model::ids::ScanId;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::location::Location;
+use pg_model::rules::PathRules;
 
 use crate::error::{Error, Result};
 
@@ -14,7 +15,7 @@ use crate::error::{Error, Result};
 pub(crate) struct HeldLease<'a> {
     pub(crate) scan: ScanId,
     pub(crate) rules: PathRules,
-    pub(crate) root: &'a RulePath,
+    pub(crate) root: &'a Location,
 }
 
 impl HeldLease<'_> {
@@ -32,7 +33,7 @@ impl HeldLease<'_> {
         }
         Err(match crate::types::covering_root(conn, self.rules, self.root)? {
             None => Error::RootRemoved { root: self.root.clone() },
-            Some(_) => Error::LeaseLost { root: self.rules.display(self.root) },
+            Some(_) => Error::LeaseLost { root: self.rules.display_location(self.root) },
         })
     }
 }

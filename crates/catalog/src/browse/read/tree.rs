@@ -6,9 +6,10 @@ use crate::error::{Error, Result};
 use pg_model::tree::{FolderTree, TreeBuilder};
 
 /// The present links of each folder (its grid entries), counted from the `links_fm` index alone (it is in folder order
-/// and holds `missing`: no sort, no table), and each folder's path.
-pub(super) const FOLDER_COUNTS: &str = "SELECT c.folder_id, (SELECT path FROM folders WHERE id = c.folder_id), c.n
-    FROM (SELECT folder_id, count(*) AS n FROM links WHERE missing = 0 GROUP BY folder_id) c";
+/// and holds `missing`: no sort, no table), and each folder's place and its volume's serial.
+pub(super) const FOLDER_COUNTS: &str = "SELECT c.folder_id, fo.path, c.n, v.serial
+    FROM (SELECT folder_id, count(*) AS n FROM links WHERE missing = 0 GROUP BY folder_id) c
+    JOIN folders fo ON fo.id = c.folder_id JOIN volumes v ON v.id = fo.volume";
 
 /// What the tree's strings take at most: every folder's row, path bytes and components (separators + 1), from the
 /// `folders` table (a few thousand rows, read in a millisecond). The tree has the folders with present files: no
@@ -30,10 +31,9 @@ impl Catalog {
         let mut rows = stmt.query([])?;
         let mut builder = TreeBuilder::with_capacity(rules, folders, bytes, components);
         while let Some(r) = rows.next()? {
-            if let Some(stored) = r.get::<_, Option<Vec<u8>>>(1)? {
-                let path = crate::types::stored_path(rules, &stored)?;
-                builder.add(r.get(0)?, &path, r.get(2)?).map_err(Error::bare)?;
-            }
+            let place: Vec<u8> = r.get(1)?;
+            let folder = crate::types::stored_location(rules, r.get(3)?, &place)?;
+            builder.add(r.get(0)?, &folder, r.get(2)?).map_err(Error::bare)?;
         }
         Ok(builder.build())
     }

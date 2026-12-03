@@ -2,8 +2,8 @@
 //! crate's docs).
 
 use pg_model::ids::FileId;
+use pg_model::location::Location;
 use pg_model::rating::Rating;
-use pg_model::rules::Path as RulePath;
 use pg_model::turns::Turns;
 use pg_model::write::{Write, WriteKind};
 
@@ -15,8 +15,8 @@ pub struct Job {
     /// The rating, or the quarter turns still to write.
     pub write: Write,
     /// Set once the copy of the new content into the original may have started (the temp is complete, and the
-    /// original is open for it): the temp's path, and the write it carries (of the job's kind).
-    pub temp: Option<(RulePath, Write)>,
+    /// original is open for it): the temp's location, and the write it carries (of the job's kind).
+    pub temp: Option<(Location, Write)>,
     /// Failed attempts so far.
     pub attempts: i64,
 }

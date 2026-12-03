@@ -477,6 +477,7 @@ fn probe_row(conn: &Connection, sql: &str, folders: &mut FolderCache, shape: Sha
     let folder = folders.get_or_insert_with(FolderId::new(folder_id), || folder_bytes(conn, folder_id))?;
     let item = WorkItem {
         id: FileId::new(r.get(0)?),
+        folder_volume: folder_volume(conn, folder_id)?,
         folder,
         name: Box::from(r.get_ref(2)?.as_blob()?),
         size: r.get(3)?,
@@ -490,10 +491,17 @@ fn probe_row(conn: &Connection, sql: &str, folders: &mut FolderCache, shape: Sha
     Ok(Some(Found { item, seq, poster: poster.unwrap_or(0) }))
 }
 
-/// A folder's path, as stored.
+/// A folder's place, as stored.
 pub(crate) fn folder_bytes(conn: &Connection, folder: i64) -> Result<Vec<u8>> {
     let mut stmt = conn.prepare_cached(FOLDER_PATH)?;
     Ok(stmt.query_row([folder], |r| r.get(0))?)
+}
+
+/// A folder's volume (its serial): one seek of the folders' and the volumes' primary keys.
+pub(crate) fn folder_volume(conn: &Connection, folder: i64) -> Result<u64> {
+    let mut stmt =
+        conn.prepare_cached("SELECT v.serial FROM folders fo JOIN volumes v ON v.id = fo.volume WHERE fo.id = ?1")?;
+    Ok(stmt.query_row([folder], |r| r.get::<_, i64>(0))?.cast_unsigned())
 }
 
 /// The integer of a key column, if it is one.

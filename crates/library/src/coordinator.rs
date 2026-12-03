@@ -30,7 +30,8 @@ use pg_model::num::count_u64;
 use pg_model::progress::LaneProgress;
 use pg_model::progress::{PassPhase, Progress};
 use pg_model::removal::Volumes;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::location::Location;
+use pg_model::rules::PathRules;
 use pg_platform::drive::Drives;
 use pg_platform::native::PATH_RULES;
 use pg_platform::priority::Priority;
@@ -58,7 +59,7 @@ const COORDINATOR: usize = usize::MAX;
 pub(crate) struct Lane {
     pub(crate) inner: Arc<Inner>,
     service: Arc<Service>,
-    roots: Vec<RulePath>,
+    roots: Vec<Location>,
 }
 
 /// A root's probe: its answer, and when it came, and when the probe running now began.
@@ -106,7 +107,7 @@ struct Registry {
     /// The number the next lane gets. Numbers are not reused: the tally keys its reports by them.
     next_number: usize,
     /// The folders asked for, not yet given to a lane (their root has none yet, or the request is new).
-    scans: VecDeque<RulePath>,
+    scans: VecDeque<Location>,
     /// The crops asked for: the files, and the folder.
     crops: VecDeque<(Vec<FileId>, PathBuf)>,
     /// The cuts asked for: the files. Queued only once confirmed (`Runner::cut_borders`).
@@ -127,7 +128,7 @@ pub(crate) fn lanes_with(sets: &[VolumeSet], volumes: &BTreeSet<u64>) -> Vec<usi
 }
 
 /// The volume of `root` among `volumes`, if it has one.
-fn volume_of(volumes: &[(RulePath, u64)], root: &RulePath) -> Option<u64> {
+fn volume_of(volumes: &[(Location, u64)], root: &Location) -> Option<u64> {
     volumes.iter().find(|(path, _)| path == root).map(|(_, volume)| *volume)
 }
 
@@ -318,7 +319,7 @@ impl Lanes {
     }
 
     /// Folders to walk: each goes to the lane of its root, once the coordinator has routed it.
-    pub(crate) fn request_scans(&self, roots: Vec<RulePath>) {
+    pub(crate) fn request_scans(&self, roots: Vec<Location>) {
         {
             let mut reg = self.registry();
             for root in roots {
@@ -340,16 +341,16 @@ impl Lanes {
 
     /// A library folder was removed: the scans asked for under `root` are dropped, and a walk of a folder under it stops.
     /// That walk writes nothing more: the removal took its lease (`Catalog::remove_root`).
-    pub(crate) fn stop_scans_under(&self, root: &RulePath) {
+    pub(crate) fn stop_scans_under(&self, root: &Location) {
         let rules = PATH_RULES;
         {
             let mut reg = self.registry();
-            reg.scans.retain(|path| !rules.is_under(path, root));
+            reg.scans.retain(|path| !rules.location_under(path, root));
             for lane in &reg.lanes {
-                lane.inner.scans().retain(|path| !rules.is_under(path, root));
-                lane.inner.busy().retain(|path| !rules.is_under(path, root));
+                lane.inner.scans().retain(|path| !rules.location_under(path, root));
+                lane.inner.busy().retain(|path| !rules.location_under(path, root));
                 let running = lane.inner.scanning.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                if running.is_some_and(|path| rules.is_under(&path, root)) {
+                if running.is_some_and(|path| rules.location_under(&path, root)) {
                     lane.inner.ctl.request_stop();
                     lane.service.wake();
                 }
@@ -433,8 +434,8 @@ impl Lanes {
         // The requests are taken before the roots are read (section 2): the app adds a root before it asks for its scan, so
         // every request taken here is for a root the read below includes. A failure before they are routed puts them back.
         let pending = std::mem::take(&mut self.registry().scans);
-        let roots: Vec<RulePath> = match conn.roots() {
-            Ok(roots) => roots.into_iter().map(|r| r.path).collect(),
+        let roots: Vec<Location> = match conn.roots() {
+            Ok(roots) => roots.into_iter().map(|r| r.location).collect(),
             Err(e) => {
                 self.unroute(pending);
                 return Err(e.into());
@@ -466,8 +467,8 @@ impl Lanes {
         }
         let (retiring, next) = {
             let mut reg = self.registry();
-            // The probes are keyed by each root as it is displayed (a path is not ordered, so it is not a key itself).
-            let keys: Vec<String> = roots.iter().map(|root| rules.display(root).to_string()).collect();
+            // The probes are keyed by each root as it is displayed (a location is not ordered, so it is not a key itself).
+            let keys: Vec<String> = roots.iter().map(|root| rules.display_location(root)).collect();
             reg.probes.retain(|key, _| keys.contains(key));
             for (root, key) in roots.iter().zip(&keys) {
                 let probe = reg.probes.entry(key.clone()).or_default();
@@ -481,12 +482,12 @@ impl Lanes {
                     }
                 }
             }
-            let places: Vec<(RulePath, Option<Place>)> = roots
+            let places: Vec<(Location, Option<Place>)> = roots
                 .iter()
                 .zip(&keys)
                 .map(|(root, key)| (root.clone(), reg.probes.get(key).and_then(|probe| probe.place(now))))
                 .collect();
-            let volumes: Vec<(RulePath, u64)> = places
+            let volumes: Vec<(Location, u64)> = places
                 .iter()
                 .filter_map(|(root, place)| match place {
                     Some(Place::Mounted { volume, .. }) => Some((root.clone(), *volume)),
@@ -504,7 +505,7 @@ impl Lanes {
             };
             for lane in &reg.lanes {
                 let place_of =
-                    |root: &RulePath| places.iter().find(|(path, _)| path == root).and_then(|(_, place)| place.clone());
+                    |root: &Location| places.iter().find(|(path, _)| path == root).and_then(|(_, place)| place.clone());
                 lane.inner.set_label(crate::lanes::drive_label(&lane.roots, place_of));
                 // The lane's tuners follow its drive: bound on every round, started again only when it changed.
                 lane.inner.bind_drive(crate::lanes::lane_drive(&lane.roots, place_of).as_ref());
@@ -529,8 +530,8 @@ impl Lanes {
     fn assign_lanes(
         &self,
         reg: &mut Registry,
-        groups: &[Vec<RulePath>],
-        volumes: &[(RulePath, u64)],
+        groups: &[Vec<Location>],
+        volumes: &[(Location, u64)],
     ) -> Result<Vec<Lane>> {
         let mut old: Vec<Option<Lane>> = std::mem::take(&mut reg.lanes).into_iter().map(Some).collect();
         let mut kept: Vec<Lane> = Vec::with_capacity(groups.len());
@@ -588,7 +589,7 @@ impl Lanes {
     }
 
     /// Requests taken from the queue and not routed (the round failed before it routed them) go back to its front.
-    fn unroute(&self, pending: VecDeque<RulePath>) {
+    fn unroute(&self, pending: VecDeque<Location>) {
         requeue(&mut self.registry().scans, pending);
     }
 
@@ -634,11 +635,12 @@ impl Lanes {
     }
 
     /// Asks a root's drive on a thread of its own. Its answer is kept on the root's probe, and wakes the coordinator.
-    fn spawn_probe(self: &Arc<Self>, root: RulePath, key: String, rules: PathRules) -> std::io::Result<()> {
+    fn spawn_probe(self: &Arc<Self>, root: Location, key: String, rules: PathRules) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         let drives = self.drives.clone();
+        let mounts = self.shared.mounts.clone();
         std::thread::Builder::new().name("drive-probe".into()).spawn(move || {
-            let place = probe_place(rules, &root, drives.as_ref());
+            let place = probe_place(rules, &root, &mounts.table(), drives.as_ref());
             if let Some(lanes) = weak.upgrade() {
                 {
                     let mut reg = lanes.registry();
@@ -698,7 +700,7 @@ impl Lanes {
     /// A removal began (`Begun::Started`): its lanes are parked now, without waiting, so no lane starts a round on the
     /// folder's volumes from here (section 1, D1). The rounds running are asked to stop; the removal job waits for them and
     /// takes its own holds before it hides the files.
-    pub(crate) fn park_removal(&self, path: &RulePath, volumes: &Volumes) {
+    pub(crate) fn park_removal(&self, path: &Location, volumes: &Volumes) {
         // The removal is begun now, so its folder is hidden by the hide job again, whatever an earlier removal of it left.
         self.hidden_set().remove(&park_key(path));
         self.shared.parks.park(&park_key(path), volumes.clone());
@@ -724,7 +726,14 @@ impl Lanes {
         };
         let opts = Options::new(Priority::BelowNormal);
         let done = match job {
-            Job::Save(ids, folder) => match pg_crop::save(&catalog, &ids, &folder, &opts, &self.crop_ctl) {
+            Job::Save(ids, folder) => match pg_crop::save(
+                &catalog,
+                &self.shared.mounts.table(),
+                &ids,
+                &folder,
+                &opts,
+                &self.crop_ctl,
+            ) {
                 // A stop tells what was saved (or skipped, or failed) by then, and how many were not reached: the rest is queued
                 // again, and the notice says so.
                 Ok(s) => {
@@ -757,7 +766,8 @@ impl Lanes {
                         let guard = checker.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.is_present(id)
                     };
-                    pg_crop::cut(&catalog, &ids, true, &opts, &self.crop_ctl, &present).map_err(Error::from)
+                    let mounts = self.shared.mounts.table();
+                    pg_crop::cut(&catalog, &mounts, &ids, true, &opts, &self.crop_ctl, &present).map_err(Error::from)
                 }) {
                 Ok(s) => {
                     // The cut's files are forgotten and analyzed again, whether or not the cut is done.
@@ -828,9 +838,9 @@ impl Lanes {
 
 /// Gives each folder of `pending` (the requests taken before `roots` were read, section 2) to the lane of its root. A folder
 /// under no library root is dropped (it isn't in the library: it was removed); one whose root has no lane yet waits for it.
-fn route_scans(reg: &mut Registry, rules: &PathRules, roots: &[RulePath], pending: VecDeque<RulePath>) {
+fn route_scans(reg: &mut Registry, rules: &PathRules, roots: &[Location], pending: VecDeque<Location>) {
     for path in pending {
-        let Some(root) = roots.iter().find(|root| rules.is_under(&path, root)) else { continue };
+        let Some(root) = roots.iter().find(|root| rules.location_under(&path, root)) else { continue };
         match reg.lanes.iter().find(|lane| lane.roots.contains(root)) {
             Some(lane) => {
                 // The walk under way of this folder is the request: a second one would walk the folder again from its start,
@@ -882,7 +892,7 @@ fn finish_retired(weak: &Weak<Lanes>, retiring: Vec<Lane>) {
 }
 
 /// Puts `pending` back at the front of `queue`, in its order, skipping a folder asked for again meanwhile.
-fn requeue(queue: &mut VecDeque<RulePath>, pending: VecDeque<RulePath>) {
+fn requeue(queue: &mut VecDeque<Location>, pending: VecDeque<Location>) {
     for path in pending.into_iter().rev() {
         if !queue.contains(&path) {
             queue.push_front(path);
@@ -1107,9 +1117,9 @@ impl Lanes {
             *adopted = true;
         }
         let markers = catalog.removal_markers().map_err(|e| error_text(&e))?;
-        let pending: Vec<RulePath> = {
+        let pending: Vec<Location> = {
             let hidden = self.hidden_set();
-            markers.into_iter().map(|marker| marker.path).filter(|path| !hidden.contains(&park_key(path))).collect()
+            markers.into_iter().map(|marker| marker.location).filter(|path| !hidden.contains(&park_key(path))).collect()
         };
         for path in &pending {
             self.stop_scans_under(path);
@@ -1147,8 +1157,8 @@ impl Lanes {
     fn delete_hidden(&self, catalog: &Catalog) -> std::result::Result<(), String> {
         let markers = catalog.removal_markers().map_err(|e| error_text(&e))?;
         let hidden = self.hidden_set().clone();
-        let ready: Vec<RulePath> =
-            markers.into_iter().map(|marker| marker.path).filter(|path| hidden.contains(&park_key(path))).collect();
+        let ready: Vec<Location> =
+            markers.into_iter().map(|marker| marker.location).filter(|path| hidden.contains(&park_key(path))).collect();
         if ready.is_empty() {
             return Ok(());
         }
@@ -1201,7 +1211,7 @@ impl Lanes {
     /// the grid is told (D4), and then the park is released. A stop, or a failed hide, keeps the park: the folder may be
     /// partly hidden, and no lane may work on it until the hide completes at a later try. `false` when a stop came while
     /// the lanes were being parked.
-    fn hide_marker(&self, catalog: &Catalog, path: &RulePath) -> std::result::Result<bool, String> {
+    fn hide_marker(&self, catalog: &Catalog, path: &Location) -> std::result::Result<bool, String> {
         #[cfg(test)]
         self.shared.hooks.at_hide(path);
         let key = park_key(path);
@@ -1223,9 +1233,9 @@ impl Lanes {
     }
 }
 
-/// The key a removal parks under: its folder as the rules display it.
-fn park_key(path: &RulePath) -> String {
-    PATH_RULES.display(path).to_string()
+/// The key a removal parks under: its folder's location as the rules display it.
+fn park_key(path: &Location) -> String {
+    PATH_RULES.display_location(path)
 }
 
 /// The key of the parks the removals an earlier run left have, when their markers can't be read: released when those
@@ -1240,9 +1250,10 @@ fn park_earlier_removals(shared: &Shared) {
     match catalog.removal_markers() {
         Ok(markers) => {
             for marker in markers {
-                let volumes =
-                    catalog.removal_volumes(&marker.path).unwrap_or(Volumes { volumes: BTreeSet::new(), all: true });
-                shared.parks.park(&park_key(&marker.path), volumes);
+                let volumes = catalog
+                    .removal_volumes(&marker.location)
+                    .unwrap_or(Volumes { volumes: BTreeSet::new(), all: true });
+                shared.parks.park(&park_key(&marker.location), volumes);
             }
         }
         Err(_) => shared.parks.park(STARTUP_KEY, Volumes { volumes: BTreeSet::new(), all: true }),

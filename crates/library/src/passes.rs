@@ -12,7 +12,7 @@ use pg_jobs::schedule::{Pass, Step};
 use pg_model::ids::FileId;
 use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigger, error_text, tidy};
 use pg_model::num::count_u64;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::location::{Location, ShowLocation};
 use pg_scan::ScanError;
 use pg_span::Counts;
 use pg_thumbs::PassLevel;
@@ -92,8 +92,7 @@ pub(crate) const LOSSES_SAID: u32 = 3;
 pub(crate) fn after_pairing(
     inner: &Inner,
     catalog: &Catalog,
-    rules: PathRules,
-    path: &RulePath,
+    path: &Location,
     pairing: &pg_catalog::pair::Pairing,
 ) {
     // The ids held in the pairing's lists (below one page): one statement at a time (`forget_replaced` pulses per
@@ -121,10 +120,11 @@ pub(crate) fn after_pairing(
         let error = tidy(&format!("the pairing's outbox was not drained: {e}"), ERROR_CAP);
         inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });
     }
-    for (temp, e) in pg_writeback::discard_temps(rules, &pairing.temps) {
+    let mounts = inner.shared.mounts.table();
+    for (temp, e) in pg_writeback::discard_temps(&mounts, &pairing.temps) {
         inner.notify(Notice::ScanFailed {
             root: path.clone(),
-            error: tidy(&format!("can't delete {}: {e}", rules.display(&temp)), ERROR_CAP),
+            error: tidy(&format!("can't delete {}: {e}", mounts.show(&temp)), ERROR_CAP),
             walk: false,
         });
     }
@@ -132,10 +132,10 @@ pub(crate) fn after_pairing(
 
 /// The folder a lane is walking, shown to the coordinator until the guard drops: the mark is cleared however the walk ends,
 /// a panic included.
-struct Walking<'a>(&'a Mutex<Option<RulePath>>);
+struct Walking<'a>(&'a Mutex<Option<Location>>);
 
 impl<'a> Walking<'a> {
-    fn begin(slot: &'a Mutex<Option<RulePath>>, path: &RulePath) -> Self {
+    fn begin(slot: &'a Mutex<Option<Location>>, path: &Location) -> Self {
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.clone());
         Self(slot)
     }
@@ -180,8 +180,8 @@ impl Pass<Cx<'_>> for Scans {
             shared.hooks.at_pop(&path);
             // The roots as they are at this pop, not at the pass's start: a folder added while an earlier walk ran is in
             // them (section 2). Roots are few, so this is one indexed read per walk. A read that fails puts the folder back.
-            let library: Vec<RulePath> = match cx.catalog.roots() {
-                Ok(roots) => roots.into_iter().map(|r| r.path).collect(),
+            let library: Vec<Location> = match cx.catalog.roots() {
+                Ok(roots) => roots.into_iter().map(|r| r.location).collect(),
                 Err(e) => {
                     cx.inner.push_front_scan(path);
                     return Err(Error::from(e).into());
@@ -189,13 +189,14 @@ impl Pass<Cx<'_>> for Scans {
             };
             // A folder asked for that is no longer in the library is skipped: a removed folder, whose scans the removal
             // stopped.
-            if !library.iter().any(|l| rules.is_under(&path, l)) {
+            if !library.iter().any(|l| rules.location_under(&path, l)) {
                 continue;
             }
             walked = true;
             let scanned = {
                 let _walking = Walking::begin(&cx.inner.scanning, &path);
-                pg_scan::scan(cx.catalog, &path, &cx.inner.ctl)
+                // The mounts as they are now: a drive that came or went since the last walk is where it is now.
+                pg_scan::scan(cx.catalog, &path, &shared.mounts.table(), &cx.inner.ctl)
             };
             // How the walk ended, for the log (the folder itself is traced by the scan): the losses and failures say so at
             // info, the rest at debug.
@@ -220,7 +221,7 @@ impl Pass<Cx<'_>> for Scans {
             // What the pairing's committed batches did is acted on however the walk ended (section 5): a walk that failed
             // after them carries them in its error.
             if let Some(pairing) = scanned.as_ref().map_or_else(ScanError::pairing, |s| Some(&s.pairing)) {
-                after_pairing(cx.inner, cx.catalog, rules, &path, pairing);
+                after_pairing(cx.inner, cx.catalog, &path, pairing);
             }
             match scanned {
                 Ok(s) => {
@@ -310,7 +311,8 @@ impl Pass<Cx<'_>> for Import {
         let _pass = pass.enter();
         let volumes = cx.inner.volume_set();
         let opts = cx.inner.options(TunedPass::Import);
-        let s = pg_import::import_while(cx.catalog, &opts, &volumes, &|| true, &cx.inner.ctl)?;
+        let mounts = cx.inner.shared.mounts.table();
+        let s = pg_import::import_while(cx.catalog, &mounts, &opts, &volumes, &|| true, &cx.inner.ctl)?;
         if s.files > 0 {
             cx.inner.imported();
         }
@@ -341,6 +343,7 @@ impl Pass<Cx<'_>> for Hashes {
         let volumes = cx.inner.volume_set();
         let s = pg_import::hashes::hash(
             cx.catalog,
+            &cx.inner.shared.mounts.table(),
             &cx.inner.options(TunedPass::Hashes),
             &volumes,
             &|| features.get().duplicates,
@@ -415,6 +418,7 @@ impl Pass<Cx<'_>> for Borders {
         let volumes = cx.inner.volume_set();
         let s = pg_borders::find_while(
             cx.catalog,
+            &cx.inner.shared.mounts.table(),
             &cx.inner.options(TunedPass::Borders),
             &volumes,
             &|| features.get().borders,
@@ -456,6 +460,7 @@ impl Pass<Cx<'_>> for Thumbs {
         let ran = pg_thumbs::run_while(
             thumbs,
             &cx.inner.shared.catalog_path,
+            &cx.inner.shared.mounts.table(),
             height,
             &opts,
             &volumes,
@@ -527,6 +532,7 @@ impl Pass<Cx<'_>> for Placeholders {
         let opts = cx.inner.options(TunedPass::Placeholders);
         let ran = pg_thumbs::placeholders::run_while(
             cx.catalog,
+            &cx.inner.shared.mounts.table(),
             thumbs,
             &opts,
             &volumes,

@@ -181,10 +181,10 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
     };
     let files_before = counts(&copy)?.into_iter().find(|(t, _)| t == "files").unwrap().1;
     let started = Instant::now();
-    catalog.begin_removal(root.id, &root.path).unwrap();
-    catalog.hide_pages(&root.path).unwrap();
+    catalog.begin_removal(root.id, &root.location).unwrap();
+    catalog.hide_pages(&root.location).unwrap();
     let driven = catalog.drive_removals(&mut |_| true).unwrap();
-    let folder = pg_platform::native::PATH_RULES.display(&root.path);
+    let folder = pg_platform::native::PATH_RULES.display_location(&root.location);
     eprintln!(
         "removal of {folder}: {} files deleted, {} deferred, in {:.2?}",
         driven.files,

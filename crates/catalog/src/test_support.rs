@@ -7,6 +7,7 @@ use crate::{Catalog, Prior, Recorded, ScanLease, ScannedFile, Versions, WorkItem
 use pg_model::analysis::{Analysis, ImageFacts, Media, Taken};
 use pg_model::format::Format;
 use pg_model::ids::{FileId, FileIdentity, FolderId, LinkId, ScanId};
+use pg_model::location::Location;
 use pg_model::media::Ext;
 use pg_model::name::Name;
 use pg_model::orientation::Orientation;
@@ -21,9 +22,16 @@ pub(crate) fn versions() -> Versions {
     Versions::current()
 }
 
-/// A path under `rules`, from its text as the tests write it, in the Windows form (`D:\p\sub`), which [`spelled`]
-/// turns into the form of `rules` (`/p/sub` under POSIX).
-pub(crate) fn p(rules: PathRules, text: &str) -> RulePath {
+/// A location under `rules`, from its text as the tests write it, in the Windows form (`D:\p\sub`), which [`spelled`]
+/// turns into the form of `rules` (`/p/sub` under POSIX): the test drive's volume and the parts
+/// ([`fixture::location`]).
+pub(crate) fn p(rules: PathRules, text: &str) -> Location {
+    fixture::location(rules, &spelled(rules, text)).expect("a test path")
+}
+
+/// A full path under `rules`, from its text as [`p`] reads it: for what stays a path (a folder the user picks, a path
+/// the system names).
+pub(crate) fn full(rules: PathRules, text: &str) -> RulePath {
     rules.parse(&spelled(rules, text)).expect("a test path")
 }
 
@@ -69,25 +77,25 @@ pub(crate) fn state(c: &Catalog, id: FileId) -> (bool, i64) {
 /// it. Written as `Catalog::begin_scan` writes them, without its refusal of an overlapping walk: the tests of the
 /// writers begin walks one after another, or several of one folder, without ending them (the lease's own rules are
 /// tested through `begin_scan`).
-pub(crate) fn begin(c: &mut Catalog, root: &RulePath) -> ScanId {
-    let bytes = c.rules().join(root);
+pub(crate) fn begin(c: &mut Catalog, root: &Location) -> ScanId {
+    let rules = c.rules();
     crate::roots::ensure_seen(&c.conn).unwrap();
     // As `begin_scan` does: a walk starts with no rows seen (the previous walk's set went with its lease).
     c.conn.execute("DELETE FROM temp.scan_seen", []).unwrap();
     c.conn.execute("DELETE FROM temp.scan_seen_links", []).unwrap();
     c.seen.reset();
-    crate::roots::open_walk(&c.conn, &bytes, "a test").unwrap()
+    crate::roots::open_walk(&c.conn, rules, root, "a test").unwrap()
 }
 
 /// The lease of the walk `scan` of `root` ([`begin`]), to run its end through (`pair_after_scan`, `mark_missing`) as
 /// the walk does. It is not given back when dropped: the test goes on with the walk, or ends it (`mark_missing` does).
-pub(crate) fn lease<'c>(c: &'c mut Catalog, scan: ScanId, root: &RulePath) -> ManuallyDrop<ScanLease<'c>> {
+pub(crate) fn lease<'c>(c: &'c mut Catalog, scan: ScanId, root: &Location) -> ManuallyDrop<ScanLease<'c>> {
     ManuallyDrop::new(ScanLease::new(c, scan, root.clone()))
 }
 
 /// The rows a walk compares `identities` with, the files it listed in `folder` just now: the folder's rows, read
 /// before the listing ([`Catalog::folder_rows`]), then the others' by identity ([`Catalog::prior_states`]).
-pub(crate) fn listed(c: &Catalog, folder: &RulePath, identities: &[FileIdentity]) -> Vec<Option<Prior>> {
+pub(crate) fn listed(c: &Catalog, folder: &Location, identities: &[FileIdentity]) -> Vec<Option<Prior>> {
     let rows = c.folder_rows(folder).unwrap();
     c.prior_states(&rows, identities).unwrap()
 }

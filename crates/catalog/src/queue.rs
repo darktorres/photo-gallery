@@ -20,8 +20,8 @@ use pg_model::ids::FileId;
 use pg_model::media::Kind;
 use pg_model::num::count_u64;
 use pg_model::orientation::Orientation;
+use pg_model::location::Location;
 use pg_model::rating::Rating;
-use pg_model::rules::Path as RulePath;
 use pg_model::turns::Turns;
 use pg_model::write::{Write, WriteKind};
 use pg_model::{write_rating, write_rotation};
@@ -185,8 +185,8 @@ impl Catalog {
         Ok(Ready { job: self.job_at(r)?, queued: r.get(6)?, rowid: r.get(7)? })
     }
 
-    /// A job read from a row of `file_writes` (`file_id, kind, value, temp, temp_value, attempts` as the probes select
-    /// them).
+    /// A job read from a row of `file_writes` (`file_id, kind, value, temp, temp_value, attempts`, then the two columns of
+    /// the probe's order, then the temp's volume serial, as [`READY_PROBE`] selects them).
     fn job_at(&self, r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         let kind: String = r.get(1)?;
         let kind = WriteKind::from_key(&kind).ok_or_else(|| bad_value(1, Type::Text, "file_writes.kind", &kind))?;
@@ -199,13 +199,15 @@ impl Catalog {
         };
         let temp: Option<Vec<u8>> = r.get(3)?;
         let temp_value = write_at(4, "file_writes.temp_value")?;
-        // The temp's path is the rules' bytes (`record_temp`); one that doesn't parse is a damaged row.
+        // The temp's location is its volume's serial and the rules' bytes of its place (`record_write_temp`); one that
+        // doesn't read is a damaged row.
         let temp = match temp {
-            Some(bytes) => Some(
-                self.rules()
-                    .parse_stored(&bytes)
-                    .map_err(|_| bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes)))?,
-            ),
+            Some(bytes) => {
+                let serial: i64 = r.get(8)?;
+                Some(self.rules().parse_location(serial.cast_unsigned(), &bytes).ok_or_else(|| {
+                    bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes))
+                })?)
+            }
             None => None,
         };
         Ok(Job {
@@ -261,14 +263,16 @@ impl Catalog {
     ///
     /// `false` when the job's row is no longer there (it was removed after the writer read it, so nothing is recorded): the
     /// copy must not start then. The caller leaves the original as it is.
-    pub fn record_write_temp(&self, job: &Job, temp: &RulePath, write: Write, record: TempRecord) -> Result<bool> {
+    pub fn record_write_temp(&self, job: &Job, temp: &Location, write: Write, record: TempRecord) -> Result<bool> {
         let conn = &self.conn;
-        let bytes = self.rules().join(temp);
+        let bytes = self.rules().join(temp.place());
         let tx = crate::transaction::durable_transaction(conn)?;
+        let volume = crate::types::volume_id(&tx, temp.volume())?;
         // Not for a file hidden since the job was picked (a removal is under way): its temp would then be the only copy
         // of the edit with nothing that finishes it.
         let recorded = tx.execute(
-            "UPDATE file_writes SET temp = ?3, temp_value = ?4, temp_hash = ?5, before_size = ?6, before_mtime = ?7
+            "UPDATE file_writes SET temp = ?3, temp_value = ?4, temp_hash = ?5, before_size = ?6, before_mtime = ?7,
+                temp_volume = ?8
              WHERE file_id = ?1 AND kind = ?2 AND EXISTS (SELECT 1 FROM files WHERE id = ?1 AND missing = 0)",
             params![
                 job.file_id.get(),
@@ -277,7 +281,8 @@ impl Catalog {
                 write.stored(),
                 &record.hash.0[..],
                 record.before.0,
-                record.before.1
+                record.before.1,
+                volume
             ],
         )?;
         tx.commit()?;
@@ -307,7 +312,8 @@ impl Catalog {
     /// the file (the writer's recovery does this when the copy never started). The temp file is the caller's to remove.
     pub fn clear_temp(&self, job: &Job) -> Result<()> {
         self.conn.execute(
-            "UPDATE file_writes SET temp = NULL, temp_value = NULL, temp_hash = NULL, before_size = NULL, before_mtime = NULL
+            "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL, temp_hash = NULL,
+                before_size = NULL, before_mtime = NULL
              WHERE file_id = ?1 AND kind = ?2",
             params![job.file_id.get(), job.kind().key()],
         )?;
@@ -386,8 +392,8 @@ impl Catalog {
             }
         }
         tx.execute(
-            "UPDATE file_writes SET temp = NULL, temp_value = NULL, temp_hash = NULL, before_size = NULL,
-                before_mtime = NULL, attempts = 0, error = NULL
+            "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL, temp_hash = NULL,
+                before_size = NULL, before_mtime = NULL, attempts = 0, error = NULL
              WHERE file_id = ?1 AND kind = ?2",
             params![file_id, kind],
         )?;
@@ -439,7 +445,8 @@ const _: () = assert!(MAX_ATTEMPTS == 5, "READY_PROBE and the partial indexes of
 /// predicate (`attempts < 5 AND parked_folder IS NULL`) is written out here, so the planner can use the partial index,
 /// and the probe reads the first index entry of its (class, attempts) prefix, with no sort. The `queued` and `rowid`
 /// columns after the job's six are the order.
-const READY_PROBE: &str = "SELECT file_id, kind, value, temp, temp_value, attempts, queued, rowid FROM file_writes
+const READY_PROBE: &str = "SELECT file_id, kind, value, temp, temp_value, attempts, queued, rowid,
+         (SELECT serial FROM volumes WHERE id = temp_volume) FROM file_writes
      WHERE (temp IS NULL) = ?1 AND attempts = ?2 AND queued <= unixepoch() - ?3 * (?2 + 1)
        AND attempts < 5 AND parked_folder IS NULL
      ORDER BY queued, rowid LIMIT 1";
@@ -455,7 +462,8 @@ struct Ready {
 /// order test, with nothing skipped. A plain `WHERE` with no `INDEXED BY`: the index it once read by name (`file_writes_next`)
 /// is dropped (write-back follow-up A), and the test compares the rows the query returns, not its plan.
 #[cfg(test)]
-const NEXT_READY_REFERENCE: &str = "SELECT file_id, kind, value, temp, temp_value, attempts FROM file_writes
+const NEXT_READY_REFERENCE: &str = "SELECT file_id, kind, value, temp, temp_value, attempts, queued, rowid,
+         (SELECT serial FROM volumes WHERE id = temp_volume) FROM file_writes
      WHERE attempts < ?1 AND queued <= unixepoch() - ?2 * (attempts + 1) AND file_id NOT IN rarray(?3)
      ORDER BY temp IS NULL, queued, rowid LIMIT 1";
 
@@ -751,17 +759,18 @@ mod tests {
             let name: &'static str = Box::leak(format!("f{id}.jpg").into_boxed_str());
             fixture::insert(&c, &[fixture::File::new(FileId::new(id), FolderId::new(1), name, 7, 8)]).unwrap();
             c.queue_rotation(FileId::new(id), Turns::new(1)).unwrap();
-            let temp = PathRules::Windows.parse(&format!(r"D:\p\.f{id}.jpg.rotation.pg-write")).unwrap();
-            let temp_bytes = PathRules::Windows.join(&temp);
+            let temp = fixture::location(PathRules::Windows, &format!(r"D:\p\.f{id}.jpg.rotation.pg-write")).unwrap();
+            let temp_bytes = PathRules::Windows.join(temp.place());
+            let temp_volume = crate::types::volume_id(&c.conn, temp.volume()).unwrap();
             let attempts = i64::try_from(next(7)).unwrap();
             let queued = now - 10 - i64::try_from(next(60)).unwrap() * 3;
             let temped = next(3) == 0;
             c.conn
                 .execute(
                     "UPDATE file_writes SET attempts = ?2, queued = ?3, temp = CASE WHEN ?4 THEN ?5 END,
-                        temp_value = CASE WHEN ?4 THEN value END
+                        temp_volume = CASE WHEN ?4 THEN ?6 END, temp_value = CASE WHEN ?4 THEN value END
                      WHERE file_id = ?1 AND kind = 'rotation'",
-                    params![id, attempts, queued, temped, temp_bytes],
+                    params![id, attempts, queued, temped, temp_bytes, temp_volume],
                 )
                 .unwrap();
         }
@@ -798,11 +807,12 @@ mod tests {
         c.conn.execute("UPDATE file_writes SET queued = 10 WHERE file_id = 1", []).unwrap();
         c.conn.execute("UPDATE file_writes SET queued = 20 WHERE file_id = 2", []).unwrap();
         assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(1), "the older one first");
-        let temp = PathRules::Windows.parse(r"E:\p\.a.png.rotation.pg-write").unwrap();
+        let temp = fixture::location(PathRules::Windows, r"E:\p\.a.png.rotation.pg-write").unwrap();
+        let volume = crate::types::volume_id(&c.conn, temp.volume()).unwrap();
         c.conn
             .execute(
-                "UPDATE file_writes SET temp = ?3, temp_value = value WHERE file_id = ?1 AND kind = ?2",
-                params![2, "rotation", PathRules::Windows.join(&temp)],
+                "UPDATE file_writes SET temp = ?3, temp_volume = ?4, temp_value = value WHERE file_id = ?1 AND kind = ?2",
+                params![2, "rotation", PathRules::Windows.join(temp.place()), volume],
             )
             .unwrap();
         assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(2), "a recorded temp first");
@@ -851,7 +861,7 @@ mod tests {
         // Three turns recorded in a temp; then one more turn (a full circle in all), and a failed copy.
         c.queue_rotation(FileId::new(1), Turns::new(3)).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
-        let temp = PathRules::Windows.parse(r"D:\p\.b.jpg.rotation.pg-write").unwrap();
+        let temp = fixture::location(PathRules::Windows, r"D:\p\.b.jpg.rotation.pg-write").unwrap();
         let three = Write::Rotation(Turns::new(3));
         c.record_write_temp(&job, &temp, three, recorded()).unwrap();
         c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap();
@@ -881,7 +891,7 @@ mod tests {
         c.set_rating(FileId::new(2), Rating::new(3), true).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         assert_eq!((job.file_id, job.kind()), (FileId::new(2), WriteKind::Rating));
-        let temp = PathRules::Windows.parse(r"E:\p\.a.png.rating.pg-write").unwrap();
+        let temp = fixture::location(PathRules::Windows, r"E:\p\.a.png.rating.pg-write").unwrap();
         let (three, five) = (Rating::new(3).unwrap(), Rating::new(5).unwrap());
         c.record_write_temp(&job, &temp, Write::Rating(Some(three)), recorded()).unwrap();
         c.set_rating(FileId::new(2), Some(five), true).unwrap();
@@ -909,7 +919,7 @@ mod tests {
         let c = library(PathRules::Windows);
         c.set_rating(FileId::new(2), Rating::new(3), true).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
-        let temp = PathRules::Windows.parse(r"E:\p\.a.png.rating.pg-write").unwrap();
+        let temp = fixture::location(PathRules::Windows, r"E:\p\.a.png.rating.pg-write").unwrap();
         let three = Write::Rating(Rating::new(3));
         c.record_write_temp(&job, &temp, three, recorded()).unwrap();
         let stuck = |c: &Catalog| {
@@ -1026,7 +1036,7 @@ mod tests {
         c.set_rating(FileId::new(2), Rating::new(3), true).unwrap();
         let job = c.next_write(0).unwrap().unwrap();
         assert_eq!(c.temp_record(&job).unwrap(), None, "no temp, no record");
-        let temp = PathRules::Windows.parse(r"E:\p\.a.png.rating.pg-write").unwrap();
+        let temp = fixture::location(PathRules::Windows, r"E:\p\.a.png.rating.pg-write").unwrap();
         assert!(c.record_write_temp(&job, &temp, job.write, recorded()).unwrap());
         assert_eq!(c.temp_record(&job).unwrap(), Some(recorded()));
         c.clear_temp(&job).unwrap();

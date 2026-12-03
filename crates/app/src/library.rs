@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pg_jobs::NoticeSink;
 use pg_jobs::events::Bus;
-use pg_library::folders::AddError;
+use pg_library::folders::{AddError, Added};
 use pg_library::mask::PassMask;
 use pg_library::runner::{JobWaker, Runner, RunnerConfig};
 use pg_library::shared::{FeatureCell, Generation, HeightCell};
@@ -23,8 +23,10 @@ use pg_model::notice::{Notice, Op, Trigger};
 use pg_model::progress::LaneProgress;
 use pg_model::progress::Progress;
 use pg_model::removal::Begun;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::{Location, ShowLocation};
 use pg_model::size::ThumbHeight;
+use pg_platform::drive::SystemDrives;
+use pg_platform::mounts::Mounts;
 use pg_thumbcache::ThumbCache;
 use pg_writeback::{WriteStatus, Writer};
 
@@ -77,14 +79,15 @@ fn spawn_writer(
     thumbs: Arc<ThumbCache>,
     changes: Arc<Bus<Change>>,
     notices: Arc<dyn NoticeSink>,
+    mounts: Arc<Mounts>,
     start: &StartConfig,
 ) -> pg_writeback::Result<Writer> {
     #[cfg(feature = "fault")]
     if let Some(fault) = start.writer_fault {
-        return Writer::start_with_fault(catalog_path, thumbs, changes, fault, notices);
+        return Writer::start_with_fault(catalog_path, thumbs, changes, fault, notices, mounts);
     }
     let _ = start;
-    Writer::start(catalog_path, thumbs, changes, notices)
+    Writer::start(catalog_path, thumbs, changes, notices, mounts)
 }
 
 /// The started job, and its writer when there is one.
@@ -100,6 +103,8 @@ pub struct Library {
     /// Where the job's and the writer's notices go (the inbox): the writer posts its failures there, and the library its
     /// stop ([`Library::tend`]).
     notices: Arc<dyn NoticeSink>,
+    /// Where the volumes are mounted, shared by the job and the writer.
+    mounts: Arc<Mounts>,
 }
 
 /// The writer and its restarts.
@@ -160,23 +165,26 @@ impl Library {
         heights: HeightCell,
         features: FeatureCell,
         notices: Arc<dyn NoticeSink>,
+        mounts: Arc<Mounts>,
         start: StartConfig,
     ) -> Result<Library> {
         notices.resolve(Trigger::Status);
         let changes = Arc::new(Bus::new(256));
-        let runner = Runner::start(
+        let runner = Runner::start_with_drives(
             catalog_path.clone(),
             thumbs.clone(),
             heights,
             features,
             changes.clone(),
             notices.clone(),
+            (Arc::new(SystemDrives), mounts.clone()),
             start.runner.clone(),
         )
         .map_err(failed)?;
         let writer = if start.writer {
-            let writer = spawn_writer(catalog_path.clone(), thumbs.clone(), changes.clone(), notices.clone(), &start)
-                .map_err(failed)?;
+            let (path, notices, mounts) = (catalog_path.clone(), notices.clone(), mounts.clone());
+            let writer =
+                spawn_writer(path, thumbs.clone(), changes.clone(), notices, mounts, &start).map_err(failed)?;
             Some(Mutex::new(WriterSlot {
                 writer,
                 restarts: 0,
@@ -188,7 +196,7 @@ impl Library {
         } else {
             None
         };
-        Ok(Library { runner, writer, catalog_path, thumbs, changes, notices })
+        Ok(Library { runner, writer, catalog_path, thumbs, changes, notices, mounts })
     }
 
     /// Whether the job has nothing left to do (`Runner::quiescent`), and every write queued in the catalog is written.
@@ -241,8 +249,14 @@ impl Library {
         }
         slot.retry_at = None;
         slot.restarts += 1;
-        match Writer::start(self.catalog_path.clone(), self.thumbs.clone(), self.changes.clone(), self.notices.clone())
-        {
+        let restarted = Writer::start(
+            self.catalog_path.clone(),
+            self.thumbs.clone(),
+            self.changes.clone(),
+            self.notices.clone(),
+            self.mounts.clone(),
+        );
+        match restarted {
             Ok(writer) => {
                 // The old writer's thread has ended, so dropping it doesn't wait.
                 slot.writer = writer;
@@ -306,17 +320,17 @@ impl Library {
     }
 
     /// Scan these folders (the job skips folders no longer in the library).
-    pub fn scan(&self, roots: Vec<RulePath>) {
+    pub fn scan(&self, roots: Vec<Location>) {
         self.runner.scan(roots);
     }
 
     /// A library folder was removed: its scans are dropped, and one in progress stops (`Runner::stop_scans_under`).
-    pub fn stop_scans_under(&self, root: &RulePath) {
+    pub fn stop_scans_under(&self, root: &Location) {
         self.runner.stop_scans_under(root);
     }
 
     /// A folder's removal began: its lanes are parked on its volumes (`Runner::park_removal`).
-    pub fn park_removal(&self, path: &RulePath, volumes: &pg_model::removal::Volumes) {
+    pub fn park_removal(&self, path: &Location, volumes: &pg_model::removal::Volumes) {
         self.runner.park_removal(path, volumes);
     }
 
@@ -391,12 +405,16 @@ pub struct LibraryService {
     /// Set by the inbox when it replayed a queued Retry at the app's start: the job is woken once it starts, for the
     /// files the Retry marked.
     retry_wake: Arc<RetryWake>,
+    /// Where the volumes are mounted (the system's table): a folder added is located by it, the job and the writer
+    /// open the catalog's locations by it, and the words show them by it.
+    mounts: Arc<Mounts>,
 }
 
 impl LibraryService {
     pub(crate) fn new(
         catalog_path: PathBuf,
         catalogs: Arc<Catalogs>,
+        mounts: Arc<Mounts>,
         thumbs: Arc<ThumbCache>,
         inbox: Arc<dyn NoticeSink>,
         retry_wake: Arc<RetryWake>,
@@ -413,7 +431,13 @@ impl LibraryService {
             start: Mutex::new(start),
             cell: OnceLock::new(),
             retry_wake,
+            mounts,
         }
+    }
+
+    /// Where the volumes are mounted: the table the job and the words read.
+    pub fn mounts(&self) -> &Arc<Mounts> {
+        &self.mounts
     }
 
     /// Sets the passes each round runs. Before the job starts it is the job's first setting; after, the next round uses it.
@@ -457,6 +481,7 @@ impl LibraryService {
             self.heights.clone(),
             self.features.clone(),
             self.inbox.clone(),
+            self.mounts.clone(),
             start.clone(),
         )?;
         // The scans asked for before the app quit are walked now: their requests are kept until each complete walk ends.
@@ -506,17 +531,20 @@ impl LibraryService {
         }
     }
 
-    /// Add a folder to the library, at the path given (exact): normalized, and scanned. Returns the normalized folder
-    /// and whether it was new; a folder already in the library is rescanned.
-    pub fn add_folder(&self, path: &std::path::Path) -> Result<(RulePath, bool)> {
-        let add = || -> Result<(RulePath, bool)> {
-            self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, path)))?.map_err(|e| match e {
+    /// Add a folder to the library, at the path given (exact): normalized, located on its volume, and scanned. Returns
+    /// the folder (its location and its real path) and whether it was new; a folder already in the library is
+    /// rescanned. The mounts are read again first: the folder may be on a drive that came since they were.
+    pub fn add_folder(&self, path: &std::path::Path) -> Result<Added> {
+        self.mounts.refresh();
+        let add = || -> Result<Added> {
+            let mounts = self.mounts.table();
+            self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(|e| match e {
                 AddError::Refused { folder, reason } => Error::FolderRefused { folder, reason },
                 AddError::Path(e) => Error::FolderPath(e),
                 AddError::Catalog(e) => Error::Catalog(e),
             })
         };
-        let (root, added) = match add() {
+        let added = match add() {
             // A removal kept for its unfinished writes refuses the add. With the library not running nothing else finishes
             // it, so the removals are finished here, and the add is tried again.
             Err(Error::FolderRefused { .. }) if self.running().is_none() => {
@@ -527,12 +555,12 @@ impl LibraryService {
         };
         // The scan is asked for in the catalog before the job is asked: a scan the app quits before it finishes is walked at
         // the next start. A request that can't be kept is said, and the scan still runs now.
-        if let Err(e) = self.record_scans(std::slice::from_ref(&root)) {
+        if let Err(e) = self.record_scans(std::slice::from_ref(&added.location)) {
             self.inbox.post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) });
         }
         match self.running() {
             Some(library) => {
-                library.scan(vec![root.clone()]);
+                library.scan(vec![added.location.clone()]);
             }
             // The folder is in the library, and its scan is kept for the library's start: the inbox says so, at the add.
             None => {
@@ -542,34 +570,30 @@ impl LibraryService {
                 });
             }
         }
-        Ok((root, added))
+        Ok(added)
     }
 
     /// Records that `roots` are asked to be scanned (`Catalog::request_scan`): the request is kept in the catalog until
     /// the folder's complete walk ends, so a scan the app quits before it finishes runs at the next start.
-    fn record_scans(&self, roots: &[RulePath]) -> Result<()> {
+    fn record_scans(&self, roots: &[Location]) -> Result<()> {
         for root in roots {
             self.catalogs.with_catalog(|c| c.request_scan(root))?;
         }
         Ok(())
     }
 
-    /// Deletes the temp file `bytes` (the rules' bytes) that a discard or a removal left behind. Deleted, or gone, its record
-    /// is dropped; when it can't be deleted the record stays for the next start, and its path is returned so the caller says so.
-    fn unlink_leftover(&self, bytes: &[u8]) -> Option<RulePath> {
-        let rules = pg_platform::native::PATH_RULES;
-        let Some(temp) = rules.parse_bytes(bytes) else {
-            // Not a path of this platform: there is nothing to delete, so the record goes.
-            self.forget_leftover(bytes);
-            return None;
-        };
-        match pg_writeback::discard_temps(rules, std::slice::from_ref(&temp)).into_iter().next() {
-            Some((path, e)) => {
-                tracing::warn!("{}: the temp file wasn't deleted: {e:#}", rules.display(&path));
-                Some(path)
+    /// Deletes the temp file at `temp` that a discard or a removal left behind. Deleted, or gone, its record is dropped;
+    /// when it can't be deleted (its drive isn't connected, or it is in use) the record stays for the next start, and its
+    /// location is returned so the caller says so.
+    fn unlink_leftover(&self, temp: &Location) -> Option<Location> {
+        let mounts = self.mounts.table();
+        match pg_writeback::discard_temps(&mounts, std::slice::from_ref(temp)).into_iter().next() {
+            Some((at, e)) => {
+                tracing::warn!("{}: the temp file wasn't deleted: {e:#}", mounts.show(&at));
+                Some(at)
             }
             None => {
-                self.forget_leftover(bytes);
+                self.forget_leftover(temp);
                 None
             }
         }
@@ -577,8 +601,8 @@ impl LibraryService {
 
     /// Drops the record of a leftover that is gone. A record that can't be dropped is logged, and kept: the next start
     /// deletes the temp (again) and tries the record once more.
-    fn forget_leftover(&self, bytes: &[u8]) {
-        if let Err(e) = self.catalogs.with_catalog(|c| c.clear_temp_leftover(bytes)) {
+    fn forget_leftover(&self, temp: &Location) {
+        if let Err(e) = self.catalogs.with_catalog(|c| c.clear_temp_leftover(temp)) {
             tracing::warn!("a temp file's record wasn't cleared: {}", pg_model::error::chain(&e));
         }
     }
@@ -588,8 +612,8 @@ impl LibraryService {
     fn retry_leftovers(&self) {
         match self.catalogs.with_catalog(|c| c.temp_leftovers()) {
             Ok(leftovers) => {
-                for bytes in &leftovers {
-                    self.unlink_leftover(bytes);
+                for temp in &leftovers {
+                    self.unlink_leftover(temp);
                 }
             }
             Err(e) => tracing::warn!("the temp files left behind weren't listed: {}", pg_model::error::chain(&e)),
@@ -597,14 +621,14 @@ impl LibraryService {
     }
 
     /// Remove a folder from the library for good, by its id (from the roots `Point::roots` reads): its files, their analyses,
-    /// ratings and thumbnails, and its folders. `expected` is the folder the caller showed (`RulePath`, as the roots have
-    /// it). The folder leaves the library at once (`Catalog::begin_removal`), and a scan of it in progress stops. Then the
+    /// ratings and thumbnails, and its folders. `expected` is the folder the caller showed (its location, as the roots
+    /// have it). The folder leaves the library at once (`Catalog::begin_removal`), and a scan of it in progress stops. Then the
     /// library's removal job parks the folder's lanes, hides its files and publishes `Change::Scanned` (the grid and the
     /// tree read again), and deletes them; when the library is not running, all of that runs here. Returns what the
     /// catalog found: [`Begun::Changed`] when the id names another folder now (nothing was changed).
-    pub fn remove_folder(&self, id: RootId, expected: &RulePath) -> Result<Begun> {
+    pub fn remove_folder(&self, id: RootId, expected: &Location) -> Result<Begun> {
         let begun = self.catalogs.with_catalog(|c| c.begin_removal(id, expected))?;
-        if let Begun::Started { path, volumes } = &begun {
+        if let Begun::Started { location: path, volumes } = &begun {
             match self.running() {
                 Some(library) => {
                     // The lanes that read the folder are parked before the removal's files are hidden: from now on no lane
@@ -646,20 +670,20 @@ impl LibraryService {
     }
 
     /// The folders whose removal is not finished, with the rows each keeps for an unfinished write (`Catalog::removal_markers`).
-    pub fn pending_removals(&self) -> Result<Vec<(RulePath, u64)>> {
+    pub fn pending_removals(&self) -> Result<Vec<(Location, u64)>> {
         let markers = self.catalogs.with_catalog(|c| c.removal_markers())?;
-        Ok(markers.into_iter().map(|m| (m.path, m.deferred)).collect())
+        Ok(markers.into_iter().map(|m| (m.location, m.deferred)).collect())
     }
 
     /// Gives up a removal kept for its unfinished writes (`Catalog::discard_removal`): the changes are dropped, their temp
     /// files are unlinked (one that can't be is logged), and the thumbnails of the files are dropped. `false` when no such
     /// removal is pending.
-    pub fn discard_removal(&self, path: &RulePath) -> Result<bool> {
+    pub fn discard_removal(&self, path: &Location) -> Result<bool> {
         let Some(discarded) = self.catalogs.with_catalog(|c| c.discard_removal(path))? else { return Ok(false) };
         // Each temp is the only copy of an edit the user made. One that can't be deleted now stays recorded as a leftover
         // (the catalog kept it in the discard's transaction), is deleted at the next start, and is said here.
-        for bytes in &discarded.temps {
-            if let Some(temp) = self.unlink_leftover(bytes) {
+        for temp in &discarded.temps {
+            if let Some(temp) = self.unlink_leftover(temp) {
                 self.inbox.post(Notice::TempLeftBehind { path: temp });
             }
         }
@@ -689,15 +713,15 @@ impl LibraryService {
     /// Scan every library folder again (new, changed, moved and deleted files). The folders are read here, on the caller's
     /// thread; the window reads them on the point lane and calls `scan_roots` itself.
     pub fn rescan(&self) -> Result<()> {
-        let roots: Vec<RulePath> =
-            self.catalogs.with_catalog(|c| Ok(c.roots()?.into_iter().map(|r| r.path).collect()))?;
+        let roots: Vec<Location> =
+            self.catalogs.with_catalog(|c| Ok(c.roots()?.into_iter().map(|r| r.location).collect()))?;
         self.scan_roots(roots)
     }
 
     /// Scan the library's folders `roots` again (new, changed, moved and deleted files); the caller reads them from the
     /// catalog. The scans are recorded in the catalog, a write, so the window calls this off its own thread.
     /// An error when the library is not running, since nothing is scanned then: the caller says so.
-    pub fn scan_roots(&self, roots: Vec<RulePath>) -> Result<()> {
+    pub fn scan_roots(&self, roots: Vec<Location>) -> Result<()> {
         match self.running() {
             Some(library) => {
                 self.record_scans(&roots)?;
@@ -770,6 +794,7 @@ mod tests {
             heights,
             FeatureCell::new(Features::ALL),
             sink.clone(),
+            Mounts::system(),
             StartConfig::default(),
         )
         .unwrap();
@@ -878,6 +903,7 @@ mod tests {
             heights,
             FeatureCell::new(Features::ALL),
             sink.clone(),
+            Mounts::system(),
             StartConfig::default(),
         )
         .unwrap();

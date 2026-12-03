@@ -31,9 +31,10 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pg_model::ids::FileId;
+use pg_model::location::Location;
 use pg_model::media::{Ext, Kind};
 use pg_model::num::count_u64;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::rules::PathRules;
 use pg_span::{Class, Counts, TallyHandle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -45,7 +46,7 @@ use crate::scan_lease::ScanLease;
 use crate::seen_count::SeenCount;
 use crate::subtree::SkipCover;
 use crate::transaction::write_transaction;
-use crate::types::{SWEEP_BATCH, Subtree, stored_path, under_params};
+use crate::types::{SWEEP_BATCH, Subtree, stored_location, under_params};
 
 mod coverage;
 pub use coverage::Coverage;
@@ -72,7 +73,7 @@ pub struct Pairing {
     /// of ids (with `deleted_ids`), they move to the outbox, and [`Catalog::drain_pair_outbox`] hands them out instead.
     pub replaced_ids: Vec<FileId>,
     /// The temp files of queued writes that were dropped with a replacement: deleted by the caller, after the commit.
-    pub temps: Vec<RulePath>,
+    pub temps: Vec<Location>,
     /// The fresh rows a rebind or a replacement deleted (their file is the old row's now): a thumbnail made for one is
     /// forgotten by the caller, after the commit (section 10, D14). Spilled with `replaced_ids` (see there).
     pub deleted_ids: Vec<FileId>,
@@ -1023,13 +1024,15 @@ fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh) -> Result<(
 /// the rotation and its queued turns, the analysis and what hangs off it, the file's own rating (`file_ratings`). The
 /// queued ratings stay, without their temp files, which hold the old file's bytes; the rating row's `value` is written
 /// again from the new file. The temp files to delete go to `temps`. The fresh row's id, which is gone.
-fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mut Vec<RulePath>) -> Result<FileId> {
+fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mut Vec<Location>) -> Result<FileId> {
     {
-        let mut stmt = tx.prepare("SELECT temp FROM file_writes WHERE file_id = ?1 AND temp IS NOT NULL")?;
-        for bytes in stmt.query_map([id], |r| r.get::<_, Vec<u8>>(0))? {
-            let bytes = bytes?;
-            let temp = stored_path(rules, &bytes)?;
-            temps.push(temp);
+        let mut stmt = tx.prepare(
+            "SELECT v.serial, w.temp FROM file_writes w JOIN volumes v ON v.id = w.temp_volume
+             WHERE w.file_id = ?1 AND w.temp IS NOT NULL",
+        )?;
+        for row in stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
+            let (serial, bytes) = row?;
+            temps.push(stored_location(rules, serial, &bytes)?);
         }
     }
     tx.execute(
@@ -1038,7 +1041,7 @@ fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mu
     )?;
     tx.execute(
         concat!(
-            "UPDATE file_writes SET temp = NULL, temp_value = NULL WHERE file_id = ?1 AND kind = '",
+            "UPDATE file_writes SET temp = NULL, temp_volume = NULL, temp_value = NULL WHERE file_id = ?1 AND kind = '",
             pg_model::write_rating!(),
             "'"
         ),
@@ -1072,8 +1075,8 @@ mod tests {
     use pg_model::name::Name;
     use pg_model::rules::PathRules;
 
-    fn p(rules: PathRules, text: &str) -> RulePath {
-        rules.parse(&spelled(rules, text)).expect("a test path")
+    fn p(rules: PathRules, text: &str) -> Location {
+        crate::test_support::p(rules, text)
     }
 
     fn catalog(rules: PathRules) -> Catalog {
@@ -1137,7 +1140,7 @@ mod tests {
         let rules = c.rules();
         let skipped: Vec<crate::types::Skip> = skipped
             .iter()
-            .map(|text| crate::types::Skip { path: p(rules, text), reason: crate::types::SkipReason::Unreadable })
+            .map(|text| crate::types::Skip { location: p(rules, text), reason: crate::types::SkipReason::Unreadable })
             .collect();
         lease(c, scan, &p(rules, r"D:\x")).pair_after_scan(Coverage { complete: true, skipped: &skipped }).unwrap()
     }
@@ -1325,7 +1328,8 @@ mod tests {
         let mut c = catalog(rules);
         let scan = begin(&mut c);
         crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\x")).unwrap();
-        c.conn.execute("INSERT INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
+        // Volume 1 (serial 1): the POSIX test root's, which the folder interned first.
+        c.conn.execute("INSERT OR IGNORE INTO volumes(id, serial) VALUES (1, 1)", []).unwrap();
         c.conn
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
@@ -1463,12 +1467,13 @@ mod tests {
         let (id, _, _) = row(&c, "a.jpg");
         // The file's own rating, a queued rating whose temp file holds the old bytes, and a queued rotation.
         c.conn.execute("INSERT INTO file_ratings(file_id, value) VALUES (?1, 4)", [id]).unwrap();
-        let temp = rules.join(&p(rules, r"D:\x\a.jpg.tmp"));
+        let temp = p(rules, r"D:\x\a.jpg.tmp");
+        let volume = crate::types::volume_id(&c.conn, temp.volume()).unwrap();
         c.conn
             .execute(
-                "INSERT INTO file_writes(file_id, kind, value, queued, temp, temp_value)
-                 VALUES (?1, 'rating', 3, 0, ?2, 3)",
-                rusqlite::params![id, temp],
+                "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value)
+                 VALUES (?1, 'rating', 3, 0, ?3, ?2, 3)",
+                rusqlite::params![id, rules.join(temp.place()), volume],
             )
             .unwrap();
         c.conn
@@ -1807,7 +1812,9 @@ mod tests {
         let plan = raw::query_plan(&c, MOVED, params![b"".to_vec(), None::<Vec<u8>>, unseen, 7, 10, 100, jpg, 5, 0]);
         assert!(plan.contains("(volume=? AND file_ref=?)") && !plan.contains("SCAN files"), "{plan}");
         let tx = c.conn.unchecked_transaction().unwrap();
-        assert_eq!(all_volumes(&tx).unwrap(), vec![1]);
+        // The files' one volume (serial 1), interned after the folder's (the test drive's).
+        let files_volume: i64 = tx.query_row("SELECT id FROM volumes WHERE serial = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(all_volumes(&tx).unwrap(), vec![files_volume]);
         drop(tx);
         let plan = raw::query_plan(&c, "SELECT min(volume) FROM files WHERE volume > ?1", [1]);
         assert!(plan.contains("SEARCH files USING COVERING INDEX"), "{plan}");
@@ -2037,7 +2044,7 @@ mod tests {
     /// The pairing as it was before its pages were stoppable and its sets were tables (3.2's oracle): the same tiers over
     /// the same statements and helpers, in pages of `page` fresh rows, with the skipped folders as the set of their ids
     /// (`skipped_folders`) and the ambiguous rows in a `BTreeSet`. It stops nothing and keeps no position.
-    fn reference_pair(c: &Catalog, scan: ScanId, root: &RulePath, coverage: Coverage<'_>, page: usize) -> Pairing {
+    fn reference_pair(c: &Catalog, scan: ScanId, root: &Location, coverage: Coverage<'_>, page: usize) -> Pairing {
         let rules = c.rules();
         let conn = &c.conn;
         let held = HeldLease { scan, rules, root };
@@ -2237,7 +2244,7 @@ mod tests {
 
     /// The pairing of the second walk of [`two_walks`] skips `D:\x\locked` (its files were not listed).
     fn locked_skip(rules: PathRules) -> Vec<crate::types::Skip> {
-        vec![crate::types::Skip { path: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable }]
+        vec![crate::types::Skip { location: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable }]
     }
 
     /// The pairing equals the reference at every page size, and leaves the rows as the reference does, under both rules.

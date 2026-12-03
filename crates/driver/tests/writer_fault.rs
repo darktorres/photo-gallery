@@ -34,7 +34,7 @@ fn a_writer_that_ends_ends_the_write_run_with_the_changes_still_queued() {
     headless.run(PassMask::ALL, WAIT).unwrap();
 
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
-    let folder = PATH_RULES.parse(&images.to_string_lossy()).unwrap();
+    let folder = pg_testkit::located(&images).unwrap().1;
     let file = catalog.files_under(&folder).unwrap()[0];
     catalog.queue_rotation(file, Turns::new(1)).unwrap();
 

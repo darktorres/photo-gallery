@@ -600,7 +600,8 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
   - **A location is a volume and a place on it.** One type in `pg-model` (a volume serial and a path with no anchor) is
     what every crate above the system calls holds and passes: roots, folders, a file's folder, removals, parked writes,
     temps, the failure ledger, scan leases and the notices that name a folder. Containment is the same volume and
-    `is_under` on the places; keys are `(volume, path_key)`. An earlier draft kept full paths in the catalog's API to
+    `is_under` on the places (`PathRules::location_under`); a key is the volume's serial then the place's `path_key`
+    (`PathRules::location_key`). An earlier draft kept full paths in the catalog's API to
     spare its ~100 call sites; that kept a root's identity on its letter, left an offline file no location, and put
     live system state in SQL, so it was dropped.
   - **Full paths are made only at the edges**, by `MountTable::full`: opening a file (the import, hashes, thumbs,
@@ -609,15 +610,29 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
     offline mark. A path comes in as a location where it is taken: the app and the CLI locate a picked or typed folder,
     and refuse one that is on no mounted volume. The catalog holds no mount table and no SQL function reads one, so its
     tests need no drives.
+  - **As built (commit 3, 2026-12-03).** The app holds one `Mounts` (`Config::mounts`: the system's table, read again
+    before a folder is added, or a test's drives), shared by `Catalogs`, the point lane, the job's lanes and the writer; each pass takes the table as it is
+    when the pass starts. A work item opens by `full(mounts)` (`MountTable::full_bytes`); one on a volume mounted
+    nowhere is opened at no path (`names::set_full`), so its read fails as a file not found and is tried again, and a
+    place is never opened relative to the working folder. Crop counts such a file as missing (save) or skipped (cut);
+    the app's image serving fails it as the original's failure; the writer parks it offline (`folder_away`); a temp on
+    it is kept for later. The words show a location through `pg_wording::Places`, which the desktop builds once over
+    the live `Mounts` (it implements `ShowLocation`): a mounted location at its full path, an offline one as
+    `[serial]\place` (the offline label waits for `volumes.label`). The tree names a folder's volumes by
+    `MountTable::volume_name`: where the volume is mounted first (`D:`), else its serial. A walk is refused before it
+    starts with `VolumeOffline` when no mount places its root (not recorded: the root waits), and with `VolumeChanged`
+    when the folder opened is on another volume than the root's (recorded in the folder ledger). A folder whose path is
+    on no volume of the table is refused at the add as `NoStableIdentity`.
   - **A folder's location is its root's volume and the path the walk lists it by**, not the volume its directory is
     on: a followed link (Reparse points) and a Linux nested mount are listed under the root, and their files keep the
     identity of the volume they are on (`files.volume`). A root's folders are one key range on one volume.
   - **The drive letter is the only thing that tells two volumes' folders apart today**: it leads `path_key`
     (`PathRules::path_key`, `crates/model/src/rules.rs:335`), and `is_under`/`same` compare anchors. So the volume
-    joins every key and comparison in the same commit that drops the letter: `UNIQUE(volume, path_key)` on `folders`
-    and `folder_failures`, `UNIQUE(volume, path)` on `roots`, `root_removals`, `write_parked_roots` and
-    `temp_leftovers`, `under_range!`/`under_root!` bound by volume, and the orders by path (`roots_on`, the ledger's,
-    the removal's adoption) by `(volume, path)`.
+    joins every key and comparison in the same commit that drops the letter. As built, the volume's serial (8 bytes,
+    big-endian) leads the stored `path_key` of `folders` and `folder_failures` where the letter led it, so their
+    unique keys and `under_range!`/`under_root!` stay one range per subtree, on one volume; `UNIQUE(volume, path)` on
+    `roots`, `root_removals`, `write_parked_roots` and `temp_leftovers`; and the orders by path (`roots_on`, the
+    ledger's, the removal's adoption) by `(volume, path)`.
   - **Besides the four above, these store full paths and become locations**: `scan_leases.root`,
     `root_removals.path`, `write_parked_roots.path`, `temp_leftovers.path` and `file_writes.temp`; and the notices that
     name a folder hold a location (the carry converts the stored ones it can locate, and keeps the rest as text).
@@ -627,13 +642,21 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
     subfolder; a Windows mount always shows the root); pseudo file systems, file mount points and volumes with no
     stable identity are left out. The system's table is read at start and on device changes; a test makes its own.
   - **The carry takes the mount table as an argument**: a carried root or folder with no files finds its volume by
-    where its old path is mounted now.
+    where its old path is mounted now. As built (`crates/catalog/src/rebuild/locate.rs`), an old full path is located
+    by its anchor: the mount table's answer when the old files agree with it (the located volume held files under that
+    anchor, or the anchor held none), else the volume that held most of the anchor's files, its place being the old
+    path's parts. A row that neither locates is dropped and counted in the log (`copy:located-log`), as are the rows of
+    a dropped root (its ledger rows, scan requests and parked writes). A notice that names a located folder carries its
+    location; `folder-already-added` and `folder-refused` keep their full path, which is what the user picked.
   - **A replaced disk.** A root on a volume that isn't mounted waits (offline). `MOUNT_POINTS_PLAN.md`'s "Use this
     disk" moves a root's locations to the volume its folder is on now, and the pairing re-binds its files (tier 1). Its
     known limit "a disk remounted at a different folder breaks its stored root" is gone: a location has no letter.
   - **Crop's copies** go under the chosen folder, then a part that names the drive, then the root's place. The part is
     the volume's label, or its serial in hex when the label is empty or another mounted volume has it (decided
-    2026-12-03; today it is the drive letter, which a re-lettered drive would change).
+    2026-12-03; today it is the drive letter, which a re-lettered drive would change). As built (`VolumeFolders` in
+    `crates/crop/src/lib.rs`), the labels are the mount table's for the volumes mounted now and the catalog's
+    (`Catalog::volume_labels`) for the rest, so "another volume" is any of those, offline ones included, and a label
+    that is no name (`.`, `..`, a separator in it) is the serial too.
 - **Offline volumes.** A volume that isn't mounted is offline: its files show as unavailable, not missing, and come back
   as they were when it returns, under whatever letter. The grid and viewer show cached thumbnails with an "offline"
   mark, opening the original says the drive is offline, and the import, borders, thumbnail and writeback passes skip it
@@ -963,13 +986,15 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    column defaults; `rebuild.rs`: the carry's conversions in `carry_columns`/`converted`, `CARRIED`, the `derive` phase;
    `writers.rs` `ScanWriter`; `roots.rs` `mark_missing`, roots by volume; `removal.rs`; `subtree.rs`; `pair.rs` (tiers 1
    and 3 on links); `queue.rs` `file_rewritten`; `sql.rs` `stale!`; `open.rs`; `lookup.rs` `file_by_path`; `dups.rs`;
-   `borders.rs`; `work.rs`; the new `move_folder`), `crates/catalog/src/browse/`, `crates/query/src/lib.rs` (`pg_path`;
-   its `Cargo.toml` and `tools/crate-layers.txt` gain `pg-platform`), `crates/platform/src/` (the mount table; the
-   file-backed virtual disk resolved to its host in `drive`), `crates/thumbcache/src/` (`types.rs` `Source`; `lib.rs`
-   `retag`), `crates/model/src/tree.rs` (the drive marks), `crates/model/src/rules.rs` (`merge`, `join_merged`,
-   `is_under`), `crates/writeback/src/lib.rs` (links and paths), `crates/library/src/` (`coordinator.rs`, `passes.rs`:
-   roots by volume), `crates/desktop/src/library.rs` and `crates/app/src/library.rs` (roots by volume), the offline mark
-   in the grid and viewer (`crates/desktop/src/gallery.rs`, `providers.rs`, QML).
+   `borders.rs`; `work.rs`; the new `move_folder`), `crates/catalog/src/browse/`, `crates/platform/src/` (the mount
+   table, `mounts.rs`, built; the file-backed virtual disk resolved to its host in `drive`), `crates/thumbcache/src/`
+   (`types.rs` `Source`; `lib.rs` `retag`), `crates/model/src/` (the location type; `tree.rs`, the drive marks;
+   `rules.rs`, `merge`, `join_merged`, `is_under`), `crates/writeback/src/lib.rs` (links and paths), `crates/scan/src/`
+   (the walk's root and folders as locations, the refusal of a volume with no stable identity), `crates/crop/src/lib.rs`
+   (the drive's part by label or serial), `crates/library/src/` (`coordinator.rs`, `passes.rs`, `lanes.rs`, `folders.rs`:
+   roots as locations, a picked folder located at add), `crates/cli/src/lib.rs` (a typed folder located),
+   `crates/desktop/src/library.rs` and `crates/app/src/` (roots as locations; full paths made where a file is opened),
+   the offline mark in the grid and viewer (`crates/desktop/src/gallery.rs`, `providers.rs`, QML).
    - the `files`/`links` split with every reader moved to it, the per-link values and the file's by the greatest
      (mtime, size) rule, a link's `missing` and the pairing on links;
    - `ScanWriter` writing files and links with set-based inserts; `stmt_journal_probe` gains the new layout's variants;

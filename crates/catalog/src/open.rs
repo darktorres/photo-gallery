@@ -3,12 +3,14 @@
 //! preparation has brought to this build's schema, for every connection after the first.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use rusqlite::{Connection, OpenFlags};
 
 use pg_dbfile::Schema;
 use pg_model::rules::PathRules;
+use pg_platform::mounts::MountTable;
 
 use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
 use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
@@ -53,7 +55,7 @@ impl Catalog {
     /// the schema it is brought to, and the free space its volume is taken to have. [`Catalog::prepare`] is this with the
     /// defaults.
     pub fn preparing(path: &Path, versions: Versions, rules: PathRules) -> Prepare<'_> {
-        Prepare { path, versions, rules, schemas: None, progress: &NO_PROGRESS, free_space: None }
+        Prepare { path, versions, rules, schemas: None, progress: &NO_PROGRESS, free_space: None, mounts: None }
     }
 
     /// Open a catalog this process has prepared ([`Catalog::prepare`], which makes it, brings it to this build's schema
@@ -127,9 +129,18 @@ pub struct Prepare<'a> {
     schemas: Option<&'a SchemaSet<'a>>,
     progress: &'a dyn PrepareProgress,
     free_space: Option<&'a FreeSpace<'a>>,
+    /// Where the volumes are mounted, for a carry of a layout that stored full paths (`rebuild::Locator`); the system's
+    /// table, read when a carry needs it, when `None`.
+    mounts: Option<Arc<MountTable>>,
 }
 
 impl<'a> Prepare<'a> {
+    /// Locates an older layout's full paths through `table` in place of the system's mount table: a test's drives.
+    pub fn mounts(mut self, table: Arc<MountTable>) -> Self {
+        self.mounts = Some(table);
+        self
+    }
+
     /// Reports the preparation's progress to `progress` (report only: see [`PrepareProgress`]).
     pub fn progress(mut self, progress: &'a dyn PrepareProgress) -> Self {
         self.progress = progress;
@@ -153,7 +164,7 @@ impl<'a> Prepare<'a> {
 
     /// Prepares the catalog as [`Catalog::prepare`] describes.
     pub fn run(self) -> Result<Catalog> {
-        let Prepare { path, versions, rules, schemas, progress, free_space } = self;
+        let Prepare { path, versions, rules, schemas, progress, free_space, mounts } = self;
         let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "prepare").entered();
         progress.phase(PreparePhase::Check);
         pg_span::note("checking the catalog");
@@ -179,7 +190,7 @@ impl<'a> Prepare<'a> {
         let mut rebuilt: Option<Rebuilt> = None;
         if !memory && pending(path)? {
             let exclusive = try_exclusive(path)?.ok_or_else(|| in_use(path))?;
-            rebuilt = Some(resume(path, set, rules, free_space, progress)?);
+            rebuilt = Some(resume(path, set, rules, free_space, progress, mounts.clone())?);
             drop(exclusive);
         }
         let mut conn = Connection::open(db_file(path)?)
@@ -254,7 +265,7 @@ impl<'a> Prepare<'a> {
             // The rebuild checks its room before it moves the old file aside (`NoSpace`), with the manifest kept for the
             // next start where the room is short.
             pg_span::note("rebuilding the catalog");
-            let run = Run::new(path, set, rules, free_space, progress);
+            let run = Run::new(path, set, rules, free_space, progress).mounts(mounts.clone());
             rebuilt = Some(rebuild(conn, why, version.is_some(), run)?);
             pg_span::note("reopening the rebuilt catalog");
             conn = Connection::open(db_file(path)?)

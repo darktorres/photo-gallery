@@ -19,6 +19,7 @@ use pg_model::analysis::Analysis;
 use pg_model::format::Format;
 use pg_model::media::{Ext, Kind};
 use pg_model::num::count_u64;
+use pg_platform::mounts::MountTable;
 use std::path::PathBuf;
 
 use pg_jobs::control::Control;
@@ -142,17 +143,20 @@ struct Counts {
 /// The pending files analyzed, and never stopped but by `ctl`.
 pub fn import(
     catalog: &mut Catalog,
+    mounts: &MountTable,
     opts: &Options,
     volumes: &pg_catalog::VolumeSet,
     ctl: &Control,
 ) -> Result<ImportStats> {
-    import_while(catalog, opts, volumes, &|| true, ctl)
+    import_while(catalog, mounts, opts, volumes, &|| true, ctl)
 }
 
-/// Analyzes the pending files of `volumes`. `still_wanted` is asked after each batch: false ends the pass there, and the
+/// Analyzes the pending files of `volumes`, each read where `mounts` puts it (one whose volume is mounted nowhere fails
+/// as unreadable, and is tried again). `still_wanted` is asked after each batch: false ends the pass there, and the
 /// rest stays pending for the next round, which reads the features again.
 pub fn import_while(
     catalog: &mut Catalog,
+    mounts: &MountTable,
     opts: &Options,
     volumes: &pg_catalog::VolumeSet,
     still_wanted: &(dyn Fn() -> bool + Sync),
@@ -185,7 +189,6 @@ pub fn import_while(
         tracing::debug!(count = 0_u64, "pending.import");
     }
     let store_tally = pg_span::tally_handle(&pass, STORE);
-    let sep = catalog.rules().sep_byte();
     let mut stats = ImportStats { pending, files: 0, failed: 0, changed: 0, unreadable: 0, complete: true };
     if cursor.total_known() && total == 0 {
         return Ok(stats);
@@ -203,15 +206,14 @@ pub fn import_while(
                 // A video is read by FFmpeg, from its path: its size is counted as read.
                 return Read::Streamed { bytes: item.size };
             }
-            let [folder, name] = item.parts();
-            pg_platform::names::set_file(wide, folder, name);
+            pg_platform::names::set_full(wide, item.full(mounts).as_deref());
             let size = usize::try_from(item.size).unwrap_or(usize::MAX);
             // The gathers read through the pipeline's source (`pg_jobs::source::ReadSeek`), a trait object: the
             // container's readers take it by a reference to it, which is `Read + Seek` itself.
             // The gathers are for the JPEG and PNG names: the format the name's last extension is (`Ext`, case-blind). The
             // read is chosen by name: another format under a JPEG's or a PNG's name is gathered as one too, and then read
             // whole, as the gather finds no header of that format.
-            let format = Ext::of_name_bytes(name).and_then(Ext::format);
+            let format = Ext::of_name_bytes(&item.name).and_then(Ext::format);
             if size > JPEG_HINT && format == Some(Format::Jpeg) {
                 return Read::Gather { hint: JPEG_HINT, gather: |mut file| pg_container::jpeg_import_bytes(&mut file) };
             }
@@ -227,7 +229,7 @@ pub fn import_while(
             // which `Failed::from` keeps.
             let refused = |e| ItemError::File(Failed::from(Error::Analysis(e)));
             if item.kind == Kind::Video {
-                let disk = video_disk_path(item, sep);
+                let disk = video_disk_path(item, mounts);
                 analyzer.video(&disk, item.turns).map_err(refused)
             } else {
                 analyzer.analyze(bytes, item.turns).map_err(refused)
@@ -337,10 +339,11 @@ fn store(
     stored
 }
 
-/// The disk path a video of `work` is opened by, for the analysis and the hash alike. FFmpeg opens the file by its disk
-/// path: the plain one would lose a trailing dot or space in a folder's name, and open a sibling's file.
-pub(crate) fn video_disk_path(item: &WorkItem, sep: u8) -> PathBuf {
-    pg_platform::names::disk_path_of(&item.path(sep))
+/// The disk path a video of `work` is opened by where `mounts` puts it, for the analysis and the hash alike. FFmpeg
+/// opens the file by its disk path: the plain one would lose a trailing dot or space in a folder's name, and open a
+/// sibling's file. A video whose volume is mounted nowhere is opened at no path, which fails as a file not found.
+pub(crate) fn video_disk_path(item: &WorkItem, mounts: &MountTable) -> PathBuf {
+    pg_platform::names::disk_path_of(&item.full(mounts).unwrap_or_default())
 }
 
 /// Runs `store` in one write transaction, which commits once `store` returns Ok (a `store` that fails commits nothing),

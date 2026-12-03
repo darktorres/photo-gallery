@@ -123,6 +123,15 @@ pub enum RefusedReason {
     },
     /// A system whose identities the scanner doesn't check (neither Windows nor Linux).
     UnsupportedSystem,
+    /// The folder's volume has no stable identity (Linux: a file system with no UUID): only a device number, which a
+    /// restart can change, so the library could not find the folder again (`docs/plans/NTFS_MFT_SCAN_PLAN.md`,
+    /// Refused).
+    NoStableIdentity,
+    /// The library folder's volume is mounted nowhere now: its files are offline until it is connected again.
+    VolumeOffline,
+    /// The folder at the library folder's mount point is on another volume than the library folder's: the drive was
+    /// unmounted or given to another disk since the mounts were read.
+    VolumeChanged,
 }
 
 /// A fact the refusal checks read.
@@ -169,6 +178,9 @@ impl RefusedReason {
             RefusedReason::ExFat => "ex-fat",
             RefusedReason::Pseudo { .. } => "pseudo",
             RefusedReason::UnsupportedSystem => "unsupported-system",
+            RefusedReason::NoStableIdentity => "no-stable-identity",
+            RefusedReason::VolumeOffline => "volume-offline",
+            RefusedReason::VolumeChanged => "volume-changed",
         }
     }
 }

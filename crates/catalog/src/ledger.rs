@@ -94,8 +94,8 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use pg_model::ids::{FileId, RootId};
+use pg_model::location::Location;
 use pg_model::notice::{FilePass, LedgerCounts, LedgerKind, Notice};
-use pg_model::rules::Path as RulePath;
 
 use pg_model::inbox::InboxCounts as Counts;
 use pg_model::ledger::{FailedFile, FailedFolder, FolderFailure};
@@ -103,7 +103,7 @@ use pg_model::ledger::{FailedFile, FailedFolder, FolderFailure};
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::transaction::{durable_transaction, write_transaction};
-use crate::types::stored_path;
+use crate::types::stored_location;
 use crate::writers::{clear_failures_on, failures_held, record_failures_on};
 
 pub(crate) mod failure;
@@ -274,25 +274,24 @@ impl Catalog {
         };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare_cached(concat!(
-            "SELECT f.id, (SELECT path FROM folders WHERE id = k.folder_id), k.name, l.error, l.retry, l.first_seen,
-                    l.serial > ?1
+            "SELECT f.id, v.serial, fo.path, k.name, l.error, l.retry, l.first_seen, l.serial > ?1
              FROM file_failures l JOIN files f ON f.id = l.file_id JOIN links k ON k.id = ",
             file_link!("f"),
-            " WHERE l.pass = ?3 AND l.",
+            " JOIN folders fo ON fo.id = k.folder_id JOIN volumes v ON v.id = fo.volume
+             WHERE l.pass = ?3 AND l.",
             live_failures!(),
             " ORDER BY l.serial DESC, l.id DESC LIMIT ?2"
         ))?;
         let rows = stmt
             .query_map(params![seen_to, limit, pass.key()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                Ok((r.get(0)?, (r.get(1)?, r.get(2)?), r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
             })?
             .collect::<rusqlite::Result<Vec<FailedRow>>>()?;
         let rules = self.rules();
         let mut out = Vec::with_capacity(rows.len());
-        for (id, folder, name, error, retry, first_seen, new) in rows {
-            let mut path = stored_path(rules, &folder)?;
-            path.parts.push(pg_model::name::Name::from_raw(&name));
-            out.push(FailedFile { file_id: FileId::new(id), path, error, retry, first_seen, new });
+        for (id, (serial, folder), name, error, retry, first_seen, new) in rows {
+            let location = stored_location(rules, serial, &folder)?.child(&pg_model::name::Name::from_raw(&name));
+            out.push(FailedFile { file_id: FileId::new(id), location, error, retry, first_seen, new });
         }
         Ok(out)
     }
@@ -313,23 +312,33 @@ impl Catalog {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows: Vec<FolderRow> = conn
             .prepare_cached(
-                "SELECT l.root, r.path, l.path, l.reason, l.error, l.first_seen, l.serial > ?1
-                 FROM folder_failures l JOIN roots r ON r.id = l.root ORDER BY r.path, l.path LIMIT ?2",
+                "SELECT l.root, rv.serial, r.path, lv.serial, l.path, l.reason, l.error, l.first_seen, l.serial > ?1
+                 FROM folder_failures l JOIN roots r ON r.id = l.root JOIN volumes rv ON rv.id = r.volume
+                   JOIN volumes lv ON lv.id = l.volume
+                 ORDER BY r.volume, r.path, l.path LIMIT ?2",
             )?
             .query_map(params![seen_to, limit], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                Ok((
+                    r.get(0)?,
+                    (r.get(1)?, r.get(2)?),
+                    (r.get(3)?, r.get(4)?),
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?;
         let rules = self.rules();
-        let parse = |bytes: &[u8]| -> Result<RulePath> { stored_path(rules, bytes) };
+        let parse = |(serial, bytes): &(i64, Vec<u8>)| -> Result<Location> { stored_location(rules, *serial, bytes) };
         let mut out = Vec::with_capacity(rows.len());
-        for (root, root_path, path, reason, error, first_seen, new) in rows {
+        for (root, root_location, location, reason, error, first_seen, new) in rows {
             let failure = FolderFailure::from_key(&reason)
                 .ok_or_else(|| Error::Invalid(format!("a failed folder's reason {reason:?}")))?;
             out.push(FailedFolder {
                 root: RootId::new(root),
-                root_path: parse(&root_path)?,
-                path: parse(&path)?,
+                root_location: parse(&root_location)?,
+                location: parse(&location)?,
                 failure,
                 error,
                 first_seen,
@@ -352,11 +361,13 @@ impl Catalog {
     }
 }
 
-/// A failed file as [`Catalog::failed_files`] reads it: id, folder, name, error, retry, first seen, new.
-type FailedRow = (i64, Vec<u8>, Vec<u8>, String, bool, i64, bool);
+/// A failed file as [`Catalog::failed_files`] reads it: id, its folder's volume serial and place, name, error, retry, first
+/// seen, new.
+type FailedRow = (i64, (i64, Vec<u8>), Vec<u8>, String, bool, i64, bool);
 
-/// A failed folder as [`Catalog::failed_folders`] reads it: root, root's path, path, reason, error, first seen, new.
-type FolderRow = (i64, Vec<u8>, Vec<u8>, String, String, i64, bool);
+/// A failed folder as [`Catalog::failed_folders`] reads it: root, the root's volume serial and place, the folder's volume
+/// serial and place, reason, error, first seen, new.
+type FolderRow = (i64, (i64, Vec<u8>), (i64, Vec<u8>), String, String, i64, bool);
 
 /// [`Catalog::ledger_ack`] on `conn`.
 pub(crate) fn ack_on(conn: &Connection, kind: LedgerKind) -> Result<LedgerAck> {
@@ -661,7 +672,7 @@ mod tests {
             listed.iter().map(|f| (f.file_id.get(), f.new)).collect::<Vec<_>>(),
             [(3, true), (2, false), (1, false)]
         );
-        assert_eq!(listed[0].path.parts.last().unwrap().display(), "3.jpg");
+        assert_eq!(listed[0].location.parts().last().unwrap().display(), "3.jpg");
         // Read against the mark the entry was listed with: once it is read, what was new then still is.
         assert!(c.mark_ledger_read(THUMBS, again.newest, 16).unwrap());
         assert!(c.failed_files(FilePass::Thumbs, 10).unwrap().iter().all(|f| !f.new));

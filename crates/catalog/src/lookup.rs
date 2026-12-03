@@ -12,14 +12,22 @@ use pg_model::ids::{FileId, FileIdentity, FileStamp};
 use pg_model::media::Kind;
 use pg_model::name::Name;
 use pg_model::orientation::Orientation;
+use pg_model::location::Location;
 use pg_model::path::PathArena;
-use pg_model::rules::Path as RulePath;
 use pg_model::turns::Turns;
 
 use crate::core::Catalog;
 use crate::current::{CURRENT_BATCH, CURRENT_ROWS, IS_CURRENT, query_current};
 use crate::error::Result;
-use crate::types::{CatalogCounts, CropGap, CropSource, Listed, WriteTarget, stored_path, under_params};
+use crate::types::{CatalogCounts, CropGap, CropSource, Listed, WriteTarget, stored_location, under_params};
+
+/// The folder of the link a file is read through (`file_link!`), its volume's serial and its stored place, by the file's
+/// id (`f.id`); the caller adds the condition.
+const FOLDER_OF_FILE: &str = concat!(
+    "SELECT v.serial, fo.path FROM files f JOIN links l ON l.id = ",
+    file_link!("f"),
+    " JOIN folders fo ON fo.id = l.folder_id JOIN volumes v ON v.id = fo.volume"
+);
 
 impl Catalog {
     /// Whether the file is still as it was listed, with no write of the app's into it in progress: only then is what
@@ -64,60 +72,48 @@ impl Catalog {
     }
 
     /// The folder the file is in, as the catalog has it (the folder of the link it is read through, `file_link!`); `None`
-    /// if there is no such file. A failed query is an error, and so is a stored folder path that does not read (a damaged
-    /// row), which is not the same as no folder.
-    pub fn file_folder(&self, file_id: FileId) -> Result<Option<RulePath>> {
-        let bytes: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                concat!(
-                    "SELECT fo.path FROM files f JOIN links l ON l.id = ",
-                    file_link!("f"),
-                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1"
-                ),
-                [file_id.get()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        bytes.map(|bytes| stored_path(self.rules, &bytes)).transpose()
+    /// if there is no such file. A failed query is an error, and so is a stored folder place that does not read (a
+    /// damaged row), which is not the same as no folder.
+    pub fn file_folder(&self, file_id: FileId) -> Result<Option<Location>> {
+        self.folder_of_file(file_id, "")
     }
 
     /// The folder the file is in while the library shows it (present); `None` for a file gone, or missing.
-    pub fn present_file_folder(&self, file_id: FileId) -> Result<Option<RulePath>> {
-        let bytes: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                concat!(
-                    "SELECT fo.path FROM files f JOIN links l ON l.id = ",
-                    file_link!("f"),
-                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1 AND f.missing = 0"
-                ),
-                [file_id.get()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        bytes.map(|bytes| stored_path(self.rules, &bytes)).transpose()
+    pub fn present_file_folder(&self, file_id: FileId) -> Result<Option<Location>> {
+        self.folder_of_file(file_id, " AND f.missing = 0")
     }
 
-    /// Where a file is: the folder and name of the link it is read through (`file_link!`), exact. `None` when the catalog
-    /// has no such file.
-    pub fn file_path(&self, file_id: FileId) -> Result<Option<RulePath>> {
-        let row: Option<(Vec<u8>, Vec<u8>)> = self
+    /// The folder of the link file `file_id` is read through, with `and` added to the statement's condition.
+    fn folder_of_file(&self, file_id: FileId, and: &str) -> Result<Option<Location>> {
+        let row: Option<(i64, Vec<u8>)> = self
             .conn
             .query_row(
-                concat!(
-                    "SELECT fo.path, l.name FROM files f JOIN links l ON l.id = ",
-                    file_link!("f"),
-                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1"
-                ),
+                &format!("{FOLDER_OF_FILE} WHERE f.id = ?1{and}"),
                 [file_id.get()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        row.map(|(folder, name)| self.file_path_of(&folder, &name)).transpose()
+        row.map(|(serial, bytes)| stored_location(self.rules, serial, &bytes)).transpose()
     }
 
-    /// A file's path from its folder's stored bytes and its name's: the folder, the separator, the name.
+    /// Where a file is: the folder and name of the link it is read through (`file_link!`), exact. `None` when the catalog
+    /// has no such file.
+    pub fn file_location(&self, file_id: FileId) -> Result<Option<Location>> {
+        let row: Option<(i64, Vec<u8>, Vec<u8>)> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT v.serial, fo.path, l.name FROM files f JOIN links l ON l.id = ",
+                    file_link!("f"),
+                    " JOIN folders fo ON fo.id = l.folder_id JOIN volumes v ON v.id = fo.volume WHERE f.id = ?1"
+                ),
+                [file_id.get()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(serial, folder, name)| self.file_location_of(serial, &folder, &name)).transpose()
+    }
+
     /// The stamp of a file: its identity, size and mtime, as the catalog holds them. `None` for an unknown file, and for a
     /// displaced row (no identity: `volume` is NULL).
     pub fn stamp_of(&self, file_id: FileId) -> Result<Option<FileStamp>> {
@@ -158,56 +154,58 @@ impl Catalog {
         Ok(id.map(FileId::new))
     }
 
-    pub(crate) fn file_path_of(&self, folder: &[u8], name: &[u8]) -> Result<RulePath> {
-        let mut parts = stored_path(self.rules, folder)?;
-        parts.parts.push(Name::from_raw(name));
-        Ok(parts)
+    /// A file's location from its folder's (its volume's serial and its stored place) and its name's bytes.
+    pub(crate) fn file_location_of(&self, serial: i64, folder: &[u8], name: &[u8]) -> Result<Location> {
+        Ok(stored_location(self.rules, serial, folder)?.child(&Name::from_raw(name)))
     }
 
-    /// What a queued write needs of its file: its path, its analyzed format, and its kind, each read at the row (a
+    /// What a queued write needs of its file: its location, its analyzed format, and its kind, each read at the row (a
     /// format or a kind that doesn't read is a damaged row, and an error).
     pub fn write_target(&self, file_id: FileId) -> Result<WriteTarget> {
-        let (folder, name, format, kind): (Vec<u8>, Vec<u8>, Option<Format>, Kind) = self.conn.query_row(
+        let (serial, folder, name, format, kind): (i64, Vec<u8>, Vec<u8>, Option<Format>, Kind) = self.conn.query_row(
             concat!(
-                "SELECT fo.path, l.name, a.format, f.kind FROM files f JOIN links l ON l.id = ",
+                "SELECT v.serial, fo.path, l.name, a.format, f.kind FROM files f JOIN links l ON l.id = ",
                 file_link!("f"),
-                " JOIN folders fo ON fo.id = l.folder_id LEFT JOIN analysis a ON a.file_id = f.id WHERE f.id = ?1"
+                " JOIN folders fo ON fo.id = l.folder_id JOIN volumes v ON v.id = fo.volume
+                 LEFT JOIN analysis a ON a.file_id = f.id WHERE f.id = ?1"
             ),
             [file_id.get()],
-            |r| Ok((r.get(0)?, r.get(1)?, crate::types::format_at(r, 2)?, crate::types::kind_at(r, 3)?)),
+            |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, crate::types::format_at(r, 3)?, crate::types::kind_at(r, 4)?))
+            },
         )?;
-        Ok(WriteTarget { path: self.file_path_of(&folder, &name)?, format, kind })
+        Ok(WriteTarget { location: self.file_location_of(serial, &folder, &name)?, format, kind })
     }
 
-    /// The present file at an absolute path (Windows paths: any case, as NTFS compares them). Ties (one name in two
-    /// spellings in one folder, a case-sensitive folder) give the lowest id.
-    pub fn file_by_path(&self, path: &RulePath) -> Result<Option<FileId>> {
-        let Some((folder, name)) = self.rules.split_file_name(path) else { return Ok(None) };
-        // The present links of the folder's merged key (every drive's copy of it) whose name has this name's key (equal
-        // under the rules: `links_mn`), by their file's id; then the one in this path's folder by the rules (the same
-        // drive).
+    /// The present file at a location (on Windows: any case, as NTFS compares names). Ties (one name in two spellings in
+    /// one folder, a case-sensitive folder) give the lowest id.
+    pub fn file_by_location(&self, file: &Location) -> Result<Option<FileId>> {
+        let Some((folder, name)) = file.split_last() else { return Ok(None) };
+        // The present links of the folder's merged key (every volume's copy of it) whose name has this name's key (equal
+        // under the rules: `links_mn`), by their file's id; then the one in this location's folder by the rules (the same
+        // volume).
         let mut stmt = self.conn.prepare_cached(
-            "SELECT l.file_id, fo.path FROM links l INDEXED BY links_mn JOIN folders fo ON fo.id = l.folder_id
+            "SELECT l.file_id, v.serial, fo.path FROM links l INDEXED BY links_mn JOIN folders fo ON fo.id = l.folder_id
+               JOIN volumes v ON v.id = fo.volume
              WHERE l.mid = (SELECT id FROM mfolders WHERE key = ?1) AND l.missing = 0
                AND path_name_key(l.name) = ?2
              ORDER BY l.file_id",
         )?;
-        let rows = stmt.query_map(params![self.rules.folder_key(&folder.parts), self.rules.name_key(&name)], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        let rows = stmt.query_map(params![self.rules.folder_key(folder.parts()), self.rules.name_key(&name)], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
         })?;
         for row in rows {
-            let (id, stored_folder) = row?;
+            let (id, serial, stored_folder) = row?;
             // A damaged folder row is an error, as `file_folder` makes it: a file that may be the one is not skipped.
-            if self.rules.same(&stored_path(self.rules, &stored_folder)?, &folder) {
+            if self.rules.same_location(&stored_location(self.rules, serial, &stored_folder)?, &folder) {
                 return Ok(Some(FileId::new(id)));
             }
         }
         Ok(None)
     }
 
-    /// The present files in a folder and its subfolders (a path in the catalog's case, without a trailing
-    /// separator).
-    pub fn files_under(&self, folder: &RulePath) -> Result<Vec<FileId>> {
+    /// The present files in a folder and its subfolders.
+    pub fn files_under(&self, folder: &Location) -> Result<Vec<FileId>> {
         let mut stmt = self.conn.prepare(concat!(
             "SELECT DISTINCT file_id FROM links WHERE missing = 0 AND folder_id IN (",
             under_root!(),
@@ -230,7 +228,8 @@ impl Catalog {
             .conn
             .prepare_cached(concat!(
                 "SELECT (SELECT path FROM folders WHERE id = l.folder_id), l.name, f.size, f.mtime,
-                        a.format, a.orientation, a.width, a.height, a.cut_left, a.cut_top, a.cut_right, a.cut_bottom
+                        a.format, a.orientation, a.width, a.height, a.cut_left, a.cut_top, a.cut_right, a.cut_bottom,
+                        (SELECT v.serial FROM folders fo JOIN volumes v ON v.id = fo.volume WHERE fo.id = l.folder_id)
                  FROM files f JOIN analysis a ON a.file_id = f.id",
                 work_link!(),
                 "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 0
@@ -251,9 +250,10 @@ impl Catalog {
                     )
                 })?;
                 let (folder, name) = (r.get_ref(0)?.as_blob()?, r.get_ref(1)?.as_blob()?);
-                let path = self.rules.sep_byte();
+                let sep = self.rules.sep_byte();
                 Ok(CropSource {
-                    path: paths.push_parts(&[folder, &[path], name]),
+                    volume: r.get::<_, i64>(12)?.cast_unsigned(),
+                    place: paths.push_parts(&[folder, &[sep], name]),
                     size: r.get(2)?,
                     mtime: r.get(3)?,
                     format,
@@ -360,8 +360,8 @@ mod tests {
 
         c.conn
             .execute(
-                "INSERT INTO file_writes(file_id, kind, value, queued, temp, temp_value)
-                 VALUES (1, 'rotation', 1, 0, x'00', 1)",
+                "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value)
+                 VALUES (1, 'rotation', 1, 0, (SELECT min(id) FROM volumes), x'00', 1)",
                 [],
             )
             .unwrap();

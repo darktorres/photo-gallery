@@ -32,11 +32,11 @@ fn no_span_of_the_real_scan_and_import_is_flagged_unattributed() {
     let ctl = Control::new();
     let mut c =
         Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
-    let root = pg_platform::names::normalize_path(&images).unwrap();
+    let (mounts, root) = pg_testkit::located(&images).unwrap();
     c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &ctl).unwrap();
+    pg_scan::scan(&mut c, &root, &mounts, &ctl).unwrap();
     let opts = Options::new(Priority::Normal);
-    let stats = pg_import::import(&mut c, &opts, &VolumeSet::All, &ctl).unwrap();
+    let stats = pg_import::import(&mut c, &mounts, &opts, &VolumeSet::All, &ctl).unwrap();
     assert_eq!(stats.files, 3, "every picture was stored, so the passes did real work");
 
     let bytes = std::fs::read(&run).unwrap();

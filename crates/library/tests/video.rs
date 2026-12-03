@@ -218,11 +218,11 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     let mut catalog =
         Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
-    let root = pg_platform::names::normalize_path(&media).unwrap();
+    let (mounts, root) = pg_testkit::located(&media).unwrap();
     catalog.add_root(&root).unwrap();
-    pg_scan::scan(&mut catalog, &root, &ctl).unwrap();
+    pg_scan::scan(&mut catalog, &root, &mounts, &ctl).unwrap();
     let opts = opts();
-    let stats = pg_import::import(&mut catalog, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    let stats = pg_import::import(&mut catalog, &mounts, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
     assert_eq!((stats.files, stats.failed), (6, 0));
     let rows = state::media_rows(&catalog).unwrap();
     for (name, kind, w, h, duration, poster, no_pixel_hash) in &rows {
@@ -247,8 +247,9 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     )
     .unwrap();
     let sixty_four = pg_model::size::ThumbHeight::new(64).expect("a height in range");
-    let made = pg_thumbs::run(&cache, &dir.join("catalog.sqlite"), sixty_four, &opts, &ctl, pg_thumbs::PassLevel::Info)
-        .unwrap();
+    let catalog_path = dir.join("catalog.sqlite");
+    let made =
+        pg_thumbs::run(&cache, &catalog_path, &mounts, sixty_four, &opts, &ctl, pg_thumbs::PassLevel::Info).unwrap();
     assert_eq!((made.made, made.failed), (6, 0));
 }
 

@@ -3,7 +3,7 @@
 //! is away has `file_writes.parked_folder` set, so [`Catalog::next_write`] does not offer it: the ready index holds only
 //! the jobs that can be tried now.
 //!
-//! The schema (`baseline.sql`): `write_parked_roots(root_id, path, recheck_at, state)`, one row per library folder that
+//! The schema (`baseline.sql`): `write_parked_roots(root_id, volume, path, recheck_at, state)`, one row per library folder that
 //! has a parked folder; `write_parked_folders(folder_id, root_id, recheck_at)`, one row per parked folder, probed again
 //! at `recheck_at` (indexed by `(root_id, recheck_at)`); and `file_writes.parked_folder`, the parked folder's id, on each
 //! parked job.
@@ -22,14 +22,14 @@
 //! Nothing here reads the clock: every time is the caller's, in Unix seconds, so a test drives the schedule.
 
 use pg_model::ids::{FileId, FolderId, RootId};
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::job::Job;
 use crate::core::Catalog;
 use crate::error::Result;
 use crate::transaction::durable_transaction;
-use crate::types::{covering_root, stored_path};
+use crate::types::{covering_root, stored_location};
 
 /// A root whose library folder is there: its folders are probed as they come due.
 pub const ROOT_PRESENT: i64 = 0;
@@ -41,34 +41,41 @@ pub const ROOT_RECHECK_SECS: i64 = 30;
 pub const FOLDER_RECHECK_SECS: i64 = 30;
 
 /// The roots due for a probe, by their recheck time (at most `?2` of them).
-pub(crate) const DUE_ROOTS: &str = "SELECT root_id, path FROM write_parked_roots WHERE recheck_at <= ?1
-     ORDER BY recheck_at, root_id LIMIT ?2";
+pub(crate) const DUE_ROOTS: &str = "SELECT p.root_id, v.serial, p.path FROM write_parked_roots p
+     JOIN volumes v ON v.id = p.volume WHERE p.recheck_at <= ?1
+     ORDER BY p.recheck_at, p.root_id LIMIT ?2";
 
 /// The roots whose library folder was found there (`?1` is [`ROOT_PRESENT`]): their folders are probed as they come due.
-pub(crate) const PRESENT_ROOTS: &str = "SELECT root_id, path FROM write_parked_roots WHERE state = ?1 ORDER BY root_id";
+pub(crate) const PRESENT_ROOTS: &str = "SELECT p.root_id, v.serial, p.path FROM write_parked_roots p
+     JOIN volumes v ON v.id = p.volume WHERE p.state = ?1 ORDER BY p.root_id";
 
 /// The folders of one root due for a probe, by their recheck time (at most `?3` of them). Served by the index
 /// `write_parked_folders_root (root_id, recheck_at)`.
-pub(crate) const DUE_FOLDERS: &str = "SELECT w.folder_id, fo.path FROM write_parked_folders w
-     JOIN folders fo ON fo.id = w.folder_id
+pub(crate) const DUE_FOLDERS: &str = "SELECT w.folder_id, v.serial, fo.path FROM write_parked_folders w
+     JOIN folders fo ON fo.id = w.folder_id JOIN volumes v ON v.id = fo.volume
      WHERE w.root_id = ?1 AND w.recheck_at <= ?2 ORDER BY w.recheck_at, w.folder_id LIMIT ?3";
 
-/// A root that is probed: its id, and the path of its library folder.
+/// A root that is probed: its id, and the location of its library folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParkedRoot {
     /// The library folder (`roots.id`).
     pub root: RootId,
-    /// Its path.
-    pub path: RulePath,
+    /// Its location.
+    pub location: Location,
 }
 
-/// A parked folder that is probed: its id, and its path.
+/// A parked folder that is probed: its id, and its location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParkedFolder {
     /// The folder (`folders.id`).
     pub folder: FolderId,
-    /// Its path.
-    pub path: RulePath,
+    /// Its location.
+    pub location: Location,
+}
+
+/// A parked row's id, its volume's serial and its stored place.
+fn parked_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, Vec<u8>)> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
 }
 
 impl Catalog {
@@ -79,24 +86,25 @@ impl Catalog {
     pub fn park_write(&self, job: &Job, now: i64) -> Result<bool> {
         let rules = self.rules;
         let tx = durable_transaction(&self.conn)?;
-        let row: Option<(i64, Vec<u8>)> = tx
+        let row: Option<(i64, i64, Vec<u8>)> = tx
             .query_row(
                 concat!(
-                    "SELECT fo.id, fo.path FROM files f JOIN links l ON l.id = ",
+                    "SELECT fo.id, v.serial, fo.path FROM files f JOIN links l ON l.id = ",
                     file_link!("f"),
-                    " JOIN folders fo ON fo.id = l.folder_id WHERE f.id = ?1"
+                    " JOIN folders fo ON fo.id = l.folder_id JOIN volumes v ON v.id = fo.volume WHERE f.id = ?1"
                 ),
                 [job.file_id.get()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                parked_row,
             )
             .optional()?;
-        let Some((folder, bytes)) = row else { return Ok(false) };
-        let folder_path = stored_path(rules, &bytes)?;
-        let Some(root) = covering_root(&tx, rules, &folder_path)? else { return Ok(false) };
+        let Some((folder, serial, bytes)) = row else { return Ok(false) };
+        let folder_location = stored_location(rules, serial, &bytes)?;
+        let Some(root) = covering_root(&tx, rules, &folder_location)? else { return Ok(false) };
         tx.execute(
-            "INSERT INTO write_parked_roots(root_id, path, recheck_at, state) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO write_parked_roots(root_id, volume, path, recheck_at, state)
+             VALUES (?1, (SELECT volume FROM roots WHERE id = ?1), ?2, ?3, ?4)
              ON CONFLICT(root_id) DO NOTHING",
-            params![root.id.get(), rules.join(&root.path), now, ROOT_PRESENT],
+            params![root.id.get(), rules.join(root.location.place()), now, ROOT_PRESENT],
         )?;
         tx.execute(
             "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at) VALUES (?1, ?2, ?3)
@@ -137,14 +145,14 @@ impl Catalog {
     pub fn parked_roots_due(&self, now: i64, limit: usize) -> Result<Vec<ParkedRoot>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare_cached(DUE_ROOTS)?;
-        let rows = stmt.query_map(params![now, limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let rows = stmt.query_map(params![now, limit], parked_row)?;
         self.parked_roots(rows)
     }
 
     /// The roots whose library folder was found there (their folders are probed as they come due).
     pub fn parked_roots_present(&self) -> Result<Vec<ParkedRoot>> {
         let mut stmt = self.conn.prepare_cached(PRESENT_ROOTS)?;
-        let rows = stmt.query_map([ROOT_PRESENT], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let rows = stmt.query_map([ROOT_PRESENT], parked_row)?;
         self.parked_roots(rows)
     }
 
@@ -152,12 +160,12 @@ impl Catalog {
     pub fn parked_folders_due(&self, root: RootId, now: i64, limit: usize) -> Result<Vec<ParkedFolder>> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare_cached(DUE_FOLDERS)?;
-        let rows =
-            stmt.query_map(params![root.get(), now, limit], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let rows = stmt.query_map(params![root.get(), now, limit], parked_row)?;
         let mut out = Vec::new();
         for row in rows {
-            let (folder, bytes) = row?;
-            out.push(ParkedFolder { folder: FolderId::new(folder), path: stored_path(self.rules, &bytes)? });
+            let (folder, serial, bytes) = row?;
+            let location = stored_location(self.rules, serial, &bytes)?;
+            out.push(ParkedFolder { folder: FolderId::new(folder), location });
         }
         Ok(out)
     }
@@ -236,12 +244,12 @@ impl Catalog {
 
     fn parked_roots<I>(&self, rows: I) -> Result<Vec<ParkedRoot>>
     where
-        I: Iterator<Item = rusqlite::Result<(i64, Vec<u8>)>>,
+        I: Iterator<Item = rusqlite::Result<(i64, i64, Vec<u8>)>>,
     {
         let mut out = Vec::new();
         for row in rows {
-            let (root, bytes) = row?;
-            out.push(ParkedRoot { root: RootId::new(root), path: stored_path(self.rules, &bytes)? });
+            let (root, serial, bytes) = row?;
+            out.push(ParkedRoot { root: RootId::new(root), location: stored_location(self.rules, serial, &bytes)? });
         }
         Ok(out)
     }

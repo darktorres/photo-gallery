@@ -16,6 +16,7 @@ use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Opt
 use pg_model::ids::FileId;
 use pg_model::notice::FilePass;
 use pg_model::progress::PassPhase;
+use pg_platform::mounts::MountTable;
 use pg_span::Counts;
 
 /// A due file as the pass's feed gives it: the item, and whether the failure ledger held a borders failure for it when its
@@ -135,14 +136,21 @@ fn failure_class(class: Class) -> &'static str {
 /// ledger's files whose borders are found leave it. The ledger's rows are written in the transaction of the borders
 /// they go with (`Tx::ledger_writer`): a batch stores both or neither, so a failure to write the ledger stores
 /// nothing, leaves the batch's files due, and fails the pass.
-pub fn find(catalog: &mut Catalog, opts: &Options, volumes: &pg_catalog::VolumeSet, ctl: &Control) -> Result<Stats> {
-    find_while(catalog, opts, volumes, &|| true, ctl)
+pub fn find(
+    catalog: &mut Catalog,
+    mounts: &MountTable,
+    opts: &Options,
+    volumes: &pg_catalog::VolumeSet,
+    ctl: &Control,
+) -> Result<Stats> {
+    find_while(catalog, mounts, opts, volumes, &|| true, ctl)
 }
 
 /// [`find`], which ends after the batch in which `still_wanted` turns false: the files it had not looked at stay due.
 /// `volumes` limits the pass to those volumes' files.
 pub fn find_while(
     catalog: &mut Catalog,
+    mounts: &MountTable,
     opts: &Options,
     volumes: &pg_catalog::VolumeSet,
     still_wanted: &(dyn Fn() -> bool + Sync),
@@ -273,8 +281,7 @@ pub fn find_while(
     let (state, result) = pipeline::batched_feed(
         pipeline::FeedPass { feed, opts: &completion, ctl },
         |due: &Due, wide| {
-            let [folder, name] = due.item.parts();
-            pg_platform::names::set_file(wide, folder, name);
+            pg_platform::names::set_full(wide, due.item.full(mounts).as_deref());
             Read::File
         },
         || Analyzer::new().map_err(Error::Analysis),

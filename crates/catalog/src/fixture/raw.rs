@@ -181,8 +181,14 @@ pub(crate) fn thumb_source_seq(c: &Catalog, id: FileId) -> i64 {
 }
 
 /// The files the thumbnail pass sees, with their folders.
-pub(crate) fn thumb_sources(c: &Catalog) -> Vec<(i64, String)> {
-    rows_of(c, "SELECT id, CAST(folder AS TEXT) FROM thumb_sources ORDER BY id", [], |r| Ok((r.get(0)?, r.get(1)?)))
+pub(crate) fn thumb_sources(c: &Catalog) -> Vec<(i64, pg_model::location::Location)> {
+    let rows: Vec<(i64, i64, Vec<u8>)> =
+        rows_of(c, "SELECT id, folder_volume, folder FROM thumb_sources ORDER BY id", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        });
+    rows.into_iter()
+        .map(|(id, serial, place)| (id, crate::types::stored_location(c.rules(), serial, &place).unwrap()))
+        .collect()
 }
 
 pub(crate) fn thumb_clock(c: &Catalog) -> i64 {

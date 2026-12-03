@@ -31,6 +31,7 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pg_model::notice::Carried;
 use pg_model::rules::PathRules;
@@ -50,6 +51,11 @@ use crate::schema::{Hooks, SchemaSet, Step, bring_to, register, version_in};
 use crate::transaction::checkpoint_truncate;
 use crate::types::{Rebuilt, key_version_text, rules_name};
 use pg_model::progress::PreparePhase;
+use pg_platform::mounts::MountTable;
+
+mod locate;
+
+use locate::Locator;
 
 /// The rows one copy batch moves, at most (one transaction each). A fixed size: a batch's rows are streamed, never held.
 pub(crate) const BATCH_ROWS: i64 = 100_000;
@@ -169,9 +175,10 @@ pub(crate) fn resume(
     rules: PathRules,
     free_space: Option<&FreeSpace<'_>>,
     progress: &dyn PrepareProgress,
+    mounts: Option<Arc<MountTable>>,
 ) -> Result<Rebuilt> {
     let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", resumed = true).entered();
-    let mut run = Run::new(path, set, rules, free_space, progress);
+    let mut run = Run::new(path, set, rules, free_space, progress).mounts(mounts);
     run.resume()
 }
 
@@ -562,17 +569,28 @@ fn with_filter(keyset: &str, filter: Option<&str>) -> String {
 /// (or that a conversion makes, [`converted`]). The folders are copied with their paths as bytes and their keys as
 /// placeholders, which the keys' recompute replaces (`copy_folder_rows`); `placeholder` is the merged folder those rows
 /// name until then.
+///
+/// A layout that stored full paths (`full_paths`: its folders have no volume) has each one made a location as it is
+/// copied ([`located`]): the volume column from its serial, the path column its place.
 fn carry_columns(
     table: &str,
     new: &[String],
     old: &[String],
     old_has_volumes: bool,
+    full_paths: bool,
     placeholder: Option<i64>,
 ) -> Result<Vec<(String, String)>> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     if matches!(table, "folders" | "folder_failures") {
         for column in new {
-            if column == "path_key" || column == "mid" || !old.contains(column) {
+            if column == "path_key" || column == "mid" {
+                continue;
+            }
+            if let Some(value) = located(table, column, new, old, full_paths) {
+                pairs.push((column.clone(), value));
+                continue;
+            }
+            if !old.contains(column) {
                 continue;
             }
             let value = if column == "path" { "CAST(path AS BLOB)".to_string() } else { column.clone() };
@@ -587,7 +605,9 @@ fn carry_columns(
         return Ok(pairs);
     }
     for column in new {
-        if let Some(value) = converted(table, column, old, old_has_volumes) {
+        if let Some(value) = located(table, column, new, old, full_paths) {
+            pairs.push((column.clone(), value));
+        } else if let Some(value) = converted(table, column, old, old_has_volumes) {
             pairs.push((column.clone(), value));
         } else if old.contains(column) {
             pairs.push((column.clone(), column.clone()));
@@ -603,6 +623,75 @@ fn carry_columns(
         }
     }
     Ok(pairs)
+}
+
+/// The column of each table that held a full path in a layout before locations, and is a place now (its volume in the
+/// table's `volume` column).
+const PLACED: &[(&str, &str)] = &[
+    ("scans", "root"),
+    ("folders", "path"),
+    ("roots", "path"),
+    ("write_parked_roots", "path"),
+    ("root_removals", "path"),
+    ("folder_failures", "path"),
+    ("temp_leftovers", "path"),
+];
+
+/// The value a column of a carried row of `table` takes when the old layout stored full paths ([`Locator`]): a placed
+/// column's place and its volume, a queued write's temp and its volume, a notice's data with its paths made locations.
+/// `None` for every other column, and for any column when the old layout already stored locations.
+fn located(table: &str, column: &str, new: &[String], old: &[String], full_paths: bool) -> Option<String> {
+    if !full_paths {
+        return None;
+    }
+    let has = |c: &str| old.iter().any(|o| o == c);
+    let volume_of = |path: &str| format!("(SELECT id FROM main.volumes WHERE serial = carry_serial({path}))");
+    if let Some(&(_, path)) = PLACED.iter().find(|(t, _)| *t == table) {
+        if !has("volume") && new.iter().any(|c| c == "volume") && has(path) {
+            if column == "volume" {
+                return Some(volume_of(path));
+            }
+            if column == path {
+                return Some(format!("carry_place({path})"));
+            }
+        }
+        return None;
+    }
+    match (table, column) {
+        ("file_writes", "temp_volume") if has("temp") && !has("temp_volume") => Some(volume_of("temp")),
+        ("file_writes", "temp") if has("temp") && !has("temp_volume") => Some("carry_place(temp)".to_string()),
+        ("notices", "data") if has("data") && has("kind") => Some("carry_notice(kind, data)".to_string()),
+        _ => None,
+    }
+}
+
+/// The rows of `table` a carry of a layout that stored full paths leaves out: a placed row whose path is not located,
+/// a notice whose paths are not, and a row of a library folder that was not carried. `None` for a table it keeps whole.
+fn located_filter(table: &str, old: &[String]) -> Option<String> {
+    let has = |c: &str| old.iter().any(|o| o == c);
+    let root_kept = |column: &str| format!("{column} IN (SELECT id FROM main.roots)");
+    let placed = PLACED
+        .iter()
+        .find(|&&(t, path)| t == table && has(path))
+        .map(|&(_, path)| format!("carry_serial({path}) IS NOT NULL"));
+    let filters: Vec<String> = match table {
+        "folder_failures" => placed.into_iter().chain(has("root").then(|| root_kept("root"))).collect(),
+        "write_parked_roots" => placed.into_iter().chain(has("root_id").then(|| root_kept("root_id"))).collect(),
+        "write_parked_folders" if has("root_id") => vec![root_kept("root_id")],
+        "scan_requests" if has("root") => vec![root_kept("root")],
+        "notices" => {
+            let mut f = Vec::new();
+            if has("data") && has("kind") {
+                f.push("carry_notice(kind, data) IS NOT NULL".to_string());
+            }
+            if has("root") {
+                f.push(format!("(root IS NULL OR {})", root_kept("root")));
+            }
+            f
+        }
+        _ => placed.into_iter().collect(),
+    };
+    (!filters.is_empty()).then(|| filters.join(" AND "))
 }
 
 /// The old table a carried table's rows are read from, with its columns: the table itself, or for `links` in a layout
@@ -630,9 +719,10 @@ fn placeholder_mid(conn: &Connection) -> rusqlite::Result<i64> {
 /// recomputed from the carried rows rather than copied; a table is added to a list only with the change that needs it.
 pub(crate) const CARRIED: &[&str] = &[
     "meta",
-    "scans",
-    // Before the files, which hold its ids: the old file's, or made from its files' serials ([`converted`]).
+    // Before the walks, folders, files and library folders, which hold its ids: the old file's, or made from its files'
+    // serials ([`converted`]); a carry of full paths then adds the volumes its paths are placed on ([`Locator`]).
     "volumes",
+    "scans",
     // Made, not copied: one placeholder the folders hold until the keys are made ([`crate::lifecycle::recompute_keys`]).
     "mfolders",
     "folders",
@@ -695,6 +785,9 @@ pub(crate) struct Run<'a> {
     batch: i64,
     /// The commits, manifest writes and renames made so far.
     points: u64,
+    /// Where the volumes are mounted, for a carry of a layout that stored full paths ([`Locator`]); the system's table,
+    /// read when the copy needs it, when `None`.
+    mounts: Option<Arc<MountTable>>,
     /// A test's injected failure: the point that fails.
     #[cfg(test)]
     fail_at: Option<u64>,
@@ -716,9 +809,16 @@ impl<'a> Run<'a> {
             progress,
             batch: BATCH_ROWS,
             points: 0,
+            mounts: None,
             #[cfg(test)]
             fail_at: None,
         }
+    }
+
+    /// Locates an older layout's full paths through `table` (`None`: the system's, read when the copy needs it).
+    pub(crate) fn mounts(mut self, table: Option<Arc<MountTable>>) -> Run<'a> {
+        self.mounts = table;
+        self
     }
 
     /// A point a rebuild can stop at (a commit, a manifest write, a rename). Counted, and a test's `fail_at` fails it.
@@ -1010,8 +1110,36 @@ impl<'a> Run<'a> {
         // The attached file's own page cache (each attached database has its pager): `carried.cache_size`.
         conn.execute_batch(&format!("PRAGMA carried.cache_size = -{CACHE_SOURCE_KIB};"))?;
         let old_has_volumes = !table_columns(conn, "carried", "volumes")?.is_empty();
+        // A layout that stored full paths (its folders have no volume) has them made locations as they are copied.
+        let old_folders = table_columns(conn, "carried", "folders")?;
+        let full_paths = !old_folders.is_empty() && !old_folders.iter().any(|c| c == "volume");
+        let locator = if full_paths {
+            let mounts = self.mounts.clone().unwrap_or_else(|| pg_platform::mounts::Mounts::system().table());
+            let locator = Arc::new(Locator::new(conn, self.rules, mounts)?);
+            locator.install(conn)?;
+            Some(locator)
+        } else {
+            None
+        };
         for table in CARRIED {
             let step = format!("copy:{table}");
+            if *table == "scans"
+                && let Some(locator) = &locator
+            {
+                // Before the first row that names a volume (the walks are first): every volume a path may be placed on.
+                self.once(conn, "copy:located-volumes", |tx| {
+                    let mut stmt = tx.prepare(
+                        "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(serial) DO UPDATE SET
+                             label = CASE WHEN excluded.label <> '' THEN excluded.label ELSE label END,
+                             guid_path = CASE WHEN excluded.guid_path <> '' THEN excluded.guid_path ELSE guid_path END",
+                    )?;
+                    for (serial, label, guid_path) in locator.volumes() {
+                        stmt.execute(params![serial.cast_signed(), label, guid_path])?;
+                    }
+                    Ok(())
+                })?;
+            }
             if is_done(conn, &step)? {
                 continue;
             }
@@ -1031,8 +1159,26 @@ impl<'a> Run<'a> {
                     }
                     Ok(())
                 })?,
-                _ => self.copy_batches(conn, table, old_has_volumes, &step)?,
+                _ => self.copy_batches(conn, table, old_has_volumes, full_paths, &step)?,
             }
+        }
+        if full_paths {
+            // What the carry of full paths left out, logged by table: the rows whose path neither the mount table nor the old
+            // files place, and the rows of a library folder so left out.
+            self.once(conn, "copy:located-log", |tx| {
+                for table in CARRIED {
+                    let (source, old) = carry_source(tx, table)?;
+                    let Some(filter) = located_filter(table, &old).filter(|_| !old.is_empty()) else { continue };
+                    let dropped: i64 =
+                        tx.query_row(&format!("SELECT count(*) FROM carried.{source} WHERE NOT ({filter})"), [], |r| {
+                            r.get(0)
+                        })?;
+                    if dropped > 0 {
+                        tracing::warn!(table, rows = dropped, "rows not carried: their folder was not located");
+                    }
+                }
+                Ok(())
+            })?;
         }
         // The one-table steps after the rows: the borders still due (the old layout's `analysis.borders_due`), the keys, the
         // migrations' conversions, and the id high-water marks.
@@ -1102,7 +1248,14 @@ impl<'a> Run<'a> {
 
     /// One table's rows, in batches of at most `self.batch`: each batch is an append of the next keys of the kept table, and
     /// its last key is the cursor the next batch starts after.
-    fn copy_batches(&mut self, conn: &mut Connection, table: &str, old_has_volumes: bool, step: &str) -> Result<()> {
+    fn copy_batches(
+        &mut self,
+        conn: &mut Connection,
+        table: &str,
+        old_has_volumes: bool,
+        full_paths: bool,
+        step: &str,
+    ) -> Result<()> {
         let new = table_columns(conn, "main", table)?;
         let (source, old) = carry_source(conn, table)?;
         if old.is_empty() {
@@ -1113,7 +1266,7 @@ impl<'a> Run<'a> {
             "folders" | "folder_failures" if new.iter().any(|c| c == "mid") => Some(placeholder_mid(conn)?),
             _ => None,
         };
-        let pairs = carry_columns(table, &new, &old, old_has_volumes, placeholder)?;
+        let pairs = carry_columns(table, &new, &old, old_has_volumes, full_paths, placeholder)?;
         if pairs.is_empty() {
             return self.once(conn, step, |_| Ok(()));
         }
@@ -1121,13 +1274,20 @@ impl<'a> Run<'a> {
         let values: Vec<&str> = pairs.iter().map(|(_, value)| value.as_str()).collect();
         let keys = key_columns(conn, "carried", source)?;
         let keys_sql = keys.join(", ");
-        // A row filter the table's own rules hold it to: `pdq_pairs` keeps the distances its CHECK admits.
-        let filter = (table == "pdq_pairs").then_some("distance BETWEEN 0 AND 31");
+        // A row filter the table's own rules hold it to: `pdq_pairs` keeps the distances its CHECK admits; a carry of full
+        // paths keeps the rows it locates ([`located_filter`]).
+        let filter = if table == "pdq_pairs" {
+            Some("distance BETWEEN 0 AND 31".to_string())
+        } else if full_paths {
+            located_filter(table, &old)
+        } else {
+            None
+        };
         loop {
             let tx = conn.transaction()?;
             let cursor = read_cursor(&tx, step)?;
             let (keyset, params) = cursor_clause(&keys, cursor.as_ref());
-            let clause = with_filter(&keyset, filter);
+            let clause = with_filter(&keyset, filter.as_deref());
             let inserted = i64::try_from(tx.execute(
                 &format!(
                     "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source} {clause} ORDER BY {keys_sql} LIMIT {}",
@@ -1655,10 +1815,36 @@ mod oracle {
             tx.execute_batch(&format!("DROP TRIGGER main.\"{name}\""))?;
         }
         let old_has_volumes = !table_columns(&tx, "carried", "volumes")?.is_empty();
+        let old_folders = table_columns(&tx, "carried", "folders")?;
+        let full_paths = !old_folders.is_empty() && !old_folders.iter().any(|c| c == "volume");
+        // The oracle's drives: none mounted, so its paths are placed by the old files alone (as a test's copy is).
+        let locator = if full_paths {
+            let locator = Arc::new(Locator::new(&tx, rules, Arc::new(MountTable::empty(rules)))?);
+            locator.install(&tx)?;
+            Some(locator)
+        } else {
+            None
+        };
         let mut placeholder = None;
         for table in CARRIED {
             let new_columns = table_columns(&tx, "main", table)?;
             let (source, old_columns) = carry_source(&tx, table)?;
+            if *table == "scans"
+                && let Some(locator) = &locator
+            {
+                for (serial, label, guid_path) in locator.volumes() {
+                    tx.execute(
+                        "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(serial) DO NOTHING",
+                        params![serial.cast_signed(), label, guid_path],
+                    )?;
+                }
+            }
+            let filter = if full_paths {
+                located_filter(table, &old_columns).map_or_else(String::new, |f| format!(" WHERE {f}"))
+            } else {
+                String::new()
+            };
             if *table == "mfolders" {
                 placeholder =
                     Some(tx.query_row("INSERT INTO main.mfolders(key) VALUES (x'00') RETURNING id", [], |r| {
@@ -1674,12 +1860,12 @@ mod oracle {
             }
             if matches!(*table, "folders" | "folder_failures") && !old_columns.is_empty() {
                 let mid = placeholder;
-                let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, mid)?;
+                let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, full_paths, mid)?;
                 let columns: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
                 let values: Vec<&str> = pairs.iter().map(|(_, v)| v.as_str()).collect();
                 tx.execute(
                     &format!(
-                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table}",
+                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{table}{filter}",
                         columns.join(", "),
                         values.join(", ")
                     ),
@@ -1687,7 +1873,7 @@ mod oracle {
                 )?;
                 continue;
             }
-            let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, None)?;
+            let pairs = carry_columns(table, &new_columns, &old_columns, old_has_volumes, full_paths, None)?;
             if pairs.is_empty() {
                 continue;
             }
@@ -1705,7 +1891,7 @@ mod oracle {
             } else {
                 tx.execute(
                     &format!(
-                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source}",
+                        "INSERT INTO main.{table} ({}) SELECT {} FROM carried.{source}{filter}",
                         columns.join(", "),
                         values.join(", ")
                     ),
@@ -1793,10 +1979,17 @@ mod tests {
         conn.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap()
     }
 
+    /// A rebuild of the catalog at `path` under this build's schema, with no volume mounted (as the oracle's): an older
+    /// layout's full paths are placed by its own files, so the result is not this machine's drives'.
+    fn test_run(path: &Path) -> Run<'_> {
+        Run::new(path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
+            .mounts(Some(Arc::new(MountTable::empty(PATH_RULES))))
+    }
+
     /// Rebuilds the catalog at `path` in place, from its old connection, as `Catalog::prepare` does.
     fn rebuild_in_place(path: &Path, batch: i64) -> Result<Rebuilt> {
         let old = Connection::open(path).unwrap();
-        let mut run = Run::new(path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        let mut run = test_run(path);
         run.batch = batch;
         run.rebuild(old, "a test's difference".to_string(), true)
     }
@@ -1926,7 +2119,7 @@ mod tests {
                 "DROP INDEX files_identity;
                  INSERT INTO volumes(serial) VALUES (1);
                  INSERT INTO mfolders(key) VALUES (x'01');
-                 INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1);
+                 INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('/a' AS BLOB), x'0101', 1);
                  INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
                      VALUES (1, 1, 5, 0, 1, 1, 0, 1, 0, 0, 1), (2, 1, 5, 0, 1, 1, 0, 1, 0, 0, 1);
                  INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
@@ -1964,7 +2157,7 @@ mod tests {
                  ALTER TABLE files_log RENAME COLUMN link_id TO file_id;
                  INSERT INTO volumes(serial) VALUES (1);
                  INSERT INTO mfolders(key) VALUES (x'01');
-                 INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1);
+                 INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('/a' AS BLOB), x'0101', 1);
                  INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed, folder_id, mid, name, ext,
                                    pending, seq, content_gen)
                      VALUES (1, 1, 11, 0, 10, 100, 0, 3, 1, 1, x'61', 1, 1, 0, 1),
@@ -2030,8 +2223,8 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO volumes(serial) VALUES (1);
              INSERT INTO mfolders(key) VALUES (x'01'), (x'02');
-             INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1),
-                 (2, CAST('/b' AS BLOB), x'0202', 2);
+             INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('/a' AS BLOB), x'0101', 1),
+                 (2, 1, CAST('/b' AS BLOB), x'0202', 2);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
              INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
                  SELECT i, 1, i, 0, i * 10, 1000 + i, CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0, 0, 0, 1 FROM n;
@@ -2130,7 +2323,7 @@ mod tests {
         loop {
             let path = dir.join(format!("point-{point}.sqlite"));
             std::fs::copy(&old, &path).unwrap();
-            let mut run = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+            let mut run = test_run(&path);
             run.batch = 7;
             run.fail_at = Some(point);
             let first = run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true);
@@ -2139,7 +2332,7 @@ mod tests {
                 break;
             }
             assert!(pending(&path).unwrap(), "point {point}: the manifest is kept");
-            let mut resumed = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+            let mut resumed = test_run(&path);
             resumed.batch = 7;
             resumed.resume().unwrap_or_else(|e| panic!("point {point}: {e}"));
             assert!(!pending(&path).unwrap(), "point {point}: the manifest is removed by the swap");
@@ -2157,7 +2350,7 @@ mod tests {
         let old = populated_old(&dir, "old.sqlite");
         let path = dir.join("catalog.sqlite");
         std::fs::copy(&old, &path).unwrap();
-        let mut run = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        let mut run = test_run(&path);
         run.batch = 7;
         // Stop after the first copy batch, then write to the kept file.
         run.fail_at = Some(4);
@@ -2168,14 +2361,14 @@ mod tests {
             .unwrap()
             .execute_batch("UPDATE meta SET value = 'changed' WHERE key = 'written_by'")
             .unwrap();
-        let mut resumed = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        let mut resumed = test_run(&path);
         resumed.batch = 7;
         let err = resumed.resume().expect_err("the changed kept file is refused");
         assert!(matches!(err, Error::KeptChanged { .. }), "{err}");
         // The copy starts again from the file as it is now, so the next resume finishes.
         m = Manifest::from_text(&std::fs::read_to_string(manifest_path(&path)).unwrap()).unwrap();
         assert_eq!(m.phase, Phase::Copy);
-        let mut again = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS);
+        let mut again = test_run(&path);
         again.batch = 7;
         again.resume().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -32,7 +32,7 @@ pub enum PathRules {
 /// A path: its anchor (the text before the root separator) and its parts, in order. Serialises as
 /// `{"anchor": name, "parts": [name, ...]}`, each a [`Name`] (its text, or its bytes when they are no UTF-8): a notice
 /// that names a folder keeps it exact (`notice::Notice`).
-#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Path {
     /// What the path starts from: a drive, a share, or nothing.
     pub anchor: Name,
@@ -392,7 +392,7 @@ impl PathRules {
 /// the prefix is below it whatever bytes follow (a subfolder whose raw Posix name starts with byte 0xFF included),
 /// and a key from the prefix up to it starts with the prefix. The rule in general, which gives that: the trailing 0xFF
 /// bytes go (nothing is above them), and the last byte left goes up by one.
-fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut hi = prefix.to_vec();
     while let Some(last) = hi.pop() {
         if let Some(next) = last.checked_add(1) {

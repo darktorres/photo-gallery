@@ -35,7 +35,7 @@ fn a_copy_that_cannot_be_tagged_fails_and_leaves_nothing_behind() -> Result<()> 
     // ExifTool can't run: the copy is published, then its tags can't be copied into it.
     let missing = dir.join("no-such-exiftool");
     let out = dir.join("out");
-    let stats = pg_crop::save_with(missing.as_os_str(), &c, &[id], &out, &opts, &ctl).unwrap();
+    let stats = pg_crop::save_with(missing.as_os_str(), &c, &common::mounts(), &[id], &out, &opts, &ctl).unwrap();
     assert_eq!((stats.saved, stats.failed), (0, 1), "the copy's tags could not be written: a failure");
     let left = files_under(&out);
     assert!(left.is_empty(), "no untagged copy and no temporary is left: {left:?}");
@@ -58,7 +58,8 @@ fn a_cut_that_cannot_be_tagged_leaves_the_original_as_it_was() -> Result<()> {
     let before = std::fs::read(&path).unwrap();
 
     let missing = dir.join("no-such-exiftool");
-    let stats = pg_crop::cut_with(missing.as_os_str(), &c, &[id], true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let mounts = common::mounts();
+    let stats = pg_crop::cut_with(missing.as_os_str(), &c, &mounts, &[id], true, &opts, &ctl, &|_| Ok(true)).unwrap();
     assert_eq!((stats.saved, stats.failed), (0, 1), "the tags could not be copied: a failure ({:?})", stats.failures);
     assert_eq!(std::fs::read(&path).unwrap(), before, "the original is as it was");
     assert_eq!(files_under(&images), vec![path.clone()], "no temporary is left beside it");

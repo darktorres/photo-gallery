@@ -22,7 +22,7 @@ use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
 use pg_model::features::Features;
 use pg_model::removal::{Begun, Volumes};
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::{Drive, DriveKey, Drives, Kind};
 use pg_platform::native::PATH_RULES;
@@ -54,30 +54,35 @@ impl Drives for Fake {
     }
 }
 
+/// The folder at `path` (in a run folder) as the catalog holds it: its location on its volume.
+fn location(path: &Path) -> Result<Location> {
+    Ok(pg_testkit::located(path)?.1)
+}
+
 /// The drive of one physical disk, by its number.
 fn disk(number: u64) -> DriveKey {
     DriveKey::Disks(BTreeSet::from([number]))
 }
 
 /// A run folder with two empty library folders `a` and `b`, their catalog with both added as roots.
-fn two_folders(prefix: &str) -> Result<(PathBuf, PathBuf, RulePath, RulePath)> {
+fn two_folders(prefix: &str) -> Result<(PathBuf, PathBuf, Location, Location)> {
     let dir = pg_testkit::run_folder("scratch_library", prefix)?;
     std::fs::create_dir_all(dir.join("a"))?;
     std::fs::create_dir_all(dir.join("b"))?;
     let catalog_path = dir.join("catalog.sqlite");
     let c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES)?;
-    let a = pg_platform::names::normalize_path(&dir.join("a"))?;
-    let b = pg_platform::names::normalize_path(&dir.join("b"))?;
+    let a = location(&dir.join("a"))?;
+    let b = location(&dir.join("b"))?;
     assert!(c.add_root(&a)?);
     assert!(c.add_root(&b)?);
     Ok((dir.clone(), catalog_path, a, b))
 }
 
 /// Creates the library folder `name` under `dir` and adds it to the catalog as a root.
-fn add_folder(dir: &Path, catalog_path: &Path, name: &str) -> Result<RulePath> {
+fn add_folder(dir: &Path, catalog_path: &Path, name: &str) -> Result<Location> {
     let folder = dir.join(name);
     std::fs::create_dir_all(&folder)?;
-    let path = pg_platform::names::normalize_path(&folder)?;
+    let path = location(&folder)?;
     assert!(Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?.add_root(&path)?);
     Ok(path)
 }
@@ -135,7 +140,7 @@ fn hide_window_for_100k_files() -> Result<()> {
     }
     let catalog_path = dir.join("catalog.sqlite");
     let c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES)?;
-    let a = pg_platform::names::normalize_path(&folder)?;
+    let a = location(&folder)?;
     assert!(c.add_root(&a)?);
     drop(c);
     let scanned = Instant::now();
@@ -205,11 +210,11 @@ impl Drop for Release {
 }
 
 /// Begins the removal of `folder` as the app does (`Catalog::begin_removal`), and returns its parks.
-fn begin(catalog_path: &Path, folder: &RulePath) -> Result<(RulePath, Volumes)> {
+fn begin(catalog_path: &Path, folder: &Location) -> Result<(Location, Volumes)> {
     let catalog = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?;
     let root = catalog.root_id(folder)?.ok_or("the folder is a root")?;
     match catalog.begin_removal(root, folder)? {
-        Begun::Started { path, volumes } => Ok((path, volumes)),
+        Begun::Started { location, volumes } => Ok((location, volumes)),
         other => Err(format!("the removal did not start: {other:?}").into()),
     }
 }
@@ -228,7 +233,7 @@ fn picture() -> Result<Vec<u8>> {
 
 /// A run folder with the library folder `a` holding `pictures` pictures, and its catalog with `a` as a root. The pictures
 /// are catalogued by a scan only when `scanned`; otherwise a scan of the job does it.
-fn folder_with_pictures(prefix: &str, pictures: usize, scanned: bool) -> Result<(PathBuf, PathBuf, RulePath)> {
+fn folder_with_pictures(prefix: &str, pictures: usize, scanned: bool) -> Result<(PathBuf, PathBuf, Location)> {
     let dir = pg_testkit::run_folder("scratch_library", prefix)?;
     let folder = dir.join("a");
     std::fs::create_dir_all(&folder)?;
@@ -238,7 +243,7 @@ fn folder_with_pictures(prefix: &str, pictures: usize, scanned: bool) -> Result<
     }
     let catalog_path = dir.join("catalog.sqlite");
     let c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES)?;
-    let a = pg_platform::names::normalize_path(&folder)?;
+    let a = location(&folder)?;
     assert!(c.add_root(&a)?);
     drop(c);
     if scanned {
@@ -248,9 +253,9 @@ fn folder_with_pictures(prefix: &str, pictures: usize, scanned: bool) -> Result<
 }
 
 /// Scans `folder` into the catalog: its files are catalogued, and not imported.
-fn scan_into(catalog_path: &Path, folder: &RulePath) -> Result<()> {
+fn scan_into(catalog_path: &Path, folder: &Location) -> Result<()> {
     let mut c = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?;
-    pg_scan::scan(&mut c, folder, &Control::new())?;
+    pg_scan::scan(&mut c, folder, &pg_platform::mounts::Mounts::system().table(), &Control::new())?;
     Ok(())
 }
 
@@ -436,7 +441,7 @@ fn a_crop_park_and_a_removal_park_on_one_volume_both_hold_the_lane() -> Result<(
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1))]), Arc::new(TestHooks::default()))?;
     runner.scan(vec![a.clone()]);
     pg_testkit::wait_until(WAIT, || "the lane has run", || runner.rounds() >= 1 && runner.idle());
-    let volumes = BTreeSet::from([pg_scan::root_volume(PATH_RULES, &a)?]);
+    let volumes = BTreeSet::from([a.volume()]);
     let crop = runner.lanes.park(&volumes).ok_or("the crop's park did not hold")?;
     let removal = runner
         .lanes
@@ -561,15 +566,15 @@ fn a_park_on_one_volume_leaves_a_lane_on_another_running() -> Result<()> {
     for i in 0..5 {
         std::fs::write(b_dir.join(format!("{i:05}.png")), &png)?;
     }
-    let b = pg_platform::names::normalize_path(&b_dir)?;
+    let b = location(&b_dir)?;
     // A third folder on `a`'s drive: removing `a` must not retire its lane. A lone lane is given every volume, and then a
     // park of `a`'s volume would park the other lane too; the test is about two lanes on two volumes.
     add_folder(&dir, &catalog_path, "c")?;
     assert!(Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?.add_root(&b)?);
     scan_into(&catalog_path, &a)?;
     scan_into(&catalog_path, &b)?;
-    let volume_a = pg_scan::root_volume(PATH_RULES, &a)?;
-    assert_ne!(volume_a, pg_scan::root_volume(PATH_RULES, &b)?, "the second folder is on another volume");
+    let volume_a = a.volume();
+    assert_ne!(volume_a, b.volume(), "the second folder is on another volume");
 
     let seen_on_a = Arc::new(Mutex::new(Vec::<bool>::new()));
     let hooks = Arc::new(TestHooks::default());

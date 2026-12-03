@@ -22,7 +22,8 @@ use pg_catalog::{Catalog, Role};
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileStamp};
 use pg_model::root::Root;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
+use pg_platform::mounts::Mounts;
 
 use crate::catalogs::path_of;
 use crate::error::{Error, Result};
@@ -100,18 +101,21 @@ fn open(path: &Path) -> std::result::Result<Catalog, String> {
 pub struct Point {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Where the volumes are mounted: a file's path on disk is made by it.
+    mounts: Arc<Mounts>,
 }
 
 impl Point {
-    /// Start the lane's thread on the catalog at `catalog_path`. An error if the thread can't be started.
-    pub(crate) fn start(catalog_path: PathBuf) -> Result<Point> {
+    /// Start the lane's thread on the catalog at `catalog_path`, its files' paths made where `mounts` puts them. An
+    /// error if the thread can't be started.
+    pub(crate) fn start(catalog_path: PathBuf, mounts: Arc<Mounts>) -> Result<Point> {
         let shared = Arc::new(Shared { queue: Mutex::default(), wake: Condvar::new(), catalog_path });
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("point-lane".into())
             .spawn(move || worker.run())
             .map_err(|e| Error::Failed(format!("can't start the point lane: {e}")))?;
-        Ok(Point { shared, thread: Mutex::new(Some(thread)) })
+        Ok(Point { shared, thread: Mutex::new(Some(thread)), mounts })
     }
 
     /// Queue `read` behind the requests made before it, to run on the lane's connection, and give `reply` its result on
@@ -176,11 +180,16 @@ impl Point {
         }
     }
 
-    /// A file's path on disk (`path_of`): `UnknownFile` when the catalog has no such file.
+    /// A file's path on disk (`path_of`): `UnknownFile` when the catalog has no such file, and the original's failure
+    /// when its drive isn't connected.
     pub fn file_path(&self, file_id: FileId, reply: impl FnOnce(Result<PathBuf>) + Send + 'static) {
+        let mounts = self.mounts.clone();
         self.query(
-            move |c| c.file_path(file_id),
-            move |found| reply(found.and_then(|path| path.ok_or(Error::UnknownFile(file_id))).map(|p| path_of(&p))),
+            move |c| c.file_location(file_id),
+            move |found| {
+                let location = found.and_then(|location| location.ok_or(Error::UnknownFile(file_id)));
+                reply(location.and_then(|location| path_of(&mounts.table(), &location)));
+            },
         );
     }
 
@@ -218,9 +227,9 @@ impl Point {
 
     /// The removals not finished, each with its folder and how many of its changes are kept for an unfinished write (zero
     /// when it is only still removing): `Catalog::removal_markers`.
-    pub fn removals(&self, reply: impl FnOnce(Result<Vec<(RulePath, u64)>>) + Send + 'static) {
+    pub fn removals(&self, reply: impl FnOnce(Result<Vec<(Location, u64)>>) + Send + 'static) {
         self.query(
-            |c| c.removal_markers().map(|markers| markers.into_iter().map(|m| (m.path, m.deferred)).collect()),
+            |c| c.removal_markers().map(|markers| markers.into_iter().map(|m| (m.location, m.deferred)).collect()),
             reply,
         );
     }
@@ -244,7 +253,7 @@ mod tests {
     /// A lane on a catalog in a test folder of its own, and the folder.
     fn lane(name: &str) -> (Point, PathBuf) {
         let (dir, layout) = catalog_home(name);
-        (Point::start(layout.catalog_path()).unwrap(), dir)
+        (Point::start(layout.catalog_path(), pg_platform::mounts::Mounts::system()).unwrap(), dir)
     }
 
     fn got<T>(replies: &Receiver<T>) -> T {

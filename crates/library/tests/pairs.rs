@@ -30,17 +30,17 @@ fn imported(prefix: &str) -> Result<(Catalog, Control, PathBuf)> {
         std::fs::write(images.join("b.png"), &same)?;
         Ok(std::fs::write(images.join("c.png"), &other)?)
     })?;
-    pg_import::import(&mut c, &opts(), &pg_catalog::VolumeSet::All, &ctl)?;
+    pg_import::import(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &ctl)?;
     // The Hashes pass makes the hashes the import leaves owed: the pairs are made from them.
-    pg_import::hashes::hash(&mut c, &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl)?;
+    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, &ctl)?;
     Ok((c, ctl, dir))
 }
 
 /// A scan of the run folder's `images`, as [`imported`] made it.
 fn scan(c: &mut Catalog, dir: &Path, ctl: &Control) -> Result<()> {
-    let root = pg_platform::names::normalize_path(&dir.join("images"))?;
+    let root = common::location(&dir.join("images"))?;
     c.add_root(&root)?;
-    pg_scan::scan(c, &root, ctl)?;
+    pg_scan::scan(c, &root, &common::mounts(), ctl)?;
     Ok(())
 }
 
@@ -61,8 +61,8 @@ fn analysed_again(c: &mut Catalog, ctl: &Control) -> Result<()> {
 fn analysed_file_again(c: &mut Catalog, name: &str, ctl: &Control) -> Result<()> {
     let id = state::file_id(c, name)?;
     assert_eq!(c.mark_pending(&[id])?, 1);
-    pg_import::import(c, &opts(), &pg_catalog::VolumeSet::All, ctl)?;
-    pg_import::hashes::hash(c, &opts(), &pg_catalog::VolumeSet::All, &|| true, ctl)?;
+    pg_import::import(c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, ctl)?;
+    pg_import::hashes::hash(c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &|| true, ctl)?;
     Ok(())
 }
 

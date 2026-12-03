@@ -10,7 +10,8 @@ use std::error::Error;
 use pg_model::job::Cause;
 use pg_model::name::Name;
 use pg_model::notice::FileFailure;
-use pg_model::rules::{Path, PathRules};
+use pg_model::location::Location;
+use pg_model::rules::PathRules;
 use pg_platform::file::ReadFailed;
 
 /// What a failure is, for what a pass does about it.
@@ -163,14 +164,14 @@ pub fn keep_file_failure(kept: &mut Vec<FileFailure>, failure: FileFailure) {
 }
 
 /// Keeps a failure of a plain error (not a caught panic) if there is room, as a pass's stats do.
-pub fn keep_failure(kept: &mut Vec<FileFailure>, path: Path, error: impl std::fmt::Display) {
+pub fn keep_failure(kept: &mut Vec<FileFailure>, path: Location, error: impl std::fmt::Display) {
     if kept.len() < FAILURES_KEPT {
         keep_file_failure(kept, FileFailure { path, error: error.to_string(), panicked: false });
     }
 }
 
 /// The failure of the file at `path` on `failed`: a caught panic's message, or the error's text.
-pub fn file_failure(path: Path, failed: &Failed) -> FileFailure {
+pub fn file_failure(path: Location, failed: &Failed) -> FileFailure {
     let (error, panicked) = match Cause::from(failed) {
         Cause::Error(text) => (text, false),
         Cause::Panicked(message) => (message, true),
@@ -178,12 +179,12 @@ pub fn file_failure(path: Path, failed: &Failed) -> FileFailure {
     FileFailure { path, error, panicked }
 }
 
-/// The path of a file, shown, from the bytes it is stored as (`WorkList::path`, the rules' join), for a failure to name it.
-/// The stored bytes parse as the rules' path; bytes that don't (none is stored, as no name holds a NUL) are kept whole as
-/// one name under an empty anchor, so the failure still names the file. A failure must name its file, so this never
-/// fails; a path that must read is [`pg_model::rules::PathRules::parse_stored`].
-pub fn shown_path(rules: PathRules, bytes: &[u8]) -> Path {
-    rules.parse_bytes(bytes).unwrap_or_else(|| Path { anchor: Name::from_raw(&[]), parts: vec![Name::from_raw(bytes)] })
+/// The location of a file, shown, from its volume and the bytes its place is stored as (the rules' join), for a failure to
+/// name it. The stored bytes parse as a place; bytes that don't (none is stored, as no name holds a NUL) are kept whole as
+/// one name, so the failure still names the file. A failure must name its file, so this never fails; a place that must
+/// read is [`pg_model::rules::PathRules::parse_location`].
+pub fn shown_location(rules: PathRules, volume: u64, place: &[u8]) -> Location {
+    rules.parse_location(volume, place).unwrap_or_else(|| Location::new(volume, vec![Name::from_raw(place)]))
 }
 
 /// The cause of a job's failure, for the app to word: a panic if the failure is one ([`crate::panics::guard`]), else its

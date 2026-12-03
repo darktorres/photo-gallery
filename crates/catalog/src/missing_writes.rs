@@ -75,10 +75,10 @@ mod tests {
     fn folder_of(conn: &Connection, files: i64) {
         bring_to(conn, &SCHEMA, pg_platform::native::PATH_RULES, current_version().unwrap(), &Hooks::none()).unwrap();
         conn.execute_batch(
-            "INSERT INTO scans(id, root, started) VALUES (1, x'00', 0);
-             INSERT INTO volumes(id, serial) VALUES (1, 1);
+            "INSERT INTO volumes(id, serial) VALUES (1, 1);
+             INSERT INTO scans(id, volume, root, started) VALUES (1, 1, x'00', 0);
              INSERT INTO mfolders(id, key) VALUES (1, x'01');
-             INSERT INTO folders(id, path, path_key, mid) VALUES (1, x'01', x'01', 1);",
+             INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, x'01', x'01', 1);",
         )
         .unwrap();
         let mut file = conn

@@ -27,7 +27,7 @@ use pg_client::sort::choice_index;
 use pg_model::ids::{FileId, FileStamp};
 use pg_model::notice::{Notice, Op, ViewOp};
 use pg_model::rating::Rating;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_model::size::{Factor, GridWidth, RowHeight, Scale};
 use pg_model::turns::Turns;
 use pg_model::view::SavedView;
@@ -544,7 +544,7 @@ impl qobject::Shell {
     /// A Reveal's folder, delivered on the Qt thread: listed, or a message inline in the panel when the file is no longer in
     /// the library or its folder can't be read. A Reveal the user has replaced with a listing since it was asked for
     /// (`ticket`, see `LISTING`) is dropped, but it is no longer waited for either way.
-    fn revealed(mut self: Pin<&mut Self>, file: FileId, folder: pg_app::Result<Option<RulePath>>, ticket: Ticket) {
+    fn revealed(mut self: Pin<&mut Self>, file: FileId, folder: pg_app::Result<Option<Location>>, ticket: Ticket) {
         REVEALS_OPEN.with(|open| open.set(open.get().saturating_sub(1)));
         let open = REVEALS_OPEN.with(Cell::get) > 0;
         self.as_mut().set_revealing(open);
@@ -553,7 +553,8 @@ impl qobject::Shell {
         }
         match folder {
             Ok(Some(folder)) => {
-                let folder = pg_platform::native::PATH_RULES.merge(&folder);
+                // The tree shows a folder by its place, merged across the volumes that have it.
+                let folder = pg_platform::native::PATH_RULES.merge(folder.place());
                 self.as_mut().dispatch(Event::Reveal { file, folder });
                 self.later(|shell| shell.reveal_shown());
             }
@@ -569,7 +570,7 @@ impl qobject::Shell {
     /// A Reveal that could not show its file: its message is `revealError`, shown inline in the panel that asked. A toast
     /// would sit under the open inbox's scrim, so it is not used for these.
     fn reveal_failed(self: Pin<&mut Self>, notice: &Notice) {
-        let words = pg_wording::notice_line(notice, pg_platform::native::PATH_RULES);
+        let words = pg_wording::notice_line(notice, &app::places());
         self.set_reveal_error(QString::from(&words));
     }
 
@@ -594,7 +595,7 @@ impl qobject::Shell {
     fn reveal_above(
         mut self: Pin<&mut Self>,
         ticket: Ticket,
-        folder: RulePath,
+        folder: Location,
         read: pg_app::Result<Vec<pg_model::root::Root>>,
     ) {
         if !LISTING.with(|listing| listing.borrow().is_latest(ticket)) {
@@ -608,13 +609,13 @@ impl qobject::Shell {
                 return;
             }
         };
-        if roots.iter().any(|root| root.path == folder) {
+        let rules = pg_platform::native::PATH_RULES;
+        if roots.iter().any(|root| rules.same_location(&root.location, &folder)) {
             self.as_mut().reveal_failed(&Notice::RevealRefusedRoot { folder });
             return;
         }
-        let rules = pg_platform::native::PATH_RULES;
-        let shown = rules.split_file_name(&folder).map_or(folder, |(parent, _)| parent);
-        self.as_mut().dispatch(Event::Listing(Box::new(ListingEvent::Reveal(rules.merge(&shown)))));
+        let shown = folder.split_last().map_or(folder, |(parent, _)| parent);
+        self.as_mut().dispatch(Event::Listing(Box::new(ListingEvent::Reveal(rules.merge(shown.place())))));
         self.later(|shell| shell.reveal_shown());
     }
 
@@ -1077,12 +1078,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A folder on `D:` (volume 1) as the catalog holds it.
+    fn on_d(text: &str) -> pg_model::location::Location {
+        pg_model::location::Location::new(1, PathRules::Windows.parse(text).unwrap().parts)
+    }
+
     /// A tree with files directly in `D:\` and in the folder `D:\p`: rows "All", "Drive roots", `p`.
     fn tree() -> Tree {
         let rules = PathRules::Windows;
         let mut builder = TreeBuilder::with_capacity(rules, 2, 0, 0);
-        builder.add(1, &rules.parse(r"D:\").unwrap(), 2).unwrap();
-        builder.add(2, &rules.parse(r"D:\p").unwrap(), 3).unwrap();
+        builder.add(1, &on_d(r"D:\"), 2).unwrap();
+        builder.add(2, &on_d(r"D:\p"), 3).unwrap();
         let mut tree = Tree::new(rules);
         tree.replace(builder.build());
         tree
@@ -1124,7 +1130,7 @@ mod tests {
 
         let rules = PathRules::Windows;
         let mut builder = TreeBuilder::with_capacity(rules, 1, 0, 0);
-        builder.add(2, &rules.parse(r"D:\p").unwrap(), 3).unwrap();
+        builder.add(2, &on_d(r"D:\p"), 3).unwrap();
         let mut without_roots = Tree::new(rules);
         without_roots.replace(builder.build());
         // No file in the drive roots: the empty non-recursive folder reads "Drive roots", and has no row (UI-055).

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use pg_model::name::Name;
 use pg_model::rules::{Path as RulePath, PathRules};
 
-use crate::native::{NativePath, SEP, Unit, plain_of, verbatim};
+use crate::native::{NativePath, Unit, plain_of, verbatim};
 
 /// A name the system holds, from its units (`scan`'s listing): exact.
 pub fn name_from_native(units: &[Unit]) -> Name {
@@ -35,16 +35,13 @@ pub fn units_of(canonical: &[u8]) -> Vec<Unit> {
     }
 }
 
-/// `path` set to the file `folder\name`, from the canonical bytes a work list gives (`WorkList::parts`).
-pub fn set_file(path: &mut NativePath, folder: &[u8], name: &[u8]) {
-    #[cfg(windows)]
-    {
-        let (folder, name) = (units_of(folder), units_of(name));
-        path.set(&[&folder, &[SEP], &name]);
-    }
-    #[cfg(unix)]
-    {
-        path.set(&[folder, &[SEP], name]);
+/// `path` set to the full path `full` (its canonical bytes, `MountTable::full_bytes`), or to no path at all when there
+/// is none (a file whose volume is mounted nowhere): the open of no path fails as for a file not found, so the file is
+/// its read's failure and is tried again, and nothing is ever opened relative to the working folder.
+pub fn set_full(path: &mut NativePath, full: Option<&[u8]>) {
+    match full {
+        Some(full) => set_path(path, full),
+        None => path.set(&[]),
     }
 }
 
@@ -398,19 +395,17 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_its_folder_and_name_joined() {
-        #[cfg(windows)]
-        const SEPARATOR: u8 = b'\\';
-        #[cfg(unix)]
-        const SEPARATOR: u8 = b'/';
-        let folder: &[u8] = b"dir";
-        let name = Name::from("b.jpg");
+    fn a_full_path_is_set_whole_and_none_is_no_path() {
         let mut path = NativePath::default();
-        set_file(&mut path, folder, name.as_bytes());
-        let joined = [folder, &[SEPARATOR][..], b"b.jpg"].concat();
+        set_full(&mut path, Some(b"dir"));
         let mut want = NativePath::default();
-        set_path(&mut want, &joined);
+        set_path(&mut want, b"dir");
         assert_eq!(path.units(), want.units());
+        set_full(&mut path, None);
+        // The empty path (on Windows, its terminating NUL only).
+        assert!(path.units().iter().all(|&unit| unit == 0));
+        // No path opens nothing: the read fails as for a file not found, never in the working folder.
+        assert!(std::fs::File::open(disk_path_of(b"")).is_err());
     }
 
     // A folder whose check fails is unreadable, not a missing folder the walk up the parts steps past.

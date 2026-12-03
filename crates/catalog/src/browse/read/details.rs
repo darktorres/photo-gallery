@@ -17,9 +17,10 @@ impl Catalog {
         let snapshot = self.conn.unchecked_transaction()?;
         let row = snapshot
             .prepare_cached(concat!(
-                "SELECT fo.path, l.name, f.size, f.kind, a.format, a.error IS NOT NULL FROM files f",
+                "SELECT fo.path, l.name, f.size, f.kind, a.format, a.error IS NOT NULL, v.serial FROM files f",
                 work_link!(),
-                "JOIN folders fo ON fo.id = l.folder_id LEFT JOIN analysis a ON a.file_id = f.id
+                "JOIN folders fo ON fo.id = l.folder_id JOIN volumes v ON v.id = fo.volume
+                 LEFT JOIN analysis a ON a.file_id = f.id
                  WHERE f.id = ?1"
             ))?
             .query_row([file_id.get()], |r| {
@@ -30,13 +31,14 @@ impl Catalog {
                     crate::types::kind_at(r, 3)?,
                     crate::types::format_at(r, 4)?,
                     r.get::<_, bool>(5)?,
+                    r.get::<_, i64>(6)?,
                 ))
             })
             .optional()?;
         let found = match row {
-            Some((folder, name, size, kind, format, failed)) => {
+            Some((folder, name, size, kind, format, failed, serial)) => {
                 Some(Details {
-                    path: self.file_path_of(&folder, &name)?,
+                    location: self.file_location_of(serial, &folder, &name)?,
                     size,
                     // The rule the rating's write-back follows (`Catalog::set_rating`): videos keep theirs in the catalog
                     // (rewriting a video to add XMP would copy GBs), and so does a file the import couldn't read.

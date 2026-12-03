@@ -16,8 +16,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use pg_model::num::count_u64;
+use pg_model::location::Location;
 use pg_model::progress::{Mark, PassPhase, Progress};
-use pg_model::rules::Path as RulePath;
 use pg_span::Counts;
 use tracing::span::EnteredSpan;
 
@@ -658,7 +658,7 @@ impl Control {
     }
 
     /// The folder a scan is on now (`PassPhase::Scan`); a no-op in any other phase.
-    pub fn set_scan_folder(&self, folder: RulePath) {
+    pub fn set_scan_folder(&self, folder: Location) {
         self.update(|p| {
             if let PassPhase::Scan { folder: on } = &mut p.phase {
                 *on = folder;

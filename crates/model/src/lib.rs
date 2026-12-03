@@ -5,7 +5,8 @@
 //!   catalog's turns (`orientation`, `turns`), PDQ (`pdq`), formats and media kinds (`format`, `media`), civil dates
 //!   (`date`), ratings (`rating`), the numeric conversions and the Qt edge's numbers (`num`).
 //! - Names and paths: exact names (`name`), the path rules (`rules`) and the upcase table of their Windows keys
-//!   (`upcase`), the catalog's row ids (`ids`), the passes' work lists and folder cache (`path`).
+//!   (`upcase`), a volume and a place on it (`location`), the catalog's row ids (`ids`), the passes' work lists and
+//!   folder cache (`path`).
 //! - What the catalog's reads and the front ends exchange: the grid's entries (`grid`), the folder tree (`tree`), a
 //!   file's details (`details`), the images of a file and their keys (`image`), what a reader checks a file against
 //!   (`state`), the query (`query`), the listing and the saved views (`view`), and the queued writes (`write`).
@@ -42,6 +43,7 @@ pub mod image;
 pub mod inbox;
 pub mod job;
 pub mod ledger;
+pub mod location;
 pub mod media;
 pub mod name;
 pub mod notice;

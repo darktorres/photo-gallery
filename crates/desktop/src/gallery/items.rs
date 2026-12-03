@@ -236,7 +236,7 @@ impl qobject::GalleryModel {
                 _ => None,
             };
             let kept = e.rating.is_some() && !d.rating_in_file;
-            let path = pg_platform::native::PATH_RULES.display(&d.path);
+            let path = crate::app::places().show(&d.location);
             QString::from(&pg_wording::info(&path, e.shown_size(), d.size, kept, borders))
         }) {
             Detail::Loaded(line) => line,

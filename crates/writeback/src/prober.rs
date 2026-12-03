@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use pg_catalog::Catalog;
 use pg_model::ids::{FolderId, RootId};
+use pg_platform::mounts::MountTable;
 use pg_platform::names::disk_path;
 
 use crate::error::Result;
@@ -84,7 +85,8 @@ impl Prober {
 
     /// One tick at `now` (Unix seconds): applies the answers that came in, takes the probes that ran past [`PROBE_WAIT`]
     /// as absent, and starts the probes that are due. Never waits for a probe.
-    pub(crate) fn tick(&mut self, catalog: &Catalog, now: i64) -> Result<()> {
+    /// A library folder or folder whose volume `mounts` places nowhere is away without a probe.
+    pub(crate) fn tick(&mut self, catalog: &Catalog, mounts: &MountTable, now: i64) -> Result<()> {
         self.next_tick = Instant::now() + PROBE_WAIT;
         // The answers that came in, each as of the time its probe started. One already taken as absent is applied at
         // this tick: its time has passed.
@@ -121,7 +123,10 @@ impl Prober {
             if self.flights.contains_key(&Target::Root(root.root)) {
                 continue;
             }
-            self.start(Target::Root(root.root), disk_path(rules, &root.path), now);
+            match mounts.full(&root.location) {
+                Some(full) => self.start(Target::Root(root.root), disk_path(rules, &full), now),
+                None => apply(catalog, Target::Root(root.root), false, now)?,
+            }
             started += 1;
         }
         // The folders due under the present library folders: at most PROBE_FOLDERS.
@@ -135,7 +140,10 @@ impl Prober {
                 if self.flights.contains_key(&Target::Folder(folder.folder)) {
                     continue;
                 }
-                self.start(Target::Folder(folder.folder), disk_path(rules, &folder.path), now);
+                match mounts.full(&folder.location) {
+                    Some(full) => self.start(Target::Folder(folder.folder), disk_path(rules, &full), now),
+                    None => apply(catalog, Target::Folder(folder.folder), false, now)?,
+                }
                 started += 1;
             }
         }
@@ -203,10 +211,14 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_writeback", name).unwrap();
         let path = dir.join("catalog.sqlite");
         drop(Catalog::prepare(&path, pg_catalog::Versions::current(), PathRules::Windows).unwrap());
-        let root = PathRules::Windows.join(&PathRules::Windows.parse("D:").unwrap());
         let state = if present { ROOT_PRESENT } else { 1 };
-        pg_catalog::fixture::state::park_tree_on_disk(&path, &root, folders, state, recheck).unwrap();
+        pg_catalog::fixture::state::park_tree_on_disk(&path, folders, state, recheck).unwrap();
         Catalog::open(&path, PathRules::Windows, pg_catalog::Role::Pool).unwrap()
+    }
+
+    /// The mounts the tests' catalog is on: the fixture's drives, its `D:` volume at `D:`.
+    fn on_d() -> MountTable {
+        pg_catalog::fixture::test_mounts(PathRules::Windows)
     }
 
     /// A probe that counts its checks by kind (a folder's disk path is under `\p`, a library folder's is not), and
@@ -240,7 +252,7 @@ mod tests {
         let (probe, roots, folders) = counting(false, true);
         let mut prober = Prober::with_probe(probe);
         for now in (0..=300).step_by(5) {
-            prober.tick(&c, now).unwrap();
+            prober.tick(&c, &on_d(),now).unwrap();
             let_answer();
         }
         assert_eq!(roots.load(Ordering::SeqCst), 11, "one probe at 0, 30, ..., 300");
@@ -253,10 +265,10 @@ mod tests {
         let c = parked_tree("prober-budget", 100, true, 0);
         let (probe, _, folders) = counting(true, true);
         let mut prober = Prober::with_probe(probe);
-        prober.tick(&c, 0).unwrap();
+        prober.tick(&c, &on_d(),0).unwrap();
         let_answer();
         assert_eq!(folders.load(Ordering::SeqCst), PROBE_FOLDERS, "the first tick's share");
-        prober.tick(&c, 5).unwrap();
+        prober.tick(&c, &on_d(),5).unwrap();
         let_answer();
         assert_eq!(folders.load(Ordering::SeqCst), 2 * PROBE_FOLDERS, "the next tick takes the next share");
     }
@@ -279,7 +291,7 @@ mod tests {
         });
         let mut prober = Prober::with_probe(probe);
         let began = Instant::now();
-        prober.tick(&c, 0).unwrap();
+        prober.tick(&c, &on_d(),0).unwrap();
         assert!(began.elapsed() < Duration::from_secs(2), "the tick does not wait for the probe");
         // The probe runs on its own thread, which may not have reached the probe yet: wait for it to start.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -288,15 +300,15 @@ mod tests {
         }
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         // At PROBE_WAIT the hung probe is away; the library folder is due again at 30 s, and is still in flight then.
-        prober.tick(&c, 5).unwrap();
-        prober.tick(&c, 30).unwrap();
-        prober.tick(&c, 60).unwrap();
+        prober.tick(&c, &on_d(),5).unwrap();
+        prober.tick(&c, &on_d(),30).unwrap();
+        prober.tick(&c, &on_d(),60).unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1, "one probe per target while it hangs");
         assert_eq!(prober.in_flight(), 1);
         // Released: its answer (present) comes back and is applied at the next tick.
         release.send(()).unwrap();
         let_answer();
-        prober.tick(&c, 61).unwrap();
+        prober.tick(&c, &on_d(),61).unwrap();
         assert_eq!(prober.in_flight(), 0, "answered, so probed again when due");
     }
 
@@ -306,7 +318,7 @@ mod tests {
         let c = parked_tree("prober-due", 10, true, 1000);
         let (probe, roots, folders) = counting(true, true);
         let mut prober = Prober::with_probe(probe);
-        prober.tick(&c, 0).unwrap();
+        prober.tick(&c, &on_d(),0).unwrap();
         let_answer();
         assert_eq!(folders.load(Ordering::SeqCst), 0);
         assert_eq!(roots.load(Ordering::SeqCst), 1, "the library folder is due at once, and is probed");

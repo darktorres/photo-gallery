@@ -138,7 +138,7 @@ fn a_file_is_shown_turned_by_what_the_catalog_has_not_yet_put_in_its_pixels(rule
         temp: None,
         attempts: 0,
     };
-    let temp = rules.parse(&spelled(rules, r"D:\p\b.jpg.tmp")).unwrap();
+    let temp = fixture::location(rules, &spelled(rules, r"D:\p\b.jpg.tmp")).unwrap();
     let record = queue::TempRecord { hash: pg_model::analysis::FileHash([1; 32]), before: (10, 1) };
     c.record_write_temp(&job, &temp, pg_model::write::Write::Rotation(Turns::new(1)), record).unwrap();
     assert!(state().writing);
@@ -173,7 +173,7 @@ fn ratings_and_orders(rules: PathRules) {
     assert!(!bmp.rating_in_file, "BMP keeps its rating in the catalog");
     assert!(c.details(FileId::new(1)).unwrap().unwrap().rating_in_file);
     let found = c.details(FileId::new(2)).unwrap().unwrap();
-    assert_eq!(rules.display(&found.path), spelled(rules, r"E:\p\a.png"));
+    assert_eq!(found.location, fixture::location(rules, &spelled(rules, r"E:\p\a.png")).unwrap());
     assert_eq!((found.size, found.rating_in_file), (10, true));
     assert_eq!(found.border_sides, detection::Sides::new());
     assert_eq!(c.details(FileId::new(99)).unwrap(), None);
@@ -230,7 +230,7 @@ under_both_rules!(
 
 /// A node as compared: merged path, name, depth, direct and total counts, drives (upper case, by letter), and
 /// how many children, in pre-order.
-type Flat = (String, String, usize, i64, i64, Vec<String>, usize);
+type Flat = (String, String, usize, i64, i64, Vec<u64>, usize);
 
 /// The tree as it was built before (kept as the reference): rows (folder id, path, present files) taken in
 /// folder id order, nodes found by their lowercased merged path, children sorted by their name's key.
@@ -252,11 +252,9 @@ fn reference_tree(rows: &[(i64, String, i64)]) -> Vec<Flat> {
     let mut by_key: std::collections::BTreeMap<Vec<u8>, usize> = Default::default();
     for (_, path, count) in &rows {
         let parsed = rules.parse(path).unwrap();
-        // The drive a folder is on, as the path spells it ("D:"); a UNC root is no drive.
-        let drive = match parsed.anchor.as_bytes() {
-            [_, b':'] => parsed.anchor.display().into_owned(),
-            _ => String::new(),
-        };
+        // The volume a folder is on, by the test drives' convention (`fixture::location`: a letter's code, any case; a UNC
+        // root is the root volume).
+        let drive = fixture::location(rules, path).unwrap().volume().to_string();
         let mut parent: Option<usize> = None;
         let mut merged = String::new();
         for (depth, part) in parsed.parts.iter().enumerate() {
@@ -283,7 +281,7 @@ fn reference_tree(rows: &[(i64, String, i64)]) -> Vec<Flat> {
             });
             let node = &mut nodes[id];
             node.total += count;
-            if !drive.is_empty() && !node.drives.split(' ').any(|d| d.eq_ignore_ascii_case(&drive)) {
+            if !node.drives.split(' ').any(|d| d == drive) {
                 if !node.drives.is_empty() {
                     node.drives.push(' ');
                 }
@@ -303,9 +301,8 @@ fn reference_tree(rows: &[(i64, String, i64)]) -> Vec<Flat> {
     fn walk(nodes: &[Node], level: &[usize], out: &mut Vec<Flat>) {
         for &n in level {
             let node = &nodes[n];
-            let mut drives: Vec<String> =
-                node.drives.split(' ').filter(|d| !d.is_empty()).map(str::to_ascii_uppercase).collect();
-            drives.sort();
+            let mut drives: Vec<u64> = node.drives.split(' ').filter_map(|d| d.parse().ok()).collect();
+            drives.sort_unstable();
             let (name, path) = (node.name.clone(), node.merged_path.clone());
             out.push((path, name, node.depth, node.direct, node.total, drives, node.children.len()));
             walk(nodes, &node.children, out);
@@ -320,7 +317,7 @@ fn flat(tree: &FolderTree) -> Vec<Flat> {
     (0..tree.len())
         .filter_map(|n| {
             let node = tree.node(n)?;
-            let drives = tree.anchors(n).map(|name| name.display().into_owned()).collect();
+            let drives = tree.volumes(n).collect();
             let children = tree.children(Some(n)).count();
             let path = tree.rules().display_merged(&tree.merged(n));
             let name = tree.name(n).display().into_owned();
@@ -334,7 +331,7 @@ fn flat(tree: &FolderTree) -> Vec<Flat> {
 fn check_tree(rules: PathRules, rows: &[(i64, String, i64)]) {
     let mut builder = TreeBuilder::with_capacity(rules, rows.len(), 0, 0);
     for (id, path, count) in rows {
-        builder.add(*id, &rules.parse(path).unwrap(), *count).unwrap();
+        builder.add(*id, &fixture::location(rules, path).unwrap(), *count).unwrap();
     }
     let tree = builder.build();
     if rules == PathRules::Windows {
@@ -363,7 +360,7 @@ fn check_tree(rules: PathRules, rows: &[(i64, String, i64)]) {
             assert_eq!(tree.find(&upper, &mut key), Some(n), "{merged:?}");
         }
         assert_eq!(tree.key(n), rules.merged_key(&merged));
-        assert_eq!(tree.multi_anchor(n), tree.anchors(n).count() > 1);
+        assert_eq!(tree.multi_volume(n), tree.volumes(n).count() > 1);
         if let Some(p) = tree.parent(n) {
             assert!(p < n && n < tree.subtree_end(p) && tree.children(Some(p)).any(|c| c == n));
         }
@@ -414,13 +411,20 @@ fn real_tree_is_built_as_before() {
     let rules = raw::recorded_rules(std::path::Path::new(&path));
     let c = crate::core::Catalog::open(std::path::Path::new(&path), rules, Role::Keeper).unwrap();
     let rows: Vec<(i64, String, i64)> =
-        raw::rows_of(&c, &FOLDER_COUNTS.replace("(SELECT path FROM", "(SELECT CAST(path AS TEXT) FROM"), [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        // Each folder spelled as a test path on the test drive of its volume ([`fixture::location`]'s convention, so the
+        // reference reads it back): a serial that is a letter's code is that drive, any other the root volume.
+        raw::rows_of(&c, FOLDER_COUNTS, [], |r| {
+            let (place, serial): (Vec<u8>, i64) = (r.get(1)?, r.get(3)?);
+            let drive = u8::try_from(serial).ok().filter(u8::is_ascii_uppercase).map_or('Z', char::from);
+            Ok((r.get(0)?, format!("{drive}:\\{}", String::from_utf8_lossy(&place)), r.get(2)?))
         });
     check_tree(rules, &rows);
     let tree = c.folder_tree().unwrap();
     if rules == PathRules::Windows {
-        assert_eq!(flat(&tree), reference_tree(&rows));
+        // The catalog's volumes are real serials, which the rows' test drives only stand for: compared without them (the
+        // tree built from the rows, `check_tree`, compares them).
+        let unvolumed = |flat: Vec<Flat>| -> Vec<Flat> { flat.into_iter().map(|f| (f.0, f.1, f.2, f.3, f.4, vec![], f.6)).collect() };
+        assert_eq!(unvolumed(flat(&tree)), unvolumed(reference_tree(&rows)));
     }
     eprintln!("{} folders, {} nodes, {} files", rows.len(), tree.len(), tree.total());
 }
@@ -1184,11 +1188,11 @@ fn a_file_keeps_its_exact_name(rules: PathRules) {
     // on Unix). The path the readers give is that name, exactly.
     let name = Name::from_raw(b"x\xED\xA0\x80.jpg");
     c.conn.execute("UPDATE links SET name = ?1 WHERE file_id = 1", [name.as_bytes()]).unwrap();
-    let path = c.file_path(FileId::new(1)).unwrap().unwrap();
-    assert_eq!(path.parts.last(), Some(&name));
-    assert_eq!(c.file_source(FileId::new(1)).unwrap().unwrap().path, path);
-    assert_eq!(c.details(FileId::new(1)).unwrap().unwrap().path, path);
-    assert_eq!(c.file_path(FileId::new(99)).unwrap(), None);
+    let location = c.file_location(FileId::new(1)).unwrap().unwrap();
+    assert_eq!(location.parts().last(), Some(&name));
+    assert_eq!(c.file_source(FileId::new(1)).unwrap().unwrap().location, location);
+    assert_eq!(c.details(FileId::new(1)).unwrap().unwrap().location, location);
+    assert_eq!(c.file_location(FileId::new(99)).unwrap(), None);
 }
 
 under_both_rules!(a_file_keeps_its_exact_name, a_file_keeps_its_exact_name_windows, a_file_keeps_its_exact_name_posix);

@@ -5,8 +5,8 @@
 use alloc::string::String;
 use core::time::Duration;
 
+use crate::location::Location;
 use crate::num;
-use crate::rules::Path as RulePath;
 use crate::size::ThumbHeight;
 
 /// What one lane of the job is doing: its drive's label for people (`E:`, empty when the drive can't be told), and its
@@ -75,11 +75,11 @@ pub enum PassPhase {
     Idle,
     /// The crop of the borders.
     Crop,
-    /// The scan of a folder tree, under the catalog's rules: the folder the walk is on now, which starts as the root
-    /// and moves to each subfolder the walk takes up.
+    /// The scan of a folder tree: the folder the walk is on now, which starts as the root and moves to each subfolder the
+    /// walk takes up.
     Scan {
         /// The folder the scan is on now.
-        folder: RulePath,
+        folder: Location,
     },
     /// The import of the files the scan found.
     Import,

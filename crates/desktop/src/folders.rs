@@ -139,8 +139,12 @@ impl qobject::FolderModel {
                 ROLE_EXPANDABLE => QVariant::from(&folders.has_children(n)),
                 ROLE_EXPANDED => QVariant::from(&tree.is_expanded(n)),
                 ROLE_TOTAL => QVariant::from(&node.total),
-                ROLE_DRIVES => QVariant::from(&QString::from(&pg_wording::anchors(folders.anchors(n)))),
-                ROLE_MERGED => QVariant::from(&folders.multi_anchor(n)),
+                ROLE_DRIVES => {
+                    let mounts = crate::app::get().catalogs().mounts().table();
+                    let names: Vec<String> = folders.volumes(n).map(|volume| mounts.volume_name(volume)).collect();
+                    QVariant::from(&QString::from(&pg_wording::volume_names(names.iter().map(String::as_str))))
+                }
+                ROLE_MERGED => QVariant::from(&folders.multi_volume(n)),
                 _ => QVariant::default(),
             }
         })

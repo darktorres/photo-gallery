@@ -224,14 +224,14 @@ fn unscanned(prefix: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<(C
     std::fs::create_dir_all(&images)?;
     write(&images)?;
     let c = Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES)?;
-    let root = pg_platform::names::normalize_path(&images)?;
+    let root = common::location(&images)?;
     c.add_root(&root)?;
     Ok((c, Control::new(), dir))
 }
 
 /// The root of a run folder's `images`.
-fn images_root(dir: &Path) -> Result<pg_model::rules::Path> {
-    Ok(pg_platform::names::normalize_path(&dir.join("images"))?)
+fn images_root(dir: &Path) -> Result<pg_model::location::Location> {
+    common::location(&dir.join("images"))
 }
 
 /// Two pictures that pair (the same) and one that does not, as the pairing tests use them: scanned, imported and hashed.
@@ -244,8 +244,8 @@ fn hashed_pictures(prefix: &str) -> Result<(Catalog, Control, PathBuf)> {
         std::fs::write(images.join("b.png"), &same)?;
         Ok(std::fs::write(images.join("c.png"), &other)?)
     })?;
-    pg_import::import(&mut c, &opts(), &VolumeSet::All, &ctl)?;
-    pg_import::hashes::hash(&mut c, &opts(), &VolumeSet::All, &|| true, &ctl)?;
+    pg_import::import(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &ctl)?;
+    pg_import::hashes::hash(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &|| true, &ctl)?;
     Ok((c, ctl, dir))
 }
 
@@ -270,7 +270,7 @@ fn the_import_store_moves_the_writers_pulse_once_per_batch() {
     })
     .expect("the folder");
     let root = images_root(&dir).expect("the root");
-    pg_scan::scan(&mut c, &root, &ctl).expect("the scan");
+    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).expect("the scan");
     let samples = Mutex::new(Vec::new());
     let sample = || {
         if let Some(pulse) = pg_span::current() {
@@ -278,7 +278,7 @@ fn the_import_store_moves_the_writers_pulse_once_per_batch() {
         }
         true
     };
-    let stats = pg_import::import_while(&mut c, &opts(), &VolumeSet::All, &sample, &ctl).expect("the import");
+    let stats = pg_import::import_while(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &sample, &ctl).expect("the import");
     assert_eq!(stats.files, files, "every file was stored");
     let samples = lock(&samples).clone();
     assert!(!samples.is_empty(), "the writer's batches were sampled");
@@ -316,7 +316,7 @@ fn the_import_pipeline_threads_resolve_to_the_import_pass() {
     })
     .expect("the folder");
     let window = open();
-    pg_import::import_while(&mut c, &opts(), &VolumeSet::All, &|| true, &ctl).expect("the import");
+    pg_import::import_while(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &|| true, &ctl).expect("the import");
     assert!(!window.movers().is_empty(), "the pipeline's threads moved");
     let lost = window.unattributed("pass.import");
     assert!(lost.is_empty(), "threads that moved outside pass.import: (serial, progress) {lost:?}");
@@ -372,7 +372,7 @@ fn a_bump_on_a_scan_worker_resolves_to_the_scan_pass() {
     .expect("the folders");
     let root = images_root(&dir).expect("the root");
     let window = open();
-    pg_scan::scan(&mut c, &root, &ctl).expect("the scan");
+    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).expect("the scan");
     assert!(!window.movers().is_empty(), "the walk's workers listed folders and moved");
     let lost = window.unattributed("pass.scan");
     assert!(lost.is_empty(), "threads that moved outside pass.scan: (serial, progress) {lost:?}");

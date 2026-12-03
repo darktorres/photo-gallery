@@ -23,6 +23,7 @@ use pg_thumbcache::{Source, ThumbCache};
 use crate::pending::BATCH;
 use crate::{Failed, MakerSource, PassLevel, Ran, file_failed, stopped};
 use pg_platform::clock::unix_now;
+use pg_platform::mounts::MountTable;
 use pg_span::Counts;
 
 /// The height of the cached thumbnail a placeholder is read from when there is one: the nearest the cache has to it
@@ -105,6 +106,7 @@ fn pass_span(level: PassLevel) -> tracing::Span {
 )]
 pub fn run_while(
     catalog: &mut Catalog,
+    mounts: &MountTable,
     cache: &ThumbCache,
     opts: &Options,
     volumes: &pg_catalog::VolumeSet,
@@ -132,7 +134,6 @@ pub fn run_while(
     // make the total, so the phase starts at 0 and grows.
     let cursor =
         pending_span.in_scope(|| catalog.placeholders_cursor(volumes)).map_err(Error::from).map_err(stopped(stats))?;
-    let sep = catalog.rules().sep_byte();
     // The phase ends when this is dropped, however the pass leaves.
     let _phase = ctl.begin(PassPhase::Placeholders, 0);
     // The render steps of this pass's pictures, counted into the pass's span.
@@ -153,8 +154,7 @@ pub fn run_while(
             if item.kind == Kind::Video || cache_holds() {
                 return Read::Streamed { bytes: 0 };
             }
-            let [folder, name] = item.parts();
-            pg_platform::names::set_file(wide, folder, name);
+            pg_platform::names::set_full(wide, item.full(mounts).as_deref());
             Read::File
         },
         || -> Result<Worker> { Ok(Worker { maker: maker()?, jpeg: Vec::new() }) },
@@ -163,8 +163,8 @@ pub fn run_while(
             pg_span::tick();
             let item = &pw.item;
             if item.kind == Kind::Video {
-                // FFmpeg opens the file by its disk path, as the import does.
-                let disk = pg_platform::names::disk_path_of(&item.path(sep));
+                // FFmpeg opens the file by its disk path, as the import does (no path when its drive isn't connected).
+                let disk = pg_platform::names::disk_path_of(&item.full(mounts).unwrap_or_default());
                 let hash = worker
                     .maker
                     .placeholder_of_frame_with(&disk, pw.poster_ms, item.turns, &tallies)
@@ -185,7 +185,7 @@ pub fn run_while(
             // The reader did not read this file (its thumbnail was cached when it looked, and is not now): read it here.
             let read;
             let whole = if bytes.is_empty() {
-                let disk = pg_platform::names::disk_path_of(&item.path(sep));
+                let disk = pg_platform::names::disk_path_of(&item.full(mounts).unwrap_or_default());
                 read = std::fs::read(&disk).map_err(|source| {
                     file_failed(Error::Read { what: format!("can't read {}", disk.display()), source })
                 })?;

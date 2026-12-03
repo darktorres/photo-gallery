@@ -39,6 +39,7 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use pg_model::location::Location;
 use pg_model::media::Ext;
 use pg_model::rules::PathRules;
 
@@ -583,12 +584,12 @@ fn keys(tx: &Transaction<'_>, rules: PathRules, phase: i64, lo: i64, batch: i64)
 /// folder holds a key another folder is about to take.
 fn keys_placeholders(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
     let (hi, more) = span(tx, "folders", "id", lo, batch)?;
-    let rows = read_paths(tx, "folders", "path_key", lo, hi)?;
+    let rows = read_paths(tx, rules, "folders", "path_key", lo, hi)?;
     let mut moved = 0;
-    for (id, path, stored) in rows {
-        // A path that doesn't parse under the rules keeps its keys (logged by the recompute, not an error).
-        let Some(parsed) = rules.parse_bytes(&path) else { continue };
-        if rules.path_key(&parsed) != stored {
+    for (id, location, stored) in rows {
+        // A place that doesn't parse under the rules keeps its keys (logged by the recompute, not an error).
+        let Some(location) = location else { continue };
+        if rules.location_key(&location) != stored {
             tx.execute(
                 "UPDATE folders SET path_key = ?1 WHERE id = ?2",
                 params![placeholder(PLACEHOLDER_FOLDER, id), id],
@@ -605,23 +606,30 @@ fn keys_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> r
     let (hi, more) = span(tx, "folders", "id", lo, batch)?;
     let rows: Vec<FolderKeyRow> = {
         let mut read = tx.prepare(
-            "SELECT fo.id, fo.path, fo.path_key, m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid
+            "SELECT fo.id, v.serial, fo.path, fo.path_key, m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid
+               JOIN volumes v ON v.id = fo.volume
              WHERE fo.id >= ?1 AND fo.id < ?2 ORDER BY fo.id",
         )?;
         read.query_map(params![lo, hi], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?))
+            let (serial, path): (i64, Vec<u8>) = (r.get(1)?, r.get(2)?);
+            Ok((
+                r.get::<_, i64>(0)?,
+                rules.parse_location(serial.cast_unsigned(), &path),
+                r.get::<_, Vec<u8>>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?
     };
     let mut moved = 0;
-    for (id, path, stored, stored_merged) in rows {
+    for (id, location, stored, stored_merged) in rows {
         // A folder merged into a lower one earlier in this batch is gone.
         if !row_exists(tx, "folders", id)? {
             continue;
         }
-        let Some(parsed) = rules.parse_bytes(&path) else { continue };
-        let key = rules.path_key(&parsed);
-        let merged = rules.folder_key(&parsed.parts);
+        let Some(location) = location else { continue };
+        let key = rules.location_key(&location);
+        let merged = rules.folder_key(location.parts());
         if let Some(holder) = folder_holder(tx, &key, id)? {
             let (keep, drop) = if holder < id { (holder, id) } else { (id, holder) };
             moved += merge(tx, keep, drop)?;
@@ -649,11 +657,11 @@ fn keys_failure_placeholders(
     batch: i64,
 ) -> rusqlite::Result<(i64, u64)> {
     let (hi, more) = span(tx, "folder_failures", "id", lo, batch)?;
-    let rows = read_paths(tx, "folder_failures", "path_key", lo, hi)?;
+    let rows = read_paths(tx, rules, "folder_failures", "path_key", lo, hi)?;
     let mut moved = 0;
-    for (id, path, stored) in rows {
-        let Some(parsed) = rules.parse_bytes(&path) else { continue };
-        if rules.path_key(&parsed) != stored {
+    for (id, location, stored) in rows {
+        let Some(location) = location else { continue };
+        if rules.location_key(&location) != stored {
             tx.execute(
                 "UPDATE folder_failures SET path_key = ?1 WHERE id = ?2",
                 params![placeholder(PLACEHOLDER_FAILURE, id), id],
@@ -668,13 +676,13 @@ fn keys_failure_placeholders(
 /// keeps its stored key, and the dedupe reads that key as its own.
 fn keys_failure_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> rusqlite::Result<(i64, u64)> {
     let (hi, more) = span(tx, "folder_failures", "id", lo, batch)?;
-    let rows = read_paths(tx, "folder_failures", "path_key", lo, hi)?;
+    let rows = read_paths(tx, rules, "folder_failures", "path_key", lo, hi)?;
     let mut dropped = 0;
-    for (id, path, stored) in rows {
+    for (id, location, stored) in rows {
         if !row_exists(tx, "folder_failures", id)? {
             continue;
         }
-        let key = rules.parse_bytes(&path).map_or_else(|| stored.clone(), |parsed| rules.path_key(&parsed));
+        let key = location.map_or_else(|| stored.clone(), |location| rules.location_key(&location));
         if let Some(other) = failure_holder(tx, &key, id)? {
             let gone = if other < id { id } else { other };
             tx.execute("DELETE FROM folder_failures WHERE id = ?1", [gone])?;
@@ -690,18 +698,32 @@ fn keys_failure_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i
     Ok((after(4, hi, more, KEYS_LAST), count(dropped)))
 }
 
-/// A folder's id, its path, its path key and its merged folder's key, as one batch of the keys steps reads them.
-type FolderKeyRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+/// A folder's id, its location (`None` when its stored place doesn't read under the rules), its path key and its merged
+/// folder's key, as one batch of the keys steps reads them.
+type FolderKeyRow = (i64, Option<Location>, Vec<u8>, Vec<u8>);
 
-/// A row's id, path and stored key (the paths read by [`read_paths`]).
-type PathRow = (i64, Vec<u8>, Vec<u8>);
+/// A row's id, location (`None` when its stored place doesn't read) and stored key (the rows read by [`read_paths`]).
+type PathRow = (i64, Option<Location>, Vec<u8>);
 
-/// The ids, paths and stored keys of `table`'s rows in `[lo, hi)`, in id order (a batch's page).
-fn read_paths(tx: &Connection, table: &str, key_col: &str, lo: i64, hi: i64) -> rusqlite::Result<Vec<PathRow>> {
-    let mut read =
-        tx.prepare(&format!("SELECT id, path, {key_col} FROM {table} WHERE id >= ?1 AND id < ?2 ORDER BY id"))?;
-    read.query_map(params![lo, hi], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?)))?
-        .collect()
+/// The ids, locations and stored keys of `table`'s rows in `[lo, hi)`, in id order (a batch's page). The table has a
+/// `volume` column (`volumes.id`) and a `path` column (the place's bytes).
+fn read_paths(
+    tx: &Connection,
+    rules: PathRules,
+    table: &str,
+    key_col: &str,
+    lo: i64,
+    hi: i64,
+) -> rusqlite::Result<Vec<PathRow>> {
+    let mut read = tx.prepare(&format!(
+        "SELECT t.id, v.serial, t.path, t.{key_col} FROM {table} t JOIN volumes v ON v.id = t.volume
+         WHERE t.id >= ?1 AND t.id < ?2 ORDER BY t.id"
+    ))?;
+    read.query_map(params![lo, hi], |r| {
+        let (serial, path): (i64, Vec<u8>) = (r.get(1)?, r.get(2)?);
+        Ok((r.get::<_, i64>(0)?, rules.parse_location(serial.cast_unsigned(), &path), r.get::<_, Vec<u8>>(3)?))
+    })?
+    .collect()
 }
 
 /// Whether row `id` of `table` is there.

@@ -12,7 +12,7 @@ use pg_model::rules::PathRules;
 /// as a library's folders are.
 fn rooted_library() -> Catalog {
     let c = library(PathRules::Windows);
-    let root = PathRules::Windows.parse("D:").expect("a drive is a path");
+    let root = crate::fixture::location(PathRules::Windows, "D:").expect("a drive is a path");
     assert!(c.add_root(&root).unwrap());
     c
 }

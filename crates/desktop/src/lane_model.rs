@@ -22,7 +22,7 @@ use pg_app::LaneLines;
 use pg_model::notice::{FilePass, LedgerKind};
 use pg_model::progress::LaneProgress;
 use pg_model::progress::{Mark, PassPhase, Progress};
-use pg_model::rules::PathRules;
+use pg_wording::Places;
 use pg_model::size::ThumbHeight;
 
 use crate::command_line;
@@ -78,10 +78,10 @@ fn failed_pass_of(phase: &PassPhase) -> i32 {
 }
 
 /// One row from a progress: its status is the pass's line, or the paused wording while the lane is paused itself.
-fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, rules: PathRules) -> LaneRow {
+fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, places: &Places) -> LaneRow {
     let known = progress.known_fraction();
     let status =
-        if paused { pg_wording::lane_paused_status(progress, rules) } else { pg_wording::pass_status(progress, rules) };
+        if paused { pg_wording::lane_paused_status(progress, places) } else { pg_wording::pass_status(progress, places) };
     LaneRow {
         key,
         number: number_of(key),
@@ -100,14 +100,14 @@ fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, rules: 
 /// The rows the job's lines show now, in order: the crop's first, then the lanes' by number. The crop's row shows while it
 /// had work less than `HOLD` ago; a lane's while it is paused itself, or had work less than `HOLD` ago. A lane never
 /// given a row by the library (`since_work` `None`, not paused) has none.
-pub(crate) fn rows_of(lines: &LaneLines, rules: PathRules) -> Vec<LaneRow> {
+pub(crate) fn rows_of(lines: &LaneLines, places: &Places) -> Vec<LaneRow> {
     let mut rows = Vec::new();
     if lines.crop_since_work.is_some_and(|since| since < HOLD) {
-        rows.push(row_of(RowKey::Crop, String::new(), &lines.crop, false, rules));
+        rows.push(row_of(RowKey::Crop, String::new(), &lines.crop, false, places));
     }
     for lane in &lines.lanes {
         if lane.paused || lane.since_work.is_some_and(|since| since < HOLD) {
-            rows.push(row_of(RowKey::Lane(lane.number), lane.label.clone(), &lane.progress, lane.paused, rules));
+            rows.push(row_of(RowKey::Lane(lane.number), lane.label.clone(), &lane.progress, lane.paused, places));
         }
     }
     rows.sort_by_key(|row| row.key);
@@ -296,11 +296,11 @@ impl qobject::LaneModel {
             self.as_mut().rust_mut().fixture = fixture;
             self.as_mut().rust_mut().loaded = true;
         }
-        let rules = pg_platform::native::PATH_RULES;
+        let places = crate::app::places();
         let new: Vec<LaneRow> = match &self.fixture {
-            Some(lines) => rows_of(lines, rules),
+            Some(lines) => rows_of(lines, &places),
             None => match running() {
-                Some(library) => rows_of(&library.lane_lines(), rules),
+                Some(library) => rows_of(&library.lane_lines(), &places),
                 None => Vec::new(),
             },
         };
@@ -347,7 +347,10 @@ mod tests {
     use super::*;
     use pg_model::rules::PathRules as Rules;
 
-    const RULES: Rules = Rules::Windows;
+    /// The places the rows are worded with: no mount table, Windows rules (a lane's rows name no location).
+    fn places() -> pg_wording::Places {
+        pg_wording::Places::rules(Rules::Windows)
+    }
 
     fn working(done: u64, total: u64) -> Progress {
         Progress { phase: PassPhase::Import, done, total, ..Progress::idle() }
@@ -383,7 +386,7 @@ mod tests {
         let working_lane = lane(1, working(1, 4), Some(Duration::ZERO), false);
         let paused_idle = lane(2, Progress::idle(), None, true);
         let quiet = lane(3, Progress::idle(), Some(Duration::from_secs(10)), false);
-        let rows = rows_of(&lines(None, vec![working_lane, paused_idle, quiet]), RULES);
+        let rows = rows_of(&lines(None, vec![working_lane, paused_idle, quiet]), &places());
         assert_eq!(rows.iter().map(|r| r.key).collect::<Vec<_>>(), vec![RowKey::Lane(1), RowKey::Lane(2)]);
         assert!(rows[0].working && !rows[0].paused);
         assert!(!rows[1].working && rows[1].paused, "the paused idle lane keeps its row, with no bar");
@@ -392,12 +395,12 @@ mod tests {
     #[test]
     fn a_lane_in_its_hold_keeps_its_row_with_a_blank_status_until_the_hold_ends() {
         let holding = lane(1, Progress::idle(), Some(Duration::from_secs(1)), false);
-        let rows = rows_of(&lines(None, vec![holding]), RULES);
+        let rows = rows_of(&lines(None, vec![holding]), &places());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, "", "an idle lane's line is empty");
         assert!(!rows[0].working);
         let gone = lane(1, Progress::idle(), Some(HOLD), false);
-        assert!(rows_of(&lines(None, vec![gone]), RULES).is_empty(), "at the hold's end the row goes");
+        assert!(rows_of(&lines(None, vec![gone]), &places()).is_empty(), "at the hold's end the row goes");
     }
 
     #[test]
@@ -408,7 +411,7 @@ mod tests {
             crop_since_work: Some(Duration::ZERO),
             lanes: vec![lane(7, working(1, 4), Some(Duration::ZERO), false)],
         };
-        let rows = rows_of(&lines, RULES);
+        let rows = rows_of(&lines, &places());
         assert_eq!(rows[0].key, RowKey::Crop);
         assert_eq!(rows[0].number, -1);
         assert!(!rows[0].pausable);
@@ -419,18 +422,18 @@ mod tests {
     #[test]
     fn the_status_has_no_label_and_the_paused_wording_for_a_paused_lane() {
         let running = lines(None, vec![lane(1, working(1, 4), Some(Duration::ZERO), false)]);
-        let rows = rows_of(&running, RULES);
+        let rows = rows_of(&running, &places());
         assert!(!rows[0].status.contains("1:"), "the drive's label is the row's own");
-        assert_eq!(rows[0].status, pg_wording::pass_status(&working(1, 4), RULES));
+        assert_eq!(rows[0].status, pg_wording::pass_status(&working(1, 4), &places()));
         let paused = lines(None, vec![lane(1, working(1, 4), Some(Duration::ZERO), true)]);
-        assert_eq!(rows_of(&paused, RULES)[0].status, pg_wording::lane_paused_status(&working(1, 4), RULES));
+        assert_eq!(rows_of(&paused, &places())[0].status, pg_wording::lane_paused_status(&working(1, 4), &places()));
     }
 
     #[test]
     fn an_unknown_total_is_indeterminate_with_no_progress_and_a_known_one_is_not() {
         let unknown = lane(1, working(3, 0), Some(Duration::ZERO), false);
         let known = lane(2, working(1, 4), Some(Duration::ZERO), false);
-        let rows = rows_of(&lines(None, vec![unknown, known]), RULES);
+        let rows = rows_of(&lines(None, vec![unknown, known]), &places());
         assert!(rows[0].indeterminate);
         assert_eq!(rows[0].progress, 0.0);
         assert!(!rows[1].indeterminate);
@@ -444,7 +447,7 @@ mod tests {
         let again = lane(3, working(2, 4), Some(Duration::ZERO), false);
         let lines =
             LaneLines { crop: Progress::idle(), crop_since_work: Some(Duration::ZERO), lanes: vec![a, b, again] };
-        let keys: Vec<RowKey> = rows_of(&lines, RULES).iter().map(|r| r.key).collect();
+        let keys: Vec<RowKey> = rows_of(&lines, &places()).iter().map(|r| r.key).collect();
         assert_eq!(keys, vec![RowKey::Crop, RowKey::Lane(1), RowKey::Lane(3)]);
     }
 
@@ -488,12 +491,12 @@ mod tests {
     #[test]
     fn a_row_carries_its_passes_failed_count_and_the_ledger_it_is_listed_under() {
         let import = Progress { phase: PassPhase::Import, done: 1, total: 4, failed: 3, ..Progress::idle() };
-        let rows = rows_of(&lines(None, vec![lane(1, import.clone(), Some(Duration::ZERO), false)]), RULES);
+        let rows = rows_of(&lines(None, vec![lane(1, import.clone(), Some(Duration::ZERO), false)]), &places());
         assert_eq!(rows[0].failed, pg_wording::pass_failed(&import));
         assert!(!rows[0].failed.is_empty());
         assert_eq!(rows[0].failed_pass, kind_code(Some(LedgerKind::File(FilePass::Import))));
         let crop = Progress { phase: PassPhase::Crop, done: 1, total: 4, failed: 2, ..Progress::idle() };
-        let rows = rows_of(&LaneLines { crop, crop_since_work: Some(Duration::ZERO), lanes: vec![] }, RULES);
+        let rows = rows_of(&LaneLines { crop, crop_since_work: Some(Duration::ZERO), lanes: vec![] }, &places());
         assert_eq!(rows[0].failed_pass, -1, "the crop lists its failures under no ledger");
     }
 

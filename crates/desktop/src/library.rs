@@ -20,7 +20,7 @@ use pg_model::job::{Cause, Change};
 use pg_model::notice::Notice;
 use pg_model::progress::PassPhase;
 use pg_model::removal::Begun;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_model::size::ThumbHeight;
 use pg_model::write::WriteError;
 use pg_wording::Message;
@@ -115,10 +115,10 @@ impl qobject::Library {
                 return;
             }
         };
-        let texts: QStringList =
-            roots.iter().map(|r| QString::from(&pg_platform::native::PATH_RULES.display(&r.path))).collect();
+        let places = app::places();
+        let texts: QStringList = roots.iter().map(|r| QString::from(&places.show(&r.location))).collect();
         self.as_mut().rust_mut().root_ids = roots.iter().map(|r| r.id).collect();
-        self.as_mut().rust_mut().root_paths = roots.iter().map(|r| r.path.clone()).collect();
+        self.as_mut().rust_mut().root_paths = roots.iter().map(|r| r.location.clone()).collect();
         self.as_mut().load_removals();
         self.set_roots(texts);
     }
@@ -135,7 +135,7 @@ impl qobject::Library {
     /// The removals not finished, listed under the folders: each with its state (kept for an unfinished write, or still
     /// removing). When they can't be read, the inbox says why and the list stays as it was; a read that arrives after a
     /// newer one is dropped.
-    fn removals_read(mut self: Pin<&mut Self>, ticket: Ticket, read: pg_app::Result<Vec<(RulePath, u64)>>) {
+    fn removals_read(mut self: Pin<&mut Self>, ticket: Ticket, read: pg_app::Result<Vec<(Location, u64)>>) {
         if !self.rust().removal_reads.is_latest(ticket) {
             return;
         }
@@ -146,11 +146,12 @@ impl qobject::Library {
                 return;
             }
         };
+        let places = app::places();
         let folders = |kept: bool| -> QStringList {
             pending
                 .iter()
                 .filter(|(_, deferred)| (*deferred > 0) == kept)
-                .map(|(path, _)| QString::from(&pg_platform::native::PATH_RULES.display(path)))
+                .map(|(path, _)| QString::from(&places.show(path)))
                 .collect()
         };
         // The exact paths of the kept removals, row for row with their texts: Discard is asked for by row.
@@ -168,9 +169,7 @@ impl qobject::Library {
     /// removals: the list's text is lossy, and a list read before a change is never acted on by its position alone.
     pub(crate) fn ask_discard(mut self: Pin<&mut Self>, row: i32) -> QString {
         let path = usize::try_from(row).ok().and_then(|index| self.rust().kept_removal_paths.get(index)).cloned();
-        let text = path
-            .as_ref()
-            .map_or_else(QString::default, |path| QString::from(&pg_platform::native::PATH_RULES.display(path)));
+        let text = path.as_ref().map_or_else(QString::default, |path| QString::from(&app::places().show(path)));
         self.as_mut().rust_mut().asked_discard = path;
         text
     }
@@ -183,7 +182,7 @@ impl qobject::Library {
 
     /// Gives up the kept removal with the exact path `shown`, if it still waits for unfinished writes. The removals are
     /// read on the point lane first; the discard is then made on the window's thread, as before.
-    fn discard_shown(self: Pin<&mut Self>, shown: RulePath) {
+    fn discard_shown(self: Pin<&mut Self>, shown: Location) {
         let window = self.qt_thread();
         app::get().point().removals(move |read| {
             crate::pump::deliver(&window, move |window| window.discard_checked(shown, read));
@@ -191,7 +190,7 @@ impl qobject::Library {
     }
 
     /// `discard_shown`, once the removals are read: discards `shown` if the read still has it.
-    fn discard_checked(mut self: Pin<&mut Self>, shown: RulePath, read: pg_app::Result<Vec<(RulePath, u64)>>) {
+    fn discard_checked(mut self: Pin<&mut Self>, shown: Location, read: pg_app::Result<Vec<(Location, u64)>>) {
         let pending = match read {
             Ok(pending) => pending,
             Err(e) => {
@@ -359,14 +358,14 @@ impl qobject::Library {
     /// Add the folder at `path` (exact), and say so when it was already there, or why it wasn't added.
     fn add_path(mut self: Pin<&mut Self>, path: &Path) {
         match app::get().library().add_folder(path) {
-            Ok((root, added)) => {
+            Ok(added) => {
                 // A folder already in the library is rescanned (the app scans it either way): a scan is asked for while the
                 // library runs.
                 if running().is_some() {
                     self.as_mut().set_scan_pending(true);
                 }
-                if !added {
-                    app::post(Notice::FolderAlreadyAdded { folder: root });
+                if !added.new {
+                    app::post(Notice::FolderAlreadyAdded { folder: added.folder });
                 }
                 self.as_mut().load_roots();
             }
@@ -385,9 +384,7 @@ impl qobject::Library {
             let path = self.rust().root_paths.get(index).cloned()?;
             Some((id, path))
         });
-        let text = folder
-            .as_ref()
-            .map_or_else(QString::default, |(_, path)| QString::from(&pg_platform::native::PATH_RULES.display(path)));
+        let text = folder.as_ref().map_or_else(QString::default, |(_, path)| QString::from(&app::places().show(path)));
         self.as_mut().rust_mut().asked_removal = folder;
         text
     }
@@ -399,7 +396,7 @@ impl qobject::Library {
     }
 
     /// Removes the library folder `id` (its exact `path`, as the catalog has it).
-    fn remove_folder_at(mut self: Pin<&mut Self>, id: RootId, path: &RulePath) {
+    fn remove_folder_at(mut self: Pin<&mut Self>, id: RootId, path: &Location) {
         match app::get().library().remove_folder(id, path) {
             // Gone from the list at once. The grid and the tree stop showing the folder's files when the removal job hides
             // them: its `Change::Scanned` is answered by the pump, which reads the grid and the tree again (`scanned`, which
@@ -438,7 +435,7 @@ impl qobject::Library {
                 Ok(roots) => roots,
                 Err(e) => return app::post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
             };
-            let folders: Vec<RulePath> = roots.into_iter().map(|root| root.path).collect();
+            let folders: Vec<Location> = roots.into_iter().map(|root| root.location).collect();
             crate::worker::run(move || match app::get().library().scan_roots(folders) {
                 // The job has been asked to scan: the window waits for it from here (`scanPending`).
                 Ok(()) => crate::pump::deliver(&window, |window| window.set_scan_pending(true)),
@@ -463,7 +460,7 @@ impl qobject::Library {
                 Ok(roots) => roots,
                 Err(e) => return app::post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
             };
-            if !roots.iter().any(|root| root.id == id && root.path == path) {
+            if !roots.iter().any(|root| root.id == id && root.location == path) {
                 app::post(Notice::RescanFailed { error: pg_wording::render(&Message::FolderListChangedRescan) });
                 return crate::pump::deliver(&window, |window| window.load_roots());
             }

@@ -210,8 +210,8 @@ fn run(command: Command) -> Result<()> {
             let headless = open_home(&setup)?;
             headless.start()?;
             for folder in &add {
-                let (_, added) = headless.add_folder(folder)?;
-                stderr_line(format!("added {} (new: {added})", folder.display()))?;
+                let added = headless.add_folder(folder)?;
+                stderr_line(format!("added {} (new: {})", folder.display(), added.new))?;
             }
             let heights: Vec<Option<u32>> =
                 if heights.is_empty() { vec![None] } else { heights.into_iter().map(Some).collect() };

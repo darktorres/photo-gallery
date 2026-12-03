@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 
 use pg_model::ids::FileIdentity;
-use pg_model::rules::{Path as RulePath, PathRules};
+use pg_model::location::Location;
+use pg_model::rules::PathRules;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::convert::identity_to_sql;
@@ -64,8 +65,8 @@ impl ScanLease<'_> {
 
     /// The mark of a folder's relist, read in one snapshot before the folder is listed again (3.1): the change number
     /// (`meta.seq`), and the folder row's id and merged folder (none when the folder has no row).
-    pub fn relist(&self, folder: &RulePath) -> Result<Relist> {
-        let path_key = self.rules.path_key(folder);
+    pub fn relist(&self, folder: &Location) -> Result<Relist> {
+        let path_key = self.rules.location_key(folder);
         let snapshot = self.conn.unchecked_transaction()?;
         let mark: i64 =
             snapshot.prepare_cached("SELECT value FROM meta WHERE key = 'seq'")?.query_row([], |r| r.get(0))?;
@@ -166,13 +167,13 @@ pub enum Probe {
 pub(crate) fn folder_rows_upto_on(
     conn: &Connection,
     rules: PathRules,
-    folder: &RulePath,
+    folder: &Location,
     cap: usize,
 ) -> Result<Option<FolderRows>> {
     let cap = i64::try_from(cap).unwrap_or(i64::MAX);
     let snapshot = conn.unchecked_transaction()?;
     let mark: i64 = snapshot.prepare_cached("SELECT value FROM meta WHERE key = 'seq'")?.query_row([], |r| r.get(0))?;
-    let path_key = rules.path_key(folder);
+    let path_key = rules.location_key(folder);
     let row: Option<(i64, i64)> = snapshot
         .prepare_cached("SELECT id, mid FROM folders WHERE path_key = ?1")?
         .query_row([&path_key], |r| Ok((r.get(0)?, r.get(1)?)))

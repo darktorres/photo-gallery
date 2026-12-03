@@ -31,9 +31,11 @@ pub(crate) fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Where a walk starts: the root folder's path, its open handle, its device and its volume.
+/// Where a walk starts: the root folder's full path and its location ([`RootAt`]), its open handle, its device and its
+/// volume.
 pub(crate) struct Start<'a, D> {
     pub(crate) path: &'a RulePath,
+    pub(crate) at: crate::place::RootAt,
     pub(crate) dir: D,
     pub(crate) device: Option<u64>,
     pub(crate) volume: u64,

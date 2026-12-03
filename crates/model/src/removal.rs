@@ -2,7 +2,7 @@
 
 use alloc::collections::BTreeSet;
 
-use crate::rules::Path as RulePath;
+use crate::location::Location;
 
 /// The lanes a removal parks: the volumes its folder's present files are on. `all` parks every lane, when a present file
 /// has no volume, or when no file is present to tell the volumes by.
@@ -21,12 +21,12 @@ pub enum Begun {
     /// parks before it hides the folder's files, so no lane works on them from the moment the removal begins.
     Started {
         /// The folder that left the library.
-        path: RulePath,
+        location: Location,
         /// The lanes the removal parks.
         volumes: Volumes,
     },
     /// A removal of this folder is already under way: the marker is there, and the folder is not in the library.
-    Pending(RulePath),
+    Pending(Location),
     /// No library folder has that id.
     NotFound,
     /// The id names a library folder, but not the one the caller showed: the list changed since. Nothing was changed.

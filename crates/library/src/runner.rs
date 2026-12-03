@@ -23,8 +23,9 @@ use pg_jobs::events::Bus;
 use pg_model::ids::FileId;
 use pg_model::job::Change;
 use pg_model::progress::{PassPhase, Progress};
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_platform::drive::{Drives, SystemDrives};
+use pg_platform::mounts::Mounts;
 use pg_platform::native::PATH_RULES;
 use pg_thumbcache::ThumbCache;
 
@@ -110,12 +111,14 @@ impl Runner {
             features,
             changes,
             notices,
-            Arc::new(SystemDrives),
+            (Arc::new(SystemDrives), Mounts::system()),
             config,
         )
     }
 
-    /// [`Runner::start`] with the drives the library's roots are on asked of `drives` (the system's, or a test's).
+    /// [`Runner::start`] with the drives the library's roots are on asked of `drives` (the system's, or a test's), and
+    /// their volumes' mounts of `mounts` (each folder's full path is made from its location by the table as it is when
+    /// it is walked or read).
     #[expect(clippy::too_many_arguments, reason = "the job's handles, and its settings: each is a distinct argument")]
     pub fn start_with_drives(
         catalog_path: PathBuf,
@@ -124,10 +127,10 @@ impl Runner {
         features: FeatureCell,
         changes: Arc<Bus<Change>>,
         notices: Arc<dyn NoticeSink>,
-        drives: Arc<dyn Drives + Send + Sync>,
+        (drives, mounts): (Arc<dyn Drives + Send + Sync>, Arc<Mounts>),
         config: RunnerConfig,
     ) -> Result<Runner> {
-        let shared = Shared::new(catalog_path, thumbs, heights.clone(), features.clone(), notices, changes);
+        let shared = Shared::new(catalog_path, thumbs, heights.clone(), features.clone(), notices, changes, mounts);
         Runner::start_built(shared, heights, features, drives, config)
     }
 
@@ -149,6 +152,7 @@ impl Runner {
             features.clone(),
             pg_jobs_testkit::RecordingSink::new(),
             Arc::new(Bus::new(64)),
+            Mounts::system(),
         );
         shared.hooks = hooks;
         Runner::start_built(shared, heights, features, drives, RunnerConfig::default())
@@ -195,20 +199,20 @@ impl Runner {
     }
 
     /// Scan these folders (normalized), then import and thumbnail what they hold.
-    pub fn scan(&self, roots: Vec<RulePath>) {
+    pub fn scan(&self, roots: Vec<Location>) {
         self.lanes.request_scans(roots);
     }
 
     /// A library folder was removed: the scans asked for under `root` are dropped, and one walking a folder under it is
     /// woken. That walk writes nothing more: the removal took its lease (`Catalog::remove_root`), so its next write
     /// ends it as `ScanError::Removed`, and it isn't asked for again, as the folder is no longer in the library.
-    pub fn stop_scans_under(&self, root: &RulePath) {
+    pub fn stop_scans_under(&self, root: &Location) {
         self.lanes.stop_scans_under(root);
     }
 
     /// A removal began (`Catalog::begin_removal`): its lanes are parked on the folder's volumes now, so no lane starts a
     /// round on them before the removal hides the folder's files (section 1, D1). Does not wait.
-    pub fn park_removal(&self, path: &RulePath, volumes: &pg_model::removal::Volumes) {
+    pub fn park_removal(&self, path: &Location, volumes: &pg_model::removal::Volumes) {
         self.lanes.park_removal(path, volumes);
     }
 
@@ -446,12 +450,22 @@ mod tests {
 
     /// A library folder `images` in a run folder, holding `names` (small PNGs), scanned and imported into the catalog
     /// beside it: the run folder, the catalog's path, and the library folder.
-    fn library(prefix: &str, names: &[&str]) -> (PathBuf, PathBuf, RulePath) {
+    fn library(prefix: &str, names: &[&str]) -> (PathBuf, PathBuf, Location) {
         library_sized(prefix, names, 8)
     }
 
+    /// The system's mount table, by which the passes reach the run folders.
+    fn mounts() -> Arc<pg_platform::mounts::MountTable> {
+        Mounts::system().table()
+    }
+
+    /// The folder at `path` (in a run folder) as the catalog holds it.
+    fn location(path: &Path) -> Location {
+        pg_testkit::located(path).unwrap().1
+    }
+
     /// [`library`], with square pictures of `side` pixels (the border detector looks at those of 64 or more).
-    fn library_sized(prefix: &str, names: &[&str], side: u32) -> (PathBuf, PathBuf, RulePath) {
+    fn library_sized(prefix: &str, names: &[&str], side: u32) -> (PathBuf, PathBuf, Location) {
         let dir = pg_testkit::run_folder_with("scratch_library", prefix, &["images"]).unwrap();
         // A pattern, not a flat colour: a flat picture has too little PDQ quality to owe its pairs.
         let pixels: Vec<u8> =
@@ -462,11 +476,12 @@ mod tests {
         }
         let catalog_path = dir.join("catalog.sqlite");
         let mut c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).unwrap();
-        let root = pg_platform::names::normalize_path(&dir.join("images")).unwrap();
+        let root = location(&dir.join("images"));
         assert!(c.add_root(&root).unwrap());
-        pg_scan::scan(&mut c, &root, &Control::new()).unwrap();
+        pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap();
         pg_import::import_while(
             &mut c,
+            &mounts(),
             &Options::new(Priority::Normal),
             &pg_catalog::VolumeSet::All,
             &|| true,
@@ -590,6 +605,7 @@ mod tests {
             FeatureCell::new(Features::ALL),
             sink,
             Arc::new(Bus::new(16)),
+            Mounts::system(),
         );
         Inner::new(Arc::new(shared), 0, Arc::new(Control::new()))
     }
@@ -617,7 +633,7 @@ mod tests {
         // The rescan finds it missing: the next pass has nothing to make, and is complete.
         let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         catalog.add_root(&root).unwrap();
-        pg_scan::scan(&mut catalog, &root, &Control::new()).unwrap();
+        pg_scan::scan(&mut catalog, &root, &mounts(), &Control::new()).unwrap();
         sink.take();
         run(&mut Thumbs, &inner);
         assert!(sink.posted().is_empty(), "{:?}", sink.calls());
@@ -639,7 +655,7 @@ mod tests {
         std::fs::remove_file(dir.join("images").join("a.png")).unwrap();
         let mut catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         catalog.add_root(&root).unwrap();
-        pg_scan::scan(&mut catalog, &root, &Control::new()).unwrap();
+        pg_scan::scan(&mut catalog, &root, &mounts(), &Control::new()).unwrap();
         sink.take();
         run(&mut Thumbs, &inner);
         assert!(sink.calls().contains(&Call::Resolve(Trigger::Pass(FilePass::Thumbs))), "{:?}", sink.calls());
@@ -694,7 +710,7 @@ mod tests {
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
-        let sub = pg_platform::names::normalize_path(&images.join("sub")).unwrap();
+        let sub = location(&images.join("sub"));
         inner.scans().extend([root.clone(), sub]);
         assert_eq!(run(&mut Scans, &inner), Step::Done);
         let duplicates = Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 1 };
@@ -717,7 +733,7 @@ mod tests {
         let more = dir.join("more");
         std::fs::create_dir_all(&more).unwrap();
         std::fs::write(more.join("b.png"), pg_codec::fixtures::png_rgb(8, 8, &[7u8; 8 * 8 * 3]).unwrap()).unwrap();
-        let added = pg_platform::names::normalize_path(&more).unwrap();
+        let added = location(&more);
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
         let sink = RecordingSink::new();
         let inner = job(&catalog_path, cache.clone(), sink.clone());
@@ -774,7 +790,7 @@ mod tests {
         let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
         let failed = c.failed_folders(10).unwrap();
         assert_eq!(
-            failed.iter().map(|f| (&f.path, f.failure)).collect::<Vec<_>>(),
+            failed.iter().map(|f| (&f.location, f.failure)).collect::<Vec<_>>(),
             [(&root, pg_model::ledger::FolderFailure::Refused)]
         );
     }
@@ -863,7 +879,7 @@ mod tests {
         assert_eq!(replaced_ids.len(), 2, "the two files of the library");
         let pairing = pg_catalog::pair::Pairing { replaced_ids: replaced_ids.clone(), ..Default::default() };
         let before = pg_span::current().map_or(0, |p| p.loop_progress());
-        after_pairing(&inner, &c, PATH_RULES, &root, &pairing);
+        after_pairing(&inner, &c, &root, &pairing);
         let after = pg_span::current().map_or(0, |p| p.loop_progress());
         let files = u64::try_from(replaced_ids.len()).unwrap();
         assert!(after >= before + files, "the pulse moved from {before} to {after} for {files} files");

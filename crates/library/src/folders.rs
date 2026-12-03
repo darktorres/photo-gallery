@@ -5,7 +5,9 @@ use std::path::Path;
 
 use pg_catalog::Catalog;
 use pg_model::refusal::RefusedReason;
+use pg_model::location::Location;
 use pg_model::rules::Path as RulePath;
+use pg_platform::mounts::MountTable;
 use pg_platform::names::NormalizeError;
 
 /// Why a folder wasn't added. The front end words it: a refusal by its notice (`FolderRefused`), a path by the
@@ -29,14 +31,29 @@ pub enum AddError {
     Catalog(#[from] pg_catalog::Error),
 }
 
+/// A folder added to the library ([`add_folder`]).
+#[derive(Clone, Debug)]
+pub struct Added {
+    /// The folder as the catalog has it.
+    pub location: Location,
+    /// Its real path, as it was added: the notices about the add name it so (`FolderAlreadyAdded`).
+    pub folder: RulePath,
+    /// Whether it was new: one already in the library is no error.
+    pub new: bool,
+}
+
 /// Add the folder at `path` (exact) to the library: its real path (`names::normalize_path`), checked by the scanner's
-/// rule, then recorded. The folder as the catalog has it, and whether it was new; one already in the library is no
-/// error. Nothing is scanned: the caller does that.
-pub fn add_folder(catalog: &Catalog, path: &Path) -> Result<(RulePath, bool), AddError> {
+/// rule, located on its volume by `mounts` (the system's table, read again by the caller when a device may have come),
+/// then recorded. A folder on no volume of the table has no stable identity to be kept by, and is refused. One already
+/// in the library is no error. Nothing is scanned: the caller does that.
+pub fn add_folder(catalog: &Catalog, mounts: &MountTable, path: &Path) -> Result<Added, AddError> {
     let root = pg_platform::names::normalize_path(path)?;
     if let Err(reason) = pg_scan::check_folder(catalog.rules(), &root) {
         return Err(AddError::Refused { folder: root, reason });
     }
-    let added = catalog.add_root(&root)?;
-    Ok((root, added))
+    let Some(location) = mounts.locate(&root) else {
+        return Err(AddError::Refused { folder: root, reason: RefusedReason::NoStableIdentity });
+    };
+    let new = catalog.add_root(&location)?;
+    Ok(Added { location, folder: root, new })
 }

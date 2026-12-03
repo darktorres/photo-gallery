@@ -3,7 +3,7 @@
 use alloc::string::String;
 
 use crate::ids::{FileId, RootId};
-use crate::rules::Path as RulePath;
+use crate::location::Location;
 
 /// A folder of the folder ledger (`folder_failures`): why the walk couldn't take it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,10 +38,10 @@ impl FolderFailure {
 pub struct FailedFolder {
     /// The library folder that holds it.
     pub root: RootId,
-    /// The library folder's path.
-    pub root_path: RulePath,
+    /// The library folder's location.
+    pub root_location: Location,
     /// The folder, exact.
-    pub path: RulePath,
+    pub location: Location,
     /// Why the folder failed.
     pub failure: FolderFailure,
     /// The error, as text.
@@ -57,8 +57,8 @@ pub struct FailedFolder {
 pub struct FailedFile {
     /// The failed file's id.
     pub file_id: FileId,
-    /// The file's path, exact.
-    pub path: RulePath,
+    /// The file's location, exact.
+    pub location: Location,
     /// The error the pass recorded for the file.
     pub error: String,
     /// The pass tries it again by itself; else not until it changes, or the user retries it (the import's: by

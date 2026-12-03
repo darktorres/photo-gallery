@@ -3,6 +3,7 @@
 //! "Drive roots" row.
 
 use pg_client::tree::{Tree, Visible};
+use pg_model::location::Location;
 use pg_model::rules::{Merged, PathRules};
 use pg_model::tree::TreeBuilder;
 use proptest::prelude::*;
@@ -28,7 +29,7 @@ proptest! {
         let rules = PathRules::Windows;
         let mut builder = TreeBuilder::with_capacity(rules, paths.len(), paths.iter().map(String::len).sum(), 12);
         for (i, path) in paths.iter().enumerate() {
-            builder.add(i64::try_from(i).unwrap() + 1, &rules.parse(path).unwrap(), 1).unwrap();
+            builder.add(i64::try_from(i).unwrap() + 1, &Location::new(1, rules.parse(path).unwrap().parts), 1).unwrap();
         }
         let mut tree = Tree::new(rules);
         tree.replace(builder.build());
@@ -54,10 +55,10 @@ proptest! {
         let rules = PathRules::Windows;
         let mut builder = TreeBuilder::with_capacity(rules, paths.len() + 1, paths.iter().map(String::len).sum(), 12);
         for (i, path) in paths.iter().enumerate() {
-            builder.add(i64::try_from(i).unwrap() + 1, &rules.parse(path).unwrap(), 1).unwrap();
+            builder.add(i64::try_from(i).unwrap() + 1, &Location::new(1, rules.parse(path).unwrap().parts), 1).unwrap();
         }
         if roots > 0 {
-            builder.add(0, &rules.parse("D:").unwrap(), roots).unwrap();
+            builder.add(0, &Location::volume_root(1), roots).unwrap();
         }
         let mut tree = Tree::new(rules);
         tree.replace(builder.build());

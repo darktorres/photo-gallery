@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use pg_catalog::Catalog;
 use pg_jobs::control::Control;
 
-use crate::common::{Result, opts};
+use crate::common::{Result, location, mounts, opts};
 
 /// The letterboxed picture the crop tests cut: 320 by 240, black bars 40 deep.
 pub(crate) const W: u32 = 320;
@@ -20,12 +20,13 @@ pub(crate) fn with_borders(dir: &Path, roots: &[PathBuf]) -> Result<Catalog> {
     let mut c = Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES)?;
     let ctl = Control::new();
     let opts = opts();
+    let mounts = mounts();
     for folder in roots {
-        let root = pg_platform::names::normalize_path(folder)?;
+        let root = location(folder)?;
         c.add_root(&root)?;
-        pg_scan::scan(&mut c, &root, &ctl)?;
+        pg_scan::scan(&mut c, &root, &mounts, &ctl)?;
     }
-    pg_import::import(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
-    pg_borders::find(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
+    pg_import::import(&mut c, &mounts, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
+    pg_borders::find(&mut c, &mounts, &opts, &pg_catalog::VolumeSet::All, &ctl)?;
     Ok(c)
 }

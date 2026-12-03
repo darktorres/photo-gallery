@@ -10,6 +10,7 @@ use std::time::Duration;
 use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
 use pg_model::ledger::FolderFailure;
+use pg_model::location::Location;
 use pg_model::media::Ext;
 use pg_model::name::Name;
 use pg_model::refusal::RefusedReason;
@@ -20,7 +21,7 @@ use pg_platform::native::{PATH_RULES, Unit};
 use crate::error::{Error, ScanError, Space, out_of_space};
 use crate::fake::{self, TreeEntry, TreeListing};
 use crate::pace::{BATCH, Pacing, RENEW_EVERY};
-use crate::run::{walk, walk_in_batches, walk_paced};
+use crate::run;
 use crate::skip::skipped_name;
 use crate::stats::{ScanStats, SeenCount};
 use crate::walk::{FRAMES_RAM, INLINE_ENTRIES};
@@ -61,6 +62,62 @@ fn fake_listing<S: AsRef<str>>(root_volume: u64, tree: &[(S, Vec<TreeEntry>)]) -
     TreeListing::under(PATH_RULES, root_volume, tree)
 }
 
+/// The volume the fake trees' roots are on: a root's location is on it, and a walk of a tree listed on another volume
+/// is refused (`VolumeChanged`). A tree whose files moved to another volume lists them on their own device ([`on`]).
+const FAKE_VOLUME: u64 = 1;
+
+/// The folder at the fake full path `full`, as the catalog holds it: on [`FAKE_VOLUME`], its place the path's parts.
+fn at(full: &RulePath) -> Location {
+    Location::new(FAKE_VOLUME, full.parts.clone())
+}
+
+/// `tree` with its files on the device `volume` (their identities that volume's), its folders where they were: the
+/// files of a tree whose volume was renumbered, as the walk of their unchanged root sees them.
+fn on<S: AsRef<str> + Clone>(volume: u64, tree: &[(S, Vec<TreeEntry>)]) -> Vec<(S, Vec<TreeEntry>)> {
+    tree.iter()
+        .map(|(folder, entries)| {
+            let entries = entries
+                .iter()
+                .map(|e| if e.folder { e.clone() } else { TreeEntry { device: Some(volume), ..e.clone() } })
+                .collect();
+            (folder.clone(), entries)
+        })
+        .collect()
+}
+
+/// [`run::walk`] of the folder at the fake full path `full`.
+fn walk<L: crate::listing::Listing>(
+    catalog: &mut Catalog,
+    full: &RulePath,
+    ctl: &Control,
+    lister: &mut L,
+) -> Result<ScanStats, ScanError> {
+    run::walk(catalog, &at(full), full, ctl, lister)
+}
+
+/// [`run::walk_in_batches`] of the folder at the fake full path `full`.
+fn walk_in_batches<L: crate::listing::Listing>(
+    catalog: &mut Catalog,
+    full: &RulePath,
+    ctl: &Control,
+    lister: &mut L,
+    batch_size: usize,
+    renew_every: Duration,
+) -> Result<ScanStats, ScanError> {
+    run::walk_in_batches(catalog, &at(full), full, ctl, lister, batch_size, renew_every)
+}
+
+/// [`run::walk_paced`] of the folder at the fake full path `full`.
+fn walk_paced<L: crate::listing::Listing>(
+    catalog: &mut Catalog,
+    full: &RulePath,
+    ctl: &Control,
+    lister: &mut L,
+    pacing: Pacing,
+) -> Result<ScanStats, ScanError> {
+    run::walk_paced(catalog, &at(full), full, ctl, lister, pacing)
+}
+
 /// The root path of the fake tree, under the rules the tests catalog uses.
 fn fake_root() -> RulePath {
     fake_root_under(pg_platform::native::PATH_RULES)
@@ -71,12 +128,18 @@ fn fake_root_under(rules: PathRules) -> RulePath {
     rules.parse(&fake::path_of(rules, "")).unwrap()
 }
 
-/// One scan of the fake tree into a catalog, under the catalog's rules.
-fn scan_fake<S: AsRef<str>>(catalog: &mut Catalog, tree: &[(S, Vec<TreeEntry>)], root_volume: u64) -> ScanStats {
+/// One scan of the fake tree into a catalog, under the catalog's rules, its root on [`FAKE_VOLUME`] and its files on
+/// `files_volume` (another volume: the files' identities renumbered, [`on`]).
+fn scan_fake<S: AsRef<str> + Clone>(
+    catalog: &mut Catalog,
+    tree: &[(S, Vec<TreeEntry>)],
+    files_volume: u64,
+) -> ScanStats {
     let rules = catalog.rules();
     let root = fake_root_under(rules);
-    catalog.add_root(&root).unwrap();
-    let mut lister = TreeListing::under(rules, root_volume, tree);
+    catalog.add_root(&at(&root)).unwrap();
+    let tree = if files_volume == FAKE_VOLUME { tree.to_vec() } else { on(files_volume, tree) };
+    let mut lister = TreeListing::under(rules, FAKE_VOLUME, &tree);
     walk(catalog, &root, &Control::new(), &mut lister).unwrap()
 }
 
@@ -205,7 +268,7 @@ fn scanned_folders_list_their_files_in_the_grid(rules: PathRules) {
         let entries = c.list_grid(&folder, recursive, &Query::default(), Sort::default()).unwrap();
         entries
             .iter()
-            .filter_map(|e| c.details(e.id).unwrap()?.path.parts.last().map(|n| n.display().into_owned()))
+            .filter_map(|e| c.details(e.id).unwrap()?.location.parts().last().map(|n| n.display().into_owned()))
             .collect()
     };
     assert_eq!(names("ΑΣ", false), ["a.jpg"]);
@@ -263,7 +326,7 @@ fn a_mount_refused_by_its_file_system_is_not_walked_and_its_rows_stay() {
     // "mnt" is on another device (volume 2) under the root. It is walked on the first scan; the second refuses it, and
     // then its file is neither walked nor marked missing (its folder was not seen, as an unreadable one is not).
     let mut c = catalog();
-    c.add_root(&fake_root()).unwrap();
+    c.add_root(&at(&fake_root())).unwrap();
     let mnt = TreeEntry { device: Some(2), ..folder("mnt", 30) };
     let tree = [("", vec![file("a.jpg", 7, 1), mnt]), ("mnt", vec![file("m.jpg", 8, 1)])];
     let first = walk(&mut c, &fake_root(), &Control::new(), &mut fake_listing(1, &tree)).unwrap();
@@ -321,7 +384,7 @@ fn on_disk(prefix: &str) -> std::path::PathBuf {
     let dir = pg_testkit::run_folder("scratch_scan", prefix).unwrap();
     let path = dir.join("catalog.sqlite");
     let c = Catalog::prepare(&path, pg_catalog::Versions::current(), pg_platform::native::PATH_RULES).unwrap();
-    assert!(c.add_root(&fake_root()).unwrap());
+    assert!(c.add_root(&at(&fake_root())).unwrap());
     path
 }
 
@@ -339,7 +402,7 @@ fn another_can_write(path: &Path, wait: Duration) -> bool {
         PathRules::Windows => r"D:\elsewhere",
         PathRules::Posix => "/elsewhere",
     };
-    other.add_root(&rules.parse(elsewhere).unwrap()).is_ok()
+    other.add_root(&at(&rules.parse(elsewhere).unwrap())).is_ok()
 }
 
 /// A root with folders `a`, `b` and `c`, one file each. The walk pops them `c`, `b`, `a`.
@@ -422,7 +485,7 @@ fn a_stop_mid_walk_keeps_what_it_listed_and_marks_nothing_missing() {
 #[test]
 fn a_walk_that_panics_gives_its_lease_back() {
     let mut c = catalog();
-    c.add_root(&fake_root()).unwrap();
+    c.add_root(&at(&fake_root())).unwrap();
     let mut lister = fake_listing(1, &three_folders()).on_listing("b", || panic!("the listing panicked"));
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         walk(&mut c, &fake_root(), &Control::new(), &mut lister).map(|_| ())
@@ -563,7 +626,7 @@ fn a_folder_removed_while_it_is_walked_is_not_written_again() {
             e.size = 5;
         }
     }
-    let root = c.root_id(&fake_root()).unwrap().unwrap();
+    let root = c.root_id(&at(&fake_root())).unwrap().unwrap();
     let hook_path = path.clone();
     let mut lister = fake_listing(1, &changed).after_listing("b", move || {
         assert_eq!(open(&hook_path).remove_root(root).unwrap(), Some(3));
@@ -668,7 +731,7 @@ fn a_folder_of_25_000_entries_is_written_whole_across_the_batch_size() {
 #[test]
 fn a_pairing_across_the_batch_boundary_still_finds_its_rows() {
     let mut c = catalog();
-    c.add_root(&fake_root()).unwrap();
+    c.add_root(&at(&fake_root())).unwrap();
     let folders = |moved_into: &str| -> Vec<(String, Vec<TreeEntry>)> {
         let mut tree = vec![(String::new(), (0..5u64).map(|f| folder(&format!("f{f}"), 100 + f)).collect())];
         for f in 0..5u64 {
@@ -685,7 +748,7 @@ fn a_pairing_across_the_batch_boundary_still_finds_its_rows() {
     assert_eq!((before.files, c.status().unwrap().files), (11, 11));
     let mut tree = folders("f4");
     tree[5].1.last_mut().unwrap().name = units_of(b"renamed.jpg");
-    let mut second = fake_listing(2, &tree);
+    let mut second = fake_listing(FAKE_VOLUME, &on(2, &tree));
     let stats = walk_in_batches(&mut c, &fake_root(), &Control::new(), &mut second, 2, RENEW_EVERY).unwrap();
     assert_eq!((stats.pairing.rebound, stats.pairing.ambiguous, stats.missing), (11, 0, 0));
     assert_eq!((c.status().unwrap().files, c.status().unwrap().missing), (11, 0));
@@ -699,8 +762,8 @@ fn a_missing_row_in_another_root_does_not_claim_the_identity() {
     let mut c = catalog();
     let a = fake_root().child(&Name::from("a"));
     let b = fake_root().child(&Name::from("b"));
-    c.add_root(&a).unwrap();
-    c.add_root(&b).unwrap();
+    c.add_root(&at(&a)).unwrap();
+    c.add_root(&at(&b)).unwrap();
     let both = [("a", vec![file("p.jpg", 7, 1)]), ("b", vec![file("p.jpg", 7, 1)])];
     walk(&mut c, &a, &Control::new(), &mut fake_listing(1, &both)).unwrap();
     let linked = walk(&mut c, &b, &Control::new(), &mut fake_listing(1, &both)).unwrap();
@@ -727,7 +790,7 @@ fn a_listing_that_outlasts_the_lease_keeps_it() {
         .on_listing("", move || state::age_leases(&open(&aging), pg_catalog::SCAN_LEASE_SECS + 1).unwrap())
         .after_listing("", move || {
             let mut other = open(&checking);
-            assert!(other.begin_scan(&fake_root()).is_err(), "the lease was renewed while the folder listed");
+            assert!(other.begin_scan(&at(&fake_root())).is_err(), "the lease was renewed while the folder listed");
         });
     let mut c = open(&path);
     let stats = walk_in_batches(&mut c, &fake_root(), &Control::new(), &mut lister, BATCH, Duration::ZERO).unwrap();
@@ -791,7 +854,7 @@ fn an_unreadable_folder_is_in_the_folder_ledger_until_a_walk_reads_it() {
     scan_fake(&mut c, &unreadable, 1);
     let failed = c.failed_folders(10).unwrap();
     let [one] = &failed[..] else { panic!("one failed folder: {}", failed.len()) };
-    assert_eq!((one.path.parts.last(), one.failure), (Some(&Name::from("sub")), FolderFailure::Unreadable));
+    assert_eq!((one.location.parts().last(), one.failure), (Some(&Name::from("sub")), FolderFailure::Unreadable));
     // Readable again: the next complete walk sweeps it.
     scan_fake(&mut c, &[("", vec![file("a.jpg", 7, 1), folder("sub", 20)]), ("sub", vec![])], 1);
     assert!(c.failed_folders(10).unwrap().is_empty());

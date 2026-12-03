@@ -7,7 +7,7 @@ use std::ops::{Deref, DerefMut};
 use rusqlite::Connection;
 
 use pg_model::ids::ScanId;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 
 use crate::core::Catalog;
 use crate::error::Result;
@@ -30,11 +30,11 @@ pub struct ScanLease<'c> {
     catalog: &'c mut Catalog,
     scan: ScanId,
     /// The folder walked.
-    root: RulePath,
+    root: Location,
 }
 
 impl<'c> ScanLease<'c> {
-    pub(crate) fn new(catalog: &'c mut Catalog, scan: ScanId, root: RulePath) -> ScanLease<'c> {
+    pub(crate) fn new(catalog: &'c mut Catalog, scan: ScanId, root: Location) -> ScanLease<'c> {
         ScanLease { catalog, scan, root }
     }
 
@@ -44,7 +44,7 @@ impl<'c> ScanLease<'c> {
     }
 
     /// The folder the walk walks.
-    pub fn root(&self) -> &RulePath {
+    pub fn root(&self) -> &Location {
         &self.root
     }
 

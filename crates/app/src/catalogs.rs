@@ -2,10 +2,11 @@
 //! image and read work borrows from. Every connection is to the one catalog file, opened under the native rules.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use pg_catalog::{Catalog, Role};
-use pg_model::rules::Path as RulePath;
+use pg_model::location::{Location, ShowLocation};
+use pg_platform::mounts::{MountTable, Mounts};
 
 use crate::error::{Error, Result};
 use crate::pool::Pool;
@@ -13,24 +14,41 @@ use crate::pool::Pool;
 /// Idle catalog connections kept for the next borrower; more are closed when returned.
 const KEEP_CATALOGS: usize = 4;
 
-/// The path the file at a catalog path is opened by (`pg_platform::names::disk_path`): the catalogs are opened under
-/// the native rules (`with_catalog`), so their paths are the native ones.
-pub(crate) fn path_of(path: &RulePath) -> PathBuf {
-    pg_platform::names::disk_path(pg_platform::native::PATH_RULES, path)
+/// The path the file at `location` is opened by where `mounts` puts its volume (`pg_platform::names::disk_path`): the
+/// catalogs are opened under the native rules (`with_catalog`), so their paths are the native ones. A file whose volume
+/// is mounted nowhere is the original's failure: its drive isn't connected.
+pub(crate) fn path_of(mounts: &MountTable, location: &Location) -> Result<PathBuf> {
+    let full = mounts.full(location).ok_or_else(|| {
+        Error::Original(format!("{}: its drive isn't connected", mounts.show(location)))
+    })?;
+    Ok(pg_platform::names::disk_path(pg_platform::native::PATH_RULES, &full))
 }
 
-/// The catalog connections of the app.
+/// The catalog connections of the app, and where the volumes their locations are on are mounted.
 pub struct Catalogs {
     path: PathBuf,
     /// The connection opened first, kept for the app's life; closed last at shutdown.
     keeper: Mutex<Option<Catalog>>,
     pool: Pool<Catalog>,
+    /// Where the volumes are mounted: the catalog's locations are opened by it.
+    mounts: Arc<Mounts>,
 }
 
 impl Catalogs {
-    /// The connections around `keeper`, which is open on the catalog at `path`.
-    pub(crate) fn new(path: PathBuf, keeper: Catalog) -> Catalogs {
-        Catalogs { path, keeper: Mutex::new(Some(keeper)), pool: Pool::new(KEEP_CATALOGS) }
+    /// The connections around `keeper`, which is open on the catalog at `path`; its locations are opened where `mounts`
+    /// puts them.
+    pub(crate) fn new(path: PathBuf, keeper: Catalog, mounts: Arc<Mounts>) -> Catalogs {
+        Catalogs { path, keeper: Mutex::new(Some(keeper)), pool: Pool::new(KEEP_CATALOGS), mounts }
+    }
+
+    /// Where the volumes are mounted.
+    pub fn mounts(&self) -> &Arc<Mounts> {
+        &self.mounts
+    }
+
+    /// The path the file at `location` is opened by now ([`path_of`] with the mounts as they are).
+    pub(crate) fn path_of(&self, location: &Location) -> Result<PathBuf> {
+        path_of(&self.mounts.table(), location)
     }
 
     /// Run `f` with a catalog connection: an idle one, or one opened for it (and kept for the next borrower, up to a few).

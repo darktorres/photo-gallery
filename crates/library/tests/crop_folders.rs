@@ -44,8 +44,8 @@ fn library(dir: &Path) -> Result<(Catalog, FileId, FileId)> {
     }
     let (mut dotted_id, mut sibling_id) = (None, None);
     for (id, _) in &files {
-        let path = c.file_path(*id)?.ok_or("a file without a path")?;
-        let in_dotted = path.parts.iter().rev().nth(1).is_some_and(|folder| folder.display().ends_with('.'));
+        let location = c.file_location(*id)?.ok_or("a file without a location")?;
+        let in_dotted = location.parts().iter().rev().nth(1).is_some_and(|folder| folder.display().ends_with('.'));
         if in_dotted {
             dotted_id = Some(*id);
         } else {
@@ -72,7 +72,7 @@ fn a_source_in_a_folder_ending_in_a_dot_is_copied_from_that_folder() -> Result<(
     );
     let out = dir.join("out");
     let opts = opts();
-    let stats = pg_crop::save(&c, &[dotted, sibling], &out, &opts, &Control::new())?;
+    let stats = pg_crop::save(&c, &common::mounts(),&[dotted, sibling], &out, &opts, &Control::new())?;
 
     assert_eq!((stats.saved, stats.failed), (2, 0), "{:?}", stats.failures);
     assert_eq!(std::fs::read(verbatim(&dir.join("images").join("Acme Inc.").join("a.jpg")))?, dotted_original);
@@ -98,7 +98,7 @@ fn a_copy_into_a_folder_ending_in_a_dot_is_written_there() -> Result<()> {
     let original = std::fs::read(dir.join("images").join("Acme Inc").join("a.jpg"))?;
     let out = dir.join("Out.");
     let opts = opts();
-    let stats = pg_crop::save(&c, &[sibling], &out, &opts, &Control::new())?;
+    let stats = pg_crop::save(&c, &common::mounts(),&[sibling], &out, &opts, &Control::new())?;
 
     assert_eq!((stats.saved, stats.failed), (1, 0), "{:?}", stats.failures);
     assert_eq!(files_under(&verbatim(&out)).len(), 1, "the copy is in Out.");

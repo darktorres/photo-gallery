@@ -21,25 +21,23 @@ pub fn lower_import_version_on_disk(path: &Path) -> rusqlite::Result<()> {
 }
 
 /// Writes the parked rows of the write-back's prober tests into the catalog file at `path` (made by `Catalog::prepare`):
-/// library root 1 at `root` in state `root_state`, and `folders` folders under it (ids 2 and up), each parked at `recheck`.
-pub fn park_tree_on_disk(
-    path: &Path,
-    root: &[u8],
-    folders: i64,
-    root_state: i64,
-    recheck: i64,
-) -> rusqlite::Result<()> {
+/// library root 1, the whole test drive `D:` ([`super::location`]: its volume's root), in state `root_state`; the folder
+/// `p` (id 1); and `folders` folders under it (ids 2 and up, `p\f2` on), each parked at `recheck`. The keys are the
+/// tests' own, unique to each folder (no lookup by key reads them).
+pub fn park_tree_on_disk(path: &Path, folders: i64, root_state: i64, recheck: i64) -> rusqlite::Result<()> {
     let raw = rusqlite::Connection::open(path)?;
-    raw.execute("INSERT INTO roots(id, path, added) VALUES (1, ?1, 0)", [root])?;
+    let serial = i64::from(b'D');
+    raw.execute("INSERT INTO volumes(id, serial) VALUES (1, ?1)", [serial])?;
+    raw.execute("INSERT INTO roots(id, volume, path, added) VALUES (1, 1, X'', 0)", [])?;
     raw.execute("INSERT INTO mfolders(id, key) VALUES (1, X'01')", [])?;
     raw.execute(
-        "INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('D:\\p' AS BLOB), CAST('d:\\p' AS BLOB), 1)",
+        "INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('p' AS BLOB), CAST('p' AS BLOB), 1)",
         [],
     )?;
     raw.execute(
         "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-         INSERT INTO folders(id, path, path_key, mid)
-         SELECT i, CAST('D:\\p\\f' || i AS BLOB), CAST('d:\\p\\f' || i AS BLOB), 1 FROM n",
+         INSERT INTO folders(id, volume, path, path_key, mid)
+         SELECT i, 1, CAST('p\\f' || i AS BLOB), CAST('p\\f' || i AS BLOB), 1 FROM n",
         [folders + 1],
     )?;
     raw.execute(
@@ -47,25 +45,29 @@ pub fn park_tree_on_disk(
         [recheck],
     )?;
     raw.execute(
-        "INSERT INTO write_parked_roots(root_id, path, recheck_at, state) VALUES (1, ?1, 0, ?2)",
-        params![root, root_state],
+        "INSERT INTO write_parked_roots(root_id, volume, path, recheck_at, state) VALUES (1, 1, X'', 0, ?1)",
+        [root_state],
     )?;
     Ok(())
 }
 
 /// A scan row. Ids are the test's own: [`super::insert`] needs scan 1, and the folders its files name.
 pub fn add_scan(c: &Catalog, id: i64, root: &str) -> Result<()> {
-    // The folder as the production writes it: its bytes (`PathRules::join`), a BLOB.
-    c.conn.execute("INSERT INTO scans(id, root, started) VALUES (?1, ?2, 0)", params![id, root.as_bytes()])?;
+    // The folder as the production writes it: its volume, and its place's bytes (`PathRules::join`), a BLOB.
+    let row = super::folder_row(c, root)?;
+    c.conn.execute(
+        "INSERT INTO scans(id, volume, root, started) VALUES (?1, ?2, ?3, 0)",
+        params![id, row.volume, row.place],
+    )?;
     Ok(())
 }
 
-/// A folder row (see [`add_scan`]).
+/// A folder row (see [`add_scan`]); its path is a test's ([`super::location`]).
 pub fn add_folder(c: &Catalog, id: i64, path: &str) -> Result<()> {
-    let (bytes, path_key, mid) = super::folder_row(c, path)?;
+    let row = super::folder_row(c, path)?;
     c.conn.execute(
-        "INSERT INTO folders(id, path, path_key, mid) VALUES (?1, ?2, ?3, ?4)",
-        params![id, bytes, path_key, mid],
+        "INSERT INTO folders(id, volume, path, path_key, mid) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, row.volume, row.place, row.path_key, row.mid],
     )?;
     Ok(())
 }
@@ -131,12 +133,11 @@ pub fn file_id(c: &Catalog, name: &str) -> Result<FileId> {
     )?))
 }
 
-/// The id and the full path the database has for the file called `name` (its folder's path, the separator, the
-/// name, as the catalog's rules display it).
-pub fn file_and_path(c: &Catalog, name: &str) -> Result<(FileId, pg_model::rules::Path)> {
+/// The id and the location the database has for the file called `name` (its folder's location and its name).
+pub fn file_and_location(c: &Catalog, name: &str) -> Result<(FileId, pg_model::location::Location)> {
     let id = file_id(c, name)?;
-    let path = c.file_path(id)?.ok_or(Error::NotInCatalog { id: id.get() })?;
-    Ok((id, path))
+    let location = c.file_location(id)?.ok_or(Error::NotInCatalog { id: id.get() })?;
+    Ok((id, location))
 }
 
 /// The turn the file holds in the catalog (`files.turns`), by name.
@@ -315,14 +316,19 @@ pub struct WriteRow {
     /// The tries so far.
     pub attempts: i64,
     /// The temp file a finishing copy left, if any.
-    pub temp: Option<pg_model::rules::Path>,
+    pub temp: Option<pg_model::location::Location>,
     /// The last error, as text, if any.
     pub error: Option<String>,
 }
 
 /// The file's write row (it must be in the queue: an error otherwise).
 pub fn write_row(c: &Catalog, id: FileId) -> Result<WriteRow> {
-    write_row_on(c, "SELECT attempts, temp, error FROM file_writes WHERE file_id = ?1", [id.get()])
+    write_row_on(
+        c,
+        "SELECT attempts, temp, error, (SELECT serial FROM volumes WHERE id = temp_volume) FROM file_writes
+         WHERE file_id = ?1",
+        [id.get()],
+    )
 }
 
 /// The file's write row of `kind` (`rating` or `rotation`), for a file with both queued (it must be in the queue: an
@@ -330,16 +336,23 @@ pub fn write_row(c: &Catalog, id: FileId) -> Result<WriteRow> {
 pub fn write_row_of(c: &Catalog, id: FileId, kind: &str) -> Result<WriteRow> {
     write_row_on(
         c,
-        "SELECT attempts, temp, error FROM file_writes WHERE file_id = ?1 AND kind = ?2",
+        concat!(
+            "SELECT attempts, temp, error, (SELECT serial FROM volumes WHERE id = temp_volume)",
+            " FROM file_writes WHERE file_id = ?1 AND kind = ?2"
+        ),
         params![id.get(), kind],
     )
 }
 
-/// The one write row `sql` selects (its columns: attempts, temp, error), read and its temp path parsed.
+/// The one write row `sql` selects (its columns: attempts, temp, error, the temp's volume serial), read and its temp's
+/// location read.
 fn write_row_on(c: &Catalog, sql: &str, params: impl rusqlite::Params) -> Result<WriteRow> {
-    let (attempts, temp, error): (i64, Option<Vec<u8>>, Option<String>) =
-        c.conn.query_row(sql, params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    let temp = temp.map(|bytes| crate::types::stored_path(c.rules(), &bytes)).transpose()?;
+    let (attempts, temp, error, serial): (i64, Option<Vec<u8>>, Option<String>, Option<i64>) =
+        c.conn.query_row(sql, params, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let temp = match (temp, serial) {
+        (Some(bytes), Some(serial)) => Some(crate::types::stored_location(c.rules(), serial, &bytes)?),
+        _ => None,
+    };
     Ok(WriteRow { attempts, temp, error })
 }
 
@@ -353,25 +366,27 @@ pub fn queue_write(c: &Catalog, id: FileId, kind: &str, value: i64) -> Result<()
 }
 
 /// Queues a write whose copy was finished when the app stopped: its temp file `temp` is beside the original. The record
-/// the copy would have made (`queue::TempRecord`) is the temp's BLAKE3 when the temp is on disk (zeros when it is not),
-/// and the file's (size, mtime) as the catalog holds them, which are the original's as it was read.
+/// the copy would have made (`queue::TempRecord`) is the temp's BLAKE3 when the temp is on disk where `mounts` puts it
+/// (zeros when it is not), and the file's (size, mtime) as the catalog holds them, which are the original's as it was
+/// read.
 pub fn queue_finished_copy(
     c: &Catalog,
     id: FileId,
     kind: &str,
     value: i64,
-    temp: &pg_model::rules::Path,
+    temp: &pg_model::location::Location,
+    mounts: &pg_platform::mounts::MountTable,
 ) -> Result<()> {
     let (size, mtime): (i64, i64) =
         c.conn.query_row("SELECT size, mtime FROM files WHERE id = ?1", [id.get()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let hash = match std::fs::read(pg_platform::names::disk_path(c.rules(), temp)) {
-        Ok(bytes) => pg_model::analysis::FileHash::of(&bytes).0,
-        Err(_) => [0; 32],
-    };
+    let on_disk = mounts.full(temp).and_then(|full| std::fs::read(pg_platform::names::disk_path(c.rules(), &full)).ok());
+    let hash = on_disk.map_or([0; 32], |bytes| pg_model::analysis::FileHash::of(&bytes).0);
+    let volume = crate::types::volume_id(&c.conn, temp.volume())?;
     c.conn.execute(
-        "INSERT INTO file_writes(file_id, kind, value, queued, temp, temp_value, temp_hash, before_size, before_mtime)
-         VALUES (?1, ?2, ?3, 0, ?4, ?3, ?5, ?6, ?7)",
-        params![id.get(), kind, value, c.rules().join(temp), &hash[..], size, mtime],
+        "INSERT INTO file_writes(file_id, kind, value, queued, temp_volume, temp, temp_value, temp_hash, before_size,
+                                 before_mtime)
+         VALUES (?1, ?2, ?3, 0, ?8, ?4, ?3, ?5, ?6, ?7)",
+        params![id.get(), kind, value, c.rules().join(temp.place()), &hash[..], size, mtime, volume],
     )?;
     Ok(())
 }

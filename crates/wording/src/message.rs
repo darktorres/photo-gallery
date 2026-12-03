@@ -4,7 +4,6 @@
 use fluent_bundle::FluentArgs;
 use pg_model::notice::{Notice, Source};
 use pg_model::refusal::RefusedReason;
-use pg_model::rules::PathRules;
 
 use super::words::{plural_args, shown};
 
@@ -72,12 +71,13 @@ macro_rules! messages {
         #[derive(Clone, Debug, PartialEq)]
         pub enum Message {
             $( $(#[$meta])* $variant $({ $( $(#[$fmeta])* $field: $ty ),* })?, )*
-            /// A notice's title (its inbox row, its toast), paths under `rules`. Its entry is its kind's (`msg-notice-<code>-title`).
+            /// A notice's title (its inbox row, its toast), its locations shown by `places`. Its entry is its kind's
+            /// (`msg-notice-<code>-title`).
             NoticeTitle {
                 /// The notice.
                 notice: Notice,
-                /// The rules the notice's paths are shown under.
-                rules: PathRules,
+                /// How the notice's locations are shown (the mount table).
+                places: crate::Places,
                 /// Plain text: the paths are not bidi-isolated (the clipboard's text, which another program pastes).
                 plain: bool,
             },
@@ -85,8 +85,8 @@ macro_rules! messages {
             NoticeBody {
                 /// The notice.
                 notice: Notice,
-                /// The rules the notice's paths are shown under.
-                rules: PathRules,
+                /// How the notice's locations are shown (the mount table).
+                places: crate::Places,
                 /// Plain text: the paths are not bidi-isolated (see `NoticeTitle`).
                 plain: bool,
             },
@@ -113,13 +113,13 @@ macro_rules! messages {
                 let mut a = FluentArgs::new();
                 match self {
                     $( Message::$variant $({ $($field),* })? => { $($( Arg::set($field, stringify!($field), &mut a); )*)? } )*
-                    Message::NoticeTitle { notice, rules, plain } | Message::NoticeBody { notice, rules, plain } => {
+                    Message::NoticeTitle { notice, places, plain } | Message::NoticeBody { notice, places, plain } => {
                         let nested = super::notice::Nested {
                             refused: &refused_reason,
                             panicked: &file_panicked,
                             isolate: !*plain,
                         };
-                        super::notice::args(notice, *rules, &nested, &mut a);
+                        super::notice::args(notice, places, &nested, &mut a);
                     }
                     Message::SourceLabel { .. } => {}
                 }
@@ -130,10 +130,10 @@ macro_rules! messages {
             #[cfg(test)]
             pub(super) fn samples() -> Vec<Message> {
                 let mut messages = vec![ $( Message::$variant $({ $($field: Arg::sample()),* })?, )* ];
-                let rules = PathRules::Windows;
+                let places = crate::Places::rules(pg_model::rules::PathRules::Windows);
                 for notice in Notice::samples() {
-                    messages.push(Message::NoticeTitle { notice: notice.clone(), rules, plain: false });
-                    messages.push(Message::NoticeBody { notice, rules, plain: false });
+                    messages.push(Message::NoticeTitle { notice: notice.clone(), places: places.clone(), plain: false });
+                    messages.push(Message::NoticeBody { notice, places: places.clone(), plain: false });
                 }
                 messages.extend(Source::ALL.into_iter().map(|source| Message::SourceLabel { source }));
                 messages

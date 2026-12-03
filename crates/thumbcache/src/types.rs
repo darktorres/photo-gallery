@@ -75,12 +75,14 @@ pub struct Thumb {
     pub data: Vec<u8>,
 }
 
-/// A file the background task still has to thumbnail at the current height. It owns its path (its folder's and its name's
-/// bytes), so a page of work is read and passed on without a list it must stay in.
+/// A file the background task still has to thumbnail at the current height. It owns its location (its folder's volume,
+/// and its folder's place and its name's bytes), so a page of work is read and passed on without a list it must stay in.
 pub struct ThumbWork {
     /// The file's id in the catalog.
     pub id: FileId,
-    /// Its folder's path, as stored.
+    /// Its folder's volume (the serial).
+    pub folder_volume: u64,
+    /// Its folder's place on that volume, as stored.
     pub folder: Box<[u8]>,
     /// Its name, as stored.
     pub name: Box<[u8]>,
@@ -95,13 +97,15 @@ pub struct ThumbWork {
 }
 
 impl ThumbWork {
-    /// The folder's path and the name, as bytes (a read opens the file by them).
-    pub fn parts(&self) -> [&[u8]; 2] {
-        [&self.folder, &self.name]
+    /// The file's full path's bytes where `mounts` has its volume (a read opens the file by them); `None` when its volume
+    /// is mounted nowhere.
+    pub fn full(&self, mounts: &pg_platform::mounts::MountTable) -> Option<Vec<u8>> {
+        mounts.full_bytes(self.folder_volume, &self.folder, &self.name)
     }
 
-    /// The path, joined by `sep` (the separator of the catalog's rules), for the programs it is handed to and for messages.
-    pub fn path(&self, sep: u8) -> Vec<u8> {
+    /// The file's place on its volume, joined by `sep` (the separator of the catalog's rules): with `folder_volume`, its
+    /// location, for messages.
+    pub fn place(&self, sep: u8) -> Vec<u8> {
         [&self.folder[..], std::slice::from_ref(&sep), &self.name[..]].concat()
     }
 }

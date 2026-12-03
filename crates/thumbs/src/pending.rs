@@ -246,6 +246,7 @@ fn owed(c: &ThumbCandidate<'_>) -> Item {
     Item {
         work: ThumbWork {
             id: c.id,
+            folder_volume: c.folder_volume,
             folder: c.folder.into(),
             name: c.name.into(),
             source: Source { mtime: c.mtime, turns: Turns::new(c.turns), content_gen: c.content_gen },
@@ -454,7 +455,7 @@ impl Kept {
 /// An item as a sort record: its key (the volume, the place and the id, order-preserving, `KEY_BYTES`), then the work's
 /// fields. Read back by [`decode`].
 fn encode(item: &Item) -> Vec<u8> {
-    let mut out = Vec::with_capacity(KEY_BYTES + 56 + item.work.folder.len() + item.work.name.len());
+    let mut out = Vec::with_capacity(KEY_BYTES + 64 + item.work.folder.len() + item.work.name.len());
     out.extend_from_slice(&ordered(item.volume).to_be_bytes());
     out.extend_from_slice(&ordered(item.place).to_be_bytes());
     out.extend_from_slice(&ordered(item.work.id.get()).to_be_bytes());
@@ -465,6 +466,7 @@ fn encode(item: &Item) -> Vec<u8> {
     out.push(u8::from(item.work.poster_ms.is_some()));
     out.extend_from_slice(&item.work.poster_ms.unwrap_or(0).to_le_bytes());
     out.extend_from_slice(&item.work.seq.to_le_bytes());
+    out.extend_from_slice(&item.work.folder_volume.to_le_bytes());
     out.extend_from_slice(&u32::try_from(item.work.folder.len()).unwrap_or(u32::MAX).to_le_bytes());
     out.extend_from_slice(&item.work.folder);
     out.extend_from_slice(&u32::try_from(item.work.name.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -485,6 +487,7 @@ fn decode(record: &[u8]) -> Option<Item> {
     let has_poster = fields.array::<1>()?[0] == 1;
     let poster = i64::from_le_bytes(fields.array()?);
     let seq = i64::from_le_bytes(fields.array()?);
+    let folder_volume = u64::from_le_bytes(fields.array()?);
     let folder_len = usize::try_from(u32::from_le_bytes(fields.array()?)).ok()?;
     let folder: Box<[u8]> = fields.take(folder_len)?.into();
     let name_len = usize::try_from(u32::from_le_bytes(fields.array()?)).ok()?;
@@ -492,6 +495,7 @@ fn decode(record: &[u8]) -> Option<Item> {
     Some(Item {
         work: ThumbWork {
             id: FileId::new(id),
+            folder_volume,
             folder,
             name,
             source: Source { mtime, turns: Turns::new(turns), content_gen },
@@ -586,6 +590,7 @@ impl Walker {
                 items.push(Item {
                     work: ThumbWork {
                         id: row.id,
+                        folder_volume: row.folder_volume,
                         folder: row.folder,
                         name: row.name,
                         source: Source { mtime: row.mtime, turns: Turns::new(row.turns), content_gen: row.content_gen },
@@ -1193,7 +1198,8 @@ mod tests {
         let item = Item {
             work: ThumbWork {
                 id: FileId::new(7),
-                folder: Box::from(&b"D:\\photos"[..]),
+                folder_volume: 0xDEAD_BEEF_0000_0001,
+                folder: Box::from(&b"photos"[..]),
                 name: Box::from(&b"clip.mp4"[..]),
                 source: Source { mtime: -3, turns: Turns::new(2), content_gen: 5 },
                 size: 123_456,
@@ -1206,6 +1212,7 @@ mod tests {
         };
         let back = decode(&encode(&item)).expect("it decodes");
         assert_eq!(back.work.id, item.work.id);
+        assert_eq!(back.work.folder_volume, item.work.folder_volume);
         assert_eq!(back.work.folder, item.work.folder);
         assert_eq!(back.work.name, item.work.name);
         assert_eq!(back.work.source, item.work.source);

@@ -13,7 +13,7 @@ use pg_jobs::control::Control;
 use pg_jobs::pipeline::{Options, Readers, Tuning};
 use pg_jobs::tuner::{Decision, MAX_READERS, TunerConfig};
 use pg_model::notice::{FilePass, Notice};
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_model::size::ThumbHeight;
 use pg_platform::clock::unix_now;
 use pg_platform::drive::Drive;
@@ -34,14 +34,14 @@ pub(crate) struct Inner {
     /// The volumes this lane's passes read.
     volumes: Mutex<VolumeSet>,
     /// The folders to walk, in order: the coordinator routes each request here.
-    scans: Mutex<VecDeque<RulePath>>,
+    scans: Mutex<VecDeque<Location>>,
     /// The folder a scan is walking now (`Runner::stop_scans_under`).
-    pub(crate) scanning: Mutex<Option<RulePath>>,
+    pub(crate) scanning: Mutex<Option<Location>>,
     /// The scans refused because another walk of an overlapping folder held its lease: back in the queue at the next
     /// round, which comes by the busy retry (`lane::BUSY_RETRY`) at the latest.
-    busy: Mutex<Vec<RulePath>>,
+    busy: Mutex<Vec<Location>>,
     /// The folders whose walks lost their lease, each with the losses in a row (section 5): a complete walk ends the run.
-    losses: Mutex<Vec<(RulePath, u32)>>,
+    losses: Mutex<Vec<(Location, u32)>>,
     /// The lane's tuners, one per pass kind, and its drive (`tuning`).
     tuning: Mutex<LaneTuner>,
     /// The reads in flight its last tuned pass let through (0: none yet), for the lane's progress.
@@ -135,30 +135,30 @@ impl Inner {
     }
 
     /// The folders to walk. A holder that panicked left it whole (a request is pushed or popped, or not).
-    pub(crate) fn scans(&self) -> MutexGuard<'_, VecDeque<RulePath>> {
+    pub(crate) fn scans(&self) -> MutexGuard<'_, VecDeque<Location>> {
         self.scans.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the walk of `path` is the one under way in this lane (`scanning`).
-    pub(crate) fn walking(&self, path: &RulePath) -> bool {
+    pub(crate) fn walking(&self, path: &Location) -> bool {
         self.scanning.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(path)
     }
 
     /// Puts `path` at the front of the queue, once: a walk stopped early goes back first, and a request for the same folder
     /// queued meanwhile is the same walk, not a second one.
-    pub(crate) fn push_front_scan(&self, path: RulePath) {
+    pub(crate) fn push_front_scan(&self, path: Location) {
         let mut scans = self.scans();
         scans.retain(|queued| *queued != path);
         scans.push_front(path);
     }
 
     /// The scans refused by another walk's lease, waiting for their retry.
-    pub(crate) fn busy(&self) -> MutexGuard<'_, Vec<RulePath>> {
+    pub(crate) fn busy(&self) -> MutexGuard<'_, Vec<Location>> {
         self.busy.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The walk of `path` was refused by another walk's lease: it is tried again later (the busy retry).
-    pub(crate) fn walk_busy(&self, path: RulePath) {
+    pub(crate) fn walk_busy(&self, path: Location) {
         let mut busy = self.busy();
         if !busy.contains(&path) {
             busy.push(path);
@@ -166,7 +166,7 @@ impl Inner {
     }
 
     /// The walk of `path` lost its lease: the losses of its walks in a row, this one counted.
-    pub(crate) fn lease_lost(&self, path: &RulePath) -> u32 {
+    pub(crate) fn lease_lost(&self, path: &Location) -> u32 {
         let mut losses = self.losses.lock().unwrap_or_else(PoisonError::into_inner);
         match losses.iter_mut().find(|(lost, _)| lost == path) {
             Some((_, count)) => {
@@ -181,7 +181,7 @@ impl Inner {
     }
 
     /// A walk of `path` completed: the run of its lost leases ends.
-    pub(crate) fn lease_kept(&self, path: &RulePath) {
+    pub(crate) fn lease_kept(&self, path: &Location) {
         self.losses.lock().unwrap_or_else(PoisonError::into_inner).retain(|(lost, _)| lost != path);
     }
 
@@ -200,8 +200,8 @@ impl Inner {
     }
 
     /// Everything the lane holds, given up when it is retired: its queued and refused scans, for the coordinator to route.
-    pub(crate) fn take_scans(&self) -> Vec<RulePath> {
-        let mut all: Vec<RulePath> = self.scans().drain(..).collect();
+    pub(crate) fn take_scans(&self) -> Vec<Location> {
+        let mut all: Vec<Location> = self.scans().drain(..).collect();
         all.append(&mut self.busy());
         all
     }

@@ -6,9 +6,13 @@
 -- tables
 -- AUTOINCREMENT: an id is never handed out again, not even one freed by a removal of the newest scan. A lease is matched
 -- by its id (`scan_leases`), so a reused id would let a walk whose folder was removed pass for the next walk's lease.
+-- A folder's location is its volume (volumes.id) and its place on the volume: the bytes of a path with no anchor (Name
+-- bytes, PathRules::join), so no drive letter is stored (pg_model::location). Its key (`path_key`) is the location's,
+-- PathRules::location_key: the volume's serial leads it, so a key is one volume's and a subtree is one range of keys.
 CREATE TABLE scans(
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    root     BLOB NOT NULL,      -- the folder as stored (Name bytes, PathRules::join)
+    volume   INTEGER NOT NULL REFERENCES volumes(id),
+    root     BLOB NOT NULL,      -- the folder's place
     started  INTEGER NOT NULL,   -- Unix seconds
     finished INTEGER
 );
@@ -162,6 +166,8 @@ CREATE TABLE file_writes(
     queued   INTEGER NOT NULL,  -- Unix seconds
     attempts INTEGER NOT NULL DEFAULT 0,
     error    TEXT,
+    -- The temp's location (its volume, volumes.id, and its place), set and cleared together.
+    temp_volume INTEGER REFERENCES volumes(id),
     temp       BLOB,
     temp_value INTEGER,
     -- What the temp was made against (queue::TempRecord), set with `temp` and cleared with it: the BLAKE3 of its bytes,
@@ -174,14 +180,16 @@ CREATE TABLE file_writes(
     parked_folder INTEGER,
     PRIMARY KEY(file_id, kind),
     CHECK (CASE kind WHEN 'rating' THEN value BETWEEN 0 AND 5 AND coalesce(temp_value BETWEEN 0 AND 5, 1)
-                ELSE value BETWEEN 0 AND 3 AND coalesce(temp_value BETWEEN 0 AND 3, 1) END)
+                ELSE value BETWEEN 0 AND 3 AND coalesce(temp_value BETWEEN 0 AND 3, 1) END),
+    CHECK ((temp IS NULL) = (temp_volume IS NULL))
 );
 
 CREATE TABLE folder_failures(
     id         INTEGER PRIMARY KEY,
     root       INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
-    path       BLOB NOT NULL,          -- exact bytes, as folders.path
-    path_key   BLOB NOT NULL UNIQUE,   -- the folder's folders.path_key: one row per folder
+    volume     INTEGER NOT NULL REFERENCES volumes(id),
+    path       BLOB NOT NULL,          -- the place, exact bytes, as folders.path
+    path_key   BLOB NOT NULL UNIQUE,   -- the folder's folders.path_key (its location's): one row per folder
     -- 'unreadable' | 'mount-refused' | 'refused'. A reparse folder is no row: the walk does not fail on it, so its skip
     -- reaches the sweep through the walk's own skip list (`temp.scan_skips`, roots.rs), not through this table.
     reason     TEXT NOT NULL,
@@ -193,7 +201,8 @@ CREATE TABLE folder_failures(
 
 CREATE TABLE scan_leases(
     id        INTEGER PRIMARY KEY,     -- the walk's scans row; -1 for the upgrade's lease (`kind = 'upgrade'`, D16)
-    root      BLOB NOT NULL,           -- the folder it walks, as scans.root (empty for the upgrade)
+    volume    INTEGER REFERENCES volumes(id), -- the folder it walks, as scans.volume and scans.root (none for the upgrade)
+    root      BLOB NOT NULL,           -- (empty for the upgrade)
     holder    TEXT NOT NULL,           -- who walks it, for the refusal's words
     heartbeat INTEGER NOT NULL,        -- Unix seconds: renewed with each batch the walk writes
     kind      TEXT NOT NULL DEFAULT 'scan' CHECK (kind IN ('scan', 'upgrade'))
@@ -218,26 +227,34 @@ CREATE TABLE placeholders(
 
 CREATE TABLE root_removals(
     id       INTEGER PRIMARY KEY,
-    path     BLOB NOT NULL UNIQUE,
+    volume   INTEGER NOT NULL REFERENCES volumes(id),
+    path     BLOB NOT NULL,
     started  INTEGER NOT NULL,   -- Unix seconds
     deferred INTEGER NOT NULL DEFAULT 0,
     -- The hide and delete steps' watermark (3.4); no step reads it yet.
-    cursor   INTEGER NOT NULL DEFAULT 0
+    cursor   INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(volume, path)
 );
 
+-- A library folder: its location (the volume it is on, and its place there), the same root under whatever letter or
+-- mount folder the volume has now.
 CREATE TABLE roots(
-    id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    path  BLOB NOT NULL UNIQUE,
-    added INTEGER NOT NULL
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    volume INTEGER NOT NULL REFERENCES volumes(id),
+    path   BLOB NOT NULL,
+    added  INTEGER NOT NULL,
+    UNIQUE(volume, path)
 );
 
 -- The write-back queue's parked roots and folders (step 4.3 uses them; `file_writes.parked_folder` names a parked folder).
 -- `recheck_at` is when the root is probed again; `state` is its state, whose values the queue defines.
 CREATE TABLE write_parked_roots(
     root_id    INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
-    path       BLOB NOT NULL UNIQUE,
+    volume     INTEGER NOT NULL REFERENCES volumes(id),
+    path       BLOB NOT NULL,
     recheck_at INTEGER NOT NULL,
-    state      INTEGER NOT NULL
+    state      INTEGER NOT NULL,
+    UNIQUE(volume, path)
 );
 
 -- A folder parked under its root: probed again at `recheck_at`.
@@ -254,26 +271,38 @@ CREATE TABLE scan_requests(root INTEGER PRIMARY KEY REFERENCES roots(id) ON DELE
 
 -- The temp files of discarded writes that could not be deleted then (a file in use): the discard drops their rows, so
 -- these are what remains of them. The app deletes them at its next start, and a deleted one leaves the table.
-CREATE TABLE temp_leftovers(path BLOB PRIMARY KEY);
+CREATE TABLE temp_leftovers(
+    volume INTEGER NOT NULL REFERENCES volumes(id),
+    path   BLOB NOT NULL,
+    PRIMARY KEY(volume, path)
+);
 
--- The volumes the files are on, interned: a file row holds the id (one byte for a small catalog), not the 64-bit
--- serial. The serial is the volume's identity (pg_model::ids::FileIdentity::volume, stored signed); a row is made the
--- first time a file of the volume is written, and kept. Reads that hand a volume out map the id back to its serial.
-CREATE TABLE volumes(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL UNIQUE);
+-- The volumes the library's folders and files are on, interned: a row holds the id (one byte for a small catalog), not
+-- the 64-bit serial. The serial is the volume's identity (pg_model::location::Location::volume, stored signed); a row is
+-- made the first time a location or a file of the volume is written, and kept. Reads that hand a volume out map the id
+-- back to its serial. `label` and `guid_path` are the volume's as the mount table last read them (empty before), which
+-- name it while it is offline.
+CREATE TABLE volumes(
+    id        INTEGER PRIMARY KEY,
+    serial    INTEGER NOT NULL UNIQUE,
+    label     TEXT NOT NULL DEFAULT '',
+    guid_path TEXT NOT NULL DEFAULT ''
+);
 
--- One row per merged folder key (pg_model::rules::PathRules::folder_key: drive-free, each part by its name key), so
--- every drive's copy of a folder is one row, and its files interleave by name. The grid orders by (key, the name key,
+-- One row per merged folder key (pg_model::rules::PathRules::folder_key: the place's parts, each by its name key), so
+-- every volume's copy of a folder is one row, and its files interleave by name. The grid orders by (key, the name key,
 -- the id). Not AUTOINCREMENT: nothing keeps an id of it, and a row with no folder is deleted with its last folder.
 CREATE TABLE mfolders(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE);
 
--- One row per folder, found by path_key: the spelling under the path rules (case-folded on Windows, so one folder is one
--- row whatever its case). path is the spelling last seen, for display. mid is its merged folder (mfolders). See
--- pg_model::rules::PathRules::path_key.
+-- One row per folder, found by path_key: its location's key (the volume's serial, then the place's spelling under the
+-- path rules, case-folded on Windows, so one folder is one row whatever its case). path is the place's spelling last
+-- seen, for display. mid is its merged folder (mfolders). See pg_model::rules::PathRules::location_key.
 -- The path key is unique by the named index `folders_path_key`. `present` is the count of this folder's present links
 -- (`links.missing = 0`), kept exact by the `folders_present_*` triggers. `folders_shown` is not here: its meaning is not
 -- defined in the plan yet (a column is added only with the change that needs it).
 CREATE TABLE folders(
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    volume   INTEGER NOT NULL REFERENCES volumes(id),
     path     BLOB NOT NULL,
     path_key BLOB NOT NULL,
     mid      INTEGER NOT NULL REFERENCES mfolders(id),
@@ -452,9 +481,12 @@ CREATE VIEW thumb_clock AS SELECT value AS seq FROM meta WHERE key = 'seq';
 
 -- volume is the serial (a present file has one: a displaced row is missing). A filter on it seeks the volume by its
 -- serial, then its files by the identity index; `+volume` leaves the planner on another index (`files_seq`). The folder
--- and name are the file's first present link's (`file_link!`), the one a file is read through.
+-- (its volume's serial and its place) and name are the file's first present link's (`file_link!`), the one a file is
+-- read through. The folder's volume is its library folder's, which differs from the file's under a followed link.
 CREATE VIEW thumb_sources AS
     SELECT f.id, v.serial AS volume, f.file_ref, l.folder_id,
+           (SELECT fv.serial FROM folders fo JOIN volumes fv ON fv.id = fo.volume WHERE fo.id = l.folder_id)
+               AS folder_volume,
            (SELECT path FROM folders WHERE id = l.folder_id) AS folder,
            l.name, f.mtime, f.turns, f.size, f.seq,
            CASE WHEN f.kind = 1 THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0)

@@ -52,17 +52,20 @@ fn ids(c: &Catalog) -> Result<Vec<(i64, String)>> {
     Ok(state::present_files(c)?.into_iter().map(|(id, name)| (id.get(), name)).collect())
 }
 
-/// The place under `out` of the copies of the library folder `root`, as `pg_crop::save` puts them: the drive's letter as a
-/// part (none on Unix, where the root is no part), then the folder's parts.
-/// The copies' folder for a library folder: under `out`, the library folder's drive as a part, then its parts. The
+/// The copies' folder for the library folder `root`, as `pg_crop::save` puts them: under `out`, a part that names the
+/// root's volume (its label when no other mounted volume has it, else its serial in hex), then the root's place. The
 /// library folder is taken as the catalog holds it (its canonical spelling), which is what the copies are written under.
-fn place_in(out: &Path, root: &pg_model::rules::Path) -> PathBuf {
-    let letter = String::from_utf8_lossy(root.anchor.as_bytes()).replace([':', '\\'], "");
+fn place_in(out: &Path, root: &pg_model::location::Location) -> PathBuf {
+    let mounts = common::mounts();
+    let label = mounts.mount_of(root.volume()).map(|m| m.label.clone()).unwrap_or_default();
+    let shared = mounts.mounts().iter().filter(|m| m.label.eq_ignore_ascii_case(&label)).count() > 1;
     let mut place = out.to_path_buf();
-    if !letter.is_empty() {
-        place.push(letter);
+    if label.is_empty() || shared {
+        place.push(format!("{:016X}", root.volume()));
+    } else {
+        place.push(label);
     }
-    for part in &root.parts {
+    for part in root.parts() {
         place.push(pg_platform::names::os_name(part));
     }
     place
@@ -79,18 +82,18 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
     let mut c =
         Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
-    let root = pg_platform::names::normalize_path(&dir.join("images")).unwrap();
+    let root = common::location(&dir.join("images")).unwrap();
     c.add_root(&root).unwrap();
-    pg_scan::scan(&mut c, &root, &ctl).unwrap();
+    pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     let opts = opts();
-    pg_import::import(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    pg_import::import(&mut c, &common::mounts(),&opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
     for (id, _) in ids(&c).unwrap() {
         assert!(
             c.crop_source(FileId::new(id), &mut PathArena::default()).unwrap().is_none(),
             "the import doesn't look for borders"
         );
     }
-    pg_borders::find(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    pg_borders::find(&mut c, &common::mounts(),&opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
     let files_ids = ids(&c).unwrap();
     assert_eq!(files_ids.len(), files.len());
     // The bars, and the safety margin past the seam.
@@ -113,7 +116,7 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
 
     // Into the library: refused, nothing written.
     assert!(
-        pg_crop::save(&c, &all, &dir.join("images"), &opts, &ctl).is_err(),
+        pg_crop::save(&c, &common::mounts(),&all, &dir.join("images"), &opts, &ctl).is_err(),
         "copies into the library were not refused: folder {:?}, the library's root {:?}, the catalog's roots {:?}",
         dir.join("images"),
         root,
@@ -121,7 +124,7 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
     );
     // Copies go into a folder named by their library folder's whole path, so saving into the parent doesn't reach the
     // library any more; a folder inside a library folder still does.
-    assert!(pg_crop::save(&c, &all, &dir.join("images").join("sub"), &opts, &ctl).is_err(), "copies into the library");
+    assert!(pg_crop::save(&c, &common::mounts(),&all, &dir.join("images").join("sub"), &opts, &ctl).is_err(), "copies into the library");
 
     // One marked as not a border, one changed since: both skipped.
     let id_of = |name: &str| files_ids.iter().find(|(_, n)| n == name).unwrap().0;
@@ -134,7 +137,7 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
     let out = dir.join("out");
     // The copies of the library folder `images`: under the copies' folder, in the library folder's place.
     let copies = place_in(&out, &root);
-    let s = pg_crop::save(&c, &all, &out, &opts, &ctl).unwrap();
+    let s = pg_crop::save(&c, &common::mounts(),&all, &out, &opts, &ctl).unwrap();
     // The marked one is skipped (nothing to crop); the changed one is counted as changed, not as nothing to crop (UI-128).
     assert_eq!((s.saved, s.skipped, s.changed, s.failed), (3, 1, 1, 0), "{:?}", s.failures);
     assert!(s.remaining.is_empty());
@@ -218,7 +221,7 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
     let (mut c, found) = library_with_borders(&dir)?;
     let ctl = Control::new();
     let opts = opts();
-    let root = pg_platform::names::normalize_path(&dir.join("images")).unwrap();
+    let root = common::location(&dir.join("images")).unwrap();
     let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
     let mut cuts = std::collections::BTreeMap::new();
@@ -228,7 +231,7 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
         }
     }
 
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(),&all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
     assert_eq!((s.saved, s.skipped, s.failed), (5, 0, 0), "{:?}", s.failures);
     assert_eq!(s.cut.len(), 5);
     assert!(s.remaining.is_empty());
@@ -264,12 +267,12 @@ fn cut_originals_lose_their_borders_and_are_replaced_in_place() -> Result<()> {
 
     // The next scan sees them as they are: unchanged, not missing, not replaced.
     c.add_root(&root).unwrap();
-    let s = pg_scan::scan(&mut c, &root, &ctl).unwrap();
+    let s = pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).unwrap();
     assert_eq!((s.changed, s.missing, s.pairing.replaced), (0, 0, 0));
 
     // The next import analyzes the cut files, and the border pass looks at them: it finds no border in any.
-    pg_import::import(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
-    pg_borders::find(&mut c, &opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    pg_import::import(&mut c, &common::mounts(),&opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
+    pg_borders::find(&mut c, &common::mounts(),&opts, &pg_catalog::VolumeSet::All, &ctl).unwrap();
     for (id, name) in &found {
         assert!(c.border_sides(FileId::new(*id)).unwrap().is_empty(), "{name}: a border found in the cut");
         assert!(c.crop_source(FileId::new(*id), &mut PathArena::default()).unwrap().is_none(), "{name}: cut again");
@@ -300,7 +303,7 @@ fn a_stop_during_a_cut_records_every_original_it_rewrote() -> Result<()> {
         }
         Ok(true)
     };
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &present).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(),&all, true, &opts, &ctl, &present).unwrap();
 
     let rewritten: Vec<&(i64, String)> = found
         .iter()
@@ -339,7 +342,7 @@ fn a_file_removed_before_its_cut_is_not_written() -> Result<()> {
     let (gone_id, gone_name) = found[0].clone();
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
 
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|id: FileId| Ok(id.get() != gone_id)).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(),&all, true, &opts, &ctl, &|id: FileId| Ok(id.get() != gone_id)).unwrap();
     assert_eq!((s.saved, s.skipped, s.failed), (all.len() - 1, 1, 0), "{:?}", s.failures);
     for (path, original) in files.iter().zip(&originals) {
         let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
@@ -371,7 +374,7 @@ fn a_failed_presence_check_fails_its_file_and_writes_nothing() -> Result<()> {
         }
         Ok(true)
     };
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &check).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(),&all, true, &opts, &ctl, &check).unwrap();
     assert_eq!((s.saved, s.skipped, s.failed), (all.len() - 1, 0, 1), "{:?}", s.failures);
     assert!(!s.cut.contains(&FileId::new(failing_id)), "no replace was attempted, so nothing is forgotten for it");
     assert!(s.remaining.is_empty(), "the failed file is not left to do");
@@ -395,7 +398,7 @@ fn an_unconfirmed_cut_writes_nothing() -> Result<()> {
     let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
 
     assert!(
-        pg_crop::cut(&c, &all, false, &opts, &ctl, &|_| Ok(true)).is_err(),
+        pg_crop::cut(&c, &common::mounts(),&all, false, &opts, &ctl, &|_| Ok(true)).is_err(),
         "a cut without the confirmation was not refused"
     );
     for (path, original) in files.iter().zip(&originals) {
@@ -424,7 +427,7 @@ fn a_tiff_is_cut_and_keeps_its_metadata() -> Result<()> {
     let [_, top, _, bottom] = c.crop_source(FileId::new(tiff), &mut PathArena::default()).unwrap().unwrap().cut;
     let before = std::fs::read(&files[3]).unwrap();
 
-    let s = pg_crop::cut(&c, &[FileId::new(tiff)], true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(),&[FileId::new(tiff)], true, &opts, &ctl, &|_| Ok(true)).unwrap();
     assert_eq!((s.saved, s.failed), (1, 0), "{:?}", s.failures);
     assert_eq!(s.cut, [FileId::new(tiff)]);
     let bytes = std::fs::read(&files[3]).unwrap();
@@ -467,11 +470,12 @@ fn a_failure_mid_write_leaves_the_original_intact_and_the_rest_go_on() -> Result
 
     // FILE_SHARE_READ only: no other handle may write the file while this one is open.
     let holder = std::fs::OpenOptions::new().read(true).share_mode(0x1).open(&files[0]).unwrap();
-    let s = pg_crop::cut(&c, &all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
+    let s = pg_crop::cut(&c, &common::mounts(),&all, true, &opts, &ctl, &|_| Ok(true)).unwrap();
     drop(holder);
 
     assert_eq!((s.saved, s.failed), (4, 1), "{:?}", s.failures);
-    assert!(pg_platform::native::PATH_RULES.display(&s.failures[0].path).ends_with("a.jpg"), "{:?}", s.failures);
+    let shown = pg_model::location::ShowLocation::show(&*common::mounts(), &s.failures[0].path);
+    assert!(shown.ends_with("a.jpg"), "{:?}", s.failures);
     assert_eq!(std::fs::read(&files[0]).unwrap(), originals[0], "the held original is intact");
     assert!(!dir.join("images").join(".a.jpg.cut.pg-write").exists(), "the temp is removed");
     assert_ne!(std::fs::read(&files[1]).unwrap(), originals[1], "the rest are cut");

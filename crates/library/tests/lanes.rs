@@ -19,7 +19,7 @@ use pg_library::shared::{FeatureCell, HeightCell};
 use pg_model::features::Features;
 use pg_model::progress::PassPhase;
 use pg_model::removal::Begun;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::{Drive, DriveKey, Drives, Kind};
 use pg_platform::native::PATH_RULES;
@@ -54,14 +54,14 @@ fn disk(number: u64) -> DriveKey {
 
 /// A run folder with two library folders `a` and `b` (empty: a root's place is all these tests need), its catalog with both
 /// added as roots. The folders of the drives are the run folder's children.
-fn two_folders(prefix: &str) -> Result<(PathBuf, PathBuf, RulePath, RulePath)> {
+fn two_folders(prefix: &str) -> Result<(PathBuf, PathBuf, Location, Location)> {
     let dir = pg_testkit::run_folder("scratch_library", prefix)?;
     std::fs::create_dir_all(dir.join("a"))?;
     std::fs::create_dir_all(dir.join("b"))?;
     let catalog_path = dir.join("catalog.sqlite");
     let c = Catalog::prepare(&catalog_path, pg_library::versions(), PATH_RULES)?;
-    let a = pg_platform::names::normalize_path(&dir.join("a"))?;
-    let b = pg_platform::names::normalize_path(&dir.join("b"))?;
+    let (_, a) = pg_testkit::located(&dir.join("a"))?;
+    let (_, b) = pg_testkit::located(&dir.join("b"))?;
     assert!(c.add_root(&a)?);
     assert!(c.add_root(&b)?);
     Ok((dir.clone(), catalog_path, a, b))
@@ -87,7 +87,7 @@ fn start(
         FeatureCell::new(features),
         Arc::new(Bus::new(64)),
         RecordingSink::new(),
-        Arc::new(drives),
+        (Arc::new(drives), pg_platform::mounts::Mounts::system()),
         RunnerConfig::default(),
     )?;
     Ok((runner, quiet))
@@ -142,7 +142,7 @@ fn removing_a_drives_last_folder_retires_its_lane() -> Result<()> {
     runner.scan(vec![a.clone(), b.clone()]);
     pg_testkit::wait_until(WAIT, || "two lanes", || runner.lanes() == 2);
     let c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-    let id = c.roots().unwrap().into_iter().find(|root| root.path == b).unwrap().id;
+    let id = c.roots().unwrap().into_iter().find(|root| root.location == b).unwrap().id;
     c.remove_root(id).unwrap();
     runner.wake();
     pg_testkit::wait_until(WAIT, || "the lane of the removed folder to retire", || runner.lanes() == 1);
@@ -253,7 +253,7 @@ fn a_removal_releases_its_parks_once_its_folder_is_hidden() -> Result<()> {
     pg_testkit::wait_until(WAIT, || "a first round", || runner.rounds() > 0);
     let catalog = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper)?;
     let root = catalog.root_id(&a)?.ok_or("the folder is a root")?;
-    let Begun::Started { path, volumes } = catalog.begin_removal(root, &a)? else {
+    let Begun::Started { location: path, volumes } = catalog.begin_removal(root, &a)? else {
         return Err("the removal did not start".into());
     };
     assert!(volumes.all, "an empty folder has no volume: every lane is parked");

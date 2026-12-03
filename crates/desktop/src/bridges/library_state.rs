@@ -3,7 +3,7 @@
 use cxx_qt_lib::{QString, QStringList};
 use pg_client::revision::Revisions;
 use pg_model::ids::RootId;
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 
 #[derive(Default)]
 pub struct LibraryRust {
@@ -19,15 +19,15 @@ pub struct LibraryRust {
     /// The catalog's id of each folder in `roots`, row for row: what removing a row removes.
     pub(crate) root_ids: Vec<RootId>,
     /// The folder of each row, as the catalog has it: what the removal is asked for (`Catalog::begin_removal` checks it).
-    pub(crate) root_paths: Vec<RulePath>,
+    pub(crate) root_paths: Vec<Location>,
     /// The exact path of each folder in `kept_removals`, row for row: what Discard is asked for by its row. The list's text
     /// is lossy, so two removals can show the same text; the path is not.
-    pub(crate) kept_removal_paths: Vec<RulePath>,
+    pub(crate) kept_removal_paths: Vec<Location>,
     /// The removal the window asked about (`askRemove`), which `confirmRemove` acts on: the folder's id and exact path. The
     /// dialog holds no row, so a list that changed since it was asked is refused by `begin_removal`, not by a position.
-    pub(crate) asked_removal: Option<(RootId, RulePath)>,
+    pub(crate) asked_removal: Option<(RootId, Location)>,
     /// The kept removal the window asked about (`askDiscard`), which `confirmDiscard` acts on: its exact path.
-    pub(crate) asked_discard: Option<RulePath>,
+    pub(crate) asked_discard: Option<Location>,
     pub(crate) busy: bool,
     /// A scan was asked for and its job has not shown its progress, or ended, yet (see `scanPending`).
     pub(crate) scan_pending: bool,

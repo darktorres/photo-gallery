@@ -217,7 +217,14 @@ mod tests {
     use alloc::string::{String, ToString};
 
     use super::*;
+    use pg_model::location::Location;
     use pg_model::tree::TreeBuilder;
+
+    /// A folder given as its Windows path text, as the catalog holds it: on volume 1 for `D:`, 2 for `E:`.
+    fn at(text: &str) -> Location {
+        let volume = if text.starts_with('E') { 2 } else { 1 };
+        Location::new(volume, PathRules::Windows.parse(text).unwrap().parts)
+    }
 
     /// A folder given as its Windows path text, merged.
     fn folder(text: &str) -> Merged {
@@ -229,7 +236,7 @@ mod tests {
     fn tree() -> FolderTree {
         let mut b = TreeBuilder::with_capacity(PathRules::Windows, 5, 0, 0);
         for (id, path) in [(1, r"D:\a"), (2, r"D:\a\b"), (3, r"D:\a\b\c"), (4, r"D:\a\d"), (5, r"D:\e")] {
-            b.add(id, &PathRules::Windows.parse(path).unwrap(), 1).unwrap();
+            b.add(id, &at(path), 1).unwrap();
         }
         b.build()
     }
@@ -251,10 +258,10 @@ mod tests {
     fn tree_with_roots(count: i64) -> FolderTree {
         let mut b = TreeBuilder::with_capacity(PathRules::Windows, 7, 0, 0);
         for (id, path) in [(1, r"D:\a"), (2, r"D:\a\b"), (3, r"D:\a\b\c"), (4, r"D:\a\d"), (5, r"D:\e")] {
-            b.add(id, &PathRules::Windows.parse(path).unwrap(), 1).unwrap();
+            b.add(id, &at(path), 1).unwrap();
         }
-        b.add(6, &PathRules::Windows.parse(r"D:\").unwrap(), count).unwrap();
-        b.add(7, &PathRules::Windows.parse(r"E:\").unwrap(), count).unwrap();
+        b.add(6, &at(r"D:\"), count).unwrap();
+        b.add(7, &at(r"E:\"), count).unwrap();
         b.build()
     }
 
@@ -375,10 +382,8 @@ mod tests {
     fn a_folder_with_a_lone_surrogate_opens_and_reveals_by_its_row() {
         let rules = PathRules::Windows;
         let odd = pg_model::name::Name::from_wide(&[0x61, 0xD800]);
-        let mut path = rules.parse(r"D:\").unwrap();
-        path.parts = vec![odd.clone()];
         let mut b = TreeBuilder::with_capacity(rules, 2, 0, 0);
-        b.add(1, &path, 1).unwrap();
+        b.add(1, &Location::new(1, vec![odd.clone()]), 1).unwrap();
         let mut t = Tree::new(PathRules::Windows);
         t.replace(b.build());
         let Some(Visible::Folder(node)) = t.row(1) else { panic!("the folder's row") };

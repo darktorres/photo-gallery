@@ -18,8 +18,10 @@ use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::schema::{apply_settings, register};
 use pg_model::ids::{FileId, FolderId};
+use pg_model::location::Location;
 use pg_model::rules::PathRules;
 use pg_model::turns::Turns;
+use pg_platform::mounts::{Mount, MountPoint, MountTable};
 use rusqlite::{Connection, params};
 
 /// A file row; `folder` must exist in `folders`.
@@ -109,10 +111,67 @@ impl Drop for WriteHolds {
 
 /// A folder's stored bytes, its `path_key`, and its merged folder (`mfolders.id`, made if there is none), from its path
 /// text (as the tests write it) under the catalog's rules.
-pub(crate) fn folder_row(c: &Catalog, path: &str) -> Result<(Vec<u8>, Vec<u8>, i64)> {
-    let path = c.rules().parse(path).ok_or_else(|| Error::Invalid(format!("{path:?} is not a test folder path")))?;
-    let mid = crate::lifecycle::merged_folder(&c.conn, &c.rules().folder_key(&path.parts))?;
-    Ok((c.rules().join(&path), c.rules().path_key(&path), mid))
+pub(crate) fn folder_row(c: &Catalog, path: &str) -> Result<FolderRow> {
+    let location = location(c.rules(), path)?;
+    let mid = crate::lifecycle::merged_folder(&c.conn, &c.rules().folder_key(location.parts()))?;
+    let volume = crate::types::volume_id(&c.conn, location.volume())?;
+    Ok(FolderRow {
+        place: c.rules().join(location.place()),
+        path_key: c.rules().location_key(&location),
+        mid,
+        volume,
+    })
+}
+
+/// A folder's row as a test writes it ([`folder_row`]).
+pub(crate) struct FolderRow {
+    /// Its place's bytes (`folders.path`).
+    pub place: Vec<u8>,
+    /// Its location's key (`folders.path_key`).
+    pub path_key: Vec<u8>,
+    /// Its merged folder (`folders.mid`).
+    pub mid: i64,
+    /// Its volume, interned (`folders.volume`).
+    pub volume: i64,
+}
+
+/// The volume serial of a test's Linux root (`/`), and of any path whose anchor is not a drive letter ([`location`]).
+pub const ROOT_VOLUME: u64 = 1;
+
+/// The location a test names by its path's text, as it reads under the rules (`D:\p`, `/p`): its parts on the volume its
+/// drive names. A test's drives are the letters, each its own volume, whose serial is the letter's code (`D:` is 0x44,
+/// any case); the Linux root, and any other anchor, is volume [`ROOT_VOLUME`]. [`test_mounts`] mounts them.
+pub fn location(rules: PathRules, text: &str) -> Result<Location> {
+    let path = rules.parse(text).ok_or_else(|| Error::Invalid(format!("{text:?} is not a test path")))?;
+    Ok(Location::new(drive_volume(&path.anchor), path.parts))
+}
+
+/// The volume of a test's drive ([`location`]).
+fn drive_volume(anchor: &pg_model::name::Name) -> u64 {
+    match anchor.as_bytes() {
+        [letter, b':'] if letter.is_ascii_alphabetic() => u64::from(letter.to_ascii_uppercase()),
+        _ => ROOT_VOLUME,
+    }
+}
+
+/// The mount table of a test's drives ([`location`]): under the Windows rules each letter mounted at its drive, under the
+/// Linux rules the root volume at `/`. So a test's location and its full path are the text it was named by.
+pub fn test_mounts(rules: PathRules) -> MountTable {
+    let mount = |volume: u64, at: &str| {
+        rules.parse(at).map(|at| Mount {
+            volume,
+            label: String::new(),
+            guid_path: String::new(),
+            points: vec![MountPoint::whole(at)],
+        })
+    };
+    let mounts = match rules {
+        PathRules::Windows => {
+            (b'A'..=b'Z').filter_map(|letter| mount(u64::from(letter), &format!("{}:\\", char::from(letter)))).collect()
+        }
+        PathRules::Posix => mount(ROOT_VOLUME, "/").into_iter().collect(),
+    };
+    MountTable::new(rules, mounts)
 }
 
 /// The stored code of a kind's name (`"image"`, `"video"`), as a test names it.

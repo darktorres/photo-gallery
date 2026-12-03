@@ -7,7 +7,9 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use pg_model::analysis::FileHash;
+use pg_model::location::Location;
 use pg_model::rules::{Path as RulePath, PathRules};
+use pg_platform::mounts::MountTable;
 use pg_model::write::WriteKind;
 
 /// The buffer the streamed copy and hash read through. A file of any size is held a buffer at a time: the copy and the
@@ -99,15 +101,22 @@ pub(crate) fn unchanged(shown: &str, before: (u64, i64), now: (u64, i64)) -> Res
     Ok(())
 }
 
-/// Delete the temp files `temps` (under `rules`) of the writes queued for files a scan replaced, by their
-/// disk paths: a plain path would miss a temp in a folder whose name ends in a dot, or delete a sibling folder's file of
-/// the same name. A temp already gone is no error; the ones that couldn't be deleted, with why.
-pub fn discard_temps(rules: PathRules, temps: &[RulePath]) -> Vec<(RulePath, std::io::Error)> {
-    let kept: Vec<(RulePath, std::io::Error)> = temps
+/// Delete the temp files `temps` of the writes queued for files a scan replaced, by their disk paths where `mounts` puts
+/// them: a plain path would miss a temp in a folder whose name ends in a dot, or delete a sibling folder's file of the
+/// same name. A temp already gone is no error; the ones that couldn't be deleted, with why (a temp whose volume is
+/// mounted nowhere among them: it is left for later).
+pub fn discard_temps(mounts: &MountTable, temps: &[Location]) -> Vec<(Location, std::io::Error)> {
+    let kept: Vec<(Location, std::io::Error)> = temps
         .iter()
-        .filter_map(|temp| match remove_temp(rules, temp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some((temp.clone(), e)),
-            _ => None,
+        .filter_map(|temp| {
+            let removed = match mounts.full(temp) {
+                Some(full) => remove_temp(mounts.rules(), &full),
+                None => Err(std::io::Error::other("its drive isn't connected")),
+            };
+            match removed {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some((temp.clone(), e)),
+                _ => None,
+            }
         })
         .collect();
     if !kept.is_empty() {
@@ -136,17 +145,16 @@ fn remove_temp(rules: PathRules, temp: &RulePath) -> std::io::Result<()> {
 /// The temp file of a file for a kind of write: beside the original, so it is on the same drive, named by the
 /// original's name with a dot in front and the kind's queue key and `.pg-write` after it (`.a.jpg.rating.pg-write`; the scanner
 /// ignores the extension). A rating and a turn of one file each have theirs, so neither job touches the other's. Its
-/// parts are the original's, but the last.
-pub fn temp_of(path: &RulePath, kind: WriteKind) -> RulePath {
+/// location is the original's folder's, on the original's volume.
+pub fn temp_of(file: &Location, kind: WriteKind) -> Location {
     let suffix = match kind {
         WriteKind::Rating => ".rating.pg-write",
         WriteKind::Rotation => ".rotation.pg-write",
     };
-    let mut temp = path.clone();
-    if let Some(name) = temp.parts.pop() {
-        temp.parts.push(name.with_affixes(".", suffix));
+    match file.split_last() {
+        Some((folder, name)) => folder.child(&name.with_affixes(".", suffix)),
+        None => file.clone(),
     }
-    temp
 }
 
 /// Removes the write temp at `temp` (its disk path) once it is no longer wanted. A temp that isn't there is expected (a
@@ -193,11 +201,13 @@ mod tests {
 
     #[test]
     fn each_kind_of_write_has_its_own_temp() {
-        let path = PathRules::Windows.parse(r"D:\p\a.jpg").unwrap();
-        let rating = temp_of(&path, WriteKind::Rating);
-        let turns = temp_of(&path, WriteKind::Rotation);
-        assert_eq!(PathRules::Windows.display(&rating), r"D:\p\.a.jpg.rating.pg-write");
-        assert_eq!(PathRules::Windows.display(&turns), r"D:\p\.a.jpg.rotation.pg-write");
+        let file = Location::new(1, PathRules::Windows.parse(r"D:\p\a.jpg").unwrap().parts);
+        let rating = temp_of(&file, WriteKind::Rating);
+        let turns = temp_of(&file, WriteKind::Rotation);
+        let parts = |location: &Location| location.parts().iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(parts(&rating), ["p", ".a.jpg.rating.pg-write"]);
+        assert_eq!(parts(&turns), ["p", ".a.jpg.rotation.pg-write"]);
+        assert_eq!((rating.volume(), turns.volume()), (1, 1), "beside the file, on its volume");
     }
 
     /// The streamed hash is the whole-file one, and the streamed copy writes the same bytes into an original that was

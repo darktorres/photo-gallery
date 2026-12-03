@@ -3,7 +3,7 @@
 
 use pg_model::ids::FileId;
 use pg_model::notice::{NoteLifecycle, Notice, ScanNote};
-use pg_model::rules::Path as RulePath;
+use pg_model::location::Location;
 use pg_scan::ScanStats;
 use pg_thumbcache::ThumbCache;
 
@@ -41,7 +41,7 @@ impl ScanNotices {
 /// The notices a scan of `root` carries in `stats`: its notes (`ScanNote`, each with its count; a zero is not said).
 /// The folders it couldn't read and the mounts it refused are not notices (the catalog's folder ledger has them), nor
 /// are its kept failures (the files it skipped).
-pub fn scan_notices(root: &RulePath, stats: &ScanStats) -> ScanNotices {
+pub fn scan_notices(root: &Location, stats: &ScanStats) -> ScanNotices {
     let notes = [
         (ScanNote::Duplicates, stats.duplicates),
         (ScanNote::SkippedReparse, stats.skipped_reparse),
@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn a_scans_result_carries_its_notes_split_into_conditions_and_events() {
         let rules = pg_model::rules::PathRules::Posix;
-        let root = rules.parse("/photos").unwrap();
+        let root = Location::new(1, rules.parse("/photos").unwrap().parts);
         let mount = rules.parse("/photos/usb").unwrap();
         let mut stats = ScanStats {
             errors: 2,
@@ -96,14 +96,15 @@ mod tests {
         assert_eq!(notices.conditions, [note(ScanNote::Duplicates, 3), note(ScanNote::VolumeFallback, 1)]);
         assert_eq!(notices.events, [note(ScanNote::Rebound, 4)]);
         assert_eq!(notices.all().count(), 3);
-        assert_eq!(scan_notices(&rules.parse("/a").unwrap(), &ScanStats::default()), ScanNotices::default());
+        let a = Location::new(1, rules.parse("/a").unwrap().parts);
+        assert_eq!(scan_notices(&a, &ScanStats::default()), ScanNotices::default());
     }
 
     /// The split is the model's table: every note is one or the other.
     #[test]
     fn every_note_is_a_condition_or_an_event() {
         let rules = pg_model::rules::PathRules::Posix;
-        let root = rules.parse("/photos").unwrap();
+        let root = Location::new(1, rules.parse("/photos").unwrap().parts);
         let mut stats = ScanStats { duplicates: 1, skipped_reparse: 1, volume_fallbacks: 1, ..ScanStats::default() };
         stats.pairing.ambiguous = 1;
         stats.pairing.unpaired_with_data = 1;

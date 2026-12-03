@@ -5,8 +5,10 @@
 //!
 //! Each kind is one variant: its code (permanent, the stored tag and the words' ids), its level, its source (the inbox's
 //! category), its lifecycle (how the inbox keeps it) and its actions. A new kind is one variant here, its words, and the
-//! call that posts it (the checklist is in the module docs below). Paths of the library are [`RulePath`]s, exact, and so is
-//! a [`FileFailure`]'s path; files of the app's own (the preferences, a kept catalog) are the text the system gave.
+//! call that posts it (the checklist is in the module docs below). Folders and files of the library are [`Location`]s,
+//! exact (worded through `ShowLocation`, so a re-lettered drive shows its letter now); a folder the user picked and the
+//! library didn't take is the [`RulePath`] picked; files of the app's own (the preferences, a kept catalog) are the text
+//! the system gave.
 //!
 //! Serialised internally tagged by `kind`, with the tag's values and the variants of the enums in kebab-case. A field
 //! keeps its Rust name (`keep_error`). A field added later is `#[serde(default)]`, so an older row still reads. A row of
@@ -98,6 +100,7 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
+use crate::location::Location;
 use crate::refusal::RefusedReason;
 use crate::rules::Path as RulePath;
 use crate::size::ThumbHeight;
@@ -356,11 +359,11 @@ pub struct ThumbnailLag {
     pub error: String,
 }
 
-/// A file a pass or the writer failed on: its path, and why (the error's text, or a caught panic's message).
+/// A file a pass or the writer failed on: its location, and why (the error's text, or a caught panic's message).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFailure {
     /// The file that failed.
-    pub path: RulePath,
+    pub path: Location,
     /// Why it failed, as text.
     pub error: String,
     /// The pass panicked on the file (caught): `error` is the panic's message.
@@ -598,7 +601,7 @@ pub enum Notice {
     /// not forgotten, a temp file not deleted) is an event.
     ScanFailed {
         /// The library folder being scanned.
-        root: RulePath,
+        root: Location,
         /// Why the scan failed.
         error: String,
         /// Whether the walk itself failed (a condition of the folder), not what follows it (an event). A row an older
@@ -610,7 +613,7 @@ pub enum Notice {
     /// kept; what one walk did is an event ([`ScanNote::lifecycle`]).
     ScanNote {
         /// The library folder the note is about.
-        root: RulePath,
+        root: Location,
         /// Which note it is.
         note: ScanNote,
         /// How many of the note the scan counted.
@@ -860,22 +863,22 @@ pub enum Notice {
     /// Keyless, as an event: the folder is not in the library, so the notice is not one of its folders.
     FolderRemovalUnfinished {
         /// The folder being removed.
-        folder: RulePath,
+        folder: Location,
         /// The temporary copy kept for the edit.
-        temp: RulePath,
+        temp: Location,
     },
     /// A temporary copy of a write that a discard (or a removal) could not delete, so it stays in its folder: the change
     /// it holds is the only whole copy of that edit. The app retries the deletion later; this is the record that it stays.
     /// An event, keyless (the folder may be gone by the next try).
     TempLeftBehind {
         /// The temporary copy that is still on disk.
-        path: RulePath,
+        path: Location,
     },
     /// The library folder itself was asked to be revealed, which the window refuses (a file's folder can be revealed, the
     /// folder is not one of its files). A toast only.
     RevealRefusedRoot {
         /// The library folder that was asked for.
-        folder: RulePath,
+        folder: Location,
     },
     /// A rescan of a folder failed.
     RescanFailed {
@@ -1216,14 +1219,14 @@ pub struct Key<'a> {
     /// The notice's code ([`Notice::code`]).
     pub code: &'static str,
     /// The folder the key names, if it names one.
-    pub root: Option<&'a RulePath>,
+    pub root: Option<&'a Location>,
     /// The part of the folder the key names, if it names one.
     pub part: Option<Part>,
 }
 
 impl<'a> Key<'a> {
     /// Every kept notice of the kind with `code` (a [`Notice::code`]) about `root`, whatever its part.
-    pub fn all(code: &'static str, root: Option<&'a RulePath>) -> Key<'a> {
+    pub fn all(code: &'static str, root: Option<&'a Location>) -> Key<'a> {
         Key { code, root, part: None }
     }
 
@@ -1239,7 +1242,7 @@ pub struct KeyBuf {
     /// The notice's code ([`Notice::code`]).
     pub code: &'static str,
     /// The folder the key names, if it names one.
-    pub root: Option<RulePath>,
+    pub root: Option<Location>,
     /// The part of the folder the key names, if it names one.
     pub part: Option<Part>,
 }
@@ -1286,7 +1289,7 @@ enum Keeping<'a> {
     /// A ledger's entry, built when the inbox is read ([`Lifecycle::Ledger`]).
     Ledger(LedgerKind),
     /// Kept under the kind's code, the folder and part given here, and cleared by the resolver ([`Lifecycle::State`]).
-    State(Option<&'a RulePath>, Option<Part>, Resolver),
+    State(Option<&'a Location>, Option<Part>, Resolver),
 }
 
 impl<'a> Keeping<'a> {
@@ -1307,7 +1310,7 @@ struct Facts<'a> {
     level: Level,
     source: Source,
     lifecycle: Lifecycle<'a>,
-    root: Option<&'a RulePath>,
+    root: Option<&'a Location>,
 }
 
 /// The kinds, one row each: the code (the stored tag, and the words' ids are built from it), the fields its cells read,
@@ -1829,7 +1832,7 @@ impl Notice {
 
     /// The library folder it is about, if any: the inbox ties it to the folder of the library that holds it, so it goes
     /// when that folder is removed, and a notice about a folder no longer in the library is not kept.
-    pub fn root(&self) -> Option<&RulePath> {
+    pub fn root(&self) -> Option<&Location> {
         self.facts().root
     }
 
@@ -1856,9 +1859,9 @@ impl Notice {
     /// One notice of each kind, with every optional field set: for the words' tests (every kind is worded) and the
     /// stored form's (every kind reads back).
     pub fn samples() -> Vec<Notice> {
-        let root = sample_path(&["Photos"]);
+        let root = sample_location(&["Photos"]);
         let failure = FileFailure {
-            path: sample_path(&["Photos", "a.jpg"]),
+            path: sample_location(&["Photos", "a.jpg"]),
             error: "unexpected end of file".into(),
             panicked: false,
         };
@@ -1911,8 +1914,8 @@ impl Notice {
             },
             Notice::WriteStopped,
             Notice::WriteDropped { write: WriteKind::Rating, count: 2 },
-            Notice::FolderAlreadyAdded { folder: root.clone() },
-            Notice::FolderRefused { folder: root, reason: RefusedReason::NetworkDrive },
+            Notice::FolderAlreadyAdded { folder: sample_path(&["Photos"]) },
+            Notice::FolderRefused { folder: sample_path(&["Photos"]), reason: RefusedReason::NetworkDrive },
             Notice::FolderNotAdded { error: error() },
             Notice::FolderNotRemoved { error: error() },
             Notice::RescanFailed { error: error() },
@@ -1943,7 +1946,7 @@ impl Notice {
                 skipped: 1,
                 failed: 1,
                 failures: vec![FileFailure {
-                    path: sample_path(&["Photos", "c.png"]),
+                    path: sample_location(&["Photos", "c.png"]),
                     error: "may be incomplete".into(),
                     panicked: false,
                 }],
@@ -1951,15 +1954,15 @@ impl Notice {
             },
             Notice::CutFailed { error: error() },
             Notice::FolderRemovalUnfinished {
-                folder: sample_path(&["Photos"]),
-                temp: sample_path(&["Photos", ".a.jpg.rating.pg-write"]),
+                folder: sample_location(&["Photos"]),
+                temp: sample_location(&["Photos", ".a.jpg.rating.pg-write"]),
             },
             Notice::ChangesUnseen { error: error() },
             Notice::CacheNotSwept { error: error() },
             Notice::CacheNotRead { error: error() },
             Notice::NothingToDo { what: NothingKind::CropNoBorders },
-            Notice::TempLeftBehind { path: sample_path(&["Photos", ".a.jpg.rating.pg-write"]) },
-            Notice::RevealRefusedRoot { folder: sample_path(&["Photos"]) },
+            Notice::TempLeftBehind { path: sample_location(&["Photos", ".a.jpg.rating.pg-write"]) },
+            Notice::RevealRefusedRoot { folder: sample_location(&["Photos"]) },
             Notice::ThumbnailForgetFailed { count: 3 },
             Notice::InboxWriteFailed { action: InboxAction::Dismiss },
             Notice::YandexSaveUnfinished { written: 2, unfinished: 1 },
@@ -1993,12 +1996,17 @@ fn each_part(notice: Notice) -> Vec<Notice> {
     }
 }
 
-/// `D:\<parts>`, as the samples name a folder.
+/// `D:\<parts>`, as the samples name a folder the user picked.
 fn sample_path(parts: &[&str]) -> RulePath {
     RulePath {
         anchor: crate::name::Name::from("D:"),
         parts: parts.iter().map(|p| crate::name::Name::from(*p)).collect(),
     }
+}
+
+/// `<parts>` on volume 7, as the samples name a folder or file of the library.
+fn sample_location(parts: &[&str]) -> Location {
+    Location::new(7, parts.iter().map(|p| crate::name::Name::from(*p)).collect())
 }
 
 #[cfg(test)]
@@ -2184,8 +2192,8 @@ mod tests {
                 r#"{"kind":"folder-refused","folder":{"anchor":"D:","parts":[]},"reason":{"reason":"not-ntfs","file_system":"FAT32"}}"#,
             ),
             (
-                Notice::ScanNote { root: sample_path(&[]), note: ScanNote::VolumeFallback, count: 1 },
-                r#"{"kind":"scan-note","root":{"anchor":"D:","parts":[]},"note":"volume-id","count":1}"#,
+                Notice::ScanNote { root: sample_location(&[]), note: ScanNote::VolumeFallback, count: 1 },
+                r#"{"kind":"scan-note","root":{"volume":7,"parts":[]},"note":"volume-id","count":1}"#,
             ),
             (
                 Notice::CatalogRebuilt {
@@ -2202,8 +2210,8 @@ mod tests {
             (Notice::ThumbsFailed { counts: None }, r#"{"kind":"thumbs-failed","counts":null}"#),
             // What follows a walk, as an older build stored every scan failure: no `walk`.
             (
-                Notice::ScanFailed { root: sample_path(&[]), error: "e".into(), walk: false },
-                r#"{"kind":"scan-failed","root":{"anchor":"D:","parts":[]},"error":"e"}"#,
+                Notice::ScanFailed { root: sample_location(&[]), error: "e".into(), walk: false },
+                r#"{"kind":"scan-failed","root":{"volume":7,"parts":[]},"error":"e"}"#,
             ),
             (Notice::ScanFoldersFailed { counts: None }, r#"{"kind":"scan-folders-failed","counts":null}"#),
         ];
@@ -2237,7 +2245,7 @@ mod tests {
     #[test]
     fn an_older_row_without_a_later_field_reads() {
         let old = r#"{"kind":"cropped","folder":"D:\\Crops","saved":1,"skipped":0,"failed":1,
-            "first_error":{"path":{"anchor":"D:","parts":["Photos","a.jpg"]},"error":"bad"}}"#;
+            "first_error":{"path":{"volume":7,"parts":["Photos","a.jpg"]},"error":"bad"}}"#;
         let Notice::Cropped { failures, .. } = serde_json::from_str::<Notice>(old).unwrap() else {
             panic!("not a crop");
         };
@@ -2251,7 +2259,7 @@ mod tests {
         // A row from before the stop was recorded reads as a pass that was not stopped.
         assert_eq!(unfinished, 0);
         let list = r#"{"kind":"cropped","folder":"D:\\Crops","saved":0,"skipped":0,"failed":2,
-            "failures":[{"path":{"anchor":"D:","parts":["Photos","a.jpg"]},"error":"bad"},{"path":{"anchor":"D:","parts":["Photos","b.jpg"]},"error":"worse","panicked":true}]}"#;
+            "failures":[{"path":{"volume":7,"parts":["Photos","a.jpg"]},"error":"bad"},{"path":{"volume":7,"parts":["Photos","b.jpg"]},"error":"worse","panicked":true}]}"#;
         let Notice::Cropped { failures, .. } = serde_json::from_str::<Notice>(list).unwrap() else {
             panic!("not a crop");
         };
@@ -2307,7 +2315,7 @@ mod tests {
     /// Two kept notices of one kind for one folder are apart by their part, and one part is one key whatever it says.
     #[test]
     fn a_folders_kept_notices_are_keyed_by_their_part() {
-        let root = sample_path(&["Photos"]);
+        let root = sample_location(&["Photos"]);
         let note = |note, count| Notice::ScanNote { root: root.clone(), note, count };
         assert_ne!(note(ScanNote::Duplicates, 1).lifecycle(), note(ScanNote::SkippedReparse, 1).lifecycle());
         assert_eq!(note(ScanNote::Duplicates, 1).lifecycle(), note(ScanNote::Duplicates, 9).lifecycle());
@@ -2317,7 +2325,7 @@ mod tests {
     /// next walk of the whole folder; what one walk did is an event.
     #[test]
     fn a_scan_note_is_kept_as_a_condition_or_posted_as_an_event() {
-        let root = sample_path(&["Photos"]);
+        let root = sample_location(&["Photos"]);
         for note in ScanNote::ALL {
             let expected = match note {
                 ScanNote::Duplicates
@@ -2343,7 +2351,7 @@ mod tests {
     /// follows a walk is an event (section 9).
     #[test]
     fn a_failed_walk_is_a_condition_of_its_folder_and_its_aftermath_an_event() {
-        let root = sample_path(&["Photos"]);
+        let root = sample_location(&["Photos"]);
         let walk = Notice::ScanFailed { root: root.clone(), error: "e".into(), walk: true };
         assert_eq!(walk.lifecycle(), Lifecycle::State(Key::all("scan-failed", Some(&root)), Resolver::RootWalk));
         assert_eq!(walk.resolvers(), vec![Resolver::RootWalk, Resolver::RootRemoval]);
@@ -2449,7 +2457,7 @@ mod tests {
     /// The cells that read a field take each value. The samples hold one value of each, so the others are checked here.
     #[test]
     fn the_cells_that_read_a_field_follow_it() {
-        let root = sample_path(&["Photos"]);
+        let root = sample_location(&["Photos"]);
         let cropped = |failed| Notice::Cropped {
             folder: "D:\\Crops".into(),
             saved: 0,

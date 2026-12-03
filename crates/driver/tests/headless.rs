@@ -126,7 +126,7 @@ fn a_queued_change_keeps_the_job_busy_while_no_writer_runs() {
 
     // A turn queued in the catalog is written by the writer, which this run does not have: the job owes that write.
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
-    let folder = PATH_RULES.parse(&images.to_string_lossy()).unwrap();
+    let folder = pg_testkit::located(&images).unwrap().1;
     let file = catalog.files_under(&folder).unwrap()[0];
     catalog.queue_rotation(file, Turns::new(1)).unwrap();
     assert!(!headless.quiescent(), "a queued write is work the job owes");
@@ -143,7 +143,7 @@ fn a_removal_left_unfinished_is_finished_when_the_job_next_starts() {
     // A removal begun in the catalog, as a run that stopped half way would leave it: the job owes its finish.
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let root = catalog.roots().unwrap().remove(0);
-    catalog.begin_removal(root.id, &root.path).unwrap();
+    catalog.begin_removal(root.id, &root.location).unwrap();
     assert!(!headless.quiescent(), "an unfinished removal is work the job owes");
     drop(catalog);
     drop(headless);
@@ -196,7 +196,7 @@ fn a_folder_added_over_an_unfinished_removal_finishes_the_removal_first() {
     // A removal begun in the catalog and left unfinished, as a stopped app leaves one.
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     let root = catalog.roots().unwrap().remove(0);
-    catalog.begin_removal(root.id, &root.path).unwrap();
+    catalog.begin_removal(root.id, &root.location).unwrap();
     drop(catalog);
     drop(headless);
 
@@ -235,7 +235,7 @@ fn two_roots_on_one_volume_are_scanned_and_imported_together() {
 #[test]
 fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
     use pg_model::notice::{Notice, ScanNote};
-    use pg_model::rules::Path as RulePath;
+    use pg_model::location::Location;
 
     let dir = pg_testkit::run_folder_with("pg_driver_tests", "dev-notices", &["home", "a", "b"]).unwrap();
     for folder in ["a", "b"] {
@@ -247,8 +247,8 @@ fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
     }
     headless.run(PassMask::ALL, WAIT).unwrap();
 
-    let root = |folder: &str| pg_platform::names::normalize_path(&dir.join(folder)).unwrap();
-    let note = |root: &RulePath| Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 1 };
+    let root = |folder: &str| pg_testkit::located(&dir.join(folder)).unwrap().1;
+    let note = |root: &Location| Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 1 };
     let catalog = Catalog::open(&Layout::in_home(dir.join("home")).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     catalog.post_notice(&note(&root("a")), 0).unwrap();
     catalog.post_notice(&note(&root("b")), 0).unwrap();
@@ -295,7 +295,7 @@ fn a_folder_whose_walk_another_process_holds_keeps_the_job_busy_until_it_is_rele
 
     // Another walk holds the folder's lease: a rescan is refused as busy, and retried, so the job is not quiet while it holds it.
     let mut catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
-    let root = catalog.roots().unwrap().remove(0).path;
+    let root = catalog.roots().unwrap().remove(0).location;
     let lease = catalog.begin_scan(&root).unwrap();
     let held = headless.run(PassMask::ALL, Duration::from_secs(3));
     assert!(matches!(held, Err(Error::Timeout { .. })), "a busy folder keeps the job busy: {held:?}");
@@ -340,7 +340,7 @@ fn a_write_the_files_refuse_ends_the_write_with_the_writers_words() {
     let original = images.join("a.png");
     set_readonly(&original, true).unwrap();
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
-    let folder = PATH_RULES.parse(&images.to_string_lossy()).unwrap();
+    let folder = pg_testkit::located(&images).unwrap().1;
     let file = catalog.files_under(&folder).unwrap()[0];
     catalog.queue_rotation(file, Turns::new(1)).unwrap();
 

@@ -49,12 +49,13 @@ use pg_model::analysis::FileHash;
 use pg_model::format::Format;
 use pg_model::job::{Cause, Change};
 use pg_model::media::Kind;
+use pg_model::location::{Location, ShowLocation};
 use pg_model::notice::{ERROR_CAP, Notice, Trigger, tidy};
-use pg_model::rules::Path as RulePath;
 
 use pg_model::write::{Write, WriteError, WriteKind};
 use pg_platform::clock::unix_now;
 use pg_platform::file::Staged;
+use pg_platform::mounts::{MountTable, Mounts};
 use pg_platform::names::disk_path;
 use pg_platform::names::set_path;
 use pg_platform::native::NativePath;
@@ -174,6 +175,9 @@ struct Inner {
     /// The prober of the parked folders and library folders (`prober`): its probes run on threads of their own, and
     /// it lives as long as the writer, so a probe in flight is not started again across drains.
     prober: Mutex<Prober>,
+    /// Where the volumes are mounted: each job makes its file's full path from its location by the table as it is then
+    /// (a drive plugged in, or taken out, while the writer runs).
+    mounts: Arc<Mounts>,
 }
 
 impl Inner {
@@ -218,12 +222,13 @@ pub struct Writer {
 
 impl Writer {
     /// Start the writer thread. What it changes is published on `changes` (`Change`), and what it tells the user goes to
-    /// `notices`. An error if the thread can't be spawned.
+    /// `notices`; `mounts` says where each file's volume is. An error if the thread can't be spawned.
     pub fn start(
         catalog_path: PathBuf,
         thumbs: Arc<ThumbCache>,
         changes: Arc<Bus<Change>>,
         notices: Arc<dyn NoticeSink>,
+        mounts: Arc<Mounts>,
     ) -> Result<Writer> {
         Writer::spawn(Inner {
             catalog_path,
@@ -239,6 +244,7 @@ impl Writer {
             #[cfg(any(test, feature = "fault"))]
             fault_fired: std::sync::atomic::AtomicBool::new(false),
             prober: Mutex::new(Prober::new()),
+            mounts,
         })
     }
 
@@ -251,6 +257,7 @@ impl Writer {
         changes: Arc<Bus<Change>>,
         fault: fault::Fault,
         notices: Arc<dyn NoticeSink>,
+        mounts: Arc<Mounts>,
     ) -> Result<Writer> {
         Writer::spawn(Inner {
             catalog_path,
@@ -264,6 +271,7 @@ impl Writer {
             fault: Some(fault),
             fault_fired: std::sync::atomic::AtomicBool::new(false),
             prober: Mutex::new(Prober::new()),
+            mounts,
         })
     }
 
@@ -435,8 +443,8 @@ impl Inner {
                 if let Some((temp, _)) = &job.temp {
                     let message = format!(
                         "{} is no longer in the library; the whole new content is kept in {} until it is back",
-                        shown_file(catalog, &job),
-                        catalog.rules().display(temp)
+                        shown_file(catalog, &*self.mounts.table(), &job),
+                        self.mounts.table().show(temp)
                     );
                     // Parked on its folder, so it is not offered at each settle time; a job that can't be parked counts as a
                     // failure, which bounds its retries.
@@ -541,9 +549,10 @@ impl Inner {
                     let at_cap = !parked && job.attempts.saturating_add(1) >= MAX_ATTEMPTS;
                     // At the cap, a copy that may have started says so: the original may be incomplete, and its temp
                     // (kept, with its record) holds the whole new content.
-                    let error = match copy_temp(catalog, &job, &e) {
+                    let table = self.mounts.table();
+                    let error = match copy_temp(&*table, &job, &e) {
                         Some(temp) if at_cap => {
-                            WriteError::CopyIncomplete { file: shown_file(catalog, &job), temp, cause }
+                            WriteError::CopyIncomplete { file: shown_file(catalog, &*table, &job), temp, cause }
                         }
                         _ => WriteError::Failed(cause),
                     };
@@ -595,8 +604,12 @@ impl Inner {
     /// answer: the folder is taken as there, so the failure counts as an attempt and the job is retried, instead of
     /// waiting as offline.
     fn folder_away(&self, catalog: &Catalog, file_id: FileId) -> bool {
+        // A folder whose volume is mounted nowhere is away without a check.
         let folder = match catalog.file_folder(file_id) {
-            Ok(Some(folder)) => disk_path(catalog.rules(), &folder),
+            Ok(Some(folder)) => match self.mounts.table().full(&folder) {
+                Some(full) => disk_path(catalog.rules(), &full),
+                None => return true,
+            },
             Ok(None) => return true,
             Err(e) => {
                 pg_platform::diag::failure("folder_check_failed", &e.to_string());
@@ -624,7 +637,7 @@ impl Inner {
     fn tick_prober(&self, catalog: &Catalog) -> Result<()> {
         let mut prober = self.prober.lock().unwrap_or_else(PoisonError::into_inner);
         if prober.due(Instant::now()) {
-            prober.tick(catalog, unix_now())?;
+            prober.tick(catalog, &self.mounts.table(), unix_now())?;
         }
         Ok(())
     }
@@ -632,7 +645,7 @@ impl Inner {
     fn process(&self, catalog: &Catalog, job: &Job, exiftool: &mut Option<ExifTool>) -> Result<()> {
         #[cfg(any(test, feature = "fault"))]
         fault::in_process(self.fault, job.file_id);
-        let WriteTarget { path: path_rule, format: known, kind } = catalog.write_target(job.file_id)?;
+        let WriteTarget { location, format: known, kind } = catalog.write_target(job.file_id)?;
 
         // Videos aren't rewritten (a copy of GBs per change): a turn stays in the catalog. A rating isn't queued for
         // one (`pg_model::media::rating_in_file_possible` asks for an image first); one queued before that rule is done here.
@@ -645,9 +658,12 @@ impl Inner {
             }
             return Ok(());
         }
-        // The file's disk path (which std and ExifTool reach exactly, a folder whose name ends in a dot or a space
-        // included), its path for the system's open, and its path as the messages show it.
+        // The file's full path where its volume is mounted now (a volume mounted nowhere is away: the job waits, offline),
+        // its disk path (which std and ExifTool reach exactly, a folder whose name ends in a dot or a space included), its
+        // path for the system's open, and its path as the messages show it.
         let rules = catalog.rules();
+        let table = self.mounts.table();
+        let path_rule = table.full(&location).ok_or_else(|| offline(&table, &location))?;
         let path = disk_path(rules, &path_rule);
         let mut native = NativePath::default();
         set_path(&mut native, &rules.join(&path_rule));
@@ -657,8 +673,8 @@ impl Inner {
         if let Some((temp, carried)) = &job.temp {
             let original = Original { path: &path, native: &native, shown: &shown };
             return self
-                .finish_copy(catalog, job, (temp, *carried), &original)
-                .map_err(|e| Error::copy_started(rules.display(temp), e));
+                .finish_copy(catalog, &table, job, (temp, *carried), &original)
+                .map_err(|e| Error::copy_started(table.show(temp), e));
         }
 
         // A rating for a format that can't hold one (known from the analysis) is done: the catalog keeps it.
@@ -697,7 +713,9 @@ impl Inner {
             }
             None => return Err(Error::invalid(format!("{shown}: unknown image format"))),
         };
-        let temp_rule = temp_of(&path_rule, job.kind());
+        // The temp is beside the original: on its volume, at the full path of its folder's mount.
+        let temp_location = temp_of(&location, job.kind());
+        let temp_rule = table.full(&temp_location).ok_or_else(|| offline(&table, &temp_location))?;
         let temp = disk_path(rules, &temp_rule);
         let shown_temp = rules.display(&temp_rule);
         // Not recorded (the job has no temp), so not a copy that may have started: what is there is a leftover (a
@@ -784,7 +802,7 @@ impl Inner {
         // Nothing is recorded (the error, or the job's row gone since it was read): the original is not touched, and the
         // temp goes. A row gone means the write was cancelled; the job is over.
         let record = TempRecord { hash, before };
-        let recorded = match catalog.record_write_temp(job, &temp_rule, job.write, record) {
+        let recorded = match catalog.record_write_temp(job, &temp_location, job.write, record) {
             Ok(recorded) => recorded,
             Err(e) => {
                 drop(file);
@@ -878,8 +896,9 @@ impl Inner {
     fn finish_copy(
         &self,
         catalog: &Catalog,
+        table: &MountTable,
         job: &Job,
-        (temp, carried): (&RulePath, Write),
+        (temp, carried): (&Location, Write),
         original: &Original<'_>,
     ) -> Result<()> {
         #[cfg(any(test, feature = "fault"))]
@@ -887,7 +906,7 @@ impl Inner {
         let Original { path, native, shown } = *original;
         let rules = catalog.rules();
         let written = Job { write: carried, ..job.clone() };
-        let temp_path = disk_path(rules, temp);
+        let temp_path = disk_path(rules, &table.full(temp).ok_or_else(|| offline(table, temp))?);
         let record = catalog.temp_record(job)?;
         // The temp is copied in only when it is the content its record hashes to. The check streams the temp, so the
         // temp is not held here. A temp without a record can't be checked, so it is not copied from.
@@ -900,7 +919,7 @@ impl Inner {
                 }
                 // A temp that is gone is a copy that can't be made from; the original decides in `lost_temp`.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(Error::io(format!("reading {}", rules.display(temp)), e)),
+                Err(e) => return Err(Error::io(format!("reading {}", table.show(temp)), e)),
             },
             None => None,
         };
@@ -997,8 +1016,17 @@ impl Inner {
 
 /// The temp of a failed job whose copy into the original may have started (as the user sees its path): the job's
 /// recorded temp, or the one recorded in the attempt that failed. `None` when the original wasn't touched.
-fn copy_temp(catalog: &Catalog, job: &Job, error: &pg_jobs::failure::Failed) -> Option<String> {
-    copy_started_temp(error).or_else(|| job.temp.as_ref().map(|(temp, _)| catalog.rules().display(temp)))
+fn copy_temp(show: &dyn ShowLocation, job: &Job, error: &pg_jobs::failure::Failed) -> Option<String> {
+    copy_started_temp(error).or_else(|| job.temp.as_ref().map(|(temp, _)| show.show(temp)))
+}
+
+/// The error of a file or temp at `location` whose volume is mounted nowhere: not found, which the drain takes as its
+/// folder away (`folder_away`), so the job waits, offline, instead of counting an attempt.
+fn offline(table: &MountTable, location: &Location) -> Error {
+    Error::io(
+        format!("{}: its drive isn't connected", table.show(location)),
+        std::io::Error::from(std::io::ErrorKind::NotFound),
+    )
 }
 
 /// The job's file as the user sees its path, or its id when the catalog can't say.
@@ -1009,9 +1037,9 @@ fn exif_tag(data: &[u8]) -> pg_model::orientation::Orientation {
         .map_or(pg_model::orientation::Orientation::UPRIGHT, |format| pg_metadata::orientation(data, format))
 }
 
-fn shown_file(catalog: &Catalog, job: &Job) -> String {
-    match catalog.file_path(job.file_id) {
-        Ok(Some(path)) => catalog.rules().display(&path),
+fn shown_file(catalog: &Catalog, show: &dyn ShowLocation, job: &Job) -> String {
+    match catalog.file_location(job.file_id) {
+        Ok(Some(location)) => show.show(&location),
         _ => format!("file {}", job.file_id.get()),
     }
 }
@@ -1048,6 +1076,7 @@ mod tests {
             fault: None,
             fault_fired: std::sync::atomic::AtomicBool::new(false),
             prober: Mutex::new(Prober::new()),
+            mounts: Mounts::system(),
         };
         (inner, quiet)
     }

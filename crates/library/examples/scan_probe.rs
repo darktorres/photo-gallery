@@ -29,10 +29,11 @@ fn main() -> Result<()> {
 
 fn run(folder: &Path, catalog_path: &Path, again: bool) -> Result<()> {
     let mut catalog = Catalog::prepare(catalog_path, pg_library::versions(), PATH_RULES)?;
-    let (root, _) = add_folder(&catalog, folder)?;
+    let mounts = pg_platform::mounts::Mounts::system().table();
+    let root = add_folder(&catalog, &mounts, folder)?.location;
     let ctl = Control::new();
     if again {
-        pg_scan::scan(&mut catalog, &root, &ctl)?;
+        pg_scan::scan(&mut catalog, &root, &mounts, &ctl)?;
         // A command run between the two walks (`PG_PROBE_BETWEEN`, split on spaces): emptying the file cache there
         // makes the timed rescan a cold one.
         if let Some(command) = std::env::var_os(pg_testkit::inputs::PROBE_BETWEEN) {
@@ -46,7 +47,7 @@ fn run(folder: &Path, catalog_path: &Path, again: bool) -> Result<()> {
         }
     }
     let start = Instant::now();
-    let stats = pg_scan::scan(&mut catalog, &root, &ctl)?;
+    let stats = pg_scan::scan(&mut catalog, &root, &mounts, &ctl)?;
     let seconds = start.elapsed().as_secs_f64();
     writeln!(
         std::io::stdout(),

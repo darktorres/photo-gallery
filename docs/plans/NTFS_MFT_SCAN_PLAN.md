@@ -664,31 +664,68 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
   (`crates/library/src/lanes.rs`, `lane_volumes`): an offline volume has nothing to run on its lane, and its rows stay
   unchanged. A full MFT read runs on the lane of its volume's drive.
 
-**Folders are a tree, with a row for every directory under a root.** `parent_id` + `name` are the truth; `rel_path`
-(the volume-relative `path` and `path_key`) is derived and indexed for `under_root!` range queries. The key is `volume`,
-`file_ref`, `parent_id`, with `UNIQUE(volume, file_ref)`, `UNIQUE(parent_id, name)` and the derived
-`UNIQUE(volume, path_key)` (today `folders_path_key`, on `path_key` alone, `baseline.sql:357`).
+**Folders are one tree per volume, from the volume's root; a directory's identity is a table of its own, and every
+place the catalog names is a folder row (decided 2026-12-03).** As a file is its identity (`files`) with a link per
+place it is listed (`links`), a directory is its identity (`directories`) with a folder row per place it is listed
+(`folders`). With links followed (Reparse points), one directory can be listed at two places under the roots (through a
+link, and where it is), and the volume of its identity is its own, which differs from its place's volume under a link;
+so identity and place are apart.
 
-- **Open (found 2026-12-03, for step 1's folder-tree commit):** with links followed (Reparse points), one directory can
-  be listed at two places (through a link, and where it is, both under roots), so `UNIQUE(volume, file_ref)` can't
-  hold; and the `volume` of `(volume, file_ref)` is the directory's own, which differs from its location's volume under
-  a link. The identity and the place need their own columns, and what a move found by ref does to a directory listed
-  twice is to be decided before that commit.
-
-- A rename or move is found by ref → **`Catalog::move_folder(old, new)`**: it changes one `parent_id`/`name`, merges a
-  stale row already at the new place first, then rewrites the derived `path`, `path_key` and `mid` of the folders under
-  it, one statement each; their links' `mid` follows through the `(folder_id, mid)` foreign key's `ON UPDATE CASCADE`
-  (as `files.mid` does today, `baseline.sql:316`). The grid orders by `(mfolders.key, name key, id)`, so order needs no
-  rewrite of its own.
-- Step 1 keeps today's rule (a folder row only for a folder that holds media: `ScanWriter` makes it with the first file
-  written into it, `crates/catalog/src/writers.rs`); every directory gets its row with step 2's walker and step 4's MFT
-  read.
+- **`directories(id, volume, file_ref)`** with `UNIQUE(volume, file_ref)`: the database enforces that one directory is
+  one row. It holds what is the directory's, not a listing's: its unreadable state, its reparse and cloud tag, its
+  being skipped or unknown in a scan, its access check. The USN journal and the MFT read name a directory and its parent
+  by their refs, so a journal record changes the identity once and reaches every place it is listed through it. Every
+  part of it is read again by a scan, so it goes with its last place (a trigger on `folders`' delete and on a change of
+  `directory_id`).
+- **`folders`** is a place: `parent_id`, `name` and `name_key` (the name's key under the path rules, case-folded on
+  Windows) are the truth, with `UNIQUE(parent_id, name_key)`; `directory_id` points at its identity (NULL until a scan
+  reads it; indexed, not unique); the place's `volume`, `path` and `path_key` are derived from the chain and indexed
+  (`UNIQUE(volume, path_key)`; today `folders_path_key`, on `path_key` alone) for `under_root!` range queries.
+- **The tree starts at each volume's root.** A volume's root folder is the row with the empty place, and it alone has no
+  parent: `CHECK ((parent_id IS NULL) = (path = X''))`, with `UNIQUE(volume, path_key)` making it one per volume. Every
+  other row has its parent's row, so the tree holds the folders above the library folders too, up to the volume's root.
+  Nothing re-parents a folder when a library folder is added (around earlier ones or not), begun for removal or carried:
+  each only adds the rows a chain lacks.
+- **Every other place is a folder row.** `roots.folder_id`, `root_removals.folder_id`, `write_parked_roots.folder_id`,
+  `scans.folder_id` and `folder_failures.folder_id` replace their `(volume, path)` copies, so a rename, a move or a
+  re-key reaches them with no rewrite of their own; the catalog's API takes and returns their locations as before, read
+  through the folder rows. A folder the walk fails on (unreadable, a refused mount) gets its row for the ledger to name.
+- **Rows go leaf first.** A folder row is deleted only when it has no links, no children, and no row of another table
+  names it (those foreign keys restrict); the removal's sweep (`delete_empty_folders`) deletes the subtree's rows so and
+  then the chain above it while it is left with nothing, so the folders above a removed library folder go with it
+  unless another place still needs them.
+- **One merge.** Two rows that turn out to be one place (a re-key that folds two names into one key, `lifecycle.rs`
+  and `upgrade.rs`; a stale row at a move's target) are merged by one function: the dropped row's links and the rows
+  naming it move to the kept one, its children are re-parented to it, and children that then share a `name_key` are
+  merged the same way, down the subtree.
+- **A rename or move is found by ref, by the walk** (step 1's walker reads each directory's identity as it enters it).
+  When it enters a place P that has no row, for directory X, before it writes P's files (so the moved links are seen
+  ones when `mark_missing` runs):
+  - a place of X whose old place no longer holds X on disk is moved to P by **`Catalog::move_folder(old, new)`**: it
+    merges a stale row already at P first (One merge), changes one `parent_id`/`name`/`name_key`, then rewrites the
+    derived `path`, `path_key` and `mid` of the folders under it, one statement each; their links' `mid` follows
+    through the `(folder_id, mid)` foreign key's `ON UPDATE CASCADE` (as `files.mid` does today). The grid orders by
+    `(mfolders.key, name key, id)`, so order needs no rewrite of its own;
+  - when every old place of X still holds it, P is a second listing: a new folder row under the same identity;
+  - when more than one old place is stale, the one with the lowest id moves, and the others are left to `mark_missing`;
+  - an old place the walk can't check (its volume offline) or may not change (under another library folder whose scan
+    holds the lease) is taken as still holding X: P is a second listing, and the old place's own scan settles it (its
+    links missing, their files' data kept by the pairing on identity).
+- **The tree is whole from step 1.** Step 1 makes the rows for the folders that hold media and for every folder above
+  them to the volume's root: `ScanWriter`, writing the first file into a folder, makes the rows its chain lacks, the ones
+  inside the root with the identity the walk read when it entered each; `add_root` makes the chain to the new library
+  folder in its own transaction. Every other directory gets its row with step 2's walker and step 4's MFT read.
+  - The tree's rule (a parent exactly where the place is not empty) is the `CHECK`; that a folder's derived `path` is
+    its parent's plus its `name` is checked by the rebuild's `verify` phase after its foreign keys (a tree that breaks
+    it is a data error, as an orphan is) and by the catalog's tree tests after each write that changes the tree (a scan,
+    an add around earlier roots, a removal, a re-key merge, `move_folder`).
 - The tree in the UI is unaffected: its counts come from present links, so folders without media still don't show.
   Today it groups `files` (`FOLDER_COUNTS`, `crates/catalog/src/browse/read/tree.rs:10`); the bounded-memory plan's §2.1
   moves it to `folders.present`, which counts present links once step 1 lands.
-- **Cost at scale:** a row per directory: 587,166 on E: against today's 334 media folders, about 100–150 B each with the
-  identity and path indexes; at 1B files and 10–50M directories, 1–7 GB. A first scan writes them once; a rescan writes
-  only the changes.
+- **Cost at scale:** a folder row and a directory row per directory (and the few folders above the library folders):
+  587,166 on E: against today's 334 media folders,
+  about 100–150 B each for the place with its path indexes and a few tens for the identity; at 1B files and 10–50M
+  directories, 1–7 GB and more. A first scan writes them once; a rescan writes only the changes.
 
 **A content generation, not mtime, says whether derived data is current.** `stale!` (`crates/catalog/src/sql.rs:8`;
 analysis: size, mtime, `rotation = files.turns`, kind, and the analysis version) and the thumbnail cache's `Source`
@@ -729,18 +766,24 @@ journal detects, would leave the analysis and the cached thumbnails current fore
 - `links`: one per old file row, from its `folder_id`, `mid`, `name` and `ext` (and `name_key` where it exists), with the
   file's `size`, `mtime` and `created` as the link's values and its `missing` as the link's (a table-level conversion);
 - `volumes`: from the old serials, `guid_path` and `label` empty until the volume's first mount resolution;
-- `folders`, `roots`, `folder_failures.path` and `scans.root`: the volume and the path inside it, from the old full path.
-  A root takes the volume its files store, matched by path, so a re-lettered drive keeps its identity; a root with no
-  files takes its current volume through the volume APIs, else stays NULL until that volume is mounted. Folders keep
-  their ids (links point at them) and take the volume their files store, else their root's; `file_ref` and `parent_id`
-  stay NULL until the next scan of their root;
+- `folders`, `roots`, `root_removals`, `write_parked_roots`, `folder_failures` and `scans`: each stored place located
+  (the carry's locator, `crates/catalog/src/rebuild/locate.rs`: the mount table's answer where the old catalog's files
+  agree with it, else the volume most of the drive's files were on, so a re-lettered drive keeps its identity; a path
+  neither places is dropped and counted in the log). Folders keep their ids (links point at them). The carry then makes
+  the tree whole as step 1's writer does (Folders are a tree): it adds the rows each place's chain lacks up to its
+  volume's root, from the located places, sets every `parent_id`, `name` and `name_key`, merges the rows that turn out
+  to be one place (One merge), and points `roots`, `root_removals`, `write_parked_roots`, `folder_failures` and `scans`
+  at their folder rows (`folder_id`). `directory_id` stays NULL until the next scan of the root, which reads the
+  identities;
+- `directories`: none carried (the old layout has no directory identity); the next scan of each root reads them;
 - `content_gen`: 1 for every carried file, its analysis recording the same generation, so nothing is re-imported.
 
 Each conversion checks the old shape by its columns, so a catalog already in the new layout copies plainly. A new NOT
 NULL column is filled by its conversion, never by a default: without one the copy fails and `rebuild()` records
 `Carried::Nothing` (an empty catalog, the rows only in `.replaced`; shown with `analysis.rotation` by
 `an_earlier_layout_is_moved_aside_and_a_new_catalog_is_made`, `crates/catalog/src/lifecycle.rs`), which the carry test
-catches. `CARRIED` gains `links` (`carried_is_every_table_of_the_current_schema`, `schema.rs`, enforces it). Derived
+catches. `CARRIED` gains `links` and `directories` (`carried_is_every_table_of_the_current_schema`, `schema.rs`,
+enforces it). Derived
 state is recomputed, not carried: the `counts` row and `folders.present`, now from links. The carry test builds a
 catalog of the layout before the split with a row in each table (two links of one file, a missing file, a folder
 failure, a scans row, a notice), rebuilds it, and checks that every row arrives converted, every child row of `files`,
@@ -986,11 +1029,13 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    column defaults; `rebuild.rs`: the carry's conversions in `carry_columns`/`converted`, `CARRIED`, the `derive` phase;
    `writers.rs` `ScanWriter`; `roots.rs` `mark_missing`, roots by volume; `removal.rs`; `subtree.rs`; `pair.rs` (tiers 1
    and 3 on links); `queue.rs` `file_rewritten`; `sql.rs` `stale!`; `open.rs`; `lookup.rs` `file_by_path`; `dups.rs`;
-   `borders.rs`; `work.rs`; the new `move_folder`), `crates/catalog/src/browse/`, `crates/platform/src/` (the mount
+   `borders.rs`; `work.rs`; the new `move_folder`; the folder tree, `directories` and the one merge, which `lifecycle.rs`
+   and `upgrade.rs` use for their re-keys; `rebuild.rs`'s `verify` checking the tree), `crates/catalog/src/browse/`, `crates/platform/src/` (the mount
    table, `mounts.rs`, built; the file-backed virtual disk resolved to its host in `drive`), `crates/thumbcache/src/`
    (`types.rs` `Source`; `lib.rs` `retag`), `crates/model/src/` (the location type; `tree.rs`, the drive marks;
    `rules.rs`, `merge`, `join_merged`, `is_under`), `crates/writeback/src/lib.rs` (links and paths), `crates/scan/src/`
-   (the walk's root and folders as locations, the refusal of a volume with no stable identity), `crates/crop/src/lib.rs`
+   (the walk's root and folders as locations, the refusal of a volume with no stable identity, each directory's
+   identity read as the walk enters it, the move rule), `crates/crop/src/lib.rs`
    (the drive's part by label or serial), `crates/library/src/` (`coordinator.rs`, `passes.rs`, `lanes.rs`, `folders.rs`:
    roots as locations, a picked folder located at add), `crates/cli/src/lib.rs` (a typed folder located),
    `crates/desktop/src/library.rs` and `crates/app/src/` (roots as locations; full paths made where a file is opened),
@@ -1001,11 +1046,17 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    - `content_gen` in `files`, `analysis` and the thumbnail cache;
    - volume-relative paths, roots by volume, mounts resolved at run time and on device changes, offline volumes,
      `volumes.guid_path` and `label`, and the file-backed virtual disk on its host's disk;
-   - folders as a tree (`parent_id` + `name`, derived `path`/`path_key`), with `volume`/`file_ref` for the folders that
-     hold media, and `move_folder` with the merge.
+   - folders as one tree per volume from its root (`parent_id` + `name` + `name_key`, derived `path`/`path_key`, the
+     `CHECK` on the root), each a place of a `directories` identity (`UNIQUE(volume, file_ref)`), with rows for the
+     folders that hold media, the folders the walk failed on, and every folder above them (the tree whole, carried
+     catalogs included); `roots`, `root_removals`, `write_parked_roots`, `folder_failures` and `scans` naming their
+     folder rows; the leaf-first deletes; one merge for re-keys and moves; and the walk's move rule with
+     `move_folder`.
 
    Tests: catalog unit tests (links, a link's `missing`, missing files, pairing tiers 1 and 3 on a missing file's links,
-   `move_folder`, the carry test), the existing suites, the app's grid and folder tree by screenshot (`run` skill), the
+   `move_folder`, a directory listed at two places and moved at one of them, a move whose old place is offline or
+   leased, a re-key merge of two folders with children of one name, a library folder added around earlier ones, a
+   removal that leaves the rows above it only where another place needs them, the carry test with the tree whole), the existing suites, the app's grid and folder tree by screenshot (`run` skill), the
    detach/reattach offline test (Testing), the VHD placement test (a file-backed virtual disk's root is placed on its
    host's drive; a VHD on an opaque host is refused), and the shared drive bit for anchors 64 and later (`tree.rs`'s
    `bit()` with 65 anchors).

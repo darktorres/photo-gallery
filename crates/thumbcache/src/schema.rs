@@ -23,8 +23,9 @@ CREATE TABLE entries(
     id        INTEGER PRIMARY KEY,
     file_id   INTEGER NOT NULL,  -- catalog files.id
     height    INTEGER NOT NULL CHECK (height BETWEEN 16 AND 2048),  -- requested grid height (the image may be smaller)
-    mtime     INTEGER NOT NULL,  -- Source: stale when either differs from the file's
+    mtime     INTEGER NOT NULL,  -- Source: stale when any of the three differs from the file's
     rotation  INTEGER NOT NULL,
+    content_gen INTEGER NOT NULL,  -- the catalog's files.content_gen
     format    TEXT NOT NULL,
     bytes     INTEGER NOT NULL,
     last_used INTEGER NOT NULL,  -- Unix seconds, to the hour (TOUCH_AGE)

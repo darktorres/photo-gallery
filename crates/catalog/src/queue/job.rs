@@ -53,6 +53,16 @@ pub struct Rewrite {
     pub metadata_only: Option<pg_model::analysis::FileHash>,
 }
 
+/// The content generations (`files.content_gen`) of a file a write rewrote: the one it had before and the one it has
+/// after. A rewrite that kept the pixels moves the file's thumbnails from the one to the other (`ThumbCache::retag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Generations {
+    /// The file's content generation before the rewrite.
+    pub before: i64,
+    /// The file's content generation after it.
+    pub after: i64,
+}
+
 /// What a finished write changed in the catalog. Applied in the transaction that takes the job off the queue
 /// (`done`), so the catalog and the queue never disagree. The effect's value is the job's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

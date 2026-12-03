@@ -1,6 +1,6 @@
 //! The images of a file the app serves. An image key names a file's image, as the grid showed it when the key was made:
-//! its text is `<file id>` or `<file id>@<mtime>.<rotation>.<turns>`. A view is how the full image is asked for. The
-//! URLs that carry them are the front end's (`pg_client::image`).
+//! its text is `<file id>` or `<file id>@<mtime>.<rotation>.<turns>.<content generation>`. A view is how the full image
+//! is asked for. The URLs that carry them are the front end's (`pg_client::image`).
 
 use core::fmt;
 
@@ -10,12 +10,15 @@ use crate::turns::Turns;
 /// What a key's version names beyond the file: the file as the grid showed it when the key was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
-    /// The file's modification time and the quarter turns it was stored with (the thumbnail cache's source).
+    /// The file's modification time, the quarter turns it was stored with and its content generation (the thumbnail
+    /// cache's source).
     pub mtime: i64,
     /// The quarter turns clockwise the file was stored with.
     pub turns: Turns,
     /// The quarter turns clockwise asked for and not yet written then (`pending_turns`, as `FileState` and the grid name them).
     pub pending_turns: Turns,
+    /// The file's content generation (`files.content_gen`).
+    pub content_gen: i64,
 }
 
 impl Version {
@@ -24,7 +27,11 @@ impl Version {
         let mtime = parts.next()?.parse().ok()?;
         let rotation = Turns::new(parts.next()?.parse::<u8>().ok()?);
         let pending_turns = Turns::new(parts.next()?.parse::<u8>().ok()?);
-        Some(Version { mtime, turns: rotation, pending_turns })
+        let content_gen = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Version { mtime, turns: rotation, pending_turns, content_gen })
     }
 }
 
@@ -55,7 +62,7 @@ impl fmt::Display for ImageKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.file.get())?;
         match self.version {
-            Some(v) => write!(f, "@{}.{}.{}", v.mtime, v.turns.get(), v.pending_turns.get()),
+            Some(v) => write!(f, "@{}.{}.{}.{}", v.mtime, v.turns.get(), v.pending_turns.get(), v.content_gen),
             None => Ok(()),
         }
     }

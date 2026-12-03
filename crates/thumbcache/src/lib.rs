@@ -46,7 +46,7 @@ pub use error::{Error, Result};
 pub use config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 pub use maintenance::Drift;
 pub use types::{
-    CacheState, Effect, EntryRow, Event, FORMAT_JPEG, Marks, Snapshot, Source, Thumb, ThumbWork, Usage, Walk, WalkKey,
+    CacheState, Effect, EntryRow, Event, FORMAT_JPEG, Made, Marks, Snapshot, Source, Thumb, ThumbWork, Usage, Walk, WalkKey,
 };
 
 use std::path::{Path, PathBuf};
@@ -96,14 +96,15 @@ pub struct ThumbCache {
 /// JPEG is no entry), the one whose height is the smallest at least `?2`, else the largest below it.
 macro_rules! nearest_from {
     () => {
-        "FROM entries e WHERE e.file_id = ?1 AND e.mtime = ?3 AND e.rotation = ?4
+        "FROM entries e WHERE e.file_id = ?1 AND e.mtime = ?3 AND e.rotation = ?4 AND e.content_gen = ?5
          AND EXISTS (SELECT 1 FROM data WHERE id = e.id)
          ORDER BY e.height < ?2, abs(e.height - ?2), e.height LIMIT 1"
     };
 }
 
 /// A height's entries in file-id order, for the thumbs pass's merge (`with_entries`): served by `entries_height`.
-const ENTRIES_OF_HEIGHT: &str = "SELECT file_id, mtime, rotation FROM entries WHERE height = ?1 ORDER BY file_id";
+const ENTRIES_OF_HEIGHT: &str =
+    "SELECT file_id, mtime, rotation, content_gen FROM entries WHERE height = ?1 ORDER BY file_id";
 
 impl ThumbCache {
     /// Open (or create) the cache in the catalog folder `dir` for the catalog `catalog_id` (`Catalog::catalog_id`)
@@ -217,13 +218,16 @@ impl ThumbCache {
                     "SELECT e.id, e.height, e.last_used, (SELECT jpeg FROM data WHERE id = e.id) ",
                     nearest_from!()
                 ))?
-                .query_row(params![file_id.get(), height.get(), source.mtime, source.turns.get()], |r| {
+                .query_row(
+                    params![file_id.get(), height.get(), source.mtime, source.turns.get(), source.content_gen],
+                    |r| {
                     // An entry without its JPEG (another process deleting it now) is a miss.
                     let Some(bytes) = r.get_ref(3)?.as_blob_or_null()? else { return Ok(None) };
                     jpeg.clear();
                     jpeg.extend_from_slice(bytes);
                     Ok(Some((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, i64>(2)?)))
-                })
+                    },
+                )
                 .optional()?
                 .flatten())
         });
@@ -273,7 +277,10 @@ impl ThumbCache {
         let found: Option<u32> = store.readers.with(|conn| {
             Ok(conn
                 .prepare_cached(concat!("SELECT e.height ", nearest_from!()))?
-                .query_row(params![file_id.get(), height.get(), source.mtime, source.turns.get()], |r| r.get(0))
+                .query_row(
+                    params![file_id.get(), height.get(), source.mtime, source.turns.get(), source.content_gen],
+                    |r| r.get(0),
+                )
                 .optional()?)
         })?;
         Ok(found.and_then(ThumbHeight::new))
@@ -352,12 +359,13 @@ impl ThumbCache {
     }
 
     /// The file was rewritten without changing its pixels (a rating written into it): its thumbnails still
-    /// show it, so they follow it to the new mtime. Waits for it.
-    pub fn retag(&self, file_id: FileId, old_mtime: i64, new_mtime: i64) -> Result<()> {
+    /// show it, so they follow it from the mtime and content generation they were made at (`old`) to the new ones
+    /// (`new`). Waits for it.
+    pub fn retag(&self, file_id: FileId, old: Made, new: Made) -> Result<()> {
         if self.store.is_none() {
             return Ok(());
         }
-        self.call(|reply| Op::Retag { file_id, old_mtime, new_mtime, reply })?
+        self.call(|reply| Op::Retag { file_id, old, new, reply })?
     }
 
     /// Drop the thumbnails of a file whose content was replaced under its id (the catalog's pairing says which). Waits.
@@ -446,14 +454,20 @@ impl ThumbCache {
         let Some(store) = &self.store else { return Ok(vec![None; ids.len()]) };
         store.readers.with(|conn| {
             let mut stmt =
-                conn.prepare_cached("SELECT mtime, rotation FROM entries WHERE height = ?1 AND file_id = ?2")?;
+                conn.prepare_cached(
+                    "SELECT mtime, rotation, content_gen FROM entries WHERE height = ?1 AND file_id = ?2",
+                )?;
             let mut out = Vec::with_capacity(ids.len());
             for &file_id in ids {
                 let row = stmt
-                    .query_row(params![height.get(), file_id.get()], |r| Ok((r.get::<_, i64>(0), r.get::<_, i64>(1))))
+                    .query_row(params![height.get(), file_id.get()], |r| {
+                        Ok((r.get::<_, i64>(0), r.get::<_, i64>(1), r.get::<_, i64>(2)))
+                    })
                     .optional()?;
-                out.push(row.map(|(mtime, rotation)| match (mtime, rotation) {
-                    (Ok(mtime), Ok(rotation)) => EntryRow::Current { file_id, mtime, rotation },
+                out.push(row.map(|(mtime, rotation, content_gen)| match (mtime, rotation, content_gen) {
+                    (Ok(mtime), Ok(rotation), Ok(content_gen)) => {
+                        EntryRow::Current { file_id, mtime, rotation, content_gen }
+                    }
                     _ => {
                         tracing::trace!(file = file_id.get(), "thumbcache.entry_row_bad");
                         EntryRow::Bad { file_id }
@@ -517,8 +531,10 @@ impl ThumbCache {
             let mut next = || -> Result<Option<EntryRow>> {
                 let Some(r) = rows.next()? else { return Ok(None) };
                 let file_id = FileId::new(r.get(0)?);
-                Ok(Some(match (r.get::<_, i64>(1), r.get::<_, i64>(2)) {
-                    (Ok(mtime), Ok(rotation)) => EntryRow::Current { file_id, mtime, rotation },
+                Ok(Some(match (r.get::<_, i64>(1), r.get::<_, i64>(2), r.get::<_, i64>(3)) {
+                    (Ok(mtime), Ok(rotation), Ok(content_gen)) => {
+                        EntryRow::Current { file_id, mtime, rotation, content_gen }
+                    }
                     _ => {
                         tracing::trace!(file = file_id.get(), "thumbcache.entry_row_bad");
                         EntryRow::Bad { file_id }
@@ -756,7 +772,7 @@ mod tests {
         Thumb {
             file_id: FileId::new(file_id),
             height: ThumbHeight::new(height).expect("a height the cache holds"),
-            source: Source { mtime, turns: Turns::new(0) },
+            source: src(mtime),
             data: vec![file_id.to_le_bytes()[0]; bytes],
         }
     }
@@ -811,8 +827,19 @@ mod tests {
         open_quiet(dir, CATALOG_ID, Some(cap_bytes))
     }
 
+    /// The source of a file at `mtime`, unturned, never written by the app (its first content generation).
     fn src(mtime: i64) -> Source {
-        Source { mtime, turns: Turns::new(0) }
+        src_at(mtime, 1)
+    }
+
+    /// The source of a file at `mtime` and content generation `content_gen`, unturned.
+    fn src_at(mtime: i64, content_gen: i64) -> Source {
+        Source { mtime, turns: Turns::new(0), content_gen }
+    }
+
+    /// A file's mtime and content generation, as a retag moves thumbnails between them.
+    fn made(mtime: i64, content_gen: i64) -> Made {
+        Made { mtime, content_gen }
     }
 
     /// The totals as a second connection sees them, and the entries' actual sum.
@@ -882,10 +909,12 @@ mod tests {
         assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(6)).unwrap().is_none());
         assert!(
             cache
-                .get_nearest(FileId::new(1), ThumbHeight::of::<100>(), Source { mtime: 5, turns: Turns::new(1) })
+                .get_nearest(FileId::new(1), ThumbHeight::of::<100>(), Source { turns: Turns::new(1), ..src(5) })
                 .unwrap()
                 .is_none()
         );
+        // Or another content generation at the same mtime (a rewrite within the mtime's tick).
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src_at(5, 2)).unwrap().is_none());
         assert!(cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_none());
         // An entry whose JPEG is gone (another process deleting it right now) is not chosen: the nearest entry that has
         // its JPEG is, so `nearest_height` and the read agree (both run `nearest_from!`).
@@ -946,13 +975,13 @@ mod tests {
         cache.put(thumb(4, 100, 5, 40));
         cache.flush();
         assert_eq!(cache.totals().unwrap(), (30, 2));
-        cache.retag(FileId::new(1), 5, 6).unwrap();
+        cache.retag(FileId::new(1), made(5, 1), made(6, 2)).unwrap();
         cache.forget(FileId::new(2)).unwrap();
         assert_eq!(cache.totals().unwrap(), (10, 1));
         cache.set_suspended(false);
         assert!(!cache.suspended());
         assert_eq!(
-            cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(6)).unwrap().unwrap().0,
+            cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src_at(6, 2)).unwrap().unwrap().0,
             ThumbHeight::of::<100>()
         );
     }
@@ -1096,12 +1125,14 @@ mod tests {
         let dir = run_folder(SCRATCH, "retag").unwrap();
         let cache = open(&dir, 1 << 30);
         cache.put_batch(&mut vec![thumb(1, 100, 5, 10), thumb(1, 200, 5, 10), thumb(2, 100, 5, 10)], None).unwrap();
-        cache.retag(FileId::new(1), 5, 9).unwrap();
-        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(9)).unwrap().is_some());
-        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<200>(), src(9)).unwrap().is_some());
+        cache.retag(FileId::new(1), made(5, 1), made(9, 2)).unwrap();
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src_at(9, 2)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<200>(), src_at(9, 2)).unwrap().is_some());
+        assert!(cache.get_nearest(FileId::new(1), ThumbHeight::of::<100>(), src(9)).unwrap().is_none());
         assert!(cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
-        // Only from the mtime it had.
-        cache.retag(FileId::new(2), 4, 9).unwrap();
+        // Only from the mtime and the content generation it had.
+        cache.retag(FileId::new(2), made(4, 1), made(9, 2)).unwrap();
+        cache.retag(FileId::new(2), made(5, 3), made(9, 4)).unwrap();
         assert!(cache.get_nearest(FileId::new(2), ThumbHeight::of::<100>(), src(5)).unwrap().is_some());
     }
 
@@ -1559,7 +1590,7 @@ mod tests {
                         .unwrap();
                 }
                 2 => cache.put(thumb(file, height, 1, size)),
-                _ => cache.retag(FileId::new(file), 1, 1).unwrap(),
+                _ => cache.retag(FileId::new(file), made(1, 1), made(1, 1)).unwrap(),
             }
         }
         cache.flush();
@@ -1582,8 +1613,8 @@ mod tests {
             let file = Connection::open(cache_path(&dir)).unwrap();
             file.execute_batch(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000000)
-                 INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used)
-                 SELECT i, i, 100, 1, 0, 'jpeg', 100, 0 FROM n;",
+                 INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used)
+                 SELECT i, i, 100, 1, 0, 1, 'jpeg', 100, 0 FROM n;",
             )
             .unwrap();
             file.execute("UPDATE meta SET value = 0 WHERE key = 'healed'", []).unwrap();
@@ -1661,9 +1692,9 @@ mod tests {
             // Entries in four chunks (ids 1, 70,000, 140,000 and 200,000 are chunks 0 to 3), by the triggers.
             let file = Connection::open(cache_path(&dir)).unwrap();
             file.execute_batch(
-                "INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used) VALUES
-                    (1, 1, 100, 5, 0, 'jpeg', 10, 0), (70000, 2, 100, 5, 0, 'jpeg', 20, 0),
-                    (140000, 3, 200, 5, 0, 'jpeg', 30, 0), (200000, 4, 200, 5, 0, 'jpeg', 40, 0);
+                "INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used) VALUES
+                    (1, 1, 100, 5, 0, 1, 'jpeg', 10, 0), (70000, 2, 100, 5, 0, 1, 'jpeg', 20, 0),
+                    (140000, 3, 200, 5, 0, 1, 'jpeg', 30, 0), (200000, 4, 200, 5, 0, 1, 'jpeg', 40, 0);
                  UPDATE totals SET bytes = 999, count = 7;
                  UPDATE chunk_heights SET count = 9 WHERE chunk = 1;
                  UPDATE meta SET value = 0 WHERE key = 'healed';",

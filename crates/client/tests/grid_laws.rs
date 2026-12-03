@@ -14,6 +14,7 @@ fn entry(id: i64, w: u32, h: u32, ext: Ext) -> Entry {
         link: LinkId::new(id),
         id: FileId::new(id),
         mtime: 0,
+        content_gen: 1,
         turns_queued: 0,
         width: w,
         height: h,

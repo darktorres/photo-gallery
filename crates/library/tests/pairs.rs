@@ -14,6 +14,7 @@ use pg_catalog::Catalog;
 use pg_catalog::fixture::state;
 use pg_catalog::queue::WriteEffect;
 use pg_jobs::control::Control;
+use pg_model::ids::FileId;
 use pg_model::turns::Turns;
 
 use pg_testkit::ONE_PASS;
@@ -105,10 +106,11 @@ type Step<'a> = &'a dyn Fn(Catalog, &Path, &Control) -> Result<Catalog>;
 
 /// `a.png` and `b.png` (the same picture) paired; then `away`: `a.png` analysed again (it owes its pairs, and their
 /// pair is gone) and `b.png` out of the pass (its file missing or pending) with its analysis kept, and not owing
-/// anything; then the pass; then `back`: `b.png` back as it was analysed. A pair is a fact about two stored analyses,
-/// so the pass made it with `b.png` away: shown again once `b.png` is back, with nothing owed and nothing to analyse.
-/// Had the pass left `b.png` out, nothing would ever owe the pair again.
-fn the_pair_is_made_while_its_partner_is_away(prefix: &str, away: Step, back: Step) -> Result<()> {
+/// anything; then the pass; then `back`: `b.png` back. A pair is a fact about two stored analyses, so the pass made it
+/// with `b.png` away: shown again once `b.png` is back, with nothing owed. Had the pass left `b.png` out, nothing would
+/// ever owe the pair again. `back_due` says whether `b.png` is back as it was analysed (nothing to analyse) or as a new
+/// content generation (due for the import, its pair shown until then).
+fn the_pair_is_made_while_its_partner_is_away(prefix: &str, away: Step, back: Step, back_due: bool) -> Result<()> {
     let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
     let (mut c, ctl, dir) = imported(prefix)?;
     pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
@@ -128,7 +130,12 @@ fn the_pair_is_made_while_its_partner_is_away(prefix: &str, away: Step, back: St
 
     let mut c = back(c, &dir, &ctl)?;
     assert!(state::shown_pairs(&c)?.contains(&(lo, hi, 0)), "shown, with b.png back");
-    assert!(import_now(&c)?.is_empty(), "b.png is back as it was analysed");
+    let due_now: Vec<FileId> = import_now(&c)?.iter().map(|i| i.id).collect();
+    if back_due {
+        assert_eq!(due_now, [b], "b.png is back as a new content generation");
+    } else {
+        assert!(due_now.is_empty(), "b.png is back as it was analysed");
+    }
     assert_eq!(c.owed_pairs()?, 0);
     let again = pg_import::pairs::pair(&mut c, &opts(), &ctl)?;
     assert_eq!(again.files, 0, "nothing for a pass to make");
@@ -157,6 +164,7 @@ fn a_pair_made_while_its_file_was_missing_is_there_when_a_rescan_finds_it() -> R
             assert!(present(&c, "b.png")?);
             Ok(c)
         },
+        false,
     )
 }
 
@@ -175,6 +183,7 @@ fn a_pair_made_while_its_volume_was_away_is_there_when_a_rebind_finds_it_by_name
             assert!(present(&c, "b.png")?);
             Ok(c)
         },
+        false,
     )
 }
 
@@ -194,6 +203,7 @@ fn a_pair_made_while_its_volume_was_away_is_there_when_a_rebind_finds_it_by_file
             assert!(present(&c, "b.png")?);
             Ok(c)
         },
+        false,
     )
 }
 
@@ -211,6 +221,7 @@ fn a_pair_made_while_its_file_was_turned_is_there_when_the_turn_is_undone() -> R
             turned(&c, 3)?;
             Ok(c)
         },
+        false,
     )
 }
 
@@ -229,11 +240,14 @@ fn a_pair_made_while_its_file_had_another_time_is_there_when_the_time_is_put_bac
             assert!(due(&c, "b.png")?, "another time makes its analysis stale");
             Ok(c)
         },
+        // The time it was analysed at is back, but each change of it was a new content generation: size and mtime
+        // alone can't say the content is the one analysed, so the file is analysed again.
         &|mut c, dir, ctl| {
             touched(dir, *before.get().unwrap())?;
             scan(&mut c, dir, ctl)?;
             Ok(c)
         },
+        true,
     )
 }
 
@@ -266,6 +280,7 @@ fn a_pair_made_while_another_build_found_its_analysis_stale_is_there_when_the_fi
             assert!(pg_import::pairs::pair(&mut c, &opts(), ctl)?.complete);
             Ok(c)
         },
+        false,
     )
 }
 

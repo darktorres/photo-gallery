@@ -639,6 +639,17 @@ journal detects, would leave the analysis and the cached thumbnails current fore
   them between mtimes today.
 - The import's check that a file didn't change while it was read (`AnalysisWriter`'s `current`,
   `crates/catalog/src/writers.rs:513`) compares `content_gen`.
+- **Built 2026-12-03.** The `links_file_*` triggers step `content_gen` when they change the file's size or mtime, and
+  `files_pending_changed`, `analysis_changed`, `files_source_changed` and `file_failures_stale` watch it. `stale!`,
+  `thumb_sources`, the thumbs walk's filter, the crop source and the currency check (`IS_CURRENT`, `CURRENT_ROWS`,
+  `Listed`, `WorkItem`) compare it. An app write goes through `queue::rewrite_links`, which steps the generation once
+  whether or not the size and mtime changed (a rewrite inside the mtime's tick is still new content); `write_done`
+  returns the `Generations` before and after, and writeback's `retag` moves the thumbnails by `Made { mtime,
+  content_gen }`. The grid's `Entry` carries it (80 bytes), and so does the image key's version
+  (`@mtime.rotation.turns.generation`), so a rewritten picture gets a new URL; the thumbs pass's spill record holds it.
+  A file whose mtime changes and changes back is two generations on and is analysed again: size and mtime alone can't
+  say it holds the content that was analysed (`a_pair_made_while_its_file_had_another_time_is_there_when_the_time_is_put_back`,
+  `crates/library/tests/pairs.rs`).
 
 **The carry.** The rebuild is a phased, resumable copy into a fresh baseline file (`copy`, `copy_batches`, `index`,
 `verify`, `derive`), by table and column through `carry_columns` and `converted`, with Rust steps after the rows

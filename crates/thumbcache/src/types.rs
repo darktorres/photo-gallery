@@ -11,20 +11,32 @@ use pg_model::turns::Turns;
 /// The format name of a JPEG thumbnail, as the cache stores it.
 pub const FORMAT_JPEG: &str = "jpeg";
 
-/// What a thumbnail was made from: the file's mtime and its catalog turns (`files.turns`). A thumbnail is
-/// current while both still match the file.
+/// What a thumbnail was made from: the file's mtime, its catalog turns (`files.turns`) and its content generation
+/// (`files.content_gen`). A thumbnail is current while all three still match the file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Source {
     /// The file's modification time, as the catalog stores it.
     pub mtime: i64,
     /// The file's quarter turns in the catalog.
     pub turns: Turns,
+    /// The file's content generation in the catalog.
+    pub content_gen: i64,
+}
+
+/// The file's mtime and content generation a thumbnail was made at, without its turns: what a rewrite that keeps the
+/// pixels moves the thumbnails between (`ThumbCache::retag`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Made {
+    /// The file's modification time, as the catalog stores it.
+    pub mtime: i64,
+    /// The file's content generation in the catalog.
+    pub content_gen: i64,
 }
 
 /// One entry of the cache at a height, as `ThumbCache::with_entries` streams it (section 10, D10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryRow {
-    /// An entry made from its file at this time and these turns.
+    /// An entry made from its file at this time, these turns and this content generation.
     Current {
         /// The file.
         file_id: FileId,
@@ -32,6 +44,8 @@ pub enum EntryRow {
         mtime: i64,
         /// The file's turns the thumbnail was made at.
         rotation: i64,
+        /// The file's content generation the thumbnail was made at.
+        content_gen: i64,
     },
     /// An entry whose stored values a column can't hold: a miss for its file, which is forgotten (D8).
     Bad {

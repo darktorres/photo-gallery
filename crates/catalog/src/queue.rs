@@ -29,7 +29,7 @@ use pg_model::{write_rating, write_rotation};
 use crate::types::{DELETE_FILE_RATING, DELETE_RATING, SET_FILE_RATING, SET_RATING, bad_value};
 
 mod job;
-pub use job::{Job, Rewrite, TempRecord, WriteEffect};
+pub use job::{Generations, Job, Rewrite, TempRecord, WriteEffect};
 
 mod park;
 pub use park::{FOLDER_RECHECK_SECS, ParkedFolder, ParkedRoot, ROOT_ABSENT, ROOT_PRESENT, ROOT_RECHECK_SECS};
@@ -316,25 +316,31 @@ impl Catalog {
 
     /// The job is written: its value (a rating, or the turns) is now in the file or the catalog. `effect` changes the
     /// catalog in the same transaction that takes the job off the queue (a rating or turns changed again meanwhile stays
-    /// queued for the rest).
-    pub fn write_done(&self, job: &Job, effect: WriteEffect) -> Result<()> {
+    /// queued for the rest). For an effect that rewrote the file, the file's content generations before and after the
+    /// rewrite (`None` for the others, and for a file no longer in the catalog).
+    pub fn write_done(&self, job: &Job, effect: WriteEffect) -> Result<Option<Generations>> {
         let conn = &self.conn;
         let (file_id, kind) = (job.file_id.get(), job.kind().key());
         // What the queue records as written: the job's rating, or its turns.
         let written = job.write.stored();
         let tx = crate::transaction::durable_transaction(conn)?;
-        match effect {
+        let generations = match effect {
             WriteEffect::FileRating { rewrite, rating } => {
-                file_rewritten(&tx, job.file_id, rewrite)?;
+                let generations = file_rewritten(&tx, job.file_id, rewrite)?;
                 set_file_rating(&tx, job.file_id, rating)?;
+                generations
             }
             WriteEffect::TurnedBack { rewrite, turns, exif } => {
-                file_rewritten(&tx, job.file_id, rewrite)?;
+                let generations = file_rewritten(&tx, job.file_id, rewrite)?;
                 analysis_turned_back(&tx, job.file_id, turns, exif)?;
+                generations
             }
-            WriteEffect::KeptInCatalog(turns) => add_catalog_rotation(&tx, job.file_id, turns)?,
-            WriteEffect::Nothing => {}
-        }
+            WriteEffect::KeptInCatalog(turns) => {
+                add_catalog_rotation(&tx, job.file_id, turns)?;
+                None
+            }
+            WriteEffect::Nothing => None,
+        };
         match job.write {
             Write::Rotation(turns) => {
                 // The queued turns less the ones written, as a `Turns` (what is left is the turns still to write).
@@ -386,7 +392,7 @@ impl Catalog {
             params![file_id, kind],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(generations)
     }
 
     /// The write failed. An offline drive's failure doesn't count as an attempt. The message is the status line's until a
@@ -466,25 +472,51 @@ pub(crate) fn set_file_rating(conn: &Connection, file_id: FileId, value: Option<
 /// own values follow from its present links (`links_file_updated`); a file has no values of its own to write.
 pub(crate) const REWRITTEN_LINKS: &str = "UPDATE links SET size = ?2, mtime = ?3 WHERE file_id = ?1";
 
+/// File `file_id` was rewritten in place by the app (a write-back, a border cut), and now has the (size, mtime) `after`:
+/// every link of it takes them, and the file is one content generation up. The links' trigger steps the generation when
+/// the file's size or mtime changes; a rewrite that leaves both as they were (a coarse mtime, a write within its tick)
+/// is still new content, so the step is made here when the trigger made none. One step either way. The file's
+/// generations before and after (`None`: no such file).
+pub(crate) fn rewrite_links(conn: &Connection, file_id: FileId, after: (u64, i64)) -> Result<Option<Generations>> {
+    let mut generation = conn.prepare_cached("SELECT content_gen FROM files WHERE id = ?1")?;
+    let before: Option<i64> = generation.query_row([file_id.get()], |r| r.get(0)).optional()?;
+    conn.prepare_cached(REWRITTEN_LINKS)?.execute(params![file_id.get(), after.0, after.1])?;
+    let Some(before) = before else { return Ok(None) };
+    conn.prepare_cached("UPDATE files SET content_gen = ?2 + 1 WHERE id = ?1 AND content_gen = ?2")?
+        .execute(params![file_id.get(), before])?;
+    let after: i64 = generation.query_row([file_id.get()], |r| r.get(0))?;
+    Ok(Some(Generations { before, after }))
+}
+
 /// The file was rewritten in place: record its new size and mtime, so the scanner and the import see it as the file
 /// it is. `before` is the (size, mtime) the file had on disk just before the write, when it is known. After a
 /// metadata-only change (`metadata_only` = the new BLAKE3) an analysis made from exactly those bytes stays valid and
-/// follows the file: nothing is re-imported. After a pixel change, or from a file whose state before isn't known, it is
-/// left stale, so the import redoes it (new upright size, hashes, PDQ).
-fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result<()> {
+/// follows the file to its new content generation: nothing is re-imported. After a pixel change, or from a file whose
+/// state before isn't known, it is left stale, so the import redoes it (new upright size, hashes, PDQ). The file's
+/// generations before and after (`None`: no such file).
+fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result<Option<Generations>> {
     let Rewrite { before, after, metadata_only } = rewrite;
     // The file's links are its names, so each holds the new values; the file takes them from its present ones
-    // (`links_file_updated`).
-    tx.execute(REWRITTEN_LINKS, params![file_id.get(), after.0, after.1])?;
-    if let (Some(file_hash), Some(before)) = (metadata_only, before) {
-        // An analysis stored without its duplicate hashes (`hashes_owed`) follows the file's size and mtime, but takes no
-        // hash here: a file hash alone would make it look hashed while its pixel hashes are missing. The Hashes pass makes
-        // all of them, from the file as it now is.
+    // (`links_file_updated`), and its content generation steps up.
+    let generations = rewrite_links(tx, file_id, after)?;
+    if let (Some(file_hash), Some(before), Some(generations)) = (metadata_only, before, generations) {
+        // An analysis stored without its duplicate hashes (`hashes_owed`) follows the file's size, mtime and content
+        // generation, but takes no hash here: a file hash alone would make it look hashed while its pixel hashes are
+        // missing. The Hashes pass makes all of them, from the file as it now is.
         tx.execute(
-            "UPDATE analysis SET size = ?2, mtime = ?3,
+            "UPDATE analysis SET size = ?2, mtime = ?3, content_gen = ?8,
                 file_hash = CASE WHEN EXISTS (SELECT 1 FROM hashes_owed WHERE file_id = ?1) THEN file_hash ELSE ?4 END
-             WHERE file_id = ?1 AND size = ?5 AND mtime = ?6",
-            params![file_id.get(), after.0, after.1, &file_hash.0[..], before.0, before.1],
+             WHERE file_id = ?1 AND size = ?5 AND mtime = ?6 AND content_gen = ?7",
+            params![
+                file_id.get(),
+                after.0,
+                after.1,
+                &file_hash.0[..],
+                before.0,
+                before.1,
+                generations.before,
+                generations.after
+            ],
         )?;
         // The placeholder of the same pixels follows the file too: a rating written into the file is not a reason to
         // make it again (its identity is the file's size and mtime, `placeholders`).
@@ -493,7 +525,7 @@ fn file_rewritten(tx: &Transaction, file_id: FileId, rewrite: Rewrite) -> Result
             params![file_id.get(), after.0, after.1, before.0, before.1],
         )?;
     }
-    Ok(())
+    Ok(generations)
 }
 
 /// A turn written into the file (its pixels or its orientation tag): the analysis, and the placeholder, made before are of
@@ -642,6 +674,48 @@ mod tests {
         let pending: i64 = c.conn.query_row("SELECT pending FROM files WHERE id = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(pending, 0);
         assert_eq!(c.owed_hashes().unwrap(), 1, "still owed: the Hashes pass makes them from the file as it is");
+    }
+
+    /// A write of the app's is new content even when the file's size and mtime come back as they were (a write within
+    /// the mtime's tick): the file is one content generation up, and `write_done` says both generations (what the
+    /// thumbnails move between). A rating write's analysis follows the file to the new generation; an analysis that does
+    /// not follow (the bytes before the write unknown) is stale, though the size and mtime match it.
+    #[test]
+    fn a_write_that_keeps_the_size_and_mtime_is_still_a_new_content_generation() {
+        let c = library(PathRules::Windows);
+        let generation = || -> i64 {
+            c.conn.query_row("SELECT content_gen FROM files WHERE id = 1", [], |r| r.get(0)).unwrap()
+        };
+        let pending = || -> i64 { c.conn.query_row("SELECT pending FROM files WHERE id = 1", [], |r| r.get(0)).unwrap() };
+        let same: (u64, i64) =
+            c.conn.query_row("SELECT size, mtime FROM files WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        // The analysis is of the file as it is.
+        c.conn
+            .execute(
+                "UPDATE analysis SET (size, mtime, rotation, kind, content_gen) =
+                     (SELECT size, mtime, turns, kind, content_gen FROM files WHERE id = 1)
+                 WHERE file_id = 1",
+                [],
+            )
+            .unwrap();
+        assert_eq!(pending(), 0);
+        let first = generation();
+
+        c.set_rating(FileId::new(1), Rating::new(3), true).unwrap();
+        let job = c.next_write(0).unwrap().unwrap();
+        let rewrite =
+            Rewrite { before: Some(same), after: same, metadata_only: Some(pg_model::analysis::FileHash([7; 32])) };
+        let generations = c.write_done(&job, WriteEffect::FileRating { rewrite, rating: Rating::new(3) }).unwrap();
+        assert_eq!(generations, Some(Generations { before: first, after: first + 1 }));
+        assert_eq!(generation(), first + 1);
+        assert_eq!(pending(), 0, "the analysis follows a rating write to the new generation");
+
+        c.set_rating(FileId::new(1), Rating::new(4), true).unwrap();
+        let job = c.next_write(0).unwrap().unwrap();
+        let rewrite = Rewrite { before: None, after: same, metadata_only: None };
+        let generations = c.write_done(&job, WriteEffect::FileRating { rewrite, rating: Rating::new(4) }).unwrap();
+        assert_eq!(generations, Some(Generations { before: first + 1, after: first + 2 }));
+        assert_eq!(pending(), 1, "an analysis of the generation before is stale, though its size and mtime match");
     }
 
     #[test]

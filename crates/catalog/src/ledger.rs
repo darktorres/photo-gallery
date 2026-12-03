@@ -561,8 +561,8 @@ mod tests {
     fn analysis(c: &Catalog, id: i64, size: i64, mtime: i64, error: Option<&str>) {
         c.conn
             .execute(
-                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error)
-                 VALUES (?1, ?2, ?3, ?4, 0, 0, 5, ?5)",
+                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error, content_gen)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0, 5, ?5, (SELECT content_gen FROM files WHERE id = ?1))",
                 params![id, versions().import, size, mtime, error],
             )
             .unwrap();
@@ -848,8 +848,8 @@ mod tests {
         c.retry_failures(FilePass::Import).unwrap();
         c.conn
             .execute(
-                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error)
-                 VALUES (1, ?1, 10, 100, 3, 0, 5, 'no')",
+                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error, content_gen)
+                 VALUES (1, ?1, 10, 100, 3, 0, 5, 'no', (SELECT content_gen FROM files WHERE id = 1))",
                 (versions().import,),
             )
             .unwrap();

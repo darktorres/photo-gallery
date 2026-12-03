@@ -58,7 +58,7 @@ use pg_platform::file::Staged;
 use pg_platform::names::disk_path;
 use pg_platform::names::set_path;
 use pg_platform::native::NativePath;
-use pg_thumbcache::ThumbCache;
+use pg_thumbcache::{Made, ThumbCache};
 
 mod error;
 #[cfg(any(test, feature = "fault"))]
@@ -639,7 +639,9 @@ impl Inner {
         if kind == Kind::Video && job.temp.is_none() {
             match job.write {
                 Write::Rotation(turns) => self.keep_turn_in_catalog(catalog, job, turns)?,
-                Write::Rating(_) => catalog.write_done(job, WriteEffect::Nothing)?,
+                Write::Rating(_) => {
+                    catalog.write_done(job, WriteEffect::Nothing)?;
+                }
             }
             return Ok(());
         }
@@ -661,7 +663,8 @@ impl Inner {
 
         // A rating for a format that can't hold one (known from the analysis) is done: the catalog keeps it.
         if job.kind() == WriteKind::Rating && known.is_some_and(|f| !pg_model::format::can_hold_rating(f)) {
-            return Ok(catalog.write_done(job, WriteEffect::Nothing)?);
+            catalog.write_done(job, WriteEffect::Nothing)?;
+            return Ok(());
         }
         // Taken before the read: a save by another program after it shows when the original is opened for the copy.
         let before = stat(&path)?;
@@ -683,12 +686,14 @@ impl Inner {
             // Not a format the app reads (an analysis that failed, a file that isn't what its name says), or one that
             // can't hold a rating: a rating stays in the catalog, and the write is done. A turn can't be made.
             Some(f) if job.kind() == WriteKind::Rating && !pg_model::format::can_hold_rating(f) => {
-                return Ok(catalog.write_done(job, WriteEffect::Nothing)?);
+                catalog.write_done(job, WriteEffect::Nothing)?;
+                return Ok(());
             }
             Some(f) => f,
             None if job.kind() == WriteKind::Rating => {
                 tracing::trace!(file = job.file_id.get(), outcome = "unknown_format", "writeback.file");
-                return Ok(catalog.write_done(job, WriteEffect::Nothing)?);
+                catalog.write_done(job, WriteEffect::Nothing)?;
+                return Ok(());
             }
             None => return Err(Error::invalid(format!("{shown}: unknown image format"))),
         };
@@ -845,12 +850,16 @@ impl Inner {
     ) -> Result<()> {
         let metadata_only = matches!(job.write, Write::Rating(_)).then_some(*hash);
         let rewrite = Rewrite { before: Some(before), after, metadata_only };
-        catalog.write_done(job, Self::rewrote(job, rewrite, exif))?;
+        let generations = catalog.write_done(job, Self::rewrote(job, rewrite, exif))?;
         match job.write {
             Write::Rating(_) => {
-                // If the thumbnails can't follow the file (the cache busy or closing), they are only made again: the
-                // write is done all the same.
-                if let Err(e) = self.thumbs.retag(job.file_id, before.1, after.1) {
+                // The thumbnails made at the file's mtime and generation before the write move to the new ones. A file
+                // no longer in the catalog has none to move. If the thumbnails can't follow the file (the cache busy or
+                // closing), they are only made again: the write is done all the same.
+                let Some(generations) = generations else { return Ok(()) };
+                let old = Made { mtime: before.1, content_gen: generations.before };
+                let new = Made { mtime: after.1, content_gen: generations.after };
+                if let Err(e) = self.thumbs.retag(job.file_id, old, new) {
                     let lag = pg_model::notice::ThumbnailLag { file: job.file_id, error: pg_model::error::chain(&e) };
                     pg_platform::diag::failure("thumbnail_retag_failed", &lag.error);
                     self.update_status(|s| s.thumbnail_error = Some(lag));

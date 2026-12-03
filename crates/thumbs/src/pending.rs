@@ -182,8 +182,10 @@ fn changes<'a>(
                     return ControlFlow::Break(());
                 }
                 let current = match entry {
-                    Some(EntryRow::Current { file_id, mtime, rotation }) if file_id == candidate.id => {
-                        mtime == candidate.mtime && rotation == i64::from(candidate.turns)
+                    Some(EntryRow::Current { file_id, mtime, rotation, content_gen }) if file_id == candidate.id => {
+                        mtime == candidate.mtime
+                            && rotation == i64::from(candidate.turns)
+                            && content_gen == candidate.content_gen
                     }
                     Some(EntryRow::Bad { file_id }) if file_id == candidate.id => {
                         if let Err(e) = bad.push(file_id) {
@@ -246,7 +248,7 @@ fn owed(c: &ThumbCandidate<'_>) -> Item {
             id: c.id,
             folder: c.folder.into(),
             name: c.name.into(),
-            source: Source { mtime: c.mtime, turns: Turns::new(c.turns) },
+            source: Source { mtime: c.mtime, turns: Turns::new(c.turns), content_gen: c.content_gen },
             size: c.size,
             poster_ms: c.poster_ms,
             seq: c.seq,
@@ -452,12 +454,13 @@ impl Kept {
 /// An item as a sort record: its key (the volume, the place and the id, order-preserving, `KEY_BYTES`), then the work's
 /// fields. Read back by [`decode`].
 fn encode(item: &Item) -> Vec<u8> {
-    let mut out = Vec::with_capacity(KEY_BYTES + 48 + item.work.folder.len() + item.work.name.len());
+    let mut out = Vec::with_capacity(KEY_BYTES + 56 + item.work.folder.len() + item.work.name.len());
     out.extend_from_slice(&ordered(item.volume).to_be_bytes());
     out.extend_from_slice(&ordered(item.place).to_be_bytes());
     out.extend_from_slice(&ordered(item.work.id.get()).to_be_bytes());
     out.extend_from_slice(&item.work.source.mtime.to_le_bytes());
     out.push(item.work.source.turns.get());
+    out.extend_from_slice(&item.work.source.content_gen.to_le_bytes());
     out.extend_from_slice(&item.work.size.to_le_bytes());
     out.push(u8::from(item.work.poster_ms.is_some()));
     out.extend_from_slice(&item.work.poster_ms.unwrap_or(0).to_le_bytes());
@@ -477,6 +480,7 @@ fn decode(record: &[u8]) -> Option<Item> {
     let id = unordered(word(fields.take(8)?));
     let mtime = i64::from_le_bytes(fields.array()?);
     let turns = fields.array::<1>()?[0];
+    let content_gen = i64::from_le_bytes(fields.array()?);
     let size = u64::from_le_bytes(fields.array()?);
     let has_poster = fields.array::<1>()?[0] == 1;
     let poster = i64::from_le_bytes(fields.array()?);
@@ -490,7 +494,7 @@ fn decode(record: &[u8]) -> Option<Item> {
             id: FileId::new(id),
             folder,
             name,
-            source: Source { mtime, turns: Turns::new(turns) },
+            source: Source { mtime, turns: Turns::new(turns), content_gen },
             size,
             poster_ms: has_poster.then_some(poster),
             seq,
@@ -565,8 +569,10 @@ impl Walker {
             let mut items = Vec::with_capacity(read.len());
             for (row, entry) in read.into_iter().zip(entries) {
                 match entry {
-                    Some(EntryRow::Current { mtime, rotation, .. })
-                        if mtime == row.mtime && rotation == i64::from(row.turns) =>
+                    Some(EntryRow::Current { mtime, rotation, content_gen, .. })
+                        if mtime == row.mtime
+                            && rotation == i64::from(row.turns)
+                            && content_gen == row.content_gen =>
                     {
                         continue;
                     }
@@ -582,7 +588,7 @@ impl Walker {
                         id: row.id,
                         folder: row.folder,
                         name: row.name,
-                        source: Source { mtime: row.mtime, turns: Turns::new(row.turns) },
+                        source: Source { mtime: row.mtime, turns: Turns::new(row.turns), content_gen: row.content_gen },
                         size: row.size,
                         poster_ms: row.poster_ms,
                         seq: row.seq,
@@ -856,12 +862,13 @@ mod tests {
         assert_eq!(got, vec![1, 3, 3, 7, 9]);
     }
 
-    /// A thumbnail of `bytes` bytes for file `file_id` at `height` px, as of `mtime`.
+    /// A thumbnail of `bytes` bytes for file `file_id` at `height` px, as of `mtime` (the file never written: its first
+    /// content generation).
     fn thumb(file_id: i64, height: u32, mtime: i64, bytes: usize) -> Thumb {
         Thumb {
             file_id: FileId::new(file_id),
             height: ThumbHeight::new(height).expect("a height the cache holds"),
-            source: Source { mtime, turns: Turns::new(0) },
+            source: Source { mtime, turns: Turns::new(0), content_gen: 1 },
             data: vec![file_id.to_le_bytes()[0]; bytes],
         }
     }
@@ -1035,10 +1042,11 @@ mod tests {
                     }
                     let current = matches!(
                         entry,
-                        Some(EntryRow::Current { file_id, mtime, rotation })
+                        Some(EntryRow::Current { file_id, mtime, rotation, content_gen })
                             if file_id == candidate.id
                                 && mtime == candidate.mtime
                                 && rotation == i64::from(candidate.turns)
+                                && content_gen == candidate.content_gen
                     );
                     if !current {
                         owed.push((candidate.volume, candidate.file_ref & PLACE_MASK, candidate.id.get()));
@@ -1187,7 +1195,7 @@ mod tests {
                 id: FileId::new(7),
                 folder: Box::from(&b"D:\\photos"[..]),
                 name: Box::from(&b"clip.mp4"[..]),
-                source: Source { mtime: -3, turns: Turns::new(2) },
+                source: Source { mtime: -3, turns: Turns::new(2), content_gen: 5 },
                 size: 123_456,
                 poster_ms: Some(1500),
                 seq: 42,

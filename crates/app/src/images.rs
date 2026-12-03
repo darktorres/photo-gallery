@@ -38,15 +38,20 @@ const DECODES_KEPT: usize = 2;
 
 /// The thumbnail cache's source of a key's version: the file as the grid showed it when the key was made.
 fn source_of(v: Version) -> thumbs::Source {
-    thumbs::Source { mtime: v.mtime, turns: v.turns }
+    thumbs::Source { mtime: v.mtime, turns: v.turns, content_gen: v.content_gen }
 }
 
-/// The state a file's failure is remembered by: its id, mtime, size and turns.
-type FailureKey = (i64, i64, u64, u8);
+/// The thumbnail cache's source of a file as the catalog has it now.
+fn source_now(src: &FileSource) -> thumbs::Source {
+    thumbs::Source { mtime: src.state.mtime, turns: src.state.turns, content_gen: src.state.content_gen }
+}
+
+/// The state a file's failure is remembered by: its id, mtime, size, turns and content generation.
+type FailureKey = (i64, i64, u64, u8, i64);
 
 /// The state of `src`'s file a failure is remembered by ([`Recent`]).
 fn failure_key(file_id: FileId, src: &FileSource) -> FailureKey {
-    (file_id.get(), src.state.mtime, src.state.size, src.state.turns.get())
+    (file_id.get(), src.state.mtime, src.state.size, src.state.turns.get(), src.state.content_gen)
 }
 
 /// A thumbnail that didn't decode, as its file was then, with the error it gave.
@@ -225,7 +230,7 @@ impl Images {
             }
         }
         let (src, found) = self.consistent(file_id, |src| {
-            let current = thumbs::Source { mtime: src.state.mtime, turns: src.state.turns };
+            let current = source_now(src);
             let kept_smaller = if named.is_some_and(|n| source_of(n) == current) {
                 // Looked for already.
                 None
@@ -272,7 +277,7 @@ impl Images {
             Found::Made(made) => {
                 // A file whose thumbnail failed (in a pass, or here) and is made now leaves the ledger.
                 self.inbox.thumb_made(file_id);
-                let source = thumbs::Source { mtime: src.state.mtime, turns: src.state.turns };
+                let source = source_now(&src);
                 Ok(Thumbnail { turns, made: Some((made, Keep { file_id, height, source })), kept_at: None })
             }
             Found::Unavailable(e, None) => {
@@ -558,7 +563,8 @@ mod tests {
         let (app, images, dir) = app_with("thumb-fallback", ID, "bad.png");
         std::fs::write(images.join("bad.png"), b"not a picture").unwrap();
         let file = FileId::new(ID);
-        let source = thumbs::Source { mtime: 0, turns: Turns::NONE };
+        // The fixture's file: never written (generation 1), at mtime 0.
+        let source = thumbs::Source { mtime: 0, turns: Turns::NONE, content_gen: 1 };
         let fifty = ThumbHeight::new(50).expect("a height in range");
         app.images().keep(Keep { file_id: file, height: fifty, source }, b"a smaller thumbnail".to_vec());
         pg_testkit::wait_until(

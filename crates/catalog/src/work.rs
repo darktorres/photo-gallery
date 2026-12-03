@@ -53,6 +53,8 @@ pub struct ThumbCandidate<'r> {
     pub volume: i64,
     /// Its reference on the volume.
     pub file_ref: i64,
+    /// Its content generation (`files.content_gen`).
+    pub content_gen: i64,
 }
 
 /// What a read of the thumbs pass's candidates saw: the catalog's change number, and whether it read since a checkpoint
@@ -91,7 +93,8 @@ impl Catalog {
         let changed = if since.is_some() { "f.seq > ?1 AND " } else { "" };
         let sql = format!(
             concat!(
-                "SELECT f.id, f.folder_id, f.folder, f.name, f.mtime, f.turns, f.size, f.poster_ms, f.seq, f.volume, f.file_ref
+                "SELECT f.id, f.folder_id, f.folder, f.name, f.mtime, f.turns, f.size, f.poster_ms, f.seq, f.volume, f.file_ref,
+                        f.content_gen
                  FROM thumb_sources f
                  WHERE {changed}+f.volume IN ({})
                    AND ",
@@ -121,6 +124,7 @@ impl Catalog {
                     seq: r.get(8)?,
                     volume: r.get(9)?,
                     file_ref: r.get(10)?,
+                    content_gen: r.get(11)?,
                 };
                 if each(&candidate).is_break() {
                     break;
@@ -186,6 +190,7 @@ impl Catalog {
                     size: r.get(7)?,
                     seq: r.get(8)?,
                     poster_ms: r.get(9)?,
+                    content_gen: r.get(10)?,
                 })
             },
         )?;
@@ -222,6 +227,8 @@ pub struct WalkCandidate {
     pub seq: i64,
     /// A video's poster time (none for a picture).
     pub poster_ms: Option<i64>,
+    /// Its content generation (`files.content_gen`).
+    pub content_gen: i64,
 }
 
 /// The thumbs walk's keys: the file's place on its volume, then its id (unique), both ascending: `files_present_order`'s
@@ -240,7 +247,8 @@ fn walk_select() -> String {
         concat!(
             "SELECT (f.file_ref & 0xFFFFFFFFFFFF), f.id, l.folder_id, (SELECT path FROM folders WHERE id = l.folder_id),
                 l.name, f.mtime, f.turns, f.size, f.seq,
-                CASE WHEN f.kind = {video} THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0) END
+                CASE WHEN f.kind = {video} THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0) END,
+                f.content_gen
          FROM files f",
             work_link!()
         ),
@@ -254,7 +262,8 @@ fn walk_select() -> String {
 fn walk_filter() -> String {
     format!(
         "f.missing = 0 AND f.volume = ?1
-         AND EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = f.id AND a.error IS NULL AND a.mtime = f.mtime)
+         AND EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = f.id AND a.error IS NULL AND a.mtime = f.mtime
+                     AND a.content_gen = f.content_gen)
          AND {}",
         thumbs_not_failed!("f")
     )
@@ -381,7 +390,7 @@ impl<T> Oracle<T> {
     }
 }
 
-/// The work item of a row of `work_columns!()` (its first seven columns), its folder's path read from the catalog.
+/// The work item of a row of `work_columns!()` (its first eight columns), its folder's path read from the catalog.
 fn work_item_of(conn: &Connection, r: &rusqlite::Row<'_>) -> Result<WorkItem> {
     let folder_id: i64 = r.get(1)?;
     Ok(WorkItem {
@@ -392,6 +401,7 @@ fn work_item_of(conn: &Connection, r: &rusqlite::Row<'_>) -> Result<WorkItem> {
         mtime: r.get(4)?,
         turns: Turns::new(r.get(5)?),
         kind: crate::types::kind_at(r, 6)?,
+        content_gen: r.get(7)?,
     })
 }
 
@@ -773,7 +783,7 @@ impl Catalog {
             pg_model::kind_video!(),
         );
         oracle_rows(&self.conn, &sql, [PLACEHOLDER_VERSION], |item, r| {
-            Ok(PlaceholderWork { item, poster_ms: r.get::<_, Option<i64>>(7)?.unwrap_or(0) })
+            Ok(PlaceholderWork { item, poster_ms: r.get::<_, Option<i64>>(8)?.unwrap_or(0) })
         })
     }
 }

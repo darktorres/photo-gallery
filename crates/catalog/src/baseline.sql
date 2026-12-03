@@ -20,6 +20,7 @@ CREATE TABLE analysis(
     mtime       INTEGER NOT NULL,
     rotation    INTEGER NOT NULL,  -- files.turns it was decoded with
     kind        INTEGER NOT NULL,  -- files.kind it was analyzed as (media::Kind::code)
+    content_gen INTEGER NOT NULL,  -- files.content_gen it was made from
     analyzed    INTEGER NOT NULL,  -- Unix seconds
     error       TEXT,              -- set when the file couldn't be read or decoded; the rest is then NULL
     file_hash   BLOB,              -- tier 0a: BLAKE3 of the bytes
@@ -303,9 +304,16 @@ CREATE TABLE files(
     mtime         INTEGER NOT NULL,
     missing       INTEGER NOT NULL DEFAULT 0,
     turns         INTEGER NOT NULL DEFAULT 0,
-    pending       INTEGER NOT NULL DEFAULT 1,
-    seq           INTEGER NOT NULL DEFAULT 0,
-    changed       INTEGER NOT NULL DEFAULT 0,
+    -- No default on the four the writer computes for each row it inserts: an INSERT that leaves one out fails instead
+    -- of storing a wrong stamp.
+    pending       INTEGER NOT NULL,
+    seq           INTEGER NOT NULL,
+    changed       INTEGER NOT NULL,
+    -- The file's content generation: up by one at each change of its size or mtime (`links_file_*`) and at each write
+    -- of the app's into it (`queue::file_rewritten`, `borders::borders_cut`). An analysis and a thumbnail are of one
+    -- generation (`analysis.content_gen`, the thumbnail cache's `Source`), so a rewrite that keeps the mtime still
+    -- makes them stale.
+    content_gen   INTEGER NOT NULL,
     unpaired      INTEGER NOT NULL DEFAULT 0,
     turns_queued  INTEGER NOT NULL DEFAULT 0,
     borders_due   INTEGER NOT NULL DEFAULT 0,
@@ -450,11 +458,13 @@ CREATE VIEW thumb_sources AS
            (SELECT path FROM folders WHERE id = l.folder_id) AS folder,
            l.name, f.mtime, f.turns, f.size, f.seq,
            CASE WHEN f.kind = 1 THEN coalesce((SELECT poster_ms FROM analysis WHERE file_id = f.id), 0)
-           END AS poster_ms
+           END AS poster_ms,
+           f.content_gen
     FROM files f JOIN volumes v ON v.id = f.volume
         JOIN links l ON l.id = (SELECT id FROM links WHERE file_id = f.id ORDER BY missing, id LIMIT 1)
     WHERE f.missing = 0
-      AND EXISTS (SELECT 1 FROM analysis WHERE file_id = f.id AND error IS NULL AND mtime = f.mtime);
+      AND EXISTS (SELECT 1 FROM analysis WHERE file_id = f.id AND error IS NULL AND mtime = f.mtime
+                  AND content_gen = f.content_gen);
 
 -- The thumbnail cache reads the catalog through these views only (`pg_thumbcache`'s reader, with `thumb_clock` and
 -- `thumb_sources` above): the id high-water mark (the ids are never reissued), the ids that exist, and the volumes the
@@ -471,15 +481,17 @@ CREATE VIEW present_pdq_pairs AS
     WHERE fa.missing = 0 AND fb.missing = 0;
 
 -- triggers
-CREATE TRIGGER analysis_changed AFTER UPDATE OF version, size, mtime, rotation, kind, error, poster_ms ON analysis
+CREATE TRIGGER analysis_changed AFTER UPDATE OF version, size, mtime, rotation, kind, content_gen, error, poster_ms
+ON analysis
 WHEN old.version IS NOT new.version OR old.size IS NOT new.size OR old.mtime IS NOT new.mtime
-    OR old.rotation IS NOT new.rotation OR old.kind IS NOT new.kind OR old.error IS NOT new.error
-    OR old.poster_ms IS NOT new.poster_ms
+    OR old.rotation IS NOT new.rotation OR old.kind IS NOT new.kind OR old.content_gen IS NOT new.content_gen
+    OR old.error IS NOT new.error OR old.poster_ms IS NOT new.poster_ms
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
     UPDATE files SET pending = NOT EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = files.id
         AND a.version >= (SELECT value FROM meta WHERE key = 'import_version')
-        AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind), seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
+        AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind
+        AND a.content_gen = files.content_gen), seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
 END;
 
 -- The file's borders go with its analysis (D7): what the borders pass had to look for in it is not due any more.
@@ -663,11 +675,13 @@ END;
 -- A file's values from its links (`links_file_*`): its `missing` is whether no link of it is present, and its `size` and
 -- `mtime` are those of its present link with the greatest (mtime, size), a rule that does not depend on the order the
 -- links were written in. A file with no present link keeps the values it had. Each write is guarded, so a write that
--- changes nothing stamps nothing (`files_source_changed` and the rest fire only on a change).
+-- changes nothing stamps nothing (`files_source_changed` and the rest fire only on a change). A change of the file's
+-- values is a new content generation (`content_gen`).
 CREATE TRIGGER links_file_inserted AFTER INSERT ON links BEGIN
     UPDATE files SET missing = 0 WHERE id = new.file_id AND missing <> 0 AND new.missing = 0;
     UPDATE files SET (size, mtime) = (SELECT size, mtime FROM links WHERE file_id = new.file_id AND missing = 0
-                                      ORDER BY mtime DESC, size DESC LIMIT 1)
+                                      ORDER BY mtime DESC, size DESC LIMIT 1),
+        content_gen = content_gen + 1
     WHERE id = new.file_id AND new.missing = 0
       AND (size, mtime) IS NOT (SELECT size, mtime FROM links WHERE file_id = new.file_id AND missing = 0
                                 ORDER BY mtime DESC, size DESC LIMIT 1);
@@ -681,7 +695,8 @@ BEGIN
     WHERE id IN (old.file_id, new.file_id)
       AND missing IS NOT (NOT EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND missing = 0));
     UPDATE files SET (size, mtime) = (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
-                                      ORDER BY mtime DESC, size DESC LIMIT 1)
+                                      ORDER BY mtime DESC, size DESC LIMIT 1),
+        content_gen = content_gen + 1
     WHERE id IN (old.file_id, new.file_id)
       AND EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND missing = 0)
       AND (size, mtime) IS NOT (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
@@ -692,20 +707,22 @@ CREATE TRIGGER links_file_deleted AFTER DELETE ON links WHEN old.missing = 0 BEG
     UPDATE files SET missing = 1
     WHERE id = old.file_id AND missing = 0 AND NOT EXISTS (SELECT 1 FROM links WHERE file_id = old.file_id AND missing = 0);
     UPDATE files SET (size, mtime) = (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
-                                      ORDER BY mtime DESC, size DESC LIMIT 1)
+                                      ORDER BY mtime DESC, size DESC LIMIT 1),
+        content_gen = content_gen + 1
     WHERE id = old.file_id
       AND EXISTS (SELECT 1 FROM links WHERE file_id = files.id AND missing = 0)
       AND (size, mtime) IS NOT (SELECT size, mtime FROM links WHERE file_id = files.id AND missing = 0
                                 ORDER BY mtime DESC, size DESC LIMIT 1);
 END;
 
-CREATE TRIGGER files_pending_changed AFTER UPDATE OF size, mtime, turns, kind ON files
+CREATE TRIGGER files_pending_changed AFTER UPDATE OF size, mtime, turns, kind, content_gen ON files
 WHEN old.size IS NOT new.size OR old.mtime IS NOT new.mtime OR old.turns IS NOT new.turns
-    OR old.kind IS NOT new.kind
+    OR old.kind IS NOT new.kind OR old.content_gen IS NOT new.content_gen
 BEGIN
     UPDATE files SET pending = NOT EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = files.id
         AND a.version >= (SELECT value FROM meta WHERE key = 'import_version')
-        AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind) WHERE id = new.id;
+        AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind
+        AND a.content_gen = files.content_gen) WHERE id = new.id;
 END;
 
 CREATE TRIGGER file_failures_hidden AFTER UPDATE OF pending, missing ON files
@@ -715,15 +732,16 @@ BEGIN
     WHERE file_id = new.id AND hidden IS NOT (new.missing <> 0 OR (pass = 'import' AND new.pending <> 0));
 END;
 
-CREATE TRIGGER file_failures_stale AFTER UPDATE OF mtime, size, turns ON files
+CREATE TRIGGER file_failures_stale AFTER UPDATE OF mtime, size, turns, content_gen ON files
 WHEN old.mtime IS NOT new.mtime OR old.size IS NOT new.size OR old.turns IS NOT new.turns
+    OR old.content_gen IS NOT new.content_gen
 BEGIN
     DELETE FROM file_failures WHERE file_id = new.id AND pass <> 'import';
 END;
 
-CREATE TRIGGER files_source_changed AFTER UPDATE OF mtime, turns, missing, size ON files
+CREATE TRIGGER files_source_changed AFTER UPDATE OF mtime, turns, missing, size, content_gen ON files
 WHEN old.mtime IS NOT new.mtime OR old.turns IS NOT new.turns OR old.missing IS NOT new.missing
-    OR old.size IS NOT new.size
+    OR old.size IS NOT new.size OR old.content_gen IS NOT new.content_gen
 BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
     UPDATE files SET seq = (SELECT value FROM meta WHERE key = 'seq'), changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.id;

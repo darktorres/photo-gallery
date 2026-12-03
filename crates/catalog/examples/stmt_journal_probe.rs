@@ -49,8 +49,9 @@ const ROOT: &str = "/bench-lib";
 const SERIAL: i64 = 2049;
 
 /// The writer's new file (`ScanWriter`'s `new_file`): unpaired, pending, and changed at the batch's number (`?7`).
-const NEW_FILE: &str = "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, ?7) RETURNING id";
+const NEW_FILE: &str =
+    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed, content_gen)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, ?7, 1) RETURNING id";
 /// The writer's new link (`ScanWriter`'s `new_link`), of the file `?1`.
 const NEW_LINK: &str = "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9) RETURNING id";
@@ -389,8 +390,9 @@ fn timed_rows(conn: &Connection, ctx: &Ctx, action: Action) -> Result<()> {
             }
             let files: Vec<i64> = conn
                 .prepare(
-                    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
-                     SELECT ?1, file_ref, NULL, kind, size, mtime, 1, 1, ?2, ?2 FROM temp.stage WHERE true ORDER BY n
+                    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed,
+                                       content_gen)
+                     SELECT ?1, file_ref, NULL, kind, size, mtime, 1, 1, ?2, ?2, 1 FROM temp.stage WHERE true ORDER BY n
                      RETURNING id",
                 )?
                 .query_map(params![ctx.volume, change], |r| r.get(0))?

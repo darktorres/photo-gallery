@@ -37,12 +37,17 @@ impl Catalog {
         let mut stmt = self.conn.prepare_cached(CURRENT_ROWS)?;
         for batch in files.chunks(CURRENT_BATCH) {
             let ids: Vec<Value> = batch.iter().map(|(id, _)| Value::Integer(id.get())).collect();
-            let rows: BTreeMap<i64, (u64, i64, Turns)> = stmt
-                .query_map([Rc::new(ids)], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, Turns::of(r.get(3)?)))))?
+            let rows: BTreeMap<i64, (u64, i64, Turns, i64)> = stmt
+                .query_map([Rc::new(ids)], |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, Turns::of(r.get(3)?), r.get(4)?)))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
             out.extend(batch.iter().map(|(id, listed)| {
-                rows.get(&id.get()).is_some_and(|&(size, mtime, turns)| {
-                    size == listed.size && mtime == listed.mtime && turns == listed.turns
+                rows.get(&id.get()).is_some_and(|&(size, mtime, turns, content_gen)| {
+                    size == listed.size
+                        && mtime == listed.mtime
+                        && turns == listed.turns
+                        && content_gen == listed.content_gen
                 })
             }));
         }
@@ -229,7 +234,7 @@ impl Catalog {
                  FROM files f JOIN analysis a ON a.file_id = f.id",
                 work_link!(),
                 "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 0
-                   AND a.size = f.size AND a.mtime = f.mtime
+                   AND a.size = f.size AND a.mtime = f.mtime AND a.content_gen = f.content_gen
                    AND a.cut_left + a.cut_top + a.cut_right + a.cut_bottom > 0
                    AND NOT EXISTS(SELECT 1 FROM border_marks WHERE file_id = f.id)"
             ))?
@@ -341,7 +346,7 @@ mod tests {
     fn currents_is_is_current_over_a_batch() {
         let (c, _) = one_file(PathRules::Windows);
         let id = FileId::new(1);
-        let listed = |size: u64, rotation: u8| Listed { size, mtime: 100, turns: Turns::new(rotation) };
+        let listed = |size: u64, rotation: u8| Listed { size, mtime: 100, turns: Turns::new(rotation), content_gen: 1 };
         let files = [(id, listed(10, 0)), (id, listed(11, 0)), (id, listed(10, 1)), (FileId::new(9), listed(10, 0))];
         let want: Vec<bool> = files.iter().map(|(f, l)| c.is_current(*f, l).unwrap()).collect();
         assert_eq!(c.currents(&files).unwrap(), want);

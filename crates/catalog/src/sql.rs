@@ -9,7 +9,8 @@ macro_rules! stale {
     () => {
         "NOT EXISTS (SELECT 1 FROM analysis a WHERE a.file_id = files.id
         AND a.version >= (SELECT value FROM meta WHERE key = 'import_version')
-        AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind)"
+        AND a.size = files.size AND a.mtime = files.mtime AND a.rotation = files.turns AND a.kind = files.kind
+        AND a.content_gen = files.content_gen)"
     };
 }
 
@@ -106,7 +107,7 @@ macro_rules! has_children {
 /// which `work_list` makes its path from.
 macro_rules! work_columns {
     () => {
-        "f.id, l.folder_id, l.name, f.size, f.mtime, f.turns, f.kind"
+        "f.id, l.folder_id, l.name, f.size, f.mtime, f.turns, f.kind, f.content_gen"
     };
 }
 

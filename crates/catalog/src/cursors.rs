@@ -483,9 +483,10 @@ fn probe_row(conn: &Connection, sql: &str, folders: &mut FolderCache, shape: Sha
         mtime: r.get(4)?,
         turns: Turns::new(r.get(5)?),
         kind: kind_at(r, 6)?,
+        content_gen: r.get(7)?,
     };
-    let seq: i64 = r.get(7)?;
-    let poster: Option<i64> = r.get(8)?;
+    let seq: i64 = r.get(8)?;
+    let poster: Option<i64> = r.get(9)?;
     Ok(Some(Found { item, seq, poster: poster.unwrap_or(0) }))
 }
 

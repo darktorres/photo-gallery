@@ -442,6 +442,8 @@ pub struct WorkItem {
     pub turns: Turns,
     /// The file's kind: an image or a video.
     pub kind: Kind,
+    /// The content generation the work was listed with (`files.content_gen`): what is made from the file records it.
+    pub content_gen: i64,
 }
 
 impl WorkItem {
@@ -460,7 +462,7 @@ impl WorkItem {
     ///
     /// [`Catalog::is_current`]: crate::core::Catalog::is_current
     pub fn listed(&self) -> Listed {
-        Listed { size: self.size, mtime: self.mtime, turns: self.turns }
+        Listed { size: self.size, mtime: self.mtime, turns: self.turns, content_gen: self.content_gen }
     }
 }
 
@@ -473,6 +475,8 @@ pub struct Listed {
     pub mtime: i64,
     /// The catalog's rotation, which the pass applied.
     pub turns: Turns,
+    /// The content generation the file was listed with: a rewrite that keeps the size and mtime still changes it.
+    pub content_gen: i64,
 }
 
 /// Why a file has no [`CropSource`] (`Catalog::crop_gap`), when it has none: it is missing from the library, or its row no

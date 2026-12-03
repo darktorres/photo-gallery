@@ -21,6 +21,7 @@ proptest! {
         mtime in any::<i64>(),
         rotation in turns(),
         pending in turns(),
+        content_gen in any::<i64>(),
         kind in 0u8..5,
         (x, y) in (0.0f64..1.0, 0.0f64..1.0),
         (w, h) in (0.001f64..=1.0, 0.001f64..=1.0),
@@ -29,7 +30,7 @@ proptest! {
         id in any::<u64>(),
         original in any::<bool>(),
     ) {
-        let version = versioned.then_some(Version { mtime, turns: rotation, pending_turns: pending });
+        let version = versioned.then_some(Version { mtime, turns: rotation, pending_turns: pending, content_gen });
         let key = ImageKey { file: FileId::new(file), version };
         let request = match kind {
             0 => ImageRequest::thumb(key, pg_model::size::ThumbHeight::new(height).expect("a height in the cache's range")),

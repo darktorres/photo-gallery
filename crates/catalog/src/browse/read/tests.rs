@@ -79,6 +79,7 @@ fn the_cut_is_described_as_shown() {
         link: LinkId::new(1),
         id: FileId::new(1),
         mtime: 0,
+        content_gen: 1,
         turns_queued: 0,
         width: 1593,
         height: 736,
@@ -118,7 +119,7 @@ fn a_file_is_shown_turned_by_what_the_catalog_has_not_yet_put_in_its_pixels(rule
     let size = u64::try_from(raw::file_size(&c, FileId::new(1))).unwrap();
     assert_eq!(
         state(),
-        FileState { mtime: 3, size, turns: Turns::new(0), pending_turns: Turns::new(0), writing: false }
+        FileState { mtime: 3, size, turns: Turns::new(0), pending_turns: Turns::new(0), writing: false, content_gen: 1 }
     );
     assert_eq!(c.file_source(FileId::new(1)).unwrap().unwrap().state, state());
     assert_eq!((turns(), c.placeholder(FileId::new(1)).unwrap().unwrap().hash), (Turns::NONE, ThumbHash::new(&[1])));

@@ -83,8 +83,8 @@ mod tests {
         .unwrap();
         let mut file = conn
             .prepare(
-                "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
-                      VALUES (?1, 1, ?1, 0, 1, 1, 0, 0)",
+                "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                      VALUES (?1, 1, ?1, 0, 1, 1, 0, 1, 0, 0, 1)",
             )
             .unwrap();
         let mut link = conn

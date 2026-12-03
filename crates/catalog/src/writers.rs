@@ -49,12 +49,12 @@ const STAGE: &str = "INSERT INTO temp.scan_new(new_file, volume, file_ref, creat
 const STAGED_FILE: &str = "SELECT 1 FROM temp.scan_new WHERE volume = ?1 AND file_ref = ?2 AND new_file = 1";
 
 /// The staged new files (`STAGE`): unpaired (the pairing at the end of the scan decides what each is), pending (no analysis,
-/// so due), and changed at their batch's number, which the insert sets itself (no trigger does). The identities were
-/// looked up in this transaction, so the insert cannot conflict. A file's values are its first link's, which the link's
-/// insert then keeps (`links_file_inserted`).
+/// so due), changed at their batch's number, which the insert sets itself (no trigger does), and at their first content
+/// generation. The identities were looked up in this transaction, so the insert cannot conflict. A file's values are its
+/// first link's, which the link's insert then keeps (`links_file_inserted`).
 const FLUSH_FILES: &str =
-    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
-     SELECT volume, file_ref, created, kind, size, mtime, 1, 1, change, change FROM temp.scan_new WHERE new_file = 1
+    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed, content_gen)
+     SELECT volume, file_ref, created, kind, size, mtime, 1, 1, change, change, 1 FROM temp.scan_new WHERE new_file = 1
      ORDER BY n
      RETURNING id";
 /// The staged links, each of the file its identity names now (a new file's row is written by `FLUSH_FILES` first). Another
@@ -619,10 +619,10 @@ impl<'tx> AnalysisWriter<'tx> {
             analysis: tx.prepare_cached(
                 "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error,
                     format, orientation, width, height, frames, taken, taken_utc, duration_ms, poster_ms,
-                    codec, exif_orientation)
+                    codec, exif_orientation, content_gen)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), NULL, ?7, ?8, ?9, ?10, ?11,
                          CASE WHEN ?13 THEN unixepoch(?12, 'unixepoch', 'localtime') ELSE ?12 END,
-                         CASE WHEN ?13 THEN ?12 END, ?14, ?15, ?16, ?17)",
+                         CASE WHEN ?13 THEN ?12 END, ?14, ?15, ?16, ?17, ?18)",
             )?,
             owe_pairs: tx.prepare_cached("INSERT OR IGNORE INTO pairs_owed(file_id) VALUES (?1)")?,
             owe_hashes: tx.prepare_cached("INSERT OR IGNORE INTO hashes_owed(file_id) VALUES (?1)")?,
@@ -633,8 +633,9 @@ impl<'tx> AnalysisWriter<'tx> {
             set_video_hash: tx.prepare_cached("UPDATE analysis SET file_hash = ?2 WHERE file_id = ?1")?,
             clear_owed_hashes: tx.prepare_cached("DELETE FROM hashes_owed WHERE file_id = ?1")?,
             failure: tx.prepare_cached(
-                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7)",
+                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error,
+                    content_gen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch(), ?7, ?8)",
             )?,
             borders_due: tx.prepare_cached(SET_BORDERS_DUE)?,
             clear_borders_due: tx.prepare_cached(CLEAR_BORDERS_DUE)?,
@@ -707,6 +708,7 @@ impl<'tx> AnalysisWriter<'tx> {
             video.map(|v| v.poster_ms),
             video.map(|v| v.codec),
             a.exif_orientation.get(),
+            item.content_gen,
         ])?;
         self.touch_file(item.id)?;
         self.owe_hashes.execute([item.id.get()])?;
@@ -761,7 +763,8 @@ impl<'tx> AnalysisWriter<'tx> {
             item.mtime,
             item.turns.get(),
             item.kind.code(),
-            error
+            error,
+            item.content_gen
         ])?;
         // A failure has no borders to look for, so the file's `borders_due` is cleared with its analysis.
         self.clear_borders_due.execute([item.id.get()])?;
@@ -1432,7 +1435,9 @@ mod tests {
 
     fn a_size_change_alone_moves_the_file_in_the_thumbnail_source(rules: PathRules) {
         // The scanner decides a file changed by its size and mtime, so a size change with the same mtime must reach
-        // the thumbnail pass (through files.seq), or a thumbnail made from the old file would be kept.
+        // the thumbnail pass, or a thumbnail made from the old file would be kept. It is a new content generation: the
+        // analysis of the old one no longer makes the file a source, and the new analysis brings it back at a later
+        // change number (files.seq).
         use fixture::{File, insert};
         let c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
         crate::fixture::state::add_scan(&c, 1, &spelled(rules, r"D:\x")).unwrap();
@@ -1441,6 +1446,14 @@ mod tests {
         raw::insert_analysis(&c, &raw::AnalysisRow::image(1, 10, 100));
         let before = raw::thumb_source_seq(&c, FileId::new(1));
         raw::set_size(&c, FileId::new(1), 11);
+        assert!(raw::thumb_sources(&c).is_empty(), "the analysis of the old content still made the file a source");
+        c.conn
+            .execute(
+                "UPDATE analysis SET size = 11, content_gen = (SELECT content_gen FROM files WHERE id = 1)
+                 WHERE file_id = 1",
+                [],
+            )
+            .unwrap();
         assert!(raw::thumb_source_seq(&c, FileId::new(1)) > before);
     }
 
@@ -2608,8 +2621,9 @@ mod tests {
             c.conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
             c.conn
                 .execute(
-                    "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, pdq_quality, pdq_dihedral)
-                     VALUES (?1, 1, 10, 100, 0, 0, 0, 100, zeroblob(128))",
+                    "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, pdq_quality, pdq_dihedral,
+                                          content_gen)
+                     VALUES (?1, 1, 10, 100, 0, 0, 0, 100, zeroblob(128), 1)",
                     [next + 1],
                 )
                 .unwrap();

@@ -75,8 +75,8 @@ pub fn add_folder(c: &Catalog, id: i64, path: &str) -> Result<()> {
 /// find it owed.
 pub fn stub_analysis_of_all(c: &Catalog) -> Result<()> {
     c.conn.execute_batch(&format!(
-        "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed)
-             SELECT id, {}, size, mtime, turns, kind, 0 FROM files;",
+        "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
+             SELECT id, {}, size, mtime, turns, kind, 0, content_gen FROM files;",
         pg_model::versions::IMPORT_VERSION
     ))?;
     let ids: Vec<i64> =
@@ -100,11 +100,14 @@ pub fn age_leases(c: &Catalog, secs: i64) -> Result<()> {
     Ok(())
 }
 
-/// A file changed on disk: its mtime is `mtime` (on its links, which the file takes it from), and its analysis follows,
-/// as a metadata write's does.
+/// A file changed on disk: its mtime is `mtime` (on its links, which the file takes it from, a content generation up),
+/// and its analysis follows, to the new generation, as a metadata write's does.
 pub fn change_mtime(c: &Catalog, id: FileId, mtime: i64) -> Result<()> {
     c.conn.execute("UPDATE links SET mtime = ?2 WHERE file_id = ?1", params![id.get(), mtime])?;
-    c.conn.execute("UPDATE analysis SET mtime = ?2 WHERE file_id = ?1", params![id.get(), mtime])?;
+    c.conn.execute(
+        "UPDATE analysis SET mtime = ?2, content_gen = (SELECT content_gen FROM files WHERE id = ?1) WHERE file_id = ?1",
+        params![id.get(), mtime],
+    )?;
     Ok(())
 }
 

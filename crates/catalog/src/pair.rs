@@ -1329,8 +1329,9 @@ mod tests {
         c.conn
             .execute(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, unpaired)
-                 SELECT i, 1, i, ?3, 10, 100, 0, 0, 1 FROM n",
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, unpaired, pending, seq, changed,
+                                   content_gen)
+                 SELECT i, 1, i, ?3, 10, 100, 0, 0, 1, 1, 0, 0, 1 FROM n",
                 params![FILES, Ext::of("jpg").unwrap().code(), Kind::Image.code()],
             )
             .unwrap();

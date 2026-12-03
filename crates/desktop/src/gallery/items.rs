@@ -70,16 +70,21 @@ impl qobject::GalleryModel {
         self.entry(item).map_or_else(QString::default, |e| {
             let key = ImageKey {
                 file: e.id,
-                version: Some(Version { mtime: e.mtime, turns: e.turns, pending_turns: e.pending_turns }),
+                version: Some(Version {
+                    mtime: e.mtime,
+                    turns: e.turns,
+                    pending_turns: e.pending_turns,
+                    content_gen: e.content_gen,
+                }),
             };
-            // Formatted on the stack: the id and mtime at most 20 bytes each, the rotation and the turns one digit each
-            // (0–3), so 20 + 1 + 20 + 1 + 1 + 1 + 1 = 45 bytes.
-            let mut buf = [0u8; 64];
+            // Formatted on the stack: the id, mtime and content generation at most 20 bytes each, the rotation and the
+            // turns one digit each (0–3), so 20 + 1 + 20 + 1 + 1 + 1 + 1 + 1 + 20 = 66 bytes.
+            let mut buf = [0u8; 80];
             let mut rest = &mut buf[..];
             if write!(rest, "{key}").is_err() {
                 return QString::default();
             }
-            let len = 64 - rest.len();
+            let len = 80 - rest.len();
             let Some(Ok(text)) = buf.get(..len).map(std::str::from_utf8) else { return QString::default() };
             QString::from(text)
         })

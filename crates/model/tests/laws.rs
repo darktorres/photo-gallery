@@ -78,7 +78,7 @@ proptest! {
         }
     }
 
-    // A key's text is its file id, and with a version `@mtime.rotation.turns`; parsing gives the key back.
+    // A key's text is its file id, and with a version `@mtime.rotation.turns.generation`; parsing gives the key back.
     #[test]
     fn image_key_text_round_trips(
         file in any::<i64>(),
@@ -86,8 +86,9 @@ proptest! {
         mtime in any::<i64>(),
         rotation in turns(),
         pending in turns(),
+        content_gen in any::<i64>(),
     ) {
-        let version = versioned.then_some(Version { mtime, turns: rotation, pending_turns: pending });
+        let version = versioned.then_some(Version { mtime, turns: rotation, pending_turns: pending, content_gen });
         let key = ImageKey { file: FileId::new(file), version };
         prop_assert_eq!(ImageKey::parse(&key.to_string()), Some(key));
     }

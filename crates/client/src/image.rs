@@ -196,12 +196,12 @@ mod tests {
 
     #[test]
     fn a_full_region_url_reads_back_to_its_request() {
-        let text = "image://full/12@1700000000.0.2/region/0.25,0.5,0.5,0.25/400x300";
+        let text = "image://full/12@1700000000.0.2.3/region/0.25,0.5,0.5,0.25/400x300";
         let request = read(text).expect("reads");
         assert_eq!(request.url(), text);
         assert_eq!(
             request,
-            ImageRequest::Full { key: key("12@1700000000.0.2"), view: View::Region((0.25, 0.5, 0.5, 0.25), 400, 300) }
+            ImageRequest::Full { key: key("12@1700000000.0.2.3"), view: View::Region((0.25, 0.5, 0.5, 0.25), 400, 300) }
         );
     }
 

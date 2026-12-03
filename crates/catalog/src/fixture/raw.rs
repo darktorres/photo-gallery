@@ -78,8 +78,8 @@ pub(crate) fn bulk_files(c: &Catalog, first: i64, last: i64, folder: &str, name:
     c.conn
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
-             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, changed)
-             SELECT i, (SELECT id FROM volumes WHERE serial = 1), i, ?3, 10, 100, 0, 0, ?4, 0 FROM n",
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed, content_gen)
+             SELECT i, (SELECT id FROM volumes WHERE serial = 1), i, ?3, 10, 100, 0, 0, ?4, 0, 0, 1 FROM n",
             params![first, last, pg_model::media::Kind::Image.code(), pending],
         )
         .unwrap();
@@ -289,8 +289,9 @@ pub(crate) fn insert_analysis(c: &Catalog, row: &AnalysisRow) {
     c.conn
         .execute(
             "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, format, width, height, frames,
-                                  duration_ms, error)
-             VALUES (?1, ?11, ?2, ?3, 0, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                  duration_ms, error, content_gen)
+             VALUES (?1, ?11, ?2, ?3, 0, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10,
+                     coalesce((SELECT content_gen FROM files WHERE id = ?1), 1))",
             params![
                 row.file,
                 row.size,

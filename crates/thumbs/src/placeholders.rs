@@ -229,7 +229,7 @@ pub fn run_while(
 
 /// The height the placeholder's cached thumbnail is asked for at, and the source it must be made from.
 fn cached_request(item: &WorkItem) -> (ThumbHeight, Source) {
-    (ThumbHeight::of::<CACHED_HEIGHT>(), Source { mtime: item.mtime, turns: item.turns })
+    (ThumbHeight::of::<CACHED_HEIGHT>(), Source { mtime: item.mtime, turns: item.turns, content_gen: item.content_gen })
 }
 
 /// Whether the cache holds a thumbnail of `item` as it is, at least [`PLACEHOLDER_DECODE_SIDE`] high. Asks for its height

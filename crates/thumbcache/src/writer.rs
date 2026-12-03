@@ -18,7 +18,7 @@ use crate::config::TOUCH_FLUSH;
 use crate::maintenance::{Drift, HealStep, heal_chunk, shrink};
 use crate::reader::{self, ReaderPool};
 use crate::schema::{damage_in, record_damage};
-use crate::types::{Event, FORMAT_JPEG, Snapshot, Thumb, WalkKey};
+use crate::types::{Event, FORMAT_JPEG, Made, Snapshot, Thumb, WalkKey};
 
 /// Eviction frees this much more than it must (1% of the cap, at most this), so a full cache doesn't evict on
 /// every batch.
@@ -159,8 +159,8 @@ pub(crate) enum Op {
     Touch(i64),
     Retag {
         file_id: FileId,
-        old_mtime: i64,
-        new_mtime: i64,
+        old: Made,
+        new: Made,
         reply: Sender<Result<()>>,
     },
     /// The file's thumbnails are dropped: its content was replaced.
@@ -440,11 +440,11 @@ fn apply(
             answered(reply.send((stored, thumbs)));
         }
         Op::PutOne(thumb) => put_ones(conn, std::slice::from_ref(&thumb), touches, failing, events),
-        Op::Retag { file_id, old_mtime, new_mtime, reply } => {
+        Op::Retag { file_id, old, new, reply } => {
             let done = conn
                 .execute(
-                    "UPDATE entries SET mtime = ?3 WHERE file_id = ?1 AND mtime = ?2",
-                    params![file_id.get(), old_mtime, new_mtime],
+                    "UPDATE entries SET mtime = ?4, content_gen = ?5 WHERE file_id = ?1 AND mtime = ?2 AND content_gen = ?3",
+                    params![file_id.get(), old.mtime, old.content_gen, new.mtime, new.content_gen],
                 )
                 .map(drop)
                 .map_err(Error::from);
@@ -586,10 +586,11 @@ fn put(
         // RETURNING, not last_insert_rowid(): when the batch holds one (file, height) twice the upsert updates, and
         // last_insert_rowid() is then another row's id.
         let mut entry = tx.prepare_cached(
-            "INSERT INTO entries(file_id, height, mtime, rotation, format, bytes, last_used)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
+            "INSERT INTO entries(file_id, height, mtime, rotation, content_gen, format, bytes, last_used)
+             VALUES (?1, ?2, ?3, ?4, ?7, ?5, ?6, unixepoch())
              ON CONFLICT(file_id, height) DO UPDATE SET mtime = excluded.mtime, rotation = excluded.rotation,
-                 format = excluded.format, bytes = excluded.bytes, last_used = excluded.last_used
+                 content_gen = excluded.content_gen, format = excluded.format, bytes = excluded.bytes,
+                 last_used = excluded.last_used
              RETURNING id",
         )?;
         let mut data = tx.prepare_cached(
@@ -603,7 +604,8 @@ fn put(
                     source.mtime,
                     source.turns.get(),
                     FORMAT_JPEG,
-                    i64::try_from(jpeg.len()).unwrap_or(i64::MAX)
+                    i64::try_from(jpeg.len()).unwrap_or(i64::MAX),
+                    source.content_gen
                 ],
                 |r| r.get(0),
             )?;
@@ -828,8 +830,8 @@ mod tests {
             let bytes = 100 + i64::try_from(rng.next_u64() % 5).unwrap();
             let id = i * 40_000 + 1;
             tx.execute(
-                "INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used)
-                 VALUES (?1, ?1, ?2, 1, 0, 'jpeg', ?3, ?4)",
+                "INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used)
+                 VALUES (?1, ?1, ?2, 1, 0, 1, 'jpeg', ?3, ?4)",
                 params![id, height, bytes, last_used],
             )
             .unwrap();
@@ -958,7 +960,7 @@ mod tests {
         Thumb {
             file_id: FileId::new(file),
             height: ThumbHeight::of::<100>(),
-            source: Source { mtime: 1, turns: Turns::new(0) },
+            source: Source { mtime: 1, turns: Turns::new(0), content_gen: 1 },
             data: vec![0; bytes],
         }
     }

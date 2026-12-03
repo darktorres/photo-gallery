@@ -246,8 +246,8 @@ mod tests {
     fn analyze(c: &Catalog, file: i64, error: Option<&str>) {
         c.conn
             .execute(
-                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error)
-                 VALUES (?1, 1, 10, 100, 0, 0, 0, ?2)",
+                "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, error, content_gen)
+                 VALUES (?1, 1, 10, 100, 0, 0, 0, ?2, 1)",
                 params![file, error],
             )
             .unwrap();

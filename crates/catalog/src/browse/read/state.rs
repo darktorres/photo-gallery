@@ -21,7 +21,7 @@ macro_rules! file_state_columns {
             pg_model::write_rotation!(),
             "'), 0),
         EXISTS(SELECT 1 FROM file_writes WHERE file_id = f.id AND temp IS NOT NULL),
-        f.size"
+        f.size, f.content_gen"
         )
     };
 }
@@ -33,6 +33,7 @@ fn file_state_at(r: &rusqlite::Row, first: usize) -> rusqlite::Result<FileState>
         pending_turns: Turns::new(r.get(first + 2)?),
         writing: r.get(first + 3)?,
         size: r.get(first + 4)?,
+        content_gen: r.get(first + 5)?,
     })
 }
 

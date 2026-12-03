@@ -470,7 +470,11 @@ fn a_write_back_between_the_listing_and_the_batch_is_kept_and_a_real_change_is_n
     state::stub_analysis_of_all(&c).unwrap();
     let f = state::file_id(&c, "f.jpg").unwrap();
     assert_eq!(c.status().unwrap().pending, 0);
-    let row = |c: &Catalog, size: u64, mtime: i64| c.is_current(f, &Listed { size, mtime, turns: Turns::NONE });
+    // The file's content generation is up one at each change of its size or mtime: 1 as found, 2 after the write-back,
+    // 3 after the change on disk.
+    let row = |c: &Catalog, size: u64, mtime: i64, content_gen: i64| {
+        c.is_current(f, &Listed { size, mtime, turns: Turns::NONE, content_gen })
+    };
 
     // The root (and f.jpg in it) is listed, then the app rewrites f.jpg's metadata as sub is listed: the batch,
     // written after, leaves the row the write-back made, and nothing is due.
@@ -480,7 +484,7 @@ fn a_write_back_between_the_listing_and_the_batch_is_kept_and_a_real_change_is_n
     });
     let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
     assert_eq!((stats.changed, stats.missing), (0, 0));
-    assert!(row(&c, 1, 999).unwrap(), "the write-back's row was undone by an older listing");
+    assert!(row(&c, 1, 999, 2).unwrap(), "the write-back's row was undone by an older listing");
     assert_eq!(c.status().unwrap().pending, 0);
 
     // A real change on disk is written though the row's change number moved meanwhile (here, the file asked to be
@@ -493,7 +497,7 @@ fn a_write_back_between_the_listing_and_the_batch_is_kept_and_a_real_change_is_n
     });
     let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
     assert_eq!(stats.changed, 1);
-    assert!(row(&c, 5, 1).unwrap(), "a real change was blocked by a change number");
+    assert!(row(&c, 5, 1, 3).unwrap(), "a real change was blocked by a change number");
 }
 
 // A write-back that commits once a folder's entries are given, before the walk goes on (the hook after the root's
@@ -512,7 +516,8 @@ fn a_write_back_while_its_own_folder_is_listed_is_kept() {
     });
     let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
     assert_eq!((stats.changed, stats.missing), (0, 0));
-    let rewritten = Listed { size: 1, mtime: 999, turns: Turns::NONE };
+    // The write-back's mtime is the file's second content generation.
+    let rewritten = Listed { size: 1, mtime: 999, turns: Turns::NONE, content_gen: 2 };
     assert!(c.is_current(f, &rewritten).unwrap(), "the write-back's row was undone by an older listing");
 }
 
@@ -539,7 +544,8 @@ fn a_write_back_through_another_name_of_a_file_is_kept() {
     });
     let stats = walk(&mut c, &fake_root(), &Control::new(), &mut lister).unwrap();
     assert_eq!((stats.changed, stats.duplicates), (0, 1));
-    let rewritten = Listed { size: 1, mtime: 999, turns: Turns::NONE };
+    // The write-back's mtime is the file's second content generation.
+    let rewritten = Listed { size: 1, mtime: 999, turns: Turns::NONE, content_gen: 2 };
     assert!(c.is_current(f, &rewritten).unwrap(), "the write-back's row was undone by an older listing");
 }
 
@@ -623,8 +629,8 @@ fn a_retry_between_the_listing_and_the_batch_is_not_undone() {
     scan_fake(&mut c, &tree, 1);
     state::stub_analysis_of_all(&c).unwrap();
     let f = state::file_id(&c, "f.jpg").unwrap();
-    // f.jpg is 1 byte (`file`'s third argument), mtime 1.
-    let listed = Listed { size: 1, mtime: 1, turns: Turns::NONE };
+    // f.jpg is 1 byte (`file`'s third argument), mtime 1, at its first content generation.
+    let listed = Listed { size: 1, mtime: 1, turns: Turns::NONE, content_gen: 1 };
     // f.jpg's thumbnail failed; the user retries it while sub is listed.
     let failure =
         Failure { file_id: f, mtime: 1, size: 1, turns: Turns::NONE, error: "does not decode".into(), retry: true };

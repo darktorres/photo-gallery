@@ -144,8 +144,8 @@ pub fn insert(catalog: &Catalog, files: &[File]) -> Result<()> {
         let change: i64 =
             conn.query_row("UPDATE meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0))?;
         conn.execute(
-            "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed)
-             VALUES (?1, (SELECT id FROM volumes WHERE serial = 1), ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)",
+            "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, turns, pending, seq, changed, content_gen)
+             VALUES (?1, (SELECT id FROM volumes WHERE serial = 1), ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, 1)",
             params![f.id.get(), f.file_ref, kind_code(f.kind)?, f.size, f.mtime, f.missing, f.turns.get(), change],
         )
         .map_err(|e| Error::step(format!("insert {}", name.display()), e))?;

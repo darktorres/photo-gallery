@@ -1,4 +1,4 @@
-//! The grid's entries as the model holds them: what a list of files shows of each file (`Entry`, 72 bytes), and
+//! The grid's entries as the model holds them: what a list of files shows of each file (`Entry`, 80 bytes), and
 //! what the grid's borders show of it. The catalog reads them; the front ends draw from them.
 
 use crate::detection;
@@ -12,7 +12,7 @@ use crate::turns::Turns;
 
 /// A file as the grid holds it, at one of its names (a link): what laying it out, drawing its thumbnail and badge, and
 /// naming its image take. The rest is read when the file is shown (`details`). Small and without a `String`, so a list of
-/// 190,000 is 13.7 MB and quick to build.
+/// 190,000 is 15.2 MB and quick to build.
 ///
 /// An entry is a link: a file with two present hard links is two entries, each keyed by its `link`, both naming the same
 /// file (`id`). A list, a selection and the change feed are keyed by `link`; a rating, a turn, a thumbnail and a write go
@@ -23,8 +23,11 @@ pub struct Entry {
     pub link: LinkId,
     /// The file's id in the catalog.
     pub id: FileId,
-    /// With `turns`, what makes an image URL current.
+    /// With `turns` and `content_gen`, what makes an image URL current.
     pub mtime: i64,
+    /// The file's content generation (`files.content_gen`): a rewrite that keeps the mtime still changes it, so the image
+    /// URL names the new picture.
+    pub content_gen: i64,
     /// The file's `files.turns_queued` counter as the read took it: the quarter turns queued for the file in all
     /// (`Catalog::queue_rotation`). `pending_turns` is what the read found queued at this count.
     pub turns_queued: u64,
@@ -55,10 +58,10 @@ pub struct Entry {
     pub borders: Borders,
 }
 
-// The fields come to 68 bytes, padded to 72 for the 8-byte alignment: 32 for `link`, `id`, `mtime` and `turns_queued`,
-// 16 for `cut`, 12 for `width`, `height` and `duration_ms`, and 8 for `ext`, `turns`, `pending_turns`, `rating` (an
-// `Option<Rating>`, 2 bytes: `Rating` is a `u8` with no niche), `animated`, `orientation` and `borders`.
-const _: () = assert!(size_of::<Entry>() == 72, "Entry's size, in its doc");
+// The fields come to 76 bytes, padded to 80 for the 8-byte alignment: 40 for `link`, `id`, `mtime`, `content_gen` and
+// `turns_queued`, 16 for `cut`, 12 for `width`, `height` and `duration_ms`, and 8 for `ext`, `turns`, `pending_turns`,
+// `rating` (an `Option<Rating>`, 2 bytes: `Rating` is a `u8` with no niche), `animated`, `orientation` and `borders`.
+const _: () = assert!(size_of::<Entry>() == 80, "Entry's size, in its doc");
 
 /// A row of the whole grid, counted from the first (0). A row holds several files, so a row's index and a file's
 /// [`Rank`] are different numbers. A row's y is a `crate::num::LayoutY`.

@@ -603,8 +603,8 @@ mod tests {
         bring_to(&conn, &SCHEMA, pg_platform::native::PATH_RULES, current_version().unwrap(), &Hooks::none()).unwrap();
         conn.execute_batch(&format!(
             "{ONE_FOLDER}
-             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
-                 VALUES (1, 1, 1, 0, 1, 1, 0, 0), (2, 1, 2, 0, 1, 1, 0, 0);
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                 VALUES (1, 1, 1, 0, 1, 1, 0, 1, 0, 0, 1), (2, 1, 2, 0, 1, 1, 0, 1, 0, 0, 1);
              INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  VALUES (1, 1, 1, 1, x'61', 0, 1, 1, 0, 0), (2, 2, 1, 1, x'62', 0, 1, 1, 0, 0);"
         ))
@@ -619,7 +619,8 @@ mod tests {
         let conn = fresh_with_two_files();
         conn.execute("DELETE FROM files WHERE id = 2", []).unwrap();
         conn.execute(
-            "INSERT INTO files(volume, file_ref, kind, size, mtime, missing, changed) VALUES (1, 3, 0, 1, 1, 0, 0)",
+            "INSERT INTO files(volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                 VALUES (1, 3, 0, 1, 1, 0, 1, 0, 0, 1)",
             [],
         )
         .unwrap();
@@ -653,7 +654,8 @@ mod tests {
         let conn = fresh_with_two_files();
         for file in [1, 2] {
             conn.execute(
-                "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed) VALUES (?1, 1, 1, 1, 0, 0, 0)",
+                "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
+                     VALUES (?1, 1, 1, 1, 0, 0, 0, 1)",
                 [file],
             )
             .unwrap();
@@ -838,16 +840,16 @@ mod tests {
             .ok()
         };
         conn.execute_batch(
-            "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash)
-                 VALUES (1, 1, 1, 1, 0, 0, 0, x'0A'), (2, 1, 1, 1, 0, 0, 0, x'0A');",
+            "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash, content_gen)
+                 VALUES (1, 1, 1, 1, 0, 0, 0, x'0A', 1), (2, 1, 1, 1, 0, 0, 0, x'0A', 1);",
         )
         .unwrap();
         assert_eq!(run(), Some((2, 2, 1 ^ 2)), "two present files share the hash");
         conn.execute("UPDATE links SET missing = 1 WHERE file_id = 2", []).unwrap();
         assert_eq!(run(), Some((2, 1, 1)), "a file that goes missing leaves the present count");
         conn.execute(
-            "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed)
-                 VALUES (1, 1, 1, 1, 0, 0, 0)",
+            "INSERT OR REPLACE INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
+                 VALUES (1, 1, 1, 1, 0, 0, 0, 1)",
             [],
         )
         .unwrap();
@@ -867,7 +869,8 @@ mod tests {
     fn a_duplicate_run_crossing_one_stamps_its_present_files() {
         let conn = fresh_with_two_files();
         conn.execute_batch(
-            "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed) VALUES (3, 1, 3, 0, 1, 1, 0, 0);
+            "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                 VALUES (3, 1, 3, 0, 1, 1, 0, 1, 0, 0, 1);
              INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  VALUES (3, 3, 1, 1, x'63', 0, 1, 1, 0, 0);",
         )
@@ -876,8 +879,8 @@ mod tests {
             |id: i64| -> i64 { conn.query_row("SELECT changed FROM files WHERE id = ?1", [id], |r| r.get(0)).unwrap() };
         let hash_of = |id: i64| {
             format!(
-                "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash)
-                 VALUES ({id}, 1, 1, 1, 0, 0, 0, x'0A')"
+                "INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash, content_gen)
+                 VALUES ({id}, 1, 1, 1, 0, 0, 0, x'0A', 1)"
             )
         };
         conn.execute(&hash_of(1), []).unwrap();
@@ -1120,7 +1123,8 @@ mod tests {
         bring_to(&conn, &SCHEMA, rules, current_version().unwrap(), &Hooks::none()).unwrap();
         conn.execute_batch(&format!(
             "{ONE_FOLDER}
-             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed) VALUES (1, 1, 1, 0, 1, 1, 0, 0);
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                 VALUES (1, 1, 1, 0, 1, 1, 0, 1, 0, 0, 1);
              INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  VALUES (1, 1, 1, 1, x'61', 0, 1, 1, 0, 0);"
         ))

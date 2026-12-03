@@ -1556,6 +1556,11 @@ fn converted(table: &str, column: &str, old: &[String], old_has_volumes: bool) -
             names("lower(ext)", Ext::from_code, Ext::key, "-1")
         )),
         ("files" | "analysis", "kind") if has("kind") => Some(kind.to_string()),
+        // Columns without a default that an older layout lacks: the values its defaults gave (a file due for import, never
+        // stamped), and the first content generation for a file and the analysis made of it.
+        ("files", "pending") if !has("pending") => Some("1".to_string()),
+        ("files", "seq" | "changed") if !has(column) => Some("0".to_string()),
+        ("files" | "analysis", "content_gen") if !has("content_gen") => Some("1".to_string()),
         ("analysis", "format") if has("format") && has("kind") => Some(format!(
             "CASE WHEN typeof(format) <> 'text' THEN format WHEN kind IN ('video', 1) THEN NULL ELSE {} END",
             names("format", Format::from_code, Format::key, "NULL")
@@ -1892,7 +1897,8 @@ mod tests {
             // An analysis of a file that is not there: the copy takes it as it is, and the verify phase finds it.
             old.execute_batch(
                 "PRAGMA foreign_keys = OFF;
-                 INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed) VALUES (999, 1, 1, 1, 0, 0, 1);",
+                 INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, content_gen)
+                     VALUES (999, 1, 1, 1, 0, 0, 1, 1);",
             )
             .unwrap();
         }
@@ -1921,8 +1927,8 @@ mod tests {
                  INSERT INTO volumes(serial) VALUES (1);
                  INSERT INTO mfolders(key) VALUES (x'01');
                  INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1);
-                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
-                     VALUES (1, 1, 5, 0, 1, 1, 0, 0), (2, 1, 5, 0, 1, 1, 0, 0);
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                     VALUES (1, 1, 5, 0, 1, 1, 0, 1, 0, 0, 1), (2, 1, 5, 0, 1, 1, 0, 1, 0, 0, 1);
                  INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                      VALUES (1, 1, 1, x'61', 1, 1, 1, 0, 0), (2, 1, 1, x'62', 1, 1, 1, 0, 0);",
             )
@@ -1959,9 +1965,11 @@ mod tests {
                  INSERT INTO volumes(serial) VALUES (1);
                  INSERT INTO mfolders(key) VALUES (x'01');
                  INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1);
-                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed, folder_id, mid, name, ext)
-                     VALUES (1, 1, 11, 0, 10, 100, 0, 3, 1, 1, x'61', 1), (2, 1, 12, 0, 20, 200, 1, 4, 1, 1, x'62', 1),
-                            (7, 1, 17, 0, 70, 700, 0, 5, 1, 1, x'63', 1);
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed, folder_id, mid, name, ext,
+                                   pending, seq, content_gen)
+                     VALUES (1, 1, 11, 0, 10, 100, 0, 3, 1, 1, x'61', 1, 1, 0, 1),
+                            (2, 1, 12, 0, 20, 200, 1, 4, 1, 1, x'62', 1, 1, 0, 1),
+                            (7, 1, 17, 0, 70, 700, 0, 5, 1, 1, x'63', 1, 1, 0, 1);
                  INSERT INTO files_log(seq, file_id, kind) VALUES (4, 2, 'renamed');
                  UPDATE sqlite_sequence SET seq = 9 WHERE name = 'files';",
             )
@@ -2025,15 +2033,15 @@ mod tests {
              INSERT INTO folders(id, path, path_key, mid) VALUES (1, CAST('/a' AS BLOB), x'0101', 1),
                  (2, CAST('/b' AS BLOB), x'0202', 2);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
-             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, changed)
-                 SELECT i, 1, i, 0, i * 10, 1000 + i, CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0, 0 FROM n;
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                 SELECT i, 1, i, 0, i * 10, 1000 + i, CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0, 0, 0, 1 FROM n;
              INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  SELECT id, 1 + (id % 2), 1 + (id % 2), CAST('f' || id AS BLOB), 1, size, mtime, missing, 0 FROM files;
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10)
              INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
                  SELECT i * 3, 1, 1, CAST('g' || i AS BLOB), 1, i, 1, i % 2, 0 FROM n;
-             INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash)
-                 SELECT id, 1, size, mtime, 0, 0, 1, CAST('h' || (id % 5) AS BLOB) FROM files;
+             INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash, content_gen)
+                 SELECT id, 1, size, mtime, 0, 0, 1, CAST('h' || (id % 5) AS BLOB), content_gen FROM files;
              CREATE INDEX drift_extra ON files(size);",
         )
         .unwrap();

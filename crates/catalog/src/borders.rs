@@ -2,8 +2,6 @@
 //! (`set_border_mark`, the review). Methods of `Catalog`. The sides are read by the read side's `border_sides_on`
 //! (`browse::read`), which the details read in their snapshot.
 
-use rusqlite::params;
-
 use pg_model::detection::{self, Detection};
 use pg_model::ids::FileId;
 
@@ -38,7 +36,8 @@ impl Catalog {
         if !present {
             return Ok(());
         }
-        tx.execute(crate::queue::REWRITTEN_LINKS, params![file_id.get(), after.0, after.1])?;
+        // The cut is new content: the file is a content generation up, whatever its mtime says.
+        crate::queue::rewrite_links(&tx, file_id, after)?;
         // The file as it is now, which the detection is stored for, and the stored size its analysis has (a detection of
         // none has no cut, whatever that size is).
         let item = work_item(&tx, file_id)?.ok_or(Error::NotInCatalog { id: file_id.get() })?;

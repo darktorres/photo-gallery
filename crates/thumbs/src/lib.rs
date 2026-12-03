@@ -416,7 +416,12 @@ pub fn run_while(
             .filter_map(|(item, settled)| match settled {
                 Settled::Ran(Ok(_)) => Some((
                     item.work.id,
-                    Listed { size: item.work.size, mtime: item.work.source.mtime, turns: item.work.source.turns },
+                    Listed {
+                        size: item.work.size,
+                        mtime: item.work.source.mtime,
+                        turns: item.work.source.turns,
+                        content_gen: item.work.source.content_gen,
+                    },
                 )),
                 _ => None,
             })

@@ -25,14 +25,14 @@ macro_rules! entry_columns {
         "l.id, f.id, f.mtime, coalesce(a.width, 0), coalesce(a.height, 0), a.duration_ms, l.ext,
     f.turns, coalesce(w.value, 0), r.rating, coalesce(a.frames, 1), coalesce(a.orientation, 1),
     a.cut_left, a.cut_top, a.cut_right, a.cut_bottom, m.file_id IS NOT NULL, f.turns_queued,
-    coalesce(a.exif_orientation, a.orientation, 1)"
+    coalesce(a.exif_orientation, a.orientation, 1), f.content_gen"
     };
 }
 
 const ENTRY_COLUMNS: &str = entry_columns!();
 
 /// The column after `ENTRY_COLUMNS`: a sort key (`list_grid`).
-const SORT_COLUMN: usize = 19;
+const SORT_COLUMN: usize = 20;
 
 /// What the entries and the filters read besides the file.
 macro_rules! file_joins {
@@ -58,6 +58,7 @@ fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
         link: LinkId::new(r.get(0)?),
         id: FileId::new(r.get(1)?),
         mtime: r.get(2)?,
+        content_gen: r.get(19)?,
         turns_queued: r.get(17)?,
         width: r.get(3)?,
         height: r.get(4)?,

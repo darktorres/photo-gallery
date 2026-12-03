@@ -865,8 +865,8 @@ mod key_version_tests {
             let jpg = pg_model::media::Ext::of("jpg").unwrap().code();
             let mut file = tx
                 .prepare(
-                    "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed)
-                     VALUES (?1, 1, ?1, 0, 1, 1, 0, 0)",
+                    "INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                     VALUES (?1, 1, ?1, 0, 1, 1, 0, 1, 0, 0, 1)",
                 )
                 .unwrap();
             let mut link = tx
@@ -1279,7 +1279,7 @@ mod tests {
             fresh.query_row("SELECT sql FROM sqlite_schema WHERE name = ?1", [name], |r| r.get(0)).unwrap()
         };
         let (trigger, view) = (text("files_source_changed"), text("thumb_sources"));
-        let old_trigger = trigger.replace(", size ON files", " ON files").replace(
+        let old_trigger = trigger.replace(", size, content_gen ON files", ", content_gen ON files").replace(
             "
     OR old.size IS NOT new.size",
             "",

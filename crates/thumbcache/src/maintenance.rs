@@ -228,10 +228,10 @@ mod tests {
     fn the_walk_fixes_a_drifted_chunk_and_the_totals_from_the_chunks() {
         let mut conn = memory();
         conn.execute_batch(
-            "INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used) VALUES
-                (1, 1, 100, 1, 0, 'jpeg', 10, 0),
-                (70000, 2, 100, 1, 0, 'jpeg', 20, 0),
-                (70001, 3, 200, 1, 0, 'jpeg', 30, 0);",
+            "INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used) VALUES
+                (1, 1, 100, 1, 0, 1, 'jpeg', 10, 0),
+                (70000, 2, 100, 1, 0, 1, 'jpeg', 20, 0),
+                (70001, 3, 200, 1, 0, 1, 'jpeg', 30, 0);",
         )
         .unwrap();
         // Chunk 1's rows are made wrong, and the totals too: the check fixes both.
@@ -260,9 +260,9 @@ mod tests {
     fn a_walk_resumes_where_it_stopped() {
         let mut conn = memory();
         conn.execute_batch(
-            "INSERT INTO entries(id, file_id, height, mtime, rotation, format, bytes, last_used) VALUES
-                (1, 1, 100, 1, 0, 'jpeg', 10, 0),
-                (140000, 2, 100, 1, 0, 'jpeg', 20, 0);",
+            "INSERT INTO entries(id, file_id, height, mtime, rotation, content_gen, format, bytes, last_used) VALUES
+                (1, 1, 100, 1, 0, 1, 'jpeg', 10, 0),
+                (140000, 2, 100, 1, 0, 1, 'jpeg', 20, 0);",
         )
         .unwrap();
         assert_eq!(heal_chunk(&mut conn).unwrap(), HealStep::Chunk { fixed: false });

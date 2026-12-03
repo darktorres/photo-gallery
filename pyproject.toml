@@ -49,10 +49,10 @@ tensorrt_cu13_libs = { index = "nvidia" }
 # environment, so they are in this group rather than the Windows eval group only.
 images = [
     "numpy==2.5.5",
-    "pdqhash==0.2.8",
+    "pdqhash==0.2.9",
     "pillow==13.0.0",
     "pyvips==3.2.0",
-    "pyvips-binary==8.18.7",
+    "pyvips-binary==8.18.8",
     "scipy==1.18.1",
 ]
 # The ANN libraries: the FAISS and USearch indexes of eval/ann.
@@ -98,7 +98,7 @@ eval = [
     "cffi==2.1.1",
     "click==8.5.1",
     "colorama==0.4.6",
-    "filelock==4.3.1",
+    "filelock==4.3.2",
     "flatbuffers==25.12.19",
     "fsspec==2026.9.0",
     "ftfy==6.3.1",
@@ -130,7 +130,7 @@ eval = [
     "Pygments==2.21.0",
     "python-dateutil==4.0.0",
     "pyyaml==6.0.4",
-    "regex==2026.11.25",
+    "regex==2026.11.30",
     "rich==15.0.0",
     "safetensors==0.8.0",
     "setuptools==84.2.1",

@@ -239,11 +239,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.3.1"
+version = "4.3.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/e6/86/a5b9ec254b90efb180e390e31a4fa50a93b714d6e4174fa9a4ee25607159/filelock-4.3.1.tar.gz", hash = "sha256:4c5ee627c401f1863ac6a0de9a14a28d3bb5f8c730b45e2fd6e5dbc79cf34b9e", size = 742330, upload-time = "2026-11-23T18:01:13.656Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/de/99f4266dc2b97503fe35af46d4bf54ea4d434bc322992103145c9de7da95/filelock-4.3.2.tar.gz", hash = "sha256:4f0a21c70447782453c06bb20a9863ee385ead1abaef22049af79289496851b3", size = 744182, upload-time = "2026-11-27T22:58:32.45Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/53/7b/678c8fbd372ff96375ac0bbdd20b78f20ef8ba6ca5966c49548fa5886557/filelock-4.3.1-py3-none-any.whl", hash = "sha256:79e43df8e9fe509cd83a3899a7c186c8077cbbe4d200a1ed3705c2f3bb6bc487", size = 244559, upload-time = "2026-11-23T18:01:12.261Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/4f/6429bb372197194e65bb33885cd112c7008c2b9cf7496285874aa274e506/filelock-4.3.2-py3-none-any.whl", hash = "sha256:02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b", size = 244905, upload-time = "2026-11-27T22:58:31.01Z" },
 ]
 
 [[package]]
@@ -700,12 +700,12 @@ onnx = [
     { name = "cupy-cuda13x", marker = "sys_platform != 'win32'" },
     { name = "lief" },
     { name = "ml-dtypes" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "onnx-graphsurgeon" },
     { name = "onnxconverter-common" },
-    { name = "onnxruntime-gpu", version = "1.22.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnxruntime-gpu", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnxruntime-gpu", version = "1.22.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnxruntime-gpu", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "onnxscript" },
     { name = "onnxslim" },
     { name = "polygraphy" },
@@ -845,8 +845,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/35/da/aae4506866bdd18612be95bdd95150714dc14c70ed9d83561b00bc7bd29f/onnx_graphsurgeon-0.6.1-py2.py3-none-any.whl", hash = "sha256:fabc53fc60909dd032cfd889016dd5d4139ab566af4a9039002818f552c73547", size = 59337, upload-time = "2026-04-08T19:29:29.678Z" },
@@ -859,8 +859,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "packaging" },
     { name = "sympy" },
     { name = "typing-extensions" },
@@ -876,8 +876,8 @@ version = "1.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "packaging" },
     { name = "protobuf" },
 ]
@@ -952,8 +952,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "onnx-ir" },
     { name = "packaging" },
     { name = "typing-extensions" },
@@ -970,8 +970,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "colorama" },
     { name = "ml-dtypes" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "packaging" },
     { name = "sympy" },
 ]
@@ -1041,11 +1041,15 @@ wheels = [
 
 [[package]]
 name = "pdqhash"
-version = "0.2.8"
+version = "0.2.9"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/98/83/258f070fbe134c2bd6f20dc0a9b142842ff35bc1369a98e7df30b496177b/pdqhash-0.2.8.tar.gz", hash = "sha256:eb9a9de36745937ce3e481a02ce933fe907c84e0b1748c9dfea52c12ca5c1e35", size = 696702, upload-time = "2025-05-28T23:07:13.694Z" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4b/85/c6203892f04853eebfb4fd26e8f5c720ddc387b34d161da555e287d335ba/pdqhash-0.2.9.tar.gz", hash = "sha256:03c34829a45911b0d084db76d1a63fe55cfb633e7cefb8ec6c4feda304850560", size = 698302, upload-time = "2026-11-27T20:24:14.924Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6c/fc/c67fb57a2769c24ef7bbe65cee4b579edc3d1370024216215787af57a5a9/pdqhash-0.2.8-cp313-cp313-win_amd64.whl", hash = "sha256:b3f892a767708eb63a7b3498e23582a34890a0f2a31833d28fd16c355e1f0d4d", size = 42643, upload-time = "2025-05-28T23:07:11.929Z" },
+    { url = "https://files.pythonhosted.org/packages/46/97/32b5711fbc50b85704c9a550c908b20f54bc80bc7ee6165838d8c6a14590/pdqhash-0.2.9-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:888da5cb0725fa0e2f4d1a21212be314ac7f0c1bc11056bd06e37ea2e574f66f", size = 340523, upload-time = "2026-11-27T20:24:10.546Z" },
+    { url = "https://files.pythonhosted.org/packages/35/54/457d00fd46990c19108ab69b8c2df64169c25170373b8d98e2c65629a3cc/pdqhash-0.2.9-cp313-cp313-win_amd64.whl", hash = "sha256:81724e01419e1d5527d0bc1c4634c6de00fcdaaa3bb4f8aae71fbcd99f7d681c", size = 45434, upload-time = "2026-11-27T20:24:11.44Z" },
 ]
 
 [[package]]
@@ -1190,7 +1194,7 @@ eval = [
     { name = "click", specifier = "==8.5.1" },
     { name = "colorama", specifier = "==0.4.6" },
     { name = "faiss-cpu", specifier = "==1.16.0" },
-    { name = "filelock", specifier = "==4.3.1" },
+    { name = "filelock", specifier = "==4.3.2" },
     { name = "flatbuffers", specifier = "==25.12.19" },
     { name = "fsspec", specifier = "==2026.9.0" },
     { name = "ftfy", specifier = "==6.3.1" },
@@ -1217,7 +1221,7 @@ eval = [
     { name = "opencv-python-headless", specifier = "==5.1.0.95" },
     { name = "packaging", specifier = "==26.4" },
     { name = "pandas", specifier = "==3.1.1" },
-    { name = "pdqhash", specifier = "==0.2.8" },
+    { name = "pdqhash", specifier = "==0.2.9" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "protobuf", specifier = "==7.36.2" },
     { name = "py-spy", specifier = "==0.4.4" },
@@ -1225,9 +1229,9 @@ eval = [
     { name = "pygments", specifier = "==2.21.0" },
     { name = "python-dateutil", specifier = "==4.0.0" },
     { name = "pyvips", specifier = "==3.2.0" },
-    { name = "pyvips-binary", specifier = "==8.18.7" },
+    { name = "pyvips-binary", specifier = "==8.18.8" },
     { name = "pyyaml", specifier = "==6.0.4" },
-    { name = "regex", specifier = "==2026.11.25" },
+    { name = "regex", specifier = "==2026.11.30" },
     { name = "rich", specifier = "==15.0.0" },
     { name = "safetensors", specifier = "==0.8.0" },
     { name = "scipy", specifier = "==1.18.1" },
@@ -1255,19 +1259,19 @@ eval = [
 eval-linux = [
     { name = "faiss-cpu", specifier = "==1.16.0" },
     { name = "numpy", specifier = "==2.5.5" },
-    { name = "pdqhash", specifier = "==0.2.8" },
+    { name = "pdqhash", specifier = "==0.2.9" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "pyvips", specifier = "==3.2.0" },
-    { name = "pyvips-binary", specifier = "==8.18.7" },
+    { name = "pyvips-binary", specifier = "==8.18.8" },
     { name = "scipy", specifier = "==1.18.1" },
     { name = "usearch", specifier = "==2.26.6" },
 ]
 images = [
     { name = "numpy", specifier = "==2.5.5" },
-    { name = "pdqhash", specifier = "==0.2.8" },
+    { name = "pdqhash", specifier = "==0.2.9" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "pyvips", specifier = "==3.2.0" },
-    { name = "pyvips-binary", specifier = "==8.18.7" },
+    { name = "pyvips-binary", specifier = "==8.18.8" },
     { name = "scipy", specifier = "==1.18.1" },
 ]
 jpeg-decoders = [
@@ -1277,10 +1281,10 @@ jpeg-decoders = [
     { name = "nvidia-nvjpeg", specifier = "==13.3.2.43" },
     { name = "nvidia-nvjpeg2k-cu13", specifier = "==0.12.0.58" },
     { name = "nvidia-nvtiff-cu13", specifier = "==0.9.0.86" },
-    { name = "pdqhash", specifier = "==0.2.8" },
+    { name = "pdqhash", specifier = "==0.2.9" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "pyvips", specifier = "==3.2.0" },
-    { name = "pyvips-binary", specifier = "==8.18.7" },
+    { name = "pyvips-binary", specifier = "==8.18.8" },
     { name = "scipy", specifier = "==1.18.1" },
 ]
 lint = [
@@ -1293,10 +1297,10 @@ quant = [
 ]
 tools = [
     { name = "numpy", specifier = "==2.5.5" },
-    { name = "pdqhash", specifier = "==0.2.8" },
+    { name = "pdqhash", specifier = "==0.2.9" },
     { name = "pillow", specifier = "==13.0.0" },
     { name = "pyvips", specifier = "==3.2.0" },
-    { name = "pyvips-binary", specifier = "==8.18.7" },
+    { name = "pyvips-binary", specifier = "==8.18.8" },
     { name = "scipy", specifier = "==1.18.1" },
 ]
 
@@ -1457,16 +1461,16 @@ sdist = { url = "https://files.pythonhosted.org/packages/df/f3/90993aab504fa2e1f
 
 [[package]]
 name = "pyvips-binary"
-version = "8.18.7"
+version = "8.18.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cffi" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2c/0f/e6bd3e5de90969c5a2cdb333780d79ae5b9a686969e943214fd8debafe64/pyvips_binary-8.18.7.tar.gz", hash = "sha256:ee6b59c6b88494651b18483f52a850ef24883eac4130e8cf6e6d14277506f973", size = 3722, upload-time = "2026-09-28T13:58:06.129Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4d/b1/b7db70657ef60bbb5ffc796a05bb8a3510843d985be32584f90612cd7e5a/pyvips_binary-8.18.8.tar.gz", hash = "sha256:fc0cc19d91cedf75c343e6609b1fd3367f331f4fd145858186a990d58f7828e4", size = 3737, upload-time = "2026-11-28T12:40:53.033Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/97/4e/dbdf6444c243b5262257f5b9ded22eb4758aa9b8430e453badda4dc58ac4/pyvips_binary-8.18.7-cp37-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:312046c567abd89ce577ccb0dda8c8cbd9f37d520d5246290cdf8e114e91fbfc", size = 8113278, upload-time = "2026-09-28T13:57:55.535Z" },
-    { url = "https://files.pythonhosted.org/packages/14/61/d362a395b0631532e99a9f7b62a5e70a6995fd0e51045cffe8e9fa45c852/pyvips_binary-8.18.7-cp37-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:62db93b5c627c6c88db1fdc080c218bcb23787dd406aa463d3dbad681e0d23cc", size = 8159844, upload-time = "2026-09-28T13:57:58.898Z" },
-    { url = "https://files.pythonhosted.org/packages/7a/24/6128202b9a94109f678eb9c2bc048ce622dca50e375e2712c16986f6366d/pyvips_binary-8.18.7-cp37-abi3-win_amd64.whl", hash = "sha256:0c31cdaf88196e01a7a3e4372f3447d06db3c58383c15ff2eeaaa715952b1ec8", size = 8325477, upload-time = "2026-09-28T13:58:02.114Z" },
+    { url = "https://files.pythonhosted.org/packages/09/1d/c7a323feba902d1068e23ac4ca1cff546fc1e391e5c8574109c4876f5148/pyvips_binary-8.18.8-cp37-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:cb8ceb4c75e47ee0bef69cd94552dea4781a3855e6f49ccebdfc819dbd4ce968", size = 8212388, upload-time = "2026-11-28T12:40:38.862Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/c1/f1dd7733ec3c56621d74e9c92ed406db2e3f4df8707ed7bda1e7bc0be6e0/pyvips_binary-8.18.8-cp37-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:8caf2547c61178016738e05b8f45864a20e1f9478f4b9eb4b2158aa2707d1aaa", size = 8120059, upload-time = "2026-11-28T12:40:43.235Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/90/772f017fc1820b331f58dba7943835b6c10d396a796491c838921d837848/pyvips_binary-8.18.8-cp37-abi3-win_amd64.whl", hash = "sha256:c1b46fe298354007b727d77f82d9b093087f395a3126829b392db9b366f12a13", size = 8421572, upload-time = "2026-11-28T12:40:48.854Z" },
 ]
 
 [[package]]
@@ -1482,13 +1486,13 @@ wheels = [
 
 [[package]]
 name = "regex"
-version = "2026.11.25"
+version = "2026.11.30"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/fa/b8/61d96601b737305a04161da340499cbb3299029d4ea0f9c717bc35977c2b/regex-2026.11.25.tar.gz", hash = "sha256:d3ea8d9698f13f3fd08c65f9bed0bb07bcfff80b61dfa14d86b8cc398f886588", size = 423456, upload-time = "2026-11-26T01:32:26.082Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/60/19b5ec2ec57aeebbbe885ef4ee4722e135397b682380ecaf5e17fcbad068/regex-2026.11.30.tar.gz", hash = "sha256:6f40525f29f780b384f85511d83c4be4ae3832ed1a5eb786cc13cf3d62a7fef4", size = 424184, upload-time = "2026-11-30T11:44:57.247Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ae/98/c701e18db4ab2ba29032704d222095ac8190e4bffc8a52ba47a074e84da9/regex-2026.11.25-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2e15e2991c4bcb5e52cbdd4660c60fc73d805671aa70b4cf5800167ed5e1caf9", size = 820557, upload-time = "2026-11-26T01:30:45.893Z" },
-    { url = "https://files.pythonhosted.org/packages/d6/2f/e4644a0f61e9e1a984817dd63ecf67a230ed4c6c85a966f5f325765058b5/regex-2026.11.25-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:8ab0e6f9657f7460c886af5e0781372cee243705c31fab29dc43379860853902", size = 807696, upload-time = "2026-11-26T01:30:54.638Z" },
-    { url = "https://files.pythonhosted.org/packages/6d/9e/e7c8bf7ff8db4315eff70304aa414901f9318d102ab48d294ff7c70e9989/regex-2026.11.25-cp313-cp313-win_amd64.whl", hash = "sha256:58f352a5eb5d490bf33899bcf0c9a494c462c2361803f0233a36e407807eb6ca", size = 282121, upload-time = "2026-11-26T01:30:56.836Z" },
+    { url = "https://files.pythonhosted.org/packages/3e/96/c40b9f3939f11dcb5e9ca2b5d17298e5d057a6474852ade3fbabe454e1f6/regex-2026.11.30-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9318839b4b73b2a487aeab3c9f4533ad427e06c66edfc373d247c48a6380ef6b", size = 821043, upload-time = "2026-11-30T11:43:22.214Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/6a/336284c9f744a5844546696cd53c7ceb79d5da24b9958710a520f87dd856/regex-2026.11.30-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:9d0bf57f64aaee0ef852ea705bb81dc2e99225cdadc6d6c663932b23fa9941a3", size = 808179, upload-time = "2026-11-30T11:43:29.937Z" },
+    { url = "https://files.pythonhosted.org/packages/be/72/600131d4dfafeb4b5d25660ce3d2f1c16ebe87bf353ceb9443303408a457/regex-2026.11.30-cp313-cp313-win_amd64.whl", hash = "sha256:0dcdf2884a4a001623fe82ce07e17c4417ed2506189d305a9f8202a6992a8041", size = 282630, upload-time = "2026-11-30T11:43:32.021Z" },
 ]
 
 [[package]]
@@ -1687,7 +1691,7 @@ version = "2.15.0+cu134"
 source = { registry = "https://download.pytorch.org/whl/cu134" }
 dependencies = [
     { name = "cuda-bindings", marker = "sys_platform != 'win32'" },
-    { name = "cuda-toolkit", extra = ["cudart", "cufft", "cufile", "cupti", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "sys_platform != 'win32' and (extra == 'group-13-photo-gallery-eval' or extra == 'group-13-photo-gallery-quant') or extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant'" },
+    { name = "cuda-toolkit", extra = ["cudart", "cufft", "cufile", "cupti", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-eval') or (sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "cupti-python", marker = "sys_platform != 'win32'" },
     { name = "filelock" },
     { name = "fsspec" },

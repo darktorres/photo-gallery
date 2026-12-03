@@ -50,7 +50,7 @@ fn a_catalog_open_in_another_process_is_not_rebuilt() {
     // The file is edited on a raw connection, which holds nothing: it now needs a rebuild, which the other process
     // prevents.
     let edited = Connection::open(&path).unwrap();
-    edited.execute_batch("CREATE INDEX extra_names ON files(name);").unwrap();
+    edited.execute_batch("CREATE INDEX extra_names ON links(name);").unwrap();
     drop(edited);
     let err = Catalog::prepare(&path, Versions::current(), pg_platform::native::PATH_RULES).err().expect("refused");
     assert!(format!("{err:#}").contains("has it open"), "{err:#}");

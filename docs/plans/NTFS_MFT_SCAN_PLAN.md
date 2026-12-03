@@ -691,6 +691,15 @@ writes through it, unelevated. It keeps the rules of `docs/plans/SCAN_OPTIMIZATI
   whole batch with the triggers 36–55 ms. So the batch's new rows (files, then links) go to a temp staging table, and
   one `INSERT … SELECT … RETURNING` per table per batch writes them: one statement and one statement journal per batch,
   the triggers included.
+  - **Built 2026-12-03.** `ScanWriter` stages a new file at its first link, and a new link of a known file or of one
+    staged earlier in the batch (a second name, found by its identity in the stage), in `temp.scan_new`; `Tx::commit`
+    writes the stage (`writers::flush_staged`: the files, then the links joined to their files by identity), marks the
+    new rows seen and empties it, and a dropped transaction takes the stage back with the rest. Measured on the new layout
+    the same day (`stmt_journal_probe`, release, 4,000 new files, three runs): a file and a link per file with the
+    triggers 565–588 ms, staged 71–89 ms; with every trigger on `files` and `links` dropped, 416–421 ms and 29–36 ms.
+  - A changed link's guarded UPDATE costs 377–519 ms per 4,000 on the new layout (86–103 ms for the old `files` row):
+    it fires the link's triggers and, through `links_file_updated`, the file's. Changed rows are few (below), so it
+    stays per row.
 - **UPDATEs and seen marks stay per row** (same probe): a seen mark costs 1–4 ms per 4,000 rows either way, and a
   changed row's guarded UPDATE 86–103 ms per 4,000, but changed rows are few (a first scan has none, a rescan is a
   journal pass).

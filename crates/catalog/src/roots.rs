@@ -432,6 +432,13 @@ pub(crate) fn ensure_seen(conn: &Connection) -> Result<()> {
         "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;
          CREATE TEMP TABLE IF NOT EXISTS scan_seen_links(id INTEGER PRIMARY KEY);
+         -- A batch's new files and links, staged by the scan writer and written when its transaction commits
+         -- (`writers::flush_staged`), which empties it; the identity index finds a file staged earlier in the batch.
+         CREATE TEMP TABLE IF NOT EXISTS scan_new(n INTEGER PRIMARY KEY, new_file INTEGER NOT NULL,
+             volume INTEGER NOT NULL, file_ref INTEGER NOT NULL, created INTEGER, kind INTEGER NOT NULL,
+             folder_id INTEGER NOT NULL, mid INTEGER NOT NULL, name BLOB NOT NULL, ext INTEGER NOT NULL,
+             size INTEGER NOT NULL, mtime INTEGER NOT NULL, change INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS temp.scan_new_identity ON scan_new(volume, file_ref) WHERE new_file = 1;
          -- The walk's skip list (`subtree::note_skips`): one row per skipped folder, by its path key; `failure` is 1 for the
          -- two reasons a ledger row records (unreadable, mount-refused), 0 for a reparse folder.
          CREATE TEMP TABLE IF NOT EXISTS scan_skips(path_key BLOB PRIMARY KEY, path BLOB NOT NULL, failure INTEGER NOT NULL);

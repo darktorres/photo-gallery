@@ -5,6 +5,7 @@
 //! caller's. Uses `types`, `ledger::failure`, `error`, the lease (`HeldLease`, the scan's hold), `current` (whether a file
 //! is current) and `lifecycle` (the held extensions); its SQL macros are from `sql`.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -35,37 +36,90 @@ use pg_model::ledger::FolderFailure;
 // connection's cache is sized to hold them all, `schema::register`), so a writer made for each batch reuses them rather
 // than preparing them again. A writer borrows its transaction, so it is dropped before the transaction commits.
 
-/// Write a file as a new row, with its link at `folder`: the file unpaired, pending (it has no analysis, so it is due),
-/// and both changed at `change`, the batch's change number ([`change_number`]): the columns the inserts set themselves, no
-/// trigger does. `volume` is the volume's interned id ([`Volumes::id`]). Returns the file's id and the link's.
-fn write_new(
-    stmts: &mut LinkStatements<'_>,
-    f: &ScannedFile,
-    folder: &Folder,
-    volume: i64,
-    change: i64,
-) -> Result<(i64, i64)> {
-    let file_ref = identity_to_sql(f.identity.file_index);
-    let file: i64 = stmts
-        .new_file
-        .query_row(params![volume, file_ref, f.created, f.ext.kind().code(), f.size, f.mtime, change], |r| r.get(0))?;
-    let link = write_link(stmts, f, folder, file, change)?;
-    Ok((file, link))
+/// The batch's new rows, staged in the walk's `temp.scan_new` ([`crate::roots::ensure_seen`]) by the scan writer and
+/// written when the batch's transaction commits ([`flush_staged`], called by `Tx::commit`): one `INSERT … SELECT` of the
+/// new files and one of the new links, so a batch is one statement (and one statement journal) per table, the triggers
+/// included, not two per new file. A staged row is a new file at its first link (`new_file` 1), or another link of a file
+/// (`new_file` 0): a known file's, or one staged earlier in the batch (a second name of a new file). Its file is found by
+/// its identity (`volume`, the interned id, and `file_ref`) when its link is written.
+const STAGE: &str = "INSERT INTO temp.scan_new(new_file, volume, file_ref, created, kind, folder_id, mid, name, ext, size,
+         mtime, change)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+/// Whether the identity (`?1` the interned volume, `?2` the reference) is staged as a new file in this batch.
+const STAGED_FILE: &str = "SELECT 1 FROM temp.scan_new WHERE volume = ?1 AND file_ref = ?2 AND new_file = 1";
+
+/// The staged new files (`STAGE`): unpaired (the pairing at the end of the scan decides what each is), pending (no analysis,
+/// so due), and changed at their batch's number, which the insert sets itself (no trigger does). The identities were
+/// looked up in this transaction, so the insert cannot conflict. A file's values are its first link's, which the link's
+/// insert then keeps (`links_file_inserted`).
+const FLUSH_FILES: &str =
+    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
+     SELECT volume, file_ref, created, kind, size, mtime, 1, 1, change, change FROM temp.scan_new WHERE new_file = 1
+     ORDER BY n
+     RETURNING id";
+/// The staged links, each of the file its identity names now (a new file's row is written by `FLUSH_FILES` first). Another
+/// file's link that holds the same name stays until the walk's sweep, which the pairing's replacement tier reads first.
+const FLUSH_LINKS: &str =
+    "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
+     SELECT f.id, s.folder_id, s.mid, s.name, s.ext, s.size, s.mtime, s.created, 0, s.change
+     FROM temp.scan_new s CROSS JOIN files f ON f.volume = s.volume AND f.file_ref = s.file_ref
+     ORDER BY s.n
+     RETURNING id";
+
+/// Writes the batch's staged rows (`STAGE`), on the transaction that staged them, and marks them seen by the walk: the new
+/// files (unpaired) and every new link; a known file's own mark was made when its link was staged. The stage is emptied.
+/// `marks` counts the files the set took, as the transaction's other marks are counted.
+pub(crate) fn flush_staged(conn: &Connection, marks: &Marks) -> Result<()> {
+    let files: Vec<i64> =
+        conn.prepare_cached(FLUSH_FILES)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let links: Vec<i64> =
+        conn.prepare_cached(FLUSH_LINKS)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 1)")?;
+    for file in files {
+        marks.count(seen.execute([file])?, true);
+    }
+    let mut seen_link = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
+    for link in links {
+        seen_link.execute([link])?;
+    }
+    conn.execute("DELETE FROM temp.scan_new", [])?;
+    Ok(())
 }
 
-/// Write a new present link of file `file` at `folder`, changed at `change`. Another file's link that holds the same name
-/// stays until the walk's sweep, which the pairing's replacement tier reads first. Returns the link's id.
-fn write_link(stmts: &mut LinkStatements<'_>, f: &ScannedFile, folder: &Folder, file: i64, change: i64) -> Result<i64> {
-    Ok(stmts.new_link.query_row(
-        params![file, folder.id.get(), folder.mid, f.name.as_bytes(), f.ext.code(), f.size, f.mtime, f.created, change],
-        |r| r.get(0),
-    )?)
-}
-
-/// The statements a file's link is written with ([`ScanWriter::record_file`]).
+/// The statements a batch's new rows are staged with ([`ScanWriter::record_file`]), and the transaction's flag that it
+/// has staged rows to write when it commits.
 struct LinkStatements<'tx> {
-    new_file: CachedStatement<'tx>,
-    new_link: CachedStatement<'tx>,
+    stage: CachedStatement<'tx>,
+    staged_file: CachedStatement<'tx>,
+    staged: &'tx Cell<bool>,
+}
+
+impl LinkStatements<'_> {
+    /// Stages a new file (`new_file`) at its first link at `folder`, or a new link of a file already there or staged, at
+    /// the batch's change number `change` ([`change_number`]). `volume` is the volume's interned id ([`Volumes::id`]).
+    fn stage(&mut self, new_file: bool, f: &ScannedFile, folder: &Folder, volume: i64, change: i64) -> Result<()> {
+        self.stage.execute(params![
+            new_file,
+            volume,
+            identity_to_sql(f.identity.file_index),
+            f.created,
+            f.ext.kind().code(),
+            folder.id.get(),
+            folder.mid,
+            f.name.as_bytes(),
+            f.ext.code(),
+            f.size,
+            f.mtime,
+            change
+        ])?;
+        self.staged.set(true);
+        Ok(())
+    }
+
+    /// Whether the identity (`volume` interned) is staged as a new file in this batch.
+    fn is_staged(&mut self, volume: i64, f: &ScannedFile) -> Result<bool> {
+        Ok(self.staged_file.exists(params![volume, identity_to_sql(f.identity.file_index)])?)
+    }
 }
 
 /// The file's links go missing first (the file follows them, `links_file_updated`, as the CHECK on `files` needs of a row
@@ -235,6 +289,7 @@ impl<'tx> ScanWriter<'tx> {
         rules: PathRules,
         root: &RulePath,
         marks: &'tx Marks,
+        staged: &'tx Cell<bool>,
     ) -> Result<ScanWriter<'tx>> {
         crate::lease::HeldLease { scan, rules, root }.hold(tx)?;
         crate::lifecycle::stamp_held_exts(tx)?;
@@ -273,18 +328,9 @@ impl<'tx> ScanWriter<'tx> {
             set_kind: tx.prepare_cached("UPDATE files SET kind = ?2 WHERE id = ?1 AND kind <> ?2")?,
             sole_link: tx.prepare_cached(SOLE_LINK)?,
             links: LinkStatements {
-                // A new file is unpaired: the pairing at the end of the scan decides what it is. It is pending, and changed
-                // at the batch's number, which the insert sets itself (no trigger does). The file is not known to the
-                // writer, so the insert cannot conflict: the identity was looked up in this transaction. Its values are
-                // its first link's, which the link's insert then keeps (`links_file_inserted`).
-                new_file: tx.prepare_cached(
-                    "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, ?7, ?7) RETURNING id",
-                )?,
-                new_link: tx.prepare_cached(
-                    "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9) RETURNING id",
-                )?,
+                stage: tx.prepare_cached(STAGE)?,
+                staged_file: tx.prepare_cached(STAGED_FILE)?,
+                staged,
             },
             bump: tx.prepare_cached(BUMP_SEQ)?,
             folder_failed: tx.prepare_cached(FOLDER_FAILED)?,
@@ -352,7 +398,8 @@ impl<'tx> ScanWriter<'tx> {
     /// counts as moved here; a present file whose present links are all under another root is [`Recorded::Foreign`]. A
     /// hit whose `created` differs is a different file: the row is displaced (it keeps its id, its links as missing, its
     /// ratings and content, and loses its identity), and a new row is made for the identity. A new row is `unpaired`
-    /// until the pairing at the end of the scan. A link that changed since the folder was listed (`f.prior`), or whose
+    /// until the pairing at the end of the scan. New files and new links are staged, and written when the batch's
+    /// transaction commits (`flush_staged`). A link that changed since the folder was listed (`f.prior`), or whose
     /// file the app is writing into, is only marked seen ([`Recorded::Same`]): the listing is older than the row.
     pub fn record_file(&mut self, folder: &Folder, f: &ScannedFile) -> Result<Recorded> {
         let ScanWriter {
@@ -406,9 +453,11 @@ impl<'tx> ScanWriter<'tx> {
             )
             .optional()?;
         let Some(hit) = hit else {
+            // A new file, or another name of one staged earlier in this batch: staged, written and marked seen when the
+            // batch commits (`flush_staged`).
             let volume = volumes.id(volume)?;
-            let (file, link) = write_new(links, f, folder, volume, change_number(bump, change)?)?;
-            mark_row(insert_seen, insert_seen_link, marks, SeenRow { link, file, unpaired: true })?;
+            let new_file = !links.is_staged(volume, f)?;
+            links.stage(new_file, f, folder, volume, change_number(bump, change)?)?;
             return Ok(Recorded::Changed);
         };
         // A present file whose present links are all under another root is that root's (a second path to its file). A
@@ -424,9 +473,9 @@ impl<'tx> ScanWriter<'tx> {
                 pg_dbfile::execute_write(conn, DISPLACE_LINKS, params![hit.id])?;
                 pg_dbfile::execute_write(conn, DISPLACE, params![hit.id])?;
             }
+            // The identity is free now: a new file takes it, staged as above.
             let volume = volumes.id(volume)?;
-            let (file, link) = write_new(links, f, folder, volume, change_number(bump, change)?)?;
-            mark_row(insert_seen, insert_seen_link, marks, SeenRow { link, file, unpaired: true })?;
+            links.stage(true, f, folder, volume, change_number(bump, change)?)?;
             return Ok(Recorded::Changed);
         }
         if hit.created.is_none() && f.created.is_some() {
@@ -449,10 +498,12 @@ impl<'tx> ScanWriter<'tx> {
                     mark_row(insert_seen, insert_seen_link, marks, seen(id))?;
                     written
                 }
-                // Another name of a file with several links, or of one whose only link this walk saw already.
+                // Another name of a file with several links, or of one whose only link this walk saw already: the link is
+                // staged (written and marked seen when the batch commits), the file is marked seen now.
                 None => {
-                    let link = write_link(links, f, folder, hit.id, change_number(bump, change)?)?;
-                    mark_row(insert_seen, insert_seen_link, marks, seen(link))?;
+                    let volume = volumes.id(volume)?;
+                    links.stage(false, f, folder, volume, change_number(bump, change)?)?;
+                    marks.count(insert_seen.execute(params![hit.id, hit.unpaired])?, hit.unpaired);
                     true
                 }
             },
@@ -1229,6 +1280,61 @@ mod tests {
         tx.commit().unwrap();
         recorded
     }
+
+    /// The new file `identity` listed in D:\x under each of `names` in one batch (a file at several names, hard links),
+    /// committed or dropped.
+    fn batch_of_names(c: &mut Catalog, scan: ScanId, identity: FileIdentity, names: &[&str], commit: bool) {
+        let rules = c.rules();
+        let tx = c.tx().unwrap();
+        let mut writer = tx.scan_writer(scan, &p(rules, r"D:\x")).unwrap();
+        let folder = writer.folder(&p(rules, r"D:\x")).unwrap();
+        for name in names {
+            let name = Name::from(*name);
+            let ext = Ext::of_name(&name.display()).unwrap();
+            let file = ScannedFile { identity, name: &name, ext, size: 10, mtime: 100, created: None, prior: None };
+            assert_eq!(writer.record_file(&folder, &file).unwrap(), Recorded::Changed);
+        }
+        drop(writer);
+        if commit {
+            tx.commit().unwrap();
+        }
+    }
+
+    /// A batch's new rows are staged and written when it commits: a new file listed at two names in one batch is one file
+    /// at two links, the file seen (and fresh, once) and both links seen; a batch dropped before its commit writes none,
+    /// and leaves nothing staged.
+    fn a_new_file_at_two_names_in_one_batch_is_one_file_at_two_links(rules: PathRules) {
+        let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+        c.add_root(&p(rules, r"D:\x")).unwrap();
+        let scan = begin(&mut c, &p(rules, r"D:\x"));
+        let identity = FileIdentity::new(1, 7);
+        let count = |c: &Catalog, sql: &str| -> i64 { c.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        batch_of_names(&mut c, scan, identity, &["a.jpg", "b.jpg"], false);
+        assert_eq!(count(&c, "SELECT count(*) FROM files") + count(&c, "SELECT count(*) FROM links"), 0, "dropped");
+        assert_eq!(count(&c, "SELECT count(*) FROM temp.scan_new"), 0, "nothing left staged");
+        assert_eq!(c.seen.seen(), 0);
+        batch_of_names(&mut c, scan, identity, &["a.jpg", "b.jpg"], true);
+        assert_eq!(count(&c, "SELECT count(*) FROM files WHERE unpaired = 1 AND missing = 0"), 1);
+        let names: Vec<(i64, String)> = raw::rows_of(
+            &c,
+            "SELECT file_id, CAST(name AS TEXT) FROM links WHERE missing = 0 ORDER BY id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        let file = count(&c, "SELECT id FROM files");
+        assert_eq!(names, [(file, "a.jpg".to_string()), (file, "b.jpg".to_string())]);
+        assert_eq!(count(&c, "SELECT count(*) FROM temp.scan_seen WHERE unpaired = 1"), 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM temp.scan_seen_links"), 2);
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (1, 1), "the file counted once, as fresh");
+        assert_eq!(count(&c, "SELECT count(*) FROM temp.scan_new"), 0, "the stage is emptied");
+        assert_eq!(count(&c, "SELECT present FROM folders WHERE present > 0"), 2, "the folder counts both links");
+    }
+
+    under_both_rules!(
+        a_new_file_at_two_names_in_one_batch_is_one_file_at_two_links,
+        a_new_file_at_two_names_in_one_batch_is_one_file_at_two_links_windows,
+        a_new_file_at_two_names_in_one_batch_is_one_file_at_two_links_posix
+    );
 
     fn a_volume_and_file_id_above_i64_max_are_kept_whole_and_found_again(rules: PathRules) {
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();

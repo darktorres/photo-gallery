@@ -138,12 +138,12 @@ On 2026-11-07, still standing:
     times and the unnamed `$DATA`'s size, read in its one sequential sweep of the MFT. Reading the directory indexes
     raw, as this rule had it, measured at 29 min more on E: (35.7 GB of index in 896,131 random reads) on top of the
     MFT's 7.8 min, to copy values that differ from the records' only where the index copy is stale. The first relist
-    of such a file's folder records the listing's copy: deviation J-g. See `docs/plans/NTFS_MFT_SCAN_PLAN.md` (the note
-    at its top, and The MFT read).
+    of such a file's folder records the listing's copy: deviation J-g. See `docs/plans/NTFS_MFT_SCAN_PLAN.md` (Context,
+    Values; The MFT read, Values from the file records).
   - MFT rungs filter folders by whether the client's token has FILE_LIST_DIRECTORY access, so their folders equal the
     walk's.
   - `docs/plans/NTFS_MFT_SCAN_PLAN.md` was to be amended to match, and was not until 2026-11-25: Q-N1 (decided) makes
-    this plan's 3.9 the one journal pass, and the MFT plan's journal-pass section points here.
+    this plan's 3.9 the one journal pass, and the MFT plan's Scope paragraph (its Context) points here.
 - **No volume service.** The ladder is: the per-session helper (MFT read where elevation is silent), then 3.9, then the
   walk. Revisit this if the app ever ships with an installer to non-admin users.
 
@@ -240,7 +240,7 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
     1-4 h on NVMe (R-SCAN). A folder with more than 16K entries is listed twice. Full walks run for: a first scan, a 3.9
     fallback, a verification walk (Q-S5), a requested Full rescan, Linux roots, and detachable volumes; where the helper
     can elevate, a first scan and a Full rescan of any root take the walk or the MFT read by cost (a probe walk with a
-    budget of a tenth of the read's time; `docs/plans/NTFS_MFT_SCAN_PLAN.md`, Unit of work, Which source).
+    budget of a tenth of the read's time; `docs/plans/NTFS_MFT_SCAN_PLAN.md`, Which source a scan takes).
   - With the MFT plan's model (§1.3) the walk also writes a folder row for every directory (once, on a first scan) and a
     link row per name.
 - **Journal rescan (NTFS, 3.9).**
@@ -717,7 +717,10 @@ The steps below name today's tables where they describe today's code, and that c
       EntryDeleted, 87 → BadStart.
     - `wait_read` (overlapped, cancellable), `resize` (FSCTL_CREATE_USN_JOURNAL, elevated, keeps the id),
       `open_by_id` (`Live{end_of_file, last_write, creation, attributes, number_of_links}`; codes 87, 2, 3 → Gone; 5 →
-      Denied), `links()`, `dir_path()`.
+      Denied), `links()`, `dir_path()`. Measured 2026-11-14 unelevated on C: (a prototype of the MFT plan's former
+      journal pass, on the root's handle): a file ID with a wrong sequence number, older or newer, fails with 87, so a
+      reused record never passes for the old file; `FileNameInfo` gives one link's path without the drive; and
+      `FindFirstFileNameW`/`FindNextFileNameW` list every link.
     - `probe_entry(dir, name)`: a new directory handle per name, looping until an exact UTF-16 match.
     - `first_call(dir)`: `Lister::open` plus one listing call, the walk's own access check.
     - `access_projection()`: BLAKE3 over TokenUser, enabled and deny-only group SIDs except SE_GROUP_LOGON_ID groups,
@@ -1244,7 +1247,7 @@ the end of each Scans pass (→ 7.1). `begin_scan` already empties `temp.scan_se
 
 The journal only says where to look. Listings are the truth, and results replay in walk order through the same writer.
 This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and
-`ResizeJournal`, and its own journal-pass section yields to this step. The 2026-11-07 design stands with these changes:
+`ResizeJournal`, and its own journal-pass design was removed in favour of this step. The 2026-11-07 design stands with these changes:
 
 - **Taken from the MFT plan:**
   - **The own-write bracket.** Write-back records `files.own_from` and `files.own_usn` around its rewrite (its "Our own
@@ -1279,7 +1282,7 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
   helper can elevate, a first scan, a ladder failure and a Full rescan of any root take the walk or the MFT read by
   cost: the read costs the whole volume's MFT whatever the root covers, the walk the root's folders, and a probe walk
   with a budget of a tenth of the read's time decides when the catalog has no folder count (the MFT plan's Which
-  source). A verification walk stays a walk.
+  source a scan takes). A verification walk stays a walk.
 - **Offline volumes** are skipped: their lane has nothing to run, and the cursor waits until the volume returns; the
   ladder's journal-id and LowestValidUsn checks then decide between a journal pass and a walk.
 - **Runner and app.** The Scans pass tries J and walks on `NeedWalk(reason)` in the same pass, recording the reason in
@@ -1997,8 +2000,8 @@ Each residual is a cost that no design in this plan avoids, with the argument fo
 - **Memory:** no caps (§1.2). Q5 (budgets) and Q-M1 (exposing them) are moot.
 - **Q-N1 (2026-11-25), the NTFS journal pass:** this plan's 3.9 is the one journal pass, under the value-truth decision.
   It adopts the MFT plan's own-write bracket, data-change reasons and `content_gen`, and an MFT read seeds the per-root
-  cursors. `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and `ResizeJournal`; its journal-pass
-  section points here.
+  cursors. `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and `ResizeJournal`; its Scope
+  paragraph points here.
 - **Q-N2 (2026-11-25), duplicate groups: deferred until `docs/plans/PLAN.md` M3 (duplicate review) is planned in
   detail.** Groups are a planned feature (M3's group view, keeper and keep / quarantine / "not a duplicate";
   `docs/plans/IMAGE_QUALITY_PLAN.md` phase 4), but PLAN.md groups by multicut over verified, signed tier 0-3 edges, with

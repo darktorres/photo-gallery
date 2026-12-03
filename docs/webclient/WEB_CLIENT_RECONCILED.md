@@ -1198,7 +1198,7 @@ build_id is defined in section 1.3 (source-based, over the workspace sources, ma
 - Task Scheduler: per-user task creation from XML without administrator rights (if it needs elevation, the O5 fallback applies and Direct is the only route back); restart-on-failure applies only to non-zero exits; logoff behaviour; the default execution time limit; behaviour across sleep and hibernate.
 - Firewall: whether creating an inbound rule needs elevation; whether a new network defaults to Public (believed).
 - SetThreadExecutionState: whether the state persists when the job thread is the only holder.
-- FileIoPriorityHintInfo on a regular file handle (NTFS_MFT_SCAN_PLAN.md:142-143 records a volume handle only); whether THREAD_MODE_BACKGROUND_BEGIN lowers disk time.
+- FileIoPriorityHintInfo on a regular file handle (NTFS_MFT_SCAN_PLAN.md, Measurements, the low IO priority hint, records a volume handle only); whether THREAD_MODE_BACKGROUND_BEGIN lowers disk time.
 - SQLite: whether synchronous FULL in WAL syncs earlier NORMAL commits (believed); durability on the owner's disks, including write caches that lie about flushes.
 - Android Chrome (the phone trust gate): acceptance of a user-installed root for the stable name and the IP; enforcement of name constraints on the intermediate; acceptance of a 90-day leaf; Origin and Sec-Fetch-Site on same-origin POSTs and media requests; a `__Host-` Secure cookie on an IP host.
 - Network: whether the owner's router resolves the stable LAN name; whether Android Chrome resolves .local names; NotifyIpInterfaceChange and its 30 s poll; a laptop moved to a different prefix (proposal only).

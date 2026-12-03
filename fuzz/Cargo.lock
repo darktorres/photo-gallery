@@ -427,6 +427,7 @@ dependencies = [
  "pg-edit",
  "pg-metadata",
  "pg-model",
+ "pg-volume",
  "serde_json",
 ]
 
@@ -462,6 +463,13 @@ dependencies = [
  "tracing",
  "windows",
  "windows-sys",
+]
+
+[[package]]
+name = "pg-volume"
+version = "0.1.0-dev"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

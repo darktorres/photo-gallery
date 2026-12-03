@@ -6,7 +6,7 @@
 > record, `ae108879`), and the decisions that the code or the repository's rules had overtaken were made again (user
 > decision, 2026-12-02, "most proper; churn is not a concern"): the MFT read is added beside the walk, not in place of
 > it, and is taken only for a volume root's first scan and Full rescan (every other root is walked, and every rescan is
-> a journal pass); `pg-scan` stays its own crate (no fold); `pg-volume` is
+> a journal pass; widened the same day to any root, by cost: Unit of work, Which source); `pg-scan` stays its own crate (no fold); `pg-volume` is
 > one crate whose OS calls live in `pg-platform`; the helper takes `FullRead` and `ResizeJournal` only; a file-backed
 > virtual disk is placed on its host's disk instead of refused; links carry a missing flag and the current catalog's
 > `mid` and name-key order; the counter triggers on `files` stay; cloud folders come from the OS's registered sync
@@ -18,6 +18,25 @@
 > `ReadDirectoryChangesW` doorbell per root; `ScanWriter`'s inserts are set-based; W2 is closed by the copy's sharing
 > mode; the library excludes only placeholders (registered roots and the cloud tag). See Open for the full list.
 >
+> **Steps 3 and 8, 2026-12-02.** Step 3 is built (`crates/volume`, with captures from C: and E: and the `mft` crate as
+> its oracle; its index parser and index captures were removed after the next note's decision), and step 8's measurements were taken with its harness on C:, D:, E:, F: and G: instead of at the end
+> (a final check stays for after steps 4–5). What they changed: the index sweep never reads through a gap; the index is
+> 35.7 GB on E: (not 10–20) and its sweep is bound by its reads; E: has 587,166 directories (not ~3.2M); the low IO
+> priority hint serializes the reads (both settled by the next note: no index sweep, no hint); the root directory keeps
+> its own descriptor; `$Secure`'s `$SDS` can continue in an extension record.
+>
+> **Values from the file records, no index sweep, normal IO priority (user decision, 2026-12-02).** The whole index
+> sweep of E: was measured at 29.1 min (896,131 reads at normal priority, 32 in flight), after 7.8 min for the MFT,
+> and every index entry of C: and D: was compared with its file record (`measure compare`, since removed): the names
+> and parents
+> are equal, and the values differ only where the index copy is stale (6 of 1.84M file entries on D:, 526 of 4.56M on
+> C:). So the MFT read takes each file's values from its records (`$STANDARD_INFORMATION`'s times and
+> attributes, the unnamed `$DATA`'s size) in its one sequential sweep, and reads no index. The walk and the journal
+> pass keep the listing's values; the first relist of a file whose index copy was stale records that copy, once (the
+> bounded-memory plan's deviation J-g). The low IO priority hint is dropped: the read runs at normal priority. This
+> replaces, for the MFT read, the value truth note below and the index sweep of the 2026-12-02 measurements; see The
+> MFT read.
+>
 > **Journal passes moved (user decision, 2026-11-25).** The app has one journal pass: step 3.9 of
 > `docs/plans/BOUNDED_MEMORY_PLAN.md` (its Q-N1). It takes directory-index values as the truth (that plan's §1.3, value
 > truth), keeps a cursor per root (an MFT read stores its U0 as the cursor of the root it read), and adopts three
@@ -26,18 +45,18 @@
 > "Journal passes (state-based)" section, the per-volume `volumes.next_usn` position, the `OpenFileById` live values,
 > the helper's journal reads and the `links` table for journal passes are superseded.
 >
-> **Value truth (user decision, 2026-11-07; applied here 2026-11-25).** Every scan source records the values a directory
-> listing returns (size, mtime and creation time from the directory index), so the walk, the MFT read and a journal pass
-> give the same catalog. This plan took live per-file values before; that is reversed. The MFT read takes its values
-> from the directories' index entries (`$INDEX_ROOT` and `$INDEX_ALLOCATION`), not from `$STANDARD_INFORMATION` and
-> `$DATA`, and keeps only the folders the unelevated client can list. The walker keeps the listing's values. See the
-> walker rule (Unit of work), The MFT read (Index sweep, Access), and steps 2, 4 and 8.
+> **Value truth (user decision, 2026-11-07; applied here 2026-11-25; for the MFT read, replaced 2026-12-02 by the note
+> above).** The walk and the journal pass record the values a directory listing returns (size, mtime and creation time
+> from the directory index). The MFT read keeps only the folders the unelevated client can list, as before, but takes
+> its values from the file records. See the walker rule (Unit of work), The MFT read (Record sweep, Access), and steps
+> 2, 4 and 8.
 
 ## Context
 
 The scanner (`crates/scan`: the walk in `walk.rs`, its entry in `run.rs`, over `pg_platform::dir::Lister`) lists every folder with
 `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`, and every rescan walks everything again. A cold walk of a
-large volume pays a seek for each folder, and E: has about 3.2M of them (see The MFT read for the measurements).
+large volume pays a seek for each folder and for each of its index blocks: E: has 587,166 folders and 97.6M files,
+whose indexes hold 35.7 GB in 935,822 runs (measured 2026-12-02; see The MFT read).
 
 The goal: whole-volume scans at sequential speed with a real progress bar, rescans in seconds from the USN journal, and
 the same catalog rows either way. Rows are keyed by `(volume serial, NTFS file ID)`. The 64-bit file ID is the MFT record
@@ -46,13 +65,15 @@ number with the sequence number in the top 16 bits (checked: the live ID `ce0000
 
 ## Design
 
-### Unit of work: the volume
+### Unit of work: the volume, for the roots on it
 
-An MFT read reads **the whole volume**, so it is taken only for a root that is the whole volume: a volume root (decided
-2026-12-02, below). Roots never nest, so that root is the only one on its volume, and the read's start USN becomes its
-journal cursor (the cursors are per root since 2026-11-25, see the note at the top). A root's volume is found by
-`GetVolumePathNameW` → `GetVolumeNameForVolumeMountPointW` → `\\?\Volume{GUID}`; it is a volume root when its path is
-the volume path `GetVolumePathNameW` returns.
+An MFT read reads **the whole volume**, whatever the roots on it cover: its cost is the volume's MFT. What it sends is
+cut to the roots it was made for: the tree knows every directory's parent, so a directory is sent only when a root's
+directory is among its ancestors, at no cost (decided 2026-12-02, replacing the same day's "volume roots only"; see
+Which source). Roots never nest (below), so each directory belongs to at most one root, and the read's start USN
+becomes the journal cursor of every root it covered (the cursors are per root since 2026-11-25, see the note at the
+top). A root's volume is found by `GetVolumePathNameW` → `GetVolumeNameForVolumeMountPointW` → `\\?\Volume{GUID}`, and
+its directory's record by its file ID (`FileIdInfo` on the root, unelevated).
 
 Which source a scan uses:
 
@@ -87,39 +108,56 @@ Which source a scan uses:
 - **Local NTFS:**
   - a root whose journal cursor is valid (`usn_roots`; the bounded-memory plan's ladder: same journal ID, USN ≥
     `LowestValidUsn`) → **journal pass** (that plan's step 3.9);
-  - otherwise (a first scan, a ladder failure, a Full rescan): a **volume root** (the root is its volume's mount
-    point, `X:\` or a mounted folder's root) → **full MFT read** where elevation is available; every other root → the
-    walker (decided 2026-12-02);
-  - a token without SeChangeNotifyPrivilege enabled → the walker (decided 2026-12-02; see Access: the MFT read's
-    access check opens by ID and skips the traverse check the walk would meet).
-  - **Why only a volume root.** The MFT read's cost is set by the volume, not by the root: the record sweep reads the
-    whole MFT to find the directories (~100 GB, ~14 min on E:), whatever the root covers. Only a root that covers the
-    volume repays it; a folder below the root is cheaper to walk. A size threshold ("large roots") was weighed and not
-    taken: a first scan has no folder count to judge by, and a root that covers most of a volume but not all of it
-    still pays for all of it. Step 8 can still send a volume root to the walk, if its measurement shows the read is not
-    clearly faster than a cold walk on that disk.
+  - otherwise (a first scan, a ladder failure, a Full rescan), where elevation is available: the **walk or the full
+    MFT read, by cost** (Which source, below), for any root;
+  - where it is not, or for a token without SeChangeNotifyPrivilege enabled → the walker (decided 2026-12-02; see
+    Access: the MFT read's access check opens by ID and skips the traverse check the walk would meet).
   - Library roots never nest: `add_root` refuses a folder inside a root and replaces the roots inside a new one
-    (`crates/catalog/src/roots.rs:122`). So a volume root is the only root on its volume, and one read covers exactly
-    one root. A rescan of any root is a journal pass, whichever source made its first scan.
+    (`crates/catalog/src/roots.rs:122`). A volume can hold several roots; one read covers every root on its volume that
+    is due a full scan (Which source). A rescan of any root is a journal pass, whichever source made its first scan.
+
+**Which source (decided 2026-12-02, replacing "volume roots only").** The two costs differ in what they scale with: the
+MFT read with the volume's MFT, known before it starts; the walk with the root's folders, which a first scan does not
+know. The same day's rule took the read only for a volume root, because a first scan has no folder count to judge by;
+it sent a root covering 99% of a volume (E:'s library folder) to a walk of hours. The rule instead:
+
+- **The read's cost, M:** `MftValidDataLength` / the drive kind's record-sweep rate (measured 2026-12-02: the HDD
+  214 MB/s, the SATA SSD 441 MB/s, the NVMe 658 MB/s; E: 7.8 min, C: 13 s, D: 27 s). `MftValidDataLength` comes from
+  `FSCTL_GET_NTFS_VOLUME_DATA` (whether it answers unelevated, on a handle to the root directory as the journal query
+  does, is open; else the helper answers it), and the drive kind from `pg_platform::drive`.
+- **A root the catalog knows** (a Full rescan, a ladder failure): its folder count F, against the walk's cold cost per
+  folder (about 2–3 random reads: 13–30 ms on E:, under 1 ms on the SSDs, from step 8's positioning times). The read is
+  taken directly when F × that cost is well above M (on E: past about 35,000 folders); otherwise the probe walk below.
+- **A root the catalog does not know** (a first scan), and the cases in between: a **probe walk** with a budget of a
+  tenth of M (47 s on E:). The walk runs as a normal walk; if it completes within the budget, it is the scan. If not,
+  it is stopped, and the MFT read scans the root. The budget bounds what a wrong guess costs (at most 47 s on E:, on
+  top of the read), and the probe needs no model of the cache: a warm cache makes the walk finish within it, so the
+  walk wins exactly when it is cheap. The stopped walk is an aborted pass (The MFT read, An aborted read): its rows
+  are kept, since they are true, and it sweeps nothing.
+- Break-even, for scale: about 15,000–35,000 folders on E:, 30,000–60,000 on C: and D: (both costs scale with the
+  drive). E:'s library folder holds about 99% of its 587,166 folders: the read, after a probe of 47 s.
+- Several roots on one volume due a full scan at once share one read when the read wins for any of them; their probes
+  run first, one at a time, each with the same budget.
 - **SMB shares are refused** (decided 2026-11-01). A share has no MFT, no journal and no mount GUID. Two shares of one
   server volume report the same serial with overlapping trees. It doesn't fit volume-relative paths or the
   duplicate-serial rule, and supporting it properly would be a design of its own.
 - **The walker** (for a non-admin, and for the differential tests) records what the listing returns, as it does today
-  (`crates/platform/src/dir.rs:621–630`, the size, mtime and creation time of each entry). That is the value truth for every source (the note at
-  the top). A listing's size and mtime come from the directory index, whose copy is stale for a file with several links
-  (verified: the other link's `$FILE_NAME` copy still said size 0 and an older mtime), and a listing can't tell the link
-  count. That staleness is accepted: it is deviation J-a of `docs/plans/BOUNDED_MEMORY_PLAN.md` (§7), bounded by its
-  verification walks. The 2026-11-14 design (names and IDs from the listing, then each media file opened by ID for live
-  values) is dropped. Live values would make the walk differ from a journal pass, which relists through the walk, and
-  from an MFT read of the same index.
+  (`crates/platform/src/dir.rs:621–630`, the size, mtime and creation time of each entry). That is the value truth for
+  the walk and the journal pass (the notes at the top). A listing's size and mtime come from the directory index, whose
+  copy is stale for a file with several links (verified: the other link's `$FILE_NAME` copy still said size 0 and an
+  older mtime), and a listing can't tell the link count. That staleness is accepted: it is deviation J-a of
+  `docs/plans/BOUNDED_MEMORY_PLAN.md` (§7), bounded by its verification walks. The 2026-11-14 design (names and IDs from
+  the listing, then each media file opened by ID for live values) is dropped: an open per file is a random read, and
+  live values would make the walk differ from a journal pass, which relists through the walk. The MFT read gets the
+  records' values without an open (The MFT read); where they differ from the listing, the first relist records the
+  listing's copy (deviation J-g).
 - **Flags:** the command line is gone (`docs/plans/HEADLESS_SESSION_PLAN.md`), so the flags are the driver's
   (`pg-driver run --passes`, `crates/driver/src/main.rs:61`, exists; the two flags are step 5's):
-  `pg-driver run --passes scans --full` forces the MFT read, and `--walk` forces the walker (the differential test). In the
-  app, "Full rescan" of a volume root takes the MFT read where the helper can elevate, else the walk; a Full rescan of
-  any other root is a walk. The bounded-memory plan's step 3.9 says the same (its Fallbacks and "Runner and app"
-  bullets, aligned 2026-12-02). `--full` on a root that is not a volume root is refused with a
-  message, not widened to the volume. A verification walk (its Q-S5) stays a walk, since its purpose is an independent
-  source.
+  `pg-driver run --passes scans --full` forces the MFT read for any root, and `--walk` forces the walker (the
+  differential test); with neither, the source is chosen by cost (Which source). In the app, "Full rescan" of any root
+  takes the source by cost where the helper can elevate, else the walk. The bounded-memory plan's step 3.9 says the
+  same (its Fallbacks and "Runner and app" bullets, aligned 2026-12-02). A verification walk (its Q-S5) stays a walk,
+  since its purpose is an independent source.
 
 **Volume serial collisions:** a cloned disk keeps its serial, and `files.volume` would merge two drives' files. Refuse a
 volume whose serial equals another mounted volume's. This is a flaw in today's identity too. No duplicate serials among
@@ -152,12 +190,12 @@ with the filtered token. The raw MFT read needs an elevated handle, so the desig
 **The raw MFT read runs in a separate helper,** `pg-volume.exe`, the bin target of a new crate `crates/volume`
 (`pg-volume`; decided 2026-12-02, replacing "`windows-sys` alone, no `pg-*` crate"):
 
-- **The library** is `#![forbid(unsafe_code)]`: the parser (`record.rs`, `index.rs`, `runs.rs`), the frame protocol
-  (`protocol.rs`, shared by the helper and the parent), and the two sweeps (`mft.rs`), written over an I/O trait, so all
+- **The library** is `#![forbid(unsafe_code)]`: the parser (`record.rs`, `runs.rs`), the frame protocol
+  (`protocol.rs`, shared by the helper and the parent), and the record sweep (`mft.rs`), written over an I/O trait, so all
   of it runs on images and fuzz input with no volume.
 - **Its OS calls live in `pg-platform`,** as the repository requires (`tools/boundaries.py`: `windows_sys` and
   `cfg(windows)` only in `pg-platform`): the volume geometry (`FSCTL_GET_NTFS_VOLUME_DATA`), the unbuffered overlapped
-  reads, the flush, the IO priority hint, the pipe server and client, the `ShellExecuteExW` launch, the PID checks, and
+  reads, the flush, the pipe server and client, the `ShellExecuteExW` launch, the PID checks, and
   the parent's `AccessCheck` against a descriptor (Access). A new module, `pg_platform::mft` (Windows only; every other
   OS returns Unsupported).
 - **Its layer line** (`tools/crate-layers.txt`) is `volume: model platform spill`: it uses `pg-spill`'s ExtSort for the
@@ -207,16 +245,19 @@ The media extensions come in the request (`pg_model::media` keeps the list). An 
   first instance), so no instance outlives its helper. The helper connects as a client, which needs no
   instance-creation right.
 
-**Requests are closed:** `FullRead { volume, extensions }` and `ResizeJournal { volume, max_size, alloc_delta }`
+**Requests are closed:** `FullRead { volume, roots, extensions }` and `ResizeJournal { volume, max_size, alloc_delta }`
 (the bounded-memory plan's Q-S6: a resize the user accepted, `FSCTL_CREATE_USN_JOURNAL`, keeping the journal ID). The
-volume must be local NTFS. `FullRead` names no roots: it is made only for a volume root (Unit of work), so the root is
-the volume. `ReadJournal` and `Follow` are gone (2026-12-02): the parent reads the journal itself, on every machine, so
-there is one path to test.
+volume must be local NTFS. `roots` are the file IDs of the roots' directories on that volume (Unit of work; the parent
+takes them unelevated); each `Folder` frame names its root. If `FSCTL_GET_NTFS_VOLUME_DATA` turns out to need
+elevation (Which source), a third request, `VolumeSize { volume }`, answers `MftValidDataLength` and the record size,
+and nothing else. `ReadJournal` and `Follow` are gone (2026-12-02): the parent reads the journal itself, on every
+machine, so there is one path to test.
 
-The helper sends every directory of the volume (the catalog keeps them all) and the media files in them, and nothing
-else; NTFS's own metadata directories (`$Extend` and the system records), which no listing of the volume returns, are
-not sent. Wire format: length-prefixed little-endian frames, 1 MiB writes; pipe backpressure is the pause. Each file frame
-carries its values and reparse tag as its index entry holds them (see The MFT read, Index sweep). Each folder frame
+The helper sends every directory under the requested roots (the catalog keeps them all) and the media files in them,
+and nothing else; directories outside them, NTFS's own metadata directories (`$Extend` and the system records), which
+no listing returns, are not sent. Wire format: length-prefixed little-endian frames, 1 MiB writes; pipe backpressure is the pause. Each file frame
+carries its values, attributes and reparse tag as its file record holds them (see The MFT read, Record sweep). Each
+folder frame
 carries the directory's security ID, and a `Descriptor { security_id, bytes }` frame carries each distinct security
 descriptor once, before the first folder that names it (see Access). The parent applies the
 same filter as the walker (the entry filter, `kept` in `crates/scan/src/walk.rs`, which step 2 moves to
@@ -243,12 +284,37 @@ until there is an installer.
   records, in 78 extents (about 1.3 GB each on average), spread across the disk;
 - in its first 2M records, 3.3% are directories, which extrapolates to **~3.2M folders**;
 - an unbuffered sequential read of the MFT ran at **116 MB/s** (one 4 MiB read at a time, the first 2 GB): ~14 min for the
-  whole MFT. Whether 2 reads in flight gain more is measured in step 8;
+  whole MFT;
 - 0 torn records in the first 2M, 128 attribute lists and 63 extension records per 2M.
+
+**Measured 2026-12-02 (step 8, `crates/volume/examples/measure.rs`, elevated):**
+
+| | C: (SATA SSD) | D: (NVMe) | E: (Exos HDD) |
+|---|---|---|---|
+| MFT records (valid data) | 5,782,272 (5.9 GB) | 17,652,224 (18.1 GB) | 98,196,736 (100.5 GB) |
+| MFT runs | 35 | | 482 |
+| record sweep, 2 in flight | 13.4 s (441 MB/s) | 27.5 s (658 MB/s) | 469 s = 7.8 min (214 MB/s) |
+| directories | 827,945 | 225,391 | 587,166 (0.6% of the records) |
+| index blocks in use | 2.31 GB, 292,682 runs | 0.51 GB, 63,696 runs | 35.73 GB, 935,822 runs |
+| directories with a reparse entry | 31,568 | 0 | 2 |
+| distinct descriptors in `$SDS` | 8,948 (7.25 MB) | 93 | 42 |
+| directories denied to the unelevated user | 8,708 | 15 | 10 |
+
+- On E:, 1 and 2 reads in flight run the record sweep at the same speed (238 and 233 MB/s on its first 8.2 GB): the
+  disk streams either way. On C:, 2 in flight gained 12% (338 → 379 MB/s, one run each).
+- The directory count does not follow the first 2M records' 3.3%: over the whole MFT it is 0.6%, so the tree on E: is
+  587,166 directories, not ~3.2M.
+- 0 torn records on any volume; extension records holding a directory's `$I30` allocation: 793 on C:, 1,904 on E:.
+- The index is larger than estimated: 35.7 GB on E:, about 370 bytes a file (an entry per link, plus a DOS entry
+  for a long name, in B-tree blocks kept part full). Reading it all (the index sweep, since dropped: The index is not
+  read) took 29.1 min on E: at normal priority with 32 in flight (896,131 reads, 97.7M entries, no bad block), about
+  5.1 ms a read at the low priority hint (about 76 min), 11.7 s on C: and 6.3 s on D:.
 
 **Geometry:** `FSCTL_GET_NTFS_VOLUME_DATA`, offsets checked against live output: `BytesPerCluster` 0x2C,
 `BytesPerFileRecordSegment` 0x30, `MftValidDataLength` 0x38, `MftStartLcn` 0x40. Record 0's unnamed `$DATA` runs give the
-`$MFT`'s extents (78 on E:). The low 32 bits of `VolumeSerialNumber` equal `dwVolumeSerialNumber` (checked on D:, E:, F:
+`$MFT`'s extents (78 on E: on 2026-11-01; 482 runs on 2026-12-02, which take record 0's attribute list: its `$DATA`
+continues in extension records). The boot sector gives the same geometry without the file system (`pg_volume::boot`,
+for a volume or an image read offline). The low 32 bits of `VolumeSerialNumber` equal `dwVolumeSerialNumber` (checked on D:, E:, F:
 and G:).
 
 **Consistency:**
@@ -257,8 +323,8 @@ and G:).
 2. `FlushFileBuffers` on a **separate, short-lived** volume handle opened `GENERIC_WRITE` (required by the call; a
    prototype took 939 ms on C:, one run). The reading handle stays read-only. The flush covers the index blocks as well
    as the records.
-3. Read raw: the record sweep, then the index sweep.
-4. Store U0 as the journal cursor of the volume root (`usn_roots`, `docs/plans/BOUNDED_MEMORY_PLAN.md` step
+3. Read raw: the record sweep.
+4. Store U0 as the journal cursor of each root the read covered (`usn_roots`, `docs/plans/BOUNDED_MEMORY_PLAN.md` step
    3.9); the journal pass from U0 replays what changed during the read.
 
 The flush is needed because the MFT records of recent changes can sit dirty in the cache. Measured 2026-11-14 on C:: 8
@@ -269,14 +335,14 @@ Control: the same files with no flush and a 160 ms wait left the disk state unch
 lazy writer for a 160 ms window only. A longer-wait control is not run (2026-12-02): the read always flushes, so no
 decision depends on what the lazy writer does without it. Step 4's flush-consistency test is the one that matters.
 
-**A record or index block that can't be read is never a missing file.** That covers a fixup mismatch, a parse error, a
-read error, and a parent cycle. Since files come from their folders' index entries (Index sweep), what can be unreadable
-is a directory: its record, or one of its index blocks.
+**A record that can't be read is never a missing file.** That covers a fixup mismatch, a parse error, a read error, and
+a parent cycle (none of the first three on C:, D: or E:, measured 2026-12-02). A record is read again after the pass;
+if it still fails, it goes on the pass's **unknown** list, and the scan reports it as an error:
 
-- It is read again after the pass; if it still fails, the directory is listed live by the walker's own lister (as the
-  unelevated client), so its entries carry the listing's values, as the value truth requires.
-- If that fails too, the record goes on the pass's **unknown** list: nothing under an unknown directory, and no unknown
-  file, is marked missing or loses a link, and the scan reports them as errors.
+- a directory on the list can't be placed (its name and parent are in its record), so nothing whose parent chain
+  reaches it is added, marked missing or unlinked: the catalog keeps that subtree as last recorded;
+- a file record on the list names no folder, so it is matched by its reference: the catalog's row for that file ID
+  keeps its links and values until a later pass reads it.
 - The walker has the same rule. At `4e1ad4d`, `mark_missing` ran after folders that couldn't be listed and hid their files
   (`crates/ingest/src/scan.rs:203` counts the error, then `:239` runs `catalog.mark_missing` anyway). That bug is fixed:
   the walk passes its skip list (`Vec<Skip>`, each with a `SkipReason`: `Unreadable`, `Reparse` or `RefusedMount`;
@@ -290,71 +356,92 @@ mid-stream commits no missing marks and no link removals. `mark_missing` runs on
 today (`crates/scan/src/lib.rs` module doc, `:41–42`; `crates/catalog/src/roots.rs:27`: an incomplete walk sweeps
 nothing). Partial rows may be kept, since they are true. The journal cursor is not stored, so the next pass replays it.
 
-**Reads:** `FILE_FLAG_NO_BUFFERING` with overlapped IO, 4 MiB sector-aligned chunks, 2 in flight, in extent order. Two in
-flight is the design's choice; step 8 checks it against one in flight, the measured 116 MB/s baseline. Low IO priority as
-a per-handle hint (`SetFileInformationByHandle(FileIoPriorityHintInfo, low)`; accepted on a volume handle, verified).
+**Reads:** `FILE_FLAG_NO_BUFFERING` with overlapped IO, 4 MiB sector-aligned chunks, 2 in flight, in extent order, for
+the record sweep (2 in flight measured equal to 1 on the HDD, 12% faster on the SATA SSD), at normal IO priority.
+
+**No low IO priority hint (user decision, 2026-12-02).** The per-handle hint
+(`SetFileInformationByHandle(FileIoPriorityHintInfo, low)`) was measured: Windows issues a handle's low-priority reads
+one at a time, whatever is in flight. On E:'s index runs (same slice, no other load) 1, 2 and 32 reads in flight at
+low priority each took 143–148 s, while at normal priority 2 took 108 s, 8 took 72 s and 32 took 55 s; on C:, 31 s
+against 11.7 s. The record sweep's large sequential reads were not affected (C:: 441 MB/s low, 357–451 MB/s normal,
+within the run-to-run spread). With only the record sweep left, the hint would buy little yielding for a read the user
+started and waits for, so it is not used. (Its buffer must be 8-byte aligned, or the call fails with
+`ERROR_NOACCESS`; recorded in case it comes back.)
 
 **Parser: our own, pure safe Rust** (no `unsafe`; the input is untrusted data handled by an elevated process). The crates
 don't fit: `mft` 0.9.1 gives each `MftEntry` its own `Vec<u8>`, an allocation per record, so it is kept as a
-dev-dependency oracle on a captured `$MFT`; `ntfs` reads every record through `Read + Seek` (`Ntfs::file(fs,
+dev-dependency oracle on captured records; `ntfs` reads every record through `Read + Seek` (`Ntfs::file(fs,
 record_number)`).
 
-**The record sweep.** Only directory records are parsed in full; a file record is checked for its flags and skipped.
-Per directory record (layout checked by a prototype on C: and E:):
+**The record sweep.** Every record in use is parsed (layout checked by a prototype on C: and E:, and by step 3's
+parser against the `mft` crate):
 
-- fixups; the in-use and directory flags; the base reference;
-- `$FILE_NAME`: parent +0, name length +64, namespace +65, name +66. Keep POSIX (0), Win32 (1) and Win32+DOS (3); skip DOS
-  (2). `CreateHardLink` made POSIX names in the measurement: a link was namespace 0. This builds the tree;
-- `$REPARSE_POINT`: the tag (a reparse folder is not descended, as in the walk);
-- `$INDEX_ROOT` (`$I30`): its resident index entries;
-- `$INDEX_ALLOCATION` (`$I30`): its data runs, the index blocks to read in the index sweep;
-- `$BITMAP` (`$I30`): which index blocks are in use. A block not in use is never read, since its entries are stale;
-- `$STANDARD_INFORMATION`: the security ID only (offset 0x34, NTFS 3.0 and later), for the access check (Access). A
-  record with its own `$SECURITY_DESCRIPTOR` attribute (a volume from before NTFS 3.0) has its descriptor sent with it.
+- fixups; the in-use and directory flags; the sequence number; the base reference;
+- `$FILE_NAME`, every one: parent +0, name length +64, namespace +65, name +66. Keep POSIX (0), Win32 (1) and Win32+DOS
+  (3); skip DOS (2). `CreateHardLink` made POSIX names in the measurement: a link was namespace 0. A directory's names
+  build the tree; a file's are its links, one per name;
+- `$STANDARD_INFORMATION`: the creation time (+0x00), the last write time (+0x08) and the file attributes (+0x20) of a
+  file; the security ID (+0x34, NTFS 3.0 and later) of a directory, for the access check (Access). A record with its own
+  `$SECURITY_DESCRIPTOR` attribute has its descriptor sent with it. That is not only a volume from before NTFS 3.0: the
+  root directory (record 5) has security ID 0 and its own descriptor on C:, D: and E: (measured 2026-12-02), so the
+  rule is taken whenever the ID is 0;
+- the unnamed `$DATA` of a file: its size, the value's length when resident, else the real size of the segment that
+  starts at VCN 0 (which may be in an extension record). A WOF file's unnamed `$DATA` holds its logical length (WOF,
+  below);
+- `$REPARSE_POINT`: the tag (a reparse folder is not descended, as in the walk; a reparse file goes through the
+  filter, Entry filter).
 
-The record sweep also reads `$Secure`'s `$SDS` stream (record 9; a few MB, through its data runs, with the same
-unbuffered reads), which holds each distinct security descriptor once, keyed by security ID.
+A file is sent once per link, with the same values on each: the record holds one set, where the index keeps a copy per
+link (Hard links). The directory flag in the record header gives the listing's `FILE_ATTRIBUTE_DIRECTORY`; the bits of
+`$STANDARD_INFORMATION`'s attributes at or above `0x1000_0000` are NTFS's own, never listed, and are cleared.
 
-Extension records are merged into their base at the end. Attribute lists are never read, since every extension record
-names its base. `$STANDARD_INFORMATION`'s times and the unnamed `$DATA` are not read: they hold the live values, which no
-listing returns. (The 2026-11-14 prototype's check that `$STANDARD_INFORMATION` mtime and `$DATA` size equal the live
-values stands as a measurement; they are not what the catalog records.)
+The record sweep also reads `$Secure`'s `$SDS` stream (record 9, through its data runs, with the same unbuffered reads),
+which holds each distinct security descriptor once, keyed by security ID: 7.25 MB and 8,948 descriptors on C:, 0.28 MB
+and 93 on D:, 0.27 MB and 42 on E:. On C: the stream continues in an extension record, named by record 9's attribute
+list, so `$Secure` is the one file whose attribute list the read follows (`pg_volume::mft::Mft::attribute_runs`).
 
-**The index sweep.** The in-use index blocks of every directory reachable from the volume's root directory (`INDX`, the
-volume's index block size, 4 KiB on these volumes; not those of NTFS's metadata directories, nor those below a reparse
-folder, which the walk does not descend) are collected as (LCN, cluster count, directory), sorted by LCN, and read in
-that order: an elevator sweep, with the same unbuffered overlapped reads as the record sweep. A gap between runs is read
-through rather than skipped when reading it costs less than a seek: the threshold is the drive's bandwidth × its
-positioning time (decided 2026-12-02), per kind of drive (`pg_platform::drive` knows the seek penalty), with both
-figures from step 8's measurement. Each block's update sequence fixups are applied, and its magic and
-virtual cluster number are checked, before its entries are parsed. Per index entry:
+Extension records are merged into their base (Streaming): they hold a file's further names and the rest of its
+attributes, its unnamed `$DATA` among them. Attribute lists are not read (but `$MFT`'s own, at the start, and
+`$Secure`'s), since every extension record names its base.
 
-- the file reference (record number and sequence);
-- its `$FILE_NAME` copy: parent, creation time, mtime, real size, file attributes, the reparse tag field (the value a
-  listing returns in `EaSize` when the reparse attribute is set), namespace and name. These are the fields
-  `FileIdBothDirectoryInfo` returns, so the read records what the walk would. Not yet checked on a real block: that
-  every field, the reparse tag included, equals the listing's for the same entry. Step 3's capture checks it, entry by
-  entry, against `FileIdBothDirectoryInfo` of the same folder. The likely exception to look for is a file open while
-  it is written: a listing may report the file system's in-memory values before the index copy is updated. Whatever
-  differs, the listing's value is the truth, and the case joins the live-listing rule below. (A listing does carry the
-  tag in `EaSize`: measured 2026-12-02 on Dropbox's placeholders, `0x9000E01A` on folders and `0x9000601A` on files.)
+**The index is not read (decided 2026-12-02).** A listing returns the directory index's copy of each file's values;
+the record holds the file's own. Every index entry of C: and D: was compared with its file's records (`measure
+compare`, `crates/volume/examples/measure.rs`, 2026-12-02; the record sweep, then every index block in use and every
+`$INDEX_ROOT`):
 
-An entry whose namespace is DOS (2) is skipped, as in the record sweep. An entry for a subdirectory is matched to its
-record from the record sweep by reference, sequence included; a mismatch means the entry is stale, and the directory goes
-on the unknown list.
+| | C: (system) | D: (data) |
+|---|---|---|
+| entries compared (DOS names left out) | 5,385,990 | 2,060,809 |
+| names and parents: records whose `$FILE_NAME`s equal their index entries | all (13 changed during the read) | all |
+| file entries whose values differ, NTFS's own files and changes during the read left out | 526 of 4,557,708 | 6 of 1,835,295 |
+| … of them with several links | 286 of 3,601,137 | 0 of 88,067 |
+| directories whose mtime differs (not recorded: `folders` has no mtime) | 972 | 4,236 |
 
-- **Reparse entries are taken from a live listing (decided 2026-12-02).** A filter can change what a listing shows of a
-  reparse point: WOF hides its reparse point from enumeration (see WOF below), so the walk sees a WOF file as a plain
-  file, while the raw index may still carry the attribute and the tag. Rather than keep a list of the tags each filter
-  hides (WOF `0x80000017` measured, dedup `0x80000013` likely, others unknown), the parent makes agreement hold by
-  construction: when a directory's index entries include any entry with the reparse attribute, the parent lists that
-  directory live, with the walker's own lister as the unelevated user, and takes every entry's attributes and tag from
-  the listing. Such directories are rare in a photo library, and the result is what the walk sees, whatever the filter.
-  Step 4's differential test still runs, as the check.
-- **Cost:** not measured. The index holds one entry per link (~100 B with a short name), so on E: (~97.6M records) the
-  blocks in use are likely 10-20 GB, spread over the disk in one or a few runs per directory. On an SSD the sweep is
-  bandwidth-bound; on the Exos HDD the elevator order bounds the seeks to one pass across the platter, but how close that
-  comes to sequential speed depends on the gaps. Step 8 measures it beside the record sweep.
+Each difference was classed by the record's change time (`$STANDARD_INFORMATION` +0x10) against the entry's: in every
+class the index copy lags the record. The entry was copied before the record last changed (stale for minutes to over
+30 days; edits through another link, archive bits cleared by a backup through one link), or a program set the file's
+times back after the copy (installers, `git`), or the copy still holds size 0 from the file's creation. File entries
+changed during the read: 24 on C:, none on D:. NTFS's own files (records below 24) keep zeros in their entries and are not
+library files.
+
+So the MFT read takes the records' values, the file's own, and reads no index: on E: that saves 29.1 min (the index's
+35.7 GB in 896,131 random reads) after the MFT's 7.8 min. The cost is deviation J-g of the bounded-memory plan: the
+first relist of a stale file's folder (a journal pass or a walk) records the listing's copy, once. Step 3's index
+parser (`index.rs`), its index captures and the `index`, `compare` and `dir` subcommands of `measure.rs` were removed
+after the decision (2026-12-02), since nothing reads an index any more. They were never committed: the code that took
+these measurements existed only in the working tree of that session (and a copy outside the repository).
+
+**Reparse files take their attributes and tag from a live listing (decided 2026-12-02; re-based on the records the
+same day).** A filter can change what a listing shows of a reparse point: WOF hides its reparse point from enumeration
+(see WOF below), so the walk sees a WOF file as a plain file, while its record carries `$REPARSE_POINT` and the
+attribute. Rather than keep a list of the tags each filter hides (WOF `0x80000017` measured, dedup `0x80000013` likely,
+others unknown), the parent makes agreement hold by construction: when a directory holds a link of any file whose record
+has `$REPARSE_POINT`, the parent lists that directory live, with the walker's own lister as the unelevated user, and
+takes every entry's attributes and tag from the listing (a listing carries the tag in `EaSize`: measured 2026-12-02 on
+Dropbox's placeholders, `0x9000E01A` on folders and `0x9000601A` on files). The filter then decides what the walk
+would, whatever the filter driver; the values stay the records'. Step 4's differential test still runs, as the check.
+How many directories (counted 2026-12-02 from their index entries with the reparse attribute): none on D:, 2 on E:, and
+31,568 of C:'s 827,945 (the system volume: WOF-compressed system files, app packages).
 
 **Access: the client's view.** The walk runs as the unelevated user, so it never lists a folder that user may not list:
 the folder is recorded as failed and not descended, and its files are not marked missing. The MFT read runs elevated, so
@@ -362,11 +449,13 @@ the parent applies the same rule, **from the security descriptors, with no I/O p
 
 - **Why not open each directory.** The 2026-11-25 design opened each directory by ID as the user and made one listing
   call. Each open makes NTFS read that directory's file record through its own cache, and the helper's unbuffered read
-  left none of them there, so every open is a random read: on E:, ~3.2M of them, about one seek per directory on the
+  left none of them there, so every open is a random read: on E:, 587,166 of them, about one seek per directory on the
   Exos HDD, which is the cost a walk pays and the MFT read exists to avoid.
 - **The check.** NTFS keeps each distinct descriptor once, in `$Secure:$SDS`, and each record's `$STANDARD_INFORMATION`
   names its descriptor by security ID. The helper sends each directory's security ID and each distinct descriptor once
-  (a volume has thousands of distinct descriptors against millions of directories). The parent duplicates its own
+  (measured 2026-12-02: 8,948 descriptors on C:, 93 on D:, 42 on E:; the directories use 1,622, 18 and 12 of them). The
+  check takes 1.3–4.2 µs a descriptor (`pg_platform::mft::AccessChecker`, step 3), 13 ms for all of C:'s, and denied
+  8,708 directories on C:, 15 on D: and 10 on E: to the unelevated user. The parent duplicates its own
   unelevated token as an impersonation token and runs `AccessCheck(descriptor, token, FILE_LIST_DIRECTORY)` with the file
   generic mapping, once per security ID, cached. That is the check the kernel makes when the walk opens the folder: the
   stored descriptor already holds the inherited entries and the integrity label. A token with SeBackupPrivilege enabled
@@ -386,25 +475,41 @@ the parent applies the same rule, **from the security descriptors, with no I/O p
   folders it relists; the MFT read does not use it, and step 4 no longer waits for it.
 - The helper sends everything and checks nothing; the elevated process makes no access decision.
 
-**Tree:** directories by record number → `(parent, sequence, name)`: ~3.2M on E:, a few hundred MB. Each directory's place
-is memoized. **Cycles** in the parent chain are detected; those records go on the unknown list, not dropped, so nothing
-under them is marked missing.
+**Tree:** directories by record number → `(parent, sequence, name, security ID, reparse tag)`: 587,166 on E: (measured
+2026-12-02), tens of MB. A name's parent reference is matched to the directory's record, sequence included; a mismatch
+means the name is stale, and its record goes on the unknown list. Each directory's place is memoized. **Cycles** in the
+parent chain are detected; those records go on the unknown list, not dropped, so nothing under them is marked missing.
 
-**Streaming:** the index sweep runs after the record sweep, so the tree is complete when entries arrive, and every entry
-resolves at once: a media entry is sent as `Folder { dir_ref, rel_path, root }` once per folder, then `File`, with no
-deferral. The deferral budget of the 2026-11-14 design (unresolved files waiting up to 512 MiB, overflowing chunks read
-again) is no longer needed, since files no longer come from the record sweep. The directory tree (a few hundred MB on
-E:) grows with the directories. Under the bounded-memory plan's rule (no structure grows with the library), it spills
-past a fixed size to an on-disk table keyed by record number; the sorted run list of the index sweep spills the same way
-(`pg-spill`'s ExtSort, `crates/spill/src/extsort.rs`, `docs/plans/BOUNDED_MEMORY_PLAN.md` D14). `pg-volume` depends on
-`pg-spill` for both.
+**Streaming (decided 2026-12-02, with the values from the records).** A file's record can come before its folder's in
+the MFT, and its further names and its `$DATA` can be in extension records before or after its base. So the sweep
+writes rows, and sends files once it has read every record:
 
-**Progress (decided 2026-12-02):** the read has two sweeps of comparable size (the MFT, ~100 GB on E:, and the index
-blocks in use, an estimated 10-20 GB but read with seeks), so progress covers both. `PassPhase`
-(`crates/model/src/progress.rs:73`), whose only scan variant is `Scan { folder }`, gains
-`VolumeRead { volume, sweep }` with `sweep` `Records` or `Index`. The record sweep counts records read against
-`MftValidDataLength / record size`; the index sweep counts blocks read against the blocks in use, known when the record
-sweep ends. `pg-scan` begins each phase through `Control::begin(phase, total)` (`crates/jobs/src/control.rs:617`).
+- the tree (above);
+- a **link row** `(base record, parent, name)` for each kept name of a file, from its base and extension records. A name
+  is kept when its extension is a media extension (from the request), as the walk's filter would keep it;
+- a **value row** `(record, sequence, size, mtime, creation time, attributes, reparse tag)` for each base file record
+  with a kept name or an attribute list (its kept names may be in extension records), and a size row from an
+  extension record that holds the unnamed `$DATA`'s first segment.
+
+After the sweep, every directory takes its root from its ancestors (memoized; a directory under no requested root is
+dropped, and so are the links in it), the link rows are sorted by record and joined with the value rows (a value row
+with no link row is dropped), and the directories and the joined links are sorted by (root, directory record) and
+merged: root by root, every directory is sent as `Folder { dir_ref, rel_path, root }`, followed by its `File`s, so
+each root's scan is whole before the next begins (Catalog).
+That also groups each folder's files for `ScanWriter`'s set-based inserts. The 2026-11-14 design's deferral budget
+(unresolved files waiting up to 512 MiB, overflowing chunks read again) is not needed: nothing is read twice. Under the
+bounded-memory plan's rule (no structure grows with the library), the tree spills past a fixed size to an on-disk table
+keyed by record number, and the rows are sorted through `pg-spill`'s ExtSort (`crates/spill/src/extsort.rs`,
+`docs/plans/BOUNDED_MEMORY_PLAN.md` D14). `pg-volume` depends on `pg-spill` for both.
+
+**Progress (decided 2026-12-02; re-based on the records the same day):** the read has two phases: the record sweep (on
+E:, the MFT's 100.5 GB in 7.8 min, measured 2026-12-02), then sending the files, which the catalog's writes bound.
+`PassPhase` (`crates/model/src/progress.rs:73`), whose only scan variant is `Scan { folder }`, gains
+`VolumeRead { volume, part }` with `part` `Records` or `Files`. The first counts records read against
+`MftValidDataLength / record size`; the second counts links sent against the joined links, known when the sweep ends.
+`pg-scan` begins each phase through `Control::begin(phase, total)` (`crates/jobs/src/control.rs:617`). A probe walk
+(Which source) shows as the walk's own `Scan { folder }` phase; when it is stopped for the read, the read's phases
+begin after it, so the bar restarts once, at most a tenth of the read's time in.
 
 ### Entry filter, reparse points and hard links
 
@@ -425,7 +530,7 @@ The filter moves to a module of its own, `crates/scan/src/filter.rs`, so the wal
 - The tag is **not** read yet. The walker takes only the reparse attribute (`crates/platform/src/dir.rs:625`, into
   `Entry::reparse`, `crates/platform/src/dir/listing.rs:14`). MS-FSCC `FileIdBothDirectoryInformation` carries the tag in
   `EaSize` when the reparse attribute is set (measured 2026-12-02 on Dropbox's placeholders, Cloud folders); nothing
-  reads it. The MFT read takes the tag of a reparse entry from a live listing of its folder (Index sweep).
+  reads it. The MFT read takes a reparse file's tag from a live listing of its folder (The MFT read, Reparse files).
 - The reparse branch is `crates/scan/src/walk.rs:836–850` (checked 2026-12-02): a reparse folder is not descended (it
   goes on the skip list as `SkipReason::Reparse`), and a reparse file gets a row only if it already has one, so a new
   placeholder is not added. The name-surrogate filter is not in the tree.
@@ -439,16 +544,18 @@ and algorithm tried.
 
 The WOF filter hides the reparse point from directory enumeration, `GetFileAttributes` and `fsutil reparsepoint query`.
 So the listing can't see WOF. `fsutil file layout` still shows the reparse attribute, a 24-byte `$REPARSE_POINT` and the
-`WofCompressedData` stream, so a raw read sees it. Since the walk can't, the MFT read takes a reparse entry's attributes
-from a live listing of its folder (Index sweep), and both record a WOF file as a plain file with the size its index
-entry holds.
+`WofCompressedData` stream, so a raw read sees it. Since the walk can't, the MFT read takes a reparse file's attributes
+from a live listing of its folder (The MFT read, Reparse files), and both record a WOF file as a plain file with its
+logical length: the walk from its index entry, the MFT read from its unnamed `$DATA`.
 
 **Hard links are modelled, not collapsed.** Every name of a file under a root is a link (see Catalog). A hard-linked photo
 appears in each of its folders, as in Explorer; ratings and analysis stay per file. Every pass, journal passes included,
 has a `scans` row, and a link not seen by a full pass is gone, or kept as missing when it was its file's last (seen: in
 the pass's seen set, see `ScanWriter` under Catalog; the rule is `mark_missing` there). A listing's size and mtime can
-be stale for a hard-linked file, as the walker section says. Both sources record them as the index holds them, per link
-(value truth), and the staleness is the bounded-memory plan's deviation J-a.
+be stale for a hard-linked file, as the walker section says. The walk and the journal pass record them as the index
+holds them, per link (value truth), and that staleness is the bounded-memory plan's deviation J-a. The MFT read gives
+every link of a file its record's values, which the per-link rule (Catalog, Values per link) then keeps as the file's
+while any link holds them (J-g).
 
 **`FileId == 0`** makes its folder unreadable, as in the tree today: `kept` gives `Kept::NoId`
 (`crates/scan/src/walk.rs:152–153`), the folder is unreadable (`:207–208` in the validate pass, `:1141–1143` in the
@@ -662,7 +769,8 @@ comes with step 2's walker and step 4's MFT read. The key is `volume`, `file_ref
 - **The journal pass's per-directory state** lives beside it: the bounded-memory plan's `folder_journal` (Catalog, at
   the top of this section). That plan's 2026-11-07 reason for a separate mirror ("folder rows are created lazily, so
   they cannot carry directory identity") no longer holds once this rule lands.
-- **Cost at scale:** a row per directory, not per media folder. On E: that is ~3.2M rows against today's 334, about
+- **Cost at scale:** a row per directory, not per media folder. On E: that is 587,166 rows (measured 2026-12-02; the
+  ~3.2M once extrapolated from the first 2M records does not hold) against today's 334, about
   100-150 B each with the identity and path indexes; at 1B files and 10-50M directories, 1-7 GB. A first scan writes them
   once; a rescan writes only the changes.
 
@@ -698,10 +806,11 @@ comes with step 2's walker and step 4's MFT read. The key is `volume`, `file_ref
     on links, missing ones included; when the file comes back, its seen links become present and the rest are deleted.
   - Missing links are not kept beyond their file's own missing row, so nothing grows with history.
 - **Values per link, and the file's from them (decided with the value truth, 2026-11-25).** Each link records the values
-  its own listing returns, and two links of one file can disagree (the index keeps a stale copy for the link that was not
-  used). The file's `size` and `mtime` are those of its present link with the greatest (mtime, size). That rule does not
-  depend on the order the links are met, so the walk, the MFT read and a journal pass give the same file values whatever
-  order they list in. The stale copy has the older mtime, so the rule picks the copy closest to the live file. A link
+  its own listing returns (the MFT read: its record's, the same on every link; 2026-12-02), and two links of one file
+  can disagree (the index keeps a stale copy for the link that was not used). The file's `size` and `mtime` are those
+  of its present link with the greatest (mtime, size). That rule does not depend on the order the links are met, so a
+  walk and a journal pass give the same file values whatever order they list in. The stale copy has the older mtime,
+  so the rule picks the copy closest to the live file. A link
   write that changes the file's values goes through the same rule, and only a change of the file's values bumps
   `content_gen`.
 - **Order by link.** The grid shows one entry per present link, ordered by `(mfolders.key, path_name_key(name), id)` of
@@ -754,7 +863,8 @@ its passes skip it, its writes stay queued, and its files keep their rows unchan
 at `crates/scan/src/walk.rs:1366`; the root and scan come from the lease) becomes: links under the root that this scan
 didn't see (not in its seen set), except under the pass's skipped and unknown directories, are deleted where their file
 has another present link and marked missing otherwise (the link's `missing`, Identity and location split). Then files
-left without a present link are marked missing. An MFT read is one scan of its one root, the volume root.
+left without a present link are marked missing. An MFT read is one scan per root it covers, one after another: it
+sends root by root (Streaming), and each root's scan ends, with its sweep, before the next root's begins.
 
 **`ScanWriter`** (`crates/catalog/src/writers.rs:187`, built by `Tx::scan_writer`, `crates/catalog/src/tx.rs:35`) is
 rewritten. It writes files and links, records folders by ref (moving them), and takes the unknown list. Every source
@@ -804,8 +914,8 @@ It keeps the rules of `docs/plans/SCAN_OPTIMIZATION_PLAN.md`, whose Phases 1-5 l
 
       They are made by the first pass on a connection, outside any transaction, and emptied when its lease ends, as
       `temp.scan_seen` is today. (The 2026-11-25 design keyed both by scan, because one MFT read covered several roots,
-      each with its own scan id. An MFT read now covers one root, the volume root (Unit of work), so one scan at a time
-      holds, and the key is dropped.)
+      each with its own scan id. An MFT read now sends its roots one after another (Unit of work, Streaming), so one
+      scan at a time holds, and the key is dropped.)
     - The link sweep reads the link set. `mark_missing` and the identity pairing read the file set: a file is seen
       when any of its links is.
   - The pairing's fresh rows are the file set's unpaired entries, through its own partial index, joined to `files` with
@@ -967,8 +1077,8 @@ prompts and has one path. The journal stays the source of what changed; what wak
 - **Its handle never pins a volume.** The root's handle is opened with every share mode, and registered for device
   notifications (`RegisterDeviceNotification` on the handle), so it is closed on `DBT_DEVICEQUERYREMOVE` and opened
   again on `DBT_DEVICEREMOVEFAILED` or the volume's return; ejecting a drive is never refused because of it.
-- The rescan button becomes a fallback; "full rescan" of a volume root forces the MFT read where the helper can
-  elevate, and of any other root, the walk.
+- The rescan button becomes a fallback; "full rescan" of any root takes the walk or the MFT read by cost (Which
+  source) where the helper can elevate, else the walk.
 
 ## Steps
 
@@ -1058,41 +1168,67 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
      listing returns, the index's stale copy, not the live size and mtime), and the dedup keep-rule unit test (tag
      `0x80000013` on a fake listing: a new deduplicated photo is added as a plain file).
 
-3. **`crates/volume`: the parser (`record.rs`, `index.rs`, `runs.rs`).** Files: `crates/volume/Cargo.toml`,
-   `crates/volume/src/{lib.rs, record.rs, index.rs, runs.rs}` (`#![forbid(unsafe_code)]`), and its line in
-   `tools/crate-layers.txt` (`volume: model platform spill`). The workspace takes it as a member already
-   (`members = ["crates/*"]`). A fuzz target for the record and `INDX` parsers joins the fuzz workspace. Tests:
-   - records and `INDX` blocks from a builder with fixups, plus real records and index blocks captured by a capture step in
-     this step, from C: and E: (the prototype's records are not kept in the repo);
-   - the index-entry check: for each captured folder, every parsed entry (name, reference, size, mtime, creation time,
-     attributes, reparse tag) equals `FileIdBothDirectoryInfo` of that folder, read unelevated at the capture;
-   - a mutation test: errors, never panics or hangs (the cycle rule is in step 4);
-   - the `mft` crate as an oracle on a captured `$MFT`, as a dev-dependency. `just deny` runs `cargo deny check`
-     (licenses, duplicates; "a new license is a decision", `deny.toml`), and `just lint` runs `cargo machete`. Whatever
-     it pulls in must pass them, or the oracle is replaced by records cross-checked with `GetFileInformationByHandle`.
+3. **`crates/volume`: the parser.** Built 2026-12-02. Files: `crates/volume/src/` (`#![forbid(unsafe_code)]`):
+   `boot.rs` (the boot sector's geometry, for a volume or an image read without the file system), `fixup.rs`,
+   `record.rs` (the header, the attributes, `$FILE_NAME`, the security ID, the reparse tag, the attribute list),
+   `runs.rs`, `sds.rs` (`$SDS` blocks), and `mft.rs` (the MFT, a record and a file's non-resident attribute read at
+   random through a `Device` trait, following attribute lists: record 0's, since E:'s MFT is 482 runs, and
+   `$Secure`'s, since C:'s `$SDS` continues in an extension record). Its line in `tools/crate-layers.txt` is
+   `volume:` (no internal dependency yet; step 4 adds `model platform spill`). `pg_platform::mft` (step 4's file) was
+   started here, for step 8: `VolumeReader` (an unbuffered volume handle, at normal IO priority since 2026-12-02),
+   `AlignedBuf`, `flush`, and `AccessChecker` (with a bounds check of the descriptor before the Windows calls, which
+   trust its offsets). `pg_platform::dir::Entry` gained `attributes` and `reparse_tag` (`EaSize` when the reparse
+   attribute is set). Fuzz target `volume_record`.
+   **Removed after the values decision (2026-12-02):** the index parser (`index.rs`: `INDX` blocks, their entries and
+   an entry's values as a listing reports them), `$INDEX_ROOT` and the directory's `$I30` read at random
+   (`Directory`), the index block size in `Boot`, the fuzz target `volume_index`, and the capture tool
+   (`examples/capture.rs`) with the index blocks and listings it captured. Its finding stands as a measurement: every
+   index entry of a fixture made on C: and on E: (a hidden read-only file, a long name, 300 files with subnodes, a
+   non-BMP name, a hard link, a junction, a file symlink, a sparse file, a subfolder, a file closed just before the
+   read, and a file open and being written) equalled `FileIdBothDirectoryInfo` of its folder, field by field, the open
+   file included (1 MiB written through its open handle, and the listing and the raw index entry both said size 0):
+   a listing returns the index's copy, not the live values.
+   Tests:
+   - records, run lists, boot sectors and `$SDS` blocks from a builder with fixups (`src/synth.rs`), an MFT image whose
+     runs continue in an extension record, and a mutation test (changed bytes and random bytes: errors, never panics
+     or hangs);
+   - the captured records (`tests/captures/`, the fixture folders' directory records read raw from C: and E: after the
+     flush, with the bytes past what each uses zeroed) and the oracle: `mft` 0.10 (without its `mft_dump` features)
+     parses every captured record the same way (header, attributes, forms, sizes, runs, `$FILE_NAME` values).
+     `cargo deny check licenses bans sources` passes with it, and it adds no new duplicate crate.
 
-4. **The MFT reader (`mft.rs`),** in-process when elevated: the record sweep, the index sweep and the parent's access check,
-   storing U0 as the volume root's cursor (`docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9). Files:
-   `crates/volume/src/mft.rs` (the sweeps over the I/O trait, the security IDs and `$Secure:$SDS`);
-   `crates/platform/src/mft.rs` (the volume geometry, the unbuffered overlapped reads, the flush, the IO priority hint,
-   `AccessCheck` with the parent's token as an impersonation token; `Win32_System_Ioctl` is already among the
-   workspace's `windows-sys` features); `crates/scan/src/` (the consumer of the stream: the filter, the access check
-   cached per security ID, the live listing of directories with reparse entries, the writes through `ScanWriter`, the
-   `VolumeRead` progress phases); `crates/model/src/progress.rs` (`PassPhase::VolumeRead`). The journal code is the
-   bounded-memory plan's `pg_platform::usn`. The `--full`/`--walk` flags arrive in step 5, so step 4's differential test
-   drives the reader through a test entry point.
-   Tests: a parent loop goes to the unknown list, not followed (a tree unit test); the flush-consistency test (a file created
-   just before the read, and a folder whose index gained an entry just before it); the
-   bounded-memory test (with a spill threshold of a few KiB, the tree and the run list spill and give the same catalog); an
-   unused index block whose stale entries are not read; a WOF file recorded as a plain file, as the walk records it (a
-   directory with a reparse entry is listed live); the access tests (a folder denied to the user by its ACL, one denied
-   by an inherited entry, and one with a higher integrity label are each recorded as failed, their subtrees absent and
+4. **The MFT reader (`mft.rs`),** in-process when elevated: the record sweep, the rows and their join, and the parent's
+   access check, cut to the requested roots and sent root by root, storing U0 as each covered root's cursor
+   (`docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9). Files:
+   `crates/volume/src/mft.rs` (the sweep over the I/O trait: the tree, the link and value rows, the extension records,
+   the security IDs and `$Secure:$SDS`; the join and the per-folder order through `pg-spill`);
+   `crates/platform/src/mft.rs` (the volume geometry, the unbuffered overlapped reads, the flush, `AccessCheck` with the
+   parent's token as an impersonation token; `Win32_System_Ioctl` is already among the workspace's `windows-sys`
+   features); `crates/scan/src/` (the consumer of the stream: the filter, the access check cached per security ID, the
+   live listing of directories holding a reparse file, the writes through `ScanWriter`, the `VolumeRead` progress
+   phases); `crates/model/src/progress.rs` (`PassPhase::VolumeRead`). The journal code is the bounded-memory plan's
+   `pg_platform::usn`. The `--full`/`--walk` flags arrive in step 5, so step 4's differential test drives the reader
+   through a test entry point.
+   Tests: a parent loop goes to the unknown list, not followed (a tree unit test); the flush-consistency test (a file
+   created just before the read, and one whose size changed just before it); the bounded-memory test (with a spill
+   threshold of a few KiB, the tree and the rows spill and give the same catalog); the record values (a file whose
+   unnamed `$DATA` is in an extension record, a file whose names are split across its base and an extension record, a
+   file with links in two folders sent once per link with the record's values, a file edited through its second link
+   recorded with its record's values where the walk records the first link's stale copy, and a later relist of that
+   folder recording the copy once: J-g); a WOF file recorded as a plain file with its logical length, as the walk
+   records it (its directory is listed live); the access tests (a folder denied to the user by its ACL, one denied by
+   an inherited entry, and one with a higher integrity label are each recorded as failed, their subtrees absent and
    nothing under them marked missing, exactly as the walk records them; the descriptors are checked once per security
-   ID); the unreadable-record test (a directory record or index block made
-   unreadable in the image is listed live, and goes to the unknown list if that fails too); the token test (a token
-   without SeChangeNotifyPrivilege enabled takes the walk); the progress test, in `pg-scan` (the record sweep against
-   `MftValidDataLength / record size`, then the index sweep against the blocks in use, each through `Control::begin`
-   with its `VolumeRead` phase). The differential test runs on the test VHD, then on the real drives.
+   ID); the unreadable-record tests (a directory record made unreadable in the image leaves its subtree as last
+   recorded; a file record made unreadable keeps its row); the token test (a token without SeChangeNotifyPrivilege
+   enabled takes the walk); the progress test, in `pg-scan` (records against `MftValidDataLength / record size`, then
+   links sent against the joined links, each through `Control::begin` with its `VolumeRead` phase); the roots tests (a
+   read for a folder below the volume root sends its subtree and nothing outside it; two roots on one volume come
+   root by root, each its own scan with its own sweep, and each gets U0 as its cursor); the captures of file records
+   (replacing step 3's index captures: a fixture's files, a hard link, a sparse file, a WOF file, a file whose `$DATA`
+   is in an extension record, and a file open and being written, each record read raw after the flush, and the values
+   the sweep takes from it checked against the live file, `GetFileInformationByHandleEx` on the file opened by ID).
+   The differential test runs on the test VHD, then on the real drives.
 
 5. **`pg-volume.exe` and the pipe.** Files: `crates/platform/src/mft.rs` (the `ShellExecuteExW` launch, the pipe server
    and client, the DACL, the PID checks), `crates/library/src/helper.rs` (the helper's lifetime per session, the
@@ -1100,14 +1236,16 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
    `/DEPENDENTLOADFLAG` link arg), `crates/volume/src/protocol.rs`, `crates/volume/src/bin/pg-volume.rs`,
    `crates/platform/Cargo.toml` (the run-time loader, `dll` and `libloading`, behind an optional feature that every
    crate but `pg-volume` enables), `crates/library/src/` (`coordinator.rs`, `lanes.rs`, `lane.rs`, `runner.rs`: volume
-   grouping on the drive's lane, source choice, uninterrupted reads), `crates/driver` (the flags `--full`, `--walk`),
+   grouping on the drive's lane, the source choice by cost and the probe walk, uninterrupted reads), `crates/driver`
+   (the flags `--full`, `--walk`),
    and the workspace `Cargo.toml` (`windows-sys` gains `Win32_System_Pipes`, `Win32_UI_Shell` and
    `Win32_Security_Authorization`; its list has none of them today, and `Win32_UI_Shell` is only on the `windows`
    crate). Tests: the pipe protocol with a fake client in-process (first-instance refusal, DACL, PID check, request
    frames); the built exe's imports checked (no DLL outside System32 is imported, and no `LoadLibrary*` or `LdrLoadDll`
-   import); the source choice (a volume root's first scan and Full rescan take the read, a folder below the volume
-   root is walked, `--full` on it is refused); an added root queued behind a running full read, which it
-   does not interrupt; a removed root stops it; changing the thumbnail height during a full read does not restart it;
+   import); the source choice (with a fake clock and fake costs: a known root far past break-even takes the read
+   with no probe; a probe walk that completes within its budget is the scan; one that overruns is stopped, keeps its
+   rows, sweeps nothing, and the read scans the root; two roots on one volume share one read; `--full` and `--walk`
+   force their source for any root); an added root queued behind a running full read, which it does not interrupt; a removed root stops it; changing the thumbnail height during a full read does not restart it;
    `ResizeJournal` resizes a test VHD's journal and keeps its ID.
 
 6. **The own-write bracket** (renamed 2026-12-02 from "Journal passes": the journal pass, its reads and its journal-list
@@ -1130,16 +1268,23 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
    outside every root gives none; a burst that overflows the doorbell's buffer gives one pass that finds every change;
    the test VHD's root is ejected while followed (the eject succeeds, following resumes when it is attached again).
 
-8. **Measure once, at the end.**
-   - On E:, a cold walk vs a warm walk vs the MFT read (1 vs 2 in flight), and the helper's peak memory. The journal
-     pass's cost is the bounded-memory plan's to measure (its Phase 8), since that plan owns the pass.
-   - The MFT read's parts, each on its own: the record sweep (with `$Secure:$SDS`), the index sweep (its bytes in use,
-     its runs, and each drive kind's bandwidth and positioning time, from which the read-through gap threshold is
-     computed), the parent's access checks (the distinct descriptors on E:, and their `AccessCheck` time), and the live
-     listings of directories with reparse entries (how many on each volume). If the index sweep on the HDD is not
-     clearly faster than a cold walk, the source choice (Unit of work) prefers the walk there, and the measurement says
-     so.
-   - The index sweep's share of the progress bar is checked against its measured time (Progress).
+8. **Measure.** Taken 2026-12-02 with `crates/volume/examples/measure.rs` (elevated; its module doc lists the
+   subcommands), before steps 4–5, on C:, D: and E: (and F:, G: for the drive kinds):
+   - the record sweep with `$Secure:$SDS` (The MFT read, the 2026-12-02 table): E: 7.8 min, C: 13.4 s, D: 27.5 s;
+   - the index sweep, in full, and its runs, bytes, read-through and IO priority, until it was dropped (The index is
+     not read; Reads): E: 29.1 min at normal priority with 32 in flight;
+   - every index entry against its file record (`compare`, removed with the index parser), which decided the values
+     (The index is not read);
+   - the parent's access checks (`access`): the distinct descriptors and their `AccessCheck` time (Access);
+   - the directories that hold a reparse entry, each listed live by the MFT read: 31,568 on C:, none on D:, 2 on E:.
+   - Cold against warm walks are not timed (user decision, 2026-12-02: earlier cold-cache runs gave no meaningful
+     data); the MFT read against a cold walk is settled by argument (Open, Settled).
+   - **Left for after steps 4–5:** the whole MFT read on E: as built (the sweep, the join and the sends, against the
+     7.8 min measured here), the helper's peak memory, the live listings' time on C:, the progress phases' shares
+     against their measured times (Progress), and the source choice's numbers (Which source): the walk's cold cost
+     per folder on each drive kind, against the 2–3 random reads assumed, and whether a tenth of M is the right probe
+     budget (a first scan of E:'s library folder and of a small folder on E:). The journal pass's cost is the bounded-memory plan's to measure
+     (its Phase 8), since that plan owns the pass.
    - Results go to `docs/reference/IO.md` ("I/O"), `docs/reference/STORAGE.md`, PLAN M1 (`docs/plans/PLAN.md:303`) and
      `crates/README.md`.
    - `docs/reference/STORAGE.md` has no Z: text today (checked 2026-12-02). Add the Z: result (see Unit of work) as a note beside
@@ -1164,9 +1309,10 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
   elevated_` and `cargo test -p pg-library -- --ignored elevated_`. `cargo test --workspace` runs unelevated and does not
   include them.
 - **Differential:** on the VHD and on D:, E:, F: and G: (scratch catalogs, `PG_CATALOG_DIR`), `--walk` and `--full` must agree
-  exactly on files, links, sizes, mtimes, creation times, failed folders and skipped subtrees. Both record what a listing
-  returns (value truth), so any mismatch is a bug in one of them, settled against an unelevated listing of the folder,
-  not against the live file.
+  exactly on files, links, folders, failed folders and skipped subtrees. On sizes, mtimes and creation times they agree
+  but where a listing's copy is stale (J-g): there the walk must equal an unelevated listing of the folder, and the
+  MFT read the file's own values (`GetFileInformationByHandleEx` on the file opened by ID). Any other mismatch is a bug
+  in one of them.
 - **Volumes:** detach the test VHD → its files show offline, not missing; reattach it under another letter → the same rows,
   ratings and analysis, with no rescan and nothing marked moved (step 1).
 - **Unknowns:** a folder the walker can't list (deny ACL) and an MFT record corrupted in a VHD image read offline: their files stay
@@ -1182,11 +1328,39 @@ cites in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at t
 
 Each item says which step settles it.
 
-- Throughput with 2 reads in flight, warm-walk time and the helper's peak memory (step 8).
-- The index sweep's size and time, each drive kind's bandwidth and positioning time (the gap threshold's inputs), the
-  distinct descriptors and the access checks' time, the live listings of reparse directories; whether the MFT read
-  still beats a cold walk on the HDD once it reads the index (step 8).
-- Whether every field of an index entry equals the listing's, a file open while written above all (step 3's capture).
+- The helper's peak memory (step 5 builds the helper; step 8's final check measures it).
+- The final check after steps 4–5 (step 8): the whole MFT read on E: as built, against the parts measured here, the
+  live listings' time on C:, and the source choice's per-folder cost and probe budget (Which source).
+- Whether `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated on a handle to the root directory (step 4; if not, step 5
+  adds `VolumeSize`, Requests).
+
+**Settled 2026-12-02 by decision:** the MFT read is taken for any root, by cost (Unit of work, Which source),
+replacing "volume roots only" of the same day: a root can cover most of a volume (E:'s library folder holds about 99%
+of its folders) and still not be the volume.
+
+**Settled 2026-12-02 by decision, after step 8's comparison** (each written where it applies):
+
+- the values: the MFT read takes the file records' values and reads no index (user decision; The index is not read,
+  J-g); the index sweep's 29.1 min on E: is saved;
+- the IO priority: normal, no hint (user decision; Reads).
+
+**Settled 2026-12-02 by steps 3 and 8** (each written where it applies):
+
+- every field of an index entry equals the listing's, a file open while written included (step 3's index captures,
+  removed after the values decision);
+- 2 reads in flight against 1: equal on the HDD's record sweep, 12% faster on the SATA SSD's;
+- the index's size (35.73 GB on E: in 935,822 runs) and the time to read it (29.1 min on E:), each drive kind's
+  bandwidth and positioning time (C: 431 MB/s and 0.13 ms; D: 1,246 MB/s and 0.18 ms; E: 276 MB/s and 5.3 ms within
+  1 GiB, 12 ms across; F: and G: about 100 MB/s and 7–8 ms), and the gap threshold they were for: none, since
+  read-through does not pay (moot since the index is not read);
+- the access checks: 42–8,948 descriptors a volume, 1.3–4.2 µs each; the root directory's own descriptor;
+- the live listings of directories with a reparse entry: none on D:, 2 on E:, 31,568 on C: (the system volume);
+- whether the MFT read beats a cold walk on the HDD, by argument rather than measurement (user decision 2026-12-02:
+  earlier cold-cache runs gave no meaningful data, so the cold and warm walks are not timed): a cold walk of E: reads
+  the 896,130 index runs, in tree order rather than disk order, and each of the 587,166 directories' records as
+  well, about 1.5M random reads, which at E:'s measured 5.3–12 ms is 2–5 h one at a time; the MFT read takes 7.8 min;
+- a directory's `$INDEX_ROOT` and `$I30` allocation can be in extension records (C:, D:, E:; measured with the
+  removed index code): moot for the MFT read, which reads no index.
 
 **Settled 2026-12-02** (by decision, by argument or by a probe run that day; each is written where it applies):
 

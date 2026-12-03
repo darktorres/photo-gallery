@@ -132,12 +132,15 @@ On 2026-11-07, still standing:
 - Range-filter indexes are opt-in per column: Q-G1 (a), step 7.17.
 - The NTFS USN-journal incremental rescan is included: Q-S1 (b), step 3.9. It is the one journal pass; the MFT plan
   keeps the full MFT read and the helper (Q-N1, decided 2026-11-25).
-- **Value truth across scan sources.** Every rung treats directory-index values (size, mtime and creation time, as a
-  directory listing returns them) as the truth. That covers the walk, step 3.9, the per-session MFT helper, and any
-  service.
-  - MFT rungs read `$INDEX_ROOT` and `$INDEX_ALLOCATION` raw (an LCN-sorted sweep with fixups), not
-    `$STANDARD_INFORMATION` and `$DATA`.
-  - MFT rungs filter folders by whether the client's token has FILE_LIST_DIRECTORY access, so their output equals the
+- **Value truth across scan sources.** The walk and step 3.9 treat directory-index values (size, mtime and creation
+  time, as a directory listing returns them) as the truth.
+  - **The MFT read takes the file records' values instead (user decision, 2026-12-02):** `$STANDARD_INFORMATION`'s
+    times and the unnamed `$DATA`'s size, read in its one sequential sweep of the MFT. Reading the directory indexes
+    raw, as this rule had it, measured at 29 min more on E: (35.7 GB of index in 896,131 random reads) on top of the
+    MFT's 7.8 min, to copy values that differ from the records' only where the index copy is stale. The first relist
+    of such a file's folder records the listing's copy: deviation J-g. See `docs/plans/NTFS_MFT_SCAN_PLAN.md` (the note
+    at its top, and The MFT read).
+  - MFT rungs filter folders by whether the client's token has FILE_LIST_DIRECTORY access, so their folders equal the
     walk's.
   - `docs/plans/NTFS_MFT_SCAN_PLAN.md` was to be amended to match, and was not until 2026-11-25: Q-N1 (decided) makes
     this plan's 3.9 the one journal pass, and the MFT plan's journal-pass section points here.
@@ -236,8 +239,8 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
   - Time: a no-change rescan walk reads every listed entry and probes the catalog once per entry: 200-400 GB of reads,
     1-4 h on NVMe (R-SCAN). A folder with more than 16K entries is listed twice. Full walks run for: a first scan, a 3.9
     fallback, a verification walk (Q-S5), a requested Full rescan, Linux roots, and detachable volumes; where the helper
-    can elevate, a volume root's first scan and Full rescan take the MFT read instead, and every other root is walked
-    (`docs/plans/NTFS_MFT_SCAN_PLAN.md`, Unit of work).
+    can elevate, a first scan and a Full rescan of any root take the walk or the MFT read by cost (a probe walk with a
+    budget of a tenth of the read's time; `docs/plans/NTFS_MFT_SCAN_PLAN.md`, Unit of work, Which source).
   - With the MFT plan's model (§1.3) the walk also writes a folder row for every directory (once, on a first scan) and a
     link row per name.
 - **Journal rescan (NTFS, 3.9).**
@@ -1273,13 +1276,15 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
   a stop plus a rescan (Q6). The 24 h sealed-file adoption is dropped.
 - **Fallbacks.** On Windows only local NTFS roots exist (non-NTFS and SMB are refused), so the walk fallback list is:
   a first scan, a ladder failure, a verification walk, a requested Full rescan, Linux roots, detachable volumes. Where the
-  helper can elevate, a volume root's first scan and Full rescan take the MFT read instead of the walk; every other root
-  is walked, since the read costs the whole volume whatever the root covers (the MFT plan's source choice).
+  helper can elevate, a first scan, a ladder failure and a Full rescan of any root take the walk or the MFT read by
+  cost: the read costs the whole volume's MFT whatever the root covers, the walk the root's folders, and a probe walk
+  with a budget of a tenth of the read's time decides when the catalog has no folder count (the MFT plan's Which
+  source). A verification walk stays a walk.
 - **Offline volumes** are skipped: their lane has nothing to run, and the cursor waits until the volume returns; the
   ladder's journal-id and LowestValidUsn checks then decide between a journal pass and a walk.
 - **Runner and app.** The Scans pass tries J and walks on `NeedWalk(reason)` in the same pass, recording the reason in
-  `usn_roots.last_reason` and the log. Rescan uses the journal; a Full rescan action skips the journal: the MFT read
-  for a volume root where the helper can elevate, else the walk (the Fallbacks bullet). `pg-driver run --passes scans`
+  `usn_roots.last_reason` and the log. Rescan uses the journal; a Full rescan action skips the journal: the walk or
+  the MFT read by cost where the helper can elevate, else the walk (the Fallbacks bullet). `pg-driver run --passes scans`
   gains `--walk` (and `--full`, the MFT plan's step 5). The journal status and size commands become driver subcommands, not CLI ones.
 - **Journal sizing with consent (Q-S6)** stands: the app offers an enlarge once per volume per size bucket, through the
   per-session helper's `ResizeJournal` request; it never resizes silently.
@@ -2025,6 +2030,12 @@ Each residual is a cost that no design in this plan avoids, with the argument fo
     has a journal record, or at the next full walk.
   - **(J-f, kept only if the real-NTFS journal test shows that NTFS writes no record at a POSIX unlink before the last
     close)** A file POSIX-deleted while another process holds it open stays present until that handle closes.
+  - **(J-g, 2026-12-02)** After an MFT read, a file whose directory entry was stale at the read is recorded with its
+    file record's values, and the first relist of its folder (a journal pass or a walk) records the listing's stale
+    copy instead: its values change once, so its `content_gen` goes up and it is imported again. A file with several
+    links keeps the record's values while any link holds them (the per-link rule takes the greatest mtime). Measured
+    2026-12-02 over every entry: 6 of 1.84M file entries on D: (data), 526 of 4.56M on C: (system; installers, `git`
+    and backup tools leave entries stale for days), not counting NTFS's own files and changes made during the read.
 - **Rebuild:** (a) to (j), in 2.2.
 - **Upgrade:** ordering of ungated passes; the status line shows progress; a zone restart (non-Windows only).
 - **Thumbnails:** `TotalsFixed` after open; a dropped PutOne under a stall; cache-full memo: a source that changed on disk

@@ -35,6 +35,9 @@ image-webp = "0.2"
 libc = "0.2"
 libloading = "0.9"
 miniz_oxide = "0.9"
+# pg-volume's test oracle: its captured records are parsed by this crate too, and both parses must agree. Without the
+# `mft_dump` binary's dependencies.
+mft = { version = "0.10", default-features = false }
 # pg-codec's full-size JPEG decoder for the viewer: parajpeg's CPU backend, bit-identical to libjpeg-turbo's decode.
 # Our fork adds the crate (Cargo.toml, build.rs, the C shim); the C++ is upstream's, at f45081d.
 parajpeg = { git = "https://github.com/darktorres/parajpeg", rev = "8e2c53a89d6681615478dbd52d7efdb18f136c01" }

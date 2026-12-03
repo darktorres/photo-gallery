@@ -11,3 +11,6 @@
 # The saved third-party pages (docs/research): the bytes are the evidence their manifest pins (MANIFEST.tsv), so line endings are never converted.
 docs/research/*.html -text
 docs/research/*.ipynb -text
+# pg-volume's captured NTFS records and index blocks (crates/volume/tests/captures, written by its `capture` example): raw
+# disk bytes whose update sequence fixups break if a byte changes.
+crates/volume/tests/captures/**/*.bin binary

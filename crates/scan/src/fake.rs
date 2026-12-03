@@ -182,6 +182,8 @@ impl Listing for TreeListing {
                 mtime: e.mtime,
                 device: e.device,
                 created: None,
+                attributes: 0,
+                reparse_tag: None,
             });
             if flow.is_break() {
                 return Ok(ControlFlow::Break(()));

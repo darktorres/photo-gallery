@@ -25,4 +25,10 @@ pub struct Entry<'a> {
     /// The creation time in FILETIME ticks; `None` where the file system or the platform doesn't give one (drvfs has
     /// none). Never an error: an unknown creation time is a NULL in the catalog.
     pub created: Option<i64>,
+    /// The file attributes as the listing gives them (`FILE_ATTRIBUTE_*` on Windows); 0 where the platform has none
+    /// (Unix).
+    pub attributes: u32,
+    /// The reparse tag, when the entry is a reparse point and the listing gives the tag (Windows: `EaSize` of
+    /// `FILE_ID_BOTH_DIR_INFO` holds it when the reparse attribute is set, MS-FSCC 2.4.17); `None` otherwise.
+    pub reparse_tag: Option<u32>,
 }

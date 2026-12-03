@@ -1,0 +1,24 @@
+[package]
+name = "pg-volume"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The NTFS volume reader of `docs/plans/NTFS_MFT_SCAN_PLAN.md`: the parsers of the on-disk structures (the boot sector,
+# file records with their fixups and attributes, run lists, and `$Secure`'s `$SDS` descriptors), pure safe Rust over
+# bytes, since the input is untrusted data read by an elevated process. No I/O here: the reads are `pg-platform`'s (the
+# plan's step 4), and this crate has no internal dependency yet (step 3).
+[dependencies]
+thiserror.workspace = true
+
+# `mft` is the oracle of `tests/capture.rs` (records captured raw from C: and E:). The example `measure` is step 8's
+# measurement harness, run by hand, elevated.
+[dev-dependencies]
+mft.workspace = true
+pg-model = { path = "../model" }
+pg-platform = { path = "../platform" }
+proptest.workspace = true

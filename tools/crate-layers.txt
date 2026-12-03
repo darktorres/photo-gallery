@@ -16,6 +16,8 @@ span: platform
 # The disk-backed working storage of the passes (the sorts, the spill queues and stacks, the codec, the scratch root): a leaf
 # on the platform alone, below the catalog and the jobs.
 spill: platform
+# The NTFS structures the MFT read parses (docs/plans/NTFS_MFT_SCAN_PLAN.md): parsers over bytes, no I/O, so a leaf.
+volume:
 container:
 # The tests' generator: no dependencies, so any crate may take it as a dev-dependency.
 testrng:

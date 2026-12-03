@@ -17,6 +17,7 @@ pg-container = { path = "../crates/container" }
 pg-edit = { path = "../crates/edit" }
 pg-metadata = { path = "../crates/metadata" }
 pg-model = { path = "../crates/model" }
+pg-volume = { path = "../crates/volume" }
 serde_json = "1"
 
 [workspace]
@@ -67,6 +68,13 @@ bench = false
 [[bin]]
 name = "codec_transform"
 path = "fuzz_targets/codec_transform.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "volume_record"
+path = "fuzz_targets/volume_record.rs"
 test = false
 doc = false
 bench = false

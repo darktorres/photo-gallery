@@ -619,15 +619,19 @@ mod windows {
                         (info, std::slice::from_raw_parts(name_ptr.cast::<Unit>(), len))
                     };
                     let size = u64::try_from(info.EndOfFile).map_err(io::Error::other)?;
+                    let reparse = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
                     let flow = each(Entry {
                         name,
                         folder: info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-                        reparse: info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                        reparse,
                         file_id: info.FileId.cast_unsigned(),
                         size,
                         mtime: info.LastWriteTime,
                         device: None,
                         created: Some(info.CreationTime),
+                        attributes: info.FileAttributes,
+                        // With the reparse attribute set, EaSize holds the tag (MS-FSCC 2.4.17).
+                        reparse_tag: reparse.then_some(info.EaSize),
                     });
                     if flow.is_break() {
                         return Ok(ControlFlow::Break(()));
@@ -765,6 +769,8 @@ mod unix {
                     mtime: crate::file::last_write_time(&meta),
                     device: Some(meta.dev()),
                     created: crate::file::created_time(&meta),
+                    attributes: 0,
+                    reparse_tag: None,
                 });
                 if flow.is_break() {
                     return Ok(ControlFlow::Break(()));

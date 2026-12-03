@@ -5,7 +5,7 @@
 //! The list session (which list is current, which waits for the viewer, which files were edited while it loaded)
 //! is here too; where a file has to be read again, the caller gives the read as a closure.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -203,15 +203,16 @@ pub struct Grid {
     edited: Vec<FileId>,
     /// Files were turned while the list was loading: the list may predate the turns, so turns are read again.
     turned: bool,
-    /// How many entries are bordered (`is_bordered`), kept as the entries change (`swap_entries`, `edit`,
-    /// `refresh_turned`), so the bar's count is not a scan per change.
-    bordered: usize,
+    /// The bordered files (`is_bordered`), each with how many of its entries are bordered, kept as the entries change
+    /// (`swap_entries`, `edit`, `refresh_turned`), so the bar's count (the files cropping would cut, a file at two links
+    /// once) is not a scan per change.
+    bordered: BTreeMap<FileId, usize>,
     /// The size the rows (`rows`) are laid out at: a plan at another size is a resize.
     laid: (f64, f64, f64),
-    /// The items whose turns wait to be written (their entries have `pending_turns`), by file, with the item's index.
+    /// The items whose turns wait to be written (their entries have `pending_turns`), by link, with the item's index.
     /// Kept as the list is shown (`swap_entries`) and as the entries change (`edit`, `refresh_turned`), so a refresh
     /// reads only these.
-    pending: BTreeMap<FileId, usize>,
+    pending: BTreeMap<LinkId, usize>,
     /// Counts the changes to the entries (a list shown, an item edited): a read of the entries made at an earlier count
     /// predates them (`turned_request`, `refresh_turned`).
     revision: u64,
@@ -253,9 +254,25 @@ impl Grid {
         self.item(item).map(|e| e.id)
     }
 
-    /// The index of a file in the list; `None` when it is not there.
-    pub fn position_of(&self, id: FileId) -> Option<usize> {
-        self.entries.iter().position(|e| e.id == id)
+    /// The link of an item, which names the item (`None` outside the list).
+    pub fn link_at(&self, item: usize) -> Option<LinkId> {
+        self.item(item).map(|e| e.link)
+    }
+
+    /// The index of a link's item in the list; `None` when it is not there.
+    pub fn position_of(&self, link: LinkId) -> Option<usize> {
+        self.entries.iter().position(|e| e.link == link)
+    }
+
+    /// The indexes of a file's items, in list order: one per link of it the list holds.
+    pub fn positions_of(&self, file: FileId) -> Vec<usize> {
+        self.entries.iter().enumerate().filter(|(_, e)| e.id == file).map(|(i, _)| i).collect()
+    }
+
+    /// The files the list shows, each once (a file at two links has two items), in the order of their first item.
+    pub fn files(&self, keep: impl Fn(&Entry) -> bool) -> Vec<FileId> {
+        let mut seen = BTreeSet::new();
+        self.entries.iter().filter(|e| keep(e) && seen.insert(e.id)).map(|e| e.id).collect()
     }
 
     /// The layout's rows as they are placed: the items' clamped aspects, read from the entries (1 past them).
@@ -430,54 +447,73 @@ impl Grid {
 
     /// Puts a list in as the items, and returns the ones it replaces (the layout compares them, `Changed::List`).
     pub fn swap_entries(&mut self, entries: Vec<Entry>) -> Vec<Entry> {
-        self.bordered = entries.iter().filter(|e| is_bordered(e)).count();
+        self.bordered.clear();
+        for e in entries.iter().filter(|e| is_bordered(e)) {
+            *self.bordered.entry(e.id).or_default() += 1;
+        }
         self.pending = entries
             .iter()
             .enumerate()
             .filter(|(_, e)| e.pending_turns != Turns::NONE)
-            .map(|(i, e)| (e.id, i))
+            .map(|(i, e)| (e.link, i))
             .collect();
         self.revision += 1;
         core::mem::replace(&mut self.entries, entries)
     }
 
-    /// How many of the items are bordered (found and not marked): what cropping them would cut.
+    /// How many of the listed files are bordered (found and not marked): what cropping them would cut. A file at two
+    /// links counts once.
     pub fn bordered(&self) -> usize {
-        self.bordered
+        self.bordered.len()
     }
 
-    /// Changes an item the user edited (rated, turned, marked). While the list loads, the file is noted, so it is
-    /// read again when the list arrives.
-    pub fn edit(&mut self, item: usize, loading: bool, change: impl FnOnce(&mut Entry)) {
-        let Some(e) = self.entries.get_mut(item) else { return };
-        let id = e.id;
-        let before = is_bordered(e);
-        change(&mut *e);
-        let after = is_bordered(e);
-        let waiting = e.pending_turns != Turns::NONE;
-        self.count_bordered(before, after);
-        self.note_pending(id, item, waiting);
-        self.revision += 1;
-        if loading {
-            self.edited.push(id);
+    /// Changes every item of a file the user edited (rated, turned, marked): the edit is the file's, so each of its links
+    /// shows it. While the list loads, the file is noted, so it is read again when the list arrives. Returns the items
+    /// changed, in list order (none when the list does not hold the file).
+    pub fn edit(&mut self, file: FileId, loading: bool, change: impl Fn(&mut Entry)) -> Vec<usize> {
+        let items = self.positions_of(file);
+        for &item in &items {
+            let Some(e) = self.entries.get_mut(item) else { continue };
+            let link = e.link;
+            let before = is_bordered(e);
+            change(&mut *e);
+            let after = is_bordered(e);
+            let waiting = e.pending_turns != Turns::NONE;
+            self.count_bordered(file, before, after);
+            self.note_pending(link, item, waiting);
         }
+        if !items.is_empty() {
+            self.revision += 1;
+            if loading {
+                self.edited.push(file);
+            }
+        }
+        items
     }
 
-    /// One entry's bordered state went from `before` to `after`.
-    fn count_bordered(&mut self, before: bool, after: bool) {
+    /// One entry of `file` went from bordered `before` to `after`.
+    fn count_bordered(&mut self, file: FileId, before: bool, after: bool) {
         match (before, after) {
-            (false, true) => self.bordered += 1,
-            (true, false) => self.bordered -= 1,
+            (false, true) => *self.bordered.entry(file).or_default() += 1,
+            (true, false) => {
+                if let Some(n) = self.bordered.get_mut(&file) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.bordered.remove(&file);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    /// The file of item `item` is in the pending set when its turns wait (`waiting`), and out of it when they don't.
-    fn note_pending(&mut self, id: FileId, item: usize, waiting: bool) {
+    /// The item `item` (of link `link`) is in the pending set when its turns wait (`waiting`), and out of it when they
+    /// don't.
+    fn note_pending(&mut self, link: LinkId, item: usize, waiting: bool) {
         if waiting {
-            self.pending.insert(id, item);
+            self.pending.insert(link, item);
         } else {
-            self.pending.remove(&id);
+            self.pending.remove(&link);
         }
     }
 
@@ -493,38 +529,43 @@ impl Grid {
         core::mem::take(&mut self.turned)
     }
 
-    /// The files whose turns still wait to be written (their rotation is queued, not yet written), to be read again
-    /// (`refresh_turned`), with the revision the read is made at. `None` when no turn waits.
+    /// The files whose turns still wait to be written (their rotation is queued, not yet written), each once, to be read
+    /// again (`refresh_turned`), with the revision the read is made at. `None` when no turn waits.
     pub fn turned_request(&self) -> Option<(Vec<FileId>, u64)> {
-        (!self.pending.is_empty()).then(|| (self.pending.keys().copied().collect(), self.revision))
+        if self.pending.is_empty() {
+            return None;
+        }
+        let files: BTreeSet<FileId> = self.pending.values().filter_map(|&i| self.id_at(i)).collect();
+        Some((files.into_iter().collect(), self.revision))
     }
 
-    /// The entries read again for the files `turned_request` named (`fresh`: the ones the catalog still has, the rest
-    /// are gone or unreadable). Applied only when nothing changed the entries since the read was made at `revision`:
-    /// otherwise `None`, and the read is made again. Only the entries that changed are reported.
+    /// The entries read again for the files `turned_request` named (`fresh`: an entry for each present link of each file
+    /// the catalog still has, the rest are gone or unreadable). Applied only when nothing changed the entries since the
+    /// read was made at `revision`: otherwise `None`, and the read is made again. Each waiting item takes its link's
+    /// entry; only the entries that changed are reported.
     pub fn refresh_turned(&mut self, revision: u64, fresh: Vec<Entry>) -> Option<Turned> {
         if revision != self.revision {
             return None;
         }
         let mut turned = Turned::default();
-        // Each changed entry's bordered state, before and after, counted once the entries are let go.
+        // Each changed entry's file and bordered state, before and after, counted once the entries are let go.
         let mut bordered = Vec::new();
         for fresh in fresh {
-            let Some(&i) = self.pending.get(&fresh.id) else { continue };
+            let Some(&i) = self.pending.get(&fresh.link) else { continue };
             let Some(entry) = self.entries.get_mut(i) else { continue };
             if fresh == *entry {
                 continue;
             }
             turned.reshaped |= fresh.aspect() != entry.aspect();
-            bordered.push((is_bordered(entry), is_bordered(&fresh)));
+            bordered.push((fresh.id, is_bordered(entry), is_bordered(&fresh)));
             if fresh.pending_turns == Turns::NONE {
-                self.pending.remove(&fresh.id);
+                self.pending.remove(&fresh.link);
             }
             *entry = fresh;
             turned.changed.push(i);
         }
-        for (before, after) in bordered {
-            self.count_bordered(before, after);
+        for (file, before, after) in bordered {
+            self.count_bordered(file, before, after);
         }
         turned.changed.sort_unstable();
         // A changed entry is a change to what is listed: the revision counts it, so a read made before it is refused.
@@ -534,14 +575,15 @@ impl Grid {
         Some(turned)
     }
 
-    /// Where the selection goes once the list `self` holds is shown: the file that was current, or what took its
-    /// place when it left the list; the anchor only when the selection is kept. `old_current` is the index it had.
+    /// Where the selection goes once the list `self` holds is shown: the item (by its link) that was current, or what
+    /// took its place when it left the list; the anchor only when the selection is kept. `old_current` is the index it
+    /// had.
     pub fn selection_after(
         &self,
         keep: bool,
         old_current: Option<usize>,
-        current: Option<FileId>,
-        anchor: Option<FileId>,
+        current: Option<LinkId>,
+        anchor: Option<LinkId>,
     ) -> Selection {
         let current = match (keep, old_current) {
             (false, _) | (true, None) => None,
@@ -706,8 +748,8 @@ mod tests {
         let generation = 7;
         g.request(false, false, generation);
         g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
-        // Item 2 is rated while the list is still loading (loading is the desktop's flag).
-        g.edit(1, true, |e| e.rating = Rating::new(5));
+        // File 2 is rated while the list is still loading (loading is the desktop's flag).
+        assert_eq!(g.edit(FileId::new(2), true, |e| e.rating = Rating::new(5)), [1]);
         let fresh = Entry { rating: Rating::new(3), ..entry(2, 1, 1) };
         // Arrival asks for the one edited file's entry; the reload's answer finishes the list.
         let Arrival::Reloading(reads) = g.arrive(generation, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
@@ -730,7 +772,7 @@ mod tests {
         let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
         let list = vec![entry(1, 1, 1), entry(2, 1, 1), second];
         g.swap_entries(list.clone());
-        g.edit(1, true, |e| e.rating = Rating::new(5));
+        assert_eq!(g.edit(FileId::new(2), true, |e| e.rating = Rating::new(5)), [1, 2], "the file's two entries");
         let Arrival::Reloading(reads) = g.arrive(generation, list, false) else {
             panic!("the list waits for the edited file");
         };
@@ -747,7 +789,7 @@ mod tests {
         let mut g = Grid::default();
         g.request(false, false, 1);
         g.swap_entries(vec![entry(1, 1, 1)]);
-        g.edit(0, true, |e| e.rating = Rating::new(5));
+        g.edit(FileId::new(1), true, |e| e.rating = Rating::new(5));
         assert!(matches!(g.arrive(1, vec![entry(1, 1, 1)], false), Arrival::Reloading(_)));
         g.request(false, false, 2);
         assert!(matches!(g.reloaded(1, Vec::new(), false), Arrival::Stale));
@@ -797,7 +839,7 @@ mod tests {
         let (_, revision) = g.turned_request().expect("the turn waits");
         // Rated while the read was on its way: the read predates the rating, so it is not applied, and the read is made
         // again.
-        g.edit(0, false, |e| e.rating = Rating::new(4));
+        g.edit(FileId::new(1), false, |e| e.rating = Rating::new(4));
         assert_eq!(g.refresh_turned(revision, vec![entry(1, 100, 50)]), None);
         let (_, revision) = g.turned_request().expect("the turn still waits");
         // The turn is stored as well: the file is turned, so it shows the shape the grid already has.
@@ -845,24 +887,54 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_follows_its_file_or_takes_the_place_of_a_removed_one() {
+    fn the_selection_follows_its_link_or_takes_the_place_of_a_removed_one() {
         let mut g = Grid::default();
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)]);
-        // Kept, the file is there: it's selected where it is now; the anchor too.
+        // File 2 at two links (2 and 9): the selection is the second one's item, not the file's first.
+        let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1), second]);
+        // Kept, the link is there: it's selected where it is now; the anchor too.
         assert_eq!(
-            g.selection_after(true, Some(1), Some(FileId::new(2)), Some(FileId::new(1))),
-            Selection { current: Some(1), anchor: Some(0) }
+            g.selection_after(true, Some(3), Some(LinkId::new(9)), Some(LinkId::new(1))),
+            Selection { current: Some(3), anchor: Some(0) }
         );
-        // Kept, the file left the list: the item at its old index (clamped), and no anchor.
+        // Kept, the link left the list: the item at its old index (clamped), and no anchor.
         g.swap_entries(vec![entry(1, 1, 1), entry(3, 1, 1)]);
         assert_eq!(
-            g.selection_after(true, Some(1), Some(FileId::new(2)), Some(FileId::new(9))),
+            g.selection_after(true, Some(1), Some(LinkId::new(2)), Some(LinkId::new(9))),
             Selection { current: Some(1), anchor: None }
         );
         // Not kept: nothing is selected.
         assert_eq!(
-            g.selection_after(false, Some(1), Some(FileId::new(3)), None),
+            g.selection_after(false, Some(1), Some(LinkId::new(3)), None),
             Selection { current: None, anchor: None }
         );
+    }
+
+    /// A file at two links is two items: an edit shows on both, it is bordered once, and a turn waiting on it is read
+    /// once and taken by each item from its own link's entry.
+    #[test]
+    fn a_file_at_two_links_is_edited_counted_and_refreshed_as_one_file() {
+        let mut g = Grid::default();
+        let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), second]);
+        assert_eq!(g.positions_of(FileId::new(2)), [1, 2]);
+        assert_eq!(g.files(|_| true), [FileId::new(1), FileId::new(2)]);
+        // Borders found on file 2: both its items, one file to crop.
+        assert_eq!(g.edit(FileId::new(2), false, |e| e.borders = Borders::Found), [1, 2]);
+        assert_eq!(g.bordered(), 1);
+        g.edit(FileId::new(2), false, |e| e.borders = Borders::Marked);
+        assert_eq!(g.bordered(), 0);
+        // A turn pressed on file 2 waits on both items; the file is read once.
+        g.edit(FileId::new(2), false, |e| e.pending_turns = Turns::new(1));
+        let (ids, revision) = g.turned_request().expect("the turn waits");
+        assert_eq!(ids, [FileId::new(2)]);
+        let fresh = [
+            Entry { turns: Turns::new(1), borders: Borders::Marked, ..entry(2, 1, 1) },
+            Entry { turns: Turns::new(1), borders: Borders::Marked, ..second },
+        ];
+        let turned = g.refresh_turned(revision, fresh.to_vec()).expect("read at the revision");
+        assert_eq!(turned.changed, [1, 2]);
+        assert_eq!(g.entries()[1..], fresh, "each item its own link's");
+        assert_eq!(g.turned_request(), None);
     }
 }

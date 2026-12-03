@@ -57,24 +57,30 @@ impl qobject::GalleryModel {
         self.request_turned();
     }
 
-    /// Puts a turn on the file's item as waiting to be written (`add`), or takes one back (a write that failed), and shows
-    /// the item with it. A turn that swaps the picture's axes changes its shape, and so the rows.
+    /// Puts a turn on the file's items (one per link of it in the list) as waiting to be written (`add`), or takes one
+    /// back (a write that failed), and shows the items with it. A turn that swaps the picture's axes changes their shape,
+    /// and so the rows.
     fn pending_turn(mut self: Pin<&mut Self>, id: FileId, turns: Turns, add: bool) {
-        let Some(at) = self.grid.position_of(id) else { return };
         let loading = self.loading;
-        {
+        let items = {
             let mut this = self.as_mut().rust_mut();
-            this.grid.edit(at, loading, |e| {
+            let items = this.grid.edit(id, loading, |e| {
                 e.pending_turns = if add { e.pending_turns.plus(turns) } else { unturned(e.pending_turns, turns) };
             });
-            this.forget_details();
+            if !items.is_empty() {
+                this.forget_details();
+            }
+            items
+        };
+        if items.is_empty() {
+            return;
         }
-        // An odd turn changes the item's shape, and so the rows.
+        // An odd turn changes the items' shape, and so the rows.
         if turns.swaps_axes() {
-            let plan = self.as_mut().rust_mut().grid.plan(Changed::Items(&[at]));
+            let plan = self.as_mut().rust_mut().grid.plan(Changed::Items(&items));
             self.as_mut().show(plan);
         } else {
-            self.as_mut().items_changed(&[at]);
+            self.as_mut().items_changed(&items);
         }
         self.as_mut().bump_revision();
     }
@@ -139,17 +145,22 @@ impl qobject::GalleryModel {
         });
     }
 
-    /// A rating was written for the file: the viewer's popup says so (`ratingWritten`), and the item shows it.
+    /// A rating was written for the file: the viewer's popup says so (`ratingWritten`), and the file's items show it.
     fn rating_written(mut self: Pin<&mut Self>, id: FileId, rating: Option<Rating>) {
         self.as_mut().emit_rating_written(rating.map_or(0, |r| i32::from(r.get())));
-        let Some(at) = self.grid.position_of(id) else { return };
         let loading = self.loading;
-        {
+        let items = {
             let mut this = self.as_mut().rust_mut();
-            this.grid.edit(at, loading, |e| e.rating = rating);
-            this.forget_details();
+            let items = this.grid.edit(id, loading, |e| e.rating = rating);
+            if !items.is_empty() {
+                this.forget_details();
+            }
+            items
+        };
+        if items.is_empty() {
+            return;
         }
-        self.as_mut().items_changed(&[at]);
+        self.as_mut().items_changed(&items);
         self.as_mut().bump_revision();
     }
 
@@ -181,19 +192,22 @@ impl qobject::GalleryModel {
         });
     }
 
-    /// A border mark's write is done (written or not): the item shows the mark when it was written.
+    /// A border mark's write is done (written or not): the file's items show the mark when it was written.
     fn border_mark_done(mut self: Pin<&mut Self>, id: FileId, marked: bool, written: bool) {
         self.as_mut().rust_mut().mark_done(id);
         if !written {
             return;
         }
-        let Some(at) = self.grid.position_of(id) else { return };
         let loading = self.loading;
-        self.as_mut()
+        let items = self
+            .as_mut()
             .rust_mut()
             .grid
-            .edit(at, loading, |entry| entry.borders = if marked { Borders::Marked } else { Borders::Found });
-        self.as_mut().items_changed(&[at]);
+            .edit(id, loading, |entry| entry.borders = if marked { Borders::Marked } else { Borders::Found });
+        if items.is_empty() {
+            return;
+        }
+        self.as_mut().items_changed(&items);
         self.as_mut().bump_revision();
     }
 
@@ -229,9 +243,10 @@ impl qobject::GalleryModel {
         self.with_borders_found(|ids| crate::app::get().library().cut_borders(ids, true))
     }
 
-    /// The listed files whose borders were found (and not marked as not a border).
+    /// The listed files whose borders were found (and not marked as not a border), each once: a file at two links is
+    /// cropped once.
     fn borders_found(&self) -> Vec<FileId> {
-        self.grid.entries().iter().filter(|e| e.borders == Borders::Found).map(|e| e.id).collect()
+        self.grid.files(|e| e.borders == Borders::Found)
     }
 
     /// Hands those files to `act` when there are any, and returns how many there are.

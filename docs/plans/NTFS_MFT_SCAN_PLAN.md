@@ -531,10 +531,11 @@ NOT_CARRIED side table of `folders`, which has a row for every directory (below)
   link's own changes (a new link, a rename, a move, a missing flip) stamp the link, the file's changes stamp the file as
   they do today, so a change to a file needs no write to its links. `files_log` logs link ids (`link_id`).
   - Step 1 moves the catalog, the app's replies and the grid models to links (`Entry::link`,
-    `Catalog::grid_entry(LinkId)`, `grid_entries` giving every present link of the files asked for). The desktop's and
-    the web client's selection, `edited` and `pending` sets still key by `FileId`, so two entries of one file select
-    together; the walk already writes a second link when it lists two names of one file under one root, so their move
-    to `LinkId` is step 1's.
+    `Catalog::grid_entry(LinkId)`, `grid_entries` giving every present link of the files asked for), and the front end
+    (`crates/client/src/grid.rs`, the desktop's model) keys its items by link: the selection and its anchor, a list's
+    position (`Grid::position_of`) and the turns waiting to be read again. An edit (a rating, a turn, a border mark) is
+    the file's, so it shows on every item of the file (`Grid::edit`); the bordered count and the crop lists count a
+    file once; a reveal and the session's last file select the file's first item.
   - **A file under another root is still `Recorded::Foreign` in step 1** (`crates/catalog/src/writers.rs`): a file whose
     present links are all under another root is that root's, and this root's walk writes no link of it. Step 2 gives it
     a link in every root that lists it.

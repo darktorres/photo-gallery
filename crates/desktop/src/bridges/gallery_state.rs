@@ -10,7 +10,7 @@ use pg_client::grid::{Grid, TurnCount};
 use pg_client::revision::{Revisions, Ticket};
 use pg_model::details::Details;
 use pg_model::grid::{Borders, Entry};
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, LinkId};
 use pg_model::media::MediaType;
 use pg_model::notice::{Notice, Op};
 use pg_model::turns::Turns;
@@ -150,6 +150,11 @@ impl GalleryRust {
         self.entry(item).map(|e| e.id)
     }
 
+    /// The link of an item as QML numbers it, which names the item (`None` for -1, or past the list).
+    pub(crate) fn link_at(&self, item: i32) -> Option<LinkId> {
+        self.entry(item).map(|e| e.link)
+    }
+
     /// The file the window shows: the viewer's while it is open, else the selection's (`None` for neither).
     pub(crate) fn shown_file(&self) -> Option<FileId> {
         self.file_at(if self.viewing >= 0 { self.viewing } else { self.current })
@@ -227,9 +232,10 @@ impl GalleryRust {
         }
     }
 
-    /// The entry the grid shows for `file`, as it stands (before a list or a refresh is put in).
+    /// An entry the grid shows for `file` (its first, for a file at two links: their file's state is the same), as it
+    /// stands (before a list or a refresh is put in).
     pub(crate) fn shown_entry(&self, file: FileId) -> Option<&Entry> {
-        self.grid.position_of(file).and_then(|at| self.grid.item(at))
+        self.grid.positions_of(file).first().and_then(|&at| self.grid.item(at))
     }
 
     /// A press of `turns` on `file` is made: it is counted at once, and shown from now (`TurnCount::press`). A file with
@@ -260,7 +266,8 @@ impl GalleryRust {
     /// counts all of its presses.
     ///
     /// An entry older than the one `shown` gives for its file (its counter below the shown one's: a read asked for
-    /// earlier that came in later) is replaced by the one shown.
+    /// earlier that came in later) takes the file's state from the one shown, and keeps its own link and extension (the
+    /// shown one may be another link's).
     pub(crate) fn settle_turns(
         &mut self,
         mut entries: Vec<Entry>,
@@ -270,7 +277,7 @@ impl GalleryRust {
             if let Some(prior) = shown(entry.id)
                 && prior.turns_queued > entry.turns_queued
             {
-                *entry = prior;
+                *entry = Entry { link: entry.link, ext: entry.ext, ..prior };
                 continue;
             }
             if let Some(count) = self.turn_counts.get_mut(&entry.id) {

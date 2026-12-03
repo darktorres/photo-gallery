@@ -1,5 +1,5 @@
 //! Laws of the grid's rows: after a list is set and planned, the rows are consecutive and cover every item
-//! once, each item is in the row that holds it, and an item's position and file are each other's inverse.
+//! once, each item is in the row that holds it, and an item's position and link are each other's inverse.
 
 use pg_client::grid::{Changed, Grid};
 use pg_model::grid::{Borders, Entry};
@@ -51,7 +51,7 @@ proptest! {
     ) {
         let entries = list(sizes)?;
         let n = entries.len();
-        let ids: Vec<FileId> = entries.iter().map(|e| e.id).collect();
+        let links: Vec<LinkId> = entries.iter().map(|e| e.link).collect();
         let mut grid = Grid::default();
         grid.set_size(width, row_height, spacing);
         grid.swap_entries(entries);
@@ -71,9 +71,9 @@ proptest! {
         for item in 0..n {
             let r = grid.row_index(item);
             prop_assert!(rows[r].first <= item && item < rows[r].first + rows[r].count, "item {item} in row {r}");
-            let id = grid.id_at(item);
-            prop_assert_eq!(id.and_then(|id| grid.position_of(id)), Some(item));
+            let link = grid.link_at(item);
+            prop_assert_eq!(link.and_then(|link| grid.position_of(link)), Some(item));
         }
-        prop_assert!(ids.iter().all(|&id| grid.position_of(id).is_some()));
+        prop_assert!(links.iter().all(|&link| grid.position_of(link).is_some()));
     }
 }

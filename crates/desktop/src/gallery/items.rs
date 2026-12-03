@@ -54,8 +54,9 @@ impl qobject::GalleryModel {
         self.file_at(item).map_or(0, FileId::get)
     }
 
+    /// The first item of a file (a reveal's, the session's last file), -1 when the list does not hold it.
     pub(crate) fn index_of(&self, file_id: i64) -> i32 {
-        crate::rows::to_row(self.grid.position_of(FileId::new(file_id)))
+        crate::rows::to_row(self.grid.positions_of(FileId::new(file_id)).first().copied())
     }
 
     /// Width ÷ height, as laid out (`ROLE_ASPECTS`).

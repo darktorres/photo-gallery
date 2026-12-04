@@ -1,5 +1,7 @@
 # cxx-qt rebuild cost: approved plan
 
+> Record: content as of commit `12041630`, 2026-12-04.
+
 Status: investigation complete. All four options are approved. No repo source has changed yet. Pushing to the fork, the rev bump, and commits still need an explicit go-ahead (section 6). Open investigation items are in section 7.
 
 ## 1. Problem

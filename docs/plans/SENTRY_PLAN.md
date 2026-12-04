@@ -1,5 +1,7 @@
 # Sentry plan: errors, panics and crashes from the app
 
+> Record: content as of commit `2eddd96f`, 2026-12-04.
+>
 > **Status:** design only; nothing here is built into the repository. Version 4, written 2026-12-04 at HEAD `727347db`,
 > rewritten from version 3 (the previous text is in that commit). Phase 0 (server setup) is done; phase 1 has not
 > started. Section 19 records what has been checked, how, and what has not. Every fact about the code cites its file.

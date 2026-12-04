@@ -18,22 +18,10 @@ use pg_model::location::{Location, ShowLocation};
 use pg_model::name::Name;
 use pg_model::rules::{Path as RulePath, PathRules};
 
-/// A place a volume is mounted at, and the place on the volume it shows there.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MountPoint {
-    /// Where it is mounted: a drive (`D:`, no parts) or a folder of another volume.
-    pub at: RulePath,
-    /// The place on the volume the mount shows (no anchor): the volume's root, except for a Linux bind mount of one of
-    /// its folders.
-    pub shows: RulePath,
-}
+mod points;
 
-impl MountPoint {
-    /// A mount of the whole volume at `at`.
-    pub fn whole(at: RulePath) -> MountPoint {
-        MountPoint { at, shows: RulePath { anchor: Name::from_raw(b""), parts: Vec::new() } }
-    }
-}
+use points::Listed;
+pub use points::MountPoint;
 
 /// One volume, as it is mounted now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,13 +211,6 @@ impl Mounts {
     }
 }
 
-/// A mount as the system lists it, before its volume's identity is read.
-struct Listed {
-    guid_path: String,
-    label: String,
-    points: Vec<MountPoint>,
-}
-
 /// The system's mounted volumes, each with the stable identity a scan reads from a folder on it. A mount whose identity
 /// can't be read (a file system without file IDs, a drive not ready, a mount point that is a file) or is not stable (a
 /// Linux file system with no UUID: no root can be on it) is left out, as are the pseudo file systems (`/proc`, `/sys`).
@@ -299,7 +280,7 @@ mod windows {
         FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
     };
 
-    use super::{Listed, MountPoint};
+    use super::points::{Listed, MountPoint};
 
     pub(super) fn listed() -> io::Result<Vec<Listed>> {
         let mut name = vec![0u16; 64];
@@ -386,47 +367,11 @@ mod windows {
 mod linux {
     use std::io;
 
-    use super::{Listed, parse_mountinfo};
+    use super::points::{Listed, parse_mountinfo};
 
     pub(super) fn listed() -> io::Result<Vec<Listed>> {
         Ok(parse_mountinfo(&std::fs::read("/proc/self/mountinfo")?))
     }
-}
-
-/// The mounts a `/proc/self/mountinfo` text lists: each line's mount point (field 5) showing its root (field 4), both
-/// with their octal escapes (`\040` for a space) read back. A line that doesn't read is left out.
-#[cfg(any(target_os = "linux", test))]
-fn parse_mountinfo(text: &[u8]) -> Vec<Listed> {
-    let posix = PathRules::Posix;
-    text.split(|&b| b == b'\n')
-        .filter_map(|line| {
-            let mut fields = line.split(|&b| b == b' ');
-            let shows = posix.parse_bytes(&unescape(fields.nth(3)?))?;
-            let at = posix.parse_bytes(&unescape(fields.next()?))?;
-            Some(Listed { guid_path: String::new(), label: String::new(), points: vec![MountPoint { at, shows }] })
-        })
-        .collect()
-}
-
-/// A mountinfo field with its octal escapes (`\040` for a space) read back.
-#[cfg(any(target_os = "linux", test))]
-fn unescape(field: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(field.len());
-    let mut i = 0;
-    while let Some(&b) = field.get(i) {
-        let code = field.get(i + 1..i + 4).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
-        match code {
-            Some(d) if b == b'\\' => {
-                out.push(d.iter().fold(0u8, |acc, c| acc.wrapping_mul(8).wrapping_add(c - b'0')));
-                i += 4;
-            }
-            _ => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    out
 }
 
 /// Elsewhere there is no table to read.
@@ -434,7 +379,7 @@ fn unescape(field: &[u8]) -> Vec<u8> {
 mod unsupported {
     use std::io;
 
-    use super::Listed;
+    use super::points::Listed;
 
     pub(super) fn listed() -> io::Result<Vec<Listed>> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "not supported on this platform"))
@@ -443,6 +388,7 @@ mod unsupported {
 
 #[cfg(test)]
 mod tests {
+    use super::points::parse_mountinfo;
     use super::*;
 
     fn path(rules: PathRules, text: &str) -> RulePath {

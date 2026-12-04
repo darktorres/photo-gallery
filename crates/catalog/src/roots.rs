@@ -30,7 +30,7 @@
 //!   next complete walk of it or of a folder above it sweeps it.
 //!
 //! The scan's other notes are split by what they describe (`ScanNote::lifecycle`): the conditions of a library folder
-//! (`duplicates`, `reparse`, `ambiguous`, `unpaired`, `volume-id`) are states keyed `(root, code)` and replaced only by a
+//! (`duplicates`, `reparse`, `ambiguous`, `unpaired`) are states keyed `(root, code)` and replaced only by a
 //! root walk; what one walk did (`replaced`, `rebound`) is an event of that walk, with its count.
 
 use rusqlite::types::Value;

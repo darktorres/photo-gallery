@@ -37,8 +37,6 @@ pub struct ScanStats {
     pub refused_mounts: u64,
     /// The first of those folders, with the reason (`FAILURES_KEPT`).
     pub refused_mount_list: Vec<RefusedMount>,
-    /// Devices whose identity is their device number, not a file system's UUID: their identities can change at a restart.
-    pub volume_fallbacks: u64,
     /// What the pairing did: its counts, and the replaced rows and dropped temp files the caller acts on.
     pub pairing: Pairing,
 }

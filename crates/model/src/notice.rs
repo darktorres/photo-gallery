@@ -234,21 +234,17 @@ pub enum ScanNote {
     /// Rows whose file was found again under a new identity (a renumbered drive, or a move while closed).
     #[serde(rename = "rebound")]
     Rebound,
-    /// Volumes with no file system UUID: their files are identified by a device number, which a restart can renumber.
-    #[serde(rename = "volume-id")]
-    VolumeFallback,
 }
 
 impl ScanNote {
     /// Every note, in the inbox's order.
-    pub const ALL: [ScanNote; 7] = [
+    pub const ALL: [ScanNote; 6] = [
         ScanNote::Duplicates,
         ScanNote::SkippedReparse,
         ScanNote::Ambiguous,
         ScanNote::UnpairedWithData,
         ScanNote::Replaced,
         ScanNote::Rebound,
-        ScanNote::VolumeFallback,
     ];
 
     /// The note's code: what it is stored as, and what its words select on.
@@ -260,13 +256,12 @@ impl ScanNote {
             ScanNote::UnpairedWithData => "unpaired",
             ScanNote::Replaced => "replaced",
             ScanNote::Rebound => "rebound",
-            ScanNote::VolumeFallback => "volume-id",
         }
     }
 
     /// Whether the user should act on it (a warning), not only know it.
     pub fn is_warning(self) -> bool {
-        matches!(self, ScanNote::Ambiguous | ScanNote::UnpairedWithData | ScanNote::VolumeFallback)
+        matches!(self, ScanNote::Ambiguous | ScanNote::UnpairedWithData)
     }
 
     /// How the inbox keeps the note, by what it describes (see the module docs): a condition of the library folder
@@ -275,11 +270,9 @@ impl ScanNote {
     /// walk, with its count.
     pub fn lifecycle(self) -> NoteLifecycle {
         match self {
-            ScanNote::Duplicates
-            | ScanNote::SkippedReparse
-            | ScanNote::Ambiguous
-            | ScanNote::UnpairedWithData
-            | ScanNote::VolumeFallback => NoteLifecycle::Condition,
+            ScanNote::Duplicates | ScanNote::SkippedReparse | ScanNote::Ambiguous | ScanNote::UnpairedWithData => {
+                NoteLifecycle::Condition
+            }
             ScanNote::Replaced | ScanNote::Rebound => NoteLifecycle::Event,
         }
     }
@@ -2192,10 +2185,6 @@ mod tests {
                 r#"{"kind":"folder-refused","folder":{"anchor":"D:","parts":[]},"reason":{"reason":"not-ntfs","file_system":"FAT32"}}"#,
             ),
             (
-                Notice::ScanNote { root: sample_location(&[]), note: ScanNote::VolumeFallback, count: 1 },
-                r#"{"kind":"scan-note","root":{"volume":7,"parts":[]},"note":"volume-id","count":1}"#,
-            ),
-            (
                 Notice::CatalogRebuilt {
                     kept: "k".into(),
                     why: "w".into(),
@@ -2328,11 +2317,9 @@ mod tests {
         let root = sample_location(&["Photos"]);
         for note in ScanNote::ALL {
             let expected = match note {
-                ScanNote::Duplicates
-                | ScanNote::SkippedReparse
-                | ScanNote::Ambiguous
-                | ScanNote::UnpairedWithData
-                | ScanNote::VolumeFallback => NoteLifecycle::Condition,
+                ScanNote::Duplicates | ScanNote::SkippedReparse | ScanNote::Ambiguous | ScanNote::UnpairedWithData => {
+                    NoteLifecycle::Condition
+                }
                 ScanNote::Replaced | ScanNote::Rebound => NoteLifecycle::Event,
             };
             assert_eq!(note.lifecycle(), expected, "{note:?}");

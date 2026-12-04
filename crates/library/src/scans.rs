@@ -49,7 +49,6 @@ pub fn scan_notices(root: &Location, stats: &ScanStats) -> ScanNotices {
         (ScanNote::UnpairedWithData, stats.pairing.unpaired_with_data),
         (ScanNote::Replaced, stats.pairing.replaced),
         (ScanNote::Rebound, stats.pairing.rebound),
-        (ScanNote::VolumeFallback, stats.volume_fallbacks),
     ];
     let mut found = ScanNotices::default();
     for (note, count) in notes {
@@ -87,15 +86,14 @@ mod tests {
                 reason: RefusedReason::NotNtfs { file_system: "vfat".into() },
             }],
             duplicates: 3,
-            volume_fallbacks: 1,
             ..ScanStats::default()
         };
         stats.pairing.rebound = 4;
         let notices = scan_notices(&root, &stats);
         let note = |note, count| Notice::ScanNote { root: root.clone(), note, count };
-        assert_eq!(notices.conditions, [note(ScanNote::Duplicates, 3), note(ScanNote::VolumeFallback, 1)]);
+        assert_eq!(notices.conditions, [note(ScanNote::Duplicates, 3)]);
         assert_eq!(notices.events, [note(ScanNote::Rebound, 4)]);
-        assert_eq!(notices.all().count(), 3);
+        assert_eq!(notices.all().count(), 2);
         let a = Location::new(1, rules.parse("/a").unwrap().parts);
         assert_eq!(scan_notices(&a, &ScanStats::default()), ScanNotices::default());
     }
@@ -105,7 +103,7 @@ mod tests {
     fn every_note_is_a_condition_or_an_event() {
         let rules = pg_model::rules::PathRules::Posix;
         let root = Location::new(1, rules.parse("/photos").unwrap().parts);
-        let mut stats = ScanStats { duplicates: 1, skipped_reparse: 1, volume_fallbacks: 1, ..ScanStats::default() };
+        let mut stats = ScanStats { duplicates: 1, skipped_reparse: 1, ..ScanStats::default() };
         stats.pairing.ambiguous = 1;
         stats.pairing.unpaired_with_data = 1;
         stats.pairing.replaced = 1;

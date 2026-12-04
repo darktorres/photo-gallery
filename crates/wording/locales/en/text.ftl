@@ -246,7 +246,6 @@ msg-notice-scan-note-title = { $kind ->
     [unpaired] Missing files kept
     [replaced] Files replaced
     [rebound] Files found again
-    [volume-id] Volumes without a UUID
    *[other] A scan note
 }
 msg-notice-scan-note-body = { $root }: { $kind ->
@@ -256,7 +255,6 @@ msg-notice-scan-note-body = { $root }: { $kind ->
     [unpaired] { $text } missing files kept their ratings; no file was found for them
     [replaced] { $text } files were replaced by new files with the same name; their content was reset
     [rebound] { $text } files were found under a new identity and kept their ratings
-    [volume-id] { $text } volumes have no file system UUID, so their files are told apart by a device number that a restart can renumber
    *[other] { $text } scan notes
 }
 msg-notice-round-failed-title = The background job failed

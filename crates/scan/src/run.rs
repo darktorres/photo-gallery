@@ -141,6 +141,11 @@ pub(crate) fn walk_paced<L: Listing>(
     let root_device = lister.device(&root_dir);
     let root_volume =
         lister.volume(&root_dir).map_err(|e| Error::step(format!("the volume of {}", rules.display(full)), e))?;
+    // A volume with no stable identity (or one another device holds) is refused, as the library refuses it when added.
+    let Some(root_volume) = root_volume else {
+        drop(setup);
+        return Err(refuse(catalog, root, ctl, RefusedReason::NoStableIdentity)?);
+    };
     if root_volume != root.volume() {
         drop(setup);
         return Err(refuse(catalog, root, ctl, RefusedReason::VolumeChanged)?);

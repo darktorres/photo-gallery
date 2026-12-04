@@ -26,19 +26,18 @@ pub trait Listing: Send {
     /// The device the folder is on, as its entries number theirs (`Entry::device`): none where every folder is on one
     /// volume (Windows).
     fn device(&self, dir: &Self::Dir) -> Option<u64>;
-    /// The volume the folder is on: the root's. A folder below it has its volume from its entry (`volume_of_device`).
-    fn volume(&mut self, dir: &Self::Dir) -> io::Result<u64>;
+    /// The volume the folder is on, by its stable identity: `None` when it has none, or another device holds it, and the
+    /// folder is refused. A folder below the root has its volume from its entry (`volume_of_device`).
+    fn volume(&mut self, dir: &Self::Dir) -> io::Result<Option<u64>>;
     /// Passes each entry of the open folder to `each`, in the order the system lists them, until the listing ends or
     /// `each` breaks it: the result is then `Break`, and no entry after the one it broke on is given.
     fn each(&mut self, dir: &Self::Dir, each: impl FnMut(Entry<'_>) -> ControlFlow<()>) -> io::Result<ControlFlow<()>>;
-    /// The identity of device `device`, from `probe`, a path on it. Kept, so that a second device with the same identity
-    /// is told apart. The walk calls it on its own thread, in the order it lists the folders: the identities are the
-    /// same as a walk with no workers gives.
-    fn volume_of_device(&mut self, device: u64, probe: &[Unit]) -> u64;
+    /// The identity of device `device`, from `probe`, a path on it: `None` when the device has none, or another device
+    /// holds it. Kept, so that a second device with the same identity is refused. The walk calls it on its own thread, in
+    /// the order it lists the folders: the identities are the same as a walk with no workers gives.
+    fn volume_of_device(&mut self, device: u64, probe: &[Unit]) -> Option<u64>;
     /// Whether the folder at `path`, on a device other than the root's, may be walked into: the reason it may not, if not.
     fn check_mount(&mut self, path: &[Unit]) -> Result<(), RefusedReason>;
-    /// How many devices were given their device number as their identity (no UUID, or the UUID of another device).
-    fn fallback_volumes(&self) -> u64;
     /// A lister of its own for a worker thread. A worker only lists, so it starts with no device identities.
     fn fresh(&self) -> Self;
 }
@@ -54,7 +53,7 @@ impl Listing for Lister {
         Lister::device(self, dir)
     }
 
-    fn volume(&mut self, dir: &Self::Dir) -> io::Result<u64> {
+    fn volume(&mut self, dir: &Self::Dir) -> io::Result<Option<u64>> {
         Lister::folder_volume(self, dir)
     }
 
@@ -62,16 +61,12 @@ impl Listing for Lister {
         Lister::each(self, dir, each)
     }
 
-    fn volume_of_device(&mut self, device: u64, probe: &[Unit]) -> u64 {
+    fn volume_of_device(&mut self, device: u64, probe: &[Unit]) -> Option<u64> {
         Lister::map_device(self, device, probe)
     }
 
     fn check_mount(&mut self, path: &[Unit]) -> Result<(), RefusedReason> {
         refusal::check_mount(path)
-    }
-
-    fn fallback_volumes(&self) -> u64 {
-        Lister::fallback_volumes(self)
     }
 
     fn fresh(&self) -> Lister {

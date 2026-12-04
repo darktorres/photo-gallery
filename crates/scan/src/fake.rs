@@ -130,13 +130,13 @@ impl Listing for TreeListing {
         Some(self.root_volume)
     }
 
-    fn volume(&mut self, _dir: &Self::Dir) -> io::Result<u64> {
-        Ok(self.root_volume)
+    fn volume(&mut self, _dir: &Self::Dir) -> io::Result<Option<u64>> {
+        Ok(Some(self.root_volume))
     }
 
     /// The fake's devices are its identities: a device is the volume it is.
-    fn volume_of_device(&mut self, device: u64, _probe: &[Unit]) -> u64 {
-        device
+    fn volume_of_device(&mut self, device: u64, _probe: &[Unit]) -> Option<u64> {
+        Some(device)
     }
 
     fn check_mount(&mut self, path: &[Unit]) -> Result<(), RefusedReason> {
@@ -144,10 +144,6 @@ impl Listing for TreeListing {
             return Err(RefusedReason::Nfs);
         }
         Ok(())
-    }
-
-    fn fallback_volumes(&self) -> u64 {
-        0
     }
 
     fn fresh(&self) -> TreeListing {

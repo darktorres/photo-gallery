@@ -3,7 +3,9 @@
 //! its place on the volume, and a volume keeps its identity (its stable serial, [`crate::dir::Lister::stable_volume`])
 //! under whatever letter it is given. The table turns the one into the other at the edges: the location of a path the
 //! user gives ([`MountTable::locate`]), and the path the system opens for a location ([`MountTable::full`]). A volume in
-//! no mount is offline. This is also the mounted-volumes listing of `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
+//! no mount is offline. A mount whose volume has no stable identity, or shares one with another device, is refused: the
+//! table keeps its points, so a folder under them is located nowhere, rather than on the volume above it (the owner's
+//! decision of 2026-12-03). This is also the mounted-volumes listing of `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
 //!
 //! A table is a value: the system's ([`read_system`], read at start and again when a device comes or goes), or one a test
 //! makes ([`MountTable::new`]). [`Mounts`] holds the table the app reads, and is changed in place when the drives
@@ -37,17 +39,26 @@ pub struct Mount {
 }
 
 /// The mounted volumes, each once, with the rules their mount points are written under. A volume that is in none of them
-/// is offline.
+/// is offline. The refused mount points are kept apart: a folder under one has no volume to be located on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountTable {
     rules: PathRules,
     mounts: Vec<Mount>,
+    refused: Vec<RulePath>,
 }
 
 impl MountTable {
     /// A table with no volume mounted, under `rules`.
     pub fn empty(rules: PathRules) -> MountTable {
-        MountTable { rules, mounts: Vec::new() }
+        MountTable { rules, mounts: Vec::new(), refused: Vec::new() }
+    }
+
+    /// The table with `refused` mount points added: the mounts whose volume has no stable identity, or shares one with
+    /// another device. A folder under one of them is located nowhere.
+    #[must_use]
+    pub fn with_refused(mut self, refused: Vec<RulePath>) -> MountTable {
+        self.refused = refused;
+        self
     }
 
     /// The table of `mounts`, whose points are written under `rules`. Two mounts of one volume (a Linux bind mount, a volume at a drive and a folder) are one,
@@ -75,7 +86,7 @@ impl MountTable {
             m.points.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
             m.points.dedup();
         }
-        MountTable { rules, mounts: merged }
+        MountTable { rules, mounts: merged, refused: Vec::new() }
     }
 
     /// The rules the mount points, and the paths the table makes, are written under.
@@ -103,17 +114,21 @@ impl MountTable {
 
     /// The location of the full path `path`: the volume and place of the deepest mount point the path is under (so a
     /// folder mounted inside another volume is its own volume's), the place being what that point shows followed by the
-    /// rest of the path. `None` when no mounted volume holds it.
+    /// rest of the path. `None` when no mounted volume holds it, or when the deepest mount point is a refused one: a
+    /// volume with no stable identity is refused, so a folder under it is not placed on the volume above it.
     pub fn locate(&self, path: &RulePath) -> Option<Location> {
         let rules = self.rules;
-        let (volume, point) = self
-            .mounts
-            .iter()
-            .flat_map(|m| m.points.iter().map(move |p| (m.volume, p)))
-            .filter(|(_, p)| rules.is_under(path, &p.at))
-            .max_by_key(|(_, p)| p.at.parts.len())?;
-        let rest = path.parts.get(point.at.parts.len()..).unwrap_or_default();
-        Some(Location::new(volume, point.shows.parts.iter().chain(rest).cloned().collect()))
+        // (the volume, where it is mounted, what it shows there): a refused mount has no volume and shows nothing.
+        let identified =
+            self.mounts.iter().flat_map(|m| m.points.iter().map(move |p| (Some(m.volume), &p.at, Some(&p.shows))));
+        let refused = self.refused.iter().map(|at| (None, at, None));
+        let (volume, at, shows) = identified
+            .chain(refused)
+            .filter(|(_, at, _)| rules.is_under(path, at))
+            .max_by_key(|(_, at, _)| at.parts.len())?;
+        let (volume, shows) = (volume?, shows?);
+        let rest = path.parts.get(at.parts.len()..).unwrap_or_default();
+        Some(Location::new(volume, shows.parts.iter().chain(rest).cloned().collect()))
     }
 
     /// The path the system opens for `loc`: through the first of its volume's points that shows its place. `None` when
@@ -217,7 +232,9 @@ impl Mounts {
 pub fn read_system() -> io::Result<MountTable> {
     let rules = crate::native::PATH_RULES;
     let mut lister = crate::dir::Lister::new();
-    let mut mounts = Vec::new();
+    // Each identified mount, with the device it is on, and the mount points of the refused ones.
+    let mut found: Vec<(Option<u64>, Mount)> = Vec::new();
+    let mut refused: Vec<RulePath> = Vec::new();
     for Listed { guid_path, label, points } in listed()? {
         let Some(first) = points.first() else { continue };
         // The point as the lister opens a folder: without a trailing separator (`D:` for `D:\`, which it adds back),
@@ -230,20 +247,32 @@ pub fn read_system() -> io::Result<MountTable> {
         if pseudo(&units) {
             continue;
         }
-        let volume = match lister.open(&units).and_then(|dir| lister.stable_volume(&dir)) {
-            Ok(Some(volume)) => volume,
-            Ok(None) => {
+        let identity = lister.open(&units).and_then(|dir| Ok((lister.device(&dir), lister.stable_volume(&dir)?)));
+        match identity {
+            Ok((device, Some(volume))) => found.push((device, Mount { volume, label, guid_path, points })),
+            Ok((_, None)) => {
                 tracing::trace!(point = %rules.display(&first.at), "mounts.no_stable_identity");
-                continue;
+                refused.extend(points.into_iter().map(|p| p.at));
             }
             Err(e) => {
                 tracing::trace!(point = %rules.display(&first.at), error = %e, "mounts.identity_unreadable");
-                continue;
+                refused.extend(points.into_iter().map(|p| p.at));
             }
-        };
-        mounts.push(Mount { volume, label, guid_path, points });
+        }
     }
-    Ok(MountTable::new(rules, mounts))
+    // Two devices with one identity (a clone of a disk) are refused, both of them, so the table does not depend on the
+    // order the system lists them in. The mounts of one device (a bind mount) are one volume, merged by the table.
+    let mut mounts = Vec::new();
+    for (device, mount) in &found {
+        let shared = found.iter().any(|(other, m)| m.volume == mount.volume && other != device);
+        if shared {
+            tracing::trace!(volume = mount.volume, "mounts.shared_identity");
+            refused.extend(mount.points.iter().map(|p| p.at.clone()));
+        } else {
+            mounts.push(mount.clone());
+        }
+    }
+    Ok(MountTable::new(rules, mounts).with_refused(refused))
 }
 
 /// Whether the mount at `units` is a pseudo file system (Linux: the kernel's own entries, not files).
@@ -489,19 +518,38 @@ mod tests {
         );
     }
 
-    /// The system's table holds the volume the test runs on, and gives its folder back as it is.
+    /// The system's table and a scan agree on the folder the test runs in. Where the folder's volume has a stable identity,
+    /// the table locates the folder on that volume, and gives its folder back as it is. Where it has none (a fuse or
+    /// network mount, a container's overlay), the volume is refused, and the table locates the folder nowhere: it is not
+    /// placed on the volume above it.
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
-    fn the_system_table_holds_the_folder_the_test_runs_in() {
+    fn the_system_table_and_a_scan_agree_on_the_folder_the_test_runs_in() {
         let rules = crate::native::PATH_RULES;
         let here = crate::names::normalize_path(&std::env::current_dir().unwrap()).unwrap();
         let table = read_system().unwrap();
-        let loc = table.locate(&here).expect("the test's folder is on a mounted volume");
         let mut lister = crate::dir::Lister::new();
         let dir = lister.open(&crate::names::units_of(&rules.join(&here))).unwrap();
-        assert_eq!(lister.stable_volume(&dir).unwrap(), Some(loc.volume()), "the identity a scan reads");
-        let back = table.full(&loc).unwrap();
-        assert!(rules.same(&back, &here), "{} is not {}", rules.display(&back), rules.display(&here));
+        match lister.stable_volume(&dir).unwrap() {
+            Some(volume) => {
+                let loc = table.locate(&here).expect("an identified folder is on a mounted volume");
+                assert_eq!(loc.volume(), volume, "the identity a scan reads");
+                let back = table.full(&loc).unwrap();
+                assert!(rules.same(&back, &here), "{} is not {}", rules.display(&back), rules.display(&here));
+            }
+            None => assert_eq!(table.locate(&here), None, "a folder on a volume with no identity is located nowhere"),
+        }
+    }
+
+    #[test]
+    fn a_refused_mount_locates_nothing_under_it_and_the_volume_above_is_not_its_place() {
+        let p = PathRules::Posix;
+        let root = MountPoint::whole(p.parse("/").unwrap());
+        let root_mount = Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![root] };
+        let table = MountTable::new(p, vec![root_mount]).with_refused(vec![p.parse("/work").unwrap()]);
+        assert_eq!(table.locate(&p.parse("/home/a").unwrap()).map(|l| l.volume()), Some(1));
+        assert_eq!(table.locate(&p.parse("/work/photos").unwrap()), None, "under a refused mount: nowhere");
+        assert_eq!(table.locate(&p.parse("/work").unwrap()), None, "the refused mount point itself");
     }
 
     #[test]

@@ -845,6 +845,32 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         unreadable(&mut self.stats, &mut self.skipped, &mut self.batch, rules, self.at, path, error);
     }
 
+    /// Refuses an entry on a device with no stable identity, or one another device holds (the duplicate-serial rule): a
+    /// folder is recorded as a refused mount, as one on a refused file system is, and is not walked into; a file is not
+    /// listed. The same rule the root's volume meets when it is added and scanned.
+    fn refuse_unidentified(&mut self, job: &Job, e: &DirEntry) {
+        if e.ext.is_some() {
+            return;
+        }
+        let rules = self.lease.rules();
+        let child = job.path.child(&e.name);
+        let reason = RefusedReason::NoStableIdentity;
+        self.stats.refused_mounts += 1;
+        if self.stats.refused_mount_list.len() < FAILURES_KEPT {
+            self.stats.refused_mount_list.push(RefusedMount { mount: child.clone(), reason: reason.clone() });
+        }
+        if self.stats.refused_mounts <= WARNED_FOLDERS {
+            tracing::warn!(
+                class = "refused_mount",
+                folder = %rules.display(&child),
+                reason = %reason,
+                "a folder under the library is on a volume with no stable identity: not walked"
+            );
+        }
+        self.skipped.push(Skip { location: self.at.of(&child), reason: SkipReason::RefusedMount });
+        self.batch.failed.push((child, FolderFailure::MountRefused, reason.to_string()));
+    }
+
     /// Decides one kept entry of folder `job`, at place `at` of its listing. A folder is pushed as a frame (a child, or
     /// recorded as skipped: a reparse folder, a folder whose name is skipped, a cycle, or a refused mount). A reparse file
     /// is marked seen by its identity. A media file is returned, for the caller to claim and decide: the inline path
@@ -855,7 +881,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         let other = other_device(&e, job.device);
         // The identity of an entry on another device is the walk's to find, here, in walk order: the same probes and the
         // same claims a walk with no workers makes.
-        let volume = if other {
+        let identity = if other {
             match (lister.as_deref_mut(), e.device) {
                 (Some(lister), Some(device)) => {
                     let probe = units_of(&rules.join(&job.path.child(&e.name)));
@@ -865,7 +891,12 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 _ => return Err(Error::invalid("an entry on another device was met without the lister that finds it")),
             }
         } else {
-            job.volume
+            Some(job.volume)
+        };
+        // A device with no stable identity, or one another device holds, is refused (see `refuse_unidentified`).
+        let Some(volume) = identity else {
+            self.refuse_unidentified(job, &e);
+            return Ok(None);
         };
         if e.reparse {
             self.stats.skipped_reparse += 1;
@@ -1411,7 +1442,6 @@ pub(crate) fn walk_leased<L: Listing>(
         }
         stats.pairing = std::mem::take(partial);
         stats.complete = complete;
-        stats.volume_fallbacks = lister.fallback_volumes();
         Ok(stats)
     })
 }

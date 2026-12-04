@@ -540,17 +540,13 @@ mod windows {
             Lister { wide: NativePath::default(), buf: vec![0; 8192] }
         }
 
-        /// The devices given their device number as identity: none on Windows, where a volume's serial is always there.
-        pub fn fallback_volumes(&self) -> u64 {
-            0
+        /// The volume a folder is on: NTFS's 64-bit volume serial number, which is the identity itself. Always there on
+        /// NTFS; a folder on another file system is refused before it is listed (`pg_scan`'s checks).
+        pub fn folder_volume(&mut self, dir: &Dir) -> io::Result<Option<u64>> {
+            self.stable_volume(dir)
         }
 
-        /// The volume a folder is on: NTFS's 64-bit volume serial number, which is the identity itself.
-        pub fn folder_volume(&mut self, dir: &Dir) -> io::Result<u64> {
-            dir.volume()
-        }
-
-        /// The stable identity of the volume a folder is on: its serial, which a volume always has here.
+        /// The stable identity of the volume a folder is on: its serial. `None` never happens on NTFS.
         pub fn stable_volume(&mut self, dir: &Dir) -> io::Result<Option<u64>> {
             dir.volume().map(Some)
         }
@@ -562,9 +558,9 @@ mod windows {
         }
 
         /// The identity of device `device`, from a path on it. Never called: no entry here carries a device.
-        pub fn map_device(&mut self, device: u64, probe: &[Unit]) -> u64 {
+        pub fn map_device(&mut self, device: u64, probe: &[Unit]) -> Option<u64> {
             let _ = probe;
-            device
+            Some(device)
         }
 
         /// Open the folder `path` for listing. A drive root (`D:`) names the drive's current folder, so the path is
@@ -671,12 +667,10 @@ mod unix {
     /// (`std::fs::read_dir` holds its own buffer).
     #[derive(Default)]
     pub struct Lister {
-        /// The stable identity of each device seen, by its device number (see `Lister::folder_volume`).
-        volumes: std::collections::BTreeMap<u64, u64>,
-        /// The devices that hold each identity, so a second device with the same one is found.
+        /// The identity each device was given, by its device number: `None` for a device refused (see `Lister::identify`).
+        volumes: std::collections::BTreeMap<u64, Option<u64>>,
+        /// The device that holds each identity, so a second device with the same one is found.
         claimed: std::collections::BTreeMap<u64, u64>,
-        /// How many devices were given their device number as their identity (no UUID, or a clone of another's).
-        fallbacks: u64,
     }
 
     impl Lister {
@@ -685,25 +679,20 @@ mod unix {
             Lister::default()
         }
 
-        /// The devices given their device number as identity (see `Lister::folder_volume`).
-        pub fn fallback_volumes(&self) -> u64 {
-            self.fallbacks
-        }
-
         /// The device a folder is on, as a listing numbers it (`Entry::device`).
         pub fn device(&self, dir: &Dir) -> Option<u64> {
             Some(dir.dev)
         }
 
-        /// The volume a folder is on: its stable identity (see `Lister::identify`).
-        pub fn folder_volume(&mut self, dir: &Dir) -> io::Result<u64> {
+        /// The volume a folder is on, by its stable identity (see `Lister::identify`). `None`: the volume has none, or
+        /// another device holds it, so the folder is refused.
+        pub fn folder_volume(&mut self, dir: &Dir) -> io::Result<Option<u64>> {
             Ok(self.identify(dir.dev, &dir.path.join("")))
         }
 
         /// The stable identity of the volume a folder is on (its file system's UUID, or an ext `f_fsid`), `None` when it
-        /// has none and its device number, which a restart can change, is all there is. Not kept for the listing, so a
-        /// clone's device is not told apart here: two mounted volumes with one identity are refused (the duplicate-serial
-        /// rule), not merged.
+        /// has none. Not claimed for the listing: the mount table reads each mount's identity with it, and then refuses
+        /// both mounts of two that share one (the duplicate-serial rule), so the result does not depend on their order.
         pub fn stable_volume(&mut self, dir: &Dir) -> io::Result<Option<u64>> {
             Ok(volume_id(dir.dev, &dir.path.join("")))
         }
@@ -711,31 +700,30 @@ mod unix {
         /// The stable identity of device `device`, from a path on it (a probe: an entry's path, or the folder's). A walk
         /// calls it on its own thread, in the order it lists, so that two devices with one identity are told apart as
         /// the walk meets them (`identify`).
-        pub fn map_device(&mut self, device: u64, probe: &[Unit]) -> u64 {
+        pub fn map_device(&mut self, device: u64, probe: &[Unit]) -> Option<u64> {
             self.identify(device, Path::new(OsStr::from_bytes(probe)))
         }
 
         /// The stable identity of the volume device `dev` is, found from `probe` (a path on the volume) and kept for the
-        /// listing. A device whose identity an earlier one holds (a clone of its disk) keeps its device number, and is
-        /// counted, so its files stay apart from the other's.
-        fn identify(&mut self, dev: u64, probe: &Path) -> u64 {
+        /// listing. A volume with no identity, or whose identity an earlier device holds (a clone of its disk, or a
+        /// btrfs subvolume's device), is refused: `None`. The walk refuses a folder on a refused volume, the same as a
+        /// volume the library cannot identify at all.
+        fn identify(&mut self, dev: u64, probe: &Path) -> Option<u64> {
             if let Some(id) = self.volumes.get(&dev) {
                 return *id;
             }
             let id = match volume_id(dev, probe) {
                 Some(id) if !self.claimed.contains_key(&id) => {
                     self.claimed.insert(id, dev);
-                    id
+                    Some(id)
                 }
                 Some(id) => {
-                    tracing::trace!(device = dev, identity = id, "a device with another's identity is kept apart");
-                    self.fallbacks += 1;
-                    dev
+                    tracing::trace!(device = dev, identity = id, "a device with another's identity is refused");
+                    None
                 }
                 None => {
-                    crate::diag::failure("volume_identity", "a device with no stable identity is kept by its number");
-                    self.fallbacks += 1;
-                    dev
+                    tracing::trace!(device = dev, "a device with no stable identity is refused");
+                    None
                 }
             };
             self.volumes.insert(dev, id);
@@ -794,14 +782,14 @@ mod unix {
 
     /// The stable identity of the volume that device `dev` is: the file system's UUID (from the kernel, or from udev's
     /// database), or, for an ext file system, its `f_fsid` (which the kernel builds from the UUID). None when there is none
-    /// (procfs, tmpfs, FAT without a UUID in udev's database): the device number is all there is then. `probe` is a path on
-    /// the volume.
+    /// (procfs, tmpfs, a fuse or network mount, FAT without a UUID in udev's database): such a volume is refused, since the
+    /// device number a restart can change is no identity. `probe` is a path on the volume.
     #[cfg(target_os = "linux")]
     fn volume_id(dev: u64, probe: &Path) -> Option<u64> {
         linux_ids::volume_id(dev, probe)
     }
 
-    /// Elsewhere the device number is the identity.
+    /// Elsewhere there is no UUID to read, so no volume has an identity (and every folder is refused).
     #[cfg(not(target_os = "linux"))]
     fn volume_id(dev: u64, probe: &Path) -> Option<u64> {
         let _ = (dev, probe);
@@ -1000,7 +988,10 @@ mod listing_tests {
         // The crate's own folder: read, never written.
         let mut lister = Lister::new();
         let dir = lister.open(&units_of(env!("CARGO_MANIFEST_DIR").as_bytes())).unwrap();
-        assert_ne!(lister.folder_volume(&dir).unwrap(), 0, "the folder's volume has an identity");
+        // A folder's volume is its stable identity, or none (refused): never a device number.
+        let volume = lister.folder_volume(&dir).unwrap();
+        assert_eq!(volume, lister.stable_volume(&dir).unwrap(), "the listing's identity is the volume's");
+        assert_ne!(volume, Some(0), "an identity is never zero");
         let wanted = units_of(b"Cargo.toml");
         let mut found = None;
         // The callback never breaks, so the listing is never cut short.
@@ -1030,20 +1021,18 @@ mod listing_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn each_entry_carries_its_own_device_across_a_mount() {
-        // `/proc` is a mount of its own (procfs), so it is on a different device from `/`. Each entry carries the volume
-        // of its own `lstat`'s device: procfs's, or, for a path a container masks with a bind mount (Docker does, for
-        // some of /proc), that mount's. A volume is the device's stable identity (`Lister::folder_volume`), not its
-        // device number, so the check is that the identities follow the devices: one identity per device, a different
-        // one for each device, and procfs's own entries on the folder's. It fails if every entry took the folder's.
+        // `/proc` is a mount of its own (procfs), so it is on a different device from `/`. Each entry carries the device
+        // of its own `lstat`. Procfs has no identity, so its entries are refused (`map_device` gives `None`); a path a
+        // container masks with a bind mount (Docker does, for some of /proc) has its mount's identity, if it has one.
+        // The check: the identities that are given follow the devices, one per device, and none is shared. It fails if
+        // procfs's entries were given an identity, or two devices share one.
         use std::collections::BTreeMap;
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::MetadataExt;
         let mut lister = Lister::new();
-        let root = lister.open(&units_of(b"/")).unwrap();
         let proc = lister.open(&units_of(b"/proc")).unwrap();
-        let proc_volume = lister.folder_volume(&proc).unwrap();
-        assert_ne!(lister.folder_volume(&root).unwrap(), proc_volume);
+        assert_eq!(lister.folder_volume(&proc).unwrap(), None, "procfs has no stable identity, so it is refused");
         let proc_dev = std::fs::metadata("/proc").unwrap().dev();
         let mut seen = Vec::new();
         let walked = lister
@@ -1064,11 +1053,12 @@ mod listing_tests {
             let volume = lister.map_device(device, probe.as_os_str().as_bytes());
             assert_eq!(*by_device.entry(own).or_insert(volume), volume, "the entry {shown:?} of /proc");
             if own == proc_dev {
-                assert_eq!(volume, proc_volume, "the entry {shown:?} of /proc");
+                assert_eq!(volume, None, "the entry {shown:?} of /proc is refused");
             }
         }
-        let identities: std::collections::BTreeSet<_> = by_device.values().collect();
-        assert_eq!(identities.len(), by_device.len(), "two devices share an identity: {by_device:?}");
+        let given: Vec<u64> = by_device.values().flatten().copied().collect();
+        let identities: std::collections::BTreeSet<_> = given.iter().collect();
+        assert_eq!(identities.len(), given.len(), "two devices share an identity: {by_device:?}");
     }
 }
 

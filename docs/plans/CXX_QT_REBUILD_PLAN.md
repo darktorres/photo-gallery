@@ -1,0 +1,275 @@
+# cxx-qt rebuild cost: approved plan
+
+Status: investigation complete. All four options are approved. No repo source has changed yet. Pushing to the fork, the rev bump, and commits still need an explicit go-ahead (section 6). Open investigation items are in section 7.
+
+## 1. Problem
+
+A small change in the codebase reruns the whole cxx-qt step of the desktop build, about 52 to 56 s, most of it in serial tool runs. The goal is to make a change rerun only the work it affects.
+
+## 2. Findings
+
+### 2.1 Why the desktop build script reruns
+
+The cxx-qt step is the `build.rs` of `pg-desktop` (`crates/desktop/build.rs`). It calls `cxx-qt-build`, the darktorres fork at rev `dea85563130476d4cba64e3a48d8d6f7211ff29b`, patched in the root `Cargo.toml` (`[patch.crates-io]`).
+
+The build script reruns when:
+
+1. **A registered input changes.** The 31 bridges under `crates/desktop/src/bridges/`, the C++ files, the QML (45 `.qml` files in `crates/desktop/qml`, one `pg.gallery` module), the resources, and the env vars `PG_QT_STATIC`, `PG_QT_DIR`, `PG_FFMPEG_STATIC`.
+2. **A build-dependency changes.** `pg-desktop` has `pg-platform` in `[build-dependencies]` (`crates/desktop/Cargo.toml:50`), so a change to `pg-platform` or to `pg-model` (a dependency of `pg-platform`) reruns it. Normal dependencies do not rerun build scripts.
+3. **A new cargo unit configuration.** A different command, profile, or feature set gets its own full cxx-qt build. Measured: a fresh config recompiled 33 crates in 8m 17s; the unchanged second run took 1.07 s.
+
+The build directory uses the new layout (`target/debug/build/<pkg>/<hash>/{out,run,fingerprint}`). The layout has been on by default since cargo 1.100 (`build.build-dir-new-layout` is stabilized; cargo `src/workspace/features.rs`). That is from reading the cargo source, not from running it.
+
+### 2.2 Why the whole module is rebuilt
+
+`cxx-qt-build` `build()` (`crates/cxx-qt-build/src/lib.rs:1268`) has no per-bridge granularity:
+
+- `dir::clean` deletes the export directory on every run (`:1269`).
+- Every bridge's C++ is regenerated (`generate_cxxqt_cpp_files`, `:269`).
+- moc runs on every bridge (`moc_cpp_files`, `:781`), one after another.
+- qmlcachegen runs on every QML file and rcc on every resource, one after another in `build_qml_modules`.
+- Every object goes into one `cc::Build::compile` (`:1394`). `cc` 1.9.0 has no up-to-date check.
+
+`write_if_changed` (`utils.rs:17`) avoids rewriting unchanged files, but it does not skip the tool runs that produce them. The moc, qmlcachegen, and rcc wrappers in `qt-build-utils/src/tool/` have no skip checks (`moc.rs:91`, `qmlcachegen.rs:50`, `rcc.rs:57`).
+
+### 2.3 Where the desktop build script's time goes
+
+Measured with in-process timestamp probes in a scratch copy of cxx-qt-build and qt-build-utils (`scratchpad\cxxqt-prof`, outside the repo). Latest probed run, 56.1 s wall, one run:
+
+| Phase | Time | Detail |
+|---|---|---|
+| Setup and header export | 0.5 s | |
+| Bridge generation (cxx-qt-gen, 31 bridges) | 1.0 s | parsing 0.9 s |
+| Bridge moc | 16.5 s | 33 moc compiles, 14.2 s, serial; wrapper setup 2.5 s, mostly `moc --help` |
+| QML registration | 20.2 s | 45 qmlcachegen compiles, 15.9 s, serial; the plugin moc and rcc 1.6 s; builtins moc and the rest 0.9 s; `--help` checks sit inside these |
+| Init | 1.3 s | |
+| C++ compile (`cc`) | 17.1 s | 9.5 s in an earlier run; kache serves most objects |
+
+All `--help` checks together are 1.9 s over 84 runs. Every phase is accounted for by the probes. The `cc` time varies between runs.
+
+### 2.4 Touch experiments
+
+Mtime-only touches (content unchanged, mtime restored, `git diff` empty each time):
+
+| Touched file | What reran | Wall time |
+|---|---|---|
+| `crates/desktop/src/bridges/words_bridge.rs` | pg-desktop only | 1m 05s |
+| `crates/platform/src/args.rs` | pg-platform, 26 dependents, desktop build script | 1m 04s |
+| `crates/model/src/turns.rs` | pg-model, pg-platform, desktop build script | 1m 08s |
+
+Video's build script (`pg-video`) takes about 1 s. It also reruns through `pg-platform` as a build-dependency.
+
+### 2.5 Trigger frequency
+
+The analysis method for these counts is not recorded here. Re-run it before relying on them.
+
+- 49 of the last 300 commits touched desktop build inputs (bridges, QML, C++, resources, `build.rs`).
+- 66 touched `pg-platform` or `pg-model`. Of those, 47 touched nothing else in the desktop build, so they reran the desktop build script only through the build-dependency cascade.
+
+### 2.6 Per-file qmlcachegen timings
+
+Each of the 45 QML files was timed alone against the current single-module `qmldir` (scratchpad `qmlc-perfile.csv`). Serial total: 16.6 s.
+
+### 2.7 Superseded readings
+
+These earlier results are wrong and should not be used:
+
+- A 52 s breakdown with a "16 s with no tool running" gap, and the claim that the gap was Rust-side generation. The process sampler missed short `--help` processes (about 20 ms each).
+- Moc spans of 4 to 44 s and qmlcachegen spans of 8 to 26 s. They were PID-reuse artifacts of a sampler that keyed processes by PID only.
+- "9 `cl` processes totalling about 2 s." The probed `cc` phase is 17 s.
+
+### 2.8 Parallel versus serial tool runs (standalone)
+
+Measured outside cargo, using the same commands the build runs:
+
+| Step | Serial | Parallel, 12 threads |
+|---|---|---|
+| moc, 31 bridge headers | 14.0 s | 3.2 s |
+| qmlcachegen, 45 desktop QML files | 17.2 s | 4.6 s |
+
+## 3. Approved options
+
+| Option | Where | Build-time effect | Churn |
+|---|---|---|---|
+| 3. Move `pg_platform::env` into a std-only `pg-env` crate; build scripts depend on it | repo | removes the build-dependency cascade (47 of 300 commits); about 45 to 56 s per cascade | low |
+| 4. Run moc and qmlcachegen on a thread pool; hoist the tool constructors so `--help` runs once | fork | moc and QML from about 36 s to about 8 to 10 s (estimate) | low |
+| 1. Incremental cxx-qt-build: cache moc, qmlcachegen, rcc, and object files | fork | removes about 38 s of moc and QML for unchanged inputs; a bridge edit reruns one moc and that bridge's QML | medium |
+| 2. Split bridges and QML into area crates, each with its own QML module | repo | a bridge edit reruns only its area's QML registration; see section 4.5 | high (accepted) |
+
+Order: option 3 first (smallest, independent), then option 4, then option 1 (on top of option 4, since both change the same loops), then option 2.
+
+## 4. Implementation
+
+### 4.1 Option 3: `pg-env`
+
+Facts from the code:
+- `crates/desktop/build.rs` uses `pg_platform::env` at lines 176, 180, 360, 366–369.
+- `crates/video/build.rs` uses it at lines 108 and 378.
+- Nothing else in either build script uses `pg_platform`.
+- `crates/platform/src/env.rs` (396 lines) is std-only with no crate references. Its tests read no files.
+- Its only caller outside the module is `set_process`, used by `crates/platform/src/audio.rs:31`. `set_process` is `pub(crate)` today.
+
+Steps:
+1. Create `crates/env` (package `pg-env`) with `src/env.rs` moved from `crates/platform/src/env.rs`.
+2. `set_process` must be visible to `pg-platform`, so it becomes `pub` in `pg-env` with a doc comment. Keep a thin wrapper in `pg-platform` if the visibility change is not wanted. Choose at implementation time.
+3. `crates/platform/src/lib.rs`: `pub use pg_env as env;`, so existing call sites in `pg-platform` stay the same.
+4. `crates/desktop/Cargo.toml` and `crates/video/Cargo.toml`: move `pg-platform` to `pg-env` in `[build-dependencies]`. Update `build.rs` to `pg_env::env::...` (or `pg_env::...`, to match what the crate exports).
+5. `tools/crate-layers.txt`: add the `env` leaf line and list `env` under `platform`. `tools/boundaries.py` checks normal dependencies only, so build-dependencies are not layer-checked.
+6. `tools/test_ci_files.py`: `ENV_REGISTRY` (line 437) to the new path. Check the `crates/desktop/build.rs` read checks (lines 418, 538) for any path they name.
+7. `members = ["crates/*"]` picks up the new crate automatically.
+
+Verification:
+- `cargo metadata` shows `pg-env` as a build-dependency of `pg-desktop` and `pg-video`, and not `pg-platform`.
+- Repeat the `args.rs` touch experiment. Expected: `pg-desktop`'s build script no longer reruns. Confirm with `cargo build -vv` or the probes.
+- `python tools/test_ci_files.py` and the boundaries check pass.
+- Batch `cargo check` (per the batch-validation practice) over `pg-env`, `pg-platform`, `pg-desktop`, `pg-video`.
+
+### 4.2 Option 4: parallel tool loops, hoisted constructors (fork)
+
+Steps, in `cxx-qt-build` and `qt-build-utils`:
+1. Construct `QtToolMoc` and `QtToolQmlCacheGen` once per build, not once per bridge or file. Today `QtBuild::moc()` runs `moc --help` on every call (`qt-build-utils/src/lib.rs:278`), and `QtToolQmlCacheGen::new` does the same per file.
+2. `moc_cpp_files` (`cxx-qt-build/src/lib.rs:802`): run the moc calls on a bounded thread pool (`std::thread::scope`, sized by `available_parallelism`). Collect results by index. Do the `cc_builder.file` and `include` calls afterwards, in the original order, so the object list is deterministic.
+3. `build_qml_modules` (`lib.rs:893`): the qmlcachegen loop gets the same treatment. Keep `qmlcachegen_file_paths` in the original file order.
+
+Verification:
+- Outputs are byte-identical between the serial and parallel runs: moc `.cpp` and metatype JSON, and the qmlcachegen `.cpp`. Compare on the desktop crate (45 QML files, 31 bridges).
+- The probe log shows the moc and QML phases shrink to about 8 to 10 s combined. This is an estimate until measured.
+- The `cc` file list is identical (order included).
+- Batch the `cargo check` and build validation.
+
+### 4.3 Option 1: incremental cxx-qt-build (fork, on top of 4)
+
+Design:
+- A manifest in `OUT_DIR` keyed on each input's content hash plus its arguments and tool path.
+  - moc: header content, include and define arguments, moc executable path and version.
+  - qmlcachegen: the QML file's content, the `qmldir` and qrc arguments, executable path and version. Tested so far on a synthetic module (section 4.3, risks).
+  - rcc: resource content and arguments.
+- Skip a tool when its key is unchanged, and reuse the stored output.
+- Object cache: compile each source on its own with `cc::Build::compile_intermediates`, keep the objects in `OUT_DIR/objs`, and archive them with `cc::Build::create_archive` (public, `cc-1.9.0/src/lib.rs:2419`). Reuse an object when its source and flags are unchanged.
+
+Evidence so far:
+- Mechanic verified in a scratch crate (`scratchpad\archive-test`): per-source compile, kept objects, and archive with `create_archive` produce a working library. Changing one source recompiled only that object, and the program printed the right result (111, then 112 after the edit). `cc::Build` implements `Clone`.
+- qmlcachegen's output for `A.qml` did not change when `B.qml`'s content or interface changed, or when `qmldir` got a comment line. It did change when `A.qml` itself changed. This is from a synthetic module (scratchpad `qmltest\`).
+- moc output was byte-identical on two runs over `animation_bridge.cxxqt.h`, with my own include set.
+
+Risks and tests required before the fork change is accepted:
+- A missed dependency gives a stale output. Test each key input: bridge content, moc include paths, Qt version, `qmldir` component list (not yet tested), qrc content (not yet tested), tool path.
+- The assumption that moc reads only its input file is untested. Test with a header that includes another header whose content changes.
+- cxx-qt's real include and define setup is untested. The synthetic tests used different setups.
+- Validation against a clean build: compare moc and QML outputs and the final archive.
+
+Verification of the goal:
+- Repeat the bridge touch. Expected: moc and QML for unchanged inputs are skipped.
+
+### 4.4 Option 2: area crates and QML modules (repo)
+
+This is the largest change. The approved grouping follows the measured usage in section 4.5.
+
+Crate assignment of the 31 bridges:
+
+| Crate | Bridges | Count |
+|---|---|---|
+| Media | `animation`, `video_source`, `frame_sink`, `video_player`, `gpu_device`, `screenshot`, `live_reload` | 7 |
+| Gallery | `gallery`, `viewport` | 2 |
+| Search | `filters`, `facet_choices`, `yandex`, `providers` | 4 |
+| Library | `library`, `folders`, `failed_files`, `log_model`, `lane_model`, `notices` | 6 |
+| Shared (stays in `pg.gallery`) | `words`, `shell`, `settings`, `trace`, `command_line`, `keymap`, `mascots`, `picker`, `gui_app`, `app_icon`, `clipboard`, `deadline` | 12 |
+
+Prerequisites, all needed before the split builds:
+1. Move `app::session`/`app::observe` (used by `gallery_state.rs:191–193`), `rows` (used by `gallery_state.rs:145` and `mascots_state.rs:18`), `frame_sink` (used by `animation_state.rs:11`), `providers` (used by `providers_bridge.rs:4`), and `screenshot` (used by `screenshot_bridge.rs:4`) into a crate below the area crates. This needs a layer entry in `tools/crate-layers.txt`. The name of that crate is a decision.
+2. Move `gpu_device` and `video_player` into the Media crate before the bridges that use them (`live_reload.rs:16`, `video_source_bridge.rs:10`, `video_source_state.rs:6`, `animation_bridge.rs:12`).
+3. `animation_state.rs:10` uses `frame_sink_bridge::ffi::SinkRef`, which becomes an intra-Media reference.
+
+QML modules:
+- Shared keeps `pg.gallery` with 29 files. Its files keep their imports.
+- Gallery, Search, Library, Media, and App each get their own module URI. The URIs are a decision (candidates: `pg.gallery.view`, `pg.gallery.search`, `pg.gallery.library`, `pg.gallery.media`, `pg.gallery.app`).
+- QML file assignment (45 files, each once):
+  - Shared, `pg.gallery` (29): `GlobalShortcuts`, `Ratings`, `Wheel`, `WheelListView`, `WheelStepper`, `WheelFlickable`, `StatusBar`, `ViewsMenu`, `LaneRow`, `FolderPickerDialog`, `ModalOverlay`, `TurnedVideoOutput`, `ConfirmDialog`, `DeleteViewDialog`, `CutBordersDialog`, `PanelKind`, `RemoveFolderDialog`, `DiscardRemovalDialog`, `FolderPicking`, `Theme`, `BorderOverlay`, `InboxPanel`, `RatingPopup`, `SaveViewDialog`, `TopBar`, `Mascot`, `RatingBar`, `VideoTransport`, `LibraryPanel`.
+  - Gallery (8): `GalleryGrid`, `Hud`, `ImageLayers`, `Loupe`, `Viewer`, `GridRow`, `GridCell`, `MediaView`.
+  - Search (4): `FilterBar`, `YandexPanel`, `ResultTile`, `YandexPreview`.
+  - Library (2): `FolderTree`, `LogPanel`.
+  - App (2): `Main`, `TestHooks`.
+  - Media (0): registers the QObject types only.
+- Imports needed under this assignment: 13 files, 20 import lines in total. Counted by hand from the grep results, so this number is not script-verified. The 29 shared files need no change.
+
+Build-script cost after the split (qmlcachegen only, serial, from section 2.6):
+
+| Module | Files | qmlcachegen | Reruns when |
+|---|---|---|---|
+| Shared | 29 | 7.7 s | a shared bridge or shared QML changes |
+| Gallery | 8 | 2.5 s | a gallery bridge or gallery QML changes |
+| Search | 4 | 2.9 s | a search bridge or search QML changes |
+| Library | 2 | 1.1 s | a library bridge or library QML changes |
+| App | 2 | 2.5 s | `Main` or `TestHooks` changes |
+| Media | 0 | 0 s | a media bridge changes |
+
+Today the same edit costs 16.6 s. A bridge edit in Gallery, Search, Library, or Media now costs between 0 and 2.9 s of QML work. An edit to a shared type costs 7.7 s. These are serial figures, and each area crate still reruns the moc of its own bridges (about 0.4 s each), because cxx-qt has no per-bridge granularity.
+
+Steps:
+1. Do the prerequisite moves (above), with their layer entries.
+2. Create the area crates, each with its `build.rs` calling `cxx-qt-build` and its own QML module.
+3. Move the QML files into their area modules. Add the 20 import lines in the 13 affected files.
+4. Update the QML module declarations and each crate's `qmldir` setup.
+5. Check the dependency graph is acyclic. Current grep-based check: App → Gallery, Search, Library, Shared; Gallery → Media, Shared; Search → Media, Shared; Library → Shared; Media and Shared have no outgoing edges.
+
+Verification:
+- `cargo metadata` and the layer check pass. `tools/boundaries.py` checks the new layers.
+- Touch experiments per area: a bridge in each area should rerun only that area's crate.
+- The QML tests run under `QT_QPA_PLATFORM=offscreen` (per the project's test practice). Run them on request.
+- Measure the per-module build-script time with the probes after the split. The figures in section 4.4 are estimates until then.
+
+## 5. Interpretation limits
+
+- Single probed run for the build-script breakdown. `cc` varied from 9.5 s to 17.1 s.
+- Per-file qmlcachegen timings are against the single-module `qmldir`. The per-module `qmldir` may change them slightly.
+- The QML dependency edges come from grep over the QML. A pattern could be missed. One miss (`TestHooks.qml:87`) was caught by a second pattern.
+- Option 4 and option 1 numbers are standalone or estimates until built in the fork.
+
+## 6. Approval scope and what still needs approval
+
+The approval covers the four options. It does not clearly cover these, so each needs a go-ahead:
+
+- **Pushing to `darktorres/cxx-qt`**, and the rev bump in the root `Cargo.toml` that follows a push.
+- **Commits in this repo.** Commit only when asked.
+- **Git branches.** The project rule is to work on the checked-out branch (`main`) and not create branches. For the fork, edits need a working copy. The checkout under `~/.cargo/git` should not be edited directly. Confirm where the fork working copy goes (a clone in scratch, or elsewhere).
+- **Decision 4 (still open): exclude `target\` and `D:\kache` from Windows Search indexing.** This changes a system setting, to test the `os error 5` candidate in section 7.
+- **Decision 6 (still open): the daemon log stays at `C:\Users\Torres\AppData\Local\kache\kache.log`.** It can't be moved through configuration. The file is about 68 KB. Proposal: accept it.
+
+## 7. Open investigation items
+
+These do not block the implementation.
+
+- **The 11:42 burst** (full-graph rebuild, 207 misses). The command is not recorded in kache's session records, which hold only an ID, version, Unix time, and hash. Needs the user's memory of what was run.
+- **The 09:46, 10:21, 10:47, 11:42, and 12:07 bursts.** The same kind of full-graph rebuild (new unit hashes). Commands not recorded.
+- **The 190 s outlier.** One bridge touch took 190 s and recompiled every C++ object (`dup` results), overlapping `publish refused: key contended` warnings. Not reproduced: a repeat with the slow sampler took 56 s with all 160 objects as `local_hit`. Cause unexplained.
+- **`dup` and publish failures.** The daemon log has 72 failed publishes since 11-29: 50 `publish refused` (46 `key contended`), 20 `os error 5`, and 2 invalid requests. Several days, with a cluster on 12-04 between 10:00 and 12:00 local. `dup` is common in the trace (2,641 events), mostly in full-graph rebuilds.
+  - kache's source (`src/daemon_publish.rs`, `src/events.rs`) defines `dup` as the compile ran and every output blob was already stored (`put.is_full_dup()`).
+  - `key contended` (`daemon_publish.rs:268`) means another process held the claim on the same cache key at publish time.
+  - Session clusters within a second: 10:25:37 (3), 10:33:07 (2), 11:42:36 to 11:42:50 (5). Consistent with several cargo runs at once, not confirmed.
+  - Event roots during the 11:42 and 10:25 bursts are this repo's paths only. The 12:34 `dup` run shows only this repo's desktop root.
+  - Not established: whether another cargo run in this repo was active during the 12:34 and 11:42 runs.
+  - kache's configuration reference describes "deferred discovery" (a C compile with no recorded read set compiles first and keys afterwards). A plausible route to `dup`, not checked against the trace.
+- **Antivirus and indexing: candidate only.** Defender real-time protection is off (`Get-MpPreference`). Its one threat record is a 2022 JDownloader detection, inactive. Windows Search (`WSearch`, `SearchIndexer`) runs and indexes C: and D:. An indexer holding files open could explain the `os error 5` failures. Testing needs decision 4.
+
+## 8. kache facts (verified)
+
+- **`cache.explain_miss = true`** in `C:\Users\Torres\.config\kache\config.toml`. The one `pg_desktop` miss after enabling still showed "details not recorded", possibly because it had no earlier build to compare against. Not confirmed.
+- **Cache store on D:.** The daemon was stopped, the store was copied from `C:\Users\Torres\AppData\Local\kache` to `D:\kache` (robocopy: 93,771 files, 22,886,279,870 bytes, matched on both sides), `cache.local_store = "D:/kache"` was set, and the daemon restarted. `kache doctor` reports the cache dir and `index.db` on `D:/kache`, 30,487 entries, 29.6 GiB stored, and a working hardlink layout. The EXDEV warning is gone.
+- **Old store deleted** from C:, about 21.3 GB. C: free space went from about 33.5 GB to 54.8 GB. `kache.log` was kept, see below.
+- **Size trigger.** On C: the trigger was 24,696,061,952 bytes (23 GiB, 5% of the disk; kache's default rule: floored at 5 GiB, capped at 100 GiB). On D: the same rule gives the 100 GiB cap. After the move the daemon logged "size pass not due". The 29.6 GiB store is under the new trigger.
+- **Daemon log cannot move off C:.** The daemon runs as the `\kache-daemon` scheduled task (`conhost.exe --headless ...kache-engine.exe daemon run`, at logon). The log stays in the default store directory. The docs say `KACHE_LOG_FILE` is a file tracing filter, not a path. A test that set `KACHE_LOG_FILE=D:\kache\kache.log` in the task's command (`cmd.exe /c set ... && conhost ...`) still left the daemon holding the C: file. The task and the user variable were reverted to their original state. The C: log can be deleted only while the daemon is stopped, and it is recreated on the next start.
+- **Restores still copy.** On NTFS, kache restores are private copies by default. The hardlink restore is the unsafe opt-in `cache.windows_hardlink` (`KACHE_WINDOWS_HARDLINK`), left off and not recommended. Restores of the C++ objects are cheap (median 13 ms; 4.1 s for 160 objects).
+- Source: kache configuration reference, `https://raw.githubusercontent.com/kunobi-ninja/kache/main/docs/getting-started/configuration.mdx`.
+
+Other build facts:
+- `pg-desktop` rustc: 8.8 s (earlier sampled run; treat as approximate).
+- Video's build script: about 1 s (sampler-based; approximate).
+- Zero-byte rmeta at `target\debug\build\pg-model\406e2d5280b673b8` (09:48) was a `pg-model` test unit. The folder now has normal fingerprint files.
+- Cold C++ cost (kache miss): 48 real compiles of `pg_desktop` objects in the trace, median 13.2 s, p90 56.5 s, max 79 s per object.
+
+## 9. Repo and scratch state
+
+- This file is the only new file from this work. `docs/plans/SENTRY_PLAN.md` was untracked before and is not mine.
+- `Cargo.lock` was swapped for the scratch patch during profiling and restored from backup. The sha1 (`d93b9860…`) matches the original. The next normal build recompiles the cxx-qt crates again, because `Cargo.lock` points back at the git source.
+- Mtime changes to `crates/desktop/src/bridges/words_bridge.rs`, `crates/platform/src/args.rs`, and `crates/model/src/turns.rs` were restored. `git diff` is empty for each.
+- Scratch material, outside the repo: `scratchpad\cxxqt-prof` (instrumented fork copy), the probe logs `scratchpad\prof-build1.log` and `scratchpad\prof-build2.log`, `scratchpad\qmlc-perfile.csv`, and the `archive-test`, `qmltest`, and `moc-per-bridge` scratch crates.

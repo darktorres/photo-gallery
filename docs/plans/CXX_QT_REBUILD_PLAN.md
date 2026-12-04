@@ -103,6 +103,7 @@ Order: option 3 first (smallest, independent), then option 4, then option 1 (on 
 ### 4.1 Option 3: `pg-env`
 
 Facts from the code:
+
 - `crates/desktop/build.rs` uses `pg_platform::env` at lines 176, 180, 360, 366–369.
 - `crates/video/build.rs` uses it at lines 108 and 378.
 - Nothing else in either build script uses `pg_platform`.
@@ -110,6 +111,7 @@ Facts from the code:
 - Its only caller outside the module is `set_process`, used by `crates/platform/src/audio.rs:31`. `set_process` is `pub(crate)` today.
 
 Steps:
+
 1. Create `crates/env` (package `pg-env`) with `src/env.rs` moved from `crates/platform/src/env.rs`.
 2. `set_process` must be visible to `pg-platform`, so it becomes `pub` in `pg-env` with a doc comment. Keep a thin wrapper in `pg-platform` if the visibility change is not wanted. Choose at implementation time.
 3. `crates/platform/src/lib.rs`: `pub use pg_env as env;`, so existing call sites in `pg-platform` stay the same.
@@ -119,6 +121,7 @@ Steps:
 7. `members = ["crates/*"]` picks up the new crate automatically.
 
 Verification:
+
 - `cargo metadata` shows `pg-env` as a build-dependency of `pg-desktop` and `pg-video`, and not `pg-platform`.
 - Repeat the `args.rs` touch experiment. Expected: `pg-desktop`'s build script no longer reruns. Confirm with `cargo build -vv` or the probes.
 - `python tools/test_ci_files.py` and the boundaries check pass.
@@ -127,11 +130,13 @@ Verification:
 ### 4.2 Option 4: parallel tool loops, hoisted constructors (fork)
 
 Steps, in `cxx-qt-build` and `qt-build-utils`:
+
 1. Construct `QtToolMoc` and `QtToolQmlCacheGen` once per build, not once per bridge or file. Today `QtBuild::moc()` runs `moc --help` on every call (`qt-build-utils/src/lib.rs:278`), and `QtToolQmlCacheGen::new` does the same per file.
 2. `moc_cpp_files` (`cxx-qt-build/src/lib.rs:802`): run the moc calls on a bounded thread pool (`std::thread::scope`, sized by `available_parallelism`). Collect results by index. Do the `cc_builder.file` and `include` calls afterwards, in the original order, so the object list is deterministic.
 3. `build_qml_modules` (`lib.rs:893`): the qmlcachegen loop gets the same treatment. Keep `qmlcachegen_file_paths` in the original file order.
 
 Verification:
+
 - Outputs are byte-identical between the serial and parallel runs: moc `.cpp` and metatype JSON, and the qmlcachegen `.cpp`. Compare on the desktop crate (45 QML files, 31 bridges).
 - The probe log shows the moc and QML phases shrink to about 8 to 10 s combined. This is an estimate until measured.
 - The `cc` file list is identical (order included).
@@ -140,6 +145,7 @@ Verification:
 ### 4.3 Option 1: incremental cxx-qt-build (fork, on top of 4)
 
 Design:
+
 - A manifest in `OUT_DIR` keyed on each input's content hash plus its arguments and tool path.
   - moc: header content, include and define arguments, moc executable path and version.
   - qmlcachegen: the QML file's content, the `qmldir` and qrc arguments, executable path and version. Tested so far on a synthetic module (section 4.3, risks).
@@ -148,17 +154,20 @@ Design:
 - Object cache: compile each source on its own with `cc::Build::compile_intermediates`, keep the objects in `OUT_DIR/objs`, and archive them with `cc::Build::create_archive` (public, `cc-1.9.0/src/lib.rs:2419`). Reuse an object when its source and flags are unchanged.
 
 Evidence so far:
+
 - Mechanic verified in a scratch crate (`scratchpad\archive-test`): per-source compile, kept objects, and archive with `create_archive` produce a working library. Changing one source recompiled only that object, and the program printed the right result (111, then 112 after the edit). `cc::Build` implements `Clone`.
 - qmlcachegen's output for `A.qml` did not change when `B.qml`'s content or interface changed, or when `qmldir` got a comment line. It did change when `A.qml` itself changed. This is from a synthetic module (scratchpad `qmltest\`).
 - moc output was byte-identical on two runs over `animation_bridge.cxxqt.h`, with my own include set.
 
 Risks and tests required before the fork change is accepted:
+
 - A missed dependency gives a stale output. Test each key input: bridge content, moc include paths, Qt version, `qmldir` component list (not yet tested), qrc content (not yet tested), tool path.
 - The assumption that moc reads only its input file is untested. Test with a header that includes another header whose content changes.
 - cxx-qt's real include and define setup is untested. The synthetic tests used different setups.
 - Validation against a clean build: compare moc and QML outputs and the final archive.
 
 Verification of the goal:
+
 - Repeat the bridge touch. Expected: moc and QML for unchanged inputs are skipped.
 
 ### 4.4 Option 2: area crates and QML modules (repo)
@@ -176,11 +185,13 @@ Crate assignment of the 31 bridges:
 | Shared (stays in `pg.gallery`) | `words`, `shell`, `settings`, `trace`, `command_line`, `keymap`, `mascots`, `picker`, `gui_app`, `app_icon`, `clipboard`, `deadline` | 12 |
 
 Prerequisites, all needed before the split builds:
+
 1. Move `app::session`/`app::observe` (used by `gallery_state.rs:191–193`), `rows` (used by `gallery_state.rs:145` and `mascots_state.rs:18`), `frame_sink` (used by `animation_state.rs:11`), `providers` (used by `providers_bridge.rs:4`), and `screenshot` (used by `screenshot_bridge.rs:4`) into a crate below the area crates. This needs a layer entry in `tools/crate-layers.txt`. The name of that crate is a decision.
 2. Move `gpu_device` and `video_player` into the Media crate before the bridges that use them (`live_reload.rs:16`, `video_source_bridge.rs:10`, `video_source_state.rs:6`, `animation_bridge.rs:12`).
 3. `animation_state.rs:10` uses `frame_sink_bridge::ffi::SinkRef`, which becomes an intra-Media reference.
 
 QML modules:
+
 - Shared keeps `pg.gallery` with 29 files. Its files keep their imports.
 - Gallery, Search, Library, Media, and App each get their own module URI. The URIs are a decision (candidates: `pg.gallery.view`, `pg.gallery.search`, `pg.gallery.library`, `pg.gallery.media`, `pg.gallery.app`).
 - QML file assignment (45 files, each once):
@@ -206,6 +217,7 @@ Build-script cost after the split (qmlcachegen only, serial, from section 2.6):
 Today the same edit costs 16.6 s. A bridge edit in Gallery, Search, Library, or Media now costs between 0 and 2.9 s of QML work. An edit to a shared type costs 7.7 s. These are serial figures, and each area crate still reruns the moc of its own bridges (about 0.4 s each), because cxx-qt has no per-bridge granularity.
 
 Steps:
+
 1. Do the prerequisite moves (above), with their layer entries.
 2. Create the area crates, each with its `build.rs` calling `cxx-qt-build` and its own QML module.
 3. Move the QML files into their area modules. Add the 20 import lines in the 13 affected files.
@@ -213,6 +225,7 @@ Steps:
 5. Check the dependency graph is acyclic. Current grep-based check: App → Gallery, Search, Library, Shared; Gallery → Media, Shared; Search → Media, Shared; Library → Shared; Media and Shared have no outgoing edges.
 
 Verification:
+
 - `cargo metadata` and the layer check pass. `tools/boundaries.py` checks the new layers.
 - Touch experiments per area: a bridge in each area should rerun only that area's crate.
 - The QML tests run under `QT_QPA_PLATFORM=offscreen` (per the project's test practice). Run them on request.
@@ -262,6 +275,7 @@ These do not block the implementation.
 - Source: kache configuration reference, `https://raw.githubusercontent.com/kunobi-ninja/kache/main/docs/getting-started/configuration.mdx`.
 
 Other build facts:
+
 - `pg-desktop` rustc: 8.8 s (earlier sampled run; treat as approximate).
 - Video's build script: about 1 s (sampler-based; approximate).
 - Zero-byte rmeta at `target\debug\build\pg-model\406e2d5280b673b8` (09:48) was a `pg-model` test unit. The folder now has normal fingerprint files.

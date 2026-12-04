@@ -119,7 +119,7 @@ Each requirement is testable. Section 17 gives the check and section 20 the phas
 
 ## 5. Architecture
 
-```
+```text
 gallery.exe (pg_desktop::run)
  ├─ pg_log::pipeline::install(layers: [pg_log's report layer])        // one subscriber, as now
  │     tracing events ──► run file (every record, always, R5)

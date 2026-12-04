@@ -478,8 +478,8 @@ mod tests {
     use crate::fixture::raw;
     use crate::ledger;
     use crate::test_support::{p, versions};
-    use pg_model::notice::{EditOp, FilePass, LedgerKind, ScanNote};
     use pg_model::location::Location;
+    use pg_model::notice::{EditOp, FilePass, LedgerKind, ScanNote};
 
     fn catalog(rules: PathRules) -> Catalog {
         Catalog::prepare(std::path::Path::new(":memory:"), versions(), rules).unwrap()

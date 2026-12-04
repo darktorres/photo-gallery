@@ -159,7 +159,14 @@ pub(crate) fn attribute_list(entries: &[(u32, u64, FileRef, u16)]) -> Vec<u8> {
 }
 
 /// A file record of `size` bytes with `attributes`, its end marker and its fixups.
-pub(crate) fn record(size: usize, number: u32, sequence: u16, flags: u16, base: u64, attributes: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn record(
+    size: usize,
+    number: u32,
+    sequence: u16,
+    flags: u16,
+    base: u64,
+    attributes: &[Vec<u8>],
+) -> Vec<u8> {
     let mut r = vec![0u8; size];
     r[0..4].copy_from_slice(b"FILE");
     r[0x10..0x12].copy_from_slice(&sequence.to_le_bytes());

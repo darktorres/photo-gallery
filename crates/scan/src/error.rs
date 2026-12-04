@@ -7,8 +7,8 @@
 use std::io;
 
 use pg_catalog::pair::Pairing;
-use pg_model::refusal::RefusedReason;
 use pg_model::location::Location;
+use pg_model::refusal::RefusedReason;
 use pg_platform::native::PATH_RULES;
 
 /// What a scan's own steps couldn't do: the catalog failed (`Catalog`, with the words of the step it was on, when a step

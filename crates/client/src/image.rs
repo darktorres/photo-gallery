@@ -201,7 +201,10 @@ mod tests {
         assert_eq!(request.url(), text);
         assert_eq!(
             request,
-            ImageRequest::Full { key: key("12@1700000000.0.2.3"), view: View::Region((0.25, 0.5, 0.5, 0.25), 400, 300) }
+            ImageRequest::Full {
+                key: key("12@1700000000.0.2.3"),
+                view: View::Region((0.25, 0.5, 0.5, 0.25), 400, 300)
+            }
         );
     }
 

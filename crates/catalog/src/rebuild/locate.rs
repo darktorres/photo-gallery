@@ -24,9 +24,9 @@ use std::sync::Arc;
 use pg_model::location::Location;
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::mounts::MountTable;
+use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::Connection;
 
 use crate::convert::table_columns;
 use crate::error::Result;
@@ -53,7 +53,9 @@ impl Locator {
         let has_folders = !table_columns(conn, "carried", "folders")?.is_empty();
         let has = |columns: &[String], column: &str| columns.iter().any(|c| c == column);
         let source = if has(&links, "folder_id") && has(&links, "file_id") {
-            Some("carried.links k JOIN carried.files f ON f.id = k.file_id JOIN carried.folders fo ON fo.id = k.folder_id")
+            Some(
+                "carried.links k JOIN carried.files f ON f.id = k.file_id JOIN carried.folders fo ON fo.id = k.folder_id",
+            )
         } else if has(&files, "folder_id") {
             Some("carried.files f JOIN carried.folders fo ON fo.id = f.folder_id")
         } else {
@@ -70,11 +72,16 @@ impl Locator {
             ))?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
-                let (Some(path), Some(serial)) = (as_bytes(r.get_ref(0)?), r.get::<_, Option<i64>>(1)?) else { continue };
+                let (Some(path), Some(serial)) = (as_bytes(r.get_ref(0)?), r.get::<_, Option<i64>>(1)?) else {
+                    continue;
+                };
                 let Some(path) = rules.parse_bytes(path) else { continue };
                 let links: i64 = r.get(2)?;
-                *by_anchor.entry(rules.name_key(&path.anchor)).or_default().entry(serial.cast_unsigned()).or_default() +=
-                    links.cast_unsigned();
+                *by_anchor
+                    .entry(rules.name_key(&path.anchor))
+                    .or_default()
+                    .entry(serial.cast_unsigned())
+                    .or_default() += links.cast_unsigned();
             }
         }
         Ok(Locator { rules, table, by_anchor })
@@ -127,7 +134,9 @@ impl Locator {
     /// `value` with each full path in it made a location; `None` when one is not placed.
     fn relocate(&self, value: &mut serde_json::Value) -> Option<()> {
         match value {
-            serde_json::Value::Object(map) if map.len() == 2 && map.contains_key("anchor") && map.contains_key("parts") => {
+            serde_json::Value::Object(map)
+                if map.len() == 2 && map.contains_key("anchor") && map.contains_key("parts") =>
+            {
                 let path: RulePath = serde_json::from_value(serde_json::Value::Object(map.clone())).ok()?;
                 *value = serde_json::to_value(self.locate(&path)?).ok()?;
             }
@@ -201,20 +210,11 @@ mod tests {
             let key = PathRules::Windows.name_key(&path(anchor).anchor);
             *by_anchor.entry(key).or_default().entry(serial).or_default() += links;
         }
-        Locator {
-            rules: PathRules::Windows,
-            table: Arc::new(MountTable::new(PathRules::Windows, mounts)),
-            by_anchor,
-        }
+        Locator { rules: PathRules::Windows, table: Arc::new(MountTable::new(PathRules::Windows, mounts)), by_anchor }
     }
 
     fn mount(volume: u64, at: &str) -> Mount {
-        Mount {
-            volume,
-            label: String::new(),
-            guid_path: String::new(),
-            points: vec![MountPoint::whole(path(at))],
-        }
+        Mount { volume, label: String::new(), guid_path: String::new(), points: vec![MountPoint::whole(path(at))] }
     }
 
     /// The mount table places a path whose drive's files agree, and the files place it when the drive is offline or

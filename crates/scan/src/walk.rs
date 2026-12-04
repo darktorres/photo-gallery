@@ -558,9 +558,8 @@ fn write_batch(
             writer.seen_identity(*identity)?;
         }
         for listed in &batch.folders {
-            let folder = writer.enter(&at.of(&listed.path), listed.identity, &mut |place, identity| {
-                holds.holds(place, identity)
-            })?;
+            let folder = writer
+                .enter(&at.of(&listed.path), listed.identity, &mut |place, identity| holds.holds(place, identity))?;
             for f in &listed.files {
                 let file = ScannedFile {
                     identity: f.identity,
@@ -819,7 +818,15 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
 
     /// Writes the batch (see [`write_batch`]).
     fn write_batch(&mut self) -> Result<()> {
-        write_batch(&mut *self.lease, self.at, &mut self.batch, &mut self.stats, self.ctl, self.tallies, &mut *self.holds)
+        write_batch(
+            &mut *self.lease,
+            self.at,
+            &mut self.batch,
+            &mut self.stats,
+            self.ctl,
+            self.tallies,
+            &mut *self.holds,
+        )
     }
 
     /// After a folder: a full batch is written at the folder's end, and the progress is shown.
@@ -1014,7 +1021,11 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 file.prior = prior;
             }
             self.batch.entries += changed.len();
-            self.batch.folders.push(ListedFolder { path: job.path.clone(), identity: directory_of(job), files: changed });
+            self.batch.folders.push(ListedFolder {
+                path: job.path.clone(),
+                identity: directory_of(job),
+                files: changed,
+            });
         }
         Ok(())
     }

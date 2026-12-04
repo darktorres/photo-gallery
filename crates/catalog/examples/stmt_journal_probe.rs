@@ -66,13 +66,15 @@ const KNOWN: &str = "SELECT f.id, f.created, f.missing, f.unpaired, f.kind = ?5,
                                   ORDER BY missing LIMIT 1)
      WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = ?2";
 /// The writer's changed link (`writers.rs`'s `CHANGED_LINK`), guarded by the link's size and mtime as listed (`?7`, `?8`).
-const CHANGED_LINK: &str = "UPDATE links SET ext = ?2, mid = ?3, size = ?4, mtime = ?5, created = coalesce(created, ?6),
+const CHANGED_LINK: &str =
+    "UPDATE links SET ext = ?2, mid = ?3, size = ?4, mtime = ?5, created = coalesce(created, ?6),
         missing = 0
      WHERE id = ?1 AND size IS ?7 AND mtime IS ?8
        AND NOT EXISTS(SELECT 1 FROM file_writes WHERE file_id = links.file_id AND temp IS NOT NULL)";
 /// The walk's seen sets, as the scan makes them (`roots.rs`'s `ensure_seen`), and the set-based variants' staging table:
 /// the batch's new files in listing order (`n`), each with its folder and name.
-const TEMP_TABLES: &str = "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
+const TEMP_TABLES: &str =
+    "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
      CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;
      CREATE TEMP TABLE IF NOT EXISTS scan_seen_links(id INTEGER PRIMARY KEY);
      CREATE TEMP TABLE IF NOT EXISTS stage(n INTEGER PRIMARY KEY, file_ref INTEGER NOT NULL, folder_id INTEGER NOT NULL,
@@ -366,14 +368,12 @@ fn timed_rows(conn: &Connection, ctx: &Ctx, action: Action) -> Result<()> {
             for f in &ctx.files {
                 let (folder_id, mid) = *ctx.folders.get(f.folder).context("the file's folder")?;
                 ensure!(lookup(&mut known, ctx, f, false)?.is_none(), "the known lookup of {} found a row", f.file_ref);
-                let file: i64 = new_file.query_row(
-                    params![ctx.volume, f.file_ref, none, f.kind, f.size, f.mtime, change],
-                    |r| r.get(0),
-                )?;
-                let _link: i64 = new_link.query_row(
-                    params![file, folder_id, mid, f.name, f.ext, f.size, f.mtime, none, change],
-                    |r| r.get(0),
-                )?;
+                let file: i64 = new_file
+                    .query_row(params![ctx.volume, f.file_ref, none, f.kind, f.size, f.mtime, change], |r| r.get(0))?;
+                let _link: i64 = new_link
+                    .query_row(params![file, folder_id, mid, f.name, f.ext, f.size, f.mtime, none, change], |r| {
+                        r.get(0)
+                    })?;
             }
         }
         Action::Set => {

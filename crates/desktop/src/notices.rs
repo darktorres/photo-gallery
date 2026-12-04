@@ -401,8 +401,11 @@ impl qobject::Notices {
         if let Some(e) = error {
             tracing::error!("the inbox view has no follower, so its changes don't reach it: {e:#}");
             let notice = Notice::ToastFollowerFailed;
-            let words =
-                pg_wording::render(&Message::NoticeTitle { notice: notice.clone(), places: app::places(), plain: false });
+            let words = pg_wording::render(&Message::NoticeTitle {
+                notice: notice.clone(),
+                places: app::places(),
+                plain: false,
+            });
             TOAST_NOTICE.with_borrow_mut(|toast| *toast = None);
             self.as_mut().set_toast_shown(QString::from(&words), notice.level().code());
         }
@@ -415,8 +418,11 @@ impl qobject::Notices {
             self.as_mut().show(&listing);
         }
         if let Some(notice) = toasts.last() {
-            let words =
-                pg_wording::render(&Message::NoticeTitle { notice: notice.clone(), places: app::places(), plain: false });
+            let words = pg_wording::render(&Message::NoticeTitle {
+                notice: notice.clone(),
+                places: app::places(),
+                plain: false,
+            });
             TOAST_NOTICE.with_borrow_mut(|toast| *toast = Some(notice.clone()));
             self.as_mut().set_toast_shown(QString::from(&words), notice.level().code());
             // Read already (the window marks what it shows as the user sees it): the toast is no news.

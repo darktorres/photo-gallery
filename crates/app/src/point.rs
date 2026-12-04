@@ -21,8 +21,8 @@ use std::thread::JoinHandle;
 use pg_catalog::{Catalog, Role};
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileStamp};
-use pg_model::root::Root;
 use pg_model::location::Location;
+use pg_model::root::Root;
 use pg_platform::mounts::Mounts;
 
 use crate::catalogs::path_of;

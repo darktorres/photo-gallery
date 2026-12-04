@@ -9,10 +9,10 @@ use rusqlite::{OptionalExtension, params};
 
 use pg_model::format::Format;
 use pg_model::ids::{FileId, FileIdentity, FileStamp};
+use pg_model::location::Location;
 use pg_model::media::Kind;
 use pg_model::name::Name;
 use pg_model::orientation::Orientation;
-use pg_model::location::Location;
 use pg_model::path::PathArena;
 use pg_model::turns::Turns;
 
@@ -87,11 +87,9 @@ impl Catalog {
     fn folder_of_file(&self, file_id: FileId, and: &str) -> Result<Option<Location>> {
         let row: Option<(i64, Vec<u8>)> = self
             .conn
-            .query_row(
-                &format!("{FOLDER_OF_FILE} WHERE f.id = ?1{and}"),
-                [file_id.get()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row(&format!("{FOLDER_OF_FILE} WHERE f.id = ?1{and}"), [file_id.get()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         row.map(|(serial, bytes)| stored_location(self.rules, serial, &bytes)).transpose()
     }
@@ -170,9 +168,7 @@ impl Catalog {
                  LEFT JOIN analysis a ON a.file_id = f.id WHERE f.id = ?1"
             ),
             [file_id.get()],
-            |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, crate::types::format_at(r, 3)?, crate::types::kind_at(r, 4)?))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, crate::types::format_at(r, 3)?, crate::types::kind_at(r, 4)?)),
         )?;
         Ok(WriteTarget { location: self.file_location_of(serial, &folder, &name)?, format, kind })
     }

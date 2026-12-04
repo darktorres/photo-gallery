@@ -25,9 +25,12 @@ impl Device for Volume {
         let end = (offset + len).next_multiple_of(align);
         let len = usize::try_from(end - start).map_err(io::Error::other)?;
         let mut aligned = AlignedBuf::new(len)?;
-        self.0.read(start, &mut aligned, len).map_err(|e| io::Error::new(e.kind(), format!("a read at {start}: {e}")))?;
+        self.0
+            .read(start, &mut aligned, len)
+            .map_err(|e| io::Error::new(e.kind(), format!("a read at {start}: {e}")))?;
         let skip = usize::try_from(offset - start).map_err(io::Error::other)?;
-        let src = aligned.bytes().get(skip..skip + buf.len()).ok_or_else(|| io::Error::other("a short aligned read"))?;
+        let src =
+            aligned.bytes().get(skip..skip + buf.len()).ok_or_else(|| io::Error::other("a short aligned read"))?;
         buf.copy_from_slice(src);
         Ok(())
     }

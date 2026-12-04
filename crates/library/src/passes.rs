@@ -10,9 +10,9 @@ use pg_catalog::Catalog;
 use pg_jobs::failure::Failed;
 use pg_jobs::schedule::{Pass, Step};
 use pg_model::ids::FileId;
+use pg_model::location::{Location, ShowLocation};
 use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigger, error_text, tidy};
 use pg_model::num::count_u64;
-use pg_model::location::{Location, ShowLocation};
 use pg_scan::ScanError;
 use pg_span::Counts;
 use pg_thumbs::PassLevel;
@@ -89,12 +89,7 @@ pub(crate) const LOSSES_SAID: u32 = 3;
 /// What the pairing of a walk committed, acted on after the commit: the thumbnails of the rows it replaced and of the fresh
 /// rows it deleted are forgotten (section 10, D14), and the temp files of the queued writes it dropped are deleted. A
 /// failure of either is said as an event (`ScanFailed`, not a walk's).
-pub(crate) fn after_pairing(
-    inner: &Inner,
-    catalog: &Catalog,
-    path: &Location,
-    pairing: &pg_catalog::pair::Pairing,
-) {
+pub(crate) fn after_pairing(inner: &Inner, catalog: &Catalog, path: &Location, pairing: &pg_catalog::pair::Pairing) {
     // The ids held in the pairing's lists (below one page): one statement at a time (`forget_replaced` pulses per
     // thumbnail). The ids of a pairing past one page are in the catalog's outbox, drained below.
     let stale: Vec<FileId> = pairing.replaced_ids.iter().chain(&pairing.deleted_ids).copied().collect();

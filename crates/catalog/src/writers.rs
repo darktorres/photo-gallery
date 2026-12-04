@@ -16,9 +16,9 @@ use pg_model::analysis::{Analysis, FileHash, ImageHashes, ThumbHash};
 use pg_model::detection::Detection;
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
+use pg_model::location::Location;
 use pg_model::notice::FilePass;
 use pg_model::rating::Rating;
-use pg_model::location::Location;
 use pg_model::rules::PathRules;
 use pg_model::versions::PLACEHOLDER_VERSION;
 
@@ -44,7 +44,8 @@ use pg_model::ledger::FolderFailure;
 /// included, not two per new file. A staged row is a new file at its first link (`new_file` 1), or another link of a file
 /// (`new_file` 0): a known file's, or one staged earlier in the batch (a second name of a new file). Its file is found by
 /// its identity (`volume`, the interned id, and `file_ref`) when its link is written.
-const STAGE: &str = "INSERT INTO temp.scan_new(new_file, volume, file_ref, created, kind, folder_id, mid, name, ext, size,
+const STAGE: &str =
+    "INSERT INTO temp.scan_new(new_file, volume, file_ref, created, kind, folder_id, mid, name, ext, size,
          mtime, change)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
 /// Whether the identity (`?1` the interned volume, `?2` the reference) is staged as a new file in this batch.
@@ -151,7 +152,8 @@ const MOVED_LINK: &str = concat!(
 
 /// The file's only link, when no walk has seen it yet: the link a file listed at a new name moves (`MOVED_LINK`). A file
 /// with several links keeps them, and the listed name is a new one.
-const SOLE_LINK: &str = "SELECT id FROM links WHERE file_id = ?1 AND (SELECT count(*) FROM links WHERE file_id = ?1) = 1
+const SOLE_LINK: &str =
+    "SELECT id FROM links WHERE file_id = ?1 AND (SELECT count(*) FROM links WHERE file_id = ?1) = 1
      AND NOT EXISTS (SELECT 1 FROM temp.scan_seen_links s WHERE s.id = links.id)";
 
 /// Write a known link's changed fields (`CHANGED_LINK`), while it is as the walk read it when it listed the folder
@@ -422,7 +424,10 @@ impl<'tx> ScanWriter<'tx> {
              ORDER BY f.id",
         )?;
         let rows = stmt.query_map(
-            params![crate::convert::identity_to_sql(identity.volume), crate::convert::identity_to_sql(identity.file_index)],
+            params![
+                crate::convert::identity_to_sql(identity.volume),
+                crate::convert::identity_to_sql(identity.file_index)
+            ],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
         )?;
         let mut places = Vec::new();
@@ -592,8 +597,12 @@ impl<'tx> ScanWriter<'tx> {
 
 /// Marks a row as seen by the walk in its sets (`insert_seen` for the file, `insert_seen_link` for the link), counting the
 /// file's mark in `marks` when the set took it.
-fn mark_row(insert_seen: &mut Statement<'_>, insert_seen_link: &mut Statement<'_>, marks: &Marks, row: SeenRow)
--> Result<()> {
+fn mark_row(
+    insert_seen: &mut Statement<'_>,
+    insert_seen_link: &mut Statement<'_>,
+    marks: &Marks,
+    row: SeenRow,
+) -> Result<()> {
     marks.count(insert_seen.execute(params![row.file, row.unpaired])?, row.unpaired);
     insert_seen_link.execute([row.link])?;
     Ok(())
@@ -1376,12 +1385,10 @@ mod tests {
         assert_eq!(c.seen.seen(), 0);
         batch_of_names(&mut c, scan, identity, &["a.jpg", "b.jpg"], true);
         assert_eq!(count(&c, "SELECT count(*) FROM files WHERE unpaired = 1 AND missing = 0"), 1);
-        let names: Vec<(i64, String)> = raw::rows_of(
-            &c,
-            "SELECT file_id, CAST(name AS TEXT) FROM links WHERE missing = 0 ORDER BY id",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        );
+        let names: Vec<(i64, String)> =
+            raw::rows_of(&c, "SELECT file_id, CAST(name AS TEXT) FROM links WHERE missing = 0 ORDER BY id", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            });
         let file = count(&c, "SELECT id FROM files");
         assert_eq!(names, [(file, "a.jpg".to_string()), (file, "b.jpg".to_string())]);
         assert_eq!(count(&c, "SELECT count(*) FROM temp.scan_seen WHERE unpaired = 1"), 1);
@@ -1522,7 +1529,12 @@ mod tests {
     );
 
     /// One batch of the walk `scan` of `root`: each `(file index, name, creation time)` is recorded as the walk records it.
-    fn record_batch(c: &mut Catalog, scan: ScanId, root: &pg_model::location::Location, files: &[(u64, &str, Option<i64>)]) {
+    fn record_batch(
+        c: &mut Catalog,
+        scan: ScanId,
+        root: &pg_model::location::Location,
+        files: &[(u64, &str, Option<i64>)],
+    ) {
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, root).unwrap();
         let folder = writer.folder(root).unwrap();

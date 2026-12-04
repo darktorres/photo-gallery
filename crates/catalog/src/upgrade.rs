@@ -412,13 +412,7 @@ fn span(tx: &Connection, table: &str, col: &str, lo: i64, batch: i64) -> rusqlit
 }
 
 /// Runs one batch of `step` in `tx`, which the caller commits: the lease first, then the phase's rows, then the key.
-fn run_batch(
-    tx: &Transaction<'_>,
-    step: Step,
-    holder: &str,
-    rules: PathRules,
-    batch: i64,
-) -> Result<Outcome> {
+fn run_batch(tx: &Transaction<'_>, step: Step, holder: &str, rules: PathRules, batch: i64) -> Result<Outcome> {
     if !hold(tx, holder)? {
         return Ok(Outcome::Busy);
     }

@@ -25,7 +25,10 @@ impl AlignedBuf {
     /// A buffer of `len` bytes, a multiple of [`ALIGN`].
     pub fn new(len: usize) -> io::Result<Self> {
         if len % ALIGN != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "an unbuffered read's length is a multiple of 4096"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an unbuffered read's length is a multiple of 4096",
+            ));
         }
         let raw = vec![0u8; len + ALIGN];
         let start = raw.as_ptr().align_offset(ALIGN);
@@ -114,9 +117,9 @@ mod windows {
     use std::path::{Path, PathBuf};
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Security::{
-        AccessCheck, DuplicateToken, GENERIC_MAPPING, GetTokenInformation, IsValidSecurityDescriptor, SecurityIdentification,
-        TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull,
-        TokenLinkedToken,
+        AccessCheck, DuplicateToken, GENERIC_MAPPING, GetTokenInformation, IsValidSecurityDescriptor,
+        SecurityIdentification, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
+        TokenElevationType, TokenElevationTypeFull, TokenLinkedToken,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ALL_ACCESS, FILE_FLAG_NO_BUFFERING, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -126,7 +129,9 @@ mod windows {
 
     /// The device path of the volume at `root` (`C:\` → `\\.\C:`; `\\?\Volume{...}\` → the same without its separator).
     fn device(root: &Path) -> io::Result<PathBuf> {
-        let text = root.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a volume root that is not text"))?;
+        let text = root
+            .to_str()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a volume root that is not text"))?;
         let trimmed = text.trim_end_matches('\\');
         let bytes = trimmed.as_bytes();
         if bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
@@ -158,9 +163,15 @@ mod windows {
         /// buffer's length.
         pub fn read(&self, offset: u64, buf: &mut AlignedBuf, len: usize) -> io::Result<()> {
             if offset % u64::try_from(ALIGN).map_err(io::Error::other)? != 0 || len % ALIGN != 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "an unbuffered read's offset and length are multiples of 4096"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an unbuffered read's offset and length are multiples of 4096",
+                ));
             }
-            let dest = buf.bytes_mut().get_mut(..len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a read longer than its buffer"))?;
+            let dest = buf
+                .bytes_mut()
+                .get_mut(..len)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a read longer than its buffer"))?;
             crate::file::read_at(&self.0, dest, offset)
         }
     }
@@ -168,7 +179,12 @@ mod windows {
     /// Flushes the volume at `root` (`FlushFileBuffers` on a short-lived handle opened for writing, which the call
     /// needs): the records and index blocks of recent changes reach the disk before a raw read. Needs an elevated process.
     pub fn flush(root: &Path) -> io::Result<()> {
-        OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(device(root)?)?.sync_all()
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(device(root)?)?
+            .sync_all()
     }
 
     /// The access check of a stored descriptor against the unelevated user's token: the check the kernel makes when the
@@ -198,14 +214,26 @@ mod windows {
             let mut len = 0u32;
             let size = u32::try_from(size_of::<TOKEN_ELEVATION_TYPE>()).map_err(io::Error::other)?;
             // SAFETY: the token is open for query; `kind` is writable for `size` bytes.
-            if unsafe { GetTokenInformation(process.as_raw_handle(), TokenElevationType, (&raw mut kind).cast(), size, &mut len) } == 0 {
+            if unsafe {
+                GetTokenInformation(process.as_raw_handle(), TokenElevationType, (&raw mut kind).cast(), size, &mut len)
+            } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
             let source = if kind == TokenElevationTypeFull {
                 let mut linked = TOKEN_LINKED_TOKEN { LinkedToken: std::ptr::null_mut() };
                 let size = u32::try_from(size_of::<TOKEN_LINKED_TOKEN>()).map_err(io::Error::other)?;
                 // SAFETY: as above; the class's value is a TOKEN_LINKED_TOKEN.
-                if unsafe { GetTokenInformation(process.as_raw_handle(), TokenLinkedToken, (&raw mut linked).cast(), size, &mut len) } == 0 {
+                if unsafe {
+                    GetTokenInformation(
+                        process.as_raw_handle(),
+                        TokenLinkedToken,
+                        (&raw mut linked).cast(),
+                        size,
+                        &mut len,
+                    )
+                } == 0
+                {
                     return Err(io::Error::last_os_error());
                 }
                 // SAFETY: the call succeeded, so the linked token handle is this code's to close.
@@ -227,7 +255,10 @@ mod windows {
         /// descriptor `sd`. A descriptor that is not well formed is an error, never a grant.
         pub fn granted(&self, sd: &[u8], desired: u32) -> io::Result<bool> {
             if !descriptor_in_bounds(sd) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "a security descriptor that is not well formed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a security descriptor that is not well formed",
+                ));
             }
             // An aligned copy: the descriptor's fields are read as 4-byte values.
             let mut words = vec![0u32; sd.len().div_ceil(4)];

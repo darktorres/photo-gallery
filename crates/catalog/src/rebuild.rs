@@ -606,7 +606,10 @@ fn carry_columns(
     if matches!(table, "folders" | "folder_failures") {
         for column in new {
             // The keys and the tree's columns are made here or by the steps after the copy, whatever the old layout held.
-            if column == "path_key" || column == "mid" || (table == "folders" && matches!(column.as_str(), "parent_id" | "name" | "name_key")) {
+            if column == "path_key"
+                || column == "mid"
+                || (table == "folders" && matches!(column.as_str(), "parent_id" | "name" | "name_key"))
+            {
                 continue;
             }
             if let Some(value) = located(table, column, new, old, full_paths) {
@@ -624,7 +627,10 @@ fn carry_columns(
         if table == "folders" {
             // The tree's columns, placeholders until `tree::link_carried` links the rows: a volume's root has its NULL parent
             // and empty name (the CHECKs' pair), and any other row is its own parent, unique to it, with its id as its name.
-            let path = pairs.iter().find(|(column, _)| column == "path").map_or_else(|| "path".to_string(), |(_, v)| v.clone());
+            let path = pairs
+                .iter()
+                .find(|(column, _)| column == "path")
+                .map_or_else(|| "path".to_string(), |(_, v)| v.clone());
             let root = format!("(({path}) = X'')");
             pairs.push(("parent_id".to_string(), format!("CASE WHEN {root} THEN NULL ELSE id END")));
             pairs.push(("name".to_string(), format!("CASE WHEN {root} THEN X'' ELSE CAST(id AS BLOB) END")));
@@ -717,14 +723,14 @@ fn carry_places(
     let guard = if roots.is_empty() { "1".to_string() } else { roots.join(" AND ") };
     if has_folder {
         let cols = columns.join(", ");
-        tx.execute(&format!("INSERT INTO main.{table} ({cols}) SELECT {cols} FROM carried.{source} WHERE {guard}"), [])?;
+        tx.execute(
+            &format!("INSERT INTO main.{table} ({cols}) SELECT {cols} FROM carried.{source} WHERE {guard}"),
+            [],
+        )?;
         return Ok(());
     }
-    let (serial, join) = if has_volume {
-        ("v.serial", "LEFT JOIN main.volumes v ON v.id = s.volume")
-    } else {
-        ("NULL", "")
-    };
+    let (serial, join) =
+        if has_volume { ("v.serial", "LEFT JOIN main.volumes v ON v.id = s.volume") } else { ("NULL", "") };
     let rows: Vec<(Value, Value, Value)> = tx
         .prepare(&format!("SELECT s.{key}, s.{path_col}, {serial} FROM carried.{source} s {join}"))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1298,10 +1304,11 @@ impl<'a> Run<'a> {
                 for table in CARRIED {
                     let (source, old) = carry_source(tx, table)?;
                     let Some(filter) = located_filter(table, &old).filter(|_| !old.is_empty()) else { continue };
-                    let dropped: i64 =
-                        tx.query_row(&format!("SELECT count(*) FROM carried.{source} WHERE NOT ({filter})"), [], |r| {
-                            r.get(0)
-                        })?;
+                    let dropped: i64 = tx.query_row(
+                        &format!("SELECT count(*) FROM carried.{source} WHERE NOT ({filter})"),
+                        [],
+                        |r| r.get(0),
+                    )?;
                     if dropped > 0 {
                         tracing::warn!(table, rows = dropped, "rows not carried: their folder was not located");
                     }
@@ -1366,9 +1373,7 @@ impl<'a> Run<'a> {
                 Ok(())
             }),
             _ => match PLACED_ROWS.iter().find(|(placed, _)| *placed == table) {
-                Some(&(_, path_col)) => {
-                    self.once(conn, &step, |tx| carry_places(tx, rules, table, path_col, locator))
-                }
+                Some(&(_, path_col)) => self.once(conn, &step, |tx| carry_places(tx, rules, table, path_col, locator)),
                 None => self.copy_batches(conn, table, old_has_volumes, full_paths, &step),
             },
         }
@@ -1827,7 +1832,9 @@ fn carry_sequences(tx: &Transaction<'_>) -> Result<()> {
     }
     // The links of a layout that had none were made with their files' ids ([`carry_source`]): their sequence is the files'.
     let links_from: &str = if table_columns(tx, "carried", "links")?.is_empty() { "files" } else { "links" };
-    for (table, from) in [("scans", "scans"), ("files", "files"), ("links", links_from), ("folders", "folders"), ("roots", "roots")] {
+    for (table, from) in
+        [("scans", "scans"), ("files", "files"), ("links", links_from), ("folders", "folders"), ("roots", "roots")]
+    {
         tx.execute(
             "UPDATE main.sqlite_sequence SET seq = max(seq, (SELECT seq FROM carried.sqlite_sequence WHERE name = ?2)) \
              WHERE name = ?1 AND EXISTS (SELECT 1 FROM carried.sqlite_sequence WHERE name = ?2)",
@@ -2140,7 +2147,10 @@ mod tests {
             let b = tree::ensure_place(&c.conn, rules, &crate::test_support::p(rules, &deep)).unwrap().0;
             verify_tree(&c.conn, rules).unwrap();
             c.conn.execute("UPDATE folders SET path = CAST('x' AS BLOB) WHERE id = ?1", [b]).unwrap();
-            assert!(verify_tree(&c.conn, rules).is_err(), "a row whose path is not its parent's path and name is refused");
+            assert!(
+                verify_tree(&c.conn, rules).is_err(),
+                "a row whose path is not its parent's path and name is refused"
+            );
         }
     }
 
@@ -2400,7 +2410,11 @@ mod tests {
             "the log names the file's link"
         );
         assert_eq!(rows("SELECT seq FROM sqlite_sequence WHERE name = 'links'"), [ints(&[9])], "the files' sequence");
-        assert_eq!(rows("SELECT present FROM folders WHERE id = 1"), [ints(&[2])], "the folder counts its present links");
+        assert_eq!(
+            rows("SELECT present FROM folders WHERE id = 1"),
+            [ints(&[2])],
+            "the folder counts its present links"
+        );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }

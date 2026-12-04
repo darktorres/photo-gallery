@@ -18,9 +18,9 @@ const KEEP_CATALOGS: usize = 4;
 /// catalogs are opened under the native rules (`with_catalog`), so their paths are the native ones. A file whose volume
 /// is mounted nowhere is the original's failure: its drive isn't connected.
 pub(crate) fn path_of(mounts: &MountTable, location: &Location) -> Result<PathBuf> {
-    let full = mounts.full(location).ok_or_else(|| {
-        Error::Original(format!("{}: its drive isn't connected", mounts.show(location)))
-    })?;
+    let full = mounts
+        .full(location)
+        .ok_or_else(|| Error::Original(format!("{}: its drive isn't connected", mounts.show(location))))?;
     Ok(pg_platform::names::disk_path(pg_platform::native::PATH_RULES, &full))
 }
 

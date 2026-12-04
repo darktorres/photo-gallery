@@ -133,9 +133,8 @@ pub fn short_path(path: &Path) -> Option<PathBuf> {
 pub fn located(path: &Path) -> io::Result<(std::sync::Arc<crate::mounts::MountTable>, pg_model::location::Location)> {
     let full = crate::names::normalize_path(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
     let mounts = crate::mounts::Mounts::system().table();
-    let location = mounts
-        .locate(&full)
-        .ok_or_else(|| io::Error::other(format!("{}: on no mounted volume", path.display())))?;
+    let location =
+        mounts.locate(&full).ok_or_else(|| io::Error::other(format!("{}: on no mounted volume", path.display())))?;
     Ok((mounts, location))
 }
 

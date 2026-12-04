@@ -52,7 +52,11 @@ mod on {
     pub(crate) fn authorize(ctx: AuthContext<'_>) -> Authorization {
         match ctx.action {
             AuthAction::Update { table_name: "files", column_name: "missing" } => {
-                if ctx.accessor.is_some() { Authorization::Allow } else { Authorization::Deny }
+                if ctx.accessor.is_some() {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
             }
             AuthAction::Update { table_name: "links", column_name: "missing" } => {
                 match TAGS.with_borrow(|tags| tags.last().copied()) {

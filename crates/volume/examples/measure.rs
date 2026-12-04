@@ -194,7 +194,8 @@ fn probe(args: &[String]) -> Result<()> {
     };
     println!("{}: {n} random 4 KiB reads across {:.1} GB: {}", root.display(), size(total) / 1e9, stats(&across));
     println!("{}: {n} random 4 KiB reads within 1 GiB: {}", root.display(), stats(&local));
-    let reads: Vec<Read> = (0..256u64).map(|i| Read { offset: start + i * u64::try_from(CHUNK).unwrap_or(0), len: CHUNK }).collect();
+    let reads: Vec<Read> =
+        (0..256u64).map(|i| Read { offset: start + i * u64::try_from(CHUNK).unwrap_or(0), len: CHUNK }).collect();
     for inflight in [1, 2] {
         let time = read_all(&root, &reads, inflight, |_, _| Ok(()))?;
         let rate = mbps(256 * u64::try_from(CHUNK)?, time);
@@ -323,12 +324,16 @@ fn records(args: &[String]) -> Result<()> {
         let mut at = lo;
         while at < hi {
             let len = chunk.min(hi - at);
-            reads.push(Read { offset: lcn * cl + (at - vstart), len: usize::try_from(len.next_multiple_of(u64::try_from(ALIGN)?))? });
+            reads.push(Read {
+                offset: lcn * cl + (at - vstart),
+                len: usize::try_from(len.next_multiple_of(u64::try_from(ALIGN)?))?,
+            });
             firsts.push((at / rs, len / rs));
             at += len;
         }
     }
-    let mut sweep = Sweep { tally: Tally::default(), dirs: BufWriter::new(File::create(out.join(format!("dirs-{from}.bin")))?) };
+    let mut sweep =
+        Sweep { tally: Tally::default(), dirs: BufWriter::new(File::create(out.join(format!("dirs-{from}.bin")))?) };
     let record_len = usize::try_from(rs)?;
     let time = read_all(&root, &reads, inflight, |i, bytes| {
         let (first, n) = firsts.get(i).copied().ok_or("no read")?;

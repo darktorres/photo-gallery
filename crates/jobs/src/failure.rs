@@ -8,9 +8,9 @@
 use std::error::Error;
 
 use pg_model::job::Cause;
+use pg_model::location::Location;
 use pg_model::name::Name;
 use pg_model::notice::FileFailure;
-use pg_model::location::Location;
 use pg_model::rules::PathRules;
 use pg_platform::file::ReadFailed;
 

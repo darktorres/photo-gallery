@@ -430,12 +430,9 @@ mod tests {
 
     /// The locations of every folder, by id.
     fn folder_paths(c: &Catalog, rules: PathRules) -> BTreeMap<i64, Location> {
-        raw::rows_of(
-            c,
-            "SELECT fo.id, v.serial, fo.path FROM folders fo JOIN volumes v ON v.id = fo.volume",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
-        )
+        raw::rows_of(c, "SELECT fo.id, v.serial, fo.path FROM folders fo JOIN volumes v ON v.id = fo.volume", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+        })
         .into_iter()
         .map(|(id, serial, bytes)| (id, crate::types::stored_location(rules, serial, &bytes).unwrap()))
         .collect()

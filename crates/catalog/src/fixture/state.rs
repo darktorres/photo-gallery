@@ -203,10 +203,7 @@ pub fn shown_pairs(c: &Catalog) -> Result<Vec<(i64, i64, i64)>> {
 pub fn on_lost_volume(c: &Catalog, id: FileId, volume: i64, name: &str) -> Result<()> {
     // The volume's serial, interned as a writer interns it.
     c.conn.execute("INSERT OR IGNORE INTO volumes(serial) VALUES (?1)", [volume])?;
-    c.conn.execute(
-        "UPDATE links SET name = ?2, missing = 1 WHERE file_id = ?1",
-        params![id.get(), name.as_bytes()],
-    )?;
+    c.conn.execute("UPDATE links SET name = ?2, missing = 1 WHERE file_id = ?1", params![id.get(), name.as_bytes()])?;
     c.conn.execute(
         "UPDATE files SET volume = (SELECT id FROM volumes WHERE serial = ?2) WHERE id = ?1",
         params![id.get(), volume],
@@ -241,8 +238,9 @@ pub fn make_borders_due(c: &Catalog, name: &str) -> Result<()> {
 
 /// The width and height the analysis holds for each present file, by name.
 pub fn analysis_sizes(c: &Catalog) -> Result<Vec<(u32, u32)>> {
-    let mut stmt =
-        c.conn.prepare("SELECT a.width, a.height FROM analysis a JOIN links l ON l.file_id = a.file_id ORDER BY l.name")?;
+    let mut stmt = c
+        .conn
+        .prepare("SELECT a.width, a.height FROM analysis a JOIN links l ON l.file_id = a.file_id ORDER BY l.name")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -382,7 +380,8 @@ pub fn queue_finished_copy(
 ) -> Result<()> {
     let (size, mtime): (i64, i64) =
         c.conn.query_row("SELECT size, mtime FROM files WHERE id = ?1", [id.get()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let on_disk = mounts.full(temp).and_then(|full| std::fs::read(pg_platform::names::disk_path(c.rules(), &full)).ok());
+    let on_disk =
+        mounts.full(temp).and_then(|full| std::fs::read(pg_platform::names::disk_path(c.rules(), &full)).ok());
     let hash = on_disk.map_or([0; 32], |bytes| pg_model::analysis::FileHash::of(&bytes).0);
     let volume = crate::types::volume_id(&c.conn, temp.volume())?;
     c.conn.execute(

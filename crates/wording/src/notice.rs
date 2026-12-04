@@ -7,8 +7,8 @@
 //! the counts; only a path is text of the user's that can run the other way.
 
 use fluent_bundle::FluentArgs;
-use pg_model::notice::{Carried, FileFailure, LedgerCounts, Notice, Source};
 use pg_model::location::Location;
+use pg_model::notice::{Carried, FileFailure, LedgerCounts, Notice, Source};
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::Path as RulePath;
 use pg_model::write::WriteKind;

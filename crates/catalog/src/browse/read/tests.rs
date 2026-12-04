@@ -119,7 +119,14 @@ fn a_file_is_shown_turned_by_what_the_catalog_has_not_yet_put_in_its_pixels(rule
     let size = u64::try_from(raw::file_size(&c, FileId::new(1))).unwrap();
     assert_eq!(
         state(),
-        FileState { mtime: 3, size, turns: Turns::new(0), pending_turns: Turns::new(0), writing: false, content_gen: 1 }
+        FileState {
+            mtime: 3,
+            size,
+            turns: Turns::new(0),
+            pending_turns: Turns::new(0),
+            writing: false,
+            content_gen: 1
+        }
     );
     assert_eq!(c.file_source(FileId::new(1)).unwrap().unwrap().state, state());
     assert_eq!((turns(), c.placeholder(FileId::new(1)).unwrap().unwrap().hash), (Turns::NONE, ThumbHash::new(&[1])));
@@ -423,7 +430,9 @@ fn real_tree_is_built_as_before() {
     if rules == PathRules::Windows {
         // The catalog's volumes are real serials, which the rows' test drives only stand for: compared without them (the
         // tree built from the rows, `check_tree`, compares them).
-        let unvolumed = |flat: Vec<Flat>| -> Vec<Flat> { flat.into_iter().map(|f| (f.0, f.1, f.2, f.3, f.4, vec![], f.6)).collect() };
+        let unvolumed = |flat: Vec<Flat>| -> Vec<Flat> {
+            flat.into_iter().map(|f| (f.0, f.1, f.2, f.3, f.4, vec![], f.6)).collect()
+        };
         assert_eq!(unvolumed(flat(&tree)), unvolumed(reference_tree(&rows)));
     }
     eprintln!("{} folders, {} nodes, {} files", rows.len(), tree.len(), tree.total());
@@ -614,12 +623,8 @@ fn real_names_sort_and_scope_as_the_reference() {
     by_rust.sort();
     let rust: Vec<i64> = by_rust.into_iter().map(|(_, _, id)| id).collect();
     let all = folder_of(&c, "");
-    let sql: Vec<i64> = c
-        .list_grid(&all, true, &Query::default(), Sort::default())
-        .unwrap()
-        .iter()
-        .map(|e| e.link.get())
-        .collect();
+    let sql: Vec<i64> =
+        c.list_grid(&all, true, &Query::default(), Sort::default()).unwrap().iter().map(|e| e.link.get()).collect();
     assert_eq!(sql, rust, "the SQL order is the Rust sort");
     // Every folder against every scope, recursive and not: the reference match (the parts, each upcased) and the range.
     let folders: Vec<String> = raw::rows_of(&c, "SELECT CAST(path AS TEXT) FROM folders", [], |r| r.get(0));

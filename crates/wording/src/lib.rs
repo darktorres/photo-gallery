@@ -758,11 +758,7 @@ mod tests {
         };
         let out = iso("D:/out");
         assert_eq!(worded(&cropped(0, Vec::new())).1, format!("2 saved in {out}; 1 had nothing to crop; none failed"));
-        let first = pg_model::notice::FileFailure {
-            path: at(r"D:\a.jpg"),
-            error: "disk full".into(),
-            panicked: false,
-        };
+        let first = pg_model::notice::FileFailure { path: at(r"D:\a.jpg"), error: "disk full".into(), panicked: false };
         assert_eq!(
             worded(&cropped(1, vec![first])).1,
             format!("2 saved in {out}; 1 had nothing to crop; 1 failed, the first: {}: disk full", iso(r"D:\a.jpg"))

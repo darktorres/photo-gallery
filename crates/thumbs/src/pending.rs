@@ -574,9 +574,7 @@ impl Walker {
             for (row, entry) in read.into_iter().zip(entries) {
                 match entry {
                     Some(EntryRow::Current { mtime, rotation, content_gen, .. })
-                        if mtime == row.mtime
-                            && rotation == i64::from(row.turns)
-                            && content_gen == row.content_gen =>
+                        if mtime == row.mtime && rotation == i64::from(row.turns) && content_gen == row.content_gen =>
                     {
                         continue;
                     }

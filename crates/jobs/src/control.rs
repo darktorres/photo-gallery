@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use pg_model::num::count_u64;
 use pg_model::location::Location;
+use pg_model::num::count_u64;
 use pg_model::progress::{Mark, PassPhase, Progress};
 use pg_span::Counts;
 use tracing::span::EnteredSpan;

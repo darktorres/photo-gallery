@@ -9,8 +9,8 @@ use crate::error::{Error, Result};
 use pg_model::analysis::FileHash;
 use pg_model::location::Location;
 use pg_model::rules::{Path as RulePath, PathRules};
-use pg_platform::mounts::MountTable;
 use pg_model::write::WriteKind;
+use pg_platform::mounts::MountTable;
 
 /// The buffer the streamed copy and hash read through. A file of any size is held a buffer at a time: the copy and the
 /// hash of a write never hold the whole file.

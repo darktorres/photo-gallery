@@ -278,7 +278,8 @@ fn the_import_store_moves_the_writers_pulse_once_per_batch() {
         }
         true
     };
-    let stats = pg_import::import_while(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &sample, &ctl).expect("the import");
+    let stats = pg_import::import_while(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &sample, &ctl)
+        .expect("the import");
     assert_eq!(stats.files, files, "every file was stored");
     let samples = lock(&samples).clone();
     assert!(!samples.is_empty(), "the writer's batches were sampled");

@@ -110,9 +110,8 @@ impl Catalog {
     pub fn begin_removal(&self, root: RootId, expected: &Location) -> Result<Begun> {
         let rules = self.rules;
         let tx = durable_transaction(&self.conn)?;
-        let stored: Option<i64> = tx
-            .query_row("SELECT folder_id FROM roots WHERE id = ?1", [root.get()], |r| r.get(0))
-            .optional()?;
+        let stored: Option<i64> =
+            tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [root.get()], |r| r.get(0)).optional()?;
         let Some(folder) = stored else { return Ok(Begun::NotFound) };
         let location = crate::tree::location_of(&tx, rules, folder)?;
         if !rules.same_location(&location, expected) {
@@ -265,7 +264,10 @@ impl Catalog {
             if overlaps_root || covering.iter().any(|m| rules.location_under(&folder, m)) {
                 continue;
             }
-            tx.execute("INSERT OR IGNORE INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder_id])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO root_removals(folder_id, started) VALUES (?1, unixepoch())",
+                [folder_id],
+            )?;
             covering.push(folder);
             made += 1;
         }
@@ -489,7 +491,9 @@ fn drive_one(
                 driven.files += count_u64(deleted);
             }
             // The folder is finished: the watermark moves past it, so a drive that stops here resumes after it.
-            catalog.conn.execute("UPDATE root_removals SET cursor = ?2 WHERE folder_id = ?1", params![marker, folder])?;
+            catalog
+                .conn
+                .execute("UPDATE root_removals SET cursor = ?2 WHERE folder_id = ?1", params![marker, folder])?;
         }
     }
     // Every folder has been visited: the next drive starts again from the first, so a file kept for a write that has since
@@ -563,10 +567,8 @@ pub(crate) fn folder_ids_under_by_scan(conn: &Connection, rules: PathRules, path
 
 /// The locations of the removals not finished, on `conn`.
 pub(crate) fn marker_locations(conn: &Connection, rules: PathRules) -> Result<Vec<Location>> {
-    let rows: Vec<(i64, Vec<u8>)> = conn
-        .prepare(MARKERS)?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let rows: Vec<(i64, Vec<u8>)> =
+        conn.prepare(MARKERS)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut locations = Vec::with_capacity(rows.len());
     for (serial, bytes) in &rows {
         locations.push(stored_location(rules, *serial, bytes)?);
@@ -607,7 +609,8 @@ fn batch_skipped(tx: &Transaction<'_>, rules: PathRules, loc: &Location, marker:
 /// Whether the marker of folder `marker` (`None`: the folder has no row, so no marker) is there.
 fn marker_present(conn: &Connection, marker: Option<i64>) -> Result<bool> {
     let Some(marker) = marker else { return Ok(false) };
-    let count: i64 = conn.query_row("SELECT count(*) FROM root_removals WHERE folder_id = ?1", [marker], |r| r.get(0))?;
+    let count: i64 =
+        conn.query_row("SELECT count(*) FROM root_removals WHERE folder_id = ?1", [marker], |r| r.get(0))?;
     Ok(count > 0)
 }
 
@@ -685,10 +688,7 @@ fn delete_empty_folders(tx: &Transaction<'_>, under: &Subtree) -> Result<()> {
         crate::tree::UNNAMED
     );
     while tx.execute(&delete, params![under.key, under.upper])? > 0 {}
-    tx.execute(
-        "DELETE FROM mfolders WHERE NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id)",
-        [],
-    )?;
+    tx.execute("DELETE FROM mfolders WHERE NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id)", [])?;
     Ok(())
 }
 
@@ -1205,8 +1205,15 @@ mod tests {
         let rules = PathRules::Posix;
         let c = library(rules);
         let mounts = crate::fixture::test_mounts(rules);
-        crate::fixture::state::queue_finished_copy(&c, FileId::new(1), "rating", 3, &p(rules, r"D:\r\a.jpg.tmp"), &mounts)
-            .unwrap();
+        crate::fixture::state::queue_finished_copy(
+            &c,
+            FileId::new(1),
+            "rating",
+            3,
+            &p(rules, r"D:\r\a.jpg.tmp"),
+            &mounts,
+        )
+        .unwrap();
         begin(&c, rules);
         c.hide_pages(&p(rules, r"D:\r")).unwrap();
         let driven = c.drive_removals(&mut |_| true).unwrap();

@@ -308,8 +308,7 @@ mod tests {
         };
         assert!(!c.add_root(&p(rules, same_folder)).unwrap(), "inside an existing root");
         assert!(c.add_root(&p(rules, r"D:\a")).unwrap(), "replaces both");
-        let paths =
-            |c: &Catalog| c.roots().unwrap().into_iter().map(|r| r.location).collect::<Vec<_>>();
+        let paths = |c: &Catalog| c.roots().unwrap().into_iter().map(|r| r.location).collect::<Vec<_>>();
         assert_eq!(paths(&c), [p(rules, r"D:\a")]);
         let id = c.root_id(&p(rules, r"D:\a")).unwrap().expect("a library folder has an id");
         assert_eq!(c.remove_root(id).unwrap(), Some(0));

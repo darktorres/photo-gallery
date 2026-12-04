@@ -27,9 +27,9 @@ use pg_model::grid::Entry;
 use pg_model::ids::{FileId, LinkId};
 use pg_model::inbox::InboxCounts as Counts;
 use pg_model::ledger::{FailedFile, FailedFolder};
+use pg_model::location::Location;
 use pg_model::notice::LedgerKind;
 use pg_model::query::{Query, Sort};
-use pg_model::location::Location;
 use pg_model::rules::Merged;
 use pg_model::tree::FolderTree;
 

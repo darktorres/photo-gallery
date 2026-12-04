@@ -252,7 +252,7 @@ mod tests {
         let (probe, roots, folders) = counting(false, true);
         let mut prober = Prober::with_probe(probe);
         for now in (0..=300).step_by(5) {
-            prober.tick(&c, &on_d(),now).unwrap();
+            prober.tick(&c, &on_d(), now).unwrap();
             let_answer();
         }
         assert_eq!(roots.load(Ordering::SeqCst), 11, "one probe at 0, 30, ..., 300");
@@ -265,10 +265,10 @@ mod tests {
         let c = parked_tree("prober-budget", 100, true, 0);
         let (probe, _, folders) = counting(true, true);
         let mut prober = Prober::with_probe(probe);
-        prober.tick(&c, &on_d(),0).unwrap();
+        prober.tick(&c, &on_d(), 0).unwrap();
         let_answer();
         assert_eq!(folders.load(Ordering::SeqCst), PROBE_FOLDERS, "the first tick's share");
-        prober.tick(&c, &on_d(),5).unwrap();
+        prober.tick(&c, &on_d(), 5).unwrap();
         let_answer();
         assert_eq!(folders.load(Ordering::SeqCst), 2 * PROBE_FOLDERS, "the next tick takes the next share");
     }
@@ -291,7 +291,7 @@ mod tests {
         });
         let mut prober = Prober::with_probe(probe);
         let began = Instant::now();
-        prober.tick(&c, &on_d(),0).unwrap();
+        prober.tick(&c, &on_d(), 0).unwrap();
         assert!(began.elapsed() < Duration::from_secs(2), "the tick does not wait for the probe");
         // The probe runs on its own thread, which may not have reached the probe yet: wait for it to start.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -300,15 +300,15 @@ mod tests {
         }
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         // At PROBE_WAIT the hung probe is away; the library folder is due again at 30 s, and is still in flight then.
-        prober.tick(&c, &on_d(),5).unwrap();
-        prober.tick(&c, &on_d(),30).unwrap();
-        prober.tick(&c, &on_d(),60).unwrap();
+        prober.tick(&c, &on_d(), 5).unwrap();
+        prober.tick(&c, &on_d(), 30).unwrap();
+        prober.tick(&c, &on_d(), 60).unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1, "one probe per target while it hangs");
         assert_eq!(prober.in_flight(), 1);
         // Released: its answer (present) comes back and is applied at the next tick.
         release.send(()).unwrap();
         let_answer();
-        prober.tick(&c, &on_d(),61).unwrap();
+        prober.tick(&c, &on_d(), 61).unwrap();
         assert_eq!(prober.in_flight(), 0, "answered, so probed again when due");
     }
 
@@ -318,7 +318,7 @@ mod tests {
         let c = parked_tree("prober-due", 10, true, 1000);
         let (probe, roots, folders) = counting(true, true);
         let mut prober = Prober::with_probe(probe);
-        prober.tick(&c, &on_d(),0).unwrap();
+        prober.tick(&c, &on_d(), 0).unwrap();
         let_answer();
         assert_eq!(folders.load(Ordering::SeqCst), 0);
         assert_eq!(roots.load(Ordering::SeqCst), 1, "the library folder is due at once, and is probed");

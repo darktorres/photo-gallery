@@ -17,10 +17,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use pg_model::format::Format;
 use pg_model::ids::FileId;
+use pg_model::location::Location;
 use pg_model::media::Kind;
 use pg_model::num::count_u64;
 use pg_model::orientation::Orientation;
-use pg_model::location::Location;
 use pg_model::rating::Rating;
 use pg_model::turns::Turns;
 use pg_model::write::{Write, WriteKind};
@@ -201,15 +201,16 @@ impl Catalog {
         let temp_value = write_at(4, "file_writes.temp_value")?;
         // The temp's location is its volume's serial and the rules' bytes of its place (`record_write_temp`); one that
         // doesn't read is a damaged row.
-        let temp = match temp {
-            Some(bytes) => {
-                let serial: i64 = r.get(8)?;
-                Some(self.rules().parse_location(serial.cast_unsigned(), &bytes).ok_or_else(|| {
-                    bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes))
-                })?)
-            }
-            None => None,
-        };
+        let temp =
+            match temp {
+                Some(bytes) => {
+                    let serial: i64 = r.get(8)?;
+                    Some(self.rules().parse_location(serial.cast_unsigned(), &bytes).ok_or_else(|| {
+                        bad_value(3, Type::Blob, "file_writes.temp", &String::from_utf8_lossy(&bytes))
+                    })?)
+                }
+                None => None,
+            };
         Ok(Job {
             file_id: FileId::new(r.get(0)?),
             write: write_at(2, "file_writes.value")?
@@ -691,10 +692,10 @@ mod tests {
     #[test]
     fn a_write_that_keeps_the_size_and_mtime_is_still_a_new_content_generation() {
         let c = library(PathRules::Windows);
-        let generation = || -> i64 {
-            c.conn.query_row("SELECT content_gen FROM files WHERE id = 1", [], |r| r.get(0)).unwrap()
-        };
-        let pending = || -> i64 { c.conn.query_row("SELECT pending FROM files WHERE id = 1", [], |r| r.get(0)).unwrap() };
+        let generation =
+            || -> i64 { c.conn.query_row("SELECT content_gen FROM files WHERE id = 1", [], |r| r.get(0)).unwrap() };
+        let pending =
+            || -> i64 { c.conn.query_row("SELECT pending FROM files WHERE id = 1", [], |r| r.get(0)).unwrap() };
         let same: (u64, i64) =
             c.conn.query_row("SELECT size, mtime FROM files WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         // The analysis is of the file as it is.

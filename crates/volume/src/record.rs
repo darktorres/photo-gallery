@@ -211,7 +211,8 @@ impl<'a> Attributes<'a> {
             let start_vcn = u64_at(a, 0x10, "start vcn")?;
             let last_vcn = u64_at(a, 0x18, "last vcn")?;
             let pairs_at = offset(u16_at(a, 0x20, "run list offset")?, "run list offset")?;
-            let pairs = a.get(pairs_at..).ok_or(Error::Truncated { what: "run list", at: pairs_at, len: 0, size: len })?;
+            let pairs =
+                a.get(pairs_at..).ok_or(Error::Truncated { what: "run list", at: pairs_at, len: 0, size: len })?;
             Body::NonResident {
                 start_vcn,
                 last_vcn,
@@ -280,7 +281,9 @@ impl<'a> FileName<'a> {
 
     /// The name's UTF-16 units.
     pub fn units(&self) -> impl Iterator<Item = u16> + '_ {
-        self.name.chunks_exact(2).map(|p| u16::from_le_bytes([p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)]))
+        self.name
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)]))
     }
 }
 
@@ -362,7 +365,10 @@ mod tests {
         assert!(header.in_use() && !header.directory() && !header.extension());
         assert_eq!((header.sequence, header.number), (3, 0x22));
         let attrs: Vec<_> = attributes(&rec, &header).collect::<Result<_>>().unwrap();
-        assert_eq!(attrs.iter().map(|a| a.kind).collect::<Vec<_>>(), [STANDARD_INFORMATION, FILE_NAME, DATA, REPARSE_POINT]);
+        assert_eq!(
+            attrs.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            [STANDARD_INFORMATION, FILE_NAME, DATA, REPARSE_POINT]
+        );
         let Body::Resident(si) = attrs[0].body else { panic!("resident") };
         assert_eq!(security_id(si), Some(0x105));
         let Body::Resident(fname) = attrs[1].body else { panic!("resident") };
@@ -396,7 +402,10 @@ mod tests {
 
     #[test]
     fn an_attribute_list() {
-        let list = synth::attribute_list(&[(DATA, 0, FileRef(0x10 | (1 << 48)), 3), (DATA, 900, FileRef(0x11 | (1 << 48)), 0)]);
+        let list = synth::attribute_list(&[
+            (DATA, 0, FileRef(0x10 | (1 << 48)), 3),
+            (DATA, 900, FileRef(0x11 | (1 << 48)), 0),
+        ]);
         let entries = list_entries(&list).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!((entries[1].kind, entries[1].start_vcn, entries[1].record.record()), (DATA, 900, 0x11));

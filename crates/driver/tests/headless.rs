@@ -234,8 +234,8 @@ fn two_roots_on_one_volume_are_scanned_and_imported_together() {
 
 #[test]
 fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
-    use pg_model::notice::{Notice, ScanNote};
     use pg_model::location::Location;
+    use pg_model::notice::{Notice, ScanNote};
 
     let dir = pg_testkit::run_folder_with("pg_driver_tests", "dev-notices", &["home", "a", "b"]).unwrap();
     for folder in ["a", "b"] {

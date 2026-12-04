@@ -82,8 +82,7 @@ impl Catalog {
 
     /// The id of a library folder, by its location; `None` when the location is not one.
     pub fn root_id(&self, root: &Location) -> Result<Option<RootId>> {
-        let id: Option<i64> =
-            self.conn.query_row(ROOT_AT, [self.rules.location_key(root)], |r| r.get(0)).optional()?;
+        let id: Option<i64> = self.conn.query_row(ROOT_AT, [self.rules.location_key(root)], |r| r.get(0)).optional()?;
         Ok(id.map(RootId::new))
     }
 
@@ -91,7 +90,10 @@ impl Catalog {
     /// ([`Catalog::finish_scan_request`]), so a scan asked for before the app quits runs at the next start
     /// ([`Catalog::pending_scans`]). A location that is not a library folder asks for nothing.
     pub fn request_scan(&self, root: &Location) -> Result<()> {
-        self.conn.execute(&format!("INSERT OR IGNORE INTO scan_requests(root) {ROOT_AT}"), [self.rules.location_key(root)])?;
+        self.conn.execute(
+            &format!("INSERT OR IGNORE INTO scan_requests(root) {ROOT_AT}"),
+            [self.rules.location_key(root)],
+        )?;
         Ok(())
     }
 
@@ -113,7 +115,8 @@ impl Catalog {
 
     /// The scan request of library folder `root` is done: its complete walk ended. A folder with no request is no change.
     pub fn finish_scan_request(&self, root: &Location) -> Result<()> {
-        self.conn.execute(&format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"), [self.rules.location_key(root)])?;
+        self.conn
+            .execute(&format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"), [self.rules.location_key(root)])?;
         Ok(())
     }
 
@@ -133,7 +136,8 @@ impl Catalog {
         }
         let mut replaced = Vec::new();
         for r in roots.iter().filter(|r| self.rules.location_under(&r.location, root)) {
-            let folder: i64 = tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [r.id.get()], |row| row.get(0))?;
+            let folder: i64 =
+                tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [r.id.get()], |row| row.get(0))?;
             tx.execute("DELETE FROM roots WHERE id = ?1", [r.id.get()])?;
             replaced.push(folder);
         }
@@ -673,10 +677,10 @@ mod tests {
     use pg_model::ids::{FileId, FolderId};
     use pg_model::ids::{FileIdentity, ScanId};
     use pg_model::ledger::FolderFailure;
+    use pg_model::location::Location;
     use pg_model::media::Ext;
     use pg_model::name::Name;
     use pg_model::notice::{FilePass, LedgerCounts, LedgerKind, Notice};
-    use pg_model::location::Location;
     use pg_model::rules::PathRules;
     use pg_model::turns::Turns;
     use rusqlite::params;
@@ -1413,9 +1417,8 @@ mod tests {
             folders_under(&snapshot, rules, &root).unwrap().into_iter().filter(|f| !skipped_set.contains(f)).collect();
         let mut unseen = Vec::new();
         {
-            let mut read = snapshot
-                .prepare_cached(&format!("SELECT id FROM links WHERE {}", super::FOLDER_UNSEEN))
-                .unwrap();
+            let mut read =
+                snapshot.prepare_cached(&format!("SELECT id FROM links WHERE {}", super::FOLDER_UNSEEN)).unwrap();
             for folder in &folders {
                 for id in read.query_map([folder], |r| r.get::<_, i64>(0)).unwrap() {
                     unseen.push((id.unwrap(), *folder));

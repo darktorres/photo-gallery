@@ -11,8 +11,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
-use crate::scan_lease::ScanLease;
 use crate::roots::folder_row_at;
+use crate::scan_lease::ScanLease;
 use crate::types::{FolderRow, FolderRows, Prior, ScannedFile, SeenRow};
 
 /// The walk's identity set (`temp.scan_ids`, 3.1): the identities the walk has claimed, so that a second path to a file

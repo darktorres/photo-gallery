@@ -46,7 +46,8 @@ pub use error::{Error, Result};
 pub use config::{MAX_DEFAULT_CAP_BYTES, default_cap_bytes};
 pub use maintenance::Drift;
 pub use types::{
-    CacheState, Effect, EntryRow, Event, FORMAT_JPEG, Made, Marks, Snapshot, Source, Thumb, ThumbWork, Usage, Walk, WalkKey,
+    CacheState, Effect, EntryRow, Event, FORMAT_JPEG, Made, Marks, Snapshot, Source, Thumb, ThumbWork, Usage, Walk,
+    WalkKey,
 };
 
 use std::path::{Path, PathBuf};
@@ -221,11 +222,11 @@ impl ThumbCache {
                 .query_row(
                     params![file_id.get(), height.get(), source.mtime, source.turns.get(), source.content_gen],
                     |r| {
-                    // An entry without its JPEG (another process deleting it now) is a miss.
-                    let Some(bytes) = r.get_ref(3)?.as_blob_or_null()? else { return Ok(None) };
-                    jpeg.clear();
-                    jpeg.extend_from_slice(bytes);
-                    Ok(Some((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, i64>(2)?)))
+                        // An entry without its JPEG (another process deleting it now) is a miss.
+                        let Some(bytes) = r.get_ref(3)?.as_blob_or_null()? else { return Ok(None) };
+                        jpeg.clear();
+                        jpeg.extend_from_slice(bytes);
+                        Ok(Some((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, i64>(2)?)))
                     },
                 )
                 .optional()?
@@ -453,10 +454,9 @@ impl ThumbCache {
     pub fn entries_at(&self, height: ThumbHeight, ids: &[FileId]) -> Result<Vec<Option<EntryRow>>> {
         let Some(store) = &self.store else { return Ok(vec![None; ids.len()]) };
         store.readers.with(|conn| {
-            let mut stmt =
-                conn.prepare_cached(
-                    "SELECT mtime, rotation, content_gen FROM entries WHERE height = ?1 AND file_id = ?2",
-                )?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT mtime, rotation, content_gen FROM entries WHERE height = ?1 AND file_id = ?2",
+            )?;
             let mut out = Vec::with_capacity(ids.len());
             for &file_id in ids {
                 let row = stmt

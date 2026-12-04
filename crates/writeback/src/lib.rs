@@ -48,8 +48,8 @@ use pg_metadata::{self, Meta, MetaScratch, patch_orientation};
 use pg_model::analysis::FileHash;
 use pg_model::format::Format;
 use pg_model::job::{Cause, Change};
-use pg_model::media::Kind;
 use pg_model::location::{Location, ShowLocation};
+use pg_model::media::Kind;
 use pg_model::notice::{ERROR_CAP, Notice, Trigger, tidy};
 
 use pg_model::write::{Write, WriteError, WriteKind};

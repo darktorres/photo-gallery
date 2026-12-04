@@ -39,7 +39,12 @@ pub fn check_folder(rules: PathRules, root: &RulePath) -> Result<(), RefusedReas
 /// ([`RefusedReason::VolumeChanged`]), is [`ScanError::Refused`] before any walk: no scans row is written, nothing is
 /// marked missing, and the refusal goes in the folder ledger (`Catalog::folder_refused`), which the next complete walk
 /// of the folder, or of one above it, sweeps. A walk of an overlapping folder running is [`ScanError::Busy`].
-pub fn scan(catalog: &mut Catalog, root: &Location, mounts: &MountTable, ctl: &Control) -> Result<ScanStats, ScanError> {
+pub fn scan(
+    catalog: &mut Catalog,
+    root: &Location,
+    mounts: &MountTable,
+    ctl: &Control,
+) -> Result<ScanStats, ScanError> {
     let Some(full) = mounts.full(root) else {
         tracing::info!(
             class = "offline",

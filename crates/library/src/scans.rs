@@ -2,8 +2,8 @@
 //! (their temps are `pg_writeback::discard_temps`'s), and the notices its result carries.
 
 use pg_model::ids::FileId;
-use pg_model::notice::{NoteLifecycle, Notice, ScanNote};
 use pg_model::location::Location;
+use pg_model::notice::{NoteLifecycle, Notice, ScanNote};
 use pg_scan::ScanStats;
 use pg_thumbcache::ThumbCache;
 

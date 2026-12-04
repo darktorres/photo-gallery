@@ -5,9 +5,7 @@ use crate::error::{Error, Result};
 
 /// The `len` bytes at `at`, or [`Error::Truncated`] naming `what`.
 pub(crate) fn slice<'a>(bytes: &'a [u8], at: usize, len: usize, what: &'static str) -> Result<&'a [u8]> {
-    at.checked_add(len)
-        .and_then(|end| bytes.get(at..end))
-        .ok_or(Error::Truncated { what, at, len, size: bytes.len() })
+    at.checked_add(len).and_then(|end| bytes.get(at..end)).ok_or(Error::Truncated { what, at, len, size: bytes.len() })
 }
 
 /// The `N` bytes at `at`, as an array.

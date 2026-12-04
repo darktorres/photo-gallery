@@ -131,8 +131,10 @@ pub(crate) fn location_of(conn: &Connection, rules: PathRules, id: i64) -> Resul
 pub(crate) fn directory_of(conn: &Connection, identity: FileIdentity) -> Result<i64> {
     let volume = volume_id(conn, identity.volume)?;
     let file_ref = identity_to_sql(identity.file_index);
-    conn.prepare_cached("INSERT INTO directories(volume, file_ref) VALUES (?1, ?2) ON CONFLICT(volume, file_ref) DO NOTHING")?
-        .execute(params![volume, file_ref])?;
+    conn.prepare_cached(
+        "INSERT INTO directories(volume, file_ref) VALUES (?1, ?2) ON CONFLICT(volume, file_ref) DO NOTHING",
+    )?
+    .execute(params![volume, file_ref])?;
     Ok(conn
         .prepare_cached("SELECT id FROM directories WHERE volume = ?1 AND file_ref = ?2")?
         .query_row(params![volume, file_ref], |r| r.get(0))?)
@@ -149,7 +151,8 @@ pub(crate) fn name_directory(conn: &Connection, folder: i64, identity: FileIdent
 
 /// The tables with one row per folder, that name it: a row moves to the kept folder when the kept one has none, and
 /// otherwise the dropped folder's row goes (the kept one's is the one that stays).
-const UNIQUE_NAMERS: [&str; 5] = ["roots", "root_removals", "write_parked_roots", "write_parked_folders", "folder_failures"];
+const UNIQUE_NAMERS: [&str; 5] =
+    ["roots", "root_removals", "write_parked_roots", "write_parked_folders", "folder_failures"];
 
 /// The tables that name a folder and may name it more than once: their rows move to the kept folder.
 const MANY_NAMERS: [&str; 1] = ["scans"];
@@ -159,10 +162,11 @@ const MANY_NAMERS: [&str; 1] = ["scans"];
 /// table with one row per folder keeps the kept row's), and its children move to `keep`, a child whose name `keep` has
 /// too merged into that one, down the subtree. Then `drop` is deleted. Returns the links moved.
 pub(crate) fn merge_folder(conn: &Connection, rules: PathRules, keep: i64, drop: i64) -> Result<u64> {
-    let moved = conn.prepare_cached(
-        "UPDATE links SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
-    )?
-    .execute(params![keep, drop])?;
+    let moved = conn
+        .prepare_cached(
+            "UPDATE links SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
+        )?
+        .execute(params![keep, drop])?;
     for table in MANY_NAMERS {
         conn.execute(&format!("UPDATE {table} SET folder_id = ?1 WHERE folder_id = ?2"), params![keep, drop])?;
     }
@@ -195,7 +199,8 @@ pub(crate) fn merge_folder(conn: &Connection, rules: PathRules, keep: i64, drop:
                 merge_folder(conn, rules, kept, child)?;
             }
             None => {
-                conn.prepare_cached("UPDATE folders SET parent_id = ?1 WHERE id = ?2")?.execute(params![keep, child])?;
+                conn.prepare_cached("UPDATE folders SET parent_id = ?1 WHERE id = ?2")?
+                    .execute(params![keep, child])?;
                 rekey(conn, rules, child, &keep_at.child(&Name::from_raw(&name)))?;
             }
         }
@@ -224,7 +229,8 @@ pub(crate) fn prune_chain(conn: &Connection, folder: i64) -> Result<u64> {
     while let Some(id) = at {
         let parent: Option<i64> =
             conn.prepare_cached("SELECT parent_id FROM folders WHERE id = ?1")?.query_row([id], |r| r.get(0))?;
-        let deleted = conn.prepare_cached(&format!("DELETE FROM folders WHERE id = ?1 AND {UNNAMED}"))?.execute([id])?;
+        let deleted =
+            conn.prepare_cached(&format!("DELETE FROM folders WHERE id = ?1 AND {UNNAMED}"))?.execute([id])?;
         if deleted == 0 {
             break;
         }
@@ -408,8 +414,7 @@ mod tests {
     ) -> i64 {
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, &p(rules, &spelled(rules, r"D:\r"))).unwrap();
-        let folder =
-            writer.enter(&p(rules, &spelled(rules, place)), Some(identity), &mut |_, _| holds).unwrap();
+        let folder = writer.enter(&p(rules, &spelled(rules, place)), Some(identity), &mut |_, _| holds).unwrap();
         drop(writer);
         tx.commit().unwrap();
         folder.id.get()
@@ -451,7 +456,11 @@ mod tests {
             let below = ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\b"))).unwrap().0;
             let (id, _) = move_folder(&c.conn, rules, a, &p(rules, &spelled(rules, r"D:\r\t\m"))).unwrap();
             assert_eq!(id, a);
-            assert_eq!(row_of(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a"))).unwrap(), None, "the old place is empty");
+            assert_eq!(
+                row_of(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a"))).unwrap(),
+                None,
+                "the old place is empty"
+            );
             let moved = |text: &str| row_of(&c.conn, rules, &p(rules, &spelled(rules, text))).unwrap().map(|r| r.0);
             assert_eq!(moved(r"D:\r\t\m"), Some(a));
             assert_eq!(moved(r"D:\r\t\m\b"), Some(below), "the row below follows the new place");
@@ -522,7 +531,11 @@ mod tests {
             assert_eq!(prune_chain(&c.conn, deep).unwrap(), 1, "only the row goes: its parent has a sibling");
             assert_eq!(row(r"D:\r\a\b"), None);
             assert!(row(r"D:\r\a").is_some(), "the parent stays while its sibling needs it");
-            assert_eq!(prune_chain(&c.conn, sibling).unwrap(), 2, "the sibling and its parent go; the root's row stays");
+            assert_eq!(
+                prune_chain(&c.conn, sibling).unwrap(),
+                2,
+                "the sibling and its parent go; the root's row stays"
+            );
             assert_eq!(row(r"D:\r\a"), None);
             assert!(row(r"D:\r").is_some(), "the library's folder is named by its root");
         }
@@ -540,7 +553,9 @@ mod tests {
         let mid = respell(&c.conn, rules, &p(rules, r"D:\R\A")).unwrap();
         assert_eq!(mid, ensure_place(&c.conn, rules, &p(rules, r"D:\r\a")).unwrap().1);
         let stored = |id: i64| -> (Vec<u8>, Vec<u8>) {
-            c.conn.query_row("SELECT name, path FROM folders WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+            c.conn
+                .query_row("SELECT name, path FROM folders WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
         };
         let r = row_of(&c.conn, rules, &p(rules, r"D:\R")).unwrap().unwrap().0;
         assert_eq!(stored(r), (b"R".to_vec(), b"R".to_vec()), "the places above it take the spelling too");

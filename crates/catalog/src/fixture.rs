@@ -139,11 +139,10 @@ fn retarget(conn: &Connection, from: i64, to: i64) -> Result<()> {
 fn free_id(conn: &Connection, id: i64) -> Result<()> {
     let held: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)", [id], |r| r.get(0))?;
     if held {
-        let fresh: i64 = conn.query_row(
-            "UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'folders' RETURNING seq",
-            [],
-            |r| r.get(0),
-        )?;
+        let fresh: i64 =
+            conn.query_row("UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'folders' RETURNING seq", [], |r| {
+                r.get(0)
+            })?;
         retarget(conn, id, fresh)?;
     }
     Ok(())

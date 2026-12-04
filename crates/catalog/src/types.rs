@@ -183,8 +183,7 @@ pub enum SkipReason {
 /// A folder the walk failed on, in the ledger: `?1` the library folder it is under, `?2` the folder's row (made by the
 /// caller, `tree::ensure_place`), `?3` the reason, `?4` the error, `?5` the walk. One row per folder: a row already there
 /// keeps its serial and takes the new reason, error and walk.
-pub(crate) const FOLDER_FAILED: &str =
-    "INSERT INTO folder_failures(root, folder_id, reason, error, walk, first_seen)
+pub(crate) const FOLDER_FAILED: &str = "INSERT INTO folder_failures(root, folder_id, reason, error, walk, first_seen)
      VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
      ON CONFLICT(folder_id) DO UPDATE SET root = excluded.root, reason = excluded.reason, error = excluded.error,
          walk = excluded.walk";

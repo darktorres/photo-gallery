@@ -12,7 +12,10 @@ fn ticks(nanos: i128) -> i64 {
 /// Every captured record parses the same with the `mft` crate (the plan's oracle): its header, and each attribute's type,
 /// name, ID, form, sizes, runs, and the `$FILE_NAME` values.
 #[test]
-#[expect(clippy::as_conversions, reason = "the oracle's attribute type and namespace are #[repr] enums: `as` reads the discriminant")]
+#[expect(
+    clippy::as_conversions,
+    reason = "the oracle's attribute type and namespace are #[repr] enums: `as` reads the discriminant"
+)]
 fn the_records_parse_as_the_mft_crate_parses_them() {
     use mft::attribute::header::ResidentialHeader;
     use mft::attribute::{MftAttributeContent, data_run::RunType};
@@ -50,21 +53,35 @@ fn the_records_parse_as_the_mft_crate_parses_them() {
                         assert_eq!(usize::try_from(r.data_size).unwrap(), v.len());
                         if let MftAttributeContent::AttrX30(f) = &t.data {
                             let ours = FileName::parse(v).unwrap();
-                            assert_eq!((f.parent.entry, f.parent.sequence), (ours.parent.record(), ours.parent.sequence()));
+                            assert_eq!(
+                                (f.parent.entry, f.parent.sequence),
+                                (ours.parent.record(), ours.parent.sequence())
+                            );
                             assert_eq!(f.logical_size, ours.size);
                             assert_eq!(f.physical_size, ours.allocated);
                             assert_eq!(f.flags.bits(), ours.attributes);
                             assert_eq!(f.reparse_value, ours.reparse_or_ea);
                             assert_eq!(f.namespace.clone() as u8, ours.namespace);
-                            assert_eq!(f.name.to_string(), String::from_utf16(&ours.units().collect::<Vec<_>>()).unwrap());
+                            assert_eq!(
+                                f.name.to_string(),
+                                String::from_utf16(&ours.units().collect::<Vec<_>>()).unwrap()
+                            );
                             assert_eq!(ticks(f.created.as_nanosecond()), ours.created);
                             assert_eq!(ticks(f.modified.as_nanosecond()), ours.modified);
                         }
                     }
-                    (ResidentialHeader::NonResident(r), Body::NonResident { start_vcn, last_vcn, pairs, allocated, size, initialized }) => {
+                    (
+                        ResidentialHeader::NonResident(r),
+                        Body::NonResident { start_vcn, last_vcn, pairs, allocated, size, initialized },
+                    ) => {
                         assert_eq!((r.vnc_first, r.vnc_last), (start_vcn, last_vcn));
-                        assert_eq!((r.allocated_length, r.file_size, r.valid_data_length), (allocated, size, initialized));
-                        let MftAttributeContent::DataRun(their_runs) = &t.data else { panic!("a non-resident attribute's runs") };
+                        assert_eq!(
+                            (r.allocated_length, r.file_size, r.valid_data_length),
+                            (allocated, size, initialized)
+                        );
+                        let MftAttributeContent::DataRun(their_runs) = &t.data else {
+                            panic!("a non-resident attribute's runs")
+                        };
                         let our_runs = runs::decode(pairs, start_vcn).unwrap();
                         let theirs: Vec<_> = their_runs
                             .data_runs

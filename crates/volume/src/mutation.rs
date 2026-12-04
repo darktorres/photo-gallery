@@ -18,9 +18,24 @@ fn file_record() -> Vec<u8> {
         0,
         &[
             synth::resident(record::STANDARD_INFORMATION, &[], &synth::standard_information(0x100)),
-            synth::resident(record::ATTRIBUTE_LIST, &[], &synth::attribute_list(&[(record::DATA, 0, FileRef(0x22 | (3 << 48)), 0)])),
-            synth::resident(record::FILE_NAME, &[], &synth::file_name(FileRef(5), "IMG_0001.jpg", 0x20, 0, namespace::WIN32_AND_DOS)),
-            synth::non_resident(record::DATA, &[], 0, 3, &synth::encode_runs(&[Run { vcn: 0, lcn: Some(0x1234), clusters: 4 }]), 4 * 4096),
+            synth::resident(
+                record::ATTRIBUTE_LIST,
+                &[],
+                &synth::attribute_list(&[(record::DATA, 0, FileRef(0x22 | (3 << 48)), 0)]),
+            ),
+            synth::resident(
+                record::FILE_NAME,
+                &[],
+                &synth::file_name(FileRef(5), "IMG_0001.jpg", 0x20, 0, namespace::WIN32_AND_DOS),
+            ),
+            synth::non_resident(
+                record::DATA,
+                &[],
+                0,
+                3,
+                &synth::encode_runs(&[Run { vcn: 0, lcn: Some(0x1234), clusters: 4 }]),
+                4 * 4096,
+            ),
             synth::resident(record::REPARSE_POINT, &[], &0x8000_0017u32.to_le_bytes()),
         ],
     )

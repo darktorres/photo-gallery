@@ -54,7 +54,8 @@ impl Mft {
         dev.read_at(0, &mut sector)?;
         let boot = boot::parse(&sector)?;
         let first = boot.mft_offset().ok_or(crate::Error::Malformed { what: "the MFT's place" })?;
-        let mut rec = vec![0u8; usize::try_from(boot.record_size).map_err(|_| crate::Error::Malformed { what: "record size" })?];
+        let mut rec =
+            vec![0u8; usize::try_from(boot.record_size).map_err(|_| crate::Error::Malformed { what: "record size" })?];
         dev.read_at(first, &mut rec)?;
         let header = record::parse(&mut rec)?;
         let mut runs = Vec::new();
@@ -116,7 +117,13 @@ impl Mft {
     /// The runs and the size of the non-resident attribute `kind` named `name` (UTF-16LE bytes; empty for the unnamed
     /// one) of file record `n`, with its segments in the extension records an attribute list names (`$Secure`'s `$SDS`
     /// on a volume with many descriptors). `None` when the file has no such attribute.
-    pub fn attribute_runs(&self, dev: &impl Device, n: u64, kind: u32, name: &[u8]) -> ReadResult<Option<(Vec<Run>, u64)>> {
+    pub fn attribute_runs(
+        &self,
+        dev: &impl Device,
+        n: u64,
+        kind: u32,
+        name: &[u8],
+    ) -> ReadResult<Option<(Vec<Run>, u64)>> {
         let mut rec = self.read_record(dev, n)?;
         let header = record::parse(&mut rec)?;
         let mut found = Vec::new();
@@ -264,24 +271,47 @@ mod tests {
         img[..512].copy_from_slice(&synth::boot_sector(512, 8, 4, -10, 9));
         let first = [Run { vcn: 0, lcn: Some(4), clusters: 8 }];
         let second = [Run { vcn: 8, lcn: Some(20), clusters: 8 }];
-        let list = synth::attribute_list(&[
-            (record::DATA, 0, FileRef(0), 0),
-            (record::DATA, 8, FileRef(3 | (1 << 48)), 0),
-        ]);
-        let rec0 = synth::record(1024, 0, 1, 1, 0, &[
-            synth::resident(record::ATTRIBUTE_LIST, &[], &list),
-            synth::non_resident(record::DATA, &[], 0, 7, &synth::encode_runs(&first), 64 * 1024),
-        ]);
+        let list =
+            synth::attribute_list(&[(record::DATA, 0, FileRef(0), 0), (record::DATA, 8, FileRef(3 | (1 << 48)), 0)]);
+        let rec0 = synth::record(
+            1024,
+            0,
+            1,
+            1,
+            0,
+            &[
+                synth::resident(record::ATTRIBUTE_LIST, &[], &list),
+                synth::non_resident(record::DATA, &[], 0, 7, &synth::encode_runs(&first), 64 * 1024),
+            ],
+        );
         // Each segment's runs start their deltas from cluster 0.
-        let rec3 = synth::record(1024, 3, 1, 1, 1 << 48, &[synth::non_resident(record::DATA, &[], 8, 15, &synth::encode_runs(&second), 0)]);
+        let rec3 = synth::record(
+            1024,
+            3,
+            1,
+            1,
+            1 << 48,
+            &[synth::non_resident(record::DATA, &[], 8, 15, &synth::encode_runs(&second), 0)],
+        );
         let put = |img: &mut Vec<u8>, at: usize, bytes: &[u8]| img[at..at + bytes.len()].copy_from_slice(bytes);
         put(&mut img, 4 * cluster, &rec0);
         put(&mut img, 4 * cluster + 3 * 1024, &rec3);
         // Record 40 is in the second extent: byte 40 KiB of the MFT, cluster 10 of it, the third cluster of the extent.
-        let rec40 = synth::record(1024, 40, 2, 1, 0, &[
-            synth::resident(record::STANDARD_INFORMATION, &[], &synth::standard_information(0x107)),
-            synth::resident(record::FILE_NAME, &[], &synth::file_name(FileRef(5 | (5 << 48)), "IMG_0001.jpg", 0x20, 0, namespace::WIN32)),
-        ]);
+        let rec40 = synth::record(
+            1024,
+            40,
+            2,
+            1,
+            0,
+            &[
+                synth::resident(record::STANDARD_INFORMATION, &[], &synth::standard_information(0x107)),
+                synth::resident(
+                    record::FILE_NAME,
+                    &[],
+                    &synth::file_name(FileRef(5 | (5 << 48)), "IMG_0001.jpg", 0x20, 0, namespace::WIN32),
+                ),
+            ],
+        );
         put(&mut img, 22 * cluster, &rec40);
         Image(img)
     }

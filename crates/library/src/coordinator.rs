@@ -25,12 +25,12 @@ use pg_jobs::pipeline::Options;
 use pg_jobs::service::{Service, Waker, Woke};
 use pg_model::ids::FileId;
 use pg_model::job::Change;
+use pg_model::location::Location;
 use pg_model::notice::{ERROR_CAP, Notice, Op, Trigger, error_text, tidy};
 use pg_model::num::count_u64;
 use pg_model::progress::LaneProgress;
 use pg_model::progress::{PassPhase, Progress};
 use pg_model::removal::Volumes;
-use pg_model::location::Location;
 use pg_model::rules::PathRules;
 use pg_platform::drive::Drives;
 use pg_platform::native::PATH_RULES;
@@ -726,34 +726,33 @@ impl Lanes {
         };
         let opts = Options::new(Priority::BelowNormal);
         let done = match job {
-            Job::Save(ids, folder) => match pg_crop::save(
-                &catalog,
-                &self.shared.mounts.table(),
-                &ids,
-                &folder,
-                &opts,
-                &self.crop_ctl,
-            ) {
-                // A stop tells what was saved (or skipped, or failed) by then, and how many were not reached: the rest is queued
-                // again, and the notice says so.
-                Ok(s) => {
-                    self.shared.notices.post(Notice::Cropped {
-                        folder: folder.display().to_string(),
-                        saved: count_u64(s.saved),
-                        skipped: count_u64(s.skipped),
-                        failed: count_u64(s.failed),
-                        failures: s.failures.into_iter().map(cap_error).collect(),
-                        unfinished: count_u64(s.remaining.len()),
-                        changed: count_u64(s.changed),
-                        missing: count_u64(s.missing),
-                    });
-                    if s.remaining.is_empty() { Done::Finished } else { Done::Stopped(Job::Save(s.remaining, folder)) }
+            Job::Save(ids, folder) => {
+                match pg_crop::save(&catalog, &self.shared.mounts.table(), &ids, &folder, &opts, &self.crop_ctl) {
+                    // A stop tells what was saved (or skipped, or failed) by then, and how many were not reached: the rest is queued
+                    // again, and the notice says so.
+                    Ok(s) => {
+                        self.shared.notices.post(Notice::Cropped {
+                            folder: folder.display().to_string(),
+                            saved: count_u64(s.saved),
+                            skipped: count_u64(s.skipped),
+                            failed: count_u64(s.failed),
+                            failures: s.failures.into_iter().map(cap_error).collect(),
+                            unfinished: count_u64(s.remaining.len()),
+                            changed: count_u64(s.changed),
+                            missing: count_u64(s.missing),
+                        });
+                        if s.remaining.is_empty() {
+                            Done::Finished
+                        } else {
+                            Done::Stopped(Job::Save(s.remaining, folder))
+                        }
+                    }
+                    Err(e) => {
+                        self.shared.notices.post(Notice::CropFailed { error: error_text(&e) });
+                        Done::Finished
+                    }
                 }
-                Err(e) => {
-                    self.shared.notices.post(Notice::CropFailed { error: error_text(&e) });
-                    Done::Finished
-                }
-            },
+            }
             // The presence check runs on its own connection, shared by the cut's writers: a folder removed while the cut runs
             // is not written to.
             Job::Cut(ids) => match Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator)

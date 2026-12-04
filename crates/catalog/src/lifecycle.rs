@@ -275,17 +275,25 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
         pg_span::tick();
         let key = rules.location_key(location);
         if key != *stored_key {
-            tx.execute("UPDATE folders SET path_key = ?1 WHERE id = ?2", rusqlite::params![placeholder(0xFE, *id), id])?;
+            tx.execute(
+                "UPDATE folders SET path_key = ?1 WHERE id = ?2",
+                rusqlite::params![placeholder(0xFE, *id), id],
+            )?;
         }
         if *name_key != *stored_name {
-            tx.execute("UPDATE folders SET name_key = ?1 WHERE id = ?2", rusqlite::params![placeholder(0xFD, *id), id])?;
+            tx.execute(
+                "UPDATE folders SET name_key = ?1 WHERE id = ?2",
+                rusqlite::params![placeholder(0xFD, *id), id],
+            )?;
         }
     }
     for (id, location, _, _, name_key) in &places {
         pg_span::tick();
         let key = rules.location_key(location);
         let holder: Option<i64> = tx
-            .query_row("SELECT id FROM folders WHERE path_key = ?1 AND id <> ?2", rusqlite::params![key, id], |r| r.get(0))
+            .query_row("SELECT id FROM folders WHERE path_key = ?1 AND id <> ?2", rusqlite::params![key, id], |r| {
+                r.get(0)
+            })
             .optional()?;
         if let Some(holder) = holder {
             let (keep, drop) = if holder < *id { (holder, *id) } else { (*id, holder) };
@@ -837,7 +845,8 @@ mod key_version_tests {
         // The file is `f123456.jpg`. Windows compares names without case (NTFS), so the lookup spells it in capitals there;
         // POSIX compares the exact bytes, so it spells the name as stored. Each is spelled for the rules in use.
         let typed = if PATH_RULES == PathRules::Windows { r"D:\p\F123456.JPG" } else { r"D:\p\f123456.jpg" };
-        let found = c.file_by_location(&crate::fixture::location(PATH_RULES, &spelled(PATH_RULES, typed)).unwrap()).unwrap();
+        let found =
+            c.file_by_location(&crate::fixture::location(PATH_RULES, &spelled(PATH_RULES, typed)).unwrap()).unwrap();
         assert!(found.is_some(), "a file is found by its name key, through the rebuilt index");
         let check: String = c.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
         assert_eq!(check, "ok");

@@ -22,8 +22,8 @@ use pg_app::LaneLines;
 use pg_model::notice::{FilePass, LedgerKind};
 use pg_model::progress::LaneProgress;
 use pg_model::progress::{Mark, PassPhase, Progress};
-use pg_wording::Places;
 use pg_model::size::ThumbHeight;
+use pg_wording::Places;
 
 use crate::command_line;
 use crate::ledgers::kind_code;
@@ -80,8 +80,11 @@ fn failed_pass_of(phase: &PassPhase) -> i32 {
 /// One row from a progress: its status is the pass's line, or the paused wording while the lane is paused itself.
 fn row_of(key: RowKey, label: String, progress: &Progress, paused: bool, places: &Places) -> LaneRow {
     let known = progress.known_fraction();
-    let status =
-        if paused { pg_wording::lane_paused_status(progress, places) } else { pg_wording::pass_status(progress, places) };
+    let status = if paused {
+        pg_wording::lane_paused_status(progress, places)
+    } else {
+        pg_wording::pass_status(progress, places)
+    };
     LaneRow {
         key,
         number: number_of(key),

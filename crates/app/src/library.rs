@@ -19,11 +19,11 @@ use pg_library::shared::{FeatureCell, Generation, HeightCell};
 use pg_model::features::Features;
 use pg_model::ids::{FileId, RootId};
 use pg_model::job::Change;
+use pg_model::location::{Location, ShowLocation};
 use pg_model::notice::{Notice, Op, Trigger};
 use pg_model::progress::LaneProgress;
 use pg_model::progress::Progress;
 use pg_model::removal::Begun;
-use pg_model::location::{Location, ShowLocation};
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::SystemDrives;
 use pg_platform::mounts::Mounts;
@@ -538,11 +538,13 @@ impl LibraryService {
         self.mounts.refresh();
         let add = || -> Result<Added> {
             let mounts = self.mounts.table();
-            self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(|e| match e {
-                AddError::Refused { folder, reason } => Error::FolderRefused { folder, reason },
-                AddError::Path(e) => Error::FolderPath(e),
-                AddError::Catalog(e) => Error::Catalog(e),
-            })
+            self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(
+                |e| match e {
+                    AddError::Refused { folder, reason } => Error::FolderRefused { folder, reason },
+                    AddError::Path(e) => Error::FolderPath(e),
+                    AddError::Catalog(e) => Error::Catalog(e),
+                },
+            )
         };
         let added = match add() {
             // A removal kept for its unfinished writes refuses the add. With the library not running nothing else finishes

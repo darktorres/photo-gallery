@@ -36,7 +36,10 @@ mod tests {
         ("catalog/src/lookup.rs", "test: a lookup test sets missing per file"),
         ("catalog/src/schema.rs", "test: the trigger tests set missing per file"),
         ("catalog/src/browse/read/tests.rs", "test: a browse test sets missing per file"),
-        ("catalog/examples/stmt_journal_probe.rs", "probe: the writer's statements, measured with its changed-link write"),
+        (
+            "catalog/examples/stmt_journal_probe.rs",
+            "probe: the writer's statements, measured with its changed-link write",
+        ),
         ("catalog/src/missing_writes.rs", "test: this module's fan-out pin and the scanner's own samples"),
         ("dbfile/src/write_tag.rs", "test: the authorizer's own test, an untagged and a tagged write of missing"),
     ];

@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use pg_catalog::Catalog;
-use pg_model::refusal::RefusedReason;
 use pg_model::location::Location;
+use pg_model::refusal::RefusedReason;
 use pg_model::rules::Path as RulePath;
 use pg_platform::mounts::MountTable;
 use pg_platform::names::NormalizeError;

@@ -965,10 +965,7 @@ fn rebind(tx: &Transaction, id: i64, from: &Fresh) -> Result<FileId> {
 
 /// The fresh row `from` goes, with its link (the cascade), out of the walk's sets: its file is the old row's now.
 fn forget_fresh(tx: &Transaction, from: &Fresh) -> Result<()> {
-    tx.execute(
-        "DELETE FROM temp.scan_seen_links WHERE id IN (SELECT id FROM links WHERE file_id = ?1)",
-        [from.id],
-    )?;
+    tx.execute("DELETE FROM temp.scan_seen_links WHERE id IN (SELECT id FROM links WHERE file_id = ?1)", [from.id])?;
     tx.execute("DELETE FROM files WHERE id = ?1", [from.id])?;
     tx.execute("DELETE FROM temp.scan_seen WHERE id = ?1", [from.id])?;
     Ok(())
@@ -1707,7 +1704,11 @@ mod tests {
     fn identity_of(c: &Catalog, id: i64) -> (Option<i64>, String) {
         c.conn
             .query_row(
-                concat!("SELECT f.file_ref, l.name FROM files f JOIN links l ON l.id = ", file_link!("f"), " WHERE f.id = ?1"),
+                concat!(
+                    "SELECT f.file_ref, l.name FROM files f JOIN links l ON l.id = ",
+                    file_link!("f"),
+                    " WHERE f.id = ?1"
+                ),
                 [id],
                 |r| Ok((r.get(0)?, String::from_utf8(r.get(1)?).unwrap())),
             )

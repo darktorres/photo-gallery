@@ -77,7 +77,7 @@ macro_rules! messages {
                 /// The notice.
                 notice: Notice,
                 /// How the notice's locations are shown (the mount table).
-                places: crate::Places,
+                places: crate::places::Places,
                 /// Plain text: the paths are not bidi-isolated (the clipboard's text, which another program pastes).
                 plain: bool,
             },
@@ -86,7 +86,7 @@ macro_rules! messages {
                 /// The notice.
                 notice: Notice,
                 /// How the notice's locations are shown (the mount table).
-                places: crate::Places,
+                places: crate::places::Places,
                 /// Plain text: the paths are not bidi-isolated (see `NoticeTitle`).
                 plain: bool,
             },

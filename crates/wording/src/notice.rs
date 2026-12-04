@@ -14,7 +14,7 @@ use pg_model::rules::Path as RulePath;
 use pg_model::write::WriteKind;
 
 use super::words::plural_args;
-use crate::Places;
+use crate::places::Places;
 
 /// Opens a path's isolation (U+2068 FIRST STRONG ISOLATE): the path takes its direction from its own first strong
 /// character, and the words around it keep theirs.

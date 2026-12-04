@@ -10,71 +10,29 @@
 
 mod message;
 mod notice;
+mod places;
 #[cfg(test)]
 mod test_support;
 mod words;
 
-use std::sync::Arc;
-
 use pg_model::detection::Class;
-use pg_model::location::{Location, ShowLocation};
 use pg_model::media::MediaType;
 use pg_model::notice::Notice;
 use pg_model::player::PlayerError;
 use pg_model::progress::{PassPhase, PreparePhase, Progress};
 use pg_model::query::{BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape};
-use pg_model::rules::PathRules;
 use pg_model::yandex::{RequestError, SaveFailure, Saved, SearchError, SimilarNote, YandexStatus};
 
 pub use message::{Message, refused_reason, render};
 use pg_client::input::day_text;
 use pg_client::keys::Hint;
+pub use places::Places;
 pub use words::{set_pseudo, ui};
 
 /// The volumes a folder is on, by their names (the mount table's: a drive, a label, or a serial), joined for its tree
 /// row: `D: E:`. The mount table gives the names; the space between them is the front end's to write.
 pub fn volume_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     names.into_iter().collect::<Vec<_>>().join(" ")
-}
-
-/// How the words show a location ([`ShowLocation`]): the mount table, or the rules alone (a test, a log). Owned, so a
-/// [`Message`] holds it; two are equal when they are the same table (a message compares its notice's words, not the
-/// table's contents).
-#[derive(Clone)]
-pub struct Places(Arc<dyn ShowLocation + Send + Sync>);
-
-impl Places {
-    /// The locations shown by `show` (the mount table the app holds).
-    pub fn new(show: Arc<dyn ShowLocation + Send + Sync>) -> Places {
-        Places(show)
-    }
-
-    /// The locations shown with no mount table (`PathRules::display_location`): a test's, or a log's.
-    pub fn rules(rules: PathRules) -> Places {
-        Places(Arc::new(rules))
-    }
-
-    /// `loc` as text.
-    pub fn show(&self, loc: &Location) -> String {
-        self.0.show(loc)
-    }
-
-    /// A full path as text, under the rules the locations are shown under.
-    pub fn show_path(&self, path: &pg_model::rules::Path) -> String {
-        self.0.rules().display(path)
-    }
-}
-
-impl std::fmt::Debug for Places {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Places")
-    }
-}
-
-impl PartialEq for Places {
-    fn eq(&self, other: &Places) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
 }
 
 /// The rating symbols, by rating (0 unrated, 5 best).
@@ -590,6 +548,7 @@ mod tests {
     use pg_model::notice::Source;
     use pg_model::notice::{LedgerCounts, ScanNote, StartOverReason};
     use pg_model::refusal::RefusedReason;
+    use pg_model::rules::PathRules;
     use pg_model::write::WriteKind;
 
     #[test]

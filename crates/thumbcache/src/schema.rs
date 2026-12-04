@@ -348,9 +348,7 @@ pub(crate) fn open_writer(
     cap_bytes: Option<i64>,
     thumbs_version: i64,
 ) -> Result<OpenedWriter> {
-    let _lock = pg_dbfile::Lock::take(path)
-        .map_err(|e| Error::step(format!("{}: its lock file", path.display()), e))?
-        .ok_or_else(|| Error::invalid(format!("{}: another process is changing it", path.display())))?;
+    let _lock = pg_dbfile::Lock::take(path).map_err(|e| Error::step(format!("{}: its lock file", path.display()), e))?;
     let why = match open_once(path, catalog_id, cap_bytes, thumbs_version)? {
         Attempt::Opened(writing) => return Ok(writing),
         Attempt::Damaged(why) => why,

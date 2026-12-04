@@ -29,13 +29,18 @@ pub struct Lock {
 }
 
 impl Lock {
-    /// The lock on the database at `path`, waiting up to `LOCK_TRIES` tries for another holder to let go. `None` when
-    /// another still holds it after that.
-    pub fn take(path: &Path) -> io::Result<Option<Lock>> {
+    /// The lock on the database at `path`, waiting for another holder to let go however long it takes: a rebuild of a
+    /// large catalog runs for minutes, and the second process finds its result once the lock is free. No time limit
+    /// applies, because the operating system frees the lock when its holder exits, so a killed holder cannot leave it held.
+    pub fn take(path: &Path) -> io::Result<Lock> {
         let file = OpenOptions::new().create(true).write(true).truncate(false).open(beside(path, LOCK_SUFFIX))?;
-        let taken = lock_with_retries(&file, false)?;
-        tracing::trace!(path = %path.display(), taken, "database layout lock");
-        Ok(taken.then_some(Lock { _held: file }))
+        {
+            // The wait is for another process to let go: the thread is idle, not stalled.
+            let _idle = pg_span::idle();
+            file.lock()?;
+        }
+        tracing::trace!(path = %path.display(), "database layout lock");
+        Ok(Lock { _held: file })
     }
 }
 

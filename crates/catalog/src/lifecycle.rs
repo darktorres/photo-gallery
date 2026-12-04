@@ -46,13 +46,12 @@ pub(crate) fn check_rules(conn: &Connection, path: &Path, rules: PathRules) -> R
     }
 }
 
-/// The lock `Catalog::prepare` holds on the catalog (`pg_dbfile::Lock`): two processes
-/// preparing one catalog do it one after the other, and the second finds the first's catalog current. It is not taken
-/// for `:memory:`.
+/// The lock `Catalog::prepare` holds on the catalog (`pg_dbfile::Lock`): two processes preparing one catalog do it one
+/// after the other, and the second finds the first's catalog current, since it judges the file only once it holds the lock.
+/// It waits however long the first takes. It is not taken for `:memory:`.
 pub(crate) fn take_lock(path: &Path) -> Result<pg_dbfile::Lock> {
     match pg_dbfile::Lock::take(path) {
-        Ok(Some(lock)) => Ok(lock),
-        Ok(None) => Err(Error::Held { path: path.display().to_string(), what: "another process is preparing it" }),
+        Ok(lock) => Ok(lock),
         // The lock file is made beside the catalog, so a folder that can't be written refuses it by name.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(refuse_read_only(path)),
         Err(e) => Err(Error::step(format!("catalog {}: its lock file", path.display()), e)),

@@ -16,9 +16,9 @@ use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use pg_env::Parsed;
 use pg_model::query::{Query, Sort};
 use pg_model::size::RowHeight;
-use pg_platform::env::Parsed;
 
 use crate::rows::to_row;
 
@@ -200,7 +200,7 @@ static READ: OnceLock<Read> = OnceLock::new();
 /// Read the command line's arguments: once, at start, from the arguments `main` read (the program's name first). The
 /// application is made from the same arguments (gui_app.rs). An error when they were read before.
 pub(crate) fn init(args: &[OsString]) -> anyhow::Result<()> {
-    let read = read_of(args, pg_platform::env::flag(pg_platform::env::Var::Dev));
+    let read = read_of(args, pg_env::flag(pg_env::Var::Dev));
     ARGS.set(parse(args)).map_err(|_| anyhow::anyhow!("the command line was read twice"))?;
     READ.set(read).map_err(|_| anyhow::anyhow!("the command line was read twice"))
 }
@@ -376,10 +376,10 @@ fn env_flag(env: Parsed, bad: &mut Vec<BadOption>) -> Option<bool> {
     }
 }
 
-/// A boolean option, spelled as the environment flags are (`pg_platform::env::parse`): `1`, `true`, `yes` or `on` is on,
+/// A boolean option, spelled as the environment flags are (`pg_env::parse`): `1`, `true`, `yes` or `on` is on,
 /// `0`, `false`, `no` or `off` is off; another text is not one.
 fn flag(text: &str) -> Result<bool, String> {
-    pg_platform::env::parse(text).ok_or_else(|| "is not on or off (1, true, yes, on, 0, false, no or off)".to_string())
+    pg_env::parse(text).ok_or_else(|| "is not on or off (1, true, yes, on, 0, false, no or off)".to_string())
 }
 
 /// A number, trimmed.
@@ -511,7 +511,7 @@ mod tests {
 
     /// The read of `words`, with `PG_DEV` as `dev_env`.
     fn read(words: &[&str], dev_env: Option<&str>) -> Read {
-        read_of(&args_of(words), pg_platform::env::flag_in(|_| dev_env.map(OsString::from), pg_platform::env::Var::Dev))
+        read_of(&args_of(words), pg_env::flag_in(|_| dev_env.map(OsString::from), pg_env::Var::Dev))
     }
 
     /// The parsed arguments as (name, value) text, for the comparisons.

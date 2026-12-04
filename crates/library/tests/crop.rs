@@ -189,7 +189,7 @@ fn library_with_borders(dir: &Path) -> Result<(Catalog, Vec<(i64, String)>)> {
 
 /// Write the ImageDescription `value` into `path`, with ExifTool.
 fn tag(path: &Path, value: &str) -> Result<()> {
-    let out = std::process::Command::new(pg_platform::env::exiftool_program())
+    let out = std::process::Command::new(pg_env::exiftool_program())
         .arg("-overwrite_original")
         .arg(format!("-ImageDescription={value}"))
         .arg(path)
@@ -200,10 +200,8 @@ fn tag(path: &Path, value: &str) -> Result<()> {
 
 /// The ImageDescription ExifTool reads from `path`.
 fn description(path: &Path) -> Result<String> {
-    let out = std::process::Command::new(pg_platform::env::exiftool_program())
-        .args(["-s3", "-ImageDescription"])
-        .arg(path)
-        .output()?;
+    let out =
+        std::process::Command::new(pg_env::exiftool_program()).args(["-s3", "-ImageDescription"]).arg(path).output()?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 

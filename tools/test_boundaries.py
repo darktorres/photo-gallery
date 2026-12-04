@@ -75,10 +75,7 @@ class PublicPaths(unittest.TestCase):
         self.assertEqual(boundaries.check_public_paths({REPO / "crates" / "demo" / "src" / "other.rs": text}), [])
 
 
-ENV_OK = (
-    "pub fn process(name: &str) -> Option<OsString> {\n    std::env::var_os(name)\n}\n"
-    "pub(crate) unsafe fn set_process(name: &str, value: &str) {\n    std::env::set_var(name, value)\n}\n"
-)
+ENV_OK = "pub fn process(name: &str) -> Option<OsString> {\n    std::env::var_os(name)\n}\n"
 
 
 class EnvironmentReads(unittest.TestCase):
@@ -97,17 +94,23 @@ class EnvironmentReads(unittest.TestCase):
         lib = REPO / "crates" / "demo" / "src" / "lib.rs"
         self.assertEqual(len(self.failures(lib, 'fn f() { let _ = std::env::var("PG_HOME"); }\n')), 1)
 
-    def test_the_registry_reads_inside_its_two_functions_only(self):
-        env = REPO / "crates" / "platform" / "src" / "env.rs"
+    def test_the_registry_reads_inside_its_one_function_only(self):
+        env = REPO / "crates" / "env" / "src" / "lib.rs"
         self.assertEqual(self.failures(env, ENV_OK), [])
 
+    def test_the_audio_write_is_read_inside_set_env_only(self):
+        audio = REPO / "crates" / "platform" / "src" / "audio.rs"
+        write = "unsafe fn set_env(name: &str, value: &str) {\n    std::env::set_var(name, value)\n}\n"
+        self.assertEqual(self.failures(audio, write), [])
+        self.assertEqual(len(self.failures(audio, write + "fn other() {\n    std::env::set_var(\"A\", \"B\");\n}\n")), 1)
+
     def test_a_stray_read_in_the_registry_file_fails(self):
-        env = REPO / "crates" / "platform" / "src" / "env.rs"
+        env = REPO / "crates" / "env" / "src" / "lib.rs"
         stray = ENV_OK + 'fn other() {\n    let _ = std::env::var_os("PG_HOME");\n}\n'
         self.assertEqual(len(self.failures(env, stray)), 1)
 
     def test_a_drifted_reader_header_fails(self):
-        env = REPO / "crates" / "platform" / "src" / "env.rs"
+        env = REPO / "crates" / "env" / "src" / "lib.rs"
         self.assertEqual(len(self.failures(env, "fn unrelated() {}\n")), 1)
 
 

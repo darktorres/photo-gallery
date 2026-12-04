@@ -102,7 +102,7 @@ impl App {
             _ => Error::Failed(format!("{}: {e}", shown.display())),
         })?;
         // A caution, not a refusal: the catalog opens on a network drive or in a sync folder, but its files are at risk there.
-        if let Some(caution) = pg_platform::dir::folder_caution(shown, pg_platform::env::process) {
+        if let Some(caution) = pg_platform::dir::folder_caution(shown, pg_env::process) {
             tracing::warn!("{}", caution_text(shown, caution));
         }
         // The catalog folder as SQLite opens it (an alias in the home for a folder it can't name).

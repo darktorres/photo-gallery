@@ -120,9 +120,8 @@ where
     let phase = initial_phase(attach, pg_span::mono_ms());
     *lock(&STATE) = Some(State { about: about.to_string(), phase });
 
-    let directives = pg_platform::env::read(pg_platform::env::Var::Log)
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let directives =
+        pg_env::read(pg_env::Var::Log).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default();
     // An invalid directive discards the whole string: the floor alone is in force, and the warning waits for the attach.
     let (env, parse_error) = match filter::build(&directives) {
         Ok(env) => (env, None),

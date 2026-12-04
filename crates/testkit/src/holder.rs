@@ -44,10 +44,10 @@ impl Holder {
     /// The handshake in this process's environment, or `None` when it was not spawned as a holder.
     pub fn from_env() -> Option<Holder> {
         Some(Holder {
-            path: PathBuf::from(pg_platform::env::process(inputs::HOLDER_PATH)?),
-            mode: pg_platform::env::process(inputs::HOLDER_MODE)?.into_string().ok()?,
-            ready: PathBuf::from(pg_platform::env::process(inputs::HOLDER_READY)?),
-            release: PathBuf::from(pg_platform::env::process(inputs::HOLDER_RELEASE)?),
+            path: PathBuf::from(pg_env::process(inputs::HOLDER_PATH)?),
+            mode: pg_env::process(inputs::HOLDER_MODE)?.into_string().ok()?,
+            ready: PathBuf::from(pg_env::process(inputs::HOLDER_READY)?),
+            release: PathBuf::from(pg_env::process(inputs::HOLDER_RELEASE)?),
         })
     }
 

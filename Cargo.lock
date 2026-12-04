@@ -1590,6 +1590,7 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-catalog",
  "pg-codec",
+ "pg-env",
  "pg-jobs",
  "pg-library",
  "pg-model",
@@ -1767,6 +1768,7 @@ dependencies = [
  "cxx-qt-lib",
  "pg-app",
  "pg-client",
+ "pg-env",
  "pg-log",
  "pg-model",
  "pg-platform",
@@ -1820,10 +1822,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg-env"
+version = "0.1.0-dev"
+
+[[package]]
 name = "pg-exiftool"
 version = "0.1.0-dev"
 dependencies = [
  "pg-codec",
+ "pg-env",
  "pg-metadata",
  "pg-model",
  "pg-platform",
@@ -1838,7 +1845,7 @@ version = "0.1.0-dev"
 dependencies = [
  "dhat",
  "pg-desktop",
- "pg-platform",
+ "pg-env",
  "winres",
 ]
 
@@ -1890,6 +1897,7 @@ dependencies = [
  "pg-catalog",
  "pg-codec",
  "pg-crop",
+ "pg-env",
  "pg-import",
  "pg-jobs",
  "pg-jobs-testkit",
@@ -1916,6 +1924,7 @@ version = "0.1.0-dev"
 dependencies = [
  "pg-catalog",
  "pg-codec",
+ "pg-env",
  "pg-import",
  "pg-jobs",
  "pg-library",
@@ -1964,6 +1973,7 @@ version = "0.1.0-dev"
 dependencies = [
  "libc",
  "libloading 0.9.1",
+ "pg-env",
  "pg-model",
  "tracing",
  "windows",
@@ -2044,6 +2054,7 @@ dependencies = [
 name = "pg-testkit"
 version = "0.1.0-dev"
 dependencies = [
+ "pg-env",
  "pg-platform",
  "pg-span",
  "thiserror 2.0.21",
@@ -2111,6 +2122,7 @@ dependencies = [
  "bindgen",
  "libloading 0.9.1",
  "pg-codec",
+ "pg-env",
  "pg-model",
  "pg-platform",
  "pg-testkit",

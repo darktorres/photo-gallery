@@ -5,7 +5,7 @@
 //! own. [`VARS`] lists every registered variable with what reads it: `tools/test_ci_files.py` checks the sources against
 //! it, and `.env.example` documents the ones an operator sets.
 
-#![expect(unsafe_code, reason = "the one environment write, `set_process`, which only the startup of the app may call")]
+#![forbid(unsafe_code)]
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -249,16 +249,6 @@ pub const VARS: &[Spec] = &[
 /// The process's value of `name`, with an empty value read as unset: the lookup the app passes where a crate takes one.
 pub fn process(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
-}
-
-/// Sets `name` in the process's environment to `value`, for the native libraries that read it when they start.
-///
-/// # Safety
-/// No other thread may be running, nor reading or writing the environment, while this runs: the caller is the first code
-/// of the app, before its threads start.
-pub(crate) unsafe fn set_process(name: &str, value: &str) {
-    // SAFETY: the caller's contract above: no other thread is running.
-    unsafe { std::env::set_var(name, value) };
 }
 
 /// The value of `var` in the environment `lookup` gives, with an empty value read as unset.

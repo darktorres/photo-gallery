@@ -14,7 +14,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use pg_platform::env::Var;
+use pg_env::Var;
 
 /// The catalog folder's name under the home, as the default layout has it.
 const CATALOG_DIR: &str = "catalog";
@@ -40,15 +40,15 @@ impl Layout {
     /// The layout under the environment `var` gives (`PG_HOME`, `PG_CATALOG_DIR`, `PG_PREFS`, and the platform's
     /// default). An error when no home can be found; it is never the temporary folder.
     pub fn resolve(var: impl Fn(&str) -> Option<OsString>) -> Result<Layout, String> {
-        let catalog_dir = pg_platform::env::path(&var, Var::CatalogDir);
-        let home = match pg_platform::env::value(&var, Var::Home) {
+        let catalog_dir = pg_env::path(&var, Var::CatalogDir);
+        let home = match pg_env::value(&var, Var::Home) {
             Some(home) => PathBuf::from(home),
             None => match &catalog_dir {
                 Some(dir) => dir.parent().unwrap_or(dir).to_path_buf(),
                 None => pg_platform::dirs::default_home(&var)?,
             },
         };
-        let prefs = pg_platform::env::path(&var, Var::Prefs).unwrap_or_else(|| home.join(PREFS_FILE));
+        let prefs = pg_env::path(&var, Var::Prefs).unwrap_or_else(|| home.join(PREFS_FILE));
         Ok(Layout {
             catalog_dir: catalog_dir.unwrap_or_else(|| home.join(CATALOG_DIR)),
             prefs,

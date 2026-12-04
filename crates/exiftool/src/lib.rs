@@ -94,7 +94,7 @@ pub struct Program(OsString);
 impl Program {
     /// The program the environment names, read now (see [`Program`]).
     pub fn from_env() -> Program {
-        Program(pg_platform::env::exiftool_program())
+        Program(pg_env::exiftool_program())
     }
 
     /// The program at `path`.
@@ -615,7 +615,7 @@ mod tests {
     // ExifTool; skipped without it.
     #[test]
     fn a_dead_exiftool_is_replaced() {
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(tool) = start_or_skip(&program) else { return };
         let mut slot = Some(tool);
         ExifTool::running(&mut slot, &program).unwrap();
@@ -635,7 +635,7 @@ mod tests {
     // Needs ExifTool; skipped without it.
     #[test]
     fn an_exiftool_that_exited_while_idle_is_replaced() {
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(tool) = start_or_skip(&program) else { return };
         let mut slot = Some(tool);
         ExifTool::running(&mut slot, &program).unwrap();
@@ -654,7 +654,7 @@ mod tests {
     // The original is left as it was. Needs ExifTool; skipped without it.
     #[test]
     fn a_rating_is_written_into_a_file_of_each_name() {
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(mut tool) = start_or_skip(&program) else { return };
         let dir = pg_testkit::run_folder("scratch_exiftool", "names").unwrap();
         let source = pg_codec::fixtures::png_rgb(2, 2, &[0; 12]).unwrap();
@@ -675,7 +675,7 @@ mod tests {
     // left as it was. Needs ExifTool; skipped without it.
     #[test]
     fn a_rating_is_written_over_a_stale_percent() {
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(mut tool) = start_or_skip(&program) else { return };
         let dir = pg_testkit::run_folder("scratch_exiftool", "stale").unwrap();
         let source = pg_codec::fixtures::jpeg_rgb(2, 2, &[0; 12], 90, pg_codec::encode::Chroma::Half).unwrap();
@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn a_rating_is_written_over_the_fields_each_format_holds() {
         use pg_model::format::Format;
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(mut tool) = start_or_skip(&program) else { return };
         let dir = pg_testkit::run_folder("scratch_exiftool", "formats").unwrap();
         let px = [0u8; 12];
@@ -793,7 +793,7 @@ mod tests {
     // would keep the old rating, since the reader takes the first field the file holds. Needs ExifTool; skipped without it.
     #[test]
     fn a_clear_is_written_over_stale_fields_and_reads_back_unrated() {
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(mut tool) = start_or_skip(&program) else { return };
         let dir = pg_testkit::run_folder("scratch_exiftool", "clear").unwrap();
         let source = pg_codec::fixtures::jpeg_rgb(2, 2, &[0; 12], 90, pg_codec::encode::Chroma::Half).unwrap();
@@ -847,7 +847,7 @@ mod tests {
     // and so are the file-system tags' values, but for the file's own name and dates. Needs ExifTool; skipped without it.
     #[test]
     fn a_rating_write_keeps_every_other_tag() {
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(mut tool) = start_or_skip(&program) else { return };
         let dir = pg_testkit::run_folder("scratch_exiftool", "keeps").unwrap();
         let path = dir.join("in.jpg");
@@ -896,7 +896,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_name_whose_extension_ends_in_whitespace_is_refused_and_leaves_no_copy() {
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(mut tool) = start_or_skip(&program) else { return };
         let dir = pg_testkit::run_folder("scratch_exiftool", "refused").unwrap();
         let source = pg_codec::fixtures::png_rgb(2, 2, &[0; 12]).unwrap();
@@ -919,7 +919,7 @@ mod tests {
         use pg_model::format::Format;
         use pg_model::orientation::Orientation;
 
-        let program = pg_platform::env::exiftool_program();
+        let program = pg_env::exiftool_program();
         let Some(mut tool) = start_or_skip(&program) else { return };
         let dir = pg_testkit::run_folder("scratch_exiftool", "orientation-tags").unwrap();
         let source = pg_codec::fixtures::png_rgb(2, 2, &[0; 12]).unwrap();

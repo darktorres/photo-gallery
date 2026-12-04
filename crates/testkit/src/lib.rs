@@ -81,7 +81,7 @@ pub static ONE_PASS: Mutex<()> = Mutex::new(());
 /// Whether ExifTool runs here: a test that writes or reads through it returns when this is `false`, and says so
 /// (`pg_platform::testing::require_tool`, which fails the test instead when `PG_REQUIRE_TOOLS` is on).
 pub fn require_exiftool() -> bool {
-    pg_platform::testing::require_tool("ExifTool", pg_platform::env::exiftool_program(), "-ver")
+    pg_platform::testing::require_tool("ExifTool", pg_env::exiftool_program(), "-ver")
 }
 
 /// The interval a [`wait_until`] polls at.

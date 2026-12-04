@@ -2,7 +2,7 @@
 //! Windows, and `$XDG_DATA_HOME/photo-gallery` or `~/.local/share/photo-gallery` elsewhere), and the user's own, where a
 //! folder dialog opens by default ([`user_folder`]). The platform's temp folder ([`temp_folder`]) is the third: the log's
 //! fallback file goes there. The environment is read through a lookup, so the tests give it one; the callers pass
-//! [`crate::env::process`].
+//! [`pg_env::process`].
 
 use std::ffi::OsString;
 use std::path::PathBuf;

@@ -21,9 +21,8 @@ static HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 
 /// The console layer for the driver: events to stderr, admitted by `PG_LOG` (or `info`) through its own filter.
 pub(super) fn layer() -> impl Layer<Registry> + Send + Sync + 'static {
-    let directives = pg_platform::env::read(pg_platform::env::Var::Log)
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let directives =
+        pg_env::read(pg_env::Var::Log).map(|value| value.to_string_lossy().into_owned()).unwrap_or_default();
     // An invalid directive leaves the console at `info`: the file layer reports the error at attach.
     let env = build(&directives).unwrap_or_else(|_| build("").unwrap_or_default());
     let (filter, handle) = reload::Layer::new(env);

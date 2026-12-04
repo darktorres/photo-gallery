@@ -19,7 +19,7 @@ test = false
 # The app window: the program is the app.
 pg-desktop = { path = "../desktop" }
 # The dhat build's profiler settings (`PG_DHAT_UNTRIMMED`).
-pg-platform = { path = "../platform" }
+pg-env = { path = "../env" }
 # The heap profiler: a patched dhat-rs that takes whole backtraces quickly
 dhat = { workspace = true, optional = true }
 

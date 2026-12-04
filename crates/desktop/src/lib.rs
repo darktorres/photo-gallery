@@ -135,7 +135,7 @@ pub fn run(args: &[OsString]) -> i32 {
     }
     // Sets the thumbnail cache's cap, kept in the cache (the app's Library panel sets it too); unset, it stays.
     // A GUI program has no stderr to show a bad value on, so the reason goes to the log.
-    config.thumb_cap = pg_platform::env::read(pg_platform::env::Var::ThumbCapGib).and_then(|text| {
+    config.thumb_cap = pg_env::read(pg_env::Var::ThumbCapGib).and_then(|text| {
         let text = text.to_string_lossy().into_owned();
         let cap = pg_model::cache::ThumbCap::parse_gib(&text);
         if cap.is_none() {

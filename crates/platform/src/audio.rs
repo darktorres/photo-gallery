@@ -26,10 +26,20 @@ use libloading::Library;
 /// No other thread may be running, nor reading or writing the environment: call it first thing, before the app starts
 /// its threads. Qt reads the variable when it makes the audio devices, so it must be set before then.
 pub unsafe fn prefer_pulseaudio_if_pipewire_fails() {
-    if crate::env::process("QT_AUDIO_BACKEND").is_none() && pipewire_context_fails() {
+    if pg_env::process("QT_AUDIO_BACKEND").is_none() && pipewire_context_fails() {
         // SAFETY: the caller's contract above: no other thread is running.
-        unsafe { crate::env::set_process("QT_AUDIO_BACKEND", "pulseaudio") };
+        unsafe { set_env("QT_AUDIO_BACKEND", "pulseaudio") };
     }
+}
+
+/// Sets `name` in the process's environment to `value`, the one write of the environment the app makes: Qt reads the
+/// variable when it makes its audio devices, so it is set before the app's threads start.
+///
+/// # Safety
+/// No other thread may be running, nor reading or writing the environment, while this runs.
+unsafe fn set_env(name: &str, value: &str) {
+    // SAFETY: the caller's contract above: no other thread is running.
+    unsafe { std::env::set_var(name, value) };
 }
 
 /// Whether PipeWire's library is installed and cannot make a context, the way Qt's startup makes one: a thread loop

@@ -1,6 +1,6 @@
 //! The names a test or a probe reads from its environment: the variables a test binary's parent sets for a child process,
 //! and the inputs an example or an ignored test takes from the person who runs it. They are not the app's variables
-//! (those are registered in pg-platform's `env` module and documented in `.env.example`), and production code never
+//! (those are registered in pg-env and documented in `.env.example`), and production code never
 //! reads them. Each constant's value is the variable's name as it is spelled in the environment: the PowerShell probe
 //! scripts (`tools/profiling/pairing/*.ps1`) and the Python tools set the probe variables by those names, so the
 //! values keep the literal spelling. A name is written once here and used through its constant, so a typo is a compile
@@ -87,10 +87,10 @@ impl std::fmt::Display for InputError {
 
 impl std::error::Error for InputError {}
 
-/// The text of an input, from the environment variable `name` (read through `pg_platform::env`, the one reader of the
+/// The text of an input, from the environment variable `name` (read through `pg_env`, the one reader of the
 /// environment): `None` when unset. A value that is not UTF-8 is bad text.
 fn env_text(name: &str) -> Option<String> {
-    pg_platform::env::process(name).map(|value| value.to_string_lossy().into_owned())
+    pg_env::process(name).map(|value| value.to_string_lossy().into_owned())
 }
 
 /// The value of a numeric input named `what` given as `text`: `None` when it is absent or empty, the parsed value when
@@ -111,12 +111,12 @@ pub fn number<T: std::str::FromStr>(name: &str) -> Result<Option<T>, InputError>
 }
 
 /// A flag input, the environment variable `name`: `None` when it is unset or empty, its on or off value when the text is
-/// one of `pg_platform::env::parse`'s spellings, and an [`InputError`] for any other text.
+/// one of `pg_env::parse`'s spellings, and an [`InputError`] for any other text.
 pub fn flag(name: &str) -> Result<Option<bool>, InputError> {
     match env_text(name).as_deref() {
         None | Some("") => Ok(None),
-        Some(text) => pg_platform::env::parse(text)
-            .map(Some)
-            .ok_or_else(|| InputError { input: name.to_string(), value: text.to_string() }),
+        Some(text) => {
+            pg_env::parse(text).map(Some).ok_or_else(|| InputError { input: name.to_string(), value: text.to_string() })
+        }
     }
 }

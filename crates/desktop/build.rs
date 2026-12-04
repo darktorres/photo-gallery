@@ -173,11 +173,10 @@ fn main() -> Result<(), String> {
 fn static_qt_links() -> Result<(), String> {
     // Read through pg-platform: an empty value is unset, as every variable's is.
     let qt = std::path::PathBuf::from(
-        pg_platform::env::read(pg_platform::env::Var::QtDir)
-            .ok_or("PG_QT_STATIC needs PG_QT_DIR, the static Qt's prefix")?,
+        pg_env::read(pg_env::Var::QtDir).ok_or("PG_QT_STATIC needs PG_QT_DIR, the static Qt's prefix")?,
     );
     let ffmpeg = std::path::PathBuf::from(
-        pg_platform::env::read(pg_platform::env::Var::FfmpegStatic)
+        pg_env::read(pg_env::Var::FfmpegStatic)
             .ok_or("PG_QT_STATIC needs PG_FFMPEG_STATIC, the static FFmpeg's lib folder")?,
     );
     println!("cargo:rustc-cfg=pg_static_qt");
@@ -357,15 +356,15 @@ fn mascot_count(names: &[String]) -> Result<u32, String> {
 
 /// Whether the content key is set (non-empty), as CI sets it: the builder then emits no path lines for the sources.
 fn has_content_key() -> bool {
-    pg_platform::env::read(pg_platform::env::Var::DesktopContentKey).is_some()
+    pg_env::read(pg_env::Var::DesktopContentKey).is_some()
 }
 
 /// Whether the static Qt is asked for (`PG_QT_STATIC`, a flag: on or off, unset is off). Text that is neither is an error,
 /// so a typo does not build the shared Qt by mistake.
 fn qt_static() -> Result<bool, String> {
-    match pg_platform::env::flag(pg_platform::env::Var::QtStatic) {
-        pg_platform::env::Parsed::On => Ok(true),
-        pg_platform::env::Parsed::Off | pg_platform::env::Parsed::Unset => Ok(false),
-        pg_platform::env::Parsed::Invalid(text) => Err(format!("PG_QT_STATIC: {text:?} is not on or off")),
+    match pg_env::flag(pg_env::Var::QtStatic) {
+        pg_env::Parsed::On => Ok(true),
+        pg_env::Parsed::Off | pg_env::Parsed::Unset => Ok(false),
+        pg_env::Parsed::Invalid(text) => Err(format!("PG_QT_STATIC: {text:?} is not on or off")),
     }
 }

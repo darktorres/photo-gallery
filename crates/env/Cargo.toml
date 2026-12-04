@@ -1,0 +1,13 @@
+[package]
+name = "pg-env"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The environment registry: the one place the app and its build scripts read a `PG_*` variable, and the flag spellings.
+# A leaf on the standard library alone, so a build script that reads a variable depends on this crate and not on
+# pg-platform: a change to the platform does not rerun the build script.

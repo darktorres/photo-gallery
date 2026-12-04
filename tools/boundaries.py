@@ -20,11 +20,11 @@
    ones that bind a native library (trace, video, desktop).
 
 5. Environment: production code reads no variable through `std::env` (`var`, `var_os`, `vars`, `set_var` and their
-   kin). A variable is read through pg-platform's `env` module (`read`, `value`, `flag`, `process`), which makes an
-   empty value unset everywhere and keeps the registry of `PG_*` names (`VARS`) true. A build script
-   (`crates/<crate>/build.rs`) reads cargo's variables by the build protocol and is exempt by its path. Pg-platform's
-   own two environment functions (the reader and the one write) are in `ENV_READERS`: only the bodies of the functions
-   it names may call `std::env`.
+   kin). A variable is read through the `pg-env` crate (`read`, `value`, `flag`, `process`), which makes an empty value
+   unset everywhere and keeps the registry of `PG_*` names (`VARS`) true. A build script (`crates/<crate>/build.rs`)
+   reads cargo's variables by the build protocol and is exempt by its path. The registry's reader (`process`) and the
+   one write of the environment (`set_env`, in pg-platform's `audio`) are in `ENV_READERS`: only the bodies of the
+   functions they name may call `std::env`.
 6. Subscriber: `tracing_subscriber` is used only by pg-span (the registry lookup its tallies read), pg-log (the layers,
    the filter and the reload) and pg-testkit (the test capture). The emitting crates use `tracing`'s macros alone.
 7. Logging runtime: the calls that start, attach, configure or end the log (`pg_log::pipeline::install`,
@@ -62,9 +62,13 @@ ENV_READ = re.compile(r"\benv::(var|var_os|vars|vars_os|set_var|remove_var)\b")
 # Each entry names the functions whose bodies may call `std::env`, by their headers: only those bodies are exempt, so a
 # stray read elsewhere in the file still fails. A build script is not listed: `is_build_script` exempts it by its path.
 ENV_READERS: dict[str, tuple[str, tuple[str, ...]]] = {
-    "crates/platform/src/env.rs": (
-        "the registry's two environment functions: the lookup of a variable, and the one write (`set_process`)",
-        ("pub fn process(", "pub(crate) unsafe fn set_process("),
+    "crates/env/src/lib.rs": (
+        "the registry's lookup of a variable: the one read of the process's environment (`process`)",
+        ("pub fn process(",),
+    ),
+    "crates/platform/src/audio.rs": (
+        "the one write of the environment (`set_env`): the audio backend Qt reads, set before the app's threads start",
+        ("unsafe fn set_env(",),
     ),
 }
 
@@ -93,7 +97,7 @@ VERBATIM_LITERAL = re.compile(r"\\\\\?\\")
 # The one file that writes the verbatim prefix: `platform::native` owns the rule that adds and strips it.
 VERBATIM_OWNER = "crates/platform/src/native.rs"
 # A raw read of a `PG_*` variable through std, by its literal name. Every app and build variable is read through
-# `pg_platform::env` (one rule for an empty value); build scripts are checked too, since they are not exempt from this.
+# `pg_env` (one rule for an empty value); build scripts are checked too, since they are not exempt from this.
 RAW_PG_READ = re.compile(r'\benv::(?:var|var_os)\(\s*(?:b?"PG_)')
 # The crates that may use `tracing_subscriber` (rule 6): the subscriber, the registry lookup of the emitting side, and the
 # test capture. Every other crate's production code emits through `tracing`'s macros only.
@@ -340,7 +344,7 @@ def check_env(files):
                 continue
         for m in ENV_READ.finditer(scanned):
             line = scanned.count("\n", 0, m.start()) + 1
-            failures.append(f"{key}:{line}: std::env::{m.group(1)} (read it through pg_platform::env)")
+            failures.append(f"{key}:{line}: std::env::{m.group(1)} (read it through pg_env)")
     return failures
 
 
@@ -389,13 +393,13 @@ def check_verbatim(files):
 
 
 def check_raw_pg_reads(files):
-    """A `PG_*` variable is read through `pg_platform::env`, never by its literal name through `std::env`, so an empty
+    """A `PG_*` variable is read through `pg_env`, never by its literal name through `std::env`, so an empty
     value is unset everywhere. Build scripts are included (`check_env` exempts them from the general rule)."""
     failures = []
     for path, text in files.items():
         for m in RAW_PG_READ.finditer(text):
             line = text.count("\n", 0, m.start()) + 1
-            failures.append(f"{rel(path)}:{line}: a raw read of a PG_ variable (read it through pg_platform::env)")
+            failures.append(f"{rel(path)}:{line}: a raw read of a PG_ variable (read it through pg_env)")
     return failures
 
 
@@ -461,11 +465,11 @@ def main():
         ("re-exports", check_reexports(files)),
         ("one public path per item (crate roots)", check_public_paths(files)),
         ("platform code outside pg-platform", check_platform(files)),
-        ("environment reads through pg-platform", check_env(files)),
+        ("environment reads through pg-env", check_env(files)),
         ("Windows modules of pg-platform named windows", check_windows_modules(files)),
         ("temporary storage on disk (no temp_store = MEMORY)", check_temp_store(files)),
         ("verbatim prefix only in pg-platform's native module", check_verbatim(files)),
-        ("PG_ variables read through pg-platform (build scripts included)", check_raw_pg_reads(files)),
+        ("PG_ variables read through pg-env (build scripts included)", check_raw_pg_reads(files)),
         ("tracing_subscriber only in span, log and testkit", check_subscriber(files)),
         ("logging pipeline started only by an entry point", check_pg_log_calls(files)),
         ("standard streams written only by their owners", check_stdio(files)),

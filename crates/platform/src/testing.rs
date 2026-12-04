@@ -38,7 +38,7 @@ static HELD: Mutex<Vec<HeldLock>> = Mutex::new(Vec::new());
 /// The base folder for a test's files: `PG_TEST_DIR` when it is set, else the temp folder's `scratch` folder. The name
 /// is a plain folder name (`"scratch_platform"`): no test writes to a drive it was not told about.
 pub fn base(scratch: &str) -> PathBuf {
-    match crate::env::read(crate::env::Var::TestDir) {
+    match pg_env::read(pg_env::Var::TestDir) {
         // `.env` writes paths with forward slashes, and the verbatim (`\\?\`) paths that pg-platform opens are not
         // normalized: a test's folders need the native separator, as the paths the app itself is given have.
         Some(dir) => native_separators(&dir),
@@ -87,11 +87,11 @@ pub fn require(have: bool, what: &str) -> bool {
     if have {
         return true;
     }
-    let required = crate::env::flag(crate::env::Var::RequireTools);
-    if let crate::env::Parsed::Invalid(text) = &required {
+    let required = pg_env::flag(pg_env::Var::RequireTools);
+    if let pg_env::Parsed::Invalid(text) = &required {
         say(&format!("PG_REQUIRE_TOOLS: {text} is not on or off, so the tests skip instead of failing"));
     }
-    assert!(required != crate::env::Parsed::On, "{what} (not available here), and PG_REQUIRE_TOOLS is set");
+    assert!(required != pg_env::Parsed::On, "{what} (not available here), and PG_REQUIRE_TOOLS is set");
     skip(&format!("{what} (not available here)"));
     false
 }
@@ -170,8 +170,7 @@ pub fn run_folder_on_system_temp(prefix: &str) -> io::Result<PathBuf> {
 /// The error for a folder that can't be made or claimed: it names the folder. When `PG_TEST_DIR` is set, the folder is
 /// under it, and the error says how to choose another.
 fn in_folder(base: &Path, err: io::Error) -> io::Error {
-    let hint =
-        if crate::env::read(crate::env::Var::TestDir).is_some() { ": PG_TEST_DIR names another folder" } else { "" };
+    let hint = if pg_env::read(pg_env::Var::TestDir).is_some() { ": PG_TEST_DIR names another folder" } else { "" };
     io::Error::new(err.kind(), format!("the test folder {} ({err}){hint}", base.display()))
 }
 

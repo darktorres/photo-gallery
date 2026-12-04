@@ -8,7 +8,7 @@
 //! (`pg_span::set_timing`) when a debug directive is in force.
 //!
 //! The floor is a plain function of the target and the level: it keeps no state and reads nothing. Only the directives
-//! are read from the environment (`PG_LOG`, through `pg_platform::env::read`).
+//! are read from the environment (`PG_LOG`, through `pg_env::read`).
 
 use std::sync::{Mutex, OnceLock};
 

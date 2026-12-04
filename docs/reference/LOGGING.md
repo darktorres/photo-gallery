@@ -110,7 +110,7 @@ dynamic source is a `source` field, not part of the target.
 
 **`PG_LOG`.** Directives in the `tracing` form, comma-separated, for example `pg_scan=debug,pg_catalog=trace`. They are
 unioned with the floor: they only add detail, and only for the project's targets. An invalid directive discards the whole
-string, keeps the floor, and logs one `warn`. `PG_LOG` is read through `pg_platform::env::read` only. An empty value
+string, keeps the floor, and logs one `warn`. `PG_LOG` is read through `pg_env::read` only. An empty value
 means unset.
 
 **`pg-driver --log-filter <directives>`** takes the same directives for one driver run, as a session filter. It is a

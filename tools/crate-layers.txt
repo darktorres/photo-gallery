@@ -4,13 +4,14 @@
 # bottom layer up. `python tools/boundaries.py` (in `just lint` and CI) checks it against the manifests: a new
 # internal dependency fails until its line changes in the same commit.
 
-# Leaves: the shared model and the file formats.
+# Leaves: the environment registry (the reader of every `PG_*` variable), the shared model and the file formats.
+env:
 model:
 # The SQLite calls the safe rusqlite API lacks (the cache flush, the cache-write count, the WAL frame count). A leaf: it
 # depends on no workspace crate.
 sqlite:
 # The operating system behind portable functions, and the failure classes every crate counts (`pg_platform::diag`).
-platform: model
+platform: env model
 # The emitting side of the logging pipeline: the span macro, pulses, tallies and gauges. On the platform alone.
 span: platform
 # The disk-backed working storage of the passes (the sorts, the spill queues and stacks, the codec, the scratch root): a leaf
@@ -29,16 +30,16 @@ wording: client model
 codec: container model platform
 dedup: model span
 metadata: container model platform
-testkit: platform span
+testkit: env platform span
 query: model
 yandex: model platform
 
 # A database file's lifecycle, the catalog, the codecs' users and the job layer.
 dbfile: platform span
-log: model platform span
+log: env model platform span
 catalog: dbfile model platform query span spill sqlite
 edit: codec metadata model platform
-exiftool: platform
+exiftool: env platform
 jobs: model platform span spill
 trace: platform
 video: codec model platform
@@ -57,10 +58,10 @@ writeback: catalog edit exiftool jobs metadata model platform thumbcache
 crop: catalog edit exiftool jobs model platform writeback span
 
 # The runner, the application layer, the front ends and the one program.
-library: analysis borders catalog crop import jobs model platform render scan thumbcache thumbs writeback span
-app: catalog jobs library model platform query render thumbcache writeback yandex span
-desktop: app client log model platform render trace wording span
-gallery: desktop platform
+library: analysis borders catalog crop env import jobs model platform render scan thumbcache thumbs writeback span
+app: catalog env jobs library model platform query render thumbcache writeback yandex span
+desktop: app client env log model platform render trace wording span
+gallery: desktop env
 
 # The developer's headless driver over the app's service (not shipped): a leaf, nothing depends on it.
 driver: analysis app catalog codec library log model platform writeback span

@@ -260,7 +260,7 @@ fn ratings_and_turns_reach_the_files() {
 
     // Another program rates the JPEG: the next scan and import adopt it.
     let jpg = &files[0].0;
-    let out = std::process::Command::new(pg_platform::env::exiftool_program())
+    let out = std::process::Command::new(pg_env::exiftool_program())
         .args(["-overwrite_original_in_place", "-XMP:Rating=2", jpg])
         .output()
         .unwrap();
@@ -288,7 +288,7 @@ fn a_rating_reaches_a_jpeg_that_holds_a_stale_percent() {
     std::fs::create_dir_all(dir.join("images")).unwrap();
     let path = dir.join("images").join("stale.jpg");
     std::fs::write(&path, pattern(64, 48, Encoding::Jpeg).unwrap()).unwrap();
-    let out = std::process::Command::new(pg_platform::env::exiftool_program())
+    let out = std::process::Command::new(pg_env::exiftool_program())
         .args(["-overwrite_original_in_place", "-XMP:Rating=4", "-EXIF:RatingPercent=75"])
         .arg(&path)
         .output()

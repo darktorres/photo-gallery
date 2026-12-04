@@ -10,7 +10,6 @@ pub mod dir;
 pub mod dirs;
 pub mod dll;
 pub mod drive;
-pub mod env;
 pub mod file;
 pub mod live;
 pub mod message;

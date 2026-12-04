@@ -71,14 +71,13 @@ impl Core {
             None
         });
         let controller = Controller::new(start);
-        let recorder =
-            pg_platform::env::read(pg_platform::env::Var::Record).and_then(|path| match std::fs::File::create(&path) {
-                Ok(file) => Some(file),
-                Err(e) => {
-                    tracing::warn!("PG_RECORD {}: {e:#}", path.to_string_lossy());
-                    None
-                }
-            });
+        let recorder = pg_env::read(pg_env::Var::Record).and_then(|path| match std::fs::File::create(&path) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                tracing::warn!("PG_RECORD {}: {e:#}", path.to_string_lossy());
+                None
+            }
+        });
         let mut core = Core { controller, counts: Read::Pending, recorder, options_refused };
         let init = replay::init(&core.controller);
         core.write(&init);

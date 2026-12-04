@@ -105,7 +105,7 @@ fn main() -> Result<(), String> {
     // in, so there are no DLLs to copy or load. ffi/load.rs then points its functions at the linked ones (cfg pg_ffmpeg_static).
     println!("cargo:rerun-if-env-changed=PG_FFMPEG_STATIC");
     println!("cargo:rustc-check-cfg=cfg(pg_ffmpeg_static)");
-    if let Some(lib_dir) = pg_platform::env::read(pg_platform::env::Var::FfmpegStatic) {
+    if let Some(lib_dir) = pg_env::read(pg_env::Var::FfmpegStatic) {
         if !windows {
             return Err("PG_FFMPEG_STATIC is for the Windows static build only".into());
         }
@@ -375,5 +375,5 @@ fn copy_dlls_beside_app(bin: &Path) -> Result<(), String> {
 
 /// Whether the content key is set (non-empty), as CI sets it: the build then doesn't watch the include folder.
 fn has_content_key() -> bool {
-    pg_platform::env::read(pg_platform::env::Var::VideoContentKey).is_some()
+    pg_env::read(pg_env::Var::VideoContentKey).is_some()
 }

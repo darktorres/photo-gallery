@@ -11,6 +11,7 @@ workspace = true
 # The app's logging pipeline, the subscriber side (see `src/lib.rs`): one JSON line per record in a run file, the
 # watchdog, the panic hook. Qt-free; the local time is the platform's.
 [dependencies]
+pg-env = { path = "../env" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 # `pg-span` supplies the pulses, tallies and gauges the layer reads; `tracing` / `tracing-subscriber` / `tracing-log` are

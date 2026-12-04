@@ -13,6 +13,7 @@ workspace = true
 # besides the platform is `thiserror`, for the error the helpers return: the image fixtures are pg-codec's
 # (`pg_codec::fixtures`, which needs the encoders). The job layer's helpers are `pg-jobs-testkit`.
 [dependencies]
+pg-env = { path = "../env" }
 pg-platform = { path = "../platform", features = ["testing"] }
 thiserror.workspace = true
 # The capture (`capture`): the test binary's one subscriber, a registry with a layer that collects what the process emits.

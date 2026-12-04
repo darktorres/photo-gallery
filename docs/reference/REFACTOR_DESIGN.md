@@ -58,7 +58,7 @@ The decisions from the old file, each with its status.
 - `pg_app::yandex::{Source, replay}`: the Yandex source seam and the offline replay, `crates/app/src/yandex/`.
 - `pg_client::viewport`: `crates/client/src/viewport.rs`. (The desktop's `ViewportRust` is `crates/desktop/src/bridges/viewport_state.rs`.)
 - `pg_testkit`: `crates/testkit/src/lib.rs`.
-- `PG_CATALOG_DIR` and `PG_PREFS`: named in `crates/platform/src/env.rs`, resolved in `crates/library/src/layout.rs`.
+- `PG_CATALOG_DIR` and `PG_PREFS`: named in `crates/env/src/lib.rs`, resolved in `crates/library/src/layout.rs`.
 - `catalog::rebuild`: `crates/catalog/src/rebuild.rs` (`pub(crate)`; there is no CLI command).
 - `tools/profiling/synthetic_library.py`, the screenshot harness in `tools/shots/`, `tools/perf_check.py`, `tools/lint_qml.py`, `tools/qmltest.py`.
 

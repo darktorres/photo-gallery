@@ -434,7 +434,7 @@ class StaticFfmpegLibraries(unittest.TestCase):
         self.assertLessEqual(packages, set(dpkg.group(1).split()), "ci.yml's dpkg-query lacks a library's development package")
 
 
-ENV_REGISTRY = REPO / "crates" / "platform" / "src" / "env.rs"
+ENV_REGISTRY = REPO / "crates" / "env" / "src" / "lib.rs"
 ENV_EXAMPLE = REPO / ".env.example"
 ENV_SOURCES = {".rs", ".cpp", ".h", ".hpp"}
 PG_NAME = re.compile(r"\bPG_[A-Z][A-Z0-9_]*\b")
@@ -453,7 +453,7 @@ def _family(reason, *names):
 
 
 # The names the sources use that are not the app's variables and that no Rust constant can carry, each exact and with its
-# reason. A name is registered in crates/platform/src/env.rs (VARS), documented in .env.example, a constant of
+# reason. A name is registered in crates/env/src/lib.rs (VARS), documented in .env.example, a constant of
 # crates/testkit/src/inputs.rs (INPUT_CONSTANTS, read from that file), or one of these. The last group is what cannot be a
 # constant: pg-platform's own names (pg-testkit depends on pg-platform, so pg-platform cannot use pg-testkit's module) and
 # a name that C++ or Python reads. A new unlisted name fails until it is listed here or defined in inputs.rs, and a listed
@@ -514,7 +514,7 @@ class EnvironmentRegistry(unittest.TestCase):
         self.assertEqual(
             unknown,
             {},
-            "add to VARS in crates/platform/src/env.rs, or to .env.example, or define it in crates/testkit/src/inputs.rs, "
+            "add to VARS in crates/env/src/lib.rs, or to .env.example, or define it in crates/testkit/src/inputs.rs, "
             "or to TEST_INPUTS",
         )
 
@@ -540,7 +540,7 @@ class EnvironmentRegistry(unittest.TestCase):
             for name in sorted(set(PG_NAME.findall(code))):
                 if self.registry.get(name) != "Build":
                     unregistered.setdefault(name, []).append(path.relative_to(REPO).as_posix())
-        self.assertEqual(unregistered, {}, "register these with Reader::Build in crates/platform/src/env.rs (VARS)")
+        self.assertEqual(unregistered, {}, "register these with Reader::Build in crates/env/src/lib.rs (VARS)")
 
     def test_every_variable_the_app_or_native_code_reads_is_documented(self):
         missing = [name for name, reader in self.registry.items() if reader in ("App", "Native") and name not in self.documented]
@@ -557,7 +557,7 @@ class EnvironmentRegistry(unittest.TestCase):
                 ),
             )
         )
-        self.assertEqual(cpp, rust, "the C++ desktop reads its flags with the same spellings as pg_platform::env::parse")
+        self.assertEqual(cpp, rust, "the C++ desktop reads its flags with the same spellings as pg_env::parse")
 
 
 # The binaries that keep anyhow for good. Each is the top of its stack: a failure is reported to the user as a message and

@@ -16,6 +16,7 @@ pg-jobs = { path = "../jobs" }
 pg-library = { path = "../library" }
 pg-writeback = { path = "../writeback" }
 pg-model = { path = "../model" }
+pg-env = { path = "../env" }
 pg-platform = { path = "../platform" }
 pg-query = { path = "../query" }
 pg-render = { path = "../render" }

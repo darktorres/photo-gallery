@@ -22,8 +22,9 @@ tracing.workspace = true
 [build-dependencies]
 # The same bindgen as ffmpeg-sys-next (its runtime feature: libclang is found at run time, as before).
 bindgen.workspace = true
-# The build's variables are read through the registry (`pg_platform::env`), so an empty value is unset as everywhere else.
-pg-platform = { path = "../platform" }
+# The build's variables are read through the registry (`pg_env`), so an empty value is unset as everywhere else. The
+# registry is a leaf, so a change to the platform does not rerun this build script.
+pg-env = { path = "../env" }
 
 [dev-dependencies]
 pg-testkit = { path = "../testkit" }

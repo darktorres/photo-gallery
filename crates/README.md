@@ -13,6 +13,8 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   outcomes (`yandex`), and what the app tells the user
   (`notice`: each kind of notice with its code, level, source, how the inbox keeps it and what can be done from it).
   Pure and WASM-safe: no file, catalog, decoder, clock or platform calls.
+- `env` (`pg-env`): the environment registry: the one reader of every `PG_*` variable (`read`, `value`, `flag`, `process`),
+  the registry of those variables with who reads each (`VARS`), and the flag spellings (`parse`). A leaf on the standard library alone, so a build script takes it without the platform.
 - `platform` (`pg-platform`): the operating system behind portable functions: file identity, directory handles,
   priorities, processes, the console, the shared libraries loaded at run time, the folder dialog, verbatim paths, the
   system's units of names and arguments, the path rules this machine's paths follow (`native::PATH_RULES`; `model`
@@ -175,8 +177,8 @@ These are the rules the crate layout is kept to. `tools/boundaries.py` and `just
 
 ### Environment
 
-- **Variables are read through `pg_platform::env`.** `read`, `value`, `flag` and `process` are the readers: `process` is the process's own lookup, which a crate takes as a parameter (`Layout::resolve`), and the others take a variable from [`Var`](pg_platform::env::Var). A `PG_*` variable the app reads has a `Var` and a row in `VARS` there, which says what it holds and who reads it; `.env.example` documents the ones an operator sets. An empty value is unset.
-- **Flags have one set of spellings.** `pg_platform::env::parse` says which texts are on and which are off. `flag` gives `Parsed::Invalid` for any other text, and the caller says so once (`PG_DEV` is a bad option, and `PG_REQUIRE_TOOLS` says it at start). The C++ desktop reads its flags with the same set (a test holds the two to one set).
+- **Variables are read through `pg_env`.** `read`, `value`, `flag` and `process` are the readers: `process` is the process's own lookup, which a crate takes as a parameter (`Layout::resolve`), and the others take a variable from [`Var`](pg_env::Var). A `PG_*` variable the app reads has a `Var` and a row in `VARS` there, which says what it holds and who reads it; `.env.example` documents the ones an operator sets. An empty value is unset.
+- **Flags have one set of spellings.** `pg_env::parse` says which texts are on and which are off. `flag` gives `Parsed::Invalid` for any other text, and the caller says so once (`PG_DEV` is a bad option, and `PG_REQUIRE_TOOLS` says it at start). The C++ desktop reads its flags with the same set (a test holds the two to one set).
 - **The exceptions are named.** A build script (`crates/<crate>/build.rs`) reads the variables of the build, and is exempt by its path (`tools/boundaries.py`, `is_build_script`; the `PG_*` names it uses are checked against the registry). The one write of the environment, which sets `QT_AUDIO_BACKEND` before the app's threads start, is `pg-platform`'s `set_process`, called through `audio::prefer_pulseaudio_if_pipewire_fails`; the registry's two functions are the only other reads, listed in `ENV_READERS` with their headers.
 
 ### Review rules

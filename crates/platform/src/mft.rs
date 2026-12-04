@@ -5,7 +5,7 @@
 //!
 //! Windows only: elsewhere every call is `Unsupported` (the MFT read is NTFS's), except the buffer, which is portable.
 
-#![expect(unsafe_code, reason = "FFI: the token and access check calls")]
+#![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the token and access check calls"))]
 
 use std::io;
 
@@ -71,7 +71,9 @@ pub use other::{AccessChecker, VolumeReader, flush};
 
 /// Whether `sd` is a self-relative security descriptor whose parts all lie inside it: the header, the owner and group
 /// SIDs, and each ACL's header and declared size. This is what makes the Windows calls on it read only its own bytes (they
-/// trust its offsets and the ACL sizes; `IsValidSecurityDescriptor` then checks the ACEs within each ACL).
+/// trust its offsets and the ACL sizes; `IsValidSecurityDescriptor` then checks the ACEs within each ACL). The Windows
+/// module is its only caller outside the tests, so it is built where one of them is.
+#[cfg(any(windows, test))]
 fn descriptor_in_bounds(sd: &[u8]) -> bool {
     let u16_at = |at: usize| sd.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
     let u32_at = |at: usize| sd.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);

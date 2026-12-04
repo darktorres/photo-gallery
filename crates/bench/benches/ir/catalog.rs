@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use pg_model::facets::Facets;
+use pg_model::location::Location;
 use pg_model::versions::IMPORT_VERSION;
 use pg_catalog::ledger::Summary;
 use pg_catalog::{Catalog, Driven, Role, Versions, WorkItem};
@@ -192,7 +193,7 @@ fn for_import_flush() -> (Catalog, Vec<WorkItem>, Analysis) {
     let catalog = open_layout(BENCH_LARGE_LAYOUT);
     let roots = or_stop(catalog.roots(), "the library folders");
     let root = or_stop(roots.first().ok_or("no library folder"), format!("the {BENCH_LARGE_LAYOUT} catalog"));
-    let mut ids = or_stop(catalog.files_under(&root.path), "the library's files");
+    let mut ids = or_stop(catalog.files_under(&root.location), "the library's files");
     ids.truncate(IMPORT_BATCH);
     or_stop(catalog.mark_pending(&ids), "the files made due");
     let mut items = import_list(&catalog);
@@ -254,6 +255,15 @@ fn scan_root() -> RulePath {
     or_stop(RULES.parse(r"D:\bench\library").ok_or("the path does not parse"), "the synthetic library's folder")
 }
 
+// The synthetic library's volume: a catalog keeps a root by its volume and place, and the walk's places are the folder's
+// parts, so any number will do (the scan's tests name one too).
+const SCAN_VOLUME: u64 = 1;
+
+// The synthetic library's folder as the catalog holds it: its volume and its place (the path without its anchor).
+fn scan_location(root: &RulePath) -> Location {
+    Location::new(SCAN_VOLUME, root.parts.clone())
+}
+
 fn synthetic_tree(root: &RulePath) -> TreeListing {
     synthetic::generate(RULES, root, SCAN_FOLDERS, SCAN_FILES, SCAN_UNREADABLE)
 }
@@ -261,9 +271,10 @@ fn synthetic_tree(root: &RulePath) -> TreeListing {
 fn for_scan_walk(again: bool) -> (Catalog, RulePath, TreeListing, Control) {
     let mut catalog = or_stop(Catalog::prepare(Path::new(":memory:"), Versions::current(), RULES), "a catalog in memory");
     let root = scan_root();
-    or_stop(catalog.add_root(&root), "the library folder");
+    or_stop(catalog.add_root(&scan_location(&root)), "the library folder");
     if again {
-        or_stop(pg_scan::scan_with(&mut catalog, &root, &Control::new(), &mut synthetic_tree(&root)), "the first walk");
+        let walk = pg_scan::scan_with(&mut catalog, &scan_location(&root), &root, &Control::new(), &mut synthetic_tree(&root));
+        or_stop(walk, "the first walk");
     }
     let tree = synthetic_tree(&root);
     (catalog, root, tree, Control::new())
@@ -273,7 +284,7 @@ fn for_scan_walk(again: bool) -> (Catalog, RulePath, TreeListing, Control) {
 #[bench::first(args = (false), setup = for_scan_walk)]
 #[bench::again(args = (true), setup = for_scan_walk)]
 fn scan_walk((mut catalog, root, mut tree, ctl): (Catalog, RulePath, TreeListing, Control)) -> (Catalog, ScanStats) {
-    let stats = or_stop(pg_scan::scan_with(&mut catalog, &root, &ctl, &mut tree), "the walk");
+    let stats = or_stop(pg_scan::scan_with(&mut catalog, &scan_location(&root), &root, &ctl, &mut tree), "the walk");
     (catalog, black_box(stats))
 }
 
@@ -283,22 +294,23 @@ library_benchmark_group!(name = scan, benchmarks = [scan_walk]);
 // tree of the scan above, 10,000 files in 100 folders, in a catalog in memory, its removal begun in the setup. The files
 // have no analysis, rating or write, so the deletes are the rows' own with their index work; the thumbnails are the
 // cache's, and are not measured. No bench data: it runs wherever the benches do.
-fn for_removal() -> (Catalog, RulePath) {
+fn for_removal() -> (Catalog, Location) {
     let mut catalog = or_stop(Catalog::prepare(Path::new(":memory:"), Versions::current(), RULES), "a catalog in memory");
     let root = scan_root();
-    or_stop(catalog.add_root(&root), "the library folder");
-    or_stop(pg_scan::scan_with(&mut catalog, &root, &Control::new(), &mut synthetic_tree(&root)), "the walk");
-    let added = or_stop(catalog.root_id(&root), "the library folder's id");
+    let location = scan_location(&root);
+    or_stop(catalog.add_root(&location), "the library folder");
+    or_stop(pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut synthetic_tree(&root)), "the walk");
+    let added = or_stop(catalog.root_id(&location), "the library folder's id");
     let id = or_stop(added.ok_or("the walk did not add it"), "the library folder");
-    let begun = or_stop(catalog.begin_removal(id, &root), "the removal's start");
+    let begun = or_stop(catalog.begin_removal(id, &location), "the removal's start");
     assert!(matches!(begun, Begun::Started { .. }), "the removal did not start");
-    (catalog, root)
+    (catalog, location)
 }
 
 #[library_benchmark]
 #[bench::ten_thousand(setup = for_removal)]
-fn folder_removal((catalog, root): (Catalog, RulePath)) -> (Catalog, Driven) {
-    or_stop(catalog.hide_pages(&root), "the hide");
+fn folder_removal((catalog, location): (Catalog, Location)) -> (Catalog, Driven) {
+    or_stop(catalog.hide_pages(&location), "the hide");
     let driven = or_stop(catalog.drive_removals(&mut |_| true), "the delete");
     (catalog, black_box(driven))
 }
@@ -307,15 +319,15 @@ fn folder_removal((catalog, root): (Catalog, RulePath)) -> (Catalog, Driven) {
 // by itself, so its share of `folder_removal` is the difference.
 #[library_benchmark]
 #[bench::ten_thousand(setup = for_removal)]
-fn folder_hide((catalog, root): (Catalog, RulePath)) -> (Catalog, u64) {
-    let hidden = or_stop(catalog.hide_pages(&root), "the hide");
+fn folder_hide((catalog, location): (Catalog, Location)) -> (Catalog, u64) {
+    let hidden = or_stop(catalog.hide_pages(&location), "the hide");
     (catalog, black_box(hidden))
 }
 
 // The delete alone (`drive_removals`), after the hide: the setup hides the folder, so the measured function is the delete.
 fn for_hidden_removal() -> Catalog {
-    let (catalog, root) = for_removal();
-    or_stop(catalog.hide_pages(&root), "the hide");
+    let (catalog, location) = for_removal();
+    or_stop(catalog.hide_pages(&location), "the hide");
     catalog
 }
 

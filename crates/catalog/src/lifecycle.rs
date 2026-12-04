@@ -253,7 +253,9 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
     // Each folder's keys from its own stored path, in id order: the placeholders first (a row whose key changes gets a
     // placeholder for its path key and for its name key, so no row holds a key another row is about to take), then the
     // finals, where a folder that now shares a path key with a lower one is merged into it (`tree::merge_folder`).
-    let folders: Vec<(i64, i64, Vec<u8>, Vec<u8>, Vec<u8>)> = tx
+    // (id, volume serial, stored path, stored path key, stored name key)
+    type StoredFolder = (i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let folders: Vec<StoredFolder> = tx
         .prepare(
             "SELECT fo.id, v.serial, fo.path, fo.path_key, fo.name_key FROM folders fo
                JOIN volumes v ON v.id = fo.volume ORDER BY fo.id",

@@ -281,9 +281,7 @@ impl<'a> FileName<'a> {
 
     /// The name's UTF-16 units.
     pub fn units(&self) -> impl Iterator<Item = u16> + '_ {
-        self.name
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)]))
+        self.name.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p))
     }
 }
 

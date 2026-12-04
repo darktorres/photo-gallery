@@ -97,32 +97,17 @@ pub(crate) fn walk<L: Listing>(
     lister: &mut L,
     holds: &mut dyn Holds,
 ) -> Result<ScanStats, ScanError> {
-    walk_in_batches(catalog, root, full, ctl, lister, holds, BATCH, RENEW_EVERY)
+    walk_paced(catalog, root, full, ctl, lister, holds, pacing_of(BATCH, RENEW_EVERY))
 }
 
-/// `walk`, writing a batch once it holds `batch_size` entries (`BATCH`; the tests use small ones, to cross it), and
-/// renewing the lease once `renew_every` has passed since the last renewal (`RENEW_EVERY`; the tests use a shorter one).
-pub(crate) fn walk_in_batches<L: Listing>(
-    catalog: &mut Catalog,
-    root: &Location,
-    full: &RulePath,
-    ctl: &Control,
-    lister: &mut L,
-    holds: &mut dyn Holds,
-    batch_size: usize,
-    renew_every: Duration,
-) -> Result<ScanStats, ScanError> {
-    let pacing = Pacing {
-        batch: batch_size,
-        renew_every,
-        workers: WORKERS,
-        frames_ram: FRAMES_RAM,
-        inline_entries: INLINE_ENTRIES,
-    };
-    walk_paced(catalog, root, full, ctl, lister, holds, pacing)
+/// The pacing of a walk that writes a batch once it holds `batch_size` entries (`BATCH`; the tests use small ones, to cross
+/// it), and renews the lease once `renew_every` has passed since the last renewal (`RENEW_EVERY`; the tests use a shorter
+/// one). The workers and the frames are the walk's own.
+pub(crate) fn pacing_of(batch_size: usize, renew_every: Duration) -> Pacing {
+    Pacing { batch: batch_size, renew_every, workers: WORKERS, frames_ram: FRAMES_RAM, inline_entries: INLINE_ENTRIES }
 }
 
-/// [`walk_in_batches`] with its pacing given whole: `pacing.workers` workers list folders ahead of the walk, each on a
+/// [`walk`] with its pacing given whole: `pacing.workers` workers list folders ahead of the walk, each on a
 /// read-only connection of its own. A catalog in memory has no file another connection can open, so its walk has none.
 /// The root opened at `full` must be on `root`'s volume: another disk mounted where it was is refused
 /// ([`RefusedReason::VolumeChanged`]), as its files are not the folder's.

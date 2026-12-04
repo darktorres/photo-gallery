@@ -1,4 +1,4 @@
-//! Whether a place still holds a directory: the answer the walk gives [`pg_catalog::ScanWriter::enter`] when a folder's row is
+//! Whether a place still holds a directory: the answer the walk gives `ScanWriter::enter` (the catalog) when a folder's row is
 //! new and the directory was at another place (a move found by the walk). The disk is asked: a place holds the directory
 //! while the file at its path has the directory's file ID. A place that is gone, or whose file is another, does not hold it.
 //! Any failure to ask (its volume mounted nowhere, a folder that can't be read) is "holds": the walk can't tell, so the

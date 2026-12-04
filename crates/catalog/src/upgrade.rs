@@ -606,14 +606,13 @@ fn name_key_of(rules: PathRules, location: &Location) -> Vec<u8> {
     location.parts().last().map_or_else(Vec::new, |name| rules.name_key(name))
 }
 
+/// A folder row read for its keys: its id, its location (`None` when the stored place doesn't read under the rules), and
+/// its stored path key and name key.
+type FolderKeys = (i64, Option<Location>, Vec<u8>, Vec<u8>);
+
 /// The folder rows in `[lo, hi)` with their locations (`None` when the stored place doesn't read under the rules) and
 /// their stored path and name keys, in id order.
-fn read_folder_keys(
-    tx: &Connection,
-    rules: PathRules,
-    lo: i64,
-    hi: i64,
-) -> rusqlite::Result<Vec<(i64, Option<Location>, Vec<u8>, Vec<u8>)>> {
+fn read_folder_keys(tx: &Connection, rules: PathRules, lo: i64, hi: i64) -> rusqlite::Result<Vec<FolderKeys>> {
     let mut read = tx.prepare(
         "SELECT f.id, v.serial, f.path, f.path_key, f.name_key FROM folders f JOIN volumes v ON v.id = f.volume
          WHERE f.id >= ?1 AND f.id < ?2 ORDER BY f.id",

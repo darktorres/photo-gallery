@@ -25,7 +25,7 @@ pub(crate) fn mounts() -> Arc<MountTable> {
 
 /// The folder at `path` (in a run folder) as the catalog holds it: its location on its volume.
 pub(crate) fn location(path: &Path) -> Result<Location> {
-    Ok(pg_testkit::located(path)?.1)
+    Ok(pg_platform::testing::located(path)?.1)
 }
 
 /// A run folder whose `images` folder `write` fills, scanned into a catalog beside it and not imported: the catalog, the

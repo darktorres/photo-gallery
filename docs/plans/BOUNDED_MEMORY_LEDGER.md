@@ -1,7 +1,7 @@
 # Bounded-memory plan: task ledger
 
-> Record: content as of commit `dc815d67`, plus the 2026-12-02 design review: each open item that needed a design now
-> names the plan step that holds it. Updated 2026-12-02.
+> Record: content as of commit `dc815d67`, 2026-12-02.
+> Plus the 2026-12-02 design review: each open item that needed a design now names the plan step that holds it. Updated 2026-12-02.
 
 <!-- markdownlint-disable MD060 -->
 <!-- MD060 (aligned tables) is off for this file only: the step tables it used to hold had cells of up to ~1,600 characters. The steps are checklists now, so this may be removed. -->
@@ -305,7 +305,7 @@ Commits since `b8bcf079`: `3657f63f` (module cycles, `pg-sqlite`), `b9f9da06` (b
 - [ ] `rotate` streams its output to the staged temp, not `Outcome::Rewritten(Vec<u8>)`.
 - [ ] The gigabyte test is `#[ignore]` and only estimates the peak.
 - [x] Confirmed what the writer does with a job whose file goes missing while its folder is present: each NotFound counts as an attempt; five go in about 30 s; the job is then a dead row nothing revives; once the file is marked missing the job is dropped with a notice, and an unwritten rotation is lost.
-- [ ] A missing file is a wait (plan §4.3): park it as waiting for its file at no attempt, queue a scan of the folder, never drop it for `missing = 1`, revive it through the widened unpark trigger (§2.1), show "waiting for <file>", and offer Retry only for failures a retry can cure.
+- [ ] A missing file is a wait (plan §4.3): park it as waiting for its file at no attempt, queue a scan of the folder, never drop it for `missing = 1`, revive it through the widened unpark trigger (§2.1), show "waiting for `<file>`", and offer Retry only for failures a retry can cure.
 - [ ] `park.rs` still says no unpark trigger exists (stale comment).
 
 ### 4.4 Thumbnail cache layout: Built (tests pass at `fe136ad9`)

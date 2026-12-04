@@ -427,7 +427,6 @@ struct CutWorker {
 /// `present` says whether a file is still in the library. It is asked before each original is written, since a folder
 /// can be removed while the pass runs: a file that is not is skipped, and its original is left as it is. A check that
 /// fails fails that file instead: it is counted with the reason, and its original is not written.
-#[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 pub fn cut(
     catalog: &Catalog,
     mounts: &MountTable,

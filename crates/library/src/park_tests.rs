@@ -56,7 +56,7 @@ impl Drives for Fake {
 
 /// The folder at `path` (in a run folder) as the catalog holds it: its location on its volume.
 fn location(path: &Path) -> Result<Location> {
-    Ok(pg_testkit::located(path)?.1)
+    Ok(pg_platform::testing::located(path)?.1)
 }
 
 /// The drive of one physical disk, by its number.

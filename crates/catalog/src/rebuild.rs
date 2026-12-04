@@ -512,7 +512,7 @@ fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
 /// Whether the step `step` is done: its progress row says so.
 /// The folder tree's shape, once the copy is whole: every row with a parent has the path its parent's path and its name
 /// make (the path is the parts joined, `tree::values`), and a volume's root has none. The foreign keys are checked by
-/// [`Rebuild::verify`]'s other steps. The check is one read, so it is not a resumable step: it can run again on the same
+/// the verify phase's other steps. The check is one read, so it is not a resumable step: it can run again on the same
 /// copy. Compared as bytes (the names are not UTF-8 in general), so the joined text is cast back to a blob.
 fn verify_tree(conn: &Connection, rules: PathRules) -> Result<()> {
     let sep = char::from(rules.sep_byte()).to_string();

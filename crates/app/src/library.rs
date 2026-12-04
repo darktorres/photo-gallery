@@ -411,6 +411,7 @@ pub struct LibraryService {
 }
 
 impl LibraryService {
+    #[expect(clippy::too_many_arguments, reason = "the service's inputs: each is a distinct handle or setting")]
     pub(crate) fn new(
         catalog_path: PathBuf,
         catalogs: Arc<Catalogs>,

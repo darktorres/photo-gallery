@@ -40,7 +40,6 @@ pub use error::{Error, Result};
 pub use images::{Images, Keep, Thumbnail};
 pub use inbox::{Inbox, InboxEvent, InboxListing};
 pub use library::{LaneLines, Library, LibraryActivity, LibraryService, StartConfig};
-pub use pg_library::folders::Added;
 pub use point::Point;
 pub use prefs::{PrefStore, Prefs};
 pub use reader::{Failed, FailedItems, Kind, Reading, Session};

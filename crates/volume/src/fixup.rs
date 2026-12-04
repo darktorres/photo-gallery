@@ -28,7 +28,7 @@ pub fn apply(block: &mut [u8], magic: &[u8; 4], what: &'static str) -> Result<()
         return Err(Error::Malformed { what: "the update sequence array overlaps a fixup" });
     }
     let (number, saved) = array.split_at(2);
-    for (i, pair) in saved.chunks_exact(2).enumerate() {
+    for (i, pair) in saved.as_chunks::<2>().0.iter().enumerate() {
         let at = (i + 1) * STRIDE - 2;
         let tail = block.get_mut(at..at + 2).ok_or(Error::Truncated { what: "fixup", at, len: 2, size: 0 })?;
         if tail != number {

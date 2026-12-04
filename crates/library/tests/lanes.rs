@@ -60,8 +60,8 @@ fn two_folders(prefix: &str) -> Result<(PathBuf, PathBuf, Location, Location)> {
     std::fs::create_dir_all(dir.join("b"))?;
     let catalog_path = dir.join("catalog.sqlite");
     let c = Catalog::prepare(&catalog_path, pg_library::versions(), PATH_RULES)?;
-    let (_, a) = pg_testkit::located(&dir.join("a"))?;
-    let (_, b) = pg_testkit::located(&dir.join("b"))?;
+    let (_, a) = pg_platform::testing::located(&dir.join("a"))?;
+    let (_, b) = pg_platform::testing::located(&dir.join("b"))?;
     assert!(c.add_root(&a)?);
     assert!(c.add_root(&b)?);
     Ok((dir.clone(), catalog_path, a, b))

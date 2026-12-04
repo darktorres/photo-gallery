@@ -24,7 +24,7 @@ pub struct AlignedBuf {
 impl AlignedBuf {
     /// A buffer of `len` bytes, a multiple of [`ALIGN`].
     pub fn new(len: usize) -> io::Result<Self> {
-        if len % ALIGN != 0 {
+        if !len.is_multiple_of(ALIGN) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "an unbuffered read's length is a multiple of 4096",
@@ -134,10 +134,10 @@ mod windows {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a volume root that is not text"))?;
         let trimmed = text.trim_end_matches('\\');
         let bytes = trimmed.as_bytes();
-        if bytes.len() == 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-            return Ok(PathBuf::from(format!(r"\\.\{trimmed}")));
+        if matches!(bytes, [drive, b':'] if drive.is_ascii_alphabetic()) {
+            return Ok(crate::native::device_of_drive(trimmed));
         }
-        if trimmed.starts_with(r"\\?\Volume{") {
+        if crate::native::is_volume_guid(trimmed) {
             return Ok(PathBuf::from(trimmed));
         }
         Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{text} is not a volume root")))
@@ -162,7 +162,7 @@ mod windows {
         /// Reads `len` bytes at `offset` into the start of `buf`: both multiples of [`ALIGN`], and `len` at most the
         /// buffer's length.
         pub fn read(&self, offset: u64, buf: &mut AlignedBuf, len: usize) -> io::Result<()> {
-            if offset % u64::try_from(ALIGN).map_err(io::Error::other)? != 0 || len % ALIGN != 0 {
+            if !offset.is_multiple_of(u64::try_from(ALIGN).map_err(io::Error::other)?) || !len.is_multiple_of(ALIGN) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "an unbuffered read's offset and length are multiples of 4096",

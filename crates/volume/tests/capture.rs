@@ -5,8 +5,8 @@
 use std::path::Path;
 
 /// FILETIME ticks from nanoseconds since the Unix epoch (the oracle's timestamps).
-fn ticks(nanos: i128) -> i64 {
-    i64::try_from(nanos / 100).unwrap() + 116_444_736_000_000_000
+fn ticks(nanos: i128) -> Option<i64> {
+    i64::try_from(nanos / 100).ok()?.checked_add(116_444_736_000_000_000)
 }
 
 /// Every captured record parses the same with the `mft` crate (the plan's oracle): its header, and each attribute's type,
@@ -45,7 +45,7 @@ fn the_records_parse_as_the_mft_crate_parses_them() {
             assert_eq!(their_attrs.len(), our_attrs.len(), "{source}: record {n}");
             for (t, o) in their_attrs.iter().zip(&our_attrs) {
                 assert_eq!(t.header.type_code.clone() as u32, o.kind);
-                let name: Vec<u16> = o.name.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+                let name: Vec<u16> = o.name.as_chunks::<2>().0.iter().map(|p| u16::from_le_bytes(*p)).collect();
                 assert_eq!(t.header.name.to_string(), String::from_utf16(&name).unwrap());
                 assert_eq!(t.header.instance, o.id);
                 match (&t.header.residential_header, o.body) {
@@ -61,13 +61,13 @@ fn the_records_parse_as_the_mft_crate_parses_them() {
                             assert_eq!(f.physical_size, ours.allocated);
                             assert_eq!(f.flags.bits(), ours.attributes);
                             assert_eq!(f.reparse_value, ours.reparse_or_ea);
-                            assert_eq!(f.namespace.clone() as u8, ours.namespace);
+                            assert_eq!(f.namespace as u8, ours.namespace);
                             assert_eq!(
                                 f.name.to_string(),
                                 String::from_utf16(&ours.units().collect::<Vec<_>>()).unwrap()
                             );
-                            assert_eq!(ticks(f.created.as_nanosecond()), ours.created);
-                            assert_eq!(ticks(f.modified.as_nanosecond()), ours.modified);
+                            assert_eq!(ticks(f.created.as_nanosecond()), Some(ours.created));
+                            assert_eq!(ticks(f.modified.as_nanosecond()), Some(ours.modified));
                         }
                     }
                     (

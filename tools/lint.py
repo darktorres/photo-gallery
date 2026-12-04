@@ -24,6 +24,22 @@ STEPS = [
     ["cargo", "clippy", "-p", "pg-model", "--features", "specta", "--all-targets", "--locked", "--", "-D", "warnings"],
     ["cargo", "clippy", "-p", "pg-app", "--features", "fault", "--all-targets", "--locked", "--", "-D", "warnings"],
     ["cargo", "clippy", "-p", "pg-driver", "--features", "fault", "--all-targets", "--locked", "--", "-D", "warnings"],
+    # The verification build's instruments: pg-dbfile's step counter, which pg-catalog's feature also turns on.
+    [
+        "cargo",
+        "clippy",
+        "-p",
+        "pg-dbfile",
+        "-p",
+        "pg-catalog",
+        "--features",
+        "instrumented",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ],
     # The Qt-thread test's seam (`just test-qt` runs it): compiled only with this feature.
     ["cargo", "clippy", "-p", "pg-desktop", "--features", "qt-thread-test", "--all-targets", "--locked", "--", "-D", "warnings"],
     ["cargo", "check", "-p", "pg-model", "-p", "pg-client", "--locked", "--target", "wasm32-unknown-unknown"],

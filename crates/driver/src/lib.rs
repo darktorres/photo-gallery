@@ -248,7 +248,7 @@ impl Headless {
     /// did, then the folder is added. While the job is running, the job owns removals, so the add is refused instead
     /// (`Error::RemovalPending`), as the app refuses it. A removal kept for unfinished writes is refused the same way
     /// (`Error::RemovalKept`): nothing is added over it.
-    pub fn add_folder(&self, path: &Path) -> Result<pg_app::Added> {
+    pub fn add_folder(&self, path: &Path) -> Result<pg_library::folders::Added> {
         match self.app.library().add_folder(path) {
             Err(pg_app::Error::Catalog(pg_catalog::Error::RemovalPending { location }))
                 if self.app.library().running().is_none() =>

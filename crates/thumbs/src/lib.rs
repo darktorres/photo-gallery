@@ -262,7 +262,6 @@ struct Writing {
 /// files whose thumbnail couldn't be made are recorded in the catalog's failure ledger (`pg_catalog::ledger`), and the
 /// ledger's files whose thumbnail it makes leave it. Each file is read at the full path `mounts` makes of its location.
 /// The pass's span is at `level`.
-#[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 pub fn run(
     cache: &ThumbCache,
     catalog_path: &Path,
@@ -702,7 +701,7 @@ mod tests {
 
     /// The folder at `path` (in a run folder) as the catalog holds it.
     fn located(path: &std::path::Path) -> std::io::Result<pg_model::location::Location> {
-        Ok(pg_testkit::located(path)?.1)
+        Ok(pg_platform::testing::located(path)?.1)
     }
 
     /// Asks the pass to stop when `id` is the file asked for, and panics when it is the file that panics.

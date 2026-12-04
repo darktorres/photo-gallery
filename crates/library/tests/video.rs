@@ -218,7 +218,7 @@ fn each_pass_gives_the_frames_whole_with_their_delays() {
     let mut catalog =
         Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
     let ctl = Control::new();
-    let (mounts, root) = pg_testkit::located(&media).unwrap();
+    let (mounts, root) = pg_platform::testing::located(&media).unwrap();
     catalog.add_root(&root).unwrap();
     pg_scan::scan(&mut catalog, &root, &mounts, &ctl).unwrap();
     let opts = opts();

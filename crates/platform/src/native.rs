@@ -108,6 +108,18 @@ pub fn verbatim(path: &Path) -> PathBuf {
     }
 }
 
+/// The device path of a drive (`C:` → `\\.\C:`), the path a raw volume read opens. This module writes the prefix, so a
+/// caller that opens a volume asks for its path here.
+pub fn device_of_drive(drive: &str) -> PathBuf {
+    PathBuf::from(format!(r"\\.\{drive}"))
+}
+
+/// Whether `text` is a volume's GUID path, `\\?\Volume{...}` (the verbatim form of a volume root), which this module
+/// writes and reads.
+pub fn is_volume_guid(text: &str) -> bool {
+    text.starts_with(r"\\?\Volume{")
+}
+
 /// A folder of a path whose name Win32 may change in the plain form of the path: it ends in a dot or a space, which
 /// the normalization drops (a dot always, a space at the path's end), so the plain path names another folder (or
 /// none). The shell normalizes every path it parses, the verbatim one too (it refuses that form), so a folder dialog

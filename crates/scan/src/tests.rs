@@ -96,7 +96,7 @@ fn walk<L: crate::listing::Listing>(
     run::walk(catalog, &at(full), full, ctl, lister, &mut Unknown)
 }
 
-/// [`run::walk_in_batches`] of the folder at the fake full path `full`.
+/// [`run::walk_paced`] of the folder at the fake full path `full`, with the batch and renewal pacing `pacing_of` makes.
 fn walk_in_batches<L: crate::listing::Listing>(
     catalog: &mut Catalog,
     full: &RulePath,
@@ -105,7 +105,7 @@ fn walk_in_batches<L: crate::listing::Listing>(
     batch_size: usize,
     renew_every: Duration,
 ) -> Result<ScanStats, ScanError> {
-    run::walk_in_batches(catalog, &at(full), full, ctl, lister, &mut Unknown, batch_size, renew_every)
+    run::walk_paced(catalog, &at(full), full, ctl, lister, &mut Unknown, run::pacing_of(batch_size, renew_every))
 }
 
 /// [`run::walk_paced`] of the folder at the fake full path `full`.

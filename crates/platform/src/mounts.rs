@@ -548,7 +548,7 @@ mod tests {
     #[test]
     fn the_system_table_holds_the_folder_the_test_runs_in() {
         let rules = crate::native::PATH_RULES;
-        let here = crate::names::rule_path_of(&std::env::current_dir().unwrap()).unwrap();
+        let here = crate::names::normalize_path(&std::env::current_dir().unwrap()).unwrap();
         let table = read_system().unwrap();
         let loc = table.locate(&here).expect("the test's folder is on a mounted volume");
         let mut lister = crate::dir::Lister::new();

@@ -126,7 +126,7 @@ fn a_queued_change_keeps_the_job_busy_while_no_writer_runs() {
 
     // A turn queued in the catalog is written by the writer, which this run does not have: the job owes that write.
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
-    let folder = pg_testkit::located(&images).unwrap().1;
+    let folder = pg_platform::testing::located(&images).unwrap().1;
     let file = catalog.files_under(&folder).unwrap()[0];
     catalog.queue_rotation(file, Turns::new(1)).unwrap();
     assert!(!headless.quiescent(), "a queued write is work the job owes");
@@ -247,7 +247,7 @@ fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
     }
     headless.run(PassMask::ALL, WAIT).unwrap();
 
-    let root = |folder: &str| pg_testkit::located(&dir.join(folder)).unwrap().1;
+    let root = |folder: &str| pg_platform::testing::located(&dir.join(folder)).unwrap().1;
     let note = |root: &Location| Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 1 };
     let catalog = Catalog::open(&Layout::in_home(dir.join("home")).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     catalog.post_notice(&note(&root("a")), 0).unwrap();
@@ -340,7 +340,7 @@ fn a_write_the_files_refuse_ends_the_write_with_the_writers_words() {
     let original = images.join("a.png");
     set_readonly(&original, true).unwrap();
     let catalog = Catalog::open(&Layout::in_home(&home).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
-    let folder = pg_testkit::located(&images).unwrap().1;
+    let folder = pg_platform::testing::located(&images).unwrap().1;
     let file = catalog.files_under(&folder).unwrap()[0];
     catalog.queue_rotation(file, Turns::new(1)).unwrap();
 

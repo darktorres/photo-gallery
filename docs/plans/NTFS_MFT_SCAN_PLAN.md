@@ -1,6 +1,7 @@
 # Plan: scanning NTFS volumes from the MFT, kept current by the USN journal
 
-> Record: rewritten 2026-12-02 for the current design; code citations checked against `main` at `7eb43691`. Each
+> Record: content as of commit `7eb43691`, 2026-12-02.
+> Rewritten 2026-12-02 for the current design; code citations checked against `main` at `7eb43691`. Each
 > decision is stated once, in its section, with its date; "user decision" marks the user's own. Alternatives weighed and
 > not taken are in Rejected alternatives; the history is in git.
 
@@ -179,13 +180,13 @@ by record 9's attribute list (`pg_volume::mft::Mft::attribute_runs`).
 file's values; the record holds the file's own. Every index entry of C: and D: was compared with its file's records
 (step 8; every index block in use and every `$INDEX_ROOT`, against the record sweep):
 
-| | C: (system) | D: (data) |
-|---|---|---|
-| entries compared (DOS names left out) | 5,385,990 | 2,060,809 |
-| names and parents: records whose `$FILE_NAME`s equal their index entries | all (13 changed during the read) | all |
-| file entries whose values differ, NTFS's own files and changes during the read left out | 526 of 4,557,708 | 6 of 1,835,295 |
-| … of them with several links | 286 of 3,601,137 | 0 of 88,067 |
-| directories whose mtime differs (not recorded: `folders` has no mtime) | 972 | 4,236 |
+|                                                                                         | C: (system)                      | D: (data)      |
+|-----------------------------------------------------------------------------------------|----------------------------------|----------------|
+| entries compared (DOS names left out)                                                   | 5,385,990                        | 2,060,809      |
+| names and parents: records whose `$FILE_NAME`s equal their index entries                | all (13 changed during the read) | all            |
+| file entries whose values differ, NTFS's own files and changes during the read left out | 526 of 4,557,708                 | 6 of 1,835,295 |
+| … of them with several links                                                            | 286 of 3,601,137                 | 0 of 88,067    |
+| directories whose mtime differs (not recorded: `folders` has no mtime)                  | 972                              | 4,236          |
 
 Each difference was classed by the record's change time (`$STANDARD_INFORMATION` +0x10) against the entry's, and in
 every class the index copy lags the record: the entry was copied before the record last changed (stale for minutes to
@@ -963,18 +964,18 @@ one path. The journal is the source of what changed; what wakes the pass is a do
 Taken elevated with the step 8 harness (`crates/volume/examples/measure.rs`) on 2026-12-02 unless dated otherwise. C:
 is a SATA SSD (the system volume), D: an NVMe SSD (data), E: an Exos HDD (the photo library), F: and G: USB HDDs.
 
-| | C: | D: | E: |
-|---|---|---|---|
-| MFT records (valid data) | 5,782,272 (5.9 GB) | 17,652,224 (18.1 GB) | 98,196,736 (100.5 GB) |
-| MFT runs | 35 | | 482 |
-| record sweep, 2 in flight | 13.4 s (441 MB/s) | 27.5 s (658 MB/s) | 7.8 min (214 MB/s) |
-| directories | 827,945 | 225,391 | 587,166 (0.6% of the records) |
-| directories with a reparse entry | 31,568 | 0 | 2 |
-| distinct descriptors in `$SDS` | 8,948 (7.25 MB) | 93 (0.28 MB) | 42 (0.27 MB) |
-| … used by directories | 1,622 | 18 | 12 |
-| directories denied to the unelevated user | 8,708 | 15 | 10 |
-| directory index in use (not read) | 2.31 GB, 292,682 runs | 0.51 GB, 63,696 runs | 35.73 GB, 935,822 runs |
-| reading that index | 11.7 s | 6.3 s | 29.1 min (896,131 reads, 32 in flight) |
+|                                           | C:                    | D:                   | E:                                     |
+|-------------------------------------------|-----------------------|----------------------|----------------------------------------|
+| MFT records (valid data)                  | 5,782,272 (5.9 GB)    | 17,652,224 (18.1 GB) | 98,196,736 (100.5 GB)                  |
+| MFT runs                                  | 35                    |                      | 482                                    |
+| record sweep, 2 in flight                 | 13.4 s (441 MB/s)     | 27.5 s (658 MB/s)    | 7.8 min (214 MB/s)                     |
+| directories                               | 827,945               | 225,391              | 587,166 (0.6% of the records)          |
+| directories with a reparse entry          | 31,568                | 0                    | 2                                      |
+| distinct descriptors in `$SDS`            | 8,948 (7.25 MB)       | 93 (0.28 MB)         | 42 (0.27 MB)                           |
+| … used by directories                     | 1,622                 | 18                   | 12                                     |
+| directories denied to the unelevated user | 8,708                 | 15                   | 10                                     |
+| directory index in use (not read)         | 2.31 GB, 292,682 runs | 0.51 GB, 63,696 runs | 35.73 GB, 935,822 runs                 |
+| reading that index                        | 11.7 s                | 6.3 s                | 29.1 min (896,131 reads, 32 in flight) |
 
 - **Reads in flight.** On E:, 1 and 2 run the record sweep at the same speed (238 and 233 MB/s on its first 8.2 GB); on
   C:, 2 gained 12% (338 → 379 MB/s).

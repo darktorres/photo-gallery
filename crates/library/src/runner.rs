@@ -461,7 +461,7 @@ mod tests {
 
     /// The folder at `path` (in a run folder) as the catalog holds it.
     fn location(path: &Path) -> Location {
-        pg_testkit::located(path).unwrap().1
+        pg_platform::testing::located(path).unwrap().1
     }
 
     /// [`library`], with square pictures of `side` pixels (the border detector looks at those of 64 or more).

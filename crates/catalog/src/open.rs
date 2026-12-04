@@ -178,10 +178,10 @@ impl<'a> Prepare<'a> {
         let _lock = if memory { None } else { Some(take_lock(path)?) };
         // The temporaries a crash left beside the catalog, swept under its lock (`pg_platform::file::sweep_staged`). A folder
         // that cannot be read is logged; the preparation goes on.
-        if let Some(folder) = path.parent().filter(|f| !memory && !f.as_os_str().is_empty()) {
-            if let Err(error) = pg_platform::file::sweep_staged(folder) {
-                tracing::warn!(folder = %folder.display(), %error, "catalog.sweep_staged_failed");
-            }
+        if let Some(folder) = path.parent().filter(|f| !memory && !f.as_os_str().is_empty())
+            && let Err(error) = pg_platform::file::sweep_staged(folder)
+        {
+            tracing::warn!(folder = %folder.display(), %error, "catalog.sweep_staged_failed");
         }
         let current = version_in(set)?;
         // A rebuild that was under way (its manifest beside the catalog) is finished before the file is judged: the phase its

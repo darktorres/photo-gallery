@@ -1,7 +1,7 @@
 # Bounded-memory catalog at 1B files: plan
 
-> Record: content as of commit `dc815d67`, plus the 2026-12-02 design review of the open ledger items (each design was
-> checked against the code and corrected in its own step).
+> Record: content as of commit `dc815d67`, 2026-12-02.
+> Plus the 2026-12-02 design review of the open ledger items (each design was checked against the code and corrected in its own step).
 
 This plan makes every library-wide pass, the grid and the Qt edge run in RAM that does not grow with the library. Results
 stay identical (pairs, grid order, filters, counts) except where a deviation is stated. It covers SQLite and the schema,
@@ -1388,7 +1388,7 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
       - A job is never dropped for `missing = 1`. It waits, and the widened unpark trigger (2.1) revives it when the
         catalog sees the file again. A deleted file row deletes its jobs through `ON DELETE CASCADE`.
       - The rating stays in `ratings` throughout.
-      - The UI shows "waiting for <file>". A user Retry is offered only for failures a retry can cure (permission
+      - The UI shows "waiting for `<file>`". A user Retry is offered only for failures a retry can cure (permission
         denied, a sharing violation), which today also stick at five attempts.
 - **Deviations:** online jobs no longer wait behind offline ones; a share slower than PROBE_WAIT is parked, not counted
   as an attempt; a job for a missing file waits indefinitely, shown as waiting, instead of being dropped.

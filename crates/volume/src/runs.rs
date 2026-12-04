@@ -81,7 +81,7 @@ mod tests {
             Run { vcn: 0, lcn: Some(0x1000), clusters: 16 },
             Run { vcn: 16, lcn: Some(0x200), clusters: 0x1_0000 },
             Run { vcn: 16 + 0x1_0000, lcn: None, clusters: 5 },
-            Run { vcn: 21 + 0x1_0000, lcn: Some(0x7FFF_FFFF_FF), clusters: 1 },
+            Run { vcn: 21 + 0x1_0000, lcn: Some(0x7F_FFFF_FFFF), clusters: 1 },
         ];
         let pairs = synth::encode_runs(&runs);
         assert_eq!(decode(&pairs, 0).unwrap(), runs);

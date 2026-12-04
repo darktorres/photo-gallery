@@ -11,8 +11,6 @@
 mod capture;
 // The capture's items have one public path, the root: `pg_testkit::capture(...)`, `pg_testkit::Captured`, `pg_testkit::Kind`.
 pub use capture::{Captured, Kind, capture};
-/// A run folder as the catalog holds it, with the system's mount table (`pg_platform::testing::located`).
-pub use pg_platform::testing::located;
 pub mod holder;
 pub mod inputs;
 

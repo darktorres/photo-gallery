@@ -80,14 +80,9 @@ pub(crate) fn ensure_place(conn: &Connection, rules: PathRules, loc: &Location) 
     if let Some(found) = row_of(conn, rules, loc)? {
         return Ok(found);
     }
-    let parts = loc.parts();
-    let mut here = Location::volume_root(loc.volume());
     let mut parent: Option<i64> = None;
     let mut found = (0, 0);
-    for depth in 0..=parts.len() {
-        if depth > 0 {
-            here = here.child(&parts[depth - 1]);
-        }
+    for here in chain(loc) {
         found = match row_of(conn, rules, &here)? {
             Some(row) => row,
             None => insert_row(conn, rules, None, &here, parent)?,
@@ -95,6 +90,15 @@ pub(crate) fn ensure_place(conn: &Connection, rules: PathRules, loc: &Location) 
         parent = Some(found.0);
     }
     Ok(found)
+}
+
+/// The places of `loc`'s chain, from the volume's root down to `loc` itself.
+fn chain(loc: &Location) -> impl Iterator<Item = Location> + '_ {
+    let root = Location::volume_root(loc.volume());
+    std::iter::once(root.clone()).chain(loc.parts().iter().scan(root, |here, name| {
+        *here = here.child(name);
+        Some(here.clone())
+    }))
 }
 
 /// Inserts the row of `loc` under `parent` (`None` at a volume's root): its values derived from the location, and its
@@ -257,10 +261,10 @@ pub(crate) fn move_folder(conn: &Connection, rules: PathRules, old: i64, new: &L
             rules.display_location(new)
         )));
     }
-    if let Some((stale, _)) = row_of(conn, rules, new)? {
-        if stale != old {
-            merge_folder(conn, rules, old, stale)?;
-        }
+    if let Some((stale, _)) = row_of(conn, rules, new)?
+        && stale != old
+    {
+        merge_folder(conn, rules, old, stale)?;
     }
     let (parent, _) = ensure_place(conn, rules, &parent_of(new))?;
     let v = values(rules, new);
@@ -295,12 +299,7 @@ fn rekey(conn: &Connection, rules: PathRules, id: i64, loc: &Location) -> Result
 /// ([`rekey`], which takes the rows below it along). The keys do not change with the spelling (the Windows rules fold
 /// case). Returns the merged folder of `loc`'s row, which must exist (its chain made by [`ensure_place`]).
 pub(crate) fn respell(conn: &Connection, rules: PathRules, loc: &Location) -> Result<i64> {
-    let parts = loc.parts();
-    let mut here = Location::volume_root(loc.volume());
-    for depth in 0..=parts.len() {
-        if depth > 0 {
-            here = here.child(&parts[depth - 1]);
-        }
+    for here in chain(loc) {
         if let Some((id, _)) = row_of(conn, rules, &here)? {
             respell_row(conn, rules, id, &here)?;
         }

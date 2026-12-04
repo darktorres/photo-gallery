@@ -751,8 +751,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         tallies: &'a WalkTallies,
         holds: &'a mut dyn Holds,
         pacing: Pacing,
-        catalog: Option<&str>,
     ) -> Walker<'a, 'c, L> {
+        let file = lease.file().map(str::to_owned);
         Walker {
             lease,
             root,
@@ -762,7 +762,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             tallies,
             holds,
             pacing,
-            frames: Frames::new(pacing.frames_ram, AHEAD, catalog),
+            frames: Frames::new(pacing.frames_ram, AHEAD, file.as_deref()),
             stats: ScanStats::default(),
             skipped: Vec::new(),
             mounts: BTreeMap::new(),
@@ -1290,8 +1290,7 @@ pub(crate) fn walk_leased<L: Listing>(
         .entered();
         let tallies = WalkTallies::new(&walk);
         let walk_began = Instant::now();
-        let mut walker: Walker<'_, '_, L> =
-            Walker::new(lease, (root, at), ctl, &pool, &tallies, holds, pacing, file.as_deref());
+        let mut walker: Walker<'_, '_, L> = Walker::new(lease, (root, at), ctl, &pool, &tallies, holds, pacing);
         let root_job =
             Job { key: Vec::new(), path: root.clone(), device: root_device, volume: root_volume, chain: Vec::new() };
         walker.frames.push(&pool, Frame { job: root_job, dir: Some(root_dir), pooled: false })?;

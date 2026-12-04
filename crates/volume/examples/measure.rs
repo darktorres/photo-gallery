@@ -19,7 +19,7 @@
 //! the MFT read takes the records' values and reads no index (the plan's The index is not read, 2026-12-02), were removed
 //! with the index parser.
 
-#![expect(clippy::print_stdout, clippy::print_stderr, reason = "an example prints its results")]
+#![expect(clippy::print_stdout, reason = "an example prints its results")]
 
 #[path = "common/device.rs"]
 mod device;
@@ -309,7 +309,7 @@ fn records(args: &[String]) -> Result<()> {
     let mft = Mft::open(&volume)?;
     let rs = u64::from(mft.boot.record_size);
     let cl = mft.boot.bytes_per_cluster;
-    if (from * rs) % u64::try_from(ALIGN)? != 0 {
+    if !(from * rs).is_multiple_of(u64::try_from(ALIGN)?) {
         return Err("the first record must start a 4 KiB unit".into());
     }
     let end = (from + want).min(mft.records());

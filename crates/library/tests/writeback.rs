@@ -105,6 +105,10 @@ fn thumbs(dir: &Path, c: &Catalog) -> Result<(Arc<ThumbCache>, Quiet<pg_thumbcac
 }
 
 /// The path a rule path names on disk.
+#[expect(
+    clippy::expect_used,
+    reason = "a test's helper: the run folder is on a mounted volume, or the test has failed"
+)]
 fn on_disk(c: &Catalog, location: &pg_model::location::Location) -> PathBuf {
     let full = common::mounts().full(location).expect("the test's run folder is on a mounted volume");
     pg_platform::names::disk_path(c.rules(), &full)

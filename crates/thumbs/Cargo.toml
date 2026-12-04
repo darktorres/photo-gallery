@@ -31,6 +31,8 @@ pg-analysis = { path = "../analysis" }
 pg-import = { path = "../import" }
 pg-scan = { path = "../scan" }
 pg-testkit = { path = "../testkit" }
+# The test folders and the mount table of a run folder (`pg_platform::testing`), behind the platform's `testing` feature.
+pg-platform = { path = "../platform", features = ["testing"] }
 pg-jobs-testkit = { path = "../jobs-testkit" }
 # The image files the tests write (`pg_codec::fixtures`).
 pg-codec = { path = "../codec", features = ["fixture"] }

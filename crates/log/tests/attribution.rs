@@ -32,7 +32,7 @@ fn no_span_of_the_real_scan_and_import_is_flagged_unattributed() {
     let ctl = Control::new();
     let mut c =
         Catalog::prepare(&dir.join("catalog.sqlite"), pg_library::versions(), pg_platform::native::PATH_RULES).unwrap();
-    let (mounts, root) = pg_testkit::located(&images).unwrap();
+    let (mounts, root) = pg_platform::testing::located(&images).unwrap();
     c.add_root(&root).unwrap();
     pg_scan::scan(&mut c, &root, &mounts, &ctl).unwrap();
     let opts = Options::new(Priority::Normal);

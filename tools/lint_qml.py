@@ -5,7 +5,7 @@ back to bytecode quietly, and says why only with --verbose; qmllint's own compil
 it rejects, so qmlcachegen itself is run here as the build runs it. Run this after a build: it reads the types of the
 pg.gallery module (the Rust QObjects) from the last build's plugin.qmltypes.
 
-The module is laid out in target/qmllint/pg/gallery as the build lays it out (qt-build-utils): its
+The module is laid out in a folder of the run under target/ (qmllint-*, removed when the run ends), as the build lays it out (qt-build-utils): its
 qmldir, its qmltypes and, beside them, copies of the QML as the qmldir lists them (qml/Main.qml, ...), plus a resource file
 mapping the module's resource paths to them, which qmlcachegen resolves the module through. The copies are of the sources
 as they are now, so the QML can be linted again without a rebuild. qmllint matches a file to its qmldir entry (Ratings is a
@@ -16,11 +16,13 @@ crates/desktop/qml paths. The Qt kit is PG_QT_DIR (from the environment or .env)
 never from PATH, so another Qt on PATH cannot lint against the wrong types.
 """
 
+import atexit
 import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from pgtools import fail, load_env_file, qt_kit
@@ -52,10 +54,12 @@ def main() -> int:
     qmlcachegen = str(kit.tool("qmlcachegen"))
 
     types = newest_qmltypes()
-    imports = REPO / "target" / "qmllint"
+    # A folder of its own for this run, removed when it ends: two runs at once (a second `just lint-qml`, or the lint
+    # and the build) would otherwise delete each other's copies and stats while they read them.
+    (REPO / "target").mkdir(exist_ok=True)
+    imports = Path(tempfile.mkdtemp(prefix="qmllint-", dir=REPO / "target"))
+    atexit.register(shutil.rmtree, imports, True)
     module = imports / "pg" / "gallery"
-    if imports.exists():
-        shutil.rmtree(imports)
     (module / "qml").mkdir(parents=True)
     shutil.copy(types, module / types.name)
     shutil.copy(types.parent / "qmldir", module / "qmldir")

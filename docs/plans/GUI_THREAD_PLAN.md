@@ -305,7 +305,7 @@ every read connection open only after step 6. With another process already open 
 
 | Wait                                  | Mechanism                                                                                         | Ends on                                                                            |
 |---------------------------------------|---------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------|
-| the preparer's lock (step 1)          | the file-lock layer's loop of 100 tries 50 ms apart (`crates/dbfile/src/lock.rs:12-13`, `:29-37`) | the open's stop, which `Lock::take` takes for the catalog                          |
+| the preparer's lock (step 1)          | `Lock::take` blocks on the file lock with no time limit (`crates/dbfile/src/lock.rs`, `Lock::take`) | the holder's release: the other process finishes its open or rebuild, or exits. It has no stop yet ([Open](#open)) |
 | the migration step's `BEGIN` (step 2) | SQLite's busy handler                                                                             | the open's stop, which the handler's slot holds from step 3 until the open returns |
 | the marks (step 5)                    | the writer's queue and busy handler                                                               | the open's stop, which each `write` carries                                        |
 
@@ -1526,6 +1526,16 @@ fresh-connection cost on each request. The point lane keeps its page cache, so t
 
 Nothing in this plan is built: Parts 1 to 6 are designed, with their tests under Part 2 and [Tests](#tests). This
 section is what is not settled, and what was checked.
+
+### Decisions the code has not made yet
+
+- **The preparer's lock has no stop.** Until 2026-12-04 `Lock::take` waited at most the busy timeout (5 s) and then refused
+  with "another process is preparing it". A rebuild of a large catalog runs for minutes, so the second process failed
+  instead of finding the first's catalog current. It now waits with no time limit (commit `643c21e2`), so an open that
+  waits on another process's rebuild cannot be ended by the shutdown: the "Ends on" entry of the wait table above assumed a
+  stop that the lock does not take. Before Part 3, the wait needs a stop: a polled `try_lock` every 50 ms that returns when
+  the open's stop is set, with the holder's release as the only other end. That also keeps a window waiting on another
+  process's rebuild answering the shutdown, and the busy state (R5) shows the wait.
 
 ### Measurements that gate a decision
 

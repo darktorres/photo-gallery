@@ -305,7 +305,7 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
                 continue;
             }
         }
-        let mid = merged_folder(tx, &rules.folder_key(location.parts()))?;
+        let mid = crate::tree::merged_folder(tx, &rules.folder_key(location.parts()))?;
         tx.execute(
             "UPDATE folders SET path_key = ?1, name_key = ?2, mid = ?3 WHERE id = ?4",
             rusqlite::params![key, name_key, mid, id],
@@ -315,19 +315,6 @@ pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> R
     // The merged folders no folder is in any more: a key of the old algorithm, or a merged folder's last folder merged.
     tx.execute("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders)", [])?;
     Ok(())
-}
-
-/// The id of the merged folder whose key is `key` (`mfolders`), made if there is none: a folder's row takes it, and so do
-/// its links (`links.mid`). The writers take it too (`writers::ScanWriter`).
-pub(crate) fn merged_folder(tx: &Connection, key: &[u8]) -> Result<i64> {
-    let found: Option<i64> =
-        tx.prepare_cached("SELECT id FROM mfolders WHERE key = ?1")?.query_row([key], |r| r.get(0)).optional()?;
-    match found {
-        Some(id) => Ok(id),
-        None => Ok(tx
-            .prepare_cached("INSERT INTO mfolders(key) VALUES (?1) RETURNING id")?
-            .query_row([key], |r| r.get(0))?),
-    }
 }
 
 /// Set the catalog's `key_version` mark to this build's, and recompute the keys when it was another ([`recompute_keys`]),

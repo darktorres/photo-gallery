@@ -675,7 +675,7 @@ fn keys_finals(tx: &Transaction<'_>, rules: PathRules, lo: i64, batch: i64) -> R
             tx.execute("UPDATE folders SET path_key = ?1, name_key = ?2 WHERE id = ?3", params![key, name_key, id])?;
         }
         if merged != stored_merged {
-            let mid = merged_id(tx, &merged)?;
+            let mid = crate::tree::merged_folder(tx, &merged)?;
             tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", params![mid, id])?;
             tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", params![mid, id])?;
         }
@@ -695,15 +695,6 @@ fn row_exists(tx: &Connection, table: &str, id: i64) -> rusqlite::Result<bool> {
 /// The folder other than `id` that holds `key`, if one does.
 fn folder_holder(tx: &Connection, key: &[u8], id: i64) -> rusqlite::Result<Option<i64>> {
     tx.query_row("SELECT id FROM folders WHERE path_key = ?1 AND id <> ?2", params![key, id], |r| r.get(0)).optional()
-}
-
-/// The id of the merged folder whose key is `key`, made if there is none (as `lifecycle::merged_folder`).
-fn merged_id(tx: &Connection, key: &[u8]) -> rusqlite::Result<i64> {
-    let found: Option<i64> = tx.query_row("SELECT id FROM mfolders WHERE key = ?1", [key], |r| r.get(0)).optional()?;
-    match found {
-        Some(id) => Ok(id),
-        None => tx.query_row("INSERT INTO mfolders(key) VALUES (?1) RETURNING id", [key], |r| r.get(0)),
-    }
 }
 
 /// The placeholder a row's key holds while the keys step moves the keys that change: the namespace's byte and the row's id.

@@ -254,6 +254,23 @@ pub(crate) fn ext_at(r: &Row<'_>, i: usize) -> rusqlite::Result<Ext> {
     Ext::from_code(code).ok_or_else(|| bad_value(i, Type::Integer, "files.ext", &code.to_string()))
 }
 
+/// A [`FolderRow`] from its columns (`folder_row_columns!`), the first at `first`.
+pub(crate) fn folder_row_at(r: &Row<'_>, first: usize) -> rusqlite::Result<FolderRow> {
+    Ok(FolderRow {
+        link: r.get(first)?,
+        id: r.get(first + 1)?,
+        unpaired: r.get::<_, i64>(first + 2)? != 0,
+        missing: r.get::<_, i64>(first + 3)? != 0,
+        name: r.get(first + 4)?,
+        ext: ext_at(r, first + 5)?,
+        kind: kind_at(r, first + 6)?,
+        size: r.get(first + 7)?,
+        mtime: r.get(first + 8)?,
+        mid: r.get(first + 9)?,
+        created: r.get(first + 10)?,
+    })
+}
+
 /// The analyzed format in column `i` (`analysis.format`, a `Format::code`): `None` when there is none (no analysis, or a
 /// failed one), and an error for a code that doesn't read.
 pub(crate) fn format_at(r: &Row<'_>, i: usize) -> rusqlite::Result<Option<Format>> {

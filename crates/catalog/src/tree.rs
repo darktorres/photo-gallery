@@ -31,8 +31,20 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
-use crate::lifecycle::merged_folder;
 use crate::types::volume_id;
+
+/// The id of the merged folder whose key is `key` (`mfolders`), made if there is none: a folder's row takes it, and so do
+/// its links (`links.mid`). The writers take it too (`writers::ScanWriter`).
+pub(crate) fn merged_folder(tx: &Connection, key: &[u8]) -> Result<i64> {
+    let found: Option<i64> =
+        tx.prepare_cached("SELECT id FROM mfolders WHERE key = ?1")?.query_row([key], |r| r.get(0)).optional()?;
+    match found {
+        Some(id) => Ok(id),
+        None => Ok(tx
+            .prepare_cached("INSERT INTO mfolders(key) VALUES (?1) RETURNING id")?
+            .query_row([key], |r| r.get(0))?),
+    }
+}
 
 /// The values a folder row holds for its place, all derived from the location.
 #[derive(Debug, PartialEq, Eq)]

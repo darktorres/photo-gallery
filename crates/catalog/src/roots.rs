@@ -57,8 +57,8 @@ use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::tree;
 use crate::types::{
-    FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, SeenRow, Skip, covering_root, ext_at,
-    kind_at, roots_on, stored_location, under_params, volume_id,
+    FOLDER_FAILED, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, SeenRow, Skip, covering_root, folder_row_at,
+    roots_on, stored_location, under_params, volume_id,
 };
 
 /// The library folder at a location (`?1` its location's key, `PathRules::location_key`), as a subquery.
@@ -401,23 +401,6 @@ pub(crate) const FOLDER_LINKS: &str = concat!(
     " FROM links l JOIN files f ON f.id = l.file_id JOIN volumes v ON v.id = f.volume
      WHERE l.folder_id = (SELECT id FROM folders WHERE path_key = ?1)"
 );
-
-/// A [`FolderRow`] from its columns (`folder_row_columns!`), the first at `first`.
-pub(crate) fn folder_row_at(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<FolderRow> {
-    Ok(FolderRow {
-        link: r.get(first)?,
-        id: r.get(first + 1)?,
-        unpaired: r.get::<_, i64>(first + 2)? != 0,
-        missing: r.get::<_, i64>(first + 3)? != 0,
-        name: r.get(first + 4)?,
-        ext: ext_at(r, first + 5)?,
-        kind: kind_at(r, first + 6)?,
-        size: r.get(first + 7)?,
-        mtime: r.get(first + 8)?,
-        mid: r.get(first + 9)?,
-        created: r.get(first + 10)?,
-    })
-}
 
 /// The page cache of a [`FolderRowReader`], in KiB: a folder's rows, read a folder at a time.
 const READER_CACHE_KIB: u32 = 2048;

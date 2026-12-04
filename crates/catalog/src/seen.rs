@@ -11,9 +11,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
-use crate::roots::folder_row_at;
 use crate::scan_lease::ScanLease;
-use crate::types::{FolderRow, FolderRows, Prior, ScannedFile, SeenRow};
+use crate::types::{FolderRow, FolderRows, Prior, ScannedFile, SeenRow, folder_row_at};
 
 /// The walk's identity set (`temp.scan_ids`, 3.1): the identities the walk has claimed, so that a second path to a file
 /// is skipped. It replaces the walk's in-RAM `BTreeSet`, which held 25-35 B per file of the root. A temporary table of

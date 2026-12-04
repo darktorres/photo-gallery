@@ -135,11 +135,27 @@ ToolBar {
                 }
             }
             Button {
-                text: words.phrase("ui-inbox", bar.unread, words.count(bar.unread), "")
-                Accessible.name: text
+                id: inboxButton
+                Accessible.name: words.text("ui-inbox-title")
                 flat: true
                 highlighted: bar.unread > 0
                 onClicked: bar.inboxRequested()
+                contentItem: RowLayout {
+                    spacing: 4
+                    // The bell, in the emoji font (Theme.emojiFamily); how many are unread beside it, when any are.
+                    Label {
+                        text: "🔔"
+                        font.family: Theme.emojiFamily
+                        textFormat: Text.PlainText
+                        color: inboxButton.palette.buttonText
+                    }
+                    Label {
+                        visible: bar.unread > 0
+                        text: words.count(bar.unread)
+                        textFormat: Text.PlainText
+                        color: inboxButton.palette.buttonText
+                    }
+                }
             }
             Button {
                 visible: bar.devMode

@@ -97,11 +97,6 @@ ui-add-folder = Add folder…
 ui-rescan-all = Rescan all
 ui-rescan-folder = Rescan
 ui-close = Close
-# The status bar's button that opens the inbox, with how many of its entries are unread (none: no count)
-ui-inbox = { $count ->
-    [0] Inbox
-   *[other] Inbox ({ $text })
-}
 ui-inbox-title = Inbox
 ui-inbox-empty = Nothing to tell
 ui-inbox-clear = Clear all

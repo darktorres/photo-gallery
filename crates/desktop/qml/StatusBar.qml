@@ -140,6 +140,14 @@ ToolBar {
                 flat: true
                 highlighted: bar.unread > 0
                 onClicked: bar.inboxRequested()
+                // Fusion's background is 80 by 24 at least, even when flat and hidden: the button is only the content and its padding.
+                padding: 0
+                leftPadding: 6
+                rightPadding: 6
+                topPadding: 2
+                bottomPadding: 2
+                implicitWidth: implicitContentWidth + leftPadding + rightPadding
+                implicitHeight: implicitContentHeight + topPadding + bottomPadding
                 contentItem: RowLayout {
                     spacing: 4
                     // The bell, in the emoji font (Theme.emojiFamily); how many are unread beside it, when any are.

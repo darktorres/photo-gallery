@@ -93,14 +93,17 @@ def test_env(qt: Path) -> dict[str, str]:
     return env
 
 
-def build_host(env: dict[str, str], qt: Path) -> Path:
-    """Configures and builds the test host (CMake, against the Qt kit's packages). Returns its executable."""
+def build_host(env: dict[str, str], qt: Path) -> tuple[Path, Path]:
+    """Configures and builds the test executables (CMake, against the Qt kit's packages): the QML host, and the C++ tests of
+    the Yandex picture jobs (tests/qml_host/tst_yandex_jobs.cpp). Returns both executables."""
     cmake = shutil.which("cmake")
     if cmake is None:
         fail("cmake is not on PATH: install CMake (the QML test host is built with it)")
     run([cmake, "-S", str(HOST_SOURCE), "-B", str(HOST_BUILD), f"-DCMAKE_PREFIX_PATH={qt}"], env)
     run([cmake, "--build", str(HOST_BUILD), "--config", "Release"], env)
-    return HOST_BUILD / ("Release" if WINDOWS else "") / ("qml_host.exe" if WINDOWS else "qml_host")
+    folder = HOST_BUILD / ("Release" if WINDOWS else "")
+    suffix = ".exe" if WINDOWS else ""
+    return folder / f"qml_host{suffix}", folder / f"yandex_jobs_test{suffix}"
 
 
 def main() -> None:
@@ -109,14 +112,16 @@ def main() -> None:
     stage()
     env = test_env(qt)
     env["PG_QML_RESOURCES"] = str(mascot_bundle(qt))
-    host = build_host(env, qt)
+    host, jobs_test = build_host(env, qt)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
         [str(host), "-input", str(TESTS), "-import", str(STAGED), "-o", f"{OUT},txt"], cwd=REPO, env=env, check=False
     )
     if OUT.is_file():
         print(OUT.read_text(encoding="utf-8"), end="")
-    sys.exit(result.returncode)
+    # The Yandex picture jobs' C++ tests (QtTest, no QML): their own run, their own exit code.
+    jobs = subprocess.run([str(jobs_test)], cwd=REPO, env=env, check=False)
+    sys.exit(result.returncode or jobs.returncode)
 
 
 if __name__ == "__main__":

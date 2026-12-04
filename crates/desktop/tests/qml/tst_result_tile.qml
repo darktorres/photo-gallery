@@ -25,7 +25,6 @@ TestCase {
             frameWidth: 100
             frameHeight: 100
             isOther: true
-            loadTurn: 10
             animationUrl: "image://yandex/1/original"
             mirrored: false
             turns: 0
@@ -80,6 +79,29 @@ TestCase {
         });
         verify(t !== null);
         compare(t.playing, false);
+    }
+
+    // The grid picture: a tile asks for it only once its thumb is set (the file is in), and a tile without one loads nothing.
+    function test_a_tile_without_its_file_loads_no_picture() {
+        const t = createTemporaryObject(tileC, tc, {
+            animationUrl: ""
+        });
+        verify(t !== null);
+        const image = findChild(t, "thumb");
+        verify(image !== null);
+        compare(image.source, "");
+        compare(image.status, Image.Null);
+    }
+
+    function test_a_tile_with_its_thumb_loads_the_picture() {
+        const t = createTemporaryObject(tileC, tc, {
+            animationUrl: "",
+            thumb: "image://yandex/7"
+        });
+        verify(t !== null);
+        const image = findChild(t, "thumb");
+        verify(image !== null);
+        tryCompare(image, "status", Image.Ready);
     }
 
     // The picks: a click picks at once, and a double click (the preview) leaves the pick as it was.

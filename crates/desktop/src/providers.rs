@@ -17,6 +17,10 @@
 use crate::bridges::providers_bridge::ffi;
 
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use cxx::UniquePtr;
+use pg_app::yandex::images::{Fetched, Waiter};
 
 use anyhow::Context;
 use cxx_qt_lib::QImage;
@@ -95,14 +99,68 @@ pub(crate) fn kind_of(provider: Provider) -> ImageKind {
     }
 }
 
-/// A Yandex result's picture, by its id: the grid picture (the JPEG the search made of its file), or the file as its
-/// host gave it, decoded as its first frame (the preview's still, under the preview's turn; an animation is played from
-/// the same file by `ResultAnimationPlayer`). Each is fetched now when the search doesn't keep it yet.
-fn yandex_picture(id: u64, original: bool) -> anyhow::Result<Pixels> {
-    let picture = app::get().yandex().image(id)?;
+/// A Yandex result's picture, decoded from the file the search holds: the grid picture (the JPEG the search made of its
+/// file), or the file as its host gave it, decoded as its first frame (the preview's still, under the preview's turn; an
+/// animation is played from the same file by `ResultAnimationPlayer`).
+fn yandex_pixels(picture: &Fetched, original: bool) -> anyhow::Result<Pixels> {
     let bytes = if original { &picture.file.bytes } else { &picture.grid };
     let image = QImage::from_data(bytes, None).context("not an image Qt reads")?;
     Ok(Pixels { width: 0, height: 0, format: PixelFormat::Image, data: Vec::new(), image })
+}
+
+/// The job of a waiting Yandex request: held by the waiter until its result settles, then given back to its queue. The
+/// cell holds the job while the waiter is registered; whichever takes it first (the wake, or the cancel check) owns it.
+pub(crate) struct JobWaiter {
+    job: Arc<Mutex<Option<UniquePtr<ffi::YandexJob>>>>,
+}
+
+impl Waiter for JobWaiter {
+    fn wake(self: Box<Self>) {
+        let job = self.job.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(job) = job {
+            ffi::resume_yandex(job);
+        }
+    }
+
+    /// A waiter whose job was already given back is spent: it counts as cancelled, so it is pruned.
+    fn cancelled(&self) -> bool {
+        match self.job.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            Some(job) => ffi::yandex_job_cancelled(job),
+            None => true,
+        }
+    }
+}
+
+/// A Yandex request's job, run on a provider thread (`cpp/yandex_jobs.h`). The picture is delivered now when it is in;
+/// otherwise the job goes to a waiter, which resumes it when the result settles (or the images stop, or the scheduler
+/// fails). The job is delivered to exactly once, by whichever holder answers it.
+pub(crate) fn load_yandex(id: &str, job: UniquePtr<ffi::YandexJob>) {
+    let Some(ImageRequest::Yandex { id, original }) = ImageRequest::parse(Provider::Yandex, id) else {
+        tracing::warn!("image yandex {id}: not a request");
+        ffi::deliver_yandex(&job, failed());
+        return;
+    };
+    let cell = Arc::new(Mutex::new(Some(job)));
+    let waiter = Box::new(JobWaiter { job: Arc::clone(&cell) });
+    let Some(answer) = app::get().yandex().image_or_wake(id, waiter) else {
+        // Registered: the waiter now holds the job, and resumes it once the result settles.
+        return;
+    };
+    // Answered at once, so no waiter holds the job: this is its delivery.
+    let Some(job) = cell.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        return;
+    };
+    let pixels = match answer {
+        Ok(picture) => yandex_pixels(&picture, original).unwrap_or_else(|e| {
+            tracing::warn!("image yandex {id}: {e:#}");
+            failed()
+        }),
+        Err(e) => {
+            tracing::warn!("image yandex {id}: {e}");
+            failed()
+        }
+    };
+    ffi::deliver_yandex(&job, pixels);
 }
 
 /// The fit error code of a fit that failed (`GalleryModel.viewedFitError`): 1 the original is unavailable, 2 it doesn't
@@ -135,7 +193,7 @@ pub(crate) fn load_image(kind: ImageKind, id: &str) -> Pixels {
         ImageRequest::Full { key, view } => {
             app::get().images().full_image(key.file, view).map_err(anyhow::Error::from).and_then(upload)
         }
-        ImageRequest::Yandex { id, original } => yandex_picture(id, original),
+        ImageRequest::Yandex { .. } => Err(anyhow::anyhow!("a Yandex picture is answered by load_yandex")),
     };
     if let Some(file) = fit {
         let code = result.as_ref().map_or_else(fit_code, |_| 0);

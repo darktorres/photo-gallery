@@ -49,9 +49,6 @@ FocusScope {
     // Whether it is one of the other sizes (the first group); the panel shows each group's tiles by it.
     required property bool isOther
 
-    // The row whose picture may load now: the rows at or before it (YandexSearch.thumbTurn), in order.
-    required property int loadTurn
-
     // The animation: the result's original URL ("" for a still), its file's turn and mirror (Orientation::parts), and
     // whether the panel lets tiles play now (the list is at rest, and the preview is closed).
     required property string animationUrl
@@ -75,8 +72,6 @@ FocusScope {
     signal previewRequested(int item)
     // The menu's "Mark as unavailable": the picture is taken off the grid here and in every later search.
     signal markRequested(int item)
-    // The picture loaded or failed: the search moves its turn on from this row.
-    signal thumbSettled(int row)
 
     x: tile.frameX
     y: tile.frameY
@@ -84,19 +79,16 @@ FocusScope {
     height: tile.frameHeight
 
     Image {
+        objectName: "thumb"
         anchors.fill: parent
-        // The panel shows each group with its own Repeater over the whole model, so a tile of the other group is
-        // hidden here and loads no picture. The loader serves queued requests newest first, so the pictures are asked
-        // for one row at a time, in order: a tile asks once its row is at the turn or before it.
-        source: tile.visible && tile.index <= tile.loadTurn ? tile.thumb : ""
+        // The panel shows each group with its own Repeater over the whole model, so a tile of the other group is hidden
+        // here and loads no picture. The picture is asked for once the result's file is in (`thumb` is "" until then), and
+        // the provider answers a request for a kept file at once: no tile waits for another tile's download.
+        source: tile.visible ? tile.thumb : ""
         sourceSize.width: 320
         sourceSize.height: 320
         fillMode: Image.PreserveAspectFit
         asynchronous: true
-        onStatusChanged: {
-            if (status === Image.Ready || status === Image.Error)
-                tile.thumbSettled(tile.index);
-        }
     }
     // An animated result plays over its still while the tile `playing` (the loader's player and output are made then and
     // dropped after, so only the tiles on screen hold a player). Over a white backing, as the still is flattened onto

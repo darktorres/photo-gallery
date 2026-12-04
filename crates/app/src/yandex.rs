@@ -171,9 +171,9 @@ impl Yandex {
         self.search.save(&self.prefs, self.inbox.clone(), hits, folder)
     }
 
-    /// The grid picture of the result `id` of the search on screen: fetched now if it is not kept yet.
-    pub fn image(&self, id: u64) -> Result<Arc<Fetched>, SourceError> {
-        self.search.image(id)
+    /// The picture of the result `id` of the search on screen, for a waiter (see [`Search::image_or_wake`]). Never blocks.
+    pub fn image_or_wake(&self, id: u64, waiter: Box<dyn images::Waiter>) -> Option<Result<Arc<Fetched>, SourceError>> {
+        self.search.image_or_wake(id, waiter)
     }
 
     /// The file of the result `id` of the search on screen, if it is kept; never waits for a download (see
@@ -568,6 +568,8 @@ impl Search {
             // The results' files are fetched after the search ends, into this search's images (which replace the last
             // search's on screen).
             let mut fetching = None;
+            // The images to stop once the lock is released (a stop wakes waiters, which must not run under `shared`).
+            let mut stopping: Vec<Arc<Images>> = Vec::new();
             match outcome {
                 Ok(Ok((mut found, note, fetch))) => {
                     s.generation += 1;
@@ -576,13 +578,11 @@ impl Search {
                         found.other.iter().chain(&found.similar).map(|hit| (hit.id, hit.url.clone())).collect();
                     let pictures = Images::new(fetch, check, changes.clone(), marks);
                     let last = slot.write().unwrap_or_else(PoisonError::into_inner).replace(pictures.clone());
-                    // The last search's fetches stop: its results left the screen.
-                    if let Some(last) = last {
-                        last.stop();
-                    }
-                    // A search that ends after the stop keeps its results but fetches nothing.
+                    // The last search's fetches stop, because its results left the screen. A search that ends after the
+                    // close keeps its results but fetches nothing. Stopping wakes the waiters, so it is done after the lock.
+                    stopping.extend(last);
                     if s.closed {
-                        pictures.stop();
+                        stopping.push(Arc::clone(&pictures));
                     } else {
                         fetching = Some((pictures, results));
                     }
@@ -595,6 +595,9 @@ impl Search {
             // Same lock as the results, so `poll()` never sees the search end before its results.
             s.busy = false;
             drop(s);
+            for images in stopping {
+                images.stop();
+            }
             if let Some((pictures, results)) = fetching {
                 pictures.prefetch(results);
             }
@@ -619,9 +622,13 @@ impl Search {
         Poll { busy: s.busy, status: s.status.take(), found: s.found.take(), dead, sized, total }
     }
 
-    /// The grid picture of the result `id` of the search on screen: fetched now if it is not kept yet.
-    pub fn image(&self, id: u64) -> Result<Arc<Fetched>, SourceError> {
-        self.pictures().ok_or(SourceError::NoSearch)?.get_known(id)
+    /// The picture of the result `id` of the search on screen, for a waiter: the answer if it is in, otherwise the waiter
+    /// is registered and woken when the result settles (see [`images::Images::image_or_wake`]). Never blocks.
+    pub fn image_or_wake(&self, id: u64, waiter: Box<dyn images::Waiter>) -> Option<Result<Arc<Fetched>, SourceError>> {
+        match self.pictures() {
+            Some(pictures) => pictures.image_or_wake(id, waiter),
+            None => Some(Err(SourceError::NoSearch)),
+        }
     }
 
     /// The file of the result `id`, if it is kept; never waits (`Images::kept`).

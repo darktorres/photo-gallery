@@ -75,6 +75,17 @@ impl Fetch for Fetcher {
     }
 }
 
+/// Someone waiting for a result without holding a thread for it: [`Images::image_or_wake`] registers one instead of blocking.
+/// `wake` is called once, after the table lock is released, on the thread that settled the result, stopped the images or
+/// lost the scheduler; it must not block, and it asks again. `cancelled` says the waiter was abandoned: it is read under the
+/// table lock, so it must be a cheap atomic read.
+pub trait Waiter: Send {
+    /// Called once when the result settles, the images stop, or the scheduler fails.
+    fn wake(self: Box<Self>);
+    /// Whether the waiter has been abandoned (its request was cancelled), so that it can be dropped unwoken.
+    fn cancelled(&self) -> bool;
+}
+
 /// Makes the grid picture of bytes that are an image this app decodes, with the image's size; the reason when they are
 /// not. The app's is `grid_picture`, with its makers and the panel's row height.
 pub type Check = Arc<dyn Fn(&[u8]) -> Result<Picture, &'static str> + Send + Sync>;
@@ -325,6 +336,8 @@ struct Table {
     queue: VecDeque<u64>,
     /// The dead results, until `take_dead` reports them.
     dead: Vec<u64>,
+    /// The waiters of [`Images::image_or_wake`], by result id: each is woken once, when its result settles.
+    waiters: BTreeMap<u64, Vec<Box<dyn Waiter>>>,
     /// The results kept, with their sizes, until `take_sized` reports them.
     sized: Vec<Measured>,
     /// Set by [`Images::stop`]: nothing new is fetched, and a request for a file that is not kept gets `Closed`.
@@ -499,6 +512,20 @@ fn kill(t: &mut Table, id: u64, error: SourceError) {
     t.dead.push(id);
 }
 
+/// Takes every waiter out of the table, to be woken after the lock is released.
+fn drain_waiters(t: &mut Table) -> Vec<Box<dyn Waiter>> {
+    std::mem::take(&mut t.waiters).into_values().flatten().collect()
+}
+
+/// Wakes each waiter under a catch, so that one that panics does not strand the rest. A panic is reported, not swallowed.
+fn wake_all(waiters: Vec<Box<dyn Waiter>>) {
+    for waiter in waiters {
+        if pg_jobs::panics::catch(AssertUnwindSafe(move || waiter.wake())).is_err() {
+            pg_platform::diag::failure("yandex_waiter_panicked", "a waiter for a Yandex picture panicked");
+        }
+    }
+}
+
 /// Moves a queued result to the front of the queue: the next one to start, once its server has room.
 fn promote(t: &mut Table, id: u64) {
     if let Some(pos) = t.queue.iter().position(|&queued| queued == id) {
@@ -583,19 +610,32 @@ impl Images {
             pg_platform::diag::failure("scheduler_not_started", &e.to_string());
             lock(&self.table).scheduler = Scheduler::Failed;
             self.settled.notify_all();
+            self.wake_waiters();
         }
     }
 
     /// Nothing new is fetched from now on: the scheduler ends, and a request for a file that is not kept gets
     /// [`SourceError::Closed`] at once. A download under way is cut short between its reads (`Fetch::fetch`). No thread
-    /// is joined: a caller is not held up by a download.
+    /// is joined: a caller is not held up by a download. Every waiter is woken, and its re-ask gets `Closed`.
     pub fn stop(&self) {
-        lock(&self.table).stopped = true;
+        let woken = {
+            let mut t = lock(&self.table);
+            t.stopped = true;
+            drain_waiters(&mut t)
+        };
         self.cancel.store(true, Ordering::Relaxed);
         self.fetch.gate().wake();
         self.decoders.wake();
         self.kick.close();
         self.settled.notify_all();
+        wake_all(woken);
+    }
+
+    /// Wakes every waiter, each of which asks again: for when the scheduler has stopped or cannot start fetch threads, so
+    /// that nothing is left waiting on a fetch that will not start.
+    fn wake_waiters(&self) {
+        let woken = drain_waiters(&mut lock(&self.table));
+        wake_all(woken);
     }
 
     /// How many results the search has (all of them, not only those still kept).
@@ -751,7 +791,7 @@ impl Images {
     /// Keeps the outcome of a fetch: its file and its size, or the death of the result. Either is announced on
     /// `changes`.
     fn settle(&self, id: u64, outcome: Result<Arc<Fetched>, SourceError>) {
-        {
+        let woken = {
             let mut t = lock(&self.table);
             // A picture marked while its file was being decoded is dead too: the mark is checked again at the end.
             let outcome = outcome.and_then(|fetched| {
@@ -777,9 +817,12 @@ impl Images {
             if let Some(slot) = t.slots.get_mut(&id) {
                 slot.state = state;
             }
-        }
+            // Taken under the same lock as the state, so a waiter registered after this sees the settled state instead.
+            t.waiters.remove(&id).unwrap_or_default()
+        };
         self.settled.notify_all();
         self.changes.publish(());
+        wake_all(woken);
     }
 
     /// The file of the result `id`, which is at `url`: kept when it is in, waited for when it is being fetched, and queued
@@ -879,6 +922,58 @@ impl Images {
         }
     }
 
+    /// The file of the result `id` for a waiter, without blocking the calling thread. `Some` is the answer (the file if it is
+    /// kept, or why it is not), and no waiter is registered. `None` means `waiter` is registered: it is woken exactly once,
+    /// when the result settles, the images stop, or the scheduler fails, and it asks again then. An id no search has is
+    /// `NoSearch`, as in [`Images::get_known`]. The check and the registration share one lock, so a result that settles
+    /// between the two cannot be missed. The request's own job is started here too (`pump`), so it never depends on the
+    /// scheduler's thread.
+    pub fn image_or_wake(
+        self: &Arc<Self>,
+        id: u64,
+        waiter: Box<dyn Waiter>,
+    ) -> Option<Result<Arc<Fetched>, SourceError>> {
+        let stale = {
+            let mut t = lock(&self.table);
+            let seen = match t.slots.get(&id) {
+                Some(slot) => match &slot.state {
+                    State::Ready(fetched) => Seen::Ready(fetched.clone()),
+                    State::Dead(error) => Seen::Dead(error.clone()),
+                    State::Queued => Seen::Queued,
+                    State::Fetching => Seen::Fetching,
+                },
+                None => Seen::Unknown,
+            };
+            match seen {
+                Seen::Ready(fetched) => return Some(Ok(fetched)),
+                Seen::Dead(error) => return Some(Err(error)),
+                Seen::Unknown => return Some(Err(SourceError::NoSearch)),
+                _ if t.stopped => return Some(Err(SourceError::Closed)),
+                Seen::Queued => promote(&mut t, id),
+                Seen::Fetching => {}
+            }
+            // A waiter whose request was cancelled is dropped here, so a tile scrolled away and back does not pile up waiters.
+            let waiting = t.waiters.entry(id).or_default();
+            let (live, stale): (Vec<_>, Vec<_>) = std::mem::take(waiting).into_iter().partition(|w| !w.cancelled());
+            *waiting = live;
+            waiting.push(waiter);
+            stale
+        };
+        drop(stale);
+        self.ensure_scheduler();
+        self.kick.kick();
+        // The request's own job, when no fetch thread can start, runs here: it settles the result, which wakes this waiter.
+        let pumped = self.pump(Some(id));
+        if let Some(job) = pumped.want_job {
+            self.run(job);
+        } else if pumped.spawn_failed
+            && let Some(job) = self.claim(id)
+        {
+            self.run(job);
+        }
+        None
+    }
+
     /// The results that died since the last call, each once.
     pub fn take_dead(&self) -> Vec<u64> {
         std::mem::take(&mut lock(&self.table).dead)
@@ -918,6 +1013,8 @@ impl Drop for Images {
     /// Ends the scheduler: it holds only a weak reference, so it would otherwise wait for a kick that never comes.
     fn drop(&mut self) {
         self.kick.close();
+        let woken = drain_waiters(self.table.get_mut().unwrap_or_else(PoisonError::into_inner));
+        wake_all(woken);
     }
 }
 
@@ -944,7 +1041,11 @@ fn scheduler_loop(images: Weak<Images>, kick: Arc<Kick>) {
             Ok(pumped) => {
                 panics = 0;
                 if pumped.spawn_failed {
+                    // The backoff, then a retry: the kick is set again, so the wait below returns at once, and the waiters
+                    // ask again (each one's own job is started by its request, if no thread can start).
                     kick.pause(images.backoff);
+                    images.wake_waiters();
+                    kick.kick();
                 }
             }
             Err(_) => {
@@ -956,6 +1057,7 @@ fn scheduler_loop(images: Weak<Images>, kick: Arc<Kick>) {
                     );
                     lock(&images.table).scheduler = Scheduler::Failed;
                     images.settled.notify_all();
+                    images.wake_waiters();
                     return;
                 }
             }
@@ -1565,5 +1667,163 @@ mod tests {
         }
         let server = ResultUrl::parse("https://a.example/1.jpg").unwrap().server().clone();
         assert_eq!(fetch.gate.in_flight(&server), 0, "the slot is given back");
+    }
+
+    /// A waiter that counts its wakes, and whose cancel the test sets.
+    #[derive(Default)]
+    struct Counter {
+        woken: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl Waiter for Counter {
+        fn wake(self: Box<Self>) {
+            self.woken.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A waiter that panics when woken.
+    struct Panics;
+
+    impl Waiter for Panics {
+        fn wake(self: Box<Self>) {
+            panic!("the waiter panics");
+        }
+
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// Waits until `count` reaches `want`, or gives up after a few seconds.
+    fn wait_until(count: &AtomicUsize, want: usize) -> bool {
+        let started = Instant::now();
+        while count.load(Ordering::SeqCst) < want && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        count.load(Ordering::SeqCst) >= want
+    }
+
+    /// A kept result is answered at once, and no waiter is registered for it.
+    #[test]
+    fn a_kept_result_is_answered_at_once_without_a_waiter() {
+        let images = images(counting(vec![]), accept);
+        images.prefetch(vec![(2, "https://a.example/2.jpg".into())]);
+        images.get(2, "https://a.example/2.jpg").unwrap();
+        let waiter = Counter::default();
+        let woken = waiter.woken.clone();
+        assert!(matches!(images.image_or_wake(2, Box::new(waiter)), Some(Ok(_))));
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+        assert!(lock(&images.table).waiters.is_empty(), "nothing was registered");
+    }
+
+    /// A result whose file is not in registers the waiter, and the waiter is woken once, when the file settles.
+    #[test]
+    fn a_waiter_is_woken_once_when_its_result_settles() {
+        let (release, held) = mpsc::channel();
+        let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
+        let images = images(fetch, accept);
+        images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
+        let waiter = Counter::default();
+        let woken = waiter.woken.clone();
+        assert!(images.image_or_wake(1, Box::new(waiter)).is_none(), "the file is not in: the waiter is registered");
+        assert_eq!(woken.load(Ordering::SeqCst), 0, "not woken before the result settles");
+        release.send(()).unwrap();
+        assert!(wait_until(&woken, 1), "woken when the file settles");
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(woken.load(Ordering::SeqCst), 1, "woken exactly once");
+        assert!(matches!(images.image_or_wake(1, Box::new(Counter::default())), Some(Ok(_))));
+    }
+
+    /// Stopping the images wakes every waiter, and a waiter's re-ask is then `Closed`.
+    #[test]
+    fn stopping_the_images_wakes_the_waiters_and_their_reask_is_closed() {
+        let (_release, held) = mpsc::channel();
+        let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
+        let images = images(fetch, accept);
+        images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
+        let waiter = Counter::default();
+        let woken = waiter.woken.clone();
+        assert!(images.image_or_wake(1, Box::new(waiter)).is_none());
+        images.stop();
+        assert_eq!(woken.load(Ordering::SeqCst), 1, "stop wakes the waiter");
+        assert!(matches!(images.image_or_wake(1, Box::new(Counter::default())), Some(Err(SourceError::Closed))));
+    }
+
+    /// A cancelled waiter is dropped, unwoken, the next time a waiter registers for its result.
+    #[test]
+    fn a_cancelled_waiter_is_pruned_on_the_next_registration() {
+        let (release, held) = mpsc::channel();
+        let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
+        let images = images(fetch, accept);
+        images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
+        let first = Counter::default();
+        let (first_woken, first_cancelled) = (first.woken.clone(), first.cancelled.clone());
+        assert!(images.image_or_wake(1, Box::new(first)).is_none());
+        first_cancelled.store(true, Ordering::SeqCst);
+        let second = Counter::default();
+        let second_woken = second.woken.clone();
+        assert!(images.image_or_wake(1, Box::new(second)).is_none());
+        assert_eq!(lock(&images.table).waiters.get(&1).map(Vec::len), Some(1), "only the live waiter is kept");
+        release.send(()).unwrap();
+        assert!(wait_until(&second_woken, 1));
+        assert_eq!(first_woken.load(Ordering::SeqCst), 0, "the cancelled waiter is never woken");
+    }
+
+    /// An id no search has is `NoSearch`: no slot is made for it, nothing is reported dead, and nothing is registered.
+    #[test]
+    fn an_unknown_id_is_no_search_and_registers_nothing() {
+        let images = images(counting(vec![]), accept);
+        let waiter = Counter::default();
+        let woken = waiter.woken.clone();
+        assert!(matches!(images.image_or_wake(42, Box::new(waiter)), Some(Err(SourceError::NoSearch))));
+        assert_eq!(images.count(), 0, "no slot is made for an id no search has");
+        assert!(images.take_dead().is_empty(), "nothing is reported dead");
+        assert!(lock(&images.table).waiters.is_empty());
+        assert_eq!(woken.load(Ordering::SeqCst), 0);
+    }
+
+    /// A waiter that panics when woken does not stop the others on its result from being woken.
+    #[test]
+    fn a_panicking_waiter_does_not_stop_the_others() {
+        let (_release, held) = mpsc::channel();
+        let fetch = Arc::new(Blocked { gate: Gate::new(PER_SERVER), release: Mutex::new(held) });
+        let images = images(fetch, accept);
+        images.prefetch(vec![(1, "https://a.example/1.jpg".into())]);
+        assert!(images.image_or_wake(1, Box::new(Panics)).is_none());
+        let waiter = Counter::default();
+        let woken = waiter.woken.clone();
+        assert!(images.image_or_wake(1, Box::new(waiter)).is_none());
+        images.stop();
+        assert_eq!(woken.load(Ordering::SeqCst), 1, "the waiter after the panicking one is woken");
+    }
+
+    /// When the scheduler cannot start, a waiter is woken, and its request still starts the file's own fetch on a thread.
+    #[test]
+    fn a_failed_scheduler_wakes_its_waiters_and_the_request_still_fetches() {
+        let spawn: Spawner = Box::new(|kind: ThreadKind, name: &str, work: Box<dyn FnOnce() + Send>| match kind {
+            ThreadKind::Scheduler => Err(io::Error::other("no scheduler thread in this test")),
+            ThreadKind::Fetch => thread::Builder::new().name(name.to_string()).spawn(work).map(drop),
+        });
+        let fetch = counting(vec![]);
+        let images = Images::with_spawner(fetch.clone(), Arc::new(accept), changes(), Arc::default(), spawn);
+        {
+            let mut t = lock(&images.table);
+            t.slots.insert(1, Slot { url: ResultUrl::parse("https://a.example/1.jpg"), state: State::Queued });
+            t.queue.push_back(1);
+        }
+        let waiter = Counter::default();
+        let woken = waiter.woken.clone();
+        assert!(images.image_or_wake(1, Box::new(waiter)).is_none());
+        assert_eq!(woken.load(Ordering::SeqCst), 1, "the failed scheduler wakes the waiter at once");
+        let started = Instant::now();
+        while images.kept(1).is_none() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(images.kept(1).is_some(), "the request's own fetch kept the file");
     }
 }

@@ -248,13 +248,11 @@ Rectangle {
                             model: yandex
                             ResultTile {
                                 visible: isOther
-                                loadTurn: yandex.thumbTurn
                                 // Animations play only while the list is at rest and the preview is closed.
                                 mayPlay: !resultsFlick.moving && !preview.visible
                                 blockY: otherBlock.y
                                 viewTop: resultsFlick.contentY
                                 viewHeight: resultsFlick.height
-                                onThumbSettled: row => yandex.thumbSettled(row)
                                 onToggled: chosen => yandex.togglePick(chosen)
                                 onRangeTo: chosen => yandex.pickTo(chosen)
                                 onPreviewRequested: chosen => preview.open(chosen)
@@ -277,12 +275,10 @@ Rectangle {
                             model: yandex
                             ResultTile {
                                 visible: !isOther
-                                loadTurn: yandex.thumbTurn
                                 mayPlay: !resultsFlick.moving && !preview.visible
                                 blockY: similarBlock.y
                                 viewTop: resultsFlick.contentY
                                 viewHeight: resultsFlick.height
-                                onThumbSettled: row => yandex.thumbSettled(row)
                                 onToggled: chosen => yandex.togglePick(chosen)
                                 onRangeTo: chosen => yandex.pickTo(chosen)
                                 onPreviewRequested: chosen => preview.open(chosen)

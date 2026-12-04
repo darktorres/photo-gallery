@@ -7,7 +7,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 6.12 REQUIRED COMPONENTS Quick QuickTest)
+find_package(Qt6 6.12 REQUIRED COMPONENTS Quick QuickTest Test)
 
 add_executable(qml_host main.cpp)
 target_link_libraries(qml_host PRIVATE Qt6::Quick Qt6::QuickTest)
+
+# The Yandex picture jobs (crates/desktop/cpp/yandex_jobs.h): plain C++ on QtCore and QtGui, with no Rust and no Quick.
+add_executable(yandex_jobs_test tst_yandex_jobs.cpp ../../cpp/yandex_jobs.h)
+target_include_directories(yandex_jobs_test PRIVATE ../../cpp)
+target_link_libraries(yandex_jobs_test PRIVATE Qt6::Core Qt6::Gui Qt6::Test)

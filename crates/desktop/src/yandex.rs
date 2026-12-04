@@ -93,6 +93,12 @@ fn hit_size(hit: &Hit) -> (i32, i32) {
     hit.size.map_or((0, 0), |(width, height)| (qt_int(width), qt_int(height)))
 }
 
+/// The URL of a result's grid picture, `""` until its file is in. The grid asks for a picture only once the file is kept,
+/// so the provider never has to wait for a download. The file is in exactly when `hit.size` is known (`apply_sizes`).
+fn thumb_url(hit: &Hit) -> QString {
+    if hit.size.is_some() { QString::from(&picture_url(hit.id)) } else { QString::default() }
+}
+
 /// The URL of the result's original when it is an animation, `""` for a still (what the preview and a tile play).
 fn animation_url(hit: &Hit) -> QString {
     if hit.animated { QString::from(&original_url(hit.id)) } else { QString::default() }
@@ -123,20 +129,6 @@ fn dead_runs(items: &[Hit], dead: &[u64]) -> Vec<std::ops::Range<usize>> {
 /// or -1 when that picture is gone or nothing was shown.
 fn preview_item_after(ids: &[u64], shown: Option<u64>) -> i32 {
     shown.and_then(|id| ids.iter().position(|&x| x == id)).map_or(-1, qt_int)
-}
-
-/// The thumbnail turn after row `row` settled: it moves on only when `row` is the row at the turn, and not past the last
-/// row of `len` results.
-fn settle_turn(turn: i32, row: i32, len: usize) -> i32 {
-    if row == turn && turn < qt_int(len) { turn + 1 } else { turn }
-}
-
-/// The thumbnail turn after the rows of `runs` are removed: rows removed before it move it back, and rows from it on
-/// leave it where it is (the row that follows takes its place).
-fn turn_after_removal(turn: i32, runs: &[std::ops::Range<usize>]) -> i32 {
-    let at = usize::try_from(turn).unwrap_or(0);
-    let before: usize = runs.iter().map(|run| run.end.min(at).saturating_sub(run.start.min(at))).sum();
-    turn - qt_int(before)
 }
 
 impl qobject::YandexSearch {
@@ -279,19 +271,9 @@ impl qobject::YandexSearch {
         // The page of the last set's search is not this set's: `poll` sets it when these results are a search's.
         self.as_mut().set_search_page_url(QString::default());
         self.as_mut().set_group_counts();
-        // The new results' pictures load from the first row, as the tiles are made inside the reset.
-        self.as_mut().set_thumb_turn(0);
         self.as_mut().compute_layout();
         self.as_mut().end_reset_model();
         self.picks_changed();
-    }
-
-    /// A row's picture loaded or failed: the turn moves on if that is the row at it (the next row's picture may load).
-    pub(crate) fn thumb_settled(mut self: Pin<&mut Self>, row: i32) {
-        let turn = settle_turn(self.thumb_turn, row, self.results.len());
-        if turn != self.thumb_turn {
-            self.as_mut().set_thumb_turn(turn);
-        }
     }
 
     /// The groups' counts, from the results.
@@ -329,7 +311,6 @@ impl qobject::YandexSearch {
         }
         let removed: usize = runs.iter().map(|run| run.len()).sum();
         let shown = self.shown_id();
-        let turn = turn_after_removal(self.thumb_turn, &runs);
         let root = QModelIndex::default();
         for run in runs.into_iter().rev() {
             self.as_mut().begin_remove_rows(&root, qt_int(run.start), qt_int(run.end) - 1);
@@ -339,7 +320,6 @@ impl qobject::YandexSearch {
             state.frames.drain(run.start.min(end)..end);
             self.as_mut().end_remove_rows();
         }
-        self.as_mut().set_thumb_turn(turn);
         // Before the groups' counts and the layout are set: the preview's item is then one the results have.
         let ids: Vec<u64> = self.results.items().iter().map(|hit| hit.id).collect();
         self.as_mut().set_preview_item(preview_item_after(&ids, shown));
@@ -366,7 +346,7 @@ impl qobject::YandexSearch {
         }
         let root = QModelIndex::default();
         let (top, bottom) = (self.index(qt_int(first), 0, &root), self.index(qt_int(last), 0, &root));
-        let roles = [ROLE_IMAGE_WIDTH, ROLE_IMAGE_HEIGHT, ROLE_ANIMATION_URL, ROLE_MIRRORED, ROLE_TURNS];
+        let roles = [ROLE_THUMB, ROLE_IMAGE_WIDTH, ROLE_IMAGE_HEIGHT, ROLE_ANIMATION_URL, ROLE_MIRRORED, ROLE_TURNS];
         self.as_mut().data_changed(&top, &bottom, &QList::from(&roles[..]));
         self.as_mut().relayout();
         self.refresh_preview();
@@ -449,7 +429,7 @@ impl qobject::YandexSearch {
 
     /// The preview's values for its item: the picture's URL, its size and its pick (empty for no item), and the URLs of
     /// the previous and the next result, which the preview loads ahead (empty when there is no other result). The
-    /// neighbours are set after the item's own URL, so the preview's picture is the first one requested.
+    /// neighbours are set after the item's own URL, in the same update.
     fn refresh_preview(mut self: Pin<&mut Self>) {
         let shown = crate::rows::row_of(self.preview_item).and_then(|i| self.results.get(i).map(|hit| (i, hit)));
         let len = self.results.len();
@@ -543,7 +523,7 @@ impl qobject::YandexSearch {
         };
         let frame = self.frames.get(i).copied().unwrap_or_default();
         match role {
-            ROLE_THUMB => QVariant::from(&QString::from(&picture_url(hit.id))),
+            ROLE_THUMB => QVariant::from(&thumb_url(hit)),
             ROLE_IMAGE_WIDTH => QVariant::from(&hit_size(hit).0),
             ROLE_IMAGE_HEIGHT => QVariant::from(&hit_size(hit).1),
             ROLE_PICKED => QVariant::from(&self.results.picks().is_picked(i)),
@@ -672,18 +652,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_turn_moves_only_when_the_row_at_it_settles() {
-        assert_eq!(settle_turn(0, 0, 3), 1);
-        assert_eq!(settle_turn(0, 2, 3), 0, "a row past the turn does not move it");
-        assert_eq!(settle_turn(3, 3, 3), 3, "past the last row it stays");
-    }
-
-    #[test]
-    fn removals_before_the_turn_move_it_back_and_those_from_it_on_do_not() {
-        // Two runs, the second empty (so the arrays are not single-element ones, which clippy flags).
-        assert_eq!(turn_after_removal(5, &[1..3, 0..0]), 3);
-        assert_eq!(turn_after_removal(5, &[4..7, 0..0]), 4, "the run from the turn's row on moves nothing before it");
-        assert_eq!(turn_after_removal(2, &[4..6, 0..0]), 2);
+    fn a_tile_asks_for_its_picture_only_once_the_file_is_in() {
+        let hit = |size: Option<(u32, u32)>| Hit {
+            id: 7,
+            url: String::new(),
+            size,
+            animated: false,
+            orientation: pg_model::orientation::Orientation::UPRIGHT,
+            label: pg_app::yandex::Label::OtherSize,
+        };
+        assert_eq!(thumb_url(&hit(None)), QString::default(), "no file yet: no picture to ask for");
+        assert_eq!(thumb_url(&hit(Some((4, 3)))), QString::from(&picture_url(7)), "the file is in: its grid picture");
     }
 
     #[test]

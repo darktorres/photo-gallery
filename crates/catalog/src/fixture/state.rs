@@ -27,48 +27,51 @@ pub fn lower_import_version_on_disk(path: &Path) -> rusqlite::Result<()> {
 pub fn park_tree_on_disk(path: &Path, folders: i64, root_state: i64, recheck: i64) -> rusqlite::Result<()> {
     let raw = rusqlite::Connection::open(path)?;
     let serial = i64::from(b'D');
+    // The volume root's folder takes the id after the test's folders (`p` is 1, the folders under it 2 and up).
+    let root_folder = folders + 2;
     raw.execute("INSERT INTO volumes(id, serial) VALUES (1, ?1)", [serial])?;
-    raw.execute("INSERT INTO roots(id, volume, path, added) VALUES (1, 1, X'', 0)", [])?;
     raw.execute("INSERT INTO mfolders(id, key) VALUES (1, X'01')", [])?;
     raw.execute(
-        "INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('p' AS BLOB), CAST('p' AS BLOB), 1)",
-        [],
+        "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+         VALUES (?1, NULL, X'', X'', 1, X'', X'', 1)",
+        [root_folder],
+    )?;
+    raw.execute(
+        "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+         VALUES (1, ?1, CAST('p' AS BLOB), CAST('p' AS BLOB), 1, CAST('p' AS BLOB), CAST('p' AS BLOB), 1)",
+        [root_folder],
     )?;
     raw.execute(
         "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
-         INSERT INTO folders(id, volume, path, path_key, mid)
-         SELECT i, 1, CAST('p\\f' || i AS BLOB), CAST('p\\f' || i AS BLOB), 1 FROM n",
+         INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+         SELECT i, 1, CAST('f' || i AS BLOB), CAST('f' || i AS BLOB), 1,
+                CAST('p\\f' || i AS BLOB), CAST('p\\f' || i AS BLOB), 1 FROM n",
         [folders + 1],
     )?;
+    raw.execute("INSERT INTO roots(id, folder_id, added) VALUES (1, ?1, 0)", [root_folder])?;
     raw.execute(
-        "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at) SELECT id, 1, ?1 FROM folders WHERE id > 1",
-        [recheck],
+        "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at)
+         SELECT id, 1, ?1 FROM folders WHERE id BETWEEN 2 AND ?2",
+        params![recheck, folders + 1],
     )?;
     raw.execute(
-        "INSERT INTO write_parked_roots(root_id, volume, path, recheck_at, state) VALUES (1, 1, X'', 0, ?1)",
-        [root_state],
+        "INSERT INTO write_parked_roots(root_id, folder_id, recheck_at, state) VALUES (1, ?1, 0, ?2)",
+        params![root_folder, root_state],
     )?;
     Ok(())
 }
 
-/// A scan row. Ids are the test's own: [`super::insert`] needs scan 1, and the folders its files name.
+/// A scan row. Ids are the test's own: [`super::insert`] needs scan 1, and the folders its files name. The scan's folder is
+/// the root's (made by the tree when it lacks it).
 pub fn add_scan(c: &Catalog, id: i64, root: &str) -> Result<()> {
-    // The folder as the production writes it: its volume, and its place's bytes (`PathRules::join`), a BLOB.
-    let row = super::folder_row(c, root)?;
-    c.conn.execute(
-        "INSERT INTO scans(id, volume, root, started) VALUES (?1, ?2, ?3, 0)",
-        params![id, row.volume, row.place],
-    )?;
+    let folder = super::fixture_folder(c, None, root)?;
+    c.conn.execute("INSERT INTO scans(id, folder_id, started) VALUES (?1, ?2, 0)", params![id, folder])?;
     Ok(())
 }
 
-/// A folder row (see [`add_scan`]); its path is a test's ([`super::location`]).
+/// A folder row with the test's id (see [`add_scan`]); its path is a test's ([`super::location`]).
 pub fn add_folder(c: &Catalog, id: i64, path: &str) -> Result<()> {
-    let row = super::folder_row(c, path)?;
-    c.conn.execute(
-        "INSERT INTO folders(id, volume, path, path_key, mid) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, row.volume, row.place, row.path_key, row.mid],
-    )?;
+    super::fixture_folder(c, Some(id), path)?;
     Ok(())
 }
 

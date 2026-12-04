@@ -38,6 +38,8 @@ pub(crate) fn full(rules: PathRules, text: &str) -> RulePath {
 /// An in-memory catalog under `rules` with the library root `D:\r`: the start of the root and removal tests.
 pub(crate) fn rooted(rules: PathRules) -> Catalog {
     let c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+    // The library folder is the tests' folder 1: its row is made here, under that id, and `add_root` finds it.
+    crate::fixture::state::add_folder(&c, 1, &crate::browse::fixtures::spelled(rules, r"D:\r")).unwrap();
     assert!(c.add_root(&p(rules, r"D:\r")).unwrap());
     c
 }

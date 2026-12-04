@@ -3,7 +3,7 @@
 //! is away has `file_writes.parked_folder` set, so [`Catalog::next_write`] does not offer it: the ready index holds only
 //! the jobs that can be tried now.
 //!
-//! The schema (`baseline.sql`): `write_parked_roots(root_id, volume, path, recheck_at, state)`, one row per library folder that
+//! The schema (`baseline.sql`): `write_parked_roots(root_id, folder_id, recheck_at, state)`, one row per library folder that
 //! has a parked folder; `write_parked_folders(folder_id, root_id, recheck_at)`, one row per parked folder, probed again
 //! at `recheck_at` (indexed by `(root_id, recheck_at)`); and `file_writes.parked_folder`, the parked folder's id, on each
 //! parked job.
@@ -41,13 +41,13 @@ pub const ROOT_RECHECK_SECS: i64 = 30;
 pub const FOLDER_RECHECK_SECS: i64 = 30;
 
 /// The roots due for a probe, by their recheck time (at most `?2` of them).
-pub(crate) const DUE_ROOTS: &str = "SELECT p.root_id, v.serial, p.path FROM write_parked_roots p
-     JOIN volumes v ON v.id = p.volume WHERE p.recheck_at <= ?1
+pub(crate) const DUE_ROOTS: &str = "SELECT p.root_id, v.serial, f.path FROM write_parked_roots p
+     JOIN folders f ON f.id = p.folder_id JOIN volumes v ON v.id = f.volume WHERE p.recheck_at <= ?1
      ORDER BY p.recheck_at, p.root_id LIMIT ?2";
 
 /// The roots whose library folder was found there (`?1` is [`ROOT_PRESENT`]): their folders are probed as they come due.
-pub(crate) const PRESENT_ROOTS: &str = "SELECT p.root_id, v.serial, p.path FROM write_parked_roots p
-     JOIN volumes v ON v.id = p.volume WHERE p.state = ?1 ORDER BY p.root_id";
+pub(crate) const PRESENT_ROOTS: &str = "SELECT p.root_id, v.serial, f.path FROM write_parked_roots p
+     JOIN folders f ON f.id = p.folder_id JOIN volumes v ON v.id = f.volume WHERE p.state = ?1 ORDER BY p.root_id";
 
 /// The folders of one root due for a probe, by their recheck time (at most `?3` of them). Served by the index
 /// `write_parked_folders_root (root_id, recheck_at)`.
@@ -101,10 +101,10 @@ impl Catalog {
         let folder_location = stored_location(rules, serial, &bytes)?;
         let Some(root) = covering_root(&tx, rules, &folder_location)? else { return Ok(false) };
         tx.execute(
-            "INSERT INTO write_parked_roots(root_id, volume, path, recheck_at, state)
-             VALUES (?1, (SELECT volume FROM roots WHERE id = ?1), ?2, ?3, ?4)
+            "INSERT INTO write_parked_roots(root_id, folder_id, recheck_at, state)
+             VALUES (?1, (SELECT folder_id FROM roots WHERE id = ?1), ?2, ?3)
              ON CONFLICT(root_id) DO NOTHING",
-            params![root.id.get(), rules.join(root.location.place()), now, ROOT_PRESENT],
+            params![root.id.get(), now, ROOT_PRESENT],
         )?;
         tx.execute(
             "INSERT INTO write_parked_folders(folder_id, root_id, recheck_at) VALUES (?1, ?2, ?3)

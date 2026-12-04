@@ -312,10 +312,11 @@ impl Catalog {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows: Vec<FolderRow> = conn
             .prepare_cached(
-                "SELECT l.root, rv.serial, r.path, lv.serial, l.path, l.reason, l.error, l.first_seen, l.serial > ?1
-                 FROM folder_failures l JOIN roots r ON r.id = l.root JOIN volumes rv ON rv.id = r.volume
-                   JOIN volumes lv ON lv.id = l.volume
-                 ORDER BY r.volume, r.path, l.path LIMIT ?2",
+                "SELECT l.root, rv.serial, rf.path, lv.serial, lf.path, l.reason, l.error, l.first_seen, l.serial > ?1
+                 FROM folder_failures l JOIN roots r ON r.id = l.root
+                   JOIN folders rf ON rf.id = r.folder_id JOIN volumes rv ON rv.id = rf.volume
+                   JOIN folders lf ON lf.id = l.folder_id JOIN volumes lv ON lv.id = lf.volume
+                 ORDER BY rf.volume, rf.path, lf.path LIMIT ?2",
             )?
             .query_map(params![seen_to, limit], |r| {
                 Ok((

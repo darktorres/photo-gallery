@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use pg_sqlite::{cache_writes, flush_cache, wal_frames};
 use rusqlite::{Connection, Transaction};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::transaction::{WriteTx, patience_stop, write_transaction};
 
 /// F: the bytes one batch's transaction may write to the WAL before it commits. The page count it stands for is this over
@@ -81,7 +81,10 @@ impl<'c> WriteBatch<'c> {
     /// Runs one write (one driving row) in the batch's open transaction, which begins now if none is open, and commits the
     /// transaction when a limit is reached. An error from `write` rolls the open transaction back: the batch's writes since
     /// its last commit are lost, and the error says so. The batch stays usable, and its next write begins a new transaction.
-    pub fn with<T>(&mut self, write: impl FnOnce(&Transaction<'c>) -> rusqlite::Result<T>) -> Result<T> {
+    pub fn with<T, E>(&mut self, write: impl FnOnce(&Transaction<'c>) -> std::result::Result<T, E>) -> Result<T>
+    where
+        Error: From<E>,
+    {
         let mut open = match self.open.take() {
             Some(open) => open,
             None => Open::start(self.conn, self.foreground)?,

@@ -636,6 +636,7 @@ adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `f
   - **Besides the four above, these store full paths and become locations**: `scan_leases.root`,
     `root_removals.path`, `write_parked_roots.path`, `temp_leftovers.path` and `file_writes.temp`; and the notices that
     name a folder hold a location (the carry converts the stored ones it can locate, and keeps the rest as text).
+    `scan_leases` keeps its place as bytes beside its `volume` column, which is the location's form (`baseline.sql`).
   - **The mount table** (`pg_platform::mounts`, built 2026-12-03) is the listing of `MOUNT_POINTS_PLAN.md`'s work
     package 7 (its `Volumes`), built once for both: each volume once, by its stable identity, with every point it is
     mounted at and, for each point, the place on the volume it shows (a Linux bind mount of a subfolder shows that
@@ -676,13 +677,17 @@ so identity and place are apart.
   being skipped or unknown in a scan, its access check. The USN journal and the MFT read name a directory and its parent
   by their refs, so a journal record changes the identity once and reaches every place it is listed through it. Every
   part of it is read again by a scan, so it goes with its last place (a trigger on `folders`' delete and on a change of
-  `directory_id`).
+  `directory_id`). The `directories` row holds the identity only (`volume`, `file_ref`). The state a walk reads of a
+  directory (the journal's per-directory state, the access check's result) is deferred to steps 2 and 4, where the
+  journal and the MFT read need it; no column for it is added in step 1.
 - **`folders`** is a place: `parent_id`, `name` and `name_key` (the name's key under the path rules, case-folded on
   Windows) are the truth, with `UNIQUE(parent_id, name_key)`; `directory_id` points at its identity (NULL until a scan
   reads it; indexed, not unique); the place's `volume`, `path` and `path_key` are derived from the chain and indexed
-  (`UNIQUE(volume, path_key)`; today `folders_path_key`, on `path_key` alone) for `under_root!` range queries.
+  for `under_root!` range queries. The index is `folders_path_key`, UNIQUE on `path_key` alone, not `UNIQUE(volume,
+  path_key)`: the key leads with the volume's serial (`baseline.sql`), so it is unique per volume and the extra column
+  would repeat what the key holds.
 - **The tree starts at each volume's root.** A volume's root folder is the row with the empty place, and it alone has no
-  parent: `CHECK ((parent_id IS NULL) = (path = X''))`, with `UNIQUE(volume, path_key)` making it one per volume. Every
+  parent: `CHECK ((parent_id IS NULL) = (path = X''))`, with `folders_path_key` making it one per volume. Every
   other row has its parent's row, so the tree holds the folders above the library folders too, up to the volume's root.
   Nothing re-parents a folder when a library folder is added (around earlier ones or not), begun for removal or carried:
   each only adds the rows a chain lacks.
@@ -696,8 +701,9 @@ so identity and place are apart.
   unless another place still needs them.
 - **One merge.** Two rows that turn out to be one place (a re-key that folds two names into one key, `lifecycle.rs`
   and `upgrade.rs`; a stale row at a move's target) are merged by one function: the dropped row's links and the rows
-  naming it move to the kept one, its children are re-parented to it, and children that then share a `name_key` are
-  merged the same way, down the subtree.
+  naming it move to the kept one, its children are re-parented to it and take the values of their new place (their
+  `name`, `name_key`, `path`, `path_key` and `mid`, with the rows under them, as `rekey` does for a move), and children
+  that then share a `name_key` are merged the same way, down the subtree.
 - **A rename or move is found by ref, by the walk** (step 1's walker reads each directory's identity as it enters it).
   When it enters a place P that has no row, for directory X, before it writes P's files (so the moved links are seen
   ones when `mark_missing` runs):
@@ -711,6 +717,16 @@ so identity and place are apart.
   - an old place the walk can't check (its volume offline) or may not change (under another library folder whose scan
     holds the lease) is taken as still holding X: P is a second listing, and the old place's own scan settles it (its
     links missing, their files' data kept by the pairing on identity).
+  - The disk answers "still holds" (`crates/scan/src/holds.rs`): a place holds X while the entry at its path has X's file
+    ID; a gone path does not, and a failure to read it holds (the walk can't tell).
+  - A move stays on one volume: a place on another volume is never checked, so it is a second listing. `move_folder`
+    refuses a move of a folder into its own subtree before it writes anything (the row would be its own ancestor), and
+    returns the row's `(id, mid)`.
+- **A folder's spelling is the disk's.** A folder is found by its `path_key`, which folds case under the Windows rules, so
+  a folder whose case changes on disk keeps its row. A walk that finds the row under another spelling respells it: the
+  row and the rows below it take the walk's `name` and `path` (`tree::respell`, which walks the chain from the volume's
+  root so each row's `path` is its parent's and its `name`). The keys don't change, so no key is rewritten. Under the
+  POSIX rules the key is case-sensitive, so a row's spelling is always its key's.
 - **The tree is whole from step 1.** Step 1 makes the rows for the folders that hold media and for every folder above
   them to the volume's root: `ScanWriter`, writing the first file into a folder, makes the rows its chain lacks, the ones
   inside the root with the identity the walk read when it entered each; `add_root` makes the chain to the new library

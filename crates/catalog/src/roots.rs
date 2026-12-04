@@ -55,13 +55,14 @@ use crate::seen::folder_rows_upto_on;
 use crate::seen_count::Marks;
 use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
+use crate::tree;
 use crate::types::{
     FOLDER_FAILED, FolderRow, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, SeenRow, Skip, covering_root, ext_at,
     kind_at, roots_on, stored_location, under_params, volume_id,
 };
 
-/// The library folder at a location (`?1` its volume's serial, as stored; `?2` its stored place), as a subquery.
-const ROOT_AT: &str = "SELECT id FROM roots WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND path = ?2";
+/// The library folder at a location (`?1` its location's key, `PathRules::location_key`), as a subquery.
+const ROOT_AT: &str = "SELECT r.id FROM roots r JOIN folders f ON f.id = r.folder_id WHERE f.path_key = ?1";
 use pg_model::ledger::FolderFailure;
 use pg_model::removal::Begun;
 
@@ -81,10 +82,8 @@ impl Catalog {
 
     /// The id of a library folder, by its location; `None` when the location is not one.
     pub fn root_id(&self, root: &Location) -> Result<Option<RootId>> {
-        let id: Option<i64> = self
-            .conn
-            .query_row(ROOT_AT, params![identity_to_sql(root.volume()), self.rules.join(root.place())], |r| r.get(0))
-            .optional()?;
+        let id: Option<i64> =
+            self.conn.query_row(ROOT_AT, [self.rules.location_key(root)], |r| r.get(0)).optional()?;
         Ok(id.map(RootId::new))
     }
 
@@ -92,17 +91,15 @@ impl Catalog {
     /// ([`Catalog::finish_scan_request`]), so a scan asked for before the app quits runs at the next start
     /// ([`Catalog::pending_scans`]). A location that is not a library folder asks for nothing.
     pub fn request_scan(&self, root: &Location) -> Result<()> {
-        self.conn.execute(
-            &format!("INSERT OR IGNORE INTO scan_requests(root) {ROOT_AT}"),
-            params![identity_to_sql(root.volume()), self.rules.join(root.place())],
-        )?;
+        self.conn.execute(&format!("INSERT OR IGNORE INTO scan_requests(root) {ROOT_AT}"), [self.rules.location_key(root)])?;
         Ok(())
     }
 
     /// The library folders whose scan was asked for and has not completed, in the order they were asked for.
     pub fn pending_scans(&self) -> Result<Vec<Location>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT v.serial, r.path FROM scan_requests q JOIN roots r ON r.id = q.root JOIN volumes v ON v.id = r.volume
+            "SELECT v.serial, f.path FROM scan_requests q JOIN roots r ON r.id = q.root
+             JOIN folders f ON f.id = r.folder_id JOIN volumes v ON v.id = f.volume
              ORDER BY q.root",
         )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
@@ -116,10 +113,7 @@ impl Catalog {
 
     /// The scan request of library folder `root` is done: its complete walk ended. A folder with no request is no change.
     pub fn finish_scan_request(&self, root: &Location) -> Result<()> {
-        self.conn.execute(
-            &format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"),
-            params![identity_to_sql(root.volume()), self.rules.join(root.place())],
-        )?;
+        self.conn.execute(&format!("DELETE FROM scan_requests WHERE root = ({ROOT_AT})"), [self.rules.location_key(root)])?;
         Ok(())
     }
 
@@ -137,14 +131,19 @@ impl Catalog {
         if roots.iter().any(|r| self.rules.location_under(root, &r.location)) {
             return Ok(false);
         }
+        let mut replaced = Vec::new();
         for r in roots.iter().filter(|r| self.rules.location_under(&r.location, root)) {
+            let folder: i64 = tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [r.id.get()], |row| row.get(0))?;
             tx.execute("DELETE FROM roots WHERE id = ?1", [r.id.get()])?;
+            replaced.push(folder);
         }
-        let volume = volume_id(&tx, root.volume())?;
-        tx.execute(
-            "INSERT INTO roots(volume, path, added) VALUES (?1, ?2, unixepoch())",
-            params![volume, self.rules.join(root.place())],
-        )?;
+        // The new root's folder is the chain's last row (made with the rows above it the tree lacks), and the rows of the
+        // roots it replaced go unless something else names them (their files, and the rows above the new root).
+        let (folder, _) = tree::ensure_place(&tx, self.rules, root)?;
+        tx.execute("INSERT INTO roots(folder_id, added) VALUES (?1, unixepoch())", [folder])?;
+        for replaced in replaced {
+            tree::prune_chain(&tx, replaced)?;
+        }
         tx.commit()?;
         Ok(true)
     }
@@ -306,18 +305,10 @@ impl Catalog {
         let tx = write_transaction(&self.conn)?;
         let Some(root) = covering_root(&tx, self.rules, folder)? else { return Ok(false) };
         let walk: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM scans", [], |r| r.get(0))?;
+        let (folder_id, _) = tree::ensure_place(&tx, self.rules, folder)?;
         let written = tx.execute(
             FOLDER_FAILED,
-            params![
-                root.id.get(),
-                self.rules.join(root.location.place()),
-                self.rules.join(folder.place()),
-                self.rules.location_key(folder),
-                FolderFailure::Refused.key(),
-                kept_error(error),
-                walk,
-                identity_to_sql(root.location.volume())
-            ],
+            params![root.id.get(), folder_id, FolderFailure::Refused.key(), kept_error(error), walk],
         )?;
         tx.commit()?;
         Ok(written > 0)
@@ -521,8 +512,9 @@ fn lease_holder() -> String {
 /// `begin_scan`, or the connection in a test). Returns the walk's id.
 pub(crate) fn open_walk(conn: &Connection, rules: PathRules, root: &Location, holder: &str) -> Result<ScanId> {
     let volume = volume_id(conn, root.volume())?;
-    let place = rules.join(root.place());
-    conn.execute("INSERT INTO scans(volume, root, started) VALUES (?1, ?2, unixepoch())", params![volume, place])?;
+    let place = rules.join_parts(root.parts());
+    let (folder, _) = tree::ensure_place(conn, rules, root)?;
+    conn.execute("INSERT INTO scans(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
     let scan = ScanId::new(conn.last_insert_rowid());
     conn.execute(
         "INSERT INTO scan_leases(id, volume, root, holder, heartbeat) VALUES (?1, ?2, ?3, ?4, unixepoch())",
@@ -639,12 +631,12 @@ fn sweep_ledger(conn: &Connection, rules: PathRules, root: &Location, scan: Scan
     loop {
         let rows = keys.next_page(
             conn,
-            "SELECT path_key, id FROM folder_failures",
+            "SELECT f.path_key, ff.id, ff.folder_id FROM folder_failures ff JOIN folders f ON f.id = ff.folder_id",
             concat!(under_range!(), " AND walk < ?3"),
             &base,
             last.as_deref(),
             SWEEP_BATCH,
-            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
         )?;
         let Some(next) = rows.last().map(|(key, _)| key.clone()) else { return Ok(()) };
         last = Some(next);
@@ -652,9 +644,10 @@ fn sweep_ledger(conn: &Connection, rules: PathRules, root: &Location, scan: Scan
         held.hold(&tx)?;
         {
             let mut delete = tx.prepare_cached("DELETE FROM folder_failures WHERE id = ?1")?;
-            for (_, (path_key, id)) in rows {
+            for (_, (path_key, id, folder)) in rows {
                 if !unseen.skipped(&path_key)? {
                     delete.execute([id])?;
+                    tree::prune_chain(&tx, folder)?;
                 }
             }
         }
@@ -719,9 +712,13 @@ mod tests {
 
     /// The folder ledger's rows: path (as text), reason and serial, by path.
     fn ledger(c: &Catalog) -> Vec<(String, String, i64)> {
-        raw::rows_of(c, "SELECT CAST(path AS TEXT), reason, serial FROM folder_failures ORDER BY path", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        raw::rows_of(
+            c,
+            "SELECT CAST(f.path AS TEXT), ff.reason, ff.serial FROM folder_failures ff
+             JOIN folders f ON f.id = ff.folder_id ORDER BY f.path",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
     }
 
     fn paths(c: &Catalog) -> Vec<String> {
@@ -730,7 +727,7 @@ mod tests {
 
     /// The place of a test path, as `rules` store it (the ledger's `path`, as text).
     fn place(rules: PathRules, text: &str) -> String {
-        String::from_utf8(rules.join(p(rules, text).place())).unwrap()
+        String::from_utf8(rules.join_parts(p(rules, text).parts())).unwrap()
     }
 
     /// The places of these test paths (all on one volume), as `rules` store them, in the ledger's order (their bytes').
@@ -1446,8 +1443,8 @@ mod tests {
         let ledger: Vec<(i64, Vec<u8>, i64)> = {
             let mut read = conn
                 .prepare(
-                    "SELECT id, path_key, walk FROM folder_failures
-                     WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2) AND walk < ?3 ORDER BY path_key",
+                    "SELECT ff.id, f.path_key, ff.walk FROM folder_failures ff JOIN folders f ON f.id = ff.folder_id
+                     WHERE f.path_key >= ?1 AND (?2 IS NULL OR f.path_key < ?2) AND ff.walk < ?3 ORDER BY f.path_key",
                 )
                 .unwrap();
             read.query_map(params![under.key, under.upper, scan.get()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -1478,21 +1475,10 @@ mod tests {
     /// Records `folder` in the folder ledger as the walk `walk` found it, as the walk's writer does (`FOLDER_FAILED`).
     fn record_failure(c: &Catalog, rules: PathRules, folder: &Location, failure: FolderFailure, walk: i64) {
         let root = covering_root(&c.conn, rules, folder).unwrap().expect("a library folder holds it");
+        let (folder_id, _) = crate::tree::ensure_place(&c.conn, rules, folder).unwrap();
         let written = c
             .conn
-            .execute(
-                FOLDER_FAILED,
-                params![
-                    root.id.get(),
-                    rules.join(root.location.place()),
-                    rules.join(folder.place()),
-                    rules.location_key(folder),
-                    failure.key(),
-                    "access is denied",
-                    walk,
-                    crate::convert::identity_to_sql(root.location.volume())
-                ],
-            )
+            .execute(FOLDER_FAILED, params![root.id.get(), folder_id, failure.key(), "access is denied", walk])
             .unwrap();
         assert_eq!(written, 1);
     }
@@ -1569,9 +1555,13 @@ mod tests {
 
     /// The folder ledger's rows: the path key, the reason and the walk that last saw each.
     fn ledger_rows(c: &Catalog) -> Vec<(Vec<u8>, String, i64)> {
-        raw::rows_of(c, "SELECT path_key, reason, walk FROM folder_failures ORDER BY path_key", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        raw::rows_of(
+            c,
+            "SELECT f.path_key, ff.reason, ff.walk FROM folder_failures ff
+             JOIN folders f ON f.id = ff.folder_id ORDER BY f.path_key",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
     }
 
     /// The paged sweep marks what the in-RAM oracle marks, and resolves the ledger as it does, for every root shape (a drive,
@@ -1649,6 +1639,7 @@ mod tests {
         assert!((25..=27).contains(&held.len()), "{} holds", held.len());
         assert_eq!(raw::missing_count(&c), FILES);
         let folders: i64 = c.conn.query_row("SELECT count(*) FROM folders", [], |r| r.get(0)).unwrap();
-        assert_eq!(folders, 1, "the one folder is the whole of the sweep's folder pages");
+        // The volume's root (the tree's place above the library folder) and the one library folder.
+        assert_eq!(folders, 2, "the folders are the sweep's folder pages: the root and the library folder");
     }
 }

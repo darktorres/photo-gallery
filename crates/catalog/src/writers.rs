@@ -26,6 +26,7 @@ use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 use crate::ledger::failure::{Failure, kept_error};
 use crate::seen_count::Marks;
+use crate::tree;
 use crate::types::PairingWork;
 use crate::types::{
     DELETE_FILE_RATING, DELETE_RATING, DELETE_SIDES, FOLDER_FAILED, Folder, Hit, HitLink, Recorded, SET_FILE_RATING,
@@ -245,16 +246,9 @@ pub struct ScanWriter<'tx> {
     rules: PathRules,
     /// The scanned root's subtree (`under_params`): a row's folder is in it when its `path_key` is in the range.
     under: Subtree,
-    /// The library folder that holds the walked one (its id, its stored place and its volume's serial as stored),
-    /// resolved once when the writer is made; `None` when no library folder holds it (the folder ledger then records
-    /// nothing).
-    covering: Option<(i64, Vec<u8>, i64)>,
-    /// The walked folder's volume: its serial and its interned id (`volumes.id`), which the folders it records are on.
-    volume: (u64, i64),
-    folder_id: CachedStatement<'tx>,
-    new_folder: CachedStatement<'tx>,
-    /// A folder found again under another spelling: its stored `path` follows the scan's (the key is the same).
-    respell: CachedStatement<'tx>,
+    /// The library folder that holds the walked one (its id), resolved once when the writer is made; `None` when no
+    /// library folder holds it (the folder ledger then records nothing).
+    covering: Option<i64>,
     known: CachedStatement<'tx>,
     identity_row: CachedStatement<'tx>,
     /// Marks a file seen by this walk (`temp.scan_seen`), with whether it is unpaired, and a link (`temp.scan_seen_links`).
@@ -297,21 +291,13 @@ impl<'tx> ScanWriter<'tx> {
     ) -> Result<ScanWriter<'tx>> {
         crate::lease::HeldLease { scan, rules, root }.hold(tx)?;
         crate::lifecycle::stamp_held_exts(tx)?;
-        let covering = covering_root(tx, rules, root)?.map(|r| {
-            (r.id.get(), rules.join(r.location.place()), crate::convert::identity_to_sql(r.location.volume()))
-        });
+        let covering = covering_root(tx, rules, root)?.map(|r| r.id.get());
         Ok(ScanWriter {
             folder_ids: BTreeMap::new(),
             scan: scan.get(),
             rules,
             under: under_params(rules, root),
             covering,
-            volume: (root.volume(), crate::types::volume_id(tx, root.volume())?),
-            folder_id: tx.prepare_cached("SELECT id, path, mid FROM folders WHERE path_key = ?1")?,
-            new_folder: tx.prepare_cached(
-                "INSERT INTO folders(volume, path, path_key, mid) VALUES (?4, ?1, ?2, ?3) RETURNING id",
-            )?,
-            respell: tx.prepare_cached("UPDATE folders SET path = ?2 WHERE id = ?1")?,
             // The file of the identity (`?1` the volume's serial, `?2` the reference); whether its kind is the listing's
             // (`?5`); whether a present link of it is under the root (`?3`, `?4`: `under_params`); and its link at the
             // listed folder and name (`?6`, `?7`), a present one before a missing one, with whether it equals the listing
@@ -355,17 +341,11 @@ impl<'tx> ScanWriter<'tx> {
     /// written when no library folder holds the walked one, or it was removed since the writer was made. Whether a row
     /// was written.
     pub fn folder_failed(&mut self, folder: &Location, failure: FolderFailure, error: &str) -> Result<bool> {
-        let Some((root, root_bytes, root_volume)) = &self.covering else { return Ok(false) };
-        let written = self.folder_failed.execute(params![
-            root,
-            root_bytes,
-            self.rules.join(folder.place()),
-            self.rules.location_key(folder),
-            failure.key(),
-            kept_error(error),
-            self.scan,
-            root_volume
-        ])?;
+        let Some(root) = self.covering else { return Ok(false) };
+        let (folder_id, _) = tree::ensure_place(self.conn, self.rules, folder)?;
+        tree::respell(self.conn, self.rules, folder)?;
+        let written =
+            self.folder_failed.execute(params![root, folder_id, failure.key(), kept_error(error), self.scan])?;
         Ok(written > 0)
     }
 
@@ -375,37 +355,99 @@ impl<'tx> ScanWriter<'tx> {
     /// The folder is found by its `path_key` (one row per folder, whatever its case under the Windows rules). A folder
     /// found under another spelling keeps its row and takes the spelling the scan has now; a new one is made.
     pub fn folder(&mut self, folder: &Location) -> Result<Folder> {
-        let path_key = self.rules.location_key(folder);
-        let path = folder.place();
-        let (id, mid) = match self.folder_ids.get(&path_key) {
+        let key = self.rules.location_key(folder);
+        let (id, mid) = match self.folder_ids.get(&key) {
             Some(&found) => found,
             None => {
-                let bytes = self.rules.join(path);
-                let found = match self
-                    .folder_id
-                    .query_row([&path_key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))
-                    .optional()?
-                {
-                    Some((id, stored, mid)) => {
-                        if stored != bytes {
-                            self.respell.execute(params![id, bytes])?;
-                        }
-                        (id, mid)
-                    }
-                    None => {
-                        let volume = match self.volume {
-                            (serial, id) if serial == folder.volume() => id,
-                            _ => crate::types::volume_id(self.conn, folder.volume())?,
-                        };
-                        let mid = crate::lifecycle::merged_folder(self.conn, &self.rules.folder_key(&path.parts))?;
-                        (self.new_folder.query_row(params![bytes, path_key, mid, volume], |r| r.get(0))?, mid)
-                    }
-                };
-                self.folder_ids.insert(path_key, found);
-                found
+                let (id, _) = tree::ensure_place(self.conn, self.rules, folder)?;
+                let mid = tree::respell(self.conn, self.rules, folder)?;
+                self.folder_ids.insert(key, (id, mid));
+                (id, mid)
             }
         };
         Ok(Folder { id: FolderId::new(id), mid })
+    }
+
+    /// The folder a walk enters at `folder`, whose directory is `identity` (the walk read it as it entered the folder), as
+    /// [`ScanWriter::folder`], with the move rule where the folder's row is new. A folder the tree has is the directory's
+    /// place: it is named by the directory. A new one is the directory moved here when a place it was at is gone, and
+    /// otherwise a second listing of the directory. The place that moves is the lowest-numbered one `holds` says no longer
+    /// holds the directory; a place on another volume, or under a root another walk holds the lease of, is not checked, and
+    /// counts as still holding it (its own walk settles it: its links go missing, and the pairing keeps their data).
+    /// `holds(place, identity)` answers whether `place` still holds the directory, `true` when it can't tell.
+    pub fn enter(
+        &mut self,
+        folder: &Location,
+        identity: Option<FileIdentity>,
+        holds: &mut dyn FnMut(&Location, FileIdentity) -> bool,
+    ) -> Result<Folder> {
+        let Some(identity) = identity else { return self.folder(folder) };
+        let key = self.rules.location_key(folder);
+        if let Some(&(id, mid)) = self.folder_ids.get(&key) {
+            return Ok(Folder { id: FolderId::new(id), mid });
+        }
+        let (id, mid) = match tree::row_of(self.conn, self.rules, folder)? {
+            Some((id, _)) => (id, tree::respell(self.conn, self.rules, folder)?),
+            None => {
+                let mut moved = None;
+                for (old, place) in self.places_of(identity)? {
+                    if place.volume() != folder.volume() || self.leased_by_other(&place)? {
+                        continue;
+                    }
+                    if !holds(&place, identity) {
+                        moved = Some(old);
+                        break;
+                    }
+                }
+                let row = match moved {
+                    Some(old) => tree::move_folder(self.conn, self.rules, old, folder)?,
+                    None => tree::ensure_place(self.conn, self.rules, folder)?,
+                };
+                tree::name_directory(self.conn, row.0, identity)?;
+                row
+            }
+        };
+        tree::name_directory(self.conn, id, identity)?;
+        self.folder_ids.insert(key, (id, mid));
+        Ok(Folder { id: FolderId::new(id), mid })
+    }
+
+    /// The folder rows that name the directory `identity` (`directories`), each with its place, by id.
+    fn places_of(&mut self, identity: FileIdentity) -> Result<Vec<(i64, Location)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.id, v.serial, f.path FROM folders f
+             JOIN directories d ON d.id = f.directory_id
+             JOIN volumes v ON v.id = f.volume
+             WHERE d.volume = (SELECT id FROM volumes WHERE serial = ?1) AND d.file_ref = ?2
+             ORDER BY f.id",
+        )?;
+        let rows = stmt.query_map(
+            params![crate::convert::identity_to_sql(identity.volume), crate::convert::identity_to_sql(identity.file_index)],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)),
+        )?;
+        let mut places = Vec::new();
+        for row in rows {
+            let (id, serial, path) = row?;
+            places.push((id, crate::types::stored_location(self.rules, serial, &path)?));
+        }
+        Ok(places)
+    }
+
+    /// Whether `place` is under a library folder another walk holds the lease of (not this walk's).
+    fn leased_by_other(&mut self, place: &Location) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT v.serial, l.root FROM scan_leases l JOIN volumes v ON v.id = l.volume
+             WHERE l.kind = 'scan' AND l.id <> ?1",
+        )?;
+        let leases = stmt.query_map([self.scan], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        for lease in leases {
+            let (serial, root) = lease?;
+            let root = crate::types::stored_location(self.rules, serial, &root)?;
+            if self.rules.location_under(place, &root) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Record a file the scan found at `folder`, by identity. A file moved or renamed keeps its row, and so does one whose

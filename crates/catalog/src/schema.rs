@@ -428,6 +428,8 @@ mod tests {
         ("border_marks_stamp_insert", "schema::each_user_visible_change_names_its_file"),
         ("border_marks_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
         ("counts_files_inserted", "counts::the_counts_follow_every_kind_of_write"),
+        ("folders_directory_deleted", "tree::a_directory_goes_with_its_last_folder"),
+        ("folders_directory_moved", "tree::a_directory_goes_when_its_last_folder_names_another"),
         ("counts_files_updated", "counts::the_counts_follow_every_kind_of_write"),
         ("counts_files_deleted", "counts::a_file_delete_takes_its_analysis_and_writes_once"),
         ("counts_analysis_inserted", "counts::the_counts_follow_every_kind_of_write"),
@@ -591,11 +593,13 @@ mod tests {
         assert_eq!(Schema::read(&conn, SEEDS).unwrap().difference(current_expected().unwrap()), None);
     }
 
-    /// The rows every fixture of these tests hangs its files from: one scan, volume, `mfolders` row and folder, all id 1.
+    /// The rows every fixture of these tests hangs its files from: one volume, `mfolders` row, folder (its volume's root,
+    /// id 1) and scan, all id 1.
     const ONE_FOLDER: &str = "INSERT INTO volumes(id, serial) VALUES (1, 1);
-         INSERT INTO scans(id, volume, root, started) VALUES (1, 1, x'00', 0);
          INSERT INTO mfolders(id, key) VALUES (1, x'01');
-         INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, x'01', x'01', 1);";
+         INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+             VALUES (1, NULL, x'', x'', 1, x'', x'01', 1);
+         INSERT INTO scans(id, folder_id, started) VALUES (1, 1, 0);";
 
     /// A fresh catalog with two files (ids 1 and 2) in one folder, for the tests of the layout's own rules.
     fn fresh_with_two_files() -> Connection {
@@ -635,17 +639,23 @@ mod tests {
         let link: i64 = conn.query_row("SELECT max(id) FROM links", [], |r| r.get(0)).unwrap();
         assert_eq!(link, 3, "link 2 (gone with its file) is not reissued");
 
-        conn.execute("INSERT INTO roots(volume, path, added) VALUES (1, x'01', 0), (1, x'02', 0)", []).unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid) VALUES
+                 (2, 1, x'02', x'02', 1, x'02', x'02', 1), (3, 1, x'03', x'03', 1, x'03', x'03', 1),
+                 (4, 1, x'04', x'04', 1, x'04', x'04', 1);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO roots(folder_id, added) VALUES (2, 0), (3, 0)", []).unwrap();
         conn.execute("DELETE FROM roots WHERE id = 2", []).unwrap();
-        conn.execute("INSERT INTO roots(volume, path, added) VALUES (1, x'03', 0)", []).unwrap();
+        conn.execute("INSERT INTO roots(folder_id, added) VALUES (4, 0)", []).unwrap();
         let root: i64 = conn.query_row("SELECT max(id) FROM roots", [], |r| r.get(0)).unwrap();
         assert_eq!(root, 3, "root 2 is not reissued");
 
-        conn.execute("INSERT INTO folders(volume, path, path_key, mid) VALUES (1, x'02', x'02', 1)", []).unwrap();
-        conn.execute("DELETE FROM folders WHERE id = 2", []).unwrap();
-        conn.execute("INSERT INTO folders(volume, path, path_key, mid) VALUES (1, x'03', x'03', 1)", []).unwrap();
+        conn.execute("INSERT INTO folders(parent_id, name, name_key, volume, path, path_key, mid) VALUES (1, x'05', x'05', 1, x'05', x'05', 1)", []).unwrap();
+        conn.execute("DELETE FROM folders WHERE id = 5", []).unwrap();
+        conn.execute("INSERT INTO folders(parent_id, name, name_key, volume, path, path_key, mid) VALUES (1, x'06', x'06', 1, x'06', x'06', 1)", []).unwrap();
         let folder: i64 = conn.query_row("SELECT max(id) FROM folders", [], |r| r.get(0)).unwrap();
-        assert_eq!(folder, 3, "folder 2 is not reissued");
+        assert_eq!(folder, 6, "folder 5 is not reissued");
     }
 
     /// `hashes_owed` is a queue of analyses: its row goes with its analysis, whether the analysis is deleted or its file is.
@@ -683,7 +693,12 @@ mod tests {
     #[test]
     fn a_move_or_missing_flip_unparks_the_queued_writes() {
         let conn = fresh_with_two_files();
-        conn.execute("INSERT INTO folders(id, volume, path, path_key, mid) VALUES (2, 1, x'02', x'02', 1)", []).unwrap();
+        conn.execute(
+            "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+             VALUES (2, 1, x'02', x'02', 1, x'02', x'02', 1)",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO file_writes(file_id, kind, value, queued, parked_folder) VALUES
                  (1, 'rating', 3, 0, 1), (1, 'rotation', 1, 0, 1), (2, 'rating', 4, 0, 1)",
@@ -810,7 +825,11 @@ mod tests {
     #[test]
     fn folders_count_their_present_files() {
         let conn = fresh_with_two_files();
-        conn.execute_batch("INSERT INTO folders(id, volume, path, path_key, mid) VALUES (2, 1, x'02', x'02', 1);").unwrap();
+        conn.execute_batch(
+            "INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+             VALUES (2, 1, x'02', x'02', 1, x'02', x'02', 1);",
+        )
+        .unwrap();
         let present = |id: i64| -> i64 {
             conn.query_row("SELECT present FROM folders WHERE id = ?1", [id], |r| r.get(0)).unwrap()
         };

@@ -183,6 +183,14 @@ impl PathRules {
         out
     }
 
+    /// The bytes of a place's parts as a folder row's `path` holds them: the parts joined by the separator, with no anchor
+    /// and no root separator (`''` for a volume's root). [`PathRules::parse_bytes`] reads them back as a place.
+    pub fn join_parts(self, parts: &[Name]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.push_parts(&mut out, parts);
+        out
+    }
+
     /// The parts appended to `out`, joined by the separator (no anchor, no root separator).
     pub(crate) fn push_parts(self, out: &mut Vec<u8>, parts: &[Name]) {
         let sep = self.sep_byte();

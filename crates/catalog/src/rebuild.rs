@@ -49,6 +49,7 @@ use crate::lifecycle::{in_use, recompute_keys, rules_mismatch};
 use crate::progress::{FreeSpace, PrepareProgress};
 use crate::schema::{Hooks, SchemaSet, Step, bring_to, register, version_in};
 use crate::transaction::checkpoint_truncate;
+use crate::tree;
 use crate::types::{Rebuilt, key_version_text, rules_name};
 use pg_model::progress::PreparePhase;
 use pg_platform::mounts::MountTable;
@@ -509,6 +510,27 @@ fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
 }
 
 /// Whether the step `step` is done: its progress row says so.
+/// The folder tree's shape, once the copy is whole: every row with a parent has the path its parent's path and its name
+/// make (the path is the parts joined, `tree::values`), and a volume's root has none. The foreign keys are checked by
+/// [`Rebuild::verify`]'s other steps. The check is one read, so it is not a resumable step: it can run again on the same
+/// copy. Compared as bytes (the names are not UTF-8 in general), so the joined text is cast back to a blob.
+fn verify_tree(conn: &Connection, rules: PathRules) -> Result<()> {
+    let sep = char::from(rules.sep_byte()).to_string();
+    let broken: i64 = conn.query_row(
+        "SELECT count(*) FROM main.folders AS c JOIN main.folders AS p ON p.id = c.parent_id
+         WHERE c.path <> CAST(CASE WHEN p.path = X'' THEN c.name ELSE p.path || ?1 || c.name END AS BLOB)",
+        [sep],
+        |r| r.get(0),
+    )?;
+    if broken != 0 {
+        return Err(Error::step(
+            "checking the folder tree",
+            Orphan(format!("{broken} folder rows whose path is not their parent's path and their name")),
+        ));
+    }
+    Ok(())
+}
+
 fn is_done(conn: &Connection, step: &str) -> rusqlite::Result<bool> {
     let done = conn
         .query_row("SELECT done FROM rebuild_progress WHERE step = ?1", [step], |r| r.get::<_, i64>(0))
@@ -583,7 +605,8 @@ fn carry_columns(
     let mut pairs: Vec<(String, String)> = Vec::new();
     if matches!(table, "folders" | "folder_failures") {
         for column in new {
-            if column == "path_key" || column == "mid" {
+            // The keys and the tree's columns are made here or by the steps after the copy, whatever the old layout held.
+            if column == "path_key" || column == "mid" || (table == "folders" && matches!(column.as_str(), "parent_id" | "name" | "name_key")) {
                 continue;
             }
             if let Some(value) = located(table, column, new, old, full_paths) {
@@ -598,6 +621,15 @@ fn carry_columns(
         }
         // The id's decimal digits: unique to the row, and never a key a folder gets (a key ends in a terminator byte).
         pairs.push(("path_key".to_string(), "CAST(id AS BLOB)".to_string()));
+        if table == "folders" {
+            // The tree's columns, placeholders until `tree::link_carried` links the rows: a volume's root has its NULL parent
+            // and empty name (the CHECKs' pair), and any other row is its own parent, unique to it, with its id as its name.
+            let path = pairs.iter().find(|(column, _)| column == "path").map_or_else(|| "path".to_string(), |(_, v)| v.clone());
+            let root = format!("(({path}) = X'')");
+            pairs.push(("parent_id".to_string(), format!("CASE WHEN {root} THEN NULL ELSE id END")));
+            pairs.push(("name".to_string(), format!("CASE WHEN {root} THEN X'' ELSE CAST(id AS BLOB) END")));
+            pairs.push(("name_key".to_string(), format!("CASE WHEN {root} THEN X'' ELSE CAST(id AS BLOB) END")));
+        }
         if new.iter().any(|c| c == "mid") {
             let mid = placeholder.ok_or(Error::Stored { what: "the merged folders are made before the folders" })?;
             pairs.push(("mid".to_string(), mid.to_string()));
@@ -623,6 +655,114 @@ fn carry_columns(
         }
     }
     Ok(pairs)
+}
+
+/// The tables the copy's second pass carries, after the folder tree is linked (`copy:tree`): those that name a place, and
+/// those that name a root (the notices and scan requests), which are carried after the roots.
+const DEFERRED: &[&str] = &[
+    "roots",
+    "root_removals",
+    "scans",
+    "write_parked_roots",
+    "write_parked_folders",
+    "folder_failures",
+    "scan_requests",
+    "notices",
+];
+
+/// The tables that name their folder by its place, with the column the old layout stored the place in (its full path, or its
+/// place with its volume): [`carry_places`] carries them, each row's `folder_id` the row of its place.
+const PLACED_ROWS: &[(&str, &str)] = &[
+    ("roots", "path"),
+    ("root_removals", "path"),
+    ("scans", "root"),
+    ("write_parked_roots", "path"),
+    ("folder_failures", "path"),
+];
+
+/// Carries the rows of a [`PLACED_ROWS`] table: each row's `folder_id` is the row of its place, made with its chain when the
+/// tree lacks it ([`tree::ensure_place`]), and its other columns are the old row's. The place is the old volume's and the
+/// stored place when the old table had a volume, else the stored full path made a location by the locator. A row whose
+/// place is not located is not carried, nor is a row whose root was not (the table names it), and the copy's log counts
+/// them ([`located_filter`]).
+fn carry_places(
+    tx: &Transaction<'_>,
+    rules: PathRules,
+    table: &str,
+    path_col: &str,
+    locator: Option<&Locator>,
+) -> Result<()> {
+    let (source, old) = carry_source(tx, table)?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let new = table_columns(tx, "main", table)?;
+    let keys = key_columns(tx, "carried", source)?;
+    let [key] = keys.as_slice() else {
+        return Err(Error::Stored { what: "a table that names a place has one key" });
+    };
+    let has_volume = old.iter().any(|c| c == "volume");
+    // A layout that names its folder by id already keeps that id (its folders are carried under theirs).
+    let has_folder = old.iter().any(|c| c == "folder_id");
+    let columns: Vec<&str> = new
+        .iter()
+        .map(String::as_str)
+        .filter(|c| (has_folder || *c != "folder_id") && old.iter().any(|o| o.as_str() == *c))
+        .collect();
+    let roots: Vec<String> = ["root", "root_id"]
+        .iter()
+        .filter(|c| columns.contains(*c))
+        .map(|c| format!("{c} IN (SELECT id FROM main.roots)"))
+        .collect();
+    let guard = if roots.is_empty() { "1".to_string() } else { roots.join(" AND ") };
+    if has_folder {
+        let cols = columns.join(", ");
+        tx.execute(&format!("INSERT INTO main.{table} ({cols}) SELECT {cols} FROM carried.{source} WHERE {guard}"), [])?;
+        return Ok(());
+    }
+    let (serial, join) = if has_volume {
+        ("v.serial", "LEFT JOIN main.volumes v ON v.id = s.volume")
+    } else {
+        ("NULL", "")
+    };
+    let rows: Vec<(Value, Value, Value)> = tx
+        .prepare(&format!("SELECT s.{key}, s.{path_col}, {serial} FROM carried.{source} s {join}"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let cols = columns.join(", ");
+    let mut dropped = 0_u64;
+    for (key_value, path_value, serial_value) in rows {
+        let location = match (bytes_of(&path_value), &serial_value) {
+            (Some(bytes), Value::Integer(volume)) => rules.parse_location(volume.cast_unsigned(), bytes),
+            (Some(bytes), _) => locator.and_then(|locator| locator.locate(&rules.parse_bytes(bytes)?)),
+            (None, _) => None,
+        };
+        let Some(location) = location else {
+            dropped += 1;
+            continue;
+        };
+        let (folder, _) = tree::ensure_place(tx, rules, &location)?;
+        tx.execute(
+            &format!(
+                "INSERT INTO main.{table} (folder_id, {cols}) SELECT ?1, {cols} FROM carried.{source} \
+                 WHERE {key} = ?2 AND {guard}"
+            ),
+            params![folder, key_value],
+        )?;
+    }
+    if dropped > 0 {
+        tracing::warn!(table, rows = dropped, "rows not carried: their place is not located");
+    }
+    Ok(())
+}
+
+/// The bytes of a stored path (a blob, or text from an older layout); `None` for any other value.
+fn bytes_of(value: &Value) -> Option<&[u8]> {
+    match value {
+        Value::Blob(bytes) => Some(bytes.as_slice()),
+        Value::Text(text) => Some(text.as_bytes()),
+        _ => None,
+    }
 }
 
 /// The column of each table that held a full path in a layout before locations, and is a place now (its volume in the
@@ -722,6 +862,9 @@ pub(crate) const CARRIED: &[&str] = &[
     // Before the walks, folders, files and library folders, which hold its ids: the old file's, or made from its files'
     // serials ([`converted`]); a carry of full paths then adds the volumes its paths are placed on ([`Locator`]).
     "volumes",
+    // The directories' identities (a volume's file references of directories): their ids and identities are facts about
+    // the disk. The folders' `directory_id` is not carried: a folder names its directory again at its next scan.
+    "directories",
     "scans",
     // Made, not copied: one placeholder the folders hold until the keys are made ([`crate::lifecycle::recompute_keys`]).
     "mfolders",
@@ -1121,46 +1264,32 @@ impl<'a> Run<'a> {
         } else {
             None
         };
-        for table in CARRIED {
-            let step = format!("copy:{table}");
-            if *table == "scans"
-                && let Some(locator) = &locator
-            {
-                // Before the first row that names a volume (the walks are first): every volume a path may be placed on.
-                self.once(conn, "copy:located-volumes", |tx| {
-                    let mut stmt = tx.prepare(
-                        "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(serial) DO UPDATE SET
-                             label = CASE WHEN excluded.label <> '' THEN excluded.label ELSE label END,
-                             guid_path = CASE WHEN excluded.guid_path <> '' THEN excluded.guid_path ELSE guid_path END",
-                    )?;
-                    for (serial, label, guid_path) in locator.volumes() {
-                        stmt.execute(params![serial.cast_signed(), label, guid_path])?;
-                    }
-                    Ok(())
-                })?;
-            }
-            if is_done(conn, &step)? {
-                continue;
-            }
-            match *table {
-                "meta" => self.copy_meta(conn, &step)?,
-                "mfolders" => self.once(conn, &step, |tx| {
-                    tx.execute("INSERT OR IGNORE INTO mfolders(key) VALUES (x'00')", [])?;
-                    Ok(())
-                })?,
-                "volumes" if !old_has_volumes => self.once(conn, &step, |tx| {
-                    if table_columns(tx, "carried", "files")?.iter().any(|c| c == "volume") {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files \
-                             WHERE volume IS NOT NULL",
-                            [],
-                        )?;
-                    }
-                    Ok(())
-                })?,
-                _ => self.copy_batches(conn, table, old_has_volumes, full_paths, &step)?,
-            }
+        if let Some(locator) = &locator {
+            // Before the first row that names a volume: every volume a path may be placed on.
+            self.once(conn, "copy:located-volumes", |tx| {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(serial) DO UPDATE SET
+                         label = CASE WHEN excluded.label <> '' THEN excluded.label ELSE label END,
+                         guid_path = CASE WHEN excluded.guid_path <> '' THEN excluded.guid_path ELSE guid_path END",
+                )?;
+                for (serial, label, guid_path) in locator.volumes() {
+                    stmt.execute(params![serial.cast_signed(), label, guid_path])?;
+                }
+                Ok(())
+            })?;
+        }
+        // The first pass: the tables that name no root or place. Then the keys of the folders, and the folder tree of them
+        // (`tree::link_carried`); then the second pass, the tables that name a root or a folder by its place.
+        let locator = locator.as_deref();
+        for table in CARRIED.iter().copied().filter(|table| !DEFERRED.contains(table)) {
+            self.copy_one(conn, table, old_has_volumes, full_paths, locator)?;
+        }
+        let (rules, set) = (self.rules, self.set);
+        self.once(conn, "copy:keys", |tx| recompute_keys(tx, rules))?;
+        self.once(conn, "copy:tree", |tx| tree::link_carried(tx, rules).map(|_| ()))?;
+        for table in CARRIED.iter().copied().filter(|table| DEFERRED.contains(table)) {
+            self.copy_one(conn, table, old_has_volumes, full_paths, locator)?;
         }
         if full_paths {
             // What the carry of full paths left out, logged by table: the rows whose path neither the mount table nor the old
@@ -1191,8 +1320,6 @@ impl<'a> Run<'a> {
             }
             Ok(())
         })?;
-        let (rules, set) = (self.rules, self.set);
-        self.once(conn, "copy:keys", |tx| recompute_keys(tx, rules))?;
         self.once(conn, "copy:convert", |tx| {
             // The migrations' conversions, in order: none before the first release (the baseline is edited in place).
             for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
@@ -1205,6 +1332,46 @@ impl<'a> Run<'a> {
         self.once(conn, "copy:sequences", carry_sequences)?;
         conn.execute_batch("DETACH DATABASE carried")?;
         Ok(())
+    }
+
+    /// One table of the copy, unless its step is done: the meta, the merged folders, the volumes, a table that names a place
+    /// ([`carry_places`]), or its batches.
+    fn copy_one(
+        &mut self,
+        conn: &mut Connection,
+        table: &str,
+        old_has_volumes: bool,
+        full_paths: bool,
+        locator: Option<&Locator>,
+    ) -> Result<()> {
+        let step = format!("copy:{table}");
+        if is_done(conn, &step)? {
+            return Ok(());
+        }
+        let rules = self.rules;
+        match table {
+            "meta" => self.copy_meta(conn, &step),
+            "mfolders" => self.once(conn, &step, |tx| {
+                tx.execute("INSERT OR IGNORE INTO mfolders(key) VALUES (x'00')", [])?;
+                Ok(())
+            }),
+            "volumes" if !old_has_volumes => self.once(conn, &step, |tx| {
+                if table_columns(tx, "carried", "files")?.iter().any(|c| c == "volume") {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO main.volumes(serial) SELECT DISTINCT volume FROM carried.files \
+                         WHERE volume IS NOT NULL",
+                        [],
+                    )?;
+                }
+                Ok(())
+            }),
+            _ => match PLACED_ROWS.iter().find(|(placed, _)| *placed == table) {
+                Some(&(_, path_col)) => {
+                    self.once(conn, &step, |tx| carry_places(tx, rules, table, path_col, locator))
+                }
+                None => self.copy_batches(conn, table, old_has_volumes, full_paths, &step),
+            },
+        }
     }
 
     /// One step as one transaction: `work` runs in it, and the step is marked done with it.
@@ -1346,6 +1513,7 @@ impl<'a> Run<'a> {
     /// Verify: every foreign key of every table, checked by a paged keyset read of the child table. A page with an orphan is
     /// a data error, so the rows are not carried.
     fn verify(&mut self, conn: &mut Connection) -> Result<()> {
+        verify_tree(conn, self.rules)?;
         let tables: Vec<String> = {
             let mut stmt = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")?;
             let rows: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1826,20 +1994,30 @@ mod oracle {
             None
         };
         let mut placeholder = None;
-        for table in CARRIED {
+        if let Some(locator) = &locator {
+            for (serial, label, guid_path) in locator.volumes() {
+                tx.execute(
+                    "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(serial) DO NOTHING",
+                    params![serial.cast_signed(), label, guid_path],
+                )?;
+            }
+        }
+        // The copy's order, as the copy runs it: the first pass, the keys and the tree, then the second pass.
+        let (first, second): (Vec<&str>, Vec<&str>) = CARRIED.iter().copied().partition(|t| !DEFERRED.contains(t));
+        let mut linked = false;
+        for table in first.iter().chain(second.iter()) {
+            if !linked && DEFERRED.contains(table) {
+                recompute_keys(&tx, rules)?;
+                crate::tree::link_carried(&tx, rules)?;
+                linked = true;
+            }
+            if let Some(&(_, path_col)) = PLACED_ROWS.iter().find(|(placed, _)| *placed == *table) {
+                carry_places(&tx, rules, table, path_col, locator.as_deref())?;
+                continue;
+            }
             let new_columns = table_columns(&tx, "main", table)?;
             let (source, old_columns) = carry_source(&tx, table)?;
-            if *table == "scans"
-                && let Some(locator) = &locator
-            {
-                for (serial, label, guid_path) in locator.volumes() {
-                    tx.execute(
-                        "INSERT INTO main.volumes(serial, label, guid_path) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(serial) DO NOTHING",
-                        params![serial.cast_signed(), label, guid_path],
-                    )?;
-                }
-            }
             let filter = if full_paths {
                 located_filter(table, &old_columns).map_or_else(String::new, |f| format!(" WHERE {f}"))
             } else {
@@ -1911,7 +2089,6 @@ mod oracle {
              AND NOT EXISTS (SELECT 1 FROM main.links WHERE file_id = files.id AND missing = 0)",
             [],
         )?;
-        recompute_keys(&tx, rules)?;
         for step in set.migrations.iter().flat_map(|migration| migration.steps.iter()) {
             if let Step::Rust(convert) = *step {
                 convert(&tx, Source::Carried, rules)?;
@@ -1952,6 +2129,20 @@ mod tests {
     use crate::test_support::versions;
     use pg_platform::native::PATH_RULES;
     use pg_testkit::run_folder;
+
+    /// The tree's check: a tree whose rows make their parents' paths and names passes; a row whose path is another is
+    /// refused, under either rules.
+    #[test]
+    fn a_tree_whose_paths_are_not_their_parents_and_names_is_refused() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let c = crate::test_support::rooted(rules);
+            let deep = crate::browse::fixtures::spelled(rules, r"D:\r\a\b");
+            let b = tree::ensure_place(&c.conn, rules, &crate::test_support::p(rules, &deep)).unwrap().0;
+            verify_tree(&c.conn, rules).unwrap();
+            c.conn.execute("UPDATE folders SET path = CAST('x' AS BLOB) WHERE id = ?1", [b]).unwrap();
+            assert!(verify_tree(&c.conn, rules).is_err(), "a row whose path is not its parent's path and name is refused");
+        }
+    }
 
     #[test]
     fn an_attach_of_an_absent_path_read_only_creates_nothing() {
@@ -2119,7 +2310,8 @@ mod tests {
                 "DROP INDEX files_identity;
                  INSERT INTO volumes(serial) VALUES (1);
                  INSERT INTO mfolders(key) VALUES (x'01');
-                 INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('/a' AS BLOB), x'0101', 1);
+                 INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid) VALUES
+                     (3, NULL, x'', x'', 1, x'', x'00', 1), (1, 3, x'61', x'61', 1, x'61', x'61', 1);
                  INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
                      VALUES (1, 1, 5, 0, 1, 1, 0, 1, 0, 0, 1), (2, 1, 5, 0, 1, 1, 0, 1, 0, 0, 1);
                  INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
@@ -2157,7 +2349,8 @@ mod tests {
                  ALTER TABLE files_log RENAME COLUMN link_id TO file_id;
                  INSERT INTO volumes(serial) VALUES (1);
                  INSERT INTO mfolders(key) VALUES (x'01');
-                 INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('/a' AS BLOB), x'0101', 1);
+                 INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid) VALUES
+                     (3, NULL, x'', x'', 1, x'', x'00', 1), (1, 3, x'61', x'61', 1, x'61', x'61', 1);
                  INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed, folder_id, mid, name, ext,
                                    pending, seq, content_gen)
                      VALUES (1, 1, 11, 0, 10, 100, 0, 3, 1, 1, x'61', 1, 1, 0, 1),
@@ -2223,8 +2416,9 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO volumes(serial) VALUES (1);
              INSERT INTO mfolders(key) VALUES (x'01'), (x'02');
-             INSERT INTO folders(id, volume, path, path_key, mid) VALUES (1, 1, CAST('/a' AS BLOB), x'0101', 1),
-                 (2, 1, CAST('/b' AS BLOB), x'0202', 2);
+             INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid) VALUES
+                 (3, NULL, x'', x'', 1, x'', x'00', 1), (1, 3, x'61', x'61', 1, x'61', x'61', 1),
+                 (2, 3, x'62', x'62', 1, x'62', x'62', 2);
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
              INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
                  SELECT i, 1, i, 0, i * 10, 1000 + i, CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END, 0, 0, 0, 1 FROM n;

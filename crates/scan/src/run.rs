@@ -16,6 +16,9 @@ use pg_platform::names::units_of;
 use pg_span::Counts;
 
 use crate::error::{Error, ScanError, lost, out_of_space, removed};
+#[cfg(feature = "bench")]
+use crate::holds::Unknown;
+use crate::holds::{Holds, OnDisk};
 use crate::listing::{Listing, open_folder};
 use crate::pace::{BATCH, Pacing, RENEW_EVERY, Start};
 use crate::place::RootAt;
@@ -48,7 +51,8 @@ pub fn scan(catalog: &mut Catalog, root: &Location, mounts: &MountTable, ctl: &C
     if let Err(reason) = check_folder(catalog.rules(), &full) {
         return Err(refuse(catalog, root, ctl, reason)?);
     }
-    walk(catalog, root, &full, ctl, &mut Lister::new())
+    let rules = catalog.rules();
+    walk(catalog, root, &full, ctl, &mut Lister::new(), &mut OnDisk::new(mounts, rules))
 }
 
 /// The refusal of `root` for `reason`, recorded in the folder ledger: the [`ScanError::Refused`] to return, or the error
@@ -75,7 +79,7 @@ pub fn scan_with<L: Listing>(
     ctl: &Control,
     lister: &mut L,
 ) -> Result<ScanStats, ScanError> {
-    walk(catalog, root, full, ctl, lister)
+    walk(catalog, root, full, ctl, lister, &mut Unknown)
 }
 
 /// The walk of `root` at the full path `full`, over any listing: [`scan`] after its check. The root is opened and the
@@ -86,8 +90,9 @@ pub(crate) fn walk<L: Listing>(
     full: &RulePath,
     ctl: &Control,
     lister: &mut L,
+    holds: &mut dyn Holds,
 ) -> Result<ScanStats, ScanError> {
-    walk_in_batches(catalog, root, full, ctl, lister, BATCH, RENEW_EVERY)
+    walk_in_batches(catalog, root, full, ctl, lister, holds, BATCH, RENEW_EVERY)
 }
 
 /// `walk`, writing a batch once it holds `batch_size` entries (`BATCH`; the tests use small ones, to cross it), and
@@ -98,6 +103,7 @@ pub(crate) fn walk_in_batches<L: Listing>(
     full: &RulePath,
     ctl: &Control,
     lister: &mut L,
+    holds: &mut dyn Holds,
     batch_size: usize,
     renew_every: Duration,
 ) -> Result<ScanStats, ScanError> {
@@ -108,7 +114,7 @@ pub(crate) fn walk_in_batches<L: Listing>(
         frames_ram: FRAMES_RAM,
         inline_entries: INLINE_ENTRIES,
     };
-    walk_paced(catalog, root, full, ctl, lister, pacing)
+    walk_paced(catalog, root, full, ctl, lister, holds, pacing)
 }
 
 /// [`walk_in_batches`] with its pacing given whole: `pacing.workers` workers list folders ahead of the walk, each on a
@@ -121,6 +127,7 @@ pub(crate) fn walk_paced<L: Listing>(
     full: &RulePath,
     ctl: &Control,
     lister: &mut L,
+    holds: &mut dyn Holds,
     pacing: Pacing,
 ) -> Result<ScanStats, ScanError> {
     // The scan's span: its setup, its walk and its post-walk work (pairing, missing marks) are its children. The
@@ -165,6 +172,7 @@ pub(crate) fn walk_paced<L: Listing>(
         Start { path: full, at: RootAt::new(root.clone(), full), dir: root_dir, device: root_device, volume: root_volume },
         ctl,
         lister,
+        holds,
         pacing,
         &mut partial,
     )

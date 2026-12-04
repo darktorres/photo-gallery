@@ -117,7 +117,9 @@ pub(crate) fn skipped_folders(conn: &Connection, rules: PathRules, skipped: &[Sk
 /// The library folders on `conn` (a transaction's too), by location (volume serial, then place), with their ids.
 pub(crate) fn roots_on(conn: &Connection, rules: PathRules) -> Result<Vec<Root>> {
     // Ordered here, not in SQL: a serial is stored signed, and the order is the unsigned one.
-    let mut stmt = conn.prepare_cached("SELECT r.id, v.serial, r.path FROM roots r JOIN volumes v ON v.id = r.volume")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.id, v.serial, f.path FROM roots r JOIN folders f ON f.id = r.folder_id JOIN volumes v ON v.id = f.volume",
+    )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)))?;
     let mut roots = Vec::new();
     for row in rows {
@@ -178,12 +180,14 @@ pub enum SkipReason {
 /// folder's volume), `?4` its `path_key` (its location's: the row's identity, one row per folder, whatever the
 /// spelling), `?5` the reason, `?6` the error, `?7` the walk. A folder already recorded keeps its serial and its first
 /// sighting.
+/// A folder the walk failed on, in the ledger: `?1` the library folder it is under, `?2` the folder's row (made by the
+/// caller, `tree::ensure_place`), `?3` the reason, `?4` the error, `?5` the walk. One row per folder: a row already there
+/// keeps its serial and takes the new reason, error and walk.
 pub(crate) const FOLDER_FAILED: &str =
-    "INSERT INTO folder_failures(root, volume, path, path_key, reason, error, walk, first_seen)
-     SELECT ?1, r.volume, ?3, ?4, ?5, ?6, ?7, unixepoch() FROM roots r
-     WHERE r.id = ?1 AND r.path = ?2 AND r.volume = (SELECT id FROM volumes WHERE serial = ?8)
-     ON CONFLICT(path_key) DO UPDATE SET root = excluded.root, volume = excluded.volume, path = excluded.path,
-         reason = excluded.reason, error = excluded.error, walk = excluded.walk";
+    "INSERT INTO folder_failures(root, folder_id, reason, error, walk, first_seen)
+     VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
+     ON CONFLICT(folder_id) DO UPDATE SET root = excluded.root, reason = excluded.reason, error = excluded.error,
+         walk = excluded.walk";
 
 /// A catalog that `Catalog::prepare` moved aside, and why: its schema differed from this
 /// build's, or it was not a database. The new catalog is made from this build's schema and takes the old one's rows

@@ -109,30 +109,76 @@ impl Drop for WriteHolds {
     }
 }
 
-/// A folder's stored bytes, its `path_key`, and its merged folder (`mfolders.id`, made if there is none), from its path
-/// text (as the tests write it) under the catalog's rules.
-pub(crate) fn folder_row(c: &Catalog, path: &str) -> Result<FolderRow> {
-    let location = location(c.rules(), path)?;
-    let mid = crate::lifecycle::merged_folder(&c.conn, &c.rules().folder_key(location.parts()))?;
-    let volume = crate::types::volume_id(&c.conn, location.volume())?;
-    Ok(FolderRow {
-        place: c.rules().join(location.place()),
-        path_key: c.rules().location_key(&location),
-        mid,
-        volume,
-    })
+/// The first id the tree's own rows take in a test catalog. A test names its folders by small ids of its own, and the places
+/// above a folder (made by the tree, [`fixture_folder`]) take ids from here up, so the two never meet.
+const FIXTURE_IDS: i64 = 1_000_000;
+
+/// Gives the folder row `from` the id `to`, and every row whose foreign key names `from` the new id (test-only: a test names
+/// its folders by its own ids, and a tree row made before the test named one takes the test's). Foreign keys are off for
+/// the move, and back on as they were.
+fn retarget(conn: &Connection, from: i64, to: i64) -> Result<()> {
+    let refs: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT m.name, f.\"from\" FROM sqlite_schema m JOIN pragma_foreign_key_list(m.name) f
+             WHERE m.type = 'table' AND f.\"table\" = 'folders' AND f.\"to\" = 'id'",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 0;
+    conn.pragma_update(None, "foreign_keys", false)?;
+    for (table, column) in &refs {
+        conn.execute(&format!("UPDATE \"{table}\" SET \"{column}\" = ?1 WHERE \"{column}\" = ?2"), [to, from])?;
+    }
+    conn.execute("UPDATE folders SET id = ?1 WHERE id = ?2", [to, from])?;
+    conn.pragma_update(None, "foreign_keys", was_on)?;
+    Ok(())
 }
 
-/// A folder's row as a test writes it ([`folder_row`]).
-pub(crate) struct FolderRow {
-    /// Its place's bytes (`folders.path`).
-    pub place: Vec<u8>,
-    /// Its location's key (`folders.path_key`).
-    pub path_key: Vec<u8>,
-    /// Its merged folder (`folders.mid`).
-    pub mid: i64,
-    /// Its volume, interned (`folders.volume`).
-    pub volume: i64,
+/// Frees the folder id `id` for a test's folder: the row that holds it (another folder's, made earlier, such as the root
+/// `rooted` made under id 1) moves to the next id the tree would take ([`retarget`]).
+fn free_id(conn: &Connection, id: i64) -> Result<()> {
+    let held: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1)", [id], |r| r.get(0))?;
+    if held {
+        let fresh: i64 = conn.query_row(
+            "UPDATE sqlite_sequence SET seq = seq + 1 WHERE name = 'folders' RETURNING seq",
+            [],
+            |r| r.get(0),
+        )?;
+        retarget(conn, id, fresh)?;
+    }
+    Ok(())
+}
+
+/// The folder row of `path` (a test's text, [`location`]), with id `id` when one is given (a row the path has is moved to
+/// that id, [`retarget`]), or else with the next id (the row the tree has, or makes). The places above it are made by the tree when it lacks
+/// them, so the row's parent is the row of its parent place. Returns the row's id.
+pub(crate) fn fixture_folder(c: &Catalog, id: Option<i64>, path: &str) -> Result<i64> {
+    let (conn, rules) = (&c.conn, c.rules());
+    let location = location(rules, path)?;
+    conn.execute(
+        "INSERT INTO sqlite_sequence(name, seq) SELECT 'folders', ?1
+         WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'folders')",
+        [FIXTURE_IDS],
+    )?;
+    conn.execute("UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'folders' AND seq < ?1", [FIXTURE_IDS])?;
+    let Some(id) = id else {
+        return Ok(crate::tree::ensure_place(conn, rules, &location)?.0);
+    };
+    if let Some((existing, _)) = crate::tree::row_of(conn, rules, &location)? {
+        // The row the tree made for this place (an ancestor of an earlier fixture, or the root `add_root` made) takes the
+        // test's id, with every row that names it.
+        if existing != id {
+            free_id(conn, id)?;
+            retarget(conn, existing, id)?;
+        }
+        return Ok(id);
+    }
+    free_id(conn, id)?;
+    let parent = match location.split_last() {
+        Some((parent, _)) => Some(crate::tree::ensure_place(conn, rules, &parent)?.0),
+        None => None,
+    };
+    Ok(crate::tree::insert_row(conn, rules, Some(id), &location, parent)?.0)
 }
 
 /// The volume serial of a test's Linux root (`/`), and of any path whose anchor is not a drive letter ([`location`]).

@@ -58,6 +58,7 @@ mod seen_count;
 mod step;
 mod subtree;
 mod transaction;
+mod tree;
 mod tx;
 mod types;
 mod upgrade;

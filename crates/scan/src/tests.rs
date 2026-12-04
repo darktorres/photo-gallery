@@ -20,6 +20,7 @@ use pg_platform::native::{PATH_RULES, Unit};
 
 use crate::error::{Error, ScanError, Space, out_of_space};
 use crate::fake::{self, TreeEntry, TreeListing};
+use crate::holds::Unknown;
 use crate::pace::{BATCH, Pacing, RENEW_EVERY};
 use crate::run;
 use crate::skip::skipped_name;
@@ -92,7 +93,7 @@ fn walk<L: crate::listing::Listing>(
     ctl: &Control,
     lister: &mut L,
 ) -> Result<ScanStats, ScanError> {
-    run::walk(catalog, &at(full), full, ctl, lister)
+    run::walk(catalog, &at(full), full, ctl, lister, &mut Unknown)
 }
 
 /// [`run::walk_in_batches`] of the folder at the fake full path `full`.
@@ -104,7 +105,7 @@ fn walk_in_batches<L: crate::listing::Listing>(
     batch_size: usize,
     renew_every: Duration,
 ) -> Result<ScanStats, ScanError> {
-    run::walk_in_batches(catalog, &at(full), full, ctl, lister, batch_size, renew_every)
+    run::walk_in_batches(catalog, &at(full), full, ctl, lister, &mut Unknown, batch_size, renew_every)
 }
 
 /// [`run::walk_paced`] of the folder at the fake full path `full`.
@@ -115,7 +116,7 @@ fn walk_paced<L: crate::listing::Listing>(
     lister: &mut L,
     pacing: Pacing,
 ) -> Result<ScanStats, ScanError> {
-    run::walk_paced(catalog, &at(full), full, ctl, lister, pacing)
+    run::walk_paced(catalog, &at(full), full, ctl, lister, &mut Unknown, pacing)
 }
 
 /// The root path of the fake tree, under the rules the tests catalog uses.

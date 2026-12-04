@@ -10,11 +10,10 @@
 -- bytes, PathRules::join), so no drive letter is stored (pg_model::location). Its key (`path_key`) is the location's,
 -- PathRules::location_key: the volume's serial leads it, so a key is one volume's and a subtree is one range of keys.
 CREATE TABLE scans(
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    volume   INTEGER NOT NULL REFERENCES volumes(id),
-    root     BLOB NOT NULL,      -- the folder's place
-    started  INTEGER NOT NULL,   -- Unix seconds
-    finished INTEGER
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id INTEGER NOT NULL REFERENCES folders(id),   -- the walked folder: its volume and place (the tree)
+    started   INTEGER NOT NULL,                          -- Unix seconds
+    finished  INTEGER
 );
 
 CREATE TABLE analysis(
@@ -187,9 +186,8 @@ CREATE TABLE file_writes(
 CREATE TABLE folder_failures(
     id         INTEGER PRIMARY KEY,
     root       INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
-    volume     INTEGER NOT NULL REFERENCES volumes(id),
-    path       BLOB NOT NULL,          -- the place, exact bytes, as folders.path
-    path_key   BLOB NOT NULL UNIQUE,   -- the folder's folders.path_key (its location's): one row per folder
+    -- The folder the walk failed on: one row per folder (its place is the folder's, in the tree).
+    folder_id  INTEGER NOT NULL UNIQUE REFERENCES folders(id),
     -- 'unreadable' | 'mount-refused' | 'refused'. A reparse folder is no row: the walk does not fail on it, so its skip
     -- reaches the sweep through the walk's own skip list (`temp.scan_skips`, roots.rs), not through this table.
     reason     TEXT NOT NULL,
@@ -201,8 +199,8 @@ CREATE TABLE folder_failures(
 
 CREATE TABLE scan_leases(
     id        INTEGER PRIMARY KEY,     -- the walk's scans row; -1 for the upgrade's lease (`kind = 'upgrade'`, D16)
-    volume    INTEGER REFERENCES volumes(id), -- the folder it walks, as scans.volume and scans.root (none for the upgrade)
-    root      BLOB NOT NULL,           -- (empty for the upgrade)
+    volume    INTEGER REFERENCES volumes(id), -- the folder it walks: the volume and place of scans.folder_id (none for the upgrade)
+    root      BLOB NOT NULL,           -- the place (empty for the upgrade)
     holder    TEXT NOT NULL,           -- who walks it, for the refusal's words
     heartbeat INTEGER NOT NULL,        -- Unix seconds: renewed with each batch the walk writes
     kind      TEXT NOT NULL DEFAULT 'scan' CHECK (kind IN ('scan', 'upgrade'))
@@ -225,36 +223,31 @@ CREATE TABLE placeholders(
     hash     BLOB NOT NULL
 );
 
+-- A folder being taken out of the library: the removal's marker, which stays until its folders and files are gone.
 CREATE TABLE root_removals(
-    id       INTEGER PRIMARY KEY,
-    volume   INTEGER NOT NULL REFERENCES volumes(id),
-    path     BLOB NOT NULL,
-    started  INTEGER NOT NULL,   -- Unix seconds
-    deferred INTEGER NOT NULL DEFAULT 0,
+    id        INTEGER PRIMARY KEY,
+    folder_id INTEGER NOT NULL UNIQUE REFERENCES folders(id),   -- the library folder's place in the tree
+    started   INTEGER NOT NULL,   -- Unix seconds
+    deferred  INTEGER NOT NULL DEFAULT 0,
     -- The hide and delete steps' watermark (3.4); no step reads it yet.
-    cursor   INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(volume, path)
+    cursor    INTEGER NOT NULL DEFAULT 0
 );
 
--- A library folder: its location (the volume it is on, and its place there), the same root under whatever letter or
--- mount folder the volume has now.
+-- A library folder: the folder row of its place (its volume and place are the folder's). The same root is under whatever
+-- letter or mount folder the volume has now: nothing here names a letter.
 CREATE TABLE roots(
-    id     INTEGER PRIMARY KEY AUTOINCREMENT,
-    volume INTEGER NOT NULL REFERENCES volumes(id),
-    path   BLOB NOT NULL,
-    added  INTEGER NOT NULL,
-    UNIQUE(volume, path)
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id INTEGER NOT NULL UNIQUE REFERENCES folders(id),
+    added     INTEGER NOT NULL
 );
 
 -- The write-back queue's parked roots and folders (step 4.3 uses them; `file_writes.parked_folder` names a parked folder).
 -- `recheck_at` is when the root is probed again; `state` is its state, whose values the queue defines.
 CREATE TABLE write_parked_roots(
     root_id    INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
-    volume     INTEGER NOT NULL REFERENCES volumes(id),
-    path       BLOB NOT NULL,
+    folder_id  INTEGER NOT NULL UNIQUE REFERENCES folders(id),
     recheck_at INTEGER NOT NULL,
-    state      INTEGER NOT NULL,
-    UNIQUE(volume, path)
+    state      INTEGER NOT NULL
 );
 
 -- A folder parked under its root: probed again at `recheck_at`.
@@ -294,20 +287,44 @@ CREATE TABLE volumes(
 -- the id). Not AUTOINCREMENT: nothing keeps an id of it, and a row with no folder is deleted with its last folder.
 CREATE TABLE mfolders(id INTEGER PRIMARY KEY, key BLOB NOT NULL UNIQUE);
 
--- One row per folder, found by path_key: its location's key (the volume's serial, then the place's spelling under the
--- path rules, case-folded on Windows, so one folder is one row whatever its case). path is the place's spelling last
--- seen, for display. mid is its merged folder (mfolders). See pg_model::rules::PathRules::location_key.
--- The path key is unique by the named index `folders_path_key`. `present` is the count of this folder's present links
--- (`links.missing = 0`), kept exact by the `folders_present_*` triggers. `folders_shown` is not here: its meaning is not
--- defined in the plan yet (a column is added only with the change that needs it).
+-- The folder tree: one row per place a folder is at, one tree per volume from the volume's root (the row with the empty
+-- place, which alone has no parent). A place's row is its parent's row and its name, so `parent_id`, `name` and `name_key`
+-- are the truth (`name_key`: the name under the path rules, case-folded on Windows, so siblings that differ only in case
+-- are one row). The derived `path` (the place's parts joined by the separator, '' at the root) and `path_key` (the
+-- location's key: the volume's serial, then the place's key, pg_model::rules::PathRules::location_key) follow from the
+-- chain; `folders_path_key` is unique on the key, which leads with the volume's serial. `mid` is its merged folder
+-- (mfolders). `directory_id` is the identity of the directory the place is (`directories`), NULL until a scan reads it.
+-- `present` is the count of this folder's present links (`links.missing = 0`), kept exact by the `folders_present_*`
+-- triggers. The tree's rules: a child is unique by its parent and name key, and the root is exactly the row without a
+-- parent. A row goes only when nothing names it (its children, links and the rows that name a folder; see
+-- `crates/catalog/src/tree.rs`).
 CREATE TABLE folders(
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id    INTEGER REFERENCES folders(id),   -- NULL: the volume's root
+    name         BLOB NOT NULL,                    -- the place's last part ('' at the root)
+    name_key     BLOB NOT NULL,                    -- its name key ('' at the root)
+    volume       INTEGER NOT NULL REFERENCES volumes(id),
+    path         BLOB NOT NULL,                    -- the place's parts joined ('' at the root)
+    path_key     BLOB NOT NULL,                    -- the location's key
+    mid          INTEGER NOT NULL REFERENCES mfolders(id),
+    directory_id INTEGER REFERENCES directories(id),
+    present      INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(id, mid),
+    UNIQUE(parent_id, name_key),
+    CHECK ((parent_id IS NULL) = (path = X'')),
+    CHECK ((parent_id IS NULL) = (name = X''))
+);
+
+-- A directory's identity, as a file's is `files`: one row per directory on a volume, by its file reference. The
+-- folder rows of the places the directory is listed at name it (`folders.directory_id`). A link followed to a directory
+-- lists it at a second place, so one directory can have several folder rows, and the volume of the place can differ from
+-- the directory's. The row goes with its last folder row (`folders_directory_*` below). Its state (what a walk read of
+-- it) is added with the walk that reads it.
+CREATE TABLE directories(
+    id       INTEGER PRIMARY KEY,
     volume   INTEGER NOT NULL REFERENCES volumes(id),
-    path     BLOB NOT NULL,
-    path_key BLOB NOT NULL,
-    mid      INTEGER NOT NULL REFERENCES mfolders(id),
-    present  INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(id, mid)
+    file_ref INTEGER NOT NULL,
+    UNIQUE(volume, file_ref)
 );
 
 -- A file: its identity (volume: volumes.id), its kind as a code (media::Kind::code), and the per-file state. Its names
@@ -444,6 +461,10 @@ CREATE INDEX folder_failures_serial ON folder_failures(serial);
 CREATE INDEX folder_failures_root ON folder_failures(root);
 
 CREATE INDEX folders_mid ON folders(mid);
+
+-- A directory's places: the folders that name it (its identity is kept while one does). Not unique: a directory can be
+-- listed at several places.
+CREATE INDEX folders_directory ON folders(directory_id) WHERE directory_id IS NOT NULL;
 
 -- The grid's order (both directions) and the name lookups: a merged folder's links by their name key (the registered
 -- function path_name_key, the rules' name key), present and missing apart.
@@ -804,6 +825,19 @@ END;
 
 CREATE TRIGGER folders_present_delete AFTER DELETE ON links WHEN old.missing = 0 BEGIN
     UPDATE folders SET present = present - 1 WHERE id = old.folder_id;
+END;
+
+-- A directory's identity goes with its last folder row: a folder that stops naming it (a delete, or its directory_id
+-- moved) takes the directory out when nothing else names it.
+CREATE TRIGGER folders_directory_deleted AFTER DELETE ON folders WHEN old.directory_id IS NOT NULL BEGIN
+    DELETE FROM directories WHERE id = old.directory_id
+        AND NOT EXISTS (SELECT 1 FROM folders WHERE directory_id = old.directory_id);
+END;
+
+CREATE TRIGGER folders_directory_moved AFTER UPDATE OF directory_id ON folders
+    WHEN old.directory_id IS NOT NULL AND old.directory_id IS NOT new.directory_id BEGIN
+    DELETE FROM directories WHERE id = old.directory_id
+        AND NOT EXISTS (SELECT 1 FROM folders WHERE directory_id = old.directory_id);
 END;
 
 -- `hash_runs` (D27, 2.1; the layout is above). A contribution is one analysis's hash of one kind: `total` +1, and

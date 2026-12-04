@@ -40,24 +40,17 @@ use crate::transaction::{checkpoint_truncate, durable_transaction, write_transac
 /// One link a removal hides: still present (`missing = 0`), marked missing; its file goes missing with it unless it has a
 /// present link elsewhere (`links_file_updated`). A tagged write (`removal.hide`).
 const HIDE: &str = "UPDATE links SET missing = 1 WHERE id = ?1 AND missing = 0";
-use crate::types::{SWEEP_BATCH, Subtree, roots_on, stored_location, under_params, volume_id};
+use crate::types::{SWEEP_BATCH, Subtree, roots_on, stored_location, under_params};
 
-/// A location as a row of `root_removals` (or `roots`) holds it: its volume's interned id (`volumes.id`) and its stored
-/// place, bound as `?1` and `?2` of the statements that find the row.
-struct At {
-    volume: i64,
-    place: Vec<u8>,
-}
-
-impl At {
-    /// `loc` as its row holds it, on `conn` (its volume interned if the catalog has none of it yet).
-    fn of(conn: &Connection, rules: PathRules, loc: &Location) -> Result<At> {
-        Ok(At { volume: volume_id(conn, loc.volume())?, place: rules.join(loc.place()) })
-    }
+/// The folder row of a removal's marker (`root_removals.folder_id`), at `loc`, if the marker is there. A marker names the
+/// folder row, so the row is what the removal's statements find; no row is made by a look-up.
+fn marker_folder(conn: &Connection, rules: PathRules, loc: &Location) -> Result<Option<i64>> {
+    Ok(crate::tree::row_of(conn, rules, loc)?.map(|(id, _)| id))
 }
 
 /// The marker rows in the order they were made: each one's volume serial, stored place and deferred count.
-const MARKERS: &str = "SELECT v.serial, r.path, r.deferred FROM root_removals r JOIN volumes v ON v.id = r.volume ORDER BY r.id";
+const MARKERS: &str = "SELECT v.serial, f.path, r.deferred FROM root_removals r
+    JOIN folders f ON f.id = r.folder_id JOIN volumes v ON v.id = f.volume ORDER BY r.id";
 
 /// What a drive of the removals did: the files deleted, the files kept for an unfinished write, and whether the drive
 /// was stopped before the end (the removal goes on at the next drive).
@@ -117,29 +110,21 @@ impl Catalog {
     pub fn begin_removal(&self, root: RootId, expected: &Location) -> Result<Begun> {
         let rules = self.rules;
         let tx = durable_transaction(&self.conn)?;
-        let stored: Option<(i64, Vec<u8>)> = tx
-            .query_row(
-                "SELECT v.serial, r.path FROM roots r JOIN volumes v ON v.id = r.volume WHERE r.id = ?1",
-                [root.get()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let stored: Option<i64> = tx
+            .query_row("SELECT folder_id FROM roots WHERE id = ?1", [root.get()], |r| r.get(0))
             .optional()?;
-        let Some((serial, place)) = stored else { return Ok(Begun::NotFound) };
-        let location = stored_location(rules, serial, &place)?;
+        let Some(folder) = stored else { return Ok(Begun::NotFound) };
+        let location = crate::tree::location_of(&tx, rules, folder)?;
         if !rules.same_location(&location, expected) {
             return Ok(Begun::Changed);
         }
-        let at = At::of(&tx, rules, &location)?;
-        if marker_present(&tx, &at)? {
+        if marker_present(&tx, Some(folder))? {
             return Ok(Begun::Pending(location));
         }
         let volumes = volumes_under(&tx, rules, &location)?;
         tx.execute("DELETE FROM roots WHERE id = ?1", [root.get()])?;
         release_leases(&tx, rules, &location)?;
-        tx.execute(
-            "INSERT INTO root_removals(volume, path, started) VALUES (?1, ?2, unixepoch())",
-            params![at.volume, at.place],
-        )?;
+        tx.execute("INSERT INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder])?;
         tx.commit()?;
         Ok(Begun::Started { location, volumes })
     }
@@ -156,7 +141,8 @@ impl Catalog {
     /// more is hidden. Returns the files hidden by this call.
     pub fn hide_pages(&self, location: &Location) -> Result<u64> {
         let rules = self.rules;
-        let at = At::of(&self.conn, rules, location)?;
+        // No marker, nothing is hidden: each batch below would be skipped.
+        let Some(marker) = marker_folder(&self.conn, rules, location)? else { return Ok(0) };
         // The folders of the removal a page at a time, and each folder's present links a page at a time by id: a page is
         // read (no write transaction is open), then hidden in a transaction of its own. No list of ids is built.
         let mut folders = FolderPages::new(&self.conn, rules, location, FOLDER_PAGE);
@@ -182,7 +168,7 @@ impl Catalog {
                     let Some(next) = rows.last().map(|(key, _)| key.clone()) else { break };
                     last = Some(next);
                     let tx = durable_transaction(&self.conn)?;
-                    if batch_skipped(&tx, rules, location, &at)? {
+                    if batch_skipped(&tx, rules, location, marker)? {
                         tx.commit()?;
                         return Ok(hidden);
                     }
@@ -267,22 +253,19 @@ impl Catalog {
             // By volume, then by their bytes: a folder comes before the folders under it, so the top one's marker covers
             // the rest.
             let mut stmt = tx.prepare(
-                "SELECT DISTINCT fo.volume, v.serial, fo.path FROM links l JOIN folders fo ON fo.id = l.folder_id \
+                "SELECT DISTINCT fo.id, v.serial, fo.path FROM links l JOIN folders fo ON fo.id = l.folder_id \
                  JOIN volumes v ON v.id = fo.volume WHERE l.missing = 1 ORDER BY fo.volume, fo.path",
             )?;
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
         };
         let mut made: u64 = 0;
-        for (volume, serial, bytes) in candidates {
+        for (folder_id, serial, bytes) in candidates {
             let Some(folder) = rules.parse_location(serial.cast_unsigned(), &bytes) else { continue };
             let overlaps_root = roots.iter().any(|r| overlaps(rules, r, &folder));
             if overlaps_root || covering.iter().any(|m| rules.location_under(&folder, m)) {
                 continue;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO root_removals(volume, path, started) VALUES (?1, ?2, unixepoch())",
-                params![volume, bytes],
-            )?;
+            tx.execute("INSERT OR IGNORE INTO root_removals(folder_id, started) VALUES (?1, unixepoch())", [folder_id])?;
             covering.push(folder);
             made += 1;
         }
@@ -350,8 +333,8 @@ impl Catalog {
     pub fn discard_removal(&self, location: &Location) -> Result<Option<Discarded>> {
         let rules = self.rules;
         let tx = durable_transaction(&self.conn)?;
-        let at = At::of(&tx, rules, location)?;
-        if !marker_present(&tx, &at)? {
+        let Some(marker) = marker_folder(&tx, rules, location)? else { return Ok(None) };
+        if !marker_present(&tx, Some(marker))? {
             return Ok(None);
         }
         if overlapping_root(&tx, rules, location)?.is_some() {
@@ -385,7 +368,7 @@ impl Catalog {
         }
         tx.execute("DELETE FROM links WHERE folder_id IN rarray(?1)", [Rc::new(values(&folders))])?;
         let rows = tx.execute(DELETE_UNLINKED, [Rc::new(values(&files))])?;
-        finish_folders(&tx, rules, location)?;
+        finish_folders(&tx, rules, location, marker)?;
         tx.commit()?;
         Ok(Some(Discarded { rows: count_u64(rows), temps: located }))
     }
@@ -449,12 +432,13 @@ fn drive_one(
     driven: &mut Driven,
 ) -> Result<bool> {
     let rules = catalog.rules;
-    let at = At::of(&catalog.conn, rules, path)?;
+    // No marker (finished or discarded by another drive): nothing is left to do, which is a drive that ran to its end.
+    let Some(marker) = marker_folder(&catalog.conn, rules, path)? else { return Ok(true) };
     // Step C, folder by folder in path-key order (`FolderPages`), resuming after the watermark when a drive stopped. Each
     // folder's links go a page at a time by id (`KeySeek`), with the files they leave with no link; the links kept for a
     // write are read once, as the keyset steps past them. The folder's rows are never listed whole, nor is the root's
     // folder list bound on each page.
-    let mut folders = match resume_after(catalog, &at)? {
+    let mut folders = match resume_after(catalog, marker)? {
         Some(key) => FolderPages::after(&catalog.conn, rules, path, FOLDER_PAGE, &key),
         None => FolderPages::new(&catalog.conn, rules, path, FOLDER_PAGE),
     };
@@ -482,7 +466,7 @@ fn drive_one(
                 // A batch the checks skip is not shown to `before_page`, so it forgets only the thumbnails of files it
                 // deletes: those the batch's links leave with none.
                 let tx = write_transaction(&catalog.conn)?;
-                let skipped = batch_skipped(&tx, rules, path, &at)?;
+                let skipped = batch_skipped(&tx, rules, path, marker)?;
                 let files: Vec<i64> = tx
                     .prepare_cached(BATCH_FILES)?
                     .query_map([Rc::new(values(&links))], |r| r.get(0))?
@@ -495,7 +479,7 @@ fn drive_one(
                     return Ok(false);
                 }
                 let tx = durable_transaction(&catalog.conn)?;
-                if batch_skipped(&tx, rules, path, &at)? {
+                if batch_skipped(&tx, rules, path, marker)? {
                     tx.commit()?;
                     return Ok(true);
                 }
@@ -505,20 +489,15 @@ fn drive_one(
                 driven.files += count_u64(deleted);
             }
             // The folder is finished: the watermark moves past it, so a drive that stops here resumes after it.
-            catalog.conn.execute(
-                "UPDATE root_removals SET cursor = ?3 WHERE volume = ?1 AND path = ?2",
-                params![at.volume, at.place, folder],
-            )?;
+            catalog.conn.execute("UPDATE root_removals SET cursor = ?2 WHERE folder_id = ?1", params![marker, folder])?;
         }
     }
     // Every folder has been visited: the next drive starts again from the first, so a file kept for a write that has since
     // finished (in a folder this drive passed) is deleted by it.
-    catalog
-        .conn
-        .execute("UPDATE root_removals SET cursor = 0 WHERE volume = ?1 AND path = ?2", params![at.volume, at.place])?;
+    catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE folder_id = ?1", [marker])?;
     // Step D: the folders that hold no file, the walks under the folder, and the marker, once nothing is kept.
     let tx = durable_transaction(&catalog.conn)?;
-    if !marker_present(&tx, &at)? {
+    if !marker_present(&tx, Some(marker))? {
         return Ok(true);
     }
     let under = under_params(rules, path);
@@ -529,14 +508,11 @@ fn drive_one(
     )?;
     driven.deferred += kept;
     if kept == 0 {
-        finish_folders(&tx, rules, path)?;
+        finish_folders(&tx, rules, path, marker)?;
     } else {
         // Folders that hold no file go even while files are kept.
         delete_empty_folders(&tx, &under)?;
-        tx.execute(
-            "UPDATE root_removals SET deferred = ?3 WHERE volume = ?1 AND path = ?2",
-            params![at.volume, at.place, kept],
-        )?;
+        tx.execute("UPDATE root_removals SET deferred = ?2 WHERE folder_id = ?1", params![marker, kept])?;
     }
     tx.commit()?;
     Ok(true)
@@ -545,14 +521,10 @@ fn drive_one(
 /// The path key of the folder the watermark (`root_removals.cursor`, a folder id) names: the drive resumes after it. `None`
 /// when the marker has no watermark (the drive starts at the first folder), or its folder is gone (the drive starts over,
 /// which is idempotent).
-fn resume_after(catalog: &Catalog, at: &At) -> Result<Option<Vec<u8>>> {
+fn resume_after(catalog: &Catalog, marker: i64) -> Result<Option<Vec<u8>>> {
     let cursor: i64 = catalog
         .conn
-        .query_row(
-            "SELECT cursor FROM root_removals WHERE volume = ?1 AND path = ?2",
-            params![at.volume, at.place],
-            |r| r.get(0),
-        )
+        .query_row("SELECT cursor FROM root_removals WHERE folder_id = ?1", [marker], |r| r.get(0))
         .optional()?
         .unwrap_or(0);
     if cursor == 0 {
@@ -621,23 +593,21 @@ fn overlapping_root(conn: &Transaction<'_>, rules: PathRules, loc: &Location) ->
 /// Whether a batch of the removal of `loc` (its marker at `at`) is skipped, with nothing deleted: its marker is gone
 /// (finished or discarded by another drive), or a library folder overlaps it, which drops the marker (an older build added
 /// the folder meanwhile).
-fn batch_skipped(tx: &Transaction<'_>, rules: PathRules, loc: &Location, at: &At) -> Result<bool> {
-    if !marker_present(tx, at)? {
+fn batch_skipped(tx: &Transaction<'_>, rules: PathRules, loc: &Location, marker: i64) -> Result<bool> {
+    if !marker_present(tx, Some(marker))? {
         return Ok(true);
     }
     if overlapping_root(tx, rules, loc)?.is_some() {
-        tx.execute("DELETE FROM root_removals WHERE volume = ?1 AND path = ?2", params![at.volume, at.place])?;
+        tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
         return Ok(true);
     }
     Ok(false)
 }
 
-fn marker_present(conn: &Connection, at: &At) -> Result<bool> {
-    let count: i64 = conn.query_row(
-        "SELECT count(*) FROM root_removals WHERE volume = ?1 AND path = ?2",
-        params![at.volume, at.place],
-        |r| r.get(0),
-    )?;
+/// Whether the marker of folder `marker` (`None`: the folder has no row, so no marker) is there.
+fn marker_present(conn: &Connection, marker: Option<i64>) -> Result<bool> {
+    let Some(marker) = marker else { return Ok(false) };
+    let count: i64 = conn.query_row("SELECT count(*) FROM root_removals WHERE folder_id = ?1", [marker], |r| r.get(0))?;
     Ok(count > 0)
 }
 
@@ -645,6 +615,22 @@ fn marker_present(conn: &Connection, at: &At) -> Result<bool> {
 fn walks(tx: &Transaction<'_>, rules: PathRules, table: &str, filter: &str) -> Result<Vec<(i64, Location)>> {
     let rows: Vec<(i64, i64, Vec<u8>)> = tx
         .prepare(&format!("SELECT w.id, v.serial, w.root FROM {table} w JOIN volumes v ON v.id = w.volume {filter}"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, serial, place) in rows {
+        out.push((id, stored_location(rules, serial, &place)?));
+    }
+    Ok(out)
+}
+
+/// The walks' rows (`scans`), each with its id and the location of its folder, on `tx`.
+fn scans(tx: &Transaction<'_>, rules: PathRules) -> Result<Vec<(i64, Location)>> {
+    let rows: Vec<(i64, i64, Vec<u8>)> = tx
+        .prepare(
+            "SELECT s.id, v.serial, f.path FROM scans s JOIN folders f ON f.id = s.folder_id
+             JOIN volumes v ON v.id = f.volume",
+        )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::with_capacity(rows.len());
@@ -664,43 +650,44 @@ fn release_leases(tx: &Transaction<'_>, rules: PathRules, loc: &Location) -> Res
     Ok(())
 }
 
-/// Step D's end: the folders under `loc` with no file go, the walks' rows under it go, and the marker goes.
-fn finish_folders(tx: &Transaction<'_>, rules: PathRules, loc: &Location) -> Result<()> {
-    delete_empty_folders(tx, &under_params(rules, loc))?;
-    for (id, walked) in walks(tx, rules, "scans", "")? {
+/// Step D's end: the walks, the failures and the parked folders under `loc` go, the folders under it with nothing in them
+/// go, then the marker, and the marker's folder with the rows above it that nothing names any more (`tree::prune_chain`).
+fn finish_folders(tx: &Transaction<'_>, rules: PathRules, loc: &Location, marker: i64) -> Result<()> {
+    let under = under_params(rules, loc);
+    for (id, walked) in scans(tx, rules)? {
         if rules.location_under(&walked, loc) {
             tx.execute("DELETE FROM scans WHERE id = ?1", [id])?;
         }
     }
-    tx.execute(
-        "DELETE FROM root_removals WHERE volume = (SELECT id FROM volumes WHERE serial = ?1) AND path = ?2",
-        params![identity_to_sql(loc.volume()), rules.join(loc.place())],
-    )?;
+    // The ledger's failures and the parked folders under `loc` name folders that the removal is taking: the folder rows
+    // below can go only once they are gone.
+    for table in ["folder_failures", "write_parked_folders"] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} WHERE folder_id IN (SELECT id FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2))"
+            ),
+            params![under.key, under.upper],
+        )?;
+    }
+    delete_empty_folders(tx, &under)?;
+    tx.execute("DELETE FROM root_removals WHERE folder_id = ?1", [marker])?;
+    crate::tree::prune_chain(tx, marker)?;
     Ok(())
 }
 
-/// The folders in `under` (the subtree's key range, bound, not listed) that no file is in are deleted, with the merged
-/// folders that no folder is in any more. A merged folder goes when every folder with its `mid` is one of those deleted:
-/// that is checked first, while the deleted folders still stand, so the folders go in one statement after it. Nothing the
-/// root holds is read into RAM.
+/// The folders in `under` (the subtree's key range, bound, not listed) that nothing names are deleted, leaf first: a folder
+/// goes once its children have gone (`tree::UNNAMED`), so a pass deletes the leaves, and the next pass the rows above
+/// them, until a pass deletes none. The merged folders that no folder is in any more go after them. Nothing the root holds
+/// is read into RAM: each pass reads the subtree's rows through the key range.
 fn delete_empty_folders(tx: &Transaction<'_>, under: &Subtree) -> Result<()> {
-    // A merged folder is deleted before the folders that name it (the order the comment above gives): its reference from a
-    // folder is checked at commit instead, when the folders have gone (`defer_foreign_keys` lasts to the transaction's end).
-    tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+    let delete = format!(
+        "DELETE FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2) AND {}",
+        crate::tree::UNNAMED
+    );
+    while tx.execute(&delete, params![under.key, under.upper])? > 0 {}
     tx.execute(
-        "DELETE FROM mfolders WHERE id IN (
-            SELECT mid FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2)
-              AND NOT EXISTS (SELECT 1 FROM links WHERE folder_id = folders.id))
-         AND NOT EXISTS (
-            SELECT 1 FROM folders k WHERE k.mid = mfolders.id
-              AND NOT (k.path_key >= ?1 AND (?2 IS NULL OR k.path_key < ?2)
-                       AND NOT EXISTS (SELECT 1 FROM links WHERE folder_id = k.id)))",
-        params![under.key, under.upper],
-    )?;
-    tx.execute(
-        "DELETE FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2)
-           AND NOT EXISTS (SELECT 1 FROM links WHERE folder_id = folders.id)",
-        params![under.key, under.upper],
+        "DELETE FROM mfolders WHERE NOT EXISTS (SELECT 1 FROM folders WHERE mid = mfolders.id)",
+        [],
     )?;
     Ok(())
 }
@@ -1066,7 +1053,8 @@ mod tests {
         begin(&c, rules);
         let driven = resume(&c, rules);
         assert_eq!(driven.files, 2, "the library folder's own files, not its siblings'");
-        assert_eq!((rows(&c, "files"), rows(&c, "folders")), (3, 3));
+        // The removed folder and what is under it are gone; the volume's root stays, the siblings' ancestor.
+        assert_eq!((rows(&c, "files"), rows(&c, "folders")), (3, 4));
         let hidden: i64 = c.conn.query_row("SELECT count(*) FROM files WHERE missing = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(hidden, 0, "the siblings' files stay visible");
     }

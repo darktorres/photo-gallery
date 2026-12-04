@@ -68,6 +68,7 @@ use pg_span::{Class, Counts, TallyHandle};
 
 use crate::error::{Error, Result};
 use crate::frames::Frames;
+use crate::holds::Holds;
 use crate::job::{Frame, Job, Key, Listed, Outcome};
 use crate::listing::{DirEntry, Listing, open_folder, other_device};
 use crate::pace::{LOCK_WAIT_WARN, LOCK_WAITS_WARNED, LONG_WAIT, Pacing, Start, WARNED_FOLDERS, millis};
@@ -106,10 +107,18 @@ struct ListedFile {
     prior: Option<pg_catalog::Prior>,
 }
 
-/// A listed folder's changed files, in the batch.
+/// A listed folder's changed files, in the batch, and the directory the folder is (`None` for the root, which the walk
+/// does not name by its identity).
 struct ListedFolder {
     path: RulePath,
+    identity: Option<FileIdentity>,
     files: Vec<ListedFile>,
+}
+
+/// The directory a job's folder is: the last of its chain, the folder's own file ID in its parent's listing (the root's
+/// chain is empty).
+fn directory_of(job: &Job) -> Option<FileIdentity> {
+    job.chain.last().map(|&(volume, file_index)| FileIdentity { volume, file_index })
 }
 
 /// What the walk listed and hasn't written yet: written together, in one write transaction ([`write_batch`]).
@@ -512,6 +521,7 @@ fn write_batch(
     stats: &mut ScanStats,
     ctl: &Control,
     tallies: &WalkTallies,
+    holds: &mut dyn Holds,
 ) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
@@ -548,7 +558,9 @@ fn write_batch(
             writer.seen_identity(*identity)?;
         }
         for listed in &batch.folders {
-            let folder = writer.folder(&at.of(&listed.path))?;
+            let folder = writer.enter(&at.of(&listed.path), listed.identity, &mut |place, identity| {
+                holds.holds(place, identity)
+            })?;
             for f in &listed.files {
                 let file = ScannedFile {
                     identity: f.identity,
@@ -713,6 +725,8 @@ pub(crate) struct Walker<'a, 'c, L: Listing> {
     ctl: &'a Control,
     pool: &'a Pool,
     tallies: &'a WalkTallies,
+    /// The disk's answer to whether a place still holds a directory (a move found by the walk).
+    holds: &'a mut dyn Holds,
     pacing: Pacing,
     frames: Frames<L::Dir>,
     stats: ScanStats,
@@ -736,6 +750,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         ctl: &'a Control,
         pool: &'a Pool,
         tallies: &'a WalkTallies,
+        holds: &'a mut dyn Holds,
         pacing: Pacing,
         catalog: Option<&str>,
     ) -> Walker<'a, 'c, L> {
@@ -746,6 +761,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             ctl,
             pool,
             tallies,
+            holds,
             pacing,
             frames: Frames::new(pacing.frames_ram, AHEAD, catalog),
             stats: ScanStats::default(),
@@ -803,7 +819,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
 
     /// Writes the batch (see [`write_batch`]).
     fn write_batch(&mut self) -> Result<()> {
-        write_batch(&mut *self.lease, self.at, &mut self.batch, &mut self.stats, self.ctl, self.tallies)
+        write_batch(&mut *self.lease, self.at, &mut self.batch, &mut self.stats, self.ctl, self.tallies, &mut *self.holds)
     }
 
     /// After a folder: a full batch is written at the folder's end, and the progress is shown.
@@ -938,13 +954,13 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             }
         }
         drop(consume);
-        self.settle_inline(&job.path, &rows, candidates)
+        self.settle_inline(job, &rows, candidates)
     }
 
     /// Decides an inline folder's media files against its rows, read before its listing: they are claimed together (the
     /// first path to a file wins, in listing order), an unchanged row is marked seen, and the rest go to the batch with
     /// the prior their row had when the folder's rows were read.
-    fn settle_inline(&mut self, path: &RulePath, rows: &FolderRows, candidates: Vec<ListedFile>) -> Result<()> {
+    fn settle_inline(&mut self, job: &Job, rows: &FolderRows, candidates: Vec<ListedFile>) -> Result<()> {
         let ids: Vec<FileIdentity> = candidates.iter().map(|f| f.identity).collect();
         let claimed = self.lease.claim_identities(&ids)?;
         let mut unchanged = Vec::new();
@@ -998,7 +1014,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 file.prior = prior;
             }
             self.batch.entries += changed.len();
-            self.batch.folders.push(ListedFolder { path: path.clone(), files: changed });
+            self.batch.folders.push(ListedFolder { path: job.path.clone(), identity: directory_of(job), files: changed });
         }
         Ok(())
     }
@@ -1042,7 +1058,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     /// Between two groups of a relist's entries: its changed files go to the batch, and the batch is written if it is
     /// full; a stop or a pause is seen (`checkpoint`). False for a stop.
     fn in_listing(&mut self, job: &Job) -> Result<bool> {
-        self.flush_relisted(&job.path);
+        self.flush_relisted(job);
         let go = self.checkpoint()?;
         if go && self.batch.entries >= self.pacing.batch {
             self.write_batch()?;
@@ -1052,12 +1068,12 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     }
 
     /// Hands the relisted changed files to the batch, as one folder's files.
-    fn flush_relisted(&mut self, path: &RulePath) {
+    fn flush_relisted(&mut self, job: &Job) {
         if self.relisted.is_empty() {
             return;
         }
         let files = std::mem::take(&mut self.relisted);
-        self.batch.folders.push(ListedFolder { path: path.clone(), files });
+        self.batch.folders.push(ListedFolder { path: job.path.clone(), identity: directory_of(job), files });
     }
 
     /// Marks the relisted folder's unchanged rows seen, in the catalog's set.
@@ -1145,7 +1161,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 (Err(e), _) => return self.relist_failed(job, mark, e),
                 (Ok(_), Some(Halt::Failed(e))) => return Err(e),
                 (Ok(_), Some(Halt::Stopped)) => {
-                    self.flush_relisted(&job.path);
+                    self.flush_relisted(job);
                     self.flush_unchanged()?;
                     return Ok(Relisted::Stopped);
                 }
@@ -1160,7 +1176,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                     skip = at.saturating_add(1);
                 }
                 (Ok(_), None) => {
-                    self.flush_relisted(&job.path);
+                    self.flush_relisted(job);
                     self.flush_unchanged()?;
                     return Ok(Relisted::Done);
                 }
@@ -1171,7 +1187,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     /// A relist that failed (its listing, or its folder): the rows it recorded stay, the frames it pushed are dropped, and
     /// the folder is recorded as unreadable.
     fn relist_failed(&mut self, job: &Job, mark: u64, error: io::Error) -> Result<Relisted> {
-        self.flush_relisted(&job.path);
+        self.flush_relisted(job);
         self.flush_unchanged()?;
         self.frames.truncate_to(self.pool, mark)?;
         self.unreadable_folder(job.path.clone(), &error);
@@ -1224,6 +1240,7 @@ pub(crate) fn walk_leased<L: Listing>(
     start: Start<'_, L::Dir>,
     ctl: &Control,
     lister: &mut L,
+    holds: &mut dyn Holds,
     pacing: Pacing,
     partial: &mut Pairing,
 ) -> Result<ScanStats> {
@@ -1263,7 +1280,7 @@ pub(crate) fn walk_leased<L: Listing>(
         let tallies = WalkTallies::new(&walk);
         let walk_began = Instant::now();
         let mut walker: Walker<'_, '_, L> =
-            Walker::new(lease, (root, at), ctl, &pool, &tallies, pacing, file.as_deref());
+            Walker::new(lease, (root, at), ctl, &pool, &tallies, holds, pacing, file.as_deref());
         let root_job =
             Job { key: Vec::new(), path: root.clone(), device: root_device, volume: root_volume, chain: Vec::new() };
         walker.frames.push(&pool, Frame { job: root_job, dir: Some(root_dir), pooled: false })?;

@@ -32,9 +32,10 @@ pub fn folders_in(dir: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> 
     Ok(folders)
 }
 
-/// The identity of each file in `paths`, in their order: the file ID its folder's listing gives it (NTFS's
-/// `FileIdBothDirectoryInfo`, the identity the import orders its reads by; the inode on Unix). Each folder is listed
-/// once for the paths in it. An error when a path names no file its folder lists, or a folder can't be read.
+/// The identity of each entry in `paths` (a file, or a folder, which is a directory's identity), in their order: the file
+/// ID its folder's listing gives it (NTFS's `FileIdBothDirectoryInfo`, the identity the import orders its reads by; the
+/// inode on Unix). Each folder is listed once for the paths in it. An error when a path names no entry its folder lists
+/// (a gone path is `NotFound`), or a folder can't be read.
 pub fn file_ids(paths: &[std::path::PathBuf]) -> io::Result<Vec<u64>> {
     // Ordered maps (not hashed): a clippy-banned hash map is randomly seeded, and these keys are ordered anyway.
     let mut listed: std::collections::BTreeMap<&std::path::Path, std::collections::BTreeMap<std::ffi::OsString, u64>> =
@@ -49,25 +50,23 @@ pub fn file_ids(paths: &[std::path::PathBuf]) -> io::Result<Vec<u64>> {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(file_ids_in(folder)?),
         };
-        let name = path.file_name().ok_or_else(|| io::Error::other(format!("{} names no file", path.display())))?;
+        let name = path.file_name().ok_or_else(|| io::Error::other(format!("{} names no entry", path.display())))?;
         let id = folder_ids.get(name).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("{} is not a file in its folder", path.display()))
+            io::Error::new(io::ErrorKind::NotFound, format!("{} is not in its folder", path.display()))
         })?;
         ids.push(*id);
     }
     Ok(ids)
 }
 
-/// The files directly in `folder`, by name, each with its file ID (see [`file_ids`]); its folders are not among them.
+/// The entries directly in `folder`, files and folders, by name, each with its file ID (see [`file_ids`]).
 fn file_ids_in(folder: &std::path::Path) -> io::Result<std::collections::BTreeMap<std::ffi::OsString, u64>> {
     let mut lister = Lister::new();
     let dir = lister.open(&crate::names::units_of(&crate::names::canonical_of(folder)))?;
     let mut ids = std::collections::BTreeMap::new();
     // The callback never breaks, so the listing is never cut short and its result is always `Continue`.
     let _ = lister.each(&dir, |e| {
-        if !e.folder {
-            ids.insert(crate::names::os_name(&crate::names::name_from_native(e.name)), e.file_id);
-        }
+        ids.insert(crate::names::os_name(&crate::names::name_from_native(e.name)), e.file_id);
         std::ops::ControlFlow::Continue(())
     })?;
     Ok(ids)

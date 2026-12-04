@@ -19,8 +19,6 @@ use crate::types::{TAKEN_ZONE_QUERY, key_version_text};
 #[cfg(test)]
 use pg_model::media::Ext;
 use pg_model::progress::PreparePhase;
-#[cfg(test)]
-use std::collections::BTreeMap;
 
 /// Why the paths of the catalog on `conn` don't read as paths under `rules` (`meta.path_rules`): they were stored under
 /// other rules, or before the rules were recorded. `None` when they were stored under these. Opening refuses such a
@@ -223,16 +221,6 @@ pub(crate) fn meta_text(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).ok()
 }
 
-/// A folder row as the key recomputation reads it: its id, its volume's serial, its place, its stored path key, and its
-/// merged folder's stored key.
-#[cfg(test)]
-type StoredFolder = (i64, i64, Vec<u8>, Vec<u8>, Vec<u8>);
-
-/// A folder with the keys it is recomputed to: its id, its new and its stored path key, and its new and its stored merged
-/// key (see [`recompute_keys`]).
-#[cfg(test)]
-type SettledFolder = (i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
-
 /// The placeholder a row's key holds while [`recompute_keys`] moves the keys of the rows that change: unique to the row
 /// (its id, in a namespace of its own), so no two rows hold it at once and the unique key can't be violated mid-pass.
 #[cfg(test)]
@@ -262,73 +250,60 @@ pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<(
 /// spelling for a merged folder's files. Nothing looks a folder up by one of them: a link's folder is its `folder_id`.
 #[cfg(test)]
 pub(crate) fn recompute_keys_oracle(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
-    let folders: Vec<StoredFolder> = tx
+    // Each folder's keys from its own stored path, in id order: the placeholders first (a row whose key changes gets a
+    // placeholder for its path key and for its name key, so no row holds a key another row is about to take), then the
+    // finals, where a folder that now shares a path key with a lower one is merged into it (`tree::merge_folder`).
+    let folders: Vec<(i64, i64, Vec<u8>, Vec<u8>, Vec<u8>)> = tx
         .prepare(
-            "SELECT fo.id, v.serial, fo.path, fo.path_key, m.key FROM folders fo JOIN mfolders m ON m.id = fo.mid
-               JOIN volumes v ON v.id = fo.volume
-             ORDER BY fo.id",
+            "SELECT fo.id, v.serial, fo.path, fo.path_key, fo.name_key FROM folders fo
+               JOIN volumes v ON v.id = fo.volume ORDER BY fo.id",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    // The new keys, by path key: the folders that share one are one folder.
-    let mut by_key: BTreeMap<Vec<u8>, Vec<i64>> = BTreeMap::new();
-    let mut settled: Vec<SettledFolder> = Vec::with_capacity(folders.len());
-    for (id, serial, path, stored_path_key, stored_merged) in folders {
+    let mut places = Vec::with_capacity(folders.len());
+    for (id, serial, path, stored_key, stored_name) in folders {
         pg_span::tick();
-        let (path_key, merged_key) = match rules.parse_location(serial.cast_unsigned(), &path) {
-            Some(location) => (rules.location_key(&location), rules.folder_key(location.parts())),
-            None => {
-                tracing::warn!(folder = id, "a folder's path doesn't parse under the path rules; its keys are kept");
-                (stored_path_key.clone(), stored_merged.clone())
-            }
-        };
-        by_key.entry(path_key.clone()).or_default().push(id);
-        settled.push((id, path_key, stored_path_key, merged_key, stored_merged));
-    }
-    let mut merged = 0_u64;
-    for ids in by_key.values().filter(|ids| ids.len() > 1) {
-        let Some((keep, rest)) = ids.split_first() else { continue };
-        for &drop in rest {
-            pg_span::tick();
-            merged += merge_folder(tx, *keep, drop)?;
-            tracing::warn!(folder = drop, kept = *keep, "the same folder under another case; merged into it");
-        }
-    }
-    if merged > 0 {
-        tracing::warn!(files = merged, "files moved into a folder they now share a name with, kept as rows");
-    }
-    // Two passes, so no row takes a key another row still holds: the changed keys go to placeholders, then to the keys.
-    // Two passes, so no row takes a path key another row still holds: the changed keys go to placeholders, then to the
-    // keys.
-    let kept = |id: &i64, path_key: &Vec<u8>| by_key.get(path_key).and_then(|ids| ids.first()) == Some(id);
-    for (id, path_key, stored_path_key, _, _) in &settled {
-        pg_span::tick();
-        if kept(id, path_key) && path_key != stored_path_key {
-            tx.execute(
-                "UPDATE folders SET path_key = ?1 WHERE id = ?2",
-                rusqlite::params![placeholder(0xFE, *id), id],
-            )?;
-        }
-    }
-    for (id, path_key, stored_path_key, merged_key, stored_merged) in &settled {
-        pg_span::tick();
-        if !kept(id, path_key) {
+        // A place that doesn't parse under the rules keeps its keys (logged, not an error).
+        let Some(location) = rules.parse_location(serial.cast_unsigned(), &path) else {
+            tracing::warn!(folder = id, "a folder's path doesn't parse under the path rules; its keys are kept");
             continue;
+        };
+        let name_key = location.parts().last().map_or_else(Vec::new, |name| rules.name_key(name));
+        places.push((id, location, stored_key, stored_name, name_key));
+    }
+    for (id, location, stored_key, stored_name, name_key) in &places {
+        pg_span::tick();
+        let key = rules.location_key(location);
+        if key != *stored_key {
+            tx.execute("UPDATE folders SET path_key = ?1 WHERE id = ?2", rusqlite::params![placeholder(0xFE, *id), id])?;
         }
-        if path_key != stored_path_key {
-            tx.execute("UPDATE folders SET path_key = ?1 WHERE id = ?2", rusqlite::params![path_key, id])?;
+        if *name_key != *stored_name {
+            tx.execute("UPDATE folders SET name_key = ?1 WHERE id = ?2", rusqlite::params![placeholder(0xFD, *id), id])?;
         }
-        if merged_key != stored_merged {
-            // The merged folder of the new key, found or made: the folder moves to it, and its links with it (the cascade;
-            // written out too, for a connection whose foreign keys are off, where it is the only move).
-            let mid = merged_folder(tx, merged_key)?;
-            tx.execute("UPDATE folders SET mid = ?1 WHERE id = ?2", rusqlite::params![mid, id])?;
-            tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?;
+    }
+    for (id, location, _, _, name_key) in &places {
+        pg_span::tick();
+        let key = rules.location_key(location);
+        let holder: Option<i64> = tx
+            .query_row("SELECT id FROM folders WHERE path_key = ?1 AND id <> ?2", rusqlite::params![key, id], |r| r.get(0))
+            .optional()?;
+        if let Some(holder) = holder {
+            let (keep, drop) = if holder < *id { (holder, *id) } else { (*id, holder) };
+            crate::tree::merge_folder(tx, rules, keep, drop)?;
+            tracing::warn!(folder = drop, kept = keep, "the same folder under another case; merged into it");
+            if drop == *id {
+                continue;
+            }
         }
+        let mid = merged_folder(tx, &rules.folder_key(location.parts()))?;
+        tx.execute(
+            "UPDATE folders SET path_key = ?1, name_key = ?2, mid = ?3 WHERE id = ?4",
+            rusqlite::params![key, name_key, mid, id],
+        )?;
+        tx.execute("UPDATE links SET mid = ?1 WHERE folder_id = ?2 AND mid <> ?1", rusqlite::params![mid, id])?;
     }
     // The merged folders no folder is in any more: a key of the old algorithm, or a merged folder's last folder merged.
     tx.execute("DELETE FROM mfolders WHERE id NOT IN (SELECT mid FROM folders)", [])?;
-    recompute_failure_keys(tx, rules)?;
     Ok(())
 }
 
@@ -343,59 +318,6 @@ pub(crate) fn merged_folder(tx: &Connection, key: &[u8]) -> Result<i64> {
             .prepare_cached("INSERT INTO mfolders(key) VALUES (?1) RETURNING id")?
             .query_row([key], |r| r.get(0))?),
     }
-}
-
-/// Merge the folder `drop` into `keep`, the same folder: its links are re-pointed to `keep` (and to its merged folder),
-/// and its row is deleted. The links keep their rows and their names, so two links of one name may now share a folder
-/// (no key forbids it, and each file has its own identity). Returns the links moved. A merged folder left with no folder
-/// is the caller's to delete.
-#[cfg(test)]
-pub(crate) fn merge_folder(tx: &Transaction<'_>, keep: i64, drop: i64) -> Result<u64> {
-    let moved = tx.execute(
-        "UPDATE links SET folder_id = ?1, mid = (SELECT mid FROM folders WHERE id = ?1) WHERE folder_id = ?2",
-        rusqlite::params![keep, drop],
-    )?;
-    tx.execute("DELETE FROM folders WHERE id = ?1", [drop])?;
-    Ok(count_u64(moved))
-}
-
-/// The folder ledger's keys (`folder_failures.path_key`) follow the folders' paths, the same way the folders' do: one
-/// row per folder, the lowest id kept, and a row whose path doesn't parse keeps its key.
-#[cfg(test)]
-fn recompute_failure_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
-    let rows: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = tx
-        .prepare(
-            "SELECT l.id, v.serial, l.path, l.path_key FROM folder_failures l JOIN volumes v ON v.id = l.volume
-             ORDER BY l.id",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut keys: Vec<(i64, Vec<u8>, Vec<u8>)> = Vec::with_capacity(rows.len());
-    let mut seen = std::collections::BTreeSet::new();
-    for (id, serial, path, stored) in rows {
-        let key = rules
-            .parse_location(serial.cast_unsigned(), &path)
-            .map_or(stored.clone(), |location| rules.location_key(&location));
-        if !seen.insert(key.clone()) {
-            tx.execute("DELETE FROM folder_failures WHERE id = ?1", [id])?;
-            continue;
-        }
-        keys.push((id, key, stored));
-    }
-    for (id, key, stored) in &keys {
-        if key != stored {
-            tx.execute(
-                "UPDATE folder_failures SET path_key = ?1 WHERE id = ?2",
-                rusqlite::params![placeholder(0xFD, *id), id],
-            )?;
-        }
-    }
-    for (id, key, stored) in &keys {
-        if key != stored {
-            tx.execute("UPDATE folder_failures SET path_key = ?1 WHERE id = ?2", rusqlite::params![key, id])?;
-        }
-    }
-    Ok(())
 }
 
 /// Set the catalog's `key_version` mark to this build's, and recompute the keys when it was another ([`recompute_keys`]),
@@ -821,7 +743,7 @@ mod key_version_tests {
         let raw = Connection::open(&path).unwrap();
         // The folder's path key and its merged folder's key as an older algorithm left them.
         raw.execute_batch(
-            "UPDATE folders SET path_key = x'00'; UPDATE mfolders SET key = x'00';
+            "UPDATE folders SET path_key = CAST('k' || id AS BLOB); UPDATE mfolders SET key = CAST('k' || id AS BLOB);
              UPDATE meta SET value = 'an older key algorithm' WHERE key = 'key_version';",
         )
         .unwrap();
@@ -896,7 +818,7 @@ mod key_version_tests {
             .unwrap();
         c.conn
             .execute_batch(
-                "UPDATE mfolders SET key = x'00';
+                "UPDATE mfolders SET key = CAST('k' || id AS BLOB);
                  UPDATE meta SET value = 'an older key algorithm' WHERE key = 'key_version';",
             )
             .unwrap();

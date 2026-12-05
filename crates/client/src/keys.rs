@@ -728,21 +728,7 @@ mod tests {
         assert!(viewer_hint(Media::Still, bordered).windows(2).any(|w| w == [NotBorder, Hide]));
         assert_eq!(
             viewer_hint(Media::Video, STILL),
-            [
-                Step,
-                Play,
-                Mute,
-                Rate,
-                Pick,
-                Reject,
-                Maybe,
-                ClearVerdict,
-                Fix,
-                TurnBack,
-                TurnOn,
-                Hide,
-                Close,
-            ]
+            [Step, Play, Mute, Rate, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn, Hide, Close,]
         );
         assert_eq!(
             viewer_hint(Media::Animated, STILL),

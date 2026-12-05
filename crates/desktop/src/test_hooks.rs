@@ -241,7 +241,8 @@ mod tests {
 
     #[test]
     fn the_verdict_and_fix_keys_are_the_viewer_hooks_with_the_verdict_as_the_index() {
-        let hooks = Hooks { view: Some(1), viewer_keys: vec!["v3".into(), "v0".into(), "e".into()], ..Hooks::default() };
+        let hooks =
+            Hooks { view: Some(1), viewer_keys: vec!["v3".into(), "v0".into(), "e".into()], ..Hooks::default() };
         assert_eq!(
             before_list(&hooks, false),
             vec![

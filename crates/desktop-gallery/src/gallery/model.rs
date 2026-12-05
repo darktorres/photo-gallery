@@ -275,8 +275,7 @@ impl qobject::GalleryModel {
         }
         // The selection stays with its item; if the item left the list (rated out of "Unrated"), the nearest one still
         // listed after it, else before it (`selection_after` reads the list it replaced).
-        let selection =
-            self.grid.selection_after(&shown, keep, pg_desktop_core::rows::row_of(self.current), anchor);
+        let selection = self.grid.selection_after(&shown, keep, pg_desktop_core::rows::row_of(self.current), anchor);
         self.as_mut().set_current_item(pg_desktop_core::rows::to_row(selection.current));
         self.as_mut().set_anchor(-1);
         self.as_mut().bump_revision();

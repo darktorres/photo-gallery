@@ -173,10 +173,8 @@ under_both_rules!(
 fn ratings_and_orders(rules: PathRules) {
     let c = library(rules);
     let all = all_files();
-    let ratings = |r: &[u8]| Query {
-        ratings: r.iter().map(|&n| RatingFilter::try_from(n).unwrap()).collect(),
-        ..all_files()
-    };
+    let ratings =
+        |r: &[u8]| Query { ratings: r.iter().map(|&n| RatingFilter::try_from(n).unwrap()).collect(), ..all_files() };
     // Name: both drives' "p" as one folder, by name (Unicode case-insensitive: Ä after b), then "p\sub".
     assert_eq!(ids(&c, "p", true, &all, Sort::default()), [2, 1, 3, 4]);
     assert_eq!(ids(&c, "p", false, &all, Sort::default()), [2, 1, 3]);

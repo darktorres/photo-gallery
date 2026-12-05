@@ -1178,11 +1178,8 @@ mod tests {
         assert_eq!(describe(&Query::default()), "all files");
         let shown = Query { hide_rejected: false, ..Query::default() };
         assert_eq!(describe(&shown), "including rejected");
-        let chosen = Query {
-            hide_rejected: false,
-            verdicts: vec![VerdictFilter::Is(Verdict::Reject)],
-            ..Query::default()
-        };
+        let chosen =
+            Query { hide_rejected: false, verdicts: vec![VerdictFilter::Is(Verdict::Reject)], ..Query::default() };
         assert_eq!(describe(&chosen), format!("{} Reject", verdict_symbol(1)));
     }
 }

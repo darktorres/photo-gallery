@@ -768,11 +768,8 @@ mod tests {
     fn active_counts_showing_the_rejects_only_while_no_verdict_is_chosen() {
         assert_eq!(Query::default().active(), 0);
         assert_eq!(Query { hide_rejected: false, ..Query::default() }.active(), 1);
-        let with_reject = Query {
-            hide_rejected: false,
-            verdicts: vec![VerdictFilter::Is(Verdict::Reject)],
-            ..Query::default()
-        };
+        let with_reject =
+            Query { hide_rejected: false, verdicts: vec![VerdictFilter::Is(Verdict::Reject)], ..Query::default() };
         assert_eq!(with_reject.active(), 1);
     }
 

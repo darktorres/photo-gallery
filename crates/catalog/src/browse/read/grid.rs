@@ -189,8 +189,7 @@ impl Catalog {
                 concat!("SELECT EXISTS (SELECT 1 FROM verdicts WHERE verdict = ", pg_model::verdict_reject!(), ")"),
                 [],
                 |r| r.get(0),
-            )?
-        {
+            )? {
             let hide = condition_without(query, Some(Counted::Verdicts));
             let mut hidden_values = values.clone();
             hidden_values.extend(hide.params);

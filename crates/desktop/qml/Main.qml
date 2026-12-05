@@ -718,7 +718,7 @@ ApplicationWindow {
                 if (!visible)
                     grid.takeFocus();
             }
-            onRated: (i, r) => shell.rateInViewer(i, r)
+            onRated: (i, r) => shell.rate(i, r)
             onTurned: (i, d) => shell.turn(i, d)
             onBordersToggled: {
                 if (win.bordersOn)

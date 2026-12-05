@@ -378,14 +378,6 @@ impl qobject::Shell {
         }
     }
 
-    /// A rating made in the viewer: the item is rated, and the viewer moves on to the next picture.
-    pub(crate) fn rate_in_viewer(self: Pin<&mut Self>, item: i32, rating: i32) {
-        let Some(stars) = u8::try_from(rating).ok().filter(|&n| n <= Rating::MAX) else { return };
-        if let Some(item) = pg_desktop_core::rows::row_of(item) {
-            self.dispatch(Event::RateInViewer { item, rating: Rating::new(stars) });
-        }
-    }
-
     /// Select the item at `index` (the window's test hooks, and the viewer closing on an item).
     pub(crate) fn select(self: Pin<&mut Self>, index: i32) {
         if let Ok(item) = usize::try_from(index) {

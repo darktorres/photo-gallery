@@ -333,14 +333,13 @@ fn a_pending_query_and_session_save_make_one_save_at_the_close() {
     assert!(c.next_deadline().is_none(), "nothing is left waiting");
 }
 
-/// A rating made in the viewer rates the picture and shows the next one: the controller's step, not the viewer's.
+/// A rating made in the viewer rates the picture and stays on it: a rating does not move on to the next picture.
 #[test]
-fn a_rating_in_the_viewer_rates_and_then_shows_the_next_picture() {
+fn a_rating_in_the_viewer_rates_and_does_not_advance() {
     let mut c = started(listing(""));
     let rating = pg_model::rating::Rating::new(4).expect("four stars is a rating");
-    let out = c.update(1, Event::RateInViewer { item: 2, rating: Some(rating) });
-    assert_eq!(out.first(), Some(&Command::Rate { item: 2, rating: Some(rating) }), "{out:?}");
-    assert!(out.contains(&Command::ShowViewer(3)), "{out:?}");
+    let out = c.update(1, Event::Rate { item: 2, rating: Some(rating) });
+    assert_eq!(out, vec![Command::Rate { item: 2, rating: Some(rating) }], "{out:?}");
 }
 
 /// The 0 key takes the rating away: the command carries `None`, not a rating of zero.
@@ -353,23 +352,21 @@ fn the_zero_key_takes_the_rating_away() {
     assert!(out.contains(&Command::OnCurrent(pg_client::controller::CurrentAct::Rate(None))), "{out:?}");
 }
 
-/// A viewer's 0 takes the rating away, and the viewer still moves on to the next picture.
+/// A viewer's 0 takes the rating away, and the viewer stays on the picture.
 #[test]
-fn a_zero_in_the_viewer_takes_the_rating_away_and_shows_the_next_picture() {
+fn a_zero_in_the_viewer_takes_the_rating_away_and_does_not_advance() {
     let mut c = started(listing(""));
-    let out = c.update(1, Event::RateInViewer { item: 2, rating: None });
-    assert_eq!(out.first(), Some(&Command::Rate { item: 2, rating: None }), "{out:?}");
-    assert!(out.contains(&Command::ShowViewer(3)), "{out:?}");
+    let out = c.update(1, Event::Rate { item: 2, rating: None });
+    assert_eq!(out, vec![Command::Rate { item: 2, rating: None }], "{out:?}");
 }
 
-/// The last picture stays where it is: a rating there rates it and shows nothing else.
+/// The last picture: a rating there rates it and shows nothing else, as on any other picture.
 #[test]
 fn a_rating_of_the_last_picture_in_the_viewer_shows_no_other() {
     let mut c = started(listing(""));
     let rating = pg_model::rating::Rating::new(5).expect("five stars is a rating");
-    let out = c.update(1, Event::RateInViewer { item: 9, rating: Some(rating) });
-    assert!(out.contains(&Command::Rate { item: 9, rating: Some(rating) }), "{out:?}");
-    assert!(!out.iter().any(|c| matches!(c, Command::ShowViewer(_))), "{out:?}");
+    let out = c.update(1, Event::Rate { item: 9, rating: Some(rating) });
+    assert_eq!(out, vec![Command::Rate { item: 9, rating: Some(rating) }], "{out:?}");
 }
 
 /// The window's selection and its similar-search requests are commands the controller hands on, unchanged.

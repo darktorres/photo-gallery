@@ -98,8 +98,6 @@ TestCase {
         compare(movedSpy.count, 0);
     }
 
-    // Moving on to the next picture after a rating is the controller's (`Event::RateInViewer`, a Rust test); the viewer
-    // only signals the rating.
     function test_a_rating_is_signalled() {
         const v = viewer(0, 3);
         v.rate(4);

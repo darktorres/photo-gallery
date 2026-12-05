@@ -123,13 +123,6 @@ pub enum Event {
         /// `None` takes the rating away (unrated).
         rating: Option<Rating>,
     },
-    /// A rating made in the viewer: the item is rated, and the viewer moves on to the next one.
-    RateInViewer {
-        /// The item rated.
-        item: usize,
-        /// The rating set, or `None` to take it away.
-        rating: Option<Rating>,
-    },
     /// A quarter turn of an item, asked for by the user.
     Turn {
         /// The item turned.
@@ -417,15 +410,6 @@ impl Controller {
             Event::FindSimilar(file) => vec![Command::FindSimilar(file)],
             Event::FindSimilarCommandLine => vec![Command::FindSimilarCommandLine],
             Event::Rate { item, rating } => vec![Command::Rate { item, rating }],
-            // A rating in the viewer moves on to the next picture, as a rating app's triage does; at the end it stays.
-            Event::RateInViewer { item, rating } => {
-                let next = self.viewer_step(item, 1);
-                let mut out = vec![Command::Rate { item, rating }];
-                if next != item {
-                    out.push(Command::ShowViewer(next));
-                }
-                out
-            }
             Event::Turn { item, turns } => vec![Command::Turn { item, turns }],
             Event::ToggleBorderMark(item) => vec![Command::ToggleBorderMark(item)],
             Event::SetBorderMark { item, marked } => vec![Command::SetBorderMark { item, marked }],

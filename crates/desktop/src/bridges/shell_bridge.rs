@@ -252,11 +252,6 @@ pub mod qobject {
         #[cxx_name = "testStep"]
         fn test_step(self: Pin<&mut Shell>, kind: i32, index: i32, value: f64, text: QString);
 
-        /// A rating made in the viewer: the item is rated and the viewer moves on to the next picture.
-        #[qinvokable]
-        #[cxx_name = "rateInViewer"]
-        fn rate_in_viewer(self: Pin<&mut Shell>, item: i32, rating: i32);
-
         /// The viewer's "find similar" on the catalog file `file_id`: the window opens its panel and searches (`similarRequested`).
         #[qinvokable]
         #[cxx_name = "findSimilar"]

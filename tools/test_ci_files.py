@@ -558,9 +558,7 @@ class EnvironmentRegistry(unittest.TestCase):
             path for path in sorted((REPO / "crates").rglob("*.cpp")) if "bool env_flag(" in path.read_text(encoding="utf-8")
         ]
         self.assertEqual(len(sources), 1, "exactly one C++ source defines env_flag")
-        cpp = set(
-            re.findall(r'u"([^"]+)"', function_body(sources[0].read_text(encoding="utf-8"), "bool env_flag("))
-        )
+        cpp = set(re.findall(r'u"([^"]+)"', function_body(sources[0].read_text(encoding="utf-8"), "bool env_flag(")))
         self.assertEqual(cpp, rust, "the C++ desktop reads its flags with the same spellings as pg_env::parse")
 
 

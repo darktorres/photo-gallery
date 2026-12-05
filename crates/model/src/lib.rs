@@ -3,7 +3,7 @@
 //!
 //! - A file and its analysis: the record (`analysis`), the borders found (`detection`), the EXIF orientation and the
 //!   catalog's turns (`orientation`, `turns`), PDQ (`pdq`), formats and media kinds (`format`, `media`), civil dates
-//!   (`date`), ratings (`rating`), the numeric conversions and the Qt edge's numbers (`num`).
+//!   (`date`), ratings (`rating`), verdicts (`verdict`), the numeric conversions and the Qt edge's numbers (`num`).
 //! - Names and paths: exact names (`name`), the path rules (`rules`) and the upcase table of their Windows keys
 //!   (`upcase`), a volume and a place on it (`location`), the catalog's row ids (`ids`), the passes' work lists and
 //!   folder cache (`path`).
@@ -65,6 +65,7 @@ pub mod state;
 pub mod tree;
 pub mod turns;
 pub mod upcase;
+pub mod verdict;
 pub mod versions;
 pub mod view;
 pub mod write;

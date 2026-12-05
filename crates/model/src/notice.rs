@@ -389,11 +389,15 @@ pub enum EditOp {
     Rotate,
     /// A border mark.
     MarkBorder,
+    /// A verdict (reject, maybe, pick, or none).
+    Verdict,
+    /// A fix mark.
+    Fix,
 }
 
 impl EditOp {
     /// Every edit operation, in the inbox's order.
-    pub const ALL: [EditOp; 3] = [EditOp::Rate, EditOp::Rotate, EditOp::MarkBorder];
+    pub const ALL: [EditOp; 5] = [EditOp::Rate, EditOp::Rotate, EditOp::MarkBorder, EditOp::Verdict, EditOp::Fix];
 
     /// The operation's code, as the words select on it.
     pub fn key(self) -> &'static str {
@@ -401,6 +405,8 @@ impl EditOp {
             EditOp::Rate => "rate",
             EditOp::Rotate => "rotate",
             EditOp::MarkBorder => "mark-border",
+            EditOp::Verdict => "verdict",
+            EditOp::Fix => "fix",
         }
     }
 }
@@ -944,7 +950,7 @@ pub enum Notice {
         /// Why the saved session couldn't be read.
         error: String,
     },
-    /// A rating, a turn or a border mark couldn't be saved.
+    /// A rating, a turn, a border mark, a verdict or a fix mark couldn't be saved.
     EditFailed {
         /// Which edit failed.
         op: EditOp,
@@ -1152,6 +1158,8 @@ impl Op {
             Op::Edit(EditOp::Rate) => "edit-rate",
             Op::Edit(EditOp::Rotate) => "edit-rotate",
             Op::Edit(EditOp::MarkBorder) => "edit-mark-border",
+            Op::Edit(EditOp::Verdict) => "edit-verdict",
+            Op::Edit(EditOp::Fix) => "edit-fix",
             Op::Sweep => "sweep",
             Op::CacheRead => "cache-read",
         }

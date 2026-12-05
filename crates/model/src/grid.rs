@@ -9,6 +9,7 @@ use crate::num::Rank;
 use crate::orientation::Orientation;
 use crate::rating::Rating;
 use crate::turns::Turns;
+use crate::verdict::Verdict;
 
 /// A file as the grid holds it, at one of its names (a link): what laying it out, drawing its thumbnail and badge, and
 /// naming its image take. The rest is read when the file is shown (`details`). Small and without a `String`, so a list of
@@ -45,6 +46,10 @@ pub struct Entry {
     pub pending_turns: Turns,
     /// The rating in stars, `None` when unrated (the catalog keeps no row for it).
     pub rating: Option<Rating>,
+    /// The verdict (reject, maybe, pick), `None` when the file has none (the catalog keeps no row for it).
+    pub verdict: Option<Verdict>,
+    /// Whether the file is marked as needing work (the fix mark). The catalog keeps no row for an unmarked file.
+    pub fix: bool,
     /// More than one frame (known after the import).
     pub animated: bool,
     /// Orientation (1–8) of the analysis: what turns the stored pixels upright, the catalog rotation included.
@@ -58,9 +63,10 @@ pub struct Entry {
     pub borders: Borders,
 }
 
-// The fields come to 76 bytes, padded to 80 for the 8-byte alignment: 40 for `link`, `id`, `mtime`, `content_gen` and
-// `turns_queued`, 16 for `cut`, 12 for `width`, `height` and `duration_ms`, and 8 for `ext`, `turns`, `pending_turns`,
-// `rating` (an `Option<Rating>`, 2 bytes: `Rating` is a `u8` with no niche), `animated`, `orientation` and `borders`.
+// The fields come to 79 bytes, padded to 80 for the 8-byte alignment: 40 for `link`, `id`, `mtime`, `content_gen` and
+// `turns_queued`, 16 for `cut`, 12 for `width`, `height` and `duration_ms`, and 11 for `ext`, `turns`, `pending_turns`,
+// `rating` (an `Option<Rating>`, 2 bytes: `Rating` is a `u8` with no niche), `verdict` (an `Option<Verdict>`, 1 byte: the
+// enum's niche), `fix`, `animated`, `orientation`, `exif_orientation` and `borders`.
 const _: () = assert!(size_of::<Entry>() == 80, "Entry's size, in its doc");
 
 /// A row of the whole grid, counted from the first (0). A row holds several files, so a row's index and a file's

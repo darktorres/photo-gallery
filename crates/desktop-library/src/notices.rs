@@ -61,7 +61,7 @@
 //! | `bridges/gallery_state.rs` `read_details` | `gallery`, warning | A file's row couldn't be read | `RowReadFailed` |
 //! | `gallery/model.rs` `reloaded` (the point lane's `entries`) | `gallery`, warning | A file's row couldn't be read again | `ReloadFailed` |
 //! | `gallery/model.rs` `open_listing` | `gallery`, warning | The list couldn't be read | `ListingFailed` |
-//! | `gallery/edits.rs` `rotate`, `set_rating`, `set_border_marked` | `edit`, warning | An edit couldn't be saved | `EditFailed` |
+//! | `gallery/edits.rs` `rotate`, `set_rating`, `set_border_marked` (and the verdict and fix-mark edits) | `edit`, warning | An edit couldn't be saved | `EditFailed` |
 //! | `filters.rs` `count_facets` | `filters`, warning | The filter bar's counts couldn't be read | `FacetsFailed` |
 //! | `folders.rs` `reload` | `folders`, warning | The folder tree couldn't be read | `TreeFailed` |
 //! | `shell.rs` `view_names`, `save_view`, `delete_view` | `views`, warning | The saved views couldn't be listed, saved, deleted | `ViewsFailed` |

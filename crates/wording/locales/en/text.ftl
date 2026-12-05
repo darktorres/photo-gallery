@@ -411,6 +411,8 @@ msg-notice-session-not-read-body = { $error }
 msg-notice-edit-failed-title = { $op ->
     [rate] A rating couldn't be saved
     [rotate] A turn couldn't be saved
+    [verdict] A verdict couldn't be saved
+    [fix] A fix mark couldn't be saved
    *[mark-border] A border mark couldn't be saved
 }
 msg-notice-edit-failed-body = { $error }

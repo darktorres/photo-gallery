@@ -26,6 +26,8 @@
 | `edit-failed` | `rate` | `next-success(edit-rate)` |
 | `edit-failed` | `rotate` | `next-success(edit-rotate)` |
 | `edit-failed` | `mark-border` | `next-success(edit-mark-border)` |
+| `edit-failed` | `verdict` | `next-success(edit-verdict)` |
+| `edit-failed` | `fix` | `next-success(edit-fix)` |
 | `unreadable-files` | `thumbs` | `complete-pass(thumbs)` |
 | `unreadable-files` | `borders` | `complete-pass(borders)` |
 | `unreadable-files` | `import` | `complete-pass(import)` |

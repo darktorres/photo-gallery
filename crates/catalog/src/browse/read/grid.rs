@@ -1,4 +1,4 @@
-//! The grid's entries: what a list shows of each file at each of its present links (`Entry`, 72 bytes), a single
+//! The grid's entries: what a list shows of each file at each of its present links (`Entry`, 80 bytes), a single
 //! entry, and a folder's entry list, filtered and sorted.
 
 use std::cmp::Ordering;
@@ -73,6 +73,8 @@ fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
         turns: Turns::new(r.get(7)?),
         pending_turns: Turns::new(r.get(8)?),
         rating: r.get::<_, Option<u8>>(9)?.and_then(Rating::new),
+        verdict: None,
+        fix: false,
         animated: r.get::<_, i64>(10)? > 1,
         orientation: Orientation::from_tag(r.get(11)?),
         exif_orientation: Orientation::from_tag(r.get(18)?),

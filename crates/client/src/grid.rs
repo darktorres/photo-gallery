@@ -619,6 +619,8 @@ mod tests {
             turns: Turns::NONE,
             pending_turns: Turns::NONE,
             rating: None,
+            verdict: None,
+            fix: false,
             animated: false,
             orientation: Orientation::UPRIGHT,
             exif_orientation: Orientation::UPRIGHT,

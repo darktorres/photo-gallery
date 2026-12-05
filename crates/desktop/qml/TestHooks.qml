@@ -2,7 +2,8 @@
 // checks of the viewer's keys, the views menu, the panels, the Yandex search and the library.
 //   --size=<px>  row height   --select=<n>  select item n   --view=<n>  open item n in the viewer
 //   --viewer-keys=<keys>  e.g. "LB" (loupe, borders); also H (zen), K (play/pause), + (zoom in), 1 (1:1), < > (turn
-//                         left, right), N (not a border), digits after "r" rate
+//                         left, right), N (not a border), r and a digit to rate (r0 to r5), v and a digit for the verdict
+//                         (v0 clears it, v1 rejects, v2 maybes, v3 picks), e (toggle the fix mark)
 //   --grid-keys=<keys>  send the grid these keys, in order: L, R, U, D (left, right, up, down; the grid's steps)
 //   --zoom=<factor>  zoom the viewer to this many device px per image px
 //   --menu=views  open the views menu   --apply-view=<name>  open a saved view (read by the start, in Rust)

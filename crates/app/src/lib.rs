@@ -6,7 +6,7 @@
 //!
 //! The pieces: the composition root (it opens the services in order and orders their shutdown), the inbox (what the app
 //! tells the user, [`Inbox`]), the catalog connections, the thumbnails, placeholders and the viewer's original, the catalog
-//! reads off the UI thread ([`Reading`]), the folders, the scan and the write-back, ratings and marks, the place the grid
+//! reads off the UI thread ([`Reading`]), the folders, the scan and the write-back, ratings, verdicts and marks, the place the grid
 //! shows and the saved views, the reverse image search and saving its results (`yandex`, a public module), the preferences
 //! and the JSON file they are kept in (`store`, a public module), the reader counts the lanes learned per disk (`profiles`,
 //! a public module), bounded pools of connections and makers (`pool`, a public module), and the error type ([`Error`]).

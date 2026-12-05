@@ -6,8 +6,8 @@ See `docs/plans/PLAN.md` §4–7 and §8 (M1, M2); measurements are in `docs/pla
 Every directory under `crates/` is one package, named `pg-<directory>`. From the bottom up:
 
 - `model` (`pg-model`): the domain data: the analysis record, border detection, EXIF orientation, PDQ, formats, media
-  kinds, dates, path rules, and the types the catalog's reads and the front ends exchange (grid, tree, query, ratings,
-  turns, writes, image keys and views, saved views and the session's listing), which formats can hold a rating
+  kinds, dates, path rules, and the types the catalog's reads and the front ends exchange (grid, tree, query, ratings, verdicts,
+  fix marks, turns, writes, image keys and views, saved views and the session's listing), which formats can hold a rating
   (`format::can_hold_rating`, which the catalog's writes and the write-back share), and the outcomes the front ends
   word: a pass's phase and progress (`progress`), why a folder is refused (`refusal`), a Yandex search's and save's
   outcomes (`yandex`), and what the app tells the user
@@ -65,7 +65,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   (`transcode`). Both encoders are the codec's `JpegEncoder`.
 - `query` (`pg-query`): the query compiler: a `Query` (`pg-model`'s) becomes the SQL of its conditions and their
   parameters, and the SQL functions those conditions call (the catalog registers them on its connection).
-- `catalog` (`pg-catalog`): the SQLite catalog (WAL), the source of truth for files, analyses, pairs and ratings: the
+- `catalog` (`pg-catalog`): the SQLite catalog (WAL), the source of truth for files, analyses, pairs, ratings, verdicts and fix marks: the
   schema, the file-write queue (`queue`), the reads (`browse`), the filters and sort (their SQL is `query`'s), the
   duplicate reports, the inbox (`inbox`) and the files the passes failed on (`ledger`; `crates/catalog/src/ledger.rs`). Its API
   is `Catalog`'s methods, each concern's in an `impl Catalog` of its own module (`roots`, `lookup`, `work`, `borders`,
@@ -111,8 +111,8 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
 - `app` (`pg-app`): the application layer the window uses (the developer's driver, `pg-driver`, runs the same passes through
   it). `App` opens from a `Config` and holds the services, each built on the ones below it and reached as
   `app.inbox()` (what the user is told, kept in the catalog), `catalogs()`, `prefs()`, `images()`, `reading()` (what
-  the window shows, read off the UI thread), `views()` (the place the grid shows, saved views), `edit()` (ratings and
-  marks), `library()` (the folders, the scan, the write-back) and `yandex()` (the reverse image search and its saves;
+  the window shows, read off the UI thread), `views()` (the place the grid shows, saved views), `edit()` (ratings,
+  verdicts and marks), `library()` (the folders, the scan, the write-back) and `yandex()` (the reverse image search and its saves;
   `Config::yandex` says whether a recorded session that `--yandex-fixture` names answers in Yandex's place); `App`
   orders their shutdown. Beside them: the preferences file (`gallery.json`). What the user should hear is a notice posted
   to its inbox, which logs it.
@@ -424,7 +424,7 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
   `analysis.cut_*`. The detector has its own version (`pg_model::versions::BORDERS_VERSION`): a new one makes every file due again,
   without importing the files again.- **Library**: the folders added (`roots` table). None is inside another: adding a parent replaces
   its children, and adding a subfolder only rescans it. Removing one deletes it for good: its files, their analysis,
-  ratings and thumbnails, and its folders (`Catalog::begin_removal`, then `removals::finish` in `pg-library`). The files
+  ratings, verdicts, fix marks and thumbnails, and its folders (`Catalog::begin_removal`, then `removals::finish` in `pg-library`). The files
   on disk are not touched. A removal can't be added back while it is pending. A change still waiting to be written into
   one of its files keeps that row (and the temp file beside the file) until the app finishes the write or
   `pg-driver remove --discard-pending` gives it up. A folder that is only missing (an offline drive) is not removed: its
@@ -436,7 +436,7 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
 
 ## The app
 
-a rating app's triage, without Everything: open "Unrated", largest first, rate each picture and move on.
+a rating app's triage, without Everything: open "Unrated", largest first, give each picture a rating or a verdict (P pick, X reject, Q maybe) and move on.
 
 The window comes up before anything is read from the catalog: the folder tree, the grid's files and the filter
 counts are read by a thread of their own (`crates/app/src/reader.rs`), oldest request first, each kind keeping only its newest
@@ -449,18 +449,18 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   in a drive root (`D:\`), lists only those (subfolders off). "Include subfolders" toggles recursion; for the empty
   folder that moves between the two rows.
 - **Top bar**: "N of M files", **Filters** (or **F**) to open the filter bar, the order (name, file type, file size, date
-  modified, date taken, date created, rating, megapixels, width, height, aspect ratio, duration, frames, border depth)
+  modified, date taken, date created, rating, verdict, megapixels, width, height, aspect ratio, duration, frames, border depth)
   and its direction (↑ / ↓). **Views ▾** saves the current folder,
   subfolders, filters and sort under a name (a rating app's bookmarks), and opens or deletes saved ones.
 - **Filter bar** (`FilterBar.qml`, `crates/query/src/lib.rs`): type (image, animated, video), extension, rating (unrated,
-  1–5), shape (landscape, portrait, square), file size, megapixels, duration, date taken, date modified,
+  1–5), verdict (unjudged, reject, maybe, pick), fix mark, shape (landscape, portrait, square), file size, megapixels, duration, date taken, date modified,
   duplicates (has / has none, from tiers 0a, 0b and tier-1 pairs within PDQ 22; "has none" is listed only once no
   picture owes its pairs, so it is empty until the pairing pass has run), import status (imported, not
   yet, unreadable), borders (none, black, white, coloured, blurred bars), their review (not marked, marked not a
   border) and part of the name. Facets combine with AND, the choices inside one with OR. Each type, extension
   and borders choice shows how many files choosing it would show, given the other facets. Filtering and sorting are
   SQL (values bound, not spliced); a change applies 0.3 s after the last edit. The list re-filters when it is
-  reopened or the filters change, not under you: a picture rated out of "Unrated" stays until then.
+  reopened or the filters change, not under you: a picture rated out of "Unrated" stays until then. Rejected files are left out of the lists and their counts unless the Reject choice is on or "Show rejected too" (the top bar, which says how many are hidden) is turned on; that setting is saved with the session.
 - **Placeholders** makes each file's ThumbHash after the thumbnails, for every file that owes one. It reads the cached
   thumbnail when the cache holds one at least 200 px high (about a millisecond), and otherwise decodes the original
   DCT-scaled (at least 200 px on its long side). The hash is encoded from at most 100 px and stored in the
@@ -471,16 +471,18 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   it changes or the user retries it. `pg-driver run` runs this pass after the thumbnails.
 - **Grid**: justified rows. The **size slider**, Ctrl+wheel or Ctrl +/− change the row height at runtime; the
   layout follows at once, thumbnails at the new size follow a moment later (the old ones are scaled meanwhile,
-  and the ThumbHash placeholder, where one has been made, shows until the first one arrives). Arrows move, 0–5 rates, **R** / **Shift+R**
-  turn left / right, Enter or double-click opens the viewer. A badge shows each rating's symbol, another a
+  and the ThumbHash placeholder, where one has been made, shows until the first one arrives). Arrows move, 0–5 rate, **P** / **X** / **Q** set a verdict (pick, reject, maybe), **U** clears it, **E** toggles the fix mark, **R** / **Shift+R**
+  turn left / right, Enter or double-click opens the viewer. A badge shows each rating's symbol, its verdict and fix mark, another a
   video's length (▶ 1:23) or the format of an animated image (GIF, APNG, WEBP), and ▭ borders found (struck out
   when marked not a border). **B** shows on every thumbnail what cropping the borders would cut (remembered,
   shared with the viewer), **N** marks the selected file's borders as not a border, or takes the mark back.
 - **Viewer**:
   - ← → (or Backspace / Space) step; 4 pictures each way are preloaded.
-  - **0–5**, **↑** (4) and **↓** (1) rate and move to the next picture, showing the rating's symbol for half a
-    second. The rating bar at the bottom does the same by click, with the current rating ringed; its ⟲ ⟳ (and
-    **R** / **Shift+R**) turn the picture.
+  - **0–5** rate and keep the picture, showing the rating's symbol for half a second (5 is the favorite). **P** (pick),
+    **X** (reject) and **Q** (maybe) set the verdict and move to the next picture, as do **↑** (pick), **↓** (reject)
+    and **E** (toggle the fix mark). **U** clears the verdict and keeps the picture. The rating bar at the bottom does
+    the same by click, with the current rating ringed: its stars rate, its verdict buttons set the verdict (a lit one
+    clears it and keeps the picture), its fix toggle marks; its ⟲ ⟳ (and **R** / **Shift+R**) turn the picture.
   - **Zoom**: + / − around the centre, pinch on a touch screen or touchpad, from fit to 32×; drag pans. The
     wheel steps to the previous or next picture (a touchpad's small scrolls add up to a step). Double-click
     toggles fit and 1:1. Fit is a Lanczos3 resample of the original to the window, down for a large picture and
@@ -492,7 +494,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
     bars, and what cropping its borders would cut, dimmed (grey when marked not a border), with rejected
     candidates as yellow lines; hovering over the cut shows the picture under it. **N** (or ▭ in the rating bar)
     marks the borders as not a border. **H** or a click hides everything over the picture (zen). Touch: swipe left / right to step, up / down
-    to rate 4 / 1. Esc, Enter or ✕ close.
+    to pick / reject. Esc, Enter or ✕ close.
   - **Videos** play with Qt Multimedia, fitted to the window, up or down. They start with sound and loop, and the poster
     shows until the first frame. The transport bar has play / pause (**K**), the time, a seek bar, mute (**M**)
     and volume. Rating, turning and stepping work as on pictures; zoom, the loupe and Real Size are for stills.
@@ -521,6 +523,9 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   rating write doesn't make it look changed to the import. Ratings already in files (a rating app, Explorer,
   Lightroom: `xmp:Rating`, `MicrosoftPhoto:Rating`, EXIF Rating/RatingPercent) are read at import; a rating
   changed in a file by another program since we last saw it wins over the catalog's.
+- **Verdicts and fix marks** are catalog only (`verdicts` and `fixes` tables): a verdict (none, reject, maybe or pick)
+  and the fix mark are never written into a file or read from one. A file replaced by another with the same name loses
+  them, and its rating stays, as the file holds it. A reject is hidden from the lists by default (see the filter bar).
 - **Turns** are lossless and real wherever possible, so every program shows them: JPEG pixels are turned with
   libjpeg-turbo's perfect transform (otherwise the EXIF Orientation tag), PNG, BMP, still GIF and lossless WebP
   are re-encoded losslessly, TIFF gets its Orientation tag. What none of that covers (lossy or animated WebP,
@@ -535,7 +540,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   GIF and WebP are cropped exactly and re-encoded losslessly with every other chunk kept (a lossy WebP comes out lossless,
   larger). A compressed BMP and a TIFF are cropped exactly and re-encoded, with their metadata copied by ExifTool.
 - Test hooks (for checking the UI without a screen; see `TestHooks.qml`): `--size=<px> --select=<n> --view=<n>
-  --viewer-keys=LBNHK+1<>r<n> --zoom=<x> --menu=views --apply-view=<name> --query=<json> --sort=<json> --filters=1
+  --viewer-keys=LBNHK+1<>r<n>v<n>e --zoom=<x> --menu=views --apply-view=<name> --query=<json> --sort=<json> --filters=1
   --borders=1 --library=1 --save-view=1 --find-similar=<path> --yandex-preview=<n> --add-folder=<path> --save-crops=<folder>
   --screenshot=<png> --wait=<s>`. `--query`, `--sort` and `--apply-view` shape the first list; the others act on it
   once it is shown. `--wait` (10 s by default) counts from the call (the screenshot is scheduled as the window is
@@ -548,4 +553,4 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   messages.
   Offscreen draws with Qt's software renderer, which shows no video frames: check playback through the player's
   state and position instead. The screenshot is the window as shown, menus included. Rating and turning hooks
-  write to the catalog and the files: use them on a scratch library (`PG_CATALOG_DIR`, `PG_PREFS`).
+  write to the catalog and the files (verdict and fix hooks to the catalog only): use them on a scratch library (`PG_CATALOG_DIR`, `PG_PREFS`).

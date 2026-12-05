@@ -166,9 +166,9 @@ fdeflate = { git = "https://github.com/darktorres/fdeflate", rev = "0994863ac0a3
 gif = { git = "https://github.com/darktorres/image-gif", rev = "c79564c1cdf86e674b281f232aeffd706c325623" }
 image-webp = { git = "https://github.com/darktorres/image-webp", rev = "1e9023c914f8f0793544a34b2c02525ff183863e" }
 png = { git = "https://github.com/darktorres/image-png", rev = "2f176edb0a07b488d2b0236685f9ec184b91434e" }
-cxx-qt-build = { git = "https://github.com/darktorres/cxx-qt", rev = "d680d8e70451063dade1d1172550893435733d7a" }
-cxx-qt-gen = { git = "https://github.com/darktorres/cxx-qt", rev = "d680d8e70451063dade1d1172550893435733d7a" }
-qt-build-utils = { git = "https://github.com/darktorres/cxx-qt", rev = "d680d8e70451063dade1d1172550893435733d7a" }
+cxx-qt-build = { git = "https://github.com/darktorres/cxx-qt", rev = "6a088f7abaa2e77cb851c4f603020767ac3b6a56" }
+cxx-qt-gen = { git = "https://github.com/darktorres/cxx-qt", rev = "6a088f7abaa2e77cb851c4f603020767ac3b6a56" }
+qt-build-utils = { git = "https://github.com/darktorres/cxx-qt", rev = "6a088f7abaa2e77cb851c4f603020767ac3b6a56" }
 quick-xml = { git = "https://github.com/darktorres/quick-xml", rev = "eb2fa71d72e974bbd9e7fa6723326a8933b62dbd" }
 rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "6f5c6dabe091ff96a521670f0f831ee8689743ba" }
 thumbhash = { git = "https://github.com/darktorres/thumbhash", rev = "a7bc11b868583c513ab3a5f0a1a37b93668adcbf" }

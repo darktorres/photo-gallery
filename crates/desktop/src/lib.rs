@@ -50,16 +50,99 @@ fn attach_log() {
 #[cfg(debug_assertions)]
 use bridges::live_reload;
 
-/// The QML folders the debug build's live reload reads from disk instead of the compiled copy: each module's qrc folder
-/// (ending in '/') and the folder of its source. The app's own is first: Main is read from it.
+/// The QML modules the debug build's live reload reads from disk instead of the compiled copy: each one's URI and the
+/// folder of its QML, relative to this crate. The app's own is first, and its Main is read from there. The URIs are the
+/// ones the crates' build scripts declare (the `init_qml_module!` calls below take them as literals, so they repeat them).
 #[cfg(debug_assertions)]
-const LIVE_RELOAD_FOLDERS: [(&str, &str); 5] = [
-    ("qrc:/qt/qml/pg/gallery/app/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/qml")),
-    ("qrc:/qt/qml/pg/gallery/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-shared/qml")),
-    ("qrc:/qt/qml/pg/gallery/view/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-gallery/qml")),
-    ("qrc:/qt/qml/pg/gallery/search/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-search/qml")),
-    ("qrc:/qt/qml/pg/gallery/library/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-library/qml")),
+const APP_MODULE: (&str, &str) = ("pg.gallery.app", "qml");
+
+/// The area crates' QML modules, as `APP_MODULE` gives them. `pg.gallery.media` has no QML of its own, so it is not here.
+#[cfg(debug_assertions)]
+const AREA_MODULES: [(&str, &str); 4] = [
+    ("pg.gallery", "../desktop-shared/qml"),
+    ("pg.gallery.view", "../desktop-gallery/qml"),
+    ("pg.gallery.search", "../desktop-search/qml"),
+    ("pg.gallery.library", "../desktop-library/qml"),
 ];
+
+/// Every live-reload module, the app's first.
+#[cfg(debug_assertions)]
+fn live_reload_modules() -> impl Iterator<Item = (&'static str, &'static str)> {
+    std::iter::once(APP_MODULE).chain(AREA_MODULES)
+}
+
+/// A module's qrc folder, ending in '/': where the engine names the module's QML files (its URI as a path, under `qml/`).
+#[cfg(debug_assertions)]
+fn qrc_folder(uri: &str) -> String {
+    format!("qrc:/qt/qml/{}/qml/", uri.replace('.', "/"))
+}
+
+/// A folder of QML on disk, from this crate's folder: the `folder` of `live_reload_modules`.
+#[cfg(debug_assertions)]
+fn source_folder(folder: &str) -> String {
+    format!("{}/{folder}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Debug builds: every module's QML is read from its folder on disk, through the module's own qrc folder. Call before the
+/// first load.
+#[cfg(debug_assertions)]
+fn map_live_reload_folders(mut engine: core::pin::Pin<&mut QQmlApplicationEngine>) {
+    for (uri, folder) in live_reload_modules() {
+        live_reload::ffi::map_qml_folder(
+            engine.as_mut(),
+            &QUrl::from(qrc_folder(uri).as_str()),
+            &QString::from(source_folder(folder).as_str()),
+        );
+    }
+}
+
+/// The folders on disk the live reload watches: each module's, the app's first.
+#[cfg(debug_assertions)]
+fn live_reload_dirs() -> QStringList {
+    live_reload_modules().map(|(_, folder)| QString::from(source_folder(folder).as_str())).collect()
+}
+
+/// The live reload's mapping, checked for the test target `tests/live_reload.rs`: maps every module's folder as `run` does,
+/// then asks the engine which file it reads for each QML file of each module. Returns one message for each file read from
+/// anywhere but its module's folder, and for each module with no QML files; empty when the mapping is right. The engine is a
+/// `QObject`, so this needs a Qt application on the calling thread.
+#[cfg(debug_assertions)]
+pub fn check_live_reload_mapping() -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut owned = QQmlApplicationEngine::new();
+    let Some(mut pinned) = owned.as_mut() else {
+        return vec!["the QML engine could not be made".to_owned()];
+    };
+    map_live_reload_folders(pinned.as_mut());
+    let engine: &QQmlApplicationEngine = pinned.as_ref().get_ref();
+    for (uri, folder) in live_reload_modules() {
+        let dir = std::path::PathBuf::from(source_folder(folder));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                failures.push(format!("{uri}: {}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let mut checked = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".qml") {
+                continue;
+            }
+            let url = QUrl::from(format!("{}{name}", qrc_folder(uri)).as_str());
+            let read = String::from(&live_reload::ffi::intercepted_qml_file(engine, &url));
+            if std::path::Path::new(&read).canonicalize().ok() != dir.join(&name).canonicalize().ok() {
+                failures.push(format!("{uri}: {name} is read from {read:?}, not from its folder"));
+            }
+            checked += 1;
+        }
+        if checked == 0 {
+            failures.push(format!("{uri}: no QML files in {}", dir.display()));
+        }
+    }
+    failures
+}
 
 /// Opens the app with the program's arguments (the program's name first). Returns when its window closes, with the
 /// application's exit status (`QGuiApplication::exec`'s: 0, or 1 when a `--screenshot` run found no window to save;
@@ -169,16 +252,13 @@ pub fn run(args: &[OsString]) -> i32 {
             }
         }
         let main_qml = QUrl::from("qrc:/qt/qml/pg/gallery/app/qml/Main.qml");
-        // Debug builds: Main is read from the app's folder, and the other modules' QML from theirs (live_reload.rs).
+        // Debug builds: every module's QML is read from its folder, and a load that fails keeps a window (live_reload.rs).
         #[cfg(debug_assertions)]
-        let live_dirs: QStringList = LIVE_RELOAD_FOLDERS.iter().map(|(_, dir)| QString::from(*dir)).collect();
+        let live_dirs: QStringList = live_reload_dirs();
         #[cfg(debug_assertions)]
         {
-            let (_, app_dir) = LIVE_RELOAD_FOLDERS[0];
-            live_reload::ffi::read_qml_from_source(engine.as_mut(), &main_qml, &QString::from(app_dir));
-            for (folder, dir) in LIVE_RELOAD_FOLDERS.iter().skip(1) {
-                live_reload::ffi::map_qml_folder(engine.as_mut(), &QString::from(*folder), &QString::from(*dir));
-            }
+            map_live_reload_folders(engine.as_mut());
+            live_reload::ffi::keep_window_on_load_failure(engine.as_mut());
         }
         pg_trace::pg_stage_qml_load();
         engine.as_mut().load(&main_qml);
@@ -325,3 +405,4 @@ mod refusal_tests {
         assert!(out.is_empty());
     }
 }
+

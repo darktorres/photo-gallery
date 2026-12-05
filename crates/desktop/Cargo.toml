@@ -56,3 +56,10 @@ qt-thread-test = []
 name = "qt_thread"
 path = "tests/qt_thread.rs"
 required-features = ["qt-thread-test"]
+
+# The live reload's mapping (lib.rs `check_live_reload_mapping`). The engine needs a Qt application on the main thread, which
+# cargo's test threads are not: so this target has its own `main` and no test harness. Debug builds only (the live reload is).
+[[test]]
+name = "live_reload"
+path = "tests/live_reload.rs"
+harness = false

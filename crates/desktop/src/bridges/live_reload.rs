@@ -19,14 +19,18 @@ pub mod ffi {
         type QStringList = cxx_qt_lib::QStringList;
 
         include!("pg-desktop/cpp/live_reload.h");
-        /// Fetch the QML files in `main`'s qrc: folder from `source_dir` instead. Call before the first load.
+        /// Keep a load that fails visible: a window with the error and a Quit. Call before the first load.
         #[namespace = "pg"]
-        fn read_qml_from_source(engine: Pin<&mut QQmlApplicationEngine>, main: &QUrl, source_dir: &QString);
+        fn keep_window_on_load_failure(engine: Pin<&mut QQmlApplicationEngine>);
 
-        /// Fetch the QML files in the qrc: folder `qrc_folder` (a module's `qml/` folder, ending in `/`) from `source_dir`
-        /// instead. Call for each module besides the app's own, before the first load.
+        /// Fetch the QML files of the qrc: folder `qrc_folder` (a module's `qml/` folder, a URL ending in `/`) from
+        /// `source_dir` instead. Call for each module's folder, the app's own included, before the first load.
         #[namespace = "pg"]
-        fn map_qml_folder(engine: Pin<&mut QQmlApplicationEngine>, qrc_folder: &QString, source_dir: &QString);
+        fn map_qml_folder(engine: Pin<&mut QQmlApplicationEngine>, qrc_folder: &QUrl, source_dir: &QString);
+
+        /// The local file the engine reads for the QML file `url` with the folders mapped; empty when it reads none.
+        #[namespace = "pg"]
+        fn intercepted_qml_file(engine: &QQmlApplicationEngine, url: &QUrl) -> QString;
 
         /// Load `main` again whenever a file in one of `source_dirs` changes; each new window is shown with
         /// `gpu_device_bridge::ffi::show_windows`.

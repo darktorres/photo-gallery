@@ -23,17 +23,19 @@ namespace {
 
 class SourceInterceptor : public QQmlAbstractUrlInterceptor {
 public:
-    // `prefix` is the qrc: path of the module's QML folder, `dir` the folder on disk; both end in '/'.
-    SourceInterceptor(QString prefix, QString dir) : m_prefix(std::move(prefix)), m_dir(std::move(dir)) {}
+    // `folder` is the qrc: URL of a module's QML folder and `dir` the folder on disk, both ending in '/'. A URL is matched
+    // by its scheme and its path, both taken from `folder`: every folder is given the same way.
+    SourceInterceptor(QUrl folder, QString dir) : m_folder(std::move(folder)), m_dir(std::move(dir)) {}
 
     QUrl intercept(const QUrl& url, DataType type) override {
-        if ((type != QmlFile && type != JavaScriptFile) || url.scheme() != u"qrc" || !url.path().startsWith(m_prefix))
+        if ((type != QmlFile && type != JavaScriptFile) || url.scheme() != m_folder.scheme()
+            || !url.path().startsWith(m_folder.path()))
             return url;
-        return QUrl::fromLocalFile(m_dir + url.path().mid(m_prefix.size()));
+        return QUrl::fromLocalFile(m_dir + url.path().mid(m_folder.path().size()));
     }
 
 private:
-    QString m_prefix;
+    QUrl m_folder;
     QString m_dir;
 };
 
@@ -106,11 +108,7 @@ void show_load_failure(QQmlApplicationEngine& engine, const QString& errors) {
 
 }  // namespace
 
-void read_qml_from_source(QQmlApplicationEngine& engine, const QUrl& main, const QString& source_dir) {
-    // Never removed: the engine uses it until it is destroyed, at exit.
-    engine.addUrlInterceptor(new SourceInterceptor(main.adjusted(QUrl::RemoveFilename).path(),
-                                                   source_folder(source_dir)));
-
+void keep_window_on_load_failure(QQmlApplicationEngine& engine) {
     QGuiApplication::setQuitOnLastWindowClosed(false);
     // The errors of the load in progress: the engine reports them before it reports that the load failed.
     auto errors = std::make_shared<QString>();
@@ -130,8 +128,13 @@ void read_qml_from_source(QQmlApplicationEngine& engine, const QUrl& main, const
     });
 }
 
-void map_qml_folder(QQmlApplicationEngine& engine, const QString& qrc_folder, const QString& source_dir) {
+void map_qml_folder(QQmlApplicationEngine& engine, const QUrl& qrc_folder, const QString& source_dir) {
+    // Never removed: the engine uses it until it is destroyed, at exit.
     engine.addUrlInterceptor(new SourceInterceptor(qrc_folder, source_folder(source_dir)));
+}
+
+QString intercepted_qml_file(const QQmlApplicationEngine& engine, const QUrl& url) {
+    return engine.interceptUrl(url, QQmlAbstractUrlInterceptor::QmlFile).toLocalFile();
 }
 
 void reload_on_change(QQmlApplicationEngine& engine, const QUrl& main, const QStringList& source_dirs, GpuDevice& gpu) {

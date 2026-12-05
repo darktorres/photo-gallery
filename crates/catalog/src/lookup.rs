@@ -215,7 +215,8 @@ impl Catalog {
 
     /// What cropping a file's borders off needs: its borders as found in the file as it was analyzed (`size`,
     /// `mtime`: the caller checks the file is still that one), its path added to `paths`. `None` when it has none to
-    /// crop: none found, marked as not a border, or not looked for in the file as it is.
+    /// crop: none found, marked as not a border, rejected (a verdict of reject: the list may be older than the verdict,
+    /// so this is checked here), or not looked for in the file as it is.
     ///
     /// Gated (D32) on the import's and the borders' steps: its flags (`pending`, `borders_due`) are read as they stand.
     pub fn crop_source(&self, file_id: FileId, paths: &mut PathArena) -> Result<Option<CropSource>> {
@@ -231,7 +232,8 @@ impl Catalog {
                 "WHERE f.id = ?1 AND f.missing = 0 AND f.pending = 0 AND f.borders_due = 0
                    AND a.size = f.size AND a.mtime = f.mtime AND a.content_gen = f.content_gen
                    AND a.cut_left + a.cut_top + a.cut_right + a.cut_bottom > 0
-                   AND NOT EXISTS(SELECT 1 FROM border_marks WHERE file_id = f.id)"
+                   AND NOT EXISTS(SELECT 1 FROM border_marks WHERE file_id = f.id)
+                   AND NOT EXISTS(SELECT 1 FROM verdicts WHERE file_id = f.id AND verdict = 1)"
             ))?
             .query_row([file_id.get()], |r| {
                 let (orientation, w, h): (Orientation, u32, u32) =

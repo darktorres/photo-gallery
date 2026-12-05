@@ -177,4 +177,29 @@ mod tests {
         assert!(c.set_verdict(FileId::new(999), None).is_ok());
         assert!(c.set_fix(FileId::new(999), false).is_ok());
     }
+
+    under_both_rules!(
+        a_file_rejected_after_its_borders_were_found_is_not_cropped,
+        a_file_rejected_after_its_borders_were_found_is_not_cropped_windows,
+        a_file_rejected_after_its_borders_were_found_is_not_cropped_posix
+    );
+
+    /// The list may still hold a file rejected since, so the crop reads the verdict itself: a rejected file has no crop
+    /// source and is no gap (nothing to crop, as a marked file has none), while a maybe is cropped as before.
+    fn a_file_rejected_after_its_borders_were_found_is_not_cropped(rules: PathRules) {
+        let c = library(rules);
+        c.conn
+            .execute(
+                "UPDATE analysis SET cut_left = 1, cut_top = 2, cut_right = 3, cut_bottom = 4 WHERE file_id = 1",
+                [],
+            )
+            .unwrap();
+        let mut paths = pg_model::path::PathArena::default();
+        c.set_verdict(FileId::new(1), Some(Verdict::Maybe)).unwrap();
+        assert!(c.crop_source(FileId::new(1), &mut paths).unwrap().is_some(), "a maybe is cropped");
+        c.set_verdict(FileId::new(1), Some(Verdict::Reject)).unwrap();
+        assert!(c.crop_source(FileId::new(1), &mut paths).unwrap().is_none(), "a rejected file is not rewritten");
+        let gap = c.crop_gap(FileId::new(1)).unwrap();
+        assert!(!gap.missing && !gap.changed, "a rejected file is nothing to crop, not a gap");
+    }
 }

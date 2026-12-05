@@ -164,18 +164,20 @@ Rectangle {
         }
         // The verdict buttons, by their codes: 1 reject, 2 maybe, 3 pick. Ringed while the shown item has that verdict.
         Repeater {
-            model: [1, 2, 3]
+            model: 3
             BarButton {
                 id: verdictButton
-                required property int modelData
-                text: Ratings.verdictSymbol(verdictButton.modelData)
+                required property int index
+                // The verdict's code is the index plus one: 1 reject, 2 maybe, 3 pick.
+                readonly property int verdictCode: verdictButton.index + 1
+                text: Ratings.verdictSymbol(verdictButton.verdictCode)
                 font.family: Theme.emojiFamily
-                ringed: bar.verdict === verdictButton.modelData
-                ToolTip.text: bar.verdictTip(verdictButton.modelData, verdictButton.ringed)
+                ringed: bar.verdict === verdictButton.verdictCode
+                ToolTip.text: bar.verdictTip(verdictButton.verdictCode, verdictButton.ringed)
                 Accessible.name: ToolTip.text
                 Accessible.checkable: true
                 Accessible.checked: ringed
-                onClicked: bar.verdictClicked(verdictButton.modelData)
+                onClicked: bar.verdictClicked(verdictButton.verdictCode)
             }
         }
         BarButton {

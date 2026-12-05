@@ -50,6 +50,8 @@ pub mod qobject {
         #[qml_element]
         /// How many files the list holds: its row count.
         #[qproperty(i32, count, READ, WRITE, NOTIFY, FINAL)]
+        /// How many rejected files the list left out (the hide): the top bar's and the empty list's "rejected hidden".
+        #[qproperty(i32, hidden, READ, WRITE, NOTIFY, FINAL)]
         /// The space between the cells and between the rows, in pixels (`pg_client::layout::GAP`): the grid's spacing and
         /// margins. Fixed for the run.
         #[qproperty(f64, gap, READ, CONSTANT, FINAL)]

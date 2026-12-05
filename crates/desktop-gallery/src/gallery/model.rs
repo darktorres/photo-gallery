@@ -101,6 +101,7 @@ impl qobject::GalleryModel {
     /// reports it back (`APPLIED`, `Shell::list_shown`).
     pub fn open_listing(mut self: Pin<&mut Self>, listing: pg_model::view::Listing, keep: bool, generation: u64) {
         let loading = self.loading;
+        self.as_mut().rust_mut().grid.set_hides_rejected(listing.query.hides_rejected());
         self.as_mut().rust_mut().grid.request(keep, loading, generation);
         // A list held for the viewer is stale now: the one asked for is loading.
         let holding = self.grid.is_held();
@@ -111,8 +112,8 @@ impl qobject::GalleryModel {
         // The folder's name leads the failure, unless the folder has none (all folders): then the error stands alone.
         let shown = pg_platform::native::PATH_RULES.display_merged(&folder);
         let label = if shown.is_empty() { String::new() } else { format!("{shown}: ") };
-        pg_desktop_core::app::session().grid(folder, recursive, query, sort, move |entries| {
-            let read = pg_desktop_core::app::observe_result(pg_model::notice::Op::Listing, entries, |e| {
+        pg_desktop_core::app::session().grid(folder, recursive, query, sort, move |listed| {
+            let read = pg_desktop_core::app::observe_result(pg_model::notice::Op::Listing, listed, |e| {
                 pg_model::notice::Notice::ListingFailed {
                     error: pg_model::notice::tidy(
                         &format!("{label}{}", pg_model::error::chain(e)),
@@ -121,7 +122,11 @@ impl qobject::GalleryModel {
                 }
             });
             match read {
-                Ok(entries) => pg_desktop_core::pump::deliver(&model, move |model| model.apply(generation, entries)),
+                // The hidden count comes with the list: noted before the list is applied, which `show_list` takes it from.
+                Ok(listed) => pg_desktop_core::pump::deliver(&model, move |mut model| {
+                    model.as_mut().rust_mut().grid.note_hidden(generation, listed.hidden);
+                    model.apply(generation, listed.entries)
+                }),
                 Err(_) => pg_desktop_core::pump::deliver(&model, move |model| model.apply_failed(generation)),
             }
         });
@@ -221,6 +226,14 @@ impl qobject::GalleryModel {
         // A list whose read failed (`apply_failed`) is shown as failed; any other list is not.
         let failed = self.as_mut().rust_mut().failed_generation.take() == Some(generation);
         self.as_mut().set_listing_failed(failed);
+        // The rejects the list hides: its own count. A failed list kept in place of the one before keeps that count
+        // while the hide is the same (`keeps_hidden`); any other failed list shows none.
+        let taken = self.as_mut().rust_mut().grid.take_hidden(generation);
+        match taken {
+            Some(hidden) => self.as_mut().set_hidden(qt_int(hidden)),
+            None if !(failed && keep && self.grid.keeps_hidden()) => self.as_mut().set_hidden(0),
+            None => {}
+        }
         self.as_mut().set_count(count);
         // The same folder read again: only the rows that changed change.
         let changed = if keep { Changed::List(&shown) } else { Changed::All };

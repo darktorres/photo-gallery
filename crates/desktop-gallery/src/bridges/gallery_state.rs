@@ -24,6 +24,8 @@ pub type DetailsDelivery = Arc<dyn Fn(Ticket, FileId, Option<Details>) + Send + 
 pub struct GalleryRust {
     /// How many files the list holds (`count`): its row count.
     pub count: i32,
+    /// How many rejected files the list left out (`hidden`): the hidden count of the list shown (`show_list`).
+    pub hidden: i32,
     /// The cells' and rows' space (`gap`, a constant): `pg_client::layout::GAP`.
     pub gap: f64,
     /// Counts the changes to the rows and their state (`revision`, `bump_revision`).
@@ -129,6 +131,7 @@ impl Default for GalleryRust {
     fn default() -> Self {
         GalleryRust {
             count: 0,
+            hidden: 0,
             gap: pg_client::layout::GAP,
             revision: 0,
             croppable: 0,

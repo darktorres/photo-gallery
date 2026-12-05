@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 use pg_catalog::{Catalog, Role};
 use pg_model::details::Details;
 use pg_model::facets::Facets;
-use pg_model::grid::Entry;
+use pg_model::grid::{Entry, ListedGrid};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::inbox::InboxCounts as Counts;
 use pg_model::ledger::{FailedFile, FailedFolder};
@@ -294,18 +294,19 @@ impl Session {
     }
 
     /// The files of `folder` (merged). The empty folder is every file with `recursive`, else the drive roots' own
-    /// files. Filtered by `query` and sorted by `sort`: what the grid shows.
+    /// files. Filtered by `query` and sorted by `sort`: what the grid shows, with the count of the rejected files the
+    /// query hides (`ListedGrid::hidden`).
     pub fn grid(
         &self,
         folder: Merged,
         recursive: bool,
         query: Query,
         sort: Sort,
-        deliver: impl FnOnce(Result<Vec<Entry>>) + Send + 'static,
+        deliver: impl FnOnce(Result<ListedGrid>) + Send + 'static,
     ) {
         self.submit(
             Kind::Grid,
-            move |c| c.list_grid(&folder, recursive, &query, sort),
+            move |c| c.listed_grid(&folder, recursive, &query, sort),
             move |r| deliver(r.map_err(Error::from)),
         );
     }

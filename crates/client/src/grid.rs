@@ -217,6 +217,13 @@ pub struct Grid {
     /// Counts the changes to the entries (a list shown, an item edited): a read of the entries made at an earlier count
     /// predates them (`turned_request`, `refresh_turned`).
     revision: u64,
+    /// The hidden count (R) of the list asked for at a generation, which came with its entries (`note_hidden`). Taken
+    /// when the list is shown (`take_hidden`), and dropped by a request.
+    hidden: Option<(u64, usize)>,
+    /// Whether the list asked for last hides rejects (`set_hides_rejected`).
+    hides_rejected: bool,
+    /// Whether the list shown hid rejects, as its hidden count was taken (`take_hidden`).
+    shown_hides: bool,
 }
 
 /// Whether an entry counts as bordered: its borders are found and not marked as not a border, and its file is not
@@ -375,6 +382,38 @@ impl Grid {
         self.edited.clear();
         self.reloading = None;
         self.turned = false;
+        self.hidden = None;
+    }
+
+    /// Whether the list asked for last hides rejects: the query's `hides_rejected`, as its request made it.
+    pub fn set_hides_rejected(&mut self, hides: bool) {
+        self.hides_rejected = hides;
+    }
+
+    /// The hidden count (R) of the list of `generation`, which came with its entries. A count for any other generation
+    /// is a stale one and is dropped.
+    pub fn note_hidden(&mut self, generation: u64, hidden: usize) {
+        if generation == self.generation {
+            self.hidden = Some((generation, hidden));
+        }
+    }
+
+    /// The hidden count the list of `generation` came with, taken as the list is shown. `None` when it came with none
+    /// (a failed list). Records whether the list hides rejects, for `keeps_hidden`.
+    pub fn take_hidden(&mut self, generation: u64) -> Option<usize> {
+        match self.hidden.take() {
+            Some((g, hidden)) if g == generation => {
+                self.shown_hides = self.hides_rejected;
+                Some(hidden)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a failed list shown in place of the list before keeps that list's hidden count: only when both hid
+    /// rejects, since the count of one hide is not the other's.
+    pub fn keeps_hidden(&self) -> bool {
+        self.shown_hides == self.hides_rejected
     }
 
     /// The generation of the list asked for last (`request`).
@@ -1055,5 +1094,42 @@ mod tests {
             panic!("the list is ready");
         };
         assert_eq!(list[1], fresh);
+    }
+
+    /// The hidden count comes with the list of the generation asked for, and is taken once, as the list is shown.
+    #[test]
+    fn a_hidden_count_is_taken_once_for_the_list_it_came_with() {
+        let mut g = Grid::default();
+        g.request(false, false, 1);
+        g.note_hidden(1, 4);
+        g.note_hidden(2, 9);
+        assert_eq!(g.take_hidden(1), Some(4));
+        assert_eq!(g.take_hidden(1), None);
+    }
+
+    /// A request drops the count of the list before, which never arrives with the new one.
+    #[test]
+    fn a_request_drops_the_hidden_count_of_the_list_before() {
+        let mut g = Grid::default();
+        g.request(false, false, 1);
+        g.note_hidden(1, 4);
+        g.request(false, false, 2);
+        assert_eq!(g.take_hidden(1), None);
+    }
+
+    /// A failed list kept in place of the one shown keeps its count only while the hide is the same.
+    #[test]
+    fn a_failed_list_keeps_the_hidden_count_only_while_the_hide_is_the_same() {
+        let mut g = Grid::default();
+        g.set_hides_rejected(true);
+        g.request(false, false, 1);
+        g.note_hidden(1, 4);
+        assert_eq!(g.take_hidden(1), Some(4));
+        g.request(true, false, 2);
+        assert_eq!(g.take_hidden(2), None, "a failed list brings no count");
+        assert!(g.keeps_hidden(), "the hide is the one the count was taken under");
+        g.request(true, false, 3);
+        g.set_hides_rejected(false);
+        assert!(!g.keeps_hidden(), "the hide was turned off: the count is not kept");
     }
 }

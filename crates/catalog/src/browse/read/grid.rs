@@ -9,7 +9,7 @@ use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, params_from_iter};
 
 use super::scope::{SCOPE_FROM, scope};
-use pg_model::grid::{Borders, Entry};
+use pg_model::grid::{Borders, Entry, ListedGrid};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::orientation::Orientation;
 use pg_model::query::{Query, Sort};
@@ -17,7 +17,7 @@ use pg_model::rating::Rating;
 use pg_model::rules::Merged;
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
-use pg_query::{condition, key_sql};
+use pg_query::{Counted, condition, condition_without, key_sql};
 
 /// What an `Entry` is read from (`entry_from_row`), with `l` the link and `f` its file. Macros for the statements that are
 /// constants, constants for those made at run time.
@@ -147,8 +147,27 @@ impl Catalog {
     /// key alone, entries without it last: entries with the same key stay in name order.
     ///
     /// The list is sized by a count of the scope's links, read from the same indexes alone in the same read transaction
-    /// (the background job writes meanwhile): exact without filters, an upper bound with them.
+    /// (the background job writes meanwhile): exact when nothing is left out, an upper bound otherwise. The default
+    /// query leaves out the rejected files, so the list is then an upper bound too.
     pub fn list_grid(&self, folder: &Merged, recursive: bool, query: &Query, sort: Sort) -> Result<Vec<Entry>> {
+        Ok(self.read_grid(folder, recursive, query, sort, false)?.entries)
+    }
+
+    /// `list_grid` with the hidden count R (`ListedGrid::hidden`), read in the same transaction as the list, so the two
+    /// agree. R is a second pass over the scope's links, made only while the hide is in force and a file is rejected.
+    pub fn listed_grid(&self, folder: &Merged, recursive: bool, query: &Query, sort: Sort) -> Result<ListedGrid> {
+        self.read_grid(folder, recursive, query, sort, true)
+    }
+
+    /// The list, and with `count_hidden` its hidden count (`listed_grid`); `list_grid` leaves that count out.
+    fn read_grid(
+        &self,
+        folder: &Merged,
+        recursive: bool,
+        query: &Query,
+        sort: Sort,
+        count_hidden: bool,
+    ) -> Result<ListedGrid> {
         let conn = &self.conn;
         let (scope, mut values) = scope(self.rules(), folder, recursive);
         let tx = conn.unchecked_transaction()?;
@@ -160,6 +179,35 @@ impl Catalog {
             params_from_iter(&values),
             |r| r.get(0),
         )?;
+        // R: the rejected links the list leaves out, under the same scope and other filters. Zero while the hide is off
+        // or a verdict filter is set (the list then shows the rejects or narrows to them anyway). The probe on the
+        // partial index `verdicts_rejected` spares the pass when no file is rejected.
+        let hidden: usize = if count_hidden
+            && query.hide_rejected
+            && query.verdicts.is_empty()
+            && tx.query_row(
+                concat!("SELECT EXISTS (SELECT 1 FROM verdicts WHERE verdict = ", pg_model::verdict_reject!(), ")"),
+                [],
+                |r| r.get(0),
+            )?
+        {
+            let hide = condition_without(query, Some(Counted::Verdicts));
+            let mut hidden_values = values.clone();
+            hidden_values.extend(hide.params);
+            tx.query_row(
+                &format!(
+                    "SELECT count(*) FROM {SCOPE_FROM} {FILE_JOINS}
+                     WHERE l.missing = 0 AND {scope} AND {} AND EXISTS (SELECT 1 FROM verdicts vf
+                     WHERE vf.file_id = f.id AND vf.verdict = {})",
+                    hide.sql,
+                    pg_model::verdict_reject!(),
+                ),
+                params_from_iter(hidden_values),
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
         let cond = condition(query);
         values.extend(cond.params);
         let mut stmt = tx.prepare(&grid_sql(&scope, &cond.sql, sort))?;
@@ -188,7 +236,7 @@ impl Catalog {
         drop(rows);
         drop(stmt);
         tx.commit()?;
-        Ok(entries)
+        Ok(ListedGrid { entries, hidden })
     }
 }
 

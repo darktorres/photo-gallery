@@ -1,6 +1,8 @@
 //! The grid's entries as the model holds them: what a list of files shows of each file (`Entry`, 80 bytes), and
 //! what the grid's borders show of it. The catalog reads them; the front ends draw from them.
 
+use alloc::vec::Vec;
+
 use crate::detection;
 use crate::ids::{FileId, LinkId};
 use crate::media::MediaType;
@@ -68,6 +70,17 @@ pub struct Entry {
 // `rating` (an `Option<Rating>`, 2 bytes: `Rating` is a `u8` with no niche), `verdict` (an `Option<Verdict>`, 1 byte: the
 // enum's niche), `fix`, `animated`, `orientation`, `exif_orientation` and `borders`.
 const _: () = assert!(size_of::<Entry>() == 80, "Entry's size, in its doc");
+
+/// A list as the catalog reads it for the grid: its entries, and the hidden count R, how many rejected entries the
+/// query left out. R respects the list's scope and its other filters, counts links (a hard-linked photo hides both),
+/// and is 0 while the hide is not in force (`hide_rejected` off, or a verdict filter set).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListedGrid {
+    /// The entries, in the list's order (as `Catalog::list_grid` gives them).
+    pub entries: Vec<Entry>,
+    /// The rejected entries the query leaves out of the list (R).
+    pub hidden: usize,
+}
 
 /// A row of the whole grid, counted from the first (0). A row holds several files, so a row's index and a file's
 /// [`Rank`] are different numbers. A row's y is a `crate::num::LayoutY`.

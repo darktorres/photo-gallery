@@ -725,6 +725,46 @@ under_both_rules!(
     lists_are_made_at_their_size_posix
 );
 
+/// The hidden count R is the rejected links the list leaves out: under the same scope and other filters, a hard-linked
+/// file counted at each of its links, and 0 while the hide is off, a verdict filter is set, or no file is rejected.
+fn the_hidden_count_is_the_rejects_the_list_leaves_out(rules: PathRules) {
+    let c = library(rules);
+    let all = folder_of(&c, "");
+    let listed = |query: &Query| c.listed_grid(&all, true, query, Sort::default()).unwrap();
+    let rejected = |entries: &[Entry]| entries.iter().filter(|e| e.verdict == Some(Verdict::Reject)).count();
+    let shown = listed(&all_files());
+    let default = listed(&Query::default());
+    assert_eq!(default.hidden, rejected(&shown.entries), "the rejects the hide leaves out");
+    assert!(default.entries.iter().all(|e| e.verdict != Some(Verdict::Reject)), "no reject is listed");
+    assert_eq!(shown.hidden, 0, "no hide, no count");
+    let chosen = listed(&Query { verdicts: vec![VerdictFilter::Is(Verdict::Reject)], ..Query::default() });
+    assert_eq!((chosen.hidden, chosen.entries.len()), (0, rejected(&shown.entries)), "the reject filter lists them");
+    // Another filter narrows the count to the rejects it keeps.
+    let unrated =
+        |hide_rejected: bool| Query { ratings: vec![RatingFilter::Unrated], hide_rejected, ..Query::default() };
+    let narrowed = listed(&unrated(true));
+    assert_eq!(narrowed.hidden, rejected(&listed(&unrated(false)).entries), "the other filters narrow the count");
+    // A hard link: a second name of the rejected file, in its folder, is a second link the hide leaves out.
+    c.conn
+        .execute(
+            "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+             SELECT 99, file_id, folder_id, mid, CAST('copy.jpg' AS BLOB), ext, size, mtime, missing, changed
+             FROM links WHERE file_id = 3",
+            [],
+        )
+        .unwrap();
+    assert_eq!(listed(&Query::default()).hidden, rejected(&listed(&all_files()).entries), "each link counts");
+    // With no reject in the library the count is 0.
+    c.set_verdict(FileId::new(3), None).unwrap();
+    assert_eq!(listed(&Query::default()).hidden, 0, "no reject, nothing hidden");
+}
+
+under_both_rules!(
+    the_hidden_count_is_the_rejects_the_list_leaves_out,
+    the_hidden_count_is_the_rejects_the_list_leaves_out_windows,
+    the_hidden_count_is_the_rejects_the_list_leaves_out_posix
+);
+
 fn lists_read_the_order_index(rules: PathRules) {
     let c = library(rules);
     for (text, recursive) in [("p", true), ("p", false), ("", true)] {

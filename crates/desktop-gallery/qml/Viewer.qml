@@ -306,7 +306,8 @@ Rectangle {
         PlayPause,
         Mute,
         FindSimilar,
-        SetVerdict
+        SetVerdict,
+        ToggleFix
     }
 
     Keys.onPressed: e => {
@@ -376,6 +377,9 @@ Rectangle {
             break;
         case Viewer.ViewerAction.SetVerdict:
             setVerdict(arg);
+            break;
+        case Viewer.ViewerAction.ToggleFix:
+            toggleFix();
             break;
         }
         e.accepted = true;

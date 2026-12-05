@@ -133,6 +133,7 @@ fn viewer_code(action: Viewer) -> (i32, i32) {
         Viewer::Mute => (14, 0),
         Viewer::FindSimilar => (15, 0),
         Viewer::SetVerdict(verdict) => (16, verdict.map_or(0, |v| i32::from(v.code()))),
+        Viewer::ToggleFix => (17, 0),
     }
 }
 
@@ -249,6 +250,7 @@ mod tests {
             ("Mute", Viewer::Mute),
             ("FindSimilar", Viewer::FindSimilar),
             ("SetVerdict", Viewer::SetVerdict(None)),
+            ("ToggleFix", Viewer::ToggleFix),
         ];
         let names = qml_enum(include_str!("../../desktop-gallery/qml/Viewer.qml"), "ViewerAction");
         assert_eq!(names, expected.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>());
@@ -257,17 +259,20 @@ mod tests {
         }
     }
 
-    /// Up picks (verdict 3) and Down rejects (verdict 1), as the verdict's argument. The verdict and fix letters do nothing:
-    /// the rating bar's buttons set them. The digits rate 0 and 5 only.
+    /// Up picks (verdict 3) and Down rejects (verdict 1), as the verdict's argument; the digits 1, 2 and 4 set reject,
+    /// maybe and pick, and 3 toggles the fix mark. The letters do nothing.
     #[test]
-    fn up_and_down_are_the_verdict_keys_and_the_letters_do_nothing() {
+    fn up_down_and_the_digits_one_to_four_are_the_verdict_and_fix_keys() {
         assert_eq!(viewer_of(KEY_UP, 0, MEDIA_IMAGE, false), (16, 3));
         assert_eq!(viewer_of(KEY_DOWN, 0, MEDIA_IMAGE, false), (16, 1));
+        assert_eq!(viewer_of(i32::from(b'1'), 0, MEDIA_IMAGE, false), (16, 1));
+        assert_eq!(viewer_of(i32::from(b'2'), 0, MEDIA_IMAGE, false), (16, 2));
+        assert_eq!(viewer_of(i32::from(b'3'), 0, MEDIA_IMAGE, false), (17, 0));
+        assert_eq!(viewer_of(i32::from(b'4'), 0, MEDIA_IMAGE, false), (16, 3));
+        assert_eq!(viewer_of(i32::from(b'5'), 0, MEDIA_IMAGE, false), (3, 5));
         for letter in [b'P', b'X', b'Q', b'U', b'E'] {
             assert_eq!(viewer_of(i32::from(letter), 0, MEDIA_IMAGE, false), (-1, 0));
         }
-        assert_eq!(viewer_of(i32::from(b'5'), 0, MEDIA_IMAGE, false), (3, 5));
-        assert_eq!(viewer_of(i32::from(b'4'), 0, MEDIA_IMAGE, false), (-1, 0));
     }
 
     #[test]

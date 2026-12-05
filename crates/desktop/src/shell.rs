@@ -239,7 +239,7 @@ impl qobject::Shell {
         let Some(grid) = keymap::grid_key(key, modifiers, has_current) else {
             return false;
         };
-        let acts_once = matches!(grid, GridKey::Turn { .. } | GridKey::MarkBorder);
+        let acts_once = matches!(grid, GridKey::Turn { .. } | GridKey::MarkBorder | GridKey::ToggleFix);
         if auto_repeat && acts_once {
             return true;
         }
@@ -882,6 +882,15 @@ impl qobject::Shell {
                             if let Ok(at) = usize::try_from(item) {
                                 model.set_rating(at, rating);
                             }
+                        }
+                        CurrentAct::SetVerdict(verdict) => {
+                            if let Ok(at) = usize::try_from(item) {
+                                model.set_verdict(at, Some(verdict));
+                            }
+                        }
+                        CurrentAct::ToggleFix => {
+                            let marked = !model.item_fix_target(item);
+                            model.set_fix(item, marked);
                         }
                         CurrentAct::Turn(turns) => model.rotate(item, turns),
                         CurrentAct::ToggleBorderMark => {

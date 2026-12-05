@@ -318,12 +318,12 @@ ui-hint-hide-label = hide
 ui-hint-close-key = Esc
 ui-hint-close-label = close
 # The verdict and fix buttons of the viewer's rating bar. A lit verdict button clears.
-ui-pick-tooltip = Pick
-ui-reject-tooltip = Reject
-ui-maybe-tooltip = Maybe
+ui-pick-tooltip = Pick (4, ↑)
+ui-reject-tooltip = Reject (1, ↓)
+ui-maybe-tooltip = Maybe (2)
 ui-clear-verdict-tooltip = Clear the verdict
-ui-fix-tooltip = Needs work
-ui-clear-fix-tooltip = Clear the needs-work mark
+ui-fix-tooltip = Needs work (3)
+ui-clear-fix-tooltip = Clear the needs-work mark (3)
 # The line's tag for a rejected photo (the Hud's info line).
 ui-rejected-tag = Rejected
 ui-details-unavailable = Details unavailable

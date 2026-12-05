@@ -471,15 +471,17 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   it changes or the user retries it. `pg-driver run` runs this pass after the thumbnails.
 - **Grid**: justified rows. The **size slider**, Ctrl+wheel or Ctrl +/− change the row height at runtime; the
   layout follows at once, thumbnails at the new size follow a moment later (the old ones are scaled meanwhile,
-  and the ThumbHash placeholder, where one has been made, shows until the first one arrives). Arrows move, **0** clears the rating and **5** makes the favorite (1–4 set nothing), **R** / **Shift+R**
-  turn left / right, Enter or double-click opens the viewer. Verdicts and the fix mark are set in the viewer. A badge shows each rating's symbol, its verdict and fix mark, another a
+  and the ThumbHash placeholder, where one has been made, shows until the first one arrives). Arrows move, **0** clears the rating and **5** makes the favorite, **1** rejects, **2** marks maybe, **4** picks and
+  **3** toggles the fix mark (the rating bar's icons, which clear a lit verdict by a click), **R** / **Shift+R**
+  turn left / right, Enter or double-click opens the viewer. A badge shows each rating's symbol, its verdict and fix mark, another a
   video's length (▶ 1:23) or the format of an animated image (GIF, APNG, WEBP), and ▭ borders found (struck out
   when marked not a border). **B** shows on every thumbnail what cropping the borders would cut (remembered,
   shared with the viewer), **N** marks the selected file's borders as not a border, or takes the mark back.
 - **Viewer**:
   - ← → (or Backspace / Space) step; 4 pictures each way are preloaded.
   - **0** and **5** rate and keep the picture, showing the rating's symbol for half a second (5 is the favorite). **↑**
-    (pick) and **↓** (reject) set the verdict and move to the next picture. The rating bar at the bottom has six icons,
+    (pick) and **↓** (reject) set the verdict and move to the next picture, as do **1** (reject), **2** (maybe) and
+    **4** (pick); **3** toggles the fix mark and moves on too. The rating bar at the bottom has six icons,
     the current rating or verdict ringed: ☆ (clear the rating) and ⭐ (the favorite) keep the picture; ❌ (reject), ❔
     (maybe) and ✔️ (pick) set the verdict and move on, a lit one clears it and keeps the picture; 🔨 (the fix mark)
     toggles and moves on. Its ⟲ ⟳ (and **R** / **Shift+R**) turn the picture.

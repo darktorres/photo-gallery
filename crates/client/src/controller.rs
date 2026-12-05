@@ -291,6 +291,10 @@ pub enum Command {
 pub enum CurrentAct {
     /// Rate the item; `None` takes the rating away.
     Rate(Option<Rating>),
+    /// Set the item's verdict (a key's: it never clears).
+    SetVerdict(Verdict),
+    /// Toggle the item's fix mark.
+    ToggleFix,
     /// Turn the item by these quarter turns.
     Turn(Turns),
     /// Toggle the item's border mark.
@@ -748,6 +752,8 @@ fn input_command(command: input::Command) -> Option<Command> {
         input::Command::Act(grid) => Command::OnCurrent(match grid {
             // The key map rates 0 to 5 only, and 0 takes the rating away (`Rating::new` gives `None`).
             GridKey::Rate(stars) => CurrentAct::Rate(Rating::new(stars)),
+            GridKey::SetVerdict(verdict) => CurrentAct::SetVerdict(verdict),
+            GridKey::ToggleFix => CurrentAct::ToggleFix,
             GridKey::Turn { forward } => CurrentAct::Turn(Turns::of(if forward { 1 } else { -1 })),
             GridKey::MarkBorder => CurrentAct::ToggleBorderMark,
             GridKey::Open => CurrentAct::ShowViewer,

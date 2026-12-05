@@ -85,6 +85,11 @@ pub enum GridKey {
     Open,
     /// 0 or 5 on the selected item: clear the rating, or make it the favorite. The other ratings are set by no key.
     Rate(u8),
+    /// 1, 2 or 4 on the selected item: set its verdict (reject, maybe, pick), as the rating bar's icon of that verdict
+    /// does. The key sets and never clears: the icon's clear is the button's alone.
+    SetVerdict(Verdict),
+    /// 3 on the selected item: toggle its fix mark, as the rating bar's 🔨 does.
+    ToggleFix,
     /// R (back) or Shift+R (forward) on the selected item.
     Turn {
         /// Whether the turn is forward (Shift) or back.
@@ -121,9 +126,11 @@ pub enum Viewer {
     },
     /// 0 or 5 rate the shown item: clear the rating, or make it the favorite.
     Rate(u8),
-    /// Up and Down set the shown item's verdict, pick and reject. The rating bar's buttons set the others, and a lit one
-    /// clears (`None`).
+    /// Up and Down set the shown item's verdict, pick and reject, and 1, 2 and 4 set reject, maybe and pick, as the rating
+    /// bar's icons do. A lit icon's button clears (`None`); the keys only set.
     SetVerdict(Option<Verdict>),
+    /// 3 toggles the shown item's fix mark, and moves on, as the rating bar's 🔨 does.
+    ToggleFix,
     /// R (back) or Shift+R (forward) on the shown item.
     Turn {
         /// Whether the turn is forward.
@@ -151,8 +158,8 @@ pub enum Viewer {
     FindSimilar,
 }
 
-/// The hint that names the arrow key that sets `verdict`: Up picks, Down rejects. A verdict no key sets (maybe, or the
-/// clear) has none: the rating bar's buttons set it.
+/// The hint that names the arrow key that sets `verdict`: Up picks, Down rejects. A verdict no arrow sets (maybe, or the
+/// clear) has none: the digits and the rating bar's buttons name it.
 fn verdict_hint(verdict: Option<Verdict>) -> Option<Hint> {
     match verdict {
         Some(Verdict::Pick) => Some(Hint::Pick),
@@ -174,7 +181,7 @@ impl GridKey {
             GridKey::Filters => Some(Hint::Filters),
             GridKey::Borders => Some(Hint::Borders),
             GridKey::MarkBorder => Some(Hint::NotBorder),
-            GridKey::First | GridKey::Last => None,
+            GridKey::SetVerdict(_) | GridKey::ToggleFix | GridKey::First | GridKey::Last => None,
         }
     }
 }
@@ -188,6 +195,7 @@ impl Viewer {
             Viewer::Step { .. } => Hint::Step,
             Viewer::Rate(_) => Hint::Rate,
             Viewer::SetVerdict(verdict) => return verdict_hint(verdict),
+            Viewer::ToggleFix => return None,
             Viewer::Turn { forward: true } => Hint::TurnOn,
             Viewer::Turn { forward: false } => Hint::TurnBack,
             Viewer::RealSize => Hint::RealSize,
@@ -218,6 +226,10 @@ pub fn grid(key: Key, mods: Mods, has_current: bool) -> Option<GridKey> {
         // A letter or digit acts only when `Mods::plain` holds: a Ctrl, Alt or Meta chord (Ctrl+R, Alt+R, Ctrl+digit) does
         // nothing here.
         Key::Digit(n @ (0 | 5)) if has_current && mods.plain() => GridKey::Rate(n),
+        Key::Digit(1) if has_current && mods.plain() => GridKey::SetVerdict(Verdict::Reject),
+        Key::Digit(2) if has_current && mods.plain() => GridKey::SetVerdict(Verdict::Maybe),
+        Key::Digit(3) if has_current && mods.plain() => GridKey::ToggleFix,
+        Key::Digit(4) if has_current && mods.plain() => GridKey::SetVerdict(Verdict::Pick),
         Key::Letter('R') if has_current && mods.plain() => GridKey::Turn { forward: mods.shift },
         Key::Letter('F') if mods.plain() => GridKey::Filters,
         Key::Letter('B') if mods.plain() => GridKey::Borders,
@@ -236,6 +248,10 @@ pub fn viewer(key: Key, mods: Mods, shown: Shown) -> Option<Viewer> {
         Key::Down => Viewer::SetVerdict(Some(Verdict::Reject)),
         // As in the grid, a letter or digit acts only under `Mods::plain`.
         Key::Digit(n @ (0 | 5)) if mods.plain() => Viewer::Rate(n),
+        Key::Digit(1) if mods.plain() => Viewer::SetVerdict(Some(Verdict::Reject)),
+        Key::Digit(2) if mods.plain() => Viewer::SetVerdict(Some(Verdict::Maybe)),
+        Key::Digit(3) if mods.plain() => Viewer::ToggleFix,
+        Key::Digit(4) if mods.plain() => Viewer::SetVerdict(Some(Verdict::Pick)),
         Key::Letter('R') if mods.plain() => Viewer::Turn { forward: mods.shift },
         Key::Letter('Z') if mods.plain() => Viewer::RealSize,
         Key::Plus => Viewer::ZoomIn,
@@ -601,7 +617,7 @@ mod tests {
     /// The verdict and the fix mark have no letter keys: the rating bar's buttons set them, in the viewer and the grid.
     /// The letters do nothing in either, and the digits rate only 0 and 5.
     #[test]
-    fn the_verdict_and_fix_letters_do_nothing_and_the_digits_rate_only_zero_and_five() {
+    fn the_digits_one_to_four_are_the_rating_bar_icons_and_zero_and_five_rate() {
         for letter in ['P', 'X', 'Q', 'U', 'E'] {
             assert_eq!(grid(Key::Letter(letter), NONE, true), None, "{letter} in the grid");
             assert_eq!(viewer(Key::Letter(letter), NONE, STILL), None, "{letter} in the viewer");
@@ -610,9 +626,18 @@ mod tests {
             assert_eq!(grid(Key::Digit(rating), NONE, true), Some(GridKey::Rate(rating)));
             assert_eq!(viewer(Key::Digit(rating), NONE, STILL), Some(Viewer::Rate(rating)));
         }
-        for rating in 1..=4 {
-            assert_eq!(grid(Key::Digit(rating), NONE, true), None, "{rating} in the grid");
-            assert_eq!(viewer(Key::Digit(rating), NONE, STILL), None, "{rating} in the viewer");
+        // 1 is ❌ (reject), 2 is ❔ (maybe), 3 is 🔨 (the fix mark), 4 is ✔️ (pick).
+        assert_eq!(grid(Key::Digit(1), NONE, true), Some(GridKey::SetVerdict(Verdict::Reject)));
+        assert_eq!(grid(Key::Digit(2), NONE, true), Some(GridKey::SetVerdict(Verdict::Maybe)));
+        assert_eq!(grid(Key::Digit(3), NONE, true), Some(GridKey::ToggleFix));
+        assert_eq!(grid(Key::Digit(4), NONE, true), Some(GridKey::SetVerdict(Verdict::Pick)));
+        assert_eq!(viewer(Key::Digit(1), NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Reject))));
+        assert_eq!(viewer(Key::Digit(2), NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Maybe))));
+        assert_eq!(viewer(Key::Digit(3), NONE, STILL), Some(Viewer::ToggleFix));
+        assert_eq!(viewer(Key::Digit(4), NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Pick))));
+        // Without a selected item the grid's icon keys do nothing; the viewer always has one.
+        for digit in 1..=4 {
+            assert_eq!(grid(Key::Digit(digit), NONE, false), None, "{digit} in the grid with no item");
         }
     }
 

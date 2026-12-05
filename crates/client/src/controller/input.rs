@@ -91,7 +91,12 @@ impl Input {
             GridKey::First if self.count > 0 => vec![Command::Select(0)],
             GridKey::Last if self.count > 0 => vec![Command::Select(self.count - 1)],
             GridKey::First | GridKey::Last => Vec::new(),
-            GridKey::Rate(_) | GridKey::Turn { .. } | GridKey::MarkBorder | GridKey::Open => {
+            GridKey::Rate(_)
+            | GridKey::SetVerdict(_)
+            | GridKey::ToggleFix
+            | GridKey::Turn { .. }
+            | GridKey::MarkBorder
+            | GridKey::Open => {
                 if self.current.is_some() {
                     vec![Command::Act(grid)]
                 } else {

@@ -47,6 +47,8 @@ fn size_event() -> impl Strategy<Value = size::Event> {
 fn item_key() -> impl Strategy<Value = GridKey> {
     prop_oneof![
         (0u8..=5).prop_map(GridKey::Rate),
+        prop_oneof![Just(Verdict::Reject), Just(Verdict::Maybe), Just(Verdict::Pick)].prop_map(GridKey::SetVerdict),
+        Just(GridKey::ToggleFix),
         any::<bool>().prop_map(|forward| GridKey::Turn { forward }),
         Just(GridKey::MarkBorder),
         Just(GridKey::Open),
@@ -395,6 +397,23 @@ fn a_verdict_of_the_last_picture_in_the_viewer_shows_no_other() {
     let reject = Some(Verdict::Reject);
     let out = c.update(1, Event::SetVerdictInViewer { item: 9, verdict: reject });
     assert_eq!(out, vec![Command::SetVerdict { item: 9, verdict: reject }], "{out:?}");
+}
+
+/// The grid's icon keys (1 to 4) act on the current item, and do nothing without one.
+#[test]
+fn the_icon_keys_act_on_the_current_item_only() {
+    let mut c = started(listing(""));
+    assert!(c.update(1, Event::Key(GridKey::SetVerdict(Verdict::Pick))).is_empty());
+    assert!(c.update(1, Event::Key(GridKey::ToggleFix)).is_empty());
+    c.update(2, Event::CurrentChanged(Some(3)));
+    assert_eq!(
+        c.update(3, Event::Key(GridKey::SetVerdict(Verdict::Pick))),
+        vec![Command::OnCurrent(pg_client::controller::CurrentAct::SetVerdict(Verdict::Pick))]
+    );
+    assert_eq!(
+        c.update(3, Event::Key(GridKey::ToggleFix)),
+        vec![Command::OnCurrent(pg_client::controller::CurrentAct::ToggleFix)]
+    );
 }
 
 /// The fix mark in the viewer toggles and moves on, and not on the last picture.

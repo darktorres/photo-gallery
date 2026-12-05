@@ -1018,9 +1018,11 @@ fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh) -> Result<(
 }
 
 /// Give the replaced row `id` the identity of the new file `from` (deleted), and reset what was made from the old file:
-/// the rotation and its queued turns, the analysis and what hangs off it, the file's own rating (`file_ratings`). The
-/// queued ratings stay, without their temp files, which hold the old file's bytes; the rating row's `value` is written
-/// again from the new file. The temp files to delete go to `temps`. The fresh row's id, which is gone.
+/// the rotation and its queued turns, the analysis and what hangs off it, the file's own rating (`file_ratings`), and
+/// the verdict and the fix mark, which judge the old photo (a kept reject would hide the new one). The rating row is
+/// kept: it is also in the file (decision 4). The queued ratings stay, without their temp files, which hold the old
+/// file's bytes; the rating row's `value` is written again from the new file. The temp files to delete go to `temps`.
+/// The fresh row's id, which is gone.
 fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mut Vec<Location>) -> Result<FileId> {
     {
         let mut stmt = tx.prepare(
@@ -1048,6 +1050,12 @@ fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mu
     tx.execute("DELETE FROM analysis WHERE file_id = ?1", [id])?;
     tx.execute("DELETE FROM border_sides WHERE file_id = ?1", [id])?;
     tx.execute("DELETE FROM border_marks WHERE file_id = ?1", [id])?;
+    // The verdict and the fix mark are only in the catalog, so a replacement drops them (logged at info, not shown).
+    let marks = tx.execute("DELETE FROM verdicts WHERE file_id = ?1", [id])?
+        + tx.execute("DELETE FROM fixes WHERE file_id = ?1", [id])?;
+    if marks > 0 {
+        tracing::info!(file = id, marks, "a replaced file's verdict and fix mark are dropped");
+    }
     tx.execute("DELETE FROM pdq_pairs WHERE a = ?1 OR b = ?1", [id])?;
     // Another file's content now: what failed on the old one is not known to fail (the file's own trigger misses a
     // replacement with the same size, time and turn).
@@ -1071,6 +1079,7 @@ mod tests {
     use pg_model::media::Ext;
     use pg_model::name::Name;
     use pg_model::rules::PathRules;
+    use pg_model::verdict::Verdict;
 
     fn p(rules: PathRules, text: &str) -> Location {
         crate::test_support::p(rules, text)
@@ -1400,6 +1409,42 @@ mod tests {
             c.conn.query_row("SELECT count(*) FROM file_ratings WHERE file_id = ?1", [id], |r| r.get(0)).unwrap();
         assert_eq!(kept, 1);
     }
+
+    /// The verdict of the row `id` (the `verdicts` table, which a rebind keeps and a replacement drops), if any.
+    fn verdict_of(c: &Catalog, id: i64) -> Option<i64> {
+        c.conn.query_row("SELECT verdict FROM verdicts WHERE file_id = ?1", [id], |r| r.get(0)).optional().unwrap()
+    }
+
+    /// How many fix marks the row `id` has (`fixes`, which a rebind keeps and a replacement drops): 0 or 1.
+    fn fix_marks(c: &Catalog, id: i64) -> i64 {
+        c.conn.query_row("SELECT count(*) FROM fixes WHERE file_id = ?1", [id], |r| r.get(0)).unwrap()
+    }
+
+    /// The verdict and the fix mark are the user's judgement of the photo, so a rebind (the same file under a new
+    /// volume identity) keeps both on its row, as it keeps the rating.
+    fn a_rebind_keeps_the_verdict_and_the_fix_mark(rules: PathRules) {
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        assert_eq!(pair(&mut c, first, true).rebound, 0);
+        let (id, _, _) = row(&c, "a.jpg");
+        c.set_verdict(FileId::new(id), Some(Verdict::Pick)).unwrap();
+        c.set_fix(FileId::new(id), true).unwrap();
+
+        let second = begin(&mut c);
+        assert_eq!(found(&mut c, second, 2, 7, "a.jpg", 10, Some(5)), Recorded::Changed);
+        let paired = pair(&mut c, second, true);
+        assert_eq!((paired.rebound, paired.replaced), (1, 0));
+        assert_eq!(row(&c, "a.jpg"), (id, Some(2), false));
+        assert_eq!(verdict_of(&c, id), Some(3), "the verdict stays on the rebound row");
+        assert_eq!(fix_marks(&c, id), 1, "the fix mark stays on the rebound row");
+    }
+
+    under_both_rules!(
+        a_rebind_keeps_the_verdict_and_the_fix_mark,
+        a_rebind_keeps_the_verdict_and_the_fix_mark_windows,
+        a_rebind_keeps_the_verdict_and_the_fix_mark_posix
+    );
 
     under_both_rules!(
         a_file_on_another_volume_under_the_same_file_id_keeps_its_row,
@@ -2011,6 +2056,84 @@ mod tests {
         an_inode_reused_under_the_same_name_takes_the_rating,
         an_inode_reused_under_the_same_name_takes_the_rating_windows,
         an_inode_reused_under_the_same_name_takes_the_rating_posix
+    );
+
+    /// A replacement (a different file under the old one's name) keeps the rating, which is also in the file, and drops
+    /// the verdict and the fix mark, which judged the old photo.
+    fn a_replacement_keeps_the_rating_and_drops_the_verdict_and_the_fix_mark(rules: PathRules) {
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        pair(&mut c, first, true);
+        let (old, _, _) = row(&c, "a.jpg");
+        rate(&c, old, 4);
+        c.set_verdict(FileId::new(old), Some(Verdict::Reject)).unwrap();
+        c.set_fix(FileId::new(old), true).unwrap();
+
+        let second = begin(&mut c);
+        found(&mut c, second, 1, 9, "a.jpg", 12, Some(6));
+        let paired = pair(&mut c, second, true);
+        assert_eq!((paired.replaced, paired.replaced_ids), (1, vec![FileId::new(old)]));
+        assert_eq!(rating(&c, old), Some(4), "the rating stays");
+        assert_eq!(verdict_of(&c, old), None, "the verdict is dropped");
+        assert_eq!(fix_marks(&c, old), 0, "the fix mark is dropped");
+    }
+
+    under_both_rules!(
+        a_replacement_keeps_the_rating_and_drops_the_verdict_and_the_fix_mark,
+        a_replacement_keeps_the_rating_and_drops_the_verdict_and_the_fix_mark_windows,
+        a_replacement_keeps_the_rating_and_drops_the_verdict_and_the_fix_mark_posix
+    );
+
+    /// The replacement's NULL creation time does not protect the marks: a row with no creation time is a candidate too,
+    /// so the marks are dropped with a NULL on either side (here both).
+    fn a_replacement_with_no_creation_time_drops_the_marks(rules: PathRules) {
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, None);
+        pair(&mut c, first, true);
+        let (old, _, _) = row(&c, "a.jpg");
+        c.set_verdict(FileId::new(old), Some(Verdict::Maybe)).unwrap();
+        c.set_fix(FileId::new(old), true).unwrap();
+
+        let second = begin(&mut c);
+        found(&mut c, second, 1, 9, "a.jpg", 12, None);
+        let paired = pair(&mut c, second, true);
+        assert_eq!((paired.replaced, paired.replaced_ids), (1, vec![FileId::new(old)]));
+        assert_eq!(verdict_of(&c, old), None, "the verdict is dropped");
+        assert_eq!(fix_marks(&c, old), 0, "the fix mark is dropped");
+    }
+
+    under_both_rules!(
+        a_replacement_with_no_creation_time_drops_the_marks,
+        a_replacement_with_no_creation_time_drops_the_marks_windows,
+        a_replacement_with_no_creation_time_drops_the_marks_posix
+    );
+
+    /// A verdict or a fix mark alone makes a file one a pairing keeps (`has_children!`), as a rating does.
+    fn a_verdict_or_a_fix_mark_alone_is_a_child_of_its_file(rules: PathRules) {
+        let mut c = catalog(rules);
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        pair(&mut c, first, true);
+        let (id, _, _) = row(&c, "a.jpg");
+        let has_children = |c: &Catalog| -> bool {
+            c.conn
+                .query_row(concat!("SELECT ", has_children!(), " FROM files WHERE id = ?1"), [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(!has_children(&c), "a plain file has no child");
+        c.set_verdict(FileId::new(id), Some(Verdict::Maybe)).unwrap();
+        assert!(has_children(&c), "a verdict alone is a child");
+        c.set_verdict(FileId::new(id), None).unwrap();
+        c.set_fix(FileId::new(id), true).unwrap();
+        assert!(has_children(&c), "a fix mark alone is a child");
+    }
+
+    under_both_rules!(
+        a_verdict_or_a_fix_mark_alone_is_a_child_of_its_file,
+        a_verdict_or_a_fix_mark_alone_is_a_child_of_its_file_windows,
+        a_verdict_or_a_fix_mark_alone_is_a_child_of_its_file_posix
     );
 
     /// One pass of the tiers, in pages of `page` fresh rows, each page's transaction holding the lease: the shape of

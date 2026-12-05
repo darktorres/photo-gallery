@@ -382,6 +382,7 @@ mod tests {
     use pg_model::rating::Rating;
     use pg_model::rules::PathRules;
     use pg_model::turns::Turns;
+    use pg_model::verdict::Verdict;
 
     fn version(conn: &Connection) -> i64 {
         pg_dbfile::user_version(conn).unwrap()
@@ -427,6 +428,11 @@ mod tests {
         ("ratings_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
         ("border_marks_stamp_insert", "schema::each_user_visible_change_names_its_file"),
         ("border_marks_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
+        ("verdicts_stamp_insert", "schema::each_user_visible_change_names_its_file"),
+        ("verdicts_stamp_update", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
+        ("verdicts_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
+        ("fixes_stamp_insert", "schema::each_user_visible_change_names_its_file"),
+        ("fixes_stamp_delete", "schema::each_stamp_trigger_names_its_file_on_delete_and_update"),
         ("counts_files_inserted", "counts::the_counts_follow_every_kind_of_write"),
         ("folders_directory_deleted", "tree::a_directory_goes_with_its_last_folder"),
         ("folders_directory_moved", "tree::a_directory_goes_when_its_last_folder_names_another"),
@@ -1000,24 +1006,38 @@ mod tests {
         assert_eq!(owed(&incremental), 0);
     }
 
-    /// The stamps of a rating, a border mark and a queued write are triggers of their own on delete and on update as
-    /// well as on insert: taking each back (or changing it again) names its file, as the insert did.
+    /// The stamps of a rating, a verdict, a fix mark, a border mark and a queued write are triggers of their own on
+    /// delete and on update as well as on insert: taking each back (or changing it again) names its file, as the insert
+    /// did. A verdict set to the value it has stamps nothing (`verdicts_stamp_update` checks the value).
     #[test]
     fn each_stamp_trigger_names_its_file_on_delete_and_update() {
         let c = library(PathRules::Windows);
         c.set_rating(FileId::new(1), Rating::new(3), false).unwrap();
+        c.set_verdict(FileId::new(1), Some(Verdict::Pick)).unwrap();
+        c.set_fix(FileId::new(2), true).unwrap();
         c.set_border_mark(FileId::new(2), true).unwrap();
         c.queue_rotation(FileId::new(3), Turns::new(1)).unwrap();
         let (_, now) = changed_since(&c, 0);
 
-        // The rating is changed (its row updated), then taken away (its row deleted), then the border mark, then the
-        // queued turn is changed again and written.
+        // The rating is changed (its row updated), then taken away (its row deleted), then the verdict is changed and
+        // taken away, then the fix mark, then the border mark, then the queued turn is changed again and written.
         c.set_rating(FileId::new(1), Rating::new(4), false).unwrap();
         let (changed, now) = changed_since(&c, now);
         assert_eq!(changed, [LinkId::new(1)], "a rating's update");
         c.set_rating(FileId::new(1), None, false).unwrap();
         let (changed, now) = changed_since(&c, now);
         assert_eq!(changed, [LinkId::new(1)], "a rating's delete");
+        c.set_verdict(FileId::new(1), Some(Verdict::Reject)).unwrap();
+        let (changed, now) = changed_since(&c, now);
+        assert_eq!(changed, [LinkId::new(1)], "a verdict's update");
+        c.conn.execute_batch("UPDATE verdicts SET verdict = 1 WHERE file_id = 1").unwrap();
+        assert_eq!(changed_since(&c, now), (vec![], now), "a verdict's update to the value it has stamps nothing");
+        c.set_verdict(FileId::new(1), None).unwrap();
+        let (changed, now) = changed_since(&c, now);
+        assert_eq!(changed, [LinkId::new(1)], "a verdict's delete");
+        c.set_fix(FileId::new(2), false).unwrap();
+        let (changed, now) = changed_since(&c, now);
+        assert_eq!(changed, [LinkId::new(2)], "a fix mark's delete");
         c.set_border_mark(FileId::new(2), false).unwrap();
         let (changed, now) = changed_since(&c, now);
         assert_eq!(changed, [LinkId::new(2)], "a border mark's delete");
@@ -1088,7 +1108,8 @@ mod tests {
     }
 
     /// Every user-visible change stamps its file (`files.changed`), in the same statement as the change: the file
-    /// itself, its analysis, its rating, its border mark and its queued write. A view is not a file's change.
+    /// itself, its analysis, its rating, its verdict, its fix mark, its border mark and its queued write. A view is not
+    /// a file's change.
     #[test]
     fn each_user_visible_change_names_its_file() {
         let c = library(PathRules::Windows);
@@ -1116,6 +1137,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(changed_since(&c, after), (vec![], after));
+
+        // A verdict changed on one file and a fix mark set on another: both stamp their files.
+        c.set_verdict(FileId::new(1), Some(Verdict::Maybe)).unwrap();
+        c.set_fix(FileId::new(2), true).unwrap();
+        assert_eq!(changed_since(&c, after).0, [LinkId::new(1), LinkId::new(2)]);
     }
 
     /// No trigger on a `files` insert but the counts row (`counts_files_inserted`, D22): a new row's `pending`, `seq` and

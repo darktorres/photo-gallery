@@ -4,10 +4,13 @@
 
 use pg_model::detection::{self, Detection};
 use pg_model::ids::FileId;
+use pg_model::verdict::Verdict;
+use rusqlite::params;
 
 use crate::core::Catalog;
 use crate::current::{IS_CURRENT, query_current};
 use crate::error::{Error, Result};
+use crate::types::{DELETE_FIX, DELETE_VERDICT, SET_FIX, SET_VERDICT};
 use crate::work::work_item;
 use crate::writers::BordersWriter;
 
@@ -74,5 +77,104 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Give a file its verdict (`Some`), or clear it (`None`). The catalog keeps the verdict alone: nothing is queued
+    /// for the file, and a set to the verdict the file has changes nothing. The file is the one id, so every link of a
+    /// hard-linked photo shares it.
+    pub fn set_verdict(&self, file_id: FileId, verdict: Option<Verdict>) -> Result<()> {
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
+        match verdict {
+            Some(verdict) => tx.prepare_cached(SET_VERDICT)?.execute(params![file_id.get(), verdict.code()])?,
+            None => tx.prepare_cached(DELETE_VERDICT)?.execute([file_id.get()])?,
+        };
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark a file as needing work (`true`), or take the mark back (`false`). Like the verdict, the catalog keeps it
+    /// alone, and nothing is queued for the file.
+    pub fn set_fix(&self, file_id: FileId, marked: bool) -> Result<()> {
+        let tx = crate::transaction::durable_transaction(&self.conn)?;
+        if marked {
+            tx.prepare_cached(SET_FIX)?.execute([file_id.get()])?;
+        } else {
+            tx.prepare_cached(DELETE_FIX)?.execute([file_id.get()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browse::fixtures::{library, under_both_rules};
+    use crate::fixture::raw;
+    use crate::test_support::changed_since;
+    use pg_model::rules::PathRules;
+
+    /// The queued writes of the catalog: a verdict and a fix mark queue none.
+    fn queued_writes(c: &Catalog) -> i64 {
+        c.conn.query_row("SELECT count(*) FROM file_writes", [], |r| r.get(0)).unwrap()
+    }
+
+    under_both_rules!(
+        a_verdict_and_a_fix_mark_are_set_and_cleared_and_queue_nothing,
+        a_verdict_and_a_fix_mark_are_set_and_cleared_and_queue_nothing_windows,
+        a_verdict_and_a_fix_mark_are_set_and_cleared_and_queue_nothing_posix
+    );
+
+    fn a_verdict_and_a_fix_mark_are_set_and_cleared_and_queue_nothing(rules: PathRules) {
+        let c = library(rules);
+        assert_eq!(raw::verdict(&c, 2), None);
+        c.set_verdict(FileId::new(2), Some(Verdict::Maybe)).unwrap();
+        assert_eq!(raw::verdict(&c, 2), Some(Verdict::Maybe));
+        c.set_verdict(FileId::new(2), None).unwrap();
+        assert_eq!(raw::verdict(&c, 2), None, "clearing deletes the row");
+        c.set_fix(FileId::new(2), true).unwrap();
+        assert!(raw::fix_marked(&c, 2));
+        c.set_fix(FileId::new(2), false).unwrap();
+        assert!(!raw::fix_marked(&c, 2));
+        assert_eq!(queued_writes(&c), 0, "neither edit queues a write for the file");
+    }
+
+    under_both_rules!(
+        a_repeat_of_a_verdict_or_a_fix_mark_stamps_nothing,
+        a_repeat_of_a_verdict_or_a_fix_mark_stamps_nothing_windows,
+        a_repeat_of_a_verdict_or_a_fix_mark_stamps_nothing_posix
+    );
+
+    fn a_repeat_of_a_verdict_or_a_fix_mark_stamps_nothing(rules: PathRules) {
+        let c = library(rules);
+        // File 1 is a pick marked to fix in the library: setting either again changes nothing, its time included.
+        let (_, now) = changed_since(&c, 0);
+        let stamped: i64 =
+            c.conn.query_row("SELECT updated FROM verdicts WHERE file_id = 1", [], |r| r.get(0)).unwrap();
+        c.set_verdict(FileId::new(1), Some(Verdict::Pick)).unwrap();
+        c.set_fix(FileId::new(1), true).unwrap();
+        assert_eq!(changed_since(&c, now), (vec![], now));
+        let again: i64 = c.conn.query_row("SELECT updated FROM verdicts WHERE file_id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(again, stamped, "a repeat keeps the time of the verdict");
+        // Clearing what file 2 does not have, and unmarking it, stamp nothing either.
+        c.set_verdict(FileId::new(2), None).unwrap();
+        c.set_fix(FileId::new(2), false).unwrap();
+        assert_eq!(changed_since(&c, now), (vec![], now));
+    }
+
+    under_both_rules!(
+        a_verdict_or_a_fix_mark_on_a_file_not_in_the_catalog_is_refused,
+        a_verdict_or_a_fix_mark_on_a_file_not_in_the_catalog_is_refused_windows,
+        a_verdict_or_a_fix_mark_on_a_file_not_in_the_catalog_is_refused_posix
+    );
+
+    /// A write for a file the catalog does not have fails on its foreign key, as a rating's does. Clearing there is
+    /// nothing to do, and succeeds.
+    fn a_verdict_or_a_fix_mark_on_a_file_not_in_the_catalog_is_refused(rules: PathRules) {
+        let c = library(rules);
+        assert!(c.set_verdict(FileId::new(999), Some(Verdict::Pick)).is_err());
+        assert!(c.set_fix(FileId::new(999), true).is_err());
+        assert!(c.set_verdict(FileId::new(999), None).is_ok());
+        assert!(c.set_fix(FileId::new(999), false).is_ok());
     }
 }

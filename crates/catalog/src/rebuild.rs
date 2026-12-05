@@ -840,6 +840,23 @@ fn located_filter(table: &str, old: &[String]) -> Option<String> {
     (!filters.is_empty()).then(|| filters.join(" AND "))
 }
 
+/// The row filter of a carry of `table` (`copy_batches`, and the oracle's copy): the rows the table's own rules hold it
+/// to. `pdq_pairs` keeps the distances its CHECK admits; `verdicts` the verdicts it admits and the files it has;
+/// `fixes` the files it has, so one orphan row does not stop the copy. For a carry of full paths, the rows
+/// [`located_filter`] keeps too. The filters are ANDed; `None` when nothing filters the table.
+fn carry_filter(table: &str, full_paths: bool, old: &[String]) -> Option<String> {
+    let mut filters: Vec<String> = match table {
+        "pdq_pairs" => vec!["distance BETWEEN 0 AND 31".to_string()],
+        "verdicts" => vec!["verdict BETWEEN 1 AND 3 AND file_id IN (SELECT id FROM main.files)".to_string()],
+        "fixes" => vec!["file_id IN (SELECT id FROM main.files)".to_string()],
+        _ => Vec::new(),
+    };
+    if full_paths && let Some(located) = located_filter(table, old) {
+        filters.push(located);
+    }
+    (!filters.is_empty()).then(|| filters.join(" AND "))
+}
+
 /// The old table a carried table's rows are read from, with its columns: the table itself, or for `links` in a layout
 /// that had none (its files held their folder and name), the old `files`, each row of which is its file's one link
 /// ([`converted`]).
@@ -893,6 +910,9 @@ pub(crate) const CARRIED: &[&str] = &[
     "pdq_pairs",
     "ratings",
     "file_ratings",
+    // Keyed to `files` alone, as the ratings are: a verdict and a fix mark are the user's, and survive a rebuild.
+    "verdicts",
+    "fixes",
     "file_writes",
     "roots",
     // The writes parked on an offline root or folder (`write_parked_*`): queue state, after the roots and folders they name.
@@ -1446,15 +1466,8 @@ impl<'a> Run<'a> {
         let values: Vec<&str> = pairs.iter().map(|(_, value)| value.as_str()).collect();
         let keys = key_columns(conn, "carried", source)?;
         let keys_sql = keys.join(", ");
-        // A row filter the table's own rules hold it to: `pdq_pairs` keeps the distances its CHECK admits; a carry of full
-        // paths keeps the rows it locates ([`located_filter`]).
-        let filter = if table == "pdq_pairs" {
-            Some("distance BETWEEN 0 AND 31".to_string())
-        } else if full_paths {
-            located_filter(table, &old)
-        } else {
-            None
-        };
+        // The rows the table's own rules hold it to (`carry_filter`).
+        let filter = carry_filter(table, full_paths, &old);
         loop {
             let tx = conn.transaction()?;
             let cursor = read_cursor(&tx, step)?;
@@ -2025,11 +2038,8 @@ mod oracle {
             }
             let new_columns = table_columns(&tx, "main", table)?;
             let (source, old_columns) = carry_source(&tx, table)?;
-            let filter = if full_paths {
-                located_filter(table, &old_columns).map_or_else(String::new, |f| format!(" WHERE {f}"))
-            } else {
-                String::new()
-            };
+            let filter =
+                carry_filter(table, full_paths, &old_columns).map_or_else(String::new, |f| format!(" WHERE {f}"));
             if *table == "mfolders" {
                 placeholder =
                     Some(tx.query_row("INSERT INTO main.mfolders(key) VALUES (x'00') RETURNING id", [], |r| {
@@ -2443,6 +2453,8 @@ mod tests {
                  SELECT i * 3, 1, 1, CAST('g' || i AS BLOB), 1, i, 1, i % 2, 0 FROM n;
              INSERT INTO analysis(file_id, version, size, mtime, rotation, kind, analyzed, file_hash, content_gen)
                  SELECT id, 1, size, mtime, 0, 0, 1, CAST('h' || (id % 5) AS BLOB), content_gen FROM files;
+             INSERT INTO verdicts(file_id, verdict, updated) SELECT id, 1 + id % 3, 0 FROM files WHERE id % 4 = 0;
+             INSERT INTO fixes(file_id, marked) SELECT id, 0 FROM files WHERE id % 5 = 0;
              CREATE INDEX drift_extra ON files(size);",
         )
         .unwrap();
@@ -2514,6 +2526,34 @@ mod tests {
             rebuild_in_place(&path, batch).unwrap();
             assert_eq!(dump(&path), expected, "batch size {batch}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The verdicts and fix marks are carried (they are the user's): a rebuild keeps all of them. A row the table's
+    /// rules refuse (a verdict of 7, a verdict of a file the catalog does not have) is left out, and the rest of the
+    /// catalog is carried with it: no rows of the old catalog are lost to it.
+    #[test]
+    fn a_rebuild_carries_the_verdicts_and_fix_marks_and_leaves_out_the_refused_rows() {
+        let dir = run_folder("scratch_catalog", "verdicts").unwrap();
+        let path = populated_old(&dir, "old.sqlite");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "PRAGMA ignore_check_constraints = ON; PRAGMA foreign_keys = OFF;
+                 INSERT INTO verdicts(file_id, verdict, updated) VALUES (1, 7, 0), (999, 2, 0);",
+            )
+            .unwrap();
+        }
+        rebuild_in_place(&path, 7).unwrap();
+        let count = |table: &str| -> i64 {
+            Connection::open(&path)
+                .unwrap()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((count("files"), count("analysis")), (60, 60), "the files and their analyses are all carried");
+        assert_eq!(count("verdicts"), 15, "every verdict the rules admit, and none of the two refused");
+        assert_eq!(count("fixes"), 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

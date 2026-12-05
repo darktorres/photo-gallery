@@ -589,6 +589,17 @@ pub(crate) const DELETE_RATING: &str = "DELETE FROM ratings WHERE file_id = ?1";
 pub(crate) const SET_FILE_RATING: &str = "INSERT INTO file_ratings(file_id, value) VALUES (?1, ?2)
      ON CONFLICT(file_id) DO UPDATE SET value = excluded.value";
 pub(crate) const DELETE_FILE_RATING: &str = "DELETE FROM file_ratings WHERE file_id = ?1";
+/// The user's verdict on a file (`verdicts`), set (`?1` the file, `?2` the verdict's number) and cleared. A repeat of
+/// the verdict a file has changes nothing, so it stamps nothing. `ON CONFLICT DO UPDATE`, not a replace, so the update
+/// trigger fires (`recursive_triggers` is off).
+pub(crate) const SET_VERDICT: &str = "INSERT INTO verdicts(file_id, verdict, updated) VALUES (?1, ?2, unixepoch())
+     ON CONFLICT(file_id) DO UPDATE SET verdict = excluded.verdict, updated = excluded.updated
+     WHERE verdict IS NOT excluded.verdict";
+pub(crate) const DELETE_VERDICT: &str = "DELETE FROM verdicts WHERE file_id = ?1";
+/// The fix mark of a file (`fixes`), set (`?1` the file) and cleared. A repeat set changes nothing.
+pub(crate) const SET_FIX: &str = "INSERT INTO fixes(file_id, marked) VALUES (?1, unixepoch())
+     ON CONFLICT(file_id) DO NOTHING";
+pub(crate) const DELETE_FIX: &str = "DELETE FROM fixes WHERE file_id = ?1";
 
 /// What recording a file did (`ScanWriter::record_file`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

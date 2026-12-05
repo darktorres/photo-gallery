@@ -27,6 +27,7 @@ use pg_model::rules::{Merged, PathRules};
 use pg_model::state::FileState;
 use pg_model::tree::{FolderTree, TreeBuilder};
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 use pg_model::view::{Listing, SavedView};
 use pg_testrng::Rng;
 use rusqlite::params_from_iter;
@@ -1024,6 +1025,34 @@ fn grid_lists_sort_as_sqlite_did(rules: PathRules) {
     assert_eq!((broken.shown_size(), broken.aspect()), ((0, 0), 1.0));
     assert_eq!(c.grid_entry(LinkId::new(99)).unwrap(), None);
 }
+
+/// The entries read the verdict and the fix mark the catalog holds (the library's: 1 a pick marked, 2 none, 3 a reject,
+/// 4 a maybe marked). A number in `verdicts` that is no verdict (7 here, written past the CHECK) reads as none, and the
+/// list is still read whole.
+fn entries_read_the_verdict_and_the_fix_mark(rules: PathRules) {
+    let c = library(rules);
+    c.conn
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             INSERT INTO verdicts(file_id, verdict, updated) VALUES (2, 7, 0);",
+        )
+        .unwrap();
+    let entries = c.list_grid(&folder_of(&c, ""), true, &Query::default(), Sort::default()).unwrap();
+    let get = |id: i64| *entries.iter().find(|e| e.id == FileId::new(id)).unwrap();
+    assert_eq!((get(1).verdict, get(1).fix), (Some(Verdict::Pick), true));
+    assert_eq!((get(2).verdict, get(2).fix), (None, false), "a number that is no verdict reads as none");
+    assert_eq!((get(3).verdict, get(3).fix), (Some(Verdict::Reject), false));
+    assert_eq!((get(4).verdict, get(4).fix), (Some(Verdict::Maybe), true));
+    for e in &entries {
+        assert_eq!(c.grid_entry(e.link).unwrap(), Some(*e));
+    }
+}
+
+under_both_rules!(
+    entries_read_the_verdict_and_the_fix_mark,
+    entries_read_the_verdict_and_the_fix_mark_windows,
+    entries_read_the_verdict_and_the_fix_mark_posix
+);
 
 under_both_rules!(
     grid_lists_sort_as_sqlite_did,

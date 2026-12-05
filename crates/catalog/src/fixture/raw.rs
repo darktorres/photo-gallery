@@ -18,6 +18,7 @@ use pg_model::ids::FileId;
 use pg_model::rating::Rating;
 use pg_model::rules::PathRules;
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 use pg_model::versions::{BORDERS_VERSION, IMPORT_VERSION, PLACEHOLDER_VERSION, THUMBS_VERSION};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params};
 
@@ -362,6 +363,16 @@ pub(crate) fn start_thumbs_version(c: &Catalog) {
 /// The rating the catalog holds for a file (`ratings`), unrated as `None`.
 pub(crate) fn rating(c: &Catalog, id: i64) -> Option<u8> {
     super::state::rating_of(c, FileId::new(id)).unwrap()
+}
+
+/// The verdict the catalog holds for a file (`verdicts`), none as `None`.
+pub(crate) fn verdict(c: &Catalog, id: i64) -> Option<Verdict> {
+    super::state::verdict_of(c, FileId::new(id)).unwrap()
+}
+
+/// Whether a file has its fix mark (`fixes`).
+pub(crate) fn fix_marked(c: &Catalog, id: i64) -> bool {
+    super::state::fix_marked(c, FileId::new(id)).unwrap()
 }
 
 /// What the file holds, as the import read it (`file_ratings`): the writer's own record of it.

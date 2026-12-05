@@ -97,6 +97,17 @@ CREATE TABLE file_ratings(
     value   INTEGER NOT NULL CHECK (value BETWEEN 1 AND 5)  -- unrated is no row
 );
 
+CREATE TABLE verdicts(
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    verdict INTEGER NOT NULL CHECK (verdict BETWEEN 1 AND 3),  -- verdict::Verdict::code: 1 reject, 2 maybe, 3 pick
+    updated INTEGER NOT NULL  -- Unix seconds
+);
+
+CREATE TABLE fixes(
+    file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+    marked  INTEGER NOT NULL  -- Unix seconds; the file needs work (the fix mark), no row when it does not
+);
+
 CREATE TABLE views(
     name      TEXT PRIMARY KEY,
     folder    BLOB NOT NULL,     -- the merged folder's parts, joined (PathRules::join_merged); empty = all folders
@@ -434,6 +445,9 @@ CREATE INDEX border_sides_class ON border_sides(class, file_id) WHERE rejected I
 
 CREATE INDEX pdq_pairs_b ON pdq_pairs(b);
 
+-- The rejected files, for the one check that asks whether any exists (the hidden count's guard).
+CREATE INDEX verdicts_rejected ON verdicts(file_id) WHERE verdict = 1;
+
 CREATE INDEX notices_live ON notices(dismissed, updated DESC);
 
 CREATE INDEX notices_root ON notices(root);
@@ -573,6 +587,33 @@ CREATE TRIGGER border_marks_stamp_insert AFTER INSERT ON border_marks BEGIN
 END;
 
 CREATE TRIGGER border_marks_stamp_delete AFTER DELETE ON border_marks BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = old.file_id;
+END;
+
+CREATE TRIGGER verdicts_stamp_insert AFTER INSERT ON verdicts BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
+END;
+
+CREATE TRIGGER verdicts_stamp_update AFTER UPDATE ON verdicts
+WHEN old.verdict IS NOT new.verdict
+BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
+END;
+
+CREATE TRIGGER verdicts_stamp_delete AFTER DELETE ON verdicts BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = old.file_id;
+END;
+
+CREATE TRIGGER fixes_stamp_insert AFTER INSERT ON fixes BEGIN
+    UPDATE meta SET value = value + 1 WHERE key = 'seq';
+    UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = new.file_id;
+END;
+
+CREATE TRIGGER fixes_stamp_delete AFTER DELETE ON fixes BEGIN
     UPDATE meta SET value = value + 1 WHERE key = 'seq';
     UPDATE files SET changed = (SELECT value FROM meta WHERE key = 'seq') WHERE id = old.file_id;
 END;

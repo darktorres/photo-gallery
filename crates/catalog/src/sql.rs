@@ -92,12 +92,15 @@ macro_rules! thumbs_not_failed {
     };
 }
 
-/// The data a row can hold that a pairing would lose: a rotation, a rating, the file's own rating,
-/// an analysis or a queued write. Inside a statement over `files`.
+/// The data a row can hold that a pairing would lose: a rotation, a rating, the file's own rating, a verdict, a fix
+/// mark, an analysis or a queued write. Inside a statement over `files`. A verdict and a fix mark are the user's, so a
+/// pairing keeps the row they are on.
 macro_rules! has_children {
     () => {
         "(files.turns <> 0 OR EXISTS (SELECT 1 FROM ratings WHERE file_id = files.id)
           OR EXISTS (SELECT 1 FROM file_ratings WHERE file_id = files.id)
+          OR EXISTS (SELECT 1 FROM verdicts WHERE file_id = files.id)
+          OR EXISTS (SELECT 1 FROM fixes WHERE file_id = files.id)
           OR EXISTS (SELECT 1 FROM analysis WHERE file_id = files.id)
           OR EXISTS (SELECT 1 FROM file_writes WHERE file_id = files.id))"
     };

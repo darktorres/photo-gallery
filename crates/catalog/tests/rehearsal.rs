@@ -126,7 +126,7 @@ fn the_upgrade_and_a_removal_keep_every_row_and_leave_the_catalog_clean() -> Res
     let after = counts(&copy)?;
     // The user's data must come through exactly; a table the upgrade writes rows into (its own `meta` keys, a migration's
     // notes) may grow, and no table may lose a row. Every change is printed.
-    const EXACT: &[&str] = &["files", "folders", "roots", "ratings", "file_writes", "scans"];
+    const EXACT: &[&str] = &["files", "folders", "roots", "ratings", "verdicts", "fixes", "file_writes", "scans"];
     let mut lost = Vec::new();
     for (table, n) in &before {
         match after.iter().find(|(t, _)| t == table) {

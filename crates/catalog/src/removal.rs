@@ -9,7 +9,8 @@
 //! - **B** [`Catalog::hide_pages`]: its files are marked missing, in batches, so the grid and every pass stop seeing them
 //!   before anything is deleted.
 //! - **C** [`Catalog::drive_removals`]: its files are deleted in batches of `SWEEP_BATCH`, each batch in one short
-//!   transaction (the cascades go with it: analyses, ratings, pairs, failures). A file with a recorded write (`file_writes.
+//!   transaction (the cascades go with it: analyses, ratings, verdicts, fix marks, pairs, failures). A file with a
+//!   recorded write (`file_writes.
 //!   temp`, the only whole copy of an edit) is kept, and so is its folder: the write finishes it, or the user discards it
 //!   ([`Catalog::discard_removal`]).
 //! - **D** (the end of C): the folders with no file left go, the walks' `scans` rows under the folder go, and the marker
@@ -747,6 +748,8 @@ mod tests {
         )
         .unwrap();
         c.conn.execute("INSERT INTO ratings(file_id, rating, updated) VALUES (1, 3, 0)", []).unwrap();
+        c.conn.execute("INSERT INTO verdicts(file_id, verdict, updated) VALUES (1, 1, 0)", []).unwrap();
+        c.conn.execute("INSERT INTO fixes(file_id, marked) VALUES (2, 0)", []).unwrap();
         c
     }
 
@@ -767,7 +770,10 @@ mod tests {
         let driven = c.drive_removals(&mut |_| true).unwrap();
         assert_eq!(driven.files, 2);
         assert_eq!(driven.deferred, 0);
-        assert_eq!((rows(&c, "files"), rows(&c, "ratings"), rows(&c, "folders")), (0, 0, 0));
+        assert_eq!(
+            (rows(&c, "files"), rows(&c, "ratings"), rows(&c, "verdicts"), rows(&c, "fixes"), rows(&c, "folders")),
+            (0, 0, 0, 0, 0)
+        );
         assert!(c.removal_markers().unwrap().is_empty());
         assert!(c.root_id(&p(rules, r"D:\r")).unwrap().is_none());
     }
@@ -944,7 +950,10 @@ mod tests {
         assert_eq!((rows(&c, "files"), c.removal_markers().unwrap().len()), (2, 1));
         let driven = resume(&c, rules);
         assert_eq!((driven.files, driven.deferred, driven.stopped), (2, 0, false));
-        assert_eq!((rows(&c, "files"), rows(&c, "ratings"), rows(&c, "folders")), (0, 0, 0));
+        assert_eq!(
+            (rows(&c, "files"), rows(&c, "ratings"), rows(&c, "verdicts"), rows(&c, "fixes"), rows(&c, "folders")),
+            (0, 0, 0, 0, 0)
+        );
         assert!(c.removal_markers().unwrap().is_empty());
     }
 

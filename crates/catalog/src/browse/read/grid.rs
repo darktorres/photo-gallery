@@ -16,6 +16,7 @@ use pg_model::query::{Query, Sort};
 use pg_model::rating::Rating;
 use pg_model::rules::Merged;
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 use pg_query::{condition, key_sql};
 
 /// What an `Entry` is read from (`entry_from_row`), with `l` the link and `f` its file. Macros for the statements that are
@@ -25,14 +26,14 @@ macro_rules! entry_columns {
         "l.id, f.id, f.mtime, coalesce(a.width, 0), coalesce(a.height, 0), a.duration_ms, l.ext,
     f.turns, coalesce(w.value, 0), r.rating, coalesce(a.frames, 1), coalesce(a.orientation, 1),
     a.cut_left, a.cut_top, a.cut_right, a.cut_bottom, m.file_id IS NOT NULL, f.turns_queued,
-    coalesce(a.exif_orientation, a.orientation, 1), f.content_gen"
+    coalesce(a.exif_orientation, a.orientation, 1), f.content_gen, v.verdict, x.file_id IS NOT NULL"
     };
 }
 
 const ENTRY_COLUMNS: &str = entry_columns!();
 
 /// The column after `ENTRY_COLUMNS`: a sort key (`list_grid`).
-const SORT_COLUMN: usize = 20;
+const SORT_COLUMN: usize = 22;
 
 /// What the entries and the filters read besides the file.
 macro_rules! file_joins {
@@ -43,7 +44,9 @@ macro_rules! file_joins {
     LEFT JOIN file_writes w ON w.file_id = f.id AND w.kind = '",
             pg_model::write_rotation!(),
             "'
-    LEFT JOIN border_marks m ON m.file_id = f.id"
+    LEFT JOIN border_marks m ON m.file_id = f.id
+    LEFT JOIN verdicts v ON v.file_id = f.id
+    LEFT JOIN fixes x ON x.file_id = f.id"
         )
     };
 }
@@ -73,8 +76,9 @@ fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
         turns: Turns::new(r.get(7)?),
         pending_turns: Turns::new(r.get(8)?),
         rating: r.get::<_, Option<u8>>(9)?.and_then(Rating::new),
-        verdict: None,
-        fix: false,
+        // A number that is no verdict (NULL, 0, 7, a negative) reads as none: the list never fails on a verdict.
+        verdict: r.get::<_, Option<i64>>(20)?.and_then(|n| u8::try_from(n).ok()).and_then(Verdict::from_code),
+        fix: r.get(21)?,
         animated: r.get::<_, i64>(10)? > 1,
         orientation: Orientation::from_tag(r.get(11)?),
         exif_orientation: Orientation::from_tag(r.get(18)?),

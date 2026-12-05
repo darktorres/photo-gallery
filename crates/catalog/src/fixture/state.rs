@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::queue::MAX_ATTEMPTS;
 use pg_model::ids::FileId;
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 use rusqlite::{OptionalExtension, params};
 
 /// Lowers the import version mark of the catalog file at `path` by one, as an older build would have left it: this build's
@@ -164,6 +165,18 @@ pub fn rating_of(c: &Catalog, id: FileId) -> Result<Option<u8>> {
 /// The rating the file itself holds (`file_ratings`, as it was written into the file or read from it), unrated as `None`.
 pub fn file_rating_of(c: &Catalog, id: FileId) -> Result<Option<u8>> {
     Ok(c.conn.query_row("SELECT value FROM file_ratings WHERE file_id = ?1", [id.get()], |r| r.get(0)).optional()?)
+}
+
+/// The verdict the catalog holds for the file (`verdicts`), none as `None`.
+pub fn verdict_of(c: &Catalog, id: FileId) -> Result<Option<Verdict>> {
+    let code: Option<u8> =
+        c.conn.query_row("SELECT verdict FROM verdicts WHERE file_id = ?1", [id.get()], |r| r.get(0)).optional()?;
+    Ok(code.and_then(Verdict::from_code))
+}
+
+/// Whether the file has its fix mark (`fixes`).
+pub fn fix_marked(c: &Catalog, id: FileId) -> Result<bool> {
+    Ok(c.conn.query_row("SELECT EXISTS(SELECT 1 FROM fixes WHERE file_id = ?1)", [id.get()], |r| r.get(0))?)
 }
 
 /// The `borders_due` flag of the file called `name`: 1 while the borders pass still has to read it.

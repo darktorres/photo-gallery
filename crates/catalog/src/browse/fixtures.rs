@@ -5,6 +5,7 @@
 use pg_model::ids::{FileId, FolderId};
 use pg_model::rating::Rating;
 use pg_model::rules::PathRules;
+use pg_model::verdict::Verdict;
 
 use crate::browse::read::grid::FILE_JOINS;
 use crate::fixture::{self, raw};
@@ -72,6 +73,16 @@ pub(crate) fn library(rules: PathRules) -> crate::core::Catalog {
         };
         raw::insert_analysis(&c, &row);
         c.set_rating(FileId::new(id), Rating::new(rating), false).unwrap();
+    }
+    // Verdicts and fix marks, NULLs (no verdict, no mark) among them, so the oracles see every value the columns hold.
+    for (id, verdict, fix) in [
+        (1, Some(Verdict::Pick), true),
+        (2, None, false),
+        (3, Some(Verdict::Reject), false),
+        (4, Some(Verdict::Maybe), true),
+    ] {
+        c.set_verdict(FileId::new(id), verdict).unwrap();
+        c.set_fix(FileId::new(id), fix).unwrap();
     }
     c
 }

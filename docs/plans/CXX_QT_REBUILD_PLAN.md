@@ -1,6 +1,6 @@
 # cxx-qt rebuild cost: approved plan
 
-> Record: content as of commit `9246e9d9`, 2026-12-04.
+> Record: content as of commit `737b2c49`, 2026-12-04.
 
 Status: investigation complete. All four options are approved. No repo source has changed yet. Pushing to the fork, the rev bump, and commits still need an explicit go-ahead (section 6). Open investigation items are in section 7.
 
@@ -152,7 +152,7 @@ Built in the scratch fork clone, committed as `0afb6b5c` on top of `d680d8e7` an
 Design as built:
 
 - Tool caches. A key is a digest of the input content, the arguments, and the executable's path, size and mtime. The key is written to `<output>.key` after the tool succeeds. The output is reused when the stored key matches and the outputs exist.
-  - moc: the input header's bytes, the URI, and the include arguments.
+  - moc: the input header's bytes, the URI, and the include arguments, plus every file in moc's own dependency file from the previous run (`--output-dep-file`). That file lists the headers moc reads, which are more than its input, and any `Q_PLUGIN_METADATA(FILE ...)` file.
   - qmlcachegen: the QML file, the `qmldir`, the qrc, and the arguments. The loader has its own key over the `qmldir`, the qrc and the resource list.
   - rcc: the qrc, every file it lists, the resource name, and the arguments. The first cold build found a bug in `rcc --list`: CRLF left a `\r` on each path. `list` now splits lines with `lines()`.
 - Object cache. The key of a source is the compiler's path and identity, its environment, the arguments from `Build::get_compiler()` (which include the `-I` directories), the source bytes, and the bytes of every header reached through `#include`. The scan resolves headers through `-I`, `-isystem` and `/I`. Stale sources compile in one batch: a clone of `cc_builder` with the stale files added, through `compile_intermediates`. Keys and object paths are kept in `OUT_DIR/cxx-qt-objects`, outside the cleaned `cxxqtbuild` folder. The archive is `cc::Build::new().objects(all).compile(...)`. This replaces the `create_archive` in the earlier design: the locked cc 1.2.56 has no public `create_archive`.
@@ -167,14 +167,22 @@ Results on `examples/qml_features`, scratch clone:
 - Clean-build comparison after the header edit: 78 objects each. 77 match by SHA-256. The one that differs is the rcc object, and the cause is not the cache. rcc stores each input file's modification time in the resource data. With identical bytes, changing only `qmldir`'s mtime changed the rcc output (two lines differed). Two clean builds with the same content also gave different rcc objects. So the rcc object is not reproducible across builds, and the cache keeps the object from the last build that ran rcc. The resource's stored timestamps can therefore be older than a clean build's. The resource contents are the same.
 - Not reproduced: after the first tool-cache cold build, one no-change run regenerated 60 moc outputs. Two later runs regenerated none, and the object-cache runs rewrote none. The cause is unknown.
 
-Limits and gaps, still open:
+Follow-up work on the open items (uncommitted, on top of `0afb6b5c`):
 
-- Not followed: headers included through a macro, `#include_next`, and headers that come from the compiler environment (`INCLUDE`). Only the environment's text is in the key.
-- moc: the key covers the input header only. moc may also read files named by `Q_PLUGIN_METADATA(FILE "...")`; that is not verified here, and such files are not in the key.
-- Not tested: a change to `qmldir` alone, and the component list it holds.
-- Not built: the desktop app (`photo-gallery`) and the other examples with these changes. The desktop build uses the pinned fork rev, so it needs a rev bump or a `--config` patch to test.
+- moc is now keyed on moc's own dependency file. Checked on a synthetic header: moc reads the included headers and the `Q_PLUGIN_METADATA(FILE ...)` JSON. On `qml_features`, `moc_types.cxxqt.h.cpp` depends on `custom_object.h`, which is not its input. Editing that header reran that moc (stamp rewritten), and its output bytes came out identical.
+- C++ objects follow macro includes. The MSVC standard library includes `_STL_INTRIN_HEADER` through `#define`, which made every source uncacheable at first (4 of 75 cached). Macro includes now resolve to every `#define` seen in the files reached. A macro with no definition, and `#include_next`, still make a source uncacheable. A name that no search directory holds is part of the key as missing, which matters for names in disabled branches (the qml_features build had one in Qt and one in the MSVC headers). `INCLUDE` and `CPATH` directories are searched. Four unit tests cover these rules.
+- A resolution memo fixed a slow scan: about 107 s per batch of sources, since each include was probed on the file system for every source. The scan is now about 3 s per batch.
+- `qmldir`: removing one page from the `qml_files` list in the example's `build.rs` changed `qmldir` (checked by hash), and restoring the list returned the exact earlier hash.
+- Desktop app (`pg-desktop`), built from the repo with the scratch fork patched on the command line: builds. The object cache holds 158 records in `pg-desktop`, 260 in `cxx-qt-lib` and 5 in `cxx-qt`. A touch rewrites only `flag_check.obj` and two call-initializer objects. A comment in `BorderOverlay.qml` rewrites that file's qmlcachegen stamp and output, and the rcc output and its object, and its compiled object stays.
+- Clean-build comparison on `qml_features` after the header edit, with the final scanner: 77 of 78 objects are identical. The one difference is the rcc object, explained below.
+- Not reproduced: after a cold build, a touch rewrote 0 of 40 moc outputs. The earlier event (60 moc outputs) was seen only before the moc change. Its cause is unknown.
+
+Limits still open:
+
+- rcc embeds each input file's modification time in the resource data. So a clean build is not reproducible at the object level, and a cached rcc object keeps the timestamps of the run that built it. The resource contents are the same.
+- A header that appears earlier in a search path than a header already reached is seen by the object cache (the resolved path changes), but a moc stamp compares only the files moc listed last time. Such a shadowing file is not seen by moc until its input changes.
 - The archive is built with a fresh `cc::Build`, so options set only on `cc_builder` through the callback (such as `link_lib_modifier`) do not reach it. The crate's own builder never sets them.
-- Timings of uncached and cached desktop builds were not measured with this change.
+- Timings are not reported. The repo's `.cargo/config.toml` sends `cl` through kache, which caches objects, so cold and warm times vary by cache state. Timed comparisons need `CC=cl CXX=cl`.
 
 ### 4.4 Option 2: area crates and QML modules (repo)
 

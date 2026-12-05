@@ -559,9 +559,11 @@ ApplicationWindow {
             fileCount: galleryModel.count
             filterActive: filterBar.active
             filterTotal: filterBar.total
+            hidden: galleryModel.hidden
             filterCountsPending: filterBar.countsPending
             filterCountsFailed: filterBar.countsFailed
             filtersOpen: win.filtersOpen
+            onShowRejectedRequested: win.showRejected()
             rowHeight: win.rowHeight
             minRowHeight: shell.minRowHeight
             maxRowHeight: shell.maxRowHeight
@@ -696,7 +698,9 @@ ApplicationWindow {
                 // Only once the library has started: before that the roots are not read, and the text would say there are none.
                 noFolders: win.ready && library.roots.length === 0
                 filtering: filterBar.active > 0
+                hidden: galleryModel.hidden
                 importing: library.busy
+                onShowRejectedRequested: win.showRejected()
                 onKeyPressed: e => e.accepted = shell.keyPressed(e.key, e.modifiers, e.isAutoRepeat)
                 onCellClicked: i => {
                     win.current = i;

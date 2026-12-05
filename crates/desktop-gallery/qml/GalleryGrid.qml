@@ -23,6 +23,8 @@ Item {
     required property bool noFolders
     required property bool filtering
     required property bool importing
+    // The rejected files the hide leaves out of the list (R): an empty list that hides some offers to show them.
+    required property int hidden
 
     // True while the list is reloaded, laid out again or positioned (set by Main.qml): its rows are made without their
     // cells until it is where it is going (see GridRow). Scrolling does not set it.
@@ -40,6 +42,8 @@ Item {
     signal sizeStepped(real factor)
     // The list's width changed: the rows are laid out again.
     signal gridResized(real width)
+    // The button under the empty-list message asks for the rejected files too (the hide off).
+    signal showRejectedRequested
 
     // The first item of the topmost visible row, to keep the view anchored across relayouts. A probe in the gap between
     // two rows finds no row, so the probe moves down past the gap.
@@ -130,12 +134,27 @@ Item {
     // The empty-list message, or the error when the list could not be read: a failed read keeps the rows it had (the
     // notice says why), and an empty list that failed is not an empty folder.
     Label {
+        id: emptyLabel
         textFormat: Text.PlainText
         anchors.centerIn: parent
         visible: root.gallery.count === 0 && !root.gallery.loading
         text: root.gallery.listingFailed ? words.text("ui-listing-failed") : root.noFolders ? words.text("ui-no-folders") : root.filtering ? words.text("ui-nothing-matches") : root.importing ? words.text("ui-nothing-importing") : words.text("ui-no-images")
         horizontalAlignment: Text.AlignHCenter
         color: root.gallery.listingFailed ? Theme.invalidText : Theme.hintText
+    }
+
+    // An empty list that the hide leaves rejects out says so, and offers to show them (as the top bar's button does).
+    Button {
+        flat: true
+        visible: root.gallery.count === 0 && !root.gallery.loading && root.hidden > 0
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: emptyLabel.bottom
+        anchors.topMargin: 8
+        text: words.phrase("ui-rejected-hidden", root.hidden, words.count(root.hidden), "")
+        onClicked: root.showRejectedRequested()
+        ToolTip.visible: hovered
+        ToolTip.text: words.text("ui-show-rejected-too")
+        Accessible.role: Accessible.Link
     }
 
     // The grid's scrollbar, in its own lane to the right of the grid. It is a standalone bar, not the view's

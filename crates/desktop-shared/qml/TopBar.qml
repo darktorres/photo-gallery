@@ -25,6 +25,8 @@ ToolBar {
     required property int fileCount
     required property int filterActive
     required property int filterTotal
+    // The rejected files the hide leaves out of the list (R): the button after the count lists them.
+    required property int hidden
     // The folder's total is not counted yet (Filters.countsPending): the total reads as pending, not as 0 or the last folder's.
     required property bool filterCountsPending
     required property bool filterCountsFailed
@@ -52,6 +54,7 @@ ToolBar {
     signal saveViewRequested
     signal libraryRequested
     signal sizeChosen(real size)
+    signal showRejectedRequested
 
     // Opens the saved views menu (the test hook --menu=views).
     function openViewsMenu() {
@@ -77,7 +80,28 @@ ToolBar {
         Label {
             textFormat: Text.PlainText
             color: Theme.captionText
-            text: bar.loading && bar.fileCount === 0 ? words.text("ui-loading") : bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.fileCount), bar.filterCountsFailed ? words.text("ui-count-failed") : bar.filterCountsPending ? words.text("ui-count-pending") : words.count(bar.filterTotal)) : words.phrase("ui-files", 0, words.count(bar.fileCount), "")
+            text: (bar.loading && bar.fileCount === 0 ? words.text("ui-loading") : bar.filterActive > 0 ? words.phrase("ui-files-of", 0, words.count(bar.fileCount), bar.filterCountsFailed ? words.text("ui-count-failed") : bar.filterCountsPending ? words.text("ui-count-pending") : words.count(bar.filterTotal)) : words.phrase("ui-files", bar.fileCount, words.count(bar.fileCount), "")) + (bar.hidden > 0 ? " · " : "")
+        }
+        // The rejected files the hide leaves out: a flat button that lists them (the hide off), elided to its width.
+        Button {
+            id: hiddenButton
+            visible: bar.hidden > 0
+            flat: true
+            text: words.phrase("ui-rejected-hidden", bar.hidden, words.count(bar.hidden), "")
+            contentItem: Label {
+                textFormat: Text.PlainText
+                text: hiddenButton.text
+                color: hiddenButton.palette.buttonText
+                elide: Text.ElideRight
+                verticalAlignment: Text.AlignVCenter
+            }
+            implicitWidth: Math.max(80, implicitContentWidth + leftPadding + rightPadding)
+            Layout.maximumWidth: 240
+            onClicked: bar.showRejectedRequested()
+            ToolTip.visible: hovered
+            ToolTip.text: words.text("ui-show-rejected-too")
+            Accessible.role: Accessible.Link
+            Accessible.name: hiddenButton.text
         }
         BusyIndicator {
             running: bar.loading

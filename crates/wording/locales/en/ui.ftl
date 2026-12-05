@@ -197,8 +197,19 @@ ui-sort-border-depth = By border depth
 ui-sort-descending = Descending (click for ascending)
 ui-sort-ascending = Ascending (click for descending)
 ui-loading = Loading…
-ui-files = { $text } files
+ui-files = { $count ->
+    [one] { $text } file
+   *[other] { $text } files
+}
 ui-files-of = { $text } of { $other } files
+# The rejected files the hide leaves out of the list, after its count: "3 rejected files hidden" (the top bar's button,
+# and the empty list's).
+ui-rejected-hidden = { $count ->
+    [one] { $text } rejected file hidden
+   *[other] { $text } rejected files hidden
+}
+# The button that lists the rejected files too (the hide off), named on its tooltip.
+ui-show-rejected-too = Show rejected too
 ui-include-subfolders = Include subfolders
 ui-filters = Filters
 ui-filters-count = Filters ({ $text })

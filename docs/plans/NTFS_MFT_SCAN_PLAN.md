@@ -1,9 +1,8 @@
 # Plan: scanning NTFS volumes from the MFT, kept current by the USN journal
 
-> Record: design as of commit `7eb43691` (2026-12-02). Status and line citations re-checked against `main` at `703cc034`
-> (2026-12-05), and this rewrite made that day. The open items were validated and folded in on 2026-12-05; the ones left are under Open. Dates on decisions are the dates they were made. "User decision" marks
-> the user's own decisions. Citations are given where they were re-checked; elsewhere a file is named. Alternatives
-> weighed and not taken are under Rejected alternatives; the history is in git.
+> Record: content as of commit `2e201491`, 2026-12-05.
+
+The design dates from commit `7eb43691` (2026-12-02). Status and line citations re-checked against `main` at `703cc034` (2026-12-05), and this rewrite made that day. The open items were validated and folded in on 2026-12-05; the ones left are under Open. Dates on decisions are the dates they were made. "User decision" marks the user's own decisions. Citations are given where they were re-checked; elsewhere a file is named. Alternatives weighed and not taken are under Rejected alternatives; the history is in git.
 
 ## Status
 

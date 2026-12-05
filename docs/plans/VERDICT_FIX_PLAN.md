@@ -1,9 +1,11 @@
 # Plan: verdict and fix flag, separate from the star rating (catalog only; 5 stars = favorite)
 
-> Record: design, not built. Line citations checked against `main` at `f3c8ba12` (2026-12-05). Decisions marked "decided
-> with the user" are the user's own. Nothing here is in the code yet.
+> Record: content as of commit `f3c8ba12`, 2026-12-05.
+
+Design, not built: nothing here is in the code yet. Decisions marked "decided with the user" are the user's own.
 
 ## Context
+
 The gallery reuses the 0-5 star field for other meanings, as ImageRater did: 1 reject, 2 maybe, 3 fix, 4 accepted, 5 favorite. `pg_wording::RATING_SYMBOLS = ["☆","❌","❔","🔨","✔️","⭐"]`
 (`crates/wording/src/lib.rs:39`) shows it, and the rating filter, the keys and the `XMP:Rating` write-back all treat 1-5 as stars, so other programs read a "reject" as one star. Not every format can
 embed metadata, so the new values stay in the catalog, which is already the source of truth for ratings.
@@ -12,7 +14,9 @@ Terms: **R4/R6** are rules in `docs/plans/GUI_THREAD_PLAN.md` (R4: a rating or m
 inherits the rating", recorded in `docs/plans/OPEN_ITEMS.md`.
 
 ## Outcome (decided with the user)
+
 Three independent axes per file.
+
 - **Stars** 1-5 mean quality only (0 is unrated), and **5 stars is the favorite**. The `Rating` type, the rating filter and the `XMP:Rating` write-back do not change, so favorites still reach the files
   and other programs. There is no separate favorite filter. Existing ratings are NOT converted: old rejects, maybes, fixes and accepted photos read as 1-4 stars and are no longer hidden.
 - **Verdict**: none / reject / maybe / pick, mutually exclusive. Catalog only, never written to a file.
@@ -27,11 +31,13 @@ Three independent axes per file.
 - "Hidden" has stated exceptions (Step 6.6, Known consequences): folder-tree counts stay totals, the Duplicates filter still counts a rejected partner, and a rejected cell stays (dimmed) until the next reload.
 
 ## Order of work (every step depends only on earlier ones)
+
 0 symbols (none) → 1 model → 2 catalog (needs 1) → 3 entry plumbing (1, 2) → 4a hint refactor (none beyond the existing code) → 4b rating no longer advances → 4c verdict/fix commands (1, 2, 4a) → 4d QML UI and the Up/Down
 remap (3, 4c) → 5 search/filter/facets/sort (1, 2) → 6.1 the field and the hide clause (5) → 6.2 successor rule → 6.3 `ShowRejected` (6.1) → 6.4 hidden count, `ListedGrid` plumbing and display (6.1, 6.3) → 6.5 reload when a
 rejected file leaves the list (4c, 6.2, 6.4) → 7 wording, docs, bench (all). Forward mentions in the text ("comes in 6.1", "owned by 6.4") name where a piece lands, not something the earlier step needs.
 
 ## Working rules for the implementation
+
 - Native Windows, plain `cargo` from PowerShell; set no `PG_QT_DIR`/`QT_DIR`/PATH. Work on the checked-out branch; create no branch; push nothing; **commit nothing unless asked** (if asked, one commit per step,
   short sentence messages).
 - **Batch validation:** make all the edits, then one `cargo check`, then one test run. Each unit below is written so that it would pass `cargo check -p <its crates>` alone, which is what makes a failed
@@ -45,6 +51,7 @@ rejected file leaves the list (4c, 6.2, 6.4) → 7 wording, docs, bench (all). F
   (any warning fails), and the wasm check `cargo check -p pg-model -p pg-client --target wasm32-unknown-unknown`. Toolchain `nightly-2026-11-26`, edition 2024, `rust-version = "1.89"`; no `pedantic` group.
 
 ## Design rules that cut across the steps
+
 1. **Verdict semantics.** `Verdict { Reject = 1, Maybe = 2, Pick = 3 }`, none is `Option::None`. Setting is absolute and idempotent (`P` on a pick changes and stamps nothing). Clearing deletes the row. A lit
    verdict button clears on click (the mouse path to a clear).
 2. **Advancing in the viewer.** `P`, `X`, `Q`, Up, Down, the swipes, the unlit buttons and `E` command the edit and then show the next file (none on the last picture, as `viewer_step` does). A rating, `U` and a
@@ -79,6 +86,7 @@ rejected file leaves the list (4c, 6.2, 6.4) → 7 wording, docs, bench (all). F
 6. **Bounded memory.** Nothing grows with library size: the joins read per row, the hidden count is a query, no per-file map. The successor rule's scratch is transient and O(window).
 
 ## Step 0. Symbols (independent)
+
 - `RATING_SYMBOLS` becomes `["☆","★","★★","★★★","★★★★","★★★★★"]` (`wording/src/lib.rs:39`), all in the symbol font. The `index === 0 ? symbolFamily : emojiFamily` choice moves at `RatingBar.qml:96-113`,
   `RatingPopup.qml:14`, `Hud.qml:167`, `GridCell.qml:280`, `FilterBar.qml:235`. `RatingBar`'s star buttons use a compact QML label `index + " ★"` (☆ for 0), so `RatingBar:101` is not a consumer. `★` joins the glyph
   list at `Theme.qml:13`. The grid badge gets room for five stars.
@@ -89,6 +97,7 @@ rejected file leaves the list (4c, 6.2, 6.4) → 7 wording, docs, bench (all). F
 - Tests to move: `ratings_past_five_show_the_best_symbol` (`wording/src/lib.rs:564`, `"⭐"` becomes `"★★★★★"`) and the `describe` test (:1075).
 
 ## Step 1. Model (`crates/model`)
+
 - New `src/verdict.rs` beside `rating.rs`, `pub mod verdict;` next to `pub mod rating;` (`lib.rs:58`). `pg_model` is `no_std` without `specta`: use `core::` paths. `Verdict` derives `Clone, Copy, PartialEq, Eq, Debug,
   Serialize, Deserialize`, with `#[serde(try_from = "u8", into = "u8")]` (`GridKey`, `Event`, `Command`, `CurrentAct` are serde and the replay records them), `From<Verdict> for u8`, `TryFrom<u8>` (0 and 4+ are
   errors), and `VerdictError` with `Display` and `core::error::Error` (as `RatingError`, `rating.rs:14-30`). `const fn code(self) -> u8` and `const fn from_code(u8) -> Option<Verdict>` are `match`es (as
@@ -103,7 +112,9 @@ rejected file leaves the list (4c, 6.2, 6.4) → 7 wording, docs, bench (all). F
   Tests: `notice.rs:1925,1983,2587`, `app/inbox.rs:1537`, `catalog/src/inbox.rs:494,874`.
 
 ## Step 2. Catalog (`crates/catalog`)
+
 The baseline is edited in place: `RELEASED = []` (`classify.rs:12`), `MIGRATIONS = &[]` (`schema.rs:87`), no stored digest, so a dev catalog rebuilds by itself (`RebuildCarry`).
+
 - **Schema** (`baseline.sql`, plain rowid tables, modelled on `ratings` :89 and `border_marks` :77):
   `verdicts(file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, verdict INTEGER NOT NULL CHECK (verdict BETWEEN 1 AND 3), updated INTEGER NOT NULL)` (Unix seconds);
   `fixes(file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, marked INTEGER NOT NULL)`; `CREATE INDEX verdicts_rejected ON verdicts(file_id) WHERE verdict = 1`, used only for the "any reject
@@ -139,7 +150,9 @@ The baseline is edited in place: `RELEASED = []` (`classify.rs:12`), `MIGRATIONS
   loop over `SortKey::iter()`) prove nothing for `Verdict`.
 
 ## Step 3. Entry plumbing in the app (atomic across crates)
+
 So the workspace compiles and `qmltest` passes. A missing role compiles and fails only at runtime (`row_field` ends in `_ => return None`, qmltest uses stubs), so add the `row_field` arms in the same unit.
+
 - Roles (`gallery/roles.rs`): ids 256-273 are taken; new `ROLE_VERDICTS` = 274 and `ROLE_FIXES` = 275, listed in `VALUE_ROLES` before `ROLE_FIRST`/`ROLE_COUNT` (those keep ids 256 and 257: "count last" is list order).
   `VALUE_ROLES` becomes `[i32; 19]` (:38), `ROLE_NAMES` (:59) `[_; 20]`; `row_change_roles` (:82) reads `VALUE_ROLES`. `row_field` arms follow `ROLE_RATINGS` (`model.rs:61`): `QList<i32>` verdicts (0 none),
   `QList<bool>` fixes, from new `items.rs` accessors beside `rating(i)` (:140). Test: every `VALUE_ROLES` entry has a serving arm (a pure helper if Qt is needed) and the count role still comes last (~:100). Role names
@@ -149,7 +162,9 @@ So the workspace compiles and `qmltest` passes. A missing role compiles and fail
   and the stub `stubs/pg/gallery/view/GalleryModel.qml`.
 
 ## Step 4. Keys and edits (four compile units, in this order)
+
 4c needs Steps 1 and 2 (`Edit::set_verdict`, `Catalog::set_verdict`, the `crop_source` clause need the `verdicts` table). Step 6 needs Step 5.
+
 - **4a. The `Line`/`Hint` refactor only** (`client`, `wording`, `desktop-shared`, tests). Grep every `.key_id(`, `hint(`, `hint_chips(` caller first. Most likely to be wrong, so it goes first; bisect here first with `cargo check
   -p pg-client -p pg-wording -p pg-desktop-shared --tests`.
 - **4b. A rating no longer advances:** `controller.rs:127,421`, `shell.rs:382`, `shell_bridge.rs:255-258`, `Main.qml:721`, `controller_laws.rs:341-370`, `tst_viewer.qml:101`.
@@ -157,6 +172,7 @@ So the workspace compiles and `qmltest` passes. A missing role compiles and fail
 - **4d. The QML UI**, with the Up/Down remap and the swipe change (`Viewer.qml:408`) last, after the buttons exist; removal of `UpFour`/`DownOne`.
 
 **Controller** (`client/src/controller.rs`):
+
 - Shapes, following `Event::Rate`/`Command::Rate` (struct variants, :114,:201) and `ToggleBorderMark(usize)`: `Event::SetVerdict { item: usize, verdict: Option<Verdict> }`, `Event::SetVerdictInViewer { item, verdict }`,
   `Event::ToggleFixInViewer`; `Command::SetVerdict { item, verdict }`, `Command::ToggleFix(usize)`; `CurrentAct::SetVerdict(Option<Verdict>)`, `CurrentAct::ToggleFix` (`Copy + Eq`); `GridKey::SetVerdict(Option<Verdict>)`,
   `GridKey::ToggleFix` (serde, hence the `u8` conversion); `Viewer::SetVerdict(Option<Verdict>)`, `Viewer::ToggleFix`. There is no `Event::ToggleFix` (no caller: the grid's `E` goes through `Event::Key`, then
@@ -175,6 +191,7 @@ So the workspace compiles and `qmltest` passes. A missing role compiles and fail
 grid R, F, B, N; viewer R, Z, L, B, N, H, K, M, S (P, X, Q, E, U are free). In the grid `P X Q U E` need an item (`has_current`); in the viewer none does. Fix doc comments `keys.rs:121,169,417` ("Up rates 4", "/// Rate 4 (Up)").
 
 **Hints.**
+
 - `Hint` is one enum for both lines and `Viewer::hint()` maps an action to one `Hint`. Make the key text per line: `Line { Grid, Viewer }` (in `pg_client`, no_std-clean) with `Line::ALL: [Line; 2]`, a **total**
   `Hint::key_id(self, line)` (a hint with one key returns the same id for both lines, or `words.rs:166-169` reports a missing id for `Select` on the viewer line; `match (self, line) { (Hint::Pick, Line::Grid) =>
   "ui-hint-pick-key-grid", …, (Hint::Select, _) => … }`), and `hint(labels, line)`/`hint_chips(labels, line)`. Callers: `wording/src/lib.rs:408,421,426` and tests :1014, :1020, :1048, `keymap.rs:166` (`viewer_chips`) and
@@ -193,6 +210,7 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
 (`desktop/src/shell.rs:430`) passes it too.
 
 **Qt glue.**
+
 - The viewer is `crates/desktop-gallery/qml/Viewer.qml` (not `desktop/qml`). `ViewerAction` runs 0 `Close` to 15 `FindSimilar` (:270-287) and `viewer_code` (`desktop-shared/src/keymap.rs:119`) ends at `(15,0)`: append
   `SetVerdict` = 16 and `ToggleFix` = 17 (pinned by `the_viewer_codes_are_the_qml_enum`; the `expected` list at `keymap.rs:233` gets two rows). The verdict is the arg (0 none, 1 reject, 2 maybe, 3 pick); arg 0 maps to the
   non-advancing event.
@@ -206,6 +224,7 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
   `session.jsonl`) holds plain `Event::Rate` and is unaffected. After 4b, `--viewer-keys=r3` no longer advances, so the `viewer-rate` shot (`tools/compare_shots.py:116`) changes.
 
 **`desktop-gallery` and state.**
+
 - `gallery/edits.rs`: `set_verdict` is `set_rating` (:138) with a written-signal like `rating_written` (:149-165: `grid.edit(id, loading, …)`, `items_changed`, `bump_revision`); neither calls `forget_details`. `worker::run`
   is one ordered thread and `pump::deliver` a FIFO, so `P` then `X` commit and show in order, and a set is absolute, so a verdict needs no queued-target map.
 - Only `ToggleFix` derives its value from the shown state, so it follows `set_border_marked` (:170-195): `bridges/gallery_state.rs` gets `fix_writes: BTreeMap<FileId, VecDeque<bool>>` (copy `mark_writes` :113/:162) with
@@ -218,6 +237,7 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
   re-read on close. Add `grid.rs` tests beside :751,775,792,839 for a verdict edited during a load. The hide-related gap in this path is Step 6.5.
 
 **UI (4d).**
+
 - `RatingBar.qml`: after the stars, verdict buttons (reject, maybe, pick) and a fix toggle next to the `▭` button (`ringed` while on, a signal with no value, :24-26). Unlit verdict buttons and the fix button advance;
   a lit verdict button clears without advancing. The advancing clicks need a double-click guard like `starGuard`/`lastStar` (:37-50); the stars no longer advance, so their guard goes and the header comment changes. The
   guard drops a real second `P`/`E` on the next photo inside the interval with no feedback: accepted. Tooltips name the key (`Pick (P)`). Wired through `Viewer.qml:565-589`, `Hud.qml:162-187`, `Main.qml:721`.
@@ -248,6 +268,7 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
   not re-sorted until the next reload; a failed write leaves the item as it was and the viewer still advances (the `EditFailed` notice must stay visible in the viewer); correcting a mistaken `E` is Left, then `E`.
 
 ## Step 5. Search, filter, facets, sort (atomic across crates)
+
 - `model/src/query.rs:256`: `verdicts: Vec<VerdictFilter>`, `VerdictFilter::{Unjudged, Is(Verdict)}` (like `RatingFilter::Unrated`; not `None`), `#[serde(try_from = "u8", into = "u8")]` with 0 => `Unjudged`, else
   `Verdict::try_from(n).map(Is)`; `specta(type = u8)` (works on enums, unlike `RatingFilter`, whose exported type is a string union); `pub const ALL: [VerdictFilter; 4]` (strum cannot count a payload enum). And
   `fix: Option<bool>`. Both with `skip_serializing_if` (`Vec::is_empty`, `Option::is_none`). **`hide_rejected` is not added here but in Step 6.1**, so no commit has a `Query::default()` claiming to hide rejects while
@@ -283,6 +304,7 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
   `the_qml_words_and_the_ui_entries_are_the_same_set` unless added by hand, as `ui-unrated` is.
 
 ## Step 6. The hide rule (last and largest risk: it changes the result of every list and count)
+
 1. **Field and clause (one unit):** `hide_rejected` (rule 4), `hides_rejected`, `shows_rejected_too`, the `active()` term, JSON tests, the `describe` "including rejected" wording and its Fluent id,
    `describe_pseudo.rs`'s literal (`hide_rejected = false`), the changed `describe` tests, and the hide clause in `condition_without`. The types, extensions and borders counts then include the hide. `Reveal` and
    `FailedImports` set `hide_rejected = false` (not a no-op: `active()` and the JSON change), so `client/tests/controller/listing.rs:113,116` change here. `RestoreSelection` (`start.rs:70`) keeps the listing as saved.
@@ -344,6 +366,7 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
    No built-in duplicate or border review views exist (`browse/views.rs:60` is test code); both are `Query` facets and hide rejects like any list.
 7. **Docs that become false:** "an empty condition is `1`" (`query/src/lib.rs:338-340`), `model/src/query.rs:243` ("`Query::default()` shows everything"), `query/src/lib.rs:2` ("an empty facet doesn't filter"),
    `Query::is_empty`'s doc (`query.rs:382`), and the alias contract (`query/src/lib.rs:6-9`).
+
 - **Tests and plan assertions:**
   - `lists_read_the_order_index` (`browse/read/tests.rs:722-730`) pins the plan for the Unrated condition only (`links_mn`, the `mf` covering index, no `TEMP B-TREE`), and the hide is now in that condition: add pins
     for a verdict filter, the Reject chip and the fix filter, and `SEARCH v USING INTEGER PRIMARY KEY` with no `SCAN v`.
@@ -357,6 +380,7 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
     lists them; the Reject chip's count ignores the hide; R matches the hidden rows; a hard-linked photo; a restored session whose folder holds only rejects.
 
 ## Step 7. Wording, docs, bench data
+
 - Wording (`wording/locales/en`): `ui.ftl:71,74` (a removal deletes "ratings" becomes "ratings, verdicts and fix marks"); `ui.ftl:200` (filters tooltip, "Filter by type, extension, rating…"); `text.ftl:255,257` ("kept their
   ratings", the unpaired and rebound counts that `has_children!` widens; test their wording); the comment at `text.ftl:43` (emoji ratings and font fallback).
 - Stale text: the hook-token lists at `TestHooks.qml:5` and `crates/README.md:538` (`--viewer-keys=LBNHK+1<>r<n>` gains `v0`-`v3` and `e`), `crates/README.md:494-495` (swipes), the stale "moves on after a rating"
@@ -383,10 +407,12 @@ SetVerdict | ToggleFix | Turn | MarkBorder) { return true }`), **not** in `keys:
   delay everything behind it, and the grid changes only on the written signal.
 
 ## Tests the steps must add (beyond the pinned tests they move)
+
 Test names are sentences (`crates/README.md`, Naming), e.g. `a_verdict_cleared_twice_stamps_nothing`. Locations: `#[cfg(test)] mod tests` in the file (`query/src/lib.rs`, `model/src/query.rs`,
 `client/src/{keys,grid}.rs`, `catalog/src/*.rs`, `catalog/src/browse/read/tests.rs`, `desktop-shared/src/{keymap,words,command_line}.rs`, `desktop/src/test_hooks.rs`), integration tests in `crates/*/tests`
 (`client/tests/{sort,facets,controller_laws,grid_laws,replay}.rs`, `app/tests/listing_laws.rs`, `catalog/tests/rehearsal.rs`, `wording/tests/describe_pseudo.rs`), QML in `desktop/tests/qml/tst_*.qml` (existing:
 `tst_gridrow`, `tst_gridcell_*`, `tst_viewer`, `tst_status_bar`, `tst_global_keys`; there is no `tst_topbar`, `tst_ratingbar`, `tst_filterbar` or `tst_gallerygrid`).
+
 - **Step 1** (`verdict.rs`): round trip, `TryFrom<u8>` rejects 0 and 4+, serde as `u8`.
 - **Step 2:** `set_verdict(None)` deletes the row; an idempotent set stamps nothing; no `file_writes` row and no `write_back` for either edit; `replace` keeps the rating and drops every verdict (one assertion each)
   and the fix mark; `rebind` keeps both; a verdict of 7 lists as unjudged (inserted under `PRAGMA ignore_check_constraints`); a rebuild carrying verdict 7 and an orphan row still carries the files and other tables;
@@ -406,6 +432,7 @@ Test names are sentences (`crates/README.md`, Naming), e.g. `a_verdict_cleared_t
 - **Manual only:** the sort box not taking `P X Q U E`; the `Main.qml:572` last-sort-entry assumption.
 
 ## Beyond the literal request (kept because the most proper design needs them; each can be dropped on request)
+
 Not decided by the user, so said plainly: Up and Down in the viewer (and the swipes) become pick and reject; `replace()` drops every verdict and the fix mark but keeps the rating; the reload when the viewer closes after
 a Reject (not a per-verdict re-list); the `Line { Grid, Viewer }` hint model (needed once Up/Down differ from the grid keys; dropping the Up/Down remap also removes the refactor); the successor rule; `SortKey::Verdict`;
 the `ListedGrid` hidden count and `ShowRejected`; dimmed rejected cells and the Hud "Rejected" tag; the `★` text glyphs; the cut-borders exclusion; the auto-repeat filter for `N` and `R` (an existing bug, fixed with `E`'s);
@@ -420,6 +447,7 @@ links proves too slow while culling (then R can differ from the list under a con
 compare unequal), so `is_empty`, saved-view comparison and `active()` follow the written rules instead of normalising.
 
 ## Known consequences (decided, not defects)
+
 - **Catalog only, so less durable than a rating.** A lost or reset catalog loses every verdict and fix mark (a star rating, 5 included, is also in the file and returns on re-import). A verdict is also lost whenever a
   file's identity does not pair: a copy or real cross-volume move (tier 2, `MOVED`, `pair.rs:883-894`, only rebinds a renumbered volume), a folder removed and re-added (`DELETE_UNLINKED`, `removal.rs:102`), and a
   replacement. Identity is (volume serial, `file_ref`), so a rename or move on the same volume keeps it, and a file deleted and restored with the same id is hidden again (`mark_missing` keeps rows). A later option:
@@ -430,6 +458,7 @@ compare unequal), so `is_empty`, saved-view comparison and `active()` follow the
   triggers one). Showing rejects too is saved with the session, so rejects stay shown across a restart.
 
 ## Verification
+
 - Batch: all edits, then one `cargo check`, then one test run (`cargo test` per touched crate, with `--features pg-driver/fault` where `just test` uses it). QML: `just qmltest` (sets `QT_QPA_PLATFORM=offscreen` itself,
   `tools/qmltest.py:104`) and `just lint-qml`. `just lint`, `just deny`, `just modgraph`, `just test-qt`, `just test-tools` and `check-linux` only when asked.
 - Screenshot references are per-commit recordings (`tools/shots/reference/<sha10>/`, `--record`), not hand-edited. `RatingBar` is in the `viewer-*` scenarios except `viewer-zen`, and the filter bar in `filters`,

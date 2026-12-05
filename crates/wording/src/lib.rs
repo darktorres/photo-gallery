@@ -35,8 +35,14 @@ pub fn volume_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     names.into_iter().collect::<Vec<_>>().join(" ")
 }
 
-/// The rating symbols, by rating (0 unrated, 5 best).
-pub const RATING_SYMBOLS: [&str; 6] = ["☆", "❌", "❔", "🔨", "✔️", "⭐"];
+/// The rating symbols, by rating (0 unrated, 1 to 4 stars, 5 the favorite: five stars).
+pub const RATING_SYMBOLS: [&str; 6] = ["☆", "★", "★★", "★★★", "★★★★", "★★★★★"];
+
+/// The verdict symbols, by verdict code (0 none, 1 reject, 2 maybe, 3 pick). A verdict is a catalog mark, not a rating.
+pub const VERDICT_SYMBOLS: [&str; 4] = ["", "❌", "❔", "✔️"];
+
+/// The fix mark's symbol: the catalog's "needs work" flag, not a rating.
+pub const FIX_SYMBOL: &str = "🔨";
 
 /// Why an animation stopped short, as the window words it (`msg-player-*`).
 pub fn player_error(error: &PlayerError) -> String {
@@ -53,6 +59,11 @@ pub fn player_error(error: &PlayerError) -> String {
 pub fn rating_symbol(rating: u8) -> &'static str {
     let [.., best] = RATING_SYMBOLS;
     RATING_SYMBOLS.get(usize::from(rating)).copied().unwrap_or(best)
+}
+
+/// The symbol of a verdict code (0 none, 1 reject, 2 maybe, 3 pick); a code past 3 is no verdict, so it shows nothing.
+pub fn verdict_symbol(verdict: u8) -> &'static str {
+    VERDICT_SYMBOLS.get(usize::from(verdict)).copied().unwrap_or("")
 }
 
 /// A playback position or a length in whole seconds: m:ss, or h:mm:ss from an hour.
@@ -563,8 +574,17 @@ mod tests {
     #[test]
     fn ratings_past_five_show_the_best_symbol() {
         assert_eq!(rating_symbol(0), "☆");
-        assert_eq!(rating_symbol(5), "⭐");
-        assert_eq!(rating_symbol(9), "⭐");
+        assert_eq!(rating_symbol(5), "★★★★★");
+        assert_eq!(rating_symbol(9), "★★★★★");
+    }
+
+    #[test]
+    fn a_verdict_has_its_own_symbol_and_none_shows_nothing() {
+        assert_eq!(verdict_symbol(0), "");
+        assert_eq!(verdict_symbol(1), "❌");
+        assert_eq!(verdict_symbol(2), "❔");
+        assert_eq!(verdict_symbol(3), "✔️");
+        assert_eq!(verdict_symbol(4), "");
     }
 
     #[test]
@@ -1072,8 +1092,8 @@ mod tests {
         // A rating reads as its chip does: the symbol, and Unrated's word after its symbol (one entry, `ui-unrated`).
         let rated =
             Query { ratings: vec![RatingFilter::Unrated, RatingFilter::try_from(5).unwrap()], ..Query::default() };
-        assert_eq!(describe(&rated), format!("{} Unrated, {}", rating_symbol(0), rating_symbol(5)));
-        assert_eq!(choice_label(&Choice::Rating(RatingFilter::Unrated)), format!("{} Unrated", rating_symbol(0)));
+        assert_eq!(describe(&rated), "☆ Unrated, ★★★★★");
+        assert_eq!(choice_label(&Choice::Rating(RatingFilter::Unrated)), "☆ Unrated");
         let classes = [Class::Black, Class::Black, Class::Color];
         let borders = FoundBorders { marked: true, cut: [1, 2, 3, 4], classes: &classes };
         assert_eq!(borders_info(Some(borders)), "   borders black, colored (L 1 T 2 R 3 B 4 px) — marked not a border");

@@ -274,10 +274,14 @@ Item {
         anchors.bottom: parent.bottom
         anchors.margins: 4
         visible: cell.rating > 0
-        // No text for no rating: a hidden text is laid out all the same, and ☆ (no rating) is no emoji. The ratings shown
-        // are emoji, in the emoji font (Theme.emojiFamily).
+        // No text for no rating: a hidden text is laid out all the same. The stars are in the symbol font
+        // (Theme.symbolFamily). The width stops at the cell's edge, and the text shrinks to fit, so five stars stay in a
+        // narrow cell.
         text: cell.rating > 0 ? Ratings.symbol(cell.rating) : ""
-        font.family: Theme.emojiFamily
+        font.family: Theme.symbolFamily
+        width: Math.max(0, Math.min(implicitWidth, cell.width - 8))
+        fontSizeMode: Text.HorizontalFit
+        minimumPixelSize: 10
         style: Text.Outline
         styleColor: Theme.textOutline
         font.pixelSize: 16

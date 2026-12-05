@@ -9,9 +9,9 @@ Label {
 
     anchors.centerIn: parent
     opacity: 0
-    // The rating shown: ☆ (no rating) is a symbol; the other ratings are emoji.
+    // The rating shown: its stars (☆ for no rating), all in the symbol font.
     property int rating: 0
-    font.family: popup.rating === 0 ? Theme.symbolFamily : Theme.emojiFamily
+    font.family: Theme.symbolFamily
     font.pixelSize: 120
     style: Text.Outline
     styleColor: Theme.textOutline

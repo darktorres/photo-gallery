@@ -14,4 +14,12 @@ Item {
     function symbol(rating: int): string {
         return words.ratingSymbol(rating);
     }
+
+    function verdictSymbol(verdict: int): string {
+        return words.verdictSymbol(verdict);
+    }
+
+    function fixSymbol(): string {
+        return words.fixSymbol();
+    }
 }

@@ -98,9 +98,9 @@ Rectangle {
             BarButton {
                 id: star
                 required property int index
-                text: Ratings.symbol(index)
-                // ☆ (no rating) is a symbol; the other ratings are emoji.
-                font.family: index === 0 ? Theme.symbolFamily : Theme.emojiFamily
+                // A compact label: ☆ for no rating, then the star count ("3 ★"), so the bar stays narrow.
+                text: index === 0 ? Ratings.symbol(0) : index + " ★"
+                font.family: Theme.symbolFamily
                 ringed: bar.rating === index
                 ToolTip.text: words.phrase("ui-stars", index, words.count(index), "")
                 onClicked: {

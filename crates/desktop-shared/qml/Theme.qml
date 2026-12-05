@@ -10,12 +10,12 @@ QtObject {
     // The fonts that keep Qt from building its font fallback list. The first time a text needs a glyph its own font lacks,
     // Qt loads every installed font family to build that list: once per process, some 370 ms on the GUI thread, before
     // the first frame when the startup window needs it. Two things need it:
-    // - a symbol the window's font (Segoe UI on Windows) lacks: ▾ ▸ ▴ ▭ ▶ ⟲ ⟳ ✓ ✕ ☆. Segoe UI Symbol has each, and its Latin
+    // - a symbol the window's font (Segoe UI on Windows) lacks: ▾ ▸ ▴ ▭ ▶ ⟲ ⟳ ✓ ✕ ☆ ★. Segoe UI Symbol has each, and its Latin
     //   letters are Segoe UI's, so a whole label of words can use it. It has no bold: a bold label with words keeps the
     //   window's font and a symbol Segoe UI has (the grid's ► badge).
-    // - an emoji (the ratings, ⚠️ ⏸️ 🔇 🔊): Qt draws one from a colour font, and the text's own font is searched first.
-    //   Segoe UI Emoji is one; with any other font Qt searches the fallback list for one. An emoji's text is the emoji
-    //   alone, in this font: it lacks most of the letters. ⚠ and ⏸ carry VS16 (U+FE0F), which asks for the emoji.
+    // - an emoji (the verdicts and the fix mark, ⚠️ ⏸️ 🔇 🔊): Qt draws one from a colour font, and the text's own font is
+    //   searched first. Segoe UI Emoji is one; with any other font Qt searches the fallback list for one. An emoji's text
+    //   is the emoji alone, in this font: it lacks most of the letters. ⚠ and ⏸ carry VS16 (U+FE0F), which asks for the emoji.
     // A family list (font.families) would not help: Qt builds the fallback list for one at once. Where a family isn't
     // installed (Linux), Qt draws with the system's substitute for it (fontconfig's), from that fallback list
     // (QFontDatabasePrivate::findFont, its fallbacks pass). docs/plans/FONT_FALLBACK_PLAN.md is the fix in Qt.

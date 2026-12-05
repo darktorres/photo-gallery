@@ -24,6 +24,16 @@ pub mod qobject {
         #[cxx_name = "ratingSymbol"]
         fn rating_symbol(self: &Words, rating: i32) -> QString;
 
+        /// The symbol of a verdict (0 none, 1 reject, 2 maybe, 3 pick); a code outside that shows nothing.
+        #[qinvokable]
+        #[cxx_name = "verdictSymbol"]
+        fn verdict_symbol(self: &Words, verdict: i32) -> QString;
+
+        /// The symbol of the fix mark (the "needs work" flag).
+        #[qinvokable]
+        #[cxx_name = "fixSymbol"]
+        fn fix_symbol(self: &Words) -> QString;
+
         /// A time in whole seconds: m:ss, or h:mm:ss from an hour.
         #[qinvokable]
         #[cxx_name = "timecode"]

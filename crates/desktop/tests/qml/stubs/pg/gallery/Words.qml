@@ -5,10 +5,20 @@
 import QtQuick
 
 QtObject {
-    readonly property var symbols: ["☆", "❌", "❔", "🔨", "✔️", "⭐"]
+    readonly property var symbols: ["☆", "★", "★★", "★★★", "★★★★", "★★★★★"]
+    readonly property var verdictSymbols: ["", "❌", "❔", "✔️"]
 
     function ratingSymbol(rating) {
         return symbols[Math.min(Math.max(rating, 0), 5)];
+    }
+
+    function verdictSymbol(verdict) {
+        const symbol = verdictSymbols[verdict];
+        return symbol === undefined ? "" : symbol;
+    }
+
+    function fixSymbol() {
+        return "🔨";
     }
 
     function text(id) {

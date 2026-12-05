@@ -164,7 +164,7 @@ Item {
         InfoText {
             visible: hud.rating > 0
             text: hud.rating > 0 ? Ratings.symbol(hud.rating) : ""
-            font.family: Theme.emojiFamily
+            font.family: Theme.symbolFamily
             Layout.fillWidth: false
         }
         InfoText {

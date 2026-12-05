@@ -13,6 +13,17 @@ impl qobject::Words {
         QString::from(&pg_wording::rating_symbol(rating).to_string())
     }
 
+    /// The verdict's symbol, for a verdict code from 0 (none) to 3 (pick); a code outside it shows nothing.
+    pub fn verdict_symbol(&self, verdict: i32) -> QString {
+        let symbol = u8::try_from(verdict).map_or("", pg_wording::verdict_symbol);
+        QString::from(&symbol.to_string())
+    }
+
+    /// The fix mark's symbol.
+    pub fn fix_symbol(&self) -> QString {
+        QString::from(&pg_wording::FIX_SYMBOL.to_string())
+    }
+
     /// The timecode of `seconds` (a negative count is 0).
     pub fn timecode(&self, seconds: i32) -> QString {
         QString::from(&pg_wording::timecode(u64::try_from(seconds).unwrap_or(0)))
@@ -143,6 +154,21 @@ mod tests {
             .expect("the stub's symbols list");
         let stub: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
         assert_eq!(stub, pg_wording::RATING_SYMBOLS);
+    }
+
+    /// The same check for the verdict symbols and the fix mark, which the stub also names by literal.
+    #[test]
+    fn the_stub_verdict_and_fix_symbols_are_the_rust_ones() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../desktop/tests/qml/stubs/pg/gallery/Words.qml");
+        let source = fs::read_to_string(&path).expect("the Words stub");
+        let line = source
+            .lines()
+            .find(|line| line.contains("readonly property var verdictSymbols:"))
+            .expect("the stub's verdict symbols");
+        let stub: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        assert_eq!(stub, pg_wording::VERDICT_SYMBOLS);
+        let fix = source.lines().find(|line| line.contains("function fixSymbol()")).expect("the stub's fix symbol");
+        assert!(fix.contains(&format!("\"{}\"", pg_wording::FIX_SYMBOL)), "the stub's fix symbol: {fix}");
     }
 
     /// The QML stub of the `Mascots` count is read here, and must equal the constant the build counted: a stub that drifts

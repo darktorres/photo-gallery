@@ -1,6 +1,8 @@
 # Windows taskbar progress and error state
 
-> Record: design v5, 2026-12-04. Not built. Nothing here is in the tree yet.
+> Record: content as of commit `75417518`, 2026-12-04.
+>
+> Design v5. Not built. Nothing here is in the tree yet.
 
 <!-- markdownlint-disable-file MD060 -->
 

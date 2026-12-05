@@ -110,12 +110,12 @@ fn a_saved_view_replaces_the_listing_whole() {
 fn a_reveal_lists_the_files_folder_and_selects_it_once_shown() {
     let mut listing = start();
     listing.query = Query { name: "x".into(), ..Query::default() };
-    let shown = Query { hide_rejected: false, ..Query::default() };
+    let unfiltered = Query { hide_rejected: false, ..Query::default() };
     assert_eq!(update(&mut listing, Event::Reveal(folder(r"alpha\beta"))), OPEN);
-    assert_eq!((listing.folder.clone(), listing.query.clone()), (folder(r"alpha\beta"), shown.clone()));
+    assert_eq!((listing.folder.clone(), listing.query.clone()), (folder(r"alpha\beta"), unfiltered.clone()));
     assert_eq!(update(&mut listing, Event::FailedImports), OPEN);
     assert!(listing.folder.is_empty() && listing.recursive);
-    assert_eq!(listing.query, Query { status: vec![ImportStatus::Failed], ..shown });
+    assert_eq!(listing.query, Query { status: vec![ImportStatus::Failed], ..unfiltered });
 
     let mut c = controller(start());
     let out = c.update(0, Report::Reveal { file: FileId::new(7), folder: folder("beta") });

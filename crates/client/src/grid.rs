@@ -390,6 +390,11 @@ impl Grid {
         self.hides_rejected = hides;
     }
 
+    /// Whether the list asked for last hides rejects (`set_hides_rejected`).
+    pub fn hides_rejected(&self) -> bool {
+        self.hides_rejected
+    }
+
     /// The hidden count (R) of the list of `generation`, which came with its entries. A count for any other generation
     /// is a stale one and is dropped.
     pub fn note_hidden(&mut self, generation: u64, hidden: usize) {
@@ -437,6 +442,17 @@ impl Grid {
             self.held = Some((generation, entries));
             return Arrival::Held;
         }
+        let reads = self.edited_in(&entries);
+        if reads.is_empty() {
+            return Arrival::Ready(entries);
+        }
+        self.reloading = Some(Reloading { generation, entries });
+        Arrival::Reloading(reads)
+    }
+
+    /// The files edited while the list loaded that `entries` hold, each once, in order: they are read again. Taking
+    /// them clears them, so an edit is read once.
+    fn edited_in(&mut self, entries: &[Entry]) -> Vec<FileId> {
         let mut edited = core::mem::take(&mut self.edited);
         edited.sort_unstable();
         edited.dedup();
@@ -446,27 +462,47 @@ impl Grid {
             entries.iter().map(|slot| slot.id).filter(|id| edited.binary_search(id).is_ok()).collect();
         reads.sort_unstable();
         reads.dedup();
-        if reads.is_empty() {
-            return Arrival::Ready(entries);
-        }
-        self.reloading = Some(Reloading { generation, entries });
-        Arrival::Reloading(reads)
+        reads
     }
 
     /// The edited files' entries as the catalog has them now (`fresh`: an entry for each present link of each file read;
     /// none for a file gone or unreadable), for the list `arrive` made waiting: each entry of the list is replaced by its
-    /// link's, and kept where there is none. The list is then ready, or held while the viewer is open (`viewing`). A list
-    /// that is no longer waiting (a newer one was asked for) is stale.
+    /// link's, and kept where there is none. When the list hides rejects, a slot a fresh Reject replaces is dropped
+    /// (a snapshot that predates the rejection still holds the file) and counted into the hidden count of the
+    /// generation. A file edited since `arrive` took the edits is read again (`Arrival::Reloading`). The list is then
+    /// ready, or held while the viewer is open (`viewing`). A list no longer waiting (a newer one was asked for) is
+    /// stale.
     pub fn reloaded(&mut self, generation: u64, fresh: Vec<Entry>, viewing: bool) -> Arrival {
-        let Some(Reloading { generation: waiting, mut entries }) = self.reloading.take() else { return Arrival::Stale };
+        let Some(Reloading { generation: waiting, entries }) = self.reloading.take() else { return Arrival::Stale };
         if waiting != generation || generation != self.generation {
             return Arrival::Stale;
         }
         let fresh: BTreeMap<LinkId, Entry> = fresh.into_iter().map(|entry| (entry.link, entry)).collect();
-        for slot in entries.iter_mut() {
-            if let Some(entry) = fresh.get(&slot.link) {
-                *slot = *entry;
-            }
+        let hides = self.hides_rejected;
+        let mut dropped = 0_usize;
+        // Not a retain over the whole list: with `keep`, a failed list holds entries read under the previous query
+        // (`apply_failed`), which can be Rejects, and a retain would drop them uncounted. Only the slots this read
+        // replaces are dropped, and each one is counted.
+        let entries: Vec<Entry> = entries
+            .into_iter()
+            .filter_map(|slot| match fresh.get(&slot.link) {
+                Some(entry) if hides && entry.verdict == Some(Verdict::Reject) => {
+                    dropped += 1;
+                    None
+                }
+                Some(entry) => Some(*entry),
+                None => Some(slot),
+            })
+            .collect();
+        if let Some((g, n)) = &mut self.hidden
+            && *g == generation
+        {
+            *n = (*n).saturating_add(dropped);
+        }
+        let reads = self.edited_in(&entries);
+        if !reads.is_empty() {
+            self.reloading = Some(Reloading { generation, entries });
+            return Arrival::Reloading(reads);
         }
         if viewing {
             self.held = Some((generation, entries));
@@ -1094,6 +1130,73 @@ mod tests {
             panic!("the list is ready");
         };
         assert_eq!(list[1], fresh);
+    }
+
+    /// A Reject edited while the reads of an earlier edit are on their way is read again before the list is shown.
+    #[test]
+    fn a_reject_edited_between_arrive_and_reloaded_is_read_again() {
+        let mut g = Grid::default();
+        g.request(false, false, 7);
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
+        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
+        let Arrival::Reloading(reads) = g.arrive(7, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
+            panic!("the list waits for the edited file");
+        };
+        assert_eq!(reads, [FileId::new(2)]);
+        assert_eq!(g.edit(FileId::new(1), true, |e| e.verdict = Some(Verdict::Reject)), [0]);
+        let pick = Entry { verdict: Some(Verdict::Pick), ..entry(2, 1, 1) };
+        let Arrival::Reloading(again) = g.reloaded(7, vec![pick], false) else {
+            panic!("the Reject edited meanwhile is read again");
+        };
+        assert_eq!(again, [FileId::new(1)]);
+        let reject = Entry { verdict: Some(Verdict::Reject), ..entry(1, 1, 1) };
+        let Arrival::Ready(list) = g.reloaded(7, vec![reject], false) else {
+            panic!("the list is ready");
+        };
+        assert_eq!(list[0], reject, "the hide is off here: the Reject entry is kept");
+    }
+
+    /// A Reject that replaces a slot of a list that hides rejects is dropped, and counted into the list's hidden count:
+    /// the read the list came with predates the rejection, so it still holds the file.
+    #[test]
+    fn a_reject_that_replaces_a_slot_is_dropped_and_counted_into_the_hidden_count() {
+        let mut g = Grid::default();
+        g.set_hides_rejected(true);
+        g.request(false, false, 7);
+        g.note_hidden(7, 3);
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)]);
+        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
+        let Arrival::Reloading(_) = g.arrive(7, vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)], false) else {
+            panic!("the list waits for the edited file");
+        };
+        let rejected = Entry { verdict: Some(Verdict::Reject), ..entry(2, 1, 1) };
+        let Arrival::Ready(list) = g.reloaded(7, vec![rejected], false) else {
+            panic!("the list is ready");
+        };
+        assert_eq!(list, [entry(1, 1, 1), entry(3, 1, 1)]);
+        assert_eq!(g.take_hidden(7), Some(4), "the dropped Reject is one more hidden");
+    }
+
+    /// The same drop reaches a list held under the viewer: it is filtered before it is held, so the list applied
+    /// when the viewer closes has no Reject in it, and the count goes with it.
+    #[test]
+    fn a_reject_under_the_viewer_is_dropped_before_the_list_is_held() {
+        let mut g = Grid::default();
+        g.set_hides_rejected(true);
+        g.request(false, false, 7);
+        g.note_hidden(7, 0);
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
+        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
+        let Arrival::Reloading(_) = g.arrive(7, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
+            panic!("the list waits for the edited file");
+        };
+        let rejected = Entry { verdict: Some(Verdict::Reject), ..entry(2, 1, 1) };
+        let Arrival::Held = g.reloaded(7, vec![rejected], true) else {
+            panic!("the viewer is open: the list is held");
+        };
+        let (_, held) = g.release_held().unwrap();
+        assert_eq!(held, [entry(1, 1, 1)]);
+        assert_eq!(g.take_hidden(7), Some(1));
     }
 
     /// The hidden count comes with the list of the generation asked for, and is taken once, as the list is shown.

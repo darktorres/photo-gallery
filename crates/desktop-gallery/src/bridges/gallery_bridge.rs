@@ -144,6 +144,12 @@ pub mod qobject {
         #[qsignal]
         fn loaded(self: Pin<&mut GalleryModel>, index: i32);
 
+        /// The window asks for the list again: a Reject was written from the viewer while the list hides rejects, and
+        /// the viewer has closed. The list read again leaves the rejected file out (`Shell::reload_list`).
+        #[qsignal]
+        #[cxx_name = "listReloadRequested"]
+        fn emit_list_reload_requested(self: Pin<&mut GalleryModel>);
+
         /// A rating was written for a file (`rating`: the stars, 0 for none). Sent only when the write is made: the
         /// viewer's rating popup shows it then.
         #[qsignal]

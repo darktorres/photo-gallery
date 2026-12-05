@@ -132,18 +132,45 @@ impl qobject::GalleryModel {
         });
     }
 
-    /// The viewer's item changed (`viewing`, -1 when the viewer closes): the viewed values are read again, and a list
-    /// held while it was open is applied when it closes.
+    /// The viewer's item changed (`viewing`, -1 when the viewer closes): the viewed values are read again, and a close
+    /// is carried out (`viewer_closed`).
     pub fn set_viewing_holding(mut self: Pin<&mut Self>, value: i32) {
         if self.viewing == value {
             return;
         }
+        let viewed = self.viewing;
         self.as_mut().rust_mut().viewing = value;
         self.as_mut().viewing_changed();
         self.as_mut().refresh_viewed();
-        if value < 0
-            && let Some((generation, entries)) = self.as_mut().rust_mut().grid.release_held()
-        {
+        if value < 0 {
+            self.as_mut().viewer_closed(viewed);
+        }
+    }
+
+    /// The viewer closed on the item `viewed` (the window emits `closed(index)`, then `moved(-1)`). The selection is
+    /// that item first, while the list it is in is still the one shown. A Reject written from the viewer asks for the
+    /// list again, which takes the rejected file out of it. A list held under the viewer is applied on the lane, after
+    /// the select the window queued at the close (`Command::Select`, which names an index of the list shown): the
+    /// select runs against that list, and the held list could renumber it. A list asked for again is newer, so it
+    /// makes the held one stale, and that one is dropped.
+    fn viewer_closed(mut self: Pin<&mut Self>, viewed: i32) {
+        if self.is_item(viewed) {
+            self.as_mut().set_current_item(viewed);
+        }
+        let asked = {
+            let mut this = self.as_mut().rust_mut();
+            core::mem::take(&mut this.reload_on_close)
+        };
+        if asked {
+            self.as_mut().emit_list_reload_requested();
+        }
+        let window = self.qt_thread();
+        pg_desktop_core::pump::deliver(&window, |model| model.apply_held());
+    }
+
+    /// Applies the list that waited under the viewer, if one did (`Grid::release_held`).
+    fn apply_held(mut self: Pin<&mut Self>) {
+        if let Some((generation, entries)) = self.as_mut().rust_mut().grid.release_held() {
             self.apply(generation, entries);
         }
     }
@@ -229,6 +256,8 @@ impl qobject::GalleryModel {
         // The rejects the list hides: its own count. A failed list kept in place of the one before keeps that count
         // while the hide is the same (`keeps_hidden`); any other failed list shows none.
         let taken = self.as_mut().rust_mut().grid.take_hidden(generation);
+        // A list read in full came with its count (`note_hidden`, before it was applied); only a failed read may not.
+        debug_assert!(taken.is_some() || failed, "a list read in full came with its hidden count");
         match taken {
             Some(hidden) => self.as_mut().set_hidden(qt_int(hidden)),
             None if !(failed && keep && self.grid.keeps_hidden()) => self.as_mut().set_hidden(0),

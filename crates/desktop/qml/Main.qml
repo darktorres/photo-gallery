@@ -107,6 +107,8 @@ ApplicationWindow {
             grid.settling = true;
         }
         onLoaded: index => win.gridLoaded(index)
+        // A Reject written in the viewer leaves the list when it is read again (asked for when the viewer closes).
+        onListReloadRequested: shell.reloadList()
     }
     // The start's stages, for measuring it (src/trace.rs).
     Stages {

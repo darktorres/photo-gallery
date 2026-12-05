@@ -47,6 +47,9 @@ pub struct GalleryRust {
     pub selection_info: QString,
     /// The viewer's item (`viewing`), -1 when the viewer is closed.
     pub viewing: i32,
+    /// A Reject was written from the viewer while the list hides rejects, and the viewer has not closed since: the
+    /// list is asked for again when it does (`verdict_written`, `viewer_closed`).
+    pub reload_on_close: bool,
     /// Without a selection, the item a new list keeps in view (`anchor`).
     pub anchor: i32,
     // The viewer's item's values (`refresh_viewed`): the qproperties' backing fields. Before any refresh they are the
@@ -142,6 +145,7 @@ impl Default for GalleryRust {
             current: -1,
             selection_info: QString::default(),
             viewing: -1,
+            reload_on_close: false,
             anchor: -1,
             viewed_key: QString::default(),
             viewed_neighbour_keys: QStringList::default(),

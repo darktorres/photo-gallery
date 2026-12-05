@@ -170,18 +170,30 @@ impl qobject::GalleryModel {
     /// `SetVerdict` command).
     pub fn set_verdict(self: Pin<&mut Self>, at: usize, verdict: Option<Verdict>) {
         let Some(id) = self.grid.id_at(at) else { return };
+        // Asked for while the viewer is open: a Reject then asks for the list again (`verdict_written`).
+        let in_viewer = self.viewing >= 0;
         let model = self.qt_thread();
         worker::run(move || {
             if edit_outcome(EditOp::Verdict, pg_desktop_core::app::get().edit().set_verdict(id, verdict)).is_some() {
-                pg_desktop_core::pump::deliver(&model, move |model| model.verdict_written(id, verdict));
+                pg_desktop_core::pump::deliver(&model, move |model| model.verdict_written(id, verdict, in_viewer));
             }
         });
     }
 
     /// A verdict was written for the file: the viewer's popup says so (`verdictWritten`, the verdict's code, 0 for none),
     /// and the file's items show it. A verdict is not in what was read of a file's details, so nothing is forgotten.
-    fn verdict_written(mut self: Pin<&mut Self>, id: FileId, verdict: Option<Verdict>) {
+    /// A Reject asked for in the viewer, in a list that hides rejects, asks for the list again, which takes the file
+    /// out of it: at once when the viewer has closed since the ask (the write landed after the close), else when it
+    /// closes (`viewer_closed`). A Reject in the grid stays until the next reload.
+    fn verdict_written(mut self: Pin<&mut Self>, id: FileId, verdict: Option<Verdict>, in_viewer: bool) {
         self.as_mut().emit_verdict_written(verdict.map_or(0, |v| i32::from(v.code())));
+        if in_viewer && verdict == Some(Verdict::Reject) && self.grid.hides_rejected() {
+            if self.viewing < 0 {
+                self.as_mut().emit_list_reload_requested();
+            } else {
+                self.as_mut().rust_mut().reload_on_close = true;
+            }
+        }
         let loading = self.loading;
         let items = self.as_mut().rust_mut().grid.edit(id, loading, |e| e.verdict = verdict);
         if items.is_empty() {

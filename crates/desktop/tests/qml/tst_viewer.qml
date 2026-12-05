@@ -1,5 +1,5 @@
-// The viewer's gesture rules: stepping stops at the ends of the list, rating moves on, turning and closing
-// signal the window, and the keys reach those calls. The Rust types the viewer needs (pg.gallery) are stubs
+// The viewer's gesture rules: stepping stops at the ends of the list, a verdict moves on and a rating stays, turning
+// and closing signal the window, and the keys reach those calls. The Rust types the viewer needs (pg.gallery) are stubs
 // (tests/qml/stubs), so these tests check Viewer.qml, not the decoder or the catalog. Run by `just qmltest`.
 import QtQuick
 import QtTest

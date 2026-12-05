@@ -253,9 +253,9 @@ msg-notice-scan-note-body = { $root }: { $kind ->
     [duplicates] { $text } files were skipped as duplicates (another path to the same file)
     [reparse] { $text } links or placeholders were indexed without being followed
     [ambiguous] { $text } files matched more than one earlier row, so nothing was carried over
-    [unpaired] { $text } missing files kept their ratings; no file was found for them
+    [unpaired] { $text } missing files kept their ratings, verdicts and fix marks; no file was found for them
     [replaced] { $text } files were replaced by new files with the same name; their content was reset
-    [rebound] { $text } files were found under a new identity and kept their ratings
+    [rebound] { $text } files were found under a new identity and kept their ratings, verdicts and fix marks
    *[other] { $text } scan notes
 }
 msg-notice-round-failed-title = The background job failed

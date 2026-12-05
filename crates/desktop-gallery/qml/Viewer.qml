@@ -4,7 +4,7 @@
 // fit and 1:1 Rust renders the visible part with Lanczos as the view moves, and the last part shown stays until the
 // next is ready, so the picture stays sharp; from 1:1 up the original is shown with nearest neighbour, to judge pixels. A 10× loupe; borders (B): a
 // bright frame around the image to reveal black bars, and over it what cropping the borders found would cut, with
-// N to mark them as not a border. Rating a picture moves on to the next one.
+// N to mark them as not a border. A verdict or fix toggle moves on to the next one; a rating stays on its picture.
 //
 // This file is the composition root. What it shows is made when it is first opened (the content Loader); the
 // video and animation player (MediaView) with the first one shown (the media Loader, inside it): until then the
@@ -192,8 +192,8 @@ Rectangle {
         }
     }
 
-    // Rate the picture (the window's rating moves on to the next picture: the controller's). The rating's symbol shows
-    // for a moment once it is written (the gallery's ratingWritten, below), not on `rated`.
+    // Rate the picture (a rating stays on it: the controller's rule). The rating's symbol shows for a moment once it is
+    // written (the gallery's ratingWritten, below), not on `rated`.
     function rate(r: int) {
         if (index < 0)
             return;
@@ -609,8 +609,10 @@ Rectangle {
                     onFindSimilarRequested: viewer.findSimilar(viewer.fileId)
                 }
 
-                // The rating just given, for half a second (over the next picture). It shows once the rating is written
-                // (the gallery's ratingWritten), not when it is asked for: a failed write shows no success.
+                // The rating, verdict or fix mark just given, for half a second. A verdict or fix moves on first, so its
+                // popup is over the next picture; a rating stays on its own. It shows once the write is made (the
+                // gallery's ratingWritten, verdictWritten and fixWritten), not when it is asked for: a failed write shows
+                // no success.
                 RatingPopup {
                     id: ratingPopup
                 }

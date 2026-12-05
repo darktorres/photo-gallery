@@ -837,6 +837,27 @@ mod tests {
                 format!("{}: 2 files were skipped as duplicates (another path to the same file)", iso(r"D:\p"))
             )
         );
+        // The counts that keep a file's marks name them: the ratings, verdicts and fix marks.
+        assert_eq!(
+            worded(&Notice::ScanNote { root: at(r"D:\p"), note: ScanNote::UnpairedWithData, count: 2 }),
+            (
+                "Missing files kept".to_string(),
+                format!(
+                    "{}: 2 missing files kept their ratings, verdicts and fix marks; no file was found for them",
+                    iso(r"D:\p")
+                )
+            )
+        );
+        assert_eq!(
+            worded(&Notice::ScanNote { root: at(r"D:\p"), note: ScanNote::Rebound, count: 2 }),
+            (
+                "Files found again".to_string(),
+                format!(
+                    "{}: 2 files were found under a new identity and kept their ratings, verdicts and fix marks",
+                    iso(r"D:\p")
+                )
+            )
+        );
         // The scans' folder ledger is one entry: its counts when the inbox is viewed, and words of its own without.
         let folders = |counts| Notice::ScanFoldersFailed { counts };
         assert_eq!(

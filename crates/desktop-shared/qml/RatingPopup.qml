@@ -1,4 +1,5 @@
-// The rating, verdict or fix mark just given, for half a second (over the next picture). The root calls show() on each
+// The rating, verdict or fix mark just given, for half a second (over the next picture when a verdict or fix has moved
+// on; a rating stays on its picture). The root calls show() on each
 // rating, showVerdict() on each verdict and showFix() on each fix toggle, once the write is made.
 pragma ComponentBehavior: Bound
 

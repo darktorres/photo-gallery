@@ -76,10 +76,10 @@ ui-player-error-playback = Playback failed
 
 # The library panel
 ui-library-folders = Library folders
-ui-library-intro = Images in these folders and their subfolders are imported in the background. Removing a folder deletes its images from the catalog, ratings and thumbnails included; the files on disk are not touched.
+ui-library-intro = Images in these folders and their subfolders are imported in the background. Removing a folder deletes its images from the catalog, ratings, verdicts, fix marks and thumbnails included; the files on disk are not touched.
 ui-remove = Remove
 ui-remove-folder-title = Remove this folder from the library?
-ui-remove-folder-question = Its images are deleted from the catalog, with their ratings, analyses and thumbnails. The files on disk are not touched, and the folder can be added again later.
+ui-remove-folder-question = Its images are deleted from the catalog, with their ratings, verdicts, fix marks, analyses and thumbnails. The files on disk are not touched, and the folder can be added again later.
 ui-removal-heading = Being removed
 ui-removal-removing = removing
 ui-removal-kept = kept: a change is waiting to be written
@@ -217,7 +217,7 @@ ui-filters-count = Filters ({ $text })
 ui-viewer-counter = { $text } / { $other }
 # A Yandex group's header: its title and how many results it holds.
 ui-group-count = { $text } ({ $other })
-ui-filters-tooltip = Filter by type, extension, rating, size, date, duplicates… (F)
+ui-filters-tooltip = Filter by type, extension, rating, verdict, fix mark, size, date, duplicates… (F)
 ui-library = Library…
 ui-size = Size
 ui-px = px

@@ -81,6 +81,9 @@ ToolBar {
                 Layout.fillWidth: true
                 elide: Text.ElideMiddle
                 color: Theme.statusText
+                // The selection's rating stars and its verdict and fix emoji: the symbol font has the stars and the words,
+                // and Qt draws each emoji from its fallback list (Theme.qml).
+                font.family: Theme.symbolFamily
                 text: bar.selection
                 textFormat: Text.PlainText
             }

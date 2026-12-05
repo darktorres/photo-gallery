@@ -5,8 +5,9 @@ use crate::core::Catalog;
 use crate::error::{Error, Result};
 use pg_model::tree::{FolderTree, TreeBuilder};
 
-/// The present links of each folder (its grid entries), counted from the `links_fm` index alone (it is in folder order
-/// and holds `missing`: no sort, no table), and each folder's place and its volume's serial.
+/// The present links of each folder, the rejected ones included: the tree counts what is on disk, while the grid's list
+/// leaves the rejects out under the hide rule (`Query::hides_rejected`). Counted from the `links_fm` index alone (it is
+/// in folder order and holds `missing`: no sort, no table), and each folder's place and its volume's serial.
 pub(super) const FOLDER_COUNTS: &str = "SELECT c.folder_id, fo.path, c.n, v.serial
     FROM (SELECT folder_id, count(*) AS n FROM links WHERE missing = 0 GROUP BY folder_id) c
     JOIN folders fo ON fo.id = c.folder_id JOIN volumes v ON v.id = fo.volume";

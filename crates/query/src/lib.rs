@@ -1,12 +1,15 @@
 //! What a view shows and in what order: a `Query` of facets and a `Sort` (`pg_model::query`, the data and
 //! its typed editing). Facets combine with AND, the values inside one facet with OR, and an empty facet doesn't filter.
+//! The reject hide (`Query::hide_rejected`) is not a facet, and it filters by default.
 //! Both become SQL here, with every value the user typed bound as a parameter. The JSON they are saved and sessioned as
 //! is read and written here too (`from_json`, `to_json`).
 //!
 //! The SQL expects the browse query's aliases: `l` the link (a grid entry: the file at one of its names), `f` its file,
-//! `a` the file's analysis (joined only without an error), `r` its rating, `v` its verdict, `x` its fix mark, `m` its
-//! border mark, `mf` the link's folder's merged key (`mfolders`); the name order is
-//! `(mf.key, path_name_key(l.name), l.id)`. The stored kind, extension and border class are codes
+//! `a` the file's analysis (joined only without an error), `r` its rating, `v` its verdict (every browse query joins
+//! it: the hide and the unjudged filter test it in a `WHERE`), `x` its fix mark (only the entry columns read it), `m`
+//! its border mark, `mf` the link's folder's merged key (`mfolders`); the name order is
+//! `(mf.key, path_name_key(l.name), l.id)`. A chosen verdict and the fix filter are `EXISTS` subqueries on `vf` and
+//! `xf`, never on `v` or `x`, which would shadow the joins. The stored kind, extension and border class are codes
 //! (`pg_model::media::Kind::code`, `Ext::code`, `detection::Class::code`).
 
 #![forbid(unsafe_code)]
@@ -392,6 +395,7 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
         and(&mut sql).push_str(concat!("v.verdict IS NOT ", pg_model::verdict_reject!()));
     }
 
+    // No clause at all (no facet set, and the hide off or left out by the verdict chips): every row, as `1`.
     if sql.is_empty() {
         sql.push('1');
     }

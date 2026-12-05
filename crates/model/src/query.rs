@@ -1,5 +1,6 @@
 //! The query a view filters by and the order it sorts in: the data, and the edits a filter bar makes to it, as
 //! typed values. Facets combine with AND, the values inside one list facet with OR, and an empty facet filters nothing.
+//! The reject hide (`hide_rejected`) is not a facet, and it filters by default.
 //! The SQL is the query compiler's (`pg-query`), and so is the JSON the views and the session store: the serde names
 //! kept here are the stored ones. Text typed into a filter is read by the client (`pg_client::input`), which gives this
 //! module values.
@@ -287,7 +288,8 @@ fn lenient_day<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Day>, D::Error
     Ok(Option::<String>::deserialize(de)?.as_deref().and_then(Day::parse))
 }
 
-/// The facets a view filters by. `Query::default()` shows everything.
+/// The facets a view filters by, and whether the rejected files are left out (`hide_rejected`).
+/// `Query::default()` shows every file but the rejected ones.
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -471,7 +473,8 @@ pub enum DayEnd {
 }
 
 impl Query {
-    /// Whether it filters anything.
+    /// Whether it is `Query::default()`: no facet set and the reject hide on. The default still hides the rejected
+    /// files, so an empty query is not one that filters nothing (`hide_rejected` off, with no facet, is that).
     pub fn is_empty(&self) -> bool {
         *self == Query::default()
     }

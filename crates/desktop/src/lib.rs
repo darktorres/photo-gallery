@@ -19,9 +19,9 @@ use std::ffi::OsString;
 use std::io::Write;
 
 use cxx_qt::casting::Upcast;
-use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 #[cfg(debug_assertions)]
 use cxx_qt_lib::QStringList;
+use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 use pg_desktop_media::{bridges::gpu_device_bridge, gpu_device};
 use pg_desktop_search::{bridges::providers_bridge, providers};
 use pg_desktop_shared::{bridges::app_icon, command_line, gui_app, screenshot, trace};

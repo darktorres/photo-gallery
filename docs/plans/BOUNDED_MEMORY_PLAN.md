@@ -142,8 +142,8 @@ On 2026-11-07, still standing:
     Values; The MFT read, Values from the file records).
   - MFT rungs filter folders by whether the client's token has FILE_LIST_DIRECTORY access, so their folders equal the
     walk's.
-  - `docs/plans/NTFS_MFT_SCAN_PLAN.md` was to be amended to match, and was not until 2026-11-25: Q-N1 (decided) makes
-    this plan's 3.9 the one journal pass, and the MFT plan's Scope paragraph (its Context) points here.
+  - `docs/plans/NTFS_MFT_SCAN_PLAN.md` carries this value rule (its Context, Values, and the MFT read's Values from the file records), and its
+    Scope paragraph points here: Q-N1 (decided 2026-11-25) makes this plan's 3.9 the one journal pass.
 - **No volume service.** The ladder is: the per-session helper (MFT read where elevation is silent), then 3.9, then the
   walk. Revisit this if the app ever ships with an installer to non-admin users.
 
@@ -200,7 +200,8 @@ These facts decide how each step is re-based:
 - **Thumbnails.** The cache keeps `checkpoints(height, volume, seq)`. A round reads the changed candidates through
   `files_seq` and merges them with the cache's entries (`crates/thumbs/src/pending.rs`;
   `docs/plans/BACKGROUND_JOB_AUDIT_FIXES.md` §10). The catalog is no longer ATTACHed on that path.
-- **Placeholders** are their own pass after Thumbs (`crates/thumbs/src/placeholders.rs`), over `pending_placeholders`.
+- **Placeholders** (ThumbHash placeholders, not cloud placeholders, which the MFT plan's section 4 covers) are their own pass
+  after Thumbs (`crates/thumbs/src/placeholders.rs`), over `pending_placeholders`.
 - **Schema.** One baseline file (`crates/catalog/src/baseline.sql`), `BASELINE_SCHEMA = 1`, `MIGRATIONS = &[]`.
   `prepare` decides through `classify` (`Open`, `Upgrade`, `RebuildCarry`, `MoveAsideThenCreate`, `Refuse`).
 - **SQLite build.** The rusqlite fork's `photo-gallery-defaults` feature sets `SQLITE_DEFAULT_MEMSTATUS=0` and lookaside
@@ -248,7 +249,8 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
   - After: about 140 MiB, constant in n: 1 MiB read buffer, at most 40 MiB record groups, 24 MiB dirty set, 24 MiB intents,
     16 MiB mirror cache, plus the walk's bounds for in-place sub-walks. These are fixed working sets, not shares of a cap.
   - Disk: a folder row per directory (the MFT plan's model, 1-7 GB at 10-50M directories) plus `folder_journal` beside it
-    (about 60-100 B per directory). Scratch about 60 B per journal record.
+    (about 60-100 B per directory). Scratch about 60 B per journal record. Measured 2026-12-05 on C:, D: and E: (1.64 M directories, the MFT plan's Measurements), the
+    folder rows come to about 0.2–0.3 GB, inside that range.
   - Time: O(volume records + dirty-folder entries + sub-walk entries + affected rows). No change: at most 0.2 s. 10K
     changes: 1-3 s. A 1M-record day: 45-100 s.
 - **Scan identity pairing** (`crates/catalog/src/pair.rs`).
@@ -844,7 +846,7 @@ The steps below name today's tables where they describe today's code, and that c
 - **files:** `own_from`, `own_usn` and `content_gen`, from the MFT plan (3.9, Q-N1).
 - **USN journal tables** (3.9): `usn_builds`, `usn_volumes`, `usn_roots`, `usn_entries`, `usn_stale`, `usn_wake`, and
   scratch `usn_drop` and `usn_scope`, as specified on 2026-11-07, minus every `file_seen` and floor column. Changed by
-  the links model: `usn_dirs` becomes `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files,
+  the links model: `usn_dirs` becomes `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files, cloud_entries,
   counted, wkey)`, a side table of the folder row each directory now has (its ref and parent are the folder's own
   columns); `usn_entries` loses kind 1 (multi-link), since links are rows; the census loses `extra_links`. Every journal
   table is NOT_CARRIED.
@@ -1116,6 +1118,12 @@ usn.rs, token.rs}`, `crates/catalog/src/{roots.rs, pair.rs, removal.rs, subtree.
 - **Skipped folders** (reparse folders, refused mounts, unreadable folders) go to `temp.scan_skips` as they are met,
   not into `Walker.skipped: Vec<Skip>`, whose size follows the count of skipped folders. `SkipCover` and
   `mark_missing` read the table (3.3).
+- **Cloud entries are not skips** (the MFT plan's section 4; decided 2026-12-02; checked 2026-12-05). An entry whose reparse tag is
+  the Cloud Files tag (`tag & !0x0000F000 == 0x9000001A`), hydrated or not, gets no row, and a cloud folder is not descended. The
+  walk drops it without a `Skip`, so `SkipCover` does not protect its rows and `mark_missing` marks them missing (3.3). A row that
+  became a cloud file is not kept present, because opening it would download the file. The report counts cloud entries apart from
+  links and junctions ("N cloud files excluded"). A registered sync root, from `StorageProviderSyncRootManager` through
+  `pg_platform::dir`, is refused at add, and its folder is skipped without a `Skip`, as a cloud folder is.
 - **Out of space** (scratch ENOSPC or SQLITE_FULL): drop the SpillStack, roll back the open batch, return
   `OutOfSpace{Scratch|Catalog}`. The result is the state a crash would leave.
 - **Stop and pause** inside a listing: `Listing::each` returns ControlFlow, and the pass's checkpoint runs every 1,024
@@ -1124,8 +1132,8 @@ usn.rs, token.rs}`, `crates/catalog/src/{roots.rs, pair.rs, removal.rs, subtree.
   sub-walks), and Dirty mode with the sorted sink (3.9's relists; its probe mode visits no folder). So mode and sink
   are not two parameters: a consumer implies both.
   - **Now:** the folder lister is extracted as stage 1: inline or overflow-then-relist, the rows read before the
-    listing, and the classification (kept, reparse, skipped name, loop and mount checks). It emits a classified stream
-    (`Subfolder{name, id, device, at}`, `Media{…}`, `ReparseFile`, `Skip`, `FolderEnd`) and a `FolderTally`. Stage 2
+    listing, and the classification (kept, reparse, cloud, skipped name, loop and mount checks). It emits a classified stream
+    (`Subfolder{name, id, device, at}`, `Media{…}`, `ReparseFile`, `Skip`, `FolderEnd`) and a `FolderTally` (which counts cloud entries). Stage 2
     is one consumer trait; the walk is its only implementation, which claims, compares, batches and pushes a frame
     per `Subfolder`. This split does not change with the links model.
   - **With 3.9, after MFT step 1:** a second consumer, Dirty, compares subfolders with the folder rows and sends

@@ -1,7 +1,7 @@
 # Plan: scanning NTFS volumes from the MFT, kept current by the USN journal
 
 > Record: design as of commit `7eb43691` (2026-12-02). Status and line citations re-checked against `main` at `703cc034`
-> (2026-12-05), and this rewrite made that day. Dates on decisions are the dates they were made. "User decision" marks
+> (2026-12-05), and this rewrite made that day. The open items were validated and folded in on 2026-12-05; the ones left are under Open. Dates on decisions are the dates they were made. "User decision" marks
 > the user's own decisions. Citations are given where they were re-checked; elsewhere a file is named. Alternatives
 > weighed and not taken are under Rejected alternatives; the history is in git.
 
@@ -10,7 +10,7 @@
 | Step | State | Built | Not built |
 |---|---|---|---|
 | 1. Catalog model | Partly built | `links` and its triggers; the folder tree per volume; `ScanWriter`'s staged inserts; the mount table; `roots.folder_id`; the grid keyed by link; `tree::move_folder`; the merge; the drive bits; the crop labels | The tests for an offline-place move, a link's `missing`, tier 3 on links and the full carry test; host-disk resolution of file-backed VHDs; the viewer's offline mark |
-| 2. Walker, entry filter | Partly built | NTFS, SMB and not-NTFS refusals; the `FileId == 0` rule; reparse folders skipped; a duplicate identity refused on Linux | `filter.rs`; link recording; reparse tags and the cloud and sync-root rules; the unknown list in the report; the dedup keep rule |
+| 2. Walker, entry filter | Partly built | NTFS, SMB and not-NTFS refusals; the `FileId == 0` rule; reparse folders skipped; a duplicate identity refused on Linux | `filter.rs`; link recording; a folder row for every directory; reparse tags and the cloud and sync-root rules; the unknown list in the report; the dedup keep rule |
 | 3. `crates/volume` parser | Built (2026-12-02) | Boot, fixups, records, runs, `$SDS`, the MFT reader, the platform primitives, the fuzz target, the `mft` oracle | A recorded `cargo deny` run for the oracle; the mutation test asserts no panic only |
 | 4. MFT reader | Not built | Only the measurement harness's record sweep (`crates/volume/examples/measure.rs`, `records` mode, 32-byte directory rows) | Tree, link and value rows; join; spill; roots; access cache; all step 4 tests |
 | 5. `pg-volume`, pipe, source choice | Not built | Nothing | The bin target, protocol, helper, pipe, `build.rs`, cost rule, `--full` and `--walk` |
@@ -81,7 +81,8 @@ from its `\\.\PhysicalDriveN` handle (with `GET_STORAGE_DEPENDENCY_FLAG_DISK_HAN
 virtual disk to its host's disk, recursively, and the VHD's root goes on the host disk's lane. A VHD whose host is opaque
 stays opaque, and so does `BUS_VIRTUAL` (14, a disk a hypervisor presents). This makes the test VHD (Testing) a library
 root on the production path, with no test seam. The bounded-memory plan's `detachable()` (not built) counts a
-file-backed virtual disk as detachable, so its ladder walks such a root.
+file-backed virtual disk as detachable, so its ladder walks such a root. Checked 2026-12-05: no code in `crates` calls
+`GetStorageDependencyInformation`, so the call is designed and measured (on a scratch VHDX) but not built. The decision stands.
 
 **Local NTFS:**
 
@@ -98,7 +99,7 @@ sends to the root (section 2); the walk costs the root's folders. So:
 
 - **The read's cost, M:** `MftValidDataLength` divided by the drive kind's record-sweep rate (Measurements: the HDD 214 MB/s,
   the SATA SSD 441 MB/s, the NVMe 658 MB/s; E: 7.8 min, C: 13 s, D: 27 s). `MftValidDataLength` comes from
-  `FSCTL_GET_NTFS_VOLUME_DATA`, whose answer unelevated is open (Open; else the helper answers it, Requests). The drive kind
+  `FSCTL_GET_NTFS_VOLUME_DATA`, which answers unelevated on the root directory's handle (section 2, Geometry). The drive kind
   comes from `pg_platform::drive`.
 - **A root the catalog knows** (a Full rescan, a ladder failure): its folder count F against the walk's cold cost per
   folder, about 2–3 random reads at the drive's positioning time (Measurements: 13–30 ms on E:, under 1 ms on the SSDs).
@@ -157,7 +158,11 @@ is the check that matters.
 alternatives). `pg_platform::mft::VolumeReader` is the unbuffered handle and `AlignedBuf` the sector-aligned buffer (both
 built, step 3); the step 8 harness reached 2 in flight with a handle per reader thread.
 
-**Geometry.** `FSCTL_GET_NTFS_VOLUME_DATA` is not called by any code yet. Its offsets were checked against live output:
+**Geometry.** `FSCTL_GET_NTFS_VOLUME_DATA` is not called by any code yet. It answers without elevation on a handle to the volume's root
+directory (`C:\`, opened with backup semantics) and fails on the device handle `\\.\E:` with error 1. Checked 2026-12-05 from an
+unelevated shell on C: and E: (not elevated: `fsutil dirty query` is refused): its `MftValidDataLength` matched the record counts in the
+Measurements table (C: 5,921,046,528 bytes = 5,782,272 records; E: 100,553,457,664 = 98,196,736). So step 4's reader opens the root
+directory for it, and the helper needs no `VolumeSize` request. Its offsets were checked against live output:
 `BytesPerCluster` 0x2C, `BytesPerFileRecordSegment` 0x30, `MftValidDataLength` 0x38, `MftStartLcn` 0x40. The boot-sector
 parser gives the same geometry offline (`crates/volume/src/boot.rs`, for a volume or an image read offline). Record 0's
 unnamed `$DATA` runs give the `$MFT`'s extents; on E: they continue in extension records named by record 0's attribute list
@@ -179,9 +184,12 @@ elevated process. The `mft` crate is its test oracle on captured records (step 3
   VCN 0, which may be in an extension record. A WOF file's unnamed `$DATA` holds its logical length (section 4);
 - `$REPARSE_POINT`: the tag.
 
-**Open:** the parser reads a file's times and attributes from `$FILE_NAME` (`crates/volume/src/record.rs`, `FileName::parse`,
-`:265–274`), not from `$STANDARD_INFORMATION` as the bullet above and *Values from the file records* assume. Nothing reads
-`$STANDARD_INFORMATION`'s times or attributes yet, so the design needs new parsing or a changed decision (Open).
+**A file's times and attributes come from `$STANDARD_INFORMATION`** (decided by the design above; checked 2026-12-05). `$FILE_NAME`'s
+copy of the times is stale: on a scratch file whose times were set with `SetFileTime` (2001), its raw record's `$STANDARD_INFORMATION`
+matched the API exactly, and its `$FILE_NAME` still held the creation time. A one-off elevated reader did this (not kept in the repo).
+`FileName::parse`'s times (`crates/volume/src/record.rs:265–274`) are therefore not the source. `record.rs` reads
+`$STANDARD_INFORMATION`'s security ID (+0x34) only, so step 4 adds the times and attributes reader, with a test that a captured
+record's `$STANDARD_INFORMATION` equals the live file's (`GetFileInformationByHandleEx`).
 
 The record header's directory flag gives the listing's `FILE_ATTRIBUTE_DIRECTORY`; the bits of `$STANDARD_INFORMATION`'s
 attributes at or above `0x1000_0000` are NTFS's own, never listed, and are cleared. Extension records hold a file's further
@@ -363,9 +371,7 @@ unelevated, so it never prompts. A user who isn't an admin gets the walk for a f
 
 **Requests are closed:** `FullRead { volume, roots, extensions }` and `ResizeJournal { volume, max_size, alloc_delta }` (the
 bounded-memory plan's Q-S6: a resize the user accepted, `FSCTL_CREATE_USN_JOURNAL`, keeping the journal ID). The volume must
-be local NTFS; `roots` are the file IDs of the roots' directories on it, which the parent takes unelevated. If
-`FSCTL_GET_NTFS_VOLUME_DATA` needs elevation (Open), a third request, `VolumeSize { volume }`, answers `MftValidDataLength` and
-the record size, and nothing else.
+be local NTFS; `roots` are the file IDs of the roots' directories on it, which the parent takes unelevated. `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated on the root directory (section 2, Geometry), so the helper takes no third request.
 
 **Frames.** Length-prefixed little-endian frames, 1 MiB writes; pipe backpressure is the pause. The helper sends every
 directory under the requested roots (the catalog keeps them all) and the files with a media name in them; NTFS's own metadata
@@ -451,6 +457,8 @@ The rules:
   where it can't be read, the tag rule still excludes every placeholder. Adding a root inside a sync root is refused, with a
   message, and the walk skips a directory whose path is a registered sync root (a root above one, the profile say, reaches it
   otherwise).
+- **Tests (checked 2026-12-05).** No test in `crates` uses the cloud tag yet. `crates/scan/src/tests.rs:178` is a plain reparse
+  file with no tag, which this rule leaves as it is, so it does not conflict. The rule's test is new (step 2).
 - **Rows that became cloud files are no longer in the library.** A file the catalog has can turn into a placeholder after it
   was scanned: cloud-only storage turned on for a library folder (Dropbox's online-only, OneDrive's Files On-Demand) converts
   the files in place, keeping their file IDs; a library folder moved into a sync root; a catalog made before this rule. A full
@@ -464,9 +472,10 @@ The rules:
   environment list (`OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`, `%USERPROFILE%\Dropbox`) and adds the registered sync
   roots to it.
 
-**Hard links are modelled, not collapsed** (not built). Today a second name of a file is counted as a duplicate and not
+**Hard links are modelled, not collapsed** (decided 2026-11-25 with the bounded-memory plan's links model, §1.3; not built). Today a second name of a file is counted as a duplicate and not
 recorded (`crates/scan/src/walk.rs`; `claim_identity` at `crates/scan/src/seen.rs:57`), and an existing test pins that
-(`crates/scan/src/tests.rs:352`). Every name of a file under a root is a link (section 5). A hard-linked photo appears in each of
+(`crates/scan/src/tests.rs:352`); step 2 changes that test to expect a link row for the second path. Every name of a file under a
+root is a link (section 5). A hard-linked photo appears in each of
 its folders, as in Explorer; ratings and analysis stay per file. A link not seen by a full pass is deleted, or kept as missing
 when it was its file's last (section 5, A link's `missing`). The walk and the journal pass record each link's listed values
 (J-a); the MFT read gives every link the record's values, which the per-link rule keeps as the file's while any link holds them
@@ -496,7 +505,7 @@ to `links` with the name.
 
 **5.2 Journal state** is the bounded-memory plan's (neither table is in `baseline.sql` yet): the cursor per root in `usn_roots`,
 and the per-directory state in `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files, counted,
-wkey)` (its §2.1), a NOT_CARRIED side table of `folders`, which has a row for every directory (Open: section 5.5's rule).
+wkey)` (its §2.1), a NOT_CARRIED side table of `folders`, which has a row for every directory (section 5.5).
 
 **5.3 Identity and location split.**
 
@@ -730,11 +739,14 @@ place are apart.
   below it take the walk's `name` and `path` (`tree::respell`, which walks the chain from the volume's root so each row's `path` is
   its parent's and its `name`). The keys don't change, so no key is rewritten. Under the POSIX rules the key is case-sensitive, so
   a row's spelling is always its key's.
-- **The tree is whole from step 1, for media folders (Open).** Step 1 makes the rows for the folders that hold media and for every
-  folder above them to the volume's root. `ScanWriter`, writing the first file into a folder, makes the rows its chain lacks, the
+- **Every directory has a folder row** (decided 2026-11-25 with the bounded-memory plan, which overturned its lazy rows; checked
+  2026-12-05). The tree holds a row for every directory of a volume, with its identity (volume, file ID) and `parent_id`; the
+  bounded-memory plan's `folder_journal` is a side table of those rows. Step 1's code writes the folders that hold media and every
+  folder above them to the volume's root; step 2's walker and step 4's MFT read complete the tree to every directory. The
+  Measurements table counts 827,945 directories on C:, 225,391 on D: and 587,166 on E:, about 1.64 M rows, on the order of
+  0.2–0.3 GB at the per-row sizes above. `ScanWriter`, writing the first file into a folder, makes the rows its chain lacks, the
   ones inside the root with the identity the walk read when it entered each; `add_root` makes the chain to the new library folder
-  in its own transaction. Step 2's walker and step 4's MFT read write a row for every directory (the Context's "every directory"
-  and the journal state's "a row for every directory"); which of the two is meant is open (Open).
+  in its own transaction.
   - The tree's rule (a parent exactly where the place is not empty) is the `CHECK`; that a folder's derived `path` is its parent's
     plus its `name` is checked by the rebuild's `verify` phase after its foreign keys (a tree that breaks it is a data error, as an
     orphan is) and by the catalog's tree tests after each write that changes the tree (a scan, an add around earlier roots, a
@@ -970,8 +982,8 @@ exists in the code today. `crates/platform/src/live.rs` exists and is not this d
 ## Measurements
 
 Taken elevated with the step 8 harness (`crates/volume/examples/measure.rs`) on 2026-12-02 unless dated otherwise. C: is a SATA SSD
-(the system volume), D: an NVMe SSD (data), E: an Exos HDD (the photo library). F: and G: are described as USB HDDs in this table and
-as SATA HDDs in `docs/reference/IO.md:133` (Open).
+(the system volume), D: an NVMe SSD (data), E: an Exos HDD (the photo library). F: and G: are SATA HDDs, as `docs/reference/IO.md:133` says; `Get-PhysicalDisk` on 2026-12-05 gives SATA for both, and neither is a
+USB disk. The earlier "USB HDDs" in this table was wrong, and the drive-kind figures below are for SATA HDDs.
 
 **Status.** The index rows and the low-IO rows cannot be reproduced from HEAD: they came from harness modes that `measure.rs` says were
 removed (`crates/volume/examples/measure.rs`). The harness has `probe`, `records` and `access`. None of these figures is in
@@ -1110,7 +1122,7 @@ an opaque host is refused); and the shared drive bit for anchors 64 and later (`
 `listing.rs` and `fake.rs`: the tag on an entry), `crates/platform/src/dir.rs` (the registered sync roots, and `sync_folder`'s union with
 them), `crates/library/src/folders.rs` (the sync-root refusal at add).
 
-**Work:** the walker records links and a folder row for every directory (Open: section 5.5), keeps the listing's values, adds the unknown
+**Work:** the walker records links and a folder row for every directory (section 5.5), keeps the listing's values, adds the unknown
 list to its report, refuses duplicate serials, and follows links whose target passes the root checks (`docs/plans/MOUNT_POINTS_PLAN.md`
 work package 8). `pg-scan` stays its own crate (decided 2026-12-02): it keeps the walk, the filter, the refusals, the MFT read's consumer
 (step 4) and the synthetic bench tree; `pg-library` keeps the scheduling (volume grouping, the source choice, uninterrupted reads, the
@@ -1123,7 +1135,7 @@ trait, as `sync_folder` takes its environment today); a folder of plain files un
 `sync_folder`'s union with a fake environment and list (the pattern of `a_folder_under_a_sync_root_is_named_by_its_client`,
 `crates/platform/src/dir.rs`); a file with a row that turns into a cloud file (same file ID, the cloud tag) is marked missing by the next
 full pass with its rating kept and is present again when the tag goes, and the same for a folder; duplicate serials on two fake volumes;
-the value-truth walker test (after editing a file through its second link, the walker records the first link's listed, stale values); the
+the value-truth walker test (after editing a file through its second link, the walker records the first link's listed, stale values); the second path of a file is a link row (`tests.rs:352` changes to expect it); the
 dedup keep rule (tag `0x80000013` on a fake listing: a new deduplicated photo is added as a plain file); and a real-placeholder check on
 this machine's Dropbox folder (ignored, not in CI).
 
@@ -1131,11 +1143,11 @@ this machine's Dropbox folder (ignored, not in CI).
 
 - Built: the refusals (`crates/scan/src/refusal.rs:44–80`), the `FileId == 0` rule (`walk.rs:164–165`), the reparse-folder skip and
   file-row rule (`walk.rs:901–915`), and the duplicate-identity refusal on Linux (`crates/platform/src/mounts.rs:263–270`).
-- Not built: `filter.rs`; links recorded for a second name; the folder row for every directory or for media folders (Open); tags in
+- Not built: `filter.rs`; links recorded for a second name; the folder row for every directory (the code writes media folders); tags in
   `DirEntry` or `TreeEntry`; the cloud, sync-root and link rules; the unknown list in `ScanStats`; the dedup keep rule. The named tests
   listed above are missing.
-- Existing tests pin the opposite of planned behaviour: the second path is a duplicate (`crates/scan/src/tests.rs:352`), and a reparse
-  file keeps its row with no missing mark (`tests.rs:178`, where the plan expects a cloud file to go missing).
+- Existing tests pin the opposite of planned behaviour: the second path is a duplicate (`crates/scan/src/tests.rs:352`). `tests.rs:178`
+  is not in conflict: it keeps a plain reparse file's row (no cloud tag), which the cloud rule leaves alone. No test uses the cloud tag yet.
 - On Windows `Lister::device()` is `None`, so the duplicate-serial check in the walk does not run there (section 1).
 
 ### Step 3. `crates/volume`: the parser: built (2026-12-02, `7eb43691`)
@@ -1166,7 +1178,7 @@ listings, and U0 as each covered root's cursor (section 2).
 `crates/platform/src/mft.rs` (the volume geometry; `Win32_System_Ioctl` is already in the workspace's `windows-sys` features),
 `crates/scan/src/` (the consumer: the filter, the access check cached per security ID, the live listings, the writes through
 `ScanWriter`, the `VolumeRead` phases), `crates/model/src/progress.rs` (`PassPhase::VolumeRead`). The flags arrive in step 5, so the
-differential test drives the reader through a test entry point. Whether `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated is checked here.
+differential test drives the reader through a test entry point. `FSCTL_GET_NTFS_VOLUME_DATA` is read from the root directory's handle (section 2, Geometry).
 
 **Tests:** a parent loop goes to the unknown list (a tree unit test); the flush-consistency test (a file created, and one resized, just
 before the read); the bounded-memory test (with a spill threshold of a few KiB, the tree and the rows spill and give the same catalog); the
@@ -1184,7 +1196,7 @@ raw after the flush) whose swept values equal the live file's (`GetFileInformati
 test runs on the test VHD, then on the real drives.
 
 **Status (2026-12-05): not built.** The only record sweep is the measurement harness (`records` mode). No tree, link or value rows, join,
-spill, roots, access cache, or step 4 test exists. Whether `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated is unanswered (Open).
+spill, roots, access cache, or step 4 test exists. `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated on the root directory's handle (checked 2026-12-05; section 2).
 
 ### Step 5. `pg-volume.exe`, the pipe and the source choice: not built
 
@@ -1195,9 +1207,12 @@ spill, roots, access cache, or step 4 test exists. Whether `FSCTL_GET_NTFS_VOLUM
 `pg-volume` enables), `crates/library/src/` (`coordinator.rs`, `lanes.rs`, `lane.rs`, `runner.rs`: volume grouping on the drive's lane, the
 cost rule and the probe walk, uninterrupted reads), `crates/driver` (`--full`, `--walk`), and the workspace `Cargo.toml`.
 
-**Cargo features:** `windows-sys` already has `Win32_System_Ioctl` (step 4) but lacks `Win32_System_Pipes` and
-`Win32_Security_Authorization`, which this step adds; `Win32_UI_Shell` is on the `windows` crate (`Cargo.toml:70`) only, and this step
-adds it to `windows-sys` if the launch uses that crate's API.
+**Cargo features (decided 2026-12-05):** the launch, the pipe and the DACL use `windows-sys`, the binding crate `pg_platform::mft`
+already imports (its Windows module uses no other), so the module has one binding crate. Checked in the locked `windows-sys` 0.61.2:
+`ShellExecuteExW` is in `Win32::UI::Shell`, `CreateNamedPipeW` in `Win32::System::Pipes`, and the security calls in
+`Win32::Security::Authorization`. This step adds `Win32_UI_Shell`, `Win32_System_Pipes` and `Win32_Security_Authorization` to
+`windows-sys` (`Cargo.toml:71`); `Win32_System_Ioctl` is already there (step 4). `windows` (`Cargo.toml:70`) stays for the WinRT
+sync-root call.
 
 **Tests:** the pipe protocol with a fake client in-process (first-instance refusal, DACL, PID check, request frames); the built exe's
 imports (no DLL outside System32, no `LoadLibrary*` or `LdrLoadDll`); the source choice with a fake clock and fake costs (a known root far
@@ -1243,7 +1258,8 @@ exists.
 ### Step 8. Measure: partly done
 
 **Work:** the whole MFT read on E: as built (the sweep, the join and the sends) against the 7.8 min of the sweep alone; the helper's peak
-memory; the live listings' time on C:; the progress phases' shares against their times; and the cost rule's numbers (the walk's cold cost
+memory (its `peak_private_bytes`, recorded and not capped, and flat as the volume grows: the same synthetic image at 1× and 10×
+gives peaks that agree within the bounded-memory plan's RAM assertion, Δ ≤ max(4 MiB, 5%), which has no absolute ceiling and records the measured peak beside the estimate (its §2 and its assertion classes, Phase 8); the live listings' time on C:; the progress phases' shares against their times; and the cost rule's numbers (the walk's cold cost
 per folder on each drive kind against the 2–3 random reads assumed, and whether a tenth of M is the right probe budget: a first scan of
 E:'s library folder and of a small folder on E:). The journal pass's cost is the bounded-memory plan's to measure (its Phase 8). Results go
 to `docs/reference/IO.md`, `docs/reference/STORAGE.md`, PLAN M1 (`docs/plans/PLAN.md`) and `crates/README.md`. `docs/reference/STORAGE.md`
@@ -1285,28 +1301,17 @@ that exist are the step 1 and step 3 ones listed in their sections. The unknowns
 
 ## Open
 
-Decisions and contradictions the 2026-12-05 review found. None is resolved here; each needs the owner's call, or, for the citation items, a
-fix to the plan text.
+Still open after the 2026-12-05 validation. The settled items are folded into the sections above, and each section records its check.
 
-- **File times and attributes: which record.** The design takes them from `$STANDARD_INFORMATION` (section 2, the record sweep and *Values
-  from the file records*); the parser reads `$FILE_NAME` (`crates/volume/src/record.rs`). Decide, then make the parser read the chosen record.
-- **Folder rows: media folders or every directory.** Step 1 says media folders and their ancestors; step 2 and the journal state say every
-  directory has a row. The code writes media folders (step 1's status).
-- **Cloud file: missing or kept present.** The cloud-file rule's test expectation contradicts the existing test at
-  `crates/scan/src/tests.rs:178`, which keeps a reparse file's row with no missing mark.
-- **Links recorded, or a second name counted as a duplicate.** The design records links; `crates/scan/src/tests.rs:352` pins duplicates. The
-  test must change with the decision.
-- **Drive kinds of E:, F: and G:.** `docs/reference/IO.md:133` (2026-11-17) says all three are SATA HDDs and that USB is untested (`IO.md:139`);
-  the Measurements table says F: and G: are USB HDDs.
-- **Measurements.** The index and low-IO rows are not reproducible from HEAD. Either the harness modes come back, or the rows are recorded as the
-  old run's numbers with the commit they came from. The figures also disagree within this plan: E:'s random-read latency is 13–30 ms in the
-  cost rule (section 1) and 5.3–12 ms in the Measurements table and the cost rule's scale paragraph; the cost rule's index run count is 896,130
+- **Measurements.** Not validated: the owner dropped this item from the validation on 2026-12-05, so it is unchanged. The index and
+  low-IO rows are not reproducible from HEAD. Either the harness modes come back, or the rows are recorded as the old run's numbers
+  with the commit they came from. The figures also disagree within this plan: E:'s random-read latency is 13–30 ms in the cost rule
+  (section 1) and 5.3–12 ms in the Measurements table and the cost rule's scale paragraph; the cost rule's index run count is 896,130
   (section 1), while the Measurements table gives 935,822 runs and 896,131 reads for the same index.
-- **`FSCTL_GET_NTFS_VOLUME_DATA` unelevated.** Whether it answers on a handle to the root directory without elevation (step 4; if not, step 5
-  adds `VolumeSize`, Requests). No code calls it yet.
-- **The helper's peak memory** (step 5 builds it; step 8's final check measures it), and **the final check after steps 4–5** (step 8).
-- **VHD on the production path.** The test VHD must be classified as a physical volume, but a file-backed VHD is refused as opaque
-  (`crates/platform/src/drive.rs`, `OPAQUE_BUSES`), and host-disk resolution is not built.
-- **Journal pass, the bounded-memory plan's step 3.9.** The own-write bracket and live following both depend on it, and it is not built.
-- **The copy's `Win32_UI_Shell` and `windows-sys` features** (step 5): whether the launch uses the `windows` crate's `Shell` API or
-  `windows-sys` gets the feature.
+- **The final check after steps 4–5** (step 8), and the helper's peak measurement, which step 8 runs once step 5 is built. The
+  peak's criterion (flat as the volume grows) is folded into step 8.
+- **Journal pass, the bounded-memory plan's step 3.9, and the order of steps 4–7** (owner's call). 3.9 needs a cursor per root.
+  The bounded-memory plan's D37 seeds it only from an MFT read, and its 2026-12-05 re-base commit (`ecfa5ca4`) records no reason for
+  that limit. The options: (a) keep D37, so 3.9 waits for step 4, and step 5 for the helper; the order is then 4, 5, 3.9 with step 6,
+  then 7; (b) let a walk seed the cursor, reading the journal's position before it lists, so 3.9 can follow step 1 (this amends
+  D37 in the bounded-memory plan). The own-write bracket (step 6) and live following (step 7) both depend on 3.9, which is not built.

@@ -1,62 +1,28 @@
-//! The desktop app: the window, Qt Quick over CXX-Qt. `gallery` (crates/gallery) opens it; everything below the QML lives in `pg-client` and `pg-library`.
+//! The desktop app: the window, Qt Quick over CXX-Qt. `gallery` (crates/gallery) opens it. The window's own QML module
+//! (`pg.gallery.app`: Main and the test hooks) and its shell are here; the other QML modules and the rest of the window
+//! are in the area crates it links: `pg-desktop-shared`, `pg-desktop-media`, `pg-desktop-gallery`, `pg-desktop-search`
+//! and `pg-desktop-library`, over `pg-desktop-core`.
 
-mod alert;
-mod animation;
-mod app;
-// The cxx-qt and cxx bridges and the state they hold, one module: cxx-qt-build takes one directory per QML module
-// (src/bridges/). Its generated code writes `unsafe` and `pub` on every item, and the state structs are `pub` because
-// that code names them (E0446); none of it is reachable from the crate root.
+// The cxx-qt and cxx bridges of the app's module (src/bridges/): cxx-qt-build takes one directory per QML module. Its
+// generated code writes `unsafe` and `pub` on every item, and the state structs are `pub` because that code names them
+// (E0446); none of it is reachable from the crate root.
 #[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
 #[expect(
     unreachable_pub,
     reason = "cxx and cxx-qt write `pub` on the items they generate, and the state structs they name are `pub` (E0446)"
 )]
 mod bridges;
-mod command_line;
-mod controller;
-mod deadline;
-mod facet_choices;
-mod failed_files;
-mod filters;
-mod folders;
-mod frame_sink;
-mod gallery;
-mod gpu_device;
-mod gui_app;
-mod keymap;
-mod lane_model;
-mod ledgers;
-mod library;
-mod list_diff;
-mod log_model;
-mod log_place;
-mod notices;
-mod panic_log;
-mod picker;
-mod providers;
-mod pump;
-#[cfg(test)]
-mod qml_source;
-#[cfg(test)]
-mod qml_text;
-mod rows;
-mod screenshot;
-mod settings;
 mod shell;
 mod test_hooks;
-mod trace;
-mod video_player;
-mod video_source;
-mod viewport;
-mod words;
-mod worker;
-mod yandex;
 
 use std::ffi::OsString;
 use std::io::Write;
 
 use cxx_qt::casting::Upcast;
-use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QUrl};
+use cxx_qt_lib::{QQmlApplicationEngine, QQmlEngine, QString, QStringList, QUrl};
+use pg_desktop_media::{bridges::gpu_device_bridge, gpu_device};
+use pg_desktop_search::{bridges::providers_bridge, providers};
+use pg_desktop_shared::{bridges::app_icon, command_line, gui_app, screenshot, trace};
 use pg_log::pipeline::Attach;
 
 /// Ends the log's run when `run` returns, on any path. It is declared first in `run`, so it is dropped last: after the
@@ -73,7 +39,7 @@ impl Drop for LogRun {
 /// Attaches the log to the data folder, if the folder exists now (`attach` says no until it does: a first run makes it in
 /// `app::open`). Called after the configuration, around `app::open`, from `fatal` and from the drop guard. Idempotent.
 fn attach_log() {
-    if let Some(home) = log_place::home() {
+    if let Some(home) = pg_desktop_core::log_place::home() {
         // A folder that is still missing is tried again by the next call; nothing is logged about it.
         let _ = pg_log::pipeline::attach(home);
     }
@@ -83,7 +49,17 @@ fn attach_log() {
 // import it there themselves, so nothing below the root names the root.
 #[cfg(debug_assertions)]
 use bridges::live_reload;
-use bridges::{app_icon, gpu_device_bridge, providers_bridge};
+
+/// The QML folders the debug build's live reload reads from disk instead of the compiled copy: each module's qrc folder
+/// (ending in '/') and the folder of its source. The app's own is first: Main is read from it.
+#[cfg(debug_assertions)]
+const LIVE_RELOAD_FOLDERS: [(&str, &str); 5] = [
+    ("qrc:/qt/qml/pg/gallery/app/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/qml")),
+    ("qrc:/qt/qml/pg/gallery/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-shared/qml")),
+    ("qrc:/qt/qml/pg/gallery/view/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-gallery/qml")),
+    ("qrc:/qt/qml/pg/gallery/search/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-search/qml")),
+    ("qrc:/qt/qml/pg/gallery/library/qml/", concat!(env!("CARGO_MANIFEST_DIR"), "/../desktop-library/qml")),
+];
 
 /// Opens the app with the program's arguments (the program's name first). Returns when its window closes, with the
 /// application's exit status (`QGuiApplication::exec`'s: 0, or 1 when a `--screenshot` run found no window to save;
@@ -102,7 +78,18 @@ pub fn run(args: &[OsString]) -> i32 {
     let _run = LogRun;
     // The crate's and the QML module's C++ initializers. A static library keeps them only where they are called.
     cxx_qt::init_crate!(pg_desktop);
+    cxx_qt::init_qml_module!("pg.gallery.app");
+    // The area crates' modules, each with its own QML module: their bridges' C++ and their QML types.
+    cxx_qt::init_crate!(pg_desktop_shared);
     cxx_qt::init_qml_module!("pg.gallery");
+    cxx_qt::init_crate!(pg_desktop_media);
+    cxx_qt::init_qml_module!("pg.gallery.media");
+    cxx_qt::init_crate!(pg_desktop_gallery);
+    cxx_qt::init_qml_module!("pg.gallery.view");
+    cxx_qt::init_crate!(pg_desktop_search);
+    cxx_qt::init_qml_module!("pg.gallery.search");
+    cxx_qt::init_crate!(pg_desktop_library);
+    cxx_qt::init_qml_module!("pg.gallery.library");
     trace::install();
     pg_trace::pg_stage_main();
     if let Err(e) = command_line::init(args) {
@@ -123,9 +110,9 @@ pub fn run(args: &[OsString]) -> i32 {
         Err(e) => return fatal(&e),
     };
     // The run's file goes under the data folder: attached now if the folder is there (a first run's is made by `app::open`).
-    log_place::set_home(config.layout.home());
+    pg_desktop_core::log_place::set_home(config.layout.home());
     attach_log();
-    panic_log::install();
+    pg_desktop_core::panic_log::install();
     // Meanwhile the catalog opens, Qt starts and the QML loads. Started once the panic hook is in (a panic on this thread
     // is logged, and a recovered one is not shown).
     let gpu_thread = gpu_device::make_in_background();
@@ -146,7 +133,7 @@ pub fn run(args: &[OsString]) -> i32 {
         cap
     });
     config.yandex = command_line::yandex_source();
-    let opened = app::open(config);
+    let opened = pg_desktop_core::app::open(config);
     // The folder the open made, if this run was the first: the log attaches to it now.
     attach_log();
     if let Err(e) = opened {
@@ -157,7 +144,7 @@ pub fn run(args: &[OsString]) -> i32 {
         return fatal(&pg_wording::render(&message));
     }
     // The writes the window makes off its thread (`worker`); without the thread they are made where they are asked for.
-    if let Err(e) = worker::start() {
+    if let Err(e) = pg_desktop_core::worker::start() {
         tracing::warn!("the window's writes stay on the Qt thread: {e:#}");
     }
     pg_trace::pg_stage_init_done();
@@ -166,6 +153,11 @@ pub fn run(args: &[OsString]) -> i32 {
     // window's dark palette. The default on Windows, the native style, draws light system buttons regardless.
     let mut app = gui_app::new(args);
     app_icon::ffi::set_app_icon();
+    // The image providers' fit outcomes go to the gallery's model. The search crate sits below the gallery, so the window
+    // hands it the way there (`providers::on_fit_outcome`).
+    pg_desktop_search::providers::on_fit_outcome(|outcome| {
+        pg_desktop_gallery::gallery::post(move |model| model.fit_outcome(outcome.file, outcome.code))
+    });
     let mut engine = QQmlApplicationEngine::new();
     if let Some(mut engine) = engine.as_mut() {
         {
@@ -176,11 +168,18 @@ pub fn run(args: &[OsString]) -> i32 {
                 unsafe { qml.as_mut().add_image_provider(&QString::from(provider.key()), image_provider) };
             }
         }
-        let main_qml = QUrl::from("qrc:/qt/qml/pg/gallery/qml/Main.qml");
+        let main_qml = QUrl::from("qrc:/qt/qml/pg/gallery/app/qml/Main.qml");
+        // Debug builds: Main is read from the app's folder, and the other modules' QML from theirs (live_reload.rs).
         #[cfg(debug_assertions)]
-        let qml_dir = QString::from(concat!(env!("CARGO_MANIFEST_DIR"), "/qml"));
+        let live_dirs: QStringList = LIVE_RELOAD_FOLDERS.iter().map(|(_, dir)| QString::from(*dir)).collect();
         #[cfg(debug_assertions)]
-        live_reload::ffi::read_qml_from_source(engine.as_mut(), &main_qml, &qml_dir);
+        {
+            let (_, app_dir) = LIVE_RELOAD_FOLDERS[0];
+            live_reload::ffi::read_qml_from_source(engine.as_mut(), &main_qml, &QString::from(app_dir));
+            for (folder, dir) in LIVE_RELOAD_FOLDERS.iter().skip(1) {
+                live_reload::ffi::map_qml_folder(engine.as_mut(), &QString::from(*folder), &QString::from(*dir));
+            }
+        }
         pg_trace::pg_stage_qml_load();
         engine.as_mut().load(&main_qml);
         pg_trace::pg_stage_qml_loaded();
@@ -199,7 +198,7 @@ pub fn run(args: &[OsString]) -> i32 {
         #[cfg(debug_assertions)]
         // SAFETY: `gpu` is dropped after the engine.
         unsafe {
-            live_reload::ffi::reload_on_change(engine.as_mut(), &main_qml, &qml_dir, gpu.pin_mut())
+            live_reload::ffi::reload_on_change(engine.as_mut(), &main_qml, &live_dirs, gpu.pin_mut())
         };
         // SAFETY: as above.
         unsafe { gpu_device_bridge::ffi::show_windows(engine.as_mut(), gpu.pin_mut()) };
@@ -210,10 +209,10 @@ pub fn run(args: &[OsString]) -> i32 {
     // work stops (the reader, then the library). Then the engine ends the image providers, and Qt joins their thread
     // pools as they end: the connections those threads hold close with them, before the app closes its own
     // (`app::shutdown`).
-    worker::stop();
-    app::stop();
+    pg_desktop_core::worker::stop();
+    pg_desktop_core::app::stop();
     drop(engine);
-    app::shutdown();
+    pg_desktop_core::app::shutdown();
     status
 }
 
@@ -292,7 +291,7 @@ fn fatal(message: &str) -> i32 {
     tracing::error!("{message}");
     // A console that can't take the line is no reason to skip the error box below.
     let _ = writeln!(std::io::stderr(), "{message}");
-    alert::error_box(message);
+    pg_desktop_core::alert::error_box(message);
     1
 }
 

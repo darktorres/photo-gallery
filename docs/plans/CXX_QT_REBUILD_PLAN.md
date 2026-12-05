@@ -213,17 +213,39 @@ Crate assignment of the 31 bridges:
 
 | Crate | Bridges | Count |
 |---|---|---|
-| Media | `animation`, `video_source`, `frame_sink`, `video_player`, `gpu_device`, `screenshot`, `live_reload` | 7 |
+| Media | `animation`, `video_source`, `frame_sink`, `video_player`, `gpu_device` | 5 |
 | Gallery | `gallery`, `viewport` | 2 |
 | Search | `filters`, `facet_choices`, `yandex`, `providers` | 4 |
 | Library | `library`, `folders`, `failed_files`, `log_model`, `lane_model`, `notices` | 6 |
-| Shared (stays in `pg.gallery`) | `words`, `shell`, `settings`, `trace`, `command_line`, `keymap`, `mascots`, `picker`, `gui_app`, `app_icon`, `clipboard`, `deadline` | 12 |
+| Shared (stays in `pg.gallery`) | `words`, `settings`, `trace`, `command_line`, `keymap`, `mascots`, `picker`, `gui_app`, `app_icon`, `clipboard`, `deadline`, `screenshot` | 12 |
+| App (`pg-desktop`) | `shell`; `live_reload` (debug builds only) | 1 (+1 debug) |
 
-Prerequisites, all needed before the split builds:
+The `live_reload` bridge is the App's (its debug reload names every area's QML folder). `shell` is the App's too (see the placement list below). The earlier counts of 7 for Media and 12 for Shared were the same bridges counted differently: `screenshot` is Shared's, and `shell` is the App's.
 
-1. Move `app::session`/`app::observe` (used by `gallery_state.rs:191–193`), `rows` (used by `gallery_state.rs:145` and `mascots_state.rs:18`), `frame_sink` (used by `animation_state.rs:11`), `providers` (used by `providers_bridge.rs:4`), and `screenshot` (used by `screenshot_bridge.rs:4`) into a crate below the area crates. This needs a layer entry in `tools/crate-layers.txt`. The name of that crate is a decision.
-2. Move `gpu_device` and `video_player` into the Media crate before the bridges that use them (`live_reload.rs:16`, `video_source_bridge.rs:10`, `video_source_state.rs:6`, `animation_bridge.rs:12`).
-3. `animation_state.rs:10` uses `frame_sink_bridge::ffi::SinkRef`, which becomes an intra-Media reference.
+Prerequisites, all needed before the split builds. Revised after a dependency check: a helper module moves with the bridge that owns it, to the area that uses it, and a dependency that points upward is inverted rather than moved.
+
+1. **Done:** `app` and `rows` moved to `pg-desktop-core`, below every area crate (`crates/desktop-core`, layer `desktop-core: app model wording`). Consumers name `pg_desktop_core::app` and `pg_desktop_core::rows` directly; the boundary rule forbids re-exports.
+2. `frame_sink` (module and `frame_sink_bridge`) moves into Media. Its only user is `animation`, which is Media. It does not go below the area crates.
+3. `gpu_device` and `video_player` (module and bridge) move into Media. `gpu_device` calls `panic_log`, which calls `alert` and `log_place`, so those three move into `pg-desktop-core` first.
+4. `screenshot` (module and `screenshot_bridge`) moves into Shared, not Media. It is a window feature, not media, and it calls `command_line`, which needs `command_line_bridge` and `mascots_state` (both Shared). Putting it in Media would need a Media-to-Shared edge, which the graph forbids.
+5. `providers` (module and `providers_bridge`) moves into Search. Its only upward call is `crate::gallery::post` (`providers.rs:200`). The App passes that as a callback when it builds the provider, so Search does not depend on Gallery.
+
+Placement of the other modules, from the `crate::` inventory of `crates/desktop/src` (2026-12-05). Each module with no crate-internal reference of its own goes to the lowest crate that needs it:
+
+- `desktop-core` takes `alert`, `app`, `ledgers`, `list_diff`, `log_place`, `panic_log`, `pump`, `rows`, `worker`. Each is used by two or more areas, and none names a bridge.
+- `controller` goes to Shared, not core: it uses `command_line` and `deadline`, which are Shared's, so core would depend on Shared. `qml_source` and `qml_text` (the QML readers of the tests) also go to Shared: they scan every desktop crate's sources, and the tests run in Shared.
+- `shell` (bridge and module) goes to the App crate (`desktop`), not Shared. It calls `failed_files` (Library), `folders` (Library) and `command_line` (Shared), so Shared would depend on Library while Library depends on Shared.
+- `picker` goes to Shared (used by Gallery, Library and Search; it needs `command_line`).
+- `notices` and `failed_files` go to Library, with their bridges.
+- Gallery needs Library (`gallery/edits.rs:226` calls `library`), so the edge is Gallery to Library, not only to Media and Shared.
+- Media takes 6 bridges (`animation`, `video_source`, `frame_sink`, `video_player`, `gpu_device`, `live_reload`), not 7: `screenshot` is in Shared.
+- Shared takes 12 bridges: `words`, `settings`, `trace`, `command_line`, `keymap`, `mascots`, `picker`, `gui_app`, `app_icon`, `clipboard`, `deadline`, `screenshot`. The plan's earlier count of 12 included `shell`, which is now in App.
+
+Build script: `crates/desktop/build.rs` also links the static Qt libraries (`PG_QT_STATIC`), emits the `pg_static_qt` cfg that `gui_app.rs` reads, sets the content key `PG_DESKTOP_CONTENT_KEY`, embeds the mascots and the app icon, and compiles the debug-only live reload and the Qt thread test. Splitting it means each new crate's build script has to carry the parts its bridges need. The static link libraries belong to whichever crate links Qt's modules, and that choice affects a static build, so it is a decision before the split.
+
+Decided as built: the static Qt block (its modules, the plugin list, the Windows system libraries, the FFmpeg link) moved to `crates/desktop-shared/build.rs`, because Shared names the static Qt's modules (`QuickControls2`, `QuickLayouts`, `Svg`) and owns `cpp/static_qt.cpp`. Its `rustc-link-lib` lines reach the App through the dependency. The App's build keeps the live reload and the Qt thread test. Each crate has its own content key (`PG_DESKTOP_CONTENT_KEY` for the App, then `PG_DESKTOP_SHARED_CONTENT_KEY`, `..._MEDIA_...`, `..._GALLERY_...`, `..._SEARCH_...`, `..._LIBRARY_...`), set in CI from the hash of that crate's folder.
+
+Edges after the prerequisites, to confirm by the layer check: Media depends on `desktop-core` only; Shared on `desktop-core`; Search on Media and Shared (`providers` moves in); Gallery on Media and Shared; Library on Shared; App on all of them.
 
 QML modules:
 
@@ -236,7 +258,8 @@ QML modules:
   - Library (2): `FolderTree`, `LogPanel`.
   - App (2): `Main`, `TestHooks`.
   - Media (0): registers the QObject types only.
-- Imports needed under this assignment: 13 files, 20 import lines in total. Counted by hand from the grep results, so this number is not script-verified. The 29 shared files need no change.
+- Imports needed under this assignment, as built: 7 cross-module import lines in 5 production files (`GridCell` and `MediaView` import `pg.gallery.media`; `ResultTile` and `YandexPreview` import `pg.gallery.media`; `Main` imports `pg.gallery.library`, `pg.gallery.search` and `pg.gallery.view`). The earlier estimate of 20 lines in 13 files was counted by hand and did not hold. The 29 shared files need no change. The test files gained their module imports too (11 files; see `crates/desktop/tests/qml`).
+- Module URIs, as built: `pg.gallery` (Shared), `pg.gallery.view` (Gallery), `pg.gallery.search` (Search), `pg.gallery.library` (Library), `pg.gallery.media` (Media, no QML of its own, types only), `pg.gallery.app` (App).
 
 Build-script cost after the split (qmlcachegen only, serial, from section 2.6):
 
@@ -257,7 +280,7 @@ Steps:
 2. Create the area crates, each with its `build.rs` calling `cxx-qt-build` and its own QML module.
 3. Move the QML files into their area modules. Add the 20 import lines in the 13 affected files.
 4. Update the QML module declarations and each crate's `qmldir` setup.
-5. Check the dependency graph is acyclic. Current grep-based check: App → Gallery, Search, Library, Shared; Gallery → Media, Shared; Search → Media, Shared; Library → Shared; Media and Shared have no outgoing edges.
+5. Check the dependency graph is acyclic. The edges from the 2026-12-05 grep check are superseded by the prerequisites above (Media and Shared now depend on `desktop-core`, and `providers` no longer reaches Gallery). Re-check after the moves with the layer tool.
 
 Verification:
 
@@ -265,6 +288,17 @@ Verification:
 - Touch experiments per area: a bridge in each area should rerun only that area's crate.
 - The QML tests run under `QT_QPA_PLATFORM=offscreen` (per the project's test practice). Run them on request.
 - Measure the per-module build-script time with the probes after the split. The figures in section 4.4 are estimates until then.
+
+Status (2026-12-05), as built:
+
+- Built: the six crates (`desktop-core`, `desktop-shared`, `desktop-media`, `desktop-library`, `desktop-gallery`, `desktop-search`) and the App (`pg-desktop`), with their `build.rs`, bridges, QML modules and the layer lines in `tools/crate-layers.txt`. The App keeps the window's entry point, `shell`, `live_reload` (debug) and `test_hooks`.
+- Checked: `cargo check --all-targets` for `pg-desktop-core`, `-shared`, `-media`, `-library`, `-gallery`, `-search`, `pg-desktop`, `pg-gallery` and `pg-env` exits 0 with no warnings. `tools/boundaries.py` (run through `uv run python`, as the Justfile does) passes all 13 checks.
+- Fixed while checking: the core's `ledgers` referred to itself by its package name; the library's `build.rs` listed its six `_state.rs` files as bridges (they hold state and carry no bridge macro); the core's inbox-constant test read `InboxPanel.qml` from Shared's folder, so it moved to Shared (`src/inbox_tests.rs`); the list diff's struct-variant fields had no docs; and the bridges' items became public across crates, so each now has a doc comment.
+- Cross-crate C++ headers: the App's live reload includes `pg-desktop-media/cpp/gpu_device.h`. Media sets a `links` key and calls `build().export()`, which is how cxx-qt gives a crate's headers to its dependents. The App's build script does not add an include path by hand.
+- Tooling: `tools/qmltest.py` stages one `pg.gallery.<part>` folder per QML module, and the stubs sit in the folder of the module that owns their type; the test files import the modules they use. `tools/lint_qml.py` lints each module and resolves the cross-module imports under one import root; each module's `plugin.qmltypes` is in its resource, where its `qmldir`'s `prefer` path looks for it. The Justfile's `windeployqt` takes one `--qmldir` per QML folder. `tools/make_icon.py`, `README.md`, `.env.example` and the CMake test host point at the new paths.
+- QML: `just qmltest` passes, 205 of 205 (offscreen). `just lint-qml` passes: no warnings, all 2196 bindings and functions compiled to C++ across 45 files in 6 modules. Its first run had 1003 warnings. The cause was in the QML, not the lint: files that use a type from a sibling module (for example `GalleryGrid.qml` using `GalleryModel` from `pg.gallery.view`, or `Main.qml` using `Shell` from `pg.gallery.app`) had no import for that module. The split moved those types out of the root module, so each such file now imports the module it uses.
+- Clippy: every clippy step of `tools/lint.py` passes with `-D warnings`: the workspace, the feature variants (`pg-gallery`, `pg-model`, `pg-app`, `pg-driver`, `pg-dbfile` and `pg-catalog`, `pg-desktop` with `qt-thread-test`) and the fuzz workspace. Clippy found two things the split exposed. The bridges in `pg-desktop-media` and `pg-desktop-shared` are now public, so the missing `# Safety` sections on their `unsafe fn`s and a public raw-pointer function in `deadline` (now `arm`/`disarm`, taking the shell) were reported. Both are fixed.
+- Not run: the static Qt build (`PG_QT_STATIC`, which Shared's build script now carries), `cargo fmt --check` (part of `just lint`, not asked for), check-linux, the debug live reload, the touch-build experiments in the verification list above, and the `windeployqt` line. Each needs its own run before the split is called done.
 
 ## 5. Interpretation limits
 

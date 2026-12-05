@@ -8,6 +8,10 @@ import QtQuick
 import QtQuick.Controls.Fusion
 import QtQuick.Window
 import pg.gallery
+import pg.gallery.app
+import pg.gallery.library
+import pg.gallery.search
+import pg.gallery.view
 
 ApplicationWindow {
     id: win

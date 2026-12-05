@@ -1,0 +1,13 @@
+//! The desktop's search: the filter bar's query and its list facets, the Yandex reverse image search from the viewer, and the
+//! image providers that serve the search's pictures. Its Qt module is `pg.gallery.search` (FilterBar.qml, YandexPanel.qml,
+//! ResultTile.qml and YandexPreview.qml), over the `Filters`, `FacetChoices` and `YandexSearch` objects. The listing and the
+//! catalog are read through `pg_desktop_shared` and `pg_desktop_core`; the App registers the image providers, and sets the
+//! sink that the fit outcomes go to (`providers::on_fit_outcome`).
+
+// The cxx-qt and cxx bridges and the state they hold (bridges.rs). cxx-qt's generated code writes `unsafe` glue for each bridge.
+#[expect(unsafe_code, reason = "cxx-qt generates the unsafe FFI glue of each bridge")]
+pub mod bridges;
+pub mod facet_choices;
+pub mod filters;
+pub mod providers;
+pub mod yandex;

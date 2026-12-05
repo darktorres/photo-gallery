@@ -5,6 +5,7 @@
 import QtQuick
 import QtTest
 import pg.gallery
+import pg.gallery.view
 
 TestCase {
     id: tc

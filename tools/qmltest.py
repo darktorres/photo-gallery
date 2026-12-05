@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """The QML tests (`just qmltest`): Qt Quick Test, offscreen, on the QML that stays in QML.
 
-The components are staged as the pg.gallery module (target/qmltest/pg/gallery), the way the app has them: the stubs of the
-Rust types (crates/desktop/tests/qml/stubs), and every real QML file, each with a qmldir entry, so the singleton (Ratings)
-resolves as it does in the app. Without the module, a component beside a singleton's file (GridCell beside Ratings) takes
-the file's own type, and Ratings.symbol is not a function. The tests import pg.gallery and check the components only; the
-stubs stand in for GalleryModel, Shell and the rest.
+The components are staged as the app's QML modules (target/qmltest/pg/gallery, pg/gallery/view, and so on: one per module, as
+the crates have them): each module's QML files and the stubs of its Rust types (crates/desktop/tests/qml/stubs), with a
+qmldir entry for each, so a singleton (Ratings) resolves as it does in the app. Without the module, a component beside a
+singleton's file (GridCell beside Ratings) takes the file's own type, and Ratings.symbol is not a function. The tests
+import the modules their components come from, and check the components only; the stubs stand in for GalleryModel, Shell
+and the rest.
 
 The tests run in a host built from crates/desktop/tests/qml_host (Qt Quick Test's main, as qmltestrunner has it) with the
 app's image providers as stubs, so the image:// URLs the tests pass resolve as they do in the app.
 
-The mascots are the app's own files (crates/desktop/resources/mascots). The app has them in its resources, and Mascot.qml
+The mascots are the app's own files (crates/desktop-shared/resources/mascots). The app has them in its resources, and Mascot.qml
 loads them by qrc: URL, so they are compiled here into a resource bundle (rcc, from the Qt kit) at the same paths, and the
 host registers it (PG_QML_RESOURCES).
 """
@@ -24,11 +25,22 @@ from xml.sax.saxutils import escape, quoteattr
 
 from pgtools import REPO, WINDOWS, fail, load_env_file, qt_kit, run
 
-QML = REPO / "crates" / "desktop" / "qml"
-STUBS = REPO / "crates" / "desktop" / "tests" / "qml" / "stubs" / "pg" / "gallery"
-TESTS = REPO / "crates" / "desktop" / "tests" / "qml"
-HOST_SOURCE = REPO / "crates" / "desktop" / "tests" / "qml_host"
-MASCOTS = REPO / "crates" / "desktop" / "resources" / "mascots"
+CRATES = REPO / "crates"
+TESTS = CRATES / "desktop" / "tests" / "qml"
+STUBS = TESTS / "stubs" / "pg" / "gallery"
+HOST_SOURCE = CRATES / "desktop" / "tests" / "qml_host"
+MASCOTS = CRATES / "desktop-shared" / "resources" / "mascots"
+# The app's QML modules, each with its crate's qml folder (the media module has no QML) and the stubs of the Rust types
+# its components name. The stubs sit in the folder of the module that owns the type (tests/qml/stubs/pg/gallery/<part>),
+# so a test imports the modules its components come from, as the app's components do.
+MODULES = [
+    ("pg.gallery", CRATES / "desktop-shared" / "qml", STUBS),
+    ("pg.gallery.view", CRATES / "desktop-gallery" / "qml", STUBS / "view"),
+    ("pg.gallery.media", None, STUBS / "media"),
+    ("pg.gallery.search", CRATES / "desktop-search" / "qml", None),
+    ("pg.gallery.library", CRATES / "desktop-library" / "qml", STUBS / "library"),
+    ("pg.gallery.app", CRATES / "desktop" / "qml", STUBS / "app"),
+]
 STAGED = REPO / "target" / "qmltest"
 # Each platform has its own build folder: CMake's cache names the source folder it was made for, so one folder shared by
 # the Windows checkout and the Linux container (both under this repository's target/) fails the other's configure.
@@ -38,21 +50,27 @@ OUT = REPO / "target" / "qmltest.txt"
 
 
 def stage() -> None:
-    """Stages the module: the stubs, then every QML file of the app, with its qmldir entry (a `pragma Singleton` file's is a
-    `singleton`)."""
+    """Stages each QML module the way the app has it: a folder under target/qmltest named for the module (pg/gallery/view for
+    pg.gallery.view), holding the module's QML files and the stubs of its Rust types, and a qmldir with an entry for each
+    file. A file that declares `pragma Singleton` is a singleton in the qmldir, as the app's build registers it."""
     if STAGED.exists():
         shutil.rmtree(STAGED)
-    module = STAGED / "pg" / "gallery"
-    shutil.copytree(STUBS, module)
-    entries = (module / "qmldir").read_text(encoding="utf-8").splitlines()
-    for file in sorted(QML.glob("*.qml")):
-        shutil.copy(file, module)
-        # A file that declares `pragma Singleton` is a singleton in the qmldir, as the app's build registers it.
-        if "pragma Singleton" in file.read_text(encoding="utf-8"):
-            entries.append(f"singleton {file.stem} 1.0 {file.name}")
-        else:
-            entries.append(f"{file.stem} 1.0 {file.name}")
-    (module / "qmldir").write_text("\n".join(entries) + "\n", encoding="utf-8")
+    for uri, qml_dir, stub_dir in MODULES:
+        folder = STAGED.joinpath(*uri.split("."))
+        folder.mkdir(parents=True)
+        files = []
+        for source in (stub_dir, qml_dir):
+            if source is not None:
+                files += sorted(source.glob("*.qml"))
+        names = [file.name for file in files]
+        if len(names) != len(set(names)):
+            fail(f"{uri}: a QML file or stub has the same name as another in the module")
+        entries = [f"module {uri}"]
+        for file in files:
+            shutil.copy(file, folder)
+            singleton = "pragma Singleton" in file.read_text(encoding="utf-8")
+            entries.append(f"{'singleton ' if singleton else ''}{file.stem} 1.0 {file.name}")
+        (folder / "qmldir").write_text("\n".join(entries) + "\n", encoding="utf-8")
 
 
 def mascot_bundle(qt: Path) -> Path:

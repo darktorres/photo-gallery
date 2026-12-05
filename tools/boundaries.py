@@ -82,7 +82,7 @@ OS_CRATE = re.compile(r"\bwindows_sys\b|\blibloading::os\b")
 FOREIGN_BLOCK = re.compile(r'\bextern\s+"(?:system|C)"\s*\{')
 # The crates that may declare foreign-function blocks: pg-platform, and the crates that bind a native library
 # themselves (trace, video) or hold the Qt front end's C shims (desktop).
-FOREIGN_CRATES = {"platform", "trace", "video", "desktop"}
+FOREIGN_CRATES = {"platform", "trace", "video", "desktop", "desktop-shared"}
 # A re-export: a `use` with a visibility (`pub`, `pub(crate)`, `pub(super)`, ...), its visibility and its body.
 PUB_USE = re.compile(r"^\s*(pub(?:\([^)]*\))?)\s+use\s+([^;]+);", re.MULTILINE)
 # A `macro_rules!` definition, whose single-name `use` (in the same file) is a re-export the rule allows.
@@ -109,8 +109,8 @@ SUBSCRIBER_USE = re.compile(r"\btracing_subscriber\b")
 PG_LOG_CALLERS: dict[str, str] = {
     "crates/desktop/src/lib.rs": "the window's entry point: install, attach (`attach_log`), and shutdown when `run` ends",
     "crates/driver/src/main.rs": "the driver's entry point: install, the session filter, attach, and shutdown at exit",
-    "crates/desktop/src/panic_log.rs": "the window's panic callback, registered once by `panic_log::install`, which `run` calls",
-    "crates/desktop/src/log_model.rs": (
+    "crates/desktop-core/src/panic_log.rs": "the window's panic callback, registered once by `panic_log::install`, which `run` calls",
+    "crates/desktop-library/src/log_model.rs": (
         "the log view's verbosity control: `set_filter` changes this session's detail, it does not start or end the log"
     ),
 }

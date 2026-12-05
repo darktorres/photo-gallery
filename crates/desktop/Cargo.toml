@@ -19,6 +19,12 @@ doctest = false
 # Not here: catalog, library, jobs, thumbcache, yandex and codec. The window reaches them through `pg-app`'s typed
 # methods, and takes the plain data they hand out from `pg-model`, so `cargo deny` and machete see the boundary.
 pg-client = { path = "../client" }
+pg-desktop-core = { path = "../desktop-core" }
+pg-desktop-gallery = { path = "../desktop-gallery" }
+pg-desktop-library = { path = "../desktop-library" }
+pg-desktop-media = { path = "../desktop-media" }
+pg-desktop-search = { path = "../desktop-search" }
+pg-desktop-shared = { path = "../desktop-shared" }
 pg-env = { path = "../env" }
 pg-log = { path = "../log" }
 pg-model = { path = "../model" }
@@ -41,15 +47,9 @@ url.workspace = true
 # The tests' names that are no UTF-8 (`odd_name`), and the test folders (`run_folder`).
 pg-testkit = { path = "../testkit" }
 pg-platform = { path = "../platform", features = ["testing"] }
-# The QML grammar: the tests read the QML sources by their syntax tree (`qml_source`), not by a scan of their characters.
-tree-sitter.workspace = true
-tree-sitter-qmljs.workspace = true
 
 [build-dependencies]
 cxx-qt-build.workspace = true
-# The build's variables are read through the registry (`pg_env`), so an empty value is unset as everywhere else. The
-# registry is a leaf, so a change to the platform does not rerun this build script.
-pg-env = { path = "../env" }
 
 [features]
 # Compiles the Qt thread seam (cpp/qt_thread_test.cpp) for tests/qt_thread.rs. Off in every build: the app and the library

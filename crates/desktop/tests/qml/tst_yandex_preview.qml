@@ -4,6 +4,7 @@
 import QtQuick
 import QtTest
 import pg.gallery
+import pg.gallery.search
 
 TestCase {
     id: tc

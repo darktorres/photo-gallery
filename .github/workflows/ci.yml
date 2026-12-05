@@ -119,8 +119,14 @@ jobs:
           modules: qtmultimedia
           cache: true
 
-      - name: Content key for pg-desktop's build script (a hash of its crate; see crates/desktop/build.rs)
-        run: python tools/ci/github_files.py env PG_DESKTOP_CONTENT_KEY "${{ hashFiles('crates/desktop/**') }}"
+      - name: Content keys for the desktop crates' build scripts (a hash of each crate; see each crate's build.rs)
+        run: |
+          python tools/ci/github_files.py env PG_DESKTOP_CONTENT_KEY "${{ hashFiles('crates/desktop/**') }}"
+          python tools/ci/github_files.py env PG_DESKTOP_SHARED_CONTENT_KEY "${{ hashFiles('crates/desktop-shared/**') }}"
+          python tools/ci/github_files.py env PG_DESKTOP_MEDIA_CONTENT_KEY "${{ hashFiles('crates/desktop-media/**') }}"
+          python tools/ci/github_files.py env PG_DESKTOP_GALLERY_CONTENT_KEY "${{ hashFiles('crates/desktop-gallery/**') }}"
+          python tools/ci/github_files.py env PG_DESKTOP_SEARCH_CONTENT_KEY "${{ hashFiles('crates/desktop-search/**') }}"
+          python tools/ci/github_files.py env PG_DESKTOP_LIBRARY_CONTENT_KEY "${{ hashFiles('crates/desktop-library/**') }}"
 
       - name: FFmpeg archive and build (cached; keyed on the pin's SHA-256, which the pins step exports)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -273,8 +279,14 @@ jobs:
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show
 
-      - name: Content key for pg-desktop's build script (a hash of its crate; see crates/desktop/build.rs)
-        run: python3 tools/ci/github_files.py env PG_DESKTOP_CONTENT_KEY "${{ hashFiles('crates/desktop/**') }}"
+      - name: Content keys for the desktop crates' build scripts (a hash of each crate; see each crate's build.rs)
+        run: |
+          python3 tools/ci/github_files.py env PG_DESKTOP_CONTENT_KEY "${{ hashFiles('crates/desktop/**') }}"
+          python3 tools/ci/github_files.py env PG_DESKTOP_SHARED_CONTENT_KEY "${{ hashFiles('crates/desktop-shared/**') }}"
+          python3 tools/ci/github_files.py env PG_DESKTOP_MEDIA_CONTENT_KEY "${{ hashFiles('crates/desktop-media/**') }}"
+          python3 tools/ci/github_files.py env PG_DESKTOP_GALLERY_CONTENT_KEY "${{ hashFiles('crates/desktop-gallery/**') }}"
+          python3 tools/ci/github_files.py env PG_DESKTOP_SEARCH_CONTENT_KEY "${{ hashFiles('crates/desktop-search/**') }}"
+          python3 tools/ci/github_files.py env PG_DESKTOP_LIBRARY_CONTENT_KEY "${{ hashFiles('crates/desktop-library/**') }}"
 
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:

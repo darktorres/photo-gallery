@@ -1,0 +1,43 @@
+[package]
+name = "pg-desktop-shared"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# The unit tests run with Qt's bin on PATH, as the desktop's do (`just test`): a test binary links Qt.
+doctest = false
+
+[dependencies]
+pg-app = { path = "../app" }
+pg-client = { path = "../client" }
+pg-desktop-core = { path = "../desktop-core" }
+pg-env = { path = "../env" }
+pg-model = { path = "../model" }
+pg-platform = { path = "../platform" }
+pg-trace = { path = "../trace" }
+pg-wording = { path = "../wording" }
+anyhow.workspace = true
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib.workspace = true
+cxx-qt-lib.features = ["qt_gui", "qt_qml"]
+serde_json.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+pg-testkit = { path = "../testkit" }
+pg-platform = { path = "../platform", features = ["testing"] }
+# The QML grammar: the tests read the QML sources by their syntax tree (`qml_source`), not by a scan of their characters.
+tree-sitter.workspace = true
+tree-sitter-qmljs.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true
+# The build's variables are read through the registry (`pg_env`), so an empty value is unset as everywhere else.
+pg-env = { path = "../env" }

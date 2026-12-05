@@ -7,6 +7,7 @@
 import QtQuick
 import QtTest
 import pg.gallery
+import pg.gallery.library
 
 TestCase {
     id: tc

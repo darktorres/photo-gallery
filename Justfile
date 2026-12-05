@@ -56,7 +56,7 @@ test-tools:
 doctor:
     {{ py }} tools/doctor.py
 
-# Build the app: `release` (default) or `debug` (reads the QML from crates/desktop/qml and reloads it on change).
+# Build the app: `release` (default) or `debug` (reads the QML from each desktop crate's qml folder and reloads it on change).
 build profile="release": _qt
     cargo build --locked {{ if profile == "release" { "--release" } else { "" } }}
 
@@ -71,7 +71,7 @@ check: _qt
 # Qt's PDBs there (Qt's "Debug Information Files", when installed): Pin reads a DLL's PDB only from beside it, for
 # the instruction profiles (tools/profiling/callgraph).
 deploy profile="release" pdb="": (build profile)
-    {{ qt }}/bin/windeployqt.exe --release {{ if pdb == "pdb" { "--pdb" } else { "" } }} --qmldir crates/desktop/qml --no-translations --no-ffmpeg --include-plugins qoffscreen target/{{ profile }}/gallery.exe
+    {{ qt }}/bin/windeployqt.exe --release {{ if pdb == "pdb" { "--pdb" } else { "" } }} --qmldir crates/desktop/qml --qmldir crates/desktop-shared/qml --qmldir crates/desktop-gallery/qml --qmldir crates/desktop-search/qml --qmldir crates/desktop-library/qml --no-translations --no-ffmpeg --include-plugins qoffscreen target/{{ profile }}/gallery.exe
 
 # Run the release build: the app. (The command line is gone; `cargo run -p pg-driver -- status --home <folder>` is the driver.)
 run *args: _qt

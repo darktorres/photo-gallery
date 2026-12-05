@@ -1,5 +1,5 @@
 # The GitHub Pages site: site/ is one static page, published as is. The images are not kept in site/: this workflow
-# copies the app icon and the mascots the page shows from crates/desktop/resources into the folder before it uploads
+# copies the app icon and the mascots the page shows from crates/desktop-shared/resources into the folder before it uploads
 # it, so the site always shows the app's own icon. Actions are pinned to commit SHAs with the tag in the comment;
 # .github/dependabot.yml proposes updates. Pages must be set to "GitHub Actions" in the repository settings.
 name: Pages
@@ -9,8 +9,8 @@ on:
     branches: [main]
     paths:
       - "site/**"
-      - "crates/desktop/resources/app-icon.png"
-      - "crates/desktop/resources/mascots/**"
+      - "crates/desktop-shared/resources/app-icon.png"
+      - "crates/desktop-shared/resources/mascots/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -36,10 +36,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Copy the images into the site
         run: |
-          cp crates/desktop/resources/app-icon.png site/
+          cp crates/desktop-shared/resources/app-icon.png site/
           mkdir -p site/mascots
           # The mascots site/index.html shows.
-          for n in 01 08 15 19 27; do cp "crates/desktop/resources/mascots/$n.png" site/mascots/; done
+          for n in 01 08 15 19 27; do cp "crates/desktop-shared/resources/mascots/$n.png" site/mascots/; done
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

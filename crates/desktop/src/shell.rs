@@ -32,10 +32,14 @@ use pg_model::size::{Factor, GridWidth, RowHeight, Scale};
 use pg_model::turns::Turns;
 use pg_model::view::SavedView;
 
-use crate::command_line::{hooks, path};
-use crate::rows::{file_id_of, qt_int};
+use pg_desktop_shared::command_line::{hooks, path};
+use pg_desktop_core::rows::{file_id_of, qt_int};
 use crate::test_hooks::{self, Hook};
-use crate::{app, controller, deadline, folders, gallery, keymap, library, worker};
+use pg_desktop_core::worker;
+use pg_desktop_gallery::gallery;
+use pg_desktop_library::{folders, library};
+use pg_desktop_shared::{controller, deadline, keymap};
+use pg_desktop_core::app;
 
 impl Default for ShellRust {
     /// The controller's start, mirrored: the listing the window starts with, and the size's defaults (the window sets
@@ -340,7 +344,7 @@ impl qobject::Shell {
     /// Whether the window has work still to show: the core's pauses, the inbox's writes (its marks and the listing
     /// after them), and the expanded ledger's list being read.
     pub(crate) fn pending(&self) -> bool {
-        controller::with(|c| c.pending()) || !app::get().inbox().idle() || crate::failed_files::loading()
+        controller::with(|c| c.pending()) || !app::get().inbox().idle() || pg_desktop_library::failed_files::loading()
     }
 
     /// Shutdown: the queued commands run first, then the saves that wait run now; a pause that would only show the list
@@ -355,7 +359,7 @@ impl qobject::Shell {
     /// `rating` is 0 to 5 stars (0 takes the rating away); out of that range, nothing is rated.
     pub(crate) fn rate(self: Pin<&mut Self>, item: i32, rating: i32) {
         let Some(stars) = u8::try_from(rating).ok().filter(|&n| n <= Rating::MAX) else { return };
-        if let Some(item) = crate::rows::row_of(item) {
+        if let Some(item) = pg_desktop_core::rows::row_of(item) {
             self.dispatch(Event::Rate { item, rating: Rating::new(stars) });
         }
     }
@@ -377,7 +381,7 @@ impl qobject::Shell {
     /// A rating made in the viewer: the item is rated, and the viewer moves on to the next picture.
     pub(crate) fn rate_in_viewer(self: Pin<&mut Self>, item: i32, rating: i32) {
         let Some(stars) = u8::try_from(rating).ok().filter(|&n| n <= Rating::MAX) else { return };
-        if let Some(item) = crate::rows::row_of(item) {
+        if let Some(item) = pg_desktop_core::rows::row_of(item) {
             self.dispatch(Event::RateInViewer { item, rating: Rating::new(stars) });
         }
     }
@@ -474,13 +478,13 @@ impl qobject::Shell {
     }
 
     pub(crate) fn sort_by(self: Pin<&mut Self>, index: i32) {
-        if let Some(index) = crate::rows::row_of(index) {
+        if let Some(index) = pg_desktop_core::rows::row_of(index) {
             self.dispatch(Event::Listing(Box::new(ListingEvent::SortChoice(index))));
         }
     }
 
     pub(crate) fn sort_index(&self) -> i32 {
-        crate::rows::to_row(Some(choice_index(controller::listing().sort.key)))
+        pg_desktop_core::rows::to_row(Some(choice_index(controller::listing().sort.key)))
     }
 
     pub(crate) fn save_view(self: Pin<&mut Self>, name: &QString) {
@@ -507,10 +511,10 @@ impl qobject::Shell {
     ) {
         let shell = self.qt_thread();
         let ticket = SAVED_VIEWS.with(|views| views.borrow_mut().issue());
-        crate::worker::run(move || {
+        worker::run(move || {
             views_outcome(op, change(app::get().views()));
             if let Some(names) = view_name_texts() {
-                crate::pump::deliver(&shell, move |shell| shell.apply_saved_views(ticket, names));
+                pg_desktop_core::pump::deliver(&shell, move |shell| shell.apply_saved_views(ticket, names));
             }
         });
     }
@@ -537,7 +541,7 @@ impl qobject::Shell {
         let shell = self.qt_thread();
         let ticket = LISTING.with(|listing| listing.borrow_mut().issue());
         app::session().reveal_folder(file, move |folder| {
-            crate::pump::deliver(&shell, move |shell| shell.revealed(file, folder, ticket));
+            pg_desktop_core::pump::deliver(&shell, move |shell| shell.revealed(file, folder, ticket));
         });
     }
 
@@ -577,14 +581,14 @@ impl qobject::Shell {
     /// Show the folder above the scans' failed folder at `row` of the expanded entry's list (`failed_files`), nothing
     /// filtered: the folder itself couldn't be read, so its parent is where it shows. Then `revealShown`.
     pub(crate) fn reveal_folder(mut self: Pin<&mut Self>, row: i32) {
-        let Some(folder) = crate::rows::row_of(row).and_then(crate::failed_files::shown_folder) else { return };
+        let Some(folder) = pg_desktop_core::rows::row_of(row).and_then(pg_desktop_library::failed_files::shown_folder) else { return };
         self.as_mut().set_reveal_error(QString::default());
         // The library's folders are read on the point lane, to tell a library folder that was refused (a drive that can't
         // be walked) from one inside a folder. A newer listing or Reveal supersedes this one (`LISTING`).
         let ticket = LISTING.with(|listing| listing.borrow_mut().issue());
         let shell = self.qt_thread();
         app::get().point().roots(move |read| {
-            crate::pump::deliver(&shell, move |shell| shell.reveal_above(ticket, folder, read));
+            pg_desktop_core::pump::deliver(&shell, move |shell| shell.reveal_above(ticket, folder, read));
         });
     }
 
@@ -724,11 +728,11 @@ impl qobject::Shell {
                     let item = model.index_of(file.get());
                     if model.is_item(item) {
                         model.as_mut().set_current_item(item);
-                        crate::pump::deliver(&shell, move |s| s.select_requested(item));
+                        pg_desktop_core::pump::deliver(&shell, move |s| s.select_requested(item));
                     } else if !model.listing_failed {
                         // A list that could not be read is the failure the user was told (`ListingFailed`), not a file
                         // gone from the library. A file gone is the Reveal's message, inline in the panel that asked.
-                        crate::pump::deliver(&shell, |s| s.reveal_failed(&Notice::FileNoLongerInLibrary));
+                        pg_desktop_core::pump::deliver(&shell, |s| s.reveal_failed(&Notice::FileNoLongerInLibrary));
                     }
                 });
             }
@@ -741,7 +745,7 @@ impl qobject::Shell {
                     let item = model.index_of(file.get());
                     if model.is_item(item) {
                         model.as_mut().set_current_item(item);
-                        crate::pump::deliver(&shell, move |s| s.select_requested(item));
+                        pg_desktop_core::pump::deliver(&shell, move |s| s.select_requested(item));
                     }
                 });
             }
@@ -763,7 +767,7 @@ impl qobject::Shell {
                     let item = model.neighbor_of_selection(dx, dy);
                     if model.is_item(item) {
                         model.as_mut().set_current_item(item);
-                        crate::pump::deliver(&shell, move |s| s.select_requested(item));
+                        pg_desktop_core::pump::deliver(&shell, move |s| s.select_requested(item));
                     }
                 });
             }
@@ -838,7 +842,7 @@ impl qobject::Shell {
                             model.set_border_marked(item, marked);
                         }
                         CurrentAct::ShowViewer => {
-                            crate::pump::deliver(&shell, move |s| s.viewer_requested(item));
+                            pg_desktop_core::pump::deliver(&shell, move |s| s.viewer_requested(item));
                         }
                     }
                 });
@@ -890,16 +894,15 @@ impl qobject::Shell {
     /// Emit a signal after this call. Its handler in Main.qml calls back into the shell (the list, the layout, the
     /// selection), which it cannot do inside the call that emitted the signal; so the emission waits for the event loop.
     fn later(self: Pin<&mut Self>, emit: impl FnOnce(Pin<&mut Self>) + Send + 'static) {
-        crate::pump::deliver(&self.qt_thread(), emit);
+        pg_desktop_core::pump::deliver(&self.qt_thread(), emit);
     }
 
     /// Set the shell's timer to the next pause (or cancel it when none is pending). The timer is a child of this object,
     /// so its timeout queues `timeout` here.
     fn rearm(self: Pin<&mut Self>) {
-        let owner = deadline::owner(self);
         match controller::with(|c| c.next_deadline()) {
-            Some(at) => deadline::arm(owner, at.saturating_sub(deadline::now_ms())),
-            None => deadline::disarm(owner),
+            Some(at) => deadline::arm(self, at.saturating_sub(deadline::now_ms())),
+            None => deadline::disarm(self),
         }
     }
 }
@@ -914,7 +917,7 @@ mod tests {
     use pg_model::view::Listing;
 
     use super::*;
-    use crate::folders::RowKind;
+    use pg_desktop_library::folders::RowKind;
     use pg_client::controller::{Controller, Start};
     use pg_client::keys::Global;
 
@@ -981,7 +984,7 @@ mod tests {
         app.views().save_listing(&session).unwrap();
         let prefs_before = std::fs::read(&prefs_path).unwrap();
         let session_before = app.views().listing().unwrap();
-        let options = crate::command_line::StartOptions {
+        let options = pg_desktop_shared::command_line::StartOptions {
             query: Some(Query { name: "option".into(), ..Query::default() }),
             sort: Some(Sort { key: pg_model::query::SortKey::Size, descending: true }),
             apply_view: None,
@@ -990,7 +993,7 @@ mod tests {
             show_borders: Some(true),
             dev_mode: Some(true),
         };
-        let start = crate::controller::start_state(&app.prefs().get(), &options, app.views().listing().unwrap(), None);
+        let start = pg_desktop_shared::controller::start_state(&app.prefs().get(), &options, app.views().listing().unwrap(), None);
         let mut c = Controller::new(start);
         // The commands as the shell carries them out: each persisting command's job (`persist`), run inline.
         let mut carried = Vec::new();

@@ -1,4 +1,4 @@
-// The Yandex picture jobs (crates/desktop/cpp/yandex_jobs.h), on their own: no Rust and no Quick. A test loader stands in for
+// The Yandex picture jobs (crates/desktop-search/cpp/yandex_jobs.h), on their own: no Rust and no Quick. A test loader stands in for
 // Rust's answer, and a job's picture is delivered to a counter standing in for the response. `just qmltest` builds and runs it.
 #include <QtCore/QSemaphore>
 #include <QtCore/QString>

@@ -1781,12 +1781,140 @@ dependencies = [
  "cxx-qt-lib",
  "pg-app",
  "pg-client",
+ "pg-desktop-core",
+ "pg-desktop-gallery",
+ "pg-desktop-library",
+ "pg-desktop-media",
+ "pg-desktop-search",
+ "pg-desktop-shared",
  "pg-env",
  "pg-log",
  "pg-model",
  "pg-platform",
  "pg-render",
  "pg-span",
+ "pg-testkit",
+ "pg-trace",
+ "pg-wording",
+ "serde_json",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "pg-desktop-core"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "cxx-qt",
+ "pg-app",
+ "pg-log",
+ "pg-model",
+ "pg-platform",
+ "pg-span",
+ "pg-wording",
+ "tracing",
+]
+
+[[package]]
+name = "pg-desktop-gallery"
+version = "0.1.0-dev"
+dependencies = [
+ "cxx",
+ "cxx-qt",
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "pg-app",
+ "pg-client",
+ "pg-desktop-core",
+ "pg-desktop-library",
+ "pg-desktop-shared",
+ "pg-model",
+ "pg-platform",
+ "pg-span",
+ "pg-trace",
+ "pg-wording",
+ "tracing",
+]
+
+[[package]]
+name = "pg-desktop-library"
+version = "0.1.0-dev"
+dependencies = [
+ "cxx",
+ "cxx-qt",
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "pg-app",
+ "pg-client",
+ "pg-desktop-core",
+ "pg-desktop-shared",
+ "pg-log",
+ "pg-model",
+ "pg-platform",
+ "pg-span",
+ "pg-testkit",
+ "pg-trace",
+ "pg-wording",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "pg-desktop-media"
+version = "0.1.0-dev"
+dependencies = [
+ "cxx",
+ "cxx-qt",
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "pg-app",
+ "pg-client",
+ "pg-desktop-core",
+ "pg-env",
+ "pg-model",
+ "pg-platform",
+ "pg-render",
+ "pg-wording",
+ "tracing",
+]
+
+[[package]]
+name = "pg-desktop-search"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "cxx",
+ "cxx-qt",
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "pg-app",
+ "pg-client",
+ "pg-desktop-core",
+ "pg-desktop-shared",
+ "pg-log",
+ "pg-model",
+ "pg-platform",
+ "pg-render",
+ "pg-wording",
+ "tracing",
+]
+
+[[package]]
+name = "pg-desktop-shared"
+version = "0.1.0-dev"
+dependencies = [
+ "anyhow",
+ "cxx",
+ "cxx-qt",
+ "cxx-qt-build",
+ "cxx-qt-lib",
+ "pg-app",
+ "pg-client",
+ "pg-desktop-core",
+ "pg-env",
+ "pg-model",
+ "pg-platform",
  "pg-testkit",
  "pg-trace",
  "pg-wording",

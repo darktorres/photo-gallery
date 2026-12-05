@@ -1,0 +1,37 @@
+[package]
+name = "pg-desktop-library"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+# The library's window reads the library through `pg-app` (the engine's typed methods), and its plain data from `pg-model`.
+pg-app = { path = "../app" }
+pg-client = { path = "../client" }
+pg-desktop-core = { path = "../desktop-core" }
+pg-desktop-shared = { path = "../desktop-shared" }
+pg-log = { path = "../log" }
+pg-model = { path = "../model" }
+pg-platform = { path = "../platform" }
+pg-span = { path = "../span" }
+pg-trace = { path = "../trace" }
+pg-wording = { path = "../wording" }
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib.workspace = true
+cxx-qt-lib.features = ["qt_gui", "qt_qml"]
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pg-testkit = { path = "../testkit" }
+
+[build-dependencies]
+cxx-qt-build.workspace = true

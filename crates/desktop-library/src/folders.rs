@@ -1,0 +1,363 @@
+//! The folder tree (merged across drives, read by `pg_app`'s session) as a flat list model: each visible node is a row
+//! with its depth; expanding a node inserts its visible descendants below it. Row 0 is "All"; row 1 is "Drive roots"
+//! when files lie directly in a drive root (`pg_client::tree`). The `kind` role tells the rows apart, and QML gives
+//! the first two their words.
+//!
+//! The tree is read off the GUI thread (the app's catalog reader): `reload` asks, `apply` shows it. Until the first one,
+//! only "All" is there and nothing is current; a first read that fails shows the failure (`failed`), never an empty tree.
+//! The tree itself is kept on the GUI thread (`TREE`, beside the controller), so
+//! the rows, the reveal of the listed folder and the spelling of a row's folder are read here and never passed as text:
+//! QML names a row by its number, and the folders go by value.
+
+use crate::bridges::folders_bridge::qobject;
+
+use core::pin::Pin;
+use std::cell::RefCell;
+
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QStringList, QVariant};
+use pg_client::revision::Ticket;
+use pg_client::tree::{Tree, Visible};
+use pg_model::rules::Merged;
+use pg_model::tree::FolderTree;
+
+use pg_desktop_core::rows::{qt_int, qt_int_exact, to_row};
+use pg_desktop_shared::controller;
+
+const ROLE_NAME: i32 = 256;
+const ROLE_DEPTH: i32 = 257;
+const ROLE_EXPANDABLE: i32 = 258;
+const ROLE_EXPANDED: i32 = 259;
+const ROLE_TOTAL: i32 = 260;
+const ROLE_DRIVES: i32 = 261;
+const ROLE_MERGED: i32 = 262;
+const ROLE_KIND: i32 = 263;
+
+/// The `kind` role: which of the rows it is (FolderTree.qml names the first two by their `ui.ftl` words). The shell's
+/// `folderKind` uses the same numbers for the listed folder's label.
+/// The `kind` of "All" (and of a row the tree doesn't have).
+pub const KIND_ALL: i32 = 0;
+/// The `kind` of "Drive roots".
+pub const KIND_DRIVE_ROOTS: i32 = 1;
+/// The `kind` of a folder's row, whose label is the folder's name.
+pub const KIND_FOLDER: i32 = 2;
+
+thread_local! {
+    /// The folder tree as shown: which folders are open, and the rows that follow (GUI thread only, beside the
+    /// controller). Each borrow is one read or one change; none calls back into another.
+    static TREE: RefCell<Tree> = RefCell::new(Tree::new(pg_platform::native::PATH_RULES));
+}
+
+/// The tree as shown, read.
+fn with<T>(read: impl FnOnce(&Tree) -> T) -> T {
+    TREE.with(|tree| read(&tree.borrow()))
+}
+
+/// The tree as shown, changed.
+fn with_mut<T>(change: impl FnOnce(&mut Tree) -> T) -> T {
+    TREE.with(|tree| change(&mut tree.borrow_mut()))
+}
+
+/// What a row shows, read off the tree as shown (the shell's click on a row: `shell::row_event`).
+pub fn row_kind(row: i32) -> RowKind {
+    with(|tree| RowKind::of(tree, row))
+}
+
+/// What a row shows, by value: the folder of a node, merged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    /// "All", and a row the tree doesn't have.
+    All,
+    /// "Drive roots".
+    DriveRoots,
+    /// A folder: its merged folder, as the tree has it.
+    Folder(Merged),
+}
+
+impl RowKind {
+    /// What `row` shows in `tree` (see [`row_kind`]): the tree's row, or "All" for a row the tree doesn't have.
+    pub fn of(tree: &Tree, row: i32) -> RowKind {
+        match pg_desktop_core::rows::row_of(row).and_then(|row| tree.row(row)) {
+            Some(Visible::Folder(n)) => RowKind::Folder(tree.folders().merged(n)),
+            Some(Visible::DriveRoots) => RowKind::DriveRoots,
+            Some(Visible::All) | None => RowKind::All,
+        }
+    }
+}
+
+/// The kind of the listed folder's label, as the tree names it (the top bar, the save dialog): the empty folder is
+/// `KIND_DRIVE_ROOTS` or `KIND_ALL` by the tree's rule (`Tree::shown_as`), any other folder `KIND_FOLDER` (its name is
+/// the label). Read off the tree as shown.
+pub fn listing_kind(folder: &Merged, recursive: bool) -> i32 {
+    with(|tree| listing_kind_of(tree, folder, recursive))
+}
+
+/// [`listing_kind`] of a given tree.
+pub fn listing_kind_of(tree: &Tree, folder: &Merged, recursive: bool) -> i32 {
+    match (folder.is_empty(), tree.shown_as(folder, recursive)) {
+        (false, _) => KIND_FOLDER,
+        (true, Some(Visible::DriveRoots)) => KIND_DRIVE_ROOTS,
+        (true, _) => KIND_ALL,
+    }
+}
+
+/// The listed folder as the tree spells it, when the tree shows it under another spelling (the start's spelled-folder
+/// step: the folder is kept as the tree has it). `None` when the folder isn't shown or is spelled the same.
+pub fn spelling_of(folder: &Merged, recursive: bool) -> Option<Merged> {
+    with(|tree| {
+        tree.row_of(folder, recursive)?;
+        let n = tree.find(folder)?;
+        let spelled = tree.folders().merged(n);
+        (spelled != *folder).then_some(spelled)
+    })
+}
+
+impl qobject::FolderModel {
+    /// The value of the row's `role` (the roles above: its name, depth, expansion, total, drives, merged and kind).
+    pub fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
+        with(|tree| {
+            let Some(v) = pg_desktop_core::rows::row_of(index.row()).and_then(|row| tree.row(row)) else {
+                return QVariant::default();
+            };
+            let (kind, total) = match v {
+                Visible::All => (KIND_ALL, tree.folders().total()),
+                Visible::DriveRoots => (KIND_DRIVE_ROOTS, tree.folders().root_files()),
+                Visible::Folder(_) => (KIND_FOLDER, 0),
+            };
+            if role == ROLE_KIND {
+                return QVariant::from(&kind);
+            }
+            let Visible::Folder(n) = v else {
+                // The words of "All folders" and "Drive roots" are the QML's (`ui.ftl`), by the row's kind.
+                return match role {
+                    ROLE_NAME | ROLE_DRIVES => QVariant::from(&QString::default()),
+                    ROLE_DEPTH => QVariant::from(&0i32),
+                    ROLE_EXPANDABLE | ROLE_EXPANDED | ROLE_MERGED => QVariant::from(&false),
+                    ROLE_TOTAL => QVariant::from(&total),
+                    _ => QVariant::default(),
+                };
+            };
+            let folders = tree.folders();
+            let Some(node) = folders.node(n) else { return QVariant::default() };
+            match role {
+                ROLE_NAME => QVariant::from(&QString::from(folders.name(n).display().as_ref())),
+                ROLE_DEPTH => QVariant::from(&qt_int(node.depth)),
+                ROLE_EXPANDABLE => QVariant::from(&folders.has_children(n)),
+                ROLE_EXPANDED => QVariant::from(&tree.is_expanded(n)),
+                ROLE_TOTAL => QVariant::from(&node.total),
+                ROLE_DRIVES => {
+                    let mounts = pg_desktop_core::app::get().catalogs().mounts().table();
+                    let names: Vec<String> = folders.volumes(n).map(|volume| mounts.volume_name(volume)).collect();
+                    QVariant::from(&QString::from(&pg_wording::volume_names(names.iter().map(String::as_str))))
+                }
+                ROLE_MERGED => QVariant::from(&folders.multi_volume(n)),
+                _ => QVariant::default(),
+            }
+        })
+    }
+
+    /// The names of the roles `data` answers, for QML.
+    pub fn role_names(&self) -> QHash<QHashPair_i32_QByteArray> {
+        let mut roles = QHash::<QHashPair_i32_QByteArray>::default();
+        for (role, name) in [
+            (ROLE_NAME, "name"),
+            (ROLE_DEPTH, "depth"),
+            (ROLE_EXPANDABLE, "expandable"),
+            (ROLE_EXPANDED, "expanded"),
+            (ROLE_TOTAL, "total"),
+            (ROLE_DRIVES, "drives"),
+            (ROLE_MERGED, "merged"),
+            (ROLE_KIND, "kind"),
+        ] {
+            roles.insert(role, QByteArray::from(name));
+        }
+        roles
+    }
+
+    /// How many rows the tree shows (the visible folders, with "All" and "Drive roots" when they are there).
+    pub fn row_count(&self, _parent: &QModelIndex) -> i32 {
+        qt_int(with(|tree| tree.rows().len()))
+    }
+
+    /// Reads the tree off the GUI thread (the app's catalog reader); it is applied when it arrives (`apply`).
+    pub fn reload(mut self: Pin<&mut Self>) {
+        let ticket = self.as_mut().rust_mut().revisions.issue();
+        let model = self.qt_thread();
+        let started = pg_span::mono_ms();
+        pg_desktop_core::app::session().tree(move |tree| {
+            // None when the read failed (the inbox says why): `apply` keeps the tree it had.
+            let tree = pg_desktop_core::app::observe(pg_model::notice::Op::Tree, tree, |e| {
+                pg_model::notice::Notice::TreeFailed { error: pg_model::notice::error_text(e) }
+            });
+            pg_desktop_core::pump::deliver(&model, move |model| model.apply(ticket, tree, started));
+        });
+    }
+
+    /// The tree read is applied. A read that failed after a tree was shown keeps that tree: a scan's reload must not move
+    /// the listed folder out of the tree (the start's gate and the saved session follow it). At the start, when no tree
+    /// was shown yet, a failed read is an empty tree, as it was. `started` is when the read was asked for (`pg_span::mono_ms`).
+    fn apply(mut self: Pin<&mut Self>, ticket: Ticket, tree: Option<FolderTree>, started: u64) {
+        tracing::debug!(
+            folders = tree.as_ref().map_or(0, FolderTree::len),
+            failed = tree.is_none(),
+            latest = self.revisions.is_latest(ticket),
+            elapsed_ms = pg_span::mono_ms().saturating_sub(started),
+            "ui.tree.read"
+        );
+        if !self.revisions.is_latest(ticket) {
+            return;
+        }
+        let failed = tree.is_none();
+        let tree = match tree {
+            Some(tree) => tree,
+            None if self.shown => return,
+            // The first read failed: no tree is installed (an empty one would read as shown, with "All" highlighted), so the
+            // window shows the failure. The start is told it failed (`loaded(true)`).
+            None => {
+                self.as_mut().set_failed(true);
+                self.loaded(true);
+                return;
+            }
+        };
+        self.as_mut().begin_reset_model();
+        with_mut(|shown| shown.replace(tree));
+        self.as_mut().end_reset_model();
+        self.as_mut().set_failed(false);
+        pg_trace::pg_stage_tree_shown();
+        self.loaded(failed);
+    }
+
+    /// Expands or collapses the folder at `row`, inserting or removing its visible descendants below it as rows.
+    pub fn toggle(mut self: Pin<&mut Self>, row: i32) {
+        let Ok(at) = usize::try_from(row) else { return };
+        // The rows it inserts or removes are the ones the tree says, from before the change.
+        let Some(plan) = with(|tree| tree.plan_toggle(at)) else { return };
+        let root = QModelIndex::default();
+        let (Some(first), Some(end)) = (qt_int_exact(plan.rows.start), qt_int_exact(plan.rows.end)) else { return };
+        let last = end - 1;
+        if plan.expand {
+            self.as_mut().begin_insert_rows(&root, first, last);
+            with_mut(|tree| tree.toggle(at));
+            self.as_mut().end_insert_rows();
+        } else {
+            self.as_mut().begin_remove_rows(&root, first, last);
+            with_mut(|tree| tree.toggle(at));
+            self.as_mut().end_remove_rows();
+        }
+        let index = self.index(row, 0, &root);
+        self.data_changed(&index, &index);
+    }
+
+    /// The tree arrived: the folders above the listed one are opened on the first arrival, and the tree is placed on the
+    /// listed folder (`treePlaced`). The tree is scrolled to it on the first arrival only: after a scan it is left as the
+    /// user left it.
+    pub fn tree_loaded(mut self: Pin<&mut Self>) {
+        let first = !self.shown;
+        self.as_mut().rust_mut().shown = true;
+        let row = self.as_mut().reveal_listing(first);
+        let current = self.current_row_of(row);
+        let reveal = first && row >= 0;
+        self.as_mut().tree_placed(current, reveal);
+    }
+
+    /// The listed folder is shown in the tree after a Reveal (or the failed files' folder): its folders above it open, and
+    /// the tree is placed on it and scrolled to it. Where the listed folder isn't in the tree, the top row is current.
+    pub fn reveal_tree(mut self: Pin<&mut Self>) {
+        let row = self.as_mut().reveal_listing(true);
+        self.as_mut().tree_placed(row.max(0), row >= 0);
+    }
+
+    /// The row of the listed folder in the tree, revealing it first when `first` (its folders above it open, a reset of the
+    /// rows); -1 when the tree has no row for it.
+    pub fn reveal_listing(mut self: Pin<&mut Self>, first: bool) -> i32 {
+        let listing = controller::listing();
+        let (folder, recursive) = (listing.folder, listing.recursive);
+        let shown = with(|tree| tree.row_of(&folder, recursive));
+        let row = match shown {
+            Some(row) => Some(row),
+            // Opening the folders above it changes the rows: a reset, as the model's rows are read again.
+            None if first && with(|tree| tree.find(&folder)).is_some() => {
+                self.as_mut().begin_reset_model();
+                let row = with_mut(|tree| tree.reveal(&folder, recursive));
+                self.as_mut().end_reset_model();
+                row
+            }
+            None => None,
+        };
+        if let Some(row) = row {
+            return to_row(Some(row));
+        }
+        // The listed folder has no row: under a folder the user collapsed, or not in the tree at all. Nothing is revealed.
+        tracing::trace!(
+            folder = %pg_platform::native::PATH_RULES.display_merged(&folder),
+            known = with(|tree| tree.find(&folder)).is_some(),
+            recursive,
+            first,
+            "ui.tree.skip"
+        );
+        -1
+    }
+
+    /// Whether the listed folder is in the tree at all, under a collapsed folder or not (`revealListing` gives -1 for both).
+    pub fn listed_known(&self) -> bool {
+        let folder = controller::listing().folder;
+        with(|tree| tree.find(&folder)).is_some()
+    }
+
+    /// The tree's current row for the listed folder, given its `revealListing` row: that row when it has one; else -1
+    /// under a folder the user collapsed, and the first row when the tree doesn't have the folder at all.
+    pub fn current_row_of(&self, row: i32) -> i32 {
+        if row >= 0 {
+            row
+        } else if self.listed_known() {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// The rows the folder at `row` sits in, outermost first: its parent, that one's parent, down to a top-level folder
+    /// (none for a top-level row). The tree pins them above its top row while that row is scrolled past.
+    pub fn pinned_rows(&self, row: i32) -> QList<i32> {
+        with(|tree| pinned(tree, row).into_iter().map(|r| to_row(Some(r))).collect())
+    }
+
+    /// The names of [`pinned_rows`](Self::pinned_rows), in the same order.
+    pub fn pinned_names(&self, row: i32) -> QStringList {
+        with(|tree| {
+            pinned(tree, row)
+                .into_iter()
+                .filter_map(|r| match tree.row(r) {
+                    Some(Visible::Folder(n)) => Some(QString::from(tree.folders().name(n).display().as_ref())),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+}
+
+/// The rows `row` sits in, outermost first (see `FolderModel::pinned_rows`).
+fn pinned(tree: &Tree, row: i32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let Some(mut at) = pg_desktop_core::rows::row_of(row) else { return rows };
+    while let Some(parent) = parent_of(tree, at) {
+        rows.push(parent);
+        at = parent;
+    }
+    rows.reverse();
+    rows
+}
+
+/// The row `at` sits in: the nearest row above it that is shallower. `None` for a top-level row.
+fn parent_of(tree: &Tree, at: usize) -> Option<usize> {
+    let depth = depth_of(tree, at)?;
+    (0..at).rev().find(|&r| depth_of(tree, r).is_some_and(|d| d < depth))
+}
+
+/// The depth of a row as the tree shows it: a folder's depth, 0 for the first two rows. `None` for no row.
+fn depth_of(tree: &Tree, row: usize) -> Option<u32> {
+    match tree.row(row)? {
+        Visible::Folder(n) => tree.folders().node(n).map(|node| node.depth),
+        Visible::All | Visible::DriveRoots => Some(0),
+    }
+}

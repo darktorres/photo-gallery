@@ -1,0 +1,35 @@
+[package]
+name = "pg-desktop-media"
+# The link name of this crate's cxx-qt export: the desktop app includes the GPU device's header through it (build.rs).
+links = "pg-desktop-media"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+
+[lib]
+# The media's unit tests link Qt, so they run with Qt's bin on PATH, as the desktop's do (`just test`).
+doctest = false
+
+[dependencies]
+pg-app = { path = "../app" }
+pg-client = { path = "../client" }
+pg-desktop-core = { path = "../desktop-core" }
+pg-model = { path = "../model" }
+pg-platform = { path = "../platform" }
+pg-render = { path = "../render" }
+pg-wording = { path = "../wording" }
+cxx.workspace = true
+cxx-qt.workspace = true
+cxx-qt-lib.workspace = true
+cxx-qt-lib.features = ["qt_gui", "qt_qml"]
+tracing.workspace = true
+
+[build-dependencies]
+cxx-qt-build.workspace = true
+# The build reads its content key through the registry (`pg_env`), so an empty value is unset as everywhere else.
+pg-env = { path = "../env" }

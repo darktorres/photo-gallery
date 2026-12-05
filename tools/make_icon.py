@@ -1,13 +1,13 @@
 """Makes the app icon from mascot 03: the mascot centred on a square, written as a multi-size Windows icon.
 
 Usage:
-  python make_icon.py                    # writes crates/gallery/resources/app.ico and crates/desktop/resources/app-icon.png
+  python make_icon.py                    # writes crates/gallery/resources/app.ico and crates/desktop-shared/resources/app-icon.png
   python make_icon.py --preview PNG      # also writes a PNG of the 256 px version, to look at
 
-Needs Pillow. The mascot is the source picture (crates/desktop/resources/mascots/03.png); it is centred on a transparent
+Needs Pillow. The mascot is the source picture (crates/desktop-shared/resources/mascots/03.png); it is centred on a transparent
 square with a margin and drawn at 256 px, and Pillow scales that down for each size in the .ico, so the small sizes stay
 clean. Rerun after changing the mascot or the margin below. The .ico is embedded in gallery.exe for Explorer
-(crates/gallery/build.rs); the PNG is a Qt resource that sets the window and taskbar icon (crates/desktop/cpp/app_icon.cpp).
+(crates/gallery/build.rs); the PNG is a Qt resource that sets the window and taskbar icon (crates/desktop-shared/cpp/app_icon.cpp).
 """
 
 import argparse
@@ -16,9 +16,9 @@ from pathlib import Path
 from PIL import Image
 
 CRATES = Path(__file__).resolve().parents[1] / "crates"
-MASCOT = CRATES / "desktop" / "resources" / "mascots" / "03.png"
+MASCOT = CRATES / "desktop-shared" / "resources" / "mascots" / "03.png"
 OUT = CRATES / "gallery" / "resources" / "app.ico"
-PNG_OUT = CRATES / "desktop" / "resources" / "app-icon.png"
+PNG_OUT = CRATES / "desktop-shared" / "resources" / "app-icon.png"
 SIZE = 256
 # The square's side beyond the mascot's larger edge, as a fraction of it: the mascot keeps off the edges.
 MARGIN = 0.04

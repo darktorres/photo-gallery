@@ -43,6 +43,16 @@ pub enum Var {
     FfmpegStatic,
     /// The desktop build's content key, which CI sets (`Reader::Build`).
     DesktopContentKey,
+    /// The shared desktop crate's content key, which CI sets (`Reader::Build`).
+    DesktopSharedContentKey,
+    /// The media desktop crate's content key, which CI sets (`Reader::Build`).
+    DesktopMediaContentKey,
+    /// The gallery desktop crate's content key, which CI sets (`Reader::Build`).
+    DesktopGalleryContentKey,
+    /// The search desktop crate's content key, which CI sets (`Reader::Build`).
+    DesktopSearchContentKey,
+    /// The library desktop crate's content key, which CI sets (`Reader::Build`).
+    DesktopLibraryContentKey,
     /// The video build's content key, which CI sets (`Reader::Build`).
     VideoContentKey,
 }
@@ -66,6 +76,11 @@ impl Var {
             Var::QtStatic => "PG_QT_STATIC",
             Var::FfmpegStatic => "PG_FFMPEG_STATIC",
             Var::DesktopContentKey => "PG_DESKTOP_CONTENT_KEY",
+            Var::DesktopSharedContentKey => "PG_DESKTOP_SHARED_CONTENT_KEY",
+            Var::DesktopMediaContentKey => "PG_DESKTOP_MEDIA_CONTENT_KEY",
+            Var::DesktopGalleryContentKey => "PG_DESKTOP_GALLERY_CONTENT_KEY",
+            Var::DesktopSearchContentKey => "PG_DESKTOP_SEARCH_CONTENT_KEY",
+            Var::DesktopLibraryContentKey => "PG_DESKTOP_LIBRARY_CONTENT_KEY",
             Var::VideoContentKey => "PG_VIDEO_CONTENT_KEY",
         }
     }
@@ -197,6 +212,36 @@ pub const VARS: &[Spec] = &[
         doc: "Non-empty (CI sets it): the desktop build emits no path lines for its sources.",
     },
     Spec {
+        name: "PG_DESKTOP_SHARED_CONTENT_KEY",
+        kind: Kind::Text,
+        reader: Reader::Build,
+        doc: "Non-empty (CI sets it): the shared desktop build emits no path lines for its sources.",
+    },
+    Spec {
+        name: "PG_DESKTOP_MEDIA_CONTENT_KEY",
+        kind: Kind::Text,
+        reader: Reader::Build,
+        doc: "Non-empty (CI sets it): the media desktop build emits no path lines for its sources.",
+    },
+    Spec {
+        name: "PG_DESKTOP_GALLERY_CONTENT_KEY",
+        kind: Kind::Text,
+        reader: Reader::Build,
+        doc: "Non-empty (CI sets it): the gallery desktop build emits no path lines for its sources.",
+    },
+    Spec {
+        name: "PG_DESKTOP_SEARCH_CONTENT_KEY",
+        kind: Kind::Text,
+        reader: Reader::Build,
+        doc: "Non-empty (CI sets it): the search desktop build emits no path lines for its sources.",
+    },
+    Spec {
+        name: "PG_DESKTOP_LIBRARY_CONTENT_KEY",
+        kind: Kind::Text,
+        reader: Reader::Build,
+        doc: "Non-empty (CI sets it): the library desktop build emits no path lines for its sources.",
+    },
+    Spec {
         name: "PG_VIDEO_CONTENT_KEY",
         kind: Kind::Text,
         reader: Reader::Build,
@@ -304,7 +349,7 @@ pub fn flag(var: Var) -> Parsed {
 
 /// The on/off value of a flag's text: `1`, `true`, `yes` or `on` is `Some(true)`, `0`, `false`, `no` or `off` is
 /// `Some(false)`, and anything else is `None`. The match ignores case and surrounding spaces. The C++ desktop reads its
-/// flags with the same spellings (`crates/desktop/cpp/gpu_device.cpp`), and a test holds the two to one set.
+/// flags with the same spellings (`crates/desktop-media/cpp/gpu_device.cpp`), and a test holds the two to one set.
 pub fn parse(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -375,6 +420,11 @@ mod tests {
             Var::QtStatic,
             Var::FfmpegStatic,
             Var::DesktopContentKey,
+            Var::DesktopSharedContentKey,
+            Var::DesktopMediaContentKey,
+            Var::DesktopGalleryContentKey,
+            Var::DesktopSearchContentKey,
+            Var::DesktopLibraryContentKey,
             Var::VideoContentKey,
         ];
         let names: BTreeSet<&str> = VARS.iter().map(|spec| spec.name).collect();

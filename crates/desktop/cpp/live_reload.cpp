@@ -130,17 +130,24 @@ void read_qml_from_source(QQmlApplicationEngine& engine, const QUrl& main, const
     });
 }
 
-void reload_on_change(QQmlApplicationEngine& engine, const QUrl& main, const QString& source_dir, GpuDevice& gpu) {
-    const QString dir = source_folder(source_dir);
+void map_qml_folder(QQmlApplicationEngine& engine, const QString& qrc_folder, const QString& source_dir) {
+    engine.addUrlInterceptor(new SourceInterceptor(qrc_folder, source_folder(source_dir)));
+}
+
+void reload_on_change(QQmlApplicationEngine& engine, const QUrl& main, const QStringList& source_dirs, GpuDevice& gpu) {
+    QStringList dirs;
+    for (const QString& source_dir : source_dirs) dirs << source_folder(source_dir);
     auto* watcher = new QFileSystemWatcher(&engine);
     // An editor that saves by writing a new file and renaming it over the old one ends the watch on that file: the
     // folder's change brings it back.
-    auto watch_files = [watcher, dir] {
-        for (const QString& name : QDir(dir).entryList({"*.qml", "*.js"}, QDir::Files)) {
-            if (!watcher->files().contains(dir + name)) watcher->addPath(dir + name);
+    auto watch_files = [watcher, dirs] {
+        for (const QString& dir : dirs) {
+            for (const QString& name : QDir(dir).entryList({"*.qml", "*.js"}, QDir::Files)) {
+                if (!watcher->files().contains(dir + name)) watcher->addPath(dir + name);
+            }
         }
     };
-    watcher->addPath(dir);
+    for (const QString& dir : dirs) watcher->addPath(dir);
     watch_files();
 
     // One reload per save, however many change signals it makes.

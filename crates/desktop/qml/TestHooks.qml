@@ -34,6 +34,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import pg.gallery
+import pg.gallery.view
 
 Item {
     id: hooks

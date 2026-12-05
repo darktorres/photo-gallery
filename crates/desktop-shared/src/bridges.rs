@@ -1,0 +1,25 @@
+//! The cxx-qt and cxx bridges of this crate, and the state they hold, in `bridges/`. Each `<name>_bridge` is the bridge of
+//! `crate::<name>`, and each `<name>_state` is the state that bridge's QObject holds (the struct its generated code names
+//! in a public interface, so it is `pub` and lives here with it). `app_icon`, `clipboard` and `gui_app_bridge` are the
+//! window's own C++ calls. They sit in one directory because cxx-qt-build takes one directory per QML module (build.rs
+//! lists the files), so this module covers all of them.
+
+pub mod app_icon;
+pub mod clipboard;
+pub mod command_line_bridge;
+pub mod command_line_state;
+pub mod deadline_bridge;
+pub mod gui_app_bridge;
+pub mod keymap_bridge;
+pub mod keymap_state;
+pub mod mascots_bridge;
+pub mod mascots_state;
+pub mod picker_bridge;
+pub mod picker_state;
+pub mod screenshot_bridge;
+pub mod settings_bridge;
+pub mod settings_state;
+pub mod trace_bridge;
+pub mod trace_state;
+pub mod words_bridge;
+pub mod words_state;

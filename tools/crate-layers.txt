@@ -60,7 +60,17 @@ crop: catalog edit exiftool jobs model platform writeback span
 # The runner, the application layer, the front ends and the one program.
 library: analysis borders catalog crop env import jobs model platform render scan thumbcache thumbs writeback span
 app: catalog env jobs library model platform query render thumbcache writeback yandex span
-desktop: app client env log model platform render trace wording span
+# The desktop's plumbing below its area crates (option 2): the app the window holds, and the row numbers QML trades.
+desktop-core: app log model platform span wording
+# The window's shared plumbing (the command line, the controller, the key map, the pickers, the words) and the `pg.gallery` QML.
+desktop-shared: app client desktop-core env model platform trace wording
+# The area crates: the media (animation, video, GPU), the library (folders, failed files, the log), search and the gallery.
+desktop-media: app client desktop-core model platform render wording
+desktop-library: app client desktop-core desktop-shared log model platform span trace wording
+desktop-search: app client desktop-core desktop-shared log model platform render wording
+desktop-gallery: app client desktop-core desktop-library desktop-shared model platform span trace wording
+# The window's application layer: the App that holds the area crates and runs the window.
+desktop: app client desktop-core desktop-gallery desktop-library desktop-media desktop-search desktop-shared env log model platform render span trace wording
 gallery: desktop env
 
 # The developer's headless driver over the app's service (not shipped): a leaf, nothing depends on it.

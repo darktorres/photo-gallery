@@ -495,7 +495,7 @@ Written down so none is forgotten. Each line says what is still open; nothing he
 ### Not yet verified
 
 - `specta(type = u8)` on enums: checked by reading specta `=2.0.0-rc.28` source only, not by a build.
-- Every compile, test and QML check: none has run. The validation list is in the Verification section.
+- Validation results so far: `cargo check --workspace --all-targets` passes; `cargo test --workspace --no-fail-fast --features pg-driver/fault` passed except four tests (fixed in `6184c198`, and each rerun by name; the full suite was not rerun after those fixes); `just lint` exits 0 (`ceee3d4b`, `8f94ce04`, `7e69fa18`); `just qmltest` passes 205 of 205; `just test-qt` and `check-linux` reported green. Still not run: `just perf`, bench regeneration, screenshot re-recording (windowed run), and the runtime checks in the Verification section.
 - Performance figures (0.73 s, 2.8 s, 5.2 s, 0.54 s over 1M links; 0.3 s; 1.4 to 2.5 s) come from a simplified schema on SQLite 3.54.1. They are indicative only.
 - Rating-bar widths (about 250 to 500 px, 800+ px) are estimates, not measurements.
 - `★` in Segoe UI falls back to another font; check in a windowed run.

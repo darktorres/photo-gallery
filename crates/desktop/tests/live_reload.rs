@@ -2,6 +2,12 @@
 //! module is read from there, and not from the copy compiled into the program. The engine needs a Qt application on the main
 //! thread, so this target has its own `main` (`harness = false` in Cargo.toml) rather than cargo's test harness.
 
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "this check reports each failure and its pass on the console, since it has no test harness"
+)]
+
 #[cfg(debug_assertions)]
 fn main() {
     // The application lives until `main` returns: the engine is a `QObject`, and Qt needs an application to make one.

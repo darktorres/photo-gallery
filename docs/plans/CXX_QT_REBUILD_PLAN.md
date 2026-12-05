@@ -1,6 +1,6 @@
 # cxx-qt rebuild cost: approved plan
 
-> Record: content as of commit `7613ab1d`, 2026-12-04.
+> Record: content as of commit `9246e9d9`, 2026-12-04.
 
 Status: investigation complete. All four options are approved. No repo source has changed yet. Pushing to the fork, the rev bump, and commits still need an explicit go-ahead (section 6). Open investigation items are in section 7.
 
@@ -147,31 +147,34 @@ Verification results (the patched fork is a scratch clone at `dea85563`; the ser
 
 ### 4.3 Option 1: incremental cxx-qt-build (fork, on top of 4)
 
-Design:
+Built in the scratch fork clone, committed as `0afb6b5c` on top of `d680d8e7` and not pushed: `qt-build-utils/src/cache.rs` (digest, executable identity, stamp check and record), the moc, qmlcachegen (both functions) and rcc wrappers, and `cxx-qt-build/src/object_cache.rs`. In `cxx-qt-build/src/lib.rs`, generated and registered sources move from `cc_builder` into a new `CxxQtBuilder::sources` list.
 
-- A manifest in `OUT_DIR` keyed on each input's content hash plus its arguments and tool path.
-  - moc: header content, include and define arguments, moc executable path and version.
-  - qmlcachegen: the QML file's content, the `qmldir` and qrc arguments, executable path and version. Tested so far on a synthetic module (section 4.3, risks).
-  - rcc: resource content and arguments.
-- Skip a tool when its key is unchanged, and reuse the stored output.
-- Object cache: compile each source on its own with `cc::Build::compile_intermediates`, keep the objects in `OUT_DIR/objs`, and archive them with `cc::Build::create_archive` (public, `cc-1.9.0/src/lib.rs:2419`). Reuse an object when its source and flags are unchanged.
+Design as built:
 
-Evidence so far:
+- Tool caches. A key is a digest of the input content, the arguments, and the executable's path, size and mtime. The key is written to `<output>.key` after the tool succeeds. The output is reused when the stored key matches and the outputs exist.
+  - moc: the input header's bytes, the URI, and the include arguments.
+  - qmlcachegen: the QML file, the `qmldir`, the qrc, and the arguments. The loader has its own key over the `qmldir`, the qrc and the resource list.
+  - rcc: the qrc, every file it lists, the resource name, and the arguments. The first cold build found a bug in `rcc --list`: CRLF left a `\r` on each path. `list` now splits lines with `lines()`.
+- Object cache. The key of a source is the compiler's path and identity, its environment, the arguments from `Build::get_compiler()` (which include the `-I` directories), the source bytes, and the bytes of every header reached through `#include`. The scan resolves headers through `-I`, `-isystem` and `/I`. Stale sources compile in one batch: a clone of `cc_builder` with the stale files added, through `compile_intermediates`. Keys and object paths are kept in `OUT_DIR/cxx-qt-objects`, outside the cleaned `cxxqtbuild` folder. The archive is `cc::Build::new().objects(all).compile(...)`. This replaces the `create_archive` in the earlier design: the locked cc 1.2.56 has no public `create_archive`.
+- User files added through `cc_builder(callback)` stay in `cc_builder`. They compile on every build, as before.
 
-- Mechanic verified in a scratch crate (`scratchpad\archive-test`): per-source compile, kept objects, and archive with `create_archive` produce a working library. Changing one source recompiled only that object, and the program printed the right result (111, then 112 after the edit). `cc::Build` implements `Clone`.
-- qmlcachegen's output for `A.qml` did not change when `B.qml`'s content or interface changed, or when `qmldir` got a comment line. It did change when `A.qml` itself changed. This is from a synthetic module (scratchpad `qmltest\`).
-- moc output was byte-identical on two runs over `animation_bridge.cxxqt.h`, with my own include set.
+Results on `examples/qml_features`, scratch clone:
 
-Risks and tests required before the fork change is accepted:
+- Cold build passes with the tool caches and the object cache. The object cache writes 75 records.
+- Touch the mtime of a registered QML file, content unchanged, so the build script reruns: 12 s. The rewritten outputs are `flag_check.obj` (cc's own probe, which runs every build) and two `call-initializers` objects (a separate builder, outside the cache). No tool stamp or source object is rewritten.
+- Append a comment to `ContainersPage.qml`: 12.6 s. Rewritten: that file's qmlcachegen stamp and output, the rcc stamp, the rcc output, and the rcc object. The qmlcachegen output for that file was byte-identical, so its object was reused. The rcc object is rebuilt because the resource embeds the file.
+- Edit `cpp/custom_object.h`, which four sources include: 19.4 s. Ten objects were rewritten, all from sources that include the header or from its moc output.
+- Clean-build comparison after the header edit: 78 objects each. 77 match by SHA-256. The one that differs is the rcc object, and the cause is not the cache. rcc stores each input file's modification time in the resource data. With identical bytes, changing only `qmldir`'s mtime changed the rcc output (two lines differed). Two clean builds with the same content also gave different rcc objects. So the rcc object is not reproducible across builds, and the cache keeps the object from the last build that ran rcc. The resource's stored timestamps can therefore be older than a clean build's. The resource contents are the same.
+- Not reproduced: after the first tool-cache cold build, one no-change run regenerated 60 moc outputs. Two later runs regenerated none, and the object-cache runs rewrote none. The cause is unknown.
 
-- A missed dependency gives a stale output. Test each key input: bridge content, moc include paths, Qt version, `qmldir` component list (not yet tested), qrc content (not yet tested), tool path.
-- The assumption that moc reads only its input file is untested. Test with a header that includes another header whose content changes.
-- cxx-qt's real include and define setup is untested. The synthetic tests used different setups.
-- Validation against a clean build: compare moc and QML outputs and the final archive.
+Limits and gaps, still open:
 
-Verification of the goal:
-
-- Repeat the bridge touch. Expected: moc and QML for unchanged inputs are skipped.
+- Not followed: headers included through a macro, `#include_next`, and headers that come from the compiler environment (`INCLUDE`). Only the environment's text is in the key.
+- moc: the key covers the input header only. moc may also read files named by `Q_PLUGIN_METADATA(FILE "...")`; that is not verified here, and such files are not in the key.
+- Not tested: a change to `qmldir` alone, and the component list it holds.
+- Not built: the desktop app (`photo-gallery`) and the other examples with these changes. The desktop build uses the pinned fork rev, so it needs a rev bump or a `--config` patch to test.
+- The archive is built with a fresh `cc::Build`, so options set only on `cc_builder` through the callback (such as `link_lib_modifier`) do not reach it. The crate's own builder never sets them.
+- Timings of uncached and cached desktop builds were not measured with this change.
 
 ### 4.4 Option 2: area crates and QML modules (repo)
 

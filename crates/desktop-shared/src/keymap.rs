@@ -11,7 +11,7 @@ use pg_desktop_core::rows::{qt_int, to_row};
 
 use cxx_qt_lib::QString;
 use pg_client::controller::panels::PanelKind;
-use pg_client::keys::{self, Global, GridKey, Key, Media, Mods, Panel, Shown, Viewer};
+use pg_client::keys::{self, Global, GridKey, Key, Line, Media, Mods, Panel, Shown, Viewer};
 
 // Qt's key codes (`Qt::Key`) and modifier flags (`Qt::KeyboardModifier`): the values of Qt's stable ABI.
 const KEY_ESCAPE: i32 = 0x0100_0000;
@@ -163,7 +163,7 @@ fn viewer_of(key: i32, modifiers: i32, kind: i32, has_borders: bool) -> (i32, i3
 
 /// The viewer's hint line as chips: its keys and labels (`pg_wording::hint_chips`), at the same indices.
 fn viewer_chips(kind: i32, has_borders: bool) -> (Vec<String>, Vec<String>) {
-    pg_wording::hint_chips(&keys::viewer_hint(media_of(kind), shown_of(kind, has_borders)))
+    pg_wording::hint_chips(&keys::viewer_hint(media_of(kind), shown_of(kind, has_borders)), Line::Viewer)
 }
 
 /// The word at `index` as a Qt string; empty when there is none there.
@@ -187,7 +187,7 @@ impl qobject::KeyMap {
 
     /// The grid's hint line, from `keys::grid_hint` and worded by `pg_wording::hint`.
     pub fn grid_hint(&self, detection: bool) -> QString {
-        QString::from(&pg_wording::hint(&keys::grid_hint(detection)))
+        QString::from(&pg_wording::hint(&keys::grid_hint(detection), Line::Grid))
     }
 
     /// The Yandex panels' action code for a key press (-1 when the panel doesn't use it).

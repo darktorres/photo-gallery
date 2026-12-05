@@ -25,7 +25,7 @@ use pg_model::yandex::{RequestError, SaveFailure, Saved, SearchError, SimilarNot
 
 pub use message::{Message, refused_reason, render};
 use pg_client::input::day_text;
-use pg_client::keys::Hint;
+use pg_client::keys::{Hint, Line};
 pub use places::Places;
 pub use words::{set_pseudo, ui};
 
@@ -415,12 +415,12 @@ pub const HINT_SEPARATOR: &str = "ui-hint-separator";
 pub const SELECTION_LINE: &str = "ui-selection-line";
 
 /// A key hint line: each label's key and label (`locales/en/ui.ftl`), a space between them, the lines joined by the separator
-/// entry.
-pub fn hint(labels: &[Hint]) -> String {
+/// entry. `line` says which line the labels are on, for the keys worded per line (`Hint::key_id`).
+pub fn hint(labels: &[Hint], line: Line) -> String {
     let words: Vec<String> = labels
         .iter()
         .map(|label| {
-            let (key, text) = key_and_label(*label);
+            let (key, text) = key_and_label(*label, line);
             if text.is_empty() { key } else { format!("{key} {text}") }
         })
         .collect();
@@ -429,13 +429,13 @@ pub fn hint(labels: &[Hint]) -> String {
 
 /// A key hint line as chips: each label's key and its label (empty for a key alone), in the line's order. The viewer shows
 /// each key in its own chip, with its label beside it.
-pub fn hint_chips(labels: &[Hint]) -> (Vec<String>, Vec<String>) {
-    labels.iter().map(|label| key_and_label(*label)).unzip()
+pub fn hint_chips(labels: &[Hint], line: Line) -> (Vec<String>, Vec<String>) {
+    labels.iter().map(|label| key_and_label(*label, line)).unzip()
 }
 
-/// A label's key and the text after it (empty when it has none).
-fn key_and_label(label: Hint) -> (String, String) {
-    let key = ui(label.key_id(), 0.0, "", "");
+/// A label's key on `line` and the text after it (empty when it has none).
+fn key_and_label(label: Hint, line: Line) -> (String, String) {
+    let key = ui(label.key_id(line), 0.0, "", "");
     let text = label.label_id().map(|id| ui(id, 0.0, "", "")).unwrap_or_default();
     (key, text)
 }
@@ -1029,15 +1029,15 @@ mod tests {
 
     #[test]
     fn the_key_hints_are_worded() {
-        use pg_client::keys::{self, Media, Shown};
+        use pg_client::keys::{self, Line, Media, Shown};
         assert_eq!(
-            hint(&keys::grid_hint(true)),
+            hint(&keys::grid_hint(true), Line::Grid),
             "Click to select · double-click, Enter or Space to view · 0–5 rate · R / Shift+R turn · arrows move · F filters · \
              B borders · N not a border · Ctrl+wheel or Ctrl+/− resize"
         );
         let still = Shown { has_borders: false, still: true, video: false };
         let chips = |media| {
-            let (keys, labels) = hint_chips(&keys::viewer_hint(media, still));
+            let (keys, labels) = hint_chips(&keys::viewer_hint(media, still), Line::Viewer);
             keys.into_iter().zip(labels).collect::<Vec<(String, String)>>()
         };
         let pair = |key: &str, label: &str| (key.to_string(), label.to_string());
@@ -1065,7 +1065,7 @@ mod tests {
             vec![pair("← →", "step"), pair("K", "play/pause"), pair("M", "mute")]
         );
         assert_eq!(
-            hint(&keys::viewer_hint(Media::Video, still)),
+            hint(&keys::viewer_hint(Media::Video, still), Line::Viewer),
             "← → step · K play/pause · M mute · 0–5 rate · ↑ 4 · ↓ 1 · R ⟲ · Shift+R ⟳ · H hide · Esc close"
         );
     }

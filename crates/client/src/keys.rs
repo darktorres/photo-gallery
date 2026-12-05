@@ -304,6 +304,21 @@ pub enum Media {
     Video,
 }
 
+/// Which key hint line a label is worded for: the grid's or the viewer's. A label's key can differ between the two lines
+/// (`Hint::key_id` takes the line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    /// The grid's hint line.
+    Grid,
+    /// The viewer's hint line.
+    Viewer,
+}
+
+impl Line {
+    /// Both lines.
+    pub const ALL: [Line; 2] = [Line::Grid, Line::Viewer];
+}
+
 /// A label of a key hint line: a key and, for most, what it does. Each part's words are an entry of `locales/en/ui.ftl`
 /// (`key_id`, `label_id`); a hint line's text joins a key and its label with a space (`pg_wording::hint`), and the viewer's
 /// line shows each one as a chip (`pg_wording::hint_chips`).
@@ -385,32 +400,33 @@ impl Hint {
         Hint::Close,
     ];
 
-    /// The entry of `locales/en/ui.ftl` that words this label's key.
-    pub fn key_id(self) -> &'static str {
-        match self {
-            Hint::Select => "ui-hint-select-key",
-            Hint::View => "ui-hint-view-key",
-            Hint::Rate => "ui-hint-rate-key",
-            Hint::Turn => "ui-hint-turn-key",
-            Hint::Arrows => "ui-hint-arrows-key",
-            Hint::Filters => "ui-hint-filters-key",
-            Hint::Borders => "ui-hint-borders-key",
-            Hint::NotBorder => "ui-hint-not-border-key",
-            Hint::Resize => "ui-hint-resize-key",
-            Hint::Step => "ui-hint-step-key",
-            Hint::Play => "ui-hint-play-key",
-            Hint::Mute => "ui-hint-mute-key",
-            Hint::UpFour => "ui-hint-up-four-key",
-            Hint::DownOne => "ui-hint-down-one-key",
-            Hint::TurnBack => "ui-hint-turn-back-key",
-            Hint::TurnOn => "ui-hint-turn-on-key",
-            Hint::Zoom => "ui-hint-zoom-key",
-            Hint::OneToOne => "ui-hint-one-to-one-key",
-            Hint::RealSize => "ui-hint-real-size-key",
-            Hint::Loupe => "ui-hint-loupe-key",
-            Hint::FindSimilar => "ui-hint-find-similar-key",
-            Hint::Hide => "ui-hint-hide-key",
-            Hint::Close => "ui-hint-close-key",
+    /// The entry of `locales/en/ui.ftl` that words this label's key on `line`. Every key is the same on both lines today,
+    /// so each arm ignores the line; a key that differs between the lines gets an arm per line.
+    pub fn key_id(self, line: Line) -> &'static str {
+        match (self, line) {
+            (Hint::Select, _) => "ui-hint-select-key",
+            (Hint::View, _) => "ui-hint-view-key",
+            (Hint::Rate, _) => "ui-hint-rate-key",
+            (Hint::Turn, _) => "ui-hint-turn-key",
+            (Hint::Arrows, _) => "ui-hint-arrows-key",
+            (Hint::Filters, _) => "ui-hint-filters-key",
+            (Hint::Borders, _) => "ui-hint-borders-key",
+            (Hint::NotBorder, _) => "ui-hint-not-border-key",
+            (Hint::Resize, _) => "ui-hint-resize-key",
+            (Hint::Step, _) => "ui-hint-step-key",
+            (Hint::Play, _) => "ui-hint-play-key",
+            (Hint::Mute, _) => "ui-hint-mute-key",
+            (Hint::UpFour, _) => "ui-hint-up-four-key",
+            (Hint::DownOne, _) => "ui-hint-down-one-key",
+            (Hint::TurnBack, _) => "ui-hint-turn-back-key",
+            (Hint::TurnOn, _) => "ui-hint-turn-on-key",
+            (Hint::Zoom, _) => "ui-hint-zoom-key",
+            (Hint::OneToOne, _) => "ui-hint-one-to-one-key",
+            (Hint::RealSize, _) => "ui-hint-real-size-key",
+            (Hint::Loupe, _) => "ui-hint-loupe-key",
+            (Hint::FindSimilar, _) => "ui-hint-find-similar-key",
+            (Hint::Hide, _) => "ui-hint-hide-key",
+            (Hint::Close, _) => "ui-hint-close-key",
         }
     }
 

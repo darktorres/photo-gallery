@@ -190,9 +190,11 @@ mod tests {
     fn the_qml_words_and_the_ui_entries_are_the_same_set() {
         let mut used = ids_in_qml();
         used.extend(ids_in_native());
-        for hint in pg_client::keys::Hint::ALL {
-            used.insert(hint.key_id().to_string());
-            used.extend(hint.label_id().map(str::to_string));
+        for line in pg_client::keys::Line::ALL {
+            for hint in pg_client::keys::Hint::ALL {
+                used.insert(hint.key_id(line).to_string());
+                used.extend(hint.label_id().map(str::to_string));
+            }
         }
         used.extend([pg_wording::HINT_SEPARATOR, pg_wording::SELECTION_LINE].map(str::to_string));
         used.extend(references());

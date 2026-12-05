@@ -20,7 +20,10 @@ use pg_model::media::MediaType;
 use pg_model::notice::Notice;
 use pg_model::player::PlayerError;
 use pg_model::progress::{PassPhase, PreparePhase, Progress};
-use pg_model::query::{BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape};
+use pg_model::query::{
+    BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape, VerdictFilter,
+};
+use pg_model::verdict::Verdict;
 use pg_model::yandex::{RequestError, SaveFailure, Saved, SearchError, SimilarNote, YandexStatus};
 
 pub use message::{Message, refused_reason, render};
@@ -118,6 +121,7 @@ pub fn choice_label(choice: &Choice) -> String {
         Choice::Ext(ext) if ext.is_empty() => render(&Message::ExtNone),
         Choice::Ext(ext) => ext.clone(),
         Choice::Rating(rating) => rating_label(*rating),
+        Choice::Verdict(verdict) => verdict_label(*verdict),
         Choice::Shape(shape) => shape_label(*shape),
         Choice::Status(status) => status_label(*status),
         Choice::Border(border) => border_label(*border),
@@ -131,6 +135,27 @@ fn rating_label(rating: RatingFilter) -> String {
         RatingFilter::Unrated => format!("{} {}", rating_symbol(0), ui("ui-unrated", 0.0, "", "")),
         RatingFilter::Stars(stars) => rating_symbol(stars.get()).to_string(),
     }
+}
+
+/// A verdict's label: its symbol and its word (the symbol first, as a rating's). Unjudged has no symbol, so its word
+/// alone. The verdict chips show this same label.
+fn verdict_label(verdict: VerdictFilter) -> String {
+    match verdict {
+        VerdictFilter::Unjudged => ui("ui-verdict-unjudged", 0.0, "", ""),
+        VerdictFilter::Is(verdict) => {
+            let word = match verdict {
+                Verdict::Reject => ui("ui-verdict-reject", 0.0, "", ""),
+                Verdict::Maybe => ui("ui-verdict-maybe", 0.0, "", ""),
+                Verdict::Pick => ui("ui-verdict-pick", 0.0, "", ""),
+            };
+            format!("{} {word}", verdict_symbol(verdict.code()))
+        }
+    }
+}
+
+/// The fix mark's filter words: "needs work", or "not marked for work" (the fix box's two choices).
+fn fix_label(fix: bool) -> String {
+    if fix { ui("ui-needs-work", 0.0, "", "") } else { ui("ui-not-marked-for-work", 0.0, "", "") }
 }
 
 /// What `q` keeps, in one line: "all files" when it filters nothing. Every word is the bundle's: each chosen value is
@@ -152,6 +177,9 @@ pub fn describe(q: &Query) -> String {
     }
     if !q.ratings.is_empty() {
         parts.push(chosen(ListFacet::Ratings));
+    }
+    if !q.verdicts.is_empty() {
+        parts.push(chosen(ListFacet::Verdicts));
     }
     if ranged(&q.size_mb) {
         parts.push(render(&Message::FilterRangeMb { from: q.size_mb.min, to: q.size_mb.max }));
@@ -182,6 +210,9 @@ pub fn describe(q: &Query) -> String {
     }
     if let Some(m) = q.border_marked {
         parts.push(render(&if m { Message::FilterBordersMarked } else { Message::FilterBordersNotMarked }));
+    }
+    if let Some(fix) = q.fix {
+        parts.push(fix_label(fix));
     }
     if !q.name.is_empty() {
         parts.push(render(&Message::FilterName { name: q.name.clone() }));
@@ -1103,5 +1134,16 @@ mod tests {
         let borders = FoundBorders { marked: true, cut: [1, 2, 3, 4], classes: &classes };
         assert_eq!(borders_info(Some(borders)), "   borders black, colored (L 1 T 2 R 3 B 4 px) — marked not a border");
         assert_eq!(borders_info(None), "");
+    }
+
+    #[test]
+    fn a_verdict_chip_is_its_symbol_and_word_and_the_fix_mark_its_word() {
+        assert_eq!(choice_label(&Choice::Verdict(VerdictFilter::Unjudged)), "Unjudged");
+        let reject = VerdictFilter::Is(Verdict::Reject);
+        assert_eq!(choice_label(&Choice::Verdict(reject)), format!("{} Reject", verdict_symbol(1)));
+        let q = Query { verdicts: vec![reject], fix: Some(true), ..Query::default() };
+        assert_eq!(describe(&q), format!("{} Reject · Needs work", verdict_symbol(1)));
+        let unmarked = Query { fix: Some(false), ..Query::default() };
+        assert_eq!(describe(&unmarked), "Not marked for work");
     }
 }

@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::media::MediaType;
-use crate::query::BorderFacet;
+use crate::query::{BorderFacet, VerdictFilter};
 
 /// What the filter bar shows next to its choices, for a view's folder.
 #[derive(Default, Debug, PartialEq)]
@@ -20,4 +20,6 @@ pub struct Facets {
     pub exts: Vec<(String, i64)>,
     /// Per border value (`BorderFacet::iter()`'s order), the same way.
     pub borders: Vec<(BorderFacet, i64)>,
+    /// Per verdict chip (`VerdictFilter::ALL`'s order: unjudged, then reject, maybe and pick), the same way.
+    pub verdicts: Vec<(VerdictFilter, i64)>,
 }

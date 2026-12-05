@@ -26,6 +26,8 @@ pub mod qobject {
         Borders,
         /// The ratings.
         Ratings,
+        /// The verdicts: unjudged, then reject, maybe and pick.
+        Verdicts,
         /// The extensions of the folder.
         Exts,
     }
@@ -41,6 +43,8 @@ pub mod qobject {
         #[qproperty(i32, duplicates_index, cxx_name = "duplicatesIndex", READ, WRITE, NOTIFY, FINAL)]
         /// The review box: 0 either way; 1 borders not marked; 2 borders marked as not a border.
         #[qproperty(i32, border_marked_index, cxx_name = "borderMarkedIndex", READ, WRITE, NOTIFY, FINAL)]
+        /// The fix box: 0 either way; 1 files marked as needing work; 2 files not marked.
+        #[qproperty(i32, fix_index, cxx_name = "fixIndex", READ, WRITE, NOTIFY, FINAL)]
         /// Files in the folder, unfiltered, and those the query keeps (`countFacets()`).
         #[qproperty(i32, total, READ, WRITE, NOTIFY, FINAL)]
         #[qproperty(i32, matching, READ, WRITE, NOTIFY, FINAL)]
@@ -74,6 +78,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "chooseBorderMarked"]
         fn choose_border_marked(self: Pin<&mut Filters>, index: i32);
+
+        /// The user chose the fix box's index (`fixIndex` then shows it).
+        #[qinvokable]
+        #[cxx_name = "chooseFix"]
+        fn choose_fix(self: Pin<&mut Filters>, index: i32);
 
         /// The user changed the query.
         #[qsignal]

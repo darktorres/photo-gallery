@@ -42,6 +42,8 @@ pub mod qobject {
         Borders,
         /// The ratings.
         Ratings,
+        /// The verdicts: unjudged, then reject, maybe and pick.
+        Verdicts,
         /// The extensions of the folder.
         Exts,
     }

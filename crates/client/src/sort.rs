@@ -4,7 +4,7 @@
 use pg_model::query::{Sort, SortKey};
 
 /// The sort box's keys, in its order (the names are TopBar's `sortNames`).
-pub const KEYS: [SortKey; 14] = [
+pub const KEYS: [SortKey; 15] = [
     SortKey::Name,
     SortKey::Extension,
     SortKey::Size,
@@ -18,6 +18,7 @@ pub const KEYS: [SortKey; 14] = [
     SortKey::AspectRatio,
     SortKey::Duration,
     SortKey::Frames,
+    SortKey::Verdict,
     SortKey::Borders,
 ];
 

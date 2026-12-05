@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::date::Day;
 use crate::media::MediaType;
 use crate::rating::{Rating, RatingError};
+use crate::verdict::{Verdict, VerdictError};
 
 /// Upright shape. Within 1% of square counts as square.
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -131,6 +132,49 @@ impl From<RatingFilter> for u8 {
     }
 }
 
+/// A verdict the query keeps: unjudged, or one verdict. In JSON, 0 is unjudged and 1 to 3 the verdicts
+/// (`Verdict::code`). A verdict is the user's cull, catalog only; it is not a fact of the file.
+#[cfg_attr(feature = "specta", derive(specta::Type), specta(type = u8))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub enum VerdictFilter {
+    /// No verdict yet: the file has none (`Option::None` of a `Verdict`).
+    Unjudged,
+    /// The file has this verdict.
+    Is(Verdict),
+}
+
+impl VerdictFilter {
+    /// Every choice the filter bar offers, in its order: unjudged, then reject, maybe and pick.
+    pub const ALL: [VerdictFilter; 4] = [
+        VerdictFilter::Unjudged,
+        VerdictFilter::Is(Verdict::Reject),
+        VerdictFilter::Is(Verdict::Maybe),
+        VerdictFilter::Is(Verdict::Pick),
+    ];
+}
+
+impl TryFrom<u8> for VerdictFilter {
+    type Error = VerdictError;
+
+    /// 0 is unjudged; a number from 1 to 3 is its verdict; anything else is refused as [`Verdict`] refuses it.
+    fn try_from(n: u8) -> Result<VerdictFilter, VerdictError> {
+        match n {
+            0 => Ok(VerdictFilter::Unjudged),
+            n => Verdict::try_from(n).map(VerdictFilter::Is),
+        }
+    }
+}
+
+impl From<VerdictFilter> for u8 {
+    fn from(filter: VerdictFilter) -> u8 {
+        match filter {
+            VerdictFilter::Unjudged => 0,
+            VerdictFilter::Is(verdict) => verdict.code(),
+        }
+    }
+}
+
 /// What a view sorts by.
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +209,9 @@ pub enum SortKey {
     Duration,
     /// Frames in the file: animated images and videos with the most first.
     Frames,
+    /// The verdict: reject, maybe, then pick in ascending order (reversed when it runs down); unjudged files last
+    /// either way.
+    Verdict,
     /// The largest share of the image borders take on any one side; files without borders last.
     Borders,
 }
@@ -254,6 +301,9 @@ pub struct Query {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     /// The ratings the query shows.
     pub ratings: Vec<RatingFilter>,
+    /// The verdicts the query shows: unjudged, or one of the verdicts (catalog only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verdicts: Vec<VerdictFilter>,
     #[serde(skip_serializing_if = "Range::is_empty")]
     /// The size in megabytes.
     pub size_mb: Range,
@@ -286,6 +336,9 @@ pub struct Query {
     /// found and not marked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border_marked: Option<bool>,
+    /// The fix mark: Some(true), files marked as needing work; Some(false), files not marked (catalog only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<bool>,
     /// Part of the file name, any case.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
@@ -301,6 +354,8 @@ pub enum ListFacet {
     Exts,
     /// The ratings.
     Ratings,
+    /// The verdicts.
+    Verdicts,
     /// The shapes.
     Shapes,
     /// The import statuses.
@@ -318,6 +373,8 @@ pub enum Choice {
     Ext(String),
     /// A rating.
     Rating(RatingFilter),
+    /// A verdict.
+    Verdict(VerdictFilter),
     /// A shape.
     Shape(Shape),
     /// An import status.
@@ -333,6 +390,7 @@ impl Choice {
             Choice::Type(_) => ListFacet::Types,
             Choice::Ext(_) => ListFacet::Exts,
             Choice::Rating(_) => ListFacet::Ratings,
+            Choice::Verdict(_) => ListFacet::Verdicts,
             Choice::Shape(_) => ListFacet::Shapes,
             Choice::Status(_) => ListFacet::Status,
             Choice::Border(_) => ListFacet::Borders,
@@ -390,6 +448,7 @@ impl Query {
             !self.types.is_empty(),
             !self.exts.is_empty(),
             !self.ratings.is_empty(),
+            !self.verdicts.is_empty(),
             !self.size_mb.is_empty(),
             !self.megapixels.is_empty(),
             !self.shapes.is_empty(),
@@ -400,6 +459,7 @@ impl Query {
             !self.status.is_empty(),
             !self.borders.is_empty(),
             self.border_marked.is_some(),
+            self.fix.is_some(),
             !self.name.is_empty(),
         ]
         .into_iter()
@@ -413,6 +473,7 @@ impl Query {
             ListFacet::Types => self.types.iter().map(|&t| Choice::Type(t)).collect(),
             ListFacet::Exts => self.exts.iter().map(|e| Choice::Ext(e.clone())).collect(),
             ListFacet::Ratings => self.ratings.iter().map(|&r| Choice::Rating(r)).collect(),
+            ListFacet::Verdicts => self.verdicts.iter().map(|&v| Choice::Verdict(v)).collect(),
             ListFacet::Shapes => self.shapes.iter().map(|&s| Choice::Shape(s)).collect(),
             ListFacet::Status => self.status.iter().map(|&s| Choice::Status(s)).collect(),
             ListFacet::Borders => self.borders.iter().map(|&b| Choice::Border(b)).collect(),
@@ -425,6 +486,7 @@ impl Query {
             Choice::Type(t) => self.types.contains(t),
             Choice::Ext(e) => self.exts.contains(e),
             Choice::Rating(r) => self.ratings.contains(r),
+            Choice::Verdict(v) => self.verdicts.contains(v),
             Choice::Shape(s) => self.shapes.contains(s),
             Choice::Status(s) => self.status.contains(s),
             Choice::Border(b) => self.borders.contains(b),
@@ -445,6 +507,7 @@ impl Query {
             Choice::Type(t) => flip(&mut self.types, t),
             Choice::Ext(e) => flip(&mut self.exts, e),
             Choice::Rating(r) => flip(&mut self.ratings, r),
+            Choice::Verdict(v) => flip(&mut self.verdicts, v),
             Choice::Shape(s) => flip(&mut self.shapes, s),
             Choice::Status(s) => flip(&mut self.status, s),
             Choice::Border(b) => flip(&mut self.borders, b),
@@ -585,8 +648,47 @@ mod tests {
         assert_eq!(Sort::default(), Sort { key: SortKey::Name, descending: false });
         assert_eq!(
             SortKey::iter().count(),
-            14,
-            "there are 14 sort keys: a new or removed key changes the sort menu and its stored views"
+            15,
+            "there are 15 sort keys: a new or removed key changes the sort menu and its stored views"
         );
+    }
+
+    #[test]
+    fn a_verdict_filter_is_zero_for_unjudged_or_the_verdict() {
+        assert_eq!(VerdictFilter::try_from(0), Ok(VerdictFilter::Unjudged));
+        assert_eq!(VerdictFilter::try_from(3), Ok(VerdictFilter::Is(Verdict::Pick)));
+        assert!(VerdictFilter::try_from(4).is_err());
+        assert_eq!(u8::from(VerdictFilter::Unjudged), 0);
+        assert_eq!(u8::from(VerdictFilter::Is(Verdict::Maybe)), 2);
+        assert_eq!(VerdictFilter::ALL.len(), 4);
+    }
+
+    #[test]
+    fn a_query_with_verdicts_and_a_fix_mark_round_trips_and_counts_them() {
+        let q = Query {
+            verdicts: vec![VerdictFilter::Unjudged, VerdictFilter::Is(Verdict::Reject)],
+            fix: Some(true),
+            ..Query::default()
+        };
+        assert_eq!(serde_json::to_string(&q).unwrap(), r#"{"verdicts":[0,1],"fix":true}"#);
+        assert_eq!(serde_json::from_str::<Query>(&serde_json::to_string(&q).unwrap()).unwrap(), q);
+        assert_eq!(q.active(), 2);
+        assert_eq!(
+            q.chosen(ListFacet::Verdicts),
+            vec![Choice::Verdict(VerdictFilter::Unjudged), Choice::Verdict(VerdictFilter::Is(Verdict::Reject))]
+        );
+    }
+
+    #[test]
+    fn a_stored_query_without_verdicts_reads_as_before() {
+        let old: Query = serde_json::from_str(r#"{"ratings":[5]}"#).unwrap();
+        assert!(old.verdicts.is_empty() && old.fix.is_none());
+        assert_eq!(serde_json::to_string(&Query::default()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_stored_verdict_that_is_no_verdict_fails_the_read() {
+        assert!(serde_json::from_str::<Query>(r#"{"verdicts":[9]}"#).is_err());
+        assert!(serde_json::from_str::<Query>(r#"{"verdicts":[-1]}"#).is_err());
     }
 }

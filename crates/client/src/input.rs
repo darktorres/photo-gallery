@@ -10,6 +10,7 @@ use pg_model::date::Day;
 use pg_model::media::MediaType;
 use pg_model::query::{
     BorderFacet, Choice, DateFacet, DayEnd, End, ImportStatus, ListFacet, RangeFacet, RatingFilter, Shape,
+    VerdictFilter,
 };
 
 /// A number as typed, with a comma or a point before the decimals; `None` when it doesn't parse, isn't finite, or reads
@@ -41,6 +42,9 @@ pub fn choice(facet: ListFacet, value: &str) -> Option<Choice> {
         ListFacet::Types => MediaType::from_key(value).map(Choice::Type),
         ListFacet::Exts => Some(Choice::Ext(value.to_string())),
         ListFacet::Ratings => value.parse::<u8>().ok().and_then(|n| RatingFilter::try_from(n).ok()).map(Choice::Rating),
+        ListFacet::Verdicts => {
+            value.parse::<u8>().ok().and_then(|n| VerdictFilter::try_from(n).ok()).map(Choice::Verdict)
+        }
         ListFacet::Shapes => Shape::from_key(value).map(Choice::Shape),
         ListFacet::Status => ImportStatus::from_key(value).map(Choice::Status),
         ListFacet::Borders => BorderFacet::from_key(value).map(Choice::Border),
@@ -53,6 +57,7 @@ pub fn key_of(choice: &Choice) -> String {
         Choice::Type(t) => t.key().to_string(),
         Choice::Ext(e) => e.clone(),
         Choice::Rating(r) => u8::from(*r).to_string(),
+        Choice::Verdict(v) => u8::from(*v).to_string(),
         Choice::Shape(s) => s.key().to_string(),
         Choice::Status(s) => s.key().to_string(),
         Choice::Border(b) => b.key().to_string(),
@@ -156,6 +161,8 @@ pub fn tri_of_index(index: usize, first: bool) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use pg_model::verdict::Verdict;
+
     use super::*;
 
     #[test]
@@ -206,6 +213,7 @@ mod tests {
     fn an_unknown_list_value_is_no_choice() {
         assert!(choice(ListFacet::Types, "no-such-type").is_none());
         assert!(choice(ListFacet::Exts, "jpg").is_some());
+        assert!(choice(ListFacet::Verdicts, "4").is_none(), "a number that is no verdict chip");
     }
 
     #[test]
@@ -216,6 +224,8 @@ mod tests {
             Choice::Status(ImportStatus::Failed),
             Choice::Border(BorderFacet::Blur),
             Choice::Rating(RatingFilter::Unrated),
+            Choice::Verdict(VerdictFilter::Unjudged),
+            Choice::Verdict(VerdictFilter::Is(Verdict::Pick)),
             Choice::Ext("jpg".to_string()),
         ];
         let facets = [
@@ -224,6 +234,8 @@ mod tests {
             ListFacet::Status,
             ListFacet::Borders,
             ListFacet::Ratings,
+            ListFacet::Verdicts,
+            ListFacet::Verdicts,
             ListFacet::Exts,
         ];
         for (value, facet) in values.into_iter().zip(facets) {

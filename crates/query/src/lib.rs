@@ -4,8 +4,9 @@
 //! is read and written here too (`from_json`, `to_json`).
 //!
 //! The SQL expects the browse query's aliases: `l` the link (a grid entry: the file at one of its names), `f` its file,
-//! `a` the file's analysis (joined only without an error), `r` its rating, `m` its border mark, `mf` the link's folder's
-//! merged key (`mfolders`); the name order is `(mf.key, path_name_key(l.name), l.id)`. The stored kind, extension and border class are codes
+//! `a` the file's analysis (joined only without an error), `r` its rating, `v` its verdict, `x` its fix mark, `m` its
+//! border mark, `mf` the link's folder's merged key (`mfolders`); the name order is
+//! `(mf.key, path_name_key(l.name), l.id)`. The stored kind, extension and border class are codes
 //! (`pg_model::media::Kind::code`, `Ext::code`, `detection::Class::code`).
 
 #![forbid(unsafe_code)]
@@ -23,8 +24,9 @@ use strum::IntoEnumIterator;
 use pg_model::group_distance;
 use pg_model::media::{Ext, MediaType};
 use pg_model::name::Name;
-use pg_model::query::{BorderFacet, ImportStatus, Query, Range, RatingFilter, Shape, Sort, SortKey};
+use pg_model::query::{BorderFacet, ImportStatus, Query, Range, RatingFilter, Shape, Sort, SortKey, VerdictFilter};
 use pg_model::rules::PathRules;
+use pg_model::verdict::Verdict;
 
 // SQL used in more than one place is a macro, so every piece is a constant (`concat!`).
 
@@ -161,6 +163,45 @@ pub fn border_counts(cond: &str) -> Vec<String> {
         .collect()
 }
 
+/// The condition of a verdict value. A chosen verdict is an `EXISTS` on the alias `vf` (never `v`, the join's alias);
+/// unjudged is `v.file_id IS NULL`, the join finding no row. Never `v.verdict IN (…)` in a `WHERE`: a null-rejecting
+/// test may turn the `LEFT JOIN` into an inner join.
+fn verdict_sql(filter: VerdictFilter) -> &'static str {
+    match filter {
+        VerdictFilter::Unjudged => "v.file_id IS NULL",
+        VerdictFilter::Is(Verdict::Reject) => concat!(
+            "EXISTS (SELECT 1 FROM verdicts vf WHERE vf.file_id = f.id AND vf.verdict = ",
+            pg_model::verdict_reject!(),
+            ")"
+        ),
+        VerdictFilter::Is(Verdict::Maybe) => {
+            "EXISTS (SELECT 1 FROM verdicts vf WHERE vf.file_id = f.id AND vf.verdict = 2)"
+        }
+        VerdictFilter::Is(Verdict::Pick) => {
+            "EXISTS (SELECT 1 FROM verdicts vf WHERE vf.file_id = f.id AND vf.verdict = 3)"
+        }
+    }
+}
+
+/// The value a verdict chip counts, over the join `v` (`FILE_JOINS`): no verdict row, or this verdict's number. A count
+/// is a `SELECT` list, not a `WHERE`, so the test on the join is harmless there.
+fn verdict_count_value(filter: VerdictFilter) -> String {
+    match filter {
+        VerdictFilter::Unjudged => "v.file_id IS NULL".to_string(),
+        VerdictFilter::Is(verdict) => format!("v.verdict = {}", verdict.code()),
+    }
+}
+
+/// What `browse::read::facets` counts for verdicts, for the files that pass `cond` (the other facets' condition, as
+/// SQL): one term per chip, in `VerdictFilter::ALL`'s order (unjudged, then reject, maybe and pick), each the number of
+/// those files it holds.
+pub fn verdict_counts(cond: &str) -> Vec<String> {
+    VerdictFilter::ALL
+        .into_iter()
+        .map(|v| format!("coalesce(sum(CASE WHEN ({cond}) AND {} THEN 1 ELSE 0 END), 0)", verdict_count_value(v)))
+        .collect()
+}
+
 /// The first Unix second of the local day whose midnight is the wall-clock time bound to each `?` (the day's seconds,
 /// as `Day::seconds` has them): the first instant at which the local clock reads that midnight or later. It is the
 /// usual instant, or, where the zone's offset changes at midnight, the earlier of two instants that read it (a
@@ -193,6 +234,8 @@ pub enum Counted {
     Exts,
     /// The borders facet: whether a file has borders, and what kind.
     Borders,
+    /// The verdicts facet: its chips count each verdict as choosing it would show, so the verdict filter is left out.
+    Verdicts,
 }
 
 /// A WHERE condition and the values it binds, in order.
@@ -277,6 +320,9 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
         }
         sql.push(')');
     }
+    if !query.verdicts.is_empty() && skip != Some(Counted::Verdicts) {
+        any(&mut sql, query.verdicts.iter().map(|&v| verdict_sql(v)));
+    }
     let mut range = |column: &str, r: &Range, scale: f64| {
         for (end, op) in [(r.min, " >= ?"), (r.max, " <= ?")] {
             if let Some(v) = end {
@@ -327,6 +373,11 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
     match query.border_marked {
         Some(true) => and(&mut sql).push_str(MARKED),
         Some(false) => and(&mut sql).push_str(bordered!()),
+        None => {}
+    }
+    match query.fix {
+        Some(true) => and(&mut sql).push_str("EXISTS (SELECT 1 FROM fixes xf WHERE xf.file_id = f.id)"),
+        Some(false) => and(&mut sql).push_str("NOT EXISTS (SELECT 1 FROM fixes xf WHERE xf.file_id = f.id)"),
         None => {}
     }
     let name = query.name.trim();
@@ -435,6 +486,8 @@ pub fn key_sql(sort: Sort) -> Option<&'static str> {
         SortKey::AspectRatio => Some("CAST(1e6 * a.width / a.height AS INTEGER)"),
         SortKey::Duration => Some("a.duration_ms"),
         SortKey::Frames => Some("a.frames"),
+        // The stored number (1 reject, 2 maybe, 3 pick); an unjudged file is NULL, which sorts last either way.
+        SortKey::Verdict => Some("v.verdict"),
         // In millionths. Cuts are in stored pixels: a quarter turn (orientation 5–8) swaps the upright sides.
         SortKey::Borders => Some(concat!(
             "CASE WHEN ",
@@ -676,6 +729,11 @@ mod tests {
             assert!(border_sql(facet).contains(&format!("s.class = {} ", class.code())), "{facet:?}");
         }
         assert!(media_sql(MediaType::Video).ends_with(&pg_model::media::Kind::Video.code().to_string()));
+        assert_eq!(pg_model::verdict_reject!(), Verdict::Reject.code().to_string());
+        for verdict in [Verdict::Reject, Verdict::Maybe, Verdict::Pick] {
+            let sql = verdict_sql(VerdictFilter::Is(verdict));
+            assert!(sql.ends_with(&format!("vf.verdict = {})", verdict.code())), "{verdict:?}");
+        }
         let q = Query { exts: vec![".PNG".into(), "txt".into()], ..Query::default() };
         let c = condition(&q);
         assert_eq!(c.params, [Value::Integer(Ext::of("png").unwrap().code()), Value::Integer(-1)]);
@@ -744,6 +802,7 @@ mod tests {
                 "aspect_ratio",
                 "duration",
                 "frames",
+                "verdict",
                 "borders",
             ],
         );

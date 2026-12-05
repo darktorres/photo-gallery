@@ -199,8 +199,20 @@ mod tests {
         used.extend([pg_wording::HINT_SEPARATOR, pg_wording::SELECTION_LINE].map(str::to_string));
         used.extend(references());
         // The rating chips' and filter line's "Unrated" is worded by `pg_wording::choice_label`, which is not in the desktop's
-        // sources, so it is named here.
+        // sources, so it is named here. So are the verdict chips' words and the fix box's choices, which `choice_label`
+        // and `describe` word.
         used.insert("ui-unrated".to_string());
+        used.extend(
+            [
+                "ui-verdict-unjudged",
+                "ui-verdict-reject",
+                "ui-verdict-maybe",
+                "ui-verdict-pick",
+                "ui-needs-work",
+                "ui-not-marked-for-work",
+            ]
+            .map(str::to_string),
+        );
         let known = entries();
         assert!(!used.is_empty(), "no words.text or words.phrase call found: is the QML folder right?");
         let missing: Vec<&String> = used.difference(&known).collect();

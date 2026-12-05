@@ -22,7 +22,9 @@ use pg_model::ids::{FileId, FolderId, LinkId};
 use pg_model::media::Ext;
 use pg_model::media::MediaType;
 use pg_model::name::Name;
-use pg_model::query::{BorderFacet, DateRange, ImportStatus, Query, Range, RatingFilter, Shape, Sort, SortKey};
+use pg_model::query::{
+    BorderFacet, DateRange, ImportStatus, Query, Range, RatingFilter, Shape, Sort, SortKey, VerdictFilter,
+};
 use pg_model::rules::{Merged, PathRules};
 use pg_model::state::FileState;
 use pg_model::tree::{FolderTree, TreeBuilder};
@@ -1077,6 +1079,44 @@ fn facet_counts(rules: PathRules) {
 
 under_both_rules!(facet_counts, facet_counts_windows, facet_counts_posix);
 
+/// The verdict and fix filters keep the entries that have them, as the entries read (their own values, not the SQL's):
+/// each verdict chip (unjudged included) and each fix side, alone and with a verdict. The chips count each verdict as
+/// choosing it would show, with the verdict filter left out.
+fn verdict_and_fix_filters_keep_what_the_entries_say(rules: PathRules) {
+    let c = mixed_library(rules);
+    let folder = folder_of(&c, "");
+    let all = c.list_grid(&folder, true, &Query::default(), Sort::default()).unwrap();
+    let holds = |e: &Entry, v: VerdictFilter| match v {
+        VerdictFilter::Unjudged => e.verdict.is_none(),
+        VerdictFilter::Is(verdict) => e.verdict == Some(verdict),
+    };
+    for v in VerdictFilter::ALL {
+        let q = Query { verdicts: vec![v], ..Query::default() };
+        let want: Vec<i64> = all.iter().filter(|e| holds(*e, v)).map(|e| e.id.get()).collect();
+        assert_eq!(ids(&c, "", true, &q, Sort::default()), want, "{v:?}");
+    }
+    for fix in [true, false] {
+        let q = Query { fix: Some(fix), ..Query::default() };
+        let want: Vec<i64> = all.iter().filter(|e| e.fix == fix).map(|e| e.id.get()).collect();
+        assert_eq!(ids(&c, "", true, &q, Sort::default()), want, "fix {fix}");
+    }
+    let pick = VerdictFilter::Is(Verdict::Pick);
+    let both = Query { verdicts: vec![pick], fix: Some(true), ..Query::default() };
+    let want: Vec<i64> = all.iter().filter(|e| holds(*e, pick) && e.fix).map(|e| e.id.get()).collect();
+    assert_eq!(ids(&c, "", true, &both, Sort::default()), want, "a pick, fixed");
+    let f = c.facets(&folder, true, &Query { verdicts: vec![pick], ..Query::default() }).unwrap();
+    for (v, n) in f.verdicts {
+        let want = i64::try_from(all.iter().filter(|e| holds(*e, v)).count()).unwrap();
+        assert_eq!(n, want, "the chip {v:?} counts what choosing it shows");
+    }
+}
+
+under_both_rules!(
+    verdict_and_fix_filters_keep_what_the_entries_say,
+    verdict_and_fix_filters_keep_what_the_entries_say_windows,
+    verdict_and_fix_filters_keep_what_the_entries_say_posix
+);
+
 /// The facets as they were before the one pass: a statement per facet, each with its own scan of the folder. The
 /// reference the pass is checked against.
 fn facets_by_statements(catalog: &Catalog, merged: &Merged, recursive: bool, query: &Query) -> Result<Facets> {
@@ -1118,7 +1158,24 @@ fn facets_by_statements(catalog: &Catalog, merged: &Merged, recursive: bool, que
         let values = scope_values.iter().cloned().chain(cond.params.iter().cloned());
         borders.push((b, conn.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0))?));
     }
-    Ok(Facets { total, matching, types, exts, borders })
+    // The verdict chips, with their own predicates on the `verdicts` table (not the join's alias): unjudged is no row.
+    let cond = condition_without(query, Some(Counted::Verdicts));
+    let mut verdicts = Vec::new();
+    for v in VerdictFilter::ALL {
+        let judged = match v {
+            VerdictFilter::Unjudged => "NOT EXISTS (SELECT 1 FROM verdicts w WHERE w.file_id = f.id)".to_string(),
+            VerdictFilter::Is(verdict) => {
+                format!("EXISTS (SELECT 1 FROM verdicts w WHERE w.file_id = f.id AND w.verdict = {})", verdict.code())
+            }
+        };
+        let sql = format!(
+            "SELECT count(*) FROM {SCOPE_FROM} {FILE_JOINS} WHERE l.missing = 0 AND {scope} AND ({}) AND {judged}",
+            cond.sql
+        );
+        let values = scope_values.iter().cloned().chain(cond.params.iter().cloned());
+        verdicts.push((v, conn.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0))?));
+    }
+    Ok(Facets { total, matching, types, exts, borders, verdicts })
 }
 
 fn the_facets_in_one_pass_are_the_counts_of_a_statement_per_facet(rules: PathRules) {
@@ -1135,6 +1192,9 @@ fn the_facets_in_one_pass_are_the_counts_of_a_statement_per_facet(rules: PathRul
             ..Query::default()
         },
         Query { exts: vec!["jpg".into(), "png".into()], name: "a".into(), ..Query::default() },
+        Query { verdicts: vec![VerdictFilter::Unjudged], ..Query::default() },
+        Query { verdicts: vec![VerdictFilter::Is(Verdict::Reject)], fix: Some(false), ..Query::default() },
+        Query { fix: Some(true), ratings: vec![RatingFilter::Unrated], ..Query::default() },
     ];
     for query in &queries {
         for (text, recursive) in [("", true), ("p", false), ("p", true)] {

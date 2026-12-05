@@ -13,6 +13,8 @@ pub struct FiltersRust {
     pub duplicates_index: i32,
     /// The review box's index: 0 either way, 1 borders not marked, 2 borders marked.
     pub border_marked_index: i32,
+    /// The fix box's index: 0 either way, 1 files marked as needing work, 2 files not marked.
+    pub fix_index: i32,
     /// Files in the folder, unfiltered.
     pub total: i32,
     /// Files the query keeps.

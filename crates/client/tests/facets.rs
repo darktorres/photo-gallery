@@ -13,6 +13,7 @@ fn the_facets_keep_the_bars_order() {
             ListFacet::Status,
             ListFacet::Borders,
             ListFacet::Ratings,
+            ListFacet::Verdicts,
             ListFacet::Exts
         ]
     );

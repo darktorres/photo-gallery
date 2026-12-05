@@ -74,6 +74,8 @@ Pane {
     // The duplicates and review boxes, in their order (Filters.duplicatesIndex, borderMarkedIndex).
     readonly property list<string> duplicateChoices: [words.text("ui-any"), words.text("ui-with-duplicates"), words.text("ui-without-duplicates")]
     readonly property list<string> reviewChoices: [words.text("ui-any"), words.text("ui-not-marked"), words.text("ui-marked-not-a-border")]
+    // The fix box, in its order (Filters.fixIndex; filters.rs FIX_FIRST): any, needs work, not marked for work.
+    readonly property list<string> fixChoices: [words.text("ui-any"), words.text("ui-needs-work"), words.text("ui-not-marked-for-work")]
 
     padding: 6
 
@@ -164,6 +166,10 @@ Pane {
                     facet: FacetChoices.Ratings
                 }
                 FacetChoices {
+                    id: verdictChoices
+                    facet: FacetChoices.Verdicts
+                }
+                FacetChoices {
                     id: extChoices
                     facet: FacetChoices.Exts
                 }
@@ -182,8 +188,10 @@ Pane {
 
                 function refreshChoices() {
                     reviewBox.currentIndex = filters.borderMarkedIndex;
+                    fixBox.currentIndex = filters.fixIndex;
                     typeChoices.refresh();
                     ratingChoices.refresh();
+                    verdictChoices.refresh();
                     extChoices.refresh();
                     shapeChoices.refresh();
                     statusChoices.refresh();
@@ -238,6 +246,37 @@ Pane {
                                 bar.focusGridRequested();
                             }
                         }
+                    }
+                }
+
+                RowLayout {
+                    spacing: 4
+                    Caption {
+                        text: words.text("ui-verdict")
+                    }
+                    Repeater {
+                        model: verdictChoices
+                        delegate: Chip {
+                            // The chip's label is the verdict's wording (`pg_wording::choice_label`): symbol and word.
+                            text: label + " · " + (failed ? words.text("ui-count-failed") : pending ? words.text("ui-count-pending") : words.count(count))
+                            onClicked: {
+                                filters.toggle(Filters.Verdicts, key);
+                                bar.focusGridRequested();
+                            }
+                        }
+                    }
+                    Caption {
+                        text: words.text("ui-fix")
+                    }
+                    ComboBox {
+                        id: fixBox
+                        model: bar.fixChoices
+                        currentIndex: filters.fixIndex
+                        // Tabbed to, not clicked to (as the review box): the arrow keys step the box, not the grid.
+                        focusPolicy: Qt.TabFocus
+                        onActivated: i => filters.chooseFix(i)
+                        font.pixelSize: 12
+                        Layout.preferredWidth: 170
                     }
                 }
 

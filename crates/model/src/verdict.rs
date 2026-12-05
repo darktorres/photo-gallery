@@ -73,6 +73,15 @@ impl Verdict {
     }
 }
 
+/// The stored number of a reject, as the SQL literal that tests it (`concat!`): the one spelling of the reject's number
+/// for the SQL, beside [`Verdict::code`] for Rust. The query compiler's test pins it to `Verdict::Reject.code()`.
+#[macro_export]
+macro_rules! verdict_reject {
+    () => {
+        "1"
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

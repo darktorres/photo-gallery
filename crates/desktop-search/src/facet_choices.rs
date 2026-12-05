@@ -40,6 +40,7 @@ pub fn list_facet(kind: ChoiceFacet) -> Option<ListFacet> {
         (ChoiceFacet::Status, ListFacet::Status),
         (ChoiceFacet::Borders, ListFacet::Borders),
         (ChoiceFacet::Ratings, ListFacet::Ratings),
+        (ChoiceFacet::Verdicts, ListFacet::Verdicts),
         (ChoiceFacet::Exts, ListFacet::Exts),
     ]
     .into_iter()
@@ -74,6 +75,7 @@ fn choice_of(facet: ListFacet) -> ChoiceFacet {
         ListFacet::Status => ChoiceFacet::Status,
         ListFacet::Borders => ChoiceFacet::Borders,
         ListFacet::Ratings => ChoiceFacet::Ratings,
+        ListFacet::Verdicts => ChoiceFacet::Verdicts,
         ListFacet::Exts => ChoiceFacet::Exts,
     }
 }
@@ -154,5 +156,18 @@ impl qobject::FacetChoices {
     /// The number of rows (the list is flat, so the parent is not used).
     pub fn row_count(&self, _parent: &QModelIndex) -> i32 {
         qt_int(self.rows.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_list_facet_has_its_qml_value_and_back() {
+        // A facet with no QML value falls back to Types in `set_facet`, which would show the wrong choices silently.
+        for facet in pg_client::facets::ALL {
+            assert_eq!(list_facet(choice_of(facet)), Some(facet));
+        }
     }
 }

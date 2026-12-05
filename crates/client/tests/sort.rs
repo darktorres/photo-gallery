@@ -21,13 +21,17 @@ fn the_box_keeps_its_order_and_directions() {
             "aspect_ratio",
             "duration",
             "frames",
+            "verdict",
             "borders",
         ]
     );
     assert_eq!(sort_choice(0), Some(Sort { key: SortKey::Name, descending: false }));
     assert_eq!(sort_choice(1), Some(Sort { key: SortKey::Extension, descending: false }));
     assert_eq!(sort_choice(3), Some(Sort { key: SortKey::Modified, descending: true }));
-    assert_eq!(sort_choice(14), None);
+    // The verdict opens descending: picks, then maybes, then rejects; unjudged files last.
+    assert_eq!(sort_choice(13), Some(Sort { key: SortKey::Verdict, descending: true }));
+    assert_eq!(sort_choice(14), Some(Sort { key: SortKey::Borders, descending: true }));
+    assert_eq!(sort_choice(15), None);
 }
 
 #[test]

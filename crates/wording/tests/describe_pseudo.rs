@@ -4,7 +4,8 @@
 
 use pg_model::date::Day;
 use pg_model::media::MediaType;
-use pg_model::query::{BorderFacet, DateRange, ImportStatus, Query, Range, RatingFilter, Shape};
+use pg_model::query::{BorderFacet, DateRange, ImportStatus, Query, Range, RatingFilter, Shape, VerdictFilter};
+use pg_model::verdict::Verdict;
 use pg_wording::{describe, set_pseudo};
 
 #[test]
@@ -25,6 +26,8 @@ fn every_word_of_the_filter_line_is_the_bundles() {
         status: vec![ImportStatus::Imported, ImportStatus::Failed],
         borders: vec![BorderFacet::Black, BorderFacet::Blur],
         border_marked: Some(false),
+        verdicts: vec![VerdictFilter::Unjudged, VerdictFilter::Is(Verdict::Pick)],
+        fix: Some(true),
         ..Query::default()
     };
     let line = describe(&q);

@@ -34,6 +34,7 @@ impl Default for FiltersRust {
             name: QString::from(&q.name),
             duplicates_index: duplicates_index(q.duplicates),
             border_marked_index: review_index(q.border_marked),
+            fix_index: fix_index(q.fix),
             total: 0,
             matching: 0,
             counts_pending: true,
@@ -50,6 +51,8 @@ impl Default for FiltersRust {
 const DUPLICATES_FIRST: bool = true;
 /// The review box lists "borders not marked" first.
 const REVIEW_FIRST: bool = false;
+/// The fix box lists "needs work" first.
+const FIX_FIRST: bool = true;
 
 /// The duplicates box's index for a query's choice: 0 either way, 1 with a duplicate, 2 without one.
 fn duplicates_index(d: Option<bool>) -> i32 {
@@ -59,6 +62,11 @@ fn duplicates_index(d: Option<bool>) -> i32 {
 /// The review box's index for a query's choice: 0 either way, 1 borders not marked, 2 borders marked.
 fn review_index(marked: Option<bool>) -> i32 {
     to_row(Some(tri_index(marked, REVIEW_FIRST)))
+}
+
+/// The fix box's index for a query's choice: 0 either way, 1 marked as needing work, 2 not marked.
+fn fix_index(fix: Option<bool>) -> i32 {
+    to_row(Some(tri_index(fix, FIX_FIRST)))
 }
 
 impl qobject::Filters {
@@ -71,6 +79,7 @@ impl qobject::Filters {
         self.as_mut().set_name(QString::from(&q.name));
         self.as_mut().set_duplicates_index(duplicates_index(q.duplicates));
         self.as_mut().set_border_marked_index(review_index(q.border_marked));
+        self.as_mut().set_fix_index(fix_index(q.fix));
         let description = QString::from(&pg_wording::describe(&q));
         self.as_mut().set_active(qt_int(q.active()));
         self.as_mut().set_description(description);
@@ -151,6 +160,14 @@ impl qobject::Filters {
         let marked = row_of(index).and_then(|i| tri_of_index(i, REVIEW_FIRST));
         if marked != controller::listing().query.border_marked {
             self.edit(|q| q.border_marked = marked);
+        }
+    }
+
+    /// The user chose the fix box's index: the query takes its choice, if it changed.
+    pub fn choose_fix(self: Pin<&mut Self>, index: i32) {
+        let fix = row_of(index).and_then(|i| tri_of_index(i, FIX_FIRST));
+        if fix != controller::listing().query.fix {
+            self.edit(|q| q.fix = fix);
         }
     }
 
@@ -273,7 +290,7 @@ impl qobject::Filters {
 /// The counts the choices show, from a folder's read and the query: the catalog's counts, with the query's extensions the
 /// folder lacks at 0 (`Counts::new`).
 fn counts_of(facets: &Facets, q: &Query) -> Counts {
-    Counts::new(facets.types.clone(), facets.borders.clone(), &facets.exts, q)
+    Counts::new(facets.types.clone(), facets.borders.clone(), facets.verdicts.clone(), &facets.exts, q)
 }
 
 /// The `ListFacetKind` a QML `Filters.ListFacetKind` value names: the int of the enum's value, in declaration order.
@@ -284,6 +301,7 @@ fn kind_of(value: i32) -> Option<ListFacetKind> {
         ListFacetKind::Status,
         ListFacetKind::Borders,
         ListFacetKind::Ratings,
+        ListFacetKind::Verdicts,
         ListFacetKind::Exts,
     ]
     .into_iter()
@@ -298,9 +316,25 @@ fn list_facet(kind: ListFacetKind) -> Option<ListFacet> {
         (ListFacetKind::Status, ListFacet::Status),
         (ListFacetKind::Borders, ListFacet::Borders),
         (ListFacetKind::Ratings, ListFacet::Ratings),
+        (ListFacetKind::Verdicts, ListFacet::Verdicts),
         (ListFacetKind::Exts, ListFacet::Exts),
     ]
     .into_iter()
     .find(|(value, _)| *value == kind)
     .map(|(_, facet)| facet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_names_the_facet_at_its_index_in_the_bars_order() {
+        // The QML enum's int is the index in the bar's order: a facet inserted out of place shows another's choices.
+        for (i, facet) in pg_client::facets::ALL.into_iter().enumerate() {
+            let kind = kind_of(i32::try_from(i).unwrap()).unwrap();
+            assert_eq!(list_facet(kind), Some(facet), "index {i}");
+        }
+        assert!(kind_of(i32::try_from(pg_client::facets::ALL.len()).unwrap()).is_none());
+    }
 }

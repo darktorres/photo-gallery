@@ -25,6 +25,7 @@ fn every_change_that_applies_opens_the_list_and_saves_the_session() {
         Event::SortChoice(2),
         Event::DescendingToggled,
         Event::QueryChanged(Query { name: "x".into(), ..Query::default() }),
+        Event::ShowRejected,
     ];
     for event in cases {
         let mut listing = start();

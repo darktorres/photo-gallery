@@ -36,6 +36,8 @@ pub enum Event {
     Reveal(Merged),
     /// Show the files the import failed on, in every folder (the inbox's "Show the failed files").
     FailedImports,
+    /// Turn the hiding of rejects on or off ("show rejected too"): the query's `hide_rejected` flips, the rest stays.
+    ShowRejected,
     /// Border detection was turned off: the listing without what it gives (`features::without_borders`). Nothing changes
     /// when the listing uses none.
     BordersTurnedOff,
@@ -63,6 +65,7 @@ pub fn update(listing: &mut Listing, event: Event) -> Vec<Command> {
         },
         Event::DescendingToggled => listing.sort.descending = !listing.sort.descending,
         Event::QueryChanged(query) => listing.query = query,
+        Event::ShowRejected => listing.query.hide_rejected = !listing.query.hide_rejected,
         Event::ViewApplied(view) => *listing = view.listing,
         Event::Reveal(folder) => {
             (listing.folder, listing.query) = (folder, Query { hide_rejected: false, ..Query::default() });

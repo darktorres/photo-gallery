@@ -649,6 +649,8 @@ impl Controller {
     /// pause (`QueryEdited`), so the filter bar's changes are not listed one by one.
     fn listing_event(&mut self, event: listing::Event) -> Vec<Command> {
         let query_only = matches!(event, listing::Event::QueryChanged(_));
+        // The same listing, refreshed: the selection and the scroll stay where they are (the toggle of rejects).
+        let keep = matches!(event, listing::Event::ShowRejected);
         let commands = listing::update(&mut self.listing, event);
         // A change made is the session's to save from now on (`fire`).
         self.session_listing |= !commands.is_empty();
@@ -662,7 +664,7 @@ impl Controller {
         let mut out = Vec::new();
         for c in commands {
             match c {
-                listing::Command::OpenList => out.push(self.open_list(false)),
+                listing::Command::OpenList => out.push(self.open_list(keep)),
                 listing::Command::SaveSession => out.extend(self.save_listing()),
             }
         }

@@ -374,6 +374,13 @@ ApplicationWindow {
         grid.takeFocus();
     }
 
+    // "Show rejected too" (or hide them again): the shell flips the hide and lists the same files with the selection
+    // and the scroll kept; the filter bar shows the query it leaves.
+    function showRejected() {
+        shell.showRejected();
+        filterBar.reloadQuery();
+    }
+
     // The inbox asked for a list of its own (a failed file's folder, the failed imports), which the shell has announced:
     // the inbox and the viewer close, the filter bar shows the query, the tree the folder.
     // The listing that shows a reveal or the failed files: the inbox and the viewer are closed by the controller

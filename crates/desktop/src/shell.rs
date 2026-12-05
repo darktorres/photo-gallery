@@ -508,6 +508,10 @@ impl qobject::Shell {
         self.dispatch(Event::Listing(Box::new(ListingEvent::DescendingToggled)));
     }
 
+    pub(crate) fn show_rejected(self: Pin<&mut Self>) {
+        self.dispatch(Event::Listing(Box::new(ListingEvent::ShowRejected)));
+    }
+
     pub(crate) fn sort_by(self: Pin<&mut Self>, index: i32) {
         if let Some(index) = pg_desktop_core::rows::row_of(index) {
             self.dispatch(Event::Listing(Box::new(ListingEvent::SortChoice(index))));

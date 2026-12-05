@@ -344,6 +344,12 @@ pub mod qobject {
         #[cxx_name = "toggleDescending"]
         fn toggle_descending(self: Pin<&mut Shell>);
 
+        /// Show the rejected files too, or hide them again: the same listing, refreshed, with its selection kept. The
+        /// filter bar then reloads the query (`FilterBar.reloadQuery`).
+        #[qinvokable]
+        #[cxx_name = "showRejected"]
+        fn show_rejected(self: Pin<&mut Shell>);
+
         /// Save (or replace) the listing under a name: its folder, subfolders, sort and query.
         #[qinvokable]
         #[cxx_name = "saveView"]

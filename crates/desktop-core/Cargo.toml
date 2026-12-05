@@ -8,7 +8,7 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# The desktop's plumbing below its area crates (option 2 of docs/plans/CXX_QT_REBUILD_PLAN.md): the app the window holds and
+# The desktop's plumbing below its area crates: the app the window holds and
 # the row numbers QML trades. Neither names a bridge or a QML module, so the area crates can take them without a cycle.
 [dependencies]
 pg-app = { path = "../app" }

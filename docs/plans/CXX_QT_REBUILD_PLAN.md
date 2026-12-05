@@ -1,6 +1,6 @@
 # cxx-qt rebuild cost: approved plan
 
-> Record: content as of commit `12041630`, 2026-12-04.
+> Record: content as of commit `7613ab1d`, 2026-12-04.
 
 Status: investigation complete. All four options are approved. No repo source has changed yet. Pushing to the fork, the rev bump, and commits still need an explicit go-ahead (section 6). Open investigation items are in section 7.
 
@@ -12,7 +12,7 @@ A small change in the codebase reruns the whole cxx-qt step of the desktop build
 
 ### 2.1 Why the desktop build script reruns
 
-The cxx-qt step is the `build.rs` of `pg-desktop` (`crates/desktop/build.rs`). It calls `cxx-qt-build`, the darktorres fork at rev `dea85563130476d4cba64e3a48d8d6f7211ff29b`, patched in the root `Cargo.toml` (`[patch.crates-io]`).
+The cxx-qt step is the `build.rs` of `pg-desktop` (`crates/desktop/build.rs`). It calls `cxx-qt-build`, the darktorres fork at rev `d680d8e70451063dade1d1172550893435733d7a` (option 4 on top of `dea85563130476d4cba64e3a48d8d6f7211ff29b`), patched in the root `Cargo.toml` (`[patch.crates-io]`).
 
 The build script reruns when:
 
@@ -137,12 +137,13 @@ Steps, in `cxx-qt-build` and `qt-build-utils`:
 2. `moc_cpp_files` (`cxx-qt-build/src/lib.rs:802`): run the moc calls on a bounded thread pool (`std::thread::scope`, sized by `available_parallelism`). Collect results by index. Do the `cc_builder.file` and `include` calls afterwards, in the original order, so the object list is deterministic.
 3. `build_qml_modules` (`lib.rs:893`): the qmlcachegen loop gets the same treatment. Keep `qmlcachegen_file_paths` in the original file order.
 
-Verification:
+Verification results (the patched fork is a scratch clone at `dea85563`; the serial baseline is a worktree at the same revision):
 
-- Outputs are byte-identical between the serial and parallel runs: moc `.cpp` and metatype JSON, and the qmlcachegen `.cpp`. Compare on the desktop crate (45 QML files, 31 bridges).
-- The probe log shows the moc and QML phases shrink to about 8 to 10 s combined. This is an estimate until measured.
-- The `cc` file list is identical (order included).
-- Batch the `cargo check` and build validation.
+- Outputs, desktop crate: 1,838 generated files (moc `.cpp`, qmlcachegen, and the QML module's files) match the serial run, except `cxxqt/qml_modules/pg/gallery/plugin_init.o`. That object differs in 36 bytes; its source matches. The bytes are the build output path it records (`...\pg-desktop\<hash>\out\...`): the `<hash>` differs between the two builds because the patched crate's source path is part of the build's identity. Also identical: `qml_features` (56 files, 15 QML files), `cxx-qt-lib` (6 moc files), and `qml_minimal`.
+- `cc` object order: identical for `qml_features` (377 C++ objects, names compared without the build-path hash). The `-I` order was brought back to the serial order (each file's QML directory, then the moc folder, then its source). Compile flags: checked on `qml_features`. The `cl` command lines of the serial and parallel builds match for all 333 sources that both logs captured, `-I` order included, after normalizing the clone folder and build hashes. The logs lost a few lines when `cc` compiled in parallel (370 and 373 lines), but both builds produced the same 77 objects.
+- Timing, with the C++ compiles uncached (`CC=cl`, `kache` bypassed): the `pg-desktop` build script took 45.2 s and 40.3 s serial (mean 42.8 s), and 23.0 s and 19.2 s parallel (mean 21.1 s). That is about 22 s less per build. The build-script total is what was timed; the moc and QML phases were not timed separately, so the saving on those phases is at least this. The plan's 26 to 28 s estimate for those phases is in the same range. Runs with `kache` on are not usable: the same build script took 149.6 s, 138.8 s, and 50.0 s across them, which is the cache state, not the code.
+- Constructors: the moc and qmlcachegen tools are built once per loop, not once per build. The remaining `--help` checks run per QML module. One `moc --help` took 28 to 64 ms over three runs.
+- Build validation: `cargo check` passes for `qt-build-utils` and `cxx-qt-build`. `qml_minimal`, `qml_features`, and `pg-desktop` build against the patch.
 
 ### 4.3 Option 1: incremental cxx-qt-build (fork, on top of 4)
 
@@ -238,13 +239,13 @@ Verification:
 - Single probed run for the build-script breakdown. `cc` varied from 9.5 s to 17.1 s.
 - Per-file qmlcachegen timings are against the single-module `qmldir`. The per-module `qmldir` may change them slightly.
 - The QML dependency edges come from grep over the QML. A pattern could be missed. One miss (`TestHooks.qml:87`) was caught by a second pattern.
-- Option 4 and option 1 numbers are standalone or estimates until built in the fork.
+- Option 4 and option 1 numbers are standalone or estimates until built in the fork. Option 4's build-script time was measured with the C++ compiles uncached, two runs per side (section 4.2). Runs with `kache` on are dominated by the cache state, so they are not used.
 
 ## 6. Approval scope and what still needs approval
 
 The approval covers the four options. It does not clearly cover these, so each needs a go-ahead:
 
-- **Pushing to `darktorres/cxx-qt`**, and the rev bump in the root `Cargo.toml` that follows a push.
+- Done: **pushed to `darktorres/cxx-qt`** as `d680d8e7` (option 4, on `main` after `dea85563`), and the rev bump in the root `Cargo.toml` to that commit. `pg-desktop` passes `cargo check` against it.
 - **Commits in this repo.** Commit only when asked.
 - **Git branches.** The project rule is to work on the checked-out branch (`main`) and not create branches. For the fork, edits need a working copy. The checkout under `~/.cargo/git` should not be edited directly. Confirm where the fork working copy goes (a clone in scratch, or elsewhere).
 - **Decision 4 (still open): exclude `target\` and `D:\kache` from Windows Search indexing.** This changes a system setting, to test the `os error 5` candidate in section 7.
@@ -289,3 +290,5 @@ Other build facts:
 - `Cargo.lock` was swapped for the scratch patch during profiling and restored from backup. The sha1 (`d93b9860…`) matches the original. The next normal build recompiles the cxx-qt crates again, because `Cargo.lock` points back at the git source.
 - Mtime changes to `crates/desktop/src/bridges/words_bridge.rs`, `crates/platform/src/args.rs`, and `crates/model/src/turns.rs` were restored. `git diff` is empty for each.
 - Scratch material, outside the repo: `scratchpad\cxxqt-prof` (instrumented fork copy), the probe logs `scratchpad\prof-build1.log` and `scratchpad\prof-build2.log`, `scratchpad\qmlc-perfile.csv`, and the `archive-test`, `qmltest`, and `moc-per-bridge` scratch crates.
+- Option 4 prototype: `scratchpad\cxxqt-opt4` (a clone of the fork at `dea85563` with the parallel loops; its root `Cargo.toml` drops `examples/qml_minimal_plugin/rust`, a scratch-only workaround for a symlink that Windows stored as text). `scratchpad\cxxqt-serial` is a detached worktree at the same revision. The patches are `scratchpad\option4-fork.patch` and `scratchpad\option4-clone-workspace-workaround.patch`. The desktop outputs are in `scratchpad\desktop-parallel-out` and `scratchpad\desktop-serial-out`.
+- The repo's `Cargo.lock` was restored from git after the desktop builds, which used `--config` patches. `Cargo.toml` is unchanged. The repo's `target` holds the last serial build of `pg-desktop` against the scratch worktree, so the next normal build recompiles the cxx-qt crates.

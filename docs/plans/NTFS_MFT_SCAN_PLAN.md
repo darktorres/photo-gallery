@@ -4,6 +4,23 @@
 > Rewritten 2026-12-02 for the current design; code citations checked against `main` at `7eb43691`. Each
 > decision is stated once, in its section, with its date; "user decision" marks the user's own. Alternatives weighed and
 > not taken are in Rejected alternatives; the history is in git.
+> Status checked 2026-12-05 against `main` at `703cc034`, by a review of each part of this plan against the code. The
+> Status section below gives each step's state; the citations this review corrected are dated 2026-12-05.
+
+## Status (2026-12-05)
+
+| Step | State | What is there, and what is not |
+|---|---|---|
+| 1. Catalog model | Partly built | Built: `links` and its triggers, the folder tree per volume, `directories`, `ScanWriter`'s staged inserts, the mount table, `roots.folder_id`, the grid keyed by link, `tree::move_folder`, the merge. Not built: the tests for an offline-place move, a link's `missing`, tier 3 on links and the full carry test (see Step 1); host-disk resolution of file-backed VHDs; the viewer's offline mark. |
+| 2. Walker, entry filter | Partly built | Built: NTFS, SMB and not-NTFS refusals; the `FileId == 0` rule; reparse folders are skipped; a duplicate identity is refused on Linux. Not built: `filter.rs`; link recording (a second name is counted as a duplicate); reparse tags and the cloud and sync-root rules; the dedup keep rule. Existing tests pin the opposite of several planned behaviours. |
+| 3. `crates/volume` parser | Built | Boot, fixups, records, runs, `$SDS`, the MFT reader, the platform primitives, the fuzz target and the `mft` oracle. Not recorded: a `cargo deny` run for the oracle; the mutation test asserts no panic only. |
+| 4. MFT reader | Not built | The only record sweep is the measurement harness (`crates/volume/examples/measure.rs`). |
+| 5. `pg-volume`, pipe, source choice | Not built | No bin target, protocol, helper, pipe, `build.rs`, cost rule or `--full`/`--walk` flags. |
+| 6. Own-write bracket | Not built | No USN code, no `own_usn` or `own_from`. Built: the copy's sharing rule (`FILE_SHARE_READ`). Needs the USN platform, which the bounded-memory plan lists as not built. |
+| 7. Live following | Not built | No doorbell, debounce or journal pass. |
+| 8. Measure | Partly done | The 7.8 min E: sweep is recorded only in this plan. The index and low-IO rows cannot be reproduced from HEAD (their harness modes were removed). The final check is not done. |
+
+The Open section lists the decisions the review found the plan has not made.
 
 ## Context
 
@@ -40,24 +57,29 @@ of the bounded-memory plan.
 
 - **Not NTFS**, by file system type (`GetVolumeInformationByHandleW`). Done: `check_root`
   (`crates/scan/src/refusal.rs:18`, which calls `check_ntfs` on Windows) is reached through `pg_scan::check_folder`
-  (`crates/scan/src/run.rs:26`, which calls `check_root` at `:27`), when a folder is added
-  (`crates/library/src/folders.rs:37`), and when it is scanned (`pg_scan::scan`, `run.rs:43`, its check at `:44`).
+  (`crates/scan/src/run.rs:31`, which calls `check_root` at `:32`), when a folder is added
+  (`crates/library/src/folders.rs:51`), and when it is scanned (`pg_scan::scan`, `run.rs:56`).
   `check_ntfs` (`refusal.rs:44`) also refuses a network path, a drive that isn't fixed, a folder that is a link or
   really elsewhere, and a volume on an opaque disk.
 - **SMB shares** (decided 2026-11-01). A share has no MFT, no journal and no mount GUID; two shares of one server volume
   report the same serial with overlapping trees. Supporting them would be a design of its own.
 - **A volume whose serial equals another mounted volume's.** A cloned disk keeps its serial, and `files.volume` would
   merge two drives' files. No duplicate serials among the mounted volumes here (checked 2026-11-01,
-  `Get-CimInstance Win32_Volume`).
-- **A folder inside a registered sync root** (Cloud folders).
+  `Get-CimInstance Win32_Volume`). Status (2026-12-05): partly built. `read_system` refuses both mounts that share an
+  identity (`crates/platform/src/mounts.rs:263–270`, `NoStableIdentity`). On Windows, `Lister::device()` returns `None`
+  (`crates/platform/src/dir.rs:555`), so the per-entry check in the walk does not run there; the effect on Windows is not
+  verified end to end.
+- **A folder inside a registered sync root** (Cloud folders). Not built (2026-12-05): no sync-root check at add
+  (`crates/library/src/folders.rs`).
 - **A volume with no stable identity** (decided 2026-12-03): a Linux file system with no UUID the kernel, udev or an
   ext `f_fsid` gives (`pg_platform::dir`'s `volume_id`), whose device number is all there is and changes at a restart.
   A root is kept by its volume (Paths relative to their volume), so a root on such a volume would be lost at every
   restart. Every NTFS volume has a stable serial, so nothing on Windows is refused by this.
 
-**A file-backed virtual disk is placed on its host's disk (decided 2026-12-02).** A mounted VHD is
+**A file-backed virtual disk is placed on its host's disk (decided 2026-12-02; not built, 2026-12-05).** A mounted VHD is
 `BusTypeFileBackedVirtual` (15), one of `OPAQUE_BUSES` (`crates/platform/src/drive.rs:219`), so `check_ntfs` refuses it
-as `OpaqueDisk` today (`refusal.rs:70–76`). Its backing can be seen: `GetStorageDependencyInformation`
+as `OpaqueDisk` today (`crates/scan/src/refusal.rs:75`). `GetStorageDependencyInformation` is not called anywhere in the
+repository, so the host-disk resolution below is design only. Its backing can be seen: `GetStorageDependencyInformation`
 (`GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES`) gives the volume its backing file is on, and the VHD's reads land on that
 volume's disk. Measured 2026-12-02 on a 64 MB VHDX on C:: the call gave the same one entry from the VHD's volume handle
 and from its `\\.\PhysicalDriveN` handle (with `GET_STORAGE_DEPENDENCY_FLAG_DISK_HANDLE`): `HostVolumeName` C:'s
@@ -100,11 +122,12 @@ it sends to the root (The MFT read); the walk costs the root's folders. So:
   (user decision 2026-12-02: earlier cold-cache runs gave no meaningful data).
 - **Several roots on one volume** due a full scan at once share one read when the read wins for any of them; their
   probes run first, one at a time, each with the same budget. Library roots never nest (`add_root` refuses a folder
-  inside a root and replaces the roots inside a new one, `crates/catalog/src/roots.rs:122`), so each directory belongs
+  inside a root (it returns `false` and changes nothing, `crates/catalog/src/roots.rs`) and replaces the roots
+  inside a new one; `add_root` is at `crates/catalog/src/roots.rs:125`), so each directory belongs
   to at most one root.
 
-**Flags and actions.** The flags are the driver's (`pg-driver run --passes`, `crates/driver/src/main.rs:61`; the two
-flags are step 5's): `--full` forces the MFT read for any root, `--walk` forces the walk (the differential test); with
+**Flags and actions.** The flags are the driver's (`pg-driver run --passes`, `crates/driver/src/main.rs:62`; the two
+flags are step 5's, not built: the driver has no `--full` or `--walk`): `--full` forces the MFT read for any root, `--walk` forces the walk (the differential test); with
 neither, the cost rule chooses. In the app, "Full rescan" of a root takes the cost rule where the helper can elevate,
 else the walk; the rescan button is a fallback, since live following runs journal passes (Live following). The
 bounded-memory plan's step 3.9 says the same (its Fallbacks and "Runner and app" bullets).
@@ -116,6 +139,9 @@ listing can't tell the link count. That staleness is accepted: deviation J-a of 
 its verification walks.
 
 ### The MFT read
+
+Status (2026-12-05): not built. The parser and the unbuffered reader (step 3) exist. The sweep, its rows, the join, the
+streaming and the consistency sequence do not; nor does the access check's use by a scan.
 
 The helper (Helper, privileges and the pipe) reads the volume raw and elevated; the parent, unelevated, applies the
 entry filter and the access check and writes through `ScanWriter`. The read covers the whole volume and sends only the
@@ -144,7 +170,9 @@ priority (Measurements: 2 in flight equals 1 on the HDD and is 12% faster on the
 rejected, Rejected alternatives). `pg_platform::mft::VolumeReader` is the unbuffered handle and `AlignedBuf` the
 sector-aligned buffer (step 3); the step 8 harness reached 2 in flight with a handle per reader thread.
 
-**Geometry.** `FSCTL_GET_NTFS_VOLUME_DATA`, offsets checked against live output: `BytesPerCluster` 0x2C,
+**Geometry.** Status (2026-12-05): no code calls `FSCTL_GET_NTFS_VOLUME_DATA`; the boot-sector parser gives the same
+geometry offline (`crates/volume/src/boot.rs`). `FSCTL_GET_NTFS_VOLUME_DATA`, offsets checked against live output
+(the check is recorded here, not in code): `BytesPerCluster` 0x2C,
 `BytesPerFileRecordSegment` 0x30, `MftValidDataLength` 0x38, `MftStartLcn` 0x40. Record 0's unnamed `$DATA` runs give the
 `$MFT`'s extents; on E: they continue in extension records named by record 0's attribute list (482 runs). The boot
 sector gives the same geometry without the file system (`pg_volume::boot`, for a volume or an image read offline). The
@@ -153,14 +181,21 @@ low 32 bits of `VolumeSerialNumber` equal `dwVolumeSerialNumber` (checked on D:,
 **The parser is our own, in safe Rust** (`pg-volume`, `#![forbid(unsafe_code)]`): the input is untrusted data handled
 by an elevated process. The `mft` crate is its test oracle on captured records (step 3).
 
-**The record sweep.** Every record in use is parsed:
+**The record sweep.** Every record in use is parsed. Not built (2026-12-05): the parser (`crates/volume/src/record.rs`,
+`mft.rs`) reads single records and attributes; no sweep exists outside the measurement harness. What the parser reads
+today, against the list below: the header, fixups, `$FILE_NAME` (`record.rs:266–277`), the security ID from
+`$STANDARD_INFORMATION` (`record.rs:290–292`), the reparse tag and the attribute list. It does not read
+`$STANDARD_INFORMATION`'s times or attributes (see that bullet).
 
 - fixups; the in-use and directory flags; the sequence number; the base reference;
 - `$FILE_NAME`, every one: parent +0, name length +64, namespace +65, name +66. POSIX (0), Win32 (1) and Win32+DOS (3)
   are kept, DOS (2) skipped; `CreateHardLink` made POSIX names in the measurement. A directory's names build the tree; a
   file's are its links, one per name;
 - `$STANDARD_INFORMATION`: a file's creation time (+0x00), last write time (+0x08) and attributes (+0x20); a
-  directory's security ID (+0x34, NTFS 3.0 and later), for the access check. A record with security ID 0 has its own
+  directory's security ID (+0x34, NTFS 3.0 and later), for the access check. **Open (2026-12-05):** the parser reads a
+  file's times and attributes from `$FILE_NAME` (`record.rs:266–277`), the directory-index copy that *Values from the
+  file records* rejects. Nothing reads `$STANDARD_INFORMATION`'s times or attributes yet, so taking them from there
+  needs new parsing. Which record's values the read sends is a decision the plan has not recorded; see Open. A record with security ID 0 has its own
   `$SECURITY_DESCRIPTOR` attribute, sent with it: the root directory (record 5) is one on C:, D: and E: (measured
   2026-12-02);
 - a file's unnamed `$DATA`: its size, the value's length when resident, else the real size of the segment that starts
@@ -234,7 +269,7 @@ it still fails, it goes on the pass's **unknown** list, and the scan reports it 
 
 The walker has the same rule through its skip list (`Vec<Skip>`, each with a `SkipReason`: `Unreadable`, `Reparse` or
 `RefusedMount`; `crates/scan/src/walk.rs:601`, `:843`, `:894`), which it passes to `ScanLease::mark_missing(&self,
-skipped: &[Skip])` (`crates/catalog/src/roots.rs:232`, called at `walk.rs:1366`), so the files under unreadable folders
+skipped: &[Skip])` (`crates/catalog/src/roots.rs:268`, called from `crates/scan/src/walk.rs`), so the files under unreadable folders
 and refused mounts are left alone. Step 2 adds the walker's unknown list to the scan's report beside the MFT read's.
 
 **An aborted pass sweeps nothing.** A pass that is stopped, fails, or loses its helper (a crash or a broken pipe)
@@ -242,7 +277,7 @@ commits no missing marks and no link removals: `mark_missing` runs only at the e
 (`crates/scan/src/lib.rs` module doc, `:41–42`; `crates/catalog/src/roots.rs:27`). Partial rows may be kept, since they
 are true. The journal cursor is not stored, so the next pass replays it.
 
-**Reparse files take their attributes and tag from a live listing (decided 2026-12-02).** A filter driver can change
+**Reparse files take their attributes and tag from a live listing (decided 2026-12-02; not built).** A filter driver can change
 what a listing shows of a reparse point: WOF hides its reparse point from enumeration (WOF), so the walk sees a WOF file
 as a plain file, while its record carries `$REPARSE_POINT`. Rather than keep a list of the tags each filter hides (WOF
 `0x80000017` measured, dedup `0x80000013` likely, others unknown), the parent makes the sources agree by construction:
@@ -252,7 +287,9 @@ in `EaSize`, Cloud folders). The entry filter then decides what the walk would; 
 directories (counted 2026-12-02 from their index entries with the reparse attribute): none on D:, 2 on E:, 31,568 of
 C:'s 827,945 (WOF-compressed system files, app packages).
 
-**Access: the client's view, from the security descriptors (decided 2026-12-02).** The walk runs as the unelevated
+**Access: the client's view, from the security descriptors (decided 2026-12-02; not built).** Status: the primitive,
+`pg_platform::mft::AccessChecker` (`crates/platform/src/mft/windows.rs:85`), exists; no scan calls it, and it has no
+per-security-ID cache. The walk runs as the unelevated
 user, so it never lists a folder that user may not list: the folder is recorded as failed and not descended, and its
 files are not marked missing. The MFT read runs elevated, so the parent applies the same rule, with no I/O per
 directory:
@@ -277,7 +314,7 @@ directory:
   (the bounded-memory plan's step 1.6, in `pg_platform::dir`; not built yet) is the journal pass's check for the folders it relists; the
   MFT read does not use it.
 
-**Progress (decided 2026-12-02).** `PassPhase` (`crates/model/src/progress.rs:73`), whose scan variants are
+**Progress (decided 2026-12-02; not built).** `PassPhase` (`crates/model/src/progress.rs:73`; `VolumeRead` is absent), whose scan variants are
 `Scan { folder }` and `ScanJournal` (`:108`, the bounded-memory plan's 3.9), gains `VolumeRead { volume, part }` with `part` `Records` (records read against
 `MftValidDataLength / record size`) or `Files` (links sent against the joined links, known when the sweep ends; the
 catalog's writes bound it). `pg-scan` begins each phase through `Control::begin(phase, total)`
@@ -285,6 +322,9 @@ catalog's writes bound it). `pg-scan` begins each phase through `Control::begin(
 the read, the read's phases begin after it, so the bar restarts once, at most a tenth of the read's time in.
 
 ### Helper, privileges and the pipe
+
+Status (2026-12-05): not built. No helper bin, protocol module, `build.rs`, `ShellExecuteExW` launch, pipe, DACL or PID
+check is in the repository. The pipe behaviour below was prototyped (the probe sources are not in the repository).
 
 **Elevation is silent on this machine.** The account is an administrator, `EnableLUA = 1`,
 `ConsentPromptBehaviorAdmin = 0`; `Start-Process -Verb RunAs` ran without a prompt (2026-11-01). Processes still start
@@ -332,7 +372,7 @@ for rescans.
   128-bit name, and a DACL granting `FILE_GENERIC_READ | FILE_GENERIC_WRITE` to the user's SID, without `WRITE_DAC`. The
   elevated helper gets through that DACL when it runs as the same account (true here; another admin account's elevation
   would be refused).
-- Measured 2026-11-14 (`PipeFirstProbe.cs`, `PipeFirstProbe2.cs`, not kept): a second create with the flag, instance
+- Measured 2026-11-14 (`PipeFirstProbe.cs`, `PipeFirstProbe2.cs`; the sources are not in the repository, 2026-12-05): a second create with the flag, instance
   limit not reached, fails with 5; with the limit reached, 231 (`ERROR_PIPE_BUSY`); limit 1 without the flag, 231;
   without the flag, a same-name create succeeds as another instance up to the limit; a squatter made without the flag,
   then a flagged create at limit 2, is refused with 5. At limit 1 the limit alone refuses a second create; the flag is a
@@ -375,7 +415,8 @@ prompts, it is live. Closing it needs an install to an admin-only folder: out of
 ### Entry filter, reparse points, cloud folders and hard links
 
 The filter moves to its own module, `crates/scan/src/filter.rs`, so the walk and the MFT read's consumer share it
-(today `Kept` and `kept` in `crates/scan/src/walk.rs:138–170`, with the skipped names in `crates/scan/src/skip.rs`).
+(today `Kept` and `kept` in `crates/scan/src/walk.rs:150–180`, with the skipped names in `crates/scan/src/skip.rs`).
+Status (2026-12-05): not built. `filter.rs` does not exist.
 
 **Reparse points.**
 
@@ -397,11 +438,12 @@ The filter moves to its own module, `crates/scan/src/filter.rs`, so the walk and
   dedup volume is never added.
 - The tag comes from `EaSize` of `FILE_ID_BOTH_DIR_INFO` when the reparse attribute is set (MS-FSCC; measured
   2026-12-02 on Dropbox's placeholders). Step 3 added it to `pg_platform::dir::Entry` (`reparse_tag`, beside
-  `attributes`, `crates/platform/src/dir/listing.rs:30–33`, filled at `dir.rs:632–634`); nothing in `pg-scan` reads
+  `attributes`, `crates/platform/src/dir/listing.rs:30–33`, filled in `crates/platform/src/dir.rs`); nothing in `pg-scan` reads
   it yet (`kept` ignores it, and the fake listing sets `None`). The MFT read takes a reparse file's tag from a live listing (The MFT
   read, Reparse files).
-- Today's reparse branch is `crates/scan/src/walk.rs:836–852`: a reparse folder is not descended (on the skip list as
-  `SkipReason::Reparse`), and a reparse file gets a row only if it already has one. Step 2 replaces it with the rules
+- Today's reparse branch is `crates/scan/src/walk.rs:901–915`: a reparse folder is not descended (on the skip list as
+  `SkipReason::Reparse`, `:908`), and a reparse file gets a row only if it already has one (verified 2026-12-05). Links
+  are not followed: the rule above is not built. Step 2 replaces it with the rules
   above, the link following included (it is that plan's work package 8, built here).
 
 **WOF (measured 2026-11-14).** `C:\Windows\System32\notepad.exe` has the WOF tag `0x80000017`, the named `$DATA`
@@ -412,9 +454,10 @@ hides the reparse point from directory enumeration, `GetFileAttributes` and `fsu
 `fsutil file layout` and a raw read still see it. Both sources record a WOF file as a plain file with its logical
 length: the walk from its index entry, the MFT read from its unnamed `$DATA` with the attributes of a live listing.
 
-**Cloud folders: placeholders are excluded from the library (decided 2026-11-13; rules decided 2026-12-02).** Reading a
-placeholder downloads it, so what is excluded is exactly what can be a placeholder: the Cloud Files sync roots the OS
-has registered, and any entry with the cloud tag. A folder a sync client keeps as ordinary local files (OneDrive or
+**Cloud folders: placeholders are excluded from the library (decided 2026-11-13; rules decided 2026-12-02).** Status
+(2026-12-05): not built. The walk reads no tags, and no cloud or sync-root rule is in `pg-scan`. Reading a placeholder
+downloads it, so what is excluded is exactly what can be a placeholder: the Cloud Files sync roots the OS has
+registered, and any entry with the cloud tag. A folder a sync client keeps as ordinary local files (OneDrive or
 Dropbox without placeholders) is not excluded: its files are real, and reading them downloads nothing.
 
 Measured 2026-12-02 on this machine (`GetCurrentSyncRoots`, the `SyncRootManager` registry key, and a
@@ -448,22 +491,24 @@ The rules:
   would download it. When the folder is made local again, the files come back with the same file IDs and are present
   again.
 - **The catalog folder's caution is a different question, with its own list.** `pg_platform::dir::sync_folder`
-  (`crates/platform/src/dir.rs:188`) warns when the catalog folder is inside a sync folder (`crates/app/src/app.rs`):
+  (`crates/platform/src/dir.rs`) warns when the catalog folder is inside a sync folder (`crates/app/src/app.rs`):
   there the question is whether a sync client rewrites files there, true of every sync folder, placeholders or not. So
   it keeps its environment list (`OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`, `%USERPROFILE%\Dropbox`) and adds
   the registered sync roots to it.
 
-**Hard links are modelled, not collapsed.** Every name of a file under a root is a link (Catalog). A hard-linked photo
+**Hard links are modelled, not collapsed.** Status (2026-12-05): not built. Today a second name of a file is counted as
+a duplicate and not recorded (`crates/scan/src/walk.rs`; `claim_identity` at
+`crates/scan/src/seen.rs:57`), and an existing test pins that (`tests.rs:352`). Every name of a file under a root is a link (Catalog). A hard-linked photo
 appears in each of its folders, as in Explorer; ratings and analysis stay per file. A link not seen by a full pass is
 deleted, or kept as missing when it was its file's last (Catalog, A link's `missing`). The walk and the journal pass
 record each link's listed values (J-a); the MFT read gives every link the record's values, which the per-link rule
 keeps as the file's while any link holds them (J-g).
 
-**`FileId == 0`** makes its folder unreadable: `kept` gives `Kept::NoId` (`crates/scan/src/walk.rs:152–153`), the folder
-is unreadable (`:207–208` in the validate pass, `:1141–1143` in the relist), and `unreadable()` counts it in
-`ScanStats::errors` (`:591`). The `..` entry, whose ID is 0, is exempt (`is_dot`, `walk.rs:152`). Z: (Google Drive's
-virtual drive, FAT32, refused as not NTFS) gives nonzero IDs (13 of 13 on `Z:\Meu Drive`, measured 2026-11-14), so the
-comment at `crates/platform/src/dir.rs:510` ("`FileIdInfo` fails on FAT32") does not hold for it.
+**`FileId == 0`** makes its folder unreadable: `kept` gives `Kept::NoId` (`crates/scan/src/walk.rs:164–165`), the folder
+is unreadable (in the validate pass, and at `:1173–1174` in the relist), and `unreadable()` counts it in
+`ScanStats::errors` (`:599–610`). The `..` entry, whose ID is 0, is exempt (`is_dot`, `crates/model/src/name.rs:149`).
+Z: (Google Drive's virtual drive, FAT32, refused as not NTFS) gives nonzero IDs (13 of 13 on `Z:\Meu Drive`, measured
+2026-11-14), so the comment at `crates/platform/src/dir.rs:508–509` ("`FileIdInfo` fails on FAT32") does not hold for it.
 
 ### Catalog
 
@@ -501,11 +546,11 @@ NOT_CARRIED side table of `folders`, which has a row for every directory (below)
     `links_fm`, and `links_file` on `(file_id, missing)` is new. `files_identity` and `files_present_order` stay on
     `files`. The link a file is read and written through is its first present link by id (`file_link!`,
     `crates/catalog/src/sql.rs`).
-    `files_unpaired`, keyed on `folder_id` today (`baseline.sql:411`, for `unpaired_with_data`,
+    `files_unpaired`, keyed on `folder_id` today (`baseline.sql:498`, for `unpaired_with_data`,
     `crates/catalog/src/pair.rs`), becomes `files(id) WHERE unpaired = 1`, and that count joins to the root's folders
-    through `links`.
+    through `links`. (Status 2026-12-05: `files_unpaired` is on `files`, `baseline.sql:498`, read at `pair.rs:521`.)
   - **Triggers move by what they key on.** `folders.present` counts the folder's present links, so the
-    `folders_present_*` triggers (`baseline.sql:664–677`) move to `links`, and so do the ones that fire on a name or
+    `folders_present_*` triggers (`baseline.sql:815–831`) move to `links`, and so do the ones that fire on a name or
     folder: `files_listing_changed` (`UPDATE OF name, folder_id, …`), `files_removed_log` (the removal and rename log a
     client's list reads, RV-0529, one entry per grid entry, which is a link), and the folder half of
     `files_unpark_writes`. The ones keyed on a file's presence or state (the `counts` family, `files_pending_*`,
@@ -554,7 +599,7 @@ NOT_CARRIED side table of `folders`, which has a row for every directory (below)
     present links are all under another root is that root's, and this root's walk writes no link of it. Step 2 gives it
     a link in every root that lists it.
 - **Root removal** deletes the root's links (today `remove_root` takes the root's files out for good,
-  `crates/catalog/src/roots.rs:149`); a file with a link under another root stays, and a file left with no link is
+  `crates/catalog/src/roots.rs:180`); a file with a link under another root stays, and a file left with no link is
   deleted.
 - Everything that reads `files.folder_id`, `mid`, `name` or `ext` moves to `links`: 136 lines name `folder_id` in
   `crates/catalog/src/**/*.rs` (115 of them outside `browse/`; grep count, 2026-12-02), none in `crates/thumbcache/src`; also the name filter
@@ -563,39 +608,44 @@ NOT_CARRIED side table of `folders`, which has a row for every directory (below)
   `writeback.rs`).
 
 **Volumes.** Identity is the 64-bit NTFS serial, done and stored: read as 64 bits (`FILE_ID_INFO`, in `Dir::volume`,
-`crates/platform/src/dir.rs:508–521`), carried as `FileIdentity::volume: u64` (`crates/model/src/ids.rs:66`), interned
+`crates/platform/src/dir.rs:510`), carried as `FileIdentity::volume: u64` (`crates/model/src/ids.rs:83`), interned
 by the catalog-size plan's D8 as `volumes(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL UNIQUE)` with `files.volume`
 its id and the serial stored signed (`identity_to_sql`, `crates/catalog/src/convert.rs:19`). Measured on C: 2026-11-14:
 `FileIdInfo` gives `2cac2355ac2318ba`, whose low half is `vol`'s; `FSCTL_GET_NTFS_VOLUME_DATA` gives the same. Step 1
-adds `guid_path` and `label` (`baseline.sql:261`), which offline mounts need; `folders` and `roots` reference
+adds `guid_path` and `label` (`baseline.sql:278–286`, built), which offline mounts need; `folders` and `roots` reference
 `volumes.id`. `volumes` has no journal columns: the cursors are per root.
 
 **Paths relative to their volume; the drive letter is never stored.**
 
-- `folders.path` and `folders.path_key` become the path inside the volume (spelling and key), and `roots` becomes
-  `(volume, rel_path)`. The merged folder key (`mfolders.key`, `PathRules::folder_key`) is drive-free already.
+- `folders.path` and `folders.path_key` become the path inside the volume (spelling and key). Roots reference their
+  folder row, `roots.folder_id` (`baseline.sql:238`, built 2026-12-05); the `(volume, rel_path)` form this paragraph
+  once gave for `roots` is not used, and the folder row carries the volume. The merged folder key (`mfolders.key`,
+  `PathRules::folder_key`) is drive-free already.
 - Where each volume is mounted is resolved from its GUID path at start, at each run, and on device arrival or removal
   (`WM_DEVICECHANGE`; `GetVolumePathNamesForVolumeNameW`), by the mount table (`pg_platform::mounts`, below).
 - A full path is the current mount + `rel_path` + name, built in one place: `MountTable::full`, at the edges that open
   a file or show a path. An earlier draft built it in SQL (`pg_path`, over a process-wide table); the validation of
   2026-12-03 dropped that (below).
-- `file_by_path` (`crates/catalog/src/lookup.rs:162`; its callers are tests) takes a location.
-- Roots by `(volume, rel_path)`: `Catalog::roots`, `add_root` and `remove_root` (`crates/catalog/src/roots.rs:74`,
-  `:122`, `:149`). `is_under` (`PathRules::is_under`, `crates/model/src/rules.rs:356`) has these users:
+- `file_by_location` (`crates/catalog/src/lookup.rs:178`; the name in this plan, `file_by_path`, is retired) takes a
+  location. Its callers are tests.
+- Roots: `Catalog::roots`, `add_root` and `remove_root` (`crates/catalog/src/roots.rs:79`, `:125`, `:180`). `is_under`
+  (`PathRules::is_under`, `crates/model/src/rules.rs:364`) has these users:
   `crates/catalog/src/roots.rs:131`, `:134`, `:182`; `crates/catalog/src/types.rs:124`;
   `crates/catalog/src/removal.rs:232`, `:292`, `:490`, `:518`, `:552`, `:568`; `crates/catalog/src/subtree.rs:537`;
   `crates/crop/src/lib.rs:182`, `:194`; `crates/library/src/coordinator.rs:347–352`, `:833`;
-  `crates/library/src/passes.rs:192`. The library panel (`crates/desktop/src/library.rs`, over
+  `crates/library/src/passes.rs:192`. The library panel (`crates/desktop-library/src/library.rs`, over
   `crates/app/src/library.rs`) shows roots with their current letter.
-- The merge that drops the drive letter is `PathRules::merge` (`crates/model/src/rules.rs:198`), stored by
-  `PathRules::join_merged` (`rules.rs:204`), with the `Merged` type at `:62` and the tests at `:561–606`. Besides
+- The merge that drops the drive letter is `PathRules::merge` (`crates/model/src/rules.rs`), stored by
+  `PathRules::join_merged` (`rules.rs:212`), with the `Merged` type at `:62` and the tests at `:561–606` (the test lines
+  are not re-checked). Besides
   `folders` and `roots`, two tables store full paths with their letters: `folder_failures.path` (`baseline.sql:182`,
   its unique key `path_key` at `:183`) and `scans.root` (`baseline.sql:11`); the carry converts both. `session`
   (`baseline.sql:149–155`) and `views.folder` (`baseline.sql:98`) store no letter.
 - **The folder tree's drive marks.** Each node carries one bit per volume it is on, shown by current letter or, when
-  offline, by volume label. Today the bits are drive letters: `anchors: u64` in `crates/model/src/tree.rs:30`, one bit
-  per anchor by its rank in text order, the 64th and later sharing bit 63 (`bit()`, `tree.rs:72–75`), from
-  `crates/catalog/src/browse/read/tree.rs`. The `u64` and the shared-bit rule stay.
+  offline, by volume label. Built (2026-12-05): the bits are per volume, by its serial's rank (`volumes: u64`,
+  `crates/model/src/tree.rs:31`; one bit per volume, the 64th and later sharing bit 63, `bit()` at `tree.rs:67`); the
+  `u64` and the shared-bit rule stay. Its shown name by current letter or label is the mount table's
+  (`MountTable::volume_name`).
 - **The build's design (decided 2026-12-03, from a survey of every full-path site, validated against this plan and
   `docs/plans/MOUNT_POINTS_PLAN.md`).**
   - **A location is a volume and a place on it.** One type in `pg-model` (a volume serial and a path with no anchor) is
@@ -708,7 +758,8 @@ so identity and place are apart.
 - **A rename or move is found by ref, by the walk** (step 1's walker reads each directory's identity as it enters it).
   When it enters a place P that has no row, for directory X, before it writes P's files (so the moved links are seen
   ones when `mark_missing` runs):
-  - a place of X whose old place no longer holds X on disk is moved to P by **`Catalog::move_folder(old, new)`**: it
+  - a place of X whose old place no longer holds X on disk is moved to P by **`move_folder(old, new)`** (a free function
+    in `crates/catalog/src/tree.rs:264`, called from `writers.rs:405`; there is no `Catalog` method of that name): it
     merges a stale row already at P first (One merge), changes one `parent_id`/`name`/`name_key`, then rewrites the
     derived `path`, `path_key` and `mid` of the folders under it, one statement each; their links' `mid` follows
     through the `(folder_id, mid)` foreign key's `ON UPDATE CASCADE` (as `files.mid` does today). The grid orders by
@@ -729,7 +780,9 @@ so identity and place are apart.
   root so each row's `path` is its parent's and its `name`). The keys don't change, so no key is rewritten. Under the
   POSIX rules the key is case-sensitive, so a row's spelling is always its key's.
 - **The tree is whole from step 1.** Step 1 makes the rows for the folders that hold media and for every folder above
-  them to the volume's root: `ScanWriter`, writing the first file into a folder, makes the rows its chain lacks, the ones
+  them to the volume's root (built 2026-12-05: folder rows are written for media folders and their ancestors, at
+  `crates/scan/src/walk.rs` (per the 2026-12-05 review; line numbers not re-checked), not for every directory; step 2's "every directory" is the
+  open decision in Open): `ScanWriter`, writing the first file into a folder, makes the rows its chain lacks, the ones
   inside the root with the identity the walk read when it entered each; `add_root` makes the chain to the new library
   folder in its own transaction. Every other directory gets its row with step 2's walker and step 4's MFT read.
   - The tree's rule (a parent exactly where the place is not empty) is the `CHECK`; that a folder's derived `path` is
@@ -754,16 +807,18 @@ journal detects, would leave the analysis and the cached thumbnails current fore
 - **It joins the by-value comparison; it does not replace it** (reconciled with `docs/plans/CATALOG_SIZE_PLAN.md` D4,
   which keeps staleness by value so the thumbnail cache survives a catalog rebuild on its own evidence). `analysis`
   records the `content_gen` it was made from beside its size, mtime, rotation and kind, and `stale!` compares all five.
-  A carried catalog keeps `content_gen` verbatim; a catalog made again starts every file at 1.
+  A carried catalog keeps `content_gen` verbatim where its old layout had the column, and starts each file at 1 where
+  it did not (`crates/catalog/src/rebuild.rs:1898`, 2026-12-05); a catalog made again starts every file at 1.
 - The thumbnail cache's `Source` becomes `(mtime, turns, content_gen)`, an edit of its schema in place at
   `CACHE_VERSION` 1 (`crates/model/src/versions.rs:52`): a cache whose schema differs from this build's starts over.
-- Writeback's own writes and `borders_cut` (`crates/catalog/src/borders.rs`, which updates size and mtime only today)
-  bump it. The metadata-only carry-over in `file_rewritten` (`crates/catalog/src/queue.rs:470`, its branch at
-  `:473–489`, which also carries `placeholders`) moves `analysis.content_gen` to the new generation in the same transaction, so a rating write keeps its
-  analysis current. `retag` (`crates/thumbcache/src/lib.rs:356`) moves the thumbnails to the new generation, as it moves
-  them between mtimes today.
+- Writeback's own writes and `borders_cut` (`crates/catalog/src/borders.rs`) bump it. (Status 2026-12-05: `borders_cut`
+  bumps it through `rewrite_links` (`borders.rs:40`), since commit `7a607430`.) The metadata-only carry-over in
+  `file_rewritten` (`crates/catalog/src/queue.rs:506`, its metadata branch, which also carries
+  `placeholders`) moves `analysis.content_gen` to the new generation in the same transaction, so a rating write keeps
+  its analysis current. `retag` (`crates/thumbcache/src/lib.rs:365`) moves the thumbnails to the new generation, as it
+  moves them between mtimes today.
 - The import's check that a file didn't change while it was read (`AnalysisWriter`'s `current`,
-  `crates/catalog/src/writers.rs:513`) compares `content_gen`.
+  `crates/catalog/src/writers.rs:731`) compares `content_gen`.
 - **Built 2026-12-03.** The `links_file_*` triggers step `content_gen` when they change the file's size or mtime, and
   `files_pending_changed`, `analysis_changed`, `files_source_changed` and `file_failures_stale` watch it. `stale!`,
   `thumb_sources`, the thumbs walk's filter, the crop source and the currency check (`IS_CURRENT`, `CURRENT_ROWS`,
@@ -793,7 +848,9 @@ journal detects, would leave the analysis and the cached thumbnails current fore
   at their folder rows (`folder_id`). `directory_id` stays NULL until the next scan of the root, which reads the
   identities;
 - `directories`: none carried (the old layout has no directory identity); the next scan of each root reads them;
-- `content_gen`: 1 for every carried file, its analysis recording the same generation, so nothing is re-imported.
+- `content_gen`: verbatim where the old layout had the column, else 1 for each carried file, its analysis recording the
+  same generation, so nothing is re-imported (`crates/catalog/src/rebuild.rs:1898`; 2026-12-05, this line said 1 for
+  every file, which contradicted the sentence in *A content generation* above).
 
 Each conversion checks the old shape by its columns, so a catalog already in the new layout copies plainly. A new NOT
 NULL column is filled by its conversion, never by a default: without one the copy fails and `rebuild()` records
@@ -807,20 +864,26 @@ failure, a scans row, a notice), rebuilds it, and checks that every row arrives 
 `roots` and `folders` is kept, and the derived counters equal a recount. The rebuild runs only when a catalog's schema
 differs from this build's; existing catalogs, the user's included, keep their rows through it.
 
+Status (2026-12-05): the carry is built, but the test described above does not exist. The carry tests that exist
+(`crates/catalog/src/rebuild.rs:2344`, `a_layout_without_links_carries_each_file_as_its_one_link`) check one link per file
+from a layout without links, and nothing about folder failures, scans, notices or the tree. The described test is open
+(see Step 1).
+
 **The column defaults (decided 2026-12-02).** The writer sets `pending`, `seq`, `changed` and `content_gen` on every row
 it inserts, so those four lose their defaults on `files`, and `links` has no defaults on the values its writer computes:
 an INSERT that leaves one out fails instead of storing a wrong stamp. The catalog's fixtures
 (`crates/catalog/src/fixture.rs`) and the tests' inserts set them explicitly.
 
-**`mark_missing`** (today `ScanLease::mark_missing(&self, skipped: &[Skip])`, `crates/catalog/src/roots.rs:232`, called at
-`crates/scan/src/walk.rs:1366`) becomes: links under the root that this scan didn't see, except under the pass's
+**`mark_missing`** (today `ScanLease::mark_missing(&self, skipped: &[Skip])`, `crates/catalog/src/roots.rs:268`, called at
+`crates/scan/src/walk.rs:1439`) becomes: links under the root that this scan didn't see, except under the pass's
 skipped and unknown directories, are deleted where their file has another present link and marked missing otherwise;
 then files left without a present link are marked missing. An MFT read is one scan per root it covers, one after
 another (Streaming).
 
-**`ScanWriter`** (`crates/catalog/src/writers.rs:146`, built by `Tx::scan_writer`, `crates/catalog/src/tx.rs:35`) is
-rewritten. It writes files and links, records folders by ref (moving them), and takes the unknown list. Every source
-writes through it, unelevated. It keeps the rules of `docs/plans/SCAN_OPTIMIZATION_PLAN.md` (Phases 1–5 landed
+**`ScanWriter`** (`crates/catalog/src/writers.rs:246`, built by `Tx::scan_writer`, `crates/catalog/src/tx.rs:46`) is
+rewritten. Status (2026-12-05): partly built, the set-based inserts (below). It writes files and links, records folders
+by ref (moving them), and takes the unknown list; the ref-based folder records and the unknown list are not built. Every
+source writes through it, unelevated. It keeps the rules of `docs/plans/SCAN_OPTIMIZATION_PLAN.md` (Phases 1–5 landed
 2026-11-17; measurements in `docs/webclient/scan-optimizations-validation.md`).
 
 - **Inserts are set-based, and the INSERT triggers stay (decided 2026-12-02).** The bounded-memory plan's INSERT
@@ -872,6 +935,9 @@ writes through it, unelevated. It keeps the rules of `docs/plans/SCAN_OPTIMIZATI
 
 ### Our own writes: the bracket rule
 
+Status (2026-12-05): not built. No USN code exists in the repository (`pg_platform::usn` is absent), and `files` has no
+`own_usn` or `own_from`. The sharing rule in the W2 window below is built.
+
 Writeback's own writes must not show up as external changes, and a real external change must not be hidden by them. The
 journal pass applies the rule to each file's records, so it keeps each record's USN and reason, not only the file's
 latest.
@@ -883,17 +949,20 @@ the bracket start and the stored size and mtime:
   unelevated on the root-directory handle): the bracket start.
 - **After the copy's stat:** read the file's latest USN on a fresh handle (`FSCTL_READ_FILE_USN_DATA`): `files.own_usn`.
   Writeback's own handle is gone by then: the queued write copies through `copy_into(temp, &file)` and drops the handle
-  before the stat (`crates/writeback/src/lib.rs:826–827`), and the crop path's `write_into`
+  before the stat (`crates/writeback/src/lib.rs:850–851`, 2026-12-05), and the crop path's `write_into`
   (`crates/writeback/src/inplace.rs:51`) takes it by value.
-- **Record,** through `file_rewritten` (`crates/catalog/src/queue.rs:470`): `files.own_usn`, the size and mtime written,
+- **Record,** through `file_rewritten` (`crates/catalog/src/queue.rs:506`): `files.own_usn`, the size and mtime written,
   and `files.own_from`, the earliest bracket start not yet consumed by a journal pass (set when empty, cleared by the
   pass).
 
 **The callers.** Writeback's copy and `finish_copy` call the function through `complete_write`
-(`crates/writeback/src/lib.rs:837`, its call at `:848`) and `write_done` (`queue.rs:320`, which calls `file_rewritten` at `:328` and
-`:332`). `pg_crop::cut` (`crates/crop/src/lib.rs:336`) calls it through `borders_cut` (its call at `:409`), because
-`replace` (`crates/writeback/src/inplace.rs`, which `cut_original`, `:461`, calls at `:487`) has no catalog and returns
-only the new size and mtime. Both callers are tested together in step 6. `finish_copy` keeps its unchecked copy on
+(`crates/writeback/src/lib.rs:860`, called at `:852` and `:934`) and `write_done` (`crates/catalog/src/queue.rs:328`,
+which calls `file_rewritten` at `:336` and `:341`). `pg_crop::cut` (`crates/crop/src/lib.rs:430`) reaches the catalog
+through `borders_cut` (called at `crates/crop/src/lib.rs:513`), because `replace` (`crates/writeback/src/inplace.rs:36`,
+called by `cut_original`, `crates/crop/src/lib.rs:565`, at `:591`) has no catalog and returns only the new size and mtime.
+Status (2026-12-05): the two callers do not record through one function today. `write_done` calls `file_rewritten`;
+`borders_cut` calls `rewrite_links` (`crates/catalog/src/borders.rs:40`). Step 6's "both callers record through the same
+function" is therefore a change to make, not a fact. Both callers are tested together in step 6. `finish_copy` keeps its unchecked copy on
 purpose, since its original may already be partly the temp's. A write that fails before its record is taken is left to
 the journal, which counts its records as external: one extra re-import, and safe.
 
@@ -902,7 +971,7 @@ the journal, which counts its records as external: one extra re-import, and safe
 `content_gen`. Without this test, every rating write would re-import the file.
 
 **Why the USN range is safe.** Measured 2026-11-14 with `UsnFoldProbe.cs` (the unprivileged read, from the root
-handle): a write made after a position was taken lands in a record at or above that position, for writes through a
+handle; the probe source is not in the repository, 2026-12-05): a write made after a position was taken lands in a record at or above that position, for writes through a
 handle that is still open (one handle, two writes in one session, then one in a new session: the first write's record
 sits below the position, the later ones at or above it). Folding a write into an older record from another handle was
 not reproduced, and it cannot hide an external write: the copy's handle denies other writers (`open_for_copy`, W2), so
@@ -912,31 +981,33 @@ external write is written when the last handle closes, above `own_usn`, so it co
 cross-handle test as a regression check.
 
 **What the bracket does not cover.** The windows left, none of them a journal issue (line numbers in
-`crates/writeback/src/lib.rs` unless named otherwise):
+`crates/writeback/src/lib.rs` unless named otherwise; re-cited 2026-12-05, the first stat is at `:686`, `open_for_copy`
+at `:793`, the record at `:805`, the handle's drop at `:850`, the after-stat at `:851`, the temp's sync at `:839`):
 
-- **W0, from the `NextUsn` read to the first stat at `:667`.** A change in this gap has a USN inside the bracket; if its
+- **W0, from the `NextUsn` read to the first stat at `:686`.** A change in this gap has a USN inside the bracket; if its
   final size and mtime match the stored ones, it is counted as ours, and its thumbnails can carry forward through
   `retag`. The bracket is read as early as the code allows.
-- **W1, from the stat at `:667` to the check (`inplace::open_unchanged`, called at `:815` through `open_for_copy`).** A
-  change that restores size and mtime is not seen. For a rating it is copied in and the analysis carry-over keeps it as
-  ours (`queue.rs:473–489`); for a turn the copy overwrites it.
-- **W2, while the copy's handle is open (from the open at `:815` to its drop at `:827`, the copy's `sync_all` inside
-  `copy_into`, `crates/writeback/src/file.rs:72`, and the temp's sync at `:816` included): closed by the sharing rule.**
+- **W1, from the first stat at `:686` to the check (`inplace::open_unchanged`, called through `open_for_copy` at
+  `:793`).** A change that restores size and mtime is not seen. For a rating it is copied in and the analysis
+  carry-over keeps it as ours (its metadata branch in `queue.rs`); for a turn the copy overwrites it.
+- **W2, while the copy's handle is open (from the open at `:793` to its drop at `:850`, the copy's `sync_all` inside
+  `copy_into`, `crates/writeback/src/file.rs:74`, and the temp's sync at `:839` included): closed by the sharing rule.**
   `open_for_copy` (`crates/platform/src/file.rs:166`) opens with `GENERIC_WRITE` and `FILE_SHARE_READ` only, and sharing
   is checked against the handles already open too, so the open fails while any other handle has write access, and no
-  new one opens until the copy's handle closes. A turn's copy streams the staged temp made from the bytes read at `:673`
-  (`:722–728`; or, when ExifTool writes the orientation, the temp it made in `write_orientation`, `:738`); a rating's
-  copy writes the temp ExifTool made in `write_rating` (`:708`); neither can interleave with another program's save.
+  new one opens until the copy's handle closes. A turn's copy streams the staged temp made from the bytes read at `:692`
+  (`:745–752`; or, when ExifTool writes the orientation, the temp it made in `write_orientation`, `:761`); a rating's
+  copy writes the temp ExifTool made in `write_rating` (`:731`) (re-cited 2026-12-05); neither can interleave with
+  another program's save.
   What is left, accepted as a limit: a writer through a memory-mapped view whose last handle is already closed, and
   kernel-mode writers; nothing at user level can detect them, and step 6 puts a comment at the copy site naming them.
-- **W3, from the copy handle's drop at `:827` to the after-stat at `:828`.** An external write in this gap of a few
+- **W3, from the copy handle's drop at `:850` to the after-stat at `:851`.** An external write in this gap of a few
   microseconds is included in `after`: the catalog records it as ours and carries the analysis over with our hash, and
   USN reasons cannot separate it from our write.
-- **W4, after the stat at `:828`.** A write after the `own_usn` read has a larger USN and is caught. Only a write
+- **W4, after the stat at `:851`.** A write after the `own_usn` read has a larger USN and is caught. Only a write
   between the stat and the `own_usn` read can be ignored, and only if it restores both size and mtime, like W3.
 - **The crop path, from the read to the locked check in `prepare` (`crates/writeback/src/inplace.rs:59`; an unlocked
   `unchanged` check at `:61`, the locked `open_unchanged` at `:65`).** The pipeline reads the bytes before
-  `cut_original` runs; `cut_original` (its `still_listed` check, `crates/crop/src/lib.rs:475`) and `prepare` compare the
+  `cut_original` runs; `cut_original` (its `still_listed` check, called at `crates/crop/src/lib.rs:579`) and `prepare` compare the
   stat with the scan's stored size and mtime, not with a stat taken with the read. Between them run `pg_edit`'s crop,
   `with_tags` (ExifTool), and the temp write and sync (`inplace.rs:63–64`). A same-size, same-mtime change in that span
   is cut from the old bytes and overwrites the file: W1's class, with a longer span.
@@ -948,8 +1019,16 @@ on the lane of its folder (`crates/library/src/runner.rs` module doc, `:6–8`; 
 non-resumable read (7.8 min on E:) would restart each time, so requests that only add work queue behind a running
 volume read on that lane. Only a removed root, quitting or the user's stop end it.
 
-**Live following (decided 2026-12-02)** runs in the parent, unelevated, on every machine, so it never prompts and has
-one path. The journal is the source of what changed; what wakes the pass is a doorbell per root:
+Status (2026-12-05): not built, and the stop rule above is not what the code does today. The round stop is set in
+`crates/library/src/coordinator.rs:840` (`route_scans`; its stop comment is at `:853`); the lane's loop is `fn run` at `crates/library/src/lane.rs:100`
+(the plan's `:103` is stale). Other events also stop rounds: turned files (`coordinator.rs:463`), a changed volume set
+(`coordinator.rs:582`), and `wake_all(true)` (`crates/library/src/coordinator.rs:374`). A sweep that must not restart
+needs a stop policy that leaves these out, and no checkpoint exists yet. `runner.rs:8–9` says each pass is resumable from the catalog;
+a non-resumable sweep makes that false when it lands.
+
+**Live following (decided 2026-12-02; not built, 2026-12-05).** No doorbell, `RegisterDeviceNotification`, debounce or
+journal pass exists. `crates/platform/src/live.rs` is an unrelated liveness sidecar, so the module name for this needs
+another name. It runs in the parent, unelevated, on every machine, so it never prompts and has one path. The journal is the source of what changed; what wakes the pass is a doorbell per root:
 `ReadDirectoryChangesW` on the root, watching its subtree (file and folder names, size, last write).
 
 - It wakes only for changes under the root, and it is only a doorbell: its records are not read for content; a buffer
@@ -959,10 +1038,21 @@ one path. The journal is the source of what changed; what wakes the pass is a do
   (`RegisterDeviceNotification` on the handle), closed on `DBT_DEVICEQUERYREMOVE` and opened again on
   `DBT_DEVICEREMOVEFAILED` or the volume's return; ejecting a drive is never refused because of it.
 
+   **Status (2026-12-05): not built.** No doorbell, device notification, debounce or journal pass exists in the code, and
+   none of the four named tests exists.
+
 ## Measurements
 
 Taken elevated with the step 8 harness (`crates/volume/examples/measure.rs`) on 2026-12-02 unless dated otherwise. C:
 is a SATA SSD (the system volume), D: an NVMe SSD (data), E: an Exos HDD (the photo library), F: and G: USB HDDs.
+
+Status (2026-12-05), for this section:
+- **Not reproducible from HEAD.** The index rows and the low-IO rows came from harness modes that `measure.rs` says were
+  removed (`crates/volume/examples/measure.rs:8–9`, `:18`, `:20–23`). The harness has `probe`, `records` and `access`.
+- **Not recorded in the docs.** None of these figures is in `docs/reference/IO.md`, `STORAGE.md`, `PLAN.md` M1 or
+  `crates/README.md`; Step 8 asks for that.
+- **Conflict on drive kinds.** `docs/reference/IO.md:133` (2026-11-17) records E:, F: and G: as SATA HDDs, and says
+  USB was untested (`IO.md:139`). This table says F: and G: are USB HDDs. Unresolved: see Open.
 
 |                                           | C:                    | D:                   | E:                                     |
 |-------------------------------------------|-----------------------|----------------------|----------------------------------------|
@@ -1013,21 +1103,24 @@ Each was weighed and not taken; the reason is why it should not come back withou
 - **The journal pass of this plan's 2026-11-14 design** (a per-volume `volumes.next_usn`, each changed file resolved by
   `OpenFileById`, journal reads in the helper, the `ReadJournal` and `Follow` requests): the bounded-memory plan's step
   3.9 is the one journal pass, run by the parent unprivileged on every machine, so there is one path to test. Its
-  `OpenFileById` measurements are in that plan's step 1.6.
+  `OpenFileById` measurements are not in the repository (2026-12-05: the bounded-memory plan's step 1.6,
+  its line was not re-checked here).
 - **A journal wait (`BytesToWaitFor`) for live following:** it wakes on every change to the volume (on a busy C:, every
   temp file and log write), and a wait on the undocumented unprivileged read is not verified to work.
 - **Deferring files whose folder is not yet known** (up to 512 MiB, overflowing chunks read again): the sort after the
   sweep needs no deferral and reads nothing twice.
-- **The `mft` and `ntfs` crates as the parser:** `mft` (0.9.1 when weighed) gives each entry its own `Vec<u8>`, an allocation per
-  record (it stays as the test oracle); `ntfs` reads every record through `Read + Seek`.
+- **The `mft` and `ntfs` crates as the parser:** `mft` (0.9.1 when weighed; 0.10 in the repository today, `Cargo.toml:40`)
+  gives each entry its own `Vec<u8>`, an allocation per record (it stays as the test oracle); `ntfs` reads every record
+  through `Read + Seek`.
 - **Folding `pg-scan` into `pg-library`:** the passes are their own crates, and the fold would make a dev-edge cycle
   (`pg-thumbs`' tests dev-depend on the scan while `pg-library` depends on `pg-thumbs`), which `tools/boundaries.py`
   rule 2 refuses.
 - **An atomic replace (`ReplaceFile`) for writeback:** it gives the original path the replacement's file index, and a
-  hard link keeps the old content (measured 2026-11-14, `ReplaceIdProbe.cs`), which breaks the identity the catalog keys
-  on (`crates/writeback/src/inplace.rs:1–3`).
-- **Dropping the INSERT triggers to speed inserts:** they cost about 20% of a per-row write; the per-row statement is the
-  cost, which set-based inserts remove (ScanWriter).
+  hard link keeps the old content (measured 2026-11-14, `ReplaceIdProbe.cs`; the probe source is not in the repository),
+  which breaks the identity the catalog keys on (`crates/writeback/src/inplace.rs:1–3`).
+- **Dropping the INSERT triggers to speed inserts:** the INSERT triggers' share of a per-row upsert is 308–329 ms with
+  them and 252–266 ms without (`stmt_journal_probe`, 2026-12-02, lines above; 2026-12-05: "about 20%" is this
+  arithmetic, not a recorded figure); the per-row statement is the cost, which set-based inserts remove (ScanWriter).
 - **Evaluating each ancestor's traverse right:** it would serve only a token without SeChangeNotifyPrivilege, which
   every account holds by default; such a token takes the walk.
 - **Timing cold and warm walks:** earlier cold-cache runs gave no meaningful data (user decision, 2026-12-02); the
@@ -1040,6 +1133,10 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
 `crates/writeback`) have no other edit in progress. The schema is in `baseline.sql`; `schema.rs` holds the settings,
 `bring_to` and `register`. Recount this plan's line citations in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and
 `baseline.sql` at the start of step 1.
+
+Step states (2026-12-05; the Status section has the summary): 1 partly built; 2 partly built; 3 built; 4 not built; 5 not
+built; 6 not built (needs the USN platform); 7 not built; 8 partly done. Each step's text below is unchanged except where
+this section says otherwise; its status note sits under its number.
 
 1. **Catalog model.** Files: `crates/catalog/src/` (`baseline.sql`: `links` with its indexes and the per-name triggers
    moved from `files`, `volumes.guid_path` and `label`, the folder and root columns, `files_unpaired` re-keyed, the
@@ -1078,6 +1175,23 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    host's drive; a VHD on an opaque host is refused), and the shared drive bit for anchors 64 and later (`tree.rs`'s
    `bit()` with 65 anchors).
 
+   **Status (2026-12-05): partly built.** Built: the tables and triggers, the folder tree and merge, `ScanWriter`'s staged
+   inserts, the mount table, the grid keyed by link, the drive bits (`crates/model/src/tree.rs:31`, `:67`), the crop
+   labels and the picked-folder locate. Not built or not verified:
+   - Named tests with partial or no code: a link's `missing` is partly tested (`crates/catalog/src/schema.rs:682`, `:694`,
+     indirectly), not as the plan describes it; pairing
+     tier 3 on a link (no tier-3 test); the old place offline (no test); the carry test with two links, a missing file,
+     a folder failure, a scans row, a notice and the tree whole (the existing carry test covers one link per file only);
+     the detach/reattach and VHD placement tests (both need an elevated shell and a test VHD; neither exists).
+   - Named tests that exist but test less than the plan: the leased-place case and the other-volume case of `enter` now
+     have tests (`crates/catalog/src/tree.rs`, added 2026-12-05); "a library folder added around earlier ones" tests only
+     the case above the earlier rows, not siblings; the removal test covers `prune_chain`, not `delete_empty_folders`.
+   - Not built: host-disk resolution of file-backed VHDs (see Which source); the viewer's offline mark (only
+     `crates/desktop-gallery/qml/GridCell.qml` has one); the screenshot check (the `run` skill).
+   - Paths changed by the area-crate split: `crates/cli` does not exist (its role is `crates/driver` and `crates/client`);
+     `crates/desktop/src/{library,gallery,providers}.rs` are now `crates/desktop-library/src/library.rs`,
+     `crates/desktop-gallery/src/gallery.rs`, and `providers.rs` is in `crates/desktop-search`.
+
 2. **The walker records links and every directory; the entry filter.** Files: `crates/scan/src/` (`filter.rs`: the
    entry filter out of `walk.rs`, with the reparse and cloud rules; `walk.rs`; `listing.rs` and `fake.rs`: the tag on an
    entry), `crates/platform/src/dir.rs` (the registered sync roots, and `sync_folder`'s union with them),
@@ -1100,6 +1214,16 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    keep rule (tag `0x80000013` on a fake listing: a new deduplicated photo is added as a plain file); and a
    real-placeholder check on this machine's Dropbox folder (ignored, not in CI).
 
+   **Status (2026-12-05): partly built.** Built: the refusals (`crates/scan/src/refusal.rs:44–80`), the `FileId == 0`
+   rule (`walk.rs:164–165`), the reparse-folder skip and file-row rule (`walk.rs:901–915`), the duplicate-identity
+   refusal on Linux (`crates/platform/src/mounts.rs:263–270`). Not built: `filter.rs`; links recorded for a second name; a
+   folder row for every directory (media folders only, see the Catalog section); tags in `DirEntry` or `TreeEntry`; the
+   cloud, sync-root and link rules; the unknown list in `ScanStats`; the dedup keep rule. The named tests that the plan
+   lists as missing are missing. Existing tests pin the opposite of planned behaviour: the second path is a duplicate
+   (`crates/scan/src/tests.rs:352`), and a reparse file keeps its row with no missing mark (`tests.rs:178`, where
+   the plan expects a cloud file to go missing). On Windows, `Lister::device()` is `None`, so the duplicate-serial check
+   in the walk does not run there (see Which source).
+
 3. **`crates/volume`: the parser. Built (2026-12-02, `7eb43691`).** `crates/volume/src/` (`#![forbid(unsafe_code)]`):
    `boot.rs` (the boot sector's geometry), `fixup.rs`, `record.rs` (the header, the attributes, `$FILE_NAME`, the
    security ID, the reparse tag, the attribute list), `runs.rs`, `sds.rs` (`$SDS` blocks), and `mft.rs` (the MFT, a
@@ -1112,6 +1236,12 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    `mft` 0.10 (without its `mft_dump` features) parses the captured records (`tests/captures/`: directory records read
    raw from C: and E:, with the bytes past what each uses zeroed) the same way: header, attributes, forms, sizes, runs,
    `$FILE_NAME` values. `cargo deny check licenses bans sources` passes with it.
+
+   **Status (2026-12-05): built, with two unrecorded checks.** The parser, fixups, `$SDS` reader, the MFT reader's random
+   access, the capture oracle and the platform primitives exist (`crates/volume/src/`, `crates/platform/src/mft/`). Not
+   recorded: a `cargo deny` run for the oracle dependency (the license claim was checked against the manifests only); the
+   mutation test (`crates/volume/src/mutation.rs`) asserts no panic and ignores the results, where the plan says
+   changed bytes "give errors".
 
 4. **The MFT reader,** in-process when elevated: the record sweep, the rows and their join, cut to the requested roots
    and sent root by root, the parent's access check and live listings, and U0 as each covered root's cursor. Files:
@@ -1140,6 +1270,10 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    (`GetFileInformationByHandleEx` on the file opened by ID). The differential test runs on the test VHD, then on the
    real drives.
 
+   **Status (2026-12-05): not built.** The only record sweep is the measurement harness (`crates/volume/examples/measure.rs`,
+   `records` mode), which writes 32-byte directory rows. No tree, link or value rows, join, spill, roots, access cache,
+   or step 4 test exists. The `FSCTL_GET_NTFS_VOLUME_DATA` question (Open) is unanswered by code.
+
 5. **`pg-volume.exe`, the pipe and the source choice.** Files: `crates/platform/src/mft.rs` (the `ShellExecuteExW`
    launch, the pipe server and client, the DACL, the PID checks), `crates/library/src/helper.rs` (the helper's lifetime
    per session, the requests, handing `FullRead`'s stream to the scan and `ResizeJournal` to the app),
@@ -1157,6 +1291,12 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    behind a running full read, which it does not interrupt; a removed root stops it; changing the thumbnail height
    during a full read does not restart it; `ResizeJournal` resizes a test VHD's journal and keeps its ID.
 
+   **Status (2026-12-05): not built.** No `crates/volume/src/bin/`, `protocol.rs`, `build.rs`, `crates/library/src/helper.rs`,
+   pipe, `ShellExecuteExW` launch, cost rule, or `--full`/`--walk` flags exist. `pg-platform`'s run-time loader is not an
+   optional feature (`crates/platform/Cargo.toml:24`, `libloading` is unconditional). In the workspace `Cargo.toml:71`,
+   `windows-sys` already has `Win32_System_Ioctl` (as step 4 says) but not `Win32_System_Pipes` or
+   `Win32_Security_Authorization`; `Win32_UI_Shell` is on the `windows` crate (`Cargo.toml:70`) only, as step 5 says.
+
 6. **The own-write bracket.** Files: `crates/catalog/src/baseline.sql` (`files.own_usn` and `own_from`, an edit in place),
    `crates/catalog/src/queue.rs` (`file_rewritten` records them), `crates/catalog/src/borders.rs` (`borders_cut` records
    them), `crates/writeback/src/lib.rs` and `crates/writeback/src/inplace.rs` (the bracket start and the `own_usn` read,
@@ -1169,11 +1309,19 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    above `own_usn`); the content change without mtime (a rewrite at the same size that restores the mtime makes the
    thumbnails again), with step 3.9's pass.
 
+   **Status (2026-12-05): not built, and blocked.** No `own_usn`, `own_from`, `pg_platform::usn`, or bracket code exists,
+   so none of the named tests exists. "Step 3.9" is `docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9 (`:1246`, Journal
+   rescan), which is also not built; this plan's own step list has no 3.9. The step's claim that "both callers record
+   through the same function" is not true today (see the Own-writes section).
+
 7. **Live following.** Files: `crates/platform/src/` (the doorbell: `ReadDirectoryChangesW` on a root, overlapped and
    cancellable, and the device notifications on its handle), `crates/library/src/` (one doorbell per root, the debounce,
    the journal pass it starts). Tests: a change under a root while following gives one debounced journal pass; a change
    outside every root gives none; a burst that overflows the doorbell's buffer gives one pass that finds every change;
    the test VHD's root is ejected while followed (the eject succeeds, following resumes when it is attached again).
+
+   **Status (2026-12-05): not built.** No doorbell, device notification, debounce or journal pass exists in the code, and
+   none of the four named tests exists.
 
 8. **Measure. Taken 2026-12-02 (Measurements); a final check after steps 4–5.** The final check: the whole MFT read on
    E: as built (the sweep, the join and the sends) against the 7.8 min of the sweep alone; the helper's peak memory;
@@ -1184,6 +1332,11 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
    PLAN M1 (`docs/plans/PLAN.md:303`) and `crates/README.md`. `docs/reference/STORAGE.md` gains the Z: result as a note
    beside its FAT row (nonzero file IDs on Google Drive's FAT32 drive), and its FAT row's claim that file IDs are
    unstable is marked as not measured.
+
+   **Status (2026-12-05): partly done.** The 7.8 min E: sweep figure is recorded in this plan only. The index and low-IO
+   rows cannot be reproduced from HEAD (see Measurements). The results are not in `IO.md`, `STORAGE.md`, PLAN M1 or
+   `crates/README.md`, and the Z: note and the FAT-row change are not made (`docs/reference/STORAGE.md`'s FAT row still
+   says file IDs are unstable). The final check (after steps 4–5) has not run.
 
 ## Testing
 
@@ -1214,7 +1367,37 @@ folder tree). Before step 1, the files it touches (`crates/catalog/src/`, `crate
 - **Builds:** `crates/scan/src/`, `crates/catalog/src/` and `crates/library/src/` are edited by other work; each build
   phase runs only when no other edit is in progress.
 
+Status (2026-12-05): none of the elevated tests, the test VHD, the differential test or the volume-detach tests exists.
+The unelevated tests that exist are the step 1 and step 3 ones listed in their sections. The unknowns test (a deny-ACL
+folder, a corrupted VHD record) cannot run without the VHD. The dedup claim (`Enable-DedupVolume` absent on this edition)
+was not re-checked in this review.
+
 ## Open
+
+Decisions and contradictions the 2026-12-05 review found. None is resolved here; each needs the owner's call (or, for
+the citation items, a fix to the plan text).
+
+- **File times and attributes: which record.** The design takes them from `$STANDARD_INFORMATION` ("Values"); the parser
+  reads `$FILE_NAME` (see The record sweep). Decide, then make the parser read the chosen record.
+- **Folder rows: media folders or every directory.** Step 1 says media folders and their ancestors; step 2 says every
+  directory has a folder row. The code writes media folders (see Step 1's status).
+- **Cloud file: missing or kept present.** The cloud-file rule's test expectation contradicts the existing test at
+  `crates/scan/src/tests.rs:178`, which keeps a reparse file's row with no missing mark.
+- **Links recorded, or a second name counted as a duplicate.** The design records links; `crates/scan/src/tests.rs:352`
+  pins duplicates. The test must change with the decision.
+- **Drive kinds of E:, F: and G:.** `docs/reference/IO.md:133` (2026-11-17) says all three are SATA HDDs and that USB
+  is untested; this plan's measurements table says F: and G: are USB HDDs.
+- **Measurements.** The index and low-IO rows are not reproducible from HEAD. Either the harness modes come back, or
+  the rows are recorded as the old run's numbers with the commit they came from. The figures also disagree within this
+  plan: E:'s random-read latency is 13–30 ms in the cost-rule paragraph (line 110) and 5.3–12 ms in the drive-kinds bullet
+  and line 120; the cost-rule paragraph's index run count is 896,130 (line 120), while the table gives 935,822 runs and
+  896,131 reads for the same index.
+- **VHD on the production path.** The plan's test VHD must be classified as a physical volume, but a file-backed VHD is
+  refused as opaque (`crates/platform/src/drive.rs:219`), and host-disk resolution is not built. The test cannot run on
+  the production path until that is built.
+- **`FSCTL_GET_NTFS_VOLUME_DATA` unelevated.** Still unanswered; no code calls it.
+- **Journal pass, the bounded-memory plan's step 3.9.** The own-write bracket and live following both depend on it, and
+  it is not built.
 
 - The helper's peak memory (step 5 builds it; step 8's final check measures it).
 - The final check after steps 4–5 (step 8): the whole read on E: as built, the live listings' time on C:, and the cost

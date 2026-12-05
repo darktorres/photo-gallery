@@ -1032,8 +1032,9 @@ mod tests {
         use pg_client::keys::{self, Line, Media, Shown};
         assert_eq!(
             hint(&keys::grid_hint(true), Line::Grid),
-            "Click to select · double-click, Enter or Space to view · 0–5 rate · R / Shift+R turn · arrows move · F filters · \
-             B borders · N not a border · Ctrl+wheel or Ctrl+/− resize"
+            "Click to select · double-click, Enter or Space to view · 0–5 rate · P pick · X reject · Q maybe · U clear · \
+             E needs work · R / Shift+R turn · arrows move · F filters · B borders · N not a border · Ctrl+wheel or Ctrl+/− \
+             resize"
         );
         let still = Shown { has_borders: false, still: true, video: false };
         let chips = |media| {
@@ -1048,6 +1049,11 @@ mod tests {
                 pair("0–5", "rate"),
                 pair("↑ 4", ""),
                 pair("↓ 1", ""),
+                pair("P", "pick"),
+                pair("X", "reject"),
+                pair("Q", "maybe"),
+                pair("U", "clear"),
+                pair("E", "needs work"),
                 pair("R ⟲", ""),
                 pair("Shift+R ⟳", ""),
                 pair("pinch or + −", "zoom"),
@@ -1066,7 +1072,8 @@ mod tests {
         );
         assert_eq!(
             hint(&keys::viewer_hint(Media::Video, still), Line::Viewer),
-            "← → step · K play/pause · M mute · 0–5 rate · ↑ 4 · ↓ 1 · R ⟲ · Shift+R ⟳ · H hide · Esc close"
+            "← → step · K play/pause · M mute · 0–5 rate · ↑ 4 · ↓ 1 · P pick · X reject · Q maybe · U clear · \
+             E needs work · R ⟲ · Shift+R ⟳ · H hide · Esc close"
         );
     }
 

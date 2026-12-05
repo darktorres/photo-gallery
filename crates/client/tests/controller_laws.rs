@@ -12,6 +12,7 @@ use pg_model::query::{Query, Sort, SortKey};
 use pg_model::rules::Merged;
 use pg_model::size::{Factor, RowHeight, Scale};
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 use pg_model::view::{Listing, SavedView};
 use proptest::prelude::*;
 
@@ -46,6 +47,9 @@ fn size_event() -> impl Strategy<Value = size::Event> {
 fn item_key() -> impl Strategy<Value = GridKey> {
     prop_oneof![
         (0u8..=5).prop_map(GridKey::Rate),
+        // Code 0 is the clear key (U), 1 to 3 the verdicts.
+        (0u8..=3).prop_map(|code| GridKey::SetVerdict(Verdict::from_code(code))),
+        Just(GridKey::ToggleFix),
         any::<bool>().prop_map(|forward| GridKey::Turn { forward }),
         Just(GridKey::MarkBorder),
         Just(GridKey::Open),
@@ -199,6 +203,9 @@ proptest! {
             Event::CurrentChanged(index.then_some(item)),
             Event::Key(GridKey::Step { dx: -1, dy: 2 }),
             Event::SetBorderMark { item, marked: index },
+            Event::SetVerdict { item, verdict: index.then_some(Verdict::Reject) },
+            Event::SetVerdictInViewer { item, verdict: index.then_some(Verdict::Maybe) },
+            Event::ToggleFixInViewer(item),
             Event::Listing(Box::new(listing_event::Event::OpenFolder(odd.clone()))),
             Event::Listing(Box::new(listing_event::Event::OpenAll)),
             Event::Listing(Box::new(listing_event::Event::OpenRoots)),
@@ -367,6 +374,56 @@ fn a_rating_of_the_last_picture_in_the_viewer_shows_no_other() {
     let rating = pg_model::rating::Rating::new(5).expect("five stars is a rating");
     let out = c.update(1, Event::Rate { item: 9, rating: Some(rating) });
     assert_eq!(out, vec![Command::Rate { item: 9, rating: Some(rating) }], "{out:?}");
+}
+
+/// A pick, reject or maybe made in the viewer moves on to the next picture, and a clear stays on its picture.
+#[test]
+fn a_verdict_in_the_viewer_moves_on_and_a_clear_does_not() {
+    let mut c = started(listing(""));
+    let pick = Some(Verdict::Pick);
+    assert_eq!(
+        c.update(1, Event::SetVerdictInViewer { item: 2, verdict: pick }),
+        vec![Command::SetVerdict { item: 2, verdict: pick }, Command::ShowViewer(3)]
+    );
+    assert_eq!(
+        c.update(1, Event::SetVerdictInViewer { item: 2, verdict: None }),
+        vec![Command::SetVerdict { item: 2, verdict: None }]
+    );
+}
+
+/// The last picture: a verdict there is set, and the viewer shows nothing else.
+#[test]
+fn a_verdict_of_the_last_picture_in_the_viewer_shows_no_other() {
+    let mut c = started(listing(""));
+    let reject = Some(Verdict::Reject);
+    let out = c.update(1, Event::SetVerdictInViewer { item: 9, verdict: reject });
+    assert_eq!(out, vec![Command::SetVerdict { item: 9, verdict: reject }], "{out:?}");
+}
+
+/// The fix mark in the viewer toggles and moves on, and not on the last picture.
+#[test]
+fn the_fix_mark_in_the_viewer_moves_on_except_on_the_last_picture() {
+    let mut c = started(listing(""));
+    assert_eq!(c.update(1, Event::ToggleFixInViewer(2)), vec![Command::ToggleFix(2), Command::ShowViewer(3)]);
+    assert_eq!(c.update(1, Event::ToggleFixInViewer(9)), vec![Command::ToggleFix(9)]);
+}
+
+/// The grid's verdict and fix keys act on the current item, and do nothing without one.
+#[test]
+fn the_grid_verdict_keys_act_on_the_current_item_only() {
+    let mut c = started(listing(""));
+    let pick = Some(Verdict::Pick);
+    assert!(c.update(1, Event::Key(GridKey::SetVerdict(pick))).is_empty());
+    assert!(c.update(1, Event::Key(GridKey::ToggleFix)).is_empty());
+    c.update(2, Event::CurrentChanged(Some(3)));
+    assert_eq!(
+        c.update(3, Event::Key(GridKey::SetVerdict(pick))),
+        vec![Command::OnCurrent(pg_client::controller::CurrentAct::SetVerdict(pick))]
+    );
+    assert_eq!(
+        c.update(3, Event::Key(GridKey::ToggleFix)),
+        vec![Command::OnCurrent(pg_client::controller::CurrentAct::ToggleFix)]
+    );
 }
 
 /// The window's selection and its similar-search requests are commands the controller hands on, unchanged.

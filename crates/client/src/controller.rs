@@ -14,6 +14,7 @@ use pg_model::rating::Rating;
 use pg_model::rules::Merged;
 use pg_model::size::{GridWidth, RowHeight};
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 use pg_model::view::{Listing, SavedView};
 use serde::{Deserialize, Serialize};
 
@@ -116,13 +117,31 @@ pub enum Event {
     Size(size::Event),
     /// Where the grid looks changed by the user: the folder, the recursion, the sort, the query, a saved view.
     Listing(Box<listing::Event>),
-    /// A rating, a quarter turn, or a border mark, asked for by the user (the viewer's or the grid's keys).
+    /// A rating, a verdict, a quarter turn, or a border mark, asked for by the user (the viewer's or the grid's keys).
     Rate {
         /// The item rated.
         item: usize,
         /// `None` takes the rating away (unrated).
         rating: Option<Rating>,
     },
+    /// A verdict set on an item, asked for by the user, which keeps the viewer on the picture: a clear, or a verdict
+    /// set through the viewer's lit button.
+    SetVerdict {
+        /// The item whose verdict is set.
+        item: usize,
+        /// The verdict set, or `None` to clear it.
+        verdict: Option<Verdict>,
+    },
+    /// A verdict set in the viewer: the item is set, and the viewer moves on to the next one (none on the last). A clear
+    /// (`None`) does not move on.
+    SetVerdictInViewer {
+        /// The item whose verdict is set.
+        item: usize,
+        /// The verdict set, or `None` to clear it.
+        verdict: Option<Verdict>,
+    },
+    /// The fix mark of an item toggled in the viewer: the viewer moves on to the next one (none on the last).
+    ToggleFixInViewer(usize),
     /// A quarter turn of an item, asked for by the user.
     Turn {
         /// The item turned.
@@ -197,6 +216,15 @@ pub enum Command {
         /// The rating to set, or `None` to take it away.
         rating: Option<Rating>,
     },
+    /// Set the verdict of an item, or clear it (model).
+    SetVerdict {
+        /// The item whose verdict is set.
+        item: usize,
+        /// The verdict set, or `None` to clear it.
+        verdict: Option<Verdict>,
+    },
+    /// Toggle an item's fix mark (model).
+    ToggleFix(usize),
     /// Turn an item by quarter turns (model).
     Turn {
         /// The item to turn.
@@ -263,6 +291,10 @@ pub enum Command {
 pub enum CurrentAct {
     /// Rate the item; `None` takes the rating away.
     Rate(Option<Rating>),
+    /// Set the item's verdict; `None` clears it.
+    SetVerdict(Option<Verdict>),
+    /// Toggle the item's fix mark.
+    ToggleFix,
     /// Turn the item by these quarter turns.
     Turn(Turns),
     /// Toggle the item's border mark.
@@ -410,6 +442,18 @@ impl Controller {
             Event::FindSimilar(file) => vec![Command::FindSimilar(file)],
             Event::FindSimilarCommandLine => vec![Command::FindSimilarCommandLine],
             Event::Rate { item, rating } => vec![Command::Rate { item, rating }],
+            Event::SetVerdict { item, verdict } => vec![Command::SetVerdict { item, verdict }],
+            // A verdict made in the viewer moves on to the next picture; a clear stays on the picture it clears.
+            Event::SetVerdictInViewer { item, verdict } => {
+                let mut out = vec![Command::SetVerdict { item, verdict }];
+                out.extend(self.viewer_next(item, verdict.is_some()));
+                out
+            }
+            Event::ToggleFixInViewer(item) => {
+                let mut out = vec![Command::ToggleFix(item)];
+                out.extend(self.viewer_next(item, true));
+                out
+            }
             Event::Turn { item, turns } => vec![Command::Turn { item, turns }],
             Event::ToggleBorderMark(item) => vec![Command::ToggleBorderMark(item)],
             Event::SetBorderMark { item, marked } => vec![Command::SetBorderMark { item, marked }],
@@ -625,6 +669,12 @@ impl Controller {
         out
     }
 
+    /// The viewer's step to the next item after `item`, when `advance` holds and there is one (none on the last item).
+    fn viewer_next(&self, item: usize, advance: bool) -> Option<Command> {
+        let next = self.viewer_step(item, 1);
+        (advance && next != item).then_some(Command::ShowViewer(next))
+    }
+
     /// The pauses that are due at `now_ms`, carried out in the order they were due.
     fn run_due(&mut self, now_ms: u64) -> Vec<Command> {
         let due = self.deadlines.handle_timeout(now_ms);
@@ -700,9 +750,18 @@ fn input_command(command: input::Command) -> Option<Command> {
         input::Command::Act(grid) => Command::OnCurrent(match grid {
             // The key map rates 0 to 5 only, and 0 takes the rating away (`Rating::new` gives `None`).
             GridKey::Rate(stars) => CurrentAct::Rate(Rating::new(stars)),
+            GridKey::SetVerdict(verdict) => CurrentAct::SetVerdict(verdict),
+            GridKey::ToggleFix => CurrentAct::ToggleFix,
             GridKey::Turn { forward } => CurrentAct::Turn(Turns::of(if forward { 1 } else { -1 })),
+            GridKey::MarkBorder => CurrentAct::ToggleBorderMark,
             GridKey::Open => CurrentAct::ShowViewer,
-            _ => CurrentAct::ToggleBorderMark,
+            // The input passes on only the actions above as actions on the item (`Input::key`).
+            GridKey::Step { .. }
+            | GridKey::First
+            | GridKey::Last
+            | GridKey::Resize { .. }
+            | GridKey::Filters
+            | GridKey::Borders => return None,
         }),
         input::Command::Forward(_) => return None,
     })

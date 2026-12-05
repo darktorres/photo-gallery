@@ -13,6 +13,7 @@ use core::ops::Range;
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 
 use crate::layout::{self, Placement, Row, RowChange, RowUpdate};
 
@@ -218,9 +219,10 @@ pub struct Grid {
     revision: u64,
 }
 
-/// Whether an entry counts as bordered: its borders are found and not marked as not a border (what cropping cuts).
-fn is_bordered(entry: &Entry) -> bool {
-    entry.borders == Borders::Found
+/// Whether an entry counts as bordered: its borders are found and not marked as not a border, and its file is not
+/// rejected (what cropping cuts: a rejected file is never cut).
+pub fn is_bordered(entry: &Entry) -> bool {
+    entry.borders == Borders::Found && entry.verdict != Some(Verdict::Reject)
 }
 
 impl Grid {
@@ -939,5 +941,39 @@ mod tests {
         assert_eq!(turned.changed, [1, 2]);
         assert_eq!(g.entries()[1..], fresh, "each item its own link's");
         assert_eq!(g.turned_request(), None);
+    }
+
+    /// A rejected file with borders found is not bordered: it is not counted, nor listed to be cut.
+    #[test]
+    fn a_rejected_file_with_borders_found_is_not_bordered() {
+        let mut g = square_grid(vec![entry(1, 100, 100), entry(2, 100, 100)]);
+        g.edit(FileId::new(1), false, |e| e.borders = Borders::Found);
+        g.edit(FileId::new(2), false, |e| e.borders = Borders::Found);
+        assert_eq!(g.bordered(), 2);
+        assert_eq!(g.edit(FileId::new(1), false, |e| e.verdict = Some(Verdict::Reject)), [0]);
+        assert_eq!(g.bordered(), 1);
+        assert_eq!(g.files(is_bordered), [FileId::new(2)]);
+        // A maybe is not a reject: the file is cut as before.
+        g.edit(FileId::new(1), false, |e| e.verdict = Some(Verdict::Maybe));
+        assert_eq!(g.bordered(), 2);
+    }
+
+    /// A verdict set while the list loads is read again when the list arrives, as a rating is.
+    #[test]
+    fn a_verdict_edited_while_the_list_loaded_is_read_again_when_it_arrives() {
+        let mut g = Grid::default();
+        let generation = 7;
+        g.request(false, false, generation);
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
+        assert_eq!(g.edit(FileId::new(2), true, |e| e.verdict = Some(Verdict::Pick)), [1]);
+        let fresh = Entry { verdict: Some(Verdict::Pick), ..entry(2, 1, 1) };
+        let Arrival::Reloading(reads) = g.arrive(generation, vec![entry(1, 1, 1), entry(2, 1, 1)], false) else {
+            panic!("the list waits for the edited file");
+        };
+        assert_eq!(reads, [FileId::new(2)]);
+        let Arrival::Ready(list) = g.reloaded(generation, vec![fresh], false) else {
+            panic!("the list is ready");
+        };
+        assert_eq!(list[1], fresh);
     }
 }

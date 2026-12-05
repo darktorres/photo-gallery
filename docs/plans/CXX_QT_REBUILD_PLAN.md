@@ -175,7 +175,7 @@ Follow-up work on the open items (committed as `6a088f7a` on top of `0afb6b5c`, 
 - `qmldir`: removing one page from the `qml_files` list in the example's `build.rs` changed `qmldir` (checked by hash), and restoring the list returned the exact earlier hash.
 - Desktop app (`pg-desktop`), built from the repo with the scratch fork patched on the command line: builds. The object cache holds 158 records in `pg-desktop`, 260 in `cxx-qt-lib` and 5 in `cxx-qt`. Before the changes under Items 1 to 5, a touch rewrote only `flag_check.obj` and two call-initializer objects. A comment in `BorderOverlay.qml` rewrites that file's qmlcachegen stamp and output, and the rcc output and its object, and its compiled object stays.
 - Clean-build comparison on `qml_features` after the header edit, with the final scanner: 77 of 78 objects are identical. The one difference is the rcc object, explained below.
-- Not reproduced: after a cold build, a touch rewrote 0 of 40 moc outputs. The earlier event (60 moc outputs) was seen only before the moc change. Its cause is unknown.
+- Not reproduced: after a cold build, a touch rewrote 0 of 40 moc outputs. The earlier event (60 moc outputs) was seen only before the moc change. Its cause is unknown. Checked again on `qml_features`: two cycles of `cargo clean -p qml_features`, a cold build, and a no-change build rewrote 0 files, and the build script did not run again.
 
 Decisions on the two open items (fork commit `7757b898` on top of `6a088f7a`, pushed to the fork's `main`; the repo pins it in `3ed782a1`):
 
@@ -186,6 +186,7 @@ Results on `qml_features`, after both decisions (`cargo test`: 6 and 12 unit tes
 
 - Touch `ContainersPage.qml`, content unchanged: rcc's stamp, output and object were rewritten, as intended. The module's `qmldir` and qrc kept their times. All 20 moc outputs were rewritten, as intended.
 - After the touch, the cached rcc output is byte-identical (SHA-256) to a fresh `rcc` run on the same qrc.
+- Two cold builds of `qml_features` (`cargo clean -p qml_features` before each) give identical rcc-generated `.cpp` files: 3 files, the same SHA-256 each time. With the fixed `qmldir` time, a clean build embeds the same resource as an incremental one. The rcc objects were not compared in this run.
 
 Limits still open:
 
@@ -195,7 +196,7 @@ Items 1 to 5 of the open list, changed in the fork after `7757b898` with `cc` 1.
 - `cc`'s compiler-flag probe (`flag_if_supported`) is cached, keyed on the compiler, its environment, its arguments and the flag. Before, every run probed again and rewrote `flag_check`.
 - The generated qrc files moved from `cxxqtbuild` (cleared on every run) to `OUT_DIR/cxx-qt-build/qrc`, and are written with `write_if_changed`.
 - `qmldir` is written with a fixed modification time (2000-01-01 UTC), so a clean build embeds the same resource as an incremental build.
-- The archive uses `cc_builder.create_archive` and `cc::emit_link_directives`, so options set in the callback (such as `link_lib_modifier`) reach the library.
+- The archive uses `cc_builder.create_archive` and `cc::emit_link_directives`, so options set in the callback (such as `link_lib_modifier`) reach the library. Checked on `qml_features`: a `link_lib_modifier("+whole-archive")` set in the `cc_builder` callback appears as `cargo:rustc-link-lib=static:+whole-archive=qml_features-cxxqt-generated` (without it: `static=`).
 
 Limits still open:
 

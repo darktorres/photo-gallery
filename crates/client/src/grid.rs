@@ -577,24 +577,68 @@ impl Grid {
         Some(turned)
     }
 
-    /// Where the selection goes once the list `self` holds is shown: the item (by its link) that was current, or what
-    /// took its place when it left the list; the anchor only when the selection is kept. `old_current` is the index it
-    /// had.
+    /// Where the selection goes once the list `self` holds is shown, `old` being the list it replaces (`swap_entries`'s
+    /// result): the item that was current (its link, at `old_current` in `old`) when it is still listed, else the
+    /// nearest item after it that is, else the nearest before it; none when no item of `old` is listed. The anchor is
+    /// kept only when the selection is. `old_current` is `None` when nothing was selected.
     pub fn selection_after(
         &self,
+        old: &[Entry],
         keep: bool,
         old_current: Option<usize>,
-        current: Option<LinkId>,
         anchor: Option<LinkId>,
     ) -> Selection {
         let current = match (keep, old_current) {
             (false, _) | (true, None) => None,
-            (true, Some(old)) => current
-                .and_then(|id| self.position_of(id))
-                .or_else(|| self.entries.len().checked_sub(1).map(|last| old.min(last))),
+            (true, Some(k)) if old.get(k).is_some() => {
+                self.nearest_listed(old, k, true).or_else(|| self.nearest_listed(old, k, false))
+            }
+            // The current item is not in `old` (no list was shown): the index it had, clamped as before.
+            (true, Some(k)) => self.entries.len().checked_sub(1).map(|last| k.min(last)),
         };
         let anchor = if keep { anchor.and_then(|id| self.position_of(id)) } else { None };
         Selection { current, anchor }
+    }
+
+    /// The new index of the nearest item of `old`, from `k` on one side of it (after it, from `k` itself, when `after`;
+    /// else before it) whose link is still listed. `old` is searched in increments that double in size outward, so a
+    /// near survivor costs a small scan; each increment is one pass over the new list.
+    fn nearest_listed(&self, old: &[Entry], k: usize, after: bool) -> Option<usize> {
+        let mut step = 1;
+        let mut edge = k;
+        loop {
+            let increment = if after {
+                if edge >= old.len() {
+                    return None;
+                }
+                let end = edge.saturating_add(step).min(old.len());
+                let increment = edge..end;
+                edge = end;
+                increment
+            } else {
+                if edge == 0 {
+                    return None;
+                }
+                let start = edge.saturating_sub(step);
+                let increment = start..edge;
+                edge = start;
+                increment
+            };
+            if let Some(n) = self.listed_in(old, increment, after) {
+                return Some(n);
+            }
+            step = step.saturating_mul(2);
+        }
+    }
+
+    /// The new index of the listed item among the old items of `increment` (by their links): the one nearest the
+    /// current, the least old index when `after`, else the greatest.
+    fn listed_in(&self, old: &[Entry], increment: Range<usize>, after: bool) -> Option<usize> {
+        let links: BTreeMap<LinkId, usize> =
+            old.get(increment.clone())?.iter().zip(increment).map(|(e, o)| (e.link, o)).collect();
+        let found = self.entries.iter().enumerate().filter_map(|(n, e)| links.get(&e.link).map(|&o| (o, n)));
+        let nearest = if after { found.min() } else { found.max() };
+        nearest.map(|(_, n)| n)
     }
 }
 
@@ -896,23 +940,59 @@ mod tests {
         let mut g = Grid::default();
         // File 2 at two links (2 and 9): the selection is the second one's item, not the file's first.
         let second = Entry { link: LinkId::new(9), ..entry(2, 1, 1) };
-        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1), second]);
+        let first = vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1), second];
+        g.swap_entries(first.clone());
         // Kept, the link is there: it's selected where it is now; the anchor too.
         assert_eq!(
-            g.selection_after(true, Some(3), Some(LinkId::new(9)), Some(LinkId::new(1))),
+            g.selection_after(&first, true, Some(3), Some(LinkId::new(1))),
             Selection { current: Some(3), anchor: Some(0) }
         );
-        // Kept, the link left the list: the item at its old index (clamped), and no anchor.
-        g.swap_entries(vec![entry(1, 1, 1), entry(3, 1, 1)]);
+        // Kept, the link left the list: the next item listed after it, and no anchor.
+        let old = g.swap_entries(vec![entry(1, 1, 1), entry(3, 1, 1)]);
         assert_eq!(
-            g.selection_after(true, Some(1), Some(LinkId::new(2)), Some(LinkId::new(9))),
+            g.selection_after(&old, true, Some(1), Some(LinkId::new(9))),
             Selection { current: Some(1), anchor: None }
         );
         // Not kept: nothing is selected.
-        assert_eq!(
-            g.selection_after(false, Some(1), Some(LinkId::new(3)), None),
-            Selection { current: None, anchor: None }
-        );
+        assert_eq!(g.selection_after(&old, false, Some(1), None), Selection { current: None, anchor: None });
+    }
+
+    /// Five hundred items with the first two hundred culled: a selection on a culled item lands on the first survivor
+    /// after it, not on the item that many places further on.
+    #[test]
+    fn a_cull_of_the_first_200_of_500_lands_the_selection_on_the_next_survivor() {
+        let mut g = Grid::default();
+        g.swap_entries((1..=500).map(|i| entry(i, 1, 1)).collect());
+        let old = g.swap_entries((201..=500).map(|i| entry(i, 1, 1)).collect());
+        // Item 150 (link 151) was culled: link 201 is the first survivor after it, at the top of the new list.
+        assert_eq!(g.selection_after(&old, true, Some(150), None), Selection { current: Some(0), anchor: None });
+        // Item 350 (link 351) survives, so it stays selected where it is now.
+        assert_eq!(g.selection_after(&old, true, Some(350), None), Selection { current: Some(150), anchor: None });
+    }
+
+    /// The last photo is rejected: the selection falls back to the survivor before it, and with none left, to nothing.
+    #[test]
+    fn the_successor_rule_on_the_last_photo_falls_back_to_the_one_before_it() {
+        let mut g = Grid::default();
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)]);
+        let old = g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1)]);
+        assert_eq!(g.selection_after(&old, true, Some(2), None), Selection { current: Some(1), anchor: None });
+        let old = g.swap_entries(Vec::new());
+        assert_eq!(g.selection_after(&old, true, Some(1), None), Selection { current: None, anchor: None });
+    }
+
+    /// The viewer is open while a refresh loads: the list is held, and applied when the viewer closes. Its selection
+    /// follows the item that was current in the list shown before, as it does when the list is shown at once.
+    #[test]
+    fn a_held_list_applied_on_viewer_close_selects_the_successor() {
+        let mut g = Grid::default();
+        g.swap_entries(vec![entry(1, 1, 1), entry(2, 1, 1), entry(3, 1, 1)]);
+        g.request(true, false, 7);
+        assert!(matches!(g.arrive(7, vec![entry(1, 1, 1), entry(3, 1, 1)], true), Arrival::Held));
+        // The viewer closes: the held list is applied, and the list it replaces is the one shown before.
+        let (_, held) = g.release_held().unwrap();
+        let old = g.swap_entries(held);
+        assert_eq!(g.selection_after(&old, true, Some(1), None), Selection { current: Some(1), anchor: None });
     }
 
     /// A file at two links is two items: an edit shows on both, it is bordered once, and a turn waiting on it is read

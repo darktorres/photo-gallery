@@ -204,8 +204,8 @@ impl qobject::GalleryModel {
         let entries = self.as_mut().rust_mut().settle_turns(entries, |id| displayed.get(&id).copied());
         self.as_mut().about_to_load();
         let keep = self.grid.keep();
-        // The selection is the item's, which its link names: a file at two links is two items.
-        let (current, anchor) = (self.link_at(self.current), self.link_at(self.anchor));
+        // The anchor is the item's, which its link names: a file at two links is two items.
+        let anchor = self.link_at(self.anchor);
         let count = qt_int(entries.len());
         // A refreshed list (the same listing read again) ends the refresh that asked for it.
         if keep {
@@ -231,8 +231,10 @@ impl qobject::GalleryModel {
         if self.as_mut().rust_mut().grid.take_turned() {
             self.as_mut().refresh_turned();
         }
-        // The selection stays with its item; if the item left the list (rated out of "Unrated"), what took its place.
-        let selection = self.grid.selection_after(keep, pg_desktop_core::rows::row_of(self.current), current, anchor);
+        // The selection stays with its item; if the item left the list (rated out of "Unrated"), the nearest one still
+        // listed after it, else before it (`selection_after` reads the list it replaced).
+        let selection =
+            self.grid.selection_after(&shown, keep, pg_desktop_core::rows::row_of(self.current), anchor);
         self.as_mut().set_current_item(pg_desktop_core::rows::to_row(selection.current));
         self.as_mut().set_anchor(-1);
         self.as_mut().bump_revision();

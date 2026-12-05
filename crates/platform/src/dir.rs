@@ -1044,10 +1044,18 @@ mod listing_tests {
         assert_eq!(walked, std::ops::ControlFlow::Continue(()), "the listing ran to its end");
         assert!(!seen.is_empty());
         let mut by_device = BTreeMap::new();
+        let mut checked = 0;
         for (name, device) in &seen {
             let shown = OsStr::from_bytes(name);
             let probe = std::path::Path::new("/proc").join(shown);
-            let own = std::fs::symlink_metadata(&probe).unwrap().dev();
+            // `/proc` changes under the walk: a process that exits after the listing has no entry to stat, and is
+            // skipped as `Lister::each` skips a vanished entry. The check below needs at least one entry still there.
+            let own = match std::fs::symlink_metadata(&probe) {
+                Ok(meta) => meta.dev(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("the entry {shown:?} of /proc could not be statted: {e}"),
+            };
+            checked += 1;
             let device = device.unwrap_or_else(|| panic!("the entry {shown:?} of /proc has no device"));
             assert_eq!(device, own, "the entry {shown:?} of /proc gives its own device");
             let volume = lister.map_device(device, probe.as_os_str().as_bytes());
@@ -1056,6 +1064,7 @@ mod listing_tests {
                 assert_eq!(volume, None, "the entry {shown:?} of /proc is refused");
             }
         }
+        assert!(checked > 0, "every entry of /proc vanished before it was checked");
         let given: Vec<u64> = by_device.values().flatten().copied().collect();
         let identities: std::collections::BTreeSet<_> = given.iter().collect();
         assert_eq!(identities.len(), given.len(), "two devices share an identity: {by_device:?}");

@@ -77,7 +77,7 @@ impl qobject::GalleryModel {
         })
     }
 
-    /// The role names QML reads each role by (`roleNames`): [`ROLE_NAMES`].
+    /// The role names QML reads each role by (`roleNames`): `ROLE_NAMES`.
     pub fn role_names(&self) -> QHash<QHashPair_i32_QByteArray> {
         let mut roles = QHash::<QHashPair_i32_QByteArray>::default();
         for (role, name) in ROLE_NAMES {

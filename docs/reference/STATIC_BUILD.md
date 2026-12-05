@@ -193,8 +193,8 @@ any code that asks Qt what it can play would get nothing.
 The static build is in the sources, behind environment variables, so the normal build does not take it:
 
 - `PG_QT_STATIC` (with `PG_QT_DIR`, the static Qt's prefix, and `PG_FFMPEG_STATIC`, the static FFmpeg's lib folder):
-  `crates/desktop/build.rs` adds the Qt modules and the plugin libraries, and compiles `crates/desktop/cpp/static_qt.cpp`,
-  which registers the static plugins. `crates/desktop/src/gui_app.rs` keeps that registration linked.
+  `crates/desktop-shared/build.rs` adds the Qt modules and the plugin libraries, and compiles `crates/desktop-shared/cpp/static_qt.cpp`,
+  which registers the static plugins. `crates/desktop-shared/src/gui_app.rs` keeps that registration linked.
 - `PG_FFMPEG_STATIC` alone (Windows): `crates/video/build.rs` links the FFmpeg archives and skips the DLL copy, and
   `crates/video/src/ffi/load.rs` points the loader's function table at the linked functions.
 

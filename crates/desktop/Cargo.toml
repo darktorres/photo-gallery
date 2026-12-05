@@ -32,16 +32,11 @@ pg-platform = { path = "../platform" }
 pg-trace = { path = "../trace" }
 pg-wording = { path = "../wording" }
 pg-app = { path = "../app" }
-pg-render = { path = "../render" }
-pg-span = { path = "../span" }
-anyhow.workspace = true
 cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib.workspace = true
 cxx-qt-lib.features = ["qt_gui", "qt_qml"]
-serde_json.workspace = true
 tracing.workspace = true
-url.workspace = true
 
 [dev-dependencies]
 # The tests' names that are no UTF-8 (`odd_name`), and the test folders (`run_folder`).

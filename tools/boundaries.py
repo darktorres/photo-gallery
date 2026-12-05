@@ -109,7 +109,9 @@ SUBSCRIBER_USE = re.compile(r"\btracing_subscriber\b")
 PG_LOG_CALLERS: dict[str, str] = {
     "crates/desktop/src/lib.rs": "the window's entry point: install, attach (`attach_log`), and shutdown when `run` ends",
     "crates/driver/src/main.rs": "the driver's entry point: install, the session filter, attach, and shutdown at exit",
-    "crates/desktop-core/src/panic_log.rs": "the window's panic callback, registered once by `panic_log::install`, which `run` calls",
+    "crates/desktop-core/src/panic_log.rs": (
+        "the window's panic callback, registered once by `panic_log::install`, which `run` calls"
+    ),
     "crates/desktop-library/src/log_model.rs": (
         "the log view's verbosity control: `set_filter` changes this session's detail, it does not start or end the log"
     ),

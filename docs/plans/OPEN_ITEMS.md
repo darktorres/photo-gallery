@@ -48,7 +48,7 @@ Checked against the code and the eval outputs on 2026-11-12. Items that name 202
 - Video player: Qt Multimedia plays videos now, with hardware decoding turned off on a GPU without AV1 decoding
   (a stopgap, "Videos and animations"). Choose between our own engine on our FFmpeg 9 and libmpv with its D3D11
   render API ([VIDEO_PLAYER.md](VIDEO_PLAYER.md)). **Open.** Qt Multimedia is in use (`crates/desktop/build.rs`, its QML list,
-  `qml/MediaView.qml`), and on a GPU without AV1 decoding the player decodes on the CPU (`crates/desktop/src/gpu_device.rs`).
+  `qml/MediaView.qml`), and on a GPU without AV1 decoding the player decodes on the CPU (`crates/desktop-media/src/gpu_device.rs`).
   Neither libmpv nor our own engine is in the code, and VIDEO_PLAYER.md says "not decided".
 - Yandex: whether the browser shows all 18 other sizes or about 5 is not measured; only one photo was tested.
   **Open.** This needs a live check with the desktop app (`--find-similar`). A search of the Rust code found no cap on the
@@ -87,9 +87,9 @@ Checked against the code and the eval outputs on 2026-11-12. Items that name 202
 - Grid thumbhash shows when scrolling up, never when scrolling down (opened 2026-11-15). **Open, not measured.** Seen while
   fast-scrolling the grid. (2026-11-17: the ThumbHash is now made by the Placeholders pass after the thumbnails, so a file
   shows one only after that pass has made it; the question of the direction is unchanged.) From the code: a cell shows its thumbhash until its thumb is `Ready` and has faded in
-  (`crates/desktop/qml/GridCell.qml`); cells and their requests are made 1500 px ahead of the view (`GalleryGrid.qml`,
+  (`crates/desktop-gallery/qml/GridCell.qml`); cells and their requests are made 1500 px ahead of the view (`GalleryGrid.qml`,
   `cacheBuffer`); thumb requests run on a LIFO pool whose comment assumes the newest requests are the ones on screen
-  (`crates/desktop/cpp/providers.cpp`, its comment). Nothing has shown which of these gives the direction difference. Plan: thumbnail
+  (`crates/desktop-search/cpp/providers.cpp`, its comment). Nothing has shown which of these gives the direction difference. Plan: thumbnail
   all of `D:\PhotoGallery\datasets\planted` first (18,000 images, confirmed 2026-11-18; `gallery scan`, `import`, `thumbs --height 220`, with
   nothing else running), then time a fast scroll down and back up with per-request timestamps. Temporary logs tagged
   `DEBUGLOG` were in those three files; 2026-11-18: no `DEBUGLOG` is in `crates/` now, so the cleanup step applies only if the logs are added again.
@@ -162,20 +162,20 @@ Found while reading the background job's round (`crates/library/src/runner.rs`).
 
 ## UI: the inbox button shows a bell icon, not text (added 2026-11-17)
 
-- **Bell icon in place of the inbox's text.** **Open.** The status bar's inbox button (`crates/desktop/qml/StatusBar.qml`, the `Button`) shows the text from `ui-inbox` (`crates/wording/locales/en/ui.ftl`): "Inbox", or "Inbox (N)" with the unread count. Plan: a bell icon, with the unread count beside it (or as a badge), in place of the text. The button's accessible name is its text today (`Accessible.name: text`), so it must move to a string such as `ui-inbox-title` (already "Inbox", in that file) before the text goes. Open decisions: where the bell comes from. The UI has no icon set: the desktop crate's only images are the app icon (`crates/desktop/resources/app-icon.png`) and the pictures in `crates/desktop/resources/mascots/`, and `crates/` has no SVG. So the bell needs an SVG or a Qt icon added to the resources. It also needs to work in the dark theme and at the status bar's height. The `ui-inbox` string stays for the tooltip.
+- **Bell icon in place of the inbox's text.** **Open.** The status bar's inbox button (`crates/desktop-shared/qml/StatusBar.qml`, the `Button`) shows the text from `ui-inbox` (`crates/wording/locales/en/ui.ftl`): "Inbox", or "Inbox (N)" with the unread count. Plan: a bell icon, with the unread count beside it (or as a badge), in place of the text. The button's accessible name is its text today (`Accessible.name: text`), so it must move to a string such as `ui-inbox-title` (already "Inbox", in that file) before the text goes. Open decisions: where the bell comes from. The UI has no icon set: the desktop-shared crate's only images are the app icon (`crates/desktop-shared/resources/app-icon.png`) and the pictures in `crates/desktop-shared/resources/mascots/`, and `crates/` has no SVG. So the bell needs an SVG or a Qt icon added to the resources. It also needs to work in the dark theme and at the status bar's height. The `ui-inbox` string stays for the tooltip.
 
 ## UI: progress on the taskbar (added 2026-11-18)
 
 - **Progress bar on the taskbar button.** **Open, not started.** Show the background job's progress on the app's taskbar
   button, using the Windows taskbar progress indicator (`ITaskbarList3::SetProgressValue` / `SetProgressState`). Nothing in
-  the code sets it yet (rechecked 2026-11-18): `crates/desktop/cpp/app_icon.cpp` only sets the window icon. Open decisions: which job progress to
+  the code sets it yet (rechecked 2026-11-18): `crates/desktop-shared/cpp/app_icon.cpp` only sets the window icon. Open decisions: which job progress to
   show (the background job's round as a whole, or the current pass), and the states to show (paused, error, indeterminate).
 
 ## UI: remember the window's size and position (added 2026-11-22)
 
 - **Window size and position are not kept between launches.** **Open, not started.** The app does not save the main
   window's size, position or maximized state, and does not restore them at start (checked 2026-11-22: the only geometry
-  match in `crates/` is Qt's `--qwindowgeometry` option in `crates/desktop/src/command_line.rs`). Open decisions: where
+  match in `crates/` is Qt's `--qwindowgeometry` option in `crates/desktop-shared/src/command_line.rs`). Open decisions: where
   to store the values (the app's settings, or the catalog), how to handle a saved position that is off screen after a
   monitor change, and whether the state is per monitor setup or global.
 

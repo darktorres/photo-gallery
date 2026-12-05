@@ -32,3 +32,7 @@ tracing.workspace = true
 
 [build-dependencies]
 cxx-qt-build.workspace = true
+
+# The cxx-qt bridges expand to `cxx::` paths, so the crate needs `cxx` though its own source never names it.
+[package.metadata.cargo-machete]
+ignored = ["cxx"]

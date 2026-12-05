@@ -57,7 +57,7 @@ pub fn run(write: impl FnOnce() + Send + 'static) {
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Stop the thread once the writes asked for so far are carried out: the queue closes, and the thread ends after them.
-/// The window calls it before the catalog closes. It waits [`STOP_WAIT`] for them; a thread still busy after that (a box
+/// The window calls it before the catalog closes. It waits `STOP_WAIT` for them; a thread still busy after that (a box
 /// is open on it) is left to finish on its own, and the exit goes on.
 pub fn stop() {
     let Some(worker) = WORKER.get() else { return };

@@ -96,7 +96,9 @@ def main() -> int:
             if line.startswith("singleton "):
                 _, name, _, path = line.split()
                 text = (module / path).read_text(encoding="utf-8")
-                singletons[name] = set(re.findall(r"^\s*(?:readonly\s+)?(?:default\s+)?property\s+\S+\s+(\w+)", text, re.MULTILINE))
+                singletons[name] = set(
+                    re.findall(r"^\s*(?:readonly\s+)?(?:default\s+)?property\s+\S+\s+(\w+)", text, re.MULTILINE)
+                )
         copies.append((uri, module, names))
         displays.append(((module / "qml").as_posix() + "/", source.relative_to(REPO).as_posix() + "/"))
 
@@ -150,7 +152,10 @@ def main() -> int:
     resources = []
     for uri, module, names in copies:
         # The qmldir's `prefer` path is where the tools look for its typeinfo (plugin.qmltypes), so that file is in it too.
-        entries = [f'<file alias="qmldir">{module / "qmldir"}</file>', f'<file alias="plugin.qmltypes">{module / "plugin.qmltypes"}</file>']
+        entries = [
+            f'<file alias="qmldir">{module / "qmldir"}</file>',
+            f'<file alias="plugin.qmltypes">{module / "plugin.qmltypes"}</file>',
+        ]
         entries += [f'<file alias="qml/{name}">{module / "qml" / name}</file>' for name in names]
         resources.append(f'<qresource prefix="/qt/qml/{"/".join(uri.split("."))}">{"".join(entries)}</qresource>')
     qrc = imports / "modules.qrc"

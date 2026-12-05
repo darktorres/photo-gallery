@@ -12,7 +12,7 @@ These facts were checked against the tree at HEAD `898b709` on 2026-11-12, excep
 - **Desktop tests.** The desktop sets `doctest = false` only, with no `test = false`. Its tests run in `just test` (`Justfile`).
 - **QML.** `crates/desktop/qml/Main.qml` is 898 lines. Its two `Timer`s are presentation only (the lane-row refresh at line 397 and the feature popup's close at line 727); the deadlines are not in QML. The policy is in Rust: `pg_client::controller` has `deadlines`, `input`, `listing`, `panels`, `replay`, `size` and `start` (`crates/client/src/controller/`). `Shell` is `crates/desktop/src/shell.rs`, a QObject created by id in `Main.qml`.
 - **The bridge.** Filter and facet queries are not JSON across the bridge. The bridge uses typed invokables (`Shell::save_view(name)`, `apply_view(name) -> bool`, `delete_view`). JSON is parsed only from the command line, in Rust.
-- **`#[qenum]`.** Three enums use it: `FacetChoices`, `Filters` and `GalleryModel`, the last holding `MediaKind` (`#[qenum(GalleryModel)]` in `crates/desktop/src/bridges/gallery_bridge.rs`, and `facet_choices_bridge.rs` and `filters_bridge.rs` in the same folder).
+- **`#[qenum]`.** Three enums use it: `FacetChoices`, `Filters` and `GalleryModel`, the last holding `MediaKind` (`#[qenum(GalleryModel)]` in `crates/desktop-gallery/src/bridges/gallery_bridge.rs`, and `facet_choices_bridge.rs` and `filters_bridge.rs` in the same folder).
 - **Lossy names.** Fixed. Names are `pg_model::name::Name` (exact bytes; WTF-8 on Windows, raw bytes on Unix). The scanner keeps a lone surrogate (`a_listed_name_is_kept_exactly`, `crates/scan/src/lib.rs`). The catalog stores folder paths and file names as BLOBs (`crates/catalog/src/schema.rs`), and `meta.path_rules` is checked on open.
 - **The CLI and native paths.** The import, thumbnail, border and crop readers and the lister take `pg_platform::native::NativePath`, not `Vec<u16>`.
 - **Reference keys.** `crates/model/tests/reference_keys.tsv` is committed (1934 rows, after its header line; the exact-duplicate rows were removed, RV-0285). Whether its rows were reviewed is not recorded.
@@ -25,8 +25,8 @@ These facts were checked against the tree at HEAD `898b709` on 2026-11-12, excep
 The decisions from the old file, each with its status.
 
 1. **One controller in `pg-client`, built from sub-machines.** Built. `pg_client::controller` has seven sub-modules (see above). Each is pure, takes `now_ms` as an input, and returns commands. Time is an input, not a `std::time` call. The per-crate `clippy.toml` in `crates/wording` bans `Instant`, `SystemTime`, `thread::spawn` and the `std::fs` reads and writes, so the words take time as an input too.
-2. **Deadlines.** Built. The core holds one deadline per id (`deadlines.rs`: `ApplyQuery` 300 ms, `Size` 300 ms, `SaveSession` 1 s, `Layout` 50 ms). The desktop drives them with one single-shot `QTimer` in `crates/desktop/cpp/deadline.cpp`.
-3. **Data stays with its owner.** Built. `Grid` is a pure `pg-client` struct (`grid.rs`, `layout.rs`), and the Rust struct behind the `GalleryModel` QML type, `GalleryRust`, keeps it (`crates/desktop/src/bridges/gallery_state.rs`). `Tree` lives in `crates/desktop/src/folders.rs` as a `thread_local!`, not as a field of a model struct. No shared core cell was built.
+2. **Deadlines.** Built. The core holds one deadline per id (`deadlines.rs`: `ApplyQuery` 300 ms, `Size` 300 ms, `SaveSession` 1 s, `Layout` 50 ms). The desktop drives them with one single-shot `QTimer` in `crates/desktop-shared/cpp/deadline.cpp`.
+3. **Data stays with its owner.** Built. `Grid` is a pure `pg-client` struct (`grid.rs`, `layout.rs`), and the Rust struct behind the `GalleryModel` QML type, `GalleryRust`, keeps it (`crates/desktop-gallery/src/bridges/gallery_state.rs`). `Tree` lives in `crates/desktop-library/src/folders.rs` as a `thread_local!`, not as a field of a model struct. No shared core cell was built.
 4. **Where the instance lives.** Built as `Shell` on the GUI thread. `pg-app` keeps persistence only, and there is no `pg-app` to `pg-client` edge. Cross-thread results enter through `Shell::post`.
 5. **Listing.** Built as `pg_model::view::Listing` (`folder`, `recursive`, `sort`, `query`), renamed from `Place` in S-12.9. The name `Place` no longer exists in the code.
 6. **Commands.** Built in two kinds: model commands run in Rust on the data owner; presentation commands are typed `Shell` signals routed by `Connections` handlers.
@@ -56,7 +56,7 @@ The decisions from the old file, each with its status.
 - `Tree::{find, reveal}`: `crates/client/src/tree.rs`. (`row_of_path` does not exist.)
 - `pg_app::store::JsonStore<T>`: `crates/app/src/store.rs`.
 - `pg_app::yandex::{Source, replay}`: the Yandex source seam and the offline replay, `crates/app/src/yandex/`.
-- `pg_client::viewport`: `crates/client/src/viewport.rs`. (The desktop's `ViewportRust` is `crates/desktop/src/bridges/viewport_state.rs`.)
+- `pg_client::viewport`: `crates/client/src/viewport.rs`. (The desktop's `ViewportRust` is `crates/desktop-gallery/src/bridges/viewport_state.rs`.)
 - `pg_testkit`: `crates/testkit/src/lib.rs`.
 - `PG_CATALOG_DIR` and `PG_PREFS`: named in `crates/env/src/lib.rs`, resolved in `crates/library/src/layout.rs`.
 - `catalog::rebuild`: `crates/catalog/src/rebuild.rs` (`pub(crate)`; there is no CLI command).

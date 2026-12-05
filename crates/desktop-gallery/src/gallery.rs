@@ -9,9 +9,9 @@
 //! moves with its file when a new list arrives, and while the viewer is open (`viewing`) an arriving list waits
 //! for it to close. A rating or a turn made while a list was on its way is read again into it.
 //!
-//! The bridge and the registry (`post`) are here; the model's methods are in its children: [`model`] (the rows
-//! and the values the views follow), [`items`] (what it says of one item), [`edits`] and [`nav`], over the roles
-//! ([`roles`]) and the backing struct ([`GalleryRust`](crate::bridges::gallery_state::GalleryRust)).
+//! The bridge and the registry (`post`) are here; the model's methods are in its children: `model` (the rows
+//! and the values the views follow), `items` (what it says of one item), `edits` and `nav`, over the roles
+//! (`roles`) and the backing struct ([`GalleryRust`](crate::bridges::gallery_state::GalleryRust)).
 
 mod edits;
 mod items;
@@ -51,13 +51,13 @@ pub fn applied() -> Option<u64> {
     APPLIED.with(Cell::get)
 }
 
-/// The file the window shows now, `None` for none ([`SHOWN`]).
+/// The file the window shows now, `None` for none (`SHOWN`).
 pub fn shown_file() -> Option<FileId> {
     SHOWN.with(Cell::get)
 }
 
 /// Begins a refresh of the window's files and folder tree, for `reason` (`scanned`, `reload`): one `ui.refresh` span, which
-/// [`refresh_shown`] closes when the list it asks for is shown. A refresh begun while one is open replaces it, and the
+/// `refresh_shown` closes when the list it asks for is shown. A refresh begun while one is open replaces it, and the
 /// one replaced is closed here.
 pub fn refresh_begun(reason: &'static str) {
     let span = pg_span::pg_span!(tracing::Level::INFO, "ui.refresh", reason = reason);

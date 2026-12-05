@@ -70,7 +70,7 @@ desktop-library: app client desktop-core desktop-shared log model platform span 
 desktop-search: app client desktop-core desktop-shared log model platform render wording
 desktop-gallery: app client desktop-core desktop-library desktop-shared model platform span trace wording
 # The window's application layer: the App that holds the area crates and runs the window.
-desktop: app client desktop-core desktop-gallery desktop-library desktop-media desktop-search desktop-shared env log model platform render span trace wording
+desktop: app client desktop-core desktop-gallery desktop-library desktop-media desktop-search desktop-shared env log model platform trace wording
 gallery: desktop env
 
 # The developer's headless driver over the app's service (not shipped): a leaf, nothing depends on it.

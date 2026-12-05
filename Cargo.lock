@@ -1774,7 +1774,6 @@ dependencies = [
 name = "pg-desktop"
 version = "0.1.0-dev"
 dependencies = [
- "anyhow",
  "cxx",
  "cxx-qt",
  "cxx-qt-build",
@@ -1791,14 +1790,10 @@ dependencies = [
  "pg-log",
  "pg-model",
  "pg-platform",
- "pg-render",
- "pg-span",
  "pg-testkit",
  "pg-trace",
  "pg-wording",
- "serde_json",
  "tracing",
- "url",
 ]
 
 [[package]]

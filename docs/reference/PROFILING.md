@@ -260,11 +260,11 @@ indirect recursion (A → B → A) is still counted twice.
 The start's stages are functions with plain C names in `crates/trace/src/lib.rs` (`pg_stage_main` … `pg_stage_ready`),
 so that SDE and the Pin call graph can stop at them. Rust's `::` paths can't be named in a stop argument, hence the C
 names. The app writes them to its run file as one `startup` record, each stage's milliseconds since process start (the
-window's side is `crates/desktop/src/trace.rs`; `pg-driver log tail <file>` prints the record). The stages in the tables
+window's side is `crates/desktop-shared/src/trace.rs`; `pg-driver log tail <file>` prints the record). The stages in the tables
 below are `init_done`, `qml_load`, `qml_loaded`, `tree_shown`, `first_frame`, `list_shown`, `ready` and `round_done`.
 
 The job's rounds are stages too: `round_done` is marked after each round finishes, however it ended
-(`crates/library/src/runner.rs`, `crates/desktop/src/library.rs`). A round's passes write on their own.
+(`crates/library/src/runner.rs`, `crates/desktop-library/src/library.rs`). A round's passes write on their own.
 
 ---
 
@@ -348,7 +348,7 @@ kept counting after it (a 0.96 G SQLite thread: the library's first import check
   (`imagehlp!RabinKarpFindPatternInBuffer`, about 182 M instructions a scan). Main: 3 scans, 0.55 G, from Qt's window
   creation (`WindowCreationData::create` → `calcPosition` → `GpuDescription::detect` → `Direct3DCreate9`). Render
   thread: 4 scans, 0.73 G (`QRhiD3D11::create`). Video probe: 4 scans, 0.73 G. This is SDE's "imagehlp" row, and the GPU
-  opened three times. The app now shares one device with Qt Quick (`crates/desktop/src/gpu_device.rs`), so the video
+  opened three times. The app now shares one device with Qt Quick (`crates/desktop-media/src/gpu_device.rs`), so the video
   probe no longer opens a second one.
 - **Text and fonts on the main thread, about 0.3 G:** DirectWrite reading glyph coverage and the character map (0.23 G
   self), and Qt loading kerning pairs.

@@ -497,7 +497,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
     shows until the first frame. The transport bar has play / pause (**K**), the time, a seek bar, mute (**M**)
     and volume. Rating, turning and stepping work as on pictures; zoom, the loupe and Real Size are for stills.
     The player decodes on the GPU, except on a GPU without AV1 decoding (this machine's RTX 2060). There every
-    video decodes on the CPU (AV1 through dav1d) (`crates/desktop/src/gpu_device.rs` explains why).
+    video decodes on the CPU (AV1 through dav1d) (`crates/desktop-media/src/gpu_device.rs` explains why).
   - **Animated** GIF, APNG and WebP play the same way: our FFmpeg decodes all three. Qt's `AnimatedImage` has no
     APNG, and has WebP only with Qt's Image Formats add-on. They loop silently, without the transport bar; **K**
     pauses.
@@ -543,7 +543,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   with no window exits with status 1. `--borders=1` shows the borders (B) for the run. `--find-similar` uploads the
   file to Yandex: a path that isn't a still image (a `.txt`) opens the panel on its error without sending anything; `--yandex-preview` then shows result n at full size. With
   `QT_QPA_PLATFORM=offscreen` needs `platforms\qoffscreen.dll` next to the exe (from Qt's `plugins\platforms`). The app
-  points `QT_QPA_FONTDIR` at the Windows fonts folder itself when the platform is offscreen (`crates/desktop/cpp/gui_app.cpp`), since
+  points `QT_QPA_FONTDIR` at the Windows fonts folder itself when the platform is offscreen (`crates/desktop-shared/cpp/gui_app.cpp`), since
   offscreen's font lookup otherwise finds no fonts and text draws as boxes. Set `QT_FORCE_STDERR_LOGGING=1` to see QML
   messages.
   Offscreen draws with Qt's software renderer, which shows no video frames: check playback through the player's

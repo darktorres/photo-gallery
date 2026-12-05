@@ -37,7 +37,7 @@ ID)`. The 64-bit file ID is the MFT record number with the sequence number in th
 **Scope.** The MFT read is added beside the walk, not in place of it (decided 2026-12-02): a first scan or a Full rescan
 takes the walk or the read by cost (Which source a scan takes), and every rescan is a journal pass. The journal pass is
 `docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9 (its Q-N1, decided 2026-11-25), the app's one journal pass. It keeps a cursor
-per root, which an MFT read seeds with its start USN, and it adopts three things from this plan: the own-write bracket
+per root, seeded by a complete walk of the root or by an MFT read with its start position (decided 2026-12-05, section 5.2), and it adopts three things from this plan: the own-write bracket
 rule, data-change reasons and `files.content_gen`. This plan owns the MFT read, its helper and the helper's requests, the
 catalog model the scans write (links, volumes, folders as a tree), and the bracket rule's write-back side.
 
@@ -87,7 +87,7 @@ file-backed virtual disk as detachable, so its ladder walks such a root. Checked
 **Local NTFS:**
 
 - a root whose journal cursor is valid (`usn_roots`; the bounded-memory plan's ladder: same journal ID, USN ≥
-  `LowestValidUsn`) → **journal pass** (that plan's step 3.9);
+  `FirstUsn`) → **journal pass** (that plan's step 3.9);
 - otherwise (a first scan, a ladder failure, a Full rescan), where the helper can elevate and the parent's token has
   SeChangeNotifyPrivilege enabled (Access, section 2) → **the walk or the MFT read, by cost** (below);
 - otherwise → **the walk**.
@@ -506,6 +506,20 @@ to `links` with the name.
 **5.2 Journal state** is the bounded-memory plan's (neither table is in `baseline.sql` yet): the cursor per root in `usn_roots`,
 and the per-directory state in `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files, counted,
 wkey)` (its §2.1), a NOT_CARRIED side table of `folders`, which has a row for every directory (section 5.5).
+
+**Cursor seeding (decided 2026-12-05, option b).** A root's cursor is seeded by either of two complete reads of that root:
+
+- **An MFT read** stores its start position U0 (step 1 of Consistency) as the cursor, after the flush (step 4 above).
+- **A complete walk** of the root takes the journal's ID and position before its first listing, keeps them on its `scans`
+  row, and promotes them to `usn_roots` in `finish_scan`'s transaction. Only a walk that completes the root promotes: a
+  partial walk, a sub-folder walk or an aborted walk does not. `mark_missing` runs before that transaction, so a crash in
+  between leaves the cursor unchanged and the next walk runs again.
+
+The journal pass from a seeded cursor replays every change at or above the position. Changes below it were visible before
+the listing, and over-relisting is harmless. The walk's own writes are replayed too, and the own-write bracket (the bounded-memory
+plan's 3.9) keeps them from relisting folders. A pass checks the journal ID, `FirstUsn ≤ cursor ≤ NextUsn` and the last-record
+fingerprint first, and a walk that outlasts the window does not promote (the bounded-memory plan's 3.9, cursor checks and
+window overrun). The probes behind this are in the open section below.
 
 **5.3 Identity and location split.**
 
@@ -1310,8 +1324,63 @@ Still open after the 2026-12-05 validation. The settled items are folded into th
   (section 1), while the Measurements table gives 935,822 runs and 896,131 reads for the same index.
 - **The final check after steps 4–5** (step 8), and the helper's peak measurement, which step 8 runs once step 5 is built. The
   peak's criterion (flat as the volume grows) is folded into step 8.
-- **Journal pass, the bounded-memory plan's step 3.9, and the order of steps 4–7** (owner's call). 3.9 needs a cursor per root.
-  The bounded-memory plan's D37 seeds it only from an MFT read, and its 2026-12-05 re-base commit (`ecfa5ca4`) records no reason for
-  that limit. The options: (a) keep D37, so 3.9 waits for step 4, and step 5 for the helper; the order is then 4, 5, 3.9 with step 6,
-  then 7; (b) let a walk seed the cursor, reading the journal's position before it lists, so 3.9 can follow step 1 (this amends
-  D37 in the bounded-memory plan). The own-write bracket (step 6) and live following (step 7) both depend on 3.9, which is not built.
+- **Journal pass, the bounded-memory plan's step 3.9: validation behind the cursor decision** (decided 2026-12-05, option b,
+  section 5.2). Option (a) kept the bounded-memory plan's D37, which seeds the cursor only from an MFT read; its 2026-12-05
+  re-base commit (`ecfa5ca4`) records no reason for that limit. Checks, 2026-12-05:
+  - **Soundness (probe 2026-12-05).** A walk takes the journal's position, with its ID, before its first listing. A change
+    whose record is below that position was visible before the listing; one at or above it is replayed, and the replay relists
+    dirty folders, so over-relisting is harmless. The probe also shows records are not readable at once: the create record of a
+    scratch file appeared 242 ms after the write, at a USN above the position taken before it. Over 100 creates on C:
+    (2026-12-05, `usn_validate.ps1`), every create record was at or above the position taken before its create, with a visibility
+    delay of 1–18 ms (median 2 ms). The same held for 30 appends, 30 renames and 30 deletes (`usn_ops.ps1`, same day), with medians of
+    2–3 ms. A flush test in the repo is still to write.
+  - **Restart and promotion (code read 2026-12-05).** The walk calls `mark_missing` (several transactions), then `finish_scan`, a
+    separate `UPDATE scans SET finished` (`crates/scan/src/walk.rs:1440`, `crates/catalog/src/roots.rs:235`). An unfinished scan
+    walks again. Each walk inserts its own `scans` row (`crates/catalog/src/roots.rs:504`), so a restart takes a new attempt and
+    a new start position. So a seed promoted in the same statement or transaction as `finish_scan` is safe, and the attempt's
+    start position needs a column. `scans` has none (`crates/catalog/src/baseline.sql:12–17`); `usn_state` is planned, not present.
+    Not tested: the crash between `mark_missing` and `finish_scan`, and the promotion itself, which is not built.
+  - **Unelevated query and read (probes 2026-12-05, scratch scripts, not in the repo).** `FSCTL_QUERY_USN_JOURNAL` answers on C:,
+    D: and E:. The unprivileged read (`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, V2 records) returned records on C:, D: and E:, from the
+    oldest retained record. Each record carries the parent folder's file reference, and on the create records it equals the folder's
+    file reference. Names are not usable on this path: each record is 64 bytes, the name length field is 0, and only the first two
+    characters of the name fit at offset 60 (a long-name probe, 2026-12-05, `usn_name.ps1`). The design does not need names, since
+    folders are relisted and records are matched by file reference, so the implementation must not read names from unprivileged
+    records. The 2026-11-14 measurement cited above has no source in the repo.
+  - **`LowestValidUsn` is not usable (probe 2026-12-05).** It reads 0, unelevated and elevated, on C: and E:. `FirstUsn` is the
+    usable lower bound: about 338 MB below `NextUsn`, matching the 320 MB `MaximumSize`. Both ladder checks now test `FirstUsn`
+    (line 90 of this plan; the bounded-memory plan's line 1295).
+  - **Journal window (probes 2026-12-05).** The journal is charged per operation, not per byte: 317 bytes per small create, and
+    6.5 KB for 10 MB written in 64 KB writes. A 110 s idle sample on C: wrote 13.1 MB an hour, so 320 MB lasts about 24 hours at
+    that rate. A 95-second query-only sample on 2026-12-05 (`usn_rate.ps1`) read 11.8 MB an hour on C:, 2.5 MB an hour on D:,
+    and no change on E: (idle). A walk overruns the window only if sustained metadata activity is high: a 3-hour walk needs about 107 MB an hour,
+    roughly 340,000 creates an hour (94 a second, sustained). Walk duration on E: is not measured, so the threshold is
+    the thing to compare with the user's own walk times. Decided 2026-12-05 (bounded-memory plan 3.9): promotion requires
+    `start_usn ≥ FirstUsn`, and repeated overruns trigger the consent-gated resize (Q-S6).
+  - **Fingerprint (decided 2026-12-05, bounded-memory plan 3.9).** The first pass after seeding records the USN and file reference
+    of the last record it replays; the next pass checks that record is still there. A seed whose first pass sees no records has
+    none. The 2026-11-07 wording had a last-record fingerprint too, in git history.
+  - **Per-folder state (decided 2026-12-05).** The walk writes `folder_journal` in the same transaction as the folder row, inside
+    `visit_folder`. The census and the classification need `state`, `entries`, `media`, `reparse_files`, `cloud_entries` and
+    `counted`. The `counted` and `wkey` definitions are still open (bounded-memory plan §2.1).
+  - **Unprivileged read on every machine.** Journal passes run unelevated everywhere, since every walk seeds a cursor. The
+    read is load-bearing. Its self-test (bounded-memory plan 3.9) gates it; a failure falls back to the walk. The probe above is
+    the only check so far.
+  - **Volumes without a journal.** Z: (not NTFS) fails the query with error 1, not 1179 as assumed here; a non-NTFS root is refused
+    and never reaches the journal. The case that matters is an NTFS volume with its journal off (1179, `ERROR_JOURNAL_NOT_ACTIVE`).
+    Its cursor cannot seed, so it walks. Test plan (decided 2026-12-05, not run): a scratch VHDX, formatted NTFS, its journal
+    deleted with `fsutil usn deletejournal` from an elevated shell; expect 1179 and a walk.
+  - **Rebuilds (checked).** Every journal table is NOT_CARRIED (bounded-memory plan, line 852), so each NTFS root walks once after
+    a rebuild, and that walk seeds the cursor. Line 1906 of that plan is in its rejected alternatives.
+  - **Several roots on one volume.** Design decided 2026-12-05 (bounded-memory plan 3.9): one journal read per volume per pass,
+    from the lowest cursor that needs one, filtered per root. Not tested: two roots on one scratch volume with different cursors.
+  - **Probe limitation.** The name issue above. Records were matched by file reference, which is reliable here.
+  - **Still open:**
+    - the `counted` and `wkey` definitions (bounded-memory plan §2.1);
+    - the 1179 test on a scratch VHDX (plan above);
+    - the E: walk duration: the catalog's `scans` timings answer it without volume I/O, so a read-only query of the catalog is
+      needed, and I need your OK to run it;
+    - build tests: the crash between `mark_missing` and `finish_scan`, promotion atomicity in `finish_scan`, a flush test in the
+      repo (create, rename and delete visible within a few seconds, in order), and the two-root test above;
+    - not built: the `scans` columns (`journal_id`, `start_usn`) and the promotion in `finish_scan`.
+  The own-write bracket (step 6) and live following (step 7) both depend on 3.9, which is not built.

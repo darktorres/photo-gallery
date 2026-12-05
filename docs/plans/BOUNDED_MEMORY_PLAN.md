@@ -545,7 +545,7 @@ release, `crates/model/src/versions.rs`); a cache whose schema differs from this
 The cache's heal leaves the open (4.5).
 
 **D37. USN journal rescan. Re-based; the one journal pass (Q-N1).** State-based: the journal only names dirty folders.
-Listings through the walk's own `visit_folder` are the truth. Per-root cursor (seeded by an MFT read), per-directory state
+Listings through the walk's own `visit_folder` are the truth. Per-root cursor (seeded by a complete walk or an MFT read; 3.9), per-directory state
 in a side table of `folders` (the 2026-11-07 `usn_dirs` mirror, now that every directory has a folder row), census,
 ordered replay through the same writer, staleness and access rules, the own-write bracket, unprivileged read gated by a
 self-test. With a row per link, there is no winner link to choose (3.9). Details in 3.9 and §5.
@@ -1265,8 +1265,27 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
     when size and mtime come back unchanged. What the relist then records is still the directory-index values (value
     truth). A rewrite that restores both size and mtime is caught only if the catalog keeps a content generation: that is
     the MFT plan's `files.content_gen`, adopted with this step, bumped by an external data-change reason.
-  - **An MFT read seeds the cursors.** A full MFT read stores its start USN (U0) as the cursor of every root it covered,
-    in `usn_roots`, instead of a per-volume position. Roots with equal cursors still share one read (R1).
+  - **A complete walk or an MFT read seeds the cursors** (decided 2026-12-05, option b; the MFT plan's section 5.2). A complete
+    walk of a root takes the journal's ID and position before its first listing and keeps them on its `scans` row (new columns
+    `journal_id`, `start_usn`). `finish_scan` promotes them to that root's `usn_roots` cursor in its own transaction, after
+    `mark_missing`. A partial or aborted walk promotes nothing. A full MFT read stores its start USN (U0) the same way for every
+    root it covered. Each root keeps its own cursor, not a per-volume position. Roots with equal cursors still share one read (R1).
+  - **Cursor checks (decided 2026-12-05).** A pass from a cursor runs only if the journal ID matches the stored one and
+    `FirstUsn ≤ cursor ≤ NextUsn`. The fingerprint is the USN and file reference of the last record the first pass after
+    seeding replayed. The next pass reads from that USN and checks the same record is still there. A seed whose first pass
+    saw no records has no fingerprint, so the ID and range checks decide alone. Any failure walks, with the reason in
+    `usn_roots.last_reason`.
+  - **Window overrun (decided 2026-12-05).** Promotion happens only if the walk's `start_usn ≥ FirstUsn` at finish. Otherwise
+    the cursor is unchanged and `last_reason` is `window overran`. Repeated overruns on a volume trigger the Q-S6 offer to
+    enlarge the journal. The app never resizes without consent.
+  - **Several roots on one volume (decided 2026-12-05).** One journal read per volume per pass, from the lowest cursor among
+    the roots that need one. Each record is delivered once, filtered to each root's subtree. A root's cursor moves only when
+    that root's own walk or pass completes.
+  - **Folder state (decided 2026-12-05).** The walk writes `folder_journal` in the same transaction as the folder row, inside
+    `visit_folder`. The `counted` and `wkey` columns still need their definitions in §2.1 (open).
+  - **Unprivileged read self-test (D37, decided 2026-12-05).** Once per volume, on first use: create a scratch file in the
+    app's scratch folder, read its create record back by file reference, and compare the record's parent reference with the
+    folder's. A failure walks, with the reason recorded.
 
 - **The links model (§1.3).** Every listed name of a media file is a link row, so:
   - **no winner link.** The W2 inline rule (after the claim probe, `links()` and the link with the minimum walk key
@@ -1292,7 +1311,7 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
   with a budget of a tenth of the read's time decides when the catalog has no folder count (the MFT plan's Which
   source a scan takes). A verification walk stays a walk.
 - **Offline volumes** are skipped: their lane has nothing to run, and the cursor waits until the volume returns; the
-  ladder's journal-id and LowestValidUsn checks then decide between a journal pass and a walk.
+  ladder's journal-id and FirstUsn checks then decide between a journal pass and a walk.
 - **Runner and app.** The Scans pass tries J and walks on `NeedWalk(reason)` in the same pass, recording the reason in
   `usn_roots.last_reason` and the log. Rescan uses the journal; a Full rescan action skips the journal: the walk or
   the MFT read by cost where the helper can elevate, else the walk (the Fallbacks bullet). `pg-driver run --passes scans`
@@ -2007,8 +2026,8 @@ Each residual is a cost that no design in this plan avoids, with the argument fo
   silently.
 - **Memory:** no caps (§1.2). Q5 (budgets) and Q-M1 (exposing them) are moot.
 - **Q-N1 (2026-11-25), the NTFS journal pass:** this plan's 3.9 is the one journal pass, under the value-truth decision.
-  It adopts the MFT plan's own-write bracket, data-change reasons and `content_gen`, and an MFT read seeds the per-root
-  cursors. `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and `ResizeJournal`; its Scope
+  It adopts the MFT plan's own-write bracket, data-change reasons and `content_gen`, and a complete walk or an MFT read
+  seeds the per-root cursors (decided 2026-12-05, option b). `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and `ResizeJournal`; its Scope
   paragraph points here.
 - **Q-N2 (2026-11-25), duplicate groups: deferred until `docs/plans/PLAN.md` M3 (duplicate review) is planned in
   detail.** Groups are a planned feature (M3's group view, keeper and keep / quarantine / "not a duplicate";

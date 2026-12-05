@@ -592,11 +592,14 @@ fn a_park_on_one_volume_leaves_a_lane_on_another_running() -> Result<()> {
     let (runner, _quiet) =
         start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1)), ("b", disk(2))]), hooks)?;
     let _release = Release(held.clone());
+    // The lanes are idle before the park: a round admitted before it records its start after it, so only rounds the park
+    // admits may be in the record.
+    pg_testkit::wait_until(WAIT, || "the lanes have run", || runner.rounds() >= 1 && runner.idle());
+    seen_on_a.lock().unwrap_or_else(PoisonError::into_inner).clear();
     let (path, volumes) = begin(&catalog_path, &a)?;
     runner.park_removal(&path, &volumes);
     runner.wake_removals();
     pg_testkit::wait_until(WAIT, || "the removal is held", || held.entered());
-    seen_on_a.lock().unwrap_or_else(PoisonError::into_inner).clear();
     runner.scan(vec![b]);
     pg_testkit::wait_until(
         WAIT,

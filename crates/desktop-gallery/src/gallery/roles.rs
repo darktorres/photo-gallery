@@ -32,10 +32,14 @@ pub(super) const ROLE_ANIMATED: i32 = 271;
 /// The quarter turns and the mirror each item's animation is shown with (`player_turns`, the viewer's rule).
 pub(super) const ROLE_PLAYER_TURNS: i32 = 272;
 pub(super) const ROLE_PLAYER_MIRRORED: i32 = 273;
+/// The verdict of each item, as its code (`Verdict::code`), 0 for none.
+pub(super) const ROLE_VERDICTS: i32 = 274;
+/// Whether each item is marked as needing work (the fix mark).
+pub(super) const ROLE_FIXES: i32 = 275;
 
 /// The roles that name a row's values. The count is last: a row's change names its values in this order, so the count
 /// is the last of them to land (what GridRow's Repeater reads first is then already the new values).
-const VALUE_ROLES: [i32; 17] = [
+const VALUE_ROLES: [i32; 19] = [
     ROLE_IDS,
     ROLE_THUMB_URLS,
     ROLE_THUMBHASH_URLS,
@@ -51,12 +55,14 @@ const VALUE_ROLES: [i32; 17] = [
     ROLE_ANIMATED,
     ROLE_PLAYER_TURNS,
     ROLE_PLAYER_MIRRORED,
+    ROLE_VERDICTS,
+    ROLE_FIXES,
     ROLE_FIRST,
     ROLE_COUNT,
 ];
 
 /// Every role with its name in QML (the model's role names).
-pub(super) const ROLE_NAMES: [(i32, &str); 18] = [
+pub(super) const ROLE_NAMES: [(i32, &str); 20] = [
     (ROLE_FIRST, "first"),
     (ROLE_COUNT, "count"),
     (ROLE_IDS, "ids"),
@@ -74,6 +80,8 @@ pub(super) const ROLE_NAMES: [(i32, &str); 18] = [
     (ROLE_ANIMATED, "animated"),
     (ROLE_PLAYER_TURNS, "playerTurns"),
     (ROLE_PLAYER_MIRRORED, "playerMirrored"),
+    (ROLE_VERDICTS, "verdicts"),
+    (ROLE_FIXES, "fixes"),
     (ROLE_HEIGHT, "rowHeight"),
 ];
 

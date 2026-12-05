@@ -18,8 +18,9 @@ use pg_model::size::ThumbHeight;
 use super::qobject;
 use super::roles::{
     ROLE_ANIMATED, ROLE_ASPECTS, ROLE_BADGES, ROLE_BORDERS_MARKED, ROLE_CONTENT_HEIGHT, ROLE_CONTENT_WIDTH,
-    ROLE_CONTENT_X, ROLE_CONTENT_Y, ROLE_COUNT, ROLE_FIRST, ROLE_HEIGHT, ROLE_IDS, ROLE_IMAGE_ASPECTS, ROLE_NAMES,
-    ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_THUMB_URLS, ROLE_THUMBHASH_URLS, row_change_roles,
+    ROLE_CONTENT_X, ROLE_CONTENT_Y, ROLE_COUNT, ROLE_FIRST, ROLE_FIXES, ROLE_HEIGHT, ROLE_IDS, ROLE_IMAGE_ASPECTS,
+    ROLE_NAMES, ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_THUMB_URLS, ROLE_THUMBHASH_URLS,
+    ROLE_VERDICTS, row_change_roles,
 };
 use pg_desktop_core::app;
 use pg_desktop_core::rows::{qt_int, qt_int_exact};
@@ -59,6 +60,8 @@ impl qobject::GalleryModel {
             }
             ROLE_BADGES => QVariant::from(&items.map(|i| self.badge(i)).collect::<QStringList>()),
             ROLE_RATINGS => QVariant::from(&items.map(|i| self.rating(i)).collect::<QList<i32>>()),
+            ROLE_VERDICTS => QVariant::from(&items.map(|i| self.verdict(i)).collect::<QList<i32>>()),
+            ROLE_FIXES => QVariant::from(&items.map(|i| self.fix(i)).collect::<QList<bool>>()),
             ROLE_BORDERS_MARKED => QVariant::from(&items.map(|i| self.border_marked(i)).collect::<QList<bool>>()),
             ROLE_IMAGE_ASPECTS => QVariant::from(&items.map(|i| self.image_aspect(i)).collect::<QList<f64>>()),
             ROLE_ASPECTS => QVariant::from(&items.map(|i| self.aspect(i)).collect::<QList<f64>>()),

@@ -17,6 +17,9 @@ Item {
     required property int item
     required property string itemBadge
     required property int itemRating
+    // The verdict (0 for none) and the fix mark (whether the file needs work): badges beside the rating.
+    required property int itemVerdict
+    required property bool itemFix
     required property bool itemBordersMarked
     required property real itemImageAspect
     required property real itemAspect
@@ -60,6 +63,8 @@ Item {
     signal cellDoubleClicked(int itemIndex)
 
     readonly property int rating: cell.itemRating
+    readonly property int verdict: cell.itemVerdict
+    readonly property bool fix: cell.itemFix
     readonly property string badge: cell.itemBadge
     // What is left without the borders (an empty rectangle: none found).
     readonly property rect content: Qt.rect(cell.itemContentX, cell.itemContentY, cell.itemContentWidth, cell.itemContentHeight)
@@ -268,23 +273,46 @@ Item {
             radius: 3
         }
     }
-    Text {
-        textFormat: Text.PlainText
+    // The bottom-left badges: the rating, the verdict and the fix mark, in one row. A hidden badge takes no room in it.
+    Row {
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         anchors.margins: 4
-        visible: cell.rating > 0
-        // No text for no rating: a hidden text is laid out all the same. The stars are in the symbol font
-        // (Theme.symbolFamily). The width stops at the cell's edge, and the text shrinks to fit, so five stars stay in a
-        // narrow cell.
-        text: cell.rating > 0 ? Ratings.symbol(cell.rating) : ""
-        font.family: Theme.symbolFamily
-        width: Math.max(0, Math.min(implicitWidth, cell.width - 8))
-        fontSizeMode: Text.HorizontalFit
-        minimumPixelSize: 10
-        style: Text.Outline
-        styleColor: Theme.textOutline
-        font.pixelSize: 16
+        spacing: 2
+        Text {
+            textFormat: Text.PlainText
+            visible: cell.rating > 0
+            // No text for no rating: a hidden text is laid out all the same. The stars are in the symbol font
+            // (Theme.symbolFamily). The width stops at the cell's edge, and the text shrinks to fit, so five stars stay
+            // in a narrow cell.
+            text: cell.rating > 0 ? Ratings.symbol(cell.rating) : ""
+            font.family: Theme.symbolFamily
+            width: Math.max(0, Math.min(implicitWidth, cell.width - 8))
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: 10
+            style: Text.Outline
+            styleColor: Theme.textOutline
+            font.pixelSize: 16
+        }
+        // The verdict and the fix mark are emoji (Theme.emojiFamily).
+        Text {
+            textFormat: Text.PlainText
+            visible: cell.verdict > 0
+            text: cell.verdict > 0 ? Ratings.verdictSymbol(cell.verdict) : ""
+            font.family: Theme.emojiFamily
+            style: Text.Outline
+            styleColor: Theme.textOutline
+            font.pixelSize: 16
+        }
+        Text {
+            textFormat: Text.PlainText
+            visible: cell.fix
+            text: cell.fix ? Ratings.fixSymbol() : ""
+            font.family: Theme.emojiFamily
+            style: Text.Outline
+            styleColor: Theme.textOutline
+            font.pixelSize: 16
+        }
     }
     // Animated images (and, later, videos) say so.
     Label {

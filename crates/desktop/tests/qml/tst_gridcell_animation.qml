@@ -18,6 +18,8 @@ TestCase {
             item: 0
             itemBadge: ""
             itemRating: 0
+            itemVerdict: 0
+            itemFix: false
             itemBordersMarked: false
             itemImageAspect: 1
             itemAspect: 1

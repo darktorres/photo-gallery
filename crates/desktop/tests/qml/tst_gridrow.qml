@@ -55,6 +55,8 @@ TestCase {
                 }
                 badges: tc.perCell(() => "")
                 ratings: tc.perCell(() => 0)
+                verdicts: tc.perCell(() => 0)
+                fixes: tc.perCell(() => false)
                 bordersMarked: tc.perCell(() => false)
                 animated: tc.perCell(() => false)
                 playerTurns: tc.perCell(() => 0)
@@ -328,6 +330,12 @@ TestCase {
                 ratings: Array.from({
                     length: st.count
                 }, () => 0)
+                verdicts: Array.from({
+                    length: st.count
+                }, () => 0)
+                fixes: Array.from({
+                    length: st.count
+                }, () => false)
                 bordersMarked: Array.from({
                     length: st.count
                 }, () => false)

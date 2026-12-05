@@ -19,6 +19,9 @@ Item {
     required property list<string> thumbhashUrls
     required property list<string> badges
     required property list<int> ratings
+    // The verdict of each item (0 for none), and whether each is marked as needing work (the fix mark).
+    required property list<int> verdicts
+    required property list<bool> fixes
     required property list<bool> bordersMarked
     // Each item's animation: whether it is one, and the turns and mirror it is shown with (the viewer's rule).
     required property list<bool> animated
@@ -65,6 +68,8 @@ Item {
     property list<string> shownThumbhashUrls: []
     property list<string> shownBadges: []
     property list<int> shownRatings: []
+    property list<int> shownVerdicts: []
+    property list<bool> shownFixes: []
     property list<bool> shownBordersMarked: []
     property list<bool> shownAnimated: []
     property list<int> shownPlayerTurns: []
@@ -129,6 +134,8 @@ Item {
         rowItem.shownThumbhashUrls = rowItem.thumbhashUrls;
         rowItem.shownBadges = rowItem.badges;
         rowItem.shownRatings = rowItem.ratings;
+        rowItem.shownVerdicts = rowItem.verdicts;
+        rowItem.shownFixes = rowItem.fixes;
         rowItem.shownBordersMarked = rowItem.bordersMarked;
         rowItem.shownAnimated = rowItem.animated;
         rowItem.shownPlayerTurns = rowItem.playerTurns;
@@ -157,6 +164,8 @@ Item {
     onThumbhashUrlsChanged: take()
     onBadgesChanged: take()
     onRatingsChanged: take()
+    onVerdictsChanged: take()
+    onFixesChanged: take()
     onBordersMarkedChanged: take()
     onAnimatedChanged: take()
     onPlayerTurnsChanged: take()
@@ -192,6 +201,8 @@ Item {
                 // shorter lists past its index: it reads the empty value then, which nothing shows.
                 itemBadge: rowItem.shownBadges[index] ?? ""
                 itemRating: rowItem.shownRatings[index] ?? 0
+                itemVerdict: rowItem.shownVerdicts[index] ?? 0
+                itemFix: rowItem.shownFixes[index] ?? false
                 itemBordersMarked: rowItem.shownBordersMarked[index] ?? false
                 itemImageAspect: rowItem.shownImageAspects[index] ?? 1
                 itemAspect: rowItem.shownAspects[index] ?? 1

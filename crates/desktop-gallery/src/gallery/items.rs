@@ -141,6 +141,16 @@ impl qobject::GalleryModel {
         self.entry(item).and_then(|i| i.rating).map_or(0, |r| i32::from(r.get()))
     }
 
+    /// The item's verdict's code, 0 for none (`ROLE_VERDICTS`, the cell's badge).
+    pub(super) fn verdict(&self, item: i32) -> i32 {
+        self.entry(item).and_then(|i| i.verdict).map_or(0, |v| i32::from(v.code()))
+    }
+
+    /// Whether the item is marked as needing work (`ROLE_FIXES`, the cell's badge).
+    pub(super) fn fix(&self, item: i32) -> bool {
+        self.entry(item).is_some_and(|i| i.fix)
+    }
+
     /// What the grid marks on a thumbnail besides its rating (the row's `badges`): a video's length (`▶ 1:23`), the
     /// format of an animated image (`GIF`, `APNG`, `WEBP`), or nothing.
     pub(super) fn badge(&self, item: i32) -> QString {

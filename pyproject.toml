@@ -83,7 +83,7 @@ quant = [
 # The JPEG decoder harness (nvImageCodec and its nvJPEG wheel): its own environment, `just jpeg-env`.
 jpeg-decoders = [
     {include-group = "images"},
-    "nvidia-libnvcomp-cu13==6.0.0.12",
+    "nvidia-libnvcomp-cu13==6.1.0.15",
     "nvidia-nvimgcodec-cu13==0.10.1.12",
     "nvidia-nvjpeg==13.3.2.43",
     "nvidia-nvjpeg2k-cu13==0.12.0.58",
@@ -123,7 +123,7 @@ eval = [
     "open-clip-torch==4.2.2",
     "opencv-python-headless==5.1.0.95",
     "packaging==26.4",
-    "pandas==3.1.1",
+    "pandas==3.1.2",
     "protobuf==7.36.2",
     "py-spy==0.4.4",
     "pycparser==3.12",
@@ -146,7 +146,7 @@ eval = [
     "torch==2.15.0+cu134",
     "torchvision==0.29.2+cu134",
     "tqdm==4.70.1",
-    "transformers==5.24.1",
+    "transformers==5.25.0",
     "truststore==0.10.5",
     "typer==0.29.3",
     "typing_extensions==4.16.0",

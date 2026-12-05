@@ -21,9 +21,9 @@ use pg_client::input::{Edge, Field, bound_is_valid, choice, tri_index, tri_of_in
 use pg_client::read::Read;
 use pg_client::revision::{Revisions, Ticket};
 
-use pg_desktop_shared::controller;
 use crate::facet_choices::count;
 use pg_desktop_core::rows::{qt_int, row_of, to_row};
+use pg_desktop_shared::controller;
 
 impl Default for FiltersRust {
     /// The query the window starts with (the listing's).
@@ -238,16 +238,17 @@ impl qobject::Filters {
         let shown = pg_platform::native::PATH_RULES.display_merged(&listing.folder);
         pg_desktop_core::app::session().facets(listing.folder, listing.recursive, listing.query, move |facets| {
             // A count that couldn't be read is said as failed (the choices show a failed mark), and the inbox says why.
-            let read: Read<Facets, ()> = pg_desktop_core::app::observe_result(pg_model::notice::Op::Facets, facets, |e| {
-                pg_model::notice::Notice::FacetsFailed {
-                    error: pg_model::notice::tidy(
-                        &format!("{shown}: {}", pg_model::error::chain(e)),
-                        pg_model::notice::ERROR_CAP,
-                    ),
-                }
-            })
-            .map_err(|_| ())
-            .into();
+            let read: Read<Facets, ()> =
+                pg_desktop_core::app::observe_result(pg_model::notice::Op::Facets, facets, |e| {
+                    pg_model::notice::Notice::FacetsFailed {
+                        error: pg_model::notice::tidy(
+                            &format!("{shown}: {}", pg_model::error::chain(e)),
+                            pg_model::notice::ERROR_CAP,
+                        ),
+                    }
+                })
+                .map_err(|_| ())
+                .into();
             pg_desktop_core::pump::deliver(&filters, move |filters| filters.apply_facets(ticket, read));
         });
     }

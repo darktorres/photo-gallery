@@ -2,9 +2,9 @@
 //! they are run. The shell runs the steps that are its own (the selection, the grid's keys, the similar search); the rest
 //! are the viewer's and the panels', which TestHooks.qml performs by the `Kind` it is given (its enum, in this order).
 
+use pg_desktop_core::rows::qt_int_exact;
 use pg_desktop_shared::command_line::Hooks;
 use pg_desktop_shared::keymap::{KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_UP};
-use pg_desktop_core::rows::qt_int_exact;
 
 /// What one hook asks for.
 #[derive(Clone, Debug, PartialEq)]

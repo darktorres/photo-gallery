@@ -15,10 +15,10 @@ use crate::bridges::lane_model_state::{LaneRow, RowKey};
 use core::pin::Pin;
 use std::time::Duration;
 
-use pg_desktop_core::rows::{qt_int, to_row};
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
 use pg_app::LaneLines;
+use pg_desktop_core::rows::{qt_int, to_row};
 use pg_model::notice::{FilePass, LedgerKind};
 use pg_model::progress::LaneProgress;
 use pg_model::progress::{Mark, PassPhase, Progress};

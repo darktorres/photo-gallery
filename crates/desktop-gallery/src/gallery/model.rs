@@ -96,12 +96,7 @@ impl qobject::GalleryModel {
     /// stay with their files; otherwise the selection is cleared. `generation` is the controller's for this list
     /// (`Command::OpenList`): the grid shows it only while it is the newest asked for, and once it is shown the window
     /// reports it back (`APPLIED`, `Shell::list_shown`).
-    pub fn open_listing(
-        mut self: Pin<&mut Self>,
-        listing: pg_model::view::Listing,
-        keep: bool,
-        generation: u64,
-    ) {
+    pub fn open_listing(mut self: Pin<&mut Self>, listing: pg_model::view::Listing, keep: bool, generation: u64) {
         let loading = self.loading;
         self.as_mut().rust_mut().grid.request(keep, loading, generation);
         // A list held for the viewer is stale now: the one asked for is loading.

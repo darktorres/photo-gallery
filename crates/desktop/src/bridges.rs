@@ -7,7 +7,7 @@
 //! the window's own debug-build C++ call. They sit in one directory because cxx-qt-build takes one directory per QML
 //! module (build.rs lists the files), so this module and its expectations in `lib.rs` cover them all.
 
-pub mod shell_bridge;
-pub mod shell_state;
 #[cfg(debug_assertions)]
 pub mod live_reload;
+pub mod shell_bridge;
+pub mod shell_state;

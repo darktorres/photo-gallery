@@ -188,7 +188,9 @@ impl qobject::GalleryModel {
             }))
             .ok()
             .flatten();
-            pg_desktop_core::pump::deliver(&model, move |model| model.border_mark_done(e.id, marked, written.is_some()));
+            pg_desktop_core::pump::deliver(&model, move |model| {
+                model.border_mark_done(e.id, marked, written.is_some())
+            });
         });
     }
 
@@ -215,7 +217,8 @@ impl qobject::GalleryModel {
     /// file with borders found, or a library that has not started yet (`save_crops` is a no-op then).
     pub fn save_cropped_copies_picked(&self) -> i32 {
         // The picker says `done` only with its folder, so no folder means nothing to save.
-        let Some(folder) = pg_desktop_shared::picker::take(pg_desktop_shared::bridges::picker_state::Purpose::SaveCrops)
+        let Some(folder) =
+            pg_desktop_shared::picker::take(pg_desktop_shared::bridges::picker_state::Purpose::SaveCrops)
         else {
             return 0;
         };

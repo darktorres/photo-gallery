@@ -5,12 +5,7 @@ use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 /// The C++ headers the bridges include, named here so that a local build reruns when one changes (the crate's own list
 /// of its sources is the builder's; the headers are not in it).
-const HEADERS: &[&str] = &[
-    "cpp/frame_sink.h",
-    "cpp/gpu_device.h",
-    "cpp/player_error.h",
-    "cpp/video_source.h",
-];
+const HEADERS: &[&str] = &["cpp/frame_sink.h", "cpp/gpu_device.h", "cpp/player_error.h", "cpp/video_source.h"];
 
 /// A failure is an error (cargo prints it and the build stops).
 fn main() {

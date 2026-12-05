@@ -17,8 +17,8 @@ use pg_client::input::key_of;
 use pg_client::read::Read;
 use pg_model::query::{ListFacet, Query};
 
-use pg_desktop_shared::controller;
 use pg_desktop_core::rows::qt_int;
+use pg_desktop_shared::controller;
 
 const ROLE_KEY: i32 = 256;
 const ROLE_LABEL: i32 = 257;

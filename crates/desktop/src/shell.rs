@@ -32,14 +32,14 @@ use pg_model::size::{Factor, GridWidth, RowHeight, Scale};
 use pg_model::turns::Turns;
 use pg_model::view::SavedView;
 
-use pg_desktop_shared::command_line::{hooks, path};
-use pg_desktop_core::rows::{file_id_of, qt_int};
 use crate::test_hooks::{self, Hook};
+use pg_desktop_core::app;
+use pg_desktop_core::rows::{file_id_of, qt_int};
 use pg_desktop_core::worker;
 use pg_desktop_gallery::gallery;
 use pg_desktop_library::{folders, library};
+use pg_desktop_shared::command_line::{hooks, path};
 use pg_desktop_shared::{controller, deadline, keymap};
-use pg_desktop_core::app;
 
 impl Default for ShellRust {
     /// The controller's start, mirrored: the listing the window starts with, and the size's defaults (the window sets
@@ -581,7 +581,10 @@ impl qobject::Shell {
     /// Show the folder above the scans' failed folder at `row` of the expanded entry's list (`failed_files`), nothing
     /// filtered: the folder itself couldn't be read, so its parent is where it shows. Then `revealShown`.
     pub(crate) fn reveal_folder(mut self: Pin<&mut Self>, row: i32) {
-        let Some(folder) = pg_desktop_core::rows::row_of(row).and_then(pg_desktop_library::failed_files::shown_folder) else { return };
+        let Some(folder) = pg_desktop_core::rows::row_of(row).and_then(pg_desktop_library::failed_files::shown_folder)
+        else {
+            return;
+        };
         self.as_mut().set_reveal_error(QString::default());
         // The library's folders are read on the point lane, to tell a library folder that was refused (a drive that can't
         // be walked) from one inside a folder. A newer listing or Reveal supersedes this one (`LISTING`).
@@ -917,9 +920,9 @@ mod tests {
     use pg_model::view::Listing;
 
     use super::*;
-    use pg_desktop_library::folders::RowKind;
     use pg_client::controller::{Controller, Start};
     use pg_client::keys::Global;
+    use pg_desktop_library::folders::RowKind;
 
     /// A started window shows its panels as the start has them, and saves nothing: the preferences file is, byte for byte,
     /// what it was. The user's own toggles afterwards are saved, so the check can fail.
@@ -993,7 +996,12 @@ mod tests {
             show_borders: Some(true),
             dev_mode: Some(true),
         };
-        let start = pg_desktop_shared::controller::start_state(&app.prefs().get(), &options, app.views().listing().unwrap(), None);
+        let start = pg_desktop_shared::controller::start_state(
+            &app.prefs().get(),
+            &options,
+            app.views().listing().unwrap(),
+            None,
+        );
         let mut c = Controller::new(start);
         // The commands as the shell carries them out: each persisting command's job (`persist`), run inline.
         let mut carried = Vec::new();

@@ -17,9 +17,6 @@ use crate::bridges::yandex_bridge::qobject;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
-use pg_desktop_core::rows::{file_id_of, qt_int};
-use pg_desktop_shared::bridges::picker_state::Purpose;
-use pg_desktop_shared::{command_line, picker};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
 use pg_app::yandex::{Hit, Measured};
@@ -27,6 +24,9 @@ use pg_client::image::ImageRequest;
 use pg_client::layout;
 use pg_client::results::Results;
 use pg_client::revision::Ticket;
+use pg_desktop_core::rows::{file_id_of, qt_int};
+use pg_desktop_shared::bridges::picker_state::Purpose;
+use pg_desktop_shared::{command_line, picker};
 use pg_model::ids::FileId;
 use pg_model::notice::Notice;
 use pg_model::size::RowHeight;
@@ -67,7 +67,8 @@ fn search() -> &'static pg_app::yandex::Yandex {
 impl YandexSearchRust {
     /// The results `first..first + count` that exist.
     fn range(&self, first: i32, count: i32) -> std::ops::Range<usize> {
-        let (first, count) = (pg_desktop_core::rows::row_of(first).unwrap_or(0), pg_desktop_core::rows::row_of(count).unwrap_or(0));
+        let (first, count) =
+            (pg_desktop_core::rows::row_of(first).unwrap_or(0), pg_desktop_core::rows::row_of(count).unwrap_or(0));
         self.results.picks().range(first, count)
     }
 }
@@ -435,7 +436,8 @@ impl qobject::YandexSearch {
     /// the previous and the next result, which the preview loads ahead (empty when there is no other result). The
     /// neighbours are set after the item's own URL, in the same update.
     fn refresh_preview(mut self: Pin<&mut Self>) {
-        let shown = pg_desktop_core::rows::row_of(self.preview_item).and_then(|i| self.results.get(i).map(|hit| (i, hit)));
+        let shown =
+            pg_desktop_core::rows::row_of(self.preview_item).and_then(|i| self.results.get(i).map(|hit| (i, hit)));
         let len = self.results.len();
         let (url, width, height, picked, prev, next, mirrored, turns, animation) = match shown {
             Some((i, hit)) => {

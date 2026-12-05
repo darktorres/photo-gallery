@@ -220,7 +220,10 @@ impl qobject::ResultAnimationPlayer {
         });
         let frames = Watched::new(Frames::of(sink), report);
         let load = shared(move || {
-            pg_desktop_core::app::get().yandex().kept_image(id).ok_or_else(|| "the result's file is not kept".to_string())
+            pg_desktop_core::app::get()
+                .yandex()
+                .kept_image(id)
+                .ok_or_else(|| "the result's file is not kept".to_string())
         });
         // A tile's height is a size in pixels (a row's): a non-positive one is the file's own size.
         let size = u32::try_from(self.height).ok().filter(|&px| px > 0).map_or(Size::Native, Size::Height);

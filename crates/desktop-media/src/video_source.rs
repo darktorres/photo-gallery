@@ -3,8 +3,8 @@
 
 use crate::bridges::video_player_bridge::ffi::VideoPlayer;
 use crate::bridges::video_source_state::VideoSourceRust;
-use pg_desktop_core::rows::file_id_of;
 use crate::video_player;
+use pg_desktop_core::rows::file_id_of;
 
 use crate::bridges::video_source_bridge::qobject;
 

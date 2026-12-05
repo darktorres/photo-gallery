@@ -380,12 +380,20 @@ impl qobject::GalleryModel {
     /// The status bar's selection text and the bordered count, the values the views call for.
     pub(super) fn refresh_derived(mut self: Pin<&mut Self>) {
         let selection = if self.current >= 0 {
+            // The item's marks, in the order rating, verdict, fix mark: the ones it has, separated by a space.
             let rating = self.rating(self.current);
-            let symbol = if rating > 0 {
-                pg_wording::rating_symbol(u8::try_from(rating.clamp(0, 5)).unwrap_or(0)).to_string()
-            } else {
-                String::new()
-            };
+            let verdict = u8::try_from(self.verdict(self.current)).unwrap_or(0);
+            let mut marks = Vec::new();
+            if rating > 0 {
+                marks.push(pg_wording::rating_symbol(u8::try_from(rating.clamp(0, 5)).unwrap_or(0)));
+            }
+            if verdict > 0 {
+                marks.push(pg_wording::verdict_symbol(verdict));
+            }
+            if self.fix(self.current) {
+                marks.push(pg_wording::FIX_SYMBOL);
+            }
+            let symbol = marks.join(" ");
             pg_wording::ui(pg_wording::SELECTION_LINE, 0.0, &String::from(&self.info(self.current)), &symbol)
         } else {
             String::new()
@@ -441,6 +449,10 @@ impl qobject::GalleryModel {
         self.as_mut().set_viewed_rejected_right(right);
         let marked = self.border_marked(item);
         self.as_mut().set_viewed_border_marked(marked);
+        let verdict = self.verdict(item);
+        self.as_mut().set_viewed_verdict(verdict);
+        let fix = self.fix(item);
+        self.as_mut().set_viewed_fix(fix);
         let fit = match (self.file_at(item), self.last_fit_error) {
             (Some(file), Some((fitted, code))) if fitted == file => code,
             _ => 0,

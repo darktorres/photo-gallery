@@ -39,6 +39,8 @@ Rectangle {
     // Quarter turns asked for but not yet in the file; its rating.
     readonly property int turns: gallery.viewedTurns
     readonly property int rating: gallery.viewedRating
+    // Its verdict as a number (1 reject, 2 maybe, 3 pick), 0 for none.
+    readonly property int verdict: gallery.viewedVerdict
     // Why the shown item's fit failed, from the window's record of it (Rust's FitError codes; 0 when it did not).
     readonly property int fitError: gallery.viewedFitError
     // Upright size in image pixels (pending turns included); 0 before the import, which leaves only the fit.
@@ -121,6 +123,10 @@ Rectangle {
     // window toggles it (Shell.toggleBorderMark), from the mark the writes queued before this press leave.
     signal bordersToggled
     signal borderMarkToggled(int index)
+    // The verdict keys (P pick, X reject, Q maybe, and U, which sends 0 to clear) and E (the fix mark): the window sets
+    // the shown item's verdict, or toggles its mark (Main.qml, Shell.setVerdict and Shell.toggleFixInViewer).
+    signal verdictSet(int index, int verdict)
+    signal fixToggled(int index)
     // The bar's "find similar" button: the photo's file (its id), for the Yandex panel (Main.qml).
     signal findSimilar(real fileId)
 
@@ -190,6 +196,20 @@ Rectangle {
         if (index < 0)
             return;
         rated(index, r);
+    }
+
+    // Set the picture's verdict (0 clears it), or toggle its fix mark: the window does it, and moves on for a pick, a
+    // reject, a maybe and the mark (not for a clear).
+    function setVerdict(v: int) {
+        if (index < 0)
+            return;
+        verdictSet(index, v);
+    }
+
+    function toggleFix() {
+        if (index < 0)
+            return;
+        fixToggled(index);
     }
 
     function turn(d: int) {
@@ -283,7 +303,9 @@ Rectangle {
         Hide,
         PlayPause,
         Mute,
-        FindSimilar
+        FindSimilar,
+        SetVerdict,
+        ToggleFix
     }
 
     Keys.onPressed: e => {
@@ -350,6 +372,12 @@ Rectangle {
             // The find-similar search is for a still picture (its button's), as the key map says (S).
             if (still)
                 findSimilar(fileId);
+            break;
+        case Viewer.ViewerAction.SetVerdict:
+            setVerdict(arg);
+            break;
+        case Viewer.ViewerAction.ToggleFix:
+            toggleFix();
             break;
         }
         e.accepted = true;

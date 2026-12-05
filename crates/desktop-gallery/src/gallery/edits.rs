@@ -1,17 +1,18 @@
-//! The edits the model carries out: turns, ratings, border marks, and the cropped copies. A turn, a rating and a border
-//! mark are written off the Qt thread (`worker`), and the item shows them when the write is made; a write that fails is
-//! a notice, and the item is left as it was.
+//! The edits the model carries out: turns, ratings, verdicts, fix marks, border marks, and the cropped copies. A turn, a
+//! rating, a verdict, a fix mark and a border mark are written off the Qt thread (`worker`), and the item shows them when
+//! the write is made; a write that fails is a notice, and the item is left as it was.
 
 use core::pin::Pin;
 use std::collections::BTreeMap;
 
 use cxx_qt::{CxxQtType, Threading};
-use pg_client::grid::Changed;
+use pg_client::grid::{Changed, is_bordered};
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::FileId;
 use pg_model::notice::{EditOp, NothingKind, Notice, Op};
 use pg_model::rating::Rating;
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 
 use super::qobject;
 use pg_desktop_core::rows::qt_int;
@@ -164,6 +165,32 @@ impl qobject::GalleryModel {
         self.as_mut().bump_revision();
     }
 
+    /// Set the file's verdict (`None` clears it), in the catalog only: nothing is written to the file. The write is made
+    /// on the writes' thread, as a rating's is, and the item shows the verdict once it is written (the controller's
+    /// `SetVerdict` command).
+    pub fn set_verdict(self: Pin<&mut Self>, at: usize, verdict: Option<Verdict>) {
+        let Some(id) = self.grid.id_at(at) else { return };
+        let model = self.qt_thread();
+        worker::run(move || {
+            if edit_outcome(EditOp::Verdict, pg_desktop_core::app::get().edit().set_verdict(id, verdict)).is_some() {
+                pg_desktop_core::pump::deliver(&model, move |model| model.verdict_written(id, verdict));
+            }
+        });
+    }
+
+    /// A verdict was written for the file: the viewer's popup says so (`verdictWritten`, the verdict's code, 0 for none),
+    /// and the file's items show it. A verdict is not in what was read of a file's details, so nothing is forgotten.
+    fn verdict_written(mut self: Pin<&mut Self>, id: FileId, verdict: Option<Verdict>) {
+        self.as_mut().emit_verdict_written(verdict.map_or(0, |v| i32::from(v.code())));
+        let loading = self.loading;
+        let items = self.as_mut().rust_mut().grid.edit(id, loading, |e| e.verdict = verdict);
+        if items.is_empty() {
+            return;
+        }
+        self.as_mut().items_changed(&items);
+        self.as_mut().bump_revision();
+    }
+
     /// Mark the item's borders as not a border, or take the mark back. Only items with borders found. The mark is
     /// written on the writes' thread, and the item shows it once it is written. A toggle reads the mark the writes
     /// queued before it leave (`GalleryRust::mark_target`), so two quick toggles are two changes.
@@ -213,6 +240,46 @@ impl qobject::GalleryModel {
         self.as_mut().bump_revision();
     }
 
+    /// Mark the item's file as needing work, or take the mark back (the controller's `ToggleFix` command). The toggle reads
+    /// the mark the writes queued before it leave (`GalleryRust::fix_target`), so two quick toggles are two changes. The
+    /// mark is in the catalog only, as the verdict is.
+    pub fn set_fix(mut self: Pin<&mut Self>, item: i32, marked: bool) {
+        let Some(at) = pg_desktop_core::rows::row_of(item) else { return };
+        let Some(e) = self.grid.item(at).copied() else { return };
+        if self.fix_target(e.id, e.fix) == marked {
+            return;
+        }
+        self.as_mut().rust_mut().queue_fix(e.id, marked);
+        let model = self.qt_thread();
+        worker::run(move || {
+            // Done whatever the write does: a write that panics still lets go of its queued mark, so the item does not
+            // keep a target that was never written.
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                edit_outcome(EditOp::Fix, pg_desktop_core::app::get().edit().set_fix(e.id, marked))
+            }))
+            .ok()
+            .flatten();
+            pg_desktop_core::pump::deliver(&model, move |model| model.fix_mark_done(e.id, marked, written.is_some()));
+        });
+    }
+
+    /// A fix mark's write is done (written or not): the file's items show the mark when it was written, and the viewer's
+    /// popup says so (`fixWritten`).
+    fn fix_mark_done(mut self: Pin<&mut Self>, id: FileId, marked: bool, written: bool) {
+        self.as_mut().rust_mut().fix_done(id);
+        if !written {
+            return;
+        }
+        self.as_mut().emit_fix_written(marked);
+        let loading = self.loading;
+        let items = self.as_mut().rust_mut().grid.edit(id, loading, |e| e.fix = marked);
+        if items.is_empty() {
+            return;
+        }
+        self.as_mut().items_changed(&items);
+        self.as_mut().bump_revision();
+    }
+
     /// Crops the listed files with borders found into the folder the user chose. Nothing queued is said to the user: no
     /// file with borders found, or a library that has not started yet (`save_crops` is a no-op then).
     pub fn save_cropped_copies_picked(&self) -> i32 {
@@ -247,10 +314,10 @@ impl qobject::GalleryModel {
         self.with_borders_found(|ids| pg_desktop_core::app::get().library().cut_borders(ids, true))
     }
 
-    /// The listed files whose borders were found (and not marked as not a border), each once: a file at two links is
-    /// cropped once.
+    /// The listed files whose borders were found (and not marked as not a border, nor rejected: `is_bordered`), each once:
+    /// a file at two links is cropped once.
     fn borders_found(&self) -> Vec<FileId> {
-        self.grid.files(|e| e.borders == Borders::Found)
+        self.grid.files(is_bordered)
     }
 
     /// Hands those files to `act` when there are any, and returns how many there are.

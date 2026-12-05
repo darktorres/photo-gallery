@@ -89,6 +89,10 @@ pub struct GalleryRust {
     pub viewed_rejected_right: f64,
     /// Whether the viewer's item's borders are marked as not a border (`viewedBorderMarked`).
     pub viewed_border_marked: bool,
+    /// The viewer's item's verdict as its code, 0 for none (`viewedVerdict`).
+    pub viewed_verdict: i32,
+    /// Whether the viewer's item is marked as needing work (`viewedFix`).
+    pub viewed_fix: bool,
     /// `viewedFitError`: the viewer's item's fit error, as `refresh_viewed` sets it from `last_fit_error`.
     pub viewed_fit_error: i32,
     /// The last fit of a file that was made (`fit_outcome`): the file and its error code (0 when the fit was made). One
@@ -111,6 +115,9 @@ pub struct GalleryRust {
     /// The border marks written off the window's thread and not yet shown, per file: the marks the writes still to be
     /// made set, in the order they were asked for (`set_border_marked`).
     pub mark_writes: BTreeMap<FileId, VecDeque<bool>>,
+    /// The fix marks written off the window's thread and not yet shown, per file: the marks the writes still to be made
+    /// set, in the order they were asked for (`set_fix`). Kept as `mark_writes` is.
+    pub fix_writes: BTreeMap<FileId, VecDeque<bool>>,
     /// The turns pressed on each file that has a press in flight or not yet counted by a read (`TurnCount`). A press
     /// is counted at once, and a read counts the presses its catalog counter reaches (`settle_turns`); a file's count is
     /// dropped once a read counts all of them and none is in flight. So the map holds only those files, and does not
@@ -152,6 +159,8 @@ impl Default for GalleryRust {
             viewed_rejected_left: -1.0,
             viewed_rejected_right: -1.0,
             viewed_border_marked: false,
+            viewed_verdict: 0,
+            viewed_fix: false,
             viewed_fit_error: 0,
             last_fit_error: None,
             grid: Grid::default(),
@@ -160,6 +169,7 @@ impl Default for GalleryRust {
             details_delivery: None,
             details_pending: Cell::new(None),
             mark_writes: BTreeMap::new(),
+            fix_writes: BTreeMap::new(),
             turn_counts: BTreeMap::new(),
         }
     }
@@ -255,6 +265,31 @@ impl GalleryRust {
         };
         if empty {
             self.mark_writes.remove(&file);
+        }
+    }
+
+    /// The fix mark a file will have once the fix marks asked for are written: the last one asked for, else the mark it
+    /// has now (`fix`). As `mark_target` is for the border marks.
+    pub fn fix_target(&self, file: FileId, fix: bool) -> bool {
+        self.fix_writes.get(&file).and_then(|queue| queue.back().copied()).unwrap_or(fix)
+    }
+
+    /// A fix mark is asked for: its write is queued (`fix_target` then reads it).
+    pub fn queue_fix(&mut self, file: FileId, marked: bool) {
+        self.fix_writes.entry(file).or_default().push_back(marked);
+    }
+
+    /// A queued fix mark's write is done, written or not: the first one asked for of the file is no longer waiting.
+    pub fn fix_done(&mut self, file: FileId) {
+        let empty = match self.fix_writes.get_mut(&file) {
+            Some(queue) => {
+                queue.pop_front();
+                queue.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.fix_writes.remove(&file);
         }
     }
 

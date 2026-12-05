@@ -116,6 +116,10 @@ pub mod qobject {
         #[qproperty(f64, viewed_rejected_right, cxx_name = "viewedRejectedRight", READ, WRITE, NOTIFY, FINAL)]
         /// Whether the viewer's item's borders are marked as not a border (the review).
         #[qproperty(bool, viewed_border_marked, cxx_name = "viewedBorderMarked", READ, WRITE, NOTIFY, FINAL)]
+        /// The viewer's item's verdict as its code (1 reject, 2 maybe, 3 pick), 0 for none, as `refresh_viewed` sets it.
+        #[qproperty(i32, viewed_verdict, cxx_name = "viewedVerdict", READ, WRITE, NOTIFY, FINAL)]
+        /// Whether the viewer's item is marked as needing work, as `refresh_viewed` sets it.
+        #[qproperty(bool, viewed_fix, cxx_name = "viewedFix", READ, WRITE, NOTIFY, FINAL)]
         /// Why the viewer's item's fit failed (`refresh_viewed`, `fit_outcome`): 0 none, 1 the original is unavailable,
         /// 2 it doesn't decode, 3 it was being rewritten past the wait. The viewer's HUD words it.
         #[qproperty(i32, viewed_fit_error, cxx_name = "viewedFitError", READ, WRITE, NOTIFY, FINAL)]
@@ -143,6 +147,18 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "ratingWritten"]
         fn emit_rating_written(self: Pin<&mut GalleryModel>, rating: i32);
+
+        /// A verdict was written for a file (`verdict`: 1 reject, 2 maybe, 3 pick, 0 for none). Sent only when the write is
+        /// made: the viewer's popup shows it then.
+        #[qsignal]
+        #[cxx_name = "verdictWritten"]
+        fn emit_verdict_written(self: Pin<&mut GalleryModel>, verdict: i32);
+
+        /// A fix mark was written for a file (`on`: the mark is set). Sent only when the write is made: the viewer's popup
+        /// shows it then.
+        #[qsignal]
+        #[cxx_name = "fixWritten"]
+        fn emit_fix_written(self: Pin<&mut GalleryModel>, on: bool);
 
         #[qinvokable]
         #[cxx_override]

@@ -457,6 +457,64 @@ mod tests {
         }
     }
 
+    /// A place under a root another walk holds the lease of is not checked, and counts as still holding the directory
+    /// (`leased_by_other`): the directory found at a new place is a row of its own, and the leased place's row stays.
+    #[test]
+    fn a_directory_found_at_a_place_another_walk_leases_is_not_moved_from_it() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let identity = FileIdentity::new(1, 42);
+            let mut c = rooted(rules);
+            let scan = crate::test_support::begin(&mut c, &p(rules, &spelled(rules, r"D:\r")));
+            let old = enter_at(&mut c, scan, rules, r"D:\r\old", identity, true);
+            crate::roots::open_walk(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\old")), "another walk").unwrap();
+            let mut asked = 0;
+            let tx = c.tx().unwrap();
+            let mut writer = tx.scan_writer(scan, &p(rules, &spelled(rules, r"D:\r"))).unwrap();
+            let new = writer
+                .enter(&p(rules, &spelled(rules, r"D:\r\new")), Some(identity), &mut |_, _| {
+                    asked += 1;
+                    false
+                })
+                .unwrap();
+            drop(writer);
+            tx.commit().unwrap();
+            assert_ne!(new.id.get(), old, "the leased place still counts as holding the directory: a row of its own");
+            assert_eq!(asked, 0, "a place under another walk's lease is not asked");
+            assert_eq!(
+                row_of(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\old"))).unwrap().map(|r| r.0),
+                Some(old),
+                "the leased place keeps its row"
+            );
+        }
+    }
+
+    /// A place on another volume is not checked, and counts as still holding the directory (`enter`): a directory entered
+    /// on another volume (a junction into it, say) is a row of its own, and the place on the first volume is not asked.
+    #[test]
+    fn a_directory_entered_on_another_volume_is_not_moved_from_a_place_on_the_first() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let identity = FileIdentity::new(1, 42);
+            let mut c = rooted(rules);
+            let scan = crate::test_support::begin(&mut c, &p(rules, &spelled(rules, r"D:\r")));
+            let old = enter_at(&mut c, scan, rules, r"D:\r\old", identity, true);
+            let here = p(rules, &spelled(rules, r"D:\r\new"));
+            let elsewhere = pg_model::location::Location::new(here.volume() + 1, here.parts().to_vec());
+            let mut asked = 0;
+            let tx = c.tx().unwrap();
+            let mut writer = tx.scan_writer(scan, &p(rules, &spelled(rules, r"D:\r"))).unwrap();
+            let new = writer
+                .enter(&elsewhere, Some(identity), &mut |_, _| {
+                    asked += 1;
+                    false
+                })
+                .unwrap();
+            drop(writer);
+            tx.commit().unwrap();
+            assert_ne!(new.id.get(), old, "the place on the first volume counts as holding the directory");
+            assert_eq!(asked, 0, "a place on another volume is not asked");
+        }
+    }
+
     /// A folder moves to another place with its row kept: the row takes the new parent and name, and the rows below it
     /// take the paths the new place makes.
     #[test]

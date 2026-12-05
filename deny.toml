@@ -56,10 +56,11 @@ ignore = true
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
-# The libraries have no UI dependency: Qt and its bindings come in through pg-desktop only.
+# The libraries have no UI dependency: Qt and its bindings come in through the desktop crates only (pg-desktop and the
+# area crates it is split into, which hold the QML and the bridges).
 deny = [
-    { crate = "cxx-qt", wrappers = ["pg-desktop", "cxx-qt-lib"] },
-    { crate = "cxx-qt-lib", wrappers = ["pg-desktop"] },
+    { crate = "cxx-qt", wrappers = ["pg-desktop", "cxx-qt-lib", "pg-desktop-core", "pg-desktop-gallery", "pg-desktop-library", "pg-desktop-media", "pg-desktop-search", "pg-desktop-shared"] },
+    { crate = "cxx-qt-lib", wrappers = ["pg-desktop", "pg-desktop-gallery", "pg-desktop-library", "pg-desktop-media", "pg-desktop-search", "pg-desktop-shared"] },
     # The file metadata (pg-metadata) is the only XML parser.
     # miniz_oxide and crc32fast aren't banned: png, tiff and flate2 depend on them too.
     { crate = "quick-xml", wrappers = ["pg-metadata"] },

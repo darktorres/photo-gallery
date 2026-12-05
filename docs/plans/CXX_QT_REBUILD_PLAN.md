@@ -307,6 +307,34 @@ Status (2026-12-05), as built:
   - Core has no bridge, so `pump.rs` was touched instead: no build script ran, and the Rust of all eight dependent crates recompiled.
   - Wall times were 10.5 to 24.9 s with the object cache warm, so C++ compiles came from the cache. The per-module build-script timings from the probes were not run.
 
+### 4.6 Per-phase candidates for the build script (investigation, nothing built)
+
+Scope: each phase in the touch breakdown of section 4.3 (`ContainersPage.qml`, content unchanged), and what would remove the work that runs on every build. Code read at the pinned rev `09e08eb2`. No repo file changed.
+
+Measured this round, in a clean clone of the fork at `09e08eb2` (scratchpad `cxxqt-pinned`, with the scratch-only `qml_minimal_plugin` member removed and the timers in `object_cache.rs`, not committed). The machine was at about 70% load (the `check-linux` Docker build was running), so absolute times are inflated. The shares are the usable part.
+
+- Object cache key phase, 75 sources, three runs: 2.7 to 4.5 s in total. Inside it: path probes 0.9 to 1.6 s (21,354 `is_file` calls from 110,778 resolve calls, about 75 µs per probe on this disk); include parse 0.3 to 0.5 s; file reads 0.2 to 0.3 s; hashing 0.2 s; the rest is set and key bookkeeping.
+- Why `qml_features` recompiles after a QML touch. `ContainersPage.qml` is a `rerun-if-changed` input, and cargo marks the crate Dirty from that file directly. A second experiment made the build script rerun on an env var, with its output unchanged, and the crate recompiled too. So the 1.45 s crate compile follows any build-script rerun, whatever the script outputs. Only fewer or smaller build scripts (option 2) reduce it.
+
+| Phase (touch breakdown) | Time | Why it runs every build | Candidate | Estimated saving on a QML-only edit |
+|---|---|---|---|---|
+| Object cache scan | 2.1 s (up to 4.5 s in the busy runs) | the scanner starts empty each build | (a) list each search directory once per build into a name set, instead of an `is_file` per probe; a directory entry is not a file, so check its file type. (b) Share each file's include list (`Rc`), not a clone per visit. (c) Keep each file's digest and parse keyed by path, size and mtime, across builds | (a) 0.9 to 1.6 s, measured. (c) about 0.5 s more. (b) small: its spike gained about 0.2 s, within the noise |
+| Bridge generation (cxx-gen, cxxqt-gen) | 1.2 s (parse 0.9 s, in section 4.3's breakdown) | every bridge is parsed and generated, and its files are rewritten | cache each bridge's outputs in `OUT_DIR/cxxqtgen`, which the build does not clean. Key: the source bytes, the include prefix, the cfg environment the generator reads, and the build script's own identity | about 1.2 s |
+| Bridge moc (33 runs, already parallel) | 1.4 s | moc keeps no stamp, by design (section 4.3) | key: the header bytes, its include closure from the object scanner, the arguments and moc's identity. Shadowing is covered because the closure is resolved on every build. Needs the `Q_PLUGIN_METADATA` coverage section 4.3 asks for | about 1.4 s (no bridge depends on QML) |
+| qmltyperegistrar | 0.7 s | no stamp: `qt-build-utils/src/tool/qmltyperegistrar.rs` runs on every call | the stamp `qmlcachegen.rs` already uses: key over the metatypes JSON bytes, the foreign-type files by mtime identity, the arguments and the executable. Its output also feeds qmlcachegen | 0.7 s |
+| Plugin moc and builtins moc | 0.35 s, plus a second `moc --help` for builtins | the plugin source and builtins are moc'd on every build; builtins builds its own `QtToolMoc`, so its help check repeats | same stamp as above, keyed on the generated plugin text and the arguments; reuse the one `QtToolMoc` (`lib.rs:1013`) | about 0.37 s |
+| Archive (`create_archive`) | 0.9 s, although no object changed | the archive is rebuilt every time | skip when the archive's key is unchanged: the sorted object keys (the object cache has them), the archiver identity and the flags. The archive is in `OUT_DIR`, not the cleaned folder | 0.9 s |
+| rcc for the module | 0.11 s | rcc embeds each file's mtime, so a touched listed file reruns it | none worth it: `--format-version 1` removes the time, which the app reads (section 4.3) | 0 |
+| rcc `--list` and the images qrc | 0.16 s | the key needs the listed files | parse the qrc in Rust, or key the list on the qrc bytes and the listed files' existence | up to 0.16 s, low priority |
+| qmlcachegen hits, object compile, initializers | 0.08, 0.08, 0.05 s | already cached or already small | none | 0 |
+| Cargo startup, crate compile | 0.44 s, 1.45 s | cargo, as shown above | none while the build script reruns | 0 |
+
+Estimate, not built: the candidates above together remove about 6 to 7 s of the 7.6 s build script on a QML-only edit. The build script would then be about 1 to 2 s, and the whole touch rebuild about 3 to 4 s against 9.5 s now. The same work also applies to the full-build cases in section 2.3, but those were not measured here.
+
+Recommended order, smallest first, all in the fork: (1) the scanner's search-directory listing and the `Rc` include lists, with the archive skip, since each is self-contained and measured or read directly; (2) the qmltyperegistrar and plugin-moc stamps, the same pattern as `qmlcachegen.rs`; (3) bridge generation caching; (4) bridge moc caching, which carries the largest design work (its closure and the `Q_PLUGIN_METADATA` tests).
+
+Dangling references found while writing this: the option 2 row of section 3 and section 4.4 both cite "section 4.5" for the usage measurement, which does not exist in this file.
+
 ## 5. Interpretation limits
 
 - Single probed run for the build-script breakdown. `cc` varied from 9.5 s to 17.1 s.

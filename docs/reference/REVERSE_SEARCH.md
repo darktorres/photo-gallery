@@ -42,8 +42,10 @@ Measured with the same URLs and the same test image:
 - **`spravka` cookie.** Sites pages 1 and up are empty without it. It appears to be Yandex's anti-robot token;
   the browser had it, probably from the captcha it passed earlier in the session. This was not confirmed.
   The probe does not send it.
-- **Captcha.** Yandex returned `showcaptcha` after a few dozen requests from the automated browser. It was
-  cleared by hand. Nothing in this section gets past it.
+- **Captcha.** On `yandex.com`, Yandex returned `showcaptcha` after a few dozen requests from the automated browser.
+  It was cleared by hand. Nothing in this section gets past it. The user reports that the failure seen on
+  `yandex.com` went away on `yandex.ru`; that is not measured here, and the `showcaptcha` check is a bare substring
+  match that can report a captcha for a body that only contains the text (see `docs/plans/SECURITY_FLOW_REVIEW.md`).
 
 ### Crawlers script: `crawlers/yandex-reverse/search.py` (2026-10-31)
 
@@ -93,7 +95,7 @@ the Sites list above was the wrong target for group 1:
   captcha is not established.
 - **The port** (`pg_yandex`, the panel in `crates/desktop`, usage in PLAN §8 M2): plain HTTP to `yandex.ru`
   (`UPLOAD_URL` in `crates/yandex/src/client.rs`). Every measurement above is on `yandex.com`, so the cookie and captcha
-  behaviour on `.ru` is not measured. Group 1 comes from the results page's `cbirOtherSizes`, group 2 from the
+  behaviour on `.ru` is not measured (the user's report of `.ru` working is not verified here). Group 1 comes from the results page's `cbirOtherSizes`, group 2 from the
   similar JSON API with `yp`, up to 5 pages. The `yp` value is fixed at `1920x1080:1920x937`
   (in `crates/yandex/src/client.rs`), not the browser's real screen metrics. Like the script, a failure on a page after the first
   (in practice the page-1 captcha) ends the list and keeps what came before. A failure on page 0 of the similar images shows the other sizes with

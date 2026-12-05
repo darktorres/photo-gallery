@@ -469,3 +469,50 @@ compare unequal), so `is_empty`, saved-view comparison and `active()` follow the
   Cull 200 of 500 in the viewer and close it: the selection lands next to the last viewed file.
 - By hand: with the sort box focused, typing `P X Q U E` does not change the sort (`TopBar.qml:106`, `Main.qml:568`); the keys are `Key::Letter` codes (`keymap.rs:60`), so they depend on the layout, as R, F, B and N
   already do (Up and Down work on any layout): check Cyrillic and AZERTY; check `★` rendering, the rating bar in a narrow window and the grid hint line in a windowed run.
+
+## Open items
+
+Written down so none is forgotten. Each line says what is still open; nothing here is decided unless it says so.
+
+### Decisions to confirm with the user
+- The "Beyond the literal request" list: Up and Down pick and reject (and the swipes); `replace()` drops every verdict and the fix mark; the viewer reloads on close after a Reject; the `Line` hint model; the successor rule; `SortKey::Verdict`; the hidden count and `ShowRejected`; dimmed rejected cells and the Hud tag; the `★` text glyphs; the cut-borders exclusion; the auto-repeat filter for `N` and `R`; saved `{}` views and `--query` hiding rejects; two tables rather than one.
+- Costs the plan accepts: a swipe can reject on one accidental flick; Left and Right walk through rejects the viewer still holds; the close-reload is a full relist after any Reject (about 1.4 to 2.5 s per 1M links); the hidden count adds a second pass (about 0.3 s per 1M); `Query` equality is not semantic.
+- Downgrade: an older build opening the new catalog drops every verdict and fix mark silently (the `.replaced` file is the only copy).
+- Replace: a NULL `created` does not protect the marks, so a same-volume reuse with a new file id loses them. This departs from decision 4 for the marks and must be recorded in `OPEN_ITEMS.md`.
+- Grid has no mouse path to a verdict. Check whether a grid context menu exists; if it does, add the entries.
+- Step 0 choices: an out-of-range verdict code shows no symbol; the grid badge's `minimumPixelSize` is 10 (the plan gives none).
+
+### Known gaps the plan accepts
+- A file un-rejected during a list load is missing from the list and is never re-read until the next reload.
+- The drift of N after such edits lasts until the next reload.
+- A rejected cell stays, dimmed, in the grid until the next reload; a verdict change does not re-list.
+- The folder tree counts ignore filters, so a folder of only rejects shows N > 0 and an empty grid.
+- The Duplicates filter still counts a rejected partner (intended).
+- A verdict-sorted list is not re-sorted after an edit until the next reload.
+
+### Not yet verified
+- `specta(type = u8)` on enums: checked by reading specta `=2.0.0-rc.28` source only, not by a build.
+- Every compile, test and QML check: none has run. The validation list is in the Verification section.
+- Performance figures (0.73 s, 2.8 s, 5.2 s, 0.54 s over 1M links; 0.3 s; 1.4 to 2.5 s) come from a simplified schema on SQLite 3.54.1. They are indicative only.
+- Rating-bar widths (about 250 to 500 px, 800+ px) are estimates, not measurements.
+- `★` in Segoe UI falls back to another font; check in a windowed run.
+- Hard-linked photos: one verdict for both links, and R counts both links. Not run.
+
+### Work the plan puts in no step yet
+- Step 7 docs: the new `OPEN_ITEMS.md` entry and the three in-place edits to existing bullets; the web client sync design (`INCREMENTAL_SYNC.md`, `WEB_CLIENT_RECONCILED.md`); README and `crates/README.md` updates; `NOTIFICATIONS_DESIGN.md`.
+- Bench data: regenerate with `tools/profiling/bench_data.py --replace`, and add verdict rows to its generator to measure the hide.
+- `just perf --update` (needs `PG_BENCH_DATA_SOURCE`, runs in Docker): on request only.
+- Screenshot references (`tools/shots/reference/<sha10>/`): re-recording needs a windowed run. Ask first.
+- Manual checks: the sort box does not take `P X Q U E`; Cyrillic and AZERTY; the rating bar in a narrow window; the grid hint line length; `★` rendering.
+- QML tests named in the plan that do not exist yet: `tst_ratingbar`, `tst_topbar`, `tst_filterbar`, `tst_gallerygrid`.
+
+### Choices made during implementation (to check at validation)
+- Step 0 (`6eab81b3`): the status bar's `★` needs the font set in Step 4; `describe`'s test pins literal glyphs; `verdict_symbol` is not yet used by any caller.
+- Step 1 (`04baca89`): `pub mod verdict;` is placed alphabetically in `lib.rs`; the `VerdictError` variants are `NoVerdict` and `Unknown(u8)`; `lib.rs` gained a module-index line the plan did not ask for. The `Entry` comment fix assumes the const assert at 80 bytes still holds (79 bytes plus padding).
+- Step 2 (`f1474f86`): the rebuild's oracle and `copy_batches` both use the new row filters; `replace` logs dropped marks with `tracing::info!` and has no `LOGGING.md` entry; the `point.rs:215` citation was wrong (`grid_entry` is the read path); no verdict or fix row-count helpers were added to `fixture/raw.rs`; the shared `browse/fixtures.rs` library now gives all four files verdicts and fix marks (NULL included), so every user of that fixture sees them and tests that count a default list may need their expectations changed; the rebuild test also asserts the `analysis` count; a replacement with one live same-name row is treated as a replacement. None of Step 2's tests has been run.
+- Step 3 (`bb9025e3`, after an amend of its own unpushed first commit): the serving-arm test (every `VALUE_ROLES` entry has a `row_field` arm) was not written, because `row_field` is a cxx-qt method and no Qt-free helper exists; coverage rests on the qmltest and runtime checks. `stubs/pg/gallery/view/GalleryModel.qml` was not touched (no grid test uses it; its `viewed*` properties belong to Step 4d). The verdict and fix emoji badges have no width cap yet, so they can overflow a very narrow cell until the Step 4d size rules land.
+- `docs/reference/NOTIFICATIONS_DESIGN.md:241` lists only rating, rotate and mark-border as edit-failed sites. It needs updating in Step 7.
+
+### Outside this change
+- `docs/plans/NTFS_MFT_SCAN_PLAN.md` fails `check_doc_refs.py` at HEAD: its Record line says "design as of commit", not "content as of commit". It also has uncommitted edits in the working tree that are not from this plan.
+- `tools/lint.py` runs more than the plan's list: `uv lock --check`, `npm ci --dry-run`, ruff, and `check_ffmpeg_pin.py`.

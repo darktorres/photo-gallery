@@ -405,4 +405,3 @@ mod refusal_tests {
         assert!(out.is_empty());
     }
 }
-

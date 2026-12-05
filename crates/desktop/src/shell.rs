@@ -402,8 +402,8 @@ impl qobject::Shell {
         }
     }
 
-    /// A verdict set in the viewer (a pick, a reject or a maybe), which moves on to the next picture; `verdict` as
-    /// [`Shell::set_verdict`].
+    /// A verdict set in the viewer (a pick, a reject or a maybe), which moves on to the next picture; `verdict` is read
+    /// as in `set_verdict`.
     pub(crate) fn set_verdict_in_viewer(self: Pin<&mut Self>, item: i32, verdict: i32) {
         if let (Some(item), Some(verdict)) = (pg_desktop_core::rows::row_of(item), verdict_arg(verdict)) {
             self.dispatch(Event::SetVerdictInViewer { item, verdict });

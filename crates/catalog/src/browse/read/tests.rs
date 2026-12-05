@@ -1170,7 +1170,7 @@ fn verdict_and_fix_filters_keep_what_the_entries_say(rules: PathRules) {
     };
     for v in VerdictFilter::ALL {
         let q = Query { verdicts: vec![v], ..Query::default() };
-        let want: Vec<i64> = all.iter().filter(|e| holds(*e, v)).map(|e| e.id.get()).collect();
+        let want: Vec<i64> = all.iter().filter(|e| holds(e, v)).map(|e| e.id.get()).collect();
         assert_eq!(ids(&c, "", true, &q, Sort::default()), want, "{v:?}");
     }
     for fix in [true, false] {
@@ -1180,11 +1180,11 @@ fn verdict_and_fix_filters_keep_what_the_entries_say(rules: PathRules) {
     }
     let pick = VerdictFilter::Is(Verdict::Pick);
     let both = Query { verdicts: vec![pick], fix: Some(true), ..Query::default() };
-    let want: Vec<i64> = all.iter().filter(|e| holds(*e, pick) && e.fix).map(|e| e.id.get()).collect();
+    let want: Vec<i64> = all.iter().filter(|e| holds(e, pick) && e.fix).map(|e| e.id.get()).collect();
     assert_eq!(ids(&c, "", true, &both, Sort::default()), want, "a pick, fixed");
     let f = c.facets(&folder, true, &Query { verdicts: vec![pick], ..Query::default() }).unwrap();
     for (v, n) in f.verdicts {
-        let want = i64::try_from(all.iter().filter(|e| holds(*e, v)).count()).unwrap();
+        let want = i64::try_from(all.iter().filter(|e| holds(e, v)).count()).unwrap();
         assert_eq!(n, want, "the chip {v:?} counts what choosing it shows");
     }
 }

@@ -282,6 +282,7 @@ mod windows {
     use crate::native::Unit;
     use std::ffi::c_void;
     use std::io;
+    use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
@@ -291,6 +292,10 @@ mod windows {
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW,
         IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
     };
+    use windows_sys::Win32::Storage::Vhd::{
+        GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, GetStorageDependencyInformation, STORAGE_DEPENDENCY_INFO,
+        STORAGE_DEPENDENCY_INFO_TYPE_2, STORAGE_DEPENDENCY_INFO_VERSION_2,
+    };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
         IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
@@ -299,21 +304,103 @@ mod windows {
     /// `ERROR_MORE_DATA`: the output buffer was too small for the answer.
     const ERROR_MORE_DATA: i32 = 234;
 
+    /// How many host volumes a virtual disk may sit on, one below the other, before its disk is taken as opaque.
+    const MAX_HOST_DEPTH: u8 = 8;
+
+    /// The size of the buffer `GetStorageDependencyInformation` answers in: a header and a few entries.
+    const HOST_BUF: usize = 16 * 1024;
+
     pub(super) fn of(path: &Path) -> io::Result<Drive> {
         let units: Vec<Unit> = path.as_os_str().encode_wide().collect();
         // The volume root with its separator, as `GetVolumePathNameW` gives it (`E:\`).
         let root = crate::volume::volume_root(&units)?;
         let guid = volume_guid(&root)?;
-        // The volume by its GUID path, which the drive letter and a folder mount both resolve to.
-        let volume = open(guid.trim_end_matches('\\'))?;
-        let mut disks = Vec::new();
-        for number in disk_numbers(&volume)? {
-            disks.push(fact_of_disk(number)?);
-        }
+        let disks = disks_of_volume(guid.trim_end_matches('\\'), 0)?;
         let text = String::from_utf16_lossy(&root);
         let label =
             if text.len() == 3 && text.ends_with(":\\") { text.trim_end_matches('\\').to_string() } else { guid };
         drive_of_disks(label, &disks)
+    }
+
+    /// The facts of the disks the volume at `guid` (a volume GUID path, without its separator) is on. A file-backed
+    /// virtual disk is not a disk of its own: its reads land on the volume its backing file is on, so that host volume's
+    /// disks stand for it, recursively. A host that is itself opaque leaves the disk opaque.
+    fn disks_of_volume(guid: &str, depth: u8) -> io::Result<Vec<DiskFact>> {
+        // The volume by its GUID path, which the drive letter and a folder mount both resolve to.
+        let volume = open(guid)?;
+        let mut disks = Vec::new();
+        for number in disk_numbers(&volume)? {
+            let (fact, file_backed) = fact_of_disk(number)?;
+            if file_backed && depth < MAX_HOST_DEPTH {
+                if let Some(host) = host_volume(&volume)? {
+                    disks.extend(disks_of_volume(&host, depth + 1)?);
+                    continue;
+                }
+            }
+            disks.push(fact);
+        }
+        Ok(disks)
+    }
+
+    /// The volume GUID path of the host the virtual disk on `volume` is backed by, or `None` when the call names no host
+    /// (`GetStorageDependencyInformation` from the volume's handle, with `HOST_VOLUMES`: one entry per ancestor, the first
+    /// naming the host volume). A failed call is `None` too, so the disk stays opaque, as a failed query does elsewhere.
+    fn host_volume(volume: &OwnedHandle) -> io::Result<Option<String>> {
+        // `u64` storage, so the structure is 8-byte aligned; the call writes its strings into the same buffer.
+        let mut buf = vec![0u64; HOST_BUF / size_of::<u64>()];
+        let info = buf.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();
+        // SAFETY: `info` points to `HOST_BUF` writable bytes, aligned for the structure's `u64` fields; setting its version
+        // is the request the call reads.
+        unsafe { (*info).Version = STORAGE_DEPENDENCY_INFO_VERSION_2 };
+        let mut used = 0u32;
+        let size = u32::try_from(HOST_BUF).map_err(io::Error::other)?;
+        // SAFETY: the handle is open for the volume; `info` and `used` are valid for the sizes given.
+        let code = unsafe {
+            GetStorageDependencyInformation(
+                volume.as_raw_handle(),
+                GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES,
+                size,
+                info,
+                &mut used,
+            )
+        };
+        if code != 0 {
+            tracing::trace!(error = code, "drive.host_volume_failed");
+            return Ok(None);
+        }
+        // SAFETY: the call succeeded, so `info` holds its header and `NumberEntries` version-2 entries, within `HOST_BUF`
+        // (checked below), and each entry's strings are in the buffer.
+        let count = usize::try_from(unsafe { (*info).NumberEntries }).map_err(io::Error::other)?;
+        let entry_size = size_of::<STORAGE_DEPENDENCY_INFO_TYPE_2>();
+        let header = size_of::<STORAGE_DEPENDENCY_INFO>();
+        if count.checked_mul(entry_size).and_then(|n| n.checked_add(header)).is_none_or(|n| n > HOST_BUF) {
+            return Err(io::Error::other("the storage dependency answer does not fit its buffer"));
+        }
+        // SAFETY: as above; the entries follow the header in the union's storage.
+        let first = unsafe { ptr::addr_of!((*info).Anonymous).cast::<STORAGE_DEPENDENCY_INFO_TYPE_2>() };
+        for i in 0..count {
+            // SAFETY: `i` is below `count`, and the bound above keeps the entry inside the buffer.
+            let host = unsafe { (*first.add(i)).HostVolumeName };
+            if !host.is_null() {
+                // SAFETY: `host` points at a NUL-terminated string in the buffer, which lives until this function returns.
+                return Ok(Some(unsafe { wide_string(host) }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The NUL-terminated UTF-16 string at `text`.
+    ///
+    /// # Safety
+    /// `text` points at a NUL-terminated UTF-16 string that stays valid for the call.
+    unsafe fn wide_string(text: *const u16) -> String {
+        let mut len = 0;
+        // SAFETY: the caller's string is NUL-terminated, so the scan stops within it.
+        while unsafe { *text.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `len` units from `text` are valid, as the scan read them.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
     }
 
     /// The volume GUID path of the volume `root` is the root of (`\\?\Volume{…}\`).
@@ -394,9 +481,10 @@ mod windows {
         Err(io::Error::other("the volume has more disks than the probe's buffer holds"))
     }
 
-    /// The fact about physical disk `number`. The disk can't be opened: an error, so the volume is unknown. A failed
-    /// bus or seek-penalty query is not an error: the disk's kind is unknown, or the disk is opaque.
-    fn fact_of_disk(number: u32) -> io::Result<DiskFact> {
+    /// The fact about physical disk `number`, and whether the disk is a file-backed virtual disk. The disk can't be opened:
+    /// an error, so the volume is unknown. A failed bus or seek-penalty query is not an error: the disk's kind is unknown,
+    /// or the disk is opaque.
+    fn fact_of_disk(number: u32) -> io::Result<(DiskFact, bool)> {
         let disk = open(&format!(r"\\.\PhysicalDrive{number}"))?;
         let mut bus_buf = vec![0u8; 1024];
         let bus_query = query(StorageDeviceProperty);
@@ -420,7 +508,8 @@ mod windows {
             }
         };
         let fact = wf::disk_fact(u64::from(number), bus, penalty);
-        Ok(DiskFact { identity: if fact.opaque { None } else { identity }, ..fact })
+        let file_backed = bus == Some(wf::BUS_FILE_BACKED_VIRTUAL);
+        Ok((DiskFact { identity: if fact.opaque { None } else { identity }, ..fact }, file_backed))
     }
 
     /// A `STORAGE_PROPERTY_QUERY` for `property`, as a standard query: the property id, the query type, and one byte.
@@ -940,5 +1029,112 @@ mod tests {
         if let DriveKey::Disks(disks) = &drive.key {
             assert!(!disks.is_empty());
         }
+    }
+}
+
+/// The elevated tests: a test VHD made with `diskpart`, which needs an elevated shell.
+#[cfg(all(windows, test))]
+mod elevated {
+    use super::{Drives, SystemDrives};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Runs `diskpart` on `commands`, as a script file named `name` in `dir`. A failure is the tool's own output.
+    fn diskpart(dir: &Path, name: &str, commands: &str) -> std::io::Result<()> {
+        let script = dir.join(format!("{name}.txt"));
+        std::fs::write(&script, commands)?;
+        let out = Command::new("diskpart").arg("/s").arg(&script).output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(std::io::Error::other(format!(
+            "diskpart failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )))
+    }
+
+    /// Detaches the test VHD when dropped, so a failed assertion leaves nothing attached.
+    struct Attached {
+        dir: PathBuf,
+        vhd: PathBuf,
+    }
+
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            let commands = format!("select vdisk file=\"{}\"\ndetach vdisk\n", self.vhd.display());
+            let _ = diskpart(&self.dir, "detach", &commands);
+        }
+    }
+
+    /// A virtual disk made on C: and mounted in a folder of C: is on its host's drive: the drive of a path on the VHD is the
+    /// drive of a path on the host, with the host's identity and not the opaque virtual disk's (step 1, the VHD placement).
+    #[test]
+    #[ignore = "elevated shell and a test VHD"]
+    fn elevated_vhd_root_is_its_hosts_drive() {
+        let dir = std::env::temp_dir().join(format!("pg-vhd-placement-{}", std::process::id()));
+        let mount = dir.join("mnt");
+        std::fs::create_dir_all(&mount).unwrap();
+        let vhd = dir.join("placement.vhd");
+        let commands = format!(
+            "create vdisk file=\"{v}\" maximum=64 type=fixed\nselect vdisk file=\"{v}\"\nattach vdisk\n\
+             create partition primary\nformat fs=ntfs quick label=PGPLACE\nassign mount=\"{m}\"\n",
+            v = vhd.display(),
+            m = mount.display()
+        );
+        diskpart(&dir, "create", &commands).unwrap();
+        let attached = Attached { dir: dir.clone(), vhd };
+        let host = SystemDrives.of(&dir).unwrap();
+        let placed = SystemDrives.of(&mount).unwrap();
+        assert_eq!(placed.key, host.key, "the virtual disk's root is on its host's drive");
+        assert_eq!(placed.identity, host.identity, "the host's identity, not an opaque virtual disk's");
+        drop(attached);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A virtual disk inside another virtual disk is on its host's drive, through the outer one: the inner disk's host is
+    /// the outer volume, whose disk is itself a file-backed virtual disk on C:, so the drive of the inner root is C:'s.
+    #[test]
+    #[ignore = "elevated shell and a test VHD"]
+    fn elevated_nested_vhd_root_is_its_hosts_drive() {
+        let dir = std::env::temp_dir().join(format!("pg-vhd-nested-{}", std::process::id()));
+        let outer_mount = dir.join("outer");
+        let inner_mount = dir.join("inner");
+        std::fs::create_dir_all(&outer_mount).unwrap();
+        std::fs::create_dir_all(&inner_mount).unwrap();
+        let outer = dir.join("outer.vhd");
+        let inner = outer_mount.join("inner.vhd");
+        diskpart(
+            &dir,
+            "outer-make",
+            &format!(
+                "create vdisk file=\"{v}\" maximum=128 type=fixed\nselect vdisk file=\"{v}\"\nattach vdisk\n\
+                 create partition primary\nformat fs=ntfs quick label=PGOUTER\nassign mount=\"{m}\"\n",
+                v = outer.display(),
+                m = outer_mount.display()
+            ),
+        )
+        .unwrap();
+        // Detached in reverse order of attaching: the inner disk first, as the outer one can't go while it is attached.
+        let outer_guard = Attached { dir: dir.clone(), vhd: outer.clone() };
+        diskpart(
+            &dir,
+            "inner-make",
+            &format!(
+                "create vdisk file=\"{v}\" maximum=32 type=fixed\nselect vdisk file=\"{v}\"\nattach vdisk\n\
+                 create partition primary\nformat fs=ntfs quick label=PGINNER\nassign mount=\"{m}\"\n",
+                v = inner.display(),
+                m = inner_mount.display()
+            ),
+        )
+        .unwrap();
+        let inner_guard = Attached { dir: dir.clone(), vhd: inner.clone() };
+        let host = SystemDrives.of(&dir).unwrap();
+        let nested = SystemDrives.of(&inner_mount).unwrap();
+        assert_eq!(nested.key, host.key, "the inner disk's root is on C:, through the outer disk");
+        assert_eq!(nested.identity, host.identity, "the host's identity, not a virtual disk's");
+        drop(inner_guard);
+        drop(outer_guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

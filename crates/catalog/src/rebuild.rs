@@ -2347,6 +2347,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The carry of a layout before links keeps the rows that name its roots, scans, folder failures and notices, with the
+    /// folder tree whole: each row still points at the folder, root or scan it named. The layout holds one name per file row,
+    /// so a file with two links cannot be built here; the split of a file with two links is tested by the link tests.
+    #[test]
+    fn a_layout_before_links_keeps_its_roots_scans_failures_and_notices() {
+        let dir = run_folder("scratch_catalog", "pre-links-roots").unwrap();
+        let path = dir.join("catalog.sqlite");
+        {
+            let old = made(&path, true);
+            old.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 DROP VIEW thumb_sources;
+                 DROP TABLE links;
+                 ALTER TABLE files ADD COLUMN folder_id INTEGER;
+                 ALTER TABLE files ADD COLUMN mid INTEGER;
+                 ALTER TABLE files ADD COLUMN name BLOB;
+                 ALTER TABLE files ADD COLUMN ext INTEGER;
+                 ALTER TABLE files_log RENAME COLUMN link_id TO file_id;
+                 INSERT INTO volumes(serial) VALUES (1);
+                 INSERT INTO mfolders(key) VALUES (x'01');
+                 INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid) VALUES
+                     (3, NULL, x'', x'', 1, x'', x'00', 1), (1, 3, x'61', x'61', 1, x'61', x'61', 1);
+                 INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, changed, folder_id, mid, name, ext,
+                                   pending, seq, content_gen)
+                     VALUES (1, 1, 11, 0, 10, 100, 0, 3, 1, 1, x'61', 1, 1, 0, 1),
+                            (2, 1, 12, 0, 20, 200, 1, 4, 1, 1, x'62', 1, 1, 0, 1);
+                 INSERT INTO roots(id, folder_id, added) VALUES (1, 3, 100);
+                 INSERT INTO scans(id, folder_id, started, finished) VALUES (5, 3, 100, 200);
+                 INSERT INTO folder_failures(id, root, folder_id, reason, error, walk, serial, first_seen)
+                     VALUES (1, 1, 1, 'unreadable', 'access denied', 5, 0, 150);
+                 INSERT INTO notices(id, root, key, level, source, kind, data, created, updated)
+                     VALUES (1, 1, 'walk-unreadable-a', 1, 'scan', 'unreadable', '{}', 150, 150);",
+            )
+            .unwrap();
+        }
+        let rebuilt = rebuild_in_place(&path, BATCH_ROWS).unwrap();
+        assert!(matches!(rebuilt.carried, Carried::Rows { .. }), "the layout is carried, not refused");
+        let conn = Connection::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM roots WHERE id = 1 AND folder_id = 3 AND added = 100"), 1, "the root keeps its folder");
+        assert_eq!(count("SELECT count(*) FROM scans WHERE id = 5 AND folder_id = 3 AND finished = 200"), 1, "the scan keeps its folder");
+        assert_eq!(
+            count("SELECT count(*) FROM folder_failures WHERE root = 1 AND folder_id = 1 AND walk = 5"),
+            1,
+            "the failure keeps its root, folder and scan"
+        );
+        assert_eq!(count("SELECT count(*) FROM notices WHERE root = 1 AND kind = 'unreadable'"), 1, "the notice keeps its root");
+        assert_eq!(count("SELECT count(*) FROM folders"), 2, "the folder tree is whole");
+        assert_eq!(count("SELECT count(*) FROM links"), 2, "each file is its one link");
+        assert_eq!(count("SELECT count(*) FROM files WHERE missing = 1"), 1, "the missing file stays missing");
+        let carried = crate::counts::read(&conn).unwrap();
+        crate::counts::derive(&conn).unwrap();
+        assert_eq!(crate::counts::read(&conn).unwrap(), carried, "the carried counters equal a recount of the rows");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A catalog of the layout before links (its files held their folder, merged folder, name and extension, and its log
     /// named files) is carried with each file row as its file and its one link, of the file's id, so the log's rows name
     /// those links; the links' sequence starts where the files' was, and the folders count the links.

@@ -1268,4 +1268,26 @@ mod tests {
         assert_eq!(driven.files, 1);
         assert!(c.removal_markers().unwrap().is_empty());
     }
+
+    /// `delete_empty_folders` deletes the folders under a path that nothing names, leaf first, and keeps a folder that a root
+    /// names, with the folder above it that holds that root.
+    #[test]
+    fn delete_empty_folders_goes_leaf_first_and_keeps_a_folder_a_root_names() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let mut c = rooted(rules);
+            let under = p(rules, &spelled(rules, r"D:\r\a"));
+            crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\b\c"))).unwrap();
+            crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\x"))).unwrap();
+            let named = crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\kept"))).unwrap().0;
+            c.conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [named]).unwrap();
+            let tx = c.conn.transaction().unwrap();
+            delete_empty_folders(&tx, &crate::types::under_params(rules, &under)).unwrap();
+            tx.commit().unwrap();
+            let gone = |text: &str| {
+                crate::tree::row_of(&c.conn, rules, &p(rules, &spelled(rules, text))).unwrap().is_none()
+            };
+            assert!(gone(r"D:\r\a\b\c") && gone(r"D:\r\a\b") && gone(r"D:\r\a\x"), "the unnamed folders under the path go");
+            assert!(!gone(r"D:\r\a") && !gone(r"D:\r\a\kept"), "the root's folder and the folder above it stay");
+        }
+    }
 }

@@ -1280,6 +1280,39 @@ mod tests {
         assert!(pulse.loop_progress() >= before + 2, "{} -> {}", before, pulse.loop_progress());
     }
 
+    /// A link the complete walk did not see is deleted while its file has another present link, and is kept missing when it
+    /// is the file's last link (the plan's "A link's `missing`").
+    #[test]
+    fn a_link_the_walk_did_not_see_is_deleted_or_kept_missing_as_its_files_last() {
+        let rules = pg_platform::native::PATH_RULES;
+        let mut c = rooted(rules);
+        let root = p(rules, r"D:\r");
+        let first = begin(&mut c, &root);
+        record_in(&mut c, first, r"D:\r", r"D:\r\one", "a.jpg", 42);
+        record_in(&mut c, first, r"D:\r", r"D:\r\two", "a.jpg", 42);
+        let link_rows = |c: &Catalog| -> i64 { c.conn.query_row("SELECT count(*) FROM links", [], |r| r.get(0)).unwrap() };
+        let missing_links = |c: &Catalog| -> i64 {
+            c.conn.query_row("SELECT count(*) FROM links WHERE missing = 1", [], |r| r.get(0)).unwrap()
+        };
+        let missing_files = |c: &Catalog| -> i64 {
+            c.conn.query_row("SELECT count(*) FROM files WHERE missing = 1", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(link_rows(&c), 2, "one file, two links");
+
+        // The second walk sees the file in `one` only; the link in `two` is not seen by a complete walk.
+        let second = begin(&mut c, &root);
+        record_in(&mut c, second, r"D:\r", r"D:\r\one", "a.jpg", 42);
+        lease(&mut c, second, &root).mark_missing(&[]).unwrap();
+        assert_eq!(link_rows(&c), 1, "the unseen link goes: its file has a present link");
+        assert_eq!((missing_links(&c), missing_files(&c)), (0, 0));
+
+        // A third complete walk sees nothing: the file's last link stays, missing.
+        let third = begin(&mut c, &root);
+        lease(&mut c, third, &root).mark_missing(&[]).unwrap();
+        assert_eq!(link_rows(&c), 1, "the file's last link is kept");
+        assert_eq!((missing_links(&c), missing_files(&c)), (1, 1));
+    }
+
     /// `mark_missing`'s write loop ticks the thread's pulse once per row it marks: a walk that saw neither of two files
     /// marks both, and the pulse moves at least twice.
     #[test]

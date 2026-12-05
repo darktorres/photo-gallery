@@ -2085,6 +2085,30 @@ mod tests {
         a_replacement_keeps_the_rating_and_drops_the_verdict_and_the_fix_mark_posix
     );
 
+    /// Tier 3 on a link: a candidate is a link, missing ones included, so a fresh file saved over the name of one of a file's
+    /// two links takes that file's row, and the row keeps the identity the new file brought.
+    #[test]
+    fn a_replacement_candidate_is_a_link_of_a_file_with_two_links() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let mut c = catalog(rules);
+            let first = begin(&mut c);
+            found_in(&mut c, first, r"D:\x", Found { volume: 1, file: 7, name: "a.jpg", size: 10, created: Some(5) });
+            found_in(&mut c, first, r"D:\x\two", Found { volume: 1, file: 7, name: "a.jpg", size: 10, created: Some(5) });
+            pair(&mut c, first, true);
+            let (old, _, _) = row(&c, "a.jpg");
+            let links: i64 = c.conn.query_row("SELECT count(*) FROM links", [], |r| r.get(0)).unwrap();
+            assert_eq!(links, 2, "one file with two links");
+
+            let second = begin(&mut c);
+            found_in(&mut c, second, r"D:\x", Found { volume: 1, file: 9, name: "a.jpg", size: 12, created: Some(6) });
+            let paired = pair(&mut c, second, true);
+            assert_eq!((paired.replaced, paired.replaced_ids), (1, vec![FileId::new(old)]));
+            assert_eq!(count(&c), 1, "the fresh row is gone: the old row took its place");
+            let file_ref: i64 = c.conn.query_row("SELECT file_ref FROM files WHERE id = ?1", [old], |r| r.get(0)).unwrap();
+            assert_eq!(file_ref, 9, "the old row now holds the new file's identity");
+        }
+    }
+
     /// The replacement's NULL creation time does not protect the marks: a row with no creation time is a candidate too,
     /// so the marks are dropped with a NULL on either side (here both).
     fn a_replacement_with_no_creation_time_drops_the_marks(rules: PathRules) {

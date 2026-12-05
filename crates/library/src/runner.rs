@@ -617,6 +617,111 @@ mod tests {
             .unwrap()
     }
 
+    /// Runs `diskpart` on `commands`, as a script named `name` in `dir`.
+    fn diskpart(dir: &Path, name: &str, commands: &str) {
+        let script = dir.join(format!("{name}.txt"));
+        std::fs::write(&script, commands).unwrap();
+        let out = std::process::Command::new("diskpart").arg("/s").arg(&script).output().unwrap();
+        assert!(
+            out.status.success(),
+            "diskpart {name} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Detaches the test disk when dropped, so a failed assertion leaves nothing attached.
+    struct Attached {
+        dir: PathBuf,
+        vhd: PathBuf,
+    }
+
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            let commands = format!("select vdisk file=\"{}\"\ndetach vdisk\n", self.vhd.display());
+            let script = self.dir.join("detach-drop.txt");
+            if std::fs::write(&script, commands).is_ok() {
+                let _ = std::process::Command::new("diskpart").arg("/s").arg(&script).output();
+            }
+        }
+    }
+
+    /// A library on a virtual disk, detached and attached again under another folder: the detach makes its files offline
+    /// (present in the catalog, not missing), and the attach brings the same rows back. Elevated: diskpart makes and
+    /// attaches the disk.
+    #[test]
+    #[ignore = "elevated shell and a test VHD"]
+    fn elevated_a_detached_library_is_offline_and_comes_back_with_its_files() {
+        let dir = pg_testkit::run_folder("scratch_library", "vhd-detach").unwrap();
+        let vhd = dir.join("library.vhd");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let pixels: Vec<u8> = (0..8 * 8 * 3).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        diskpart(
+            &dir,
+            "make",
+            &format!(
+                "create vdisk file=\"{v}\" maximum=64 type=fixed\nselect vdisk file=\"{v}\"\nattach vdisk\n\
+                 create partition primary\nformat fs=ntfs quick label=PGLIB\nassign mount=\"{f}\"\n",
+                v = vhd.display(),
+                f = first.display()
+            ),
+        );
+        let attached = Attached { dir: dir.clone(), vhd: vhd.clone() };
+        std::fs::create_dir_all(first.join("images")).unwrap();
+        for name in ["a.png", "b.png"] {
+            std::fs::write(
+                first.join("images").join(name),
+                pg_codec::fixtures::png_rgb(8, 8, &pixels).unwrap(),
+            )
+            .unwrap();
+        }
+        pg_platform::mounts::Mounts::system().refresh();
+        let catalog_path = dir.join("catalog.sqlite");
+        let root = pg_platform::testing::located(&first.join("images")).unwrap().1;
+        let mut c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).unwrap();
+        assert!(c.add_root(&root).unwrap());
+        pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap();
+        let scanned = c.status().unwrap();
+        assert_eq!((scanned.files, scanned.missing), (2, 0), "the library is scanned");
+        drop(c);
+
+        // Detached: the scan is refused (the root's volume is mounted nowhere), and the files stay present, not missing.
+        diskpart(&dir, "detach", &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
+        pg_platform::mounts::Mounts::system().refresh();
+        let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
+        let refused = pg_scan::scan(&mut c, &root, &mounts(), &Control::new());
+        assert!(
+            matches!(&refused, Err(pg_scan::ScanError::Refused(pg_model::refusal::RefusedReason::VolumeOffline))),
+            "a detached root's scan is refused: {refused:?}"
+        );
+        let offline = c.status().unwrap();
+        assert_eq!((offline.files, offline.missing), (2, 0), "a detached library is offline, not missing");
+        drop(c);
+
+        // Attached again under another folder: the same rows, present again.
+        diskpart(
+            &dir,
+            "attach",
+            &format!(
+                "select vdisk file=\"{}\"\nattach vdisk\nselect partition 1\nassign mount=\"{}\"\n",
+                vhd.display(),
+                second.display()
+            ),
+        );
+        pg_platform::mounts::Mounts::system().refresh();
+        let root = pg_platform::testing::located(&second.join("images")).unwrap().1;
+        let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
+        pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap();
+        let back = c.status().unwrap();
+        assert_eq!((back.files, back.missing), (2, 0), "the same two files are present again, with no new rows");
+        drop(c);
+        drop(attached);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A file that can't be read (here, gone since the import) is said, not recorded in the ledger; once nothing is
     /// left to read, the next complete pass (its early return) clears what was said.
     #[test]

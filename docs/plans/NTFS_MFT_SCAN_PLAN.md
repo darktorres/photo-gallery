@@ -17,13 +17,17 @@ probe script (scratch, not in the repo). A row changes state only when its evide
 | 1.3 | `ScanWriter` staged inserts | Built | catalog | — |
 | 1.4 | Mount table; `roots.folder_id`; drive bits; crop labels; picked-folder locate | Built | Step 1 status | — |
 | 1.5 | Grid keyed by link; the merge | Built | Step 1 status | — |
-| 1.6 | Test: a link's `missing` | Not built | `schema.rs:682,694` test a file's missing, not a link's | Write test |
-| 1.7 | Test: tier 3 on a link | Not built | no test | Write test |
-| 1.8 | Test: old place offline | Not built | no test | Write test |
-| 1.9 | Carry test: two links, missing file, folder failure, scans row, notice, whole tree | Not built | existing carry test covers one link per file | Write test |
-| 1.10 | Detach/reattach and VHD placement tests | Not built | need an elevated shell and a test VHD | Needs elevation |
-| 1.11 | Host-disk resolution of file-backed VHDs (section 1) | Not built | — | Build |
-| 1.12 | Viewer offline mark | Not built | only `GridCell.qml` has one | Build |
+| 1.6 | Test: a link's `missing` | Built 2026-12-05 | `roots.rs` `a_link_the_walk_did_not_see_is_deleted_or_kept_missing_as_its_files_last`; `schema.rs:688,700` test a file's missing, not a link's | — |
+| 1.7 | Test: tier 3 on a link | Built 2026-12-05 | `pair.rs` `a_replacement_candidate_is_a_link_of_a_file_with_two_links` (both rules) | — |
+| 1.8 | Test: old place offline | Covered (accepted 2026-12-05) | `enter` skips any place on another volume and never asks the disk about it, so an offline old place takes the path `tree.rs:494` tests | — |
+| 1.8a | Shared drive bit for anchors 64 and later | Built | `crates/model/src/tree.rs:423` (65 volumes) | — |
+| 1.8b | Test: a folder added beside earlier rows shares their parent | Built 2026-12-05 | `tree.rs` `a_folder_added_beside_earlier_rows_shares_their_parent` (both rules) | — |
+| 1.8c | Test: `delete_empty_folders` goes leaf first and keeps a folder a root names | Built 2026-12-05 | `removal.rs` `delete_empty_folders_goes_leaf_first_and_keeps_a_folder_a_root_names` (both rules) | — |
+| 1.9 | Carry test: missing file, folder failure, scans row, notice, root, whole tree, counters | Built 2026-12-05, passing | `rebuild.rs` `a_layout_before_links_keeps_its_roots_scans_failures_and_notices` (asserts the carried counters equal a `counts::derive` recount) | — |
+| 1.9a | Carry test: two links of one file | Moved to the link tests 2026-12-05 | the layout before the split holds one name per file row, so the carry test cannot build it; `pair.rs` `a_replacement_candidate_is_a_link_of_a_file_with_two_links` covers two links of one file | — |
+| 1.10 | Detach/reattach and VHD placement tests | Built 2026-12-05, passing elevated | `platform/src/drive.rs` `elevated_vhd_root_is_its_hosts_drive`; `library/src/runner.rs` `elevated_a_detached_library_is_offline_and_comes_back_with_its_files` (detached scan refused `VolumeOffline`, rows stay present; reattached under another folder, same two rows). Reattach uses a folder mount, not a drive letter | — |
+| 1.11 | Host-disk resolution of file-backed VHDs (section 1) | Built and passing elevated 2026-12-05 | `platform/src/drive.rs`: `GetStorageDependencyInformation` with `HOST_VOLUMES`, recursive to 8 levels; `Win32_Storage_Vhd` added to the workspace `windows-sys`. Tests: `elevated_vhd_root_is_its_hosts_drive`, `elevated_nested_vhd_root_is_its_hosts_drive` (a VHD inside a VHD resolves through the outer one to C:). Not tested: a VHD on an opaque host stays opaque (no practical opaque host to make here) | — |
+| 1.12 | Offline mark in the grid and the viewer | Not built; premise corrected 2026-12-05 | `GridCell.qml` has no mark: line 185 is a comment. The app already finds a volume unmounted (`app/src/catalogs.rs` `path_of`), but no state reaches QML. Offline files stay present in the catalog (the detached-VHD test), so they are in the grid | Decide the design (recommendation in the chat: derive per item from `Mounts`, no stored state), then build. Visual, decided 2026-12-05: no dimming (an offline file's cached thumbnail stays browsable); a cloud-with-slash badge in the bottom-right corner of the grid cell and of the viewer: the picked badge's shape (a 22 px circle, 6 px in, `ResultTile.qml` 141–159) on `Theme.scrimBacking`, with ☁ in `Theme.symbolFamily` and a diagonal bar across it (a rectangle, so no emoji font is needed). The bottom-right corner of the grid cell is free (the top-left has the borders marker, the top-right the animated label, the bottom-left the badges row) |
 | 1.13 | Screenshot check | Not built | — | Needs app run (ask first) |
 | **Step 2. Walker records links and folders; entry filter** | | | | |
 | 2.1 | Refusals: NTFS, SMB, not-NTFS | Built | `crates/scan/src/refusal.rs:44–80` | — |
@@ -969,9 +973,10 @@ catalog, the rows only in `.replaced`; shown with `analysis.rotation` by
 `an_earlier_layout_is_moved_aside_and_a_new_catalog_is_made`, `crates/catalog/src/lifecycle.rs`), which the carry test catches.
 `CARRIED` gains `links` and `directories` (`carried_is_every_table_of_the_current_schema`, `schema.rs`, enforces it). Derived state
 is recomputed, not carried: the `counts` row and `folders.present`, now from links. The carry test builds a catalog of the layout
-before the split with a row in each table (two links of one file, a missing file, a folder failure, a scans row, a notice),
-rebuilds it, and checks that every row arrives converted, every child row of `files`, `roots` and `folders` is kept, and the derived
-counters equal a recount. The rebuild runs only when a catalog's schema differs from this build's; existing catalogs, the user's
+before the split with a row in each table (a missing file, a folder failure, a scans row, a notice, a root), rebuilds it, and checks
+that every row arrives converted, every child row of `files`, `roots` and `folders` is kept, and the derived counters equal a recount.
+The layout before the split holds one name per file row, so two links of one file cannot be built there: that case is a link test
+(ledger row 1.9a), `a_replacement_candidate_is_a_link_of_a_file_with_two_links` (`crates/catalog/src/pair.rs`). The rebuild runs only when a catalog's schema differs from this build's; existing catalogs, the user's
 included, keep their rows through it.
 
 The existing carry test (`crates/catalog/src/rebuild.rs`, `a_layout_without_links_carries_each_file_as_its_one_link`) checks one
@@ -1232,14 +1237,14 @@ an opaque host is refused); and the shared drive bit for anchors 64 and later (`
 
 - Built: the tables and triggers, the folder tree and merge, `ScanWriter`'s staged inserts, the mount table, the grid keyed by link, the
   drive bits, the crop labels and the picked-folder locate.
-- Not built: the test for a link's `missing` (the existing `schema.rs` tests at `:682` and `:694` are about a missing file and a missing flip, not a link's `missing` as this plan describes it);
-  tier 3 on a link (no tier-3 test); the old place offline (no test); the carry test with two links, a missing file, a folder failure, a
-  scans row, a notice and the tree whole (the existing carry test covers one link per file only); the detach/reattach and VHD placement
-  tests (both need an elevated shell and a test VHD; neither exists); host-disk resolution of file-backed VHDs (section 1); the viewer's
-  offline mark (only `GridCell.qml` has one); the screenshot check.
+- Built since, 2026-12-05: the tests for a link's `missing` and for tier 3 on a link (ledger rows 1.6 and 1.7). The old place
+  offline is covered (ledger row 1.8). Built and passing (1.9, 1.10, 1.11): the carry test with its counters, the detach/reattach test
+  and the VHD placement test (both elevated, passing), and host-disk resolution of file-backed VHDs (a VHD inside a VHD is tested too; its opaque-host case is not
+  tested yet). The two-link case moved to the link tests (1.9a). Not built: the viewer's offline mark (ledger row 1.12; `GridCell.qml`
+  has no mark, only a comment; offline files stay present and so are in the grid, but no offline state reaches QML); the screenshot check (1.13).
 - Named tests that exist but test less than the plan: the leased-place case and the other-volume case of `enter` have tests
-  (`crates/catalog/src/tree.rs`, added 2026-12-05); "a library folder added around earlier ones" tests only the case above the earlier
-  rows, not siblings; the removal test covers `prune_chain`, not `delete_empty_folders`.
+  (`crates/catalog/src/tree.rs`, added 2026-12-05); "a library folder added around earlier ones" now has its sibling case too
+  (`tree.rs`, 2026-12-05); `delete_empty_folders` now has its own test (`removal.rs`, 2026-12-05).
 
 ### Step 2. Walker records links and folders; the entry filter: partly built
 

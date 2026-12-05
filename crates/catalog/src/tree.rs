@@ -413,6 +413,26 @@ mod tests {
         assert_eq!(directories(&c), 1, "no folder names the first directory any more");
     }
 
+    /// A folder added beside rows that exist shares their parent and is no parent of them: the rows keep their parent, one row
+    /// is added, and no ancestor is made again.
+    #[test]
+    fn a_folder_added_beside_earlier_rows_shares_their_parent() {
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let c = rooted(rules);
+            let a = ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a"))).unwrap().0;
+            let root = row_of(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r"))).unwrap().unwrap().0;
+            let rows: i64 = c.conn.query_row("SELECT count(*) FROM folders", [], |r| r.get(0)).unwrap();
+            let b = ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\b"))).unwrap().0;
+            let parent = |id: i64| -> i64 {
+                c.conn.query_row("SELECT parent_id FROM folders WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+            };
+            assert_eq!(parent(a), root, "the earlier row keeps its parent");
+            assert_eq!(parent(b), root, "the new folder shares that parent");
+            let after: i64 = c.conn.query_row("SELECT count(*) FROM folders", [], |r| r.get(0)).unwrap();
+            assert_eq!(after, rows + 1, "one row is added and no ancestor is made again");
+        }
+    }
+
     /// Enters `place` as a walk of the folder `scan` names would, with the directory `identity` and `holds` as the disk's
     /// answer. Returns the folder's row.
     fn enter_at(

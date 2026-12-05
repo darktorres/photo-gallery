@@ -18,19 +18,14 @@ Label {
     minimumPixelSize: 24
     // The text is a symbol, never markup.
     textFormat: Text.PlainText
-    // The rating shown: its stars (☆ for no rating), all in the symbol font.
-    property int rating: 0
-    font.family: Theme.symbolFamily
     font.pixelSize: 120
-    // ★ is monochrome in the symbol font: it takes the star colour (the emoji keep their own).
-    color: Theme.starRing
     style: Text.Outline
     styleColor: Theme.textOutline
 
+    // A rating's symbol: ☆ (no rating) is a symbol; the other ratings are emoji.
     function show(r: int) {
-        popup.rating = r;
         text = Ratings.symbol(r);
-        font.family = Theme.symbolFamily;
+        font.family = r === 0 ? Theme.symbolFamily : Theme.emojiFamily;
         font.strikeout = false;
         fade.restart();
     }

@@ -229,7 +229,7 @@ pub mod qobject {
         #[cxx_name = "setVerdictInViewer"]
         fn set_verdict_in_viewer(self: Pin<&mut Shell>, item: i32, verdict: i32);
 
-        /// The fix mark of an item toggled in the viewer (E), and the viewer moves on to the next picture.
+        /// The fix mark of an item toggled in the viewer's rating bar, and the viewer moves on to the next picture.
         #[qinvokable]
         #[cxx_name = "toggleFixInViewer"]
         fn toggle_fix_in_viewer(self: Pin<&mut Shell>, item: i32);

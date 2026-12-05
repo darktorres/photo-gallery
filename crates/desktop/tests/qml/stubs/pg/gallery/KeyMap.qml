@@ -1,6 +1,5 @@
 // A stub of the KeyMap facade (pg_client's keys): the viewer's action codes, in the order of Viewer.ViewerAction
-// (Close 0, StepBack 1, StepForward 2, Rate 3, SetVerdict 16, ToggleFix 17). The real map is pg_client's keys, read
-// through keymap.rs.
+// (Close 0, StepBack 1, StepForward 2, Rate 3, SetVerdict 16). The real map is pg_client's keys, read through keymap.rs.
 import QtQuick
 
 QtObject {
@@ -11,26 +10,21 @@ QtObject {
             return 1;
         if (key === Qt.Key_Right)
             return 2;
-        if (key >= Qt.Key_0 && key <= Qt.Key_5)
+        // Only 0 and 5 rate: the digits 1 to 4 set no rating.
+        if (key === Qt.Key_0 || key === Qt.Key_5)
             return 3;
-        // Up and Down pick and reject, as P and X do.
-        if (key === Qt.Key_P || key === Qt.Key_X || key === Qt.Key_Q || key === Qt.Key_U
-            || key === Qt.Key_Up || key === Qt.Key_Down)
+        // Up picks and Down rejects; no letter sets a verdict.
+        if (key === Qt.Key_Up || key === Qt.Key_Down)
             return 16;
-        if (key === Qt.Key_E)
-            return 17;
         return -1;
     }
-    // The argument: the rating, or for a verdict key the verdict (P and Up 3 pick, X and Down 1 reject, Q 2 maybe,
-    // U 0 clear).
+    // The argument: the rating, or for Up and Down the verdict (Up 3 pick, Down 1 reject).
     function viewerArg(key, modifiers, kind, hasBorders) {
-        if (key === Qt.Key_P || key === Qt.Key_Up)
+        if (key === Qt.Key_Up)
             return 3;
-        if (key === Qt.Key_X || key === Qt.Key_Down)
+        if (key === Qt.Key_Down)
             return 1;
-        if (key === Qt.Key_Q)
-            return 2;
-        return key >= Qt.Key_0 && key <= Qt.Key_5 ? key - Qt.Key_0 : 0;
+        return key === Qt.Key_5 ? 5 : 0;
     }
     // The hint texts and the Yandex panels' action: the real ones come from keymap.rs. No test reads their values, so
     // the stub gives an empty hint and no action, and the QML that calls them runs without a TypeError.

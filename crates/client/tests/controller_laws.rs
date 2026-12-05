@@ -47,9 +47,6 @@ fn size_event() -> impl Strategy<Value = size::Event> {
 fn item_key() -> impl Strategy<Value = GridKey> {
     prop_oneof![
         (0u8..=5).prop_map(GridKey::Rate),
-        // Code 0 is the clear key (U), 1 to 3 the verdicts.
-        (0u8..=3).prop_map(|code| GridKey::SetVerdict(Verdict::from_code(code))),
-        Just(GridKey::ToggleFix),
         any::<bool>().prop_map(|forward| GridKey::Turn { forward }),
         Just(GridKey::MarkBorder),
         Just(GridKey::Open),
@@ -406,24 +403,6 @@ fn the_fix_mark_in_the_viewer_moves_on_except_on_the_last_picture() {
     let mut c = started(listing(""));
     assert_eq!(c.update(1, Event::ToggleFixInViewer(2)), vec![Command::ToggleFix(2), Command::ShowViewer(3)]);
     assert_eq!(c.update(1, Event::ToggleFixInViewer(9)), vec![Command::ToggleFix(9)]);
-}
-
-/// The grid's verdict and fix keys act on the current item, and do nothing without one.
-#[test]
-fn the_grid_verdict_keys_act_on_the_current_item_only() {
-    let mut c = started(listing(""));
-    let pick = Some(Verdict::Pick);
-    assert!(c.update(1, Event::Key(GridKey::SetVerdict(pick))).is_empty());
-    assert!(c.update(1, Event::Key(GridKey::ToggleFix)).is_empty());
-    c.update(2, Event::CurrentChanged(Some(3)));
-    assert_eq!(
-        c.update(3, Event::Key(GridKey::SetVerdict(pick))),
-        vec![Command::OnCurrent(pg_client::controller::CurrentAct::SetVerdict(pick))]
-    );
-    assert_eq!(
-        c.update(3, Event::Key(GridKey::ToggleFix)),
-        vec![Command::OnCurrent(pg_client::controller::CurrentAct::ToggleFix)]
-    );
 }
 
 /// The window's selection and its similar-search requests are commands the controller hands on, unchanged.

@@ -239,8 +239,8 @@ Pane {
                             required property int index
                             // The chip's label is the choice's wording (`pg_wording::choice_label`), the same as the filter line's.
                             text: label
-                            // The stars, and ☆ with its words (unrated), all in the symbol font.
-                            font.family: Theme.symbolFamily
+                            // ☆ and its words (unrated) in the symbol font; the other ratings are emoji alone.
+                            font.family: index === 0 ? Theme.symbolFamily : Theme.emojiFamily
                             onClicked: {
                                 filters.toggle(Filters.Ratings, key);
                                 bar.focusGridRequested();

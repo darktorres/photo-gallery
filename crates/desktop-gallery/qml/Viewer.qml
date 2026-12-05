@@ -41,7 +41,7 @@ Rectangle {
     readonly property int rating: gallery.viewedRating
     // Its verdict as a number (1 reject, 2 maybe, 3 pick), 0 for none.
     readonly property int verdict: gallery.viewedVerdict
-    // Whether it is marked as needing work (E).
+    // Whether it is marked as needing work.
     readonly property bool fix: gallery.viewedFix
     // Why the shown item's fit failed, from the window's record of it (Rust's FitError codes; 0 when it did not).
     readonly property int fitError: gallery.viewedFitError
@@ -125,8 +125,8 @@ Rectangle {
     // window toggles it (Shell.toggleBorderMark), from the mark the writes queued before this press leave.
     signal bordersToggled
     signal borderMarkToggled(int index)
-    // The verdict keys (P pick, X reject, Q maybe, and U, which sends 0 to clear) and E (the fix mark): the window sets
-    // the shown item's verdict, or toggles its mark (Main.qml, Shell.setVerdict and Shell.toggleFixInViewer).
+    // The rating bar's verdict buttons (0 clears a lit one) and fix toggle: the window sets the shown item's verdict, or
+    // toggles its mark (Main.qml, Shell.setVerdict and Shell.toggleFixInViewer).
     signal verdictSet(int index, int verdict)
     signal fixToggled(int index)
     // The bar's "find similar" button: the photo's file (its id), for the Yandex panel (Main.qml).
@@ -306,8 +306,7 @@ Rectangle {
         PlayPause,
         Mute,
         FindSimilar,
-        SetVerdict,
-        ToggleFix
+        SetVerdict
     }
 
     Keys.onPressed: e => {
@@ -377,9 +376,6 @@ Rectangle {
             break;
         case Viewer.ViewerAction.SetVerdict:
             setVerdict(arg);
-            break;
-        case Viewer.ViewerAction.ToggleFix:
-            toggleFix();
             break;
         }
         e.accepted = true;

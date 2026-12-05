@@ -5,7 +5,7 @@
 import QtQuick
 
 QtObject {
-    readonly property var symbols: ["☆", "★", "★★", "★★★", "★★★★", "★★★★★"]
+    readonly property var symbols: ["☆", "❌", "❔", "🔨", "✔️", "⭐"]
     readonly property var verdictSymbols: ["", "❌", "❔", "✔️"]
 
     function ratingSymbol(rating) {

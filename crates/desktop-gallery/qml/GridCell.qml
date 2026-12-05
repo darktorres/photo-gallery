@@ -293,20 +293,15 @@ Item {
         Text {
             textFormat: Text.PlainText
             visible: cell.rating > 0
-            // No text for no rating: a hidden text is laid out all the same. The stars are in the symbol font
-            // (Theme.symbolFamily) and take the star colour, as ★ is monochrome. The width stops at the cell's edge, and the
-            // text shrinks to fit, so five stars stay in a narrow cell.
+            // No text for no rating: a hidden text is laid out all the same, and ☆ (no rating) is no emoji. The ratings shown
+            // are emoji, in the emoji font (Theme.emojiFamily).
             text: cell.rating > 0 ? Ratings.symbol(cell.rating) : ""
-            font.family: Theme.symbolFamily
-            color: Theme.starRing
-            width: Math.max(0, Math.min(implicitWidth, cell.width - 8))
-            fontSizeMode: Text.HorizontalFit
-            minimumPixelSize: 10
+            font.family: Theme.emojiFamily
             style: Text.Outline
             styleColor: Theme.textOutline
             font.pixelSize: 16
         }
-        // The verdict and the fix mark are emoji (Theme.emojiFamily), capped to the cell's width as the stars are.
+        // The verdict and the fix mark are emoji (Theme.emojiFamily), capped to the cell's width.
         Text {
             textFormat: Text.PlainText
             visible: cell.verdict > 0

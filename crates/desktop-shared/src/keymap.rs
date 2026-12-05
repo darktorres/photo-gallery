@@ -11,7 +11,7 @@ use pg_desktop_core::rows::{qt_int, to_row};
 
 use cxx_qt_lib::QString;
 use pg_client::controller::panels::PanelKind;
-use pg_client::keys::{self, Global, GridKey, Key, Line, Media, Mods, Panel, Shown, Viewer};
+use pg_client::keys::{self, Global, GridKey, Key, Media, Mods, Panel, Shown, Viewer};
 
 // Qt's key codes (`Qt::Key`) and modifier flags (`Qt::KeyboardModifier`): the values of Qt's stable ABI.
 const KEY_ESCAPE: i32 = 0x0100_0000;
@@ -133,7 +133,6 @@ fn viewer_code(action: Viewer) -> (i32, i32) {
         Viewer::Mute => (14, 0),
         Viewer::FindSimilar => (15, 0),
         Viewer::SetVerdict(verdict) => (16, verdict.map_or(0, |v| i32::from(v.code()))),
-        Viewer::ToggleFix => (17, 0),
     }
 }
 
@@ -165,7 +164,7 @@ fn viewer_of(key: i32, modifiers: i32, kind: i32, has_borders: bool) -> (i32, i3
 
 /// The viewer's hint line as chips: its keys and labels (`pg_wording::hint_chips`), at the same indices.
 fn viewer_chips(kind: i32, has_borders: bool) -> (Vec<String>, Vec<String>) {
-    pg_wording::hint_chips(&keys::viewer_hint(media_of(kind), shown_of(kind, has_borders)), Line::Viewer)
+    pg_wording::hint_chips(&keys::viewer_hint(media_of(kind), shown_of(kind, has_borders)))
 }
 
 /// The word at `index` as a Qt string; empty when there is none there.
@@ -189,7 +188,7 @@ impl qobject::KeyMap {
 
     /// The grid's hint line, from `keys::grid_hint` and worded by `pg_wording::hint`.
     pub fn grid_hint(&self, detection: bool) -> QString {
-        QString::from(&pg_wording::hint(&keys::grid_hint(detection), Line::Grid))
+        QString::from(&pg_wording::hint(&keys::grid_hint(detection)))
     }
 
     /// The Yandex panels' action code for a key press (-1 when the panel doesn't use it).
@@ -250,7 +249,6 @@ mod tests {
             ("Mute", Viewer::Mute),
             ("FindSimilar", Viewer::FindSimilar),
             ("SetVerdict", Viewer::SetVerdict(None)),
-            ("ToggleFix", Viewer::ToggleFix),
         ];
         let names = qml_enum(include_str!("../../desktop-gallery/qml/Viewer.qml"), "ViewerAction");
         assert_eq!(names, expected.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>());
@@ -259,14 +257,17 @@ mod tests {
         }
     }
 
-    /// P, X and Q are the verdicts (3, 1, 2 as the argument), U clears (0), E toggles the fix mark (no argument).
+    /// Up picks (verdict 3) and Down rejects (verdict 1), as the verdict's argument. The verdict and fix letters do nothing:
+    /// the rating bar's buttons set them. The digits rate 0 and 5 only.
     #[test]
-    fn the_verdict_keys_carry_the_verdict_as_their_argument() {
-        assert_eq!(viewer_of(i32::from(b'P'), 0, MEDIA_IMAGE, false), (16, 3));
-        assert_eq!(viewer_of(i32::from(b'X'), 0, MEDIA_IMAGE, false), (16, 1));
-        assert_eq!(viewer_of(i32::from(b'Q'), 0, MEDIA_IMAGE, false), (16, 2));
-        assert_eq!(viewer_of(i32::from(b'U'), 0, MEDIA_IMAGE, false), (16, 0));
-        assert_eq!(viewer_of(i32::from(b'E'), 0, MEDIA_IMAGE, false), (17, 0));
+    fn up_and_down_are_the_verdict_keys_and_the_letters_do_nothing() {
+        assert_eq!(viewer_of(KEY_UP, 0, MEDIA_IMAGE, false), (16, 3));
+        assert_eq!(viewer_of(KEY_DOWN, 0, MEDIA_IMAGE, false), (16, 1));
+        for letter in [b'P', b'X', b'Q', b'U', b'E'] {
+            assert_eq!(viewer_of(i32::from(letter), 0, MEDIA_IMAGE, false), (-1, 0));
+        }
+        assert_eq!(viewer_of(i32::from(b'5'), 0, MEDIA_IMAGE, false), (3, 5));
+        assert_eq!(viewer_of(i32::from(b'4'), 0, MEDIA_IMAGE, false), (-1, 0));
     }
 
     #[test]

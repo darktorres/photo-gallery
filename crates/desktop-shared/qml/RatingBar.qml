@@ -1,7 +1,7 @@
-// Rating bar: a rating app's symbols, the current rating ringed; clicking one rates it and stays on the picture. It also
-// holds the find-similar button, the border mark (N), the turns (R, Shift+R), the fix toggle (E) and the verdict buttons
-// (reject, maybe, pick). An unlit verdict button sets its verdict and moves on, a lit one clears it and stays; the fix
-// toggle moves on. It asks for each change through a signal; the Viewer does it.
+// Rating bar: six icons, the current ones ringed: ☆ (no rating) and ⭐ (the favorite) set the rating and stay on the
+// picture; ❌ (reject), ❔ (maybe), ✔️ (pick) set the verdict and 🔨 toggles the fix mark, and an unlit one of those moves on
+// to the next picture (a lit verdict clears and stays). It also holds the find-similar button, the border mark (N) and the
+// turns (R, Shift+R). It asks for each change through a signal; the Viewer does it.
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -131,6 +131,43 @@ Rectangle {
             ToolTip.text: bar.borderMarked ? words.text("ui-unmark-not-border") : words.text("ui-not-a-border")
             onClicked: bar.borderMarkRequested()
         }
+        BarButton {
+            text: "⟲"
+            font.family: Theme.symbolFamily
+            ToolTip.text: words.text("ui-turn-left")
+            onClicked: bar.turnRequested(-1)
+        }
+        // The six icons, in their old order. ☆ and ⭐ set the rating (none, and the favorite); ❌ ❔ ✔️ set the verdict
+        // (reject, maybe, pick; a lit one clears) and 🔨 toggles the fix mark. Only those four move on to the next picture.
+        BarButton {
+            text: Ratings.symbol(0)
+            font.family: Theme.symbolFamily
+            ringed: bar.rating === 0
+            ToolTip.text: words.phrase("ui-stars", 0, words.count(0), "")
+            onClicked: bar.rateRequested(0)
+        }
+        BarButton {
+            id: rejectButton
+            text: Ratings.verdictSymbol(1)
+            font.family: Theme.emojiFamily
+            ringed: bar.verdict === 1
+            ToolTip.text: bar.verdictTip(1, rejectButton.ringed)
+            Accessible.name: ToolTip.text
+            Accessible.checkable: true
+            Accessible.checked: ringed
+            onClicked: bar.verdictClicked(1)
+        }
+        BarButton {
+            id: maybeButton
+            text: Ratings.verdictSymbol(2)
+            font.family: Theme.emojiFamily
+            ringed: bar.verdict === 2
+            ToolTip.text: bar.verdictTip(2, maybeButton.ringed)
+            Accessible.name: ToolTip.text
+            Accessible.checkable: true
+            Accessible.checked: ringed
+            onClicked: bar.verdictClicked(2)
+        }
         // The fix mark: ringed while the item needs work. It moves on, lit or not.
         BarButton {
             id: fixButton
@@ -144,41 +181,22 @@ Rectangle {
             onClicked: bar.fixClicked()
         }
         BarButton {
-            text: "⟲"
-            font.family: Theme.symbolFamily
-            ToolTip.text: words.text("ui-turn-left")
-            onClicked: bar.turnRequested(-1)
+            id: pickButton
+            text: Ratings.verdictSymbol(3)
+            font.family: Theme.emojiFamily
+            ringed: bar.verdict === 3
+            ToolTip.text: bar.verdictTip(3, pickButton.ringed)
+            Accessible.name: ToolTip.text
+            Accessible.checkable: true
+            Accessible.checked: ringed
+            onClicked: bar.verdictClicked(3)
         }
-        Repeater {
-            model: 6
-            BarButton {
-                id: star
-                required property int index
-                // A compact label: ☆ for no rating, then the star count ("3 ★"), so the bar stays narrow.
-                text: index === 0 ? Ratings.symbol(0) : index + " ★"
-                font.family: Theme.symbolFamily
-                ringed: bar.rating === index
-                ToolTip.text: words.phrase("ui-stars", index, words.count(index), "")
-                onClicked: bar.rateRequested(star.index)
-            }
-        }
-        // The verdict buttons, by their codes: 1 reject, 2 maybe, 3 pick. Ringed while the shown item has that verdict.
-        Repeater {
-            model: 3
-            BarButton {
-                id: verdictButton
-                required property int index
-                // The verdict's code is the index plus one: 1 reject, 2 maybe, 3 pick.
-                readonly property int verdictCode: verdictButton.index + 1
-                text: Ratings.verdictSymbol(verdictButton.verdictCode)
-                font.family: Theme.emojiFamily
-                ringed: bar.verdict === verdictButton.verdictCode
-                ToolTip.text: bar.verdictTip(verdictButton.verdictCode, verdictButton.ringed)
-                Accessible.name: ToolTip.text
-                Accessible.checkable: true
-                Accessible.checked: ringed
-                onClicked: bar.verdictClicked(verdictButton.verdictCode)
-            }
+        BarButton {
+            text: Ratings.symbol(5)
+            font.family: Theme.emojiFamily
+            ringed: bar.rating === 5
+            ToolTip.text: words.phrase("ui-stars", 5, words.count(5), "")
+            onClicked: bar.rateRequested(5)
         }
         BarButton {
             text: "⟳"

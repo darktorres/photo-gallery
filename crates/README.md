@@ -436,7 +436,7 @@ console window opens when it starts from Explorer. PowerShell doesn't wait for a
 
 ## The app
 
-a rating app's triage, without Everything: open "Unrated", largest first, give each picture a rating or a verdict (P pick, X reject, Q maybe) and move on.
+a rating app's triage, without Everything: open "Unrated", largest first, give each picture a verdict (the rating bar's ❌ reject, ❔ maybe, ✔️ pick, or ↓ and ↑ in the viewer) and move on.
 
 The window comes up before anything is read from the catalog: the folder tree, the grid's files and the filter
 counts are read by a thread of their own (`crates/app/src/reader.rs`), oldest request first, each kind keeping only its newest
@@ -471,18 +471,18 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   it changes or the user retries it. `pg-driver run` runs this pass after the thumbnails.
 - **Grid**: justified rows. The **size slider**, Ctrl+wheel or Ctrl +/− change the row height at runtime; the
   layout follows at once, thumbnails at the new size follow a moment later (the old ones are scaled meanwhile,
-  and the ThumbHash placeholder, where one has been made, shows until the first one arrives). Arrows move, 0–5 rate, **P** / **X** / **Q** set a verdict (pick, reject, maybe), **U** clears it, **E** toggles the fix mark, **R** / **Shift+R**
-  turn left / right, Enter or double-click opens the viewer. A badge shows each rating's symbol, its verdict and fix mark, another a
+  and the ThumbHash placeholder, where one has been made, shows until the first one arrives). Arrows move, **0** clears the rating and **5** makes the favorite (1–4 set nothing), **R** / **Shift+R**
+  turn left / right, Enter or double-click opens the viewer. Verdicts and the fix mark are set in the viewer. A badge shows each rating's symbol, its verdict and fix mark, another a
   video's length (▶ 1:23) or the format of an animated image (GIF, APNG, WEBP), and ▭ borders found (struck out
   when marked not a border). **B** shows on every thumbnail what cropping the borders would cut (remembered,
   shared with the viewer), **N** marks the selected file's borders as not a border, or takes the mark back.
 - **Viewer**:
   - ← → (or Backspace / Space) step; 4 pictures each way are preloaded.
-  - **0–5** rate and keep the picture, showing the rating's symbol for half a second (5 is the favorite). **P** (pick),
-    **X** (reject) and **Q** (maybe) set the verdict and move to the next picture, as do **↑** (pick), **↓** (reject)
-    and **E** (toggle the fix mark). **U** clears the verdict and keeps the picture. The rating bar at the bottom does
-    the same by click, with the current rating ringed: its stars rate, its verdict buttons set the verdict (a lit one
-    clears it and keeps the picture), its fix toggle marks; its ⟲ ⟳ (and **R** / **Shift+R**) turn the picture.
+  - **0** and **5** rate and keep the picture, showing the rating's symbol for half a second (5 is the favorite). **↑**
+    (pick) and **↓** (reject) set the verdict and move to the next picture. The rating bar at the bottom has six icons,
+    the current rating or verdict ringed: ☆ (clear the rating) and ⭐ (the favorite) keep the picture; ❌ (reject), ❔
+    (maybe) and ✔️ (pick) set the verdict and move on, a lit one clears it and keeps the picture; 🔨 (the fix mark)
+    toggles and moves on. Its ⟲ ⟳ (and **R** / **Shift+R**) turn the picture.
   - **Zoom**: + / − around the centre, pinch on a touch screen or touchpad, from fit to 32×; drag pans. The
     wheel steps to the previous or next picture (a touchpad's small scrolls add up to a step). Double-click
     toggles fit and 1:1. Fit is a Lanczos3 resample of the original to the window, down for a large picture and

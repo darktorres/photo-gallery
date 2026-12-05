@@ -239,8 +239,7 @@ impl qobject::Shell {
         let Some(grid) = keymap::grid_key(key, modifiers, has_current) else {
             return false;
         };
-        let acts_once =
-            matches!(grid, GridKey::SetVerdict(_) | GridKey::ToggleFix | GridKey::Turn { .. } | GridKey::MarkBorder);
+        let acts_once = matches!(grid, GridKey::Turn { .. } | GridKey::MarkBorder);
         if auto_repeat && acts_once {
             return true;
         }
@@ -410,7 +409,7 @@ impl qobject::Shell {
         }
     }
 
-    /// The viewer's fix mark toggled (E), which moves on to the next picture.
+    /// The viewer's fix mark toggled from the rating bar, which moves on to the next picture.
     pub(crate) fn toggle_fix_in_viewer(self: Pin<&mut Self>, item: i32) {
         if let Some(item) = pg_desktop_core::rows::row_of(item) {
             self.dispatch(Event::ToggleFixInViewer(item));
@@ -883,15 +882,6 @@ impl qobject::Shell {
                             if let Ok(at) = usize::try_from(item) {
                                 model.set_rating(at, rating);
                             }
-                        }
-                        CurrentAct::SetVerdict(verdict) => {
-                            if let Ok(at) = usize::try_from(item) {
-                                model.set_verdict(at, verdict);
-                            }
-                        }
-                        CurrentAct::ToggleFix => {
-                            let marked = !model.item_fix_target(item);
-                            model.set_fix(item, marked);
                         }
                         CurrentAct::Turn(turns) => model.rotate(item, turns),
                         CurrentAct::ToggleBorderMark => {

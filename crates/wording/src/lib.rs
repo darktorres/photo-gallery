@@ -28,7 +28,7 @@ use pg_model::yandex::{RequestError, SaveFailure, Saved, SearchError, SimilarNot
 
 pub use message::{Message, refused_reason, render};
 use pg_client::input::day_text;
-use pg_client::keys::{Hint, Line};
+use pg_client::keys::Hint;
 pub use places::Places;
 pub use words::{set_pseudo, ui};
 
@@ -38,8 +38,9 @@ pub fn volume_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
     names.into_iter().collect::<Vec<_>>().join(" ")
 }
 
-/// The rating symbols, by rating (0 unrated, 1 to 4 stars, 5 the favorite: five stars).
-pub const RATING_SYMBOLS: [&str; 6] = ["☆", "★", "★★", "★★★", "★★★★", "★★★★★"];
+/// The rating symbols, by rating (0 unrated, 5 the favorite). The app sets only 0 and 5; an older rating of 1 to 4 keeps its
+/// icon.
+pub const RATING_SYMBOLS: [&str; 6] = ["☆", "❌", "❔", "🔨", "✔️", "⭐"];
 
 /// The verdict symbols, by verdict code (0 none, 1 reject, 2 maybe, 3 pick). A verdict is a catalog mark, not a rating.
 pub const VERDICT_SYMBOLS: [&str; 4] = ["", "❌", "❔", "✔️"];
@@ -449,12 +450,12 @@ pub const HINT_SEPARATOR: &str = "ui-hint-separator";
 pub const SELECTION_LINE: &str = "ui-selection-line";
 
 /// A key hint line: each label's key and label (`locales/en/ui.ftl`), a space between them, the lines joined by the separator
-/// entry. `line` says which line the labels are on, for the keys worded per line (`Hint::key_id`).
-pub fn hint(labels: &[Hint], line: Line) -> String {
+/// entry.
+pub fn hint(labels: &[Hint]) -> String {
     let words: Vec<String> = labels
         .iter()
         .map(|label| {
-            let (key, text) = key_and_label(*label, line);
+            let (key, text) = key_and_label(*label);
             if text.is_empty() { key } else { format!("{key} {text}") }
         })
         .collect();
@@ -463,13 +464,13 @@ pub fn hint(labels: &[Hint], line: Line) -> String {
 
 /// A key hint line as chips: each label's key and its label (empty for a key alone), in the line's order. The viewer shows
 /// each key in its own chip, with its label beside it.
-pub fn hint_chips(labels: &[Hint], line: Line) -> (Vec<String>, Vec<String>) {
-    labels.iter().map(|label| key_and_label(*label, line)).unzip()
+pub fn hint_chips(labels: &[Hint]) -> (Vec<String>, Vec<String>) {
+    labels.iter().map(|label| key_and_label(*label)).unzip()
 }
 
-/// A label's key on `line` and the text after it (empty when it has none).
-fn key_and_label(label: Hint, line: Line) -> (String, String) {
-    let key = ui(label.key_id(line), 0.0, "", "");
+/// A label's key and the text after it (empty when it has none).
+fn key_and_label(label: Hint) -> (String, String) {
+    let key = ui(label.key_id(), 0.0, "", "");
     let text = label.label_id().map(|id| ui(id, 0.0, "", "")).unwrap_or_default();
     (key, text)
 }
@@ -608,8 +609,8 @@ mod tests {
     #[test]
     fn ratings_past_five_show_the_best_symbol() {
         assert_eq!(rating_symbol(0), "☆");
-        assert_eq!(rating_symbol(5), "★★★★★");
-        assert_eq!(rating_symbol(9), "★★★★★");
+        assert_eq!(rating_symbol(5), "⭐");
+        assert_eq!(rating_symbol(9), "⭐");
     }
 
     #[test]
@@ -1084,16 +1085,15 @@ mod tests {
 
     #[test]
     fn the_key_hints_are_worded() {
-        use pg_client::keys::{self, Line, Media, Shown};
+        use pg_client::keys::{self, Media, Shown};
         assert_eq!(
-            hint(&keys::grid_hint(true), Line::Grid),
-            "Click to select · double-click, Enter or Space to view · 0–5 rate · P pick · X reject · Q maybe · U clear · \
-             E needs work · R / Shift+R turn · arrows move · F filters · B borders · N not a border · Ctrl+wheel or Ctrl+/− \
-             resize"
+            hint(&keys::grid_hint(true)),
+            "Click to select · double-click, Enter or Space to view · 0, 5 rate · R / Shift+R turn · arrows move · F filters · \
+             B borders · N not a border · Ctrl+wheel or Ctrl+/− resize"
         );
         let still = Shown { has_borders: false, still: true, video: false };
         let chips = |media| {
-            let (keys, labels) = hint_chips(&keys::viewer_hint(media, still), Line::Viewer);
+            let (keys, labels) = hint_chips(&keys::viewer_hint(media, still));
             keys.into_iter().zip(labels).collect::<Vec<(String, String)>>()
         };
         let pair = |key: &str, label: &str| (key.to_string(), label.to_string());
@@ -1101,12 +1101,9 @@ mod tests {
             chips(Media::Still),
             vec![
                 pair("← →", "step"),
-                pair("0–5", "rate"),
-                pair("↑ P", "pick"),
-                pair("↓ X", "reject"),
-                pair("Q", "maybe"),
-                pair("U", "clear"),
-                pair("E", "needs work"),
+                pair("0, 5", "rate"),
+                pair("↑", "pick"),
+                pair("↓", "reject"),
                 pair("R ⟲", ""),
                 pair("Shift+R ⟳", ""),
                 pair("pinch or + −", "zoom"),
@@ -1124,9 +1121,8 @@ mod tests {
             vec![pair("← →", "step"), pair("K", "play/pause"), pair("M", "mute")]
         );
         assert_eq!(
-            hint(&keys::viewer_hint(Media::Video, still), Line::Viewer),
-            "← → step · K play/pause · M mute · 0–5 rate · ↑ P pick · ↓ X reject · Q maybe · U clear · \
-             E needs work · R ⟲ · Shift+R ⟳ · H hide · Esc close"
+            hint(&keys::viewer_hint(Media::Video, still)),
+            "← → step · K play/pause · M mute · 0, 5 rate · ↑ pick · ↓ reject · R ⟲ · Shift+R ⟳ · H hide · Esc close"
         );
     }
 
@@ -1152,7 +1148,7 @@ mod tests {
         // A rating reads as its chip does: the symbol, and Unrated's word after its symbol (one entry, `ui-unrated`).
         let rated =
             Query { ratings: vec![RatingFilter::Unrated, RatingFilter::try_from(5).unwrap()], ..Query::default() };
-        assert_eq!(describe(&rated), "☆ Unrated, ★★★★★");
+        assert_eq!(describe(&rated), "☆ Unrated, ⭐");
         assert_eq!(choice_label(&Choice::Rating(RatingFilter::Unrated)), "☆ Unrated");
         let classes = [Class::Black, Class::Black, Class::Color];
         let borders = FoundBorders { marked: true, cut: [1, 2, 3, 4], classes: &classes };

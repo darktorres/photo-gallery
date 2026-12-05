@@ -83,12 +83,8 @@ pub enum GridKey {
     Last,
     /// Enter or Space on the selected item: view it.
     Open,
-    /// 0–5 on the selected item.
+    /// 0 or 5 on the selected item: clear the rating, or make it the favorite. The other ratings are set by no key.
     Rate(u8),
-    /// P, X or Q (pick, reject, maybe) sets the selected item's verdict; U (`None`) clears it.
-    SetVerdict(Option<Verdict>),
-    /// E: mark or unmark the selected item as needing work.
-    ToggleFix,
     /// R (back) or Shift+R (forward) on the selected item.
     Turn {
         /// Whether the turn is forward (Shift) or back.
@@ -123,12 +119,11 @@ pub enum Viewer {
         /// Whether the step is forward.
         forward: bool,
     },
-    /// 0–5 rate the shown item.
+    /// 0 or 5 rate the shown item: clear the rating, or make it the favorite.
     Rate(u8),
-    /// P, X or Q (pick, reject, maybe) sets the shown item's verdict; U (`None`) clears it.
+    /// Up and Down set the shown item's verdict, pick and reject. The rating bar's buttons set the others, and a lit one
+    /// clears (`None`).
     SetVerdict(Option<Verdict>),
-    /// E: mark or unmark the shown item as needing work.
-    ToggleFix,
     /// R (back) or Shift+R (forward) on the shown item.
     Turn {
         /// Whether the turn is forward.
@@ -156,13 +151,13 @@ pub enum Viewer {
     FindSimilar,
 }
 
-/// The hint that names the verdict key that sets `verdict` (`None`: the clear key).
-fn verdict_hint(verdict: Option<Verdict>) -> Hint {
+/// The hint that names the arrow key that sets `verdict`: Up picks, Down rejects. A verdict no key sets (maybe, or the
+/// clear) has none: the rating bar's buttons set it.
+fn verdict_hint(verdict: Option<Verdict>) -> Option<Hint> {
     match verdict {
-        Some(Verdict::Pick) => Hint::Pick,
-        Some(Verdict::Reject) => Hint::Reject,
-        Some(Verdict::Maybe) => Hint::Maybe,
-        None => Hint::ClearVerdict,
+        Some(Verdict::Pick) => Some(Hint::Pick),
+        Some(Verdict::Reject) => Some(Hint::Reject),
+        Some(Verdict::Maybe) | None => None,
     }
 }
 
@@ -175,8 +170,6 @@ impl GridKey {
             GridKey::Step { .. } => Some(Hint::Arrows),
             GridKey::Open => Some(Hint::View),
             GridKey::Rate(_) => Some(Hint::Rate),
-            GridKey::SetVerdict(verdict) => Some(verdict_hint(verdict)),
-            GridKey::ToggleFix => Some(Hint::Fix),
             GridKey::Turn { .. } => Some(Hint::Turn),
             GridKey::Filters => Some(Hint::Filters),
             GridKey::Borders => Some(Hint::Borders),
@@ -187,15 +180,14 @@ impl GridKey {
 }
 
 impl Viewer {
-    /// The hint that names this action's key in the viewer's line. Up and Down pick and reject, and the line names them
-    /// as "↑ P" and "↓ X"; the digits rate by the line's "0–5".
-    pub fn hint(self) -> Hint {
-        match self {
+    /// The hint that names this action's key in the viewer's line: Up and Down pick and reject, and the line names them as
+    /// "↑" and "↓"; the digits 0 and 5 rate. `None` for an action no key does (a verdict the buttons set).
+    pub fn hint(self) -> Option<Hint> {
+        Some(match self {
             Viewer::Close => Hint::Close,
             Viewer::Step { .. } => Hint::Step,
             Viewer::Rate(_) => Hint::Rate,
-            Viewer::SetVerdict(verdict) => verdict_hint(verdict),
-            Viewer::ToggleFix => Hint::Fix,
+            Viewer::SetVerdict(verdict) => return verdict_hint(verdict),
             Viewer::Turn { forward: true } => Hint::TurnOn,
             Viewer::Turn { forward: false } => Hint::TurnBack,
             Viewer::RealSize => Hint::RealSize,
@@ -207,7 +199,7 @@ impl Viewer {
             Viewer::PlayPause => Hint::Play,
             Viewer::Mute => Hint::Mute,
             Viewer::FindSimilar => Hint::FindSimilar,
-        }
+        })
     }
 }
 
@@ -225,12 +217,7 @@ pub fn grid(key: Key, mods: Mods, has_current: bool) -> Option<GridKey> {
         Key::Enter | Key::Space if has_current => GridKey::Open,
         // A letter or digit acts only when `Mods::plain` holds: a Ctrl, Alt or Meta chord (Ctrl+R, Alt+R, Ctrl+digit) does
         // nothing here.
-        Key::Digit(n) if n <= 5 && has_current && mods.plain() => GridKey::Rate(n),
-        Key::Letter('P') if has_current && mods.plain() => GridKey::SetVerdict(Some(Verdict::Pick)),
-        Key::Letter('X') if has_current && mods.plain() => GridKey::SetVerdict(Some(Verdict::Reject)),
-        Key::Letter('Q') if has_current && mods.plain() => GridKey::SetVerdict(Some(Verdict::Maybe)),
-        Key::Letter('U') if has_current && mods.plain() => GridKey::SetVerdict(None),
-        Key::Letter('E') if has_current && mods.plain() => GridKey::ToggleFix,
+        Key::Digit(n @ (0 | 5)) if has_current && mods.plain() => GridKey::Rate(n),
         Key::Letter('R') if has_current && mods.plain() => GridKey::Turn { forward: mods.shift },
         Key::Letter('F') if mods.plain() => GridKey::Filters,
         Key::Letter('B') if mods.plain() => GridKey::Borders,
@@ -248,12 +235,7 @@ pub fn viewer(key: Key, mods: Mods, shown: Shown) -> Option<Viewer> {
         Key::Up => Viewer::SetVerdict(Some(Verdict::Pick)),
         Key::Down => Viewer::SetVerdict(Some(Verdict::Reject)),
         // As in the grid, a letter or digit acts only under `Mods::plain`.
-        Key::Digit(n) if n <= 5 && mods.plain() => Viewer::Rate(n),
-        Key::Letter('P') if mods.plain() => Viewer::SetVerdict(Some(Verdict::Pick)),
-        Key::Letter('X') if mods.plain() => Viewer::SetVerdict(Some(Verdict::Reject)),
-        Key::Letter('Q') if mods.plain() => Viewer::SetVerdict(Some(Verdict::Maybe)),
-        Key::Letter('U') if mods.plain() => Viewer::SetVerdict(None),
-        Key::Letter('E') if mods.plain() => Viewer::ToggleFix,
+        Key::Digit(n @ (0 | 5)) if mods.plain() => Viewer::Rate(n),
         Key::Letter('R') if mods.plain() => Viewer::Turn { forward: mods.shift },
         Key::Letter('Z') if mods.plain() => Viewer::RealSize,
         Key::Plus => Viewer::ZoomIn,
@@ -337,19 +319,6 @@ pub enum Media {
 
 /// Which key hint line a label is worded for: the grid's or the viewer's. A label's key can differ between the two lines
 /// (`Hint::key_id` takes the line).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Line {
-    /// The grid's hint line.
-    Grid,
-    /// The viewer's hint line.
-    Viewer,
-}
-
-impl Line {
-    /// Both lines.
-    pub const ALL: [Line; 2] = [Line::Grid, Line::Viewer];
-}
-
 /// A label of a key hint line: a key and, for most, what it does. Each part's words are an entry of `locales/en/ui.ftl`
 /// (`key_id`, `label_id`); a hint line's text joins a key and its label with a space (`pg_wording::hint`), and the viewer's
 /// line shows each one as a chip (`pg_wording::hint_chips`).
@@ -379,16 +348,10 @@ pub enum Hint {
     Play,
     /// Mute the sound.
     Mute,
-    /// Pick the item (P).
+    /// Pick the item (Up, in the viewer).
     Pick,
-    /// Reject the item (X).
+    /// Reject the item (Down, in the viewer).
     Reject,
-    /// Mark the item as maybe (Q).
-    Maybe,
-    /// Clear the item's verdict (U).
-    ClearVerdict,
-    /// Mark or unmark the item as needing work (E).
-    Fix,
     /// Turn back.
     TurnBack,
     /// Turn on (forward).
@@ -411,15 +374,12 @@ pub enum Hint {
 
 impl Hint {
     /// Every label.
-    pub const ALL: [Hint; 26] = [
+    pub const ALL: [Hint; 23] = [
         Hint::Select,
         Hint::View,
         Hint::Rate,
         Hint::Pick,
         Hint::Reject,
-        Hint::Maybe,
-        Hint::ClearVerdict,
-        Hint::Fix,
         Hint::Turn,
         Hint::Arrows,
         Hint::Filters,
@@ -440,38 +400,33 @@ impl Hint {
         Hint::Close,
     ];
 
-    /// The entry of `locales/en/ui.ftl` that words this label's key on `line`. Most keys are the same on both lines, so
-    /// their arms ignore the line; Pick and Reject differ (the viewer's Up and Down), so each has an arm per line.
-    pub fn key_id(self, line: Line) -> &'static str {
-        match (self, line) {
-            (Hint::Select, _) => "ui-hint-select-key",
-            (Hint::View, _) => "ui-hint-view-key",
-            (Hint::Rate, _) => "ui-hint-rate-key",
-            (Hint::Turn, _) => "ui-hint-turn-key",
-            (Hint::Arrows, _) => "ui-hint-arrows-key",
-            (Hint::Filters, _) => "ui-hint-filters-key",
-            (Hint::Borders, _) => "ui-hint-borders-key",
-            (Hint::NotBorder, _) => "ui-hint-not-border-key",
-            (Hint::Resize, _) => "ui-hint-resize-key",
-            (Hint::Step, _) => "ui-hint-step-key",
-            (Hint::Play, _) => "ui-hint-play-key",
-            (Hint::Mute, _) => "ui-hint-mute-key",
-            (Hint::Pick, Line::Grid) => "ui-hint-pick-key-grid",
-            (Hint::Pick, Line::Viewer) => "ui-hint-pick-key-viewer",
-            (Hint::Reject, Line::Grid) => "ui-hint-reject-key-grid",
-            (Hint::Reject, Line::Viewer) => "ui-hint-reject-key-viewer",
-            (Hint::Maybe, _) => "ui-hint-maybe-key",
-            (Hint::ClearVerdict, _) => "ui-hint-clear-verdict-key",
-            (Hint::Fix, _) => "ui-hint-fix-key",
-            (Hint::TurnBack, _) => "ui-hint-turn-back-key",
-            (Hint::TurnOn, _) => "ui-hint-turn-on-key",
-            (Hint::Zoom, _) => "ui-hint-zoom-key",
-            (Hint::OneToOne, _) => "ui-hint-one-to-one-key",
-            (Hint::RealSize, _) => "ui-hint-real-size-key",
-            (Hint::Loupe, _) => "ui-hint-loupe-key",
-            (Hint::FindSimilar, _) => "ui-hint-find-similar-key",
-            (Hint::Hide, _) => "ui-hint-hide-key",
-            (Hint::Close, _) => "ui-hint-close-key",
+    /// The entry of `locales/en/ui.ftl` that words this label's key. Up and Down are the only arrows a hint names by
+    /// direction, and only the viewer's line names them.
+    pub fn key_id(self) -> &'static str {
+        match self {
+            Hint::Select => "ui-hint-select-key",
+            Hint::View => "ui-hint-view-key",
+            Hint::Rate => "ui-hint-rate-key",
+            Hint::Turn => "ui-hint-turn-key",
+            Hint::Arrows => "ui-hint-arrows-key",
+            Hint::Filters => "ui-hint-filters-key",
+            Hint::Borders => "ui-hint-borders-key",
+            Hint::NotBorder => "ui-hint-not-border-key",
+            Hint::Resize => "ui-hint-resize-key",
+            Hint::Step => "ui-hint-step-key",
+            Hint::Play => "ui-hint-play-key",
+            Hint::Mute => "ui-hint-mute-key",
+            Hint::Pick => "ui-hint-pick-key-viewer",
+            Hint::Reject => "ui-hint-reject-key-viewer",
+            Hint::TurnBack => "ui-hint-turn-back-key",
+            Hint::TurnOn => "ui-hint-turn-on-key",
+            Hint::Zoom => "ui-hint-zoom-key",
+            Hint::OneToOne => "ui-hint-one-to-one-key",
+            Hint::RealSize => "ui-hint-real-size-key",
+            Hint::Loupe => "ui-hint-loupe-key",
+            Hint::FindSimilar => "ui-hint-find-similar-key",
+            Hint::Hide => "ui-hint-hide-key",
+            Hint::Close => "ui-hint-close-key",
         }
     }
 
@@ -499,9 +454,6 @@ impl Hint {
             Hint::Close => "ui-hint-close-label",
             Hint::Pick => "ui-hint-pick-label",
             Hint::Reject => "ui-hint-reject-label",
-            Hint::Maybe => "ui-hint-maybe-label",
-            Hint::ClearVerdict => "ui-hint-clear-verdict-label",
-            Hint::Fix => "ui-hint-fix-label",
             Hint::TurnBack | Hint::TurnOn => return None,
         })
     }
@@ -511,7 +463,7 @@ impl Hint {
 /// detection is on (`detection`): with it off they open the "Border detection is off" popup, which is no key to advertise.
 pub fn grid_hint(detection: bool) -> Vec<Hint> {
     use Hint::*;
-    let mut parts = vec![Select, View, Rate, Pick, Reject, Maybe, ClearVerdict, Fix, Turn, Arrows, Filters];
+    let mut parts = vec![Select, View, Rate, Turn, Arrows, Filters];
     if detection {
         parts.extend([Borders, NotBorder]);
     }
@@ -528,7 +480,7 @@ pub fn viewer_hint(media: Media, shown: Shown) -> Vec<Hint> {
         Media::Animated => parts.push(Play),
         Media::Still => {}
     }
-    parts.extend([Rate, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn]);
+    parts.extend([Rate, Pick, Reject, TurnBack, TurnOn]);
     if media == Media::Still {
         parts.extend([Zoom, OneToOne, RealSize, Loupe, Borders, FindSimilar]);
         if shown.has_borders {
@@ -560,8 +512,8 @@ mod tests {
     fn keys_that_act_on_the_selection_need_one() {
         assert_eq!(grid(Key::Enter, NONE, false), None);
         assert_eq!(grid(Key::Enter, NONE, true), Some(GridKey::Open));
-        assert_eq!(grid(Key::Digit(3), NONE, false), None);
-        assert_eq!(grid(Key::Digit(3), NONE, true), Some(GridKey::Rate(3)));
+        assert_eq!(grid(Key::Digit(5), NONE, false), None);
+        assert_eq!(grid(Key::Digit(5), NONE, true), Some(GridKey::Rate(5)));
         assert_eq!(grid(Key::Letter('N'), NONE, false), None);
     }
 
@@ -570,7 +522,7 @@ mod tests {
         let bordered = Shown { has_borders: true, ..STILL };
         let video = Shown { has_borders: false, still: false, video: true };
         for mods in [CTRL, ALT, META] {
-            for key in [Key::Letter('R'), Key::Letter('N'), Key::Letter('B'), Key::Letter('F'), Key::Digit(3)] {
+            for key in [Key::Letter('R'), Key::Letter('N'), Key::Letter('B'), Key::Letter('F'), Key::Digit(5)] {
                 assert_eq!(grid(key, mods, true), None, "{key:?} with {mods:?} in the grid");
             }
             for key in [Key::Letter('P'), Key::Letter('X'), Key::Letter('Q'), Key::Letter('U'), Key::Letter('E')] {
@@ -580,7 +532,7 @@ mod tests {
             for key in [Key::Letter('R'), Key::Letter('N'), Key::Letter('B'), Key::Letter('L'), Key::Letter('H')] {
                 assert_eq!(viewer(key, mods, bordered), None, "{key:?} with {mods:?} in the viewer");
             }
-            assert_eq!(viewer(Key::Digit(3), mods, STILL), None, "a digit with {mods:?} in the viewer");
+            assert_eq!(viewer(Key::Digit(5), mods, STILL), None, "a digit with {mods:?} in the viewer");
             assert_eq!(viewer(Key::Letter('Z'), mods, STILL), None, "Z with {mods:?} in the viewer");
             assert_eq!(viewer(Key::Letter('S'), mods, STILL), None, "S with {mods:?} in the viewer");
             assert_eq!(viewer(Key::Letter('K'), mods, video), None, "K with {mods:?} in the viewer");
@@ -641,46 +593,27 @@ mod tests {
     #[test]
     fn the_grid_hint_names_every_key_it_handles() {
         use Hint::*;
-        assert_eq!(
-            grid_hint(true),
-            [
-                Select,
-                View,
-                Rate,
-                Pick,
-                Reject,
-                Maybe,
-                ClearVerdict,
-                Fix,
-                Turn,
-                Arrows,
-                Filters,
-                Borders,
-                NotBorder,
-                Resize,
-            ]
-        );
+        assert_eq!(grid_hint(true), [Select, View, Rate, Turn, Arrows, Filters, Borders, NotBorder, Resize]);
         // With detection off, B and N do nothing to advertise.
-        assert_eq!(
-            grid_hint(false),
-            [Select, View, Rate, Pick, Reject, Maybe, ClearVerdict, Fix, Turn, Arrows, Filters, Resize]
-        );
+        assert_eq!(grid_hint(false), [Select, View, Rate, Turn, Arrows, Filters, Resize]);
     }
 
-    /// The verdict keys act on the grid's selection only, and the viewer's keys need no selection: P, X and Q set a
-    /// verdict, U clears it, E toggles the fix mark.
+    /// The verdict and the fix mark have no letter keys: the rating bar's buttons set them, in the viewer and the grid.
+    /// The letters do nothing in either, and the digits rate only 0 and 5.
     #[test]
-    fn the_verdict_keys_set_the_verdict_and_the_fix_mark() {
-        assert_eq!(grid(Key::Letter('P'), NONE, false), None);
-        assert_eq!(grid(Key::Letter('P'), NONE, true), Some(GridKey::SetVerdict(Some(Verdict::Pick))));
-        assert_eq!(grid(Key::Letter('X'), NONE, true), Some(GridKey::SetVerdict(Some(Verdict::Reject))));
-        assert_eq!(grid(Key::Letter('Q'), NONE, true), Some(GridKey::SetVerdict(Some(Verdict::Maybe))));
-        assert_eq!(grid(Key::Letter('U'), NONE, true), Some(GridKey::SetVerdict(None)));
-        assert_eq!(grid(Key::Letter('E'), NONE, true), Some(GridKey::ToggleFix));
-        assert_eq!(viewer(Key::Letter('P'), NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Pick))));
-        assert_eq!(viewer(Key::Letter('X'), NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Reject))));
-        assert_eq!(viewer(Key::Letter('U'), NONE, STILL), Some(Viewer::SetVerdict(None)));
-        assert_eq!(viewer(Key::Letter('E'), NONE, STILL), Some(Viewer::ToggleFix));
+    fn the_verdict_and_fix_letters_do_nothing_and_the_digits_rate_only_zero_and_five() {
+        for letter in ['P', 'X', 'Q', 'U', 'E'] {
+            assert_eq!(grid(Key::Letter(letter), NONE, true), None, "{letter} in the grid");
+            assert_eq!(viewer(Key::Letter(letter), NONE, STILL), None, "{letter} in the viewer");
+        }
+        for rating in [0, 5] {
+            assert_eq!(grid(Key::Digit(rating), NONE, true), Some(GridKey::Rate(rating)));
+            assert_eq!(viewer(Key::Digit(rating), NONE, STILL), Some(Viewer::Rate(rating)));
+        }
+        for rating in 1..=4 {
+            assert_eq!(grid(Key::Digit(rating), NONE, true), None, "{rating} in the grid");
+            assert_eq!(viewer(Key::Digit(rating), NONE, STILL), None, "{rating} in the viewer");
+        }
     }
 
     #[test]
@@ -709,9 +642,6 @@ mod tests {
                 Rate,
                 Pick,
                 Reject,
-                Maybe,
-                ClearVerdict,
-                Fix,
                 TurnBack,
                 TurnOn,
                 Zoom,
@@ -728,11 +658,11 @@ mod tests {
         assert!(viewer_hint(Media::Still, bordered).windows(2).any(|w| w == [NotBorder, Hide]));
         assert_eq!(
             viewer_hint(Media::Video, STILL),
-            [Step, Play, Mute, Rate, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn, Hide, Close,]
+            [Step, Play, Mute, Rate, Pick, Reject, TurnBack, TurnOn, Hide, Close]
         );
         assert_eq!(
             viewer_hint(Media::Animated, STILL),
-            [Step, Play, Rate, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn, Hide, Close]
+            [Step, Play, Rate, Pick, Reject, TurnBack, TurnOn, Hide, Close]
         );
     }
 
@@ -740,11 +670,12 @@ mod tests {
     fn up_and_down_pick_and_reject_in_the_viewer() {
         assert_eq!(viewer(Key::Up, NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Pick))));
         assert_eq!(viewer(Key::Down, NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Reject))));
-        assert_eq!(viewer(Key::Digit(4), NONE, STILL), Some(Viewer::Rate(4)));
-        assert_eq!(Viewer::SetVerdict(Some(Verdict::Pick)).hint(), Hint::Pick);
-        assert_eq!(Hint::Pick.key_id(Line::Viewer), "ui-hint-pick-key-viewer");
-        assert_eq!(Hint::Reject.key_id(Line::Viewer), "ui-hint-reject-key-viewer");
-        assert_eq!(Hint::Pick.key_id(Line::Grid), "ui-hint-pick-key-grid");
+        // The verdicts with no arrow (maybe, the clear) have no key to name, so no hint.
+        assert_eq!(Viewer::SetVerdict(Some(Verdict::Maybe)).hint(), None);
+        assert_eq!(Viewer::SetVerdict(None).hint(), None);
+        assert_eq!(Viewer::SetVerdict(Some(Verdict::Pick)).hint(), Some(Hint::Pick));
+        assert_eq!(Hint::Pick.key_id(), "ui-hint-pick-key-viewer");
+        assert_eq!(Hint::Reject.key_id(), "ui-hint-reject-key-viewer");
     }
 
     #[test]
@@ -830,7 +761,7 @@ mod tests {
                 for key in every_key() {
                     for mods in every_mods() {
                         if let Some(action) = viewer(key, mods, shown) {
-                            produced.push(action.hint());
+                            produced.extend(action.hint());
                         }
                     }
                 }

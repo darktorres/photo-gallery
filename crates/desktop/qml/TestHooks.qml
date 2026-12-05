@@ -61,7 +61,9 @@ Item {
         InboxExpand,
         InboxPanel,
         AddFolder,
-        SaveCrops
+        SaveCrops,
+        Verdict,
+        Fix
     }
 
     // Done on the window by Main.
@@ -82,6 +84,9 @@ Item {
     signal viewerSetZoomRequested(real zoom, real px, real py)
     signal viewerTurnRequested(int turns)
     signal viewerRateRequested(int rating)
+    // The viewer's verdict (0 clears it, 1 reject, 2 maybe, 3 pick) and fix mark, as its keys set them.
+    signal viewerVerdictRequested(int verdict)
+    signal viewerFixRequested
 
     // The options the window still reads itself, as typed properties of CommandLine (command_line.rs): a "not given" value
     // is -1 for an index or a mascot.
@@ -157,6 +162,12 @@ Item {
             break;
         case TestHooks.Kind.SaveCrops:
             saveCropsRequested();
+            break;
+        case TestHooks.Kind.Verdict:
+            viewerVerdictRequested(index);
+            break;
+        case TestHooks.Kind.Fix:
+            viewerFixRequested();
             break;
         }
     }

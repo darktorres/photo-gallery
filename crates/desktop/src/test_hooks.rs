@@ -41,6 +41,8 @@ pub(crate) enum Kind {
     InboxPanel,
     AddFolder,
     SaveCrops,
+    Verdict,
+    Fix,
 }
 
 impl Kind {
@@ -66,6 +68,8 @@ impl Kind {
             Self::InboxPanel => 16,
             Self::AddFolder => 17,
             Self::SaveCrops => 18,
+            Self::Verdict => 19,
+            Self::Fix => 20,
         }
     }
 }
@@ -161,6 +165,11 @@ fn viewer_key(key: &str) -> Option<Hook> {
         "r3" => plain(Kind::Rate, 3),
         "r4" => plain(Kind::Rate, 4),
         "r5" => plain(Kind::Rate, 5),
+        "v0" => plain(Kind::Verdict, 0),
+        "v1" => plain(Kind::Verdict, 1),
+        "v2" => plain(Kind::Verdict, 2),
+        "v3" => plain(Kind::Verdict, 3),
+        "e" => plain(Kind::Fix, 0),
         _ => None,
     }
 }
@@ -231,6 +240,20 @@ mod tests {
     }
 
     #[test]
+    fn the_verdict_and_fix_keys_are_the_viewer_hooks_with_the_verdict_as_the_index() {
+        let hooks = Hooks { view: Some(1), viewer_keys: vec!["v3".into(), "v0".into(), "e".into()], ..Hooks::default() };
+        assert_eq!(
+            before_list(&hooks, false),
+            vec![
+                window(Kind::ViewerShow, 1, 0.0, ""),
+                window(Kind::Verdict, 3, 0.0, ""),
+                window(Kind::Verdict, 0, 0.0, ""),
+                window(Kind::Fix, 0, 0.0, ""),
+            ]
+        );
+    }
+
+    #[test]
     fn an_empty_inbox_expand_is_no_hook() {
         let hooks = Hooks { inbox_expand: Some(String::new()), ..Hooks::default() };
         assert!(before_list(&hooks, false).is_empty());
@@ -267,6 +290,8 @@ mod tests {
             Kind::InboxPanel,
             Kind::AddFolder,
             Kind::SaveCrops,
+            Kind::Verdict,
+            Kind::Fix,
         ];
         for (position, kind) in kinds.iter().enumerate() {
             assert_eq!(kind.code(), i32::try_from(position).expect("a short list"));

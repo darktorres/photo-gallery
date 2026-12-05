@@ -32,6 +32,8 @@ QtObject {
     property real viewedRejectedLeft: 0
     property real viewedRejectedRight: 0
     property bool viewedBorderMarked: false
+    // The viewed item's verdict as a number (0 none).
+    property int viewedVerdict: 0
     // Why the viewed item's fit failed (the window's FitError codes: 0 none).
     property int viewedFitError: 0
     // The list shown was asked for and could not be read (its rows are kept).

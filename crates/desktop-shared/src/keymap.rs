@@ -96,8 +96,8 @@ fn shown_of(kind: i32, has_borders: bool) -> Shown {
 }
 
 // The codes: `ViewerAction` in Viewer.qml and `PanelAction` in YandexPanel.qml list these
-// names in this order, and YandexPreview.qml switches on `PanelAction` by name. Each action's argument is its rating
-// (0 for the actions without one).
+// names in this order, and YandexPreview.qml switches on `PanelAction` by name. Each action's argument is its rating or
+// its verdict (0 for the actions without one, and for a clear).
 
 /// The Yandex panels' action as its code.
 fn panel_code(action: Panel) -> i32 {
@@ -132,6 +132,8 @@ fn viewer_code(action: Viewer) -> (i32, i32) {
         Viewer::PlayPause => (13, 0),
         Viewer::Mute => (14, 0),
         Viewer::FindSimilar => (15, 0),
+        Viewer::SetVerdict(verdict) => (16, verdict.map_or(0, |v| i32::from(v.code()))),
+        Viewer::ToggleFix => (17, 0),
     }
 }
 
@@ -247,12 +249,24 @@ mod tests {
             ("PlayPause", Viewer::PlayPause),
             ("Mute", Viewer::Mute),
             ("FindSimilar", Viewer::FindSimilar),
+            ("SetVerdict", Viewer::SetVerdict(None)),
+            ("ToggleFix", Viewer::ToggleFix),
         ];
         let names = qml_enum(include_str!("../../desktop-gallery/qml/Viewer.qml"), "ViewerAction");
         assert_eq!(names, expected.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>());
         for (name, action) in expected {
             assert_eq!(names[usize::try_from(viewer_code(action).0).unwrap()], name);
         }
+    }
+
+    /// P, X and Q are the verdicts (3, 1, 2 as the argument), U clears (0), E toggles the fix mark (no argument).
+    #[test]
+    fn the_verdict_keys_carry_the_verdict_as_their_argument() {
+        assert_eq!(viewer_of(i32::from(b'P'), 0, MEDIA_IMAGE, false), (16, 3));
+        assert_eq!(viewer_of(i32::from(b'X'), 0, MEDIA_IMAGE, false), (16, 1));
+        assert_eq!(viewer_of(i32::from(b'Q'), 0, MEDIA_IMAGE, false), (16, 2));
+        assert_eq!(viewer_of(i32::from(b'U'), 0, MEDIA_IMAGE, false), (16, 0));
+        assert_eq!(viewer_of(i32::from(b'E'), 0, MEDIA_IMAGE, false), (17, 0));
     }
 
     #[test]

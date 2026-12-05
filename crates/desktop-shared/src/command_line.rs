@@ -419,8 +419,9 @@ fn grid_keys(text: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// The keys of `--viewer-keys`: a key a character each (L, B, N, H, K, +, 1, <, >), or `r` and a rating digit after it
-/// (`r3` rates 3, `r0` to `r5`).
+/// The keys of `--viewer-keys`: a key a character each (L, B, N, H, K, +, 1, <, >, e), or `r` and a rating digit after it
+/// (`r3` rates 3, `r0` to `r5`), or `v` and a verdict digit after it (`v0` clears the verdict, `v1` rejects, `v2` maybes,
+/// `v3` picks).
 fn viewer_keys(text: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut chars = text.chars();
@@ -430,7 +431,11 @@ fn viewer_keys(text: &str) -> Result<Vec<String>, String> {
                 Some(d @ '0'..='5') => out.push(format!("r{d}")),
                 _ => return Err("has 'r' without a rating 0 to 5 after it".to_string()),
             },
-            'L' | 'B' | 'N' | 'H' | 'K' | '+' | '1' | '<' | '>' => out.push(c.to_string()),
+            'v' => match chars.next() {
+                Some(d @ '0'..='3') => out.push(format!("v{d}")),
+                _ => return Err("has 'v' without a verdict 0 to 3 after it".to_string()),
+            },
+            'L' | 'B' | 'N' | 'H' | 'K' | '+' | '1' | '<' | '>' | 'e' => out.push(c.to_string()),
             other => return Err(format!("has '{other}', which is not a viewer key")),
         }
     }
@@ -633,7 +638,7 @@ mod tests {
                 "--menu=views",
                 "--library=1",
                 "--save-view=0",
-                "--viewer-keys=LBr3",
+                "--viewer-keys=LBr3v3e",
                 "--grid-keys=LRUD",
                 "--locale=pseudo",
                 "--wait=2.5",
@@ -647,12 +652,18 @@ mod tests {
         assert_eq!((h.select, h.view, h.zoom, h.mascot), (Some(5), Some(0), Some(2.5), Some(MASCOT_COUNT)));
         assert!(h.menu_views && h.library && !h.save_view && !h.log && !h.inbox && h.pseudo);
         assert_eq!(h.inbox_expand, None, "the expansion needs the inbox hook, and this run has none");
-        assert_eq!(h.viewer_keys, ["L", "B", "r3"]);
+        assert_eq!(h.viewer_keys, ["L", "B", "r3", "v3", "e"]);
         assert_eq!(h.grid_keys, ["L", "R", "U", "D"]);
         assert_eq!((h.wait, h.yandex_preview), (2.5, Some(1)));
         let none = read(&[], None).hooks;
         assert_eq!(none, Hooks::default());
         assert_eq!(none.wait, 10.0, "the wait is 10 seconds when not given");
+    }
+
+    #[test]
+    fn a_verdict_hook_takes_a_verdict_digit_from_0_to_3() {
+        assert_eq!(read(&["--viewer-keys=v0v1v2v3"], None).hooks.viewer_keys, ["v0", "v1", "v2", "v3"]);
+        assert_eq!(bad_names(&read(&["--viewer-keys=v4"], None)), ["--viewer-keys"]);
     }
 
     #[test]

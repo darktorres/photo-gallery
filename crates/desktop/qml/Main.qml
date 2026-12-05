@@ -528,6 +528,8 @@ ApplicationWindow {
         onViewerSetZoomRequested: (z, px, py) => viewerItem.setZoom(z, px, py)
         onViewerTurnRequested: turns => viewerItem.turn(turns)
         onViewerRateRequested: rating => viewerItem.rate(rating)
+        onViewerVerdictRequested: verdict => viewerItem.setVerdict(verdict)
+        onViewerFixRequested: viewerItem.toggleFix()
         onLogPanelRequested: shell.globalAction(GlobalShortcuts.Log)
         onInboxPanelRequested: shell.globalAction(GlobalShortcuts.Inbox)
         onInboxExpandRequested: code => win.inboxExpandPass = inboxModel.passOfCode(code)
@@ -688,7 +690,7 @@ ApplicationWindow {
                 noFolders: win.ready && library.roots.length === 0
                 filtering: filterBar.active > 0
                 importing: library.busy
-                onKeyPressed: e => e.accepted = shell.keyPressed(e.key, e.modifiers)
+                onKeyPressed: e => e.accepted = shell.keyPressed(e.key, e.modifiers, e.isAutoRepeat)
                 onCellClicked: i => {
                     win.current = i;
                 }
@@ -719,6 +721,9 @@ ApplicationWindow {
                     grid.takeFocus();
             }
             onRated: (i, r) => shell.rate(i, r)
+            // A clear (0) keeps the viewer on the picture; a pick, a reject or a maybe moves on (the controller's rule).
+            onVerdictSet: (i, v) => v === 0 ? shell.setVerdict(i, 0) : shell.setVerdictInViewer(i, v)
+            onFixToggled: i => shell.toggleFixInViewer(i)
             onTurned: (i, d) => shell.turn(i, d)
             onBordersToggled: {
                 if (win.bordersOn)

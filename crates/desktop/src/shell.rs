@@ -22,6 +22,7 @@ use pg_client::controller::listing::Event as ListingEvent;
 use pg_client::controller::panels;
 use pg_client::controller::size;
 use pg_client::controller::{Command, CurrentAct, Event};
+use pg_client::keys::GridKey;
 use pg_client::revision::{Revisions, Ticket};
 use pg_client::sort::choice_index;
 use pg_model::ids::{FileId, FileStamp};
@@ -30,6 +31,7 @@ use pg_model::notice::{Notice, Op, ViewOp};
 use pg_model::rating::Rating;
 use pg_model::size::{Factor, GridWidth, RowHeight, Scale};
 use pg_model::turns::Turns;
+use pg_model::verdict::Verdict;
 use pg_model::view::SavedView;
 
 use crate::test_hooks::{self, Hook};
@@ -86,6 +88,13 @@ thread_local! {
 /// A size value the window sent that is not a valid one: logged and dropped, never applied.
 fn refused(what: &str, value: f64) {
     tracing::warn!("{what} {value} isn't a valid value; ignored");
+}
+
+/// The verdict the window sent as a number: 0 is none (a clear, `Some(None)`), 1 to 3 are the verdicts (reject, maybe,
+/// pick), and another number is no verdict (`None`).
+fn verdict_arg(code: i32) -> Option<Option<Verdict>> {
+    let code = u8::try_from(code).ok()?;
+    if code == 0 { Some(None) } else { Verdict::from_code(code).map(Some) }
 }
 
 /// The listing change a click on a tree row makes. Recursion is the listing's one toggle, so the first two rows set it:
@@ -219,7 +228,9 @@ impl qobject::Shell {
         self.dispatch(Event::CurrentChanged(usize::try_from(index).ok()));
     }
 
-    pub(crate) fn key_pressed(mut self: Pin<&mut Self>, key: i32, modifiers: i32) -> bool {
+    /// A grid key press. `auto_repeat` is the key's repeat (a key held down): the keys that act on the item once per press
+    /// are not repeated (the verdict, the fix mark, the turn, the border mark), and the press is taken all the same.
+    pub(crate) fn key_pressed(mut self: Pin<&mut Self>, key: i32, modifiers: i32, auto_repeat: bool) -> bool {
         // While the viewer is open, its keys are its own: the grid leaves them.
         if controller::with(|c| c.panels().viewer_open()) {
             return false;
@@ -228,6 +239,11 @@ impl qobject::Shell {
         let Some(grid) = keymap::grid_key(key, modifiers, has_current) else {
             return false;
         };
+        let acts_once =
+            matches!(grid, GridKey::SetVerdict(_) | GridKey::ToggleFix | GridKey::Turn { .. } | GridKey::MarkBorder);
+        if auto_repeat && acts_once {
+            return true;
+        }
         // Border detection off: B and N do nothing, and the window says why (the borders' popup).
         if pg_client::features::grid_refusal(grid, app::get().prefs().get().features()) {
             self.as_mut().borders_refused();
@@ -378,6 +394,29 @@ impl qobject::Shell {
         }
     }
 
+    /// The viewer's verdict set without moving on (a clear, `verdict` 0, and the lit button's). An item that is not in the
+    /// list, or a verdict number that is not one, is nothing to set.
+    pub(crate) fn set_verdict(self: Pin<&mut Self>, item: i32, verdict: i32) {
+        if let (Some(item), Some(verdict)) = (pg_desktop_core::rows::row_of(item), verdict_arg(verdict)) {
+            self.dispatch(Event::SetVerdict { item, verdict });
+        }
+    }
+
+    /// A verdict set in the viewer (a pick, a reject or a maybe), which moves on to the next picture; `verdict` as
+    /// [`Shell::set_verdict`].
+    pub(crate) fn set_verdict_in_viewer(self: Pin<&mut Self>, item: i32, verdict: i32) {
+        if let (Some(item), Some(verdict)) = (pg_desktop_core::rows::row_of(item), verdict_arg(verdict)) {
+            self.dispatch(Event::SetVerdictInViewer { item, verdict });
+        }
+    }
+
+    /// The viewer's fix mark toggled (E), which moves on to the next picture.
+    pub(crate) fn toggle_fix_in_viewer(self: Pin<&mut Self>, item: i32) {
+        if let Some(item) = pg_desktop_core::rows::row_of(item) {
+            self.dispatch(Event::ToggleFixInViewer(item));
+        }
+    }
+
     /// Select the item at `index` (the window's test hooks, and the viewer closing on an item).
     pub(crate) fn select(self: Pin<&mut Self>, index: i32) {
         if let Ok(item) = usize::try_from(index) {
@@ -419,7 +458,7 @@ impl qobject::Shell {
         match step {
             Hook::Select(item) => self.as_mut().select(item),
             Hook::GridKey(key) => {
-                self.as_mut().key_pressed(key, 0);
+                self.as_mut().key_pressed(key, 0, false);
             }
             Hook::FindSimilar => self.as_mut().find_similar_from_command_line(),
             Hook::Window { kind, index, value, text } => {
@@ -777,6 +816,16 @@ impl qobject::Shell {
             Command::Rate { item, rating } => {
                 gallery::post(move |model| model.set_rating(item, rating));
             }
+            Command::SetVerdict { item, verdict } => {
+                gallery::post(move |model| model.set_verdict(item, verdict));
+            }
+            Command::ToggleFix(item) => {
+                let item = qt_int(item);
+                gallery::post(move |model| {
+                    let marked = !model.item_fix_target(item);
+                    model.set_fix(item, marked);
+                });
+            }
             Command::Turn { item, turns } => {
                 let item = qt_int(item);
                 gallery::post(move |model| model.rotate(item, turns));
@@ -830,6 +879,15 @@ impl qobject::Shell {
                             if let Ok(at) = usize::try_from(item) {
                                 model.set_rating(at, rating);
                             }
+                        }
+                        CurrentAct::SetVerdict(verdict) => {
+                            if let Ok(at) = usize::try_from(item) {
+                                model.set_verdict(at, verdict);
+                            }
+                        }
+                        CurrentAct::ToggleFix => {
+                            let marked = !model.item_fix_target(item);
+                            model.set_fix(item, marked);
                         }
                         CurrentAct::Turn(turns) => model.rotate(item, turns),
                         CurrentAct::ToggleBorderMark => {

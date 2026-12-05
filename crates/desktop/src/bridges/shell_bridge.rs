@@ -100,11 +100,11 @@ pub mod qobject {
         #[cxx_name = "currentChanged"]
         fn current_changed(self: Pin<&mut Shell>, index: i32);
 
-        /// A grid key was pressed (Qt's key code and modifiers). True when the grid uses it: the controller acts on it
-        /// (`selectRequested`, the model, `viewerRequested`), or changes the size or a panel.
+        /// A grid key was pressed (Qt's key code and modifiers, and whether it repeats while held). True when the grid uses
+        /// it: the controller acts on it (`selectRequested`, the model, `viewerRequested`), or changes the size or a panel.
         #[qinvokable]
         #[cxx_name = "keyPressed"]
-        fn key_pressed(self: Pin<&mut Shell>, key: i32, modifiers: i32) -> bool;
+        fn key_pressed(self: Pin<&mut Shell>, key: i32, modifiers: i32, auto_repeat: bool) -> bool;
 
         /// The item a viewer step from `from` by `d` lands on, clamped to the list (the viewer moves there).
         #[qinvokable]
@@ -217,6 +217,22 @@ pub mod qobject {
         /// A rating, asked for on an item (the viewer's keys and buttons).
         #[qinvokable]
         fn rate(self: Pin<&mut Shell>, item: i32, rating: i32);
+
+        /// A verdict set on an item without moving on (a clear, 0): `verdict` is 0 for none, or 1 reject, 2 maybe, 3 pick.
+        #[qinvokable]
+        #[cxx_name = "setVerdict"]
+        fn set_verdict(self: Pin<&mut Shell>, item: i32, verdict: i32);
+
+        /// A verdict set in the viewer (a pick, a reject or a maybe), and the viewer moves on to the next picture; `verdict`
+        /// as `setVerdict`.
+        #[qinvokable]
+        #[cxx_name = "setVerdictInViewer"]
+        fn set_verdict_in_viewer(self: Pin<&mut Shell>, item: i32, verdict: i32);
+
+        /// The fix mark of an item toggled in the viewer (E), and the viewer moves on to the next picture.
+        #[qinvokable]
+        #[cxx_name = "toggleFixInViewer"]
+        fn toggle_fix_in_viewer(self: Pin<&mut Shell>, item: i32);
 
         /// A quarter turn of an item (the viewer's keys and buttons): 1 clockwise, -1 counterclockwise.
         #[qinvokable]

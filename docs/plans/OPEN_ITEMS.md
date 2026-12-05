@@ -184,7 +184,10 @@ Found while reading the background job's round (`crates/library/src/runner.rs`).
 - **Make the similar-image count configurable.** **Open, not started.** The reverse search always reads the same number
   of similar pages: `DEFAULT_MAX_SIMILAR_PAGES = 5` (`crates/yandex/src/client.rs`), passed to `source.similar(...)` in
   `crates/app/src/yandex.rs`. No setting or option changes it. The unit is pages, not images: how many images a page
-  holds comes from Yandex's answer, so the count the user sees depends on that. Open decisions: whether the setting is a
+  holds comes from Yandex's answer, so the count the user sees depends on that. **Yandex's limit is 27 pages** (measured
+  2026-12-05 on `yandex.ru`, one photo, at the app's pacing): pages 0 to 26 return results (55 items each, page 26 has 6),
+  and page 27 and up return HTTP 404. That is 1,436 items, 1,423 of them unique. No captcha appeared in 28 requests.
+  The constant is still 5 (about 275 images); this note does not change it. Open decisions: whether the setting is a
   page count or an image count (an image count needs the page size, which the code does not read), its default (5 today),
   a maximum (each page is one more request to Yandex), and where it is stored (the app's preferences, or per run only,
   as `--find-similar` would take it).

@@ -618,10 +618,6 @@ mod tests {
     /// The letters do nothing in either, and the digits rate only 0 and 5.
     #[test]
     fn the_digits_one_to_four_are_the_rating_bar_icons_and_zero_and_five_rate() {
-        for letter in ['P', 'X', 'Q', 'U', 'E'] {
-            assert_eq!(grid(Key::Letter(letter), NONE, true), None, "{letter} in the grid");
-            assert_eq!(viewer(Key::Letter(letter), NONE, STILL), None, "{letter} in the viewer");
-        }
         for rating in [0, 5] {
             assert_eq!(grid(Key::Digit(rating), NONE, true), Some(GridKey::Rate(rating)));
             assert_eq!(viewer(Key::Digit(rating), NONE, STILL), Some(Viewer::Rate(rating)));

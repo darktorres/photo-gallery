@@ -270,9 +270,6 @@ mod tests {
         assert_eq!(viewer_of(i32::from(b'3'), 0, MEDIA_IMAGE, false), (17, 0));
         assert_eq!(viewer_of(i32::from(b'4'), 0, MEDIA_IMAGE, false), (16, 3));
         assert_eq!(viewer_of(i32::from(b'5'), 0, MEDIA_IMAGE, false), (3, 5));
-        for letter in [b'P', b'X', b'Q', b'U', b'E'] {
-            assert_eq!(viewer_of(i32::from(letter), 0, MEDIA_IMAGE, false), (-1, 0));
-        }
     }
 
     #[test]

@@ -123,7 +123,7 @@ pub enum Viewer {
         /// Whether the step is forward.
         forward: bool,
     },
-    /// 0–5 rate the shown item; Up rates 4 and Down rates 1.
+    /// 0–5 rate the shown item.
     Rate(u8),
     /// P, X or Q (pick, reject, maybe) sets the shown item's verdict; U (`None`) clears it.
     SetVerdict(Option<Verdict>),
@@ -187,14 +187,12 @@ impl GridKey {
 }
 
 impl Viewer {
-    /// The hint that names this action's key in the viewer's line. Up and Down rate 4 and 1 by their own labels; the
-    /// digits rate by the line's "0–5".
+    /// The hint that names this action's key in the viewer's line. Up and Down pick and reject, and the line names them
+    /// as "↑ P" and "↓ X"; the digits rate by the line's "0–5".
     pub fn hint(self) -> Hint {
         match self {
             Viewer::Close => Hint::Close,
             Viewer::Step { .. } => Hint::Step,
-            Viewer::Rate(4) => Hint::UpFour,
-            Viewer::Rate(1) => Hint::DownOne,
             Viewer::Rate(_) => Hint::Rate,
             Viewer::SetVerdict(verdict) => verdict_hint(verdict),
             Viewer::ToggleFix => Hint::Fix,
@@ -247,8 +245,8 @@ pub fn viewer(key: Key, mods: Mods, shown: Shown) -> Option<Viewer> {
         Key::Escape | Key::Enter => Viewer::Close,
         Key::Left | Key::Backspace => Viewer::Step { forward: false },
         Key::Right | Key::Space => Viewer::Step { forward: true },
-        Key::Up => Viewer::Rate(4),
-        Key::Down => Viewer::Rate(1),
+        Key::Up => Viewer::SetVerdict(Some(Verdict::Pick)),
+        Key::Down => Viewer::SetVerdict(Some(Verdict::Reject)),
         // As in the grid, a letter or digit acts only under `Mods::plain`.
         Key::Digit(n) if n <= 5 && mods.plain() => Viewer::Rate(n),
         Key::Letter('P') if mods.plain() => Viewer::SetVerdict(Some(Verdict::Pick)),
@@ -381,10 +379,6 @@ pub enum Hint {
     Play,
     /// Mute the sound.
     Mute,
-    /// Rate 4 (Up).
-    UpFour,
-    /// Rate 1 (Down).
-    DownOne,
     /// Pick the item (P).
     Pick,
     /// Reject the item (X).
@@ -417,7 +411,7 @@ pub enum Hint {
 
 impl Hint {
     /// Every label.
-    pub const ALL: [Hint; 28] = [
+    pub const ALL: [Hint; 26] = [
         Hint::Select,
         Hint::View,
         Hint::Rate,
@@ -435,8 +429,6 @@ impl Hint {
         Hint::Step,
         Hint::Play,
         Hint::Mute,
-        Hint::UpFour,
-        Hint::DownOne,
         Hint::TurnBack,
         Hint::TurnOn,
         Hint::Zoom,
@@ -448,8 +440,8 @@ impl Hint {
         Hint::Close,
     ];
 
-    /// The entry of `locales/en/ui.ftl` that words this label's key on `line`. Every key is the same on both lines today,
-    /// so each arm ignores the line; a key that differs between the lines gets an arm per line.
+    /// The entry of `locales/en/ui.ftl` that words this label's key on `line`. Most keys are the same on both lines, so
+    /// their arms ignore the line; Pick and Reject differ (the viewer's Up and Down), so each has an arm per line.
     pub fn key_id(self, line: Line) -> &'static str {
         match (self, line) {
             (Hint::Select, _) => "ui-hint-select-key",
@@ -464,10 +456,10 @@ impl Hint {
             (Hint::Step, _) => "ui-hint-step-key",
             (Hint::Play, _) => "ui-hint-play-key",
             (Hint::Mute, _) => "ui-hint-mute-key",
-            (Hint::UpFour, _) => "ui-hint-up-four-key",
-            (Hint::DownOne, _) => "ui-hint-down-one-key",
-            (Hint::Pick, _) => "ui-hint-pick-key",
-            (Hint::Reject, _) => "ui-hint-reject-key",
+            (Hint::Pick, Line::Grid) => "ui-hint-pick-key-grid",
+            (Hint::Pick, Line::Viewer) => "ui-hint-pick-key-viewer",
+            (Hint::Reject, Line::Grid) => "ui-hint-reject-key-grid",
+            (Hint::Reject, Line::Viewer) => "ui-hint-reject-key-viewer",
             (Hint::Maybe, _) => "ui-hint-maybe-key",
             (Hint::ClearVerdict, _) => "ui-hint-clear-verdict-key",
             (Hint::Fix, _) => "ui-hint-fix-key",
@@ -483,7 +475,7 @@ impl Hint {
         }
     }
 
-    /// The entry that words the text after the key, or `None` for a key alone (the rate keys 4 and 1, the turn keys).
+    /// The entry that words the text after the key, or `None` for a key alone (the turn keys).
     pub fn label_id(self) -> Option<&'static str> {
         Some(match self {
             Hint::Select => "ui-hint-select-label",
@@ -510,7 +502,7 @@ impl Hint {
             Hint::Maybe => "ui-hint-maybe-label",
             Hint::ClearVerdict => "ui-hint-clear-verdict-label",
             Hint::Fix => "ui-hint-fix-label",
-            Hint::UpFour | Hint::DownOne | Hint::TurnBack | Hint::TurnOn => return None,
+            Hint::TurnBack | Hint::TurnOn => return None,
         })
     }
 }
@@ -536,7 +528,7 @@ pub fn viewer_hint(media: Media, shown: Shown) -> Vec<Hint> {
         Media::Animated => parts.push(Play),
         Media::Still => {}
     }
-    parts.extend([Rate, UpFour, DownOne, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn]);
+    parts.extend([Rate, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn]);
     if media == Media::Still {
         parts.extend([Zoom, OneToOne, RealSize, Loupe, Borders, FindSimilar]);
         if shown.has_borders {
@@ -715,8 +707,6 @@ mod tests {
             [
                 Step,
                 Rate,
-                UpFour,
-                DownOne,
                 Pick,
                 Reject,
                 Maybe,
@@ -743,8 +733,6 @@ mod tests {
                 Play,
                 Mute,
                 Rate,
-                UpFour,
-                DownOne,
                 Pick,
                 Reject,
                 Maybe,
@@ -758,8 +746,19 @@ mod tests {
         );
         assert_eq!(
             viewer_hint(Media::Animated, STILL),
-            [Step, Play, Rate, UpFour, DownOne, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn, Hide, Close]
+            [Step, Play, Rate, Pick, Reject, Maybe, ClearVerdict, Fix, TurnBack, TurnOn, Hide, Close]
         );
+    }
+
+    #[test]
+    fn up_and_down_pick_and_reject_in_the_viewer() {
+        assert_eq!(viewer(Key::Up, NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Pick))));
+        assert_eq!(viewer(Key::Down, NONE, STILL), Some(Viewer::SetVerdict(Some(Verdict::Reject))));
+        assert_eq!(viewer(Key::Digit(4), NONE, STILL), Some(Viewer::Rate(4)));
+        assert_eq!(Viewer::SetVerdict(Some(Verdict::Pick)).hint(), Hint::Pick);
+        assert_eq!(Hint::Pick.key_id(Line::Viewer), "ui-hint-pick-key-viewer");
+        assert_eq!(Hint::Reject.key_id(Line::Viewer), "ui-hint-reject-key-viewer");
+        assert_eq!(Hint::Pick.key_id(Line::Grid), "ui-hint-pick-key-grid");
     }
 
     #[test]

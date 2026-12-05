@@ -13,17 +13,20 @@ QtObject {
             return 2;
         if (key >= Qt.Key_0 && key <= Qt.Key_5)
             return 3;
-        if (key === Qt.Key_P || key === Qt.Key_X || key === Qt.Key_Q || key === Qt.Key_U)
+        // Up and Down pick and reject, as P and X do.
+        if (key === Qt.Key_P || key === Qt.Key_X || key === Qt.Key_Q || key === Qt.Key_U
+            || key === Qt.Key_Up || key === Qt.Key_Down)
             return 16;
         if (key === Qt.Key_E)
             return 17;
         return -1;
     }
-    // The argument: the rating, or for a verdict key the verdict (P 3 pick, X 1 reject, Q 2 maybe, U 0 clear).
+    // The argument: the rating, or for a verdict key the verdict (P and Up 3 pick, X and Down 1 reject, Q 2 maybe,
+    // U 0 clear).
     function viewerArg(key, modifiers, kind, hasBorders) {
-        if (key === Qt.Key_P)
+        if (key === Qt.Key_P || key === Qt.Key_Up)
             return 3;
-        if (key === Qt.Key_X)
+        if (key === Qt.Key_X || key === Qt.Key_Down)
             return 1;
         if (key === Qt.Key_Q)
             return 2;

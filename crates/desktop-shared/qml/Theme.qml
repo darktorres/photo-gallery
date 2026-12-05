@@ -36,6 +36,8 @@ QtObject {
     readonly property color captionBacking: "#b3000000"
     // The lighter dark backing behind a control over a picture: a rating bar, the video transport, a grid cell's badges.
     readonly property color scrimBacking: "#a0000000"
+    // A rejected grid cell's thumbnail, dimmed under this scrim (the badges and the selection outline stay as they are).
+    readonly property color rejectedScrim: "#b3000000"
     // The viewer's key hint over a picture: each key's chip (its fill and border), the key in it and the label beside it.
     readonly property color chipFill: "#d9101010"
     readonly property color chipBorder: "#555555"

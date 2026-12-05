@@ -1047,10 +1047,8 @@ mod tests {
             vec![
                 pair("← →", "step"),
                 pair("0–5", "rate"),
-                pair("↑ 4", ""),
-                pair("↓ 1", ""),
-                pair("P", "pick"),
-                pair("X", "reject"),
+                pair("↑ P", "pick"),
+                pair("↓ X", "reject"),
                 pair("Q", "maybe"),
                 pair("U", "clear"),
                 pair("E", "needs work"),
@@ -1072,7 +1070,7 @@ mod tests {
         );
         assert_eq!(
             hint(&keys::viewer_hint(Media::Video, still), Line::Viewer),
-            "← → step · K play/pause · M mute · 0–5 rate · ↑ 4 · ↓ 1 · P pick · X reject · Q maybe · U clear · \
+            "← → step · K play/pause · M mute · 0–5 rate · ↑ P pick · ↓ X reject · Q maybe · U clear · \
              E needs work · R ⟲ · Shift+R ⟳ · H hide · Esc close"
         );
     }

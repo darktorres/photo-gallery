@@ -35,6 +35,9 @@ Item {
     required property int turns
     required property int rating
     required property bool borderMarked
+    // The item's verdict (1 reject, 2 maybe, 3 pick, 0 none) and whether it needs work: the bar's buttons and the line.
+    required property int verdict
+    required property bool fix
     // A line about the item, from the gallery.
     required property string info
     required property string playerError
@@ -49,6 +52,9 @@ Item {
     signal turnRequested(int d)
     signal borderMarkRequested
     signal findSimilarRequested
+    // A verdict button's click (its verdict, 0 to clear), and the fix toggle.
+    signal verdictRequested(int v)
+    signal fixRequested
 
     readonly property bool pictureFailed: fitFailed || fullFailed || regionFailed
 
@@ -141,8 +147,10 @@ Item {
         onClicked: hud.closeRequested()
     }
 
-    // The line's text, in three parts: the item, its rating, then its zoom, modes and state. The rating is an emoji, alone
-    // in the emoji font (Theme.emojiFamily); each other part keeps the window's font and takes no more than its width.
+    // The line's text, in parts: the item, its rating (stars, in the symbol font), its verdict and its fix mark (emoji,
+    // each in the emoji font, which lacks letters), a "Rejected" tag, then its zoom, modes and state. The rating, the
+    // verdict and the fix mark show only when set, and each leads with a separator when something visible precedes it.
+    // Each part takes no more than its width.
     component InfoText: Label {
         textFormat: Text.PlainText
         color: Theme.bodyText
@@ -158,13 +166,48 @@ Item {
         anchors.margins: 10
         spacing: 0
         InfoText {
+            id: infoText
             elide: Text.ElideMiddle
-            text: hud.info + (hud.rating > 0 ? " · " : "")
+            text: hud.info
+        }
+        InfoText {
+            visible: hud.rating > 0 && infoText.text !== ""
+            text: " · "
+            Layout.fillWidth: false
         }
         InfoText {
             visible: hud.rating > 0
             text: hud.rating > 0 ? Ratings.symbol(hud.rating) : ""
             font.family: Theme.symbolFamily
+            Layout.fillWidth: false
+        }
+        InfoText {
+            visible: hud.verdict > 0 && (infoText.text !== "" || hud.rating > 0)
+            text: " · "
+            Layout.fillWidth: false
+        }
+        InfoText {
+            visible: hud.verdict > 0
+            text: hud.verdict > 0 ? Ratings.verdictSymbol(hud.verdict) : ""
+            font.family: Theme.emojiFamily
+            Layout.fillWidth: false
+        }
+        // A rejected photo says so in words too (the emoji alone is easy to miss); it follows the verdict's symbol.
+        InfoText {
+            visible: hud.verdict === 1
+            text: words.text("ui-rejected-tag")
+            leftPadding: 4
+            Layout.fillWidth: false
+        }
+        InfoText {
+            visible: hud.fix && (infoText.text !== "" || hud.rating > 0 || hud.verdict > 0)
+            text: " · "
+            Layout.fillWidth: false
+        }
+        InfoText {
+            visible: hud.fix
+            text: hud.fix ? Ratings.fixSymbol() : ""
+            font.family: Theme.emojiFamily
             Layout.fillWidth: false
         }
         InfoText {
@@ -184,7 +227,11 @@ Item {
         hasBorders: hud.hasBorders
         borderMarked: hud.borderMarked
         rating: hud.rating
+        verdict: hud.verdict
+        fix: hud.fix
         onRateRequested: r => hud.rateRequested(r)
+        onVerdictRequested: v => hud.verdictRequested(v)
+        onFixRequested: hud.fixRequested()
         onTurnRequested: d => hud.turnRequested(d)
         onBorderMarkRequested: hud.borderMarkRequested()
         onFindSimilarRequested: hud.findSimilarRequested()

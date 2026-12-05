@@ -41,6 +41,8 @@ Rectangle {
     readonly property int rating: gallery.viewedRating
     // Its verdict as a number (1 reject, 2 maybe, 3 pick), 0 for none.
     readonly property int verdict: gallery.viewedVerdict
+    // Whether it is marked as needing work (E).
+    readonly property bool fix: gallery.viewedFix
     // Why the shown item's fit failed, from the window's record of it (Rust's FitError codes; 0 when it did not).
     readonly property int fitError: gallery.viewedFitError
     // Upright size in image pixels (pending turns included); 0 before the import, which leaves only the fit.
@@ -415,7 +417,7 @@ Rectangle {
                     onActiveTranslationChanged: if (active && viewer.zoomed)
                         viewer.pan(start.x + activeTranslation.x, start.y + activeTranslation.y)
                 }
-                // Touch: a zoomed image pans; a fitted one swipes (left/right step, up rates 4, down rates 1).
+                // Touch: a zoomed image pans; a fitted one swipes (left/right steps, up picks, down rejects).
                 DragHandler {
                     target: null
                     acceptedDevices: PointerDevice.TouchScreen
@@ -433,7 +435,7 @@ Rectangle {
                         if (Math.abs(t.x) > Math.abs(t.y) && Math.abs(t.x) > 60)
                             viewer.stepRequested(t.x < 0 ? 1 : -1);
                         else if (Math.abs(t.y) > 60)
-                            viewer.rate(t.y < 0 ? 4 : 1);
+                            viewer.setVerdict(t.y < 0 ? 3 : 1);
                     }
                     onActiveTranslationChanged: if (active && panning) {
                         viewer.pan(start.x + activeTranslation.x, start.y + activeTranslation.y);
@@ -591,6 +593,8 @@ Rectangle {
                     regionFailed: layers.regionFailed
                     turns: viewer.turns
                     rating: viewer.rating
+                    verdict: viewer.verdict
+                    fix: viewer.fix
                     borderMarked: viewer.borderMarked
                     info: viewer.info
                     playerError: viewer.playerError
@@ -598,6 +602,8 @@ Rectangle {
                     viewport: viewportItem
                     onCloseRequested: viewer.close()
                     onRateRequested: r => viewer.rate(r)
+                    onVerdictRequested: v => viewer.setVerdict(v)
+                    onFixRequested: viewer.toggleFix()
                     onTurnRequested: d => viewer.turn(d)
                     onBorderMarkRequested: viewer.borderMarkToggled(viewer.index)
                     onFindSimilarRequested: viewer.findSimilar(viewer.fileId)
@@ -608,11 +614,21 @@ Rectangle {
                 RatingPopup {
                     id: ratingPopup
                 }
+                // The verdict and the fix mark show the same way, once written. A clear shows nothing: the popup says what
+                // was set, and a cleared verdict has no symbol to show.
                 Connections {
                     target: viewer.gallery
                     function onRatingWritten(r: int) {
                         if (viewer.visible)
                             ratingPopup.show(r);
+                    }
+                    function onVerdictWritten(v: int) {
+                        if (viewer.visible && v > 0)
+                            ratingPopup.showVerdict(v);
+                    }
+                    function onFixWritten(on: bool) {
+                        if (viewer.visible)
+                            ratingPopup.showFix(on);
                     }
                 }
 

@@ -173,6 +173,14 @@ Item {
             }
         }
     }
+    // A rejected photo looks rejected: its thumbnail is dimmed under a scrim, a separate rectangle and not the thumbnail's
+    // opacity (see the fade above). It is declared before the failed mark, the borders, the outline and the badges, so
+    // those stay undimmed. 1 is the reject's verdict code.
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.rejectedScrim
+        visible: cell.verdict === 1
+    }
     // Asks again for a thumbnail that failed. Qt does not request an unchanged source again after an error (setSource
     // returns when the URL is the same), so the source is set again: a file that was unreadable for a moment (an offline
     // drive, a file another process holds) is read once it is. Qt does re-request on a device pixel ratio change by itself
@@ -273,20 +281,24 @@ Item {
             radius: 3
         }
     }
-    // The bottom-left badges: the rating, the verdict and the fix mark, in one row. A hidden badge takes no room in it.
+    // The bottom-left badges: the rating, the verdict and the fix mark, in one row. A hidden badge takes no room in it, and
+    // the row is clipped to the cell, so the three together stay in a narrow cell.
     Row {
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         anchors.margins: 4
+        width: Math.max(0, cell.width - 8)
+        clip: true
         spacing: 2
         Text {
             textFormat: Text.PlainText
             visible: cell.rating > 0
             // No text for no rating: a hidden text is laid out all the same. The stars are in the symbol font
-            // (Theme.symbolFamily). The width stops at the cell's edge, and the text shrinks to fit, so five stars stay
-            // in a narrow cell.
+            // (Theme.symbolFamily) and take the star colour, as ★ is monochrome. The width stops at the cell's edge, and the
+            // text shrinks to fit, so five stars stay in a narrow cell.
             text: cell.rating > 0 ? Ratings.symbol(cell.rating) : ""
             font.family: Theme.symbolFamily
+            color: Theme.starRing
             width: Math.max(0, Math.min(implicitWidth, cell.width - 8))
             fontSizeMode: Text.HorizontalFit
             minimumPixelSize: 10
@@ -294,12 +306,15 @@ Item {
             styleColor: Theme.textOutline
             font.pixelSize: 16
         }
-        // The verdict and the fix mark are emoji (Theme.emojiFamily).
+        // The verdict and the fix mark are emoji (Theme.emojiFamily), capped to the cell's width as the stars are.
         Text {
             textFormat: Text.PlainText
             visible: cell.verdict > 0
             text: cell.verdict > 0 ? Ratings.verdictSymbol(cell.verdict) : ""
             font.family: Theme.emojiFamily
+            width: Math.max(0, Math.min(implicitWidth, cell.width - 8))
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: 10
             style: Text.Outline
             styleColor: Theme.textOutline
             font.pixelSize: 16
@@ -309,6 +324,9 @@ Item {
             visible: cell.fix
             text: cell.fix ? Ratings.fixSymbol() : ""
             font.family: Theme.emojiFamily
+            width: Math.max(0, Math.min(implicitWidth, cell.width - 8))
+            fontSizeMode: Text.HorizontalFit
+            minimumPixelSize: 10
             style: Text.Outline
             styleColor: Theme.textOutline
             font.pixelSize: 16

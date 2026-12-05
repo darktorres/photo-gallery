@@ -167,7 +167,9 @@ mod tests {
             .expect("the stub's verdict symbols");
         let stub: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
         assert_eq!(stub, pg_wording::VERDICT_SYMBOLS);
-        let fix = source.lines().find(|line| line.contains("function fixSymbol()")).expect("the stub's fix symbol");
+        // The function's body is on the lines after its header, so the symbol is read from the first `return` after it.
+        let body = source.split("function fixSymbol()").nth(1).expect("the stub's fix symbol function");
+        let fix = body.lines().find(|line| line.contains("return")).expect("the stub's fix symbol return");
         assert!(fix.contains(&format!("\"{}\"", pg_wording::FIX_SYMBOL)), "the stub's fix symbol: {fix}");
     }
 

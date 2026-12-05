@@ -662,8 +662,8 @@ mod tests {
 
     #[test]
     fn a_verdict_hook_takes_a_verdict_digit_from_0_to_3() {
-        assert_eq!(read(&["--viewer-keys=v0v1v2v3"], None).hooks.viewer_keys, ["v0", "v1", "v2", "v3"]);
-        assert_eq!(bad_names(&read(&["--viewer-keys=v4"], None)), ["--viewer-keys"]);
+        assert_eq!(read(&["--view=0", "--viewer-keys=v0v1v2v3"], None).hooks.viewer_keys, ["v0", "v1", "v2", "v3"]);
+        assert_eq!(bad_names(&read(&["--view=0", "--viewer-keys=v4"], None)), ["--viewer-keys=v4"]);
     }
 
     #[test]

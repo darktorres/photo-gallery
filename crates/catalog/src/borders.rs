@@ -190,7 +190,7 @@ mod tests {
         let c = library(rules);
         c.conn
             .execute(
-                "UPDATE analysis SET cut_left = 1, cut_top = 2, cut_right = 3, cut_bottom = 4 WHERE file_id = 1",
+                "UPDATE analysis SET orientation = 1, cut_left = 1, cut_top = 2, cut_right = 3, cut_bottom = 4 WHERE file_id = 1",
                 [],
             )
             .unwrap();

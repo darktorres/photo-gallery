@@ -415,8 +415,13 @@ class StaticFfmpegLibraries(unittest.TestCase):
     development package, so the list's libraries are the packages the image and CI's Linux job install."""
 
     def test_the_rust_build_scripts_read_the_shared_list(self):
-        for path in (REPO / "crates" / "video" / "build.rs", REPO / "crates" / "desktop" / "build.rs"):
-            self.assertIn("ffmpeg-link.txt", path.read_text(encoding="utf-8"), f"{path.name} reads the link list")
+        # Found by scan, not by path: the build scripts that read the list, wherever the crate split puts them.
+        readers = {
+            path.parent.name
+            for path in (REPO / "crates").glob("*/build.rs")
+            if "ffmpeg-link.txt" in path.read_text(encoding="utf-8")
+        }
+        self.assertLessEqual({"video", "desktop-shared"}, readers, "these build scripts must read the link list")
 
     def test_the_list_names_the_libraries_and_the_system_libraries(self):
         ffmpeg, system = ffmpeg_link()
@@ -548,23 +553,22 @@ class EnvironmentRegistry(unittest.TestCase):
 
     def test_the_cpp_flag_spellings_are_the_rust_spellings(self):
         rust = set(re.findall(r'"([^"]+)"', function_body(ENV_REGISTRY.read_text(encoding="utf-8"), "pub fn parse(")))
+        # Found by content, not by path: the one C++ source that defines env_flag, wherever the crate split puts it.
+        sources = [
+            path for path in sorted((REPO / "crates").rglob("*.cpp")) if "bool env_flag(" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(len(sources), 1, "exactly one C++ source defines env_flag")
         cpp = set(
-            re.findall(
-                r'u"([^"]+)"',
-                function_body(
-                    (REPO / "crates" / "desktop" / "cpp" / "gpu_device.cpp").read_text(encoding="utf-8"),
-                    "bool env_flag(",
-                ),
-            )
+            re.findall(r'u"([^"]+)"', function_body(sources[0].read_text(encoding="utf-8"), "bool env_flag("))
         )
         self.assertEqual(cpp, rust, "the C++ desktop reads its flags with the same spellings as pg_env::parse")
 
 
 # The binaries that keep anyhow for good. Each is the top of its stack: a failure is reported to the user as a message and
 # an exit code, with context added on the way up, so a typed error there would only be matched to choose a message.
-# (`desktop` also matches one typed error by downcast, `pg_app::Error`, and says so where it does.) Every library crate is
-# listed in anyhow-allow.txt until its migration removes it (Phase 7). `gallery` has no anyhow dependency and is not here.
-ANYHOW_PERMANENT = {"desktop", "driver"}
+# Every library crate is typed (Phase 7), the desktop's area crates included, so anyhow-allow.txt stays empty. `desktop`
+# and `gallery` have no anyhow dependency and are not here.
+ANYHOW_PERMANENT = {"driver"}
 ANYHOW_ALLOW = REPO / "tools" / "anyhow-allow.txt"
 
 
@@ -627,10 +631,24 @@ class AnyhowAllowlist(unittest.TestCase):
 
 
 # The crates whose code holds unsafe: each unsafe item says why with `#[expect(unsafe_code, reason)]`, and every other
-# crate root forbids it (CU-005). `desktop` is the cxx-qt bridge crate, `platform` the system-call wrappers, `dbfile` the
-# one call into SQLite's C API that rusqlite does not wrap (the page cache's db status, crates/dbfile/src/cache.rs), and
-# `sqlite` the other SQLite calls rusqlite lacks (cache flush, cache writes, WAL frames: crates/sqlite/src/lib.rs).
-UNSAFE_CRATES = {"dbfile", "dedup", "desktop", "platform", "sqlite", "trace", "video"}
+# crate root forbids it (CU-005). The desktop crates with a cxx-qt bridge (`desktop` and its area crates) hold the bridges'
+# generated unsafe; `desktop-core` holds none and forbids it. `platform` the system-call wrappers, `dbfile` the one call
+# into SQLite's C API that rusqlite does not wrap (the page cache's db status, crates/dbfile/src/cache.rs), and `sqlite`
+# the other SQLite calls rusqlite lacks (cache flush, cache writes, WAL frames: crates/sqlite/src/lib.rs).
+UNSAFE_CRATES = {
+    "dbfile",
+    "dedup",
+    "desktop",
+    "desktop-gallery",
+    "desktop-library",
+    "desktop-media",
+    "desktop-search",
+    "desktop-shared",
+    "platform",
+    "sqlite",
+    "trace",
+    "video",
+}
 FORBID = "#![forbid(unsafe_code)]"
 
 

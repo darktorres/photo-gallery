@@ -1,6 +1,8 @@
 //! The desktop's plumbing below its area crates: the one `pg_app::App` the window holds ([`app`]), and the row numbers
 //! QML and the models trade ([`rows`]). Nothing here names a bridge or a QML module.
 
+#![forbid(unsafe_code)]
+
 pub mod alert;
 pub mod app;
 pub mod ledgers;

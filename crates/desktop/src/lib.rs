@@ -176,7 +176,7 @@ pub fn run(args: &[OsString]) -> i32 {
     trace::install();
     pg_trace::pg_stage_main();
     if let Err(e) = command_line::init(args) {
-        return fatal(&format!("{e:#}"));
+        return fatal(&pg_model::error::chain(&e));
     }
     // A screenshot run is a test run: an option it can't use fails it here, on the console, before any window is made.
     if command_line::path("screenshot").is_some() && !command_line::bad_options().is_empty() {
@@ -220,10 +220,11 @@ pub fn run(args: &[OsString]) -> i32 {
     // The folder the open made, if this run was the first: the log attaches to it now.
     attach_log();
     if let Err(e) = opened {
-        let message = e
-            .downcast_ref::<pg_app::Error>()
-            .and_then(catalog_refusal_message)
-            .unwrap_or_else(|| pg_wording::Message::CatalogUnopened { error: format!("{e:#}") });
+        let message = match &e {
+            pg_desktop_core::app::Error::App(app) => catalog_refusal_message(app),
+            pg_desktop_core::app::Error::OpenedTwice => None,
+        }
+        .unwrap_or_else(|| pg_wording::Message::CatalogUnopened { error: pg_model::error::chain(&e) });
         return fatal(&pg_wording::render(&message));
     }
     // The writes the window makes off its thread (`worker`); without the thread they are made where they are asked for.

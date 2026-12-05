@@ -12,10 +12,21 @@ use pg_model::notice::{Notice, Op, Trigger};
 
 static APP: OnceLock<App> = OnceLock::new();
 
+/// Why the app didn't open.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The app didn't open: the catalog, the library's folders (`pg_app::Error`, which the window words).
+    #[error(transparent)]
+    App(#[from] pg_app::Error),
+    /// [`open`] was called before: the app is held for the process, so it opens once.
+    #[error("the app was opened twice")]
+    OpenedTwice,
+}
+
 /// Open the app from `config`. Call once, on the GUI thread, before the UI starts.
-pub fn open(config: Config) -> anyhow::Result<()> {
+pub fn open(config: Config) -> Result<(), Error> {
     let app = App::open(config)?;
-    APP.set(app).map_err(|_| anyhow::anyhow!("the app was opened twice"))
+    APP.set(app).map_err(|_| Error::OpenedTwice)
 }
 
 /// Tell the user `notice`: the inbox keeps it (and logs it) as its kind says.

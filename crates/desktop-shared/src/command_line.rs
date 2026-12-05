@@ -201,12 +201,20 @@ static ARGS: OnceLock<Vec<Arg>> = OnceLock::new();
 /// What the arguments read to, as `init` read them.
 static READ: OnceLock<Read> = OnceLock::new();
 
+/// Why the command line wasn't read.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// [`init`] was called before: the arguments are read once, at start.
+    #[error("the command line was read twice")]
+    ReadTwice,
+}
+
 /// Read the command line's arguments: once, at start, from the arguments `main` read (the program's name first). The
 /// application is made from the same arguments (gui_app.rs). An error when they were read before.
-pub fn init(args: &[OsString]) -> anyhow::Result<()> {
+pub fn init(args: &[OsString]) -> Result<(), Error> {
     let read = read_of(args, pg_env::flag(pg_env::Var::Dev));
-    ARGS.set(parse(args)).map_err(|_| anyhow::anyhow!("the command line was read twice"))?;
-    READ.set(read).map_err(|_| anyhow::anyhow!("the command line was read twice"))
+    ARGS.set(parse(args)).map_err(|_| Error::ReadTwice)?;
+    READ.set(read).map_err(|_| Error::ReadTwice)
 }
 
 /// The `--name=value` arguments among `args`, the program's name first.

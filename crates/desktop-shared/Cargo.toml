@@ -21,12 +21,12 @@ pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-trace = { path = "../trace" }
 pg-wording = { path = "../wording" }
-anyhow.workspace = true
 cxx.workspace = true
 cxx-qt.workspace = true
 cxx-qt-lib.workspace = true
 cxx-qt-lib.features = ["qt_gui", "qt_qml"]
 serde_json.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
 

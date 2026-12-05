@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use cxx::UniquePtr;
 use pg_app::yandex::images::{Fetched, Waiter};
 
-use anyhow::Context;
 use cxx_qt_lib::QImage;
 use ffi::{ImageKind, PixelFormat, Pixels};
 
@@ -41,6 +40,26 @@ thread_local! {
     static JPEG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Why a picture the providers serve didn't load.
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    /// The image layer refused the request: the original, the cached thumbnail or its turn (`pg_app::Error`).
+    #[error(transparent)]
+    App(#[from] pg_app::Error),
+    /// The bytes aren't an image Qt reads.
+    #[error("not an image Qt reads")]
+    NotAnImage,
+    /// The image is wider than Qt's int sizes hold.
+    #[error("image too wide for Qt")]
+    TooWide,
+    /// The image is higher than Qt's int sizes hold.
+    #[error("image too high for Qt")]
+    TooHigh,
+    /// A Yandex picture is answered by `load_yandex`, not by the image path.
+    #[error("a Yandex picture is answered by load_yandex")]
+    YandexRequest,
+}
+
 fn failed() -> Pixels {
     Pixels { width: 0, height: 0, format: PixelFormat::Image, data: Vec::new(), image: QImage::default() }
 }
@@ -48,14 +67,14 @@ fn failed() -> Pixels {
 /// A thumbnail `height` px high of the key's file (`App::thumbnail`), decoded, or turned by its turns. One made on a
 /// miss moves to the cache's writer once decoded. A cached one that doesn't decode is dropped from the cache, so that
 /// the next pass at its height makes it anew from the original.
-fn thumbnail(key: ImageKey, height: ThumbHeight) -> anyhow::Result<Pixels> {
+fn thumbnail(key: ImageKey, height: ThumbHeight) -> Result<Pixels, Error> {
     let app = app::get();
     let file = key.file;
-    JPEG.with_borrow_mut(|jpeg| {
+    JPEG.with_borrow_mut(|jpeg| -> Result<Pixels, Error> {
         let thumb = app.images().thumbnail(key, height, jpeg)?;
         let bytes = thumb.made.as_ref().map_or(&jpeg[..], |(made, _)| made);
         let pixels = if thumb.turns == Turns::NONE {
-            QImage::from_data(bytes, None).context("not an image Qt reads").map(|image| Pixels {
+            QImage::from_data(bytes, None).ok_or(Error::NotAnImage).map(|image| Pixels {
                 width: 0,
                 height: 0,
                 format: PixelFormat::Image,
@@ -63,7 +82,7 @@ fn thumbnail(key: ImageKey, height: ThumbHeight) -> anyhow::Result<Pixels> {
                 image,
             })
         } else {
-            app.images().turn_jpeg(bytes, thumb.turns).map_err(anyhow::Error::from).and_then(upload)
+            app.images().turn_jpeg(bytes, thumb.turns).map_err(Error::App).and_then(upload)
         };
         if let Some((made, keep)) = thumb.made {
             app.images().keep(keep, made);
@@ -71,7 +90,7 @@ fn thumbnail(key: ImageKey, height: ThumbHeight) -> anyhow::Result<Pixels> {
             && pixels.is_err()
             && let Err(e) = app.images().forget_thumb(file, at)
         {
-            tracing::warn!("thumbnail {} at {at} px: dropping it failed: {e:#}", file.get());
+            tracing::warn!("thumbnail {} at {at} px: dropping it failed: {}", file.get(), pg_model::error::chain(&e));
         }
         pixels
     })
@@ -80,10 +99,10 @@ fn thumbnail(key: ImageKey, height: ThumbHeight) -> anyhow::Result<Pixels> {
 /// `img` as a texture Qt's scene graph uploads as it is (`QSGPlainTexture`): RGBX8888 for an opaque image, RGBA8888
 /// premultiplied otherwise (any other format it converts on the render thread, a copy at every upload). The
 /// premultiplication rounds as Qt's own (`qPremultiply`). An error when a side is past what Qt's int sizes hold.
-fn upload(img: Rgba) -> anyhow::Result<Pixels> {
+fn upload(img: Rgba) -> Result<Pixels, Error> {
     Ok(Pixels {
-        width: qt_int_exact(img.width).context("image too wide for Qt")?,
-        height: qt_int_exact(img.height).context("image too high for Qt")?,
+        width: qt_int_exact(img.width).ok_or(Error::TooWide)?,
+        height: qt_int_exact(img.height).ok_or(Error::TooHigh)?,
         format: if img.opaque { PixelFormat::Rgbx8888 } else { PixelFormat::Rgba8888Premultiplied },
         data: img.pixels,
         image: QImage::default(),
@@ -103,9 +122,9 @@ pub fn kind_of(provider: Provider) -> ImageKind {
 /// A Yandex result's picture, decoded from the file the search holds: the grid picture (the JPEG the search made of its
 /// file), or the file as its host gave it, decoded as its first frame (the preview's still, under the preview's turn; an
 /// animation is played from the same file by `ResultAnimationPlayer`).
-fn yandex_pixels(picture: &Fetched, original: bool) -> anyhow::Result<Pixels> {
+fn yandex_pixels(picture: &Fetched, original: bool) -> Result<Pixels, Error> {
     let bytes = if original { &picture.file.bytes } else { &picture.grid };
-    let image = QImage::from_data(bytes, None).context("not an image Qt reads")?;
+    let image = QImage::from_data(bytes, None).ok_or(Error::NotAnImage)?;
     Ok(Pixels { width: 0, height: 0, format: PixelFormat::Image, data: Vec::new(), image })
 }
 
@@ -153,7 +172,7 @@ pub fn load_yandex(id: &str, job: UniquePtr<ffi::YandexJob>) {
     };
     let pixels = match answer {
         Ok(picture) => yandex_pixels(&picture, original).unwrap_or_else(|e| {
-            tracing::warn!("image yandex {id}: {e:#}");
+            tracing::warn!("image yandex {id}: {}", pg_model::error::chain(&e));
             failed()
         }),
         Err(e) => {
@@ -166,10 +185,10 @@ pub fn load_yandex(id: &str, job: UniquePtr<ffi::YandexJob>) {
 
 /// The fit error code of a fit that failed (`GalleryModel.viewedFitError`): 1 the original is unavailable, 2 it doesn't
 /// decode, 3 it was being rewritten past the wait. Any other failure is shown as the original being unavailable.
-fn fit_code(error: &anyhow::Error) -> i32 {
-    match error.downcast_ref::<pg_app::Error>() {
-        Some(pg_app::Error::Undecodable(_)) => 2,
-        Some(pg_app::Error::Rewriting(_)) => 3,
+fn fit_code(error: &Error) -> i32 {
+    match error {
+        Error::App(pg_app::Error::Undecodable(_)) => 2,
+        Error::App(pg_app::Error::Rewriting(_)) => 3,
         _ => 1,
     }
 }
@@ -209,12 +228,12 @@ pub fn load_image(kind: ImageKind, id: &str) -> Pixels {
     let result = match request {
         ImageRequest::Thumb { key, height } => thumbnail(key, height),
         ImageRequest::Thumbhash { key } => {
-            app::get().images().placeholder(key.file).map_err(anyhow::Error::from).and_then(upload)
+            app::get().images().placeholder(key.file).map_err(Error::App).and_then(upload)
         }
         ImageRequest::Full { key, view } => {
-            app::get().images().full_image(key.file, view).map_err(anyhow::Error::from).and_then(upload)
+            app::get().images().full_image(key.file, view).map_err(Error::App).and_then(upload)
         }
-        ImageRequest::Yandex { .. } => Err(anyhow::anyhow!("a Yandex picture is answered by load_yandex")),
+        ImageRequest::Yandex { .. } => Err(Error::YandexRequest),
     };
     if let Some(file) = fit {
         let code = result.as_ref().map_or_else(fit_code, |_| 0);
@@ -226,9 +245,9 @@ pub fn load_image(kind: ImageKind, id: &str) -> Pixels {
         // An undecodable original is logged where the image layer finds it (once per file, while it is recent), so it is
         // not logged again for each request. Every other failure is logged here, the unavailable original and a region
         // that failed included.
-        let logged_there = matches!(e.downcast_ref::<pg_app::Error>(), Some(pg_app::Error::Undecodable(_)));
+        let logged_there = matches!(e, Error::App(pg_app::Error::Undecodable(_)));
         if !logged_there {
-            tracing::warn!("image {kind:?} {id}: {e:#}");
+            tracing::warn!("image {kind:?} {id}: {}", pg_model::error::chain(&e));
         }
         failed()
     })

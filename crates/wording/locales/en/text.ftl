@@ -22,6 +22,7 @@ msg-ext-none = (none)
 
 # The filter line (`text::describe`)
 msg-filter-all = all files
+msg-filter-including-rejected = including rejected
 msg-filter-with-duplicates = with duplicates
 msg-filter-without-duplicates = without duplicates
 msg-filter-taken = taken { $days }

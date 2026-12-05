@@ -39,6 +39,12 @@ fn folder(text: &str) -> Merged {
     merged_folder(PathRules::Windows, text)
 }
 
+/// Every file, the rejected ones too: `Query::default()` hides the shared fixture's reject, and the expectations of
+/// these tests list the whole library.
+fn all_files() -> Query {
+    Query { hide_rejected: false, ..Query::default() }
+}
+
 /// The sort key of the file `name` in the folder at `folder_text` (a Windows path), as the grid orders by it: its merged
 /// folder's key (`mfolders.key`), then its name's key (`path_name_key`); the id breaks a tie.
 fn order_key_of(folder_text: &str, name: &str) -> (Vec<u8>, Vec<u8>) {
@@ -166,10 +172,10 @@ under_both_rules!(
 
 fn ratings_and_orders(rules: PathRules) {
     let c = library(rules);
-    let all = Query::default();
+    let all = all_files();
     let ratings = |r: &[u8]| Query {
         ratings: r.iter().map(|&n| RatingFilter::try_from(n).unwrap()).collect(),
-        ..Query::default()
+        ..all_files()
     };
     // Name: both drives' "p" as one folder, by name (Unicode case-insensitive: Ä after b), then "p\sub".
     assert_eq!(ids(&c, "p", true, &all, Sort::default()), [2, 1, 3, 4]);
@@ -212,7 +218,7 @@ fn folders_in_the_trees_order(rules: PathRules) {
     // "p-x" sorts before "p\sub" as a whole path ('-' < '\'), but after it in the tree (p's children first).
     crate::fixture::state::add_folder(&c, 4, &spelled(rules, r"D:\p-x")).unwrap();
     fixture::insert(&c, &[fixture::File::new(FileId::new(9), FolderId::new(4), "z.jpg", 1, 1)]).unwrap();
-    assert_eq!(ids(&c, "", true, &Query::default(), Sort::default()), [2, 1, 3, 4, 9]);
+    assert_eq!(ids(&c, "", true, &all_files(), Sort::default()), [2, 1, 3, 4, 9]);
     let tree = c.folder_tree().unwrap();
     let roots: Vec<String> = tree.children(None).map(|n| tree.name(n).display().into_owned()).collect();
     assert_eq!(roots, ["p", "p-x"]);
@@ -227,8 +233,8 @@ fn the_tree_counts_what_the_grid_lists(rules: PathRules) {
     crate::fixture::state::add_folder(&c, 5, &spelled(rules, r"D:\")).unwrap();
     fixture::insert(&c, &[fixture::File::new(FileId::new(9), FolderId::new(5), "root.jpg", 1, 1)]).unwrap();
     let tree = c.folder_tree().unwrap();
-    let all = ids(&c, "", true, &Query::default(), Sort::default());
-    let roots = ids(&c, "", false, &Query::default(), Sort::default());
+    let all = ids(&c, "", true, &all_files(), Sort::default());
+    let roots = ids(&c, "", false, &all_files(), Sort::default());
     assert_eq!(roots, [9]);
     assert_eq!(tree.total(), i64::try_from(all.len()).unwrap());
     assert_eq!(tree.root_files(), i64::try_from(roots.len()).unwrap());
@@ -629,7 +635,7 @@ fn real_names_sort_and_scope_as_the_reference() {
     let rust: Vec<i64> = by_rust.into_iter().map(|(_, _, id)| id).collect();
     let all = folder_of(&c, "");
     let sql: Vec<i64> =
-        c.list_grid(&all, true, &Query::default(), Sort::default()).unwrap().iter().map(|e| e.link.get()).collect();
+        c.list_grid(&all, true, &all_files(), Sort::default()).unwrap().iter().map(|e| e.link.get()).collect();
     assert_eq!(sql, rust, "the SQL order is the Rust sort");
     // Every folder against every scope, recursive and not: the reference match (the parts, each upcased) and the range.
     let folders: Vec<String> = raw::rows_of(&c, "SELECT CAST(path AS TEXT) FROM folders", [], |r| r.get(0));
@@ -698,9 +704,9 @@ fn scopes_are_key_ranges() {
 /// Sized by the count: an unfiltered list exactly, a filtered or sorted one without much slack.
 fn lists_are_made_at_their_size(rules: PathRules) {
     let c = mixed_library(rules);
-    let all = c.list_grid(&folder_of(&c, ""), true, &Query::default(), Sort::default()).unwrap();
+    let all = c.list_grid(&folder_of(&c, ""), true, &all_files(), Sort::default()).unwrap();
     assert_eq!(all.capacity(), all.len());
-    let sorted = c.list_grid(&folder_of(&c, ""), true, &Query::default(), by(SortKey::Size, true)).unwrap();
+    let sorted = c.list_grid(&folder_of(&c, ""), true, &all_files(), by(SortKey::Size, true)).unwrap();
     assert_eq!(sorted.capacity(), sorted.len());
     let one = c
         .list_grid(
@@ -724,15 +730,24 @@ fn lists_read_the_order_index(rules: PathRules) {
     for (text, recursive) in [("p", true), ("p", false), ("", true)] {
         for sort in [Sort::default(), by(SortKey::Name, true), by(SortKey::Taken, true)] {
             let (scope, values) = scope(c.rules(), &folder_of(&c, text), recursive);
-            let unrated = condition(&Query { ratings: vec![RatingFilter::Unrated], ..Query::default() });
-            let plan = raw::query_plan(
-                &c,
-                &grid_sql(&scope, &unrated.sql, sort),
-                params_from_iter(values.into_iter().chain(unrated.params)),
-            );
-            assert!(plan.contains("USING INDEX links_mn"), "{plan}");
-            assert!(plan.contains("SEARCH mf USING COVERING INDEX sqlite_autoindex_mfolders_1"), "{plan}");
-            assert!(!plan.contains("TEMP B-TREE"), "sorted: {plan}");
+            // Each reads the verdict join by its key: the hide (`v.verdict IS NOT 1`) or a verdict filter's EXISTS.
+            for query in [
+                Query { ratings: vec![RatingFilter::Unrated], ..Query::default() },
+                Query { verdicts: vec![VerdictFilter::Is(Verdict::Pick)], ..Query::default() },
+                Query { verdicts: vec![VerdictFilter::Is(Verdict::Reject)], ..Query::default() },
+                Query { fix: Some(true), ..Query::default() },
+            ] {
+                let cond = condition(&query);
+                let plan = raw::query_plan(
+                    &c,
+                    &grid_sql(&scope, &cond.sql, sort),
+                    params_from_iter(values.clone().into_iter().chain(cond.params)),
+                );
+                assert!(plan.contains("USING INDEX links_mn"), "{query:?}: {plan}");
+                assert!(plan.contains("SEARCH mf USING COVERING INDEX sqlite_autoindex_mfolders_1"), "{plan}");
+                assert!(plan.contains("SEARCH v USING INTEGER PRIMARY KEY") && !plan.contains("SCAN v"), "{plan}");
+                assert!(!plan.contains("TEMP B-TREE"), "sorted: {plan}");
+            }
         }
         // The list's size, from the indexes alone.
         let (scope, values) = scope(c.rules(), &folder_of(&c, text), recursive);
@@ -839,7 +854,8 @@ fn the_duplicates_filter_equals_the_exists_reference(rules: PathRules) {
         let filter = condition(&Query { duplicates: Some(true), ..Query::default() }).sql;
         let sql = format!(
             "SELECT f.id, {filter}, {DUPLICATES_EXISTS_REFERENCE}
-             FROM files f LEFT JOIN analysis a ON a.file_id = f.id AND a.error IS NULL ORDER BY f.id"
+             FROM files f LEFT JOIN analysis a ON a.file_id = f.id AND a.error IS NULL
+             LEFT JOIN verdicts v ON v.file_id = f.id ORDER BY f.id"
         );
         let mut stmt = c.conn.prepare(&sql).unwrap();
         let rows: Vec<(i64, bool, bool)> = stmt
@@ -888,7 +904,7 @@ under_both_rules!(
 fn facets_filter(rules: PathRules) {
     let c = mixed_library(rules);
     let q = |f: &dyn Fn(&mut Query)| {
-        let mut q = Query::default();
+        let mut q = all_files();
         f(&mut q);
         ids(&c, "", true, &q, Sort::default())
     };
@@ -991,7 +1007,7 @@ under_both_rules!(
 
 fn sorts_put_missing_values_last(rules: PathRules) {
     let c = mixed_library(rules);
-    let all = Query::default();
+    let all = all_files();
     assert_eq!(ids(&c, "", true, &all, by(SortKey::Megapixels, true)), [5, 2, 1, 3, 4, 6, 7, 8]);
     assert_eq!(ids(&c, "", true, &all, by(SortKey::Megapixels, false)), [6, 2, 1, 3, 4, 5, 7, 8]);
     assert_eq!(ids(&c, "", true, &all, by(SortKey::Duration, true)), [5, 2, 6, 1, 7, 8, 3, 4]);
@@ -1011,14 +1027,14 @@ fn grid_lists_sort_as_sqlite_did(rules: PathRules) {
     for key in SortKey::iter() {
         for descending in [false, true] {
             let sort = by(key, descending);
-            assert_eq!(ids(&c, "", true, &Query::default(), sort), sorted_by_sqlite(&c, sort), "{sort:?}");
+            assert_eq!(ids(&c, "", true, &all_files(), sort), sorted_by_sqlite(&c, sort), "{sort:?}");
         }
     }
     // Each entry as read alone.
-    for e in c.list_grid(&folder_of(&c, ""), true, &Query::default(), Sort::default()).unwrap() {
+    for e in c.list_grid(&folder_of(&c, ""), true, &all_files(), Sort::default()).unwrap() {
         assert_eq!(c.grid_entry(e.link).unwrap(), Some(e));
     }
-    let entries = c.list_grid(&folder_of(&c, ""), true, &Query::default(), Sort::default()).unwrap();
+    let entries = c.list_grid(&folder_of(&c, ""), true, &all_files(), Sort::default()).unwrap();
     let get = |id: i64| *entries.iter().find(|e| e.id == FileId::new(id)).unwrap();
     let (clip, gif, broken) = (get(5), get(6), get(7));
     assert_eq!((clip.media_type(), clip.duration_ms(), clip.ext.key()), (MediaType::Video, Some(12000), "mp4"));
@@ -1039,7 +1055,7 @@ fn entries_read_the_verdict_and_the_fix_mark(rules: PathRules) {
              INSERT INTO verdicts(file_id, verdict, updated) VALUES (2, 7, 0);",
         )
         .unwrap();
-    let entries = c.list_grid(&folder_of(&c, ""), true, &Query::default(), Sort::default()).unwrap();
+    let entries = c.list_grid(&folder_of(&c, ""), true, &all_files(), Sort::default()).unwrap();
     let get = |id: i64| *entries.iter().find(|e| e.id == FileId::new(id)).unwrap();
     assert_eq!((get(1).verdict, get(1).fix), (Some(Verdict::Pick), true));
     assert_eq!((get(2).verdict, get(2).fix), (None, false), "a number that is no verdict reads as none");
@@ -1064,13 +1080,13 @@ under_both_rules!(
 
 fn facet_counts(rules: PathRules) {
     let c = mixed_library(rules);
-    let videos = Query { types: vec![MediaType::Video], ..Query::default() };
+    let videos = Query { types: vec![MediaType::Video], ..all_files() };
     let f = c.facets(&folder_of(&c, ""), true, &videos).unwrap();
     assert_eq!((f.total, f.matching), (8, 1));
     // A facet's own choices are counted without it; the other facets apply.
     assert_eq!(f.types, [(MediaType::Image, 6), (MediaType::Animated, 1), (MediaType::Video, 1)]);
     assert_eq!(f.exts, [("mp4".to_string(), 1)]);
-    let f = c.facets(&folder_of(&c, "p"), false, &Query::default()).unwrap();
+    let f = c.facets(&folder_of(&c, "p"), false, &all_files()).unwrap();
     assert_eq!(
         f.exts,
         [("jpg".to_string(), 3), ("gif".to_string(), 1), ("png".to_string(), 1), ("webp".to_string(), 1)]
@@ -1079,13 +1095,37 @@ fn facet_counts(rules: PathRules) {
 
 under_both_rules!(facet_counts, facet_counts_windows, facet_counts_posix);
 
+/// The hide leaves the rejected files out of the list and of the type and extension counts, while the reject chip
+/// counts them and choosing it lists them: the library's file 3 is the reject.
+fn the_hide_leaves_the_rejects_out_of_lists_and_counts(rules: PathRules) {
+    let c = library(rules);
+    let folder = folder_of(&c, "");
+    assert_eq!(ids(&c, "", true, &Query::default(), Sort::default()), [2, 1, 4]);
+    let reject = Query { verdicts: vec![VerdictFilter::Is(Verdict::Reject)], ..Query::default() };
+    assert_eq!(ids(&c, "", true, &reject, Sort::default()), [3]);
+    let f = c.facets(&folder, true, &Query::default()).unwrap();
+    assert_eq!((f.total, f.matching), (4, 3));
+    assert_eq!(f.types, [(MediaType::Image, 3)]);
+    assert_eq!(f.exts, [("bmp".to_string(), 1), ("jpg".to_string(), 1), ("png".to_string(), 1)]);
+    let chip = f.verdicts.iter().find(|(v, _)| *v == VerdictFilter::Is(Verdict::Reject)).map(|(_, n)| *n);
+    assert_eq!(chip, Some(1), "the reject chip counts the rejects the hide leaves out");
+    let shown = c.facets(&folder, true, &all_files()).unwrap();
+    assert_eq!(shown.types, [(MediaType::Image, 4)]);
+}
+
+under_both_rules!(
+    the_hide_leaves_the_rejects_out_of_lists_and_counts,
+    the_hide_leaves_the_rejects_out_of_lists_and_counts_windows,
+    the_hide_leaves_the_rejects_out_of_lists_and_counts_posix
+);
+
 /// The verdict and fix filters keep the entries that have them, as the entries read (their own values, not the SQL's):
 /// each verdict chip (unjudged included) and each fix side, alone and with a verdict. The chips count each verdict as
 /// choosing it would show, with the verdict filter left out.
 fn verdict_and_fix_filters_keep_what_the_entries_say(rules: PathRules) {
     let c = mixed_library(rules);
     let folder = folder_of(&c, "");
-    let all = c.list_grid(&folder, true, &Query::default(), Sort::default()).unwrap();
+    let all = c.list_grid(&folder, true, &all_files(), Sort::default()).unwrap();
     let holds = |e: &Entry, v: VerdictFilter| match v {
         VerdictFilter::Unjudged => e.verdict.is_none(),
         VerdictFilter::Is(verdict) => e.verdict == Some(verdict),
@@ -1096,7 +1136,7 @@ fn verdict_and_fix_filters_keep_what_the_entries_say(rules: PathRules) {
         assert_eq!(ids(&c, "", true, &q, Sort::default()), want, "{v:?}");
     }
     for fix in [true, false] {
-        let q = Query { fix: Some(fix), ..Query::default() };
+        let q = Query { fix: Some(fix), ..all_files() };
         let want: Vec<i64> = all.iter().filter(|e| e.fix == fix).map(|e| e.id.get()).collect();
         assert_eq!(ids(&c, "", true, &q, Sort::default()), want, "fix {fix}");
     }
@@ -1272,7 +1312,7 @@ fn a_saved_scope_matches_its_folder_whatever_the_case() {
     let saved = c.views().unwrap().remove(0);
     assert_eq!(saved.listing.folder, folder_of(&c, "P"), "kept as it was saved");
     let listed = |folder: &Merged, recursive: bool| -> Vec<i64> {
-        c.list_grid(folder, recursive, &Query::default(), Sort::default()).unwrap().iter().map(|e| e.id.get()).collect()
+        c.list_grid(folder, recursive, &all_files(), Sort::default()).unwrap().iter().map(|e| e.id.get()).collect()
     };
     assert_eq!(listed(&saved.listing.folder, false), [2, 1, 3], "D:\\p and E:\\p, as p");
     assert_eq!(listed(&saved.listing.folder, true), [2, 1, 3, 4], "and D:\\p\\sub");

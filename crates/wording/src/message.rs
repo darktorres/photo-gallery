@@ -175,6 +175,8 @@ messages! {
     ExtNone => "msg-ext-none",
     /// The filter that shows every file.
     FilterAll => "msg-filter-all",
+    /// The filter that lists the rejected files too (the hide is off, and no verdict filter is chosen).
+    FilterIncludingRejected => "msg-filter-including-rejected",
     /// The filter that shows the files with duplicates.
     FilterWithDuplicates => "msg-filter-with-duplicates",
     /// The filter that shows the files without duplicates.

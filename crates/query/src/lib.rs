@@ -234,7 +234,8 @@ pub enum Counted {
     Exts,
     /// The borders facet: whether a file has borders, and what kind.
     Borders,
-    /// The verdicts facet: its chips count each verdict as choosing it would show, so the verdict filter is left out.
+    /// The verdicts facet: its chips count each verdict as choosing it would show, so the verdict filter and the hide
+    /// are left out (a chip counts the rejects, whatever the hide says).
     Verdicts,
 }
 
@@ -384,6 +385,11 @@ pub fn condition_without(query: &Query, skip: Option<Counted>) -> Condition {
     if !name.is_empty() {
         and(&mut sql).push_str("pg_contains(l.name, ?)");
         params.push(Value::Text(name.to_string()));
+    }
+    // The hide rule (`Query::hides_rejected`), on the join `v` that `FILE_JOINS` makes: a NULL verdict passes, as does
+    // every verdict but the reject. Outside the facets' guards, so a facet's count keeps it; the verdict chips skip it.
+    if query.hides_rejected() && skip != Some(Counted::Verdicts) {
+        and(&mut sql).push_str(concat!("v.verdict IS NOT ", pg_model::verdict_reject!()));
     }
 
     if sql.is_empty() {
@@ -761,6 +767,20 @@ mod tests {
         assert_eq!(from_json::<Sort>(&to_json(&s).unwrap()).unwrap(), s);
         assert_eq!(from_json::<Sort>(r#"{"key":"size"}"#).unwrap(), Sort { key: SortKey::Size, descending: false });
         assert_eq!(MediaType::from_key("animated"), Some(MediaType::Animated));
+    }
+
+    #[test]
+    fn the_hide_is_a_test_on_the_verdict_join_unless_rejects_are_shown_or_chosen() {
+        assert_eq!(condition(&Query::default()).sql, "v.verdict IS NOT 1");
+        assert!(condition(&Query::default()).params.is_empty());
+        let shown = Query { hide_rejected: false, ..Query::default() };
+        assert_eq!(condition(&shown).sql, "1");
+        let chosen = Query { verdicts: vec![VerdictFilter::Is(Verdict::Reject)], ..Query::default() };
+        assert!(!condition(&chosen).sql.contains("v.verdict IS NOT"));
+        // The facets' own counts: the verdict chips leave the hide out, the other facets keep it.
+        assert_eq!(condition_without(&Query::default(), Some(Counted::Verdicts)).sql, "1");
+        assert_eq!(condition_without(&Query::default(), Some(Counted::Types)).sql, "v.verdict IS NOT 1");
+        assert_eq!(condition_without(&Query::default(), Some(Counted::Borders)).sql, "v.verdict IS NOT 1");
     }
 
     #[test]

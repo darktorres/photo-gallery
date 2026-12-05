@@ -181,6 +181,9 @@ pub fn describe(q: &Query) -> String {
     if !q.verdicts.is_empty() {
         parts.push(chosen(ListFacet::Verdicts));
     }
+    if q.shows_rejected_too() {
+        parts.push(render(&Message::FilterIncludingRejected));
+    }
     if ranged(&q.size_mb) {
         parts.push(render(&Message::FilterRangeMb { from: q.size_mb.min, to: q.size_mb.max }));
     }
@@ -1145,5 +1148,20 @@ mod tests {
         assert_eq!(describe(&q), format!("{} Reject · Needs work", verdict_symbol(1)));
         let unmarked = Query { fix: Some(false), ..Query::default() };
         assert_eq!(describe(&unmarked), "Not marked for work");
+    }
+
+    #[test]
+    fn the_filter_line_says_when_the_rejects_are_listed() {
+        // The default hides them and says nothing; with the hide off the line says so, unless a verdict filter names
+        // the choice (the reject chip's own word then stands for it).
+        assert_eq!(describe(&Query::default()), "all files");
+        let shown = Query { hide_rejected: false, ..Query::default() };
+        assert_eq!(describe(&shown), "including rejected");
+        let chosen = Query {
+            hide_rejected: false,
+            verdicts: vec![VerdictFilter::Is(Verdict::Reject)],
+            ..Query::default()
+        };
+        assert_eq!(describe(&chosen), format!("{} Reject", verdict_symbol(1)));
     }
 }

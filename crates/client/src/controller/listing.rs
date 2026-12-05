@@ -64,11 +64,13 @@ pub fn update(listing: &mut Listing, event: Event) -> Vec<Command> {
         Event::DescendingToggled => listing.sort.descending = !listing.sort.descending,
         Event::QueryChanged(query) => listing.query = query,
         Event::ViewApplied(view) => *listing = view.listing,
-        Event::Reveal(folder) => (listing.folder, listing.query) = (folder, Query::default()),
+        Event::Reveal(folder) => {
+            (listing.folder, listing.query) = (folder, Query { hide_rejected: false, ..Query::default() });
+        }
         Event::FailedImports => {
             listing.folder = Merged::default();
             listing.recursive = true;
-            listing.query = Query { status: vec![ImportStatus::Failed], ..Query::default() };
+            listing.query = Query { status: vec![ImportStatus::Failed], hide_rejected: false, ..Query::default() };
         }
         Event::BordersTurnedOff => {
             if !crate::features::uses_borders(listing) {

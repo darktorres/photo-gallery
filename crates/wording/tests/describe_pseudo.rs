@@ -30,8 +30,11 @@ fn every_word_of_the_filter_line_is_the_bundles() {
         fix: Some(true),
         ..Query::default()
     };
-    let line = describe(&q);
-    // The pseudo-locale accents every ASCII letter, so a run of them is English that skipped the bundle.
-    let english: Vec<&str> = line.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() > 1).collect();
-    assert!(english.is_empty(), "English in {line}: {english:?}");
+    // The hide off shows "including rejected", which the verdict filter above would hide: its own line.
+    let shown = Query { hide_rejected: false, ..Query::default() };
+    for line in [describe(&q), describe(&shown)] {
+        // The pseudo-locale accents every ASCII letter, so a run of them is English that skipped the bundle.
+        let english: Vec<&str> = line.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| w.len() > 1).collect();
+        assert!(english.is_empty(), "English in {line}: {english:?}");
+    }
 }

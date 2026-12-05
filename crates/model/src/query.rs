@@ -289,7 +289,7 @@ fn lenient_day<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Day>, D::Error
 
 /// The facets a view filters by. `Query::default()` shows everything.
 #[cfg_attr(feature = "specta", derive(specta::Type))]
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Query {
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -339,9 +339,43 @@ pub struct Query {
     /// The fix mark: Some(true), files marked as needing work; Some(false), files not marked (catalog only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<bool>,
+    /// Whether the rejected files are left out (the default). Off, and with no reject in the verdict filter, the
+    /// rejected files are listed too.
+    #[serde(skip_serializing_if = "is_true")]
+    pub hide_rejected: bool,
     /// Part of the file name, any case.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+}
+
+/// Serde's `skip_serializing_if` for a flag that is on by default: the JSON leaves the default out.
+fn is_true(on: &bool) -> bool {
+    *on
+}
+
+impl Default for Query {
+    /// Everything but the rejected files: the hide is on, and no facet filters.
+    fn default() -> Query {
+        Query {
+            types: Vec::new(),
+            exts: Vec::new(),
+            ratings: Vec::new(),
+            verdicts: Vec::new(),
+            size_mb: Range::default(),
+            megapixels: Range::default(),
+            shapes: Vec::new(),
+            taken: DateRange::default(),
+            modified: DateRange::default(),
+            duration_s: Range::default(),
+            duplicates: None,
+            status: Vec::new(),
+            borders: Vec::new(),
+            border_marked: None,
+            fix: None,
+            hide_rejected: true,
+            name: String::new(),
+        }
+    }
 }
 
 /// A list facet of the query: one field whose values the filter bar lists (`Choice::facet` says which a value is of;
@@ -442,6 +476,17 @@ impl Query {
         *self == Query::default()
     }
 
+    /// Whether the query leaves the rejected files out: the one statement of the hide rule, which the SQL
+    /// (`condition_without`) asks. Choosing the reject in the verdict filter lists them.
+    pub fn hides_rejected(&self) -> bool {
+        self.hide_rejected && !self.verdicts.contains(&VerdictFilter::Is(Verdict::Reject))
+    }
+
+    /// Whether the query lists the rejected files on purpose: the hide is off, and no verdict filter narrows the list.
+    pub fn shows_rejected_too(&self) -> bool {
+        !self.hide_rejected && self.verdicts.is_empty()
+    }
+
     /// How many facets filter.
     pub fn active(&self) -> usize {
         [
@@ -449,6 +494,7 @@ impl Query {
             !self.exts.is_empty(),
             !self.ratings.is_empty(),
             !self.verdicts.is_empty(),
+            self.shows_rejected_too(),
             !self.size_mb.is_empty(),
             !self.megapixels.is_empty(),
             !self.shapes.is_empty(),
@@ -690,5 +736,46 @@ mod tests {
     fn a_stored_verdict_that_is_no_verdict_fails_the_read() {
         assert!(serde_json::from_str::<Query>(r#"{"verdicts":[9]}"#).is_err());
         assert!(serde_json::from_str::<Query>(r#"{"verdicts":[-1]}"#).is_err());
+    }
+
+    #[test]
+    fn the_hide_is_on_by_default_and_a_stored_query_without_it_reads_on() {
+        let shown = Query { hide_rejected: false, ..Query::default() };
+        assert!(Query::default().hide_rejected && Query::default().hides_rejected());
+        assert_eq!(serde_json::to_string(&shown).unwrap(), r#"{"hide_rejected":false}"#);
+        assert_eq!(serde_json::from_str::<Query>(r#"{"hide_rejected":false}"#).unwrap(), shown);
+        let old: Query = serde_json::from_str(r#"{"ratings":[5]}"#).unwrap();
+        assert!(old.hide_rejected && old.hides_rejected());
+        assert_eq!(serde_json::to_string(&Query::default()).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_reject_chosen_in_the_verdict_filter_lists_the_rejects_whatever_the_hide() {
+        let reject = VerdictFilter::Is(Verdict::Reject);
+        let chosen = Query { verdicts: vec![reject], ..Query::default() };
+        assert!(chosen.hide_rejected && !chosen.hides_rejected() && !chosen.shows_rejected_too());
+        let pick = Query { verdicts: vec![VerdictFilter::Is(Verdict::Pick)], ..Query::default() };
+        assert!(pick.hides_rejected());
+        let shown = Query { hide_rejected: false, ..Query::default() };
+        assert!(!shown.hides_rejected() && shown.shows_rejected_too());
+        assert!(!Query { hide_rejected: false, ..chosen }.shows_rejected_too());
+    }
+
+    #[test]
+    fn active_counts_showing_the_rejects_only_while_no_verdict_is_chosen() {
+        assert_eq!(Query::default().active(), 0);
+        assert_eq!(Query { hide_rejected: false, ..Query::default() }.active(), 1);
+        let with_reject = Query {
+            hide_rejected: false,
+            verdicts: vec![VerdictFilter::Is(Verdict::Reject)],
+            ..Query::default()
+        };
+        assert_eq!(with_reject.active(), 1);
+    }
+
+    #[test]
+    fn a_query_is_empty_only_as_the_default_is() {
+        assert!(Query::default().is_empty());
+        assert!(!Query { hide_rejected: false, ..Query::default() }.is_empty());
     }
 }

@@ -103,17 +103,18 @@ fn a_saved_view_replaces_the_listing_whole() {
     assert_eq!(listing, view.listing);
 }
 
-/// A reveal shows the file's folder with nothing filtered (the sort and the subfolders kept), and selects the file in
-/// the next list shown, once; the failed imports are listed from every folder.
+/// A reveal shows the file's folder with nothing filtered (the sort and the subfolders kept, the rejects too), and
+/// selects the file in the next list shown, once; the failed imports are listed from every folder, rejects too.
 #[test]
 fn a_reveal_lists_the_files_folder_and_selects_it_once_shown() {
     let mut listing = start();
     listing.query = Query { name: "x".into(), ..Query::default() };
+    let shown = Query { hide_rejected: false, ..Query::default() };
     assert_eq!(update(&mut listing, Event::Reveal(folder(r"alpha\beta"))), OPEN);
-    assert_eq!((listing.folder.clone(), listing.query.clone()), (folder(r"alpha\beta"), Query::default()));
+    assert_eq!((listing.folder.clone(), listing.query.clone()), (folder(r"alpha\beta"), shown.clone()));
     assert_eq!(update(&mut listing, Event::FailedImports), OPEN);
     assert!(listing.folder.is_empty() && listing.recursive);
-    assert_eq!(listing.query, Query { status: vec![ImportStatus::Failed], ..Query::default() });
+    assert_eq!(listing.query, Query { status: vec![ImportStatus::Failed], ..shown });
 
     let mut c = controller(start());
     let out = c.update(0, Report::Reveal { file: FileId::new(7), folder: folder("beta") });

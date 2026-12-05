@@ -7,16 +7,98 @@
 
 ## Status
 
-| Step | State | Built | Not built |
-|---|---|---|---|
-| 1. Catalog model | Partly built | `links` and its triggers; the folder tree per volume; `ScanWriter`'s staged inserts; the mount table; `roots.folder_id`; the grid keyed by link; `tree::move_folder`; the merge; the drive bits; the crop labels | The tests for an offline-place move, a link's `missing`, tier 3 on links and the full carry test; host-disk resolution of file-backed VHDs; the viewer's offline mark |
-| 2. Walker, entry filter | Partly built | NTFS, SMB and not-NTFS refusals; the `FileId == 0` rule; reparse folders skipped; a duplicate identity refused on Linux | `filter.rs`; link recording; a folder row for every directory; reparse tags and the cloud and sync-root rules; the unknown list in the report; the dedup keep rule |
-| 3. `crates/volume` parser | Built (2026-12-02) | Boot, fixups, records, runs, `$SDS`, the MFT reader, the platform primitives, the fuzz target, the `mft` oracle | A recorded `cargo deny` run for the oracle; the mutation test asserts no panic only |
-| 4. MFT reader | Not built | Only the measurement harness's record sweep (`crates/volume/examples/measure.rs`, `records` mode, 32-byte directory rows) | Tree, link and value rows; join; spill; roots; access cache; all step 4 tests |
-| 5. `pg-volume`, pipe, source choice | Not built | Nothing | The bin target, protocol, helper, pipe, `build.rs`, cost rule, `--full` and `--walk` |
-| 6. Own-write bracket | Not built, blocked | The copy's sharing rule (`FILE_SHARE_READ`) | No USN code; `own_usn`, `own_from`; needs the USN platform, which the bounded-memory plan lists as not built |
-| 7. Live following | Not built | Nothing | The doorbell, device notification, debounce, journal pass |
-| 8. Measure | Partly done | The 7.8 min E: sweep, recorded here only | Index and low-IO rows cannot be reproduced from HEAD; results not in `docs/reference/IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md`; the final check after steps 4–5 |
+Ledger: one row per task. "Checked" is 2026-12-05 unless the row gives another date. Evidence is a commit, a file and line, or a
+probe script (scratch, not in the repo). A row changes state only when its evidence is recorded in this table's row.
+
+| ID | Task | State | Evidence | Next |
+|---|---|---|---|---|
+| **Step 1. Catalog model** | | | | |
+| 1.1 | `links` table, indexes and per-name triggers (moved from `files`) | Built | `crates/catalog/src/baseline.sql` | — |
+| 1.2 | Folder tree per volume; `tree::move_folder` | Built | catalog `tree.rs` | — |
+| 1.3 | `ScanWriter` staged inserts | Built | catalog | — |
+| 1.4 | Mount table; `roots.folder_id`; drive bits; crop labels; picked-folder locate | Built | Step 1 status | — |
+| 1.5 | Grid keyed by link; the merge | Built | Step 1 status | — |
+| 1.6 | Test: a link's `missing` | Not built | `schema.rs:682,694` test a file's missing, not a link's | Write test |
+| 1.7 | Test: tier 3 on a link | Not built | no test | Write test |
+| 1.8 | Test: old place offline | Not built | no test | Write test |
+| 1.9 | Carry test: two links, missing file, folder failure, scans row, notice, whole tree | Not built | existing carry test covers one link per file | Write test |
+| 1.10 | Detach/reattach and VHD placement tests | Not built | need an elevated shell and a test VHD | Needs elevation |
+| 1.11 | Host-disk resolution of file-backed VHDs (section 1) | Not built | — | Build |
+| 1.12 | Viewer offline mark | Not built | only `GridCell.qml` has one | Build |
+| 1.13 | Screenshot check | Not built | — | Needs app run (ask first) |
+| **Step 2. Walker records links and folders; entry filter** | | | | |
+| 2.1 | Refusals: NTFS, SMB, not-NTFS | Built | `crates/scan/src/refusal.rs:44–80` | — |
+| 2.2 | `FileId == 0` rule | Built | `walk.rs:164–165` | — |
+| 2.3 | Reparse-folder skip and file-row rule | Built | `walk.rs:901–915` | — |
+| 2.4 | Duplicate-identity refusal on Linux | Built | `crates/platform/src/mounts.rs:263–270` | — |
+| 2.5 | `filter.rs`: entry filter out of `walk.rs` | Not built | — | Build |
+| 2.6 | Links recorded for a second name | Not built | `tests.rs:352` pins the duplicate | Build; change test |
+| 2.7 | Folder row for every directory (decided 2026-11-25) | Not built | code writes media folders only; 827,945 C:, 225,391 D:, 587,166 E: | Build |
+| 2.8 | Tags in `DirEntry` and `TreeEntry` | Not built | — | Build |
+| 2.9 | Cloud, sync-root and link rules | Not built | no test or code uses the cloud tag; `tests.rs:178` is not in conflict | Build |
+| 2.10 | Unknown list in `ScanStats` | Not built | — | Build |
+| 2.11 | Dedup keep rule | Not built | — | Build |
+| **Step 3. `crates/volume` parser** | | | | |
+| 3.1 | Boot, fixups, records, runs, `$SDS` | Built | commit `7eb43691` (2026-12-02) | — |
+| 3.2 | Oracle: `mft` 0.10 parses the captures the same way | Built | volume `tests/captures/` | — |
+| 3.3 | Mutation test | Built, deviates | asserts no panic and ignores results; plan says changed bytes give errors | Align test or amend plan |
+| 3.4 | `cargo deny` run for the oracle | Unrecorded | license claim checked against manifests only | Run and record |
+| **Step 4. MFT reader** | | | | |
+| 4.1 | Record sweep | Not built | only the harness (`crates/volume/examples/measure.rs`, `records` mode) | Build |
+| 4.2 | Tree, link and value rows; join; spill; roots; access cache | Not built | — | Build |
+| 4.3 | Flush before the sweep, on a separate `GENERIC_WRITE` handle | Not built | 939 ms on C: in a prototype; the 2026-11-14 source is not in the repo | Build; measure |
+| 4.4 | Root-directory handle answers the geometry unelevated | Validated | `FSCTL_GET_NTFS_VOLUME_DATA` probe | — |
+| 4.5 | All step 4 tests | Not built | — | Build |
+| **Step 5. `pg-volume`, pipe, source choice** | | | | |
+| 5.1 | `pg-volume` bin target, protocol, helper, `build.rs` | Not built | no `crates/volume/src/bin/`, `protocol.rs`, `build.rs` | Build |
+| 5.2 | Launch with `ShellExecuteExW`; pipe server and client; DACL; PID checks | Not built | `crates/platform/src/mft.rs` absent | Build |
+| 5.3 | Cargo features for windows-sys (`Win32_UI_Shell`, `Win32_System_Pipes`, `Win32_Security_Authorization`) | Decided 2026-12-05 | — | Apply |
+| 5.4 | Cost rule and source choice | Not built | — | Build |
+| 5.5 | `--full` and `--walk` flags | Not built | — | Build |
+| 5.6 | `ResizeJournal` request (Q-S6) | Not built | MFT plan, Requests section | Build |
+| 5.7 | Pipe tests: first-instance refusal, DACL, PID check, frames | Not built | — | Build |
+| **Step 6. Own-write bracket** | | | | |
+| 6.1 | Copy's sharing rule (`FILE_SHARE_READ`) | Built | Step 6 status | — |
+| 6.2 | `files.own_usn` and `own_from` in `baseline.sql` | Not built, blocked | needs the USN platform (bounded-memory 3.9) | Blocked |
+| 6.3 | Bracket tests: a rating write is not pending again; an external change in the bracket is caught | Not built | — | Blocked |
+| **Step 7. Live following** | | | | |
+| 7.1 | Doorbell: `ReadDirectoryChangesW`, overlapped and cancellable | Not built | — | Build |
+| 7.2 | Device notification | Not built | — | Build |
+| 7.3 | Debounce and the journal-pass runner | Not built | — | Build |
+| 7.4 | Four tests: one debounced pass; none outside roots; burst handling | Not built | — | Build |
+| **Step 8. Measure** | | | | |
+| 8.1 | Whole MFT read on E: against the 7.8 min sweep | Partly done | the 7.8 min figure is recorded in this plan only | Record elsewhere |
+| 8.2 | Index and low-IO rows reproducible from HEAD | Not built | not in `docs/reference/IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md` | Build |
+| 8.3 | `peak_private_bytes` recorded, not capped; flat as the volume grows | Not built | — | Build |
+| 8.4 | RAM assertion: Δ ≤ max(4 MiB, 5%) (bounded-memory plan) | Not built | — | Build |
+| 8.5 | Final check after steps 4–5 | Not built | — | Build |
+| **Journal pass, option (b) (bounded-memory plan 3.9)** | | | | |
+| J1 | Cursor seeded by a complete walk, promoted in `finish_scan` | Decided 2026-12-05 | MFT 5.2; bounded 3.9 | Build (J13) |
+| J2 | Cursor seeded by an MFT read (U0) | Decided 2026-12-05 | MFT step 4, item 4 | Build |
+| J3 | Cursor checks: journal ID, `FirstUsn ≤ cursor ≤ NextUsn`, fingerprint | Decided 2026-12-05 | bounded 3.9 | Build |
+| J4 | Window overrun: promote only if `start_usn ≥ FirstUsn` | Decided 2026-12-05 | bounded 3.9 | Build |
+| J5 | Window overrun: repeated overruns offer the Q-S6 resize | Decided 2026-12-05 | bounded 3.9; step 5.6 | Build |
+| J6 | Several roots: one journal read per volume per pass | Decided 2026-12-05 | bounded 3.9 | Test (J18) |
+| J7 | `folder_journal` written in `visit_folder`'s transaction | Decided 2026-12-05 | bounded 3.9 | Define `counted`, `wkey` (J20) |
+| J8 | Unprivileged-read self-test on first use | Decided 2026-12-05 | bounded 3.9 | Build |
+| J9 | Unprivileged records carry no usable names | Validated 2026-12-05 | `usn_name.ps1` | — |
+| J10 | Create records carry the folder's file reference as parent | Validated 2026-12-05 | `usn_parent.ps1` | — |
+| J11 | Flush ordering: 100 creates; 30 appends, renames, deletes; all at or above the position | Validated 2026-12-05 | `usn_validate.ps1`, `usn_ops.ps1` | — |
+| J12 | `LowestValidUsn` reads 0; ladders test `FirstUsn` | Corrected 2026-12-05 | MFT line 90; bounded line 1295 | — |
+| J13 | Promotion needs `scans` columns `journal_id`, `start_usn` | Not built | `baseline.sql:12–17` has neither | Build |
+| J14 | Unelevated query and read on C:, D:, E: | Validated 2026-12-05 | probes; Z: (not NTFS) fails with error 1 | — |
+| J15 | Journal charge: 317 bytes per small create | Validated 2026-12-05 | `usn_validate.ps1` | — |
+| J16 | Idle write rates: C: 11.8–13.1 MB/h; D: 2.5 MB/h; E: none | Validated 2026-12-05 | `usn_rate.ps1`, 95 s | Under-load rate not measured |
+| J17 | Crash test between `mark_missing` and `finish_scan` | Not built | — | Build |
+| J18 | Two-root test on a scratch volume | Not built | — | Build |
+| J19 | Repo flush test: create, rename, delete visible within seconds, in order | Not built | — | Build |
+| J20 | `counted` and `wkey` definitions (bounded §2.1) | Open | — | Define |
+| J21 | E: walk duration from `scans` timings | Open | needs your OK for a read-only catalog query | Ask |
+| J22 | Journal-off volume (1179) | Not run | test plan: scratch VHDX, `fsutil usn deletejournal` | Run on scratch VHDX |
+| J23 | Rebuilds: each NTFS root walks once and seeds its cursor | Decided 2026-12-05 | bounded line 852 (NOT_CARRIED) | — |
+| **Open, outside option (b)** | | | | |
+| O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Open | sections 1 and Measurements | Reconcile |
+| O2 | Measurements table not validated (the owner dropped it) | Open | Measurements section | Decide |
 
 The journal pass this plan depends on is the bounded-memory plan's step 3.9, which is not built. The decisions the plan has
 not made are under Open.

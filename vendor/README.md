@@ -36,9 +36,16 @@ them; then change the `rev` of `cxx-qt-build` and `qt-build-utils` in the root `
 ## cxx-qt-build
 
 `cxx-qt-build` 0.10.0 from the `darktorres/cxx-qt` fork, pinned by rev in the root `Cargo.toml` (with `qt-build-utils`,
-which the fork's first commit also changes). The pin is `ff48a9ba`, the head of two fork commits on upstream's
-`4d0065a2`: `7d5897ad` (the `qt-build-utils` pin described above) and `ff48a9ba`, which adds one change in
-`CxxQtBuilder::content_key_env` in the fork's cxx-qt build crate.
+which the fork's first commit also changes). The pin is `427a4e65`, the head of the fork's `main`. Among its commits on
+upstream's `4d0065a2` are `7d5897ad` (the `qt-build-utils` pin described above) and `ff48a9ba`, which adds one change in
+`CxxQtBuilder::content_key_env` in the fork's cxx-qt build crate. The commits from `d680d8e7` to `09e08eb2` (thread-pool
+and content-keyed caches for moc, qmlcachegen, rcc and C++ objects) are not described here.
+
+Both archives the build script makes (the call-initializer `cxx-qt-call-init-*` and the generated `cxx-qt-lib` library)
+are built with `/Brepro` passed to `lib.exe` (`reproducible_archive` in `crates/cxx-qt-build/src/lib.rs`, commit
+`427a4e65`). `lib.exe` stamps each member with the build time, so a clean rebuild gives different archive bytes, and
+kache keys archives by those bytes, so the archives missed the cache on every clean build. The flag is set only when the
+archiver is `lib.exe` on a `windows-msvc` target: `llvm-lib` already writes identical archives and rejects the flag.
 
 A build script that lists its sources in `cargo::rerun-if-changed` reruns when any of them is newer than its last run,
 and a fresh checkout makes them all newer. pg-desktop's build script lists about 40 such lines (the bridge files, the QML,

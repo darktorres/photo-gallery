@@ -572,7 +572,7 @@ dependencies = [
 [[package]]
 name = "cxx-qt-build"
 version = "0.10.0"
-source = "git+https://github.com/darktorres/cxx-qt?rev=09e08eb239346d65922cdcabff63a9426f36685d#09e08eb239346d65922cdcabff63a9426f36685d"
+source = "git+https://github.com/darktorres/cxx-qt?rev=427a4e65da1a848084f129e2c57c8b31c5a86552#427a4e65da1a848084f129e2c57c8b31c5a86552"
 dependencies = [
  "cc",
  "codespan-reporting 0.11.1",
@@ -588,7 +588,7 @@ dependencies = [
 [[package]]
 name = "cxx-qt-gen"
 version = "0.10.0"
-source = "git+https://github.com/darktorres/cxx-qt?rev=09e08eb239346d65922cdcabff63a9426f36685d#09e08eb239346d65922cdcabff63a9426f36685d"
+source = "git+https://github.com/darktorres/cxx-qt?rev=427a4e65da1a848084f129e2c57c8b31c5a86552#427a4e65da1a848084f129e2c57c8b31c5a86552"
 dependencies = [
  "clang-format",
  "convert_case",
@@ -2442,7 +2442,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 [[package]]
 name = "qt-build-utils"
 version = "0.10.0"
-source = "git+https://github.com/darktorres/cxx-qt?rev=09e08eb239346d65922cdcabff63a9426f36685d#09e08eb239346d65922cdcabff63a9426f36685d"
+source = "git+https://github.com/darktorres/cxx-qt?rev=427a4e65da1a848084f129e2c57c8b31c5a86552#427a4e65da1a848084f129e2c57c8b31c5a86552"
 dependencies = [
  "anyhow",
  "cc",

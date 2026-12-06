@@ -1278,15 +1278,18 @@ mod tests {
             let under = p(rules, &spelled(rules, r"D:\r\a"));
             crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\b\c"))).unwrap();
             crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\x"))).unwrap();
-            let named = crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\kept"))).unwrap().0;
+            let named =
+                crate::tree::ensure_place(&c.conn, rules, &p(rules, &spelled(rules, r"D:\r\a\kept"))).unwrap().0;
             c.conn.execute("INSERT INTO roots(folder_id, added) VALUES (?1, 0)", [named]).unwrap();
             let tx = c.conn.transaction().unwrap();
             delete_empty_folders(&tx, &crate::types::under_params(rules, &under)).unwrap();
             tx.commit().unwrap();
-            let gone = |text: &str| {
-                crate::tree::row_of(&c.conn, rules, &p(rules, &spelled(rules, text))).unwrap().is_none()
-            };
-            assert!(gone(r"D:\r\a\b\c") && gone(r"D:\r\a\b") && gone(r"D:\r\a\x"), "the unnamed folders under the path go");
+            let gone =
+                |text: &str| crate::tree::row_of(&c.conn, rules, &p(rules, &spelled(rules, text))).unwrap().is_none();
+            assert!(
+                gone(r"D:\r\a\b\c") && gone(r"D:\r\a\b") && gone(r"D:\r\a\x"),
+                "the unnamed folders under the path go"
+            );
             assert!(!gone(r"D:\r\a") && !gone(r"D:\r\a\kept"), "the root's folder and the folder above it stay");
         }
     }

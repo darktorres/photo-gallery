@@ -2093,7 +2093,12 @@ mod tests {
             let mut c = catalog(rules);
             let first = begin(&mut c);
             found_in(&mut c, first, r"D:\x", Found { volume: 1, file: 7, name: "a.jpg", size: 10, created: Some(5) });
-            found_in(&mut c, first, r"D:\x\two", Found { volume: 1, file: 7, name: "a.jpg", size: 10, created: Some(5) });
+            found_in(
+                &mut c,
+                first,
+                r"D:\x\two",
+                Found { volume: 1, file: 7, name: "a.jpg", size: 10, created: Some(5) },
+            );
             pair(&mut c, first, true);
             let (old, _, _) = row(&c, "a.jpg");
             let links: i64 = c.conn.query_row("SELECT count(*) FROM links", [], |r| r.get(0)).unwrap();
@@ -2104,7 +2109,8 @@ mod tests {
             let paired = pair(&mut c, second, true);
             assert_eq!((paired.replaced, paired.replaced_ids), (1, vec![FileId::new(old)]));
             assert_eq!(count(&c), 1, "the fresh row is gone: the old row took its place");
-            let file_ref: i64 = c.conn.query_row("SELECT file_ref FROM files WHERE id = ?1", [old], |r| r.get(0)).unwrap();
+            let file_ref: i64 =
+                c.conn.query_row("SELECT file_ref FROM files WHERE id = ?1", [old], |r| r.get(0)).unwrap();
             assert_eq!(file_ref, 9, "the old row now holds the new file's identity");
         }
     }

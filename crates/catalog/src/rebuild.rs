@@ -2386,14 +2386,26 @@ mod tests {
         assert!(matches!(rebuilt.carried, Carried::Rows { .. }), "the layout is carried, not refused");
         let conn = Connection::open(&path).unwrap();
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("SELECT count(*) FROM roots WHERE id = 1 AND folder_id = 3 AND added = 100"), 1, "the root keeps its folder");
-        assert_eq!(count("SELECT count(*) FROM scans WHERE id = 5 AND folder_id = 3 AND finished = 200"), 1, "the scan keeps its folder");
+        assert_eq!(
+            count("SELECT count(*) FROM roots WHERE id = 1 AND folder_id = 3 AND added = 100"),
+            1,
+            "the root keeps its folder"
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM scans WHERE id = 5 AND folder_id = 3 AND finished = 200"),
+            1,
+            "the scan keeps its folder"
+        );
         assert_eq!(
             count("SELECT count(*) FROM folder_failures WHERE root = 1 AND folder_id = 1 AND walk = 5"),
             1,
             "the failure keeps its root, folder and scan"
         );
-        assert_eq!(count("SELECT count(*) FROM notices WHERE root = 1 AND kind = 'unreadable'"), 1, "the notice keeps its root");
+        assert_eq!(
+            count("SELECT count(*) FROM notices WHERE root = 1 AND kind = 'unreadable'"),
+            1,
+            "the notice keeps its root"
+        );
         assert_eq!(count("SELECT count(*) FROM folders"), 2, "the folder tree is whole");
         assert_eq!(count("SELECT count(*) FROM links"), 2, "each file is its one link");
         assert_eq!(count("SELECT count(*) FROM files WHERE missing = 1"), 1, "the missing file stays missing");

@@ -1290,7 +1290,8 @@ mod tests {
         let first = begin(&mut c, &root);
         record_in(&mut c, first, r"D:\r", r"D:\r\one", "a.jpg", 42);
         record_in(&mut c, first, r"D:\r", r"D:\r\two", "a.jpg", 42);
-        let link_rows = |c: &Catalog| -> i64 { c.conn.query_row("SELECT count(*) FROM links", [], |r| r.get(0)).unwrap() };
+        let link_rows =
+            |c: &Catalog| -> i64 { c.conn.query_row("SELECT count(*) FROM links", [], |r| r.get(0)).unwrap() };
         let missing_links = |c: &Catalog| -> i64 {
             c.conn.query_row("SELECT count(*) FROM links WHERE missing = 1", [], |r| r.get(0)).unwrap()
         };

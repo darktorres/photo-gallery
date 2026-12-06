@@ -672,11 +672,8 @@ mod tests {
         let attached = Attached { dir: dir.clone(), vhd: vhd.clone() };
         std::fs::create_dir_all(first.join("images")).unwrap();
         for name in ["a.png", "b.png"] {
-            std::fs::write(
-                first.join("images").join(name),
-                pg_codec::fixtures::png_rgb(8, 8, &pixels).unwrap(),
-            )
-            .unwrap();
+            std::fs::write(first.join("images").join(name), pg_codec::fixtures::png_rgb(8, 8, &pixels).unwrap())
+                .unwrap();
         }
         pg_platform::mounts::Mounts::system().refresh();
         let catalog_path = dir.join("catalog.sqlite");

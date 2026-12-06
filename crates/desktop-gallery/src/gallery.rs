@@ -27,6 +27,8 @@ use std::sync::Arc;
 use crate::bridges::gallery_state::DetailsDelivery;
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use pg_client::revision::Ticket;
+use pg_desktop_core::fit::{self, FitOutcome};
+use pg_desktop_core::pump;
 use pg_model::details::Details;
 use pg_model::ids::FileId;
 use pg_span::Counts;
@@ -77,24 +79,35 @@ pub(super) fn publish_shown(file: Option<FileId>) {
 }
 
 /// Carry out `run` on the grid model, after the events already queued to it: the controller's model commands (rate,
-/// turn, list, border marks) and the thumbnail height come through here. The model registers itself when Qt makes it
-/// (`Initialize`), before the window sends it anything; so a `post` with no model is a bug, and is logged, not dropped.
+/// turn, list, border marks) and the thumbnail height come through here, and only the window's thread makes them. The
+/// model registers itself when Qt makes it (`Initialize`), before the window sends it anything. A reply from another
+/// thread goes to the Qt thread directly (`pump::deliver`), not through here. So a `post` with no model, or from another
+/// thread, is a bug: it is logged at error, with the thread's name, and dropped.
 pub fn post(run: impl FnOnce(Pin<&mut qobject::GalleryModel>) + Send + 'static) {
     MODEL.with(|model| match model.borrow().as_ref() {
         Some(thread) => pg_desktop_core::pump::deliver(thread, run),
-        None => tracing::warn!("a command reached the grid model before it was made; it wasn't carried out"),
+        None => tracing::error!(
+            thread = ?std::thread::current().name(),
+            "a command reached the grid model off the window's thread, or before it was made; it wasn't carried out"
+        ),
     });
 }
 
 impl cxx_qt::Initialize for qobject::GalleryModel {
-    /// Make this model the one the window's commands are carried out on (`post`), and the one a details read's answer
-    /// is delivered to. Qt calls this when the model is made.
+    /// Make this model the one the window's commands are carried out on (`post`), the one a details read's answer is
+    /// delivered to, and the one the viewer's fit outcomes are delivered to. Qt calls this when the model is made.
     fn initialize(mut self: Pin<&mut Self>) {
-        let thread = self.qt_thread();
-        MODEL.with(|model| *model.borrow_mut() = Some(thread));
-        let deliver: DetailsDelivery = Arc::new(|ticket: Ticket, file: FileId, details: Option<Details>| {
-            post(move |model| model.details_read(ticket, file, details));
+        MODEL.with(|model| *model.borrow_mut() = Some(self.qt_thread()));
+        // A details read's answer and a fit's outcome are made off the window's thread, so each is queued to the Qt thread
+        // here (`pump::deliver`), not through `post`.
+        let details_thread = self.qt_thread();
+        let deliver: DetailsDelivery = Arc::new(move |ticket: Ticket, file: FileId, details: Option<Details>| {
+            pump::deliver(&details_thread, move |model| model.details_read(ticket, file, details));
         });
         self.as_mut().rust_mut().details_delivery = Some(deliver);
+        let fit_thread = self.qt_thread();
+        fit::set_sink(Some(Arc::new(move |outcome: FitOutcome| {
+            pump::deliver(&fit_thread, move |model| model.fit_outcome(outcome.file, outcome.code));
+        })));
     }
 }

@@ -239,11 +239,6 @@ pub fn run(args: &[OsString]) -> i32 {
     // window's dark palette. The default on Windows, the native style, draws light system buttons regardless.
     let mut app = gui_app::new(args);
     app_icon::ffi::set_app_icon();
-    // The image providers' fit outcomes go to the gallery's model. The search crate sits below the gallery, so the window
-    // hands it the way there (`providers::on_fit_outcome`).
-    pg_desktop_search::providers::on_fit_outcome(|outcome| {
-        pg_desktop_gallery::gallery::post(move |model| model.fit_outcome(outcome.file, outcome.code))
-    });
     let mut engine = QQmlApplicationEngine::new();
     if let Some(mut engine) = engine.as_mut() {
         {

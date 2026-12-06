@@ -99,13 +99,15 @@ impl qobject::GalleryModel {
     /// is put in by `turned_read`.
     fn request_turned(&self) {
         let Some((ids, revision)) = self.grid.turned_request() else { return };
+        // The read's answer is made on the reader's thread: it is queued to the Qt thread, not posted (`gallery::post`).
+        let model = self.qt_thread();
         pg_desktop_core::app::session().entries(ids, move |read| {
             let Some(fresh) = pg_desktop_core::app::observe(Op::Reload, read, |e| Notice::ReloadFailed {
                 error: pg_model::notice::error_text(e),
             }) else {
                 return;
             };
-            crate::gallery::post(move |model| model.turned_read(revision, fresh));
+            pg_desktop_core::pump::deliver(&model, move |model| model.turned_read(revision, fresh));
         });
     }
 

@@ -5,6 +5,7 @@
 
 pub mod alert;
 pub mod app;
+pub mod fit;
 pub mod ledgers;
 pub mod list_diff;
 pub mod log_place;

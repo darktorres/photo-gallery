@@ -182,6 +182,14 @@ impl Default for GalleryRust {
     }
 }
 
+impl Drop for GalleryRust {
+    /// The model is gone, so a fit's outcome has nowhere to go (`fit::set_sink`). A live reload deletes the old window's
+    /// roots before it makes the new model, so this never clears a sink the new model set.
+    fn drop(&mut self) {
+        pg_desktop_core::fit::set_sink(None);
+    }
+}
+
 impl GalleryRust {
     /// The entry of an item as QML numbers it (`None` for -1, or past the list).
     pub fn entry(&self, item: i32) -> Option<&Entry> {

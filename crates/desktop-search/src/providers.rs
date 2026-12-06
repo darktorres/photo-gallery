@@ -17,7 +17,7 @@
 use crate::bridges::providers_bridge::ffi;
 
 use std::cell::RefCell;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cxx::UniquePtr;
 use pg_app::yandex::images::{Fetched, Waiter};
@@ -26,7 +26,6 @@ use cxx_qt_lib::QImage;
 use ffi::{ImageKind, PixelFormat, Pixels};
 
 use pg_client::image::{ImageRequest, Provider};
-use pg_model::ids::FileId;
 use pg_model::image::{ImageKey, View};
 use pg_model::size::ThumbHeight;
 use pg_model::turns::Turns;
@@ -193,26 +192,6 @@ fn fit_code(error: &Error) -> i32 {
     }
 }
 
-/// A fit of the viewer's picture, as its outcome goes to the sink (`on_fit_outcome`): the file the fit was for, and the code
-/// the model shows (`GalleryModel.viewedFitError`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FitOutcome {
-    /// The file the fit was for.
-    pub file: FileId,
-    /// 0 when the fit worked; else the failure's code (`fit_code`): 1 the original is unavailable, 2 it doesn't decode, 3 it
-    /// was being rewritten past the wait.
-    pub code: i32,
-}
-
-/// The sink the fit outcomes go to, set once by `on_fit_outcome`.
-static FIT_OUTCOME: OnceLock<Box<dyn Fn(FitOutcome) + Send + Sync>> = OnceLock::new();
-
-/// Sets the sink the fit outcomes go to. It is called on a provider's thread with each fit's outcome, so the App sets it once,
-/// to post the outcome to the gallery's model. Set once: a second one is ignored. Until one is set, the outcomes are dropped.
-pub fn on_fit_outcome(sink: impl Fn(FitOutcome) + Send + Sync + 'static) {
-    let _ = FIT_OUTCOME.set(Box::new(sink));
-}
-
 /// The image a request for `kind` and `id` (the URL's part after the provider's name, `pg_client::image`) asks for.
 pub fn load_image(kind: ImageKind, id: &str) -> Pixels {
     let provider = Provider::ALL.into_iter().find(|&p| kind_of(p) == kind);
@@ -237,9 +216,7 @@ pub fn load_image(kind: ImageKind, id: &str) -> Pixels {
     };
     if let Some(file) = fit {
         let code = result.as_ref().map_or_else(fit_code, |_| 0);
-        if let Some(sink) = FIT_OUTCOME.get() {
-            sink(FitOutcome { file, code });
-        }
+        pg_desktop_core::fit::report(pg_desktop_core::fit::FitOutcome { file, code });
     }
     result.unwrap_or_else(|e| {
         // An undecodable original is logged where the image layer finds it (once per file, while it is recent), so it is

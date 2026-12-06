@@ -331,11 +331,12 @@ mod windows {
         let mut disks = Vec::new();
         for number in disk_numbers(&volume)? {
             let (fact, file_backed) = fact_of_disk(number)?;
-            if file_backed && depth < MAX_HOST_DEPTH {
-                if let Some(host) = host_volume(&volume)? {
-                    disks.extend(disks_of_volume(&host, depth + 1)?);
-                    continue;
-                }
+            if file_backed
+                && depth < MAX_HOST_DEPTH
+                && let Some(host) = host_volume(&volume)?
+            {
+                disks.extend(disks_of_volume(&host, depth + 1)?);
+                continue;
             }
             disks.push(fact);
         }
@@ -1072,7 +1073,7 @@ mod elevated {
     #[test]
     #[ignore = "elevated shell and a test VHD"]
     fn elevated_vhd_root_is_its_hosts_drive() {
-        let dir = std::env::temp_dir().join(format!("pg-vhd-placement-{}", std::process::id()));
+        let dir = crate::testing::run_folder("scratch_platform", "vhd-placement").unwrap();
         let mount = dir.join("mnt");
         std::fs::create_dir_all(&mount).unwrap();
         let vhd = dir.join("placement.vhd");
@@ -1097,7 +1098,7 @@ mod elevated {
     #[test]
     #[ignore = "elevated shell and a test VHD"]
     fn elevated_nested_vhd_root_is_its_hosts_drive() {
-        let dir = std::env::temp_dir().join(format!("pg-vhd-nested-{}", std::process::id()));
+        let dir = crate::testing::run_folder("scratch_platform", "vhd-nested").unwrap();
         let outer_mount = dir.join("outer");
         let inner_mount = dir.join("inner");
         std::fs::create_dir_all(&outer_mount).unwrap();

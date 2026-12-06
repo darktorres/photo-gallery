@@ -42,8 +42,8 @@ upstream's `4d0065a2` are `7d5897ad` (the `qt-build-utils` pin described above) 
 and content-keyed caches for moc, qmlcachegen, rcc and C++ objects) are not described here.
 
 Both archives the build script makes (the call-initializer `cxx-qt-call-init-*` and the generated `cxx-qt-lib` library)
-are built with `/Brepro` passed to `lib.exe` (`reproducible_archive` in `crates/cxx-qt-build/src/lib.rs`, commit
-`427a4e65`). `lib.exe` stamps each member with the build time, so a clean rebuild gives different archive bytes, and
+are built with `/Brepro` passed to `lib.exe` (`reproducible_archive` in `427a4e65:crates/cxx-qt-build/src/lib.rs`, the
+fork's commit `427a4e65`). `lib.exe` stamps each member with the build time, so a clean rebuild gives different archive bytes, and
 kache keys archives by those bytes, so the archives missed the cache on every clean build. The flag is set only when the
 archiver is `lib.exe` on a `windows-msvc` target: `llvm-lib` already writes identical archives and rejects the flag.
 

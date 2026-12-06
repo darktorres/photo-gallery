@@ -311,7 +311,7 @@ mod tests {
             let hop: u32 = path.rsplit('/').next().and_then(|n| n.parse().ok()).unwrap_or(0);
             if hop < redirects {
                 format!(
-                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/hop/{}\r\nContent-Length: 0\r\n\r\n",
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     hop + 1
                 )
             } else {

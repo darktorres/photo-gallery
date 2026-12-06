@@ -37,12 +37,19 @@ def version_constants(text):
     return [m.group(1) for line in text.splitlines() if (m := CONST.match(line))]
 
 
+# Crates outside the workspace whose own `*VERSION` names (a Windows SDK struct version, say) are not ours to register.
+EXTERNAL_CRATES = {"windows_sys"}
+
+
 def reexports(text):
-    """The `use` items of `text` that import a `*VERSION` name from anywhere but the registry (`versions::`), as written."""
+    """The `use` items of `text` that import a `*VERSION` name from anywhere but the registry (`versions::`), as written.
+    An external crate's constant is not a version of this workspace, so an import from one is not a re-export."""
     return [
         " ".join(m.group(1).split())
         for m in USE.finditer(text)
-        if VERSION_NAME.search(m.group(1)) and "versions::" not in m.group(1)
+        if VERSION_NAME.search(m.group(1))
+        and "versions::" not in m.group(1)
+        and m.group(1).split("::")[0].strip() not in EXTERNAL_CRATES
     ]
 
 
@@ -67,6 +74,7 @@ class VersionRegistry(unittest.TestCase):
         self.assertEqual(reexports("    use pg_model::versions::{IMPORT_VERSION, THUMBS_VERSION};"), [])
         self.assertEqual(reexports("use pg_model::analysis::PLACEHOLDER_VERSION;"), ["pg_model::analysis::PLACEHOLDER_VERSION"])
         self.assertEqual(reexports("use crate::versions;"), [])
+        self.assertEqual(reexports("use windows_sys::Win32::Storage::Vhd::{STORAGE_DEPENDENCY_INFO_VERSION_2};"), [])
         self.assertEqual(version_constants("pub const MAX: usize = 25;"), [])
         self.assertEqual(version_constants("let version = 2;"), [])
         self.assertEqual(version_constants('assert_eq!(x, "const A_VERSION: i64");'), [])

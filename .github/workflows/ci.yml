@@ -378,6 +378,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cores"
           sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/cores/core.%e.%p"
 
+      # Ubuntu 24.04 and later restrict unprivileged user namespaces for processes AppArmor does not allow, which stops
+      # the kernel test of the mount-watch source from creating its namespace (the test is not written yet; it is step 7
+      # of docs/plans/VOLUME_OFFLINE_PLAN.md). Set here so that test can run on this job.
+      - name: Unprivileged user namespaces (for the mount-watch kernel test)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: QML tests
         id: qml
         run: |

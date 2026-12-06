@@ -279,6 +279,7 @@ def check(head):
         CHECKS,
         ["python3", "docker/check.py"],
         [*mounts(), *other_volume()],
+        flags=CHECK_FLAGS,
         env=["PG_TEST_OTHER_VOLUME=/other-volume"],
         workdir="/head" if head else "/work",
     )
@@ -304,6 +305,11 @@ def head_run(tag, target, command, flags=(), extra_mounts=(), env=()):
 # Gungraun runs valgrind under `setarch -R` (ASLR off, as the baseline was measured), which needs the personality
 # syscall with ADDR_NO_RANDOMIZE; Docker's default seccomp profile refuses it. Only the bench runs get this.
 BENCH_FLAGS = ["--security-opt", "seccomp=unconfined"]
+
+# The mount-watch kernel test creates a user namespace and mounts in it (step 7 of docs/plans/VOLUME_OFFLINE_PLAN.md).
+# Docker's default seccomp profile refuses `unshare` for a non-root user; measured in pg-dev: with seccomp unconfined it
+# succeeds, the AppArmor setting makes no difference inside the container.
+CHECK_FLAGS = ["--security-opt", "seccomp=unconfined"]
 
 
 def bench_source_mounts():

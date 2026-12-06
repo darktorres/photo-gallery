@@ -518,6 +518,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mountinfo_reads_points_past_any_number_of_optional_fields() {
+        let text = b"31 26 0:23 / /y rw - nfs4 host:/export rw\n\
+                     30 26 0:22 / /x rw shared:1 master:2 propagate_from:3 unbindable - ext4 /dev/sda1 rw\n\
+                     40 26 0:24 / /- rw - tmpfs tmpfs rw\n\
+                     41 26 0:25 /a\\040b /c\\040d rw shared:4 - cifs //host/share\\040-\\040x rw\n";
+        let p = PathRules::Posix;
+        let points: Vec<(Vec<u8>, Vec<u8>)> =
+            parse_mountinfo(text).iter().flat_map(|l| &l.points).map(|m| (p.join(&m.at), p.join(&m.shows))).collect();
+        assert_eq!(
+            points,
+            [
+                (b"/y".to_vec(), b"/".to_vec()),
+                (b"/x".to_vec(), b"/".to_vec()),
+                (b"/-".to_vec(), b"/".to_vec()),
+                (b"/c d".to_vec(), b"/a b".to_vec()),
+            ],
+            "zero, one and four optional fields, a point named '-', and a separator-like token in the source"
+        );
+    }
+
     /// The system's table and a scan agree on the folder the test runs in. Where the folder's volume has a stable identity,
     /// the table locates the folder on that volume, and gives its folder back as it is. Where it has none (a fuse or
     /// network mount, a container's overlay), the volume is refused, and the table locates the folder nowhere: it is not

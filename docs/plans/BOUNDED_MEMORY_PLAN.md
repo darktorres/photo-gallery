@@ -614,7 +614,7 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
 
 **Oracles.** Every equivalence oracle is the old code or SQL kept under `cfg(test)` or the `fixture` feature.
 
-**Order across plans.** The MFT plan's build order (its "Build order" section, build steps 0 to 10) places this plan's journal
+**Order across plans.** The MFT plan's build order (its "Build order" section, build steps 1 to 10) places this plan's journal
 pieces: §2.1's journal tables in build step 1, §1.6 in build step 2, the walk's changes (§3.1) in step 3, and the pass (§3.9)
 in step 4. `docs/plans/CATALOG_SIZE_PLAN.md` (the `mfolders` table and the `path_name_key` expression index) lands first
 (Q-N3, decided 2026-11-25), and its key replaces `order_key` in 3.6, 4.1 and 7.4; with in-place baseline edits the two need

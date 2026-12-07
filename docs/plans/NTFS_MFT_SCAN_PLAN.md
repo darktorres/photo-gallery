@@ -10,7 +10,6 @@ Ledger: one row per task, grouped by build step (the Build order table, under St
 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
-| **Build step 0. Collation: retired (decided 2026-12-07); no rows** | | | | |
 | **Build step 1. Catalog model** | | | | |
 | 1.1 | `links` table, indexes and per-name triggers (moved from `files`) | Built | `crates/catalog/src/baseline.sql` | — |
 | 1.2 | Folder tree per volume; `tree::move_folder` | Built | `crates/catalog/src/tree.rs` `move_folder` | — |
@@ -1247,7 +1246,6 @@ The table gives the order the steps are built in, and the steps are numbered in 
 
 | Build step | Name | Status (2026-12-07) | Needs |
 |---|---|---|---|
-| 0 | Collation | Retired (decided 2026-12-07); the row stays so the numbers hold | none |
 | 1 | Catalog model | Partly built | none |
 | 2 | USN platform (bounded §1.6) | Not built | none |
 | 3 | Walker records links and folders; the entry filter | Partly built | 1, 2 |
@@ -1259,7 +1257,7 @@ The table gives the order the steps are built in, and the steps are numbered in 
 | 9 | Live following | Not built | 4, 8 |
 | 10 | Measure | Partly done | 3, 4, 7, 8; J21 withdrawn |
 
-Steps 2 and 4 are the bounded-memory plan's USN platform (§1.6) and journal pass (§3.9). Their headings below point there, so every number from 0 to 10 has a heading.
+Steps 2 and 4 are the bounded-memory plan's USN platform (§1.6) and journal pass (§3.9). Their headings below point there, so every number from 1 to 10 has a heading.
 
 What the decisions of 2026-12-07 change in each build step:
 
@@ -1272,10 +1270,6 @@ What the decisions of 2026-12-07 change in each build step:
 - **Build step 8** routes the journal branch of the source choice to step 4 and needs O1 reconciled before row 8.4.
 - **Build step 9:** the doorbell and the eject test (pairing rule C; the eject test below).
 - **Build step 10** runs after steps 7 and 8.
-
-### Step 0. Collation: retired
-
-Build step 0 is retired (decided 2026-12-07). `collate`, `collation_key`, `is_table_independent` and `collation_ok` are gone, and `crates/` names none of them. The name key stays `PathRules::name_key` (`crates/model/src/rules.rs:287`) with its embedded table. Collisions are recorded, not merged; `CATALOG_SIZE_PLAN.md` (Collisions) holds the rule.
 
 ### Step 1. Catalog model: partly built (needs nothing)
 

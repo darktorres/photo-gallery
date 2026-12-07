@@ -257,3 +257,116 @@ fn an_orphan_park_is_released_at_start() {
     assert_eq!(c.next_write(0).unwrap().unwrap().file_id, FileId::new(1));
     assert_eq!(c.release_orphan_parks().unwrap(), 0);
 }
+
+/// The one-count `SELECT` of `sql` with `params`, read on `c`.
+fn count_with(c: &Catalog, sql: &str, params: impl rusqlite::Params) -> i64 {
+    c.conn.query_row(sql, params, |r| r.get(0)).unwrap()
+}
+
+/// Adds `n` folders under folder 1 (`D:\p`), each parked under root 1 at `recheck`: ids from 10000, named `g1`, `g2`, ...
+/// under `p`. Their keys are the tests' own, unique to each folder (no lookup reads them).
+fn add_parked_folders(c: &Catalog, n: i64, recheck: i64) {
+    c.conn
+        .execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+             SELECT 10000 + i, 1, CAST('g' || i AS BLOB), CAST('g' || i AS BLOB), (SELECT volume FROM folders WHERE id = 1),
+                    CAST('p\\g' || i AS BLOB), CAST('kf' || i AS BLOB), (SELECT mid FROM folders WHERE id = 1)
+             FROM k",
+            [n],
+        )
+        .unwrap();
+    c.conn
+        .execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO write_parked_folders(folder_id, root_id, recheck_at) SELECT 10000 + i, 1, ?2 FROM k",
+            params![n, recheck],
+        )
+        .unwrap();
+}
+
+/// Adds `n` library roots under the drive `D:`, each parked at `recheck` in `state`: ids from 10000 (the roots' folders and
+/// the roots alike), named `r1`, `r2`, ... The keys are the tests' own.
+fn add_parked_roots(c: &Catalog, n: i64, recheck: i64, state: i64) {
+    c.conn
+        .execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+             SELECT 10000 + i, (SELECT parent_id FROM folders WHERE id = 1), CAST('r' || i AS BLOB), CAST('r' || i AS BLOB),
+                    (SELECT volume FROM folders WHERE id = 1), CAST('r' || i AS BLOB), CAST('kr' || i AS BLOB),
+                    (SELECT mid FROM folders WHERE id = 1)
+             FROM k",
+            [n],
+        )
+        .unwrap();
+    c.conn
+        .execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO roots(id, folder_id, added) SELECT 10000 + i, 10000 + i, 0 FROM k",
+            [n],
+        )
+        .unwrap();
+    c.conn
+        .execute(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < ?1)
+             INSERT INTO write_parked_roots(root_id, folder_id, recheck_at, state)
+             SELECT 10000 + i, 10000 + i, ?2, ?3 FROM k",
+            params![n, recheck, state],
+        )
+        .unwrap();
+}
+
+/// A release that crosses the chunk boundary moves every folder parked until its drive is connected: the root and the
+/// folders of two chunks (the second one moves the one left over), and a second pass moves none.
+#[test]
+fn a_release_across_the_chunk_boundary_moves_every_folder() {
+    let (c, _) = two_queued();
+    let root = RootId::new(1);
+    let folders = CHUNK + 1;
+    add_parked_folders(&c, folders, UNTIL_RELEASED);
+    c.root_answer(root, Answer::Offline, 110).unwrap();
+    let serial = serial_of_d(&c);
+    assert_eq!(
+        c.release_parked_on(&[serial]).unwrap(),
+        u64::try_from(folders + 1).unwrap(),
+        "the root and each folder"
+    );
+    let due = c.parked_folders_due(root, 110, usize::try_from(2 * folders).unwrap()).unwrap();
+    assert_eq!(due.len(), usize::try_from(folders).unwrap(), "every released folder is due at once");
+    assert_eq!(c.release_parked_on(&[serial]).unwrap(), 0, "a second pass finds nothing to release");
+}
+
+/// A release that crosses the chunk boundary moves every root parked until its drive is connected, each in its own chunk.
+#[test]
+fn a_release_across_the_chunk_boundary_moves_every_root() {
+    let c = rooted_library();
+    let roots = CHUNK + 1;
+    add_parked_roots(&c, roots, UNTIL_RELEASED, ROOT_ABSENT);
+    let serial = serial_of_d(&c);
+    assert_eq!(c.release_parked_on(&[serial]).unwrap(), u64::try_from(roots).unwrap(), "every root");
+    let due = c.parked_roots_due(110, usize::try_from(2 * roots).unwrap()).unwrap();
+    assert_eq!(due.len(), usize::try_from(roots).unwrap(), "every released root is due at once");
+}
+
+/// A drive that goes flips every folder of its root past the chunk boundary (two full chunks and one more) to the offline
+/// mark, with the folder that answered offline: none is left on a finite schedule.
+#[test]
+fn park_folders_of_flips_every_folder_across_the_chunk_boundary() {
+    let (c, _) = two_queued();
+    let root = RootId::new(1);
+    let folders = 2 * CHUNK + 1;
+    add_parked_folders(&c, folders, 130);
+    c.folder_answer(FolderId::new(1), Answer::Offline, 110).unwrap();
+    let offline = count_with(
+        &c,
+        "SELECT count(*) FROM write_parked_folders WHERE root_id = ?1 AND recheck_at = ?2",
+        params![root.get(), UNTIL_RELEASED],
+    );
+    assert_eq!(offline, folders + 1, "folder 1 and every folder of the chunks");
+    let scheduled = count_with(
+        &c,
+        "SELECT count(*) FROM write_parked_folders WHERE root_id = ?1 AND recheck_at <> ?2",
+        params![root.get(), UNTIL_RELEASED],
+    );
+    assert_eq!(scheduled, 0, "no folder keeps a finite schedule");
+}

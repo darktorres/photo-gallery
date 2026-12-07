@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use pg_catalog::Catalog;
-use pg_model::location::Location;
+use pg_model::addition::Added;
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::Path as RulePath;
 use pg_platform::mounts::MountTable;
@@ -29,17 +29,6 @@ pub enum AddError {
     /// The catalog failed (see `pg_catalog::Error`).
     #[error(transparent)]
     Catalog(#[from] pg_catalog::Error),
-}
-
-/// A folder added to the library ([`add_folder`]).
-#[derive(Clone, Debug)]
-pub struct Added {
-    /// The folder as the catalog has it.
-    pub location: Location,
-    /// Its real path, as it was added: the notices about the add name it so (`FolderAlreadyAdded`).
-    pub folder: RulePath,
-    /// Whether it was new: one already in the library is no error.
-    pub new: bool,
 }
 
 /// Add the folder at `path` (exact) to the library: its real path (`names::normalize_path`), checked by the scanner's

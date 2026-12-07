@@ -28,6 +28,9 @@ Item {
     // Each change asks for a play or pause (Viewer.playRequests counts them).
     required property int playRequests
     onPlayRequestsChanged: togglePlay()
+    // Each change makes the picture be read again, when its drive came back (Viewer.recoveries counts them).
+    property int recoveries: 0
+    onRecoveriesChanged: recover()
     // The file (its catalog id): a video plays it as a device (VideoSource), an animation is read by AnimationPlayer.
     required property real fileId
     required property bool muted

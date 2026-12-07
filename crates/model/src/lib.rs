@@ -28,6 +28,7 @@ extern crate alloc;
 #[cfg(any(feature = "specta", test))]
 extern crate std;
 
+pub mod addition;
 pub mod analysis;
 pub mod cache;
 pub mod date;

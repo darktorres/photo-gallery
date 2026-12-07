@@ -17,6 +17,9 @@ Item {
     // between the cells is the model's constant (`GalleryModel.gap`).
     required property GalleryModel gallery
     readonly property real gap: root.gallery.gap
+    // The drives' states as the gallery holds them (a QList<int>): a var here, so it binds to the rows' list<int> with no
+    // static type to convert (the gallery's list type is cxx-qt's alias, not list<int>).
+    readonly property var volumeStatesOfGallery: root.gallery.volumeStates
     required property int current
     required property bool showBorders
     // The empty-list message: no library folders, a filter that matches nothing, or an import under way.
@@ -124,7 +127,7 @@ Item {
             onPooledChanged: root.pendingRevision++
             Component.onCompleted: root.pendingRevision++
             // The drives' legend: each cell reads its own by its file's volume id.
-            volumeStates: root.gallery.volumeStates
+            volumeStates: root.volumeStatesOfGallery
             volumeNotes: root.gallery.volumeNotes
             onCellClicked: itemIndex => {
                 root.cellClicked(itemIndex);

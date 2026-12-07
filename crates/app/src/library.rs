@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use pg_jobs::NoticeSink;
 use pg_jobs::events::Bus;
-use pg_library::folders::{AddError, Added};
+use pg_library::folders::AddError;
 use pg_library::mask::PassMask;
 use pg_library::runner::{JobWaker, Runner, RunnerConfig};
 use pg_library::shared::{FeatureCell, Generation, HeightCell};
+use pg_model::addition::Added;
 use pg_model::features::Features;
 use pg_model::ids::{FileId, RootId};
 use pg_model::job::Change;

@@ -124,10 +124,13 @@ Rectangle {
     function recoverPictures() {
         viewer.preloadsOn = false;
         viewer.preloadsOn = true;
+        viewer.recoveries++;
         viewer.picturesBack();
     }
+    // Each change makes the shown media start again (MediaView's onRecoveriesChanged), as the drive's return asks for it.
+    property int recoveries: 0
     // The picture's own parts answer it (their ids are in the picture's component, so the root cannot name them): the layers ask
-    // again, and the media starts again (see the Connections beside the media).
+    // again (see the Connections beside the layers).
     signal picturesBack
     // Whether the neighbours are preloaded (off for a moment, when recoverPictures makes them again).
     property bool preloadsOn: true
@@ -539,6 +542,7 @@ Rectangle {
                     sourceComponent: MediaView {
                         swapsAxes: viewportItem.swapsAxes(viewer.playerTurns)
                         playRequests: viewer.playRequests
+                        recoveries: viewer.recoveries
                         kind: viewer.kind
                         still: viewer.still
                         zen: viewer.zen
@@ -561,15 +565,12 @@ Rectangle {
                     }
                 }
 
-                // The shown item's drive came back (Viewer.recoverPictures): the layers ask for their pictures again, and the media
-                // starts again.
+                // The shown item's drive came back (Viewer.recoverPictures): the layers ask for their pictures again (the media
+                // starts again by Viewer.recoveries).
                 Connections {
                     target: viewer
                     function onPicturesBack() {
                         layers.retry();
-                        const shownMedia = mediaLoader.item as MediaView;
-                        if (shownMedia)
-                            shownMedia.recover();
                     }
                 }
 

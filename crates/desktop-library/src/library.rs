@@ -15,7 +15,7 @@ use std::path::Path;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
 use pg_client::revision::Ticket;
-use pg_library::folders::Added;
+use pg_model::addition::Added;
 use pg_model::ids::RootId;
 use pg_model::job::{Cause, Change};
 use pg_model::location::Location;

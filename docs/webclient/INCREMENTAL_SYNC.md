@@ -131,7 +131,7 @@ Findings that change the picture:
 - Session extension: needs every writer attached; does not solve retention or bulk.
 - Version vectors and CRDTs: refuted for this problem.
 - Per-listing materialised server structures: survive if the "no per-listing server state" constraint is relaxed. The
-  bounded-memory plan's grid already keeps per-listing sorted runs on disk (BOUNDED_MEMORY_PLAN.md line 78), refreshed in
+  bounded-memory plan's grid already keeps per-listing sorted runs on disk (`BOUNDED_MEMORY_PLAN.md` §2, "Grid list, sorted list, refresh"), refreshed in
   O(changes x log n). Not tested for sync.
 
 Conflicts across the docs (the full list is in the validation report): the bounded plan caps reads at 2 s (D31); the design
@@ -156,7 +156,7 @@ is O(changed) in one place and O(N) in another. The earlier migration 10 plan ("
   70M, 4.48 GB per device at the proposed cap of four, 16 GB per listing at 1B. The 56-byte figure is the desktop `Entry`
   (`crates/model/src/grid.rs:41`), not a server cost.
 - **Client memory.** One index replica is 1.12 GB at 70M. Two replicas plus a spare for the merge is about 3.4 GB on the
-  phone, against the bounded plan's grid target of about 11 MiB client (`BOUNDED_MEMORY_PLAN.md:78`).
+  phone, against the bounded plan's grid target of about 11 MiB client (`BOUNDED_MEMORY_PLAN.md` §2).
 - **Session extension (added approach).** Not enabled: rusqlite is built with `bundled, collation, fallible_uint,
   functions, hooks` (the `rusqlite` entry in `[workspace.dependencies]`). It needs every writer connection attached, and does not solve retention or bulk.
 - **Model results.** `scratchpad\semantics\model.py` (Python model of RECONCILED 4.4, not the Rust code): S1 unpaired flip
@@ -187,7 +187,7 @@ The agent's findings above are kept as written. These are the later decisions, a
      marker is needed.
    - Scroll anchors are keys, which needs keyset paging. The design rejected keyset paging (`RECONCILED:454`), so this
      reverses that decision.
-   - Layout comes from server checkpoints every 4096 items (`BOUNDED_MEMORY_PLAN.md:1484`). A removal reflows the rows
+   - Layout comes from server checkpoints every 4096 items (`BOUNDED_MEMORY_PLAN.md` step 7.7, probe P8). A removal reflows the rows
      after it, and the bounded plan's frozen tail caps the cost.
    - The owner's question that led here: removing a file from the client on a server 404 is not enough. A 404 is only
      seen when the client asks for that file, and an off-screen removal never reaches the copy, so the count, the scroll
@@ -232,7 +232,7 @@ replica-equals-fresh-read check until the Rust model test exists (`WEB_CLIENT_DE
 ### Track B: sync architecture (follows decision 1)
 
 - **B1. Spike: per-listing runs as the delta source.** Read the bounded-memory plan's grid section (`BOUNDED_MEMORY_PLAN.md`
-  around line 1437 to 1560, and the sorted-run design at line 78). Measure: one change refreshes its run in O(log n) at
+  steps 7.3 to 7.8, and §2's "Grid list, sorted list, refresh"). Measure: one change refreshes its run in O(log n) at
   2M rows, and the disk size per listing. Output: a number for disk per listing at 70M.
 - **B2. Rewrite the delta.** Replace `RECONCILED 4.4` (the O(N) pass) with run-based deltas. Drop the global `C` bound
   (step 5), which counts changes outside the listing.
@@ -246,7 +246,7 @@ replica-equals-fresh-read check until the Rust model test exists (`WEB_CLIENT_DE
 - **B6. Set digest.** `WEB_CLIENT_DESIGN.md:467` says O(changed); `RECONCILED.md:969` says O(N). Pick one. A commutative
   sum makes it O(changed) on the client.
 - **B7. Replica shape.** A full 16 B/item array is 1.12 GB per listing at 70M. The bounded plan targets a window plus
-  checkpoints (about 11 MiB client at 1B, `BOUNDED_MEMORY_PLAN.md:78`). Decide: full array or window. Decision D-shape
+  checkpoints (about 11 MiB client at 1B, `BOUNDED_MEMORY_PLAN.md` §2). Decide: full array or window. Decision D-shape
   below.
 - **B8. Notice channel.** `RECONCILED 4.9` still specifies POST polling. The owner accepted WebSocket (TECH O27). Update
   the doc.
@@ -256,7 +256,7 @@ replica-equals-fresh-read check until the Rust model test exists (`WEB_CLIENT_DE
 ### Owner decisions needed
 
 - **D-bulk.** For bulk events (A4): a bulk marker that forces Full, or per-row stamps? The bounded plan suppresses the
-  changed stamp during upgrades (D8, D20, line 686), so the two conflict. Recommendation: a bulk marker, so the events are
+  changed stamp during upgrades (D8, D20, step 2.5), so the two conflict. Recommendation: a bulk marker, so the events are
   visible to clients and the upgrade still converges.
 - **D-floor.** A device signed out for a year pins the floor forever under B3. Options: (a) owner revokes it; (b) the
   floor ignores devices unseen for N days, and a return forces a Full. Recommendation: (a), with a notice to the owner.

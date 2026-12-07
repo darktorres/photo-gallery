@@ -1,6 +1,6 @@
 # Plan: scanning NTFS volumes from the MFT, kept current by the USN journal
 
-> Record: content as of commit `498ad896`, 2026-12-07.
+> Record: content as of commit `703cc034`, 2026-12-05.
 
 Status and line citations were re-checked against `main` at `703cc034` (2026-12-05). Dates on decisions are the dates they were made, and "user decision" marks the user's own decisions. Step numbers name this plan's build steps, which keep their numbers; the build order is under Steps, and a sentence that depends on the order also names its build step. Alternatives weighed and not taken are under Rejected alternatives; the history is in git.
 

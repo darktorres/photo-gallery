@@ -4,6 +4,7 @@
 pub mod append;
 pub mod args;
 pub mod audio;
+pub mod backoff;
 pub mod clock;
 pub mod diag;
 pub mod dir;

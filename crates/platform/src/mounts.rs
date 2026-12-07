@@ -3,9 +3,11 @@
 //! its place on the volume, and a volume keeps its identity (its stable serial, [`crate::dir::Lister::stable_volume`])
 //! under whatever letter it is given. The table turns the one into the other at the edges: the location of a path the
 //! user gives ([`MountTable::locate`]), and the path the system opens for a location ([`MountTable::full`]). A volume in
-//! no mount is offline. A mount whose volume has no stable identity, or shares one with another device, is refused: the
-//! table keeps its points, so a folder under them is located nowhere, rather than on the volume above it (the owner's
-//! decision of 2026-12-03). This is also the mounted-volumes listing of `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
+//! no mount is offline, or unavailable when the records name it and its mount could not be read. A mount whose volume has
+//! no stable identity, or shares one with another device, is refused: the table keeps its points, so a folder under them is
+//! located nowhere, rather than on the volume above it (the owner's decision of 2026-12-03). A mount whose identity is not
+//! read yet is unready, and is refused the same way until it is. This is also the mounted-volumes listing of
+//! `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
 //!
 //! A table is a value: the system's ([`read_system`], read at start and again when a device comes or goes), or one a test
 //! makes ([`MountTable::new`]). [`Mounts`] holds the table the app reads, and [`MountsWriter`] is the only way to replace
@@ -13,6 +15,7 @@
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows volume enumeration calls"))]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -21,10 +24,15 @@ use pg_model::location::{Location, ShowLocation};
 use pg_model::name::Name;
 use pg_model::rules::{Path as RulePath, PathRules};
 
+mod label;
 mod points;
+mod reader;
+mod source;
 
-use points::Listed;
-pub use points::MountPoint;
+pub use label::display_label;
+pub use points::{Identity, Listed, MountPoint};
+pub use reader::{CEILING, DEADLINE, Identify, Listing, Probe, SystemReader};
+pub use source::{Event, EventKind, MountSource, ReadKey, Sink, Watching};
 
 /// One volume, as it is mounted now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,28 +47,92 @@ pub struct Mount {
     pub points: Vec<MountPoint>,
 }
 
+/// Why a mount point is refused: a folder under it has no volume to be located on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Refusal {
+    /// The volume has no stable identity of its own: a file system without file IDs, or a mount point another mount covers.
+    NoIdentity,
+    /// The volume's identity is shared with another device (a clone of a disk): both are refused.
+    Shared,
+    /// An automount point: the system mounts it on first use, so until then it is no volume.
+    Automount,
+}
+
+/// A mount whose identity is not read yet, or whose read failed: its volume is not known, so a folder under its points is
+/// located nowhere (as for a refused mount), and the reader retries it on its backoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unready {
+    /// The system's name of the volume (empty elsewhere than Windows).
+    pub guid_path: String,
+    /// Where it is mounted.
+    pub points: Vec<RulePath>,
+}
+
+/// A volume's status in a table: mounted, not mounted and known to the records (its mount could not be read), or not
+/// mounted at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Mounted: its folders can be opened.
+    Online,
+    /// Not mounted.
+    Offline,
+    /// Not mounted, and the records name it, but its mount could not be read: it may be there, and is not usable now.
+    Unavailable,
+}
+
+/// What a root folder's place on its volume is, at one table: the volume's GUID, the mount point the system opens the root
+/// through (`None` when the volume is offline), and the mount points of the volume that show the root's place, sorted. A
+/// root's fingerprint changes only when its mount point or its volume's GUID changes; an added letter that shows another
+/// part of the volume changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fingerprint {
+    guid: String,
+    point: Option<Vec<u8>>,
+    shows: Vec<Vec<u8>>,
+}
+
 /// The mounted volumes, each once, with the rules their mount points are written under. A volume that is in none of them
-/// is offline. The refused mount points are kept apart: a folder under one has no volume to be located on.
+/// is offline. The refused and the unready mount points are kept apart: a folder under one has no volume to be located on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountTable {
     rules: PathRules,
+    /// Sorted by volume, so two tables of the same mounts are equal whatever order they were listed in.
     mounts: Vec<Mount>,
-    refused: Vec<RulePath>,
-    /// Whether the table was read (or made by a test): `false` for [`MountTable::unknown`], which is no read yet.
+    /// The refused mount points, with why. Sorted.
+    refused: Vec<(RulePath, Refusal)>,
+    /// The mounts whose identity is not read. Sorted.
+    unready: Vec<Unready>,
+    /// The volumes the records name, with no mount, whose mount could not be read ([`MountTable::with_overlay`]).
+    unavailable: BTreeSet<u64>,
+    /// The drive names of the offline volumes the records know ([`MountTable::with_overlay`]), cleaned for display.
+    names: BTreeMap<u64, String>,
+    /// Whether the table was read (or made by a test): `false` for [`MountTable::unknown`].
     known: bool,
 }
 
 impl MountTable {
     /// A table with no volume mounted, under `rules`: a read that found nothing mounted, or a test's known drives.
     pub fn empty(rules: PathRules) -> MountTable {
-        MountTable { rules, mounts: Vec::new(), refused: Vec::new(), known: true }
+        MountTable::blank(rules, true)
     }
 
     /// The table before any read has succeeded, under `rules`: no volume is known to be mounted, and the table says so
     /// ([`MountTable::known`] is `false`). The app's fallback when the system's table can't be read, and a headless
     /// run's default: the catalog's full paths are not placed by a table that is not known.
     pub fn unknown(rules: PathRules) -> MountTable {
-        MountTable { rules, mounts: Vec::new(), refused: Vec::new(), known: false }
+        MountTable::blank(rules, false)
+    }
+
+    fn blank(rules: PathRules, known: bool) -> MountTable {
+        MountTable {
+            rules,
+            mounts: Vec::new(),
+            refused: Vec::new(),
+            unready: Vec::new(),
+            unavailable: BTreeSet::new(),
+            names: BTreeMap::new(),
+            known,
+        }
     }
 
     /// Whether the table was read, or made by a test: `false` for [`MountTable::unknown`].
@@ -71,9 +143,27 @@ impl MountTable {
     /// The table with `refused` mount points added: the mounts whose volume has no stable identity, or shares one with
     /// another device. A folder under one of them is located nowhere.
     #[must_use]
-    pub fn with_refused(mut self, refused: Vec<RulePath>) -> MountTable {
+    pub fn with_refused(mut self, refused: Vec<(RulePath, Refusal)>) -> MountTable {
         self.refused = refused;
-        self
+        self.settled()
+    }
+
+    /// The table with `unready` mounts: their identity is not read. A folder under one of them is located nowhere.
+    #[must_use]
+    pub fn with_unready(mut self, unready: Vec<Unready>) -> MountTable {
+        self.unready = unready;
+        self.settled()
+    }
+
+    /// The table with the records' overlay: `unavailable` are the volumes the records name whose mount could not be read,
+    /// and `names` the drive names of the volumes the records know (each cleaned with [`display_label`], so a name cannot
+    /// fake a path). The table is borrowed and cloned: the worker keeps the raw table and applies the overlay to it.
+    #[must_use]
+    pub fn with_overlay(&self, unavailable: &BTreeSet<u64>, names: &BTreeMap<u64, String>) -> MountTable {
+        let mut table = self.clone();
+        table.unavailable = unavailable.clone();
+        table.names = names.iter().map(|(volume, name)| (*volume, display_label(name))).collect();
+        table
     }
 
     /// The table of `mounts`, whose points are written under `rules`. Two mounts of one volume (a Linux bind mount, a volume at a drive and a folder) are one,
@@ -101,7 +191,18 @@ impl MountTable {
             m.points.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
             m.points.dedup();
         }
-        MountTable { rules, mounts: merged, refused: Vec::new(), known: true }
+        MountTable { mounts: merged, known: true, ..MountTable::blank(rules, true) }.settled()
+    }
+
+    /// Puts the lists in their one order, so equal tables compare equal whatever order they were built in.
+    fn settled(mut self) -> MountTable {
+        self.mounts.sort_by_key(|m| m.volume);
+        let rules = self.rules;
+        self.refused.sort_by_key(|(at, reason)| (rules.join(at), *reason));
+        self.refused.dedup();
+        self.unready.sort_by_key(|u| (u.guid_path.clone(), u.points.iter().map(|p| rules.join(p)).collect::<Vec<_>>()));
+        self.unready.dedup();
+        self
     }
 
     /// The rules the mount points, and the paths the table makes, are written under.
@@ -109,9 +210,19 @@ impl MountTable {
         self.rules
     }
 
-    /// The mounted volumes.
+    /// The mounted volumes, sorted by serial.
     pub fn mounts(&self) -> &[Mount] {
         &self.mounts
+    }
+
+    /// The refused mount points, and why.
+    pub fn refusals(&self) -> &[(RulePath, Refusal)] {
+        &self.refused
+    }
+
+    /// The mounts whose identity is not read.
+    pub fn unready(&self) -> &[Unready] {
+        &self.unready
     }
 
     /// The full path's bytes (the rules' join) of the file `name` in the folder whose place is stored as `place` on
@@ -127,18 +238,31 @@ impl MountTable {
         self.mounts.iter().find(|m| m.volume == volume)
     }
 
+    /// Whether `volume` is mounted, not mounted and known to the records as unavailable, or not mounted at all. A volume
+    /// that is mounted is online, whatever the unready list says.
+    pub fn status_of(&self, volume: u64) -> Status {
+        if self.mount_of(volume).is_some() {
+            Status::Online
+        } else if self.unavailable.contains(&volume) {
+            Status::Unavailable
+        } else {
+            Status::Offline
+        }
+    }
+
     /// The location of the full path `path`: the volume and place of the deepest mount point the path is under (so a
     /// folder mounted inside another volume is its own volume's), the place being what that point shows followed by the
-    /// rest of the path. `None` when no mounted volume holds it, or when the deepest mount point is a refused one: a
-    /// volume with no stable identity is refused, so a folder under it is not placed on the volume above it.
+    /// rest of the path. `None` when no mounted volume holds it, or when the deepest mount point is a refused or an unready
+    /// one: a volume with no identity (yet) is not placed on the volume above it.
     pub fn locate(&self, path: &RulePath) -> Option<Location> {
         let rules = self.rules;
-        // (the volume, where it is mounted, what it shows there): a refused mount has no volume and shows nothing.
+        // (the volume, where it is mounted, what it shows there): a refused or unready mount has no volume and shows nothing.
         let identified =
             self.mounts.iter().flat_map(|m| m.points.iter().map(move |p| (Some(m.volume), &p.at, Some(&p.shows))));
-        let refused = self.refused.iter().map(|at| (None, at, None));
+        let blocked = self.refused.iter().map(|(at, _)| at).chain(self.unready.iter().flat_map(|u| u.points.iter()));
+        let blocked = blocked.map(|at| (None, at, None));
         let (volume, at, shows) = identified
-            .chain(refused)
+            .chain(blocked)
             .filter(|(_, at, _)| rules.is_under(path, at))
             .max_by_key(|(_, at, _)| at.parts.len())?;
         let (volume, shows) = (volume?, shows?);
@@ -154,8 +278,38 @@ impl MountTable {
         Some(RulePath { anchor: point.at.anchor.clone(), parts: point.at.parts.iter().chain(rest).cloned().collect() })
     }
 
+    /// What `loc`'s place is on its volume at this table (see [`Fingerprint`]). Total: an offline volume's fingerprint has
+    /// no GUID, no point and no shows.
+    pub fn fingerprint(&self, root: &Location) -> Fingerprint {
+        let rules = self.rules;
+        let Some(mount) = self.mount_of(root.volume()) else {
+            return Fingerprint { guid: String::new(), point: None, shows: Vec::new() };
+        };
+        let place = root.place();
+        let point = mount.points.iter().find(|p| rules.is_under(place, &p.shows)).map(|p| rules.join(&p.at));
+        let mut shows: Vec<Vec<u8>> =
+            mount.points.iter().filter(|p| rules.is_under(place, &p.shows)).map(|p| rules.join(&p.at)).collect();
+        shows.sort();
+        Fingerprint { guid: mount.guid_path.clone(), point, shows }
+    }
+
+    /// Whether the two tables show the same to a consumer: the same mounts, unready mounts, unavailable volumes and drive
+    /// names, and the same `known`. A change of the refused mounts alone does not count.
+    pub fn same_for_consumers(&self, other: &MountTable) -> bool {
+        self.mounts == other.mounts
+            && self.unready == other.unready
+            && self.unavailable == other.unavailable
+            && self.names == other.names
+            && self.known == other.known
+    }
+
+    /// The path the system opens for `loc`, shown the way a user reads it.
+    fn shown_place(&self, loc: &Location) -> String {
+        self.rules.display(loc.place())
+    }
+
     /// The name a volume is shown by (a tree row's volumes): where it is mounted first, its drive (`D:`) or its folder
-    /// (`/mnt/photos`); its serial in hex while it is offline, as [`PathRules::display_location`] shows it.
+    /// (`/mnt/photos`). While it is offline, its drive name when the records know one, else its serial in hex.
     pub fn volume_name(&self, volume: u64) -> String {
         match self.mount_of(volume).and_then(|m| m.points.first()) {
             Some(point) if point.at.parts.is_empty() => {
@@ -163,16 +317,31 @@ impl MountTable {
                 anchor.trim_end_matches(char::from(self.rules.sep_byte())).to_string()
             }
             Some(point) => self.rules.display(&point.at),
-            None => format!("[{volume:016x}]"),
+            None => match self.names.get(&volume) {
+                Some(name) => name.clone(),
+                None => format!("[{volume:016x}]"),
+            },
         }
     }
 }
 
-/// A location is shown at the path it is mounted at now; an offline one by its volume's serial and its place
-/// ([`PathRules::display_location`]).
+impl Fingerprint {
+    /// The volume's GUID path at the time of the fingerprint (empty for an offline volume, and on Linux).
+    pub fn guid(&self) -> &str {
+        &self.guid
+    }
+}
+
+/// A location is shown at the path it is mounted at now; an offline one by its volume's name, or its serial, and its place.
 impl ShowLocation for MountTable {
     fn show(&self, loc: &Location) -> String {
-        self.full(loc).map_or_else(|| self.rules.display_location(loc), |path| self.rules.display(&path))
+        match self.full(loc) {
+            Some(path) => self.rules.display(&path),
+            None => match self.names.get(&loc.volume()) {
+                Some(name) => format!("[{name}]{}", self.shown_place(loc)),
+                None => self.rules.display_location(loc),
+            },
+        }
     }
 
     fn rules(&self) -> PathRules {
@@ -201,8 +370,8 @@ fn order_key(p: &MountPoint) -> (usize, usize, &[u8], &[Name]) {
 #[derive(Debug)]
 pub struct Mounts {
     table: RwLock<Arc<MountTable>>,
-    /// Counts the replacements. The writer bumps it after each swap, with `Release`; a reader loads it with `Acquire`
-    /// before it takes the table, so it never holds a generation older than the table it then reads.
+    /// Counts the replacements that changed the table. The writer bumps it after each swap, with `Release`; a reader loads it
+    /// with `Acquire` before it takes the table, so it never holds a generation older than the table it then reads.
     generation: AtomicU64,
 }
 
@@ -228,10 +397,22 @@ impl Mounts {
         self.table.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// The number of replacements of the table so far: it changes whenever the table does.
+    /// The number of replacements of the table so far that changed it.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+}
+
+/// What a replacement of the table changed: the table it replaced, whether anything differs at all (`differs`: the
+/// generation counts it), and whether what consumers read differs (`visible`: the listeners and the bus are told only then).
+#[derive(Clone, Debug)]
+pub struct Replaced {
+    /// The table before the replacement.
+    pub old: Arc<MountTable>,
+    /// Whether the new table differs from the old one in any field.
+    pub differs: bool,
+    /// Whether consumers would read something different ([`MountTable::same_for_consumers`]).
+    pub visible: bool,
 }
 
 /// The one way to replace a [`Mounts`] table: [`MountsWriter::set`] with a table of its own, or [`MountsWriter::refresh`]
@@ -242,21 +423,28 @@ pub struct MountsWriter {
 }
 
 impl MountsWriter {
-    /// The table is `table` from now on.
-    pub fn set(&self, table: MountTable) {
-        let old = {
+    /// The table is `table` from now on. The comparison is made under the write lock, so it is the one the swap makes.
+    pub fn set(&self, table: MountTable) -> Replaced {
+        let (old, differs, visible) = {
             let mut current = self.mounts.table.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *current, Arc::new(table))
+            let differs = **current != table;
+            let visible = !current.same_for_consumers(&table);
+            // The swap is first, then the count: a reader that sees the new generation sees the table it counts.
+            let old = std::mem::replace(&mut *current, Arc::new(table));
+            (old, differs, visible)
         };
-        // The replacements' generation is bumped after the swap, so a reader that sees it sees the table it counts.
-        self.mounts.generation.fetch_add(1, Ordering::Release);
-        drop(old);
+        if differs {
+            self.mounts.generation.fetch_add(1, Ordering::Release);
+        }
+        Replaced { old, differs, visible }
     }
 
     /// The system's table read again. A failed read keeps the table as it was, and says why.
     pub fn refresh(&self) {
         match read_system() {
-            Ok(table) => self.set(table),
+            Ok(table) => {
+                self.set(table);
+            }
             Err(e) => crate::diag::failure("mounts_unreadable", &e.to_string()),
         }
     }
@@ -271,78 +459,26 @@ pub(crate) fn read_or_unknown() -> MountTable {
     })
 }
 
-/// The system's mounted volumes, each with the stable identity a scan reads from a folder on it. A mount whose identity
-/// can't be read (a file system without file IDs, a drive not ready, a mount point that is a file) or is not stable (a
-/// Linux file system with no UUID: no root can be on it) is left out, as are the pseudo file systems (`/proc`, `/sys`).
+/// The system's mounted volumes, each with the stable identity a scan reads from a folder on it, read now by a fresh
+/// [`SystemReader`]. A mount whose identity can't be read is unready; one with no stable identity (a file system without
+/// file IDs, a Linux file system with no UUID, a mount another covers) is refused; the pseudo file systems (`/proc`,
+/// `/sys`) are left out.
 pub fn read_system() -> io::Result<MountTable> {
-    let rules = crate::native::PATH_RULES;
-    let mut lister = crate::dir::Lister::new();
-    // Each identified mount, with the device it is on, and the mount points of the refused ones.
-    let mut found: Vec<(Option<u64>, Mount)> = Vec::new();
-    let mut refused: Vec<RulePath> = Vec::new();
-    for Listed { guid_path, label, points } in listed()? {
-        let Some(first) = points.first() else { continue };
-        // The point as the lister opens a folder: without a trailing separator (`D:` for `D:\`, which it adds back),
-        // except the POSIX root, which is only its separator.
-        let mut bytes = rules.join(&first.at);
-        if bytes.len() > 1 && bytes.last() == Some(&rules.sep_byte()) {
-            bytes.pop();
-        }
-        let units = crate::names::units_of(&bytes);
-        if pseudo(&units) {
-            continue;
-        }
-        let identity = lister.open(&units).and_then(|dir| Ok((lister.device(&dir), lister.stable_volume(&dir)?)));
-        match identity {
-            Ok((device, Some(volume))) => found.push((device, Mount { volume, label, guid_path, points })),
-            Ok((_, None)) => {
-                tracing::trace!(point = %rules.display(&first.at), "mounts.no_stable_identity");
-                refused.extend(points.into_iter().map(|p| p.at));
-            }
-            Err(e) => {
-                tracing::trace!(point = %rules.display(&first.at), error = %e, "mounts.identity_unreadable");
-                refused.extend(points.into_iter().map(|p| p.at));
-            }
-        }
-    }
-    // Two devices with one identity (a clone of a disk) are refused, both of them, so the table does not depend on the
-    // order the system lists them in. The mounts of one device (a bind mount) are one volume, merged by the table.
-    let mut mounts = Vec::new();
-    for (device, mount) in &found {
-        let shared = found.iter().any(|(other, m)| m.volume == mount.volume && other != device);
-        if shared {
-            tracing::trace!(volume = mount.volume, "mounts.shared_identity");
-            refused.extend(mount.points.iter().map(|p| p.at.clone()));
-        } else {
-            mounts.push(mount.clone());
-        }
-    }
-    Ok(MountTable::new(rules, mounts).with_refused(refused))
-}
-
-/// Whether the mount at `units` is a pseudo file system (Linux: the kernel's own entries, not files).
-#[cfg(target_os = "linux")]
-fn pseudo(units: &[crate::native::Unit]) -> bool {
-    crate::dir::fs_type(units).is_ok_and(|t| matches!(crate::dir::fs_kind(t), Some(crate::dir::FsKind::Pseudo(_))))
-}
-
-/// Elsewhere every mount the system lists is a volume.
-#[cfg(not(target_os = "linux"))]
-fn pseudo(_units: &[crate::native::Unit]) -> bool {
-    false
+    SystemReader::system().read(&BTreeSet::new(), true)
 }
 
 #[cfg(windows)]
-use self::windows::listed;
+use self::windows::{identify, listed};
 
 #[cfg(target_os = "linux")]
-use self::linux::listed;
+use self::linux::{identify, listed};
 
 #[cfg(not(any(windows, target_os = "linux")))]
-use self::unsupported::listed;
+use self::unsupported::{identify, listed};
 
 /// Windows: every volume (`FindFirstVolumeW`), its mount points (`GetVolumePathNamesForVolumeNameW`), each showing the
-/// whole volume, and its label (`GetVolumeInformationW`).
+/// whole volume. The identity is read from the volume's GUID path (not a letter), so a volume with no letter is read too,
+/// and its label with `GetVolumeInformationW`.
 #[cfg(windows)]
 mod windows {
     use std::io;
@@ -353,8 +489,11 @@ mod windows {
     use windows_sys::Win32::Storage::FileSystem::{
         FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SetThreadErrorMode};
 
-    use super::points::{Listed, MountPoint};
+    use super::Probe;
+    use super::points::{Identity, Listed, MountPoint};
+    use super::{ReadKey, display_label};
 
     pub(super) fn listed() -> io::Result<Vec<Listed>> {
         let mut name = vec![0u16; 64];
@@ -371,7 +510,15 @@ mod windows {
                 Ok(points) => points,
                 Err(e) => break Err(e),
             };
-            out.push(Listed { guid_path: String::from_utf16_lossy(&guid), label: label(&guid), points });
+            let guid_path = String::from_utf16_lossy(&guid);
+            out.push(Listed {
+                key: ReadKey::volume_guid(&guid_path),
+                guid_path,
+                points,
+                device: None,
+                fstype: String::new(),
+                preset: None,
+            });
             // SAFETY: `find` is the open search; `name` is writable for its length.
             if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), len) } == 0 {
                 let e = io::Error::last_os_error();
@@ -381,6 +528,22 @@ mod windows {
         // SAFETY: `find` came from FindFirstVolumeW and is closed only here.
         unsafe { FindVolumeClose(find) };
         result
+    }
+
+    /// The identity of the volume at its GUID path: opened as a folder, its serial, its device and its label. A
+    /// volume with no stable serial is no volume ([`Probe::NoIdentity`]). Runs on the reader's thread: the mode keeps a
+    /// removed disk's "no disk" dialog from waiting for a click.
+    pub(super) fn identify(listed: &Listed) -> io::Result<Probe> {
+        let mut old = 0;
+        // SAFETY: `old` is a valid out-pointer for the previous mode; the new mode is a plain flag.
+        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, &mut old) };
+        let mut lister = crate::dir::Lister::new();
+        let dir = lister.open(&crate::names::units_of(listed.guid_path.as_bytes()))?;
+        let device = lister.device(&dir);
+        match lister.stable_volume(&dir)? {
+            Some(volume) => Ok(Probe::Identified(Identity { volume, device, label: label(&listed.guid_path) })),
+            None => Ok(Probe::NoIdentity),
+        }
     }
 
     /// The mount points of the volume `guid` (its GUID path, with its trailing backslash).
@@ -409,9 +572,9 @@ mod windows {
             .collect())
     }
 
-    /// The label of the volume `guid`, empty when it has none or it can't be read.
-    fn label(guid: &[u16]) -> String {
-        let wide: Vec<u16> = guid.iter().copied().chain([0]).collect();
+    /// The label of the volume `guid`, cleaned, `None` when it has none or it can't be read.
+    fn label(guid: &str) -> Option<String> {
+        let wide: Vec<u16> = guid.encode_utf16().chain([0]).collect();
         let mut label = vec![0u16; 261];
         let len = u32::try_from(label.len()).unwrap_or(0);
         // SAFETY: `wide` is NUL-terminated; `label` is writable for `len`; the null pointers are optional outputs.
@@ -428,23 +591,75 @@ mod windows {
             )
         };
         if ok == 0 {
-            return String::new();
+            return None;
         }
-        String::from_utf16_lossy(&label.into_iter().take_while(|&u| u != 0).collect::<Vec<_>>())
+        let text = String::from_utf16_lossy(&label.into_iter().take_while(|&u| u != 0).collect::<Vec<_>>());
+        let cleaned = display_label(&text);
+        (!cleaned.is_empty()).then_some(cleaned)
     }
 }
 
 /// Linux: the mounts of `/proc/self/mountinfo`, each with the place on its file system it shows (the root field: a bind
 /// mount of a subfolder shows that subfolder). Two mounts of one file system are merged by its identity
-/// ([`MountTable::new`]). No GUID path and no label.
+/// ([`MountTable::new`]). The identity is the file system's UUID (or the ext `f_fsid`) read from a folder on the mount, and
+/// its label from udev's database.
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io;
+    use std::path::Path;
 
-    use super::points::{Listed, parse_mountinfo};
+    use pg_model::rules::PathRules;
+
+    use super::Probe;
+    use super::points::{Identity, Listed, packed_from_dev, parse_mountinfo, udev_label};
+
+    /// The file systems a block device backs: the ones whose mounts have a UUID a volume's identity can be read from.
+    const BLOCK_FSTYPES: [&str; 15] = [
+        "ext2", "ext3", "ext4", "xfs", "btrfs", "vfat", "exfat", "ntfs", "ntfs3", "f2fs", "jfs", "reiserfs", "hfsplus",
+        "udf", "iso9660",
+    ];
+
+    /// Where udev keeps its database of devices (one file per device, named by its `major:minor`).
+    const UDEV_DATA: &str = "/run/udev/data";
 
     pub(super) fn listed() -> io::Result<Vec<Listed>> {
         Ok(parse_mountinfo(&std::fs::read("/proc/self/mountinfo")?))
+    }
+
+    /// The identity of a mount: its point read as the lister opens it, which must be on the mount's own device (a mount
+    /// another mount covers is not attributed), on a block-backed file system, with a stable identity.
+    pub(super) fn identify(listed: &Listed) -> io::Result<Probe> {
+        let rules = PathRules::Posix;
+        let Some(first) = listed.points.first() else { return Ok(Probe::NoIdentity) };
+        let mut bytes = rules.join(&first.at);
+        if bytes.len() > 1 && bytes.last() == Some(&rules.sep_byte()) {
+            bytes.pop();
+        }
+        let units = crate::names::units_of(&bytes);
+        if pseudo(&units) {
+            return Ok(Probe::Skipped);
+        }
+        if !BLOCK_FSTYPES.contains(&listed.fstype.as_str()) {
+            return Ok(Probe::NoIdentity);
+        }
+        let mut lister = crate::dir::Lister::new();
+        let dir = lister.open(&units)?;
+        let device = lister.device(&dir).map(packed_from_dev);
+        if listed.device.is_some() && device != listed.device {
+            return Ok(Probe::NoIdentity);
+        }
+        match lister.stable_volume(&dir)? {
+            Some(volume) => {
+                let label = device.and_then(|d| udev_label(Path::new(UDEV_DATA), d));
+                Ok(Probe::Identified(Identity { volume, device, label }))
+            }
+            None => Ok(Probe::NoIdentity),
+        }
+    }
+
+    /// Whether the mount at `units` is a pseudo file system (the kernel's own entries, not files).
+    fn pseudo(units: &[crate::native::Unit]) -> bool {
+        crate::dir::fs_type(units).is_ok_and(|t| matches!(crate::dir::fs_kind(t), Some(crate::dir::FsKind::Pseudo(_))))
     }
 }
 
@@ -453,9 +668,14 @@ mod linux {
 mod unsupported {
     use std::io;
 
+    use super::Probe;
     use super::points::Listed;
 
     pub(super) fn listed() -> io::Result<Vec<Listed>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "not supported on this platform"))
+    }
+
+    pub(super) fn identify(_listed: &Listed) -> io::Result<Probe> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "not supported on this platform"))
     }
 }
@@ -612,10 +832,21 @@ mod tests {
         let p = PathRules::Posix;
         let root = MountPoint::whole(p.parse("/").unwrap());
         let root_mount = Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![root] };
-        let table = MountTable::new(p, vec![root_mount]).with_refused(vec![p.parse("/work").unwrap()]);
+        let table = MountTable::new(p, vec![root_mount]).with_refused(vec![(p.parse("/work").unwrap(), Refusal::NoIdentity)]);
         assert_eq!(table.locate(&p.parse("/home/a").unwrap()).map(|l| l.volume()), Some(1));
         assert_eq!(table.locate(&p.parse("/work/photos").unwrap()), None, "under a refused mount: nowhere");
         assert_eq!(table.locate(&p.parse("/work").unwrap()), None, "the refused mount point itself");
+    }
+
+    #[test]
+    fn an_unready_mount_locates_nothing_under_it_either() {
+        let p = PathRules::Posix;
+        let root = MountPoint::whole(p.parse("/").unwrap());
+        let root_mount = Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![root] };
+        let unready = Unready { guid_path: String::new(), points: vec![p.parse("/mnt/new").unwrap()] };
+        let table = MountTable::new(p, vec![root_mount]).with_unready(vec![unready]);
+        assert_eq!(table.locate(&p.parse("/mnt/new/a").unwrap()), None, "not yet read: not the volume above");
+        assert_eq!(table.locate(&p.parse("/home/a").unwrap()).map(|l| l.volume()), Some(1));
     }
 
     #[test]
@@ -623,9 +854,26 @@ mod tests {
         let (mounts, writer) = Mounts::with_writer(MountTable::new(PathRules::Windows, vec![mount(1, &["D:"])]));
         assert!(mounts.table().mount_of(1).is_some());
         let before = mounts.generation();
-        writer.set(MountTable::empty(PathRules::Windows));
+        let replaced = writer.set(MountTable::empty(PathRules::Windows));
         assert!(mounts.table().mount_of(1).is_none(), "the drive was taken away");
         assert_eq!(mounts.generation(), before + 1, "the replacement is counted once");
+        assert!(replaced.differs && replaced.visible);
+        assert_eq!(replaced.old.mount_of(1).map(|m| m.volume), Some(1), "the old table is returned");
+    }
+
+    #[test]
+    fn a_replacement_that_changes_nothing_is_not_counted_and_one_that_changes_only_refusals_is_not_visible() {
+        let (mounts, writer) = Mounts::with_writer(MountTable::new(PathRules::Windows, vec![mount(1, &["D:"])]));
+        let same = writer.set(MountTable::new(PathRules::Windows, vec![mount(1, &["D:"])]));
+        assert!(!same.differs && !same.visible);
+        assert_eq!(mounts.generation(), 0, "an identical table is not a replacement");
+
+        let refused = MountTable::new(PathRules::Windows, vec![mount(1, &["D:"])])
+            .with_refused(vec![(path(PathRules::Windows, r"E:\x"), Refusal::Shared)]);
+        let change = writer.set(refused);
+        assert!(change.differs, "the refused mount is a difference");
+        assert!(!change.visible, "a refused-only change does not reach the consumers");
+        assert_eq!(mounts.generation(), 1);
     }
 
     #[test]
@@ -634,5 +882,98 @@ mod tests {
         assert!(fixed.table().known(), "a table made by a test is known");
         assert!(!MountTable::unknown(PathRules::Windows).known(), "no read yet: not known");
         assert_eq!(fixed.generation(), 0, "nothing has replaced the table");
+    }
+
+    #[test]
+    fn equal_mounts_listed_in_another_order_are_equal_tables() {
+        let a = MountTable::new(PathRules::Windows, vec![mount(1, &["D:"]), mount(2, &["E:"])])
+            .with_refused(vec![(path(PathRules::Windows, r"F:\x"), Refusal::NoIdentity), (path(PathRules::Windows, r"G:\y"), Refusal::Shared)]);
+        let b = MountTable::new(PathRules::Windows, vec![mount(2, &["E:"]), mount(1, &["D:"])])
+            .with_refused(vec![(path(PathRules::Windows, r"G:\y"), Refusal::Shared), (path(PathRules::Windows, r"F:\x"), Refusal::NoIdentity)]);
+        assert_eq!(a, b, "order-independent");
+        let c = b.clone().with_refused(vec![]);
+        assert_ne!(a, c, "equality covers the refusals");
+    }
+
+    #[test]
+    fn a_name_on_an_offline_volume_is_shown_in_place_of_its_serial() {
+        let w = PathRules::Windows;
+        let table = MountTable::empty(w).with_overlay(&BTreeSet::new(), &BTreeMap::from([(3, "F:".to_string())]));
+        let offline = Location::new(3, vec![Name::from("photos")]);
+        assert_eq!(table.show(&offline), r"[F:]\photos", "the drive is named");
+        assert_eq!(table.volume_name(3), "F:");
+        assert_eq!(table.status_of(3), Status::Offline);
+    }
+
+    #[test]
+    fn an_overlaid_drive_name_cannot_fake_a_path() {
+        let table = MountTable::empty(PathRules::Windows)
+            .with_overlay(&BTreeSet::new(), &BTreeMap::from([(3, r"x]\C:\[evil".to_string())]));
+        // `]` and `\` and `[` each become `_`: "x", two underscores, "C:", two underscores, "evil".
+        assert_eq!(table.volume_name(3), "x__C:__evil");
+    }
+
+    #[test]
+    fn a_refused_or_unready_mount_is_offline_not_online_and_affects_no_other_volume() {
+        let w = PathRules::Windows;
+        let table = MountTable::new(w, vec![mount(1, &["D:"])])
+            .with_refused(vec![(path(w, r"E:\shared"), Refusal::Shared), (path(w, r"F:"), Refusal::Automount)])
+            .with_unready(vec![Unready { guid_path: String::new(), points: vec![path(w, r"G:")] }]);
+        assert_eq!(table.status_of(1), Status::Online, "another mount's refusal does not touch it");
+        assert_eq!(table.status_of(2), Status::Offline, "a volume with no mount is not made unavailable by refusals");
+        assert_eq!(table.locate(&path(w, r"E:\shared\x")), None, "a refused mount locates nothing");
+        assert_eq!(table.locate(&path(w, r"G:\x")), None, "an unready mount locates nothing");
+        assert_eq!(table.locate(&path(w, r"D:\x")).map(|l| l.volume()), Some(1));
+    }
+
+    #[test]
+    fn a_volume_the_records_name_with_no_readable_mount_is_unavailable() {
+        let w = PathRules::Windows;
+        let table = MountTable::new(w, vec![mount(1, &["D:"])]).with_overlay(&BTreeSet::from([1, 2]), &BTreeMap::new());
+        assert_eq!(table.status_of(1), Status::Online, "a mounted volume is online, whatever the overlay says");
+        assert_eq!(table.status_of(2), Status::Unavailable);
+        assert_eq!(table.status_of(3), Status::Offline);
+    }
+
+    #[test]
+    fn the_fingerprint_changes_with_the_mount_point_the_root_is_opened_through_and_not_with_others() {
+        let w = PathRules::Windows;
+        let root = Location::new(1, vec![Name::from("photos")]);
+        let one = MountTable::new(w, vec![mount(1, &["D:"])]);
+        let fp = one.fingerprint(&root);
+        assert_eq!(fp, one.fingerprint(&root), "the same table gives the same fingerprint");
+        assert!(one.fingerprint(&Location::new(9, vec![])).guid().is_empty(), "total: an unknown volume");
+        let elsewhere = MountTable::new(w, vec![mount(1, &["D:", "E:"])]);
+        assert_ne!(fp, elsewhere.fingerprint(&root), "an added letter shows the root's place, so the set changed");
+        let gone = MountTable::new(w, vec![mount(1, &["E:"])]);
+        assert_ne!(fp, gone.fingerprint(&root), "the mount point the root opened through changed");
+        let offline = MountTable::empty(w);
+        assert_eq!(offline.fingerprint(&root).point, None, "an offline volume has no point");
+    }
+
+    #[test]
+    fn a_fingerprint_is_unaffected_by_a_point_that_does_not_show_the_root() {
+        let p = PathRules::Posix;
+        let bind = |at: &str, shows: &str| MountPoint { at: path(p, at), shows: path(p, shows) };
+        let root = Location::new(1, vec![Name::from("data"), Name::from("photos")]);
+        let base = MountTable::new(
+            p,
+            vec![Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![bind("/srv", "/data")] }],
+        );
+        let with_other = MountTable::new(
+            p,
+            vec![Mount {
+                volume: 1,
+                label: String::new(),
+                guid_path: String::new(),
+                points: vec![bind("/srv", "/data"), bind("/other", "/elsewhere")],
+            }],
+        );
+        assert_eq!(base.fingerprint(&root), with_other.fingerprint(&root), "a point that shows another part changes nothing");
+    }
+
+    #[test]
+    fn the_display_of_a_label_is_cleaned_before_the_table_holds_it() {
+        assert_eq!(display_label("safe\u{202E}name"), "safename");
     }
 }

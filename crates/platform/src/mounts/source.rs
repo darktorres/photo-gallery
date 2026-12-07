@@ -5,14 +5,14 @@
 use std::io;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
 #[cfg(any(windows, test))]
 mod windows_facts;
 #[cfg(any(windows, test))]
 mod windows_watch;
-#[cfg(windows)]
-mod windows;
-#[cfg(target_os = "linux")]
-mod linux;
 
 /// The identity-cache key of one volume instance: an opaque, ordered byte key. Built only by [`ReadKey::volume_guid`]
 /// (Windows) and [`ReadKey::mount`] (Linux), so the two kinds never compare equal.

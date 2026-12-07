@@ -47,7 +47,9 @@ fn serial_of_d(c: &Catalog) -> i64 {
 
 /// `recheck_at` of folder `folder`'s parked row.
 fn folder_recheck(c: &Catalog, folder: i64) -> i64 {
-    c.conn.query_row("SELECT recheck_at FROM write_parked_folders WHERE folder_id = ?1", [folder], |r| r.get(0)).unwrap()
+    c.conn
+        .query_row("SELECT recheck_at FROM write_parked_folders WHERE folder_id = ?1", [folder], |r| r.get(0))
+        .unwrap()
 }
 
 /// A parked job is not offered; the other is. A folder found there releases the oldest parked job, and that job is then

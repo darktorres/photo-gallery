@@ -33,8 +33,8 @@ pub use job::{Generations, Job, Rewrite, TempRecord, WriteEffect};
 
 mod park;
 pub use park::{
-    Answer, FOLDER_RECHECK_SECS, ParkedFolder, ParkedRoot, ROOT_ABSENT, ROOT_PRESENT, ROOT_RECHECK_SECS,
-    RECHECK_HORIZON_SECS, UNTIL_RELEASED,
+    Answer, FOLDER_RECHECK_SECS, ParkedFolder, ParkedRoot, RECHECK_HORIZON_SECS, ROOT_ABSENT, ROOT_PRESENT,
+    ROOT_RECHECK_SECS, UNTIL_RELEASED,
 };
 
 /// Failed writes are retried at most this many times (offline drives retry without counting).

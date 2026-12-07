@@ -57,10 +57,8 @@ impl Drop for Watch {
 fn run(fd: RawFd, events: i16, cancel: std::io::PipeReader, sink: Sink, degraded: Arc<AtomicBool>) {
     let cancel_fd = cancel.as_raw_fd();
     loop {
-        let mut fds = [
-            libc::pollfd { fd, events, revents: 0 },
-            libc::pollfd { fd: cancel_fd, events: libc::POLLIN, revents: 0 },
-        ];
+        let mut fds =
+            [libc::pollfd { fd, events, revents: 0 }, libc::pollfd { fd: cancel_fd, events: libc::POLLIN, revents: 0 }];
         // SAFETY: `fds` is a valid array of two pollfd, and the descriptors are open: `fd` is owned by the watch and
         // `cancel` lives until this function returns. No timeout: the wake is the change or the cancellation.
         let polled = unsafe { libc::poll(fds.as_mut_ptr(), libc::nfds_t::from(2u8), -1) };

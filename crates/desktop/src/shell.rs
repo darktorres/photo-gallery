@@ -27,7 +27,7 @@ use pg_client::revision::{Revisions, Ticket};
 use pg_client::sort::choice_index;
 use pg_model::ids::{FileId, FileStamp};
 use pg_model::location::Location;
-use pg_model::notice::{Notice, NothingKind, Op, ViewOp};
+use pg_model::notice::{NothingKind, Notice, Op, ViewOp};
 use pg_model::rating::Rating;
 use pg_model::size::{Factor, GridWidth, RowHeight, Scale};
 use pg_model::turns::Turns;
@@ -758,7 +758,8 @@ impl qobject::Shell {
                 let file_id = pg_model::num::signed(file.get());
                 let shell = self.qt_thread();
                 gallery::post(move |model| {
-                    let searchable = model.file_volume_state(file.get()).is_none_or(|state| state == VolumeState::Online);
+                    let searchable =
+                        model.file_volume_state(file.get()).is_none_or(|state| state == VolumeState::Online);
                     pg_desktop_core::pump::deliver(&shell, move |s| {
                         if searchable {
                             s.similar_requested(file_id);

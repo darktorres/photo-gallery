@@ -111,9 +111,9 @@ pub fn discard_temps(mounts: &MountTable, temps: &[Location]) -> Vec<(Location, 
         .filter_map(|temp| {
             let removed = match mounts.full(temp) {
                 Some(full) => remove_temp(mounts.rules(), &full),
-                None => Err(std::io::Error::other(
-                    mounts.reachability(temp).reason(&mounts.show(temp)).unwrap_or_default(),
-                )),
+                None => {
+                    Err(std::io::Error::other(mounts.reachability(temp).reason(&mounts.show(temp)).unwrap_or_default()))
+                }
             };
             match removed {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some((temp.clone(), e)),

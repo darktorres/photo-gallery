@@ -532,7 +532,11 @@ mod wait_tests {
     fn a_wait_is_capped_at_the_idle_check() {
         let at = base();
         let short = Duration::from_secs(10);
-        assert_eq!(wait_for(Some(125), std::iter::empty(), at, at, 100, short), Some(short), "25 s ahead, capped at 10");
+        assert_eq!(
+            wait_for(Some(125), std::iter::empty(), at, at, 100, short),
+            Some(short),
+            "25 s ahead, capped at 10"
+        );
     }
 
     #[test]

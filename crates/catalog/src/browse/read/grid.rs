@@ -152,10 +152,7 @@ impl Catalog {
     /// Read an entry again (after its file was rated or turned), keeping its place in the list. `None` if it is gone.
     pub fn grid_entry(&self, link: LinkId) -> Result<Option<Entry>> {
         let conn = &self.conn;
-        Ok(conn
-            .prepare_cached(ENTRY_SQL)?
-            .query_row([link.get()], entry_from_row)
-            .optional()?)
+        Ok(conn.prepare_cached(ENTRY_SQL)?.query_row([link.get()], entry_from_row).optional()?)
     }
 
     /// Read these files' entries again, in one read (after their files were turned): the entries of their present links

@@ -513,10 +513,13 @@ mod tests {
         let counted = calls.clone();
         let listing = vec![listed(1, "C:"), listed(2, "D:")];
         let listing2 = listing.clone();
-        let r = reader(move || Ok(listing2.clone()), move |l| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Ok(identity(volume_of(l)))
-        });
+        let r = reader(
+            move || Ok(listing2.clone()),
+            move |l| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(identity(volume_of(l)))
+            },
+        );
         let first = r.read(&BTreeSet::new(), true).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "both are cache misses");
         assert_eq!(volumes(&first).len(), 2);
@@ -530,10 +533,13 @@ mod tests {
         let seen = calls.clone();
         let listing = vec![listed(1, "C:"), listed(2, "D:")];
         let l2 = listing.clone();
-        let r = reader(move || Ok(l2.clone()), move |l| {
-            seen.lock().unwrap().push(l.points[0].at.parts.len() as u64);
-            Ok(identity(1))
-        });
+        let r = reader(
+            move || Ok(l2.clone()),
+            move |l| {
+                seen.lock().unwrap().push(l.points[0].at.parts.len() as u64);
+                Ok(identity(1))
+            },
+        );
         r.read(&BTreeSet::new(), true).unwrap();
         calls.lock().unwrap().clear();
         let only_second: BTreeSet<ReadKey> = [listing[1].key.clone()].into_iter().collect();
@@ -547,12 +553,15 @@ mod tests {
         let gate = Mutex::new(gate);
         let listing = vec![listed(1, "C:"), listed(2, "D:")];
         let l = listing.clone();
-        let r = reader(move || Ok(l.clone()), move |l| {
-            if l.key == listed(2, "D:").key {
-                let _ = lock_gate(&gate).recv();
-            }
-            Ok(identity(1))
-        });
+        let r = reader(
+            move || Ok(l.clone()),
+            move |l| {
+                if l.key == listed(2, "D:").key {
+                    let _ = lock_gate(&gate).recv();
+                }
+                Ok(identity(1))
+            },
+        );
         let started = Instant::now();
         let table = r.read(&BTreeSet::new(), true).unwrap();
         assert_eq!(volumes(&table), [1], "the volume that answered is in the table");
@@ -589,12 +598,15 @@ mod tests {
         let listing = vec![listed(1, "C:")];
         let l = listing.clone();
         let (g, c) = (gate.clone(), calls.clone());
-        let r = reader(move || Ok(l.clone()), move |_| {
-            if c.fetch_add(1, Ordering::SeqCst) == 0 {
-                let _ = lock_gate(&g).recv();
-            }
-            Ok(identity(1))
-        });
+        let r = reader(
+            move || Ok(l.clone()),
+            move |_| {
+                if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = lock_gate(&g).recv();
+                }
+                Ok(identity(1))
+            },
+        );
         let key: BTreeSet<ReadKey> = keys(&listing);
         let _ = r.read(&key, true).unwrap();
         // The first read is hung: a second request for the key is asked for again, not started a second time.
@@ -615,11 +627,14 @@ mod tests {
         let (g, c) = (gate.clone(), calls.clone());
         let current = Arc::new(Mutex::new(with.clone()));
         let cur = current.clone();
-        let r = reader(move || Ok(cur.lock().unwrap().clone()), move |_| {
-            c.fetch_add(1, Ordering::SeqCst);
-            let _ = lock_gate(&g).recv();
-            Ok(identity(1))
-        });
+        let r = reader(
+            move || Ok(cur.lock().unwrap().clone()),
+            move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+                let _ = lock_gate(&g).recv();
+                Ok(identity(1))
+            },
+        );
         let _ = r.read(&BTreeSet::new(), true).unwrap();
         *current.lock().unwrap() = without;
         let _ = r.read(&BTreeSet::new(), true).unwrap();
@@ -635,10 +650,13 @@ mod tests {
         let c = calls.clone();
         let listing = vec![listed(1, "C:")];
         let l = listing.clone();
-        let r = reader(move || Ok(l.clone()), move |_| {
-            c.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::other("the name is bad"))
-        });
+        let r = reader(
+            move || Ok(l.clone()),
+            move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("the name is bad"))
+            },
+        );
         let table = r.read(&BTreeSet::new(), true).unwrap();
         assert!(table.mount_of(1).is_none(), "a failed identity is unready, not a failed read");
         assert_eq!(table.unready().len(), 1);
@@ -658,10 +676,13 @@ mod tests {
         let c = calls.clone();
         let listing = vec![listed(1, "C:"), listed(2, "D:")];
         let l = listing.clone();
-        let r = reader(move || Ok(l.clone()), move |l| {
-            c.fetch_add(1, Ordering::SeqCst);
-            Ok(identity(volume_of(l)))
-        });
+        let r = reader(
+            move || Ok(l.clone()),
+            move |l| {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(identity(volume_of(l)))
+            },
+        );
         r.read(&BTreeSet::new(), true).unwrap();
         r.read(&BTreeSet::new(), true).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -673,10 +694,13 @@ mod tests {
         let c = calls.clone();
         let current = Arc::new(Mutex::new(vec![listed(1, "C:")]));
         let cur = current.clone();
-        let r = reader(move || Ok(cur.lock().unwrap().clone()), move |_| {
-            c.fetch_add(1, Ordering::SeqCst);
-            Ok(identity(1))
-        });
+        let r = reader(
+            move || Ok(cur.lock().unwrap().clone()),
+            move |_| {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(identity(1))
+            },
+        );
         r.read(&BTreeSet::new(), true).unwrap();
         *current.lock().unwrap() = Vec::new();
         r.read(&BTreeSet::new(), true).unwrap();
@@ -692,10 +716,13 @@ mod tests {
         let listing = vec![listed(1, "C:")];
         let l = listing.clone();
         let g = gate.clone();
-        let r = reader(move || Ok(l.clone()), move |_| {
-            let _ = lock_gate(&g).recv();
-            Ok(identity(1))
-        });
+        let r = reader(
+            move || Ok(l.clone()),
+            move |_| {
+                let _ = lock_gate(&g).recv();
+                Ok(identity(1))
+            },
+        );
         let fired = Arc::new(AtomicUsize::new(0));
         let hook_count = fired.clone();
         let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -716,10 +743,13 @@ mod tests {
         let (release, gate) = mpsc::channel::<()>();
         let gate = Arc::new(Mutex::new(gate));
         let g = gate.clone();
-        let r = reader(move || {
-            let _ = lock_gate(&g).recv();
-            Ok(Vec::new())
-        }, |_| Ok(identity(1)));
+        let r = reader(
+            move || {
+                let _ = lock_gate(&g).recv();
+                Ok(Vec::new())
+            },
+            |_| Ok(identity(1)),
+        );
         let started = Instant::now();
         let err = r.read(&BTreeSet::new(), true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -736,10 +766,13 @@ mod tests {
         let (release, gate) = mpsc::channel::<()>();
         let gate = Arc::new(Mutex::new(gate));
         let g = gate.clone();
-        let r = reader(move || Ok(l.clone()), move |_| {
-            let _ = lock_gate(&g).recv();
-            Ok(identity(1))
-        })
+        let r = reader(
+            move || Ok(l.clone()),
+            move |_| {
+                let _ = lock_gate(&g).recv();
+                Ok(identity(1))
+            },
+        )
         .with_ceiling(2);
         let table = r.read(&BTreeSet::new(), true).unwrap();
         assert!(table.mounts().is_empty(), "two hang, and the third is over the ceiling: nothing is in the table");
@@ -764,13 +797,12 @@ mod tests {
     fn a_name_error_of_one_volume_does_not_fail_the_read() {
         let listing = vec![listed(1, "C:"), listed(2, "D:")];
         let l = listing.clone();
-        let r = reader(move || Ok(l.clone()), |l| {
-            if l.key == listed(2, "D:").key {
-                Err(io::Error::other("bad name"))
-            } else {
-                Ok(identity(1))
-            }
-        });
+        let r = reader(
+            move || Ok(l.clone()),
+            |l| {
+                if l.key == listed(2, "D:").key { Err(io::Error::other("bad name")) } else { Ok(identity(1)) }
+            },
+        );
         let table = r.read(&BTreeSet::new(), true).unwrap();
         assert_eq!(volumes(&table), [1]);
         assert_eq!(table.unready().len(), 1);
@@ -778,10 +810,7 @@ mod tests {
 
     #[test]
     fn an_unrelisted_read_uses_the_last_listing_and_opens_nothing() {
-        let r = reader(
-            || Ok(vec![listed(1, "C:")]),
-            |_| panic!("a read without a relist opens nothing"),
-        );
+        let r = reader(|| Ok(vec![listed(1, "C:")]), |_| panic!("a read without a relist opens nothing"));
         assert!(r.read(&BTreeSet::new(), false).is_err(), "no listing has been read yet");
     }
 

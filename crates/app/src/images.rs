@@ -706,10 +706,7 @@ mod tests {
             || app.images().thumbs.get_nearest_into(file, keep.height, keep.source, &mut Vec::new()).unwrap().is_some(),
         );
         std::fs::remove_file(images.join("kept.png")).unwrap();
-        assert!(
-            app.images().full_image(file, View::Full).is_ok(),
-            "the kept thumbnail stands for the gone original"
-        );
+        assert!(app.images().full_image(file, View::Full).is_ok(), "the kept thumbnail stands for the gone original");
         app.stop().unwrap();
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

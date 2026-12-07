@@ -238,10 +238,13 @@ pub(super) fn args(notice: &Notice, places: &Places, nested: &Nested<'_>, a: &mu
         }
         Notice::MountsUnreadable { fault } => {
             // The body's select on `fault` (`msg-notice-mounts-unreadable-body`): a word, not the variant's name.
-            a.set("fault", match fault {
-                MountsFault::ReadFailed => "read",
-                MountsFault::DevicesUnavailable => "devices",
-            });
+            a.set(
+                "fault",
+                match fault {
+                    MountsFault::ReadFailed => "read",
+                    MountsFault::DevicesUnavailable => "devices",
+                },
+            );
         }
         Notice::FolderRemovalUnfinished { folder, temp } => {
             a.set("folder", shown(places, folder, isolate));

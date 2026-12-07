@@ -52,11 +52,8 @@ pub const FOLDER_RECHECK_SECS: i64 = 30;
 /// `recheck_at` of a row parked until its drive is connected: released by [`Catalog::release_parked_on`], never by a clock.
 pub const UNTIL_RELEASED: i64 = i64::MAX;
 /// The furthest ahead of the clock that a legitimate finite `recheck_at` lies: the longest retry interval.
-pub const RECHECK_HORIZON_SECS: i64 = if ROOT_RECHECK_SECS > FOLDER_RECHECK_SECS {
-    ROOT_RECHECK_SECS
-} else {
-    FOLDER_RECHECK_SECS
-};
+pub const RECHECK_HORIZON_SECS: i64 =
+    if ROOT_RECHECK_SECS > FOLDER_RECHECK_SECS { ROOT_RECHECK_SECS } else { FOLDER_RECHECK_SECS };
 /// The rows one statement moves in one transaction: a commit per chunk, so a drive's change does not hold the file for
 /// all its parked rows at once.
 const CHUNK: i64 = 2000;
@@ -384,7 +381,8 @@ impl Catalog {
             return Ok(0);
         }
         let roots = self.in_chunks(|c| c.execute(RELEASE_ROOTS, params![UNTIL_RELEASED, list, ROOT_ABSENT, CHUNK]))?;
-        let folders = self.in_chunks(|c| c.execute(RELEASE_FOLDERS, params![UNTIL_RELEASED, list, ROOT_ABSENT, CHUNK]))?;
+        let folders =
+            self.in_chunks(|c| c.execute(RELEASE_FOLDERS, params![UNTIL_RELEASED, list, ROOT_ABSENT, CHUNK]))?;
         Ok(roots + folders)
     }
 

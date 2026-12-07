@@ -1006,9 +1006,13 @@ mod tests {
         let unknown = std::sync::Arc::new(pg_platform::mounts::MountTable::unknown(PathRules::Windows));
         assert!(is_refusal(Catalog::preparing(&path, versions(), PathRules::Windows).mounts(unknown).run()));
         assert!(!dir.join("catalog.sqlite.replaced").exists(), "nothing was moved aside");
-        let roots: i64 = Connection::open(&path).unwrap().query_row("SELECT count(*) FROM roots", [], |r| r.get(0)).unwrap();
+        let roots: i64 =
+            Connection::open(&path).unwrap().query_row("SELECT count(*) FROM roots", [], |r| r.get(0)).unwrap();
         assert_eq!(roots, 1, "the old rows are as they were");
-        let c = Catalog::preparing(&path, versions(), PathRules::Windows).mounts(no_drives(PathRules::Windows)).run().unwrap();
+        let c = Catalog::preparing(&path, versions(), PathRules::Windows)
+            .mounts(no_drives(PathRules::Windows))
+            .run()
+            .unwrap();
         assert!(c.rebuilt().is_some(), "with a table that was read, the earlier layout is rebuilt");
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1044,7 +1048,10 @@ mod tests {
 
         super::key_version_tests::seed_key_version(&path);
         // The layout stores full paths, so it is carried through a table that was read (no drive here).
-        let c = Catalog::preparing(&path, versions(), PathRules::Windows).mounts(no_drives(PathRules::Windows)).run().unwrap();
+        let c = Catalog::preparing(&path, versions(), PathRules::Windows)
+            .mounts(no_drives(PathRules::Windows))
+            .run()
+            .unwrap();
         let disk = raw::on_disk(&path);
         assert!(is_current(&disk).unwrap());
         let count = |conn: &Connection, table: &str| -> i64 {
@@ -1193,7 +1200,8 @@ mod tests {
         old.execute_batch(r"INSERT INTO roots VALUES ('D:\p', 1);").unwrap();
         drop(old);
         super::key_version_tests::seed_key_version(&path);
-        let c = Catalog::preparing(&path, versions(), PathRules::Posix).mounts(no_drives(PathRules::Posix)).run().unwrap();
+        let c =
+            Catalog::preparing(&path, versions(), PathRules::Posix).mounts(no_drives(PathRules::Posix)).run().unwrap();
         let r = c.rebuilt().expect("moved aside");
         assert_eq!(r.carried, Carried::Nothing { reason: "made with the windows path rules".to_string() });
         assert!(c.roots().unwrap().is_empty());

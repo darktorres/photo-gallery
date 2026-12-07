@@ -407,7 +407,8 @@ mod tests {
 
     #[test]
     fn a_rows_drives_are_its_volumes_names_in_order() {
-        let names: BTreeMap<u64, String> = [(7, "Photos 0007".to_string()), (9, "Backup".to_string())].into_iter().collect();
+        let names: BTreeMap<u64, String> =
+            [(7, "Photos 0007".to_string()), (9, "Backup".to_string())].into_iter().collect();
         let table = MountTable::empty(pg_platform::native::PATH_RULES).with_overlay(&BTreeSet::new(), &names);
         assert_eq!(drives(&table, [7, 9]), "Photos 0007 Backup");
         assert_eq!(drives(&table, [9, 7]), "Backup Photos 0007", "the order is the volumes' order");

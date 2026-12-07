@@ -14,8 +14,8 @@ use pg_platform::mounts::MountTable;
 
 use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
 use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
-use crate::core::Catalog;
 use crate::convert::table_columns;
+use crate::core::Catalog;
 use crate::error::{Error, Result, volumes_unknown};
 use crate::lifecycle::{
     check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,

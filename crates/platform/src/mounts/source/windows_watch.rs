@@ -116,11 +116,7 @@ fn lock<L>(shared: &Shared<L>) -> MutexGuard<'_, State<L>> {
 }
 
 /// Waits on the condition for at most `until` (or without a limit).
-fn sleep<'a, L>(
-    cv: &Condvar,
-    guard: MutexGuard<'a, State<L>>,
-    until: Option<Duration>,
-) -> MutexGuard<'a, State<L>> {
+fn sleep<'a, L>(cv: &Condvar, guard: MutexGuard<'a, State<L>>, until: Option<Duration>) -> MutexGuard<'a, State<L>> {
     match until {
         Some(limit) => cv.wait_timeout(guard, limit).unwrap_or_else(PoisonError::into_inner).0,
         None => cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
@@ -129,10 +125,15 @@ fn sleep<'a, L>(
 
 /// The events of a set of hit bits, in their order.
 fn kinds(mask: u8) -> impl Iterator<Item = EventKind> {
-    [(MOUNT, EventKind::Mount), (DISMOUNT, EventKind::Dismount), (NAME_CHANGE, EventKind::NameChange), (FVE, EventKind::Fve)]
-        .into_iter()
-        .filter(move |(bit, _)| mask & bit != 0)
-        .map(|(_, kind)| kind)
+    [
+        (MOUNT, EventKind::Mount),
+        (DISMOUNT, EventKind::Dismount),
+        (NAME_CHANGE, EventKind::NameChange),
+        (FVE, EventKind::Fve),
+    ]
+    .into_iter()
+    .filter(move |(bit, _)| mask & bit != 0)
+    .map(|(_, kind)| kind)
 }
 
 /// The hit a registration gets: it sets its bits under its key, if the key is still pending.
@@ -492,7 +493,11 @@ mod tests {
         }
         wake_it(&world);
         wait_for(|| world.lock().unwrap().unregistered.len() == 1);
-        assert_eq!(world.lock().unwrap().unregistered, vec![r"\\?\Vol#1".to_string()], "the spelling it was registered under");
+        assert_eq!(
+            world.lock().unwrap().unregistered,
+            vec![r"\\?\Vol#1".to_string()],
+            "the spelling it was registered under"
+        );
         assert!(out.lock().unwrap().iter().any(|e| e.kind == EventKind::Removal));
         watch.stop();
     }

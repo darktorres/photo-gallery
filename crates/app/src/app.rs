@@ -23,13 +23,13 @@ use pg_thumbcache::{Effect, ThumbCache};
 
 use crate::catalogs::Catalogs;
 use crate::config::{Config, MountsSource};
-use crate::mount_watch::MountWatch;
 use crate::edit::Edit;
 use crate::error::{Error, Result};
 use crate::images::Images;
 use crate::inbox::{Inbox, JOURNAL_FILE};
 use crate::library::LibraryService;
 use crate::makers::Makers;
+use crate::mount_watch::MountWatch;
 use crate::point::Point;
 use crate::prefs::PrefStore;
 use crate::reader::Reading;
@@ -490,10 +490,7 @@ mod tests {
         let identify: Identify = Arc::new(|_| {
             Ok(Probe::Identified(Identity { volume: 77, device: None, label: Some("Photos".to_string()) }))
         });
-        let parts = MountParts {
-            source: Box::new(NoNotifications),
-            reader: SystemReader::new(listing, identify),
-        };
+        let parts = MountParts { source: Box::new(NoNotifications), reader: SystemReader::new(listing, identify) };
         let app = App::open(Config { mounts: MountsSource::Injected(parts), ..Config::in_home(&dir) }).unwrap();
 
         // The drive is there now, but the table is only replaced by a read, which the add asks for.

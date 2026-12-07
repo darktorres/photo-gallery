@@ -1166,10 +1166,8 @@ fn the_folder_join_is_a_key_search_after_the_file_in_all_three_reads() {
     by_key(super::grid::ENTRIES_SQL, vec![Value::Text("[1]".into())]);
     let scope = scope(c.rules(), &folder_of(&c, ""), true);
     let cond = condition(&Query::default());
-    let list = by_key(
-        &grid_sql(&scope.0, &cond.sql, Sort::default()),
-        scope.1.iter().cloned().chain(cond.params).collect(),
-    );
+    let list =
+        by_key(&grid_sql(&scope.0, &cond.sql, Sort::default()), scope.1.iter().cloned().chain(cond.params).collect());
     assert!(!list.contains("SCAN v"), "the list's other joins are unchanged: {list}");
 }
 

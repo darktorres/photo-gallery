@@ -221,8 +221,11 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("pg-udev-{}-{}", std::process::id(), line!()));
         std::fs::create_dir_all(&folder).unwrap();
         let packed = packed_device(b"8:17").unwrap();
-        std::fs::write(folder.join("b8:17"), "S:disk/by-label/PHOTOS\nE:ID_FS_TYPE=ext4\nE:ID_FS_LABEL=My\\x20Photos\n")
-            .unwrap();
+        std::fs::write(
+            folder.join("b8:17"),
+            "S:disk/by-label/PHOTOS\nE:ID_FS_TYPE=ext4\nE:ID_FS_LABEL=My\\x20Photos\n",
+        )
+        .unwrap();
         assert_eq!(udev_label(&folder, packed).as_deref(), Some("My Photos"), "the escape read back, cleaned");
         assert_eq!(udev_label(&folder, packed_device(b"8:18").unwrap()), None, "no database file: no label");
         std::fs::write(folder.join("b8:19"), "E:ID_FS_TYPE=vfat\n").unwrap();

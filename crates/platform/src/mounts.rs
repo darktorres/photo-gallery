@@ -894,7 +894,8 @@ mod tests {
         let p = PathRules::Posix;
         let root = MountPoint::whole(p.parse("/").unwrap());
         let root_mount = Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![root] };
-        let table = MountTable::new(p, vec![root_mount]).with_refused(vec![(p.parse("/work").unwrap(), Refusal::NoIdentity)]);
+        let table =
+            MountTable::new(p, vec![root_mount]).with_refused(vec![(p.parse("/work").unwrap(), Refusal::NoIdentity)]);
         assert_eq!(table.locate(&p.parse("/home/a").unwrap()).map(|l| l.volume()), Some(1));
         assert_eq!(table.locate(&p.parse("/work/photos").unwrap()), None, "under a refused mount: nowhere");
         assert_eq!(table.locate(&p.parse("/work").unwrap()), None, "the refused mount point itself");
@@ -948,10 +949,14 @@ mod tests {
 
     #[test]
     fn equal_mounts_listed_in_another_order_are_equal_tables() {
-        let a = MountTable::new(PathRules::Windows, vec![mount(1, &["D:"]), mount(2, &["E:"])])
-            .with_refused(vec![(path(PathRules::Windows, r"F:\x"), Refusal::NoIdentity), (path(PathRules::Windows, r"G:\y"), Refusal::Shared)]);
-        let b = MountTable::new(PathRules::Windows, vec![mount(2, &["E:"]), mount(1, &["D:"])])
-            .with_refused(vec![(path(PathRules::Windows, r"G:\y"), Refusal::Shared), (path(PathRules::Windows, r"F:\x"), Refusal::NoIdentity)]);
+        let a = MountTable::new(PathRules::Windows, vec![mount(1, &["D:"]), mount(2, &["E:"])]).with_refused(vec![
+            (path(PathRules::Windows, r"F:\x"), Refusal::NoIdentity),
+            (path(PathRules::Windows, r"G:\y"), Refusal::Shared),
+        ]);
+        let b = MountTable::new(PathRules::Windows, vec![mount(2, &["E:"]), mount(1, &["D:"])]).with_refused(vec![
+            (path(PathRules::Windows, r"G:\y"), Refusal::Shared),
+            (path(PathRules::Windows, r"F:\x"), Refusal::NoIdentity),
+        ]);
         assert_eq!(a, b, "order-independent");
         let c = b.clone().with_refused(vec![]);
         assert_ne!(a, c, "equality covers the refusals");
@@ -1000,7 +1005,10 @@ mod tests {
         let unknown = MountTable::unknown(w).with_overlay(&BTreeSet::new(), &BTreeMap::new());
         assert_eq!(unknown.reachability(&at(1)), Reachability::UnknownTable, "an unread table says so, not offline");
         assert_eq!(Reachability::Reachable.reason("x"), None);
-        assert_eq!(Reachability::Offline("F:".into()).reason("F:\\p").as_deref(), Some("F:\\p: its drive isn't connected"));
+        assert_eq!(
+            Reachability::Offline("F:".into()).reason("F:\\p").as_deref(),
+            Some("F:\\p: its drive isn't connected")
+        );
         assert_eq!(
             Reachability::Unavailable("F:".into()).reason("F:\\p").as_deref(),
             Some("F:\\p: the drive is locked or unreadable")
@@ -1057,7 +1065,12 @@ mod tests {
         let root = Location::new(1, vec![Name::from("data"), Name::from("photos")]);
         let base = MountTable::new(
             p,
-            vec![Mount { volume: 1, label: String::new(), guid_path: String::new(), points: vec![bind("/srv", "/data")] }],
+            vec![Mount {
+                volume: 1,
+                label: String::new(),
+                guid_path: String::new(),
+                points: vec![bind("/srv", "/data")],
+            }],
         );
         let with_other = MountTable::new(
             p,
@@ -1068,7 +1081,11 @@ mod tests {
                 points: vec![bind("/srv", "/data"), bind("/other", "/elsewhere")],
             }],
         );
-        assert_eq!(base.fingerprint(&root), with_other.fingerprint(&root), "a point that shows another part changes nothing");
+        assert_eq!(
+            base.fingerprint(&root),
+            with_other.fingerprint(&root),
+            "a point that shows another part changes nothing"
+        );
     }
 
     #[test]

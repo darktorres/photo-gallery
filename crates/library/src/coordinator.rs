@@ -38,7 +38,7 @@ use pg_platform::mounts::{Fingerprint, MountTable};
 use pg_platform::native::PATH_RULES;
 use pg_platform::priority::Priority;
 
-use crate::inner::{Handed, Hand, Inner};
+use crate::inner::{Hand, Handed, Inner};
 use crate::lanes::{self, Place, probe_place};
 use crate::passes::{cap_error, cut_done};
 use crate::removals;
@@ -644,8 +644,12 @@ impl Lanes {
                     // A lane in a non-resumable read keeps its roots' last answer while a probe runs past its deadline: the
                     // deadline's unknown would collapse the lanes and stop the read (`guards_full_read`).
                     let place = match place {
-                        Some(Place::Unknown) if reg.lanes.iter().any(|l| l.inner.full_read().is_some() && l.roots.contains(root)) => {
-                            reg.probes.get(key).and_then(|probe| probe.answer.as_ref().map(|answer| answer.place.clone()))
+                        Some(Place::Unknown)
+                            if reg.lanes.iter().any(|l| l.inner.full_read().is_some() && l.roots.contains(root)) =>
+                        {
+                            reg.probes
+                                .get(key)
+                                .and_then(|probe| probe.answer.as_ref().map(|answer| answer.place.clone()))
                         }
                         other => other,
                     };
@@ -692,7 +696,9 @@ impl Lanes {
                 let root = roots.iter().find(|root| rules.location_under(&path, root));
                 let hold = root.is_some_and(|root| {
                     let cur = table.fingerprint(root);
-                    reg.probes.get_mut(&rules.display_location(root)).is_some_and(|probe| refusal_holds(&mut probe.refused, &cur))
+                    reg.probes
+                        .get_mut(&rules.display_location(root))
+                        .is_some_and(|probe| refusal_holds(&mut probe.refused, &cur))
                 });
                 if hold { held.push_back(path) } else { ready.push_back(path) }
             }
@@ -1536,10 +1542,8 @@ mod tests {
     /// every platform), with the GUID path `guid`.
     fn table(letters: &[&str], guid: &str) -> MountTable {
         let rules = PathRules::Windows;
-        let points = letters
-            .iter()
-            .map(|letter| MountPoint::whole(rules.parse(letter).expect("a drive path")))
-            .collect();
+        let points =
+            letters.iter().map(|letter| MountPoint::whole(rules.parse(letter).expect("a drive path"))).collect();
         MountTable::new(rules, vec![Mount { volume: 1, label: String::new(), guid_path: guid.to_string(), points }])
     }
 
@@ -1550,10 +1554,7 @@ mod tests {
 
     /// A probe whose answer `place` was given against `table`.
     fn answered(table: &MountTable, place: Place) -> Probe {
-        Probe {
-            answer: Some(Probed { place, stamp: table.fingerprint(&photos()) }),
-            ..Probe::default()
-        }
+        Probe { answer: Some(Probed { place, stamp: table.fingerprint(&photos()) }), ..Probe::default() }
     }
 
     #[test]
@@ -1613,15 +1614,19 @@ mod tests {
     fn a_running_probe_past_its_retry_is_no_wait_of_zero() {
         let now = Instant::now();
         let before = table(&["E:"], "g1");
-        let probe = Probe {
-            running: Some(now),
+        let probe = Probe { running: Some(now), retry_at: Some(now - Duration::from_secs(1)), ..Probe::default() };
+        assert!(!probe.wanted(&before.fingerprint(&photos()), now, false), "a probe that runs is not asked again");
+        assert_eq!(probe.due(now), Some(now + PROBE_DEADLINE), "the wait is the probe's deadline, not the past retry");
+        let hung = Probe {
+            running: Some(now - PROBE_DEADLINE),
             retry_at: Some(now - Duration::from_secs(1)),
             ..Probe::default()
         };
-        assert!(!probe.wanted(&before.fingerprint(&photos()), now, false), "a probe that runs is not asked again");
-        assert_eq!(probe.due(now), Some(now + PROBE_DEADLINE), "the wait is the probe's deadline, not the past retry");
-        let hung = Probe { running: Some(now - PROBE_DEADLINE), retry_at: Some(now - Duration::from_secs(1)), ..Probe::default() };
-        assert_eq!(hung.due(now), None, "a deadline past is not a time to wake for: the probe's end wakes the coordinator");
+        assert_eq!(
+            hung.due(now),
+            None,
+            "a deadline past is not a time to wake for: the probe's end wakes the coordinator"
+        );
     }
 
     #[test]
@@ -1643,7 +1648,12 @@ mod tests {
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(10)), "each broken answer in a row doubles the wait");
 
         probe.running = Some(now);
-        probe.answered(Probed { place: Place::Unplugged, stamp: MountTable::empty(PathRules::Windows).fingerprint(&root) }, false, now, now);
+        probe.answered(
+            Probed { place: Place::Unplugged, stamp: MountTable::empty(PathRules::Windows).fingerprint(&root) },
+            false,
+            now,
+            now,
+        );
         assert_eq!(probe.attempts, 0, "a good answer resets the count");
         assert_eq!(probe.retry_at, None, "and there is no retry for it");
     }
@@ -1677,14 +1687,31 @@ mod tests {
         assert!(guards_full_read(Some(1), &VolumeSet::Only(vec![1])), "the read's volume is still in the lane's set");
         assert!(!guards_full_read(Some(2), &VolumeSet::Only(vec![1])), "a read of a volume that left is not kept");
         assert!(!guards_full_read(None, &VolumeSet::Only(vec![1])), "no read, nothing kept");
-        assert!(change_keeps_full_read(Some(1), &other_volume, &stamp, &added), "another volume's change is not the read's");
-        assert!(change_keeps_full_read(Some(1), &photos(), &stamp, &added), "a letter added on its volume, same GUID, is kept");
-        assert!(!change_keeps_full_read(Some(1), &photos(), &stamp, &table(&["E:"], "g2").fingerprint(&photos())), "its GUID changed: stopped");
         assert!(
-            !change_keeps_full_read(Some(1), &photos(), &stamp, &MountTable::empty(PathRules::Windows).fingerprint(&photos())),
+            change_keeps_full_read(Some(1), &other_volume, &stamp, &added),
+            "another volume's change is not the read's"
+        );
+        assert!(
+            change_keeps_full_read(Some(1), &photos(), &stamp, &added),
+            "a letter added on its volume, same GUID, is kept"
+        );
+        assert!(
+            !change_keeps_full_read(Some(1), &photos(), &stamp, &table(&["E:"], "g2").fingerprint(&photos())),
+            "its GUID changed: stopped"
+        );
+        assert!(
+            !change_keeps_full_read(
+                Some(1),
+                &photos(),
+                &stamp,
+                &MountTable::empty(PathRules::Windows).fingerprint(&photos())
+            ),
             "its volume went offline: stopped"
         );
-        assert!(!change_keeps_full_read(None, &photos(), &stamp, &added), "no read: the change stops the lane as before");
+        assert!(
+            !change_keeps_full_read(None, &photos(), &stamp, &added),
+            "no read: the change stops the lane as before"
+        );
     }
 
     #[test]

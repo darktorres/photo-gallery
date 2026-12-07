@@ -196,7 +196,11 @@ fn a_cut_of_originals_on_an_offline_drive_counts_them_offline() -> Result<()> {
     let s = pg_crop::cut(&c, &none, &all, true, &opts(), &Control::new(), &|_: FileId| Ok(true)).unwrap();
     assert_eq!((s.saved, s.skipped, s.offline, s.failed), (0, 0, all.len(), 0), "{:?}", s.failures);
     for (path, original) in files.iter().zip(&originals) {
-        assert_eq!(&std::fs::read(path).unwrap(), original, "{path}: an original on an offline drive is left as it was");
+        assert_eq!(
+            &std::fs::read(path).unwrap(),
+            original,
+            "{path}: an original on an offline drive is left as it was"
+        );
     }
     Ok(())
 }

@@ -23,11 +23,11 @@ use pg_model::location::{Location, ShowLocation};
 use pg_model::notice::{Notice, Op, Trigger};
 use pg_model::progress::LaneProgress;
 use pg_model::progress::Progress;
+use pg_model::refusal::RefusedReason;
 use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::SystemDrives;
 use pg_platform::mounts::Mounts;
-use pg_model::refusal::RefusedReason;
 use pg_thumbcache::ThumbCache;
 use pg_writeback::{WriteStatus, Writer};
 
@@ -728,7 +728,11 @@ impl LibraryService {
             if let Some(temp) = self.unlink_leftover(temp) {
                 // One on a drive that isn't connected waits for the drive; any other that can't be deleted is in use (or worse).
                 let away = self.mounts().table().full(&temp).is_none();
-                self.inbox.post(if away { Notice::TempWaits { path: temp } } else { Notice::TempLeftBehind { path: temp } });
+                self.inbox.post(if away {
+                    Notice::TempWaits { path: temp }
+                } else {
+                    Notice::TempLeftBehind { path: temp }
+                });
             }
         }
         // The thumbnails of the files the discard dropped (section 10, D11). A sweep that fails is said as its own state,

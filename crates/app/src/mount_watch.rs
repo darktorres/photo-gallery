@@ -267,7 +267,8 @@ impl VolumeRecords {
 /// with one label are told apart by their serial's last four hex digits (`Photos 1A2B`), so the names never read "Photos,
 /// Photos"; the table's name is the one every consumer shows.
 fn overlay(raw: &MountTable, records: &VolumeRecords) -> MountTable {
-    let unavailable: BTreeSet<u64> = raw.unready().iter().filter_map(|u| records.serial_of_guid(&u.guid_path)).collect();
+    let unavailable: BTreeSet<u64> =
+        raw.unready().iter().filter_map(|u| records.serial_of_guid(&u.guid_path)).collect();
     let labelled: Vec<&VolumeRecord> = records.rows().iter().filter(|r| !r.label.is_empty()).collect();
     let mut sharing: BTreeMap<&str, usize> = BTreeMap::new();
     for r in &labelled {
@@ -394,8 +395,7 @@ impl Shared {
     }
 
     fn devices_down(&self) -> bool {
-        self.registration_failed.load(Ordering::SeqCst)
-            || lock(&self.watch).as_ref().is_some_and(|w| w.degraded())
+        self.registration_failed.load(Ordering::SeqCst) || lock(&self.watch).as_ref().is_some_and(|w| w.degraded())
     }
 
     /// The table was replaced visibly: the listeners are called (they only enqueue), the bus is published, and the records
@@ -957,14 +957,11 @@ mod tests {
     #[test]
     fn two_records_with_one_label_are_told_apart_by_their_serials() {
         let rules = pg_platform::native::PATH_RULES;
-        let row = |id, serial, label: &str| VolumeRecord {
-            id,
-            serial,
-            label: label.to_string(),
-            guid_path: String::new(),
-        };
+        let row =
+            |id, serial, label: &str| VolumeRecord { id, serial, label: label.to_string(), guid_path: String::new() };
         // Serials 7 and 0x1_2345_678 share a label: each name ends in its serial's last four hex digits.
-        let records = VolumeRecords::new(vec![row(1, 7, "Photos"), row(2, 0x1_2345_678, "Photos"), row(3, 9, "Backup")]);
+        let records =
+            VolumeRecords::new(vec![row(1, 7, "Photos"), row(2, 0x1_2345_678, "Photos"), row(3, 9, "Backup")]);
         let table = overlay(&MountTable::empty(rules), &records);
         assert_eq!(table.volume_name(7), "Photos 0007");
         assert_eq!(table.volume_name(0x1_2345_678), "Photos 5678");
@@ -1027,7 +1024,8 @@ mod tests {
             Ok((1..=count).map(listed_volume).collect())
         });
         let identify: pg_platform::mounts::Identify = Arc::new(|l: &Listed| {
-            let volume: u64 = l.guid_path.trim_start_matches(r"\\?\Volume{").trim_end_matches("}\\").parse().unwrap_or(0);
+            let volume: u64 =
+                l.guid_path.trim_start_matches(r"\\?\Volume{").trim_end_matches("}\\").parse().unwrap_or(0);
             Ok(pg_platform::mounts::Probe::Identified(pg_platform::mounts::Identity {
                 volume,
                 device: None,
@@ -1126,11 +1124,8 @@ mod tests {
     #[test]
     fn the_legend_says_each_volume_by_its_mount_its_records_and_its_read() {
         let rules = pg_model::rules::PathRules::Windows;
-        let records = Arc::new(VolumeRecords::new(vec![
-            record(1, 7, "Photos"),
-            record(2, 9, "Backup"),
-            record(4, 11, "Locked"),
-        ]));
+        let records =
+            Arc::new(VolumeRecords::new(vec![record(1, 7, "Photos"), record(2, 9, "Backup"), record(4, 11, "Locked")]));
         let names: BTreeMap<u64, String> = [(9, "Backup".to_string())].into_iter().collect();
         let unavailable: BTreeSet<u64> = [11].into_iter().collect();
         let table = MountTable::new(rules, vec![mounted_at(7, "D:")]).with_overlay(&unavailable, &names);
@@ -1176,7 +1171,10 @@ mod tests {
         let (watch, registration) = MountWatch::start(Box::new(failing), reader);
         assert_eq!(registration.map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
         assert!(
-            matches!(lock(&watch.shared.pending).first(), Some(Note::Post(Notice::MountsUnreadable { fault: MountsFault::DevicesUnavailable }))),
+            matches!(
+                lock(&watch.shared.pending).first(),
+                Some(Note::Post(Notice::MountsUnreadable { fault: MountsFault::DevicesUnavailable }))
+            ),
             "a failed registration is posted as the devices being unavailable"
         );
         assert!(!watch.devices_notify());

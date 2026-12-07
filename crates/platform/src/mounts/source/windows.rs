@@ -14,30 +14,30 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_LOCATE_DEVNODE_NORMAL, CM_MapCrToWin32Err, CM_NOTIFY_ACTION,
-    CM_NOTIFY_ACTION_DEVICECUSTOMEVENT, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL,
-    CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
-    CM_Get_Device_Interface_PropertyW, CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW, CM_Register_Notification,
+    CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_DevNode_PropertyW, CM_Get_Device_Interface_List_SizeW,
+    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_PropertyW, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
+    CM_MapCrToWin32Err, CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICECUSTOMEVENT, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL,
+    CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
+    CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CM_Register_Notification,
     CM_Unregister_Notification, CR_BUFFER_SMALL, CR_SUCCESS, HCMNOTIFICATION,
-    CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
 };
 use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPKEY_Device_PDOName};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::Ioctl::GUID_DEVINTERFACE_VOLUME;
 use windows_sys::Win32::System::Power::{
     DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, RegisterSuspendResumeNotification,
     UnregisterSuspendResumeNotification,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DEVICE_NOTIFY_CALLBACK, GUID_IO_VOLUME_DISMOUNT, GUID_IO_VOLUME_FVE_STATUS_CHANGE, GUID_IO_VOLUME_MOUNT,
-    GUID_IO_VOLUME_NAME_CHANGE, GUID_IO_VOLUME_CHANGE, PBT_APMRESUMEAUTOMATIC,
+    DEVICE_NOTIFY_CALLBACK, GUID_IO_VOLUME_CHANGE, GUID_IO_VOLUME_DISMOUNT, GUID_IO_VOLUME_FVE_STATUS_CHANGE,
+    GUID_IO_VOLUME_MOUNT, GUID_IO_VOLUME_NAME_CHANGE, PBT_APMRESUMEAUTOMATIC,
 };
-use windows_sys::Win32::System::Ioctl::GUID_DEVINTERFACE_VOLUME;
-use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::core::GUID;
 
 use crate::backoff::Backoff;
@@ -96,7 +96,11 @@ fn wide(text: &str) -> Vec<u16> {
 fn cm_error(code: u32) -> io::Error {
     // SAFETY: a plain function of its two integer arguments.
     let os = unsafe { CM_MapCrToWin32Err(code, 0) };
-    if os == 0 { io::Error::other(format!("the configuration manager returned {code}")) } else { io::Error::from_raw_os_error(i32::try_from(os).unwrap_or(i32::MAX)) }
+    if os == 0 {
+        io::Error::other(format!("the configuration manager returned {code}"))
+    } else {
+        io::Error::from_raw_os_error(i32::try_from(os).unwrap_or(i32::MAX))
+    }
 }
 
 /// The class and data of a device-handle event, mapped to the bit it means. `None` for a change that is not one of the
@@ -167,7 +171,9 @@ unsafe extern "system" fn on_interface(
     _size: u32,
 ) -> u32 {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if context.is_null() || !matches!(action, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL | CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL) {
+        if context.is_null()
+            || !matches!(action, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL | CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL)
+        {
             return;
         }
         // SAFETY: see the function's safety: the context is the live wake.
@@ -287,11 +293,15 @@ impl Registrar for Cm {
             drop(unsafe { Box::from_raw(ctx) });
             return Err(cm_error(cr));
         }
-        let params = Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(on_power), Context: ctx.cast() }));
+        let params = Box::into_raw(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(on_power),
+            Context: ctx.cast(),
+        }));
         // SAFETY: `params` lives until `end_arrivals`; the power call copies or reads it during the call.
         // A failed resume registration is not fatal: arrivals and removals still come, and a resume is then only seen on the
         // next relist (`power` stays 0, and nothing is unregistered for it).
-        let power = unsafe { RegisterSuspendResumeNotification(params.cast::<c_void>() as HANDLE, DEVICE_NOTIFY_CALLBACK) };
+        let power =
+            unsafe { RegisterSuspendResumeNotification(params.cast::<c_void>() as HANDLE, DEVICE_NOTIFY_CALLBACK) };
         Ok(Arrivals { interface, power, params, ctx })
     }
 
@@ -316,7 +326,12 @@ impl Registrar for Cm {
             let mut len = 0u32;
             // SAFETY: `len` is a valid out-pointer; the interface GUID is a constant; a null device ID means all devices.
             let cr = unsafe {
-                CM_Get_Device_Interface_List_SizeW(&mut len, &GUID_DEVINTERFACE_VOLUME, std::ptr::null(), CM_GET_DEVICE_INTERFACE_LIST_PRESENT)
+                CM_Get_Device_Interface_List_SizeW(
+                    &mut len,
+                    &GUID_DEVINTERFACE_VOLUME,
+                    std::ptr::null(),
+                    CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                )
             };
             if cr != CR_SUCCESS {
                 return Err(cm_error(cr));
@@ -339,7 +354,11 @@ impl Registrar for Cm {
                 return Err(cm_error(cr));
             }
             // A multi-string: each link NUL-terminated, the list ended by an empty one.
-            return Ok(buf.split(|&unit| unit == 0).filter(|link| !link.is_empty()).map(String::from_utf16_lossy).collect());
+            return Ok(buf
+                .split(|&unit| unit == 0)
+                .filter(|link| !link.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect());
         }
     }
 
@@ -347,7 +366,9 @@ impl Registrar for Cm {
         // Opened without access, so no file system is mounted and no prompt is raised; closed once the notification is made.
         let path = wide(link.trim_end_matches('\\'));
         // SAFETY: `path` is NUL-terminated; the other arguments are the documented plain values for an access-0 open.
-        let handle = unsafe { CreateFileW(path.as_ptr(), 0, SHARE_ALL, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        let handle = unsafe {
+            CreateFileW(path.as_ptr(), 0, SHARE_ALL, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+        };
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }

@@ -1376,8 +1376,8 @@ the end of each Scans pass (→ 7.1). `begin_scan` already empties `temp.scan_se
 The journal only says where to look. Listings are the truth, and results replay in walk order through the same writer.
 This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and
 `ResizeJournal`, and names this step as its journal pass (its Scope paragraph). Its journal design is in its section 5.2
-(journal state), its J1 to J23 rows in the Status ledger, and its steps 6 (the own-write bracket) and 7 (live
-following, with the journal-pass runner, 7.3). The 2026-11-07 design stands with these changes:
+(journal state), its journal rows in the Status ledger, and its steps 5 (the own-write bracket) and 9 (live
+following, with the journal-pass runner, 9.3). The 2026-11-07 design stands with these changes:
 
 - **Taken from the MFT plan:**
   - **The own-write bracket.** Write-back records `files.own_from` and `files.own_usn` around its rewrite (its "Our own
@@ -1405,7 +1405,7 @@ following, with the journal-pass runner, 7.3). The 2026-11-07 design stands with
     that root's own walk or pass completes.
   - **Volumes a root spans (decided 2026-12-07, pairing rule C).** A pass covers every volume the root spans, one journal read per volume, each from that (root, volume) cursor. `volumes` is the set of volumes with a cursor for the root; a walk's `volumes` is the set of volumes of the folders a complete walk listed. A mount created or removed under the root is seen by the root's own watch (`modified` on the mount folder) and in the host journal (REPARSE on that folder); a nested volume's contents are seen by that volume's own watch and journal. The census operand is a presence test (the census is derived from rows).
   - **Folder state (decided 2026-12-05).** The walk writes `folder_journal` in the same transaction as the folder row, inside
-    `visit_folder`. The `counted` and `wkey` columns are dropped (decided 2026-12-07), so J20 is resolved.
+    `visit_folder`. The `counted` and `wkey` columns are dropped (decided 2026-12-07), so the MFT plan's row 1.17 is resolved.
   - **Unprivileged read self-test (D37, decided 2026-12-05).** Once per volume, on first use: create a scratch file in the
     app's scratch folder, read its create record back by file reference, and compare the record's parent reference with the
     folder's. A failure walks, with the reason recorded.

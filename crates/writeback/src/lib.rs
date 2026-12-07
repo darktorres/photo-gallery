@@ -1097,8 +1097,16 @@ fn shown_file(catalog: &Catalog, show: &dyn ShowLocation, job: &Job) -> String {
 
 #[cfg(test)]
 mod tests {
+    use pg_catalog::fixture::state::park_tree_on_disk;
+    use pg_catalog::queue::ROOT_ABSENT;
+    use pg_jobs::events::Subscription;
     use pg_jobs_testkit::{Call, Quiet, RecordingSink};
+    use pg_model::ids::RootId;
+    use pg_platform::mounts::MountsWriter;
+    use pg_platform::native::PATH_RULES;
+    use pg_testkit::wait_until;
 
+    use super::prober::{Probe, drive_d};
     use super::*;
 
     /// The writer's state without its thread, telling `sink`.
@@ -1234,5 +1242,119 @@ mod tests {
         let e = Error::copy_started("t", io);
         assert_eq!(copy_started_temp(&e), Some("t".into()));
         assert_eq!(io_kind(&e), Some(std::io::ErrorKind::Other), "the offline rule still sees the I/O error");
+    }
+
+    /// The fake probe: it answers `there` to every check, and keeps the paths it was asked about. A library folder's disk
+    /// path has no file name (the volume's root); a folder's has one.
+    fn counting_probe(there: bool) -> (Probe, Arc<Mutex<Vec<PathBuf>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let probe: Probe = Arc::new(move |path: &Path| {
+            seen.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_path_buf());
+            there
+        });
+        (probe, asked)
+    }
+
+    /// The library folder `D:` (root 1) and its folder, parked by `park_tree_on_disk`, the root absent. `due` makes the root
+    /// due at once; otherwise it is parked until its drive is connected, as the catalog's offline answer leaves it. The
+    /// folder is due 20 s on, so no probe of it falls in these tests.
+    fn park_root(path: &Path, due: bool) {
+        let now = unix_now();
+        park_tree_on_disk(path, 1, ROOT_ABSENT, now + 20).unwrap();
+        if !due {
+            let c = Catalog::open(path, PATH_RULES, Role::Pool).unwrap();
+            c.root_answer(RootId::new(1), Answer::Offline, now).unwrap();
+        }
+    }
+
+    /// A writer over a prepared catalog (`park` puts its parked rows in it first), on the drives `table`, probing with
+    /// `probe`. Spawned: its first pass runs at once, as a service's does.
+    struct Rig {
+        writer: Writer,
+        drives: MountsWriter,
+        /// The writer's change bus, subscribed before the writer started.
+        changes: Subscription<Change>,
+        path: PathBuf,
+        _quiet: Quiet<pg_thumbcache::Event>,
+    }
+
+    fn writer_rig(prefix: &str, table: MountTable, probe: Probe, park: impl FnOnce(&Path)) -> Rig {
+        let (mut inner, quiet) = writer_state(prefix, RecordingSink::new());
+        drop(Catalog::prepare(&inner.catalog_path, pg_catalog::Versions::current(), PATH_RULES).unwrap());
+        park(&inner.catalog_path);
+        let (mounts, drives) = Mounts::with_writer(table);
+        inner.mounts = mounts;
+        inner.prober = Mutex::new(Prober::with_probe(probe));
+        let changes = inner.changes.subscribe();
+        let path = inner.catalog_path.clone();
+        let writer = Writer::spawn(inner).unwrap();
+        Rig { writer, drives, changes, path, _quiet: quiet }
+    }
+
+    /// Waits for the writer's next pass to finish: a pass publishes its queue's status (`Change::Writes`) after its release
+    /// and its prober's tick, so the rows parked after this are the ones the next pass sees.
+    fn wait_for_pass(rig: &Rig) {
+        wait_until(
+            Duration::from_secs(10),
+            || "the writer's pass",
+            || rig.changes.take().items.contains(&Change::Writes),
+        );
+    }
+
+    /// A drive that connects releases its parked root through the writer's loop: the mount change wakes the writer
+    /// (`Writer::mounts_changed`), the pass's release (`release_parked_on`) frees the root, and the root is probed as due.
+    #[test]
+    fn a_mount_change_releases_a_parked_root_through_the_writer() {
+        let (probe, asked) = counting_probe(false);
+        let rig =
+            writer_rig("writeback-mount-change", MountTable::empty(PATH_RULES), probe, |path| park_root(path, false));
+        wait_for_pass(&rig);
+        assert!(
+            asked.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+            "a root on an absent drive is not probed"
+        );
+        rig.drives.set(drive_d());
+        rig.writer.mounts_changed();
+        wait_until(
+            Duration::from_secs(10),
+            || "the released root to be probed",
+            || !asked.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+        );
+        let first = asked.lock().unwrap_or_else(PoisonError::into_inner)[0].clone();
+        assert!(first.file_name().is_none(), "the first probe is the library folder's, at the drive's root: {first:?}");
+    }
+
+    /// A row parked by another connection while the writer is idle is released by the writer's next pass though its drives
+    /// have not changed: the release is a level, not gated on the drives' generation (`Inner::drain_queue`).
+    #[test]
+    fn a_row_parked_by_another_connection_is_released_without_a_drive_change() {
+        let (probe, asked) = counting_probe(false);
+        let rig = writer_rig("writeback-ungated", drive_d(), probe, |_| {});
+        wait_for_pass(&rig);
+        let generation = rig.writer.inner.mounts.generation();
+        park_root(&rig.path, false);
+        rig.writer.wake();
+        wait_until(
+            Duration::from_secs(10),
+            || "the root parked by another connection to be probed",
+            || !asked.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+        );
+        assert_eq!(rig.writer.inner.mounts.generation(), generation, "no drive changed in between");
+    }
+
+    /// A probe's answer wakes the writer through its notifier: the pass that started the probe is followed by one that
+    /// applies the answer, well before the idle check (`IDLE_CHECK`). The bound is short of the probe's deadline
+    /// (`PROBE_WAIT`), which also wakes the writer, so only the notifier can meet it.
+    #[test]
+    fn a_probe_answer_wakes_the_writer_before_its_idle_check() {
+        let (probe, _asked) = counting_probe(true);
+        let rig = writer_rig("writeback-probe-wake", drive_d(), probe, |path| park_root(path, true));
+        let check = Catalog::open(&rig.path, PATH_RULES, Role::Pool).unwrap();
+        wait_until(
+            PROBE_WAIT - Duration::from_secs(2),
+            || "the probe's answer to be applied",
+            || !check.parked_roots_present().unwrap().is_empty(),
+        );
     }
 }

@@ -241,8 +241,8 @@ impl Prober {
         }
     }
 
-    /// The number of probes in flight (started, not answered). Read by the Windows-only tests.
-    #[cfg(all(test, windows))]
+    /// The number of probes in flight (started, not answered). Read by the tests.
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.flights.len()
     }
@@ -285,17 +285,33 @@ pub(crate) fn wait_for(
     Some(wake.saturating_duration_since(at).min(cap))
 }
 
-// The tests drive the probes on Windows (the disk paths and their `\p` folders are Windows's); elsewhere the module is not
-// built. A plain `cfg(test)` ancestor is what makes the test code exempt from the panic-freedom lints (clippy.toml).
+/// The drives the writer's tests are on: the test drive `D:` (serial `D`, the catalog's volume) mounted at its root, under the
+/// host's rules (`D:\` on Windows, `/` elsewhere). The probes the tests run are fakes, so no disk is read.
 #[cfg(test)]
-#[cfg(windows)]
+pub(crate) fn drive_d() -> MountTable {
+    use pg_platform::mounts::{Mount, MountPoint};
+    let rules = pg_platform::native::PATH_RULES;
+    let root = rules.parse(if cfg!(windows) { r"D:\" } else { "/" }).expect("a root is a path");
+    let mount = Mount {
+        volume: u64::from(b'D'),
+        label: String::new(),
+        guid_path: String::new(),
+        points: vec![MountPoint::whole(root)],
+    };
+    MountTable::new(rules, vec![mount])
+}
+
+// The tests run on every platform: the catalog is on the host's rules, its drive `D:` is the one `drive_d` mounts, and a
+// probe is a fake that tells a library folder's disk path (the volume's root, with no file name) from a folder's. A plain
+// `cfg(test)` ancestor is what makes the test code exempt from the panic-freedom lints (clippy.toml).
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pg_catalog::queue::ROOT_PRESENT;
     use pg_jobs::service::Service;
-    use pg_model::rules::PathRules;
+    use pg_platform::native::PATH_RULES;
 
     use super::*;
 
@@ -306,24 +322,24 @@ mod tests {
     fn parked_tree(name: &str, folders: i64, present: bool, recheck: i64) -> Catalog {
         let dir = pg_testkit::run_folder("scratch_writeback", name).unwrap();
         let path = dir.join("catalog.sqlite");
-        drop(Catalog::prepare(&path, pg_catalog::Versions::current(), PathRules::Windows).unwrap());
+        drop(Catalog::prepare(&path, pg_catalog::Versions::current(), PATH_RULES).unwrap());
         let state = if present { ROOT_PRESENT } else { 1 };
         pg_catalog::fixture::state::park_tree_on_disk(&path, folders, state, recheck).unwrap();
-        Catalog::open(&path, PathRules::Windows, pg_catalog::Role::Pool).unwrap()
+        Catalog::open(&path, PATH_RULES, pg_catalog::Role::Pool).unwrap()
     }
 
-    /// The mounts the tests' catalog is on: the fixture's drives, its `D:` volume at `D:`.
+    /// The mounts the tests' catalog is on: [`drive_d`].
     fn on_d() -> MountTable {
-        pg_catalog::fixture::test_mounts(PathRules::Windows)
+        drive_d()
     }
 
-    /// A probe that counts its checks by kind (a folder's disk path is under `\p`, a library folder's is not), and
-    /// answers `root_there` for a library folder and `folder_there` for a folder.
+    /// A probe that counts its checks by kind (a folder's disk path has a file name, a library folder's, the volume's root,
+    /// has none), and answers `root_there` for a library folder and `folder_there` for a folder.
     fn counting(root_there: bool, folder_there: bool) -> (Probe, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let (roots, folders) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (r, f) = (roots.clone(), folders.clone());
         let probe: Probe = Arc::new(move |path: &Path| {
-            if path.to_string_lossy().contains(r"\p") {
+            if path.file_name().is_some() {
                 f.fetch_add(1, Ordering::SeqCst);
                 folder_there
             } else {

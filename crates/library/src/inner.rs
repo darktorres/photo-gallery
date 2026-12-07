@@ -17,10 +17,22 @@ use pg_model::notice::{FilePass, Notice};
 use pg_model::size::ThumbHeight;
 use pg_platform::clock::unix_now;
 use pg_platform::drive::Drive;
+use pg_platform::mounts::MountTable;
 use pg_thumbs::LedgerOutcome;
 
 use crate::shared::Shared;
 use crate::tuning::{Binding, LaneTuner, TunedPass};
+
+/// What a lane hands the coordinator: news it cannot decide alone, since the coordinator owns the lanes and the roots' answers.
+pub(crate) enum Handed {
+    /// A folder whose volume was offline when its walk was refused. The coordinator holds the folder while its root's fingerprint
+    /// still holds the refusal, taken from `table`: the table the walk saw, not one read later, so a volume that came back in
+    /// between is not mistaken for an offline one.
+    Refused { path: Location, table: Arc<MountTable> },
+}
+
+/// The hook a lane hands its news through: the coordinator's, which records the news and wakes itself.
+pub(crate) type Hand = Arc<dyn Fn(Handed) + Send + Sync>;
 
 /// A lane's state, shared by its thread and by whoever routes to it (the coordinator, the runner's requests).
 pub(crate) struct Inner {
@@ -46,10 +58,16 @@ pub(crate) struct Inner {
     tuning: Mutex<LaneTuner>,
     /// The reads in flight its last tuned pass let through (0: none yet), for the lane's progress.
     readers_now: Arc<AtomicUsize>,
+    /// The volume this lane is reading in a non-resumable full read (`None` when it is reading none). Nothing sets it until the
+    /// MFT plan's full read exists: the coordinator then keeps the lane through a change that does not touch that volume
+    /// (`coordinator::guards_full_read`, `change_keeps_full_read`), so the read is not restarted.
+    full_read: Mutex<Option<u64>>,
+    /// Where the lane hands the coordinator its news (`Handed`).
+    hand: Hand,
 }
 
 impl Inner {
-    pub(crate) fn new(shared: Arc<Shared>, number: usize, ctl: Arc<Control>) -> Inner {
+    pub(crate) fn new(shared: Arc<Shared>, number: usize, ctl: Arc<Control>, hand: Hand) -> Inner {
         Inner {
             shared,
             number,
@@ -62,7 +80,20 @@ impl Inner {
             losses: Mutex::new(Vec::new()),
             tuning: Mutex::new(LaneTuner::new(TunerConfig::default())),
             readers_now: Arc::new(AtomicUsize::new(0)),
+            full_read: Mutex::new(None),
+            hand,
         }
+    }
+
+    /// Hands the coordinator `handed` (the hook wakes it).
+    pub(crate) fn hand(&self, handed: Handed) {
+        (self.hand)(handed);
+    }
+
+    /// The volume this lane is reading in a non-resumable full read, if it is. Always `None` until the MFT plan's full read
+    /// sets it (the seam the coordinator's guards read).
+    pub(crate) fn full_read(&self) -> Option<u64> {
+        *self.full_read.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The run's pass options, with no tuner: for a pass that reads no file through the readers (the pairing).

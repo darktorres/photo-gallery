@@ -371,6 +371,27 @@ impl Fingerprint {
     pub fn guid(&self) -> &str {
         &self.guid
     }
+
+    /// Whether a mount point shows the root now: its volume is mounted, with the root's place under one of its points. `false`
+    /// for an offline volume.
+    pub fn shown_now(&self) -> bool {
+        self.point.is_some()
+    }
+
+    /// Whether `cur`, the root's fingerprint now, still holds what this one stamped: the same GUID, and this one's mount point
+    /// still among the volume's points that show the root (or neither has one). Equality is not the test: an added mount
+    /// point that sorts before this one (another letter of the same volume) changes which point `full` picks first, but the
+    /// root is still opened through the point it was, so the answer stands.
+    pub fn still(&self, cur: &Fingerprint) -> bool {
+        if self.guid != cur.guid {
+            return false;
+        }
+        match (&self.point, &cur.point) {
+            (None, None) => true,
+            (None, Some(_)) => false,
+            (Some(point), _) => cur.shows.contains(point),
+        }
+    }
 }
 
 /// A location is shown at the path it is mounted at now; an offline one by its volume's name, or its serial, and its place.
@@ -1009,6 +1030,24 @@ mod tests {
         assert_ne!(fp, gone.fingerprint(&root), "the mount point the root opened through changed");
         let offline = MountTable::empty(w);
         assert_eq!(offline.fingerprint(&root).point, None, "an offline volume has no point");
+    }
+
+    #[test]
+    fn a_root_still_holds_when_a_letter_is_added_before_or_after_its_own() {
+        let w = PathRules::Windows;
+        let root = Location::new(1, vec![Name::from("photos")]);
+        let own = MountTable::new(w, vec![mount(1, &["E:"])]).fingerprint(&root);
+        let before = MountTable::new(w, vec![mount(1, &["D:", "E:"])]).fingerprint(&root);
+        let after = MountTable::new(w, vec![mount(1, &["E:", "F:"])]).fingerprint(&root);
+        assert!(own.still(&own), "a root is still where it was");
+        assert!(own.still(&before), "a letter that sorts before the root's own changes nothing it opens through");
+        assert!(own.still(&after), "a letter that sorts after the root's own changes nothing either");
+        let gone = MountTable::new(w, vec![mount(1, &["F:"])]).fingerprint(&root);
+        assert!(!own.still(&gone), "its own letter gone: the root is opened another way now");
+        let offline = MountTable::empty(w).fingerprint(&root);
+        assert!(!own.still(&offline), "an online root is not still where it was while its volume is offline");
+        assert!(!offline.still(&own), "an offline root is not still offline once its volume is back");
+        assert!(offline.still(&MountTable::empty(w).fingerprint(&root)), "offline and offline: the same answer");
     }
 
     #[test]

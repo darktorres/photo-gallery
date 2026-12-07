@@ -184,6 +184,14 @@ impl App {
             features,
             start,
         ));
+        // Each replacement of the drives' table wakes the running job's coordinator, which compares its lanes' stamps with the
+        // table (`LibraryService::mounts_changed`). The watch holds the listener, which holds the service weakly.
+        let service = Arc::downgrade(&library);
+        mount_watch.add_listener(Arc::new(move || {
+            if let Some(service) = service.upgrade() {
+                service.mounts_changed();
+            }
+        }));
         let marks_dir = config.layout.marks_dir().to_path_buf();
         let yandex = Yandex::new(&config.yandex, prefs.clone(), makers.clone(), inbox.clone(), marks_dir);
         let images = Images::new(catalogs.clone(), makers, thumbs.clone(), inbox.clone());

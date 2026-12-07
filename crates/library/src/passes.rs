@@ -3,6 +3,7 @@
 //! over the lane's volumes (`Inner::volume_set`), so the lanes of two drives run these passes at once, and the lanes of
 //! one drive run them in turn.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 
@@ -13,12 +14,13 @@ use pg_model::ids::FileId;
 use pg_model::location::{Location, ShowLocation};
 use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigger, error_text, tidy};
 use pg_model::num::count_u64;
+use pg_model::refusal::RefusedReason;
 use pg_scan::ScanError;
 use pg_span::Counts;
 use pg_thumbs::PassLevel;
 
 use crate::Error;
-use crate::inner::Inner;
+use crate::inner::{Handed, Inner};
 use crate::scans;
 use crate::shared::Shared;
 use crate::tuning::TunedPass;
@@ -188,10 +190,12 @@ impl Pass<Cx<'_>> for Scans {
                 continue;
             }
             walked = true;
+            // The mounts as they are now: a drive that came or went since the last walk is where it is now. Bound here, so a
+            // refusal can hand the table it was made against to the coordinator.
+            let table = shared.mounts.table();
             let scanned = {
                 let _walking = Walking::begin(&cx.inner.scanning, &path);
-                // The mounts as they are now: a drive that came or went since the last walk is where it is now.
-                pg_scan::scan(cx.catalog, &path, &shared.mounts.table(), &cx.inner.ctl)
+                pg_scan::scan(cx.catalog, &path, &table, &cx.inner.ctl)
             };
             // How the walk ended, for the log (the folder itself is traced by the scan): the losses and failures say so at
             // info, the rest at debug.
@@ -256,8 +260,14 @@ impl Pass<Cx<'_>> for Scans {
                     cx.inner.lease_kept(&path);
                 }
                 // Refused before any walk: the refusal is in the folder ledger (`pg_scan::scan` recorded it, and poked
-                // the inbox), until a walk of the folder can run.
-                Err(ScanError::Refused(_)) => {}
+                // the inbox), until a walk of the folder can run. An offline volume is the one refusal that ends by itself: it is
+                // handed to the coordinator with the table this walk saw, which holds the folder while that volume stays as it
+                // was (a flap back online is not lost, and a folder on an offline volume is not walked again at CPU speed).
+                Err(ScanError::Refused(reason)) => {
+                    if matches!(reason, RefusedReason::VolumeOffline) {
+                        cx.inner.hand(Handed::Refused { path: path.clone(), table: Arc::clone(&table) });
+                    }
+                }
                 // Another walk of an overlapping folder holds its lease (in this process or another): nothing was
                 // written, and the scan is tried again once that walk can have ended.
                 Err(ScanError::Busy { .. }) => cx.inner.walk_busy(path),

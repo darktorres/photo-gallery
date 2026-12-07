@@ -255,6 +255,12 @@ impl Runner {
         self.lanes.wake_files(ids);
     }
 
+    /// The mount table was replaced: the coordinator compares each lane's stamps with the table, and asks the roots whose
+    /// answers no longer hold again. Only a wake; a lane is stopped only where a stamp fails (`coordinator::stamp_lanes`).
+    pub fn mounts_changed(&self) {
+        self.lanes.mounts_changed();
+    }
+
     /// The lanes the job has now: one per physical drive its roots are on (`coordinator`), or one when they collapse.
     pub fn lanes(&self) -> usize {
         self.lanes.all().len()
@@ -616,7 +622,7 @@ mod tests {
             Arc::new(Bus::new(16)),
             pg_platform::testing::system_mounts().0,
         );
-        Inner::new(Arc::new(shared), 0, Arc::new(Control::new()))
+        Inner::new(Arc::new(shared), 0, Arc::new(Control::new()), Arc::new(|_: crate::inner::Handed| {}))
     }
 
     /// Run `pass` once on a connection of its own, as a round does.

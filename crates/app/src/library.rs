@@ -500,7 +500,18 @@ impl LibraryService {
         // finishes (`RetryWake` takes whichever comes second).
         self.retry_wake.start(library.job_waker());
         self.retry_leftovers();
-        Ok(self.cell.get_or_init(|| library))
+        let running = self.cell.get_or_init(|| library);
+        // A table change that came before the job was in its cell was not heard: the coordinator compares its lanes again now.
+        running.runner.mounts_changed();
+        Ok(running)
+    }
+
+    /// The drives' table was replaced: the running job's coordinator compares its lanes with it (a wake). A change before the job
+    /// is running is not lost: `start` wakes the coordinator once the job is in its cell.
+    pub(crate) fn mounts_changed(&self) {
+        if let Some(library) = self.cell.get() {
+            library.runner.mounts_changed();
+        }
     }
 
     /// The started library, if it has started. The folder operations scan through it, and do nothing with it until then.

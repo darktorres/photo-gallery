@@ -32,11 +32,13 @@ use pg_model::progress::LaneProgress;
 use pg_model::progress::{PassPhase, Progress};
 use pg_model::removal::Volumes;
 use pg_model::rules::PathRules;
+use pg_platform::backoff::Backoff;
 use pg_platform::drive::Drives;
+use pg_platform::mounts::{Fingerprint, MountTable};
 use pg_platform::native::PATH_RULES;
 use pg_platform::priority::Priority;
 
-use crate::inner::Inner;
+use crate::inner::{Handed, Hand, Inner};
 use crate::lanes::{self, Place, probe_place};
 use crate::passes::{cap_error, cut_done};
 use crate::removals;
@@ -62,11 +64,30 @@ pub(crate) struct Lane {
     roots: Vec<Location>,
 }
 
-/// A root's probe: its answer, and when it came, and when the probe running now began.
+/// A root's answer: its place, the table's fingerprint of the root that the probe read (its stamp), and when it came.
+struct Probed {
+    place: Place,
+    stamp: Fingerprint,
+    at: Instant,
+}
+
+/// A root's probe: its answer, a mark that makes the answer stale, when the probe running now began, and, after a broken
+/// answer, when the next probe is due and how many broken answers came in a row.
 #[derive(Default)]
 struct Probe {
-    answer: Option<(Place, Instant)>,
+    answer: Option<Probed>,
+    /// When a hook marked the answer stale (a failed walk, a change the answer does not cover). A probe that started after the
+    /// mark clears it; one that started before keeps it, since it may have read the table before the change.
+    stale: Option<Instant>,
     running: Option<Instant>,
+    /// When a broken answer's next probe is due (`Backoff` of `attempts`). Only while no probe runs: a running probe's own
+    /// deadline is what the coordinator waits for (`due`).
+    retry_at: Option<Instant>,
+    /// The broken answers in a row (unknown, or unplugged on a mounted volume). A good answer resets it.
+    attempts: u32,
+    /// The fingerprint of the root when a scan under it was refused because its volume was offline (`Handed::Refused`): the scan
+    /// is held while the root still holds it (`refusal_holds`), so it is not walked again at CPU speed while the volume is away.
+    refused: Option<Fingerprint>,
 }
 
 impl Probe {
@@ -75,25 +96,48 @@ impl Probe {
         if self.running.is_some_and(|since| now.saturating_duration_since(since) >= PROBE_DEADLINE) {
             return Some(Place::Unknown);
         }
-        self.answer.as_ref().map(|(place, _)| place.clone())
+        self.answer.as_ref().map(|answer| answer.place.clone())
     }
 
-    /// Whether a probe is due now: none is running, and the answer (if any) is older than its life.
-    fn wanted(&self, now: Instant) -> bool {
+    /// Whether a probe is due now, and none runs: there is no answer yet, the answer is stale, or it was given against a table
+    /// the root's fingerprint no longer holds (`cur`), or it is older than its life (`PLACE_TTL`, kept until the drives
+    /// notify), or a scan was asked for the root newly (`fresh`), or a broken answer's retry is due.
+    fn wanted(&self, cur: &Fingerprint, now: Instant, fresh: bool) -> bool {
         self.running.is_none()
-            && self.answer.as_ref().is_none_or(|(_, at)| now.saturating_duration_since(*at) >= PLACE_TTL)
+            && (fresh
+                || self.stale.is_some()
+                || self.retry_at.is_some_and(|at| at <= now)
+                || self.answer.as_ref().is_none_or(|answer| {
+                    !answer.stamp.still(cur) || now.saturating_duration_since(answer.at) >= PLACE_TTL
+                }))
     }
 
-    /// When the coordinator must look at this probe again: a running probe's deadline (if it is still ahead), or an
-    /// answer's expiry. A deadline already past is not a time to wake for: the probe's end wakes the coordinator.
+    /// Keeps the answer of a probe that ended (`answered`, given at `answer.at`): a broken one backs off by `Backoff` of the broken
+    /// answers in a row, and a good one resets them. An answer clears a stale mark only when its probe began after the mark
+    /// (`started`): a probe that began before the change may have read the table before it.
+    fn answered(&mut self, answer: Probed, broken: bool, started: Instant) {
+        self.running = None;
+        self.attempts = if broken { self.attempts.saturating_add(1) } else { 0 };
+        self.retry_at = broken.then(|| answer.at + Backoff::default().delay(self.attempts));
+        if self.stale.is_some_and(|mark| started > mark) {
+            self.stale = None;
+        }
+        self.answer = Some(answer);
+    }
+
+    /// When the coordinator must look at this probe again without a wake: a running probe's deadline, while it is still ahead;
+    /// otherwise the answer's expiry or a broken answer's retry, whichever is first. A deadline already past is not a time to
+    /// wake for (the probe's end wakes the coordinator), and a retry is not one while a probe runs.
     fn due(&self, now: Instant) -> Option<Instant> {
-        match (self.running, &self.answer) {
-            (Some(since), _) => {
+        match self.running {
+            Some(since) => {
                 let deadline = since + PROBE_DEADLINE;
                 (deadline > now).then_some(deadline)
             }
-            (None, Some((_, at))) => Some(*at + PLACE_TTL),
-            (None, None) => None,
+            None => {
+                let expiry = self.answer.as_ref().map(|answer| answer.at + PLACE_TTL);
+                [expiry, self.retry_at].into_iter().flatten().min()
+            }
         }
     }
 }
@@ -114,6 +158,12 @@ struct Registry {
     cuts: VecDeque<Vec<FileId>>,
     /// Each library root's probe, keyed by the root as it is displayed.
     probes: BTreeMap<String, Probe>,
+    /// The stamp each root in a lane holds its lane by: its fingerprint when it joined the lane (from its answer), kept until
+    /// it leaves every lane. A change the stamp does not hold stops the lane (`route`). Keyed as `probes` is.
+    stamps: BTreeMap<String, Fingerprint>,
+    /// The folders asked for since the coordinator last probed their root: each asks for one probe of its root, and a folder
+    /// merely re-pushed by `route_scans` asks for none.
+    fresh: Vec<Location>,
     /// The files turned since the coordinator last routed: the lanes of their volumes start again (`Lanes::wake_files`).
     turned: Vec<FileId>,
 }
@@ -130,6 +180,98 @@ pub(crate) fn lanes_with(sets: &[VolumeSet], volumes: &BTreeSet<u64>) -> Vec<usi
 /// The volume of `root` among `volumes`, if it has one.
 fn volume_of(volumes: &[(Location, u64)], root: &Location) -> Option<u64> {
     volumes.iter().find(|(path, _)| path == root).map(|(_, volume)| *volume)
+}
+
+/// Whether a folder under a root whose refusal (`refused`, the root's fingerprint when its scan was refused) is held, against the
+/// root's fingerprint now (`cur`): held while the refusal's fingerprint still holds. A refusal that no longer holds is released
+/// (cleared), so the folder is routed again.
+fn refusal_holds(refused: &mut Option<Fingerprint>, cur: &Fingerprint) -> bool {
+    match refused {
+        Some(stamp) if stamp.still(cur) => true,
+        _ => {
+            *refused = None;
+            false
+        }
+    }
+}
+
+/// Whether a lane whose non-resumable read is of `full` (`None`: it reads none) keeps that read through a change of its volume
+/// set: the volume it reads is still in the set. Only the read's own volume going away stops it (a full read is not restarted
+/// for another volume's change).
+fn guards_full_read(full: Option<u64>, set: &VolumeSet) -> bool {
+    full.is_some_and(|volume| set.contains(volume))
+}
+
+/// Whether a change of `root`'s fingerprint from `stamp` to `cur` leaves a lane's non-resumable read of `full` alone: a read of
+/// another volume is not touched, and a read of this root's volume is kept while the volume is still shown through the same
+/// GUID. Only the read's own volume going away, or changing its GUID, stops it.
+fn change_keeps_full_read(full: Option<u64>, root: &Location, stamp: &Fingerprint, cur: &Fingerprint) -> bool {
+    match full {
+        None => false,
+        Some(volume) if volume != root.volume() => true,
+        Some(_) => cur.shown_now() && stamp.guid() == cur.guid(),
+    }
+}
+
+/// Takes the walks of a lane (`inner`) under any of `roots` out of its queue and its busy list, and returns them: the
+/// coordinator routes them again (a shrunk lane gave them up).
+fn take_scans_under(inner: &Inner, roots: &[Location]) -> Vec<Location> {
+    let rules = PATH_RULES;
+    let under = |path: &Location| roots.iter().any(|root| rules.location_under(path, root));
+    let mut taken = Vec::new();
+    inner.scans().retain(|path| {
+        let keep = !under(path);
+        if !keep {
+            taken.push(path.clone());
+        }
+        keep
+    });
+    inner.busy().retain(|path| {
+        let keep = !under(path);
+        if !keep {
+            taken.push(path.clone());
+        }
+        keep
+    });
+    taken
+}
+
+/// Keeps the lanes' stamps against the table this round reads. A root that newly joins a lane takes the stamp of its answer (the
+/// table's own fingerprint of it while it has none); a stamp the table no longer holds stops the lane the root is in, unless the
+/// change leaves that lane's non-resumable read alone, and marks the root's answer stale, so it is asked again. Stamps of roots
+/// in no lane are dropped. Under the registry lock, so no lane is routed to between the comparison and the stop.
+fn stamp_lanes(reg: &mut Registry, rules: &PathRules, table: &MountTable, now: Instant) {
+    let in_lane: BTreeSet<String> =
+        reg.lanes.iter().flat_map(|lane| lane.roots.iter()).map(|root| rules.display_location(root)).collect();
+    reg.stamps.retain(|key, _| in_lane.contains(key));
+    for lane in &reg.lanes {
+        for root in &lane.roots {
+            let key = rules.display_location(root);
+            let cur = table.fingerprint(root);
+            match reg.stamps.get(&key).cloned() {
+                None => {
+                    let stamp = reg
+                        .probes
+                        .get(&key)
+                        .and_then(|probe| probe.answer.as_ref())
+                        .map_or_else(|| cur.clone(), |answer| answer.stamp.clone());
+                    reg.stamps.insert(key, stamp);
+                }
+                Some(stamp) if stamp.still(&cur) => {}
+                Some(stamp) => {
+                    let keep = change_keeps_full_read(lane.inner.full_read(), root, &stamp, &cur);
+                    reg.stamps.insert(key.clone(), cur);
+                    if !keep {
+                        lane.inner.ctl.request_stop();
+                        lane.service.wake();
+                        if let Some(probe) = reg.probes.get_mut(&key) {
+                            probe.stale = Some(now);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The job's lanes, and the coordinator and crop threads beside them.
@@ -323,11 +465,20 @@ impl Lanes {
         {
             let mut reg = self.registry();
             for root in roots {
+                if !reg.fresh.contains(&root) {
+                    reg.fresh.push(root.clone());
+                }
                 if !reg.scans.contains(&root) {
                     reg.scans.push_back(root);
                 }
             }
         }
+        self.wake_coordinator();
+    }
+
+    /// The mount table was replaced: the coordinator reads the roots' answers again, and compares each lane's stamps with the
+    /// table it now has. Only the wake: the comparison is the coordinator's, under its lock.
+    pub(crate) fn mounts_changed(&self) {
         self.wake_coordinator();
     }
 
@@ -442,6 +593,9 @@ impl Lanes {
             }
         };
         let now = Instant::now();
+        // The table this round reads, once: every answer's stamp is this table's fingerprint of its root, and the stamps are
+        // compared with it below, so the lanes and the answers agree on what the drives were.
+        let table = self.shared.mounts.table();
         let turned = std::mem::take(&mut self.registry().turned);
         if !turned.is_empty() {
             // The volumes the turned files are on. A file with no volume (not in the catalog, or the lookup failed) wakes every
@@ -466,26 +620,43 @@ impl Lanes {
             }
         }
         let (retiring, next) = {
-            let mut reg = self.registry();
+            let mut guard = self.registry();
+            let reg: &mut Registry = &mut guard;
             // The probes are keyed by each root as it is displayed (a location is not ordered, so it is not a key itself).
             let keys: Vec<String> = roots.iter().map(|root| rules.display_location(root)).collect();
             reg.probes.retain(|key, _| keys.contains(key));
+            reg.fresh.retain(|path| roots.iter().any(|root| rules.location_under(path, root)));
             for (root, key) in roots.iter().zip(&keys) {
+                let fresh = reg.fresh.iter().any(|path| rules.location_under(path, root));
+                let cur = table.fingerprint(root);
                 let probe = reg.probes.entry(key.clone()).or_default();
-                if probe.wanted(now) {
+                if probe.wanted(&cur, now, fresh) {
                     probe.running = Some(now);
-                    if self.spawn_probe(root.clone(), key.clone(), rules).is_err() {
-                        // No thread to ask with: the root is unknown until a probe can run, which fails closed (one lane).
+                    probe.retry_at = None;
+                    reg.fresh.retain(|path| !rules.location_under(path, root));
+                    if self.spawn_probe(root.clone(), key.clone(), rules, table.clone(), now).is_err() {
+                        // No thread to ask with: the root is unknown, and broken, until a probe can run (one lane, the fail-closed
+                        // answer), and it is asked again after a backoff.
                         let probe = reg.probes.entry(key.clone()).or_default();
-                        probe.running = None;
-                        probe.answer = Some((Place::Unknown, now));
+                        probe.answered(Probed { place: Place::Unknown, stamp: cur, at: now }, true, now);
                     }
                 }
             }
             let places: Vec<(Location, Option<Place>)> = roots
                 .iter()
                 .zip(&keys)
-                .map(|(root, key)| (root.clone(), reg.probes.get(key).and_then(|probe| probe.place(now))))
+                .map(|(root, key)| {
+                    let place = reg.probes.get(key).and_then(|probe| probe.place(now));
+                    // A lane in a non-resumable read keeps its roots' last answer while a probe runs past its deadline: the
+                    // deadline's unknown would collapse the lanes and stop the read (`guards_full_read`).
+                    let place = match place {
+                        Some(Place::Unknown) if reg.lanes.iter().any(|l| l.inner.full_read().is_some() && l.roots.contains(root)) => {
+                            reg.probes.get(key).and_then(|probe| probe.answer.as_ref().map(|answer| answer.place.clone()))
+                        }
+                        other => other,
+                    };
+                    (root.clone(), place)
+                })
                 .collect();
             let volumes: Vec<(Location, u64)> = places
                 .iter()
@@ -496,13 +667,17 @@ impl Lanes {
                 .collect();
             let groups = lanes::plan(&places);
             let before = lane_names(&reg.lanes);
-            let retiring = match self.assign_lanes(&mut reg, &groups, &volumes) {
-                Ok(retiring) => retiring,
+            let (retiring, moved) = match self.assign_lanes(reg, &groups, &volumes) {
+                Ok(assigned) => assigned,
                 Err(e) => {
                     requeue(&mut reg.scans, pending);
                     return Err(e);
                 }
             };
+            // The scans a shrunk lane gave up join this round's, so they are routed below, not left for a wake that may not come.
+            let mut pending = pending;
+            pending.extend(moved);
+            stamp_lanes(reg, &rules, &table, now);
             for lane in &reg.lanes {
                 let place_of =
                     |root: &Location| places.iter().find(|(path, _)| path == root).and_then(|(_, place)| place.clone());
@@ -515,7 +690,20 @@ impl Lanes {
             if before != lane_names(&reg.lanes) {
                 self.root.announce();
             }
-            route_scans(&mut reg, &rules, &roots, pending);
+            // A folder whose volume was offline when its walk was refused waits in the queue while its root still holds that
+            // refusal; the others are routed. The refusal is released as soon as the root's fingerprint changes.
+            let mut ready = VecDeque::new();
+            let mut held = VecDeque::new();
+            for path in pending {
+                let root = roots.iter().find(|root| rules.location_under(&path, root));
+                let hold = root.is_some_and(|root| {
+                    let cur = table.fingerprint(root);
+                    reg.probes.get_mut(&rules.display_location(root)).is_some_and(|probe| refusal_holds(&mut probe.refused, &cur))
+                });
+                if hold { held.push_back(path) } else { ready.push_back(path) }
+            }
+            requeue(&mut reg.scans, held);
+            route_scans(reg, &rules, &roots, ready);
             let next = reg.probes.values().filter_map(|probe| probe.due(now)).min();
             (retiring, next.map(|due| due.saturating_duration_since(Instant::now())))
         };
@@ -527,14 +715,18 @@ impl Lanes {
     /// Matches the lanes to the groups of roots the plan made: a group keeps the lane that holds most of its roots, and
     /// gets a new lane when none does. The lanes no group keeps are returned to be retired; a kept lane whose volumes changed
     /// is asked to stop, so its round starts again with them.
+    ///
+    /// The scans a lane gives up when it shrinks (its roots' walks queued or begun there) are returned too: the round routes
+    /// them, since no wake is issued for them later.
     fn assign_lanes(
-        &self,
+        self: &Arc<Self>,
         reg: &mut Registry,
         groups: &[Vec<Location>],
         volumes: &[(Location, u64)],
-    ) -> Result<Vec<Lane>> {
+    ) -> Result<(Vec<Lane>, Vec<Location>)> {
         let mut old: Vec<Option<Lane>> = std::mem::take(&mut reg.lanes).into_iter().map(Some).collect();
         let mut kept: Vec<Lane> = Vec::with_capacity(groups.len());
+        let mut moved: Vec<Location> = Vec::new();
         let mut failure = None;
         for group in groups {
             let best = old
@@ -566,11 +758,17 @@ impl Lanes {
                     }
                 },
             };
+            // The roots the lane held and the group does not keep: their walks go back to this round, to the lanes that hold them now.
+            let gone: Vec<Location> = lane.roots.iter().filter(|root| !group.contains(root)).cloned().collect();
+            if !gone.is_empty() {
+                moved.extend(take_scans_under(&lane.inner, &gone));
+            }
             kept.push(Lane { roots: group.clone(), ..lane });
         }
         // Whatever the spawn failure left unplanned keeps running, as before: the lanes are returned to the registry.
         let mut retiring: Vec<Lane> = old.into_iter().flatten().collect();
         if let Some(e) = failure {
+            requeue(&mut reg.scans, moved.into_iter().collect());
             reg.lanes.append(&mut retiring);
             reg.lanes.append(&mut kept);
             return Err(e);
@@ -578,14 +776,15 @@ impl Lanes {
         let single = kept.len() == 1;
         for lane in &kept {
             let set = crate::lanes::lane_volumes(single, lane.roots.iter().filter_map(|root| volume_of(volumes, root)));
-            if lane.inner.volume_set() != set {
+            // A change of the lane's volumes stops its round, unless the lane is in a non-resumable read that the change leaves alone.
+            if lane.inner.volume_set() != set && !guards_full_read(lane.inner.full_read(), &set) {
                 lane.inner.ctl.request_stop();
                 lane.service.wake();
             }
             lane.inner.set_volumes(set);
         }
         reg.lanes = kept;
-        Ok(retiring)
+        Ok((retiring, moved))
     }
 
     /// Requests taken from the queue and not routed (the round failed before it routed them) go back to its front.
@@ -622,11 +821,47 @@ impl Lanes {
         }
     }
 
-    /// A new lane: its state (a child of the root's control), and its thread, which waits for its first round.
-    fn spawn_lane(&self, reg: &mut Registry) -> Result<Lane> {
+    /// The lanes' news (`Handed`): recorded under the registry lock, and the coordinator woken. A refused folder is held on its
+    /// root's probe, with the fingerprint the walk's table gave the root, and queued; a folder under no root of a lane is dropped
+    /// (the lane's root is gone, so is the folder's).
+    fn handed(&self, handed: Handed) {
+        match handed {
+            Handed::Refused { path, table } => {
+                {
+                    let mut guard = self.registry();
+                    let reg: &mut Registry = &mut guard;
+                    let rules = PATH_RULES;
+                    let root = reg
+                        .lanes
+                        .iter()
+                        .flat_map(|lane| lane.roots.iter())
+                        .find(|root| rules.location_under(&path, root))
+                        .cloned();
+                    if let Some(root) = root {
+                        let key = rules.display_location(&root);
+                        reg.probes.entry(key).or_default().refused = Some(table.fingerprint(&root));
+                        if !reg.scans.contains(&path) {
+                            reg.scans.push_back(path);
+                        }
+                    }
+                }
+                self.wake_coordinator();
+            }
+        }
+    }
+
+    /// A new lane: its state (a child of the root's control), and its thread, which waits for its first round. Its news goes
+    /// to the coordinator through a hook that holds the coordinator weakly.
+    fn spawn_lane(self: &Arc<Self>, reg: &mut Registry) -> Result<Lane> {
         let number = reg.next_number;
         reg.next_number += 1;
-        let inner = Arc::new(Inner::new(self.shared.clone(), number, self.root.lane()));
+        let weak = Arc::downgrade(self);
+        let hand: Hand = Arc::new(move |handed| {
+            if let Some(lanes) = weak.upgrade() {
+                lanes.handed(handed);
+            }
+        });
+        let inner = Arc::new(Inner::new(self.shared.clone(), number, self.root.lane(), hand));
         let job = inner.clone();
         let service = Service::start(&format!("lane-{number}-round"), move |waker| job.run(waker))
             .map_err(|e| Error::step("start a background job lane", e))?;
@@ -634,19 +869,34 @@ impl Lanes {
         Ok(Lane { inner, service: Arc::new(service), roots: Vec::new() })
     }
 
-    /// Asks a root's drive on a thread of its own. Its answer is kept on the root's probe, and wakes the coordinator.
-    fn spawn_probe(self: &Arc<Self>, root: Location, key: String, rules: PathRules) -> std::io::Result<()> {
+    /// Asks a root's drive on a thread of its own, against `table` (the table this round read, so the answer's stamp is the
+    /// table the probe used). The answer is kept on the root's probe, and wakes the coordinator. A broken answer (unknown, or
+    /// unplugged on a volume that is mounted) backs off by `Backoff` from the broken answers in a row. `started` is when the
+    /// round began the probe, which decides whether a stale mark is cleared by its answer.
+    fn spawn_probe(
+        self: &Arc<Self>,
+        root: Location,
+        key: String,
+        rules: PathRules,
+        table: Arc<MountTable>,
+        started: Instant,
+    ) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         let drives = self.drives.clone();
-        let mounts = self.shared.mounts.clone();
         std::thread::Builder::new().name("drive-probe".into()).spawn(move || {
-            let place = probe_place(rules, &root, &mounts.table(), drives.as_ref());
+            let place = probe_place(rules, &root, &table, drives.as_ref());
+            let stamp = table.fingerprint(&root);
+            // Unplugged on a volume that is mounted is a folder gone or renamed: that is retried, not seen by an event.
+            let broken = match &place {
+                Place::Unknown => true,
+                Place::Unplugged => table.full(&root).is_some(),
+                Place::Mounted { .. } => false,
+            };
             if let Some(lanes) = weak.upgrade() {
                 {
                     let mut reg = lanes.registry();
                     if let Some(probe) = reg.probes.get_mut(&key) {
-                        probe.answer = Some((place, Instant::now()));
-                        probe.running = None;
+                        probe.answered(Probed { place, stamp, at: Instant::now() }, broken, started);
                     }
                 }
                 lanes.wake_coordinator();
@@ -1256,6 +1506,9 @@ fn lane_names(lanes: &[Lane]) -> Vec<(usize, String)> {
 
 #[cfg(test)]
 mod tests {
+    use pg_model::name::Name;
+    use pg_platform::mounts::{Mount, MountPoint, MountTable};
+
     use super::*;
 
     fn volumes(of: &[u64]) -> BTreeSet<u64> {
@@ -1281,5 +1534,147 @@ mod tests {
         let sets = [VolumeSet::Only(vec![1]), VolumeSet::Only(vec![2])];
         assert!(lanes_with(&sets, &volumes(&[])).is_empty(), "the caller decides what an unknown volume wakes");
         assert!(lanes_with(&[], &volumes(&[1])).is_empty());
+    }
+
+    /// A table with volume 1 mounted at each of `letters`, under the Windows rules whatever the host (so the tests run on
+    /// every platform), with the GUID path `guid`.
+    fn table(letters: &[&str], guid: &str) -> MountTable {
+        let rules = PathRules::Windows;
+        let points = letters
+            .iter()
+            .map(|letter| MountPoint::whole(rules.parse(letter).expect("a drive path")))
+            .collect();
+        MountTable::new(rules, vec![Mount { volume: 1, label: String::new(), guid_path: guid.to_string(), points }])
+    }
+
+    /// The root the tests probe: a folder on volume 1.
+    fn photos() -> Location {
+        Location::new(1, vec![Name::from("photos")])
+    }
+
+    /// A probe whose answer `place` was given against `table` at `at`.
+    fn answered(table: &MountTable, place: Place, at: Instant) -> Probe {
+        Probe {
+            answer: Some(Probed { place, stamp: table.fingerprint(&photos()), at }),
+            ..Probe::default()
+        }
+    }
+
+    #[test]
+    fn a_root_is_asked_for_only_when_its_answer_no_longer_holds() {
+        let now = Instant::now();
+        let root = photos();
+        let before = table(&["E:"], "g1");
+        let probe = answered(&before, Place::Unplugged, now);
+        assert!(!probe.wanted(&before.fingerprint(&root), now, false), "the same table: the answer holds");
+        assert!(
+            !probe.wanted(&table(&["E:", "F:"], "g1").fingerprint(&root), now, false),
+            "a letter that sorts after the root's own changes nothing it opens through"
+        );
+        assert!(
+            !probe.wanted(&table(&["D:", "E:"], "g1").fingerprint(&root), now, false),
+            "a letter that sorts before the root's own changes nothing either"
+        );
+        assert!(probe.wanted(&table(&["E:"], "g2").fingerprint(&root), now, false), "the volume's GUID changed");
+        assert!(probe.wanted(&table(&["F:"], "g1").fingerprint(&root), now, false), "the root's own letter is gone");
+        assert!(probe.wanted(&before.fingerprint(&root), now + PLACE_TTL, false), "an answer past its life is asked again");
+        assert!(probe.wanted(&before.fingerprint(&root), now, true), "a folder newly asked for is probed");
+        assert!(Probe::default().wanted(&before.fingerprint(&root), now, false), "a root with no answer is probed");
+    }
+
+    #[test]
+    fn repeated_rounds_do_not_probe_a_held_answer_again() {
+        // A queued scan on an offline root, over many rounds of the same table: none of them asks for a probe, so the cost is
+        // the probes the answer's life and its retry allow, not one per round.
+        let now = Instant::now();
+        let offline = MountTable::empty(PathRules::Windows);
+        let probe = answered(&offline, Place::Unplugged, now);
+        let asked = (0..100).filter(|_| probe.wanted(&offline.fingerprint(&photos()), now, false)).count();
+        assert_eq!(asked, 0, "a good answer that holds is not asked again within its life");
+    }
+
+    #[test]
+    fn a_running_probe_past_its_retry_is_no_wait_of_zero() {
+        let now = Instant::now();
+        let before = table(&["E:"], "g1");
+        let probe = Probe {
+            running: Some(now),
+            retry_at: Some(now - Duration::from_secs(1)),
+            ..Probe::default()
+        };
+        assert!(!probe.wanted(&before.fingerprint(&photos()), now, false), "a probe that runs is not asked again");
+        assert_eq!(probe.due(now), Some(now + PROBE_DEADLINE), "the wait is the probe's deadline, not the past retry");
+        let hung = Probe { running: Some(now - PROBE_DEADLINE), retry_at: Some(now - Duration::from_secs(1)), ..Probe::default() };
+        assert_eq!(hung.due(now), None, "a deadline past is not a time to wake for: the probe's end wakes the coordinator");
+    }
+
+    #[test]
+    fn a_broken_answer_backs_off_and_a_good_one_resets_the_count() {
+        let now = Instant::now();
+        let root = photos();
+        let mounted = table(&["E:"], "g1");
+        let mut probe = Probe { running: Some(now), ..Probe::default() };
+        let broken = Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root), at: now };
+        probe.answered(broken, true, now);
+        assert_eq!(probe.attempts, 1);
+        assert_eq!(probe.retry_at, Some(now + Duration::from_secs(5)), "the first broken answer waits the base");
+        assert_eq!(probe.due(now), Some(now + Duration::from_secs(5)), "and the coordinator wakes for the retry");
+        assert!(!probe.wanted(&mounted.fingerprint(&root), now, false), "not before the retry is due");
+        assert!(probe.wanted(&mounted.fingerprint(&root), now + Duration::from_secs(5), false), "due: asked again");
+
+        probe.running = Some(now);
+        probe.answered(Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root), at: now }, true, now);
+        assert_eq!(probe.retry_at, Some(now + Duration::from_secs(10)), "each broken answer in a row doubles the wait");
+
+        probe.running = Some(now);
+        probe.answered(Probed { place: Place::Unplugged, stamp: MountTable::empty(PathRules::Windows).fingerprint(&root), at: now }, false, now);
+        assert_eq!(probe.attempts, 0, "a good answer resets the count");
+        assert_eq!(probe.retry_at, None, "and there is no retry for it");
+    }
+
+    #[test]
+    fn an_answer_clears_a_stale_mark_only_when_its_probe_began_after_the_mark() {
+        let now = Instant::now();
+        let mark = now + Duration::from_secs(1);
+        let mounted = table(&["E:"], "g1");
+        let fp = mounted.fingerprint(&photos());
+        let mut probe = Probe { running: Some(now), stale: Some(mark), ..Probe::default() };
+        probe.answered(Probed { place: Place::Unplugged, stamp: fp.clone(), at: now + Duration::from_secs(2) }, false, now);
+        assert_eq!(probe.stale, Some(mark), "a probe that began before the change may have read the table before it");
+        probe.running = Some(mark + Duration::from_millis(1));
+        probe.answered(Probed { place: Place::Unplugged, stamp: fp.clone(), at: now + Duration::from_secs(3) }, false, mark + Duration::from_millis(1));
+        assert_eq!(probe.stale, None, "a probe that began after the mark answers for it");
+        assert!(!probe.wanted(&fp, now + Duration::from_secs(3), false), "and nothing asks again");
+    }
+
+    #[test]
+    fn a_change_of_another_volume_or_of_an_online_root_keeps_a_full_read() {
+        let mounted = table(&["E:"], "g1");
+        let stamp = mounted.fingerprint(&photos());
+        let added = table(&["E:", "F:"], "g1").fingerprint(&photos());
+        let other_volume = Location::new(2, vec![Name::from("other")]);
+        assert!(guards_full_read(Some(1), &VolumeSet::Only(vec![1])), "the read's volume is still in the lane's set");
+        assert!(!guards_full_read(Some(2), &VolumeSet::Only(vec![1])), "a read of a volume that left is not kept");
+        assert!(!guards_full_read(None, &VolumeSet::Only(vec![1])), "no read, nothing kept");
+        assert!(change_keeps_full_read(Some(1), &other_volume, &stamp, &added), "another volume's change is not the read's");
+        assert!(change_keeps_full_read(Some(1), &photos(), &stamp, &added), "a letter added on its volume, same GUID, is kept");
+        assert!(!change_keeps_full_read(Some(1), &photos(), &stamp, &table(&["E:"], "g2").fingerprint(&photos())), "its GUID changed: stopped");
+        assert!(
+            !change_keeps_full_read(Some(1), &photos(), &stamp, &MountTable::empty(PathRules::Windows).fingerprint(&photos())),
+            "its volume went offline: stopped"
+        );
+        assert!(!change_keeps_full_read(None, &photos(), &stamp, &added), "no read: the change stops the lane as before");
+    }
+
+    #[test]
+    fn a_refused_folder_is_held_while_its_root_still_holds_the_refusal() {
+        let offline = MountTable::empty(PathRules::Windows).fingerprint(&photos());
+        let mut refused = Some(offline.clone());
+        assert!(refusal_holds(&mut refused, &offline), "still offline: the folder waits in the queue");
+        assert!(refused.is_some(), "and the refusal stays while it holds");
+        let back = table(&["E:"], "g1").fingerprint(&photos());
+        assert!(!refusal_holds(&mut refused, &back), "the volume came back: the folder is routed again");
+        assert_eq!(refused, None, "and the refusal is cleared with it");
+        assert!(!refusal_holds(&mut None, &offline), "no refusal, nothing holds");
     }
 }

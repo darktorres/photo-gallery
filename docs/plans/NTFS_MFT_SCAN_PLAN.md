@@ -6,7 +6,7 @@ Status and line citations were re-checked against `main` at `703cc034` (2026-12-
 
 ## Status
 
-Ledger: one row per task, grouped by build step (the Build order table, further down, gives the sequence). The IDs keep the plan's step numbers and the J and O ids that code and other plans cite. "Checked" is 2026-12-05 unless the row gives another date. Evidence is a commit, a file and line, or a probe script (scratch, not in the repo). A row changes state only when its evidence is recorded in this table's row.
+Ledger: one row per task, grouped by build step (the Build order table, further down, gives the sequence). The IDs keep the plan's step numbers and the J and O ids that code and other plans cite. "Checked" is 2026-12-05 unless the row gives another date. Evidence is a commit, a file and line, or a probe script (scratch, not in the repo). A row changes state only when its evidence is recorded in this table's row. A partly built row is split into subrows, one per task (IDs such as 2.8a), and each subrow is Built or Not built.
 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
@@ -27,7 +27,11 @@ Ledger: one row per task, grouped by build step (the Build order table, further 
 | 1.9a | Carry test: two links of one file | Moved to the link tests 2026-12-05 | the layout before the split holds one name per file row, so the carry test cannot build it; `pair.rs` `a_replacement_candidate_is_a_link_of_a_file_with_two_links` covers two links of one file | — |
 | 1.10 | Detach/reattach and VHD placement tests | Built 2026-12-05, passing elevated | `platform/src/drive.rs` `elevated_vhd_root_is_its_hosts_drive`; `library/src/runner.rs` `elevated_a_detached_library_is_offline_and_comes_back_with_its_files` (detached scan refused `VolumeOffline`, rows stay present; reattached under another folder, same two rows). Reattach uses a folder mount, not a drive letter | — |
 | 1.11 | Host-disk resolution of file-backed VHDs (section 1) | Built and passing elevated 2026-12-05 | `platform/src/drive.rs`: `GetStorageDependencyInformation` with `HOST_VOLUMES`, recursive to 8 levels; `Win32_Storage_Vhd` added to the workspace `windows-sys`. Tests: `elevated_vhd_root_is_its_hosts_drive`, `elevated_nested_vhd_root_is_its_hosts_drive` (a VHD inside a VHD resolves through the outer one to C:). Not tested: a VHD on an opaque host stays opaque (no practical opaque host to make here) | — |
-| 1.12 | Offline mark in the grid and the viewer | Built, with open items | `VolumeOfflineMark.qml` is used by `GridCell.qml` and `Hud.qml`. Offline files stay present in the catalog (the detached-VHD test), so they are in the grid | Open items in `docs/plans/VOLUME_OFFLINE_PLAN.md` step 11. Visual, decided 2026-12-05: no dimming (an offline file's cached thumbnail stays browsable); a cloud-with-slash badge in the bottom-right corner of the grid cell and of the viewer: the picked badge's shape (a 22 px circle, 6 px in, `ResultTile.qml` 141–159) on `Theme.scrimBacking`, with ☁ in `Theme.symbolFamily` and a diagonal bar across it (a rectangle, so no emoji font is needed). The bottom-right corner of the grid cell is free (the top-left has the borders marker, the top-right the animated label, the bottom-left the badges row) |
+| **1.12 Offline mark in the grid and the viewer** | | | | |
+| 1.12a | `VolumeOfflineMark.qml` is used by `GridCell.qml` and `Hud.qml` | Built | `VolumeOfflineMark.qml` | — |
+| 1.12b | Offline files stay present in the catalog, so they are in the grid | Built | the detached-VHD test (row 1.10) | — |
+| 1.12c | The visual, as decided 2026-12-05: no dimming (an offline file's cached thumbnail stays browsable); a cloud-with-slash badge in the bottom-right corner of the grid cell and of the viewer | Built | the picked badge's shape (a 22 px circle, 6 px in, `ResultTile.qml` 141–159) on `Theme.scrimBacking`, with ☁ in `Theme.symbolFamily` and a diagonal bar across it (a rectangle, so no emoji font is needed); the bottom-right corner of the grid cell is free (the top-left has the borders marker, the top-right the animated label, the bottom-left the badges row) | — |
+| 1.12d | The open items of `docs/plans/VOLUME_OFFLINE_PLAN.md` step 11 | Not built | rows 11.10 to 11.12 of that step | — |
 | 1.13 | Screenshot check | Not built | `VOLUME_OFFLINE_PLAN.md` step 11: the offscreen screenshots and the windowed run | The windowed run needs your OK |
 | 1.14 | Identity order: the representative link is computed at read; the total order is the merged folder key, the name key, the exact name bytes, the volume, then `file_ref` | Not built | the order is defined in `CATALOG_SIZE_PLAN.md` (Order); `file_link!` has 14 call sites; inline copies at `baseline.sql:532`, `pair.rs:1000–1001`, `pair.rs:1386`, `writers.rs:424`, `grid.rs:278` (line numbers not re-checked); `writers.rs:315` orders by `missing` only; `lookup.rs:178` gives the lowest id on ties | Build (build step 1) |
 | 1.15 | Journal schema: `folder_journal` without `counted` and `wkey`; `usn_roots` with one row per root and volume and no census; the frontier table and the scan-keyed seen tables | Not built | no journal table in `crates/catalog/src/baseline.sql` | Build (build step 1) |
@@ -45,7 +49,10 @@ Ledger: one row per task, grouped by build step (the Build order table, further 
 | 2.5 | `filter.rs`: entry filter out of `walk.rs` | Not built | — | Build |
 | 2.6 | Links recorded for a second name | Not built | `tests.rs:352` pins the duplicate | Build; change test |
 | 2.7 | Folder row for every directory (decided 2026-11-25) | Not built | code writes media folders only; 827,945 C:, 225,391 D:, 587,166 E: | Build |
-| 2.8 | Tags in `DirEntry` and `TreeEntry` | Partly built | The platform listing has `Entry::reparse_tag` (`crates/platform/src/dir/listing.rs`, set in `crates/platform/src/dir.rs`). Missing: `DirEntry` (`crates/scan/src/listing.rs`) and `TreeEntry` (`crates/scan/src/fake.rs`) carry only `reparse: bool`, so no tag reaches the scan | Build |
+| **2.8 Tags in `DirEntry` and `TreeEntry`** | | | | |
+| 2.8a | The platform listing carries the reparse tag (`Entry::reparse_tag`) | Built | `crates/platform/src/dir/listing.rs`, set in `crates/platform/src/dir.rs` | — |
+| 2.8b | `DirEntry` carries the tag, not only `reparse: bool`, so the tag reaches the scan | Not built | `DirEntry` (`crates/scan/src/listing.rs`) | Build |
+| 2.8c | `TreeEntry` carries the tag, not only `reparse: bool` | Not built | `TreeEntry` (`crates/scan/src/fake.rs`) | Build |
 | 2.9 | Cloud, sync-root and link rules | Not built | no test or code uses the cloud tag; `tests.rs:178` is not in conflict | Build |
 | 2.10 | Unknown list in `ScanStats` | Not built | — | Build |
 | 2.11 | Dedup keep rule | Not built | — | Build |
@@ -73,12 +80,17 @@ Ledger: one row per task, grouped by build step (the Build order table, further 
 | **Build step 6. Parser (plan step 3)** | | | | |
 | 3.1 | Boot, fixups, records, runs, `$SDS` | Built | commit `7eb43691` (2026-12-02) | — |
 | 3.2 | Oracle: `mft` 0.10 parses the captures the same way | Built | volume `tests/captures/` | — |
-| 3.3 | Mutation test | Built, deviates | asserts no panic and ignores results; plan says changed bytes give errors | Align test or amend plan |
+| **3.3 Mutation test** | | | | |
+| 3.3a | The mutation test asserts no panic | Built | asserts no panic | — |
+| 3.3b | The mutation test asserts errors on changed bytes, as the plan says | Not built | ignores results; the plan says changed bytes give errors | Align the test or amend the plan |
 | 3.4 | `cargo deny` run for the oracle | Unrecorded | license claim checked against manifests only | Run and record |
 | **Build step 7. MFT reader (plan step 4)** | | | | |
 | 4.1 | Record sweep | Not built | only the harness (`crates/volume/examples/measure.rs`, `records` mode) | Build |
 | 4.2 | Tree, link and value rows; join; spill; roots; access cache | Not built | — | Build |
-| 4.3 | Flush before the sweep, on a separate `GENERIC_WRITE` handle | Partly built: flush built, not wired | `flush` in `crates/platform/src/mft/windows.rs` exists; nothing calls it. 939 ms on C: in a prototype; the 2026-11-14 source is not in the repo | Build; measure |
+| **4.3 Flush before the sweep, on a separate `GENERIC_WRITE` handle** | | | | |
+| 4.3a | `flush` exists | Built | `crates/platform/src/mft/windows.rs` | — |
+| 4.3b | The flush runs before the sweep, on a separate `GENERIC_WRITE` handle | Not built | nothing calls `flush` | Build |
+| 4.3c | The flush cost is measured | Not built | 939 ms on C: in a prototype; the 2026-11-14 source is not in the repo | Measure |
 | 4.4 | Root-directory handle answers the geometry unelevated | Validated | `FSCTL_GET_NTFS_VOLUME_DATA` probe | — |
 | 4.5 | All step 4 tests | Not built | — | Build |
 | J2 | Cursor seeded by an MFT read (U0), per volume (pairing rule C) | Decided 2026-12-05 | MFT step 4, item 4 | Build in build step 7 |
@@ -93,14 +105,22 @@ Ledger: one row per task, grouped by build step (the Build order table, further 
 | O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Open | sections 1 and Measurements | Reconcile before build step 8 (Step 5, item 5.4) |
 | **Build step 9. Live following (plan step 7)** | | | | |
 | 7.1 | Doorbell per volume a root spans: `ReadDirectoryChangesW` on each volume's root, overlapped and cancellable (pairing rule C) | Not built | Probe evidence, below: a watch on a root did not report a file written inside a nested volume below it; a watch on the nested volume's own root did | Build (build step 9) |
-| 7.2 | Device notification for volume state: `CM_Register_Notification` (mount, dismount, eject) | Built (`VOLUME_OFFLINE_PLAN.md` step 7); the MFT guard is not | `crates/platform/src/mounts/source/windows.rs`: arrivals at `:297`, links at `:394`. Probes in the Probe evidence section: a device-handle listener fired for a drive-letter assign and remove on its volume, and for a dismount; a folder mount of another volume under it fired nothing on its listener, and one NAME_CHANGE on the nested volume's listener | The guard the doorbell needs (`GuardEvent::RemovePending`, `guard()`) is designed, not built (`VOLUME_OFFLINE_PLAN.md`, "The guard API") |
+| **7.2 Device notification for volume state: `CM_Register_Notification` (mount, dismount, eject)** | | | | |
+| 7.2a | `CM_Register_Notification` for mount, dismount and eject | Built | `crates/platform/src/mounts/source/windows.rs`: arrivals at `:297`, links at `:394`; built in `VOLUME_OFFLINE_PLAN.md` step 7. Probes in the Probe evidence section: a device-handle listener fired for a drive-letter assign and remove on its volume, and for a dismount; a folder mount of another volume under it fired nothing on its listener, and one NAME_CHANGE on the nested volume's listener | — |
+| 7.2b | The guard the doorbell needs (`GuardEvent::RemovePending`, `guard()`) | Not built | designed, not built (`VOLUME_OFFLINE_PLAN.md`, "The guard API") | Build with build step 9 (row 7.4) |
 | 7.3 | Debounce and the journal-pass runner | Not built | — | Build |
 | 7.4 | Tests: one debounced pass; a change inside a nested mount gives that volume's pass (pairing rule C); none outside roots; burst handling; the guard through the eject double | Not built | — | Build (build step 9) |
 | 7.5 | USB safe-eject capture, checked against the 7.4 double | Not built | — | The user runs one safe eject with an unelevated logger running |
 | **Build step 10. Measure (plan step 8)** | | | | |
-| 8.1 | Whole MFT read on E: against the 7.8 min sweep | Partly done | the 7.8 min figure is recorded in this plan's Measurements table | Record elsewhere |
+| **8.1 Whole MFT read on E: against the 7.8 min sweep** | | | | |
+| 8.1a | The 7.8-minute sweep figure is recorded | Built | this plan's Measurements table | — |
+| 8.1b | Whole MFT read on E: measured against the 7.8-minute sweep | Not built | — | Needs your OK (a raw read of E:); record the result outside this plan |
 | 8.2 | Index and low-IO rows reproducible from HEAD | Not built | not in `docs/reference/IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md` | Build |
-| 8.3 | `peak_private_bytes` recorded, not capped; flat as the volume grows | Partly built | The gauge `process.private_bytes` exists (`pg_span::gauge` in `crates/library/src/runner.rs`). Missing: a peak record, the 1x/10x comparison and the flatness check | Build |
+| **8.3 `peak_private_bytes` recorded, not capped; flat as the volume grows** | | | | |
+| 8.3a | The gauge `process.private_bytes` | Built | `pg_span::gauge` in `crates/library/src/runner.rs` | — |
+| 8.3b | A peak record of `peak_private_bytes`, not capped | Not built | — | Build |
+| 8.3c | The 1x/10x comparison | Not built | — | Build |
+| 8.3d | The flatness check as the volume grows | Not built | — | Build |
 | 8.4 | RAM assertion: Δ ≤ max(4 MiB, 5%) (bounded-memory plan) | Not built | — | Build |
 | 8.5 | Final check after steps 4–5 | Not built | — | Build |
 | J15 | Journal charge: 317 bytes per small create | Validated 2026-12-05 | `usn_validate.ps1` | — |

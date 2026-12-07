@@ -11,62 +11,283 @@ the folder tree and the Qt edge, and the verification harness.
 
 The table is the status record for this plan. Each row is one step of §4, or a prerequisite outside this plan. Each state was checked against the code at this file's record commit: every symbol and file in Evidence was found there, and every open item that names a symbol or table was checked for its absence. Behaviour claims in Next were not re-run; where one was not re-checked, the row says so. A test or run in Evidence is dated and is not re-run here.
 
-The states are **Built** (the code is in, and a test or run named in Evidence covers it), **Built, open items** (the code is in; Next lists what is missing), **Partial** (part of the step is in; Next lists the rest), **Not started**, **Blocked** (Next names the prerequisite), **Deferred** (the plan defers it) and **Moot** (the plan has dropped it). Decision ids are this plan's D-numbers (§1.3).
+The states are **Built** (the code is in, and a test or run named in Evidence covers it), **Not started**, **Blocked** (Next names the prerequisite), **Deferred** (the plan defers it) and **Moot** (the plan has dropped it). A partly built step has no state of its own: it is split into subrows, one per task (IDs such as 1.4.3), and each subrow is **Built** or **Not built**. Decision ids are this plan's D-numbers (§1.3).
 
 **Partly built.** Built: the `links` table and its writers (`baseline.sql:390`), the paged `mark_missing` sweep (3.3), the paged root removal (3.4, in part), the stoppable pairing (3.2), the counters and their triggers (2.6), the rebuild state machine (2.2) and the Upgrade's batches (2.5). Not built: the journal pass (3.9), the USN platform (1.6), the MFT reader and Phase 5 (PDQ). Most of Phase 7 is not built. The USN platform's privileged read is withdrawn (decided 2026-12-07).
 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
 | **Prerequisites outside this plan** | | | | |
-| Pre-1 | `CATALOG_SIZE_PLAN` phases 1 and 2 | Built | `docs/plans/CATALOG_SIZE_PLAN.md`, status of 2026-11-26 (phases built, gates passed on a scratch copy) | Its Verification steps 6 (benchmarks), 7 (the Linux pass with the named checks: reference keys, case-variant names, multi-volume pairing, upcase tests; `check-linux` ran the workspace tests, not these) and 8 (docs) |
-| Pre-2 | `NTFS_MFT_SCAN_PLAN` step 1, the links model | Partial | `baseline.sql`: `links` (:390); `directories` (:335, with `file_ref` at :338); `folders` with `volume`, `parent_id` and `present` (:313 to :322) | `links_present`, `links_order` and `folders.file_ref` (the file reference is on `directories`). The offline mark (MFT 1.12) has open items in `docs/plans/VOLUME_OFFLINE_PLAN.md`, and the screenshot check (MFT 1.13) is open there. §3.9 is blocked by the USN platform and its tables, not by the links model |
-| Pre-3 | Fork of `libsqlite3-sys`: `SQLITE_TEMP_STORE=0` | Built, open items | The rusqlite pin at fork commit `6f5c6da` (`Cargo.toml:173`); the define is in the fork's `photo-gallery-defaults`, which was not checked here | `just lint` and `check-linux` have not run with this pin. The fork's `master` has diverged; it was not touched |
-| Pre-4 | FTS5 off in the feature build | Built | `docs/plans/SECURITY_HARDENING_FIXES.md` §5 | The names index (7.16) turns it back on when started, through `LIBSQLITE3_FLAGS` or a feature |
+| **Pre-1. `CATALOG_SIZE_PLAN` phases 1 and 2** | | | | |
+| Pre-1.1 | Phases 1 and 2 built, with the gates passed on a scratch copy | Built | `docs/plans/CATALOG_SIZE_PLAN.md`, status of 2026-11-26 | — |
+| Pre-1.2 | Verification step 6: benchmarks | Not built | — | — |
+| Pre-1.3 | Verification step 7: the Linux pass with the named checks (reference keys, case-variant names, multi-volume pairing, upcase tests) | Not built | `check-linux` ran the workspace tests, not these | — |
+| Pre-1.4 | Verification step 8: docs | Not built | — | — |
+| **Pre-2. `NTFS_MFT_SCAN_PLAN` step 1, the links model** | | | | |
+| Pre-2.1 | `links` table, with its indexes and triggers | Built | `baseline.sql:390`; `links_mn`, `links_fm`, `links_name`, `links_file` (:486–497) | — |
+| Pre-2.2 | `folders` with `volume`, `parent_id` and `present` | Built | `baseline.sql:313–322`; `folders.present` triggers (:857–868) | — |
+| Pre-2.3 | `directories` with the file reference | Built | `baseline.sql:335–339` (`file_ref` at :338) | — |
+| Pre-2.4 | `links_present`, for the tree and the removal pages | Not built | the present-link index is `links_fm` (`baseline.sql:489`) | Build (MFT step 1) |
+| Pre-2.5 | `links_order`, the grid's name order | Not built | `links_mn` (`baseline.sql:486`) serves the order today | Build (MFT step 1) |
+| Pre-2.6 | `folders.file_ref` | Not built | the file reference is on `directories` (`baseline.sql:338`), not on `folders` | Decide: the design's column, or `directories` |
+| **Pre-2.7 Offline mark in the grid and the viewer (MFT 1.12)** | | | | |
+| Pre-2.7.1 | The mark in the grid and the viewer | Built | `VolumeOfflineMark.qml`, used by `GridCell.qml` and `Hud.qml` | — |
+| Pre-2.7.2 | The open items of `docs/plans/VOLUME_OFFLINE_PLAN.md` step 11 | Not built | rows 11.10 to 11.12 of that step | — |
+| Pre-2.8 | Screenshot check (MFT 1.13) | Not built | `VOLUME_OFFLINE_PLAN.md` step 11 | Needs your OK (a windowed run) |
+| **Pre-3. Fork of `libsqlite3-sys`: `SQLITE_TEMP_STORE=0`** | | | | |
+| Pre-3.1 | The rusqlite pin at fork commit `6f5c6da` | Built | `Cargo.toml:173`; the fork's `master` has diverged and was not touched | — |
+| Pre-3.2 | The define in the fork's `photo-gallery-defaults` | Built | recorded (D2 names `6f5c6da`); the fork is not in this repo, so not checked here | — |
+| Pre-3.3 | `just lint` and `check-linux` pass with this pin | Not built | not run with this pin | Run them when asked |
+| **Pre-4. FTS5 off in the feature build** | | | | |
+| Pre-4.1 | FTS5 off in the feature build | Built | `docs/plans/SECURITY_HARDENING_FIXES.md` §5 | — |
+| Pre-4.2 | FTS5 on for the names index (7.16) | Not built | — | Through `LIBSQLITE3_FLAGS` or a feature, when 7.16 starts |
 | **Phase 1. Shared foundations (no behaviour change)** | | | | |
-| 1.1 | Temp storage on disk | Built, open items | `schema.rs:133–135` (`temp_store = FILE`, `journal_size_limit` 64 MiB); `no_memory_temp` in `tools/boundaries.py:450` (recorded passing); NULL-volume rows closed by the `CHECK` at `baseline.sql:379`; `ORDER BY` fixes (the pending-import oracles end in `f.id`, `work.rs`); bench of 2026-12-02 on scratch: first scan 0.58 s on file temp against 0.49 s in memory, rescan within noise | `just lint` and `check-linux` with the new pin (Pre-3) |
-| 1.2 | Connection setup, roles, hooks, URIs | Built, open items | `role.rs` (roles; `writes()` at :79); `Catalog::open(path, rules, role)` (`open.rs`); `attach_uri` (`platform/src/sqlite.rs:97`, used at `rebuild.rs:1282`); one progress handler (`dbfile/src/progress.rs:23`), its calls counted under `instrumented` (`progress_calls`, :75); `wal_high_water` (:52); `guard_writes` at the three production opens (`open.rs:93, 204, 289`); seven production write tags: `scan.displace`, `scan.changed`, `scan.moved` (`writers.rs:535, 162, 182`), `roots.mark_missing` (`roots.rs:634`), `removal.hide` (`removal.rs:177`), `upgrade.held` (`upgrade.rs:537`), `pair.identity` (`pair.rs:1008`); each statement is compiled per run by `execute_write` (`dbfile/src/write_tag.rs`). Tests recorded 2026-12-02 (`pg-dbfile` 23; `pg-catalog` 550 in both configurations), not re-run | The WAL hook keys by the main file's open path, not the database it names (not re-checked). The read census (D31: a VFS shim with `read_tag`) is not built: no `read_tag` exists. The `instrumented` authorizer has not run in the verification harness (Phase 8); the driver's manual instrumented run exited 0 |
-| 1.3 | Guard toolkit | Built, open items | `fixture/plan.rs`: `Plan::of`, `steps_of`, `assert_streaming`, `assert_temps`, `assert_bounded`, `assert_write_fanout`, `with_billion_stats`; no ad-hoc `EXPLAIN` in `browse/read/tests.rs`, `pair.rs` or `lifecycle.rs` | The guards without statistics do not yet run before `with_billion_stats` (`ANALYZE`). `query/src/lib.rs` and the `examples/` probes keep their own `EXPLAIN` on purpose: a catalog dependency would be a layering cycle |
-| 1.4 | Write discipline | Partial | `transaction.rs`: ticket gate (FIFO, with a 1 s yield) and `Patience` (:58); `WriteBatch` (`batch.rs:52`), whose one production caller is the Upgrade (`upgrade.rs:192`); P pinned at 2 pages per row (`missing_writes.rs:110`), measured at 1, with test `a_driving_row_writes_no_more_pages_than_the_pin` (`missing_writes.rs:116`); the flush-busy behaviour answered from the vendored SQLite 3.54.1 source | WAL ceiling not enforced: `hold_wal_under_ceiling` (`batch.rs:155`) runs one PASSIVE and one RESTART, drops the RESTART's busy result, sleeps and begins anyway; the stoppable loop of D18 is not built; `wal_frames` drops `pnCkpt`. Two values of P: `PAGES_PER_ROW = 40` (`batch.rs:32`) and `P_PIN = 2` (`missing_writes.rs:110`); the bound gains K. `WriteBatch::new` (`batch.rs:77`) does not refuse a non-WAL database; a busy from the flush does not yet mean "commit now"; the test on a WAL file with a 5 s reader and the `set_rating` test (within 150 ms, needs the desktop app) are not built |
+| **1.1 Temp storage on disk** | | | | |
+| 1.1.1 | `temp_store = FILE` and `journal_size_limit` 64 MiB | Built | `schema.rs:133–135`; bench of 2026-12-02 on scratch: first scan 0.58 s on file temp against 0.49 s in memory, rescan within noise | — |
+| 1.1.2 | The `no_memory_temp` boundary check | Built | `tools/boundaries.py:450` (recorded passing) | — |
+| 1.1.3 | NULL-volume rows closed by the `CHECK` | Built | `baseline.sql:379` | — |
+| 1.1.4 | `ORDER BY` fixes: the pending-import oracles end in `f.id` | Built | `work.rs` | — |
+| **1.2 Connection setup, roles, hooks, URIs** | | | | |
+| 1.2.1 | Roles, and `Catalog::open(path, rules, role)` | Built | `role.rs` (roles; `writes()` at :79); `open.rs`; suites 2026-12-02: `pg-dbfile` 23, `pg-catalog` 550 in both configurations (not re-run) | — |
+| 1.2.2 | `attach_uri` | Built | `platform/src/sqlite.rs:97`, used at `rebuild.rs:1282`; suites 2026-12-02: `pg-dbfile` 23, `pg-catalog` 550 in both configurations (not re-run) | — |
+| 1.2.3 | One progress handler, its calls counted under `instrumented` | Built | `dbfile/src/progress.rs:23`; `progress_calls` (:75); suites 2026-12-02: `pg-dbfile` 23, `pg-catalog` 550 in both configurations (not re-run) | — |
+| 1.2.4 | `wal_high_water` | Built | `dbfile/src/progress.rs:52`; suites 2026-12-02: `pg-dbfile` 23, `pg-catalog` 550 in both configurations (not re-run) | — |
+| 1.2.5 | `guard_writes` at the three production opens | Built | `open.rs:93, 204, 289`; suites 2026-12-02: `pg-dbfile` 23, `pg-catalog` 550 in both configurations (not re-run) | — |
+| 1.2.6 | Seven production write tags | Built | `scan.displace`, `scan.changed`, `scan.moved` (`writers.rs:535, 162, 182`), `roots.mark_missing` (`roots.rs:634`), `removal.hide` (`removal.rs:177`), `upgrade.held` (`upgrade.rs:537`), `pair.identity` (`pair.rs:1008`); suites 2026-12-02: `pg-dbfile` 23, `pg-catalog` 550 in both configurations (not re-run) | — |
+| 1.2.7 | Each statement compiled per run by `execute_write` | Built | `dbfile/src/write_tag.rs`; suites 2026-12-02: `pg-dbfile` 23, `pg-catalog` 550 in both configurations (not re-run) | — |
+| 1.2.8 | The read census (D31: a VFS shim with `read_tag`) | Not built | no `read_tag` exists | — |
+| 1.2.9 | The WAL hook keys by the database it names, not by the main file's open path | Not built | the hook keys by the main file's open path (not re-checked) | Re-check at HEAD first |
+| 1.2.10 | The `instrumented` authorizer runs in the verification harness | Not built | the driver's manual instrumented run exited 0 | Phase 8 |
+| **1.3 Guard toolkit** | | | | |
+| 1.3.1 | The guard toolkit in `fixture/plan.rs`: `Plan::of`, `steps_of`, `assert_streaming`, `assert_temps`, `assert_bounded`, `assert_write_fanout`, `with_billion_stats` | Built | `fixture/plan.rs` | — |
+| 1.3.2 | No ad-hoc `EXPLAIN` in `browse/read/tests.rs`, `pair.rs` or `lifecycle.rs` | Built | absent from those three files; `query/src/lib.rs` and the `examples/` probes keep their own `EXPLAIN` on purpose (a catalog dependency would be a layering cycle) | — |
+| 1.3.3 | The guards without statistics run before `with_billion_stats` (`ANALYZE`) | Not built | they do not yet run before it | — |
+| **1.4 Write discipline** | | | | |
+| 1.4.1 | FIFO write gate, reentrant, with a 1 s yield | Built | `transaction.rs` (ticket gate) | — |
+| 1.4.2 | Gate waits end on a stop for their thread or the busy timeout; `Patience` does not extend them | Built | `transaction.rs:58` (`Patience`); `pg-catalog` 549, then 550, tests recorded 2026-12-02 (not re-run) | — |
+| 1.4.3 | `WriteBatch` | Built | `batch.rs:52`; its one production caller is the Upgrade (`upgrade.rs:192`) | — |
+| 1.4.4 | P pinned at 2 pages per row, measured at 1 | Built | `missing_writes.rs:110`; test `a_driving_row_writes_no_more_pages_than_the_pin` (`missing_writes.rs:116`) | — |
+| 1.4.5 | Flush-busy behaviour answered from the vendored SQLite 3.54.1 source | Built | recorded in §1.4 | — |
+| 1.4.6 | WAL ceiling enforced | Not built | `hold_wal_under_ceiling` (`batch.rs:155`) runs one PASSIVE and one RESTART, drops the RESTART's busy result, sleeps and begins anyway | D18's stoppable loop: wait for the backfill, retry RESTART, `Busy{until}` past a deadline |
+| 1.4.7 | `pg_sqlite::wal_frames` returns `(pnLog, pnCkpt)` | Not built | `wal_frames` drops `pnCkpt` (`batch.rs:161`) | The loop needs `pnCkpt` |
+| 1.4.8 | One source for P | Not built | `PAGES_PER_ROW = 40` (`batch.rs:32`) and `P_PIN = 2` (`missing_writes.rs:110`) | Pick one; the bound gains K |
+| 1.4.9 | `WriteBatch::new` refuses a non-WAL main database and a writable attached rollback-mode one | Not built | `WriteBatch::new` (`batch.rs:77`) | — |
+| 1.4.10 | A busy from the flush means "commit now" | Not built | today `count()?` drops the open batch | — |
+| 1.4.11 | Test on a WAL file with a 5 s reader | Not built | — | — |
+| 1.4.12 | Test: `set_rating` within 150 ms during a batch | Not built | — | Needs the desktop app |
 | 1.5 | Keyset and subtree primitives | Built | `keyset.rs` (`KeySeek` :57, `next_page` :211); `subtree.rs` (`FolderPages` :47, `SkipMerge` :196, `paged` :356); `under_range!` (`sql.rs:61`); `SkipMerge` is read by the mark-missing sweep (`roots.rs:656`) | — |
-| 1.6 | `pg-spill` and platform primitives | Partial | `pg-spill`: `ExtSort` with `merge_reduce` (`extsort.rs:89`; grouping tests at :382 and :417), `SpillQueue` and `SpillStack` (`spill.rs:120, 34`), `PagedFile` (`paged.rs:15`), `codec`, `ReorderSpill` (`reorder.rs:28`), `ScratchRoot` (`scratch.rs:67`); `forbid(unsafe_code)` at the root (`lib.rs:8`). `platform/src/file.rs`: `Staged` (:245), `read_at`, `write_at`, `is_out_of_space`, `sweep_staged` (:325; run on open, `open.rs:185`; test `the_sweep_removes_a_crashed_temporary_and_keeps_a_held_one`, :832). The upcase table and `PathRules::name_key` (`model/src/rules.rs:287`) | Not in `crates/`: the USN platform (`usn.rs`, `token.rs`, `Journal`; MFT build step 2), `detachable()`, `mount_root`, `peak_private_bytes`, `probe_entry`, `access_projection`, `unpriv_selftest`, `VolumeGuard`, `first_call`. Collation is retired (decided 2026-12-07): `collate`, `collation_key`, `is_table_independent` and `collation_ok` are not in `crates/`. Open: the codec's caller-defined flag bits, one extra varint and a block close at a frame count (§1.6), for the walk's frames (3.1) |
-| 1.7 | `pg-model` shared types | Built, open items | `ItemRef`, `GlobalRow` and `ListEpoch` derive serde (`model/src/grid.rs:91–127`); `FolderCache` (`path.rs:134`) with its 8 MiB LRU test (`path.rs:328`); `LayoutY` (`num.rs:205`) with `layout_sums_associate_exactly` (`num.rs:307`) and base-relative conversions | `desktop/src/shell.rs` still passes ids as `f64` (§7.9). Band edges 0–7, 8–15, 16–22, 23–31 are provisional until §5.0 sets them |
-| 1.8 | `pg-jobs` pipeline and progress | Partial | pipeline: `run_feed`, `batched_feed`, `Ended`, `Order`, `SpillCodec` (`jobs/src/pipeline.rs`); `Control::lower_total` and `raise_total` (`jobs/src/control.rs:650, 656`); `PassPhase::PreparingCatalog` and `PreparingPhase` (`model/src/progress.rs:114, 116`); `PreparePhase` in `pg-model::progress` (:34); the `msg-prepare-*` keys (`wording/locales/en/text.ftl`) | The producer (§2.7): a root `Control` passed into `App::open`, an adapter for `PrepareProgress`, and `Control::set_total` (not in the code). Drop `PassPhase::Rebuild` (still in `jobs/src/control.rs:250`, `desktop-library/src/lane_model.rs:70`, `wording/src/lib.rs:319`). Journal notices `JournalInactive`, `JournalWrapped`, `JournalBaseWrapped`: not built; §3.9 produces them. Tier-1 phases wait for §5.0. Pass crates still use the slice wrappers until §4.1 moves them |
+| **1.6 `pg-spill` and platform primitives** | | | | |
+| 1.6.1 | `pg-spill` ExtSort with `merge_reduce`, whose reduce must be associative | Built | `extsort.rs:89`; grouping tests at :382 and :417 | — |
+| 1.6.2 | `pg-spill` SpillQueue, SpillStack, PagedFile, codec, ReorderSpill and ScratchRoot; `forbid(unsafe_code)` at the root | Built | `spill.rs:120, 34`; `paged.rs:15`; `reorder.rs:28`; `scratch.rs:67`; `lib.rs:8` | — |
+| 1.6.3 | `platform/src/file.rs`: `Staged`, `read_at`, `write_at`, `is_out_of_space` | Built | `file.rs:245, 628, 653, 683` | — |
+| 1.6.4 | Stale-temp sweep on open; a file another handle holds is kept (Windows) | Built | `sweep_staged` (`file.rs:325`), run on open (`open.rs:185`); test `the_sweep_removes_a_crashed_temporary_and_keeps_a_held_one` (`file.rs:832`) | — |
+| 1.6.5 | Upcase table and `PathRules::name_key` (the built part of collation) | Built | `model/src/upcase.rs:12–19`; `model/src/rules.rs:287` | — |
+| 1.6.6 | Headroom figures for the §1.6 claims: pass 64 MiB, maintenance 256 MiB, interactive none | Built | §1.6 (plan text) | — |
+| 1.6.7 | USN platform (`usn.rs`, `token.rs`, `Journal`) | Not built | not in `crates/` | MFT build step 2; belongs with §3.9 |
+| 1.6.8 | `detachable()`, `mount_root`, `peak_private_bytes`, `probe_entry`, `access_projection`, `unpriv_selftest`, `VolumeGuard` | Not built | none in `crates/` | With the USN platform (1.6.7) |
+| 1.6.9 | `collate`, `collation_key`, `is_table_independent`, `collation_ok` | Not built | none in `crates/` | Retired (decided 2026-12-07); not to be built |
+| 1.6.10 | `first_call` | Not built | no definition in `crates/` | Check against the plan's version |
+| 1.6.11 | Codec's caller-defined flag bits, one extra varint field, and a block closed at a frame count | Not built | §1.6 | For the walk's frames (3.1) |
+| **1.7 `pg-model` shared types** | | | | |
+| 1.7.1 | `ItemRef`, `GlobalRow` and `ListEpoch` derive serde | Built | `model/src/grid.rs:91–127` | — |
+| 1.7.2 | `FolderCache` with its 8 MiB LRU | Built | `path.rs:134`; its test at `path.rs:328` | — |
+| 1.7.3 | `LayoutY` with base-relative conversions | Built | `num.rs:205`; `layout_sums_associate_exactly` (`num.rs:307`) | — |
+| 1.7.4 | Ids reach the Qt edge without `f64` | Not built | `desktop/src/shell.rs` still passes ids as `f64` | §7.9 |
+| 1.7.5 | Band edges 0–7, 8–15, 16–22 and 23–31 are set by §5.0 | Not built | provisional until §5.0 sets them | §5.0 |
+| **1.8 `pg-jobs` pipeline and progress** | | | | |
+| 1.8.1 | Pipeline: Feed, run_feed, batched_feed, Ended, Order::Index, SpillCodec; Control lower_total and raise_total | Built | `jobs/src/pipeline.rs`; `jobs/src/control.rs:650, 656` | — |
+| 1.8.2 | `PassPhase::PreparingCatalog` and `PassPhase::PreparingPhase { phase }`, with their span and lane arms | Built | `model/src/progress.rs:114, 116` | — |
+| 1.8.3 | `PreparePhase` moved to `pg-model::progress` | Built | `model/src/progress.rs:34` | — |
+| 1.8.4 | One wording key per preparation phase | Built | `msg-prepare-*`, `msg-preparing-catalog` (`wording/locales/en/text.ftl`) | — |
+| 1.8.5 | Producer: a root `Control` the caller owns, passed into `App::open`, with an adapter for `PrepareProgress`; `Control::set_total` | Not built | `Control::set_total` is not in the code | §2.7 |
+| 1.8.6 | Drop `PassPhase::Rebuild` | Not built | still in `jobs/src/control.rs:250`, `desktop-library/src/lane_model.rs:70`, `wording/src/lib.rs:319` | — |
+| 1.8.7 | Journal notices `JournalInactive`, `JournalWrapped`, `JournalBaseWrapped` | Not built | none in the code | §3.9 produces them |
+| 1.8.8 | Tier-1 phases | Not built | — | §5.0 |
+| 1.8.9 | Pass crates move off the slice wrappers | Not built | — | §4.1 |
 | 1.9 | Lease helper | Moot | Replaced by D16: the lease is a `kind` column on `scan_leases` (`baseline.sql:217`); a new lease kind reuses `crates/catalog/src/lease.rs` | — |
 | **Phase 2. Schema, rebuild, upgrade and startup** | | | | |
-| 2.1 | Baseline objects | Partial | `files` with `borders_due` (`files_borders_due`, :508), `files_identity` (:440), `files_present_order` (:505), `folders_path_key` (:443), `folders.present` with its triggers (:857–868); `file_writes` parked columns and partial indexes (:466, :468); `write_parked_roots` (keyed by `folder_id`) and `write_parked_folders` (:266); `root_removals.cursor` (:238); `hash_runs` and its triggers (:420, :891–994); `counts` with its 14 triggers (:1017); `log_horizon` (:1184); `files_unpark_writes` (:1249); `files_borders_stamp` with the `bulk` condition (:1231, :1281); `CHECK (volume IS NOT NULL OR missing = 1)` (:379); `scan_leases.kind` (:217); `files_log` link-keyed as `(seq, link_id, kind)` (:409); `links` with `links_mn`, `links_fm`, `links_name`, `links_file` (:486–497); `thumb_epoch` seed (:1300); `files.content_gen` (:374) | `files_unpaired` keyed on `folder_id` (the index is on `files(id)`, `baseline.sql:513`). `links_present`, `links_order`, `folders.file_ref`. `scans.kind`, `scans.usn_state`, `scans.root_key` (`scans` has id, folder, started and finished; :12). `files.own_from`, `files.own_usn`, the USN journal tables, `folder_journal` (3.9). `pdq_indexed`, `pdq_near` and the PDQ tables (5.0). Seeds `view_epoch` and `built_token`. `bulk_walks` (4.1). `files.hashes_due`; `hashes_owed` is still there (:224). `files.name_key` and its index (the name index is `links_mn`, `baseline.sql:486`; the design text says `files_mn`). `thumb_forget`. `root_removals.discard`. `files_unpark_writes` widened to every change, with `attempts = 0`. `folders_shown`. The plan's `(seq, id, what)` shape of `files_log` is not built (the code has `(seq, link_id, kind)`). Flag-2 exit triggers, and `counts.stale` and `counts.borders_stale` |
-| 2.2 | Catalog rebuild | Built, open items | state machine Start → Copy → Index → Verify → Derive → Finish → Swap (`rebuild.rs`); manifest written by `Staged` (:1749); `rebuild_progress` (:84, :543); resume by digest; `attach_uri` (:1282); errors `Rebuilding`, `RebuildBlocked`, `KeptChanged`, `NoSpace`, `OutOfSpace` (`error.rs:187–226`); `recompute_keys_all`, paged by folder id (`upgrade.rs:708`) | Salvage: one corrupt page empties the catalog (`restart_without_rows`, `rebuild.rs:1768`). Copy every rowid table by `rowid`, and fold `copy:borders` (`rebuild.rs:1351`) and the `volumes` step into the batched copies. Verify in `CARRIED` order (today by table name). The keys step still runs after the copy as `copy:keys` (`rebuild.rs:1325`), O(F²); `rebuild_folder_map` is not built. The `view_epoch` seed. A `SQLITE_FULL` test and the kill-and-resume child-process test. Swap identity by `built_token` (D23) is not built. A cancel (`PrepareProgress::stopped()`, `Error::Cancelled`) is not in the code. The doc comment at `schema.rs:16` names `carry_rows`, which no longer exists (`carry_rows_oracle` is the test oracle) |
+| **2.1 Baseline objects** | | | | |
+| 2.1.1 | `files.borders_due` moved from `analysis`, with `files_borders_due` | Built | `baseline.sql:377, 508` | — |
+| 2.1.2 | `files_identity`, `folders_path_key`, `files_present_order`, `folders.present` and its triggers | Built | `baseline.sql:440, 443, 505`; triggers :857–868 | — |
+| 2.1.3 | `file_writes` parked columns and partial indexes; `write_parked_roots` (keyed by `folder_id`); `write_parked_folders` | Built | `baseline.sql:466, 468, 266` | — |
+| 2.1.4 | `root_removals.cursor` | Built | `baseline.sql:238` | — |
+| 2.1.5 | `hash_runs` and its triggers | Built | `baseline.sql:420, 891–994` | — |
+| 2.1.6 | `counts` with its 14 triggers; `log_horizon`; the status-crossing triggers | Built | `baseline.sql:1017, 1038–1171, 1184, 1211, 1219` | — |
+| 2.1.7 | `files_unpark_writes` trigger | Built | `baseline.sql:1249` | — |
+| 2.1.8 | `files_borders_stamp` with the `bulk` condition; the borders clock reverted (no `borders_seq`) | Built | `baseline.sql:1231, 1281`; no `borders_seq` in `crates/catalog` | — |
+| 2.1.9 | `scan_leases.kind`; the upgrade's lease is its row; scan readers read `kind = 'scan'` only | Built | `baseline.sql:211–218` | — |
+| 2.1.10 | `CHECK (volume IS NOT NULL OR missing = 1)` on `files` | Built | `baseline.sql:379` | — |
+| 2.1.11 | `files.content_gen` | Built | `baseline.sql:374` | — |
+| 2.1.12 | `files_log` link-keyed as `(seq, link_id, kind)` | Built | `baseline.sql:409` | — |
+| 2.1.13 | `files_log` in the plan's `(seq, id, what)` shape | Not built | the code has `(seq, link_id, kind)` | Decide whether the shape changes |
+| 2.1.14 | `thumb_epoch` meta seed | Built | `baseline.sql:1300` | — |
+| 2.1.15 | `view_epoch` and `built_token` meta seeds | Not built | not seeded | `view_epoch` with 7.1; `built_token` with 2.2 |
+| 2.1.16 | `links_present` and `links_order` | Not built | not in the index list (`baseline.sql:486–497`) | See Pre-2.4 and Pre-2.5 |
+| 2.1.17 | `folders.file_ref` | Not built | the file reference is on `directories` (`baseline.sql:338`) | See Pre-2.6 |
+| 2.1.18 | `files_unpaired` keyed on `folder_id` | Not built | the index is `files_unpaired ON files(id) WHERE unpaired = 1` (`baseline.sql:513`), read by `unpaired_with_data` (`pair.rs:521`) | The plan's `folder_id` key (§2.1, §3.2) |
+| 2.1.19 | `scans.kind`, `scans.usn_state`, `scans.root_key` | Not built | `scans` has `id`, `folder_id`, `started`, `finished` (`baseline.sql:12–17`) | `usn_state` with §3.9; `root_key` with 2.1.27 |
+| 2.1.20 | `files.own_from`, `files.own_usn` | Not built | not in `files` (`baseline.sql:355–380`) | §3.9 |
+| 2.1.21 | USN journal tables and `folder_journal` | Not built | — | §3.9 |
+| 2.1.22 | `pdq_indexed`, `pdq_near` and the PDQ tables | Not built | — | §5.0 |
+| 2.1.23 | `bulk_walks(kind, volume, gen, ref, id)`; the `bulk_walk_*` keys go | Not built | `bulk_walks` is not in the schema | §4.1 |
+| 2.1.24 | `files.hashes_due` with `files_hashes_due`, its triggers and a `counts` column, replacing `hashes_owed` | Not built | `hashes_owed` is still there (`baseline.sql:224`) | §4.1 |
+| 2.1.25 | `files.name_key` (computed in Rust) with its index, replacing the `path_name_key(name)` expression index | Not built | the expression index is `links_mn` (`baseline.sql:486`); the design text says `files_mn` | Decide where the name key lives (see 2.5) |
+| 2.1.26 | Exit triggers for flag 2 (import on `volume, file_ref, missing`; borders also on `pending`); `counts.stale` and `counts.borders_stale` | Not built | — | §2.1 design; needed by 2.5 |
+| 2.1.27 | `root_removals.discard`; `scans.root_key` with its index; `finish_scan` deleting the root's earlier scans | Not built | — | §2.1, §3.4 |
+| 2.1.28 | `thumb_forget`, the durable outbox | Not built | — | §2.1, §3.5 |
+| 2.1.29 | `files_unpark_writes` widened to every change of the file, with `attempts = 0` | Not built | the trigger is `AFTER UPDATE OF missing` (`baseline.sql:1249`) | §2.1, §4.3 |
+| 2.1.30 | `folders_shown` | Not built | not added | Its meaning is undefined in the plan |
+| **2.2 Catalog rebuild** | | | | |
+| 2.2.1 | The state machine: Start → Copy → Index → Verify → Derive → Finish → Swap | Built | `rebuild.rs` | — |
+| 2.2.2 | The manifest, written by `Staged`, and resume by digest | Built | `rebuild.rs:1749` | — |
+| 2.2.3 | `rebuild_progress` | Built | `rebuild.rs:84, 543` | — |
+| 2.2.4 | `attach_uri` | Built | `rebuild.rs:1282` (see 1.2.2) | — |
+| 2.2.5 | The errors `Rebuilding`, `RebuildBlocked`, `KeptChanged`, `NoSpace` and `OutOfSpace` | Built | `error.rs:187–226` | — |
+| 2.2.6 | `recompute_keys_all`, paged by folder id | Built | `upgrade.rs:708` | — |
+| 2.2.7 | Salvage: a corrupt page does not empty the catalog | Not built | one corrupt page empties it (`restart_without_rows`, `rebuild.rs:1768`) | — |
+| 2.2.8 | Copy every rowid table by `rowid` | Not built | — | — |
+| 2.2.9 | Fold `copy:borders` (`rebuild.rs:1351`) and the `volumes` step into the batched copies | Not built | — | — |
+| 2.2.10 | Verify in `CARRIED` order | Not built | verified by table name today | — |
+| 2.2.11 | The keys step does not run after the copy as `copy:keys` (O(F²)) | Not built | runs after the copy as `copy:keys` (`rebuild.rs:1325`) | — |
+| 2.2.12 | `rebuild_folder_map` | Not built | not built | — |
+| 2.2.13 | The `view_epoch` seed | Not built | — | With 7.1 |
+| 2.2.14 | A `SQLITE_FULL` test | Not built | — | — |
+| 2.2.15 | A kill-and-resume child-process test | Not built | — | — |
+| 2.2.16 | Swap identity by `built_token` (D23) | Not built | not built | — |
+| 2.2.17 | A cancel: `PrepareProgress::stopped()` and `Error::Cancelled` | Not built | not in the code | — |
+| 2.2.18 | The doc comment at `schema.rs:16` stops naming `carry_rows` | Not built | `carry_rows` no longer exists; `carry_rows_oracle` is the test oracle | — |
 | 2.3 | Post-freeze migration machinery | Deferred | `RELEASED` is empty (`classify.rs:12`) | Built at the first release, or earlier if 7.17 is built (it needs Shadow) |
 | 2.4 | Writers adapted to the new columns | Built | `AnalysisWriter`, `BordersWriter`, `work.rs`, `lifecycle.rs`, `fixture/state.rs`; `ScanWriter` and `mark_pending` reviewed in the same pass; trigger coverage includes the 14 `counts_*` triggers | — |
-| 2.5 | Upgrade: version recomputes off the preparation | Built, GUI not run | steps in `upgrade.rs`; `begin_marks` (:225) is O(1); `set_bulk` (:436), which the stamp triggers read (`baseline.sql:1273, 1282`); `skip_while_upgrading` (`error.rs:348`); `recompute_keys_all` (`upgrade.rs:708`); the held step tags its write `upgrade.held` (:537); the upgrade lease is the `scan_leases` row with `kind = 'upgrade'` (`baseline.sql:212`); progress shows the due steps (counts option C, decided by the user) | The GUI rendering of the progress line (the Qt crates are not built). The bulk walk's second stream for flag-2 rows, which Pass B stands in for (§4.1 design; needs the 2.1 exit triggers). The gate for flag-2 rows opens when Pass A ends. Pass B goes once the stream exists. The Keys step rewrites `name_key` in pages, and `REINDEX links_mn` (`upgrade.rs:571`) goes, with a test for the key-version window. Counter-family recounts, shadow steps, the concurrent-writes proptest |
-| 2.6 | Counters and status | Built, open items | `counts` row and its 14 triggers (`baseline.sql:1017`); `status` reads the row (`lookup.rs`), and `old_status` (`lookup.rs:311`) is the test oracle; `WriteStatus.queued` shows `writes_left` (`queue.rs:247`); `failed_retryable` counts import failures whose retry is set (0 today, so it needs a test once retries exist); `counts.bulk` is set by the Upgrade and read by the two stamp triggers (`baseline.sql:1273, 1282`) | PDQ band and identity counters (their tables do not exist yet, §5.0). `status()` still runs one `count(*)` over `present_pdq_pairs` (`lookup.rs:301, 327`) |
+| **2.5 Upgrade: version recomputes off the preparation** | | | | |
+| 2.5.1 | The upgrade steps | Built | `upgrade.rs` | — |
+| 2.5.2 | `begin_marks` is O(1) | Built | `upgrade.rs:225` | — |
+| 2.5.3 | `set_bulk`, which the stamp triggers read | Built | `upgrade.rs:436`; `baseline.sql:1273, 1282` | — |
+| 2.5.4 | `skip_while_upgrading` | Built | `error.rs:348` | — |
+| 2.5.5 | `recompute_keys_all` | Built | `upgrade.rs:708` | — |
+| 2.5.6 | The held step tags its write `upgrade.held` | Built | `upgrade.rs:537` | — |
+| 2.5.7 | The upgrade lease is its `scan_leases` row, with `kind = 'upgrade'` | Built | `baseline.sql:212` | — |
+| 2.5.8 | Progress shows the due steps | Built | counts option C, decided by the user | — |
+| 2.5.9 | The GUI rendering of the progress line | Not built | the Qt crates are not built; GUI not run | Needs a Qt build |
+| 2.5.10 | The bulk walk's second stream for flag-2 rows | Not built | Pass B stands in for it | §4.1 design; needs 2.1.26 |
+| 2.5.11 | The flag-2 gate opens when Pass A ends; Pass B goes once the stream exists | Not built | — | Depends on 2.5.10 |
+| 2.5.12 | The Keys step rewrites `name_key` in pages | Not built | — | With 2.1.25 |
+| 2.5.13 | `REINDEX links_mn` goes | Not built | `upgrade.rs:571` | With 2.1.25 |
+| 2.5.14 | A test for the key-version window | Not built | — | — |
+| 2.5.15 | Counter-family recounts | Not built | — | — |
+| 2.5.16 | Shadow steps | Not built | — | — |
+| 2.5.17 | The concurrent-writes proptest | Not built | — | — |
+| **2.6 Counters and status** | | | | |
+| 2.6.1 | The `counts` row and its 14 triggers | Built | `baseline.sql:1017` | — |
+| 2.6.2 | `status` reads the row; `old_status` (`lookup.rs:311`) is the test oracle | Built | `lookup.rs` | — |
+| 2.6.3 | `WriteStatus.queued` shows `writes_left` | Built | `queue.rs:247` | — |
+| 2.6.4 | `counts.bulk`, set by the Upgrade and read by the two stamp triggers | Built | `baseline.sql:1273, 1282` | — |
+| 2.6.5 | A test of `failed_retryable` | Not built | counts import failures whose retry is set (0 today) | Test once retries exist |
+| 2.6.6 | The PDQ band and identity counters | Not built | their tables do not exist yet | §5.0 |
+| 2.6.7 | `status()` runs no `count(*)` over `present_pdq_pairs` | Not built | still runs one (`lookup.rs:301, 327`) | — |
 | 2.7 | Startup off the GUI thread | Not started | — | Needs a Qt build; it is also where the preparation producer (§1.8) belongs. The open worker also covers `Point::start`, `Inbox::start`, `open_thumbs` and the start reads, which `App::open` blocks on today; Close and Quit set the `Control`'s stop (§2.7) |
 | **Phase 3. Scanner and pairing** | | | | |
-| 3.1 | Walk | Partial | `scan/src/walk.rs`, `frames.rs`, `order.rs`; identity set `temp.scan_ids` (`seen.rs:25`); seen set `temp.scan_seen`, created by `ensure_seen` (`roots.rs:483`) and inserted by the pairing probe (`pair.rs:1015`); frames spill past `FRAMES_RAM` = 16,384 (`walk.rs:88`); the walk is split into leaf modules (`scan/src/lib.rs:62–76`); the pairing is stoppable and called from the walk (`walk.rs:1429`); skipped folders go to `temp.scan_skips` (`roots.rs:495`) | Pooled offers only for RAM frames (a spilled folder walks on the main thread). The two-stage split: the lister emits a classified stream, and the Dirty consumer waits for 3.9 (MFT build steps 1 to 3). No sorter (decided 2026-12-07), so `SortedSink` (`order.rs:113`) is built but unwired (`order.rs:21`). Frames relative to their parent: an ancestor stack; a frame holds its key, chain and full path today, about 290 B at depth 6, against a bound of 27 + 2 B per name unit. `Walker.skipped: Vec<Skip>` still grows with the skipped folders. A stopped pairing is recorded as incomplete: today `mark_missing` and `finish_scan` still run, and tiers 2 and 3 are skipped (not re-checked). Cloud entries are not skips: there is no Cloud Files tag check, and the walk keeps the row (`scan/src/tests.rs:179`). Verify `volumes.serial` is indexed |
-| 3.2 | Scan identity pairing | Partial | `pair_after_scan_stoppable` (`pair.rs:187`), with its stop flag and its resume position in `temp.pair_cursor` (`pair.rs:210`); ambiguous-set spills; `SkipCover` (`subtree.rs:313`); oracle `reference_pair` (`pair.rs:2201`); the walk calls it with its stop check (`walk.rs:1429`) | `files_unpaired` keyed on `folder_id` (not built: the index is on `files(id)`, `baseline.sql:513`). `unpaired_with_data` (`pair.rs:521`, `INDEXED BY files_unpaired`) joins through the links, so it counts the library's unpaired rows, not the root's |
+| **3.1 Walk** | | | | |
+| 3.1.1 | `scan/src/walk.rs`, `frames.rs` (spills past 16,384 frames; walk order kept) and `order.rs` | Built | `walk.rs:88` (`FRAMES_RAM` = 16,384) | — |
+| 3.1.2 | Identity set `temp.scan_ids` and seen set `temp.scan_seen`, with the seen-row probe | Built | `seen.rs:25`; `ensure_seen` (`roots.rs:483`); the probe's insert (`pair.rs:1015`) | — |
+| 3.1.3 | Scan split into leaf modules: `error`, `listing`, `skip`, `pace`, `stats`, `job`, `pool`, `run` | Built | `scan/src/lib.rs:62–76` | — |
+| 3.1.4 | Pooled offers only for RAM frames | Not built | a spilled folder walks on the main thread | §3.1 design: offers from the top `OFFER_WINDOW` of RAM only |
+| 3.1.5 | Two-stage split: the lister emits a classified stream, and one consumer trait | Not built | `SortedSink` (`order.rs:113`) is built but unwired (`order.rs:21`) | The Dirty consumer waits for 3.9 (MFT build steps 1–3); no sorter (decided 2026-12-07) |
+| 3.1.6 | Frames relative to their parent: an ancestor stack, with `at` delta and flags | Not built | a frame holds its key, chain and full path: about 290 B at depth 6 | The bound is 27 + 2 B per name unit |
+| 3.1.7 | `Walker.skipped` (`Vec<Skip>`) stops growing with the skipped folders | Not built | still a `Vec<Skip>` | Skips already go to `temp.scan_skips` (`roots.rs:495`) |
+| 3.1.8 | A stopped pairing is recorded as an incomplete walk; tier 1 takes only the root's stop | Not built | today `mark_missing` and `finish_scan` still run, and tiers 2 and 3 are skipped (not re-checked) | — |
+| 3.1.9 | Cloud entries are not skips: no row, not descended, Cloud Files tag `0x9000001A` | Not built | no tag check; the walk keeps the row (`scan/src/tests.rs:179`) | — |
+| 3.1.10 | `volumes.serial` is indexed (probe and `prior_states`) | Not built | not checked | Verify |
+| **3.2 Scan identity pairing** | | | | |
+| 3.2.1 | `pair_after_scan_stoppable`, with its stop flag and resume position in `temp.pair_cursor` | Built | `pair.rs:187`, `:210` | — |
+| 3.2.2 | Ambiguous-set spills, `SkipCover` and the `reference_pair` oracle | Built | `subtree.rs:313`; `pair.rs:2201` | — |
+| 3.2.3 | The scan calls the stoppable pairing with its stop check | Built | `walk.rs:1429` | — |
+| 3.2.4 | `files_unpaired` keyed on `folder_id` | Not built | the index is on `files(id)` (`baseline.sql:513`) | See 2.1.18 |
+| 3.2.5 | `unpaired_with_data` counts the root's unpaired rows, not the library's | Not built | the join by path-key range is built (`pair.rs:517–524`); without the `folder_id` key the count covers the library's unpaired rows | See 2.1.18 |
 | 3.3 | `mark_missing` | Built | paged sweep (`FolderPages` and `SkipMerge`, `roots.rs:656`); `sweep_ledger` (:648) and `write_marks` (:623); oracle `reference_mark_missing` (:1466); skips with a `failure` flag in `temp.scan_skips` (:495); per-row marks tagged `roots.mark_missing` (:634) | — |
-| 3.4 | Root removal | Partial | paged `hide_pages` (`removal.rs:142`) and `drive_one` (:431); `root_removals.cursor`; links deleted in pages (`DELETE_LINKS`, :94; `DELETE_UNLINKED`, :103); per-row hide tagged `removal.hide` (:177) | Discard as a drive mode (`root_removals.discard`), paged and resumable: `discard_removal` (`removal.rs:336`) still deletes every remaining file in one transaction and then sweeps the cache. `delete_empty_folders` per `FolderPages` page (today one statement under the root, `removal.rs:686`). `finish_folders` (`removal.rs:659`) deletes `scans` by `root_key`, which is not built, so the history is unbounded. `removal_files_of` (`removal.rs:296`) runs one `count(*)` per marker; `temp_leftovers()` is not paged; `under_marker` reads every marker per call. Delete `adopt_hidden_folders` (`removal.rs:247`; D1) |
-| 3.5 | Outbox | Built, open items | `spill_outbox` past `OUTBOX_SPILL` (= `SWEEP_BATCH`, 1,000; `pair.rs:555`; `types.rs:144`) into `temp.pair_outbox`; `drain_pair_outbox` in pages (`pair.rs:592`); `after_pairing` forgets through `ThumbCache::forget_many` (`library/src/passes.rs:94`) | The outbox is lost on a quit or crash (RAM lists, then a temp table). It becomes `thumb_forget`, written in each pairing batch's transaction, and the RAM lists and `spill_outbox` go. `drain_pair_outbox` takes `&AtomicBool` (`pair.rs:592`), not `&dyn Fn() -> bool`. The drain also runs at the start of each Thumbs pass and once in `App::open` |
+| **3.4 Root removal** | | | | |
+| 3.4.1 | Paged `hide_pages` and `drive_one`; `root_removals.cursor`; range-bound `delete_empty_folders` | Built | `removal.rs:142`, `:431`; `root_removals.cursor` (`baseline.sql:238`) | — |
+| 3.4.2 | Per-row hide tagged `removal.hide` | Built | `removal.rs:177` | — |
+| 3.4.3 | Links deleted in pages, then the files left with no link | Built | `DELETE_LINKS` (`removal.rs:94`), `DELETE_UNLINKED` (:103), used at :459–490 | — |
+| 3.4.4 | Discard as a drive mode (`root_removals.discard`), paged and resumable | Not built | `discard_removal` (`removal.rs:336`) deletes every remaining file in one transaction, then sweeps the cache | §2.1 and §3.4 design |
+| 3.4.5 | `delete_empty_folders` per `FolderPages` page | Not built | one statement under the root (`removal.rs:686`) | — |
+| 3.4.6 | `finish_folders` deletes `scans` by `root_key` | Not built | `finish_folders` (`removal.rs:659`) reads the whole scan history into RAM; the history is unbounded | 2.1.27 (`root_key`) |
+| 3.4.7 | `removal_files_of` as one query; `temp_leftovers()` paged; `under_marker` reads one marker per call | Not built | `removal_files_of` (`removal.rs:296`) runs one `count(*)` per marker; `temp_leftovers()` is not paged; `under_marker` reads every marker per call | — |
+| 3.4.8 | Delete `adopt_hidden_folders` and its coordinator call | Not built | `removal.rs:247` | D1 |
+| **3.5 Outbox** | | | | |
+| 3.5.1 | `spill_outbox` past `OUTBOX_SPILL` (= `SWEEP_BATCH`, 1,000) into `temp.pair_outbox` | Built | `pair.rs:555`; `types.rs:144` | — |
+| 3.5.2 | `drain_pair_outbox` in pages | Built | `pair.rs:592`; it takes `&AtomicBool`, not `&dyn Fn() -> bool` | — |
+| 3.5.3 | `after_pairing` forgets through `ThumbCache::forget_many` | Built | `library/src/passes.rs:94` | — |
+| 3.5.4 | The outbox survives a quit or crash, through `thumb_forget` written in each pairing batch's transaction | Not built | the outbox is lost on a quit or crash (RAM lists, then a temp table) | 2.1.28 |
+| 3.5.5 | The RAM lists and `spill_outbox` are removed | Not built | still in place | With 3.5.4 |
+| 3.5.6 | The drain runs at the start of each Thumbs pass and once in `App::open` | Not built | — | — |
 | 3.6 | `import --again` | Moot | The command line is gone: no `--again` in `crates/` | — |
 | 3.7 | Housekeeping (`prune_files_log`) | Built | `prune_files_log` (`lifecycle.rs:557`), with `LOG_KEEP` 1,000,000 and `LOG_PRUNED_TO` 512,000 (:546, :548); called after a walk from the Scans pass (`library/src/passes.rs:171`); the `files_log` comment (`baseline.sql:407`) describes it | — |
 | 3.8 | Missing-writer allowlist and fan-out | Built | `missing_writes.rs`: `ALLOWED` (16 entries, :19) and `FILES_ALLOWED` (:48), checked against the source; the authorizer's own test (`dbfile/src/write_tag.rs`) | — |
 | 3.9 | Journal pass (MFT build step 4) | Blocked | — | MFT build steps 1 to 3 (the catalog model, the USN platform (1.6), the walker) and the journal tables of 2.1, none of them built. The walk changes for the pass (MFT 2.12) and the Dirty consumer (3.1) wait on it |
 | **Phase 4. Work lists, write-back, thumbnails** | | | | |
-| 4.1 | Work-list cursors | Partial | keyset cursors (`cursors.rs`; `KeySeek::next_page`, `keyset.rs:211`); the `import`, `borders` and `thumbs` passes use `batched_feed`; `FolderCache` returns `Arc<[u8]>` (`path.rs:162`) | Hashes: each start reads the whole owed set and external-sorts it, every lane reads every volume's rows, and a lane stop discards the build. Design: the `files.hashes_due` index walk (§4.1). `OwedWalk` (`cursors.rs:195`), its ExtSort path and `key_probe` (`cursors.rs:145`) go. The bulk walk's second stream waits on §2.5 |
+| **4.1 Work-list cursors** | | | | |
+| 4.1.1 | Keyset cursors for import, borders, placeholders and hashes; `KeySeek::next_page` in its OR form | Built | `cursors.rs`; `keyset.rs:211` | — |
+| 4.1.2 | The OR form is used: the row-value form searched the volume from its start (measured) | Built | the index walks use the OR form | — |
+| 4.1.3 | The `import`, `borders` and `thumbs` passes use `batched_feed` | Built | `crates/import`, `crates/borders`, `crates/thumbs` | — |
+| 4.1.4 | `FolderCache` returns `Arc<[u8]>` | Built | `path.rs:162` | — |
+| 4.1.5 | Pending-import oracles end in `f.id` (a total tiebreak) | Built | `work.rs` (`ORDER BY … f.id`) | — |
+| 4.1.6 | NULL-volume rows cannot be pending | Built | the `CHECK` on `files` (`baseline.sql:379`) | — |
+| 4.1.7 | Hashes: a `files.hashes_due` index walk replaces the external sort of the owed set | Not built | `OwedWalk` (`cursors.rs:195`), its ExtSort path and `key_probe` (`cursors.rs:145`) are still there | §4.1 design; needs 2.1.24 |
+| 4.1.8 | The bulk walk's second stream | Not built | Pass B stands in | §2.5 |
 | 4.2 | Borders pass on the cursor | Built | the borders pass runs on the cursor, with a per-page `file_failures` probe (`Cursor::failures_among`, `cursors.rs:250`) and a flush at each end; `files_borders_stamp` stamps `changed` and `seq` (`baseline.sql:1281`); the separate borders clock is gone (no `borders_seq` in `crates/catalog`); `lower_total` for skipped rows in the import, borders and placeholder feeds (D6) | — |
-| 4.3 | Write-back queue | Partial | `next_write` with at most 2 × `MAX_ATTEMPTS` (5) probes of `file_writes_ready` (`queue.rs:457`, `READY_PROBE`); parking (`queue/park.rs`); the prober (`writeback/src/prober.rs:76`); streamed sniff, hash and copy (`writeback/src/file.rs`); the unpark trigger (`baseline.sql:1249`); `rotate` (`edit/src/rotate.rs:39`) is exempt from the 64 MiB test by decision, with its peak documented; the stale `park.rs` comment is fixed (`queue/park.rs:17–20`) | Not streamed: the rating read-back, the ExifTool orientation check and the recovery's `tag_of` read whole files (`Meta::read` takes a slice; the plan's fix is a `Read + Seek` walk of the metadata blocks). `rotate` returns `Outcome::Rewritten(Vec<u8>)` (`rotate.rs:30`) and should stream to the staged temp. The gigabyte test is `#[ignore]` and only estimates the peak. A job whose file is missing counts each NotFound as an attempt and ends as a dead row (confirmed). The missing-file wait is not built: park at no attempt, queue a scan of the folder, never drop for `missing = 1`, show "waiting for `<file>`", offer Retry only for curable failures |
-| 4.4 | Thumbnail cache layout | Built, open items | tables `entries_height`, `entries_height_lru`, `height_totals` and `chunk_heights` (`thumbcache/src/schema.rs`), whose triggers delete a row at count 0 (:99, :112); heal meta keys; `CACHE_VERSION` 1 (`model/src/versions.rs:52`) | The heal walk steps through every chunk index from 0 (`heal_chunk` steps `heal_next` by one, `maintenance.rs:80`), so its cost grows with every put ever made. It should jump to the next non-empty chunk (§4.5) |
-| 4.5 | Cache writer ops | Partial | K-way eviction over `entries_height_lru`, 1,024 victims per step (`writer.rs:38`); heal in 65,536-id chunks (`HEAL_CHUNK_SHIFT` = 16, `maintenance.rs:33`); `TotalsFixed` only when totals were off; inbox cap of 32 MiB on `PutOne` (`writer.rs`, the test near :935); the damage move-aside is covered by the `damaged` meta key (§4.6) | The heal does not jump to the next non-empty chunk (`maintenance.rs:80`; the 4.4 item) |
-| 4.6 | Thumbnail rounds, paged | Partial | keyset walk per volume over `files_present_order` (`work.rs:170`, `thumb_walk_page`); `thumb_failures_among` (`work.rs:207`); `checkpoints.walk` and `meta.full_memo` (`thumbcache/src/writer.rs:647`); the changes merge's `bad` list spills through `pg-spill` (`thumbs/src/pending.rs:857`); the pending tests' fixture uses the native path rules (recorded at `fe136ad9`) | `thumb_candidates(None)` (66.8 s) is reached only when a checkpoint is ahead of the catalog (`work.rs:91`). Design: one check per cache open, in one cache transaction, of checkpoints and walk rows against the catalog's clock (reset all, bump `checked.evictions`); `since` becomes required and returns `Ahead`; the unpaged form becomes test-only. One new volume makes every volume walk: `checkpoint_since` (`thumbcache/src/reader.rs:29`) takes the minimum over volumes, and only volumes without a checkpoint should walk. A plan guard on `entries_at` |
-| 4.7 | `thumbs::run` | Partial | `needed` is an `Option` (`thumbs/src/lib.rs:101`); every end writes failures and, when complete, the checkpoint; a stopped pass keeps none of a read-ahead batch that arrives after its stop, and its pages go into the resume point (tests recorded 2026-12-02) | The walk position is saved when a pass ends short, not per batch, so a crash restarts the walk. Design: the position rides in `Op::Put` and commits with the thumbnails; the catalog's failures and clears commit first; the saved position is the per-volume low-water mark of unsettled pages; a full cache saves its position too |
+| **4.3 Write-back queue** | | | | |
+| 4.3.1 | `next_write` with at most 2 × `MAX_ATTEMPTS` (5) probes of `file_writes_ready` | Built | `queue.rs:457` (`READY_PROBE`); `queue.rs:171` | — |
+| 4.3.2 | Parking, the prober, and the streamed sniff, hash and copy | Built | `queue/park.rs`; `writeback/src/prober.rs:76`; `writeback/src/file.rs` | — |
+| 4.3.3 | The unpark trigger clears `parked_folder`; `file_writes_next` is dropped; the recheck index exists | Built | `baseline.sql:1249`; `baseline.sql:458` | — |
+| 4.3.4 | `rotate` is exempt from the 64 MiB test by decision, with its peak documented | Built | `edit/src/rotate.rs:39` | — |
+| 4.3.5 | The stale `park.rs` comment is fixed | Built | `queue/park.rs:17–20` | — |
+| 4.3.6 | What the writer does with a job whose file goes missing: each NotFound counts as an attempt, and the job ends as a dead row (confirmed) | Built | finding recorded in §4.3 | — |
+| 4.3.7 | Rating read-back, ExifTool orientation check and the recovery's `tag_of` read, streamed | Not built | they read whole files (`Meta::read` takes a slice) | A `Read + Seek` walk of the metadata blocks (§4.3) |
+| 4.3.8 | `rotate` streams its output to the staged temp | Not built | `Outcome::Rewritten(Vec<u8>)` (`edit/src/rotate.rs:30`) | — |
+| 4.3.9 | A missing file is a wait: parked at no attempt, a scan queued, never dropped for `missing = 1`, shown as "waiting for `<file>`", Retry only for curable failures | Not built | — | §4.3; the widened unpark trigger (2.1.29) |
+| 4.3.10 | A real gigabyte test: the one that exists is `#[ignore]` and only estimates the peak | Not built | `a_gigabyte_copies_and_hashes_in_a_bounded_working_set` (`pg-platform`, ignored) | — |
+| **4.4 Thumbnail cache layout** | | | | |
+| 4.4.1 | Tables `entries_height`, `entries_height_lru`, `height_totals` and `chunk_heights`, with the heal meta keys | Built | `thumbcache/src/schema.rs` | — |
+| 4.4.2 | Triggers delete a row at count 0 | Built | `thumbcache/src/schema.rs:99, 112` | — |
+| 4.4.3 | `CACHE_VERSION` 1 | Built | `model/src/versions.rs:52` | — |
+| 4.4.4 | The heal walk jumps to the next non-empty chunk | Not built | `heal_chunk` steps `heal_next` by one (`maintenance.rs:80`), so its cost grows with every put ever made | §4.5 (4.5.4) |
+| **4.5 Cache writer ops (evict, heal, inbox cap)** | | | | |
+| 4.5.1 | K-way eviction over `entries_height_lru`, 1,024 victims per step | Built | `writer.rs:38` | — |
+| 4.5.2 | Heal in 65,536-id chunks (`HEAL_CHUNK_SHIFT` = 16); `TotalsFixed` only when totals were off | Built | `maintenance.rs:33` | — |
+| 4.5.3 | Inbox cap of 32 MiB on `PutOne`; the damage move-aside is covered by the `damaged` meta key (§4.6) | Built | `writer.rs` (the test near :935) | — |
+| 4.5.4 | The heal jumps to the next non-empty chunk | Not built | `heal_chunk` steps `heal_next` by one (`maintenance.rs:80`) | §4.4 |
+| **4.6 Thumbnail rounds, paged** | | | | |
+| 4.6.1 | Keyset walk per volume over `files_present_order`, with no checkpoint | Built | `work.rs:170` (`thumb_walk_page`) | — |
+| 4.6.2 | Id-order merge with a checkpoint, and `ExtSort` beyond one page; `thumb_failures_among`, `checkpoints.walk`, `meta.full_memo` | Built | `work.rs:207`; `thumbcache/src/writer.rs:647` | — |
+| 4.6.3 | The changes merge's `bad` list spills through `pg-spill` | Built | `thumbs/src/pending.rs:857` | — |
+| 4.6.4 | The pending tests' fixture uses the native path rules | Built | recorded at `fe136ad9` (not re-run) | — |
+| 4.6.5 | Checkpoints ahead of the catalog: one check per cache open, `since` required and returning `Ahead`; the unpaged `thumb_candidates(None)` (66.8 s) becomes test-only | Not built | `since.filter` (`work.rs:91`) still reaches the unpaged form | §4.6 design |
+| 4.6.6 | One new volume walks only itself: only volumes without a checkpoint walk | Not built | `checkpoint_since` (`thumbcache/src/reader.rs:29`) takes the minimum over volumes | §4.6 design |
+| 4.6.7 | A plan guard on `entries_at` | Not built | — | — |
+| **4.7 `thumbs::run`** | | | | |
+| 4.7.1 | `needed` is an `Option`; every end writes failures and, when complete, the checkpoint | Built | `thumbs/src/lib.rs:101` | — |
+| 4.7.2 | A stopped pass keeps none of a read-ahead batch that arrives after its stop, and its pages go into the resume point | Built | tests recorded 2026-12-02 (not re-run) | — |
+| 4.7.3 | The walk position is saved per batch, so a crash does not restart the walk | Not built | today it is saved only when a pass ends short | §4.7 design: the position rides in `Op::Put` and commits with the thumbnails |
 | 4.8 | `borders --csv` and `--import-review` | Moot | Both flags are absent (no hits in `crates/`); the clap CLI remains (`crates/driver/src/main.rs`) | — |
 | **Phase 5. PDQ pairing at 1B** | | | | |
 | 5.0 | Design round (before build) | Not started | — | A design document: the on-disk store, the join's shape, the dense-cluster path, the id-set replacements, and the residuals R-PDQ; needs your review. Decide the PDQ band edges with the join (D25, D26) |
 | 5.1–5.10 | Build of the tier-1 layout | Blocked | — | On 5.0; renumbered by the design round |
 | **Phase 6. The Duplicates filter, and duplicate groups** | | | | |
-| 6.5 | Duplicates filter | Built, open items | `query/src/lib.rs` uses `hash_run!` (:441, :443) in place of `present_analysis!`; status-crossing triggers (`baseline.sql:1211, 1219`); missing members at 0↔1 are not stamped, by decision (§6.5, D27) | The PDQ part (`pdq_pairs` EXISTS, `query/src/lib.rs:83`) stays until §5.0. The §6.5 property test (a delta since S equals a full recompute, including a file that flipped while missing and came back) is not built. `analysis_file_hash` and `analysis_pixel_hash` (`baseline.sql:432, 434`) are not dropped yet |
+| **6.5 Duplicates filter** | | | | |
+| 6.5.1 | The filter uses `hash_run!` in place of `present_analysis!` | Built | `query/src/lib.rs:441, 443` | — |
+| 6.5.2 | Status-crossing triggers | Built | `baseline.sql:1211, 1219` | — |
+| 6.5.3 | Missing members at 0↔1 are not stamped | Built | by decision (§6.5, D27) | — |
+| 6.5.4 | The PDQ part of the filter (`pdq_pairs` EXISTS) is replaced | Not built | the PDQ part stays until §5.0 (`query/src/lib.rs:83`) | §5.0 |
+| 6.5.5 | A §6.5 property test: a delta since S equals a full recompute, including a file that flipped while missing and came back | Not built | — | — |
+| 6.5.6 | `analysis_file_hash` and `analysis_pixel_hash` are dropped | Not built | not dropped yet (`baseline.sql:432, 434`) | — |
 | 6.1–6.4, 6.6–6.8 | Duplicate groups | Deferred | — | Until `docs/plans/PLAN.md` M3 is planned (Q-N2, decided) |
 | **Phase 7. Grid, browse, tree, Qt edge, edits** | | | | |
-| 7.1 | Paged ChangeFeed (`files_log`, `view_epoch`) | Partial | `files_log` in today's shape (`baseline.sql:409`); `files.changed` and `files.seq` with their triggers (`baseline.sql:368–369`) | The cursor-paged feed; the `view_epoch` seed; the behavioural column test |
+| **7.1 Paged ChangeFeed (`files_log`, `view_epoch`)** | | | | |
+| 7.1.1 | `files.changed` and `files.seq` with their indexes and stamping triggers | Built | `baseline.sql:368–369`; the first form from `DECODE_ONCE_PLAN.md` Phase 4 | — |
+| 7.1.2 | `files_log` in today's shape | Built | `baseline.sql:409` | — |
+| 7.1.3 | Cursor-paged feed | Not built | — | — |
+| 7.1.4 | `view_epoch` seed | Not built | not seeded (2.1.15) | — |
+| 7.1.5 | Behavioural column test | Not built | — | — |
 | 7.2 | Facets as chunked steps | Not started | — | Contribution log |
 | 7.3 | Reader lanes with List coalescing | Not started | — | — |
 | 7.4 | `build_run` | Not started | — | Its entries are links (the links model is in place, §1.3) |
@@ -80,13 +301,21 @@ The states are **Built** (the code is in, and a test or run named in Evidence co
 | 7.12 | Folder picker (non-Windows) | Not started | — | — |
 | 7.13 | Crops | Not started | — | — |
 | 7.14 | Live pages | Not started | — | The plan has no detail for this step |
-| 7.15 | Edit worker | Partial | the window-writes thread (`crates/desktop-core/src/worker.rs`) already carries ratings, turns, border marks and settings (D33) | The edit worker itself (D33) |
+| **7.15 Edit worker** | | | | |
+| 7.15.1 | Window-writes thread for ratings, turns, border marks and settings | Built | `crates/desktop-core/src/worker.rs` (D33) | — |
+| 7.15.2 | The edit worker itself | Not built | — | D33 |
 | 7.16 | Name index (`names.sqlite`) | Not started | — | Needs FTS5 in the fork (Pre-4): off in the feature build |
 | 7.17 | Opt-in range indexes | Not started | — | Needs §2.3 Shadow |
 | **Phase 8. Verification harness, ledger, lints, docs** | | | | |
 | 8.1 | Generator (`crates/scale`, `synth`) | Not started | `tools/profiling/synthetic_library.py` exists; it writes files, not a catalog | Synthesize a catalog with trigger-maintained values checked against recounts |
 | 8.2 | Ledger (`just plans`) | Not started | — | Statement tags; class, temps, fan-out and total order; the read-transaction census from the VFS shim (§1.2), beside the sampled live WAL against the ceiling (D31); the missing-writer allowlist (3.8); open findings |
-| 8.3 | Lints | Partial | `no_memory_temp` (`tools/boundaries.py:450`); `spill` in the layer file (`tools/crate-layers.txt`); module-graph cycles at 0 (recorded 2026-12-02) | `pending_now` and `taken_now` usage lint (the macros are in `query/src/exact.rs:54, 75`); the Qt-edge lint, autoindex, FK-index, no-upsert-on-analysis and no-REPLACE lints (2.1); no bare `unchecked_transaction` for a read outside a tagged read (D31) |
+| **8.3 Lints** | | | | |
+| 8.3.1 | `no_memory_temp` refuses `temp_store = MEMORY` in production code and the catalog's SQL | Built | `tools/boundaries.py:450`; passes | — |
+| 8.3.2 | `spill` in the layer file | Built | `tools/crate-layers.txt` | — |
+| 8.3.3 | Module-graph cycles: none in any crate | Built | recorded 2026-12-02 (not re-run) | — |
+| 8.3.4 | `pending_now` and `taken_now` usage lint | Not built | the macros exist (`query/src/exact.rs:54, 75`) | — |
+| 8.3.5 | Qt-edge lint, autoindex, FK-index, no-upsert-on-analysis and no-REPLACE lints | Not built | — | §2.1 names them |
+| 8.3.6 | No bare `unchecked_transaction` for a read outside a tagged read | Not built | — | D31 |
 | 8.4 | Assert scenarios | Not started | — | `huge-list`, `huge-keys` |
 | 8.5 | Docs | Not started | — | `docs/SCALE.md` is not in the repo (§8 names it); `docs/plans/DATABASE.md` and the reference docs |
 | 8.6 | Calibration of cost constants | Not started | — | Needs the scale runs |

@@ -293,6 +293,8 @@ impl Pass<Cx<'_>> for Scans {
                     cx.inner.walk_busy(path);
                 }
                 Err(ScanError::Failed { error, .. }) => {
+                    // Told to the coordinator too: the failed walk's lane asks its mounted roots again (`Handed::Failed`).
+                    cx.inner.hand(Handed::Failed { path: path.clone() });
                     cx.inner.notify(Notice::ScanFailed { root: path, error: error_text(&error), walk: true });
                     // Its batches before the error are in.
                     cx.inner.scanned();

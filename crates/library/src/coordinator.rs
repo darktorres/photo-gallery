@@ -14,6 +14,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -74,8 +76,8 @@ struct Probed {
 #[derive(Default)]
 struct Probe {
     answer: Option<Probed>,
-    /// When a hook marked the answer stale (a failed walk, a change the answer does not cover). A probe that started after the
-    /// mark clears it; one that started before keeps it, since it may have read the table before the change.
+    /// When a hook marked the answer stale (a failed walk, a change the answer does not cover). A probe that started no earlier
+    /// than the mark clears it; one that started before keeps it, since it may have read the table before the change.
     stale: Option<Instant>,
     running: Option<Instant>,
     /// When a broken answer's next probe is due (`Backoff` of `attempts`). Only while no probe runs: a running probe's own
@@ -109,13 +111,14 @@ impl Probe {
     }
 
     /// Keeps the answer of a probe that ended at `now`: a broken one backs off by `Backoff` of the broken answers in a row, and
-    /// a good one resets them. An answer clears a stale mark only when its probe began after the mark (`started`): a probe that
-    /// began before the change may have read the table before it.
+    /// a good one resets them. An answer clears a stale mark only when its probe began no earlier than the mark (`started`): a
+    /// probe that began before the change may have read the table before it. A round marks and asks against the same table and
+    /// instant, so a probe the round itself began after marking it clears the mark (`>=`).
     fn answered(&mut self, answer: Probed, broken: bool, started: Instant, now: Instant) {
         self.running = None;
         self.attempts = if broken { self.attempts.saturating_add(1) } else { 0 };
         self.retry_at = broken.then(|| now + Backoff::default().delay(self.attempts));
-        if self.stale.is_some_and(|mark| started > mark) {
+        if self.stale.is_some_and(|mark| started >= mark) {
             self.stale = None;
         }
         self.answer = Some(answer);
@@ -295,6 +298,11 @@ pub(crate) struct Lanes {
     deletes: OnceLock<Arc<Service>>,
     /// The Upgrade job: runs the version recomputes' batches while a step is due (`run_upgrades`, BOUNDED_MEMORY_PLAN 2.5).
     upgrader: OnceLock<Arc<Service>>,
+    /// The probes the coordinator has started (`spawn_probe`), and the rounds it has finished (`coordinate`): the tests count them.
+    #[cfg(test)]
+    probes_asked: AtomicUsize,
+    #[cfg(test)]
+    rounds_done: AtomicUsize,
 }
 
 /// How often the removals are looked at without a wake: a removal kept for an unfinished write is tried again then.
@@ -346,6 +354,10 @@ impl Lanes {
             hide: OnceLock::new(),
             deletes: OnceLock::new(),
             upgrader: OnceLock::new(),
+            #[cfg(test)]
+            probes_asked: AtomicUsize::new(0),
+            #[cfg(test)]
+            rounds_done: AtomicUsize::new(0),
         });
         // The removals an earlier run left are parked before any lane starts (D5), and released by the hide job once hidden.
         park_earlier_removals(&lanes.shared);
@@ -636,21 +648,19 @@ impl Lanes {
                     }
                 }
             }
+            // While any lane is in a non-resumable read, a probe past its deadline keeps its root's last answer: the deadline's
+            // unknown of any root would collapse the lanes, and the collapse would retire the reading lane (`guards_full_read`).
+            let reading = reg.lanes.iter().any(|lane| lane.inner.full_read().is_some());
             let places: Vec<(Location, Option<Place>)> = roots
                 .iter()
                 .zip(&keys)
                 .map(|(root, key)| {
                     let place = reg.probes.get(key).and_then(|probe| probe.place(now));
-                    // A lane in a non-resumable read keeps its roots' last answer while a probe runs past its deadline: the
-                    // deadline's unknown would collapse the lanes and stop the read (`guards_full_read`).
                     let place = match place {
-                        Some(Place::Unknown)
-                            if reg.lanes.iter().any(|l| l.inner.full_read().is_some() && l.roots.contains(root)) =>
-                        {
-                            reg.probes
-                                .get(key)
-                                .and_then(|probe| probe.answer.as_ref().map(|answer| answer.place.clone()))
-                        }
+                        Some(Place::Unknown) if reading => reg
+                            .probes
+                            .get(key)
+                            .and_then(|probe| probe.answer.as_ref().map(|answer| answer.place.clone())),
                         other => other,
                     };
                     (root.clone(), place)
@@ -807,7 +817,11 @@ impl Lanes {
             reg.retiring.extend(retiring.iter().cloned());
         }
         for lane in &retiring {
-            lane.inner.ctl.request_stop();
+            // A lane in a non-resumable read is not asked to stop: the read is not restarted (`guards_full_read`). It quits, so
+            // it ends after its read.
+            if lane.inner.full_read().is_none() {
+                lane.inner.ctl.request_stop();
+            }
             lane.service.quit();
             lane.inner.ctl.wake();
         }
@@ -842,6 +856,29 @@ impl Lanes {
                         reg.probes.entry(key).or_default().refused = Some(table.fingerprint(&root));
                         if !reg.scans.contains(&path) {
                             reg.scans.push_back(path);
+                        }
+                    }
+                }
+                self.wake_coordinator();
+            }
+            Handed::Failed { path } => {
+                let now = Instant::now();
+                {
+                    let mut guard = self.registry();
+                    let reg: &mut Registry = &mut guard;
+                    let rules = PATH_RULES;
+                    // The lane whose walk failed: its mounted roots are asked again. Their answers stay (the failed walk does not
+                    // retire the lane), and a probe that began before this mark keeps the mark until it answers (`Probe::answered`).
+                    let roots: Vec<Location> = reg
+                        .lanes
+                        .iter()
+                        .find(|lane| lane.roots.iter().any(|root| rules.location_under(&path, root)))
+                        .map(|lane| lane.roots.clone())
+                        .unwrap_or_default();
+                    for root in &roots {
+                        let Some(probe) = reg.probes.get_mut(&rules.display_location(root)) else { continue };
+                        if matches!(probe.answer.as_ref().map(|answer| &answer.place), Some(Place::Mounted { .. })) {
+                            probe.stale = Some(now);
                         }
                     }
                 }
@@ -883,6 +920,8 @@ impl Lanes {
     ) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         let drives = self.drives.clone();
+        #[cfg(test)]
+        self.probes_asked.fetch_add(1, Ordering::SeqCst);
         std::thread::Builder::new().name("drive-probe".into()).spawn(move || {
             let place = probe_place(rules, &root, &table, drives.as_ref());
             let stamp = table.fingerprint(&root);
@@ -1170,6 +1209,8 @@ fn coordinate(weak: &Weak<Lanes>, waker: &Waker<'_>) {
                 Some(RETRY_AFTER_FAILURE)
             }
         };
+        #[cfg(test)]
+        lanes.rounds_done.fetch_add(1, Ordering::SeqCst);
         drop(lanes);
     }
 }
@@ -1508,10 +1549,21 @@ fn lane_names(lanes: &[Lane]) -> Vec<(usize, String)> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::Path;
+
+    use pg_jobs::events::Bus;
+    use pg_jobs_testkit::{Quiet, RecordingSink};
+    use pg_model::features::Features;
     use pg_model::name::Name;
-    use pg_platform::mounts::{Mount, MountPoint, MountTable};
+    use pg_model::size::ThumbHeight;
+    use pg_platform::drive::{Drive, DriveKey, Kind};
+    use pg_platform::mounts::{Mount, MountPoint, MountTable, Mounts, MountsWriter};
+    use pg_thumbcache::ThumbCache;
 
     use super::*;
+    use crate::runner::{Runner, RunnerConfig};
+    use crate::shared::{FeatureCell, HeightCell};
 
     fn volumes(of: &[u64]) -> BTreeSet<u64> {
         of.iter().copied().collect()
@@ -1678,6 +1730,19 @@ mod tests {
         assert!(!probe.wanted(&fp, now + Duration::from_secs(3), false), "and nothing asks again");
     }
 
+    /// A round marks a root stale and asks its probe at one instant, against one table: the probe the round began with the mark
+    /// answers for it, so its answer clears the mark (the flap test counts this: no second probe for one change).
+    #[test]
+    fn a_probe_begun_in_the_round_of_its_mark_clears_it() {
+        let now = Instant::now();
+        let mounted = table(&["E:"], "g1");
+        let fp = mounted.fingerprint(&photos());
+        let mut probe = Probe { running: Some(now), stale: Some(now), ..Probe::default() };
+        probe.answered(Probed { place: Place::Unplugged, stamp: fp.clone() }, false, now, now);
+        assert_eq!(probe.stale, None, "the probe began with the mark: it answers for it");
+        assert!(!probe.wanted(&fp, now, false), "and nothing asks again");
+    }
+
     #[test]
     fn a_change_of_another_volume_or_of_an_online_root_keeps_a_full_read() {
         let mounted = table(&["E:"], "g1");
@@ -1724,5 +1789,408 @@ mod tests {
         assert!(!refusal_holds(&mut refused, &back), "the volume came back: the folder is routed again");
         assert_eq!(refused, None, "and the refusal is cleared with it");
         assert!(!refusal_holds(&mut None, &offline), "no refusal, nothing holds");
+    }
+
+    // The coordinator run for real: a runner over two library folders `a` and `b`, their drives faked, their mounts the
+    // table the test makes (volume 1, mounted at the run folder), which a test replaces through the writer (a flap, a volume
+    // going away). The counters (`probes_asked`, `rounds_done`) are the coordinator's own, so the tests count what it did, not
+    // what it was told.
+
+    /// How long a test waits for the coordinator to do what it should.
+    const WAIT: Duration = Duration::from_secs(30);
+    /// How long the coordinator must be quiet, with no probe running, before a test takes it as settled.
+    const QUIET: Duration = Duration::from_millis(250);
+
+    /// The fake drives: each folder's drive, by the folder's name, which a test can move; and a folder whose next answer is slow
+    /// (it answers after the delay, healthily or not) once.
+    struct Fake {
+        drives: Mutex<Vec<(&'static str, DriveKey)>>,
+        slow: Mutex<Option<(&'static str, Duration, bool)>>,
+    }
+
+    impl Fake {
+        fn new(drives: &[(&'static str, u64)]) -> Fake {
+            let drives =
+                drives.iter().map(|(folder, disk)| (*folder, DriveKey::Disks(BTreeSet::from([*disk])))).collect();
+            Fake { drives: Mutex::new(drives), slow: Mutex::new(None) }
+        }
+
+        /// Puts `folder` on drive `disk` from now on.
+        fn move_to(&self, folder: &str, disk: u64) {
+            for (name, key) in self.drives.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
+                if *name == folder {
+                    *key = DriveKey::Disks(BTreeSet::from([disk]));
+                }
+            }
+        }
+
+        /// The next ask of `folder`'s drive waits `delay`, then answers healthily (`answers`) or fails.
+        fn slow_once(&self, folder: &'static str, delay: Duration, answers: bool) {
+            *self.slow.lock().unwrap_or_else(PoisonError::into_inner) = Some((folder, delay, answers));
+        }
+    }
+
+    impl Drives for Fake {
+        fn of(&self, path: &Path) -> io::Result<Drive> {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
+            let slow = {
+                let mut slow = self.slow.lock().unwrap_or_else(PoisonError::into_inner);
+                if slow.as_ref().is_some_and(|(folder, _, _)| *folder == name) { slow.take() } else { None }
+            };
+            if let Some((_, delay, answers)) = slow {
+                std::thread::sleep(delay);
+                if !answers {
+                    return Err(io::Error::other("the drive did not answer"));
+                }
+            }
+            let drives = self.drives.lock().unwrap_or_else(PoisonError::into_inner);
+            let (_, key) = drives
+                .iter()
+                .find(|(folder, _)| *folder == name)
+                .ok_or_else(|| io::Error::other("no drive is known for this path"))?;
+            Ok(Drive { key: key.clone(), kind: Kind::Rotational, label: format!("{key:?}"), identity: None })
+        }
+    }
+
+    /// A test's job: its runner, the fake drives, the mounts' writer and the table to put back, and the roots.
+    struct Job {
+        runner: Runner,
+        drives: Arc<Fake>,
+        writer: MountsWriter,
+        base: MountTable,
+        a: Location,
+        b: Location,
+        _quiet: Quiet<pg_thumbcache::Event>,
+    }
+
+    impl Job {
+        /// A job over the folders `a` and `b` of a run folder `prefix`, their drives as `drives` says (folder, disk).
+        fn new(prefix: &str, drives: &[(&'static str, u64)]) -> Job {
+            let dir = pg_testkit::run_folder("scratch_library", prefix).expect("a run folder");
+            std::fs::create_dir_all(dir.join("a")).expect("folder a");
+            std::fs::create_dir_all(dir.join("b")).expect("folder b");
+            let catalog_path = dir.join("catalog.sqlite");
+            let catalog = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).expect("a catalog");
+            // The folders are on a volume this test makes (number 1, mounted at the run folder), not on the host's: the host's
+            // mounts need not list the run folder (a Linux container's /tmp is on none they list).
+            let at = pg_platform::names::normalize_path(&dir).expect("the run folder as a path");
+            let table = MountTable::new(
+                PATH_RULES,
+                vec![Mount {
+                    volume: 1,
+                    label: String::new(),
+                    guid_path: String::new(),
+                    points: vec![MountPoint::whole(at)],
+                }],
+            );
+            let a = Location::new(1, vec![Name::from("a")]);
+            let b = Location::new(1, vec![Name::from("b")]);
+            // Only the folders the test gives a drive are roots: a root with no drive is a root that fails closed.
+            for (folder, location) in [("a", &a), ("b", &b)] {
+                if drives.iter().any(|(name, _)| *name == folder) {
+                    assert!(catalog.add_root(location).expect("a root"));
+                }
+            }
+            let id =
+                Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).expect("a catalog").catalog_id().expect("an id");
+            let (events, quiet) = Quiet::bus();
+            let cache =
+                ThumbCache::open(&dir.join("thumbs.sqlite"), &id, None, pg_model::versions::THUMBS_VERSION, events)
+                    .expect("a thumbnail cache");
+            let heights = HeightCell::default();
+            heights.set(ThumbHeight::new(64).expect("a height"));
+            let (mounts, writer) = Mounts::with_writer(table.clone());
+            let base = table;
+            let fake = Arc::new(Fake::new(drives));
+            let drives: Arc<dyn Drives + Send + Sync> = fake.clone();
+            let runner = Runner::start_with_drives(
+                catalog_path,
+                Arc::new(cache),
+                heights,
+                FeatureCell::new(Features::ALL),
+                Arc::new(Bus::new(64)),
+                RecordingSink::new(),
+                (drives, mounts),
+                RunnerConfig::default(),
+            )
+            .expect("a runner");
+            Job { runner, drives: fake, writer, base, a, b, _quiet: quiet }
+        }
+
+        fn lanes(&self) -> Arc<Lanes> {
+            self.runner.lanes.clone()
+        }
+
+        /// The volume of the folders, offline: the table the system's volume is not in.
+        fn away(&self) {
+            self.writer.set(MountTable::empty(PATH_RULES));
+        }
+
+        /// The job's table again.
+        fn back(&self) {
+            self.writer.set(self.base.clone());
+        }
+
+        fn stop(self) {
+            assert!(self.runner.stop(WAIT), "the job stops");
+        }
+    }
+
+    fn probes_asked(lanes: &Lanes) -> usize {
+        lanes.probes_asked.load(Ordering::SeqCst)
+    }
+
+    fn rounds_done(lanes: &Lanes) -> usize {
+        lanes.rounds_done.load(Ordering::SeqCst)
+    }
+
+    /// Whether a probe runs now.
+    fn probing(lanes: &Lanes) -> bool {
+        lanes.registry().probes.values().any(|probe| probe.running.is_some())
+    }
+
+    /// Waits until the coordinator has no round left to run: no probe runs, and its rounds have not moved for `QUIET`.
+    fn settle(lanes: &Lanes) {
+        let mut seen = rounds_done(lanes);
+        let mut quiet_since = Instant::now();
+        pg_testkit::wait_until(
+            WAIT,
+            || "the coordinator to settle",
+            || {
+                let rounds = rounds_done(lanes);
+                if rounds != seen || probing(lanes) {
+                    seen = rounds;
+                    quiet_since = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                quiet_since.elapsed() >= QUIET
+            },
+        );
+    }
+
+    /// One wake of the coordinator (`wake`), and the rounds it runs until it is quiet again.
+    fn round(lanes: &Lanes, wake: impl FnOnce(&Lanes)) {
+        wake(lanes);
+        settle(lanes);
+    }
+
+    /// The probe of `folder`'s root is the one a test reads.
+    fn probe_of<'a>(reg: &'a Registry, root: &Location) -> &'a Probe {
+        reg.probes.get(&PATH_RULES.display_location(root)).expect("the root was probed")
+    }
+
+    #[test]
+    fn a_held_answer_is_not_probed_across_repeated_rounds() {
+        let job = Job::new("coord-held", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert_eq!(lanes.all().len(), 1, "the root has its lane");
+        let (probes, rounds) = (probes_asked(&lanes), rounds_done(&lanes));
+        for _ in 0..10 {
+            round(&lanes, |lanes| lanes.mounts_changed());
+        }
+        assert_eq!(probes_asked(&lanes), probes, "a held answer (its stamp still matches) is not probed again");
+        assert!(rounds_done(&lanes) >= rounds + 10, "each wake ran a round, and none probed");
+        job.stop();
+    }
+
+    #[test]
+    fn a_newly_requested_folder_asks_for_one_probe_of_its_root() {
+        let job = Job::new("coord-fresh", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let probes = probes_asked(&lanes);
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert_eq!(probes_asked(&lanes), probes + 1, "a folder asked for anew asks for one probe of its root");
+        job.stop();
+    }
+
+    #[test]
+    fn a_re_pushed_scan_asks_for_no_probe_and_is_routed_when_its_root_returns() {
+        let job = Job::new("coord-repush", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        job.away();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert!(lanes.all().is_empty(), "the root's volume is away: no lane");
+        let probes = probes_asked(&lanes);
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        assert_eq!(probes_asked(&lanes), probes + 1, "the request asks once");
+        assert!(!lanes.unrouted(true), "the scan waits for its root");
+        for _ in 0..10 {
+            round(&lanes, |lanes| lanes.mounts_changed());
+        }
+        assert_eq!(probes_asked(&lanes), probes + 1, "a scan merely re-pushed each round asks for no probe");
+        job.back();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert_eq!(lanes.all().len(), 1, "the root is back: its lane");
+        assert!(lanes.unrouted(true), "the waiting scan went to the lane when its root came back");
+        job.stop();
+    }
+
+    #[test]
+    fn a_shrunk_lanes_scans_are_routed_in_the_same_round() {
+        let job = Job::new("coord-shrink", &[("a", 1), ("b", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        assert_eq!(lanes.all().len(), 1, "two folders on one drive: one lane");
+        // The lane holds its round while the test queues b's walk in it, so only another lane could walk b.
+        let holds = lanes
+            .park_owners(&Volumes { volumes: BTreeSet::new(), all: true }, &Control::new())
+            .expect("the lane parks");
+        let walked = Arc::new(Mutex::new(Vec::new()));
+        let seen = walked.clone();
+        lanes.shared.hooks.on_pop(move |path| seen.lock().unwrap_or_else(PoisonError::into_inner).push(path.clone()));
+        let shared_lane = lanes.all().remove(0);
+        shared_lane.inner.scans().push_back(job.b.clone());
+        // b is on another drive now, and its answer is asked again (as a hook's mark asks it): the lane shrinks to a alone.
+        job.drives.move_to("b", 2);
+        {
+            let mut reg = lanes.registry();
+            reg.probes.get_mut(&PATH_RULES.display_location(&job.b)).expect("b was probed").stale =
+                Some(Instant::now());
+        }
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert_eq!(lanes.all().len(), 2, "b's drive is another: its own lane");
+        let kept = lanes.all().into_iter().find(|lane| lane.roots.contains(&job.a)).expect("a's lane");
+        assert!(!kept.inner.scans().contains(&job.b), "the shrunk lane gave b's walk up");
+        pg_testkit::wait_until(
+            WAIT,
+            || "b's walk to start on its own lane",
+            || walked.lock().unwrap_or_else(PoisonError::into_inner).contains(&job.b),
+        );
+        drop(holds);
+        job.stop();
+    }
+
+    #[test]
+    fn a_flap_is_decided_by_the_stamp_and_does_not_spin() {
+        let job = Job::new("coord-flap", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let probes = probes_asked(&lanes);
+        // Away, and the coordinator sees it: the lane goes, and the root is asked once.
+        job.away();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert!(lanes.all().is_empty(), "away: no lane");
+        assert_eq!(probes_asked(&lanes), probes + 1, "the change is asked once");
+        // Back, and seen: the root is asked once more and its lane is made again.
+        job.back();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert_eq!(lanes.all().len(), 1, "back: its lane");
+        assert_eq!(probes_asked(&lanes), probes + 2, "back: asked once more");
+        // Away and back between two rounds: the coordinator sees the same table, so the answer holds and nothing is asked.
+        let probes = probes_asked(&lanes);
+        let number = lanes.all()[0].inner.number;
+        job.away();
+        job.back();
+        round(&lanes, |lanes| lanes.mounts_changed());
+        assert_eq!(probes_asked(&lanes), probes, "a flap the coordinator never sees asks nothing");
+        assert_eq!(
+            lanes.all().iter().map(|lane| lane.inner.number).collect::<Vec<_>>(),
+            vec![number],
+            "and keeps its lane"
+        );
+        for _ in 0..5 {
+            round(&lanes, |lanes| lanes.mounts_changed());
+        }
+        assert_eq!(probes_asked(&lanes), probes, "and does not spin afterwards");
+        job.stop();
+    }
+
+    #[test]
+    fn a_failed_walk_asks_its_mounted_roots_again_without_retiring_the_lane() {
+        let job = Job::new("coord-failed", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let (probes, number) = (probes_asked(&lanes), lanes.all()[0].inner.number);
+        // The lane's hook, as the walk's failure reaches it (`passes`).
+        round(&lanes, |lanes| lanes.all()[0].inner.hand(Handed::Failed { path: job.a.clone() }));
+        assert_eq!(probes_asked(&lanes), probes + 1, "the failed walk's root is asked again");
+        assert_eq!(
+            lanes.all().iter().map(|lane| lane.inner.number).collect::<Vec<_>>(),
+            vec![number],
+            "the lane stays"
+        );
+        assert!(
+            lanes.registry().probes.values().all(|probe| probe.stale.is_none()),
+            "and the mark is cleared by the answer"
+        );
+        job.stop();
+    }
+
+    #[test]
+    fn a_scan_held_by_a_hung_probe_is_routed_at_its_deadline_and_backed_off() {
+        let job = Job::new("coord-hung", &[("a", 1)]);
+        let lanes = job.lanes();
+        // The probe takes longer than its deadline, then fails: a broken answer.
+        job.drives.slow_once("a", PROBE_DEADLINE + Duration::from_secs(1), false);
+        let asked = Instant::now();
+        lanes.request_scans(vec![job.a.clone()]);
+        pg_testkit::wait_until(WAIT, || "the probe to start", || probing(&lanes));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(lanes.all().is_empty(), "before the deadline the scan waits for its probe, with no lane");
+        assert!(!lanes.unrouted(true), "and is held");
+        pg_testkit::wait_until(WAIT, || "the scan to be routed at the deadline", || !lanes.all().is_empty());
+        assert!(asked.elapsed() >= PROBE_DEADLINE - Duration::from_millis(500), "routed at the deadline, not before");
+        pg_testkit::wait_until(WAIT, || "the probe's answer", || !probing(&lanes));
+        {
+            let reg = lanes.registry();
+            let probe = probe_of(&reg, &job.a);
+            assert_eq!(probe.attempts, 1, "the broken answer counts");
+            assert!(probe.retry_at.is_some(), "and backs off");
+        }
+        pg_testkit::wait_until(WAIT, || "the scan walked", || lanes.unrouted(true));
+        // The backed-off retry asks again, and the drive answers now.
+        pg_testkit::wait_until(
+            WAIT,
+            || "the retry's answer",
+            || lanes.registry().probes.values().all(|p| p.attempts == 0 && p.running.is_none()),
+        );
+        settle(&lanes);
+        assert_eq!(lanes.all().len(), 1, "the root keeps its lane");
+        job.stop();
+    }
+
+    #[test]
+    fn a_probe_past_its_deadline_does_not_collapse_a_lane_that_reads_non_resumably() {
+        let job = Job::new("coord-full-read", &[("a", 1), ("b", 2)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone(), job.b.clone()]));
+        let all = lanes.all();
+        assert_eq!(all.len(), 2, "two drives: two lanes");
+        // The first lane's root hangs; the second lane reads its volume non-resumably.
+        let (hanging, reading) = (all[0].clone(), all[1].clone());
+        reading.inner.set_full_read(Some(reading.roots[0].volume()));
+        let folder: &'static str = if hanging.roots[0] == job.a { "a" } else { "b" };
+        job.drives.slow_once(folder, PROBE_DEADLINE + Duration::from_secs(1), true);
+        let asked = Instant::now();
+        lanes.request_scans(vec![hanging.roots[0].clone()]);
+        pg_testkit::wait_until(
+            WAIT,
+            || "the deadline to pass",
+            || asked.elapsed() > PROBE_DEADLINE + Duration::from_millis(500),
+        );
+        assert_eq!(lanes.all().len(), 2, "past the deadline nothing collapsed");
+        assert!(!reading.inner.ctl.stop_requested(), "and the reading lane was not stopped");
+        settle(&lanes);
+        assert_eq!(lanes.all().len(), 2, "the probe's healthy answer keeps both lanes");
+        assert!(lanes.all().iter().any(|lane| lane.inner.number == reading.inner.number), "the reading lane stays");
+        assert!(!reading.inner.ctl.stop_requested(), "and is never stopped");
+        reading.inner.set_full_read(None);
+        job.stop();
+    }
+
+    #[test]
+    fn a_retired_lane_in_a_non_resumable_read_is_not_stopped() {
+        let job = Job::new("coord-retire", &[("a", 1)]);
+        let lanes = job.lanes();
+        round(&lanes, |lanes| lanes.request_scans(vec![job.a.clone()]));
+        let lane = lanes.all().remove(0);
+        lane.inner.set_full_read(Some(lane.roots[0].volume()));
+        lanes.retire(vec![lane.clone()]);
+        assert!(!lane.inner.ctl.stop_requested(), "a read is not restarted by its retirement");
+        lane.inner.set_full_read(None);
+        job.stop();
     }
 }

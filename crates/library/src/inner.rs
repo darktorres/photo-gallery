@@ -29,6 +29,8 @@ pub(crate) enum Handed {
     /// still holds the refusal, taken from `table`: the table the walk saw, not one read later, so a volume that came back in
     /// between is not mistaken for an offline one.
     Refused { path: Location, table: Arc<MountTable> },
+    /// A folder whose walk failed (`ScanError::Failed`): the coordinator asks the mounted roots of its lane again.
+    Failed { path: Location },
 }
 
 /// The hook a lane hands its news through: the coordinator's, which records the news and wakes itself.
@@ -94,6 +96,12 @@ impl Inner {
     /// sets it (the seam the coordinator's guards read).
     pub(crate) fn full_read(&self) -> Option<u64> {
         *self.full_read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the volume the lane reads non-resumably (the tests stand for the MFT plan's full read).
+    #[cfg(test)]
+    pub(crate) fn set_full_read(&self, volume: Option<u64>) {
+        *self.full_read.lock().unwrap_or_else(PoisonError::into_inner) = volume;
     }
 
     /// The run's pass options, with no tuner: for a pass that reads no file through the readers (the pairing).

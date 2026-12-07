@@ -229,6 +229,7 @@ msg-catalog-path-rules = The catalog at { $path } was { $detail }, but this buil
 msg-catalog-in-use = Another program has the catalog at { $path } open, so it can't be changed until it is closed.
 msg-catalog-folder-missing = The catalog folder { $path } was not found. Is its drive connected? Choose a folder that exists, or use the default.
 msg-catalog-read-only =The catalog at { $path } needs a change, but it can't be written (it, or its folder, is read-only or permission is denied). Make it writable, or open a copy of it.
+msg-catalog-volumes-unknown = The catalog at { $path } keeps its paths in an older layout, which needs the drives' mount table, and no table has been read. It is rebuilt once the drives can be read: restart the app once they are connected.
 msg-catalog-path-too-long =The catalog's folder path is too long for Windows: { $path }. Choose a shorter folder for the catalog (its files are kept beside it).
 msg-internal-error = Photo Gallery hit an internal error:
 msg-details-in-log = The details are in { $log }.

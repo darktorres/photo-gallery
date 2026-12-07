@@ -15,13 +15,14 @@ use pg_platform::mounts::MountTable;
 use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
 use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
 use crate::core::Catalog;
-use crate::error::{Error, Result};
+use crate::convert::table_columns;
+use crate::error::{Error, Result, volumes_unknown};
 use crate::lifecycle::{
     check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
     try_exclusive, vacuum_if_owed,
 };
 use crate::progress::{FreeSpace, NO_PROGRESS, PrepareProgress};
-use crate::rebuild::{Run, back_up, backup_path, db_file, pending, rebuild, resume};
+use crate::rebuild::{Run, back_up, backup_path, db_file, pending, rebuild, resume, stores_full_paths};
 use crate::role::Role;
 use crate::schema::{
     Hooks, SCHEMA, SchemaSet, apply_settings, bring_to, current_expected, current_version, expected_for, mismatch,
@@ -46,7 +47,9 @@ impl Catalog {
     /// anything is written. So a downgrade is a backup restored by hand, the only way back to an older build's catalog.
     /// Its version marks are set to `versions`. The library calls this once, before anything else opens the catalog. A
     /// change to the file (a rebuild, or a migration) needs no other process or connection to have it open: otherwise
-    /// it fails with the catalog untouched, and the one that has it open is left as it is.
+    /// it fails with the catalog untouched, and the one that has it open is left as it is. An older layout that stored
+    /// full paths needs a mount table that was read: `prepare` has none, so it refuses that layout (use
+    /// [`Catalog::preparing`] with [`Prepare::mounts`]).
     pub fn prepare(path: &Path, versions: Versions, rules: PathRules) -> Result<Catalog> {
         Catalog::preparing(path, versions, rules).run()
     }
@@ -129,13 +132,13 @@ pub struct Prepare<'a> {
     schemas: Option<&'a SchemaSet<'a>>,
     progress: &'a dyn PrepareProgress,
     free_space: Option<&'a FreeSpace<'a>>,
-    /// Where the volumes are mounted, for a carry of a layout that stored full paths (`rebuild::Locator`); the system's
-    /// table, read when a carry needs it, when `None`.
+    /// Where the volumes are mounted, for a carry of a layout that stored full paths (`rebuild::Locator`). Such a carry
+    /// needs a table that was read (`MountTable::known`); without one it is refused, and the catalog is left as it was.
     mounts: Option<Arc<MountTable>>,
 }
 
 impl<'a> Prepare<'a> {
-    /// Locates an older layout's full paths through `table` in place of the system's mount table: a test's drives.
+    /// Locates an older layout's full paths through `table`, the volumes' mount table as the app reads it.
     pub fn mounts(mut self, table: Arc<MountTable>) -> Self {
         self.mounts = Some(table);
         self
@@ -262,6 +265,16 @@ impl<'a> Prepare<'a> {
             return Err(in_use(path));
         }
         if let Some(why) = why {
+            // An older layout's full paths are placed through the mount table, so a table that was not read refuses the
+            // rebuild here, before the old file is moved aside (`Run::copy` refuses the same case when a rebuild resumes).
+            // Only a catalog that can be read has such paths: a file that is not a database is moved aside unread, and
+            // its folders table can't be queried.
+            if matches!(action, Action::RebuildCarry { .. }) {
+                let full_paths = stores_full_paths(&table_columns(&conn, "main", "folders")?);
+                if full_paths && !mounts.as_ref().is_some_and(|t| t.known()) {
+                    return Err(volumes_unknown(path));
+                }
+            }
             // The rebuild checks its room before it moves the old file aside (`NoSpace`), with the manifest kept for the
             // next start where the room is short.
             pg_span::note("rebuilding the catalog");

@@ -1076,7 +1076,7 @@ mod tests {
             fault: None,
             fault_fired: std::sync::atomic::AtomicBool::new(false),
             prober: Mutex::new(Prober::new()),
-            mounts: Mounts::system(),
+            mounts: pg_platform::testing::system_mounts().0,
         };
         (inner, quiet)
     }

@@ -200,10 +200,22 @@ pub(crate) struct TestHooks {
     parked: Mutex<Option<ParkedHook>>,
     pop: Mutex<Option<PopHook>>,
     delete: Mutex<Option<DeleteHook>>,
+    /// The hide job's passes finished so far (`count_hide_pass`): the job's first pass is at its start, not at a wake.
+    hide_passes: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(test)]
 impl TestHooks {
+    /// Counts a pass of the hide job, after the pass has finished.
+    pub(crate) fn count_hide_pass(&self) {
+        self.hide_passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The hide job's passes finished so far.
+    pub(crate) fn hide_passes(&self) -> usize {
+        self.hide_passes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Runs `hook` at each folder the scans pass takes from its queue, before it reads the roots.
     pub(crate) fn on_pop(&self, hook: impl Fn(&pg_model::location::Location) + Send + Sync + 'static) {
         *self.pop.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));

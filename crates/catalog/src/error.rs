@@ -16,6 +16,11 @@ fn root_text(root: &Location) -> String {
     pg_platform::native::PATH_RULES.display_location(root)
 }
 
+/// The refusal of a rebuild that needs the volumes' mount table and has none that was read: the catalog is left as it was.
+pub(crate) fn volumes_unknown(path: &std::path::Path) -> Error {
+    Error::Refused { path: path.display().to_string(), reason: Box::new(CatalogRefusal::VolumesUnknown) }
+}
+
 /// The text of a refusal of `prepare` for the catalog at `path`: the words are the catalog's own (the front ends word a
 /// refusal from its typed value, `Error::refusal`, and this text is the command line's).
 fn refusal_message(refusal: &CatalogRefusal, path: &str) -> String {
@@ -53,6 +58,10 @@ fn refusal_message(refusal: &CatalogRefusal, path: &str) -> String {
         CatalogRefusal::ReadOnly => format!(
             "catalog {path}: it needs a change, and it can't be written (it, or its folder, is read-only or permission is \
              denied): make it writable, or open a copy of it"
+        ),
+        CatalogRefusal::VolumesUnknown => format!(
+            "catalog {path}: it keeps its paths in an older layout, which needs the drives' mount table, and no table was \
+             read: restart once the drives can be read"
         ),
         CatalogRefusal::PathTooLong => format!(
             "catalog {path}: the path is too long for the files the catalog keeps beside it (Windows' limit is 259 \

@@ -735,6 +735,12 @@ messages! {
         /// The catalog's path.
         path: String
     } => "msg-catalog-in-use",
+    /// The catalog at `path` keeps an older layout's full paths, which need the drives' mount table, and no table has been
+    /// read: it is rebuilt once one is.
+    CatalogVolumesUnknown {
+        /// The catalog's path.
+        path: String
+    } => "msg-catalog-volumes-unknown",
     /// The catalog's path at `path` is too long for the files it keeps beside it (Windows' limit).
     CatalogPathTooLong {
         /// The catalog's path.

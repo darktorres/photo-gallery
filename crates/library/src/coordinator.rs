@@ -929,14 +929,10 @@ fn coordinate(weak: &Weak<Lanes>, waker: &Waker<'_>) {
 /// other jobs keep theirs.
 fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     let mut catalog: Option<Catalog> = None;
-    // The first look is at once: a step the preparation started runs without waiting for a recheck.
-    let mut first = true;
+    // The first look is at once, not after a recheck: the service starts woken (`Service::start`), so the first wait returns at
+    // once, and a step the preparation started runs without waiting for a recheck.
     loop {
-        if std::mem::take(&mut first) {
-            if waker.quitting() {
-                return;
-            }
-        } else if waker.wait(Some(UPGRADE_RECHECK)) == Woke::Quit {
+        if waker.wait(Some(UPGRADE_RECHECK)) == Woke::Quit {
             return;
         }
         let Some(lanes) = weak.upgrade() else { return };
@@ -1009,14 +1005,10 @@ fn hide_removals(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     let mut told: Option<String> = None;
     // The hidden folders no marker covers (an older build's removals) are given one, once the job has read the markers.
     let mut adopted = false;
-    // The first pass is at once, not after a recheck: a removal a command left (with the app closed) is hidden at start.
-    let mut first = true;
+    // The first pass is at once, not after a recheck: the service starts woken (`Service::start`), so the first wait returns at
+    // once, and a removal a command left (with the app closed) is hidden at start.
     loop {
-        if std::mem::take(&mut first) {
-            if waker.quitting() {
-                return;
-            }
-        } else if waker.wait(Some(REMOVAL_RECHECK)) == Woke::Quit {
+        if waker.wait(Some(REMOVAL_RECHECK)) == Woke::Quit {
             return;
         }
         let Some(lanes) = weak.upgrade() else { return };
@@ -1029,6 +1021,8 @@ fn hide_removals(weak: &Weak<Lanes>, waker: &Waker<'_>) {
                 }
             }
         }
+        #[cfg(test)]
+        lanes.shared.hooks.count_hide_pass();
         drop(lanes);
     }
 }
@@ -1042,14 +1036,10 @@ fn delete_removals(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     let mut told: Option<String> = None;
     // The thumbnails of the files a command removed (with the app closed) are dropped once, at the first start.
     let mut swept = false;
-    // The first pass is at once, not after a recheck: a hidden removal left by an earlier run is deleted at start.
-    let mut first = true;
+    // The first pass is at once, not after a recheck: the service starts woken (`Service::start`), so the first wait returns at
+    // once, and a hidden removal left by an earlier run is deleted at start.
     loop {
-        if std::mem::take(&mut first) {
-            if waker.quitting() {
-                return;
-            }
-        } else if waker.wait(Some(REMOVAL_RECHECK)) == Woke::Quit {
+        if waker.wait(Some(REMOVAL_RECHECK)) == Woke::Quit {
             return;
         }
         let Some(lanes) = weak.upgrade() else { return };

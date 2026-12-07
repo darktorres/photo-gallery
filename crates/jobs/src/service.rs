@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Shared {
     /// Set by `wake`, cleared by the body's wait.
@@ -46,20 +46,19 @@ pub struct Waker<'a> {
 impl Waker<'_> {
     /// Wait for work, the quit, or, with `idle`, that long. Work asked for before the wait returns at once.
     pub fn wait(&self, idle: Option<Duration>) -> Woke {
+        // The deadline is kept across the condvar's returns: a return with no wake (a spurious one) waits again, so an idle
+        // wait ends at the wake, the quit, or the time, and never early.
+        let deadline = idle.map(|timeout| Instant::now() + timeout);
         let mut woken = self.shared.woken.lock().unwrap_or_else(PoisonError::into_inner);
-        match idle {
-            None => {
-                while !*woken && !self.quitting() {
-                    let _idle = pg_span::idle();
-                    woken = self.shared.ready.wait(woken).unwrap_or_else(PoisonError::into_inner);
+        while !*woken && !self.quitting() {
+            let _idle = pg_span::idle();
+            woken = match deadline {
+                None => self.shared.ready.wait(woken).unwrap_or_else(PoisonError::into_inner),
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+                    self.shared.ready.wait_timeout(woken, left).unwrap_or_else(PoisonError::into_inner).0
                 }
-            }
-            Some(timeout) => {
-                if !*woken && !self.quitting() {
-                    let _idle = pg_span::idle();
-                    woken = self.shared.ready.wait_timeout(woken, timeout).unwrap_or_else(PoisonError::into_inner).0;
-                }
-            }
+            };
         }
         if self.quitting() {
             return Woke::Quit;

@@ -696,7 +696,7 @@ mod tests {
 
     /// The system's mount table, by which the passes reach the run folders.
     fn test_mounts() -> Arc<pg_platform::mounts::MountTable> {
-        pg_platform::mounts::Mounts::system().table()
+        pg_platform::testing::system_mounts().0.table()
     }
 
     /// The folder at `path` (in a run folder) as the catalog holds it.

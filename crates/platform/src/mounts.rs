@@ -8,13 +8,14 @@
 //! decision of 2026-12-03). This is also the mounted-volumes listing of `docs/plans/MOUNT_POINTS_PLAN.md` (work package 7).
 //!
 //! A table is a value: the system's ([`read_system`], read at start and again when a device comes or goes), or one a test
-//! makes ([`MountTable::new`]). [`Mounts`] holds the table the app reads, and is changed in place when the drives
-//! change, so every reader sees the new one.
+//! makes ([`MountTable::new`]). [`Mounts`] holds the table the app reads, and [`MountsWriter`] is the only way to replace
+//! it when the drives change, so every reader sees the new one.
 
 #![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows volume enumeration calls"))]
 
 use std::io;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use pg_model::location::{Location, ShowLocation};
 use pg_model::name::Name;
@@ -45,12 +46,26 @@ pub struct MountTable {
     rules: PathRules,
     mounts: Vec<Mount>,
     refused: Vec<RulePath>,
+    /// Whether the table was read (or made by a test): `false` for [`MountTable::unknown`], which is no read yet.
+    known: bool,
 }
 
 impl MountTable {
-    /// A table with no volume mounted, under `rules`.
+    /// A table with no volume mounted, under `rules`: a read that found nothing mounted, or a test's known drives.
     pub fn empty(rules: PathRules) -> MountTable {
-        MountTable { rules, mounts: Vec::new(), refused: Vec::new() }
+        MountTable { rules, mounts: Vec::new(), refused: Vec::new(), known: true }
+    }
+
+    /// The table before any read has succeeded, under `rules`: no volume is known to be mounted, and the table says so
+    /// ([`MountTable::known`] is `false`). The app's fallback when the system's table can't be read, and a headless
+    /// run's default: the catalog's full paths are not placed by a table that is not known.
+    pub fn unknown(rules: PathRules) -> MountTable {
+        MountTable { rules, mounts: Vec::new(), refused: Vec::new(), known: false }
+    }
+
+    /// Whether the table was read, or made by a test: `false` for [`MountTable::unknown`].
+    pub fn known(&self) -> bool {
+        self.known
     }
 
     /// The table with `refused` mount points added: the mounts whose volume has no stable identity, or shares one with
@@ -86,7 +101,7 @@ impl MountTable {
             m.points.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
             m.points.dedup();
         }
-        MountTable { rules, mounts: merged, refused: Vec::new() }
+        MountTable { rules, mounts: merged, refused: Vec::new(), known: true }
     }
 
     /// The rules the mount points, and the paths the table makes, are written under.
@@ -181,30 +196,31 @@ fn order_key(p: &MountPoint) -> (usize, usize, &[u8], &[Name]) {
     (p.shows.parts.len(), p.at.parts.len(), p.at.anchor.as_bytes(), &p.at.parts)
 }
 
-/// The table the app reads: the system's ([`Mounts::system`]), or one a test holds. Changed in place ([`Mounts::set`]),
-/// so every reader sees the drives as they are now.
+/// The table the app reads. A holder reads through it; the table is replaced only through its [`MountsWriter`], so every
+/// reader sees the drives as they are now, and nothing else can change them.
 #[derive(Debug)]
 pub struct Mounts {
     table: RwLock<Arc<MountTable>>,
+    /// Counts the replacements. The writer bumps it after each swap, with `Release`; a reader loads it with `Acquire`
+    /// before it takes the table, so it never holds a generation older than the table it then reads.
+    generation: AtomicU64,
 }
 
 impl Mounts {
-    /// A holder of `table`, which only [`Mounts::set`] changes: a test's drives.
+    /// A holder of `table` that nothing replaces: a test's fixed drives, or the headless default.
     pub fn fixed(table: MountTable) -> Arc<Mounts> {
-        Arc::new(Mounts { table: RwLock::new(Arc::new(table)) })
+        Arc::new(Mounts { table: RwLock::new(Arc::new(table)), generation: AtomicU64::new(0) })
     }
 
-    /// The process's holder of the system's table, read when it is first asked for. A table that can't be read is
-    /// empty (every volume offline) and says why; the next [`Mounts::refresh`] reads it again.
-    pub fn system() -> Arc<Mounts> {
-        static SYSTEM: OnceLock<Arc<Mounts>> = OnceLock::new();
-        SYSTEM
-            .get_or_init(|| {
-                let mounts = Mounts::fixed(MountTable::empty(crate::native::PATH_RULES));
-                mounts.refresh();
-                mounts
-            })
-            .clone()
+    /// A holder of `table`, and the one writer that replaces its table.
+    pub fn with_writer(table: MountTable) -> (Arc<Mounts>, MountsWriter) {
+        let mounts = Mounts::fixed(table);
+        (Arc::clone(&mounts), MountsWriter { mounts })
+    }
+
+    /// The app's holder of the system's table, read now (see [`read_or_unknown`]), and its writer.
+    pub fn open_system() -> (Arc<Mounts>, MountsWriter) {
+        Mounts::with_writer(read_or_unknown())
     }
 
     /// The table now.
@@ -212,18 +228,47 @@ impl Mounts {
         self.table.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// The number of replacements of the table so far: it changes whenever the table does.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
+/// The one way to replace a [`Mounts`] table: [`MountsWriter::set`] with a table of its own, or [`MountsWriter::refresh`]
+/// with the system's, read again (a device came or went).
+#[derive(Debug)]
+pub struct MountsWriter {
+    mounts: Arc<Mounts>,
+}
+
+impl MountsWriter {
     /// The table is `table` from now on.
     pub fn set(&self, table: MountTable) {
-        *self.table.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(table);
+        let old = {
+            let mut current = self.mounts.table.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *current, Arc::new(table))
+        };
+        // The replacements' generation is bumped after the swap, so a reader that sees it sees the table it counts.
+        self.mounts.generation.fetch_add(1, Ordering::Release);
+        drop(old);
     }
 
-    /// The system's table read again (a device came or went). A failed read keeps the table as it was, and says why.
+    /// The system's table read again. A failed read keeps the table as it was, and says why.
     pub fn refresh(&self) {
         match read_system() {
             Ok(table) => self.set(table),
             Err(e) => crate::diag::failure("mounts_unreadable", &e.to_string()),
         }
     }
+}
+
+/// The system's table as it is read now, or, when it can't be read, [`MountTable::unknown`] (no volume is known to be
+/// mounted) with the failure said. The starting table of the app and of a test's system mounts.
+pub(crate) fn read_or_unknown() -> MountTable {
+    read_system().unwrap_or_else(|e| {
+        crate::diag::failure("mounts_unreadable", &e.to_string());
+        MountTable::unknown(crate::native::PATH_RULES)
+    })
 }
 
 /// The system's mounted volumes, each with the stable identity a scan reads from a folder on it. A mount whose identity
@@ -574,10 +619,20 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_shows_its_new_table() {
-        let mounts = Mounts::fixed(MountTable::new(PathRules::Windows, vec![mount(1, &["D:"])]));
+    fn a_holder_shows_its_new_table_and_each_replacement_counts() {
+        let (mounts, writer) = Mounts::with_writer(MountTable::new(PathRules::Windows, vec![mount(1, &["D:"])]));
         assert!(mounts.table().mount_of(1).is_some());
-        mounts.set(MountTable::empty(PathRules::Windows));
+        let before = mounts.generation();
+        writer.set(MountTable::empty(PathRules::Windows));
         assert!(mounts.table().mount_of(1).is_none(), "the drive was taken away");
+        assert_eq!(mounts.generation(), before + 1, "the replacement is counted once");
+    }
+
+    #[test]
+    fn a_fixed_holder_has_no_writer_and_an_unread_table_is_not_known() {
+        let fixed = Mounts::fixed(MountTable::empty(PathRules::Windows));
+        assert!(fixed.table().known(), "a table made by a test is known");
+        assert!(!MountTable::unknown(PathRules::Windows).known(), "no read yet: not known");
+        assert_eq!(fixed.generation(), 0, "nothing has replaced the table");
     }
 }

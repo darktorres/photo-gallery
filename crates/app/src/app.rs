@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use pg_jobs::events::Bus;
+use pg_platform::mounts::Mounts;
 use pg_thumbcache::{Effect, ThumbCache};
 
 use crate::catalogs::Catalogs;
-use crate::config::Config;
+use crate::config::{Config, MountsSource};
 use crate::edit::Edit;
 use crate::error::{Error, Result};
 use crate::images::Images;
@@ -108,11 +109,19 @@ impl App {
         // The catalog folder as SQLite opens it (an alias in the home for a folder it can't name).
         let layout = config.layout.for_sqlite().map_err(|e| Error::Failed(format!("{}: {e}", shown.display())))?;
         let catalog_path = layout.catalog_path();
-        let keeper = pg_library::open_catalog(&layout)?;
+        // Where the volumes are mounted: the one holder every part of the app opens the catalog's locations by. The system's
+        // table is read here, and its writer (kept by the library) reads it again when a drive comes or goes; a test's holder
+        // has none.
+        let (mounts, mounts_writer) = match &config.mounts {
+            MountsSource::System => {
+                let (mounts, writer) = Mounts::open_system();
+                (mounts, Some(writer))
+            }
+            MountsSource::Fixed(mounts) => (mounts.clone(), None),
+        };
+        let keeper = pg_library::open_catalog(&layout, mounts.table())?;
         let catalog_id = keeper.catalog_id()?;
         let rebuilt = keeper.rebuilt().cloned();
-        // Where the volumes are mounted: the one table every part of the app opens the catalog's locations by.
-        let mounts = config.mounts.clone();
         let catalogs = Arc::new(Catalogs::new(catalog_path.clone(), keeper, mounts.clone()));
         let point = Point::start(catalog_path.clone(), mounts)?;
         // The journal of the user's inbox writes is in the home, beside the preferences: it does not depend on the catalog,
@@ -162,6 +171,7 @@ impl App {
             catalog_path,
             catalogs.clone(),
             catalogs.mounts().clone(),
+            mounts_writer,
             thumbs.clone(),
             inbox.clone(),
             inbox.retries_replayed(),
@@ -358,7 +368,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_app", "file-path").unwrap();
         // The fixture's drives: its `D:` (or `/`) is mounted where the folder's text says.
         let mounts = pg_platform::mounts::Mounts::fixed(fixture::test_mounts(pg_platform::native::PATH_RULES));
-        let app = App::open(Config { mounts, ..Config::in_home(&dir) }).unwrap();
+        let app = App::open(Config { mounts: MountsSource::Fixed(mounts), ..Config::in_home(&dir) }).unwrap();
         let folder = if cfg!(windows) { r"D:\a" } else { "/a" };
         let name: &'static [u8] = b"x\xED\xA0\x80.jpg";
         app.catalogs()

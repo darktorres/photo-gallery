@@ -44,7 +44,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params, pa
 
 use crate::convert::{Source, table_columns};
 use crate::counts;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, volumes_unknown};
 use crate::lifecycle::{in_use, recompute_keys, rules_mismatch};
 use crate::progress::{FreeSpace, PrepareProgress};
 use crate::schema::{Hooks, SchemaSet, Step, bring_to, register, version_in};
@@ -166,6 +166,13 @@ pub(crate) fn pending(path: &Path) -> Result<bool> {
 pub(crate) fn rebuild(old: Connection, why: String, readable: bool, mut run: Run<'_>) -> Result<Rebuilt> {
     let _rebuild = pg_span::pg_span!(tracing::Level::INFO, "catalog.rebuild", readable = readable).entered();
     run.rebuild(old, why, readable)
+}
+
+/// Whether a catalog whose `folders` table has the columns `folder_columns` stores its folders' paths as full paths: an
+/// older layout, with no `volume` per folder. Such a catalog is carried by placing each path through the mount table
+/// ([`Locator`]), so it needs a table that was read.
+pub(crate) fn stores_full_paths(folder_columns: &[String]) -> bool {
+    !folder_columns.is_empty() && !folder_columns.iter().any(|c| c == "volume")
 }
 
 /// Resume the rebuild of the catalog at `path` whose manifest is there (`Catalog::prepare`, under the layout lock): the
@@ -954,8 +961,8 @@ pub(crate) struct Run<'a> {
     batch: i64,
     /// The commits, manifest writes and renames made so far.
     points: u64,
-    /// Where the volumes are mounted, for a carry of a layout that stored full paths ([`Locator`]); the system's table,
-    /// read when the copy needs it, when `None`.
+    /// Where the volumes are mounted, for a carry of a layout that stored full paths ([`Locator`]). Such a carry needs a
+    /// table that was read (`MountTable::known`); with none, the copy is refused.
     mounts: Option<Arc<MountTable>>,
     /// A test's injected failure: the point that fails.
     #[cfg(test)]
@@ -984,7 +991,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Locates an older layout's full paths through `table` (`None`: the system's, read when the copy needs it).
+    /// Locates an older layout's full paths through `table` (a table that was read; see the field).
     pub(crate) fn mounts(mut self, table: Option<Arc<MountTable>>) -> Run<'a> {
         self.mounts = table;
         self
@@ -1281,9 +1288,12 @@ impl<'a> Run<'a> {
         let old_has_volumes = !table_columns(conn, "carried", "volumes")?.is_empty();
         // A layout that stored full paths (its folders have no volume) has them made locations as they are copied.
         let old_folders = table_columns(conn, "carried", "folders")?;
-        let full_paths = !old_folders.is_empty() && !old_folders.iter().any(|c| c == "volume");
+        let full_paths = stores_full_paths(&old_folders);
         let locator = if full_paths {
-            let mounts = self.mounts.clone().unwrap_or_else(|| pg_platform::mounts::Mounts::system().table());
+            // The table places the full paths, so it must be one that was read: an unknown one would place none, and the
+            // copy would drop their rows. Refused before the locator is installed; the manifest stays at this phase, and a
+            // later preparation resumes it once a table is known.
+            let mounts = self.mounts.clone().filter(|t| t.known()).ok_or_else(|| volumes_unknown(self.path))?;
             let locator = Arc::new(Locator::new(conn, self.rules, mounts)?);
             locator.install(conn)?;
             Some(locator)
@@ -2656,6 +2666,44 @@ mod tests {
             point += 1;
         }
         assert!(point > 10, "the rebuild has more than a few points");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An earlier layout's copy needs the mount table as it was read: a resume with a table nobody read is refused in the
+    /// copy, and the manifest is kept at it, so the next resume with a table that was read finishes the rebuild.
+    #[test]
+    fn a_resume_of_an_earlier_layout_waits_for_a_read_table() {
+        let dir = run_folder("scratch_catalog", "resume-volumes-unknown").unwrap();
+        let path = dir.join("catalog.sqlite");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(crate::test_support::BEFORE_ORDER_KEY).unwrap();
+            old.execute_batch(r"INSERT INTO roots VALUES ('D:\p', 1);").unwrap();
+        }
+        let mut run = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
+            .mounts(Some(Arc::new(MountTable::empty(PATH_RULES))));
+        run.batch = 7;
+        run.fail_at = Some(4);
+        assert!(run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).is_err());
+        assert!(pending(&path).unwrap(), "the rebuild is under way");
+        let m = Manifest::from_text(&std::fs::read_to_string(manifest_path(&path)).unwrap()).unwrap();
+        assert_eq!(m.phase, Phase::Copy, "stopped in the copy, which is where the table is needed");
+
+        let mut unread = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
+            .mounts(Some(Arc::new(MountTable::unknown(PATH_RULES))));
+        unread.batch = 7;
+        let err = unread.resume().expect_err("a table nobody read places none of the full paths");
+        assert!(
+            matches!(&err, Error::Refused { reason, .. } if **reason == pg_model::refusal::CatalogRefusal::VolumesUnknown),
+            "{err}"
+        );
+        assert!(pending(&path).unwrap(), "the manifest is kept for the next preparation");
+
+        let mut read = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
+            .mounts(Some(Arc::new(MountTable::empty(PATH_RULES))));
+        read.batch = 7;
+        read.resume().unwrap();
+        assert!(!pending(&path).unwrap(), "a table that was read finishes the rebuild");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

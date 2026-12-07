@@ -17,6 +17,35 @@ use pg_model::versions::IMPORT_VERSION;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
+/// The layout before the order key (2026-10-31), as the catalogs made with it have it: its folders store their paths
+/// (no `volume` per folder), so a carry of it places them through the mount table.
+pub(crate) const BEFORE_ORDER_KEY: &str = r"
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value ANY NOT NULL);
+        INSERT INTO meta(key, value) VALUES ('path_rules', 'windows');
+        CREATE TABLE scans(id INTEGER PRIMARY KEY, root TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER);
+        CREATE TABLE folders(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
+        CREATE TABLE files(id INTEGER PRIMARY KEY, volume INTEGER NOT NULL, file_ref INTEGER NOT NULL,
+            folder_id INTEGER NOT NULL, name TEXT NOT NULL, ext TEXT NOT NULL, kind TEXT NOT NULL,
+            size INTEGER NOT NULL, mtime INTEGER NOT NULL, last_scan INTEGER NOT NULL,
+            missing INTEGER NOT NULL DEFAULT 0, rotation INTEGER NOT NULL DEFAULT 0, UNIQUE(volume, file_ref));
+        CREATE TABLE analysis(file_id INTEGER PRIMARY KEY, version INTEGER NOT NULL, size INTEGER NOT NULL,
+            mtime INTEGER NOT NULL, analyzed INTEGER NOT NULL, error TEXT, file_hash BLOB, pixel_hash BLOB,
+            format TEXT, orientation INTEGER, width INTEGER, height INTEGER, pdq BLOB, pdq_quality INTEGER,
+            thumbhash BLOB, frames INTEGER, taken INTEGER, duration_ms INTEGER, poster_ms INTEGER);
+        CREATE TABLE pdq_pairs(a INTEGER NOT NULL, b INTEGER NOT NULL, distance INTEGER NOT NULL,
+            variant INTEGER NOT NULL, PRIMARY KEY(a, b)) WITHOUT ROWID;
+        CREATE TABLE roots(path TEXT PRIMARY KEY, added INTEGER NOT NULL);
+        CREATE TABLE ratings(file_id INTEGER PRIMARY KEY, rating INTEGER NOT NULL, updated INTEGER NOT NULL);
+        CREATE TABLE file_ratings(file_id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
+        CREATE TABLE file_writes(file_id INTEGER NOT NULL, kind TEXT NOT NULL, value INTEGER NOT NULL,
+            queued INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, temp TEXT, temp_value INTEGER,
+            PRIMARY KEY(file_id, kind));
+        CREATE TABLE views(name TEXT PRIMARY KEY, folder TEXT NOT NULL, recursive INTEGER NOT NULL,
+            query TEXT NOT NULL, sort TEXT NOT NULL);
+        CREATE TABLE session(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        PRAGMA user_version = 1;";
+
 /// The versions this build's analyses are stamped with, as the library passes them to [`Catalog::prepare`].
 pub(crate) fn versions() -> Versions {
     Versions::current()

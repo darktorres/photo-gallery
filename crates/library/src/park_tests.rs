@@ -255,7 +255,7 @@ fn folder_with_pictures(prefix: &str, pictures: usize, scanned: bool) -> Result<
 /// Scans `folder` into the catalog: its files are catalogued, and not imported.
 fn scan_into(catalog_path: &Path, folder: &Location) -> Result<()> {
     let mut c = Catalog::open(catalog_path, PATH_RULES, Role::Keeper)?;
-    pg_scan::scan(&mut c, folder, &pg_platform::mounts::Mounts::system().table(), &Control::new())?;
+    pg_scan::scan(&mut c, folder, &pg_platform::testing::system_mounts().0.table(), &Control::new())?;
     Ok(())
 }
 
@@ -407,6 +407,10 @@ fn a_failed_hide_keeps_the_folder_parked_until_it_completes() -> Result<()> {
         });
     }
     let (runner, _quiet) = start(&dir, &catalog_path, Fake(vec![("a", disk(1)), ("c", disk(1))]), hooks)?;
+    // The hide job's first pass runs at its start, and finds no removal. The test begins one only after that pass, so the
+    // first try the wake makes is the one the hook fails (a pass that found the removal first would take the hook's failure
+    // and the wake's retry would hide it).
+    pg_testkit::wait_until(WAIT, || "the hide job's first pass", || runner.hide_passes() >= 1);
     runner.scan(vec![a.clone(), c.clone()]);
     pg_testkit::wait_until(WAIT, || "the lane has run", || runner.rounds() >= 1 && runner.idle());
     let (path, volumes) = begin(&catalog_path, &a)?;

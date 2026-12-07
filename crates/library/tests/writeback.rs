@@ -121,7 +121,7 @@ fn words_of(location: &pg_model::location::Location) -> String {
 
 /// The system's mounts, as the writer and the passes reach the test's run folder by them.
 fn system_mounts() -> Arc<pg_platform::mounts::Mounts> {
-    pg_platform::mounts::Mounts::system()
+    pg_platform::testing::system_mounts().0
 }
 
 #[expect(

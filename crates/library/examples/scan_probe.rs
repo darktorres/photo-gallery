@@ -29,7 +29,7 @@ fn main() -> Result<()> {
 
 fn run(folder: &Path, catalog_path: &Path, again: bool) -> Result<()> {
     let mut catalog = Catalog::prepare(catalog_path, pg_library::versions(), PATH_RULES)?;
-    let mounts = pg_platform::mounts::Mounts::system().table();
+    let mounts = pg_platform::mounts::Mounts::open_system().0.table();
     let root = add_folder(&catalog, &mounts, folder)?.location;
     let ctl = Control::new();
     if again {

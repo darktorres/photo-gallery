@@ -6,13 +6,33 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pg_library::layout::Layout;
-use pg_platform::mounts::Mounts;
+use pg_platform::mounts::{MountTable, Mounts};
 
 use crate::library::StartConfig;
 use crate::yandex::YandexSource;
 
+/// Where the volumes are mounted, for the app: the system's table, read when the app opens and changed as drives come and
+/// go; or a holder a caller made (a test's drives), which nothing changes.
+pub enum MountsSource {
+    /// The system's mounted volumes (`Mounts::open_system`).
+    System,
+    /// A holder the caller has (`Mounts::fixed`, or `Mounts::with_writer` for a test that changes it itself): the app opens
+    /// no writer of its own, and the holder's table is the one every part of the app reads.
+    Fixed(Arc<Mounts>),
+}
+
+impl std::fmt::Debug for MountsSource {
+    /// The variant only: a holder's table is large, and the settings' text should not carry it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MountsSource::System => f.write_str("System"),
+            MountsSource::Fixed(_) => f.write_str("Fixed(..)"),
+        }
+    }
+}
+
 /// The app's settings as the app starts with them: the layout of its data folders and the choices the user has made.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Config {
     /// The data folders and the files in them (`PG_HOME`, or the default): the catalog folder, the preferences
     /// (`gallery.json`), the run logs (`Layout::logs_dir`), SQLite's aliases.
@@ -24,9 +44,9 @@ pub struct Config {
     /// How the library's job starts: its settings (the pinned counts, the passes a round runs) and whether its writer runs.
     /// The app's default runs the writer; a headless run turns it off (`StartConfig::writer`).
     pub start: StartConfig,
-    /// Where the volumes are mounted: the system's table (`Mounts::system`), or a test's drives (`Mounts::fixed`). Every
-    /// part of the app opens the catalog's locations by it.
-    pub mounts: Arc<Mounts>,
+    /// Where the volumes are mounted: the system's table, or a holder of a test's drives. Every part of the app opens the
+    /// catalog's locations by it.
+    pub mounts: MountsSource,
 }
 
 impl Config {
@@ -37,19 +57,20 @@ impl Config {
     }
 
     /// The configuration of a resolved layout, with the thumbnail cache's cap unset, the live Yandex search and the
-    /// system's mounts.
+    /// system's mounts (read when the app opens, not here).
     pub fn from_layout(layout: Layout) -> Config {
-        Config {
-            layout,
-            thumb_cap: None,
-            yandex: YandexSource::Live,
-            start: StartConfig::default(),
-            mounts: Mounts::system(),
-        }
+        Config::with_mounts(layout, MountsSource::System)
     }
 
-    /// The configuration of everything under one `home` folder, as the defaults give it (for tests and scratch runs).
+    /// The configuration of everything under one `home` folder, as the defaults give it (for tests and scratch runs). Its
+    /// volumes are a table nobody has read: every volume reads online until a test gives it drives.
     pub fn in_home(home: &Path) -> Config {
-        Config::from_layout(Layout::in_home(home))
+        let unread = Mounts::fixed(MountTable::unknown(pg_platform::native::PATH_RULES));
+        Config::with_mounts(Layout::in_home(home), MountsSource::Fixed(unread))
+    }
+
+    /// The configuration of `layout` with `mounts`, and the defaults for the rest.
+    fn with_mounts(layout: Layout, mounts: MountsSource) -> Config {
+        Config { layout, thumb_cap: None, yandex: YandexSource::Live, start: StartConfig::default(), mounts }
     }
 }

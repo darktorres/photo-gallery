@@ -1008,6 +1008,10 @@ mod tests {
             "The catalog at D:/c needs a change, but it can't be written (it, or its folder, is read-only or permission is denied). Make it writable, or open a copy of it."
         );
         assert_eq!(
+            render(&Message::CatalogVolumesUnknown { path: "D:/c".into() }),
+            "The catalog at D:/c keeps its paths in an older layout, which needs the drives' mount table, and no table has been read. It is rebuilt once the drives can be read: restart the app once they are connected."
+        );
+        assert_eq!(
             render(&Message::CatalogPathTooLong { path: "D:/c".into() }),
             "The catalog's folder path is too long for Windows: D:/c. Choose a shorter folder for the catalog (its files are kept beside it)."
         );

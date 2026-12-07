@@ -9,8 +9,9 @@ The rule for every choice: the most proper design; churn across crates is accept
 ## Status
 
 - **Done:** step 1, the spike (its measurements sit beside the claims they support; Step 1 keeps the run conditions and what was not run), and this record. Commit `1b1c59bf` added the Linux source's test setup: the fixture test `mountinfo_reads_points_past_any_number_of_optional_fields` (The reader), the CI `linux` job's `kernel.apparmor_restrict_unprivileged_userns=0` step, and `CHECK_FLAGS` (`seccomp=unconfined`, `tools/linux.py`) for `just check-linux`.
-- **Done, uncommitted:** step 0 (`gallery::post` off the window's thread; the fit sink moved to `pg-desktop-core::fit`). Its test passes (`cargo test -p pg-desktop-core --lib fit`); `cargo check` passes for `pg-desktop-search`, `pg-desktop-gallery` and `pg-desktop`.
-- **Not started:** steps 2 to 14.
+- **Done:** step 0, committed as `e580e508` (`gallery::post` off the window's thread; the fit sink moved to `pg-desktop-core::fit`). Its test passes (`cargo test -p pg-desktop-core --lib fit`); `cargo check` passes for `pg-desktop-search`, `pg-desktop-gallery` and `pg-desktop`.
+- **Done:** step 2, injected `Mounts` and the read/write split. `MountTable` carries `known`; `Mounts` is a read handle and `MountsWriter` the one replace path; an older layout whose table was not read is refused with `CatalogRefusal::VolumesUnknown` before the old file moves. The per-crate tests in Verification pass (`pg-catalog` filtered to `lifecycle`, `rebuild` and `open`). The two `park_tests` failures were a race in the hide job: a spurious early return from a timed `Waker::wait` ran a hide pass with no wake, and the startup wake was never consumed, so the job ran two passes at start. Both are fixed in `pg-jobs` and the hide job.
+- **Not started:** steps 3 to 14.
 - **Open decisions (the user's):** the fallback ladder for non-NTFS volumes (Is the Windows event enough); whether the full-read seam stays in step 6 or moves to the MFT plan (step 6); `perf_check --update` or a `--budgets` file for the grid read (step 8); the windowed run (step 11).
 
 ## The problem

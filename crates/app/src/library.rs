@@ -26,7 +26,7 @@ use pg_model::progress::Progress;
 use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::SystemDrives;
-use pg_platform::mounts::Mounts;
+use pg_platform::mounts::{Mounts, MountsWriter};
 use pg_thumbcache::ThumbCache;
 use pg_writeback::{WriteStatus, Writer};
 
@@ -408,6 +408,9 @@ pub struct LibraryService {
     /// Where the volumes are mounted (the system's table): a folder added is located by it, the job and the writer
     /// open the catalog's locations by it, and the words show them by it.
     mounts: Arc<Mounts>,
+    /// The writer of `mounts` when the app reads the system's table (the drives change); `None` for a holder a test made.
+    /// A folder added reads the drives again first, through it.
+    mounts_writer: Option<MountsWriter>,
 }
 
 impl LibraryService {
@@ -416,6 +419,7 @@ impl LibraryService {
         catalog_path: PathBuf,
         catalogs: Arc<Catalogs>,
         mounts: Arc<Mounts>,
+        mounts_writer: Option<MountsWriter>,
         thumbs: Arc<ThumbCache>,
         inbox: Arc<dyn NoticeSink>,
         retry_wake: Arc<RetryWake>,
@@ -433,6 +437,7 @@ impl LibraryService {
             cell: OnceLock::new(),
             retry_wake,
             mounts,
+            mounts_writer,
         }
     }
 
@@ -536,7 +541,9 @@ impl LibraryService {
     /// the folder (its location and its real path) and whether it was new; a folder already in the library is
     /// rescanned. The mounts are read again first: the folder may be on a drive that came since they were.
     pub fn add_folder(&self, path: &std::path::Path) -> Result<Added> {
-        self.mounts.refresh();
+        if let Some(writer) = &self.mounts_writer {
+            writer.refresh();
+        }
         let add = || -> Result<Added> {
             let mounts = self.mounts.table();
             self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(
@@ -797,7 +804,7 @@ mod tests {
             heights,
             FeatureCell::new(Features::ALL),
             sink.clone(),
-            Mounts::system(),
+            pg_platform::testing::system_mounts().0,
             StartConfig::default(),
         )
         .unwrap();
@@ -906,7 +913,7 @@ mod tests {
             heights,
             FeatureCell::new(Features::ALL),
             sink.clone(),
-            Mounts::system(),
+            pg_platform::testing::system_mounts().0,
             StartConfig::default(),
         )
         .unwrap();

@@ -93,8 +93,10 @@ impl Runner {
     /// begins by importing whatever is pending on its drive, and makes the thumbnails still missing at the height `heights`
     /// holds (none until one is set). `features` says which background work is on (the borders, the duplicates). What it
     /// changes is published on `changes` (`Change`), and what it tells the user goes to `notices`, which is poked whenever a
-    /// pass changes the failure ledger (`Control::ledger_changed`). `config` holds the run's settings (`RunnerConfig`). An
+    /// pass changes the failure ledger (`Control::ledger_changed`). `mounts` is where the volumes are mounted, by which each
+    /// folder's full path is made. `config` holds the run's settings (`RunnerConfig`). An
     /// error if the job's threads can't be started.
+    #[expect(clippy::too_many_arguments, reason = "the job's handles, and its settings: each is a distinct argument")]
     pub fn start(
         catalog_path: PathBuf,
         thumbs: Arc<ThumbCache>,
@@ -102,6 +104,7 @@ impl Runner {
         features: FeatureCell,
         changes: Arc<Bus<Change>>,
         notices: Arc<dyn NoticeSink>,
+        mounts: Arc<Mounts>,
         config: RunnerConfig,
     ) -> Result<Runner> {
         Runner::start_with_drives(
@@ -111,7 +114,7 @@ impl Runner {
             features,
             changes,
             notices,
-            (Arc::new(SystemDrives), Mounts::system()),
+            (Arc::new(SystemDrives), mounts),
             config,
         )
     }
@@ -152,7 +155,7 @@ impl Runner {
             features.clone(),
             pg_jobs_testkit::RecordingSink::new(),
             Arc::new(Bus::new(64)),
-            Mounts::system(),
+            pg_platform::testing::system_mounts().0,
         );
         shared.hooks = hooks;
         Runner::start_built(shared, heights, features, drives, RunnerConfig::default())
@@ -348,6 +351,12 @@ impl Runner {
     pub fn rounds(&self) -> u64 {
         self.lanes.shared.rounds.load(Ordering::Relaxed)
     }
+
+    /// The hide job's passes finished so far (a test waits for its first pass, which runs at the job's start).
+    #[cfg(test)]
+    pub(crate) fn hide_passes(&self) -> usize {
+        self.lanes.shared.hooks.hide_passes()
+    }
 }
 
 /// The listener of a cell whose change wakes every lane. The lanes are held weakly: the cell (held by the library) must not
@@ -456,7 +465,7 @@ mod tests {
 
     /// The system's mount table, by which the passes reach the run folders.
     fn mounts() -> Arc<pg_platform::mounts::MountTable> {
-        Mounts::system().table()
+        pg_platform::testing::system_mounts().0.table()
     }
 
     /// The folder at `path` (in a run folder) as the catalog holds it.
@@ -605,7 +614,7 @@ mod tests {
             FeatureCell::new(Features::ALL),
             sink,
             Arc::new(Bus::new(16)),
-            Mounts::system(),
+            pg_platform::testing::system_mounts().0,
         );
         Inner::new(Arc::new(shared), 0, Arc::new(Control::new()))
     }
@@ -656,6 +665,8 @@ mod tests {
         let vhd = dir.join("library.vhd");
         let first = dir.join("first");
         let second = dir.join("second");
+        // The holder the scans read through; its writer reads the drives again after each attach or detach.
+        let (system, writer) = pg_platform::testing::system_mounts();
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
         let pixels: Vec<u8> = (0..8 * 8 * 3).map(|i| u8::try_from(i % 251).unwrap()).collect();
@@ -675,21 +686,21 @@ mod tests {
             std::fs::write(first.join("images").join(name), pg_codec::fixtures::png_rgb(8, 8, &pixels).unwrap())
                 .unwrap();
         }
-        pg_platform::mounts::Mounts::system().refresh();
+        writer.refresh();
         let catalog_path = dir.join("catalog.sqlite");
         let root = pg_platform::testing::located(&first.join("images")).unwrap().1;
         let mut c = Catalog::prepare(&catalog_path, crate::versions(), PATH_RULES).unwrap();
         assert!(c.add_root(&root).unwrap());
-        pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap();
+        pg_scan::scan(&mut c, &root, &system.table(), &Control::new()).unwrap();
         let scanned = c.status().unwrap();
         assert_eq!((scanned.files, scanned.missing), (2, 0), "the library is scanned");
         drop(c);
 
         // Detached: the scan is refused (the root's volume is mounted nowhere), and the files stay present, not missing.
         diskpart(&dir, "detach", &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
-        pg_platform::mounts::Mounts::system().refresh();
+        writer.refresh();
         let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-        let refused = pg_scan::scan(&mut c, &root, &mounts(), &Control::new());
+        let refused = pg_scan::scan(&mut c, &root, &system.table(), &Control::new());
         assert!(
             matches!(&refused, Err(pg_scan::ScanError::Refused(pg_model::refusal::RefusedReason::VolumeOffline))),
             "a detached root's scan is refused: {refused:?}"
@@ -708,10 +719,10 @@ mod tests {
                 second.display()
             ),
         );
-        pg_platform::mounts::Mounts::system().refresh();
+        writer.refresh();
         let root = pg_platform::testing::located(&second.join("images")).unwrap().1;
         let mut c = Catalog::open(&catalog_path, PATH_RULES, Role::Keeper).unwrap();
-        pg_scan::scan(&mut c, &root, &mounts(), &Control::new()).unwrap();
+        pg_scan::scan(&mut c, &root, &system.table(), &Control::new()).unwrap();
         let back = c.status().unwrap();
         assert_eq!((back.files, back.missing), (2, 0), "the same two files are present again, with no new rows");
         drop(c);
@@ -779,6 +790,7 @@ mod tests {
             FeatureCell::new(Features::ALL),
             Arc::new(Bus::new(16)),
             sink.clone(),
+            pg_platform::testing::system_mounts().0,
             RunnerConfig::default(),
         )
         .unwrap();
@@ -926,6 +938,7 @@ mod tests {
             FeatureCell::new(Features::ALL),
             Arc::new(Bus::new(16)),
             sink.clone(),
+            pg_platform::testing::system_mounts().0,
             RunnerConfig::default(),
         )
         .unwrap();
@@ -949,6 +962,7 @@ mod tests {
             FeatureCell::new(Features::ALL),
             Arc::new(Bus::new(16)),
             sink.clone(),
+            pg_platform::testing::system_mounts().0,
             RunnerConfig::default(),
         )
         .unwrap();

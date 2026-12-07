@@ -431,7 +431,8 @@ mod tests {
     /// A catalog in a test folder holding files 1 and 2, both with a thumbnail failure, and the folder's path.
     fn catalog(name: &str) -> (PathBuf, PathBuf) {
         let (dir, layout) = crate::test_support::catalog_home(name);
-        let c = pg_library::open_catalog(&layout).unwrap();
+        let mounts = std::sync::Arc::new(pg_platform::mounts::MountTable::empty(pg_platform::native::PATH_RULES));
+        let c = pg_library::open_catalog(&layout, mounts).unwrap();
         let folder = dir.to_str().unwrap();
         fixture::state::add_scan(&c, 1, folder).unwrap();
         fixture::state::add_folder(&c, 1, folder).unwrap();

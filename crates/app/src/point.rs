@@ -253,7 +253,7 @@ mod tests {
     /// A lane on a catalog in a test folder of its own, and the folder.
     fn lane(name: &str) -> (Point, PathBuf) {
         let (dir, layout) = catalog_home(name);
-        (Point::start(layout.catalog_path(), pg_platform::mounts::Mounts::system()).unwrap(), dir)
+        (Point::start(layout.catalog_path(), pg_platform::testing::system_mounts().0).unwrap(), dir)
     }
 
     fn got<T>(replies: &Receiver<T>) -> T {

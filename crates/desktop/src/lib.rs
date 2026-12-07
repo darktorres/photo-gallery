@@ -335,6 +335,7 @@ fn catalog_refusal_message(e: &pg_app::Error) -> Option<pg_wording::Message> {
             Message::CatalogDrift { path, found: found.to_string(), detail: why.clone() }
         }
         CatalogRefusal::PredatesKeyVersion => Message::CatalogPredatesKeyVersion { path },
+        CatalogRefusal::VolumesUnknown => Message::CatalogVolumesUnknown { path },
         CatalogRefusal::PathRules { detail, wanted } => {
             Message::CatalogPathRules { path, detail: detail.clone(), wanted: wanted.to_string() }
         }

@@ -76,11 +76,17 @@ impl From<Error> for pg_jobs::failure::Failed {
     }
 }
 
-/// The catalog of `layout` (one as SQLite opens it, `Layout::for_sqlite`), prepared for this build (`Catalog::prepare`
+/// The catalog of `layout` (one as SQLite opens it, `Layout::for_sqlite`), prepared for this build (`Catalog::preparing`
 /// with [`versions`], under the native rules). A catalog this build can't use is moved aside and rebuilt;
-/// [`pg_catalog::Catalog::rebuilt`] says so.
-pub fn open_catalog(layout: &layout::Layout) -> pg_catalog::Result<pg_catalog::Catalog> {
-    pg_catalog::Catalog::prepare(&layout.catalog_path(), versions(), pg_platform::native::PATH_RULES)
+/// [`pg_catalog::Catalog::rebuilt`] says so. `mounts` is the volumes' table as it was read: an older layout's full paths
+/// are placed by it, so it must be known (`MountTable::known`).
+pub fn open_catalog(
+    layout: &layout::Layout,
+    mounts: std::sync::Arc<pg_platform::mounts::MountTable>,
+) -> pg_catalog::Result<pg_catalog::Catalog> {
+    pg_catalog::Catalog::preparing(&layout.catalog_path(), versions(), pg_platform::native::PATH_RULES)
+        .mounts(mounts)
+        .run()
 }
 
 /// The thumbnail cache of `layout` (as SQLite opens it) for the catalog `catalog_id`, holding at most `cap` bytes

@@ -127,12 +127,22 @@ pub fn short_path(path: &Path) -> Option<PathBuf> {
     (!short.as_os_str().eq_ignore_ascii_case(path.as_os_str())).then_some(short)
 }
 
+/// The system's mounts for a test: a holder over the system's table, read once per process (a full read is not made per
+/// test), and the writer of that holder. A test that attaches or detaches a drive calls [`crate::mounts::MountsWriter::refresh`], which
+/// reads the table again. A table that can't be read is unknown ([`crate::mounts::read_or_unknown`]).
+pub fn system_mounts() -> (std::sync::Arc<crate::mounts::Mounts>, crate::mounts::MountsWriter) {
+    static TABLE: std::sync::OnceLock<crate::mounts::MountTable> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(crate::mounts::read_or_unknown).clone();
+    crate::mounts::Mounts::with_writer(table)
+}
+
 /// The folder at `path` (a test's run folder, or one in it) as the catalog holds it: its location on the volume the
 /// system's mount table has it on (`names::normalize_path`, then `MountTable::locate`), with that table, by which a scan,
-/// a pass or the writer reaches it. An error when it can't be normalized or no mounted volume has it.
+/// a pass or the writer reaches it. The table is read now, not the process's cached one: a test that attached a drive
+/// needs the drive to be found. An error when it can't be normalized or no mounted volume has it.
 pub fn located(path: &Path) -> io::Result<(std::sync::Arc<crate::mounts::MountTable>, pg_model::location::Location)> {
     let full = crate::names::normalize_path(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
-    let mounts = crate::mounts::Mounts::system().table();
+    let mounts = std::sync::Arc::new(crate::mounts::read_or_unknown());
     let location =
         mounts.locate(&full).ok_or_else(|| io::Error::other(format!("{}: on no mounted volume", path.display())))?;
     Ok((mounts, location))

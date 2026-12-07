@@ -87,7 +87,7 @@ fn start(
         FeatureCell::new(features),
         Arc::new(Bus::new(64)),
         RecordingSink::new(),
-        (Arc::new(drives), pg_platform::mounts::Mounts::system()),
+        (Arc::new(drives), pg_platform::testing::system_mounts().0),
         RunnerConfig::default(),
     )?;
     Ok((runner, quiet))

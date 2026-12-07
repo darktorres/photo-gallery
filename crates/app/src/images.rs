@@ -414,7 +414,7 @@ mod tests {
     /// (`fixture::state::add_folder`) is opened at that path.
     fn open_app(dir: &std::path::Path) -> App {
         let mounts = pg_platform::mounts::Mounts::fixed(fixture::test_mounts(pg_platform::native::PATH_RULES));
-        App::open(Config { mounts, ..Config::in_home(dir) }).unwrap()
+        App::open(Config { mounts: crate::config::MountsSource::Fixed(mounts), ..Config::in_home(dir) }).unwrap()
     }
 
     // A file the catalog holds whose original is gone (deleted, or on a drive that is offline) is `Error::Original`,

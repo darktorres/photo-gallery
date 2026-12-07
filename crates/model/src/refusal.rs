@@ -55,6 +55,10 @@ pub enum CatalogRefusal {
     /// The catalog needs a change, and it, or its folder, can't be written (read-only, or permission is denied). Nothing
     /// was changed.
     ReadOnly,
+    /// The catalog keeps its folders' paths as full paths (an older layout, with no volume per folder), which need the
+    /// volumes' mount table to be placed, and no table was read. Nothing was changed: the rebuild that would place them
+    /// waits until a table is read.
+    VolumesUnknown,
     /// The catalog stores its paths under other rules than this build's: its names and paths don't read as this build's.
     /// It is a valid catalog of another platform, so it is not moved aside. `detail` is how its rules differ (or that
     /// they were not recorded), `wanted` names this build's rules.

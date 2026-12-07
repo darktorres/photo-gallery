@@ -64,7 +64,8 @@ pub(crate) mod test_support {
         let dir = pg_testkit::run_folder("scratch_app", name).unwrap();
         let layout = Layout::in_home(&dir);
         std::fs::create_dir_all(layout.catalog_dir()).unwrap();
-        drop(pg_library::open_catalog(&layout).unwrap());
+        let mounts = std::sync::Arc::new(pg_platform::mounts::MountTable::empty(pg_platform::native::PATH_RULES));
+        drop(pg_library::open_catalog(&layout, mounts).unwrap());
         (dir, layout)
     }
 }

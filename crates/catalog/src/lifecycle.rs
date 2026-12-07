@@ -890,34 +890,6 @@ mod tests {
     /// is a position in it, and a later build only appends).
     const LATER_EXT: i64 = 1000;
 
-    /// The layout before the order key (2026-10-31), as the catalogs made with it have it.
-    const BEFORE_ORDER_KEY: &str = r"
-        PRAGMA journal_mode = WAL;
-        CREATE TABLE meta(key TEXT PRIMARY KEY, value ANY NOT NULL);
-        INSERT INTO meta(key, value) VALUES ('path_rules', 'windows');
-        CREATE TABLE scans(id INTEGER PRIMARY KEY, root TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER);
-        CREATE TABLE folders(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);
-        CREATE TABLE files(id INTEGER PRIMARY KEY, volume INTEGER NOT NULL, file_ref INTEGER NOT NULL,
-            folder_id INTEGER NOT NULL, name TEXT NOT NULL, ext TEXT NOT NULL, kind TEXT NOT NULL,
-            size INTEGER NOT NULL, mtime INTEGER NOT NULL, last_scan INTEGER NOT NULL,
-            missing INTEGER NOT NULL DEFAULT 0, rotation INTEGER NOT NULL DEFAULT 0, UNIQUE(volume, file_ref));
-        CREATE TABLE analysis(file_id INTEGER PRIMARY KEY, version INTEGER NOT NULL, size INTEGER NOT NULL,
-            mtime INTEGER NOT NULL, analyzed INTEGER NOT NULL, error TEXT, file_hash BLOB, pixel_hash BLOB,
-            format TEXT, orientation INTEGER, width INTEGER, height INTEGER, pdq BLOB, pdq_quality INTEGER,
-            thumbhash BLOB, frames INTEGER, taken INTEGER, duration_ms INTEGER, poster_ms INTEGER);
-        CREATE TABLE pdq_pairs(a INTEGER NOT NULL, b INTEGER NOT NULL, distance INTEGER NOT NULL,
-            variant INTEGER NOT NULL, PRIMARY KEY(a, b)) WITHOUT ROWID;
-        CREATE TABLE roots(path TEXT PRIMARY KEY, added INTEGER NOT NULL);
-        CREATE TABLE ratings(file_id INTEGER PRIMARY KEY, rating INTEGER NOT NULL, updated INTEGER NOT NULL);
-        CREATE TABLE file_ratings(file_id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
-        CREATE TABLE file_writes(file_id INTEGER NOT NULL, kind TEXT NOT NULL, value INTEGER NOT NULL,
-            queued INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, error TEXT, temp TEXT, temp_value INTEGER,
-            PRIMARY KEY(file_id, kind));
-        CREATE TABLE views(name TEXT PRIMARY KEY, folder TEXT NOT NULL, recursive INTEGER NOT NULL,
-            query TEXT NOT NULL, sort TEXT NOT NULL);
-        CREATE TABLE session(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        PRAGMA user_version = 1;";
-
     /// A connection without the catalog's functions (another program's, or one that attaches the catalog) reads every
     /// table and view the readers outside the catalog read, a merged folder's files by the name index's `(mid, missing)`
     /// prefix among them, and passes `quick_check`; it can't write a file row, whose name index needs `path_name_key`.
@@ -1008,6 +980,40 @@ mod tests {
         assert!(c.rebuilt().is_some(), "moved aside once nothing has it open");
     }
 
+    /// A table that was read and mounts no volume: what a layout with full paths is carried through when the test has no
+    /// drives.
+    fn no_drives(rules: PathRules) -> std::sync::Arc<pg_platform::mounts::MountTable> {
+        std::sync::Arc::new(pg_platform::mounts::MountTable::empty(rules))
+    }
+
+    /// An earlier layout's full paths need the mount table as it was read: with none, or one nobody read, `prepare`
+    /// refuses the layout before the old file is moved aside, and the catalog is left as it was. With one that was read,
+    /// the layout is rebuilt.
+    #[test]
+    fn an_earlier_layout_without_a_read_table_is_refused_and_left_as_it_was() {
+        let dir = run_folder(SCRATCH, "volumes-unknown").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_ORDER_KEY).unwrap();
+        old.execute_batch(r"INSERT INTO roots VALUES ('D:\p', 1);").unwrap();
+        drop(old);
+        super::key_version_tests::seed_key_version(&path);
+        let is_refusal = |r: crate::error::Result<Catalog>| {
+            matches!(r, Err(crate::error::Error::Refused { reason, .. })
+                if *reason == pg_model::refusal::CatalogRefusal::VolumesUnknown)
+        };
+        assert!(is_refusal(Catalog::prepare(&path, versions(), PathRules::Windows)), "no table at all");
+        let unknown = std::sync::Arc::new(pg_platform::mounts::MountTable::unknown(PathRules::Windows));
+        assert!(is_refusal(Catalog::preparing(&path, versions(), PathRules::Windows).mounts(unknown).run()));
+        assert!(!dir.join("catalog.sqlite.replaced").exists(), "nothing was moved aside");
+        let roots: i64 = Connection::open(&path).unwrap().query_row("SELECT count(*) FROM roots", [], |r| r.get(0)).unwrap();
+        assert_eq!(roots, 1, "the old rows are as they were");
+        let c = Catalog::preparing(&path, versions(), PathRules::Windows).mounts(no_drives(PathRules::Windows)).run().unwrap();
+        assert!(c.rebuilt().is_some(), "with a table that was read, the earlier layout is rebuilt");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Windows-only: the earlier layout is a Windows catalog, its rows are `D:\` paths recorded as `windows`.
     #[test]
     fn an_earlier_layout_is_moved_aside_and_a_new_catalog_is_made() {
@@ -1037,7 +1043,8 @@ mod tests {
         drop(old);
 
         super::key_version_tests::seed_key_version(&path);
-        let c = Catalog::prepare(&path, versions(), PathRules::Windows).unwrap();
+        // The layout stores full paths, so it is carried through a table that was read (no drive here).
+        let c = Catalog::preparing(&path, versions(), PathRules::Windows).mounts(no_drives(PathRules::Windows)).run().unwrap();
         let disk = raw::on_disk(&path);
         assert!(is_current(&disk).unwrap());
         let count = |conn: &Connection, table: &str| -> i64 {
@@ -1186,7 +1193,7 @@ mod tests {
         old.execute_batch(r"INSERT INTO roots VALUES ('D:\p', 1);").unwrap();
         drop(old);
         super::key_version_tests::seed_key_version(&path);
-        let c = Catalog::prepare(&path, versions(), PathRules::Posix).unwrap();
+        let c = Catalog::preparing(&path, versions(), PathRules::Posix).mounts(no_drives(PathRules::Posix)).run().unwrap();
         let r = c.rebuilt().expect("moved aside");
         assert_eq!(r.carried, Carried::Nothing { reason: "made with the windows path rules".to_string() });
         assert!(c.roots().unwrap().is_empty());

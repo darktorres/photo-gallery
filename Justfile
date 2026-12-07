@@ -105,7 +105,7 @@ fmt:
 
 # The lint tools' versions. ruff is pinned in the lint group of pyproject.toml (uv.lock), markdownlint in tools/lint (its lockfile);
 # cargo-deny, cargo-machete and cargo-modules are pinned here; the pins step hands them to CI's install step (TAIKI_TOOLS).
-cargo_deny_version := "0.22.1"
+cargo_deny_version := "0.22.3"
 cargo_machete_version := "0.10.1"
 
 # The pins of the Linux container (docker/Dockerfile) and of CI, each written once, here. Python reads these lines from the
@@ -115,7 +115,7 @@ cargo_machete_version := "0.10.1"
 # qt_version is the Qt kit for the Linux container and for CI's Windows job (PG_QT_DIR is derived from it).
 just_version := "1.59.0"
 # uv, which runs every recipe's Python (pyproject.toml, uv.lock) and installs the lint group. CI and the image install this release.
-uv_version := "0.13.10"
+uv_version := "0.13.13"
 # Node, for markdownlint (tools/lint) and the npm steps of CI and the image: the current LTS. The image installs this release
 # from nodejs.org, checked by SHA-256 (the linux-x64 tarball's line in SHASUMS256.txt for this version).
 node_version := "26.13.1"

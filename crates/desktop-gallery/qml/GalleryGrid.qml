@@ -143,10 +143,16 @@ Item {
     // label (a `<b>` in it shows as typed). `volumeNoteShown` is the cell it is for (-1: none).
     property int volumeNoteShown: -1
     function showVolumeNote(shown: int, note: string, sceneX: real, sceneY: real) {
+        // Every read comes before the first write: the tooltip's size and the point it is placed by.
         const at = root.mapFromItem(null, sceneX, sceneY);
+        const atX = at.x;
+        const atY = at.y;
+        const rootWidth = root.width;
+        const tipWidth = volumeTip.width;
+        const tipHeight = volumeTip.height;
         volumeTipText.text = note;
-        volumeTip.x = Math.max(0, Math.min(root.width - volumeTip.width, at.x + 22 - volumeTip.width));
-        volumeTip.y = Math.max(0, at.y - volumeTip.height - 4);
+        volumeTip.x = Math.max(0, Math.min(rootWidth - tipWidth, atX + 22 - tipWidth));
+        volumeTip.y = Math.max(0, atY - tipHeight - 4);
         root.volumeNoteShown = shown;
     }
     // The cell `shown` let go of its mark: its tooltip goes (another cell's, which has been shown since, stays).

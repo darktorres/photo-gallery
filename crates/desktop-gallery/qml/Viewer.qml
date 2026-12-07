@@ -522,7 +522,7 @@ Rectangle {
                 // Neighbours, preloaded so stepping is instant (same URLs, so the pixmap cache serves them). Made again by the
                 // recovery (recoverPictures), since a preload that failed keeps its error in the cache.
                 Repeater {
-                    model: viewer.preloadsOn ? viewer.neighbourKeys : []
+                    model: viewer.preloadsOn ? viewer.neighbourKeys : null
                     Image {
                         required property string modelData
                         visible: false

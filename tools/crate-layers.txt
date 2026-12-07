@@ -66,7 +66,7 @@ desktop-core: app log model platform span wording
 desktop-shared: app client desktop-core env model platform trace wording
 # The area crates: the media (animation, video, GPU), the library (folders, failed files, the log), search and the gallery.
 desktop-media: app client desktop-core model platform render wording
-desktop-library: app client desktop-core desktop-shared log model platform span trace wording
+desktop-library: app client desktop-core desktop-shared library log model platform span trace wording
 desktop-search: app client desktop-core desktop-shared log model platform render wording
 desktop-gallery: app client desktop-core desktop-library desktop-shared model platform span trace wording
 # The window's application layer: the App that holds the area crates and runs the window.

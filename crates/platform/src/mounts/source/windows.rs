@@ -23,7 +23,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPKEY_Device_PDOName};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -41,6 +41,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::GUID;
 
 use crate::backoff::Backoff;
+use crate::native;
 
 use super::windows_facts as facts;
 use super::windows_watch::{self, DISMOUNT, FVE, Hit, MOUNT, NAME_CHANGE, Registrar, Wake};
@@ -149,11 +150,12 @@ unsafe extern "system" fn on_link(
         }
         // SAFETY: the system's event buffer holds `size` bytes for the call; the context is live (see the function's safety).
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), usize::try_from(size).unwrap_or(0)) };
+        // SAFETY: see the function's safety: the context is its live `LinkCtx`.
         let ctx = unsafe { &*context.cast::<LinkCtx>() };
-        if let Some((guid, _)) = facts::custom_event(bytes, size) {
-            if let Some(bit) = bit_of(guid) {
-                (ctx.hit)(&ctx.key, bit);
-            }
+        if let Some((guid, _)) = facts::custom_event(bytes, size)
+            && let Some(bit) = bit_of(guid)
+        {
+            (ctx.hit)(&ctx.key, bit);
         }
     }));
     SUCCESS
@@ -213,9 +215,12 @@ fn device_string(read: impl Fn(*mut u8, *mut u32) -> u32) -> Option<String> {
         if cr != CR_SUCCESS {
             return None;
         }
-        let units: Vec<u16> = buf[..usize::try_from(size).ok()?.min(buf.len())]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        let bytes = buf.get(..usize::try_from(size).ok()?.min(buf.len())).unwrap_or_default();
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .take_while(|&unit| unit != 0)
             .collect();
         return String::from_utf16(&units).ok();
@@ -237,7 +242,7 @@ fn dos_names() -> io::Result<Vec<(String, String)>> {
         let guid_units: Vec<u16> = name.iter().copied().take_while(|&unit| unit != 0).collect();
         let guid = String::from_utf16_lossy(&guid_units);
         // QueryDosDevice takes the name `Volume{GUID}`: the volume path without its `\\?\` prefix and trailing backslash.
-        let dos = guid.trim_start_matches(r"\\?\").trim_end_matches('\\');
+        let dos = native::volume_name_of(&guid);
         match dos_target(dos) {
             Ok(target) => out.push((guid, target)),
             Err(error) => break Err(error),
@@ -280,9 +285,11 @@ impl Registrar for Cm {
 
     fn arrivals(&self, wake: Wake) -> io::Result<Arrivals> {
         let ctx = Box::into_raw(Box::new(WakeCtx { wake }));
-        let mut filter = CM_NOTIFY_FILTER::default();
-        filter.cbSize = u32::try_from(std::mem::size_of::<CM_NOTIFY_FILTER>()).unwrap_or(0);
-        filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+        let mut filter = CM_NOTIFY_FILTER {
+            cbSize: u32::try_from(std::mem::size_of::<CM_NOTIFY_FILTER>()).unwrap_or(0),
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            ..Default::default()
+        };
         // The interface arm of the union is the one this filter type reads.
         filter.u.DeviceInterface.ClassGuid = GUID_DEVINTERFACE_VOLUME;
         let mut interface: HCMNOTIFICATION = std::ptr::null_mut();
@@ -300,8 +307,7 @@ impl Registrar for Cm {
         // SAFETY: `params` lives until `end_arrivals`; the power call copies or reads it during the call.
         // A failed resume registration is not fatal: arrivals and removals still come, and a resume is then only seen on the
         // next relist (`power` stays 0, and nothing is unregistered for it).
-        let power =
-            unsafe { RegisterSuspendResumeNotification(params.cast::<c_void>() as HANDLE, DEVICE_NOTIFY_CALLBACK) };
+        let power = unsafe { RegisterSuspendResumeNotification(params.cast::<c_void>(), DEVICE_NOTIFY_CALLBACK) };
         Ok(Arrivals { interface, power, params, ctx })
     }
 
@@ -311,12 +317,15 @@ impl Registrar for Cm {
         // they are leaked: a callback could still reach them.
         let mut freed = true;
         if arrivals.power != 0 {
+            // SAFETY: `power` is the handle the resume registration returned, and it is unregistered only here.
             freed &= unsafe { UnregisterSuspendResumeNotification(arrivals.power) } != 0;
         }
+        // SAFETY: `interface` is the handle the arrivals registration returned, and it is unregistered only here.
         freed &= unsafe { CM_Unregister_Notification(arrivals.interface) } == CR_SUCCESS;
         if freed {
             // SAFETY: both calls returned, so no callback holds the context or the parameters.
             drop(unsafe { Box::from_raw(arrivals.ctx) });
+            // SAFETY: as for the context above: no callback holds the parameters any more.
             drop(unsafe { Box::from_raw(arrivals.params) });
         }
     }
@@ -373,9 +382,11 @@ impl Registrar for Cm {
             return Err(io::Error::last_os_error());
         }
         let ctx = Box::into_raw(Box::new(LinkCtx { key: facts::link_key(link), hit }));
-        let mut filter = CM_NOTIFY_FILTER::default();
-        filter.cbSize = u32::try_from(std::mem::size_of::<CM_NOTIFY_FILTER>()).unwrap_or(0);
-        filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE;
+        let mut filter = CM_NOTIFY_FILTER {
+            cbSize: u32::try_from(std::mem::size_of::<CM_NOTIFY_FILTER>()).unwrap_or(0),
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE,
+            ..Default::default()
+        };
         // SAFETY: the handle arm is the one this filter type reads.
         filter.u.DeviceHandle.hTarget = handle;
         let mut notify: HCMNOTIFICATION = std::ptr::null_mut();

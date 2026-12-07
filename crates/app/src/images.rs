@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use pg_catalog::ledger::Failure;
 use pg_model::ids::FileId;
 use pg_model::image::{ImageKey, Version, View};
-use pg_model::size::{THUMB_HEIGHT, ThumbHeight};
+use pg_model::size::ThumbHeight;
 use pg_model::state::FileSource;
 use pg_model::turns::Turns;
 use pg_render::display::{self, Rgba, Shown};
@@ -375,7 +375,7 @@ impl Images {
         let kept = self.consistent(file_id, |src| {
             // The cache gives the smallest kept at least as high as asked for, else the largest below it: asked for the largest
             // height, that is the largest kept.
-            let largest = ThumbHeight::new(*THUMB_HEIGHT.end()).expect("the largest thumbnail height is in range");
+            let largest = ThumbHeight::of::<2048>();
             let at = self.thumbs.show_nearest_into(file_id, largest, source_now(src), &mut jpeg);
             Ok((at.is_some(), src.state.pending_turns))
         });

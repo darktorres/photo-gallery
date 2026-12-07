@@ -24,7 +24,7 @@ const ACCESS_DENIED: i32 = 5;
 /// The event bytes the system gave, bounded by `size` (the system's own count of them). Never reads past either.
 fn bounded(event: &[u8], size: u32) -> &[u8] {
     let size = usize::try_from(size).unwrap_or(usize::MAX);
-    &event[..size.min(event.len())]
+    event.get(..size.min(event.len())).unwrap_or_default()
 }
 
 /// The identity of a device link: case-insensitive (the system's spelling of it may differ between the list and the event).
@@ -41,7 +41,7 @@ pub(super) fn custom_event(event: &[u8], size: u32) -> Option<(&[u8], &[u8])> {
     let declared = bytes.get(CUSTOM_DATA_SIZE_AT..CUSTOM_DATA_AT)?;
     let declared = usize::try_from(u32::from_le_bytes(declared.try_into().ok()?)).unwrap_or(usize::MAX);
     let data = bytes.get(CUSTOM_DATA_AT..)?;
-    Some((guid, &data[..declared.min(data.len())]))
+    Some((guid, data.get(..declared.min(data.len())).unwrap_or_default()))
 }
 
 /// The links to register and the keys to unregister, when the listed links are the truth: a listed link that is not

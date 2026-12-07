@@ -15,6 +15,7 @@ use std::path::Path;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
 use pg_client::revision::Ticket;
+use pg_library::folders::Added;
 use pg_model::ids::RootId;
 use pg_model::job::{Cause, Change};
 use pg_model::location::Location;
@@ -409,7 +410,7 @@ impl qobject::Library {
 
     /// The outcome of an add, said on the window's thread: a folder already there is rescanned (the app scans it either way),
     /// and why a folder wasn't added is said.
-    fn folder_added(mut self: Pin<&mut Self>, outcome: pg_app::Result<pg_app::Added>) {
+    fn folder_added(mut self: Pin<&mut Self>, outcome: pg_app::Result<Added>) {
         match outcome {
             Ok(added) => {
                 // A folder already in the library is rescanned (the app scans it either way): a scan is asked for while the

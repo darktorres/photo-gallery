@@ -468,7 +468,7 @@ mod tests {
         let dir = pg_testkit::run_folder("scratch_app", "add-waits-for-drives").unwrap();
         let folder = dir.join("photos");
         std::fs::create_dir_all(&folder).unwrap();
-        let drive = dir.to_string_lossy()[..2].to_string();
+        let drive: String = dir.to_string_lossy().chars().take(2).collect();
         let present = Arc::new(AtomicBool::new(false));
         let listing: Listing = {
             let (present, drive) = (Arc::clone(&present), drive.clone());

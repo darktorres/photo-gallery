@@ -449,7 +449,7 @@ impl Mounts {
         (Arc::clone(&mounts), MountsWriter { mounts })
     }
 
-    /// The app's holder of the system's table, read now (see [`read_or_unknown`]), and its writer.
+    /// The app's holder of the system's table, read now (see `read_or_unknown`, which is private), and its writer.
     pub fn open_system() -> (Arc<Mounts>, MountsWriter) {
         Mounts::with_writer(read_or_unknown())
     }

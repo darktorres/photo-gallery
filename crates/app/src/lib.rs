@@ -42,7 +42,6 @@ pub use images::{Images, Keep, Thumbnail};
 pub use inbox::{Inbox, InboxEvent, InboxListing};
 pub use library::{LaneLines, Library, LibraryActivity, LibraryService, StartConfig};
 pub use mount_watch::{Legend, MountWatch, NoNotifications, Snapshot, Ticket, VolumeRecords, Wait};
-pub use pg_library::folders::Added;
 pub use point::Point;
 pub use prefs::{PrefStore, Prefs};
 pub use reader::{Failed, FailedItems, Kind, Reading, Session};

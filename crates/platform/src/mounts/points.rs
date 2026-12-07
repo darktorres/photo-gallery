@@ -218,8 +218,7 @@ mod tests {
 
     #[test]
     fn udev_gives_the_label_of_the_device_from_its_database_file() {
-        let folder = std::env::temp_dir().join(format!("pg-udev-{}-{}", std::process::id(), line!()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::testing::run_folder("scratch_platform", "udev").unwrap();
         let packed = packed_device(b"8:17").unwrap();
         std::fs::write(
             folder.join("b8:17"),

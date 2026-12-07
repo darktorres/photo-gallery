@@ -232,6 +232,12 @@ where
             && u8::try_from(*letter).is_ok_and(|b| b.is_ascii_alphabetic()))
 }
 
+/// A volume's name as `QueryDosDevice` takes it: its GUID path without the verbatim prefix and the trailing backslash
+/// (`\\?\Volume{GUID}\` is `Volume{GUID}`). Text without the prefix is only trimmed of the backslash.
+pub fn volume_name_of(text: &str) -> &str {
+    text.trim_start_matches(r"\\?\").trim_end_matches('\\')
+}
+
 /// `path` without its verbatim prefix, where the plain form has one: `\\?\D:\…` is `D:\…`, and `\\?\UNC\server\…` is
 /// `\\server\…`. Any other path is as it is: a volume's GUID path (`\\?\Volume{…}\`) has no plain form, so it keeps its
 /// prefix. Generic over the unit, `u16` for the volume calls and the shell, `u8` for the catalog's paths.

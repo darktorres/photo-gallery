@@ -13,7 +13,9 @@ doctest = false
 
 [dependencies]
 # The library's window reads the library through `pg-app` (the engine's typed methods), and its plain data from `pg-model`.
+# The folder add's result type is named from `pg-library`, its owner: `pg-app` does not re-export another crate's items.
 pg-app = { path = "../app" }
+pg-library = { path = "../library" }
 pg-client = { path = "../client" }
 pg-desktop-core = { path = "../desktop-core" }
 pg-desktop-shared = { path = "../desktop-shared" }

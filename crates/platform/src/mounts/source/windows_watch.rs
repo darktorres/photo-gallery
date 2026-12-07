@@ -573,7 +573,7 @@ mod tests {
         wait_for(|| world.lock().unwrap().present_calls >= 3);
         assert!(watch.degraded());
         world.lock().unwrap().listing_fails = false;
-        wait_for(|| watch.degraded() == false);
+        wait_for(|| !watch.degraded());
         watch.stop();
     }
 
@@ -583,13 +583,10 @@ mod tests {
         let (sink, out) = events();
         let mut watch = start(Fake(Arc::clone(&world)), sink, quick()).unwrap();
         wait_for(|| out.lock().unwrap().len() == 1);
-        wait_for(|| world.lock().unwrap().present_calls == 1 + facts::KEYLESS_ATTEMPTS as usize);
+        let looks = 1 + usize::try_from(facts::KEYLESS_ATTEMPTS).unwrap();
+        wait_for(|| world.lock().unwrap().present_calls == looks);
         std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(
-            world.lock().unwrap().present_calls,
-            1 + facts::KEYLESS_ATTEMPTS as usize,
-            "the looks stop after the sixth"
-        );
+        assert_eq!(world.lock().unwrap().present_calls, looks, "the looks stop after the sixth");
         assert_eq!(out.lock().unwrap().len(), 1, "no key came, so no later arrival");
         watch.stop();
     }

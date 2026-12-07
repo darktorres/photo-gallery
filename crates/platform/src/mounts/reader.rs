@@ -215,7 +215,7 @@ impl SystemReader {
         for listed in listing {
             let at: Vec<RulePath> = listed.points.iter().map(|p| p.at.clone()).collect();
             if let Some(reason) = &listed.preset {
-                refused.extend(at.into_iter().map(|p| (p, reason.clone())));
+                refused.extend(at.into_iter().map(|p| (p, *reason)));
                 continue;
             }
             match settled.get(&listed.key).cloned().unwrap_or(Entry::Unready) {
@@ -536,7 +536,7 @@ mod tests {
         let r = reader(
             move || Ok(l2.clone()),
             move |l| {
-                seen.lock().unwrap().push(l.points[0].at.parts.len() as u64);
+                seen.lock().unwrap().push(u64::try_from(l.points[0].at.parts.len()).unwrap_or(u64::MAX));
                 Ok(identity(1))
             },
         );

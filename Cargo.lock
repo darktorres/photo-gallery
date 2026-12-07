@@ -1844,6 +1844,7 @@ dependencies = [
  "pg-client",
  "pg-desktop-core",
  "pg-desktop-shared",
+ "pg-library",
  "pg-log",
  "pg-model",
  "pg-platform",

@@ -277,7 +277,7 @@ fn overlay(raw: &MountTable, records: &VolumeRecords) -> MountTable {
     let names: BTreeMap<u64, String> = labelled
         .iter()
         .map(|r| {
-            let name = if sharing[r.label.as_str()] > 1 {
+            let name = if sharing.get(r.label.as_str()).is_some_and(|&n| n > 1) {
                 format!("{} {:04X}", r.label, r.serial & 0xFFFF)
             } else {
                 r.label.clone()
@@ -319,14 +319,15 @@ impl Legend {
         let mut names = vec![None; len];
         for row in rows {
             let Ok(index) = usize::try_from(row.id) else { continue };
+            let (Some(slot), Some(name)) = (states.get_mut(index), names.get_mut(index)) else { continue };
             let state = match snapshot.table.status_of(row.serial) {
                 Status::Online => VolumeState::Online,
                 Status::Offline => VolumeState::Offline,
                 Status::Unavailable => VolumeState::Unavailable,
             };
-            states[index] = state;
+            *slot = state;
             if state != VolumeState::Online {
-                names[index] = Some(snapshot.table.volume_name(row.serial));
+                *name = Some(snapshot.table.volume_name(row.serial));
             }
         }
         Legend { states, names }
@@ -802,7 +803,7 @@ impl MountWatch {
         lock(&self.shared.bus).as_ref().map(|bus| bus.subscribe())
     }
 
-    /// Ends the watch: the source stops reporting, the workers end (within [`MOUNT_STOP_WAIT`] each), and the bus is
+    /// Ends the watch: the source stops reporting, the workers end (within `MOUNT_STOP_WAIT` each), and the bus is
     /// dropped. Idempotent, and callable from the app's shutdown, from `Drop` and from an error path.
     pub fn stop(&self) {
         if self.shared.stopping.swap(true, Ordering::SeqCst) {
@@ -959,12 +960,11 @@ mod tests {
         let rules = pg_platform::native::PATH_RULES;
         let row =
             |id, serial, label: &str| VolumeRecord { id, serial, label: label.to_string(), guid_path: String::new() };
-        // Serials 7 and 0x1_2345_678 share a label: each name ends in its serial's last four hex digits.
-        let records =
-            VolumeRecords::new(vec![row(1, 7, "Photos"), row(2, 0x1_2345_678, "Photos"), row(3, 9, "Backup")]);
+        // Serials 7 and 0x1234_5678 share a label: each name ends in its serial's last four hex digits.
+        let records = VolumeRecords::new(vec![row(1, 7, "Photos"), row(2, 0x1234_5678, "Photos"), row(3, 9, "Backup")]);
         let table = overlay(&MountTable::empty(rules), &records);
         assert_eq!(table.volume_name(7), "Photos 0007");
-        assert_eq!(table.volume_name(0x1_2345_678), "Photos 5678");
+        assert_eq!(table.volume_name(0x1234_5678), "Photos 5678");
         assert_eq!(table.volume_name(9), "Backup", "a label that is alone keeps its name");
     }
 
@@ -1005,7 +1005,9 @@ mod tests {
         Listed {
             guid_path: guid_of(n),
             points: vec![pg_platform::mounts::MountPoint::whole(
-                pg_model::rules::PathRules::Windows.parse(&format!(r"{}:", (b'C' + n as u8) as char)).unwrap(),
+                pg_model::rules::PathRules::Windows
+                    .parse(&format!(r"{}:", char::from(b'C' + u8::try_from(n).unwrap())))
+                    .unwrap(),
             )],
             key: ReadKey::volume_guid(&guid_of(n)),
             device: None,

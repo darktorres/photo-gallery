@@ -129,7 +129,7 @@ pub fn short_path(path: &Path) -> Option<PathBuf> {
 
 /// The system's mounts for a test: a holder over the system's table, read once per process (a full read is not made per
 /// test), and the writer of that holder. A test that attaches or detaches a drive calls [`crate::mounts::MountsWriter::refresh`], which
-/// reads the table again. A table that can't be read is unknown ([`crate::mounts::read_or_unknown`]).
+/// reads the table again. A table that can't be read is unknown (`crate::mounts::read_or_unknown`, which is private).
 pub fn system_mounts() -> (std::sync::Arc<crate::mounts::Mounts>, crate::mounts::MountsWriter) {
     static TABLE: std::sync::OnceLock<crate::mounts::MountTable> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(crate::mounts::read_or_unknown).clone();

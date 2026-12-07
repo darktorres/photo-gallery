@@ -20,7 +20,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 3.2 | The labels | Done | `mounts/label.rs` (`display_label`) | — |
 | 3.3 | The backoff | Done | `backoff.rs` (`Backoff`) | — |
 | 3.4 | `MountTable` and its overlay | Done | `mounts.rs`: `status_of` (:269), `fingerprint` (:324), `same_for_consumers` (:339), `Replaced` (:471) | — |
-| 3.5 | The Linux-only code is compiled here | Not done | not compiled here | Needs `just check-linux` or the pg-dev container |
+| 3.5 | The Linux-only code is compiled here | Done | the Linux workspace run in the pg-dev container (`cargo test --workspace`): `linux.rs` compiles and its tests run | — |
 | **4 The mount watch and `Reachability`** | | | | |
 | 4.1 | `Reachability` | Done | `crates/platform/src/mounts.rs:86` | — |
 | 4.2 | `Catalog::volume_records` and `name_volume` | Done | `crates/catalog/src/roots.rs:192, 175` | — |
@@ -42,7 +42,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 5.6 | Failed files, notice rows and lane rows re-render | Done | via `MountEvents` (`mount_events.rs:52`) | — |
 | 5.7 | The disambiguator `Label HHHH` in the overlay | Done | test `two_records_with_one_label_are_told_apart_by_their_serials` (`pg-app`) | — |
 | 5.8 | A Qt-level test that a handler re-renders | Not done | no Qt-level test that a handler re-renders | — |
-| 5.9 | `shell.rs`'s `revealError` re-renders | Not done | not re-rendered | Check whether `a_reveal_message_names_its_drive_as_the_table_shows_it_now` (steps 9 to 11 list) closes it |
+| 5.9 | `shell.rs`'s `revealError` re-renders | Not done | the words are tested (`a_reveal_message_names_its_drive_as_the_table_shows_it_now`); the re-render wiring is not | A Qt-level test that the message re-words on a drive change |
 | 5.10 | The `Places` change is announced | Not done | the `Places` change is not announced by the `Places` value | — |
 | **6 The coordinator's level-triggered half** | | | | |
 | 6.1 | `Fingerprint::still` and `shown_now` | Done | `crates/platform/src/mounts.rs:385, 377` | — |
@@ -52,7 +52,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 6.5 | `Handed::Refused` | Done | `crates/library/src/coordinator.rs:88` | — |
 | 6.6 | `Runner::mounts_changed` and `LibraryService::mounts_changed` | Done | `crates/library/src/runner.rs:260`; `crates/app/src/library.rs:520` | — |
 | 6.7 | A test of the table change between `start` and the cell | Not done | wired, not tested | — |
-| 6.8 | Review of the snapshot holders (`passes.rs:118, 309, 341, 416, 458, 530`, the crop, `tick_prober`) | Not done | not reviewed | — |
+| 6.8 | Review of the snapshot holders (`passes.rs:118, 309, 341, 416, 458, 530`, the crop, `tick_prober`) | Not done | reviewed: the `passes.rs` holders and `tick_prober` are safe (each is per pass or walk, or checked by generation); the crop save and cut jobs (`crates/library/src/coordinator.rs:1020`, `:1059`) hold one volume snapshot for the whole job | Decide: a per-file re-read in the crop save and cut |
 | **7 The real sources: the Windows `CM_*` registrar and the Linux mountinfo poll** | | | | |
 | 7.1 | `windows_facts.rs` | Done | `crates/platform/src/mounts/source/windows_facts.rs` | — |
 | 7.2 | `windows_watch.rs`, with its `Registrar` trait | Done | `crates/platform/src/mounts/source/windows_watch.rs` (`Registrar`, :39) | — |
@@ -62,9 +62,9 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 7.6 | `MountsSource::System` | Done | `crates/app/src/app.rs:119` | — |
 | 7.7 | The `guard()` API | Not done | absent | — |
 | 7.8 | The `MountedDevices` trigger | Not done | absent | — |
-| 7.9 | `linux.rs` is compiled here | Not done | not compiled here | Needs `just check-linux` or the pg-dev container |
-| 7.10 | The three elevated tests (`elevated_..._windows`) are run | Not done | ignored; not run here | Run them elevated |
-| 7.11 | The Linux tests are run (`a_mount_in_a_new_namespace_is_seen_by_the_source`, `an_idle_poll_times_out_with_no_event`, `dropping_the_cancel_writer_wakes_the_poll`) | Not done | written; not run here | Needs `just check-linux` or the pg-dev container |
+| 7.9 | `linux.rs` is compiled here | Done | the Linux workspace run in the pg-dev container (3.5) | — |
+| 7.10 | The three elevated tests (`elevated_..._windows`) are run | Done | run from an elevated child: `cargo test -p pg-platform --lib -- --ignored elevated` passes 5 (the three `elevated_..._windows` tests and the two `drive::elevated` tests) | — |
+| 7.11 | The Linux tests are run (`a_mount_in_a_new_namespace_is_seen_by_the_source`, `an_idle_poll_times_out_with_no_event`, `dropping_the_cancel_writer_wakes_the_poll`) | Done | the idle poll and the cancel writer pass in the Linux workspace run; the namespace test passes once its child writes a uid and gid map (`linux.rs`, `mount_and_observe`) | — |
 | **8 `Entry.volume` and the grid read** | | | | |
 | 8.1 | `Entry` stays 80 bytes, with `volume: u32` | Done | `Entry` stays 80 bytes; `volume: u32` | — |
 | 8.2 | `folder_join!` in the grid read | Done | `crates/catalog/src/browse/read/grid.rs:48` | — |
@@ -81,7 +81,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 9.5 | `volume_note` and `selection_volume_word` | Done | `crates/wording/src/lib.rs:469, 482` | — |
 | 9.6 | The six `ui-` keys | Done | six `ui-` keys in `ui.ftl` | — |
 | 9.7 | The registration in `initialize` runs in a window | Not done | not run in a window | Needs a windowed run (see 11.11) |
-| 9.8 | A test that a mount change emits no `dataChanged` | Not done | compare-before-set is tested | — |
+| 9.8 | A test that a mount change emits no `dataChanged` | Not done | compare-before-set is tested (`changed_legend` in `model.rs`); nothing tests `dataChanged` | A Qt-level test of `volumes_changed` |
 | **10 Actions on offline and unavailable items (Rust side)** | | | | |
 | 10.1 | Crop and cut count an `offline` group; `Notice::Cropped` and `BordersCut` carry it | Done | `crop::Stats.offline`, `CutStats.offline` (`crates/crop/src/lib.rs:115, 392`); tests `a_cut_of_originals_on_an_offline_drive_counts_them_offline` and `a_save_of_files_on_an_offline_drive_copies_nothing_and_counts_them_offline` (`pg-library --test crop`, 10 tests recorded) | — |
 | 10.2 | Find similar is gated on the model's lane, before the panel opens or clears anything | Done | `NothingKind::SimilarOffline` (`crates/model/src/notice.rs`); test `find_similar_on_an_offline_or_unavailable_photo_opens_nothing` (`crates/desktop-gallery/src/gallery/model.rs`) | — |
@@ -94,7 +94,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 10.9 | The viewer's cached-thumbnail fallback: `kept_thumbnail` shows the largest kept thumbnail when the original is gone, as the whole picture | Done | `crates/app/src/images.rs:373`; test `a_gone_original_shows_its_kept_thumbnail_as_the_whole_picture` (42 image tests recorded) | — |
 | 10.10 | The "waiting for drive X" state for rating, verdict, fix, border mark and turn | Not done | — | Needs the write-status wording (`Answer` exists since step 13; the wording is open, see step 13) |
 | 10.11 | The `remove_folder` half of the removal messages | Not done | — | Depends on step 13 |
-| 10.12 | A Reachability test in the viewer (the fallback's test covers the gone original, not the reachability answer) | Not done | — | — |
+| 10.12 | A Reachability test in the viewer (the fallback's test covers the gone original, not the reachability answer) | Done | `a_file_on_an_offline_drive_says_the_drive_is_not_connected` and `a_file_on_an_unavailable_drive_says_the_drive_is_locked_or_unreadable` (`crates/app/src/images.rs`) | — |
 | **11 QML: the mark, the grid and the viewer** | | | | |
 | 11.1 | The mark: `VolumeOfflineMark.qml` (a white cloud with a slash, 22 px in a 26 px scrim), registered in `desktop-shared/build.rs` and `tools/qmltest.py` | Done | `crates/desktop-shared/qml/VolumeOfflineMark.qml` | — |
 | 11.2 | Grid: `GridRow` takes `volumeIds`; `GridCell` reads its drive, shows the mark, narrows the badges row and is accessible | Done | `crates/desktop-gallery/qml/GridCell.qml:393, 399`; `tst_gridcell_volume.qml` (9 tests recorded) | — |
@@ -106,8 +106,8 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 11.8 | The badges row stops before the mark, and a neighbour step shows its picture after a retry or a reconnect | Done | `test_the_badges_row_stops_before_the_mark`, `test_a_neighbour_step_after_a_retry_shows_its_picture`, `test_a_neighbour_step_after_a_reconnect_shows_its_picture` (added after step 14) | — |
 | 11.9 | The viewer's recovery order: the drive's state and the key set in either order | Done | `test_a_drive_back_is_recovered_once_when_its_state_is_set_first`, `test_a_drive_back_is_recovered_once_when_its_key_is_set_first` (added after step 14) | — |
 | 11.10 | Offscreen screenshots of the grid at two cell sizes and of the viewer line | Not done | — | Not taken: no synthetic library was built in a scratch home |
-| 11.11 | The windowed run with a VHD attach and detach | Not done | — | Needs your OK (the offscreen platform has no HWND and gets no device notifications) |
-| 11.12 | The QML suite at `QT_SCALE_FACTOR=2`: `GridCellFade::test_qt_still_keeps_an_opacity_near_1` fails | Not done | 228 pass and 1 fails (recorded); not checked against HEAD | Check against HEAD; step 11 did not change the fade code |
+| 11.11 | The windowed run with a VHD attach and detach | Not done | — | Approved on 2026-12-07 ("you can run windowed"); not yet run. The offscreen platform has no HWND and gets no device notifications |
+| 11.12 | The QML suite at `QT_SCALE_FACTOR=2`: `GridCellFade::test_qt_still_keeps_an_opacity_near_1` fails | Not done | 238 pass and 1 fails at scale 2; the same failure and the same numbers on HEAD (checked from a `git archive` of HEAD) | Decide whether to change the test: it fails at scale 2 on HEAD too |
 | 12 | The coordinator's timer removal: `PLACE_TTL` and `Probed::at` gone; no timed re-probe of a healthy root | Done | `PLACE_TTL` and `Probed::at` are absent; test `no_timed_re_probe_of_a_healthy_root_remains` (`crates/library/src/coordinator.rs:1651`); the library unit and integration suites (recorded) | — |
 | **13 The writer: the three-way answer, the level-triggered release, the waits** | | | | |
 | 13.1 | `Answer` | Done | `crates/catalog/src/queue/park.rs:65` | — |
@@ -122,9 +122,9 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 13.10 | The park reasons | Not done | — | — |
 | 13.11 | The "waiting for drive X" wording (writeback status, `wording/lib.rs`, the Hud) | Not done | — | — |
 | 13.12 | The `remove_folder` messages | Not done | — | See 10.11 |
-| 13.13 | A platform gate on the prober tests | Not done | no platform gate was found on the prober tests at HEAD (not re-checked) | Re-check at HEAD |
-| 13.14 | A Posix form of the prober wait | Not done | no Posix form is written | — |
-| 13.15 | `linux.rs` is compiled on Linux | Not done | not compiled on Linux here | Needs `just check-linux` or the pg-dev container |
+| 13.13 | A platform gate on the prober tests | Done | the Windows-only gate is removed (`0fa7b7ee`); the prober tests run on Linux, and 12 `prober::tests` pass in the Linux workspace run | — |
+| 13.14 | A Posix form of the prober wait | Done | the same prober tests run on Linux (`0fa7b7ee`), and pass in the Linux workspace run | — |
+| 13.15 | `linux.rs` is compiled on Linux | Done | the Linux workspace run in the pg-dev container (3.5) | — |
 | **14 Docs: the live docs, `crates/README.md`, `PROFILING.md`, `STORAGE.md`, pointer lines on five records** | | | | |
 | 14.1 | `crates/README.md` | Done | `crates/README.md` | — |
 | 14.2 | `PROFILING.md`: `Entry` is 80 bytes; the 56-byte note kept | Done | `docs/reference/PROFILING.md` | — |
@@ -136,7 +136,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | **Open decisions (the user's)** | | | | |
 | Q1 | The fallback ladder for non-NTFS volumes ("is the Windows event enough") | Open | — | Your decision |
 | Q2 | Whether the full-read seam stays in step 6 or moves to the MFT plan (its step 5) | Open | — | Your decision |
-| Q3 | The windowed run (step 11, row 11.11) | Open | — | Your decision |
+| Q3 | The windowed run (step 11, row 11.11) | Answered | You said "you can run windowed" on 2026-12-07 | Run it (11.11) |
 
 ### Deviations from the text
 
@@ -162,6 +162,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 - Step 12: the library unit tests (88) and integration suites pass.
 - Step 13: `pg-jobs` 109 + 4; `pg-catalog` 619 passed, 2 ignored; `pg-writeback` 25 passed, 1 ignored (pre-existing); `pg-library` suites pass.
 - Step 14: `cargo doc -D warnings --document-private-items` clean for `pg-jobs`, `pg-catalog` and `pg-writeback`.
+- After step 14 (2026-12-07, recorded): native `cargo test --lib` passes for `pg-platform` 208, `pg-library` 98, `pg-app` 154, `pg-catalog` 622 (2 ignored), `pg-writeback` 28 (1 ignored) and the desktop crates; the QML suite passes 239 at scale 1; the three elevated Windows tests and the two `drive::elevated` tests pass from an elevated child. The Linux workspace run in the pg-dev container fails 141 tests in 19 targets, the same tests as on HEAD (among them `pg-driver`, most of `pg-library`, `pg-thumbs`, `pg-log`, and `pg-catalog`'s `rebuild` test), and none of them is a volume-offline test. Those 141 failures are not investigated here.
 
 ### Tests added after step 14 (symbols checked at HEAD)
 

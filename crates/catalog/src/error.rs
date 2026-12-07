@@ -130,6 +130,13 @@ pub enum Error {
         /// The file's id.
         id: i64,
     },
+    /// A file's queued-turns counter (`files.turns_queued`) would pass `u32::MAX` with these turns: nothing was queued, and
+    /// the counter (which the grid reads as a `u32`) is left as it was. Unreachable in practice (4 billion quarter turns).
+    #[error("file {id}'s queued turns are full: the catalog counts at most {} of them", u32::MAX)]
+    TurnsFull {
+        /// The file's id.
+        id: i64,
+    },
     /// A file a write of the app is changing (its temp is being written): its cut is not recorded yet.
     #[error("file {id} is being written: its cut is not recorded")]
     BeingWritten {

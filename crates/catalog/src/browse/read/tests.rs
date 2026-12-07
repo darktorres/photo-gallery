@@ -90,6 +90,7 @@ fn the_cut_is_described_as_shown() {
         mtime: 0,
         content_gen: 1,
         turns_queued: 0,
+        volume: 0,
         width: 1593,
         height: 736,
         duration_ms: Entry::NO_DURATION,
@@ -1109,6 +1110,68 @@ under_both_rules!(
     entries_read_the_verdict_and_the_fix_mark_windows,
     entries_read_the_verdict_and_the_fix_mark_posix
 );
+
+/// Each entry's volume is its library folder's (`folders.volume`), by every read: the list, one entry, and a file's entries.
+/// On Windows the library's second file is on `E:` (folder 2), so its volume is another drive's.
+fn an_entrys_volume_is_its_folders(rules: PathRules) {
+    let c = library(rules);
+    let folder_volume = |link: LinkId| -> i64 {
+        c.conn
+            .query_row(
+                "SELECT fo.volume FROM links l JOIN folders fo ON fo.id = l.folder_id WHERE l.id = ?1",
+                [link.get()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let entries = c.list_grid(&folder_of(&c, ""), true, &all_files(), Sort::default()).unwrap();
+    assert!(!entries.is_empty());
+    for e in &entries {
+        assert_eq!(i64::from(e.volume), folder_volume(e.link), "{e:?}");
+        assert_eq!(c.grid_entry(e.link).unwrap(), Some(*e));
+    }
+    let ids: Vec<FileId> = entries.iter().map(|e| e.id).collect();
+    let mut again = c.grid_entries(&ids).unwrap();
+    again.sort_by_key(|e| e.link);
+    let mut listed = entries.clone();
+    listed.sort_by_key(|e| e.link);
+    assert_eq!(again, listed, "the same entries, volumes and all, by a file's read");
+    if rules == PathRules::Windows {
+        let on_e = entries.iter().find(|e| e.id == FileId::new(2)).unwrap();
+        let on_d = entries.iter().find(|e| e.id == FileId::new(1)).unwrap();
+        assert_ne!(on_e.volume, on_d.volume, "a drive is a volume of its own");
+    }
+}
+
+under_both_rules!(
+    an_entrys_volume_is_its_folders,
+    an_entrys_volume_is_its_folders_windows,
+    an_entrys_volume_is_its_folders_posix
+);
+
+/// The folder is joined after the link and the file, by a search on its key, in all three statements: a planner that
+/// scanned it, or put it first, would read every folder for every entry.
+#[test]
+fn the_folder_join_is_a_key_search_after_the_file_in_all_three_reads() {
+    let c = library(PathRules::Windows);
+    let by_key = |sql: &str, params: Vec<Value>| {
+        let plan = raw::query_plan(&c, sql, params_from_iter(params));
+        assert!(plan.contains("SEARCH fo USING INTEGER PRIMARY KEY") && !plan.contains("SCAN fo"), "{plan}");
+        let file = plan.find("SEARCH f ").unwrap_or_else(|| panic!("no file search in {plan}"));
+        let folder = plan.find("SEARCH fo ").unwrap();
+        assert!(folder > file, "the folder follows the file: {plan}");
+        plan
+    };
+    by_key(super::grid::ENTRY_SQL, vec![Value::Integer(1)]);
+    by_key(super::grid::ENTRIES_SQL, vec![Value::Text("[1]".into())]);
+    let scope = scope(c.rules(), &folder_of(&c, ""), true);
+    let cond = condition(&Query::default());
+    let list = by_key(
+        &grid_sql(&scope.0, &cond.sql, Sort::default()),
+        scope.1.iter().cloned().chain(cond.params).collect(),
+    );
+    assert!(!list.contains("SCAN v"), "the list's other joins are unchanged: {list}");
+}
 
 under_both_rules!(
     grid_lists_sort_as_sqlite_did,

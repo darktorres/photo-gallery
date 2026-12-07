@@ -32,8 +32,12 @@ pub struct Entry {
     /// URL names the new picture.
     pub content_gen: i64,
     /// The file's `files.turns_queued` counter as the read took it: the quarter turns queued for the file in all
-    /// (`Catalog::queue_rotation`). `pending_turns` is what the read found queued at this count.
-    pub turns_queued: u64,
+    /// (`Catalog::queue_rotation`, which refuses before it would pass `u32::MAX`). `pending_turns` is what the read found
+    /// queued at this count.
+    pub turns_queued: u32,
+    /// The volume of the link's library folder (`volumes.id`, the folder's own volume, which a place's volume can differ from
+    /// the file's under a followed link). Saturated to `u32::MAX` if the id is past it (the id is a small row number).
+    pub volume: u32,
     /// As analyzed, without `pending_turns`; 0 until the file is imported.
     pub width: u32,
     /// As analyzed, the height, as `width` is.
@@ -65,8 +69,8 @@ pub struct Entry {
     pub borders: Borders,
 }
 
-// The fields come to 79 bytes, padded to 80 for the 8-byte alignment: 40 for `link`, `id`, `mtime`, `content_gen` and
-// `turns_queued`, 16 for `cut`, 12 for `width`, `height` and `duration_ms`, and 11 for `ext`, `turns`, `pending_turns`,
+// The fields come to 79 bytes, padded to 80 for the 8-byte alignment: 32 for `link`, `id`, `mtime` and `content_gen`, 36 for
+// the nine `u32`s (`cut`'s four, `width`, `height`, `duration_ms`, `turns_queued` and `volume`), and 11 for `ext`, `turns`, `pending_turns`,
 // `rating` (an `Option<Rating>`, 2 bytes: `Rating` is a `u8` with no niche), `verdict` (an `Option<Verdict>`, 1 byte: the
 // enum's niche), `fix`, `animated`, `orientation`, `exif_orientation` and `borders`.
 const _: () = assert!(size_of::<Entry>() == 80, "Entry's size, in its doc");

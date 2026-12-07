@@ -1,0 +1,25 @@
+{
+  "comparison": "Volume-offline plan step 8 (Entry.volume and the grid read): the link's library folder is joined into the three grid statements (grid_sql, grid_entry, grid_entries) to read its volume. Measured against the committed baseline (docs/perf/baseline.json), which the change does not re-record. Changes are fractions of the baseline's count. Used with just perf --budgets docs/perf/budgets-volume-offline.json, in the pg-dev container, against the committed HEAD. The max values are the plan's estimate (+4 to 8% on list.all_* and list.folder_recursive) and are restated with the measured figures after that run.",
+  "budgets": {
+    "list.all_name": {
+      "max": 0.08,
+      "why": "the folder join: one primary-key search per link (estimated +4 to 8%, not yet measured)"
+    },
+    "list.all_taken": {
+      "max": 0.08,
+      "why": "the folder join: one primary-key search per link (estimated +4 to 8%, not yet measured)"
+    },
+    "list.all_unrated": {
+      "max": 0.08,
+      "why": "the folder join: one primary-key search per link (estimated +4 to 8%, not yet measured)"
+    },
+    "list.folder_flat": {
+      "max": 0.08,
+      "why": "the folder join: one primary-key search per link (estimated +4 to 8%, not yet measured)"
+    },
+    "list.folder_recursive": {
+      "max": 0.08,
+      "why": "the folder join: one primary-key search per link (estimated +4 to 8%, not yet measured)"
+    }
+  }
+}

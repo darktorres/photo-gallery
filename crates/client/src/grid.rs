@@ -142,7 +142,7 @@ impl TurnCount {
     /// The pending turns an entry shows, for the entry as read at its counter (`Entry::turns_queued`): the pending turns
     /// the read found, plus the quarter turns pressed after that counter.
     pub fn pending(&self, read: &Entry) -> Turns {
-        let unread = self.submitted.saturating_sub(read.turns_queued) % 4;
+        let unread = self.submitted.saturating_sub(u64::from(read.turns_queued)) % 4;
         read.pending_turns.plus(Turns::new(u8::try_from(unread).unwrap_or_default()))
     }
 
@@ -733,6 +733,7 @@ mod tests {
             mtime: 0,
             content_gen: 1,
             turns_queued: 0,
+            volume: 0,
             width: w,
             height: h,
             duration_ms: Entry::NO_DURATION,

@@ -317,7 +317,7 @@ impl GalleryRust {
     /// A press of `turns` on `file` is made: it is counted at once, and shown from now (`TurnCount::press`). A file with
     /// no count yet starts at the catalog's counter the shown entry was read at.
     pub fn press(&mut self, file: FileId, turns: Turns) {
-        let read = self.shown_entry(file).map_or(0, |e| e.turns_queued);
+        let read = self.shown_entry(file).map_or(0, |e| u64::from(e.turns_queued));
         self.turn_counts.entry(file).or_insert_with(|| TurnCount::new(read)).press(turns);
     }
 
@@ -349,11 +349,12 @@ impl GalleryRust {
             if let Some(prior) = shown(entry.id)
                 && prior.turns_queued > entry.turns_queued
             {
-                *entry = Entry { link: entry.link, ext: entry.ext, ..prior };
+                // The volume is the link's own folder's: the shown entry may be another link's, so it is kept from this one.
+                *entry = Entry { link: entry.link, ext: entry.ext, volume: entry.volume, ..prior };
                 continue;
             }
             if let Some(count) = self.turn_counts.get_mut(&entry.id) {
-                count.read(entry.turns_queued);
+                count.read(u64::from(entry.turns_queued));
                 let pending = count.pending(entry);
                 entry.pending_turns = pending;
             }

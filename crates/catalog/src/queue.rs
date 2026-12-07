@@ -141,15 +141,20 @@ impl Catalog {
             ),
             [file_id],
         )?;
-        // The counter moves with the queue, in the same transaction: a read that sees the queued turns sees the count.
+        // The counter moves with the queue, in the same transaction: a read that sees the queued turns sees the count. The
+        // grid reads it as a `u32`, so a queue that would pass `u32::MAX` is refused: the transaction drops uncommitted, and
+        // nothing of this queue is written.
         tx.execute(
             "UPDATE files SET turns_queued = turns_queued + ?2 WHERE id = ?1",
             params![file_id, i64::from(turns.get())],
         )?;
-        let turns_queued: u64 =
+        let turns_queued: i64 =
             tx.query_row("SELECT turns_queued FROM files WHERE id = ?1", [file_id], |r| r.get(0))?;
+        if turns_queued > i64::from(u32::MAX) {
+            return Err(crate::error::Error::TurnsFull { id: file_id });
+        }
         tx.commit()?;
-        Ok((total, turns_queued))
+        Ok((total, u64::try_from(turns_queued).unwrap_or(0)))
     }
 
     /// The oldest job the writer can try now: an interrupted copy first (its temp is complete), then the oldest change
@@ -627,6 +632,19 @@ mod tests {
         let job = c.next_write(0).unwrap().unwrap();
         c.write_done(&job, WriteEffect::KeptInCatalog(Turns::new(2))).unwrap();
         assert_eq!(c.grid_entry(pg_model::ids::LinkId::new(1)).unwrap().unwrap().turns_queued, 6);
+    }
+
+    /// The grid reads the counter as a `u32`, so a queue that would pass `u32::MAX` is refused whole: the counter stays where
+    /// it was, and the turns are not queued.
+    #[test]
+    fn a_queue_that_would_pass_the_counter_is_refused_whole() {
+        let c = library(PathRules::Windows);
+        c.conn.execute("UPDATE files SET turns_queued = ?1 WHERE id = 1", [i64::from(u32::MAX) - 1]).unwrap();
+        assert_eq!(c.queue_rotation(FileId::new(1), Turns::new(1)).unwrap(), (Turns::new(1), u64::from(u32::MAX)));
+        let refused = c.queue_rotation(FileId::new(1), Turns::new(1));
+        assert!(matches!(refused, Err(crate::error::Error::TurnsFull { id: 1 })), "{refused:?}");
+        assert_eq!(c.grid_entry(pg_model::ids::LinkId::new(1)).unwrap().unwrap().turns_queued, u32::MAX);
+        assert_eq!(c.grid_entry(pg_model::ids::LinkId::new(1)).unwrap().unwrap().pending_turns, Turns::new(1));
     }
 
     #[test]

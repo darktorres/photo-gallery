@@ -26,14 +26,32 @@ macro_rules! entry_columns {
         "l.id, f.id, f.mtime, coalesce(a.width, 0), coalesce(a.height, 0), a.duration_ms, l.ext,
     f.turns, coalesce(w.value, 0), r.rating, coalesce(a.frames, 1), coalesce(a.orientation, 1),
     a.cut_left, a.cut_top, a.cut_right, a.cut_bottom, m.file_id IS NOT NULL, f.turns_queued,
-    coalesce(a.exif_orientation, a.orientation, 1), f.content_gen, v.verdict, x.file_id IS NOT NULL"
+    coalesce(a.exif_orientation, a.orientation, 1), f.content_gen, v.verdict, x.file_id IS NOT NULL, fo.volume"
     };
 }
 
 const ENTRY_COLUMNS: &str = entry_columns!();
 
-/// The column after `ENTRY_COLUMNS`: a sort key (`list_grid`).
-const SORT_COLUMN: usize = 22;
+/// The column after `ENTRY_COLUMNS`: a sort key (`list_grid`). `ENTRY_COLUMNS` ends with the link's folder's volume (index 22).
+const SORT_COLUMN: usize = 23;
+
+/// The link's library folder, joined for its volume (`Entry::volume`). A `CROSS JOIN` so the planner keeps it after the link
+/// and the file: a plain `JOIN` could place it first. The inner join drops a link whose folder row is missing, which a
+/// foreign key forbids; there is no `LEFT JOIN`. Used after `SCOPE_FROM` in `grid_sql` (before the `LEFT JOIN`s), and after
+/// `links l JOIN files f` in `grid_entry` and `grid_entries`.
+macro_rules! folder_join {
+    () => {
+        "CROSS JOIN folders fo ON fo.id = l.folder_id"
+    };
+}
+
+pub(crate) const FOLDER_JOIN: &str = folder_join!();
+
+/// An `i64` column as a `u32`, saturated at both ends: a counter or an id is never negative, and one past `u32`'s range is
+/// held at `u32::MAX` rather than failing the list.
+fn saturated(v: i64) -> u32 {
+    u32::try_from(v.clamp(0, i64::from(u32::MAX))).unwrap_or(u32::MAX)
+}
 
 /// What the entries and the filters read besides the file.
 macro_rules! file_joins {
@@ -53,6 +71,28 @@ macro_rules! file_joins {
 
 pub(crate) const FILE_JOINS: &str = file_joins!();
 
+/// `grid_entry`'s statement: one link's entry (`?1` is the link).
+pub(crate) const ENTRY_SQL: &str = concat!(
+    "SELECT ",
+    entry_columns!(),
+    " FROM links l JOIN files f ON f.id = l.file_id ",
+    folder_join!(),
+    " ",
+    file_joins!(),
+    " WHERE l.id = ?1"
+);
+
+/// `grid_entries`'s statement: the entries of some files' present links (`?1` is their JSON list of ids).
+pub(crate) const ENTRIES_SQL: &str = concat!(
+    "SELECT ",
+    entry_columns!(),
+    " FROM links l JOIN files f ON f.id = l.file_id ",
+    folder_join!(),
+    " ",
+    file_joins!(),
+    " WHERE l.file_id IN (SELECT value FROM json_each(?1)) AND l.missing = 0"
+);
+
 fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
     let sides: [Option<u32>; 4] = [r.get(12)?, r.get(13)?, r.get(14)?, r.get(15)?];
     let cut = sides.map(Option::unwrap_or_default);
@@ -62,7 +102,8 @@ fn entry_from_row(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
         id: FileId::new(r.get(1)?),
         mtime: r.get(2)?,
         content_gen: r.get(19)?,
-        turns_queued: r.get(17)?,
+        turns_queued: saturated(r.get(17)?),
+        volume: saturated(r.get(22)?),
         width: r.get(3)?,
         height: r.get(4)?,
         duration_ms: match r.get::<_, Option<i64>>(5)? {
@@ -112,13 +153,7 @@ impl Catalog {
     pub fn grid_entry(&self, link: LinkId) -> Result<Option<Entry>> {
         let conn = &self.conn;
         Ok(conn
-            .prepare_cached(concat!(
-                "SELECT ",
-                entry_columns!(),
-                " FROM links l JOIN files f ON f.id = l.file_id ",
-                file_joins!(),
-                " WHERE l.id = ?1"
-            ))?
+            .prepare_cached(ENTRY_SQL)?
             .query_row([link.get()], entry_from_row)
             .optional()?)
     }
@@ -129,13 +164,7 @@ impl Catalog {
         let ids: Vec<i64> = file_ids.iter().map(|id| id.get()).collect();
         let json = serde_json::to_string(&ids).map_err(Error::bare)?;
         let conn = &self.conn;
-        let mut stmt = conn.prepare_cached(concat!(
-            "SELECT ",
-            entry_columns!(),
-            " FROM links l JOIN files f ON f.id = l.file_id ",
-            file_joins!(),
-            " WHERE l.file_id IN (SELECT value FROM json_each(?1)) AND l.missing = 0"
-        ))?;
+        let mut stmt = conn.prepare_cached(ENTRIES_SQL)?;
         Ok(stmt.query_map([json], entry_from_row)?.collect::<rusqlite::Result<Vec<Entry>>>()?)
     }
 
@@ -247,7 +276,7 @@ pub(crate) fn grid_sql(scope: &str, cond: &str, sort: Sort) -> String {
     // `missing = 0` is written out, not bound: it's the second column of `links_mn`, which the order follows.
     let (comma, key) = key.map_or(("", ""), |k| (", ", k));
     format!(
-        "SELECT {ENTRY_COLUMNS}{comma}{key} FROM {SCOPE_FROM} {FILE_JOINS}
+        "SELECT {ENTRY_COLUMNS}{comma}{key} FROM {SCOPE_FROM} {FOLDER_JOIN} {FILE_JOINS}
          WHERE l.missing = 0 AND {scope} AND {cond}
          ORDER BY mf.key {dir}, path_name_key(l.name) {dir}, l.id {dir}"
     )

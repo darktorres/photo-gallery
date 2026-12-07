@@ -16,6 +16,7 @@ fn entry(id: i64, w: u32, h: u32, ext: Ext) -> Entry {
         mtime: 0,
         content_gen: 1,
         turns_queued: 0,
+        volume: 0,
         width: w,
         height: h,
         duration_ms: Entry::NO_DURATION,

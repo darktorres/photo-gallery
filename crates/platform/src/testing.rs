@@ -152,7 +152,7 @@ pub fn located(path: &Path) -> io::Result<(std::sync::Arc<crate::mounts::MountTa
 /// (the tool the platform's other elevated tests use), and read back through the system's volume calls. Each function
 /// needs an elevated shell where it changes a disk; the read-only ones need none.
 #[cfg(windows)]
-pub mod vhd {
+pub mod windows {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};

@@ -458,7 +458,7 @@ mod tests {
 
     use super::super::{Event, EventKind};
     use super::*;
-    use crate::testing::{self, vhd};
+    use crate::testing::{self, windows};
 
     #[test]
     fn the_volume_events_map_to_their_bits() {
@@ -541,7 +541,7 @@ mod tests {
     /// The `Volume{GUID}` link of the Windows folder's volume: `SystemRoot` names it on every Windows install.
     fn windows_volume() -> String {
         let root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
-        vhd::volume_name_of_path(Path::new(&root)).expect("the Windows folder's volume")
+        windows::volume_name_of_path(Path::new(&root)).expect("the Windows folder's volume")
     }
 
     /// `key_of` is the link-to-volume map: each device link the system lists maps to a volume the system lists, the same
@@ -633,8 +633,8 @@ mod tests {
         let (sink, out) = recorder();
         let mut watch = Source.watch(sink).expect("the real source starts on an elevated shell");
         let before = volume_guids();
-        vhd::diskpart(&dir, "attach", &vhd::make_script(&vhd_path)).expect("the disk is made and attached");
-        let attached = vhd::Attached::new(&dir, &vhd_path);
+        windows::diskpart(&dir, "attach", &windows::make_script(&vhd_path)).expect("the disk is made and attached");
+        let attached = windows::Attached::new(&dir, &vhd_path);
         let key = ReadKey::volume_guid(&new_volume(&before));
         event_after(&out, 0, "the attached volume's arrival or mount, with its key", |event| {
             event.key.as_ref() == Some(&key) && matches!(event.kind, EventKind::Arrival | EventKind::Mount)
@@ -659,36 +659,37 @@ mod tests {
         let (sink, out) = recorder();
         let mut watch = Source.watch(sink).expect("the real source starts on an elevated shell");
         let before = volume_guids();
-        vhd::diskpart(&dir, "letter-make", &vhd::make_script(&vhd_path)).expect("the disk is made and attached");
-        let attached = vhd::Attached::new(&dir, &vhd_path);
+        windows::diskpart(&dir, "letter-make", &windows::make_script(&vhd_path))
+            .expect("the disk is made and attached");
+        let attached = windows::Attached::new(&dir, &vhd_path);
         let guid = new_volume(&before);
         let key = ReadKey::volume_guid(&guid);
         // The volume's link is registered once its arrival is reported, so the letter's changes are heard after that.
         event_after(&out, 0, "the volume's arrival, with its key", |event| {
             event.key.as_ref() == Some(&key) && matches!(event.kind, EventKind::Arrival | EventKind::Mount)
         });
-        let letter = vhd::free_letter().expect("a free drive letter");
+        let letter = windows::free_letter().expect("a free drive letter");
         let root = PathBuf::from(format!("{letter}:\\"));
 
         let from = count(&out);
-        vhd::diskpart(&dir, "letter-assign", &vhd::on_partition(&vhd_path, &format!("assign letter={letter}")))
+        windows::diskpart(&dir, "letter-assign", &windows::on_partition(&vhd_path, &format!("assign letter={letter}")))
             .expect("the letter is assigned");
         event_after(&out, from, "the letter's name change, under the volume's key", |event| {
             event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
         });
         assert!(
-            vhd::volume_name_of_path(&root).is_ok_and(|name| name.eq_ignore_ascii_case(&guid)),
+            windows::volume_name_of_path(&root).is_ok_and(|name| name.eq_ignore_ascii_case(&guid)),
             "the letter is on the attached volume"
         );
 
         let from = count(&out);
-        vhd::diskpart(&dir, "letter-remove", &vhd::on_partition(&vhd_path, &format!("remove letter={letter}")))
+        windows::diskpart(&dir, "letter-remove", &windows::on_partition(&vhd_path, &format!("remove letter={letter}")))
             .expect("the letter is removed");
         event_after(&out, from, "the letter's removal as a name change, under the volume's key", |event| {
             event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
         });
         assert!(
-            vhd::volume_name_of_path(&root).map_or(true, |name| !name.eq_ignore_ascii_case(&guid)),
+            windows::volume_name_of_path(&root).map_or(true, |name| !name.eq_ignore_ascii_case(&guid)),
             "the letter no longer names the attached volume"
         );
 
@@ -712,8 +713,8 @@ mod tests {
         let (sink, out) = recorder();
         let mut watch = Source.watch(sink).expect("the real source starts on an elevated shell");
         let before = volume_guids();
-        vhd::diskpart(&dir, "mount-make", &vhd::make_script(&vhd_path)).expect("the disk is made and attached");
-        let attached = vhd::Attached::new(&dir, &vhd_path);
+        windows::diskpart(&dir, "mount-make", &windows::make_script(&vhd_path)).expect("the disk is made and attached");
+        let attached = windows::Attached::new(&dir, &vhd_path);
         let guid = new_volume(&before);
         let key = ReadKey::volume_guid(&guid);
         event_after(&out, 0, "the volume's arrival, with its key", |event| {
@@ -721,19 +722,19 @@ mod tests {
         });
 
         let from = count(&out);
-        let assign = vhd::on_partition(&vhd_path, &format!("assign mount=\"{}\"", mount.display()));
-        vhd::diskpart(&dir, "mount-assign", &assign).expect("the folder mount is assigned");
+        let assign = windows::on_partition(&vhd_path, &format!("assign mount=\"{}\"", mount.display()));
+        windows::diskpart(&dir, "mount-assign", &assign).expect("the folder mount is assigned");
         event_after(&out, from, "the folder mount's name change, under the volume's key", |event| {
             event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
         });
         assert!(
-            vhd::volume_name_of_path(&mount).is_ok_and(|name| name.eq_ignore_ascii_case(&guid)),
+            windows::volume_name_of_path(&mount).is_ok_and(|name| name.eq_ignore_ascii_case(&guid)),
             "the folder shows the attached volume"
         );
 
         let from = count(&out);
-        let remove = vhd::on_partition(&vhd_path, &format!("remove mount=\"{}\"", mount.display()));
-        vhd::diskpart(&dir, "mount-remove", &remove).expect("the folder mount is removed");
+        let remove = windows::on_partition(&vhd_path, &format!("remove mount=\"{}\"", mount.display()));
+        windows::diskpart(&dir, "mount-remove", &remove).expect("the folder mount is removed");
         event_after(&out, from, "the folder mount's removal as a name change, under the volume's key", |event| {
             event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
         });

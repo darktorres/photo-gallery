@@ -27,6 +27,11 @@ Item {
     required property list<bool> animated
     required property list<int> playerTurns
     required property list<bool> playerMirrored
+    // The drive each item's file is on (its volume id, 0 for none), and the legend of the drives from the grid: each drive's
+    // state and its note (see GridCell).
+    required property list<int> volumeIds
+    required property list<int> volumeStates
+    required property list<string> volumeNotes
     // The list's scroll (its top and height), and whether the grid lets animations play now (see GalleryGrid).
     required property real viewTop
     required property real viewHeight
@@ -56,6 +61,9 @@ Item {
 
     signal cellClicked(int itemIndex)
     signal cellDoubleClicked(int itemIndex)
+    // A cell's drive mark, for the grid's tooltip (see GridCell).
+    signal volumeHovered(int shown, string note, real sceneX, real sceneY)
+    signal volumeLeft(int shown)
 
     // What the cells show: the row as it was taken, while it is live (not in the view's pool, and the list not settling).
     // A view on its way makes no cells for a row it is passing, so a settling row keeps the items it has. The model's
@@ -74,6 +82,7 @@ Item {
     property list<bool> shownAnimated: []
     property list<int> shownPlayerTurns: []
     property list<bool> shownPlayerMirrored: []
+    property list<int> shownVolumeIds: []
     // The row's cells play their animations: on screen (a row's margin either side), live and with their pictures asked
     // for (not pooled), and the grid letting them play. A cell plays while its row does.
     readonly property bool onScreen: rowItem.y + rowItem.height >= rowItem.viewTop - rowItem.height && rowItem.y <= rowItem.viewTop + rowItem.viewHeight + rowItem.height
@@ -119,6 +128,17 @@ Item {
         return true;
     }
 
+    // The same, for the drives' ids (a list of integers).
+    function sameInts(a: list<int>, b: list<int>): bool {
+        if (a.length !== b.length)
+            return false;
+        for (let i = 0; i < a.length; ++i) {
+            if (a[i] !== b[i])
+                return false;
+        }
+        return true;
+    }
+
     function take() {
         if (!rowItem.live)
             return;
@@ -140,6 +160,9 @@ Item {
         rowItem.shownAnimated = rowItem.animated;
         rowItem.shownPlayerTurns = rowItem.playerTurns;
         rowItem.shownPlayerMirrored = rowItem.playerMirrored;
+        // Not a take of its own when only the drives change (see onVolumeIdsChanged): assigned here only when they differ.
+        if (!rowItem.sameInts(rowItem.shownVolumeIds, rowItem.volumeIds))
+            rowItem.shownVolumeIds = rowItem.volumeIds;
         rowItem.shownImageAspects = rowItem.imageAspects;
         rowItem.shownAspects = rowItem.aspects;
         rowItem.shownContentX = rowItem.contentX;
@@ -170,6 +193,10 @@ Item {
     onAnimatedChanged: take()
     onPlayerTurnsChanged: take()
     onPlayerMirroredChanged: take()
+    // The drives change with no other value, usually (a rating does not): a light update of the one list, and not a take (which
+    // assigns every list of the row), so a rating does not make the cells read their drives again.
+    onVolumeIdsChanged: if (rowItem.live && !rowItem.sameInts(rowItem.shownVolumeIds, rowItem.volumeIds))
+        rowItem.shownVolumeIds = rowItem.volumeIds
     onImageAspectsChanged: take()
     onAspectsChanged: take()
     onContentXChanged: take()
@@ -218,10 +245,15 @@ Item {
                 itemPlayerTurns: rowItem.shownPlayerTurns[index] ?? 0
                 itemPlayerMirrored: rowItem.shownPlayerMirrored[index] ?? false
                 itemPlays: rowItem.plays
+                itemVolumeId: rowItem.shownVolumeIds[index] ?? 0
+                volumeStates: rowItem.volumeStates
+                volumeNotes: rowItem.volumeNotes
                 showBorders: rowItem.showBorders
                 current: rowItem.current
                 onCellClicked: itemIndex => rowItem.cellClicked(itemIndex)
                 onCellDoubleClicked: itemIndex => rowItem.cellDoubleClicked(itemIndex)
+                onVolumeHovered: (shown, note, sceneX, sceneY) => rowItem.volumeHovered(shown, note, sceneX, sceneY)
+                onVolumeLeft: shown => rowItem.volumeLeft(shown)
             }
         }
     }

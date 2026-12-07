@@ -56,6 +56,9 @@ Rectangle {
     // The file (its catalog id), for the players and the Yandex search; a line about it for the bar.
     readonly property real fileId: gallery.viewedFileId
     readonly property string info: gallery.viewedInfo
+    // The shown file's drive: its state (0 online, 1 offline, 2 unavailable) and its note, for the Hud's mark.
+    readonly property int volumeState: gallery.viewedVolumeState
+    readonly property string volumeNote: gallery.viewedVolumeNote
     // Its borders: what is left without them, as fractions of the image as shown (empty: none found); where a
     // rejected candidate would have cut at each edge (a fraction from that edge, -1: none); whether they are marked as
     // not a border. Whether to show them (B, the window's).
@@ -96,7 +99,39 @@ Rectangle {
             settleFit();
         }
     }
-    onKeyChanged: settleFit()
+    onKeyChanged: {
+        settleFit();
+        viewer.noteVolume();
+    }
+
+    // The item whose drive is away (its state is not online), while it is shown: when its drive comes back, its pictures are asked
+    // for again (recoverPictures). The state and the key are set in either order by the gallery, so each change notes the
+    // pair as it is; a stale state for the old item can only ask for an item again, which is harmless.
+    property string awayKey: ""
+    function noteVolume() {
+        if (viewer.volumeState !== 0) {
+            viewer.awayKey = viewer.key;
+        } else if (viewer.awayKey !== "") {
+            const back = viewer.awayKey === viewer.key;
+            viewer.awayKey = "";
+            if (back)
+                viewer.recoverPictures();
+        }
+    }
+    // The shown item's drive came back: its pictures are asked for again (the fit, the original, the region), the neighbours'
+    // preloads too (a preload that failed while the drive was away keeps its error in the pixmap cache, so the Repeater is made
+    // again), and the video or animation is started again.
+    function recoverPictures() {
+        viewer.preloadsOn = false;
+        viewer.preloadsOn = true;
+        viewer.picturesBack();
+    }
+    // The picture's own parts answer it (their ids are in the picture's component, so the root cannot name them): the layers ask
+    // again, and the media starts again (see the Connections beside the media).
+    signal picturesBack
+    // Whether the neighbours are preloaded (off for a moment, when recoverPictures makes them again).
+    property bool preloadsOn: true
+
     onPlaysVideoChanged: if (playsVideo)
         mediaOpened = true
     onPlaysAnimationChanged: if (playsAnimation)
@@ -275,8 +310,10 @@ Rectangle {
     onFhChanged: pushMedia()
     onStillChanged: viewportItem.setStill(still)
 
-    // The view starts from the values the properties have when the viewer is made, without the signals.
+    // The view starts from the values the properties have when the viewer is made, without the signals. A drive away for the
+    // shown item at the start has no change signal either: it is noted here (noteVolume).
     Component.onCompleted: {
+        viewer.noteVolume();
         viewportItem.setStill(still);
         viewportItem.setMedia(fw, fh, settings.realSize);
         viewportItem.setWindow(width, height, dpr, settings.realSize);
@@ -482,9 +519,10 @@ Rectangle {
                     }
                 }
 
-                // Neighbours, preloaded so stepping is instant (same URLs, so the pixmap cache serves them).
+                // Neighbours, preloaded so stepping is instant (same URLs, so the pixmap cache serves them). Made again by the
+                // recovery (recoverPictures), since a preload that failed keeps its error in the cache.
                 Repeater {
-                    model: viewer.neighbourKeys
+                    model: viewer.preloadsOn ? viewer.neighbourKeys : []
                     Image {
                         required property string modelData
                         visible: false
@@ -520,6 +558,18 @@ Rectangle {
                         onPlayRequested: viewer.togglePlay()
                         onMuteRequested: viewer.muted = !viewer.muted
                         onVolumeRequested: value => viewer.volume = value
+                    }
+                }
+
+                // The shown item's drive came back (Viewer.recoverPictures): the layers ask for their pictures again, and the media
+                // starts again.
+                Connections {
+                    target: viewer
+                    function onPicturesBack() {
+                        layers.retry();
+                        const shownMedia = mediaLoader.item as MediaView;
+                        if (shownMedia)
+                            shownMedia.recover();
                     }
                 }
 
@@ -597,6 +647,8 @@ Rectangle {
                     fix: viewer.fix
                     borderMarked: viewer.borderMarked
                     info: viewer.info
+                    volumeState: viewer.volumeState
+                    volumeNote: viewer.volumeNote
                     playerError: viewer.playerError
                     settings: viewer.settings
                     viewport: viewportItem
@@ -620,6 +672,10 @@ Rectangle {
                 // was set, and a cleared verdict has no symbol to show.
                 Connections {
                     target: viewer.gallery
+                    // The shown item's drive came or went (see noteVolume).
+                    function onViewedVolumeStateChanged() {
+                        viewer.noteVolume();
+                    }
                     function onRatingWritten(r: int) {
                         if (viewer.visible)
                             ratingPopup.show(r);

@@ -44,10 +44,17 @@ TestCase {
             property int rowAgain: 0
             // Whether the row above is still waiting for its pictures (GridRow.aboveWaiting): the default lets the row ask.
             property bool rowAboveWaiting: false
+            // The drive each cell's file is on (changing it gives every cell a new id, as a row's drive change does), and the
+            // drives' legend (each drive's state, by id).
+            property int rowVolume: 0
+            property var legend: []
             model: 1
             delegate: GridRow {
                 first: list.rowSpan.x
                 count: list.rowSpan.y
+                volumeIds: tc.perCell(() => list.rowVolume)
+                volumeStates: list.legend
+                volumeNotes: []
                 // Reading rowAgain makes the binding run again when it changes: the row is given its files again.
                 ids: {
                     list.rowAgain;
@@ -80,6 +87,12 @@ TestCase {
                 aboveWaiting: list.rowAboveWaiting
             }
         }
+    }
+
+    // A signal spy, made per test by its target and signal name.
+    Component {
+        id: spyC
+        SignalSpy {}
     }
 
     function rowOf(list) {
@@ -253,6 +266,59 @@ TestCase {
         compare(after[1].itemThumbUrl, "image://thumb/t5k1/100");
     }
 
+    // Each cell reads its drive from the legend: the drive of its file, and its state (a mark for an offline one).
+    function test_each_cell_reads_its_drive_from_the_legend() {
+        const list = createTemporaryObject(viewC, tc);
+        verify(list !== null);
+        list.legend = [0, 0, 1];
+        list.rowVolume = 2;
+        wait(20);
+        const cells = cellsOf(rowOf(list));
+        compare(cells.length, 2);
+        for (let i = 0; i < cells.length; i++) {
+            compare(cells[i].itemVolumeId, 2);
+            compare(cells[i].volumeState, 1);
+            compare(findChild(cells[i], "volumeMark").active, true);
+        }
+    }
+
+    // A change of the drive alone changes the cells in place (they are kept, and read their drive again).
+    function test_a_drive_change_updates_the_kept_cells_in_place() {
+        const list = createTemporaryObject(viewC, tc);
+        verify(list !== null);
+        list.legend = [0, 0, 1];
+        wait(20);
+        const r = rowOf(list);
+        const before = cellsOf(r);
+        const drives = createTemporaryObject(spyC, tc, {
+            target: r,
+            signalName: "shownVolumeIdsChanged"
+        });
+        list.rowVolume = 2;
+        wait(20);
+        const after = cellsOf(r);
+        verify(after[0] === before[0], "the first cell is kept");
+        compare(after[0].itemVolumeId, 2);
+        compare(drives.count, 1);
+    }
+
+    // A change of a row's other values (a thumbnail's, here) does not give the drives again: the drives' list is the same.
+    function test_a_change_of_other_values_does_not_give_the_drives_again() {
+        const list = createTemporaryObject(viewC, tc);
+        verify(list !== null);
+        list.rowVolume = 2;
+        wait(20);
+        const r = rowOf(list);
+        const drives = createTemporaryObject(spyC, tc, {
+            target: r,
+            signalName: "shownVolumeIdsChanged"
+        });
+        list.rowTag = 3;
+        wait(20);
+        compare(drives.count, 0);
+        compare(cellsOf(r)[0].itemVolumeId, 2);
+    }
+
     // A row made while its list is settling takes no cells until the list is settled.
     function test_a_row_made_while_settling_makes_no_cells() {
         const list = createTemporaryObject(viewC, tc, {
@@ -321,6 +387,11 @@ TestCase {
                 readonly property var st: fz.rows[index]
                 first: st.first
                 count: st.count
+                volumeIds: Array.from({
+                    length: st.count
+                }, () => 0)
+                volumeStates: []
+                volumeNotes: []
                 ids: Array.from({
                     length: st.count
                 }, (_, i) => st.file + i)

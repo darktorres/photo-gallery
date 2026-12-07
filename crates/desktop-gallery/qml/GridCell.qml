@@ -42,6 +42,15 @@ Item {
     required property string itemThumbhashUrl
     required property bool showBorders
     required property int current
+    // The drive the file is on (its volume id; 0 for none), and the legend of the drives from the model: each drive's state
+    // (0 online, 1 offline, 2 unavailable) and its note (empty when online). The cell reads its own by id, so an id the
+    // legend does not hold reads online (the first paint, before the records are in).
+    required property int itemVolumeId
+    required property list<int> volumeStates
+    required property list<string> volumeNotes
+    // The drive state of the cell's file, and its note.
+    readonly property int volumeState: cell.volumeStates[cell.itemVolumeId] ?? 0
+    readonly property string volumeNote: cell.volumeNotes[cell.itemVolumeId] ?? ""
     // Whether the cell's pictures may be asked for now (GridRow.loadStarted). Until they may, the images have no source, so
     // the loader's queue is not filled from the bottom of the grid up.
     property bool loadNow: true
@@ -61,6 +70,10 @@ Item {
 
     signal cellClicked(int itemIndex)
     signal cellDoubleClicked(int itemIndex)
+    // The mark's note, for the grid's tooltip (GalleryGrid shows one for all the cells): the pointer came onto the mark (the
+    // cell's file and the note, and the mark's place in the scene), or left it.
+    signal volumeHovered(int shown, string note, real sceneX, real sceneY)
+    signal volumeLeft(int shown)
 
     readonly property int rating: cell.itemRating
     readonly property int verdict: cell.itemVerdict
@@ -112,7 +125,10 @@ Item {
                 retryTimer.stop();
             } else if (status === Image.Error) {
                 shown = false;
-                retryTimer.restart();
+                // A drive that isn't connected is not asked again until it is back (see volumeState): the timer would ask every 1 to
+                // 15 s, and log each time.
+                if (cell.volumeState === 0)
+                    retryTimer.restart();
             } else if (status === Image.Null) {
                 shown = false;
                 retryTimer.stop();
@@ -193,11 +209,28 @@ Item {
         interval: Math.min(1000 * Math.pow(2, Math.min(thumb.retries, 4)), 15000)
         onTriggered: {
             thumb.retries++;
-            // The binding below is off while the source is set by hand, so the same URL is asked for again.
-            cell.retrying = true;
-            thumb.source = "";
-            thumb.source = cell.thumbSource();
-            cell.retrying = false;
+            cell.askAgain();
+        }
+    }
+    // Asks for the thumbnail again: the binding to the source is off while it is set by hand, so the same URL is asked for
+    // again (the source is cleared first, or Qt keeps the error).
+    function askAgain() {
+        cell.retrying = true;
+        thumb.source = "";
+        thumb.source = cell.thumbSource();
+        cell.retrying = false;
+    }
+    // The drive came back: a thumbnail that failed while it was away is asked for at once, and its retries start over. Away
+    // again, the retries stop (see thumb's status).
+    onVolumeStateChanged: {
+        if (cell.volumeState === 0) {
+            if (thumb.status === Image.Error) {
+                thumb.retries = 0;
+                retryTimer.stop();
+                cell.askAgain();
+            }
+        } else {
+            retryTimer.stop();
         }
     }
     Connections {
@@ -213,7 +246,8 @@ Item {
     Item {
         objectName: "failed"
         anchors.centerIn: parent
-        visible: thumb.status === Image.Error
+        // Not for a drive that isn't connected: the file isn't broken, it is away (the cell's mark says so).
+        visible: thumb.status === Image.Error && cell.volumeState === 0
         width: Math.round(Math.min(cell.width, cell.height) / 3)
         height: width
         Rectangle {
@@ -287,7 +321,8 @@ Item {
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         anchors.margins: 4
-        width: Math.max(0, cell.width - 8)
+        // Narrowed by the drive's mark while it shows, which sits in the bottom-right corner (the badges would run under it).
+        width: Math.max(0, cell.width - 8 - cell.markSpace)
         clip: true
         spacing: 2
         Text {
@@ -346,6 +381,44 @@ Item {
             radius: 3
         }
     }
+    // The drive's mark, in the bottom-right corner: a cloud with a slash, for a file whose drive isn't connected. It is hidden
+    // under 48 px wide (too small for it), and made asynchronously (a mount change can show it on hundreds of cells at once).
+    // Its place is pixel-snapped, so the picture's edges fall on pixels.
+    Loader {
+        id: volumeMark
+        objectName: "volumeMark"
+        asynchronous: true
+        active: cell.volumeState !== 0 && cell.width >= 48
+        // The mark's size (VolumeOfflineMark: a 22 px picture in its scrim), fixed here so the room the badges leave does not wait
+        // for the mark to load.
+        width: 26
+        height: 26
+        x: Math.round(cell.width - width - 4)
+        y: Math.round(cell.height - height - 4)
+        sourceComponent: VolumeOfflineMark {}
+    }
+    // The room the mark takes from the badges' row (see that row), while it shows.
+    readonly property real markSpace: volumeMark.active ? volumeMark.width + 4 : 0
+    // The mark's note: reported when the pointer comes onto the mark, and withdrawn when it leaves the mark or the cell. The
+    // mark is found by its geometry, not by a handler of its own: the cell's MouseArea is the last item, over everything.
+    HoverHandler {
+        id: cellHover
+        readonly property bool onMark: cellHover.hovered && volumeMark.active && cellHover.point.position.x >= volumeMark.x
+            && cellHover.point.position.x < volumeMark.x + volumeMark.width && cellHover.point.position.y >= volumeMark.y
+            && cellHover.point.position.y < volumeMark.y + volumeMark.height
+        onOnMarkChanged: {
+            if (cellHover.onMark) {
+                const at = volumeMark.mapToItem(null, 0, 0);
+                cell.volumeHovered(cell.item, cell.volumeNote, at.x, at.y);
+            } else {
+                cell.volumeLeft(cell.item);
+            }
+        }
+    }
+    // The cell's name for a screen reader: its drive's note while the drive isn't connected (none while it is).
+    Accessible.role: Accessible.ListItem
+    Accessible.description: cell.volumeNote
+
     MouseArea {
         anchors.fill: parent
         onClicked: cell.cellClicked(cell.item)

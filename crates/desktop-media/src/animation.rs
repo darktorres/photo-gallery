@@ -100,7 +100,7 @@ impl qobject::AnimationPlayer {
     /// Stops the animation playing, then starts the file, if any. The file's path is read on the point lane, and the
     /// playback starts when it arrives, unless another start was asked for since. A file that can't be found or played is
     /// said in `playerError`.
-    fn restart(mut self: Pin<&mut Self>) {
+    pub fn restart(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().worker = None;
         let start = self.as_mut().rust_mut().starts.issue();
         self.as_mut().set_player_error_text("");

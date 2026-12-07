@@ -80,6 +80,15 @@ Item {
     onFileIdChanged: openVideo()
     Component.onCompleted: openVideo()
 
+    // The shown file's drive came back: a video is opened again, and an animation started again (its file is read when it
+    // starts, and a read that failed while the drive was away is not tried again by itself).
+    function recover() {
+        if (media.playsVideo)
+            media.openVideo();
+        if (media.playsAnimation)
+            animPlayer.restart();
+    }
+
     // Fitted (up or down), turned by the catalog's turns. Before the import the size isn't known (fw and fh are 0, and
     // so is playScale): the picture then takes the whole view, and the VideoOutput's PreserveAspectFit fits the frame.
     Item {
@@ -127,6 +136,7 @@ Item {
 
     AnimationPlayer {
         id: animPlayer
+        objectName: "mediaAnimation"
         fileId: media.playsAnimation ? media.fileId : 0
         onFileIdChanged: media.sourceSwitched()
         // An animation that could not be read or decoded says why in its playerError, as a video's player does (the Hud

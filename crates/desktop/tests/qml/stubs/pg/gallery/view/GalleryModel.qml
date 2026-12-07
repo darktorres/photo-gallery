@@ -37,6 +37,12 @@ QtObject {
     property bool viewedFix: false
     // Why the viewed item's fit failed (the window's FitError codes: 0 none).
     property int viewedFitError: 0
+    // The viewed item's drive: its state (0 online, 1 offline, 2 unavailable) and its note (empty when online).
+    property int viewedVolumeState: 0
+    property string viewedVolumeNote: ""
+    // The drives' legend, by volume id: each drive's state and note (the real ones are the model's volumeStates and volumeNotes).
+    property list<int> volumeStates: []
+    property list<string> volumeNotes: []
     // The list shown was asked for and could not be read (its rows are kept).
     property bool listingFailed: false
     // A rating was written for an item (the real one is emitted once the catalog and the file hold it).

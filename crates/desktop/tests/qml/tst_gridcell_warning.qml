@@ -18,6 +18,9 @@ TestCase {
         id: cellC
         GridCell {
             item: 0
+            itemVolumeId: 0
+            volumeStates: []
+            volumeNotes: []
             itemBadge: ""
             itemRating: 0
             itemVerdict: 0

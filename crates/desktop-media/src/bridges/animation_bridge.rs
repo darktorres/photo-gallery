@@ -52,6 +52,12 @@ pub mod qobject {
         /// Restarts the playback at `height`: see `height`.
         fn set_height_and_restart(self: Pin<&mut AnimationPlayer>, height: i32);
 
+        /// Plays the file again from its start, as it is now: the viewer asks for it when the file's drive comes back (the
+        /// file was unreadable while it was away). QML can't do it through `fileId` or `height`: those return early when
+        /// unchanged.
+        #[qinvokable]
+        fn restart(self: Pin<&mut AnimationPlayer>);
+
         /// Where the frames go: a `VideoOutput`'s `videoSink`.
         #[qinvokable]
         #[cxx_name = "setSink"]

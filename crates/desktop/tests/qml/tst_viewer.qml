@@ -60,6 +60,12 @@ TestCase {
         signalName: "findSimilar"
     }
 
+    // A signal spy made per test (the status of a picture).
+    Component {
+        id: statusSpyC
+        SignalSpy {}
+    }
+
     // A viewer showing `index` of `count` items, with its signals spied on.
     function viewer(index, count) {
         shellStub.count = count;
@@ -156,6 +162,43 @@ TestCase {
         compare(similarSpy.count, 1);
         compare(similarSpy.signalArguments[0][0], 42);
         galleryStub.viewedFileId = 0;
+    }
+
+    // The shown file's drive is away: the HUD's mark shows, with the drive's note as its accessible description, and goes
+    // when the drive is back.
+    function test_the_hud_shows_the_mark_while_the_drive_is_away() {
+        galleryStub.viewedKey = "k";
+        galleryStub.viewedVolumeState = 1;
+        galleryStub.viewedVolumeNote = "Photos (D:) isn't connected";
+        const v = viewer(-1, 3);
+        v.index = 0;
+        const mark = findChild(v, "hudVolumeMark");
+        verify(mark !== null);
+        compare(mark.visible, true);
+        compare(mark.Accessible.description, "Photos (D:) isn't connected");
+        galleryStub.viewedVolumeState = 0;
+        compare(mark.visible, false);
+        galleryStub.viewedVolumeNote = "";
+        galleryStub.viewedKey = "";
+    }
+
+    // The shown file's drive comes back: its fitted picture is asked for again (the viewer was made while the drive was away,
+    // so the recovery is noted from its start).
+    function test_the_drive_coming_back_asks_the_shown_picture_again() {
+        galleryStub.viewedKey = "k";
+        galleryStub.viewedVolumeState = 1;
+        const v = viewer(-1, 3);
+        v.index = 0;
+        const fit = findChild(v, "fitImage");
+        verify(fit !== null);
+        const statuses = createTemporaryObject(statusSpyC, tc, {
+            target: fit,
+            signalName: "statusChanged"
+        });
+        galleryStub.viewedVolumeState = 0;
+        tryVerify(() => statuses.count > 0, 5000, "the picture is asked again");
+        galleryStub.viewedKey = "";
+        galleryStub.viewedVolumeState = 0;
     }
 
     // A resize renders the fit again at the window's new size, once the size has settled, not at each step of

@@ -42,6 +42,38 @@ Item {
     // The view wants the visible part rendered (showRegion), now.
     signal regionDue
 
+    // The original's URL as the 1:1 view and the loupe want it: none for a picture that is not shown (see `full`).
+    readonly property string wantedFull: layers.showing && layers.still && layers.key.length && (layers.viewport.pixels || layers.loupe) ? layers.fullUrl : ""
+    // True while retry sets the pictures' sources by hand: their bindings (below) are off then. A binding assigned over would be
+    // gone for good, and the viewer would stop showing the next pictures.
+    property bool retrying: false
+    Binding {
+        target: fit
+        property: "source"
+        value: layers.fitSource
+        when: !layers.retrying
+    }
+    Binding {
+        target: full
+        property: "source"
+        value: layers.wantedFull
+        when: !layers.retrying
+    }
+
+    // Asks for the pictures again, after their drive came back: a picture that failed while it was away is requested again
+    // (Qt does not request an unchanged source again after an error, so the source is cleared first), and a part of the image
+    // is rendered again.
+    function retry() {
+        layers.retrying = true;
+        fit.source = "";
+        fit.source = layers.fitSource;
+        full.source = "";
+        full.source = layers.wantedFull;
+        layers.retrying = false;
+        layers.dropRegion();
+        layers.restartRegion();
+    }
+
     // The view moved: render the visible part at once, and again at most every 50 ms while it keeps moving (a move in
     // between is rendered when the window is over). A new image opened: drop the old part (dropRegion).
     property bool regionPending: false
@@ -71,7 +103,6 @@ Item {
     Image {
         id: fit
         objectName: "fitImage"
-        source: layers.fitSource
         width: layers.viewport.zoomed ? layers.viewport.dw : implicitWidth / layers.dpr
         height: layers.viewport.zoomed ? layers.viewport.dh : implicitHeight / layers.dpr
         x: layers.zoomable ? layers.viewport.ox + (layers.viewport.dw - width) / 2 : (layers.width - width) / 2
@@ -129,7 +160,6 @@ Item {
     // 1:1 and beyond (and the loupe's source): the original, nearest neighbour.
     Image {
         id: full
-        source: layers.showing && layers.still && layers.key.length && (layers.viewport.pixels || layers.loupe) ? layers.fullUrl : ""
         visible: layers.viewport.pixels && status === Image.Ready
         x: layers.viewport.ox
         y: layers.viewport.oy

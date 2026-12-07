@@ -40,6 +40,9 @@ Item {
     required property bool fix
     // A line about the item, from the gallery.
     required property string info
+    // The item's drive state (0 online, 1 offline, 2 unavailable) and its note: the mark in the line, and its tooltip.
+    required property int volumeState
+    required property string volumeNote
     required property string playerError
     required property Settings settings
     required property Viewport viewport
@@ -210,6 +213,26 @@ Item {
             font.family: Theme.emojiFamily
             Layout.fillWidth: false
         }
+        // The drive's mark, when the file's drive isn't connected: a cloud with a slash, with no words. Its note is the
+        // tooltip (a plain-text one, since the note holds the drive's label) and its accessible description, so a keyboard
+        // user tells offline from unavailable.
+        InfoText {
+            visible: hud.volumeState !== 0 && (infoText.text !== "" || hud.rating > 0 || hud.verdict > 0 || hud.fix)
+            text: " · "
+            Layout.fillWidth: false
+        }
+        VolumeOfflineMark {
+            id: volumeMark
+            objectName: "hudVolumeMark"
+            visible: hud.volumeState !== 0
+            Layout.fillWidth: false
+            Layout.alignment: Qt.AlignVCenter
+            Accessible.role: Accessible.Graphic
+            Accessible.description: hud.volumeNote
+            HoverHandler {
+                id: volumeHover
+            }
+        }
         InfoText {
             elide: Text.ElideRight
             // Real size is a still's mode: a video or an animation does not take it, so the line does not say it.
@@ -218,6 +241,16 @@ Item {
         // The parts keep to the left.
         Item {
             Layout.fillWidth: true
+        }
+    }
+
+    // The drive mark's tooltip: the note, as plain text (the note holds the drive's label).
+    ToolTip {
+        parent: volumeMark
+        visible: volumeHover.hovered && hud.volumeState !== 0
+        contentItem: Label {
+            textFormat: Text.PlainText
+            text: hud.volumeNote
         }
     }
 

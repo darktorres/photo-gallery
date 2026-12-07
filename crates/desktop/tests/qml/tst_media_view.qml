@@ -122,6 +122,32 @@ TestCase {
         compare(out.mirrored, false);
     }
 
+    // The drive came back: a video is opened again, from its file (the device is asked for it again).
+    function test_recovery_plays_the_video_again() {
+        const m = createTemporaryObject(mediaC, tc);
+        verify(m !== null);
+        VideoLog.playing = false;
+        m.recover();
+        compare(VideoLog.playing, true);
+        compare(VideoLog.playingFileId, 7);
+    }
+
+    // The drive came back: an animation is started again (its restart), and a video is not.
+    function test_recovery_restarts_the_animation() {
+        const m = createTemporaryObject(mediaC, tc, {
+            kind: GalleryModel.Animated,
+            playsVideo: false,
+            playsAnimation: true
+        });
+        verify(m !== null);
+        const animation = findChild(m, "mediaAnimation");
+        verify(animation !== null);
+        compare(animation.restarts, 0);
+        m.recover();
+        compare(animation.restarts, 1);
+        compare(VideoLog.playing, false);
+    }
+
     // A still image is not the players': the video's place stays hidden.
     function test_a_still_hides_the_video() {
         const m = createTemporaryObject(mediaC, tc, {

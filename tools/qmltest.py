@@ -73,8 +73,9 @@ def stage() -> None:
         (folder / "qmldir").write_text("\n".join(entries) + "\n", encoding="utf-8")
 
 
-def mascot_bundle(qt: Path) -> Path:
-    """The mascots as a Qt resource bundle, at the paths Mascot.qml loads: qrc:/qt/qml/pg/gallery/resources/mascots/NN.png.
+def resource_bundle(qt: Path) -> Path:
+    """The app's images as a Qt resource bundle, at the paths the QML loads by qrc: URL: the mascots (Mascot.qml,
+    qrc:/qt/qml/pg/gallery/resources/mascots/NN.png) and the volume-offline mark (VolumeOfflineMark.qml).
 
     rcc is the Qt kit's: in libexec on Linux, in bin on Windows. Each file is listed by its own path, so the bundle has the
     app's images, not copies.
@@ -85,9 +86,14 @@ def mascot_bundle(qt: Path) -> Path:
     files = sorted(MASCOTS.glob("*.png"))
     if not files:
         fail(f"no mascot images in {MASCOTS}")
-    entries = "\n".join(f"    <file alias={quoteattr(f'resources/mascots/{f.name}')}>{escape(str(f))}</file>" for f in files)
-    qrc = STAGED / "mascots.qrc"
-    bundle = STAGED / "mascots.rcc"
+    entries = [f"    <file alias={quoteattr(f'resources/mascots/{f.name}')}>{escape(str(f))}</file>" for f in files]
+    mark = MASCOTS.parent / "volume-offline.svg"
+    if not mark.is_file():
+        fail(f"no volume-offline mark at {mark}")
+    entries.append(f"    <file alias={quoteattr('resources/volume-offline.svg')}>{escape(str(mark))}</file>")
+    entries = "\n".join(entries)
+    qrc = STAGED / "resources.qrc"
+    bundle = STAGED / "resources.rcc"
     qrc.write_text(f'<RCC>\n  <qresource prefix="/qt/qml/pg/gallery">\n{entries}\n  </qresource>\n</RCC>\n', encoding="utf-8")
     run([str(rcc), "--binary", "-o", str(bundle), str(qrc)], dict(os.environ))
     return bundle
@@ -129,7 +135,7 @@ def main() -> None:
     qt = qt_kit().root
     stage()
     env = test_env(qt)
-    env["PG_QML_RESOURCES"] = str(mascot_bundle(qt))
+    env["PG_QML_RESOURCES"] = str(resource_bundle(qt))
     host, jobs_test = build_host(env, qt)
     OUT.parent.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(

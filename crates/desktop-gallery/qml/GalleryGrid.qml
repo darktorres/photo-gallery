@@ -123,12 +123,39 @@ Item {
             onIndexChanged: root.pendingRevision++
             onPooledChanged: root.pendingRevision++
             Component.onCompleted: root.pendingRevision++
+            // The drives' legend: each cell reads its own by its file's volume id.
+            volumeStates: root.gallery.volumeStates
+            volumeNotes: root.gallery.volumeNotes
             onCellClicked: itemIndex => {
                 root.cellClicked(itemIndex);
                 grid.forceActiveFocus();
             }
             onCellDoubleClicked: itemIndex => root.cellDoubleClicked(itemIndex)
+            onVolumeHovered: (shown, note, sceneX, sceneY) => root.showVolumeNote(shown, note, sceneX, sceneY)
+            onVolumeLeft: shown => root.hideVolumeNote(shown)
         }
+        // The list's moves take the tooltip away: the cell it was for may have moved from under the pointer.
+        onContentYChanged: root.clearVolumeNote()
+    }
+
+    // The note of the drive a cell's mark is on, shown beside the mark. One tooltip for the whole grid: a popup for each cell would
+    // cost several KB, and a mount change can flip about 300 cached cells at once. Plain text, because the note holds the drive's
+    // label (a `<b>` in it shows as typed). `volumeNoteShown` is the cell it is for (-1: none).
+    property int volumeNoteShown: -1
+    function showVolumeNote(shown: int, note: string, sceneX: real, sceneY: real) {
+        const at = root.mapFromItem(null, sceneX, sceneY);
+        volumeTipText.text = note;
+        volumeTip.x = Math.max(0, Math.min(root.width - volumeTip.width, at.x + 22 - volumeTip.width));
+        volumeTip.y = Math.max(0, at.y - volumeTip.height - 4);
+        root.volumeNoteShown = shown;
+    }
+    // The cell `shown` let go of its mark: its tooltip goes (another cell's, which has been shown since, stays).
+    function hideVolumeNote(shown: int) {
+        if (shown === root.volumeNoteShown)
+            root.volumeNoteShown = -1;
+    }
+    function clearVolumeNote() {
+        root.volumeNoteShown = -1;
     }
 
     // The empty-list message, or the error when the list could not be read: a failed read keeps the rows it had (the
@@ -207,6 +234,30 @@ Item {
                 const f = gridBar.size < 1 ? Math.min(1, gridBar.position / (1 - gridBar.size)) : 0;
                 return words.phrase("ui-grid-position", 0, words.count(Math.round(f * (root.gallery.count - 1)) + 1), words.count(root.gallery.count));
             }
+        }
+    }
+
+    // The drive's note for the hovered cell's mark (see showVolumeNote): plain text, wrapped at 260 px.
+    Rectangle {
+        id: volumeTip
+        objectName: "volumeTip"
+        visible: root.volumeNoteShown >= 0
+        z: 20
+        width: volumeTipText.width + 12
+        height: volumeTipText.height + 8
+        radius: 4
+        color: Theme.popupFill
+        border.color: Theme.popupBorder
+        Text {
+            id: volumeTipText
+            objectName: "volumeTipText"
+            x: 6
+            y: 4
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            width: Math.min(implicitWidth, 260)
+            color: Theme.popupText
+            font.pixelSize: 12
         }
     }
 }

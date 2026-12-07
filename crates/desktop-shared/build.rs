@@ -11,7 +11,8 @@ fn main() -> Result<(), String> {
     if !has_content_key() {
         println!("cargo:rerun-if-changed=resources/mascots");
     }
-    let mut resources = vec![String::from("resources/app-icon.png")];
+    // The mark of a file whose drive isn't connected (VolumeOfflineMark.qml): its own resource, not one of the mascots.
+    let mut resources = vec![String::from("resources/app-icon.png"), String::from("resources/volume-offline.svg")];
     let entries = std::fs::read_dir("resources/mascots").map_err(|e| format!("reading resources/mascots: {e}"))?;
     let mut names = Vec::new();
     for entry in entries {
@@ -57,6 +58,7 @@ fn main() -> Result<(), String> {
                 "qml/SaveViewDialog.qml",
                 "qml/TopBar.qml",
                 "qml/Mascot.qml",
+                "qml/VolumeOfflineMark.qml",
                 "qml/LibraryPanel.qml",
                 "qml/RatingBar.qml",
                 "qml/VideoTransport.qml",

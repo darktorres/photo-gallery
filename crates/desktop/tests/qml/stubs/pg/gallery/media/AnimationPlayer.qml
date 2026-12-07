@@ -11,6 +11,11 @@ QtObject {
     property string playerError: ""
     function setSink(sink) {
     }
+    // Plays the file again from its start (the real one reads the file again, and counts the restart).
+    property int restarts: 0
+    function restart() {
+        restarts++;
+    }
     // The kind of the player's error, 0 for none (the stub has no player to ask).
     function playerErrorKind(player: var): int {
         return 0;

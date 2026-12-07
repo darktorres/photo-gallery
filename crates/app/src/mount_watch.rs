@@ -262,11 +262,27 @@ impl VolumeRecords {
 }
 
 /// What the records and the table say about each volume: its records' overlay on `raw`. A volume a read could not identify
-/// (unready) whose GUID a record names is unavailable; a record's label names its volume when it is offline.
+/// (unready) whose GUID a record names is unavailable; a record's label names its volume when it is offline. Two records
+/// with one label are told apart by their serial's last four hex digits (`Photos 1A2B`), so the names never read "Photos,
+/// Photos"; the table's name is the one every consumer shows.
 fn overlay(raw: &MountTable, records: &VolumeRecords) -> MountTable {
     let unavailable: BTreeSet<u64> = raw.unready().iter().filter_map(|u| records.serial_of_guid(&u.guid_path)).collect();
-    let names: BTreeMap<u64, String> =
-        records.rows().iter().filter(|r| !r.label.is_empty()).map(|r| (r.serial, r.label.clone())).collect();
+    let labelled: Vec<&VolumeRecord> = records.rows().iter().filter(|r| !r.label.is_empty()).collect();
+    let mut sharing: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in &labelled {
+        *sharing.entry(r.label.as_str()).or_default() += 1;
+    }
+    let names: BTreeMap<u64, String> = labelled
+        .iter()
+        .map(|r| {
+            let name = if sharing[r.label.as_str()] > 1 {
+                format!("{} {:04X}", r.label, r.serial & 0xFFFF)
+            } else {
+                r.label.clone()
+            };
+            (r.serial, name)
+        })
+        .collect();
     raw.with_overlay(&unavailable, &names)
 }
 
@@ -879,6 +895,23 @@ mod tests {
         assert_eq!(table.volume_name(7), "Photos", "the record's label names it");
         assert_eq!(records.serial_of_id(2), Some(9));
         assert_eq!(records.serial_of_guid(""), None, "an empty GUID names no volume");
+    }
+
+    #[test]
+    fn two_records_with_one_label_are_told_apart_by_their_serials() {
+        let rules = pg_platform::native::PATH_RULES;
+        let row = |id, serial, label: &str| VolumeRecord {
+            id,
+            serial,
+            label: label.to_string(),
+            guid_path: String::new(),
+        };
+        // Serials 7 and 0x1_2345_678 share a label: each name ends in its serial's last four hex digits.
+        let records = VolumeRecords::new(vec![row(1, 7, "Photos"), row(2, 0x1_2345_678, "Photos"), row(3, 9, "Backup")]);
+        let table = overlay(&MountTable::empty(rules), &records);
+        assert_eq!(table.volume_name(7), "Photos 0007");
+        assert_eq!(table.volume_name(0x1_2345_678), "Photos 5678");
+        assert_eq!(table.volume_name(9), "Backup", "a label that is alone keeps its name");
     }
 
     /// A source whose sink the test holds: the test reports events through it.

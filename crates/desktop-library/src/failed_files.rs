@@ -183,8 +183,40 @@ impl qobject::FailedFiles {
         }
     }
 
+    /// The drives' names follow the mount table: from the first rows on, a change re-renders every row's paths
+    /// (`drives_changed`, on the Qt thread). Made once; a second call is a no-op.
+    fn follow_drives(mut self: Pin<&mut Self>) {
+        if self.as_mut().rust_mut().drives.is_some() {
+            return;
+        }
+        let model = self.qt_thread();
+        let gate = pg_desktop_core::mount_events::Gate::new();
+        let run = gate.clone();
+        let registration = pg_desktop_core::app::mount_events().register(gate, move || {
+            let run = run.clone();
+            pg_desktop_core::pump::deliver(&model, move |list| {
+                run.taken();
+                list.drives_changed();
+            });
+        });
+        self.as_mut().rust_mut().drives = Some(registration);
+    }
+
+    /// The mount table changed: every row's paths are read again, which name the drives as they are now.
+    fn drives_changed(self: Pin<&mut Self>) {
+        let root = QModelIndex::default();
+        let Ok(count) = i32::try_from(self.rows.len()) else { return };
+        if count == 0 {
+            return;
+        }
+        let first = self.index(0, 0, &root);
+        let last = self.index(count - 1, 0, &root);
+        self.data_changed(&first, &last);
+    }
+
     /// Show `rows`, of the `total` the ledger holds.
     fn put(mut self: Pin<&mut Self>, rows: Vec<Shown>, total: u64) {
+        self.as_mut().follow_drives();
         let folders = rows
             .iter()
             .filter_map(|row| match row {

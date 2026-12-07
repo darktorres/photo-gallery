@@ -2,6 +2,7 @@
 
 use cxx_qt_lib::{QString, QStringList};
 use pg_client::revision::Revisions;
+use pg_desktop_core::mount_events::Registration;
 use pg_model::ids::RootId;
 use pg_model::location::Location;
 
@@ -43,4 +44,7 @@ pub struct LibraryRust {
     /// Whether this object has started the library (`start`). The library itself lives on past a window made again (live
     /// reload), so the window's own object keys its start on this, not on the library being running.
     pub started: bool,
+    /// The drives' registration: a change of the mount table reads the folders and the removals again, which show the drive
+    /// names. Made at the first read of the folders, and dropped with the object.
+    pub drives: Option<Registration>,
 }

@@ -9,6 +9,7 @@ pub mod fit;
 pub mod ledgers;
 pub mod list_diff;
 pub mod log_place;
+pub mod mount_events;
 pub mod panic_log;
 pub mod pump;
 pub mod rows;

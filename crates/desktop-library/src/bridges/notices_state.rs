@@ -47,6 +47,9 @@ pub struct NoticesRust {
     pub selected_count: f64,
     /// A ledger's Copy is reading its files (`copying`): the clipboard is written from the read, when it is delivered.
     pub copying: bool,
+    /// The drives' registration: a change of the mount table re-renders the rows' titles and bodies, which name the drives.
+    /// Made when the inbox is followed, and dropped with the object.
+    pub drives: Option<pg_desktop_core::mount_events::Registration>,
 }
 
 impl Default for NoticesRust {
@@ -71,6 +74,7 @@ impl Default for NoticesRust {
             requested: (QString::default(), 0.0, 0.0),
             selected_count: 0.0,
             copying: false,
+            drives: None,
         }
     }
 }

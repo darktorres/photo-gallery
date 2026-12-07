@@ -21,8 +21,10 @@ use pg_client::tree::{Tree, Visible};
 use pg_model::rules::Merged;
 use pg_model::tree::FolderTree;
 
+use pg_desktop_core::mount_events::Gate;
 use pg_desktop_core::rows::{qt_int, qt_int_exact, to_row};
 use pg_desktop_shared::controller;
+use pg_platform::mounts::MountTable;
 
 const ROLE_NAME: i32 = 256;
 const ROLE_DEPTH: i32 = 257;
@@ -146,9 +148,8 @@ impl qobject::FolderModel {
                 ROLE_EXPANDED => QVariant::from(&tree.is_expanded(n)),
                 ROLE_TOTAL => QVariant::from(&node.total),
                 ROLE_DRIVES => {
-                    let mounts = pg_desktop_core::app::get().catalogs().mounts().table();
-                    let names: Vec<String> = folders.volumes(n).map(|volume| mounts.volume_name(volume)).collect();
-                    QVariant::from(&QString::from(&pg_wording::volume_names(names.iter().map(String::as_str))))
+                    let table = pg_desktop_core::app::get().mount_watch().snapshot().table;
+                    QVariant::from(&QString::from(&drives(&table, folders.volumes(n))))
                 }
                 ROLE_MERGED => QVariant::from(&folders.multi_volume(n)),
                 _ => QVariant::default(),
@@ -181,6 +182,21 @@ impl qobject::FolderModel {
 
     /// Reads the tree off the GUI thread (the app's catalog reader); it is applied when it arrives (`apply`).
     pub fn reload(mut self: Pin<&mut Self>) {
+        if self.as_mut().rust_mut().drives.is_none() {
+            // The drive names follow the mount table: a change queues the rows' re-render on the Qt thread, which clears the
+            // gate before it reads the rows (`drives_changed`).
+            let model = self.qt_thread();
+            let gate = Gate::new();
+            let run = gate.clone();
+            let registration = pg_desktop_core::app::mount_events().register(gate, move || {
+                let run = run.clone();
+                pg_desktop_core::pump::deliver(&model, move |m| {
+                    run.taken();
+                    m.drives_changed();
+                });
+            });
+            self.as_mut().rust_mut().drives = Some(registration);
+        }
         let ticket = self.as_mut().rust_mut().revisions.issue();
         let model = self.qt_thread();
         let started = pg_span::mono_ms();
@@ -225,6 +241,18 @@ impl qobject::FolderModel {
         self.as_mut().set_failed(false);
         pg_trace::pg_stage_tree_shown();
         self.loaded(failed);
+    }
+
+    /// The mount table changed: the drive names of every row are read again (the registration's run, on the Qt thread).
+    fn drives_changed(self: Pin<&mut Self>) {
+        let root = QModelIndex::default();
+        let count = self.row_count(&root);
+        if count == 0 {
+            return;
+        }
+        let first = self.index(0, 0, &root);
+        let last = self.index(count - 1, 0, &root);
+        self.data_changed(&first, &last);
     }
 
     /// Expands or collapses the folder at `row`, inserting or removing its visible descendants below it as rows.
@@ -359,5 +387,36 @@ fn depth_of(tree: &Tree, row: usize) -> Option<u32> {
     match tree.row(row)? {
         Visible::Folder(n) => tree.folders().node(n).map(|node| node.depth),
         Visible::All | Visible::DriveRoots => Some(0),
+    }
+}
+
+/// The drives of a folder's row: the names of its volumes in the table, joined. The table gives each name (a drive letter
+/// while the drive is mounted, the record's label or serial when it isn't, with the duplicate-label disambiguator).
+pub fn drives(table: &MountTable, volumes: impl IntoIterator<Item = u64>) -> String {
+    let names: Vec<String> = volumes.into_iter().map(|volume| table.volume_name(volume)).collect();
+    pg_wording::volume_names(names.iter().map(String::as_str))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use pg_platform::mounts::MountTable;
+
+    use super::drives;
+
+    #[test]
+    fn a_rows_drives_are_its_volumes_names_in_order() {
+        let names: BTreeMap<u64, String> = [(7, "Photos 0007".to_string()), (9, "Backup".to_string())].into_iter().collect();
+        let table = MountTable::empty(pg_platform::native::PATH_RULES).with_overlay(&BTreeSet::new(), &names);
+        assert_eq!(drives(&table, [7, 9]), "Photos 0007 Backup");
+        assert_eq!(drives(&table, [9, 7]), "Backup Photos 0007", "the order is the volumes' order");
+        assert_eq!(drives(&table, std::iter::empty()), "", "a row on no volume has no drives");
+    }
+
+    #[test]
+    fn a_volume_with_no_name_is_its_serial() {
+        let table = MountTable::empty(pg_platform::native::PATH_RULES);
+        assert_eq!(drives(&table, [5]), "[0000000000000005]");
     }
 }

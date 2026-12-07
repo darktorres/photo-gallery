@@ -27,4 +27,7 @@ pub struct FailedFilesRust {
     pub rows: Vec<Shown>,
     /// The reads of `show`: the last one asked for is the one that applies, and a delivery for an earlier one is dropped.
     pub revisions: pg_client::revision::Revisions,
+    /// The drives' registration: a change of the mount table re-renders the rows' paths (their drive names). Made when the
+    /// first rows are shown, and dropped with the object.
+    pub drives: Option<pg_desktop_core::mount_events::Registration>,
 }

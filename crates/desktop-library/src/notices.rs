@@ -361,6 +361,37 @@ impl qobject::Notices {
         qt_int(self.rows.len())
     }
 
+    /// The drives' names follow the mount table: from the inbox's start on, a change re-renders every row (`drives_changed`, on
+    /// the Qt thread). Made once; a second call is a no-op.
+    fn follow_drives(mut self: Pin<&mut Self>) {
+        if self.as_mut().rust_mut().drives.is_some() {
+            return;
+        }
+        let model = self.qt_thread();
+        let gate = pg_desktop_core::mount_events::Gate::new();
+        let run = gate.clone();
+        let registration = app::mount_events().register(gate, move || {
+            let run = run.clone();
+            pg_desktop_core::pump::deliver(&model, move |notices| {
+                run.taken();
+                notices.drives_changed();
+            });
+        });
+        self.as_mut().rust_mut().drives = Some(registration);
+    }
+
+    /// The mount table changed: every row's title and body are read again, which name the drives as they are now.
+    fn drives_changed(self: Pin<&mut Self>) {
+        let root = QModelIndex::default();
+        let Ok(count) = i32::try_from(self.rows.len()) else { return };
+        if count == 0 {
+            return;
+        }
+        let first = self.index(0, 0, &root);
+        let last = self.index(count - 1, 0, &root);
+        self.data_changed(&first, &last, &QList::default());
+    }
+
     /// Follows the inbox: its listings and its toasts, from the inbox's pump thread to the Qt thread. Once; later calls do
     /// nothing.
     pub fn start(mut self: Pin<&mut Self>) {
@@ -368,6 +399,7 @@ impl qobject::Notices {
             return;
         }
         self.as_mut().rust_mut().started = true;
+        self.as_mut().follow_drives();
         let inbox = app::get().inbox();
         // Subscribed before the listing is read, so a change meanwhile comes as an event.
         let mut subscribed = Some(inbox.subscribe());

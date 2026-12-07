@@ -65,6 +65,15 @@ pub mod qobject {
         #[cxx_name = "endResetModel"]
         fn end_reset_model(self: Pin<&mut FailedFiles>);
 
+        /// The model index of the cell at `row` and `column` under `parent`, as the view asks for it.
+        #[inherit]
+        fn index(self: &FailedFiles, row: i32, column: i32, parent: &QModelIndex) -> QModelIndex;
+
+        /// Tells the view that the cells from `top_left` to `bottom_right` changed, in any role.
+        #[inherit]
+        #[cxx_name = "dataChanged"]
+        fn data_changed(self: Pin<&mut FailedFiles>, top_left: &QModelIndex, bottom_right: &QModelIndex);
+
         /// Show what a ledger lists (an index into `LedgerKind::ALL`, mapped by `ledgers::kind_of`: 0 the thumbnails, 1 the
         /// borders, 2 the import, 3 the scans' folders): asked for now, shown when its read is delivered (`loading` meanwhile); -1 shows none. Asked again
         /// for the ledger shown, it is read again (its newest failure changed) and its rows stay until then.

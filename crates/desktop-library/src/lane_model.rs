@@ -15,7 +15,7 @@ use crate::bridges::lane_model_state::{LaneRow, RowKey};
 use core::pin::Pin;
 use std::time::Duration;
 
-use cxx_qt::CxxQtType;
+use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QHash, QHashPair_i32_QByteArray, QList, QModelIndex, QString, QVariant};
 use pg_app::LaneLines;
 use pg_desktop_core::rows::{qt_int, to_row};
@@ -295,9 +295,34 @@ impl qobject::LaneModel {
         qt_int(self.rows.len())
     }
 
+    /// The drives' names follow the mount table: from the first refresh on, a change refreshes the rows (`drives_changed`, on the
+    /// Qt thread). Made once; a second call is a no-op.
+    fn follow_drives(mut self: Pin<&mut Self>) {
+        if self.as_mut().rust_mut().drives.is_some() {
+            return;
+        }
+        let model = self.qt_thread();
+        let gate = pg_desktop_core::mount_events::Gate::new();
+        let run = gate.clone();
+        let registration = pg_desktop_core::app::mount_events().register(gate, move || {
+            let run = run.clone();
+            pg_desktop_core::pump::deliver(&model, move |lanes| {
+                run.taken();
+                lanes.drives_changed();
+            });
+        });
+        self.as_mut().rust_mut().drives = Some(registration);
+    }
+
+    /// The mount table changed: the rows are brought up to date, so each lane names its drives as they are now.
+    fn drives_changed(self: Pin<&mut Self>) {
+        self.refresh();
+    }
+
     /// Brings the rows up to the job now (or the fixture): the changes from the rows shown, each row whose content changed
     /// told so, then `settling`. Asked on each progress pass, and by the timer while `settling`.
     pub fn refresh(mut self: Pin<&mut Self>) {
+        self.as_mut().follow_drives();
         if !self.loaded {
             let fixture = load_fixture();
             self.as_mut().rust_mut().fixture = fixture;

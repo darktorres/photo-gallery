@@ -90,9 +90,35 @@ fn path_words(e: &pg_platform::names::NormalizeError) -> String {
 }
 
 impl qobject::Library {
+    /// The drives' names follow the mount table: from the first read of the folders on, a change reads the folders and the
+    /// removals again (`drives_changed`, on the Qt thread). Made once; a second call is a no-op.
+    fn follow_drives(mut self: Pin<&mut Self>) {
+        if self.as_mut().rust_mut().drives.is_some() {
+            return;
+        }
+        let model = self.qt_thread();
+        let gate = pg_desktop_core::mount_events::Gate::new();
+        let run = gate.clone();
+        let registration = app::mount_events().register(gate, move || {
+            let run = run.clone();
+            pg_desktop_core::pump::deliver(&model, move |window| {
+                run.taken();
+                window.drives_changed();
+            });
+        });
+        self.as_mut().rust_mut().drives = Some(registration);
+    }
+
+    /// The mount table changed: the folders and the removals are read again, so their texts name the drives as they are now.
+    fn drives_changed(mut self: Pin<&mut Self>) {
+        self.as_mut().load_removals();
+        self.as_mut().load_roots();
+    }
+
     /// The library's folders are read again, on the point lane; the list is set when the read arrives, unless a newer read
     /// was asked for since (`roots_read`).
     fn load_roots(mut self: Pin<&mut Self>) {
+        self.as_mut().follow_drives();
         let ticket = self.as_mut().rust_mut().root_reads.issue();
         let window = self.qt_thread();
         app::get().point().roots(move |read| {

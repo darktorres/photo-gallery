@@ -49,4 +49,7 @@ pub struct LaneRust {
     pub fixture: Option<LaneLines>,
     /// Whether the fixture has been read (once, at the first refresh).
     pub loaded: bool,
+    /// The drives' registration: a change of the mount table brings the rows up to date, so a lane's drive name is the drive's
+    /// name now. Made at the first refresh, and dropped with the object.
+    pub drives: Option<pg_desktop_core::mount_events::Registration>,
 }

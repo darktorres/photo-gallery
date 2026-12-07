@@ -94,6 +94,23 @@ pub fn places() -> pg_wording::Places {
     PLACES.get_or_init(|| pg_wording::Places::new(get().catalogs().mounts().clone())).clone()
 }
 
+/// The drive events the window's models register with (`mount_events`): one thread, started at the first use, that takes the
+/// mount watch's changes. A watch already stopped gives events that never run, and so does a thread that can't start (the
+/// failure is logged): the models then show the table they rendered when they registered.
+pub fn mount_events() -> &'static crate::mount_events::MountEvents {
+    static EVENTS: OnceLock<crate::mount_events::MountEvents> = OnceLock::new();
+    EVENTS.get_or_init(|| {
+        let Some(changes) = get().mount_watch().subscribe() else { return crate::mount_events::MountEvents::default() };
+        match crate::mount_events::MountEvents::start(move || changes.recv()) {
+            Ok(events) => events,
+            Err(e) => {
+                tracing::error!(error = %e, "the drive events thread could not start");
+                crate::mount_events::MountEvents::default()
+            }
+        }
+    })
+}
+
 /// The reader's session, which the window's catalog reads go through (`App::reading`, then `session`).
 pub fn session() -> pg_app::Session {
     get().reading().session()

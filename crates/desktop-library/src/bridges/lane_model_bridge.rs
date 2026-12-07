@@ -34,6 +34,8 @@ pub mod qobject {
         type LaneModel = super::LaneRust;
     }
 
+    impl cxx_qt::Threading for LaneModel {}
+
     unsafe extern "RustQt" {
         #[qinvokable]
         #[cxx_override]

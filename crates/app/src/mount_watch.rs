@@ -378,6 +378,10 @@ struct Shared {
     /// The source's registration, when it failed: the devices are not notifying (`Watching::degraded` covers a partial one).
     registration_failed: AtomicBool,
     watch: Mutex<Option<Box<dyn Watching>>>,
+    /// The source, kept so a registration that failed can be tried again (`None` for a fixed holder).
+    source: Mutex<Option<Box<dyn MountSource>>>,
+    /// The sink the source reports through: the hint's.
+    sink: Sink,
     catalogs: Mutex<Option<Arc<Catalogs>>>,
     inbox: Mutex<Option<Arc<Inbox>>>,
     /// Notices kept until the inbox exists.
@@ -397,6 +401,23 @@ impl Shared {
 
     fn devices_down(&self) -> bool {
         self.registration_failed.load(Ordering::SeqCst) || lock(&self.watch).as_ref().is_some_and(|w| w.degraded())
+    }
+
+    /// Registers with the source again, after its registration failed. The watching is kept, unless `stop` has begun, in
+    /// which case it is stopped here, so nothing is left registered after the stop.
+    fn register(&self) -> io::Result<()> {
+        let mut watching = {
+            let source = lock(&self.source);
+            let Some(source) = source.as_ref() else { return Err(io::Error::from(io::ErrorKind::Unsupported)) };
+            source.watch(Arc::clone(&self.sink))?
+        };
+        let mut slot = lock(&self.watch);
+        if self.stopping.load(Ordering::SeqCst) {
+            watching.stop();
+        } else {
+            *slot = Some(watching);
+        }
+        Ok(())
     }
 
     /// The table was replaced visibly: the listeners are called (they only enqueue), the bus is published, and the records
@@ -432,6 +453,8 @@ struct MountWorker {
     raw: MountTable,
     failures: u32,
     failing: bool,
+    /// The failed registrations in a row (the source is registered again on the backoff, while `registration_failed`).
+    registrations: u32,
     retry_at: Option<Instant>,
     backoff: Backoff,
     last_start: Option<Instant>,
@@ -466,6 +489,9 @@ impl MountWorker {
             return;
         }
         self.last_start = Some(Instant::now());
+        if self.shared.registration_failed.load(Ordering::SeqCst) {
+            self.register();
+        }
         let (requested, identify, reasons) = self.shared.hint.take();
         if identify.is_empty() && reasons == 0 {
             // Nothing pending: every ticket asked for before this take was covered by a read that finished.
@@ -486,7 +512,10 @@ impl MountWorker {
             Ok(raw) => {
                 self.raw = raw;
                 self.failures = 0;
-                self.retry_at = None;
+                // A registration still failing keeps its retry: this read does not cancel it.
+                if !self.shared.registration_failed.load(Ordering::SeqCst) {
+                    self.retry_at = None;
+                }
                 // The failure is over: its notice is cleared (a success with the devices notifying clears it too).
                 if std::mem::replace(&mut self.failing, false) && !self.shared.devices_down() {
                     self.shared.note(Note::Resolve(Trigger::Op(Op::Mounts)));
@@ -509,6 +538,31 @@ impl MountWorker {
                     self.shared.note(Note::Post(Notice::MountsUnreadable { fault: MountsFault::ReadFailed }));
                 }
                 self.shared.tickets.complete(requested, false);
+            }
+        }
+    }
+
+    /// Registers the source again after a failure. A success clears the devices notice (unless a read is failing), and
+    /// lists the drives, which may have changed while nothing watched them. A failure waits the backoff; the wait's end
+    /// wakes the worker, which tries again.
+    fn register(&mut self) {
+        if self.shared.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        match self.shared.register() {
+            Ok(()) => {
+                self.registrations = 0;
+                self.shared.registration_failed.store(false, Ordering::SeqCst);
+                self.shared.hint.retry();
+                if !self.failing && !self.shared.devices_down() {
+                    self.shared.note(Note::Resolve(Trigger::Op(Op::Mounts)));
+                }
+            }
+            Err(e) => {
+                self.registrations = self.registrations.saturating_add(1);
+                let due = Instant::now() + self.backoff.delay(self.registrations);
+                self.retry_at = Some(self.retry_at.map_or(due, |at| at.min(due)));
+                tracing::warn!(error = %e, registrations = self.registrations, "the devices could not be registered");
             }
         }
     }
@@ -539,8 +593,14 @@ impl MountWorker {
 /// The records worker's loop: each wake loads the catalog's volume rows, and writes the names the mounted volumes carry
 /// into the rows that differ.
 fn records_run(shared: &Shared, waker: &Waker) {
+    let backoff = Backoff::default();
+    // The writes a pass owed (a name whose row does not exist yet, or whose write failed) wait on this timer, so a later pass
+    // makes them; each wait is twice the last, as the mounts worker's retries are.
+    let mut owed: Option<Instant> = None;
+    let mut failures = 0;
     loop {
-        match waker.wait(None) {
+        let idle = owed.map(|at| at.saturating_duration_since(Instant::now()));
+        match waker.wait(idle) {
             Woke::Quit => return,
             Woke::Work | Woke::Idle => {}
         }
@@ -548,44 +608,59 @@ fn records_run(shared: &Shared, waker: &Waker) {
             return;
         }
         let Some(catalogs) = lock(&shared.catalogs).clone() else { continue };
-        let rows = match catalogs.with_catalog(|c| c.volume_records()) {
-            Ok(rows) => rows,
-            Err(e) => {
-                // Not a notice: the next wake (a change of the table, a request) reads them again.
-                tracing::warn!(error = %e, "the volume records could not be read");
-                continue;
-            }
-        };
-        let fresh = VolumeRecords::new(rows);
-        let changed = {
-            let mut current = lock(&shared.records);
-            if **current == fresh {
-                false
-            } else {
-                *current = Arc::new(fresh.clone());
-                true
-            }
-        };
-        if changed {
-            shared.hint.note_records();
-            shared.publish();
-        }
-        let table = shared.mounts.table();
-        let wrote = name_pass(&catalogs, &table, &fresh);
-        if wrote {
-            // The names changed the rows: they are loaded again at once, and the next pass finds nothing to change.
-            if let Some(svc) = shared.records_svc.get().and_then(Weak::upgrade) {
-                svc.wake();
-            }
+        if records_pass(shared, &catalogs) {
+            owed = None;
+            failures = 0;
+        } else {
+            failures += 1;
+            owed = Some(Instant::now() + backoff.delay(failures));
         }
     }
 }
 
+/// One pass of the records worker: loads the catalog's volume rows (publishing them when they changed), and writes the names
+/// the mounted volumes carry. `true` when nothing is owed, that is every name that differs was written.
+fn records_pass(shared: &Shared, catalogs: &Catalogs) -> bool {
+    let rows = match catalogs.with_catalog(|c| c.volume_records()) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // Owed: the retry reads them again.
+            tracing::warn!(error = %e, "the volume records could not be read");
+            return false;
+        }
+    };
+    let fresh = VolumeRecords::new(rows);
+    let changed = {
+        let mut current = lock(&shared.records);
+        if **current == fresh {
+            false
+        } else {
+            *current = Arc::new(fresh.clone());
+            true
+        }
+    };
+    if changed {
+        shared.hint.note_records();
+        shared.publish();
+    }
+    let table = shared.mounts.table();
+    let (wrote, owed) = name_pass(catalogs, &table, &fresh);
+    if wrote {
+        // The names changed the rows: they are loaded again at once, and the next pass finds nothing to change.
+        if let Some(svc) = shared.records_svc.get().and_then(Weak::upgrade) {
+            svc.wake();
+        }
+    }
+    !owed
+}
+
 /// Writes the name of each mounted volume whose catalog row differs from it (its label, which is empty when it could not
-/// be read, and its GUID path, which is empty when not known). A row the catalog does not have yet is written at the next
-/// pass. `true` when a row changed.
-fn name_pass(catalogs: &Catalogs, table: &MountTable, records: &VolumeRecords) -> bool {
+/// be read, and its GUID path, which is empty when not known). Returns whether a row changed, and whether a name is owed:
+/// a row the catalog does not have yet (the write changes nothing), or a write that failed (`BUSY` among them). An owed
+/// name is written by a later pass.
+fn name_pass(catalogs: &Catalogs, table: &MountTable, records: &VolumeRecords) -> (bool, bool) {
     let mut wrote = false;
+    let mut owed = false;
     for mount in table.mounts() {
         let record = records.by_serial(mount.volume);
         let label: Option<&str> = (!mount.label.is_empty()).then_some(mount.label.as_str());
@@ -596,11 +671,17 @@ fn name_pass(catalogs: &Catalogs, table: &MountTable, records: &VolumeRecords) -
             continue;
         }
         match catalogs.with_catalog(|c| c.name_volume(mount.volume, label, guid)) {
-            Ok(changed) => wrote |= changed > 0,
-            Err(e) => tracing::warn!(error = %e, "a volume's name could not be written"),
+            Ok(changed) => {
+                wrote |= changed > 0;
+                owed |= changed == 0;
+            }
+            Err(e) => {
+                owed = true;
+                tracing::warn!(error = %e, "a volume's name could not be written");
+            }
         }
     }
-    wrote
+    (wrote, owed)
 }
 
 /// The mount watch: the holder of the drives, its workers, and what they report. See the module docs.
@@ -621,7 +702,7 @@ impl MountWatch {
         let hint = Arc::new(Hint::default());
         let sink_hint = Arc::clone(&hint);
         let sink: Sink = Arc::new(move |event| sink_hint.note(event));
-        let (source_watch, registration) = match source.watch(sink) {
+        let (source_watch, registration) = match source.watch(Arc::clone(&sink)) {
             Ok(watch) => (Some(watch), None),
             Err(e) => (None, Some(e)),
         };
@@ -661,6 +742,8 @@ impl MountWatch {
             gap_signal: Condvar::new(),
             registration_failed: AtomicBool::new(devices_failed),
             watch: Mutex::new(source_watch),
+            source: Mutex::new(Some(source)),
+            sink,
             catalogs: Mutex::new(None),
             inbox: Mutex::new(None),
             pending: Mutex::new(pending),
@@ -673,7 +756,9 @@ impl MountWatch {
             raw,
             failures: 0,
             failing: read_failed,
-            retry_at: None,
+            registrations: 0,
+            // A registration that failed is tried again after the first backoff step.
+            retry_at: devices_failed.then(|| Instant::now() + Backoff::default().delay(1)),
             backoff: Backoff::default(),
             last_start: None,
             _late: late,
@@ -712,6 +797,8 @@ impl MountWatch {
             gap_signal: Condvar::new(),
             registration_failed: AtomicBool::new(false),
             watch: Mutex::new(None),
+            source: Mutex::new(None),
+            sink: Arc::new(|_event: Event| {}),
             catalogs: Mutex::new(None),
             inbox: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
@@ -848,7 +935,7 @@ impl MountSource for NoNotifications {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     use pg_platform::mounts::{EventKind, Listed};
 
@@ -1219,5 +1306,97 @@ mod tests {
         watch.stop();
         drop(release);
         assert!(started.elapsed() < MOUNT_STOP_WAIT, "a hung read ends at its deadline, not the stop's");
+    }
+
+    /// A source whose first registration fails and whose later ones succeed; it counts the registrations asked for.
+    struct Retrying {
+        sink: Arc<Mutex<Option<Sink>>>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl MountSource for Retrying {
+        fn watch(&self, sink: Sink) -> io::Result<Box<dyn Watching>> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            *lock(&self.sink) = Some(sink);
+            Ok(Box::new(FakeWatch))
+        }
+    }
+
+    #[test]
+    fn a_registration_that_fails_then_succeeds_clears_the_devices_notice() {
+        let sink = Arc::new(Mutex::new(None));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let source = Retrying { sink: Arc::clone(&sink), asked: Arc::clone(&asked) };
+        let reader = reader_of(1, Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (watch, registration) = MountWatch::start(Box::new(source), reader);
+        assert_eq!(registration.map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
+        assert!(!watch.devices_notify());
+        assert!(
+            lock(&watch.shared.pending)
+                .iter()
+                .any(|n| matches!(n, Note::Post(Notice::MountsUnreadable { fault: MountsFault::DevicesUnavailable }))),
+            "the failed registration is posted"
+        );
+        // The next read registers again (the retry is due on the backoff, and a read does not wait for it).
+        let ticket = watch.request_read();
+        assert_eq!(watch.wait_for(ticket, soon()), Wait::Read);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the read tried the registration again, and it succeeded");
+        assert!(watch.devices_notify(), "the devices notify once the registration has succeeded");
+        assert!(
+            lock(&watch.shared.pending).iter().any(|n| matches!(n, Note::Resolve(Trigger::Op(Op::Mounts)))),
+            "the success clears the devices notice"
+        );
+        // The events of the source it registered reach the watch.
+        report(&sink, EventKind::Arrival);
+        watch.stop();
+    }
+
+    /// A reader of volumes `1..=count`, where `count` is read at each listing, so a test changes the table by changing it.
+    fn counting_reader(count: Arc<AtomicU64>) -> SystemReader {
+        let listing: pg_platform::mounts::Listing =
+            Arc::new(move || Ok((1..=count.load(Ordering::SeqCst)).map(listed_volume).collect()));
+        let identify: pg_platform::mounts::Identify = Arc::new(|l: &Listed| {
+            let volume: u64 =
+                l.guid_path.trim_start_matches(r"\\?\Volume{").trim_end_matches("}\\").parse().unwrap_or(0);
+            Ok(pg_platform::mounts::Probe::Identified(pg_platform::mounts::Identity {
+                volume,
+                device: None,
+                label: Some(format!("v{volume}")),
+            }))
+        });
+        SystemReader::new(listing, identify).with_deadline(Duration::from_millis(300))
+    }
+
+    #[test]
+    fn a_listener_that_calls_back_into_the_watch_does_not_deadlock() {
+        let count = Arc::new(AtomicU64::new(1));
+        let (watch, _) = MountWatch::start(Box::new(NoNotifications), counting_reader(Arc::clone(&count)));
+        // The listener holds the watch weakly, as the app's does, so it can call the watch's methods on the worker's thread.
+        let watch = Arc::new(watch);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let back = Arc::downgrade(&watch);
+        let counted = Arc::clone(&calls);
+        watch.add_listener(Arc::new(move || {
+            if let Some(watch) = back.upgrade() {
+                let snapshot = watch.snapshot();
+                let _ = Legend::of(&snapshot);
+                let _ = watch.serial_of(1);
+                let _ = watch.request_read();
+                let _ = watch.subscribe();
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        // A second volume: the table changes, so the listener is called on the worker's thread.
+        count.store(2, Ordering::SeqCst);
+        let ticket = watch.request_read();
+        assert_eq!(watch.wait_for(ticket, soon()), Wait::Read);
+        pg_testkit::wait_until(
+            Duration::from_secs(10),
+            || "the listener to return",
+            || calls.load(Ordering::SeqCst) > 0,
+        );
+        watch.stop();
     }
 }

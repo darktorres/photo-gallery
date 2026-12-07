@@ -361,6 +361,7 @@ fn forward_thumb_events(events: Arc<Bus<pg_thumbcache::Event>>, inbox: Arc<Inbox
 mod tests {
     use super::*;
     use crate::catalogs::path_of;
+    #[cfg(windows)]
     use crate::mount_watch::NoNotifications;
     use pg_model::ids::FileId;
 
@@ -517,6 +518,94 @@ mod tests {
         );
 
         app.shutdown();
+        drop(app);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A mounted volume whose catalog row does not exist yet is owed its name: the records worker retries on its timer, so
+    // the name is written once the row exists, with no request or table change to wake the worker in between.
+    #[test]
+    fn a_name_owed_to_a_volume_with_no_row_is_written_once_the_row_exists() {
+        use pg_model::location::Location;
+        use pg_platform::mounts::{Identify, Identity, Listed, Listing, MountPoint, Probe, ReadKey, SystemReader};
+
+        use crate::config::MountParts;
+
+        let dir = pg_testkit::run_folder("scratch_app", "records-retry").unwrap();
+        let guid = r"\\?\Volume{77}\".to_string();
+        let listing: Listing = {
+            let guid = guid.clone();
+            Arc::new(move || {
+                Ok(vec![Listed {
+                    guid_path: guid.clone(),
+                    points: vec![MountPoint::whole(pg_model::rules::PathRules::Windows.parse("Z:").unwrap())],
+                    key: ReadKey::volume_guid(&guid),
+                    device: None,
+                    fstype: String::new(),
+                    preset: None,
+                }])
+            })
+        };
+        let identify: Identify = Arc::new(|_| {
+            Ok(Probe::Identified(Identity { volume: 77, device: None, label: Some("Photos".to_string()) }))
+        });
+        let parts = MountParts {
+            source: Box::new(crate::mount_watch::NoNotifications),
+            reader: SystemReader::new(listing, identify),
+        };
+        let app = App::open(Config { mounts: MountsSource::Injected(parts), ..Config::in_home(&dir) }).unwrap();
+        let named = |app: &App| {
+            app.catalogs()
+                .with_catalog(|c| c.volume_records())
+                .map(|rows| rows.iter().any(|r| r.serial == 77 && r.label == "Photos" && r.guid_path == guid))
+                .unwrap_or(false)
+        };
+        assert!(!named(&app), "the start's pass found no row, so nothing is written yet");
+        // The row is made, as a folder's add makes it on the volume; nothing wakes the records worker.
+        app.catalogs().with_catalog(|c| c.add_root(&Location::volume_root(77)).map(|_| ())).unwrap();
+        pg_testkit::wait_until(
+            std::time::Duration::from_secs(20),
+            || "the volume's name in the records",
+            || named(&app),
+        );
+        app.shutdown();
+        drop(app);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A borrow of the catalog that starts after the close is refused: it would open the catalog again, and the connection it
+    // opened would never be closed. A borrower running across the close is the one that may still succeed.
+    #[test]
+    fn a_catalog_borrow_after_the_close_does_not_reopen_the_catalog() {
+        let dir = pg_testkit::run_folder("scratch_app", "closed-catalog").unwrap();
+        let app = App::open(Config::in_home(&dir)).unwrap();
+        let catalogs = Arc::clone(&app.catalogs);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reopened = Arc::new(AtomicBool::new(false));
+        let borrower = {
+            let (catalogs, closed, stop, reopened) =
+                (Arc::clone(&catalogs), Arc::clone(&closed), Arc::clone(&stop), Arc::clone(&reopened));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    // Read before the borrow: once the close has finished, a borrow must be refused.
+                    let after_close = closed.load(Ordering::SeqCst);
+                    let borrowed = catalogs.with_catalog(|c| c.volume_records()).is_ok();
+                    if after_close && borrowed {
+                        reopened.store(true, Ordering::SeqCst);
+                    }
+                }
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        app.shutdown();
+        closed.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        stop.store(true, Ordering::SeqCst);
+        borrower.join().unwrap();
+        assert!(!reopened.load(Ordering::SeqCst), "a borrow after the close reopened the catalog");
+        assert!(catalogs.with_catalog(|c| c.volume_records()).is_err(), "the closed catalog refuses a borrow");
+        drop(catalogs);
         drop(app);
         std::fs::remove_dir_all(&dir).unwrap();
     }

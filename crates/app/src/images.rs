@@ -434,13 +434,21 @@ mod tests {
 
     use crate::app::App;
     use crate::config::Config;
+    use std::collections::{BTreeMap, BTreeSet};
+
     use pg_catalog::fixture::{self, File};
     use pg_model::ids::FolderId;
+    use pg_platform::mounts::MountTable;
 
     /// The app over the home `dir`, on the fixture's drives: a folder the fixture writes by its path text
     /// (`fixture::state::add_folder`) is opened at that path.
     fn open_app(dir: &std::path::Path) -> App {
-        let mounts = pg_platform::mounts::Mounts::fixed(fixture::test_mounts(pg_platform::native::PATH_RULES));
+        open_app_on(dir, fixture::test_mounts(pg_platform::native::PATH_RULES))
+    }
+
+    /// The app over the home `dir`, on the drives `table` gives.
+    fn open_app_on(dir: &std::path::Path, table: MountTable) -> App {
+        let mounts = pg_platform::mounts::Mounts::fixed(table);
         App::open(Config { mounts: crate::config::MountsSource::Fixed(mounts), ..Config::in_home(dir) }).unwrap()
     }
 
@@ -710,5 +718,57 @@ mod tests {
         app.stop().unwrap();
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder on a drive the test's table does not have as connected: a file in it.
+    fn drive_folder() -> &'static str {
+        if cfg!(windows) { r"Q:\pg-test-drive" } else { "/pg-test-drive" }
+    }
+
+    /// The viewer's error for a photo in `drive_folder` on the drives `table` gives: its text, from an app over `table`.
+    fn error_on_drive(name: &str, table: MountTable) -> String {
+        let dir = pg_testkit::run_folder("scratch_app", name).unwrap();
+        let app = open_app_on(&dir, table);
+        let folder = drive_folder();
+        app.catalogs()
+            .with_catalog(|c| {
+                fixture::state::add_scan(c, 1, folder).unwrap();
+                fixture::state::add_folder(c, 1, folder).unwrap();
+                fixture::insert(c, &[File::new(FileId::new(1), FolderId::new(1), "photo.jpg", 10, 0)]).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let text = match app.images().full_image(FileId::new(1), View::Full) {
+            Err(e @ Error::Original(_)) => e.to_string(),
+            Err(e) => panic!("not Error::Original: {e:?}"),
+            Ok(_) => panic!("an image of a file on a drive that isn't connected"),
+        };
+        app.stop().unwrap();
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        text
+    }
+
+    // The viewer's message for a file on an offline drive comes from the reachability's answer, not from the gone original:
+    // the drive isn't connected, and the file is not looked for on disk (`an_original_that_is_gone_is_error_original` covers
+    // a connected drive whose file is missing).
+    #[test]
+    fn a_file_on_an_offline_drive_says_the_drive_is_not_connected() {
+        let text = error_on_drive("viewer-offline-drive", MountTable::empty(pg_platform::native::PATH_RULES));
+        assert!(text.starts_with("original unavailable: "), "{text}");
+        assert!(text.contains("its drive isn't connected"), "{text}");
+        assert!(!text.contains("locked"), "{text}");
+    }
+
+    // An unavailable drive (named by the records, its mount unreadable) says so: the reachability's other answer.
+    #[test]
+    fn a_file_on_an_unavailable_drive_says_the_drive_is_locked_or_unreadable() {
+        let rules = pg_platform::native::PATH_RULES;
+        let volume = fixture::location(rules, drive_folder()).unwrap().volume();
+        let table = MountTable::empty(rules).with_overlay(&BTreeSet::from([volume]), &BTreeMap::new());
+        let text = error_on_drive("viewer-unavailable-drive", table);
+        assert!(text.starts_with("original unavailable: "), "{text}");
+        assert!(text.contains("the drive is locked or unreadable"), "{text}");
+        assert!(!text.contains("isn't connected"), "{text}");
     }
 }

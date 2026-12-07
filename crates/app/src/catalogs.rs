@@ -2,7 +2,7 @@
 //! image and read work borrows from. Every connection is to the one catalog file, opened under the native rules.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use pg_catalog::{Catalog, Role};
 use pg_model::location::{Location, ShowLocation};
@@ -35,13 +35,23 @@ pub struct Catalogs {
     pool: Pool<Catalog>,
     /// Where the volumes are mounted: the catalog's locations are opened by it.
     mounts: Arc<Mounts>,
+    /// `true` until [`Catalogs::close`]. A borrower holds it for read while it uses a connection, so `close` (which takes it
+    /// for write) waits for the borrowers running, and the connections they return are closed with the pool; a borrower
+    /// that starts after `close` is refused, because the pool would open the catalog again.
+    open: RwLock<bool>,
 }
 
 impl Catalogs {
     /// The connections around `keeper`, which is open on the catalog at `path`; its locations are opened where `mounts`
     /// puts them.
     pub(crate) fn new(path: PathBuf, keeper: Catalog, mounts: Arc<Mounts>) -> Catalogs {
-        Catalogs { path, keeper: Mutex::new(Some(keeper)), pool: Pool::new(KEEP_CATALOGS), mounts }
+        Catalogs {
+            path,
+            keeper: Mutex::new(Some(keeper)),
+            pool: Pool::new(KEEP_CATALOGS),
+            mounts,
+            open: RwLock::new(true),
+        }
     }
 
     /// Where the volumes are mounted.
@@ -57,6 +67,10 @@ impl Catalogs {
     /// Run `f` with a catalog connection: an idle one, or one opened for it (and kept for the next borrower, up to a few).
     /// The window's reads do not come here: they go to the point lane (`Point`), which keeps its own connection.
     pub(crate) fn with_catalog<R>(&self, f: impl FnOnce(&Catalog) -> pg_catalog::Result<R>) -> Result<R> {
+        let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
+        if !*open {
+            return Err(Error::Failed("the catalog is closed".to_string()));
+        }
         self.pool.with(
             || Catalog::open(&self.path, pg_platform::native::PATH_RULES, Role::Keeper).map_err(Error::from),
             |c| f(c).map_err(Error::from),
@@ -64,8 +78,11 @@ impl Catalogs {
     }
 
     /// Close the pooled connections, then the keeper, so the last connection to the file deletes its WAL. Returns the
-    /// keeper's error when it could not close (the pooled connections' errors are not reported).
+    /// keeper's error when it could not close (the pooled connections' errors are not reported). After this every
+    /// [`Catalogs::with_catalog`] is refused.
     pub(crate) fn close(&self) -> Option<pg_catalog::Error> {
+        let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
+        *open = false;
         for catalog in self.pool.drain() {
             if let Err(e) = catalog.close() {
                 pg_platform::diag::failure("pooled_catalog_not_closed", &e.to_string());

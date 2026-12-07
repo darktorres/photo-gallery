@@ -1,6 +1,7 @@
 # Plan: background job, open items
 
 > Record: content as of commit `3ee33730`, 2026-11-28.
+> Superseded in part by `VOLUME_OFFLINE_PLAN.md`: the 15 s place TTL (`PLACE_TTL`) and the writer's 30 s offline recheck described here are gone (steps 12 and 13).
 > The Built notes below say what was built after that commit.
 > **Pruned 2026-12-01 (HEAD `5e5d0da9`).** Items the code does and whose named test exists were removed. Tests were not
 > run for this pass, so "complete" means the code and its test are present, not that the test was run and passed. What

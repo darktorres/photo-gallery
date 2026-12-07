@@ -48,7 +48,8 @@ read at once, and folders on one drive stay one stream.
 - **A disk whose backing can't be seen** (a virtual or file-backed disk, Storage Spaces, iSCSI, an unknown bus) may share
   a spindle with another such disk, so all of them are one opaque drive, in one lane, apart from the physical drives.
 - **If any library folder's drive can't be told**, every folder goes into one lane, as before the lanes. An unplugged
-  folder has no lane, and its files wait under the offline notice until the drive returns.
+  folder has no lane, and its files wait under the offline notice until the drive returns, and their queued writes wait parked on it: the writer
+  releases them when the drive is connected again (a change of the drives wakes it).
 - **No escape hatch.** `serial_drives` and `--serial`, which put every folder in one lane, are removed on both platforms
   (`docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`, phase B3). On Windows the setups they were for are refused (below). On
   Linux the gap is accepted: an opaque device and the real disk under it get separate lanes.

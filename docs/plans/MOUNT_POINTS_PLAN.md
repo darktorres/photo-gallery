@@ -1,6 +1,7 @@
 # Plan: mount-point roots, a stored root volume, waiting roots, and the shell's start folder (D-061)
 
 > Record: content as of commit `9d167729`, 2026-11-23.
+> Superseded in part by `VOLUME_OFFLINE_PLAN.md`: the 15 s place TTL (`PLACE_TTL`) and the writer's 30 s offline recheck described here are gone (steps 12 and 13).
 
 Claims are marked **verified** (run on this machine, or read in the code) or **predicted** (reasoned; the check that confirms it is named). Nothing here touches the owner's real catalog (`D:\PhotoGallery`): every run uses scratch folders and scratch catalogs.
 

@@ -1,6 +1,7 @@
 # Process library folders on different physical drives in parallel (lane per drive)
 
 > Record: content as of commit `3ee33730`, 2026-11-28.
+> Superseded in part by `VOLUME_OFFLINE_PLAN.md`: the 15 s place TTL (`PLACE_TTL`) and the writer's 30 s offline recheck described here are gone (steps 12 and 13).
 
 <!-- markdownlint-disable-file MD060 -->
 

@@ -1,6 +1,7 @@
 # Security and data-integrity flow review
 
 > Record: content as of commit `310eb178`, 2026-11-25.
+> Superseded in part by `VOLUME_OFFLINE_PLAN.md`: the 15 s place TTL (`PLACE_TTL`) and the writer's 30 s offline recheck described here are gone (steps 12 and 13).
 
 This report lists the findings of a flow-based review of the photo-gallery repository. The review started from each untrusted input and each persistent or destructive write, then traced it end to end across the files it touches. It was run as a read-only workflow and produced 189 findings across 37 flows.
 

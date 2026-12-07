@@ -18,7 +18,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
 - `platform` (`pg-platform`): the operating system behind portable functions: file identity, directory handles,
   priorities, processes, the console, the shared libraries loaded at run time, the folder dialog, verbatim paths, the
   system's units of names and arguments, the path rules this machine's paths follow (`native::PATH_RULES`; `model`
-  holds both rule sets as data), the facts about the volume a folder is on (`dir::RootFacts`, `dir::fs_type`, and
+  holds both rule sets as data), the drives' table (`mounts`: `MountTable`, its `status_of` by serial, and the generation `Mounts::generation` that counts its replacements), the facts about the volume a folder is on (`dir::RootFacts`, `dir::fs_type`, and
   which of them this system's folders are checked by, `dir::ROOT_CHECK`; the scanner decides from them), a path given
   as the catalog keys it (`names::normalize_path`, with a typed error the client words), a file's size and last write
   time (`file::stat`), and message boxes. No other crate's production code names a platform
@@ -71,7 +71,8 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   is `Catalog`'s methods, each concern's in an `impl Catalog` of its own module (`roots`, `lookup`, `work`, `borders`,
   `browse`, `queue`, `dups`, `pair`, `inbox`, `ledger`); `core` is the lifecycle.
 - `jobs` (`pg-jobs`): the parallel read/process/write pipeline the passes run on, the control a pass shares (progress,
-  pause, stop), the job thread and schedule, the panics it catches and the event bus.
+  pause, stop), the job thread and schedule, the panics it catches and the event bus. A `Notifier` (`service`) wakes a body from another thread, as a probe that answers
+  wakes the writer.
 - `thumbcache` (`pg-thumbcache`): the thumbnail cache, a SQLite file of its own (`thumbs.sqlite`, at the path the
   layout names), capped in bytes (`Cap`, which the front ends read from their own input).
 - `yandex` (`pg-yandex`): Yandex Images reverse search: the upload, the two result lists and the downloads (the only
@@ -112,7 +113,7 @@ Every directory under `crates/` is one package, named `pg-<directory>`. From the
   it). `App` opens from a `Config` and holds the services, each built on the ones below it and reached as
   `app.inbox()` (what the user is told, kept in the catalog), `catalogs()`, `prefs()`, `images()`, `reading()` (what
   the window shows, read off the UI thread), `views()` (the place the grid shows, saved views), `edit()` (ratings,
-  verdicts and marks), `library()` (the folders, the scan, the write-back) and `yandex()` (the reverse image search and its saves;
+  verdicts and marks), `library()` (the folders, the scan, the write-back; a drive change wakes the writer through `LibraryService::mounts_changed`) and `yandex()` (the reverse image search and its saves;
   `Config::yandex` says whether a recorded session that `--yandex-fixture` names answers in Yandex's place); `App`
   orders their shutdown. Beside them: the preferences file (`gallery.json`). What the user should hear is a notice posted
   to its inbox, which logs it.
@@ -475,10 +476,13 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   **3** toggles the fix mark (the rating bar's icons, which clear a lit verdict by a click), **R** / **Shift+R**
   turn left / right, Enter or double-click opens the viewer. A badge shows each rating's symbol, its verdict and fix mark, another a
   video's length (▶ 1:23) or the format of an animated image (GIF, APNG, WEBP), and ▭ borders found (struck out
-  when marked not a border). **B** shows on every thumbnail what cropping the borders would cut (remembered,
+  when marked not a border). A file on a drive that isn't connected shows a cloud with a slash in the bottom-right corner, and its drive's note when hovered. **B** shows on every thumbnail what cropping the borders would cut (remembered,
   shared with the viewer), **N** marks the selected file's borders as not a border, or takes the mark back.
 - **Viewer**:
   - ← → (or Backspace / Space) step; 4 pictures each way are preloaded.
+  - A picture whose drive isn't connected shows the cloud mark in the Hud, with the drive's note as its tooltip. When the
+    drive is back, the picture, its neighbours and a video or animation are loaded again without reopening the viewer. A
+    gone original shows its kept thumbnail as the whole picture, turned by the pending turns.
   - **0** and **5** rate and keep the picture, showing the rating's symbol for half a second (5 is the favorite). **↑**
     (pick) and **↓** (reject) set the verdict and move to the next picture, as do **1** (reject), **2** (maybe) and
     **4** (pick); **3** toggles the fix mark and moves on too. The rating bar at the bottom has six icons,
@@ -505,7 +509,7 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   - **Animated** GIF, APNG and WebP play the same way: our FFmpeg decodes all three. Qt's `AnimatedImage` has no
     APNG, and has WebP only with Qt's Image Formats add-on. They loop silently, without the transport bar; **K**
     pauses.
-  - **≈** (the rating bar) finds similar images on Yandex (`crates/yandex`, `crates/app/src/yandex.rs`, `YandexPanel.qml`): the photo is uploaded
+  - **≈** (the rating bar) finds similar images on Yandex (not for a file whose drive isn't connected: a notice says so, and nothing is searched) (`crates/yandex`, `crates/app/src/yandex.rs`, `YandexPanel.qml`): the photo is uploaded
     (a TIFF as a JPEG; a video is refused), and a panel shows its other sizes and the similar images, in Yandex's
     order. Each result's size is its file's, once downloaded: the sizes Yandex states can be far off (a 4860×6480
     listed for an 810×1080 file), so they are not used. A click
@@ -540,7 +544,8 @@ made while a list was on its way is kept. Startup times are in docs/reference/ST
   would land in the library is refused, and a file changed since its borders were found is skipped. JPEGs are
   cropped losslessly; their left and top cuts move inward to the 8 or 16 px block grid. PNG, uncompressed BMP,
   GIF and WebP are cropped exactly and re-encoded losslessly with every other chunk kept (a lossy WebP comes out lossless,
-  larger). A compressed BMP and a TIFF are cropped exactly and re-encoded, with their metadata copied by ExifTool.
+  larger). A compressed BMP and a TIFF are cropped exactly and re-encoded, with their metadata copied by ExifTool. An original on a
+  drive that isn't connected is counted as offline, not failed, and copies nothing.
 - Test hooks (for checking the UI without a screen; see `TestHooks.qml`): `--size=<px> --select=<n> --view=<n>
   --viewer-keys=LBNHK+1<>r<n>v<n>e --zoom=<x> --menu=views --apply-view=<name> --query=<json> --sort=<json> --filters=1
   --borders=1 --library=1 --save-view=1 --find-similar=<path> --yandex-preview=<n> --add-folder=<path> --save-crops=<folder>

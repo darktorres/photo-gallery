@@ -285,6 +285,8 @@ the record. Under dhat and offscreen the stage times were not comparable to the 
 - **The list** is 189,518 entries of 56 bytes (`struct Entry` in `crates/model/src/grid.rs`), 10.6 MB. Before the fixes its `Vec` was
   built without a size hint, so it doubled to 262,144 slots (14.7 MB, 4.1 MB unused) and was the peak. After the third
   fixes it is one block, sized to its exact count.
+  Note: `Entry` is 80 bytes now (its size is asserted at compile time, `crates/model/src/grid.rs`), not 56; the measurement
+  above was taken at 56 bytes and is kept as measured.
 - **The rest** after the third fixes: the rows (537 KB), the placeholders' RGBA (101 blocks, 290 KB, handed to Qt
   without a copy), and per-thread buffers and connections. The cached JPEGs are read into a per-thread buffer, so a
   cache hit allocates nothing in steady state.

@@ -128,7 +128,7 @@ byte is kept as bytes, and two names are equal exactly when their bytes are.
 - **Identity** is exact bytes, always (pairing, `replaced_by`, `unchanged`, `file_by_path`'s final check).
 - **Equivalence** (when two names are the same name) is the OS's, so it is `PathRules`'s: Windows = the NTFS upcase
   comparison; Posix = exact bytes (`IMG.jpg` and `img.jpg` are two files); macOS and ext4 casefold become new rules later.
-- **Order** is the catalog's canonical name order: the byte order of the equivalence key, then the id. Locale-aware,
+- **Order** is the catalog's canonical name order: the byte order of the equivalence key, then the exact name bytes, the volume and the file reference, not the row id (decided 2026-12-07). Locale-aware,
   natural-number order (ICU4X) is a presentation feature for the view layer, not part of storage and not in this plan.
 
 **Mechanism: an expression index on a registered deterministic function.** `files.name` stays `BLOB` (exact bytes). A
@@ -143,7 +143,7 @@ only in the index; the table keeps the name once.
   cannot run in the Linux CI), not the volume's `$UpCase` (not openable unprivileged, `BOUNDED_MEMORY_PLAN.md` §5), and
   not the toolchain's case folding that today's keys use (it moves with the Rust toolchain's Unicode version). The
   embedded table is deterministic across machines and testable on Linux. Its hash is the version stamp. The
-  bounded-memory plan's journal collation (`collation_key`) uses the same table.
+  bounded-memory plan keeps the same table for its journal code (§1.6).
 - **Order consequence:** the key's byte order is code-point order, which differs from NTFS's UTF-16-unit order only for
   supplementary letters against U+E000..U+FFFF. The catalog's order has to be deterministic and consistent with the
   equivalence, not equal to NTFS's. Visible difference from the lowercase key: upcase order puts `[ \ ] ^ _` after the
@@ -155,6 +155,7 @@ only in the index; the table keeps the name once.
   name under the same rule NTFS applies. (This text first said `ς`/`σ` are one name on NTFS; gate G2 showed they are
   not: NTFS keeps only uppercase mappings that round-trip, and `Σ` lowercases to `σ`.) The keys stay stored byte keys
   (334 rows), so `prefix_upper_bound` subtree ranges work unchanged.
+- **Collisions (decided 2026-12-07).** A collision at a place (the same parent and name key on the same volume, with a different directory identity) is recorded and not merged. Equal keys on different volumes are not a collision: they are different places, merged under the merged folder key (`mfolders`). A link needs no rule, since it is one name of one file.
 - **Version stamp:** the `key_version` mark exists (`KEY_ALGO_VERSION`, with `set_key_version` and `recompute_keys` in
   `crates/catalog/src/lifecycle.rs`). Its value becomes the embedded table's hash plus a key-format number, in place of
   the toolchain's Unicode version. When it differs on open, `recompute_keys` rewrites the folder keys, then
@@ -470,8 +471,7 @@ phase, then compile once. Never open the live catalog with a development build: 
 8. Docs: `crates/README.md` (the catalog paragraphs), `docs/plans/DATABASE.md`, `SCAN_OPTIMIZATION_PLAN.md` D1 (amended to
    say dropped on 2026-11-19), `REFACTOR_LEDGER.md`, `DECODE_ONCE_PLAN.md` (its `files_changed` and `order_key` mentions),
    `docs/webclient/WEB_CLIENT_DESIGN.md` (the Delta and the changes cursor owe their own `files_changed`, D2),
-   `BOUNDED_MEMORY_PLAN.md` (step 7.1 owes it too; steps 3.6, 4.1 and 7.4 in this plan's terms; its `collation_key` is
-   this key), `NTFS_MFT_SCAN_PLAN.md` (Catalog: D7 and D8 here), `UROCISSA_COMPARISON.md` (keyset paging on `order_key`
+   `BOUNDED_MEMORY_PLAN.md` (step 7.1 owes it too; steps 3.6, 4.1 and 7.4 in this plan's terms), `NTFS_MFT_SCAN_PLAN.md` (Catalog: D7 and D8 here), `UROCISSA_COMPARISON.md` (keyset paging on `order_key`
    becomes `(mid, key, id)`), `docs/reference/REFACTOR_MEASUREMENTS.md`, `docs/webclient/INCREMENTAL_SYNC.md`,
    `docs/webclient/WEB_CLIENT_*`, `docs/reference/PROFILING.md`, `START_PROFILE.md`, `NOTIFICATIONS_DESIGN.md`,
    `docs/perf/callgrind/1bb039084.md`, the header comment of `crates/thumbcache/Cargo.toml` (stale `thumb_folders`), and

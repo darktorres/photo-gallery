@@ -1,58 +1,121 @@
 # Bounded-memory catalog at 1B files: plan
 
-> Record: content as of commit `dc815d67`, 2026-12-02.
-> Plus the 2026-12-02 design review of the open ledger items (each design was checked against the code and corrected in its own step).
+> Record: content as of commit `4f6db808`, 2026-12-07.
 
 This plan makes every library-wide pass, the grid and the Qt edge run in RAM that does not grow with the library. Results
 stay identical (pairs, grid order, filters, counts) except where a deviation is stated. It covers SQLite and the schema,
 the scanner and pairing, the work lists, write-back, thumbnails, borders, PDQ pairing, the Duplicates filter, the grid,
 the folder tree and the Qt edge, and the verification harness.
 
-## Status (2026-11-25)
+## Status
 
-**Not started.** No phase is built. The plan was written on 2026-11-07, and the code has moved since: about 620 commits,
-including the removal of the command line, one lane per physical drive, a rebuilt pairing pass, a decode-free import, and
-the removal of every memory cap. This version re-bases every step on the code at `14856c5f` plus the working tree of
-2026-11-25. The 2026-11-07 text is in git: `git show 14856c5f:docs/plans/BOUNDED_MEMORY_PLAN.md`.
+The table is the status record for this plan. Each row is one step of §4, or a prerequisite outside this plan. Each state was checked against the code at this file's record commit: every symbol and file in Evidence was found there, and every open item that names a symbol or table was checked for its absence. Behaviour claims in Next were not re-run; where one was not re-checked, the row says so. A test or run in Evidence is dated and is not re-run here.
 
-How this version treats the old text:
+The states are **Built** (the code is in, and a test or run named in Evidence covers it), **Built, open items** (the code is in; Next lists what is missing), **Partial** (part of the step is in; Next lists the rest), **Not started**, **Blocked** (Next names the prerequisite), **Deferred** (the plan defers it) and **Moot** (the plan has dropped it). Decision ids are this plan's D-numbers (§1.3).
 
-- **Step and decision ids are kept,** because other plans cite them (D9, D27, D29, D35, 7.9 and others). A step that is
-  moot keeps its number, with one line saying why and what replaced it. Section 9 lists everything dropped.
-- **A design that shipped differently is rewritten onto what shipped.** The plan does not bring back a design the code
-  replaced for measured reasons (for example the per-scan seen set, the pairing queue and the thumbnail checkpoints).
-- **Line numbers are cited as of 2026-11-25 and will drift.** Find code by symbol.
+**Partly built.** Built: the `links` table and its writers (`baseline.sql:390`), the paged `mark_missing` sweep (3.3), the paged root removal (3.4, in part), the stoppable pairing (3.2), the counters and their triggers (2.6), the rebuild state machine (2.2) and the Upgrade's batches (2.5). Not built: the journal pass (3.9), the USN platform (1.6), the MFT reader and Phase 5 (PDQ). Most of Phase 7 is not built. The USN platform's privileged read is withdrawn (decided 2026-12-07).
 
-**Built since, by other plans (counted as done here):**
+| ID | Task | State | Evidence | Next |
+|---|---|---|---|---|
+| **Prerequisites outside this plan** | | | | |
+| Pre-1 | `CATALOG_SIZE_PLAN` phases 1 and 2 | Built | `docs/plans/CATALOG_SIZE_PLAN.md`, status of 2026-11-26 (phases built, gates passed on a scratch copy) | Its Verification steps 6 (benchmarks), 7 (the Linux pass with the named checks: reference keys, case-variant names, multi-volume pairing, upcase tests; `check-linux` ran the workspace tests, not these) and 8 (docs) |
+| Pre-2 | `NTFS_MFT_SCAN_PLAN` step 1, the links model | Partial | `baseline.sql`: `links` (:390); `directories` (:335, with `file_ref` at :338); `folders` with `volume`, `parent_id` and `present` (:313 to :322) | `links_present`, `links_order` and `folders.file_ref` (the file reference is on `directories`). The offline mark (MFT 1.12) has open items in `docs/plans/VOLUME_OFFLINE_PLAN.md`, and the screenshot check (MFT 1.13) is open there. §3.9 is blocked by the USN platform and its tables, not by the links model |
+| Pre-3 | Fork of `libsqlite3-sys`: `SQLITE_TEMP_STORE=0` | Built, open items | The rusqlite pin at fork commit `6f5c6da` (`Cargo.toml:173`); the define is in the fork's `photo-gallery-defaults`, which was not checked here | `just lint` and `check-linux` have not run with this pin. The fork's `master` has diverged; it was not touched |
+| Pre-4 | FTS5 off in the feature build | Built | `docs/plans/SECURITY_HARDENING_FIXES.md` §5 | The names index (7.16) turns it back on when started, through `LIBSQLITE3_FLAGS` or a feature |
+| **Phase 1. Shared foundations (no behaviour change)** | | | | |
+| 1.1 | Temp storage on disk | Built, open items | `schema.rs:133–135` (`temp_store = FILE`, `journal_size_limit` 64 MiB); `no_memory_temp` in `tools/boundaries.py:450` (recorded passing); NULL-volume rows closed by the `CHECK` at `baseline.sql:379`; `ORDER BY` fixes (the pending-import oracles end in `f.id`, `work.rs`); bench of 2026-12-02 on scratch: first scan 0.58 s on file temp against 0.49 s in memory, rescan within noise | `just lint` and `check-linux` with the new pin (Pre-3) |
+| 1.2 | Connection setup, roles, hooks, URIs | Built, open items | `role.rs` (roles; `writes()` at :79); `Catalog::open(path, rules, role)` (`open.rs`); `attach_uri` (`platform/src/sqlite.rs:97`, used at `rebuild.rs:1282`); one progress handler (`dbfile/src/progress.rs:23`), its calls counted under `instrumented` (`progress_calls`, :75); `wal_high_water` (:52); `guard_writes` at the three production opens (`open.rs:93, 204, 289`); seven production write tags: `scan.displace`, `scan.changed`, `scan.moved` (`writers.rs:535, 162, 182`), `roots.mark_missing` (`roots.rs:634`), `removal.hide` (`removal.rs:177`), `upgrade.held` (`upgrade.rs:537`), `pair.identity` (`pair.rs:1008`); each statement is compiled per run by `execute_write` (`dbfile/src/write_tag.rs`). Tests recorded 2026-12-02 (`pg-dbfile` 23; `pg-catalog` 550 in both configurations), not re-run | The WAL hook keys by the main file's open path, not the database it names (not re-checked). The read census (D31: a VFS shim with `read_tag`) is not built: no `read_tag` exists. The `instrumented` authorizer has not run in the verification harness (Phase 8); the driver's manual instrumented run exited 0 |
+| 1.3 | Guard toolkit | Built, open items | `fixture/plan.rs`: `Plan::of`, `steps_of`, `assert_streaming`, `assert_temps`, `assert_bounded`, `assert_write_fanout`, `with_billion_stats`; no ad-hoc `EXPLAIN` in `browse/read/tests.rs`, `pair.rs` or `lifecycle.rs` | The guards without statistics do not yet run before `with_billion_stats` (`ANALYZE`). `query/src/lib.rs` and the `examples/` probes keep their own `EXPLAIN` on purpose: a catalog dependency would be a layering cycle |
+| 1.4 | Write discipline | Partial | `transaction.rs`: ticket gate (FIFO, with a 1 s yield) and `Patience` (:58); `WriteBatch` (`batch.rs:52`), whose one production caller is the Upgrade (`upgrade.rs:192`); P pinned at 2 pages per row (`missing_writes.rs:110`), measured at 1, with test `a_driving_row_writes_no_more_pages_than_the_pin` (`missing_writes.rs:116`); the flush-busy behaviour answered from the vendored SQLite 3.54.1 source | WAL ceiling not enforced: `hold_wal_under_ceiling` (`batch.rs:155`) runs one PASSIVE and one RESTART, drops the RESTART's busy result, sleeps and begins anyway; the stoppable loop of D18 is not built; `wal_frames` drops `pnCkpt`. Two values of P: `PAGES_PER_ROW = 40` (`batch.rs:32`) and `P_PIN = 2` (`missing_writes.rs:110`); the bound gains K. `WriteBatch::new` (`batch.rs:77`) does not refuse a non-WAL database; a busy from the flush does not yet mean "commit now"; the test on a WAL file with a 5 s reader and the `set_rating` test (within 150 ms, needs the desktop app) are not built |
+| 1.5 | Keyset and subtree primitives | Built | `keyset.rs` (`KeySeek` :57, `next_page` :211); `subtree.rs` (`FolderPages` :47, `SkipMerge` :196, `paged` :356); `under_range!` (`sql.rs:61`); `SkipMerge` is read by the mark-missing sweep (`roots.rs:656`) | — |
+| 1.6 | `pg-spill` and platform primitives | Partial | `pg-spill`: `ExtSort` with `merge_reduce` (`extsort.rs:89`; grouping tests at :382 and :417), `SpillQueue` and `SpillStack` (`spill.rs:120, 34`), `PagedFile` (`paged.rs:15`), `codec`, `ReorderSpill` (`reorder.rs:28`), `ScratchRoot` (`scratch.rs:67`); `forbid(unsafe_code)` at the root (`lib.rs:8`). `platform/src/file.rs`: `Staged` (:245), `read_at`, `write_at`, `is_out_of_space`, `sweep_staged` (:325; run on open, `open.rs:185`; test `the_sweep_removes_a_crashed_temporary_and_keeps_a_held_one`, :832). The upcase table and `PathRules::name_key` (`model/src/rules.rs:287`) | Not in `crates/`: the USN platform (`usn.rs`, `token.rs`, `Journal`; MFT build step 2), `detachable()`, `mount_root`, `peak_private_bytes`, `probe_entry`, `access_projection`, `unpriv_selftest`, `VolumeGuard`, `first_call`. Collation is retired (decided 2026-12-07): `collate`, `collation_key`, `is_table_independent` and `collation_ok` are not in `crates/`. Open: the codec's caller-defined flag bits, one extra varint and a block close at a frame count (§1.6), for the walk's frames (3.1) |
+| 1.7 | `pg-model` shared types | Built, open items | `ItemRef`, `GlobalRow` and `ListEpoch` derive serde (`model/src/grid.rs:91–127`); `FolderCache` (`path.rs:134`) with its 8 MiB LRU test (`path.rs:328`); `LayoutY` (`num.rs:205`) with `layout_sums_associate_exactly` (`num.rs:307`) and base-relative conversions | `desktop/src/shell.rs` still passes ids as `f64` (§7.9). Band edges 0–7, 8–15, 16–22, 23–31 are provisional until §5.0 sets them |
+| 1.8 | `pg-jobs` pipeline and progress | Partial | pipeline: `run_feed`, `batched_feed`, `Ended`, `Order`, `SpillCodec` (`jobs/src/pipeline.rs`); `Control::lower_total` and `raise_total` (`jobs/src/control.rs:650, 656`); `PassPhase::PreparingCatalog` and `PreparingPhase` (`model/src/progress.rs:114, 116`); `PreparePhase` in `pg-model::progress` (:34); the `msg-prepare-*` keys (`wording/locales/en/text.ftl`) | The producer (§2.7): a root `Control` passed into `App::open`, an adapter for `PrepareProgress`, and `Control::set_total` (not in the code). Drop `PassPhase::Rebuild` (still in `jobs/src/control.rs:250`, `desktop-library/src/lane_model.rs:70`, `wording/src/lib.rs:319`). Journal notices `JournalInactive`, `JournalWrapped`, `JournalBaseWrapped`: not built; §3.9 produces them. Tier-1 phases wait for §5.0. Pass crates still use the slice wrappers until §4.1 moves them |
+| 1.9 | Lease helper | Moot | Replaced by D16: the lease is a `kind` column on `scan_leases` (`baseline.sql:217`); a new lease kind reuses `crates/catalog/src/lease.rs` | — |
+| **Phase 2. Schema, rebuild, upgrade and startup** | | | | |
+| 2.1 | Baseline objects | Partial | `files` with `borders_due` (`files_borders_due`, :508), `files_identity` (:440), `files_present_order` (:505), `folders_path_key` (:443), `folders.present` with its triggers (:857–868); `file_writes` parked columns and partial indexes (:466, :468); `write_parked_roots` (keyed by `folder_id`) and `write_parked_folders` (:266); `root_removals.cursor` (:238); `hash_runs` and its triggers (:420, :891–994); `counts` with its 14 triggers (:1017); `log_horizon` (:1184); `files_unpark_writes` (:1249); `files_borders_stamp` with the `bulk` condition (:1231, :1281); `CHECK (volume IS NOT NULL OR missing = 1)` (:379); `scan_leases.kind` (:217); `files_log` link-keyed as `(seq, link_id, kind)` (:409); `links` with `links_mn`, `links_fm`, `links_name`, `links_file` (:486–497); `thumb_epoch` seed (:1300); `files.content_gen` (:374) | `files_unpaired` keyed on `folder_id` (the index is on `files(id)`, `baseline.sql:513`). `links_present`, `links_order`, `folders.file_ref`. `scans.kind`, `scans.usn_state`, `scans.root_key` (`scans` has id, folder, started and finished; :12). `files.own_from`, `files.own_usn`, the USN journal tables, `folder_journal` (3.9). `pdq_indexed`, `pdq_near` and the PDQ tables (5.0). Seeds `view_epoch` and `built_token`. `bulk_walks` (4.1). `files.hashes_due`; `hashes_owed` is still there (:224). `files.name_key` and its index (the name index is `links_mn`, `baseline.sql:486`; the design text says `files_mn`). `thumb_forget`. `root_removals.discard`. `files_unpark_writes` widened to every change, with `attempts = 0`. `folders_shown`. The plan's `(seq, id, what)` shape of `files_log` is not built (the code has `(seq, link_id, kind)`). Flag-2 exit triggers, and `counts.stale` and `counts.borders_stale` |
+| 2.2 | Catalog rebuild | Built, open items | state machine Start → Copy → Index → Verify → Derive → Finish → Swap (`rebuild.rs`); manifest written by `Staged` (:1749); `rebuild_progress` (:84, :543); resume by digest; `attach_uri` (:1282); errors `Rebuilding`, `RebuildBlocked`, `KeptChanged`, `NoSpace`, `OutOfSpace` (`error.rs:187–226`); `recompute_keys_all`, paged by folder id (`upgrade.rs:708`) | Salvage: one corrupt page empties the catalog (`restart_without_rows`, `rebuild.rs:1768`). Copy every rowid table by `rowid`, and fold `copy:borders` (`rebuild.rs:1351`) and the `volumes` step into the batched copies. Verify in `CARRIED` order (today by table name). The keys step still runs after the copy as `copy:keys` (`rebuild.rs:1325`), O(F²); `rebuild_folder_map` is not built. The `view_epoch` seed. A `SQLITE_FULL` test and the kill-and-resume child-process test. Swap identity by `built_token` (D23) is not built. A cancel (`PrepareProgress::stopped()`, `Error::Cancelled`) is not in the code. The doc comment at `schema.rs:16` names `carry_rows`, which no longer exists (`carry_rows_oracle` is the test oracle) |
+| 2.3 | Post-freeze migration machinery | Deferred | `RELEASED` is empty (`classify.rs:12`) | Built at the first release, or earlier if 7.17 is built (it needs Shadow) |
+| 2.4 | Writers adapted to the new columns | Built | `AnalysisWriter`, `BordersWriter`, `work.rs`, `lifecycle.rs`, `fixture/state.rs`; `ScanWriter` and `mark_pending` reviewed in the same pass; trigger coverage includes the 14 `counts_*` triggers | — |
+| 2.5 | Upgrade: version recomputes off the preparation | Built, GUI not run | steps in `upgrade.rs`; `begin_marks` (:225) is O(1); `set_bulk` (:436), which the stamp triggers read (`baseline.sql:1273, 1282`); `skip_while_upgrading` (`error.rs:348`); `recompute_keys_all` (`upgrade.rs:708`); the held step tags its write `upgrade.held` (:537); the upgrade lease is the `scan_leases` row with `kind = 'upgrade'` (`baseline.sql:212`); progress shows the due steps (counts option C, decided by the user) | The GUI rendering of the progress line (the Qt crates are not built). The bulk walk's second stream for flag-2 rows, which Pass B stands in for (§4.1 design; needs the 2.1 exit triggers). The gate for flag-2 rows opens when Pass A ends. Pass B goes once the stream exists. The Keys step rewrites `name_key` in pages, and `REINDEX links_mn` (`upgrade.rs:571`) goes, with a test for the key-version window. Counter-family recounts, shadow steps, the concurrent-writes proptest |
+| 2.6 | Counters and status | Built, open items | `counts` row and its 14 triggers (`baseline.sql:1017`); `status` reads the row (`lookup.rs`), and `old_status` (`lookup.rs:311`) is the test oracle; `WriteStatus.queued` shows `writes_left` (`queue.rs:247`); `failed_retryable` counts import failures whose retry is set (0 today, so it needs a test once retries exist); `counts.bulk` is set by the Upgrade and read by the two stamp triggers (`baseline.sql:1273, 1282`) | PDQ band and identity counters (their tables do not exist yet, §5.0). `status()` still runs one `count(*)` over `present_pdq_pairs` (`lookup.rs:301, 327`) |
+| 2.7 | Startup off the GUI thread | Not started | — | Needs a Qt build; it is also where the preparation producer (§1.8) belongs. The open worker also covers `Point::start`, `Inbox::start`, `open_thumbs` and the start reads, which `App::open` blocks on today; Close and Quit set the `Control`'s stop (§2.7) |
+| **Phase 3. Scanner and pairing** | | | | |
+| 3.1 | Walk | Partial | `scan/src/walk.rs`, `frames.rs`, `order.rs`; identity set `temp.scan_ids` (`seen.rs:25`); seen set `temp.scan_seen`, created by `ensure_seen` (`roots.rs:483`) and inserted by the pairing probe (`pair.rs:1015`); frames spill past `FRAMES_RAM` = 16,384 (`walk.rs:88`); the walk is split into leaf modules (`scan/src/lib.rs:62–76`); the pairing is stoppable and called from the walk (`walk.rs:1429`); skipped folders go to `temp.scan_skips` (`roots.rs:495`) | Pooled offers only for RAM frames (a spilled folder walks on the main thread). The two-stage split: the lister emits a classified stream, and the Dirty consumer waits for 3.9 (MFT build steps 1 to 3). No sorter (decided 2026-12-07), so `SortedSink` (`order.rs:113`) is built but unwired (`order.rs:21`). Frames relative to their parent: an ancestor stack; a frame holds its key, chain and full path today, about 290 B at depth 6, against a bound of 27 + 2 B per name unit. `Walker.skipped: Vec<Skip>` still grows with the skipped folders. A stopped pairing is recorded as incomplete: today `mark_missing` and `finish_scan` still run, and tiers 2 and 3 are skipped (not re-checked). Cloud entries are not skips: there is no Cloud Files tag check, and the walk keeps the row (`scan/src/tests.rs:179`). Verify `volumes.serial` is indexed |
+| 3.2 | Scan identity pairing | Partial | `pair_after_scan_stoppable` (`pair.rs:187`), with its stop flag and its resume position in `temp.pair_cursor` (`pair.rs:210`); ambiguous-set spills; `SkipCover` (`subtree.rs:313`); oracle `reference_pair` (`pair.rs:2201`); the walk calls it with its stop check (`walk.rs:1429`) | `files_unpaired` keyed on `folder_id` (not built: the index is on `files(id)`, `baseline.sql:513`). `unpaired_with_data` (`pair.rs:521`, `INDEXED BY files_unpaired`) joins through the links, so it counts the library's unpaired rows, not the root's |
+| 3.3 | `mark_missing` | Built | paged sweep (`FolderPages` and `SkipMerge`, `roots.rs:656`); `sweep_ledger` (:648) and `write_marks` (:623); oracle `reference_mark_missing` (:1466); skips with a `failure` flag in `temp.scan_skips` (:495); per-row marks tagged `roots.mark_missing` (:634) | — |
+| 3.4 | Root removal | Partial | paged `hide_pages` (`removal.rs:142`) and `drive_one` (:431); `root_removals.cursor`; links deleted in pages (`DELETE_LINKS`, :94; `DELETE_UNLINKED`, :103); per-row hide tagged `removal.hide` (:177) | Discard as a drive mode (`root_removals.discard`), paged and resumable: `discard_removal` (`removal.rs:336`) still deletes every remaining file in one transaction and then sweeps the cache. `delete_empty_folders` per `FolderPages` page (today one statement under the root, `removal.rs:686`). `finish_folders` (`removal.rs:659`) deletes `scans` by `root_key`, which is not built, so the history is unbounded. `removal_files_of` (`removal.rs:296`) runs one `count(*)` per marker; `temp_leftovers()` is not paged; `under_marker` reads every marker per call. Delete `adopt_hidden_folders` (`removal.rs:247`; D1) |
+| 3.5 | Outbox | Built, open items | `spill_outbox` past `OUTBOX_SPILL` (= `SWEEP_BATCH`, 1,000; `pair.rs:555`; `types.rs:144`) into `temp.pair_outbox`; `drain_pair_outbox` in pages (`pair.rs:592`); `after_pairing` forgets through `ThumbCache::forget_many` (`library/src/passes.rs:94`) | The outbox is lost on a quit or crash (RAM lists, then a temp table). It becomes `thumb_forget`, written in each pairing batch's transaction, and the RAM lists and `spill_outbox` go. `drain_pair_outbox` takes `&AtomicBool` (`pair.rs:592`), not `&dyn Fn() -> bool`. The drain also runs at the start of each Thumbs pass and once in `App::open` |
+| 3.6 | `import --again` | Moot | The command line is gone: no `--again` in `crates/` | — |
+| 3.7 | Housekeeping (`prune_files_log`) | Built | `prune_files_log` (`lifecycle.rs:557`), with `LOG_KEEP` 1,000,000 and `LOG_PRUNED_TO` 512,000 (:546, :548); called after a walk from the Scans pass (`library/src/passes.rs:171`); the `files_log` comment (`baseline.sql:407`) describes it | — |
+| 3.8 | Missing-writer allowlist and fan-out | Built | `missing_writes.rs`: `ALLOWED` (16 entries, :19) and `FILES_ALLOWED` (:48), checked against the source; the authorizer's own test (`dbfile/src/write_tag.rs`) | — |
+| 3.9 | Journal pass (MFT build step 4) | Blocked | — | MFT build steps 1 to 3 (the catalog model, the USN platform (1.6), the walker) and the journal tables of 2.1, none of them built. The walk changes for the pass (MFT 2.12) and the Dirty consumer (3.1) wait on it |
+| **Phase 4. Work lists, write-back, thumbnails** | | | | |
+| 4.1 | Work-list cursors | Partial | keyset cursors (`cursors.rs`; `KeySeek::next_page`, `keyset.rs:211`); the `import`, `borders` and `thumbs` passes use `batched_feed`; `FolderCache` returns `Arc<[u8]>` (`path.rs:162`) | Hashes: each start reads the whole owed set and external-sorts it, every lane reads every volume's rows, and a lane stop discards the build. Design: the `files.hashes_due` index walk (§4.1). `OwedWalk` (`cursors.rs:195`), its ExtSort path and `key_probe` (`cursors.rs:145`) go. The bulk walk's second stream waits on §2.5 |
+| 4.2 | Borders pass on the cursor | Built | the borders pass runs on the cursor, with a per-page `file_failures` probe (`Cursor::failures_among`, `cursors.rs:250`) and a flush at each end; `files_borders_stamp` stamps `changed` and `seq` (`baseline.sql:1281`); the separate borders clock is gone (no `borders_seq` in `crates/catalog`); `lower_total` for skipped rows in the import, borders and placeholder feeds (D6) | — |
+| 4.3 | Write-back queue | Partial | `next_write` with at most 2 × `MAX_ATTEMPTS` (5) probes of `file_writes_ready` (`queue.rs:457`, `READY_PROBE`); parking (`queue/park.rs`); the prober (`writeback/src/prober.rs:76`); streamed sniff, hash and copy (`writeback/src/file.rs`); the unpark trigger (`baseline.sql:1249`); `rotate` (`edit/src/rotate.rs:39`) is exempt from the 64 MiB test by decision, with its peak documented; the stale `park.rs` comment is fixed (`queue/park.rs:17–20`) | Not streamed: the rating read-back, the ExifTool orientation check and the recovery's `tag_of` read whole files (`Meta::read` takes a slice; the plan's fix is a `Read + Seek` walk of the metadata blocks). `rotate` returns `Outcome::Rewritten(Vec<u8>)` (`rotate.rs:30`) and should stream to the staged temp. The gigabyte test is `#[ignore]` and only estimates the peak. A job whose file is missing counts each NotFound as an attempt and ends as a dead row (confirmed). The missing-file wait is not built: park at no attempt, queue a scan of the folder, never drop for `missing = 1`, show "waiting for `<file>`", offer Retry only for curable failures |
+| 4.4 | Thumbnail cache layout | Built, open items | tables `entries_height`, `entries_height_lru`, `height_totals` and `chunk_heights` (`thumbcache/src/schema.rs`), whose triggers delete a row at count 0 (:99, :112); heal meta keys; `CACHE_VERSION` 1 (`model/src/versions.rs:52`) | The heal walk steps through every chunk index from 0 (`heal_chunk` steps `heal_next` by one, `maintenance.rs:80`), so its cost grows with every put ever made. It should jump to the next non-empty chunk (§4.5) |
+| 4.5 | Cache writer ops | Partial | K-way eviction over `entries_height_lru`, 1,024 victims per step (`writer.rs:38`); heal in 65,536-id chunks (`HEAL_CHUNK_SHIFT` = 16, `maintenance.rs:33`); `TotalsFixed` only when totals were off; inbox cap of 32 MiB on `PutOne` (`writer.rs`, the test near :935); the damage move-aside is covered by the `damaged` meta key (§4.6) | The heal does not jump to the next non-empty chunk (`maintenance.rs:80`; the 4.4 item) |
+| 4.6 | Thumbnail rounds, paged | Partial | keyset walk per volume over `files_present_order` (`work.rs:170`, `thumb_walk_page`); `thumb_failures_among` (`work.rs:207`); `checkpoints.walk` and `meta.full_memo` (`thumbcache/src/writer.rs:647`); the changes merge's `bad` list spills through `pg-spill` (`thumbs/src/pending.rs:857`); the pending tests' fixture uses the native path rules (recorded at `fe136ad9`) | `thumb_candidates(None)` (66.8 s) is reached only when a checkpoint is ahead of the catalog (`work.rs:91`). Design: one check per cache open, in one cache transaction, of checkpoints and walk rows against the catalog's clock (reset all, bump `checked.evictions`); `since` becomes required and returns `Ahead`; the unpaged form becomes test-only. One new volume makes every volume walk: `checkpoint_since` (`thumbcache/src/reader.rs:29`) takes the minimum over volumes, and only volumes without a checkpoint should walk. A plan guard on `entries_at` |
+| 4.7 | `thumbs::run` | Partial | `needed` is an `Option` (`thumbs/src/lib.rs:101`); every end writes failures and, when complete, the checkpoint; a stopped pass keeps none of a read-ahead batch that arrives after its stop, and its pages go into the resume point (tests recorded 2026-12-02) | The walk position is saved when a pass ends short, not per batch, so a crash restarts the walk. Design: the position rides in `Op::Put` and commits with the thumbnails; the catalog's failures and clears commit first; the saved position is the per-volume low-water mark of unsettled pages; a full cache saves its position too |
+| 4.8 | `borders --csv` and `--import-review` | Moot | Both flags are absent (no hits in `crates/`); the clap CLI remains (`crates/driver/src/main.rs`) | — |
+| **Phase 5. PDQ pairing at 1B** | | | | |
+| 5.0 | Design round (before build) | Not started | — | A design document: the on-disk store, the join's shape, the dense-cluster path, the id-set replacements, and the residuals R-PDQ; needs your review. Decide the PDQ band edges with the join (D25, D26) |
+| 5.1–5.10 | Build of the tier-1 layout | Blocked | — | On 5.0; renumbered by the design round |
+| **Phase 6. The Duplicates filter, and duplicate groups** | | | | |
+| 6.5 | Duplicates filter | Built, open items | `query/src/lib.rs` uses `hash_run!` (:441, :443) in place of `present_analysis!`; status-crossing triggers (`baseline.sql:1211, 1219`); missing members at 0↔1 are not stamped, by decision (§6.5, D27) | The PDQ part (`pdq_pairs` EXISTS, `query/src/lib.rs:83`) stays until §5.0. The §6.5 property test (a delta since S equals a full recompute, including a file that flipped while missing and came back) is not built. `analysis_file_hash` and `analysis_pixel_hash` (`baseline.sql:432, 434`) are not dropped yet |
+| 6.1–6.4, 6.6–6.8 | Duplicate groups | Deferred | — | Until `docs/plans/PLAN.md` M3 is planned (Q-N2, decided) |
+| **Phase 7. Grid, browse, tree, Qt edge, edits** | | | | |
+| 7.1 | Paged ChangeFeed (`files_log`, `view_epoch`) | Partial | `files_log` in today's shape (`baseline.sql:409`); `files.changed` and `files.seq` with their triggers (`baseline.sql:368–369`) | The cursor-paged feed; the `view_epoch` seed; the behavioural column test |
+| 7.2 | Facets as chunked steps | Not started | — | Contribution log |
+| 7.3 | Reader lanes with List coalescing | Not started | — | — |
+| 7.4 | `build_run` | Not started | — | Its entries are links (the links model is in place, §1.3) |
+| 7.5 | `refresh_run` | Not started | — | — |
+| 7.6 | Directory (layout checkpoints) | Not started | — | Probe findings are recorded in the plan; the design is not final |
+| 7.7 | Client grid | Not started | — | RefBook, checkpoints |
+| 7.8 | SlotWindow | Not started | — | Golden ListView table: `golden/listview_rules.json` is not in the repo |
+| 7.9 | Desktop Qt edge | Not started | `crates/desktop/src/shell.rs` | P7 (the controller as sole writer) and the move-from-none rule (recommended, not confirmed) are open |
+| 7.10 | QML WindowView | Not started | — | Needs a Qt build |
+| 7.11 | Folder tree | Not started | `FOLDER_COUNTS` (`crates/catalog/src/browse/read/tree.rs:11`) reads `links` only, through `links_fm`; `folders.present` has no reader | The rewrite. The 53.6 s cold figure is from an earlier whole-files query and is not re-measured |
+| 7.12 | Folder picker (non-Windows) | Not started | — | — |
+| 7.13 | Crops | Not started | — | — |
+| 7.14 | Live pages | Not started | — | The plan has no detail for this step |
+| 7.15 | Edit worker | Partial | the window-writes thread (`crates/desktop-core/src/worker.rs`) already carries ratings, turns, border marks and settings (D33) | The edit worker itself (D33) |
+| 7.16 | Name index (`names.sqlite`) | Not started | — | Needs FTS5 in the fork (Pre-4): off in the feature build |
+| 7.17 | Opt-in range indexes | Not started | — | Needs §2.3 Shadow |
+| **Phase 8. Verification harness, ledger, lints, docs** | | | | |
+| 8.1 | Generator (`crates/scale`, `synth`) | Not started | `tools/profiling/synthetic_library.py` exists; it writes files, not a catalog | Synthesize a catalog with trigger-maintained values checked against recounts |
+| 8.2 | Ledger (`just plans`) | Not started | — | Statement tags; class, temps, fan-out and total order; the read-transaction census from the VFS shim (§1.2), beside the sampled live WAL against the ceiling (D31); the missing-writer allowlist (3.8); open findings |
+| 8.3 | Lints | Partial | `no_memory_temp` (`tools/boundaries.py:450`); `spill` in the layer file (`tools/crate-layers.txt`); module-graph cycles at 0 (recorded 2026-12-02) | `pending_now` and `taken_now` usage lint (the macros are in `query/src/exact.rs:54, 75`); the Qt-edge lint, autoindex, FK-index, no-upsert-on-analysis and no-REPLACE lints (2.1); no bare `unchecked_transaction` for a read outside a tagged read (D31) |
+| 8.4 | Assert scenarios | Not started | — | `huge-list`, `huge-keys` |
+| 8.5 | Docs | Not started | — | `docs/SCALE.md` is not in the repo (§8 names it); `docs/plans/DATABASE.md` and the reference docs |
+| 8.6 | Calibration of cost constants | Not started | — | Needs the scale runs |
+
+The build order of the USN and journal pieces is the MFT plan's: `docs/plans/NTFS_MFT_SCAN_PLAN.md`, "Build order".
+This plan's journal schema is MFT build step 1 (§2.1), its USN platform is step 2 (§1.6), and its journal pass is step 4 (§3.9).
+
+**Built by other plans, counted as done here:**
 
 - The import stores header facts only; hashes and PDQ are the Hashes pass, and pairs the Pairing pass (`pg_import::hashes`,
   `pg_import::pairs`). The import-time PDQ session (`pdq_hashes`) is gone (D13).
 - Missing-file writes are per row in `mark_missing` and in the removal's hide step (D10, partly).
 - `recent_errors` returns the latest errors first (`crates/catalog/src/queue.rs`, part of 4.3).
 - Ratings, turns, border marks and settings are written on a "window writes" thread, not the GUI thread
-  (`crates/desktop/src/worker.rs`, part of D33 and 7.15).
+  (`crates/desktop-core/src/worker.rs`, part of D33 and 7.15).
 - `files.changed` and `files.seq` with their indexes and stamping triggers exist (`docs/plans/DECODE_ONCE_PLAN.md` Phase 4,
   the first form of 7.1).
 - Indeterminate progress: a total of 0 means unknown, and the lane row draws it (Q10).
 
-**Measured 2026-12-01, on the live catalog** (`D:\PhotoGallery\catalog\catalog.sqlite`: roots `E:\Wow!™` and
-`C:\...\Nova pasta`; 97,553,199 `files`, 4,646,789 `analysis` rows, 4,646,789 `hashes_owed`, 559,138 `folders`, 92,903,584
-pending imports). Each statement ran once, read-only, with a 120 s cap. The app was not running. The Python stand-ins for
-the app's `path_name_key`, `pg_ext` and `pg_contains` functions mean the plans are real but the name ordering was not
-recomputed. The app's bundled SQLite, not 3.49.1 with no statistics, may choose other plans. The figures:
+### Validation record
 
-- Folder tree: `FOLDER_COUNTS` (a full scan of the files index for present-file counts per folder) 53.6 s cold, 13 s
-  warm (the app's log). `FOLDER_SIZES` (folders only) 0.38 s.
-- Pending import: count 23.4 s; the list did not finish in 120 s (46 M rows).
-- Thumbnail candidates (`thumb_candidates`): 66.8 s over 4,646,789 rows.
-- Owed placeholders: 23.0 s. Hashes list: 16.2 s (count 3.7 s). Borders list: 16.4 s (count 3.9 s).
-- Pairing: the identity id set 46.3 s over 97,553,199 ids; the present sets 6.7 s and 3.3 s.
-- Recursive grid of the E: root (bound and list) and its facets: neither finished in 120 s.
-- Library start, the missing-file scan: 5.7 s to find 2,818 rows.
-- `status()` (the driver's command, not the window's): 6.3 s, 6.0 s and 26.0 s for its three counts.
-- Not timed: the name search (a per-row function, so a scan of the scope on every edit), the duplicates filter (a correlated
-  check per row), `mark_missing` on a whole root, and the one-off version recomputes (they write).
-- Fine: ledger counts and lists, failures, inbox, and indexed lookups by id, path or stamp, all under 10 ms.
+These are recorded runs, not re-run here.
+
+- At `fe136ad9` (2026-12-02): `just lint` exit 0 (fmt, clippy with `-D warnings`, `cargo doc`, machete, lockfiles, boundaries, ruff, markdownlint, QML lint); `just check-linux` exit 0 in `pg-dev` (lint, cargo-deny, both module-cycle checks, the workspace tests with `--features pg-driver/fault`, the Python tools tests (280), the eval decoders, the QML tests).
+- Later on 2026-12-02: `pg-model`, `pg-platform`, `pg-spill`, `pg-thumbcache`, `pg-jobs` and `pg-wording` library tests (before the instrumented authorizer work); `pg-catalog` 550 tests in both configurations; `pg-dbfile` 23 with `instrumented`; `tools/boundaries.py`; the workspace compiles without the Qt crates, all targets; the instrumented driver's scan, deletion, touch and rescan on a 2,000-file library exit 0; `pg-catalog`'s lookup, schema, writers, pair, upgrade, roots, removal and lifecycle groups (142, 135, 98 and 47 tests); `pg-scan` (76); `pg-thumbs` (25, with the new spill test); `pg-library` 79 of 80 (see flaky, below).
+- Not run since `fe136ad9`: `just lint` and `check-linux`. The Qt crates (`pg-desktop`, `pg-gallery`, `qt_thread`) have not been built or linted.
+- Flaky, not explained: `park_tests::a_stop_while_the_removal_waits_keeps_the_folder_parked` (`pg-library`; failed once, passed on two reruns); `pg-driver --test headless` (failed once in a full run; its log was not kept).
+- Ignored, never run: `pg-platform` (`audio::tests::a_missing_client_configuration_is_reported`, `file::tests::a_gigabyte_copies_and_hashes_in_a_bounded_working_set`); `pg-catalog` (`browse::read::tests::real_names_sort_and_scope_as_the_reference`, `browse::read::tests::real_tree_is_built_as_before`, `rehearsal`); `pg-thumbcache` (`tests::open_returns_quickly_on_a_big_cache`); `pg-scan` (`tests::a_folder_of_100_000_files_is_streamed_and_recorded_whole`, `tests::a_stop_inside_a_relisted_listing_keeps_part_of_the_folder_and_marks_nothing_missing`); `pg-library` (`park_tests::hide_window_for_100k_files`, `park_tests::park_wait_under_an_import`); `pg-codec` (`decode::parallel_tests::compares_real_jpegs`); `pg-jobs` (`pipeline::feed_tests::a_slow_head_holds_a_window_and_the_workers_stay_busy`).
+- Qt validation, once the Qt build is in: the Qt build itself, `just lint-qml`, the GUI run of the Upgrade progress line on a scratch catalog, then the §8 commands with the Qt crates included.
 
 ## 1. Context, rules and decisions
 
@@ -120,114 +183,90 @@ At 1B files almost every library-wide pass still holds a working set that grows 
   only when asked, on the checked-out branch, no new branches. `docs/plans/CONSISTENCY_PROGRAM_PLAN.md` (its rules
   paragraph) states these in full.
 
-### 1.3 Decisions taken by the user
+- **Lanes (D17).** One lane per physical drive. Each lane runs its round over its volumes, `Scans, Import, Thumbs,
+  Placeholders, Hashes, Pairing, Borders`, in `PassMask` order. Passes on different drives run at once, and CPU is shared
+  through `CpuGate` (`crates/jobs/src/governor.rs`). Pairing runs on one lane at a time (`PairGate`). Removals and crops
+  are services on their own threads; a removal parks only the lanes of its folder's volumes (`crates/library/src/coordinator.rs`,
+  `removals.rs`), and a request preempts only its own lane. Upgrade is a catalog-wide service thread in the coordinator,
+  like removals; the passes it gates return `UpgradePending`, and the lane skips them until the step lands (D32). Names
+  (7.16) and tier-1 upkeep (Phase 5) are catalog-wide and run behind a gate like `PairGate`. A pass that returns
+  `Busy{until}` is skipped, and the lane wakes at the earliest deadline.
+- **Leases (D16).** Leases stay as `docs/plans/BACKGROUND_JOB_AUDIT_FIXES.md` left them: `scan_leases(id, root, holder,
+  heartbeat)`, a wall-clock heartbeat, expiry at `SCAN_LEASE_SECS`, and `HeldLease::hold` as the first statement of each
+  guarded transaction (`crates/catalog/src/lease.rs`). A step that needs exclusivity between two app instances (Upgrade
+  2.5, the tier-1 writer in Phase 5) adds a kind to that table, with the same rules. There is no general `work_leases`,
+  fence token or counter heartbeat (decided 2026-11-25).
+- **The catalog model** (adopted 2026-11-25; the MFT plan's Catalog section and step 1 specify it). A `links` table holds
+  each name of a file (folder, name, order key and the listed values), so a hard-linked photo shows in each of its folders;
+  ratings and analysis stay per file, and a file's own size and mtime are those of its present link with the greatest
+  (mtime, size). A `volumes` table is keyed by serial; folders and roots are (volume, path inside it); the drive letter is
+  never stored; an unplugged volume is offline, not missing. Every directory has a `folders` row with its identity
+  (volume, file_ref) and `parent_id`.
+- **The command line is removed** (2026-11-24), with `borders --csv`, `borders --import-review` and `dups`. The developer's
+  driver is `pg-driver` (`crates/driver`), which runs the app's own service in its own home folder
+  (`docs/plans/HEADLESS_SESSION_PLAN.md`). There is no back-compat for flags, settings, preference files or catalogs (the
+  same plan).
+- **No memory caps** (2026-11-25; `docs/plans/ADAPTIVE_READERS_PLAN.md`). Size independence is kept without caps.
+- **Filesystems and instances.** On Windows, non-NTFS roots and SMB shares are refused when added and when scanned
+  (`crates/scan/src/refusal.rs`); opaque disks are refused (`docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`). Two app instances
+  can open one library, and nothing refuses the second, so cross-process designs matter between app instances.
+  `pg-driver` never opens the user's library.
+- **Value truth (user decision, 2026-12-02).** The walk and 3.9 treat directory-index values (size, mtime and creation time,
+  as a listing returns them) as the truth, except that the MFT read takes the file records' values
+  (`$STANDARD_INFORMATION`'s times and the unnamed `$DATA`'s size) in its sequential sweep. Reading the directory indexes raw
+  measured 29 min more on E: for values that differ only where the index copy is stale. The first relist of such a file's
+  folder records the listing's copy (deviation J-g). `docs/plans/NTFS_MFT_SCAN_PLAN.md` carries the rule (Context; The MFT read).
 
-On 2026-11-07, still standing:
+### 1.3 Decision index
 
-- PDQ radius stays exactly 31.
-- Batched commits are accepted.
-- Exact global grid layout, provisional briefly while a list builds.
-- The Q-D deviation set (§7) is accepted as a whole. Moot entries are struck there.
-- Thumbnail cache-full memo: Q-T4 (a).
-- Range-filter indexes are opt-in per column: Q-G1 (a), step 7.17.
-- The NTFS USN-journal incremental rescan is included: Q-S1 (b), step 3.9. It is the one journal pass; the MFT plan
-  keeps the full MFT read and the helper (Q-N1, decided 2026-11-25).
-- **Value truth across scan sources.** The walk and step 3.9 treat directory-index values (size, mtime and creation
-  time, as a directory listing returns them) as the truth.
-  - **The MFT read takes the file records' values instead (user decision, 2026-12-02):** `$STANDARD_INFORMATION`'s
-    times and the unnamed `$DATA`'s size, read in its one sequential sweep of the MFT. Reading the directory indexes
-    raw, as this rule had it, measured at 29 min more on E: (35.7 GB of index in 896,131 random reads) on top of the
-    MFT's 7.8 min, to copy values that differ from the records' only where the index copy is stale. The first relist
-    of such a file's folder records the listing's copy: deviation J-g. See `docs/plans/NTFS_MFT_SCAN_PLAN.md` (Context,
-    Values; The MFT read, Values from the file records).
-  - MFT rungs filter folders by whether the client's token has FILE_LIST_DIRECTORY access, so their folders equal the
-    walk's.
-  - `docs/plans/NTFS_MFT_SCAN_PLAN.md` carries this value rule (its Context, Values, and the MFT read's Values from the file records), and its
-    Scope paragraph points here: Q-N1 (decided 2026-11-25) makes this plan's 3.9 the one journal pass.
-- **No volume service.** The ladder is: the per-session helper (MFT read where elevation is silent), then 3.9, then the
-  walk. Revisit this if the app ever ships with an installer to non-admin users.
+Every decision keeps its id, because code and other plans cite them. Moot ids keep a one-line note. Step ids (2.4, 3.9) are
+the implementation units in §4. R-ids are residuals (§6), Q-ids are open questions with the recommended option first (§7),
+and **Q-D** is the accepted deviation set. Where each decision lands:
 
-On 2026-11-07, now moot:
-
-- "One BASELINE schema edit, then freeze": the baseline is edited in place until the first release (§1.2), so the plan's
-  schema changes land as ordinary baseline edits.
-
-Later decisions that bind this plan:
-
-- **2026-11-24: the command line is removed,** with its `borders --csv`, `borders --import-review` and `dups` commands. The
-  developer's driver is `pg-driver` (`crates/driver`), which runs the app's own service in its own home folder
-  (`docs/plans/HEADLESS_SESSION_PLAN.md`).
-- **2026-11-24: no back-compat** for flags, settings, preference files or catalogs (same plan).
-- **2026-11-25: no memory caps** (`docs/plans/ADAPTIVE_READERS_PLAN.md`, status). It was confirmed for this plan the same
-  day: keep the size-independence goal, drop every cap (§1.2).
-- **2026-11-25: leases stay as they are** (`docs/plans/BACKGROUND_JOB_AUDIT_FIXES.md`: `scan_leases` with a heartbeat; no
-  `work_leases`, fence token or counter heartbeat).
-- **2026-11-25: the catalog model of `docs/plans/NTFS_MFT_SCAN_PLAN.md` (its Catalog section and step 1) is adopted:**
-  - **a row per link:** a `links` table holds each name of a file (folder, name, order key and the listed values), so a
-    hard-linked photo shows in each of its folders; ratings and analysis stay per file. A file's own size and mtime are
-    those of its present link with the greatest (mtime, size), which no read order can change;
-  - **volume-relative paths:** a `volumes` table keyed by serial; folders and roots are (volume, path inside it); the
-    drive letter is never stored; an unplugged volume is offline, not missing;
-  - **a `folders` row for every directory,** with its identity (volume, file_ref) and `parent_id`.
-- **2026-11-25: the order of the schema changes:** `docs/plans/CATALOG_SIZE_PLAN.md` Phase 2, then the MFT plan's step 1,
-  then this plan's Phase 2 (Q-N3).
+- D1 schema route → 2.3
+- D2 temp policy → 1.1
+- D3 connections and roles → 1.2
+- D4 connection home → 1.2
+- D5 work lists → 4.1
+- D6 cursor snapshot semantics → 4.1
+- D7 `analysis_removed` → 2.1
+- D8 `pending` stamping → 2.1
+- D9 root scope: moot (a root is (volume, path inside it), §4)
+- D10 missing writes → 3.3
+- D11 duplicate derivation and counters → 2.6
+- D12 facets → 7.2
+- D13 import flush: done by another route → 5.0
+- D14 spill → 1.6
+- D15 guard toolkit → 1.3
+- D16 leases: moot, replaced → 1.2
+- D17 schedule → 1.2
+- D18 WAL → 1.4
+- D19 open API → 1.2
+- D20 version recomputes → 2.5
+- D21 temp dir → 1.1
+- D22 counters → 2.6
+- D23 rebuild protocol → 2.2
+- D24 uniqueness → 2.1
+- D25 PDQ pair definition → 5.0
+- D26 PDQ storage → 5.0
+- D27 duplicates filter → 6.5
+- D28 ordered sinks → 1.8
+- D29 Qt numeric edge → 7.9
+- D30 view layer → 7.10
+- D31 read snapshots → 1.2
+- D32 gates → 2.5
+- D33 GUI writes → 7.15
+- D34 pending removals: moot, replaced → 3.4
+- D35 thumbnail pass state → 4.4
+- D36 startup → 2.7
+- D37 USN journal rescan → 3.9
+- D38 seen floor → 3.9
 
 Every other open question takes the recommended option unless the user says otherwise (§7).
 
-### 1.4 What changed in the code since 2026-11-07
-
-These facts decide how each step is re-based:
-
-- **Lanes.** The background job runs one lane per physical drive (`crates/library/src/lane.rs`; `lanes.rs` decides them).
-  Each lane runs its own round over its volumes: `Scans, Import, Thumbs, Placeholders, Hashes, Pairing, Borders`, in
-  `PassMask` order. Passes on different drives run at once, and CPU is shared through `CpuGate`
-  (`crates/jobs/src/governor.rs`). Pairing runs on one lane at a time (`PairGate`). Removals and crops are services on
-  their own threads, not passes; a removal parks the lanes of its folder's volumes (`crates/library/src/coordinator.rs`,
-  `removals.rs`).
-- **Seen set.** `files.last_scan` and `files_fresh` are gone (`docs/plans/SCAN_OPTIMIZATION_PLAN.md` Phase 3). A walk
-  records what it saw in `temp.scan_seen`, and unseen is `not_seen!()` (`crates/catalog/src/sql.rs`).
-- **Root scope.** `folders.path_key` starts with the case-folded drive or UNC share (`crates/model/src/rules.rs`), so
-  `under_root!` (a `path_key` range, `crates/catalog/src/sql.rs`) is drive-exact and case-exact as the rules define.
-  `files.order_key` is still drive-free.
-- **Pairing.** PDQ pairs are owed through a `pairs_owed` queue, and hashes through `hashes_owed`, guarded by
-  `meta.pairing_epoch` (`crates/catalog/src/baseline.sql`). The pass reloads every stored picture and joins each slice of
-  200,000 owed pictures against them in RAM (`crates/import/src/pairs.rs`, `pg_dedup::join`). An owed picture is present
-  and not pending; a stored one is any picture with hashes, missing and pending included. Readers see
-  `present_pdq_pairs`.
-- **Removal.** Removing a folder hides its files by per-row `missing = 1` writes while its lanes are parked, then deletes
-  them for good in pages (`crates/catalog/src/removal.rs`, steps A to E). `add_root` refuses a folder whose removal is
-  pending (`RemovalPending`).
-- **Thumbnails.** The cache keeps `checkpoints(height, volume, seq)`. A round reads the changed candidates through
-  `files_seq` and merges them with the cache's entries (`crates/thumbs/src/pending.rs`;
-  `docs/plans/BACKGROUND_JOB_AUDIT_FIXES.md` §10). The catalog is no longer ATTACHed on that path.
-- **Placeholders** (ThumbHash placeholders, not cloud placeholders, which the MFT plan's section 4 covers) are their own pass
-  after Thumbs (`crates/thumbs/src/placeholders.rs`), over `pending_placeholders`.
-- **Schema.** One baseline file (`crates/catalog/src/baseline.sql`), `BASELINE_SCHEMA = 1`, `MIGRATIONS = &[]`.
-  `prepare` decides through `classify` (`Open`, `Upgrade`, `RebuildCarry`, `MoveAsideThenCreate`, `Refuse`).
-- **SQLite build.** The rusqlite fork's `photo-gallery-defaults` feature sets `SQLITE_DEFAULT_MEMSTATUS=0` and lookaside
-  `1200,200` (`vendor/README.md`). `.cargo/config.toml` is gone. rusqlite 0.43 has the `hooks` feature on.
-- **Connections.** Every connection uses `SETTINGS` (8 MiB cache, `temp_store = MEMORY`, `busy_timeout = 5000`,
-  `wal_autocheckpoint = 0`). Prepare and the pairing pass use 16 MiB, the roots reader 2 MiB, and the grid reader raises
-  its own to 256 MiB per job (`crates/app/src/reader.rs`). The thumbnail cache's writer uses 16 MiB.
-- **Filesystems.** On Windows, non-NTFS roots and SMB shares are refused when added and when scanned
-  (`crates/scan/src/refusal.rs`). Opaque disks are refused (`docs/plans/STORAGE_AND_CLEANUPS_PLAN.md`).
-- **Two app instances** can open one library: nothing refuses a second instance. Cross-process designs therefore still
-  matter, but only between app instances. `pg-driver` never opens the user's library.
-- **Startup.** `App::open` runs `prepare` and the thumbnail cache's open, heal included, on the GUI thread
-  (`crates/desktop/src/app.rs`). The preparation is a builder with a progress report and no cancel
-  (`crates/catalog/src/progress.rs`).
-
-### 1.5 How to read the plan
-
-- **D1-D38** are cross-area decisions (§3).
-- **§5** lists alternatives that were considered and rejected, with the reason.
-- **R1-R-USN4** are residuals: costs proven unavoidable (§6).
-- **Q-…** are open questions, with the recommended option first (§7). **Q-D** is the set of accepted deviations.
-- **Numbered steps** (for example 2.4 or 3.9) are the implementation units (§4).
-- **Status words:** *moot* means the step's goal is met another way or no longer exists; *re-based* means its goal stands
-  and its design follows today's code.
-
 ## 2. Target bounds at 1B
+
+Measured 2026-12-01 on the live catalog: each statement ran once, read-only, with a 120 s cap, and the app was not running. The Python stand-ins for the app's `path_name_key`, `pg_ext` and `pg_contains` mean the plans are real but the name ordering was not recomputed, and the app's bundled SQLite may choose other plans. The figures are quoted where they bear on a step (4.1, 4.6, 5.0, 7.4, 7.11).
 
 All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catalog volume. "Today" is the state at
 2026-11-25.
@@ -242,7 +281,7 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
     fallback, a verification walk (Q-S5), a requested Full rescan, Linux roots, and detachable volumes; where the helper
     can elevate, a first scan and a Full rescan of any root take the walk or the MFT read by cost (a probe walk with a
     budget of a tenth of the read's time; `docs/plans/NTFS_MFT_SCAN_PLAN.md`, Which source a scan takes).
-  - With the MFT plan's model (§1.3) the walk also writes a folder row for every directory (once, on a first scan) and a
+  - With the MFT plan's model (§1.2) the walk also writes a folder row for every directory (once, on a first scan) and a
     link row per name.
 - **Journal rescan (NTFS, 3.9).**
   - Today: a full walk.
@@ -339,225 +378,6 @@ All values are for 1B files unless noted. "NVMe" means a warm or cold NVMe catal
   - All of it is constant in n. Phase 8 records the measured peak beside the estimate and asserts only that it is flat
     between N and 10N.
 
-## 3. Cross-area decisions
-
-**D1. Schema route. Re-based.**
-
-- Until the first release, every schema change in this plan is an edit to `crates/catalog/src/baseline.sql`. A catalog
-  of another layout takes `classify`'s `RebuildCarry`, or is made again; there is no migration (§1.2).
-- After the release, `MIGRATIONS` gains `Step` kinds for large tables: `RebuildTable` (exclusive), `Shadow` (an online
-  access path) and `Upgrade` (an online recompute or recount), beside today's `Sql` and `Rust`. A guard test refuses
-  `CREATE INDEX` on `LARGE_TABLES` in migrations (2.3).
-- Why: the 2026-11-07 reason (one coordinated edit, then a freeze, because three areas each claimed `MIGRATIONS[0]`)
-  is gone with the migration chain. `files.last_scan`, whose FK forced a 12-step rebuild, no longer exists.
-
-**D2. Temp policy. Fork change pushed** (`6f5c6da` on the fork's `photo-gallery-0.43.0`; this repo's pin moved to it, not yet validated). `SQLITE_TEMP_STORE=0` in the fork's `photo-gallery-defaults` feature, and
-`temp_store = MEMORY` removed from `SETTINGS` and from the thumbnail cache's legacy read
-(`crates/thumbcache/src/reader.rs`). Why: temp data must not occupy RAM; today that includes the scan's seen set.
-
-**D3. Connections. Re-based.** Every connection says what it is for (a `Role`), so the harness can label its census and
-the authorizer can allow its statements. Caches stay fixed per role at today's values (§1.4). A role is not a cap, and
-caches are not derived from RAM. Roles: Keeper, Pool, Grid (the 256 MiB reader), Inbox, Lane (one per drive),
-Coordinator, Pairing, Prepare, Rebuild phases, Upgrade, Removal, RootsReader, ThumbWriter, ThumbReader, Names
-(`names.sqlite`, 7.16), Watch (the USN watch's read-only reader, 3.9).
-
-**D4. Connection home. Re-based.** `pg_schema` does not exist. Connection setup stays in `pg_catalog::core` (`open`,
-`read_only`, `register`) and the cache's own in `pg_thumbcache`. The parts that need FFI the safe rusqlite API lacks
-(`sqlite3_db_cacheflush`, the CACHE_WRITE status, `sqlite3_temp_directory`) go in `pg_platform::sqlite`, beside
-`openable_folder` and `attach_bytes`. `pg-catalog` and `pg-dbfile` forbid unsafe code, so they cannot host them. The WAL
-hook comes through rusqlite's `hooks` feature.
-
-**D5. Work lists. Re-based.** Keyset cursors for import, hashes, placeholders and borders (4.1). The thumbnail pass keeps
-its checkpoints and pages its rounds (4.6). There is no retry list: Retry marks rows pending
-(`crates/catalog/src/ledger.rs`).
-
-**D6. Cursor snapshot semantics.** A cursor yields **the subset of today's start snapshot that still qualifies when
-visited and has not been re-stamped** (`seq ≤ S0`). Skipped rows go to the next pass, and `lower_total` keeps
-`done == total`. This is a stated deviation (§7 Q-D). Exactness would need either an O(n) start materialization or a
-snapshot held for the whole pass; both were rejected (§5).
-
-**D7. `analysis_removed`. Re-based.** Today `analysis_removed` sets `pending = 1`, and `analysis_removed_stamp` stamps
-`changed` (`crates/catalog/src/baseline.sql`). With `borders_due` on files (2.1), the one removal body also clears
-`files.borders_due` and stamps `seq`. One definition for every removal path.
-
-**D8. `pending` stamping. Re-based.** `pending` becomes 0, 1 or 2, where 2 is "stale since an Upgrade Pass A" (2.5).
-Writers set `pending` only. Today `files_pending_changed` recomputes it, and `files_source_changed` stamps `seq` and
-`changed` on size, mtime, turns or missing changes. A new trigger, `files_pending_stamp` (AFTER UPDATE OF pending, WHEN
-old = 0 AND new ≠ 0), stamps `changed` and `seq`. Upgrade Pass A suppresses only that stamp, through an in-transaction
-`counts.bulk` flag. Every CASE test reads `pending <> 0`. The 2026-11-07 `pend_batch` duties are moot (D25).
-
-**D9. Root scope. Moot.** `folders.path_key` includes the drive, so `under_root!` is a drive-exact range. Scan pairing
-reads its fresh rows from the scan's own seen set, so it never needs a key range over files. There are no anchors, no
-`unpaired_anchor` and no `files_unpaired_*` indexes. What remains: `folders.match_key` and `files.order_key` are
-drive-free, so any reader that ranges over `order_key` to mean "under a root" must add the `under_root!` folder test.
-`file_by_path` already does (`crates/catalog/src/lookup.rs`). After the MFT plan's step 1 (§1.3) a root is
-(volume, path inside it), so `under_root!` becomes a volume plus a key range, exact by volume instead of by drive letter,
-and `order_key` lives on `links`.
-
-**D10. Missing writes. Partly done.** Per-row writes in `mark_missing` (`crates/catalog/src/roots.rs`) and in the
-removal's hide step. One folder-wide write remains: `mark_unheld_missing` (`crates/catalog/src/lifecycle.rs`,
-`WHERE ext = ?`), which becomes a paged per-row Upgrade step (2.5). An authorizer allowlist under the `instrumented`
-feature enforces the rule (3.8). Why: a folder-wide UPDATE of `missing` fans out through every trigger in one
-transaction. With links (§1.3), a sweep deletes unseen links per row, then flips `files.missing` per row for the files
-left with no present link; both kinds of statement are on the allowlist.
-
-**D11. Dups derivation. Re-based.** The identity counters derive from `hash_runs`, and all counters live in the `counts`
-row. Group tables are deferred with M3 (Q-N2).
-
-**D12. Facets.** Chunked, with a contribution log.
-
-**D13. Import flush. Done, by another route.** The import stores header facts only, and the Hashes and Pairing passes do
-the rest. There is no in-RAM hash session.
-
-**D14. Spill. Re-based.** A new crate, `pg-spill`: ExtSort, SpillQueue and SpillStack (mark and truncate), PagedFile, the
-name codec, ReorderSpill and ScratchRoot. Out of disk space is a typed error (Q4). There is **no RAM budget:** each user
-takes a fixed sort buffer (16 MiB by default, sized for speed), and nothing shares out or waits on memory. ScratchRoot
-keeps a **disk** reservation ledger, because disk is the resource that can run out. Why: the 2026-11-07 interactive and
-background RAM shares are a memory cap (§1.2).
-
-**D15. Guard toolkit.** One toolkit in `pg-catalog`'s `fixture` feature (`crates/catalog/src/fixture/plan.rs`). The order
-is fixed: the toolkit (1.3) comes before keyset (1.5).
-
-**D16. Leases. Moot, replaced.** Leases stay as `docs/plans/BACKGROUND_JOB_AUDIT_FIXES.md` left them: `scan_leases(id,
-root, holder, heartbeat)`, a wall-clock heartbeat, expiry at `SCAN_LEASE_SECS`, and `HeldLease::hold` as the first
-statement of each guarded transaction (`crates/catalog/src/lease.rs`). A step that needs exclusivity between two app
-instances (Upgrade 2.5, the tier-1 writer in Phase 5) adds a kind to that table, with the same rules. There is no
-general `work_leases`, fence token or counter heartbeat.
-
-**D17. Schedule. Re-based.** The lane round stays: `Scans, Import, Thumbs, Placeholders, Hashes, Pairing, Borders`, per
-lane. The 2026-11-07 problem (an unsliced removal ahead of Scans starving requested scans) is gone: removals are a
-service that parks only its own volumes' lanes, and a request preempts only its own lane. Added:
-
-- **Upgrade** is a catalog-wide service thread in the coordinator, like removals. The passes it gates return
-  `UpgradePending`, and the lane skips them until the step lands (D32).
-- **Names** (7.16) and **tier-1 upkeep** (Phase 5) are catalog-wide, so they run behind a gate like `PairGate`: one lane
-  at a time.
-- A pass that returns `Busy{until}` is skipped, and the lane wakes itself at the earliest deadline (it already does for
-  `BUSY_RETRY` and the failure backoff).
-
-**D18. WAL. Re-based.** `journal_size_limit` 64 MiB. WriteBatch commits at a frame budget F = 16 MiB / page size (through
-`sqlite3_db_cacheflush` and CACHE_WRITE). The live WAL is read with a NOOP checkpoint, `(pnLog, pnCkpt)`: in NOOP mode
-SQLite takes no lock but reads the WAL index header, so the values are current across processes. That read is the
-control input. The WAL hook's high-water is not: it only rises, misses other processes' commits, and a checkpoint never
-lowers it. It is a harness metric (§8). Before a background batch, while the live WAL is above WAL_CEILING = 512 MiB, a
-stoppable loop runs:
-
-1. a PASSIVE checkpoint;
-2. if `pnCkpt < pnLog`, readers still pin the WAL: sleep 100 ms and go back to 1;
-3. once the WAL is fully backfilled, new readers take read slot 0 and need no WAL frames, so only older readers can
-   block a reset: a RESTART with a 50 ms busy budget, retried after a 100 ms sleep until it succeeds.
-
-Past a deadline the batch returns `Busy{until}` (D17) instead of writing past the ceiling. With every read under
-READ_TX_MAX (D31), the loop ends within about READ_TX_MAX once the backfill is done. Today `wal_autocheckpoint = 0`, and
-checkpoints run at the end of a writer's work and when a session save finds the WAL over its size
-(`Catalog::checkpoint_passive`, `checkpoint_if_wal_over`). Those stay; the batch ceiling adds the bound inside a long
-write.
-
-**D19. Open API.** `Catalog::open(path, rules, Role)` everywhere (about 15 production call sites). New errors:
-`Rebuilding`, `Migrating`, `UpgradePending{steps}`, `RebuildBlocked`, `KeptChanged`, `NoSpace`, `OutOfSpace`.
-
-**D20. Version recomputes.** They become Upgrade steps. `prepare` writes the new mark and step keys in O(1). Pass A
-rewrites the flags in id order with no index writes (tri-state flags). Every reader goes through cursor-relative
-`pending_now!` and `taken_now!`, so it is exact. Fixed seeded step keys. The steps: import, borders, taken zone, pairing
-(`owe_pairs_again`), key algorithm (`recompute_keys`), thumbnails, and held extensions (`mark_unheld_missing`).
-
-**D21. Temp dir.** `<catalog>.scratch/sqlite` (one ScratchRoot name), created first. On Windows it is aliased with
-`openable_folder` (in the data folder's `sqlite-aliases`, which `Layout` names); on Unix the path bytes go to
-`sqlite3_temp_directory`. Why: Windows temp paths need the aliased form.
-
-**D22. Counters.** One seeded `counts` row: status, work totals, write queue, PDQ bands, identity. Each family has its own
-recount cursor, `2^62` when idle. Present pairs = Σ bands. A definition change is an Upgrade recount step.
-
-**D23. Rebuild protocol.** Move aside at Start into rollback-journal mode (refused if the file is in use). Manifest plus
-owner heartbeat. Chunked copy with FKs off. Indexes from exact text. Ordered FK merge. Derived state from sequential
-merges and ExtSort. Classified errors with corruption salvage. Swap by a built token: a random 128-bit value the manifest
-records and Finish writes into the built file's `meta`. A file index or size and mtime would not do: FAT's index can
-change on the rename itself, SMB ids may be absent, ReFS needs 128 bits, Linux `st_dev` changes across a reboot, and a
-copy keeps mtime. The `Rebuilt` notice stays as today (posted once by `App::open`), and the manifest decides it. Why
-(§5): the change counter protects the kept file.
-
-**D24. Uniqueness.** Every UNIQUE or PK constraint on a large rowid table becomes a named unique index, and every FK child
-column is indexed, both enforced by lints. Today's inline constraints: `files UNIQUE(volume, file_ref)`,
-`folders.path_key`, `roots.path`, `root_removals.path`, `file_failures(file_id, pass)`, `notices.key`,
-`folder_failures.path_key`, `file_writes PK(file_id, kind)`. Only the large tables need it (`files`, `folders`,
-`file_failures`, `file_writes`). Why: the rebuild's ordered merges drop and recreate them.
-
-**D25. PDQ pair definition. Re-based on the owed queue.** The definition is today's: each owed picture (present, not
-pending) pairs with every stored picture (any picture with hashes, missing and pending included), and readers filter
-through `present_pdq_pairs`. The queue makes the result independent of when the pairing runs. The 2026-11-07 session
-clock (`meta.pdq_batch`, `files.pend_batch`, `formed`) is moot: it existed to reproduce an import-time index load that no
-longer exists.
-
-**D26. PDQ storage. Re-opened.** An on-disk store of the stored side replaces the in-RAM `Joiner` store (Phase 5). The
-2026-11-07 forms (thin and fat sheets, the heavy core with exactly-once emission, attribute planes, HEAVY_ENTER = 512)
-were designed for 8 × 32-bit chunks. The shipped join uses 16 chunks of 16 bits, with 17 probes per chunk on permuted
-diagonals (`crates/dedup/src/join.rs`). The layout is decided in the Phase 5 design round (5.0). Plane P is moot (D25).
-
-**D27. Duplicates filter.** Pure SQL. `hash_runs.present` with `present_xor`, and `pdq_near.n` over pairs, replace today's
-EXISTS forms (`crates/query/src/lib.rs`). Duplicate-status flips stamp `files.changed`, so Duplicates views get deltas.
-The heavy-file part (`pdq_heavy.near`) waits on 5.0.
-
-**D28. Ordered sinks.** A non-blocking spilling reorder buffer (`Order::Index{window_rows}`). There is no byte window:
-the RAM window is a row count, and rows past it spill (1.8). The pipeline carries the item through to the sink on every
-path.
-
-**D29. Qt numeric edge.** Ranks and counts as exact f64 (n < 2^48 by the SQLite file format). File ids as decimal
-strings (today they cross as `f64`, `crates/desktop/src/shell.rs`). The scene graph sees only viewport-relative
-px < 2^14, and the slot layer sits outside the Flickable's content item (P10). Rectangles snap to whole pixels. Every
-queued rank is an `ItemRef`. Why: float32 misplacement past about 2^24 px rules out absolute positions in the scene graph.
-
-**D30. View layer.** `WindowView.qml` (a plain Flickable plus a non-moving slot layer that is a sibling of its content
-item, P10) over a Rust `SlotWindow`. The ListView behaviours the views relied on are ported from Qt 6.12 and pinned by a
-golden table. `WheelListView.qml` is used today by `GalleryGrid.qml`, `FolderTree.qml` and `FolderPickerDialog.qml`.
-
-**D31. Read snapshots.** READ_TX_MAX = 2 s for every catalog and cache read, except the rebuild's building file. Long sets
-are read by converging paged reads, which give an exact snapshot at their final instant. Today's long snapshots:
-`mark_missing`'s read, `status`, the work lists and `list_grid`.
-
-- **The census** records snapshots where they are held: in a VFS shim under `instrumented` (1.2), at the WAL read locks.
-  A wrapper around explicit transactions would miss autocommit reads and a `Rows` kept alive across slow work, which are
-  the likely offenders. Polling `sqlite3_txn_state` from another thread is unsound on `NO_MUTEX` connections, and the
-  commit and rollback hooks never fire for a read-only transaction.
-- **What it proves.** Spans of at most READ_TX_MAX do not alone bound the WAL: overlapping readers can leave no instant
-  with none in the WAL. The bound comes from D18's loop, which waits for the backfill, after which new readers stop
-  using the WAL. The harness asserts the sampled live WAL stays at or under WAL_CEILING plus one batch; the census is
-  the diagnostic that names the offender when it does not.
-
-**D32. Gates.** `Catalog::gate(Need)` is checked inside the catalog API (the work lists, crops, pairing), never in
-callers.
-
-**D33. GUI writes. Partly done.** Ratings, turns, border marks and settings go through the window-writes thread
-(`crates/desktop/src/worker.rs`). Still on the GUI thread: `save_view` and `delete_view` (`crates/desktop/src/shell.rs`),
-`add_folder` and `remove_folder` (`crates/desktop/src/library.rs`), and the thumbnail cache's open and heal. Missing: the
-commit stamp and the client overlay held until it is covered (7.15). `docs/plans/GUI_THREAD_PLAN.md` overlaps this.
-
-**D34. Pending removals. Moot, replaced.** Removal hides its files by per-row `missing = 1` writes while its lanes are
-parked, so every reader already excludes them through `missing = 0`. There is no reader mask, and no as-of counts. What
-remains is the RAM of the hide and delete steps (3.4).
-
-**D35. Thumbnail pass state. Re-based on the checkpoints.** The state is today's `checkpoints(height, volume, seq)` plus
-the eviction count in `checked`. The 2026-11-07 per-height laps, `todo`, `lost` and walk cursor are not built: the
-checkpoint already makes an incremental round O(changes). What 4.6 adds is paging, so the first pass and a reset height
-are bounded too. A cache layout change edits the schema in place at `CACHE_VERSION` 1 (no bump before the first
-release, `crates/model/src/versions.rs`); a cache whose schema differs from this build's starts over.
-
-**D36. Startup.** `prepare` is O(1) except for a rebuild. A rebuild runs on a worker behind a stoppable progress window.
-The cache's heal leaves the open (4.5).
-
-**D37. USN journal rescan. Re-based; the one journal pass (Q-N1).** State-based: the journal only names dirty folders.
-Listings through the walk's own `visit_folder` are the truth. Per-root cursor (seeded by a complete walk or an MFT read; 3.9), per-directory state
-in a side table of `folders` (the 2026-11-07 `usn_dirs` mirror, now that every directory has a folder row), census,
-ordered replay through the same writer, staleness and access rules, the own-write bracket, unprivileged read gated by a
-self-test. With a row per link, there is no winner link to choose (3.9). Details in 3.9 and §5.
-
-**D38. Seen floor. Re-based on the seen set.** A walk's unseen set is `not_seen!()` over the root, as today. A journal
-pass's unseen set is the rows of its scopes (relisted folders, sub-walked subtrees and dropped refs) that it did not
-claim. Its claims go into the same seen sets, so `mark_missing` runs the same statement over the scopes instead of the
-whole root. After the MFT plan's step 1 the sets are two, keyed by scan: `temp.scan_seen_links(scan, id)` and
-`temp.scan_seen_files(scan, id, unpaired)`; the sweep deletes unseen links, then marks missing the files left with none
-(D10). There is no `file_seen`, `scans.floor` or sentinel scan. Why: SCAN_OPTIMIZATION Phase 3 measured the per-row
-seen stamp as most of a rescan's cost and removed it.
-
 ## 4. Phases
 
 **Commit policy.** One commit per phase when a commit is asked for (§1.2). After all of them, one
@@ -565,11 +385,11 @@ seen stamp as most of a rescan's cost and removed it.
 
 **Oracles.** Every equivalence oracle is the old code or SQL kept under `cfg(test)` or the `fixture` feature.
 
-**Order across plans.** `docs/plans/CATALOG_SIZE_PLAN.md` (the `mfolders` table and the `path_name_key` expression index)
-also rewrites `files`. With in-place baseline edits the two no longer need one coordinated migration (its D5). The
-catalog-size plan lands first (Q-N3, decided 2026-11-25), and its key replaces `order_key` in 3.6, 4.1 and 7.4. Then
-`docs/plans/NTFS_MFT_SCAN_PLAN.md` step 1 (§1.3: links, volumes, volume-relative paths, a folder row per directory), then
-this plan's Phase 2. So this plan's statements are written against the catalog that step leaves:
+**Order across plans.** The MFT plan's build order (its "Build order" section, build steps 0 to 10) places this plan's journal
+pieces: §2.1's journal tables in build step 1, §1.6 in build step 2, the walk's changes (§3.1) in step 3, and the pass (§3.9)
+in step 4. `docs/plans/CATALOG_SIZE_PLAN.md` (the `mfolders` table and the `path_name_key` expression index) lands first
+(Q-N3, decided 2026-11-25), and its key replaces `order_key` in 3.6, 4.1 and 7.4; with in-place baseline edits the two need
+no coordinated migration (its D5). So this plan's statements are written against the catalog that build step 1 leaves:
 
 - what names a place (folder, name, order key, the listed values) is on `links`; identity, `missing`, `pending`, `seq`,
   `changed`, `borders_due` and the per-file data stay on `files`;
@@ -583,6 +403,10 @@ The steps below name today's tables where they describe today's code, and that c
 ### Phase 1: Shared foundations (no behaviour change)
 
 **1.1 Temp storage on disk.**
+
+**D2. Temp policy.** `SQLITE_TEMP_STORE=0` in the fork's `photo-gallery-defaults` feature, pushed as `6f5c6da` on the fork's `photo-gallery-0.43.0` (this repo's pin moved to it), and `temp_store = MEMORY` removed from `SETTINGS` and from the thumbnail cache's legacy read (`crates/thumbcache/src/reader.rs`). Why: temp data must not occupy RAM; today that includes the scan's seen set.
+
+**D21. Temp dir.** `<catalog>.scratch/sqlite` (one ScratchRoot name), created first. On Windows it is aliased with `openable_folder` (in the data folder's `sqlite-aliases`, which `Layout` names); on Unix the path bytes go to `sqlite3_temp_directory`. Why: Windows temp paths need the aliased form.
 
 - **Files:** the fork's `libsqlite3-sys/build.rs` (`photo-gallery-defaults`), `vendor/README.md`,
   `crates/catalog/src/schema.rs` (`SETTINGS`), `crates/catalog/src/core.rs` (the compile-option test),
@@ -598,6 +422,14 @@ The steps below name today's tables where they describe today's code, and that c
   journals on disk; a lint (`no_memory_temp`) refuses `temp_store = MEMORY`.
 
 **1.2 Connection setup, roles, hooks, URIs.**
+
+**D3. Connections and roles.** Every connection says what it is for (a `Role`), so the harness can label its census and the authorizer can allow its statements. Caches stay fixed per role at today's values: every connection uses `SETTINGS` (8 MiB cache, `temp_store` now `FILE`, `busy_timeout = 5000`, `wal_autocheckpoint = 0`); prepare and the pairing pass use 16 MiB, the roots reader 2 MiB, the grid reader raises its own to 256 MiB per job (`crates/app/src/reader.rs`), and the thumbnail writer uses 16 MiB. A role is not a cap, and caches are not derived from RAM. Roles: Keeper, Pool, Grid (the 256 MiB reader), Inbox, Lane (one per drive), Coordinator, Pairing, Prepare, Rebuild phases, Upgrade, Removal, RootsReader, ThumbWriter, ThumbReader, Names (`names.sqlite`, 7.16), Watch (the USN watch's read-only reader, 3.9).
+
+**D4. Connection home.** `pg_schema` does not exist. Connection setup stays in `pg_catalog::core` (`open`, `read_only`, `register`) and the cache's own in `pg_thumbcache`. The parts that need FFI the safe rusqlite API lacks (`sqlite3_db_cacheflush`, the CACHE_WRITE status, `sqlite3_temp_directory`) go in `pg_platform::sqlite`, beside `openable_folder` and `attach_bytes`. `pg-catalog` and `pg-dbfile` forbid unsafe code, so they cannot host them. The WAL hook comes through rusqlite's `hooks` feature.
+
+**D19. Open API.** `Catalog::open(path, rules, Role)` everywhere (about 15 production call sites). New errors: `Rebuilding`, `Migrating`, `UpgradePending{steps}`, `RebuildBlocked`, `KeptChanged`, `NoSpace`, `OutOfSpace`.
+
+**D31. Read snapshots.** READ_TX_MAX = 2 s for every catalog and cache read, except the rebuild's building file. Long sets are read by converging paged reads, which give an exact snapshot at their final instant. Today's long snapshots: `mark_missing`'s read, `status`, the work lists and `list_grid`. The census records snapshots where they are held: in the VFS shim below (under `instrumented`, at the WAL read locks). A wrapper around explicit transactions would miss autocommit reads and a `Rows` kept alive across slow work, which are the likely offenders; polling `sqlite3_txn_state` from another thread is unsound on `NO_MUTEX` connections, and the commit and rollback hooks never fire for a read-only transaction. Spans of at most READ_TX_MAX do not alone bound the WAL, because overlapping readers can leave no instant with none in the WAL; the bound comes from D18's loop, and the harness asserts the sampled live WAL stays at or under WAL_CEILING plus one batch. The census is the diagnostic that names the offender when it does not.
 
 - **Files:** `crates/catalog/src/core.rs`, `crates/catalog/src/types.rs`, `crates/platform/src/sqlite.rs`,
   `crates/thumbcache/src/schema.rs`, every `Catalog::open` caller (D19), `crates/app/src/catalogs.rs`.
@@ -633,6 +465,8 @@ The steps below name today's tables where they describe today's code, and that c
 
 **1.3 Guard toolkit** (before keyset).
 
+**D15. Guard toolkit.** One toolkit in `pg-catalog`'s `fixture` feature (`crates/catalog/src/fixture/plan.rs`). The order is fixed: the toolkit (1.3) comes before keyset (1.5).
+
 - **Files:** `crates/catalog/src/fixture/plan.rs` (new), and the existing ad-hoc EQP tests converted (for example
   `the_next_job_comes_off_the_queue_index`, `crates/catalog/src/queue.rs`).
 - **Change:** `Plan::of` (EQP plus an opcode census, subprograms included); `assert_streaming`, `assert_temps`,
@@ -641,6 +475,8 @@ The steps below name today's tables where they describe today's code, and that c
 - **Tests:** the toolkit's own, on crafted statements.
 
 **1.4 Write discipline.**
+
+**D18. WAL.** `journal_size_limit` 64 MiB. WriteBatch commits at a frame budget F = 16 MiB / page size (through `sqlite3_db_cacheflush` and CACHE_WRITE). The live WAL is read with a NOOP checkpoint, `(pnLog, pnCkpt)`: in NOOP mode SQLite takes no lock but reads the WAL index header, so the values are current across processes, and that read is the control input. The WAL hook's high-water is not: it only rises, misses other processes' commits, and a checkpoint never lowers it; it is a harness metric (§8). Before a background batch, while the live WAL is above WAL_CEILING = 512 MiB, a stoppable loop runs: (1) a PASSIVE checkpoint; (2) if `pnCkpt < pnLog`, readers still pin the WAL, so sleep 100 ms and go back to 1; (3) once the WAL is fully backfilled, new readers take read slot 0 and need no WAL frames, so only older readers can block a reset: a RESTART with a 50 ms busy budget, retried after a 100 ms sleep until it succeeds. Past a deadline the batch returns `Busy{until}` (D17) instead of writing past the ceiling. With every read under READ_TX_MAX (D31), the loop ends within about READ_TX_MAX once the backfill is done. Today `wal_autocheckpoint = 0`, and checkpoints run at the end of a writer's work and when a session save finds the WAL over its size (`Catalog::checkpoint_passive`, `checkpoint_if_wal_over`); those stay, and the batch ceiling adds the bound inside a long write. Batched commits are accepted (decided 2026-11-07).
 
 - **Files:** `crates/catalog/src/batch.rs` (new), `crates/catalog/src/transaction.rs`.
 - **Change:**
@@ -683,6 +519,8 @@ The steps below name today's tables where they describe today's code, and that c
 
 **1.6 `pg-spill` and platform primitives.**
 
+**D14. Spill.** A new crate, `pg-spill`: ExtSort, SpillQueue and SpillStack (mark and truncate), PagedFile, the name codec, ReorderSpill and ScratchRoot. Scratch lives on the catalog volume, and out of disk space is a typed error (Q4). There is **no RAM budget:** each user takes a fixed sort buffer (16 MiB by default, sized for speed), and nothing shares out or waits on memory. ScratchRoot keeps a **disk** reservation ledger, because disk is the resource that can run out. Why: a RAM share is a memory cap, which §1.2 rules out.
+
 - **Files:** `crates/spill/src/{lib, extsort, spill, paged, codec, reorder, scratch}.rs` (new crate);
   `crates/platform/src/{file.rs (Staged, read_at and write_at), volume.rs (mount_root, detachable),
   process.rs (peak_private_bytes)}`; `crates/platform/src/usn.rs` and `token.rs` (new; the MFT plan's `crates/volume/src/usn.rs` becomes this, Q-N1);
@@ -708,13 +546,13 @@ The steps below name today's tables where they describe today's code, and that c
     FileBackedVirtual), plus RemovableMedia and IOCTL_STORAGE_GET_HOTPLUG_INFO.
   - **peak_private_bytes:** a measurement for Phase 8, not a limit.
   - **USN platform** (Windows only; every other OS returns Unsupported; behind `trait Journal` with `Listing`, so a fake
-    volume can stand in). The 2026-11-07 specification stands; the helper's privileged reads (the MFT plan) go through
+    volume can stand in). The 2026-11-07 specification stands, except that the helper's journal reads are unprivileged (decided 2026-12-07). They go through
     the same `Journal` trait:
     - `JournalHandle::open(X:\)`: FILE_READ_ATTRIBUTES | SYNCHRONIZE, share RWD, BACKUP_SEMANTICS | OVERLAPPED.
     - `query()` → `{journal_id, first_usn, next_usn, lowest_valid_usn, max_usn, max_size, alloc_delta}`. Codes 1179 →
       NotActive, 1178 → Deleting, other → Unavailable.
     - `read(start, journal_id, end, each)`: READ_USN_JOURNAL_DATA_V1, ReasonMask !0, versions 2-3, through
-      FSCTL_READ_UNPRIVILEGED_USN_JOURNAL (0x903AB); the privileged read only when elevated. Fixed 1 MiB buffer. Safe
+      FSCTL_READ_UNPRIVILEGED_USN_JOURNAL (0x903AB) only; the privileged read is withdrawn (decided 2026-12-07). Fixed 1 MiB buffer. Safe
       parser (length bounds, alignment 8, V3 high id bits 0, USN strictly increasing, else Malformed). Codes 1181 →
       EntryDeleted, 87 → BadStart.
     - `wait_read` (overlapped, cancellable), `resize` (FSCTL_CREATE_USN_JOURNAL, elevated, keeps the id),
@@ -729,10 +567,10 @@ The steps below name today's tables where they describe today's code, and that c
       restricted SIDs, AppContainer SID and capabilities, the integrity SID, and the enabled state of SeBackup, SeRestore
       and SeChangeNotify.
     - `unpriv_selftest(dir)`: Verified, Filtered or Unsupported.
-    - Collation: a 64K upcase table, `collate`, a prefix-free `collation_key`, `is_table_independent`. It shares its table
+    - Collation (decided 2026-12-07): `collate`, `collation_key` and `is_table_independent` go. The 64K upcase table stays, shared
       with `CATALOG_SIZE_PLAN.md`'s `path_name_key`, which embeds a versioned table instead of the running OS's: use that
       one.
-    - VolumeGuard: a message-only window with DBT_DEVTYP_HANDLE registration.
+    - VolumeGuard: a `CM_Register_Notification` guard on the USN handle, not a message-only window (device notifications, decided 2026-12-07; the eject test is a double through the guard, plus one real capture).
 - **Tests:** ExtSort equals a stable sort; SpillStack proptest with mark and truncate; codec proptest (non-UTF-8 names,
   unpaired surrogates, CJK, random 64-bit ids, block edges; 1M NTFS-like frames average at most 20 B); ReorderSpill
   deletes empty segments; the ledger refuses an oversize reservation before work starts and never sweeps a live owner;
@@ -756,6 +594,8 @@ The steps below name today's tables where they describe today's code, and that c
 
 **1.8 pg-jobs pipeline and progress.**
 
+**D28. Ordered sinks.** A non-blocking spilling reorder buffer (`Order::Index{window_rows}`). There is no byte window: the RAM window is a row count, and rows past it spill (1.8). The pipeline carries the item through to the sink on every path.
+
 - **Files:** `crates/jobs/src/{pipeline.rs, control.rs}`, `crates/model/src/progress.rs`, every pass crate's call
   (`pg_import`, `pg_thumbs`, `pg_borders`, `pg_crop`), `crates/wording/src/*`, `crates/wording/locales/en/text.ftl`.
 - **Change:**
@@ -770,8 +610,9 @@ The steps below name today's tables where they describe today's code, and that c
     the rest go to ReorderSpill, and workers never block. The head index is always admitted. A stop or Exhausted end
     flushes the held and spilled rows in index order. A sink returning false is final.
   - Control gains `lower_total` and `raise_total` (today only `begin`, `add` and `set_done`).
-  - `Phase` (`pg_model::progress`) gains `Upgrade`, `ScanJournal`, `AccessReprobe`, `Names`, and the tier-1 phases of
-    5.0. `Pairing` and `Removing` exist. The rebuild reports through `PreparingPhase` (below).
+  - `PassPhase` (`pg_model::progress`, `crates/model/src/progress.rs:73`) already has `Upgrade`, `ScanJournal`,
+    `AccessReprobe`, `Names`, `Pairing` and `Removing`. The tier-1 phases of 5.0 are not in it. The rebuild reports
+    through `PreparingPhase` (below).
   - Messages: the passes and notices above. `PreparingCatalog` and `PreparingPhase{phase}` are `PassPhase` values (the
     progress channel: the preparation is transient, so it is not a notice); `PreparePhase` is `pg_model::progress`'s type.
   - **The preparation's producer** lands with 2.7.
@@ -794,11 +635,19 @@ The steps below name today's tables where they describe today's code, and that c
   failed opens with window 1; a stop during 10^6 empty fetches ends within one fetch; no sink call after a false;
   FeedFailed comes after the in-flight sinks.
 
-**1.9 Lease helper. Moot** (D16). A new lease kind reuses `crates/catalog/src/lease.rs`.
+**1.9 Lease helper.** Replaced by D16: a new lease kind reuses `crates/catalog/src/lease.rs`.
 
 ### Phase 2: Schema, rebuild, upgrade and startup
 
 **2.1 Baseline objects** (edits to `crates/catalog/src/baseline.sql`).
+
+**D7. `analysis_removed`.** Today `analysis_removed` sets `pending = 1`, and `analysis_removed_stamp` stamps `changed` (`crates/catalog/src/baseline.sql`). With `borders_due` on files (below), the one removal body also clears `files.borders_due` and stamps `seq`. One definition for every removal path.
+
+**D8. `pending` stamping.** `pending` becomes 0, 1 or 2, where 2 is "stale since an Upgrade Pass A" (2.5). Writers set `pending` only. Today `files_pending_changed` recomputes it, and `files_source_changed` stamps `seq` and `changed` on size, mtime, turns or missing changes. A new trigger, `files_pending_stamp` (AFTER UPDATE OF pending, WHEN old = 0 AND new ≠ 0), stamps `changed` and `seq`. Upgrade Pass A suppresses only that stamp, through an in-transaction `counts.bulk` flag. Every CASE test reads `pending <> 0`. The 2026-11-07 `pend_batch` duties are moot (D25).
+
+**D24. Uniqueness.** Every UNIQUE or PK constraint on a large rowid table becomes a named unique index, and every FK child column is indexed, both enforced by lints. Today's inline constraints: `files UNIQUE(volume, file_ref)`, `folders.path_key`, `roots.path`, `root_removals.path`, `file_failures(file_id, pass)`, `notices.key`, `folder_failures.path_key`, `file_writes PK(file_id, kind)`. Only the large tables need it (`files`, `folders`, `file_failures`, `file_writes`). Why: the rebuild's ordered merges drop and recreate them.
+
+**Root scope.** `folders.path_key` leads with the volume's serial (8 bytes, big-endian), then the place's path key (`PathRules::location_key`, `crates/model/src/location.rs`), so `under_root!` is volume-exact and case-exact as the rules define; `files.order_key` is still drive-free, so a reader that ranges over it to mean "under a root" adds the `under_root!` folder test. **D9. Root scope: moot.** A root is (volume, path inside it) after the MFT plan's step 1, and `under_root!` is a volume plus a key range (§4).
 
 - **files:**
   - `borders_due INTEGER NOT NULL DEFAULT 0` (0, 1 or 2) moves here from `analysis`, with
@@ -810,6 +659,8 @@ The steps below name today's tables where they describe today's code, and that c
   - `files_present_order(volume, file_ref & 0xFFFFFFFFFFFF) WHERE missing = 0`. Today's `files_present` is keyed by
     `folder_id`, and `files_order` by `order_key`, so neither serves the (volume, place) walk.
   - `files_unpaired(folder_id) WHERE unpaired = 1`, for the `unpaired_with_data` count (3.2), joined to the root's links.
+    As built, the index is on `files(id)` instead (`files_unpaired ON files(id) WHERE unpaired = 1`, `baseline.sql:513`, read by
+    `pair.rs:521`). The `folder_id` key does not exist (`files` has no `folder_id`).
   - `hashes_due INTEGER NOT NULL DEFAULT 0` replaces the `hashes_owed` table, as `borders_due` replaced
     `analysis.borders_due`, with `files_hashes_due(volume, file_ref & 0xFFFFFFFFFFFF) WHERE missing = 0 AND pending = 0
     AND hashes_due = 1`:
@@ -823,18 +674,23 @@ The steps below name today's tables where they describe today's code, and that c
     column in pages. Today a key-version change leaves the expression index inconsistent with its function until a
     one-transaction `REINDEX` (likely `SQLITE_CORRUPT_INDEX` on any delete that touches it before then; needs a
     test).
-- **links** (from the MFT plan's step 1): `links_present(folder_id) WHERE` the file is present, for the tree and the
-  removal's pages; `links_order` (the grid's name order, today's `files_order`).
-- **folders:** `present` (a count of present links, maintained by three triggers), and `folders_shown`. The path key
-  UNIQUE becomes a named index. The MFT plan's step 1 adds `volume`, `file_ref`, `parent_id` and the path inside the
-  volume.
+- **links** (from the MFT plan's step 1): the `links` table is in place (`baseline.sql:390`, with `links_mn`, `links_fm`,
+  `links_name` and `links_file`). Missing: `links_present(folder_id) WHERE` the file is present, for the tree and the
+  removal's pages (the present-link index is `links_fm`, `baseline.sql:488`); and `links_order`, the grid's name order
+  (`links_mn`, `baseline.sql:485`, serves it).
+- **folders:** `present` (a count of present links, maintained by the `folders_present_*` triggers, `baseline.sql:856-869`)
+  is in place (`baseline.sql:322`). `folders_shown` does not exist (no column). The path key UNIQUE is the named
+  index `folders_path_key` (`baseline.sql:442`). The MFT plan's step 1 adds `volume`, `file_ref`, `parent_id` and the
+  path inside the volume: `volume` (`baseline.sql:317`), `parent_id` (`:314`) and `path` (`:318`) are in place, and
+  `file_ref` is not a `folders` column. The file reference is on `directories` (`baseline.sql:334-339`, `UNIQUE(volume,
+  file_ref)`), which `folders.directory_id` names.
 - **file_writes:** `parked_folder`; `file_writes_next` is replaced by `file_writes_ready((temp IS NULL), attempts, queued)
   WHERE attempts < 5 AND parked_folder IS NULL`, `file_writes_failed(queued, file_id, kind) WHERE error IS NOT NULL` and
   `file_writes_parked(parked_folder) WHERE parked_folder IS NOT NULL`. New tables
   `write_parked_roots(root_id PK, path UNIQUE, recheck_at, state)` and
   `write_parked_folders(folder_id PK, root_id, recheck_at)` with an index on `(root_id, recheck_at)`.
-- **scans:** `kind` (0 walk, 1 journal) and `usn_state BLOB` (3.9). A pairing continuation (3.2) needs no column: it lives
-  as long as the lane's connection. `root_key` (the rules' `path_key` of the root) with an index, so a removal deletes a
+- **scans:** `kind` (0 walk, 1 journal) and `usn_state BLOB` (3.9). A pairing continuation (3.2) is open under the resume guards (decided 2026-12-07): it lives
+  as long as the lane's connection, which a restart does not keep, so its durable form is to be specified with the resume guards. `root_key` (the rules' `path_key` of the root) with an index, so a removal deletes a
   root's scans by key range (3.4). `finish_scan` deletes the root's earlier finished scans, so the table holds one row
   per root plus the scans in flight; nothing references `scans`, and `folder_refused` reads only `max(id)`.
 - **root_removals:** `cursor` (the hide and delete steps' watermark, 3.4), and `discard` (0 or 1: the user discarded the
@@ -844,12 +700,14 @@ The steps below name today's tables where they describe today's code, and that c
 - **bulk_walks(kind, volume, gen, ref, id, PRIMARY KEY(kind, volume)):** the bulk walk's frontier per kind and volume
   (4.1), bounded by the volume count. It replaces the `bulk_walk_*` meta keys.
 - **files:** `own_from`, `own_usn` and `content_gen`, from the MFT plan (3.9, Q-N1).
-- **USN journal tables** (3.9): `usn_builds`, `usn_volumes`, `usn_roots`, `usn_entries`, `usn_stale`, `usn_wake`, and
+- **USN journal tables** (3.9; all of them land in MFT build step 1, decided 2026-12-07): `usn_builds`, `usn_volumes`, `usn_roots`, `usn_entries`, `usn_stale`, `usn_wake`, and
   scratch `usn_drop` and `usn_scope`, as specified on 2026-11-07, minus every `file_seen` and floor column. Changed by
-  the links model: `usn_dirs` becomes `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files, cloud_entries,
-  counted, wkey)`, a side table of the folder row each directory now has (its ref and parent are the folder's own
-  columns); `usn_entries` loses kind 1 (multi-link), since links are rows; the census loses `extra_links`. Every journal
-  table is NOT_CARRIED.
+  the links model: `usn_dirs` becomes `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files, cloud_entries)`, a side
+  table of the folder row each directory now has (its ref and parent are the folder's own columns; `counted` and `wkey` are
+  dropped: the census is derived from rows); `usn_entries` loses kind 1 (multi-link), since links are rows; the census is derived from rows, not
+  stored: the census is derived from rows. `usn_roots` has one row per root and volume (pairing rule C) and keeps only a non-authoritative estimate snapshot; `usn_volumes` loses
+  `collation_ok` (collisions are detected, not gated). The frontier table (the resume guards) is a journal table too. Every journal table is
+  NOT_CARRIED.
 - **Grid:** `files_log(seq PK, id, what)` (7.1), where `id` names the link a grid entry is.
 - **PDQ:** `pdq_indexed(seq PK, file_id UNIQUE)`, the store order of the on-disk index, and the tables of 5.0.
   `pdq_pairs` gains `CHECK(distance BETWEEN 0 AND 31)`. `pdq_near(file_id PK → files CASCADE, n)`.
@@ -869,7 +727,7 @@ The steps below name today's tables where they describe today's code, and that c
   - Borders: the same `WHEN old.borders_due = 2`, firing on `pending` as well. `files_pending_changed` can set pending
     back to 0 when the size returns to its old value, without the analysis writer.
 - **The write-queue unpark trigger** fires on any change the catalog sees for the file: `folder_id`, `name`, `missing`,
-  `file_ref`, `size`, `mtime` (and its links once §1.3 lands). It sets `parked_folder = NULL, attempts = 0`. Today it
+  `file_ref`, `size`, `mtime` (and its links once the catalog model, §1.2, lands). It sets `parked_folder = NULL, attempts = 0`. Today it
   fires on `folder_id` and `missing` only and leaves `attempts`, so a job that failed five times is never retried
   (4.3).
 - **Classes:** CARRIED and NOT_CARRIED cover every table (`crates/catalog/src/rebuild.rs`). Tables added since 2026-11-07
@@ -881,6 +739,8 @@ The steps below name today's tables where they describe today's code, and that c
   `INDEXED BY` text prepares.
 
 **2.2 Catalog rebuild: chunked, resumable, crash-safe.**
+
+**D23. Rebuild protocol.** Move aside at Start into rollback-journal mode (refused if the file is in use). Manifest plus owner heartbeat. Chunked copy with FKs off. Indexes from exact text. Ordered FK merge. Derived state from sequential merges and ExtSort. Classified errors with corruption salvage. Swap by a built token: a random 128-bit value the manifest records and Finish writes into the built file's `meta`. A file index or size and mtime would not do: FAT's index can change on the rename itself, SMB ids may be absent, ReFS needs 128 bits, Linux `st_dev` changes across a reboot, and a copy keeps mtime. The `Rebuilt` notice stays as today (posted once by `App::open`), and the manifest decides it. Why (§5): the change counter protects the kept file.
 
 - **Files:** `crates/catalog/src/rebuild.rs` (today `make_replacement`, `carry_rows`, `copy_tables`, `CARRIED`,
   `TRANSIENT`; the old `copy_tables` is kept under `cfg(test)` as the oracle), `crates/catalog/src/core.rs` (the
@@ -968,6 +828,8 @@ The steps below name today's tables where they describe today's code, and that c
 **2.3 Post-freeze migration machinery.** Built when the first release makes `RELEASED` non-empty, or earlier if 7.17 is
 built (it needs Shadow).
 
+**D1. Schema route.** Until the first release every schema change is an edit to `crates/catalog/src/baseline.sql`; a catalog of another layout takes `classify`'s `RebuildCarry`, or is made again (§1.2). After the release, `MIGRATIONS` gains `Step` kinds for large tables: `RebuildTable` (exclusive), `Shadow` (an online access path) and `Upgrade` (an online recompute or recount), beside today's `Sql` and `Rust`. A guard test refuses `CREATE INDEX` on `LARGE_TABLES` in migrations. Why: the one-coordinated-edit-then-freeze reason of 2026-11-07 is gone with the migration chain, and `files.last_scan`, whose FK forced a 12-step rebuild, no longer exists.
+
 - **RebuildTable** (exclusive, in the preparation, behind the startup window): the first transaction sets
   `user_version = (1 << 30) | (V + 1)` so older builds refuse; batches copy into `T__new` and delete from T; then rename,
   indexes from exact text, the FK merge, views and triggers, and the flag cleared. Other processes get `Migrating`.
@@ -993,6 +855,10 @@ built (it needs Shadow).
 
 **2.5 Upgrade: version recomputes off the preparation, exact reads.**
 
+**D20. Version recomputes.** They become Upgrade steps. `prepare` writes the new mark and step keys in O(1). Pass A rewrites the flags in id order with no index writes (tri-state flags). Every reader goes through cursor-relative `pending_now!` and `taken_now!`, so it is exact. Fixed seeded step keys. The steps: import, borders, taken zone, pairing (`owe_pairs_again`), key algorithm (`recompute_keys`), thumbnails, and held extensions (`mark_unheld_missing`).
+
+**D32. Gates.** `Catalog::gate(Need)` is checked inside the catalog API (the work lists, crops, pairing), never in callers.
+
 - **Files:** `crates/catalog/src/{lifecycle.rs, upgrade.rs (new), work.rs}`, `crates/query/src/lib.rs` (`status_sql`, the
   taken conditions and sort key), `crates/library/src/coordinator.rs` (the Upgrade service), `crates/driver`.
 - **Change:**
@@ -1013,7 +879,7 @@ built (it needs Shadow).
     with pending = 0 go to 2 or 0.
   - **Taken step:** batches over the taken index; the zone fingerprint is re-read each batch.
   - **Pairing step:** `owe_pairs_again` in pages (an INSERT into `pairs_owed` per picture page).
-  - **Key step:** `recompute_keys` in folder-id pages, holding one page of folders. Built: `recompute_keys_all`
+  - **Key step:** `recompute_keys` in folder-id pages, holding one page of folders. `recompute_keys_all` (`upgrade.rs:708`)
     pages by id, and each folder's keys come from its own stored path, not its parent's, so paging by id is sound;
     each batch commits with its step key, so a resume is idempotent. The step then rewrites `files.name_key` (2.1) in
     id pages, one transaction per page. Reads of the name order go through an exact macro until it finishes,
@@ -1035,6 +901,10 @@ built (it needs Shadow).
 
 **2.6 Counters and status.**
 
+**D11. Duplicate derivation.** The identity counters derive from `hash_runs`, and all counters live in the `counts` row. Group tables are deferred with M3 (Q-N2).
+
+**D22. Counters.** One seeded `counts` row: status, work totals, write queue, PDQ bands, identity. Each family has its own recount cursor, `2^62` when idle. Present pairs = Σ bands. A definition change is an Upgrade recount step.
+
 - **Files:** `crates/catalog/src/baseline.sql` (triggers), `crates/catalog/src/lookup.rs` (`status`),
   `crates/catalog/src/queue.rs` (`writes_remaining`, `left_to_write`), `crates/catalog/src/work.rs` (totals),
   `crates/writeback/src/lib.rs` (`drain_queue`), `crates/driver`.
@@ -1043,8 +913,9 @@ built (it needs Shadow).
     (files BEFORE DELETE subtracts first). Each adjusts only when its row key is below its family's cursor.
   - `status()` reads one row instead of 8 `count(*)`.
   - **Per-folder present counts (new, from the 2026-12-01 measurement).** `folders` gets a `present` column that the same
-    triggers keep exact: a files INSERT adds one to its folder when `missing = 0`, an UPDATE of `missing` or `folder_id`
-    moves it, and a DELETE subtracts. The folder tree reads `folders.present` (559,138 rows) instead of grouping the whole
+    triggers keep exact: a links INSERT adds one to its folder when `missing = 0`, an UPDATE of `missing` or `folder_id`
+    moves it, and a DELETE subtracts (the count is of links, not files: `folders_present_insert`, `folders_present_move`
+    and `folders_present_delete`, `baseline.sql:856-869`). The folder tree reads `folders.present` (559,138 rows) instead of grouping the whole
     files index (`FOLDER_COUNTS`, 53.6 s cold). Counts are exact, so the tree shows the same numbers.
   - `drain_queue` reads `counts.writes_left` instead of `writes_remaining()` per job.
   - Totals: borders total = `counts.borders_due`; import total = `counts.pending + counts.failed_retryable`, read with S0
@@ -1053,6 +924,8 @@ built (it needs Shadow).
   semantics; recount one family while others write; VM steps for `status()` are O(1); golden `pg-driver status` output.
 
 **2.7 Startup off the GUI thread.**
+
+**D36. Startup.** `prepare` is O(1) except for a rebuild. A rebuild runs on a worker behind a stoppable progress window. The cache's heal leaves the open (4.5).
 
 - **Files:** `crates/desktop/src/{app.rs, lib.rs, preparing.rs (new)}`, `crates/desktop/qml/Preparing.qml` (new),
   `crates/desktop/cpp/gpu_device.cpp`, `crates/app/src/app.rs` (`App::open`), `crates/library/src/lib.rs`
@@ -1118,31 +991,32 @@ usn.rs, token.rs}`, `crates/catalog/src/{roots.rs, pair.rs, removal.rs, subtree.
 - **Skipped folders** (reparse folders, refused mounts, unreadable folders) go to `temp.scan_skips` as they are met,
   not into `Walker.skipped: Vec<Skip>`, whose size follows the count of skipped folders. `SkipCover` and
   `mark_missing` read the table (3.3).
-- **Cloud entries are not skips** (the MFT plan's section 4; decided 2026-12-02; checked 2026-12-05). An entry whose reparse tag is
-  the Cloud Files tag (`tag & !0x0000F000 == 0x9000001A`), hydrated or not, gets no row, and a cloud folder is not descended. The
-  walk drops it without a `Skip`, so `SkipCover` does not protect its rows and `mark_missing` marks them missing (3.3). A row that
-  became a cloud file is not kept present, because opening it would download the file. The report counts cloud entries apart from
-  links and junctions ("N cloud files excluded"). A registered sync root, from `StorageProviderSyncRootManager` through
+- **Cloud entries are not skips** (the MFT plan's section 4; decided 2026-12-02; checked 2026-12-05). Today the walk
+  keeps a reparse file's row with no tag check (`walk.rs:901-912`), skips every reparse folder, and no code reads the
+  Cloud Files tag; there is also no sync-root refusal at add. The rule: an entry whose reparse tag is
+  the Cloud Files tag (`tag & !0x0000F000 == 0x9000001A`), hydrated or not, gets no row, and a cloud folder is not
+  descended. The walk drops it without a `Skip`, so `SkipCover` does not protect its rows and `mark_missing` marks them
+  missing (3.3). A row that became a cloud file is not kept present, because opening it would download the file. The
+  report counts cloud entries apart from links and junctions ("N cloud files excluded"). A registered sync root, from `StorageProviderSyncRootManager` through
   `pg_platform::dir`, is refused at add, and its folder is skipped without a `Skip`, as a cloud folder is.
 - **Out of space** (scratch ENOSPC or SQLITE_FULL): drop the SpillStack, roll back the open batch, return
   `OutOfSpace{Scratch|Catalog}`. The result is the state a crash would leave.
 - **Stop and pause** inside a listing: `Listing::each` returns ControlFlow, and the pass's checkpoint runs every 1,024
   entries. Today the walk checks only at the stack pop.
 - **For 3.9: two stages, built in two steps.** Walk mode always pairs with the direct sink (the walk and 3.9's
-  sub-walks), and Dirty mode with the sorted sink (3.9's relists; its probe mode visits no folder). So mode and sink
-  are not two parameters: a consumer implies both.
+  sub-walks), and Dirty mode with the direct sink too (3.9's relists; its probe mode visits no folder); the sorted sink goes with the walk keys (decided 2026-12-07), so
+  the mode no longer implies a sink.
   - **Now:** the folder lister is extracted as stage 1: inline or overflow-then-relist, the rows read before the
     listing, and the classification (kept, reparse, cloud, skipped name, loop and mount checks). It emits a classified stream
     (`Subfolder{name, id, device, at}`, `Media{…}`, `ReparseFile`, `Skip`, `FolderEnd`) and a `FolderTally` (which counts cloud entries). Stage 2
     is one consumer trait; the walk is its only implementation, which claims, compares, batches and pushes a frame
     per `Subfolder`. This split does not change with the links model.
-  - **With 3.9, after MFT step 1:** a second consumer, Dirty, compares subfolders with the folder rows and sends
-    intents to `SortedSink` (ExtSort by walk_key). Its per-entry decisions are the links model's (no winner link, two
-    seen sets), so they are not built ahead of it on today's.
-  - `walk_key` (order.rs): a folder is `wk(parent) ++ 0x01 ++ invert(collation_key(name))`, a file
-    `wk(D) ++ 0x00 ++ collation_key(name)`, so lexicographic order equals the LIFO walk's; it is needed only at
-    sub-walk roots and in the sorted sink, since 3.9 abandons a journal pass on a stop. Then: the collation check on
-    every listing, mirror upkeep and the base cursor (3.9).
+  - **With 3.9, after MFT build-order steps 1–3:** a second consumer, Dirty, compares subfolders with the folder rows and
+    writes its intents through the same writer, with no sorter (decided 2026-12-07). Its per-entry decisions are the
+    links model's (no winner link, two seen sets), so they come with 3.9. Outcomes are decided by
+    identity, not by order.
+  - `walk_key` (order.rs) and the collation check on every listing go (decided 2026-12-07): no order is needed
+    for an outcome. Mirror upkeep (`folder_journal`) and the base cursor (3.9) stay.
 - **A stopped pairing leaves the walk incomplete.** Today a complete walk whose pairing stops still runs `mark_missing`
   and `finish_scan`, and the next walk empties `pair_cursor`, so tiers 2 and 3 and the clearing are skipped for that
   scan. On `pairing.stopped` the walk is recorded as incomplete and walked again. When the walk itself stops,
@@ -1160,25 +1034,35 @@ usn.rs, token.rs}`, `crates/catalog/src/{roots.rs, pair.rs, removal.rs, subtree.
 - **Change:**
   - **Stoppable pages.** `in_batches` checks the pass's Control between pages. The position (tier, last id) lives in the
     pass's state for as long as the lane's connection (and with it `temp.scan_seen`) lives; a resume skips ids ≤ the
-    position in the current tier. A restart walks the root again, as today.
+    position in the current tier. Under the resume guards (decided 2026-12-07), a restart resumes the same scan rather than walking the root again; where the position is kept durably is to be specified with the resume guards (3.9).
   - **The ambiguous set** spills to a temp table when it passes one page.
   - **The outbox** (3.5) takes the replaced and deleted ids.
   - **`unpaired_with_data`** reads through `files_unpaired(folder_id)` joined with the root's folders, O(that root's
-    unpaired rows), not every row under the root (Q-S2 a).
+    unpaired rows), not every row under the root (Q-S2 a). As built, the index is `files_unpaired
+    ON files(id)` (`baseline.sql:513`), and `unpaired_with_data` (`pair.rs:521`, `INDEXED BY files_unpaired`) joins its
+    rows to the root's folders through their links, so it reads every library-wide unpaired row (few) rather than the
+    root's alone.
 - **Tests:** a stop between pages, then resume, equals the uninterrupted result; a renumbered volume pairs with O(page)
   RAM; the differential proptest against `reference_pair` at page sizes 1, 2 and 1000.
 
 **3.3 mark_missing.**
 
+**D10. Missing writes.** Per-row writes in `mark_missing` (`crates/catalog/src/roots.rs`) and in the removal's hide step. One folder-wide write remains: `mark_unheld_missing` (`crates/catalog/src/lifecycle.rs`, `WHERE ext = ?`), which becomes a paged per-row Upgrade step (2.5). An authorizer allowlist under the `instrumented` feature enforces the rule (3.8). Why: a folder-wide UPDATE of `missing` fans out through every trigger in one transaction. With links (§1.2), a sweep deletes unseen links per row, then flips `files.missing` per row for the files left with no present link; both kinds of statement are on the allowlist.
+
 - Today (`crates/catalog/src/roots.rs`): a `Vec` of every folder of the root and a `Vec` of the unseen rows, read in one
   snapshot, then per-row writes in batches of 1,000.
 - **Change:** `FolderPages` over the root plus `SkipMerge` (over `temp.scan_skips`, 3.1) for the folders the scan could not list; per folder, the unseen
-  rows by keyset on id with `not_seen!()`, in short read transactions (D31); per-row writes through WriteBatch. A journal
+  links by keyset on id with `not_seen!(links)`, in short read transactions (D31); per-link writes. Each write is a
+  `DELETE_UNSEEN` or a `MARK_MISSING` of one `links` row (`crates/catalog/src/roots.rs`, `write_marks`), and the file's
+  `missing` follows from its links (`links_file_updated`, `baseline.sql:784-798`). The writes are one write
+  transaction per batch of `SWEEP_BATCH` rows, not through WriteBatch, which this sweep does not use. A journal
   pass runs the same statement over its scopes (D38, 3.9).
 - **Tests:** equals the in-RAM oracle on nested, sibling, UNC and drive roots; a 25,000-row single folder pages at most
   one page per read.
 
 **3.4 Root removal.**
+
+**D34. Pending removals: moot, replaced.** Removal hides its files by per-row `missing = 1` writes while its lanes are parked, so every reader already excludes them through `missing = 0`. There is no reader mask, and no as-of counts. What remains is the RAM of the hide and delete steps (this step).
 
 - Measured 2026-12-01: the library-start scan for missing files (`crates/catalog/src/removal.rs`, the `missing = 1`
   query) took 5.7 s over the files index to find 2,818 rows. A partial index on `missing = 1` makes it proportional to
@@ -1213,8 +1097,11 @@ usn.rs, token.rs}`, `crates/catalog/src/{roots.rs, pair.rs, removal.rs, subtree.
   - **`adopt_hidden_folders` goes**, with its coordinator call. It repairs what an older build left (hidden files with
     no marker), which D1 does not carry, and it costs a `DISTINCT … ORDER BY` over every missing file, a Vec of folder
     paths, an O(n²) cover check, and any number of markers in one transaction.
-  - **With links** (§1.3): the hide step deletes the root's links in pages, and marks missing only the files left with no
-    present link, so a file with a link under another root stays present.
+  - **With links** (§1.3). As built, with a deviation: the hide step marks each of the root's links missing (`HIDE`,
+    `removal.rs:43`), and a file goes missing only when no present link is left (`links_file_updated`,
+    `baseline.sql:784-798`), so a file with a link under another root stays present. The links are deleted in pages in
+    `drive_one`, not in the hide step (`DELETE_LINKS`, `removal.rs:94`, batches at `removal.rs:459-490`), and the files
+    left with no link go with them (`DELETE_UNLINKED`, `removal.rs:103`).
 - `add_root` keeps refusing a folder whose removal is pending (the shipped decision; the 2026-11-07 "cancel" is dropped).
 - **Tests:** a 25,000-row single folder pages at most one page per read; kill and resume; a nested root; a same-named
   folder on another drive stays; a discard during the drive deletes in pages and resumes after a kill, with its temps
@@ -1236,7 +1123,7 @@ unchanged keeps the old thumbnail, since entries are validated by `Source{mtime,
 - **Tests:** a kill after a pairing commit and before the drain keeps the ids and the next drain forgets them; a stop
   between pages resumes; the Thumbs pass drains before it lists.
 
-**3.6 `import --again`. Moot** (the command line is gone). `file_by_path` already iterates `folders.match_key` across drives
+**3.6 `import --again`.** The command line is gone, so the step does not apply. `file_by_path` already iterates `folders.match_key` across drives
 until the rules' `same` check matches (`crates/catalog/src/lookup.rs`).
 
 **3.7 Housekeeping.** `prune_files_log()` (LOG_KEEP 1M, down to 512k, in paged deletes, advancing `log_horizon`) runs at
@@ -1253,9 +1140,15 @@ the end of each Scans pass (→ 7.1). `begin_scan` already empties `temp.scan_se
 
 **3.9 Journal rescan** (D37, D38; Q-S1 (b); Q-N1)
 
+**D37. USN journal rescan; the one journal pass (Q-N1).** State-based: the journal only names dirty folders. Listings through the walk's own `visit_folder` are the truth. A cursor per root and volume (pairing rule C, below), seeded by a complete walk or an MFT read; per-directory state in a side table of `folders` (the 2026-11-07 `usn_dirs` mirror, now that every directory has a folder row); census; ordered replay through the same writer; staleness and access rules; the own-write bracket; and the unprivileged read, gated by a self-test. With a row per link there is no winner link to choose: where one link must still stand for a file at read, identity order picks it, and nothing is stored (the representative link is computed at read). The rest of this step is the design.
+
+**D38. Seen floor.** A walk's unseen set is `not_seen!()` over the root, as today. A journal pass's unseen set is the rows of its scopes (relisted folders, sub-walked subtrees and dropped refs) that it did not claim. Its claims go into the same seen sets, so `mark_missing` runs the same statement over the scopes instead of the whole root. The sets are two: `temp.scan_seen(id, unpaired)` and `temp.scan_seen_links(id)`, made by `ensure_seen` (`crates/catalog/src/roots.rs`) and written through `ScanLease::mark_seen` (`roots.rs`) and the scan writer's `insert_seen` and `insert_seen_link` (`crates/catalog/src/writers.rs`). Both are regular tables keyed by scan, so a resumed scan keeps its claims. The sweep deletes unseen links, then marks missing the files left with none (D10). There is no `file_seen`, `scans.floor` or sentinel scan. Why: SCAN_OPTIMIZATION Phase 3 measured the per-row seen stamp as most of a rescan's cost and removed it.
+
 The journal only says where to look. Listings are the truth, and results replay in walk order through the same writer.
 This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and
-`ResizeJournal`, and its own journal-pass design was removed in favour of this step. The 2026-11-07 design stands with these changes:
+`ResizeJournal`, and names this step as its journal pass (its Scope paragraph). Its journal design is in its section 5.2
+(journal state), its J1 to J23 rows in the Status ledger, and its steps 6 (the own-write bracket) and 7 (live
+following, with the journal-pass runner, 7.3). The 2026-11-07 design stands with these changes:
 
 - **Taken from the MFT plan:**
   - **The own-write bracket.** Write-back records `files.own_from` and `files.own_usn` around its rewrite (its "Our own
@@ -1265,11 +1158,11 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
     when size and mtime come back unchanged. What the relist then records is still the directory-index values (value
     truth). A rewrite that restores both size and mtime is caught only if the catalog keeps a content generation: that is
     the MFT plan's `files.content_gen`, adopted with this step, bumped by an external data-change reason.
-  - **A complete walk or an MFT read seeds the cursors** (decided 2026-12-05, option b; the MFT plan's section 5.2). A complete
-    walk of a root takes the journal's ID and position before its first listing and keeps them on its `scans` row (new columns
-    `journal_id`, `start_usn`). `finish_scan` promotes them to that root's `usn_roots` cursor in its own transaction, after
-    `mark_missing`. A partial or aborted walk promotes nothing. A full MFT read stores its start USN (U0) the same way for every
-    root it covered. Each root keeps its own cursor, not a per-volume position. Roots with equal cursors still share one read (R1).
+  - **A complete walk or an MFT read seeds the cursors**, one per volume (decided 2026-12-05; per root and volume from 2026-12-07, pairing rule C; the MFT plan's section 5.2). A complete
+    walk of a root takes each volume's journal ID and position before its first listing on that volume, and keeps them on its `scans` row (new columns
+    `journal_id`, `start_usn`, one entry per volume). `finish_scan` promotes them to the `usn_roots` cursor of each (root, volume) in its own transaction, after
+    `mark_missing`. A partial or aborted walk promotes nothing. A full MFT read stores its start USN (U0) the same way, per volume, for every root it covered.
+    Each (root, volume) pair keeps its own cursor (D6 reverses the 2026-12-05 one-cursor-per-root decision). Roots with equal cursors on a volume still share its read (R1).
   - **Cursor checks (decided 2026-12-05).** A pass from a cursor runs only if the journal ID matches the stored one and
     `FirstUsn ≤ cursor ≤ NextUsn`. The fingerprint is the USN and file reference of the last record the first pass after
     seeding replayed. The next pass reads from that USN and checks the same record is still there. A seed whose first pass
@@ -1279,10 +1172,11 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
     the cursor is unchanged and `last_reason` is `window overran`. Repeated overruns on a volume trigger the Q-S6 offer to
     enlarge the journal. The app never resizes without consent.
   - **Several roots on one volume (decided 2026-12-05).** One journal read per volume per pass, from the lowest cursor among
-    the roots that need one. Each record is delivered once, filtered to each root's subtree. A root's cursor moves only when
+    the roots that need one. Each record is delivered once, filtered to each root's subtree. A (root, volume) cursor moves only when
     that root's own walk or pass completes.
+  - **Volumes a root spans (decided 2026-12-07, pairing rule C).** A pass covers every volume the root spans, one journal read per volume, each from that (root, volume) cursor. `volumes` is the set of volumes with a cursor for the root; a walk's `volumes` is the set of volumes of the folders a complete walk listed. A mount created or removed under the root is seen by the root's own watch (`modified` on the mount folder) and in the host journal (REPARSE on that folder); a nested volume's contents are seen by that volume's own watch and journal. The census operand is a presence test (the census is derived from rows).
   - **Folder state (decided 2026-12-05).** The walk writes `folder_journal` in the same transaction as the folder row, inside
-    `visit_folder`. The `counted` and `wkey` columns still need their definitions in §2.1 (open).
+    `visit_folder`. The `counted` and `wkey` columns are dropped (decided 2026-12-07), so J20 is resolved.
   - **Unprivileged read self-test (D37, decided 2026-12-05).** Once per volume, on first use: create a scratch file in the
     app's scratch folder, read its create record back by file reference, and compare the record's parent reference with the
     folder's. A failure walks, with the reason recorded.
@@ -1301,9 +1195,12 @@ This is the app's one journal pass (Q-N1): `docs/plans/NTFS_MFT_SCAN_PLAN.md` ke
   Its unseen set is what it did not claim in its scopes: `usn_drop` (dropped refs) and `usn_scope` (relisted folders,
   folder-only; sub-walked subtrees). The sweep (3.3) runs over those scopes. The `stamp_dropped` and `stamp_scope` writes,
   the sentinel scan and `scans.floor` are gone.
-- **Resume.** Because the seen set is a temp table, J resumes only within the lane connection's life. A stop or a restart
-  in W1-W6 abandons J: nothing has been marked missing, the cursor is unchanged, and the next pass redoes it. This equals
-  a stop plus a rescan (Q6). The 24 h sealed-file adoption is dropped.
+- **Resume guards (decided 2026-12-07).** The seen sets are keyed by scan, so J resumes after a stop or a restart from its
+  durable frontier, not only within the lane connection's life. The resume guards are checked first: the journal ID and window
+  (the cursor checks above), the access projection, and the root's volume and `root_ref`. A failed guard abandons J (nothing has
+  been marked missing, and the cursor is unchanged), and the next pass redoes it, which equals a stop plus a rescan (Q6). The
+  24 h sealed-file adoption is dropped.
+- **No volume service** (2026-11-07 decision, standing). The ladder is: the per-session helper (MFT read where elevation is silent), then this pass, then the walk. Revisit this if the app ever ships with an installer to non-admin users.
 - **Fallbacks.** On Windows only local NTFS roots exist (non-NTFS and SMB are refused), so the walk fallback list is:
   a first scan, a ladder failure, a verification walk, a requested Full rescan, Linux roots, detachable volumes. Where the
   helper can elevate, a first scan, a ladder failure and a Full rescan of any root take the walk or the MFT read by
@@ -1329,6 +1226,10 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
 ### Phase 4: Work lists, write-back, thumbnails
 
 **4.1 Work-list cursors** (D5, D6, D31)
+
+**D5. Work lists.** Keyset cursors for import, hashes, placeholders and borders (this step). The thumbnail pass keeps its checkpoints and pages its rounds (4.6). There is no retry list: Retry marks rows pending (`crates/catalog/src/ledger.rs`).
+
+**D6. Cursor snapshot semantics.** A cursor yields **the subset of today's start snapshot that still qualifies when visited and has not been re-stamped** (`seq ≤ S0`). Skipped rows go to the next pass, and `lower_total` keeps `done == total`. This is a stated deviation (§7 Q-D). Exactness would need either an O(n) start materialization or a snapshot held for the whole pass; both were rejected (§5).
 
 - **Files:** `crates/catalog/src/work.rs` (`pending_import`, `pending_hashes`, `pending_placeholders`, `pending_borders`),
   `crates/model/src/path.rs` (`WorkList`), the pass crates.
@@ -1427,6 +1328,8 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
 
 **4.4 Thumbnail cache layout** (D35)
 
+**D35. Thumbnail pass state.** The state is today's `checkpoints(height, volume, seq)` plus the eviction count in `checked`. The 2026-11-07 per-height laps, `todo`, `lost` and walk cursor are dropped: the checkpoint already makes an incremental round O(changes). What 4.6 adds is paging, so the first pass and a reset height are bounded too. A cache layout change edits the schema in place at `CACHE_VERSION` 1 (no bump before the first release, `crates/model/src/versions.rs`); a cache whose schema differs from this build's starts over.
+
 - **Files:** `crates/thumbcache/src/schema.rs`, `crates/model/src/versions.rs` (`CACHE_VERSION`).
 - Today: `entries` (with `UNIQUE(file_id, height)`), `entries_lru`, `data`, `totals`, `limits`, `meta`, `checked` and
   `checkpoints`, and three totals triggers.
@@ -1509,6 +1412,9 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
   - **A new volume walks alone.** `checkpoint_since` takes the minimum over the volumes, and the walker walks every
     volume, so one new volume (a USB stick) walks the whole library again. Only the volumes without a checkpoint walk;
     the others merge their changes above their own checkpoints.
+- **Deviations:** a source that changed on disk without a catalog or cache change is not re-tried until the next such change
+  (the cache-full memo); a restored backup whose clock has already passed the cache's checkpoint is not detected (the
+  checkpoint check at open).
 - **Tests:** the differential test against today's merge (ids, order) with and without checkpoints; a stop every page
   still advances; an eviction reset walks once; a cache-full round decodes 0 after the memo; a checkpoint or walk row
   ahead of the catalog resets at open and the round walks in pages; a new volume walks only itself; plan guards.
@@ -1517,7 +1423,7 @@ volume in `crates/testkit/src/ntfs.rs`, the memory and disk figures (§2), and t
 writes the failures and, when complete, the checkpoint, as today. The 2026-11-07 plan removed `first_failed` with its
 laps; under the checkpoints it is what holds a checkpoint back past a file to retry. `docs/plans/IMPORT_FAILURES_PLAN.md`
 (D-A) replaces it and `fold` with a `thumb_due` union branch of the work list; 4.6 pages that branch with the
-candidates. The steal and lease parts are moot: the command line is gone, and the driver never opens the user's library.
+candidates. The steal and lease parts do not apply: the command line is gone, and the driver never opens the user's library.
 
 **The walk position is saved per batch,** not only when a pass ends short, so a crash does not restart the walk:
 
@@ -1541,9 +1447,17 @@ candidates. The steal and lease parts are moot: the command line is gone, and th
   completion never saves a position past an unsettled page; a kill after a failure keeps the checkpoint below it; a
   cache-full round resumes at the rejected batch.
 
-**4.8 `borders --csv` and `--import-review`. Moot** (the command line is gone).
+**4.8 `borders --csv` and `--import-review`.** The command line is gone, so the step does not apply.
 
 ### Phase 5: PDQ pairing at 1B
+
+**D13. Import flush.** The import stores header facts only, and the Hashes and Pairing passes do the rest. There is no in-RAM hash session.
+
+**D25. PDQ pair definition.** The definition is today's: each owed picture (present, not pending) pairs with every stored picture (any picture with hashes, missing and pending included), and readers filter through `present_pdq_pairs`: missing files are ignored when readers count pairs, while pairs form against every stored picture (Q3). The queue makes the result independent of when the pairing runs. The 2026-11-07 session clock (`meta.pdq_batch`, `files.pend_batch`, `formed`) is moot: it existed to reproduce an import-time index load that no longer exists.
+
+**D26. PDQ storage.** An on-disk store of the stored side replaces the in-RAM `Joiner` store (this phase). The 2026-11-07 forms (thin and fat sheets, the heavy core with exactly-once emission, attribute planes, HEAVY_ENTER = 512) were designed for 8 × 32-bit chunks. The shipped join uses 16 chunks of 16 bits, with 17 probes per chunk on permuted diagonals (`crates/dedup/src/join.rs`). The layout is decided in the design round (5.0). Plane P is moot (D25).
+
+PDQ radius stays exactly 31 (decided 2026-11-07).
 
 Today (`crates/import/src/pairs.rs`, `crates/dedup/src/join.rs`, `Catalog::pairing_work`): each run loads every stored
 picture's hashes and the identity, present, pending and owed id sets, builds the join's store (16 chunks of 16 bits, 4
@@ -1566,7 +1480,7 @@ Measured 2026-12-01: the identity id set (`WITH_IDENTITY`, `crates/catalog/src/w
 - the id sets of `pairing_work` (identity, present, pending, owed) become probes or a merge in id order, not in-RAM sets;
 - each run stops reloading every picture: the store persists between runs, and only owed pictures are read.
 
-The round produces the §2 disk and time figures, the residuals that replace R-PDQ1 to R-PDQ5, and the tests (the
+The round produces the §2 disk and time figures, the residual R-PDQ in §6, restated, and the tests (the
 brute-force oracle at every layer, crash points between transactions, a planted clique, today's join as the oracle). It
 also decides whether the tier-1 writer needs a lease between app instances (D16).
 
@@ -1575,6 +1489,8 @@ also decides whether the tier-1 writer needs a lease between app instances (D16)
 ### Phase 6: The Duplicates filter, and duplicate groups
 
 **6.5 Duplicates filter** (D27)
+
+**D27.** Pure SQL, as the change below describes. The heavy-file part (`pdq_heavy.near`) waits on 5.0.
 
 - Today: EXISTS over `analysis_file_hash`, `analysis_pixel_hash` and `pdq_pairs` (`crates/query/src/lib.rs`), and
   `NOT_DUPLICATES` adds owed-queue checks. Each probe walks a hash run or a file's pairs until it finds a present partner.
@@ -1594,7 +1510,7 @@ also decides whether the tier-1 writer needs a lease between app instances (D16)
   equals a full recompute of the present files' status at S, including a file whose status flipped while it was
   missing and that then came back.
 
-**6.1-6.4, 6.6-6.8. Deferred** until `docs/plans/PLAN.md` M3 (duplicate review) is planned in detail (Q-N2, decided).
+**6.1-6.4, 6.6-6.8. Duplicate groups.** These wait until `docs/plans/PLAN.md` M3 (duplicate review) is planned in detail (Q-N2, decided).
 Today there is no grouping pass: `identical_edges`, `pdq_edges` and `UnionFind` have no caller outside their crates, and
 the `dups` report they fed went with the command line. Groups are still a planned feature (`docs/plans/PLAN.md` M3,
 `docs/plans/IMAGE_QUALITY_PLAN.md` phase 4), but grouped by multicut over verified tier 0-3 edges, not by connected
@@ -1631,6 +1547,8 @@ grid results, the cursor-paged feed with the converging read (D31), and the beha
 `grid_sql` reads is covered. Today the bus carries only coarse events (`Change::{Scanned, Imported, ...}`,
 `crates/model/src/job.rs`), and nothing reads `changed` outside tests.
 
+**D12. Facets.** Chunked, with a contribution log (this step).
+
 **7.2 Facets** as chunked steps, plus a contribution log. Today: one `GROUP BY` over the scope
 (`crates/catalog/src/browse/read/facets.rs`). Measured 2026-12-01: the recursive facets of the E: root, with an empty
 query, did not finish in 120 s.
@@ -1664,7 +1582,9 @@ is a full re-list (`Event::Reload`, `crates/client/src/controller.rs`) on `Chang
   to the plain form at 1e6 and 1e7, passes brute-force checks at 1e6 through 1e9, and costs 0.19 bytes per slot (179 MiB
   at 1e9). Rank takes 13 to 83 ns, and update 12 to 77 ns. The universe's Fenwick should be the blocked form.
 
-**7.6 Directory.** Today `crates/client/src/layout.rs` builds `Row{first, count, height}` (24 B) over the whole list.
+**7.6 Directory.**
+
+Exact global grid layout, provisional briefly while a list builds (decided 2026-11-07). Today `crates/client/src/layout.rs` builds `Row{first, count, height}` (24 B) over the whole list.
 
 - *Probe P4, not supported:* after one edit, the layout's re-sync with the old boundaries is heavy-tailed. On continuous
   aspects, over 1000 edits at 1e6 items, p99 is 103,112 items and 1,244 rows past the edit. On photo-like aspects, 69 of
@@ -1718,7 +1638,9 @@ while the viewer is open) and `pending: BTreeMap<FileId, usize>`; versions are u
   `golden/listview_rules.json`.
 - The bar's seek is coalesced per frame.
 
-**7.9 Desktop Qt edge.** Today rows cross as `int` (`crates/desktop/src/rows.rs` `to_row` and `qt_int`,
+**7.9 Desktop Qt edge.**
+
+**D29. Qt numeric edge.** Ranks and counts as exact f64 (n < 2^48 by the SQLite file format). File ids as decimal strings (today they cross as `f64`, `crates/desktop/src/shell.rs`). The scene graph sees only viewport-relative px < 2^14, and the slot layer sits outside the Flickable's content item (P10). Rectangles snap to whole pixels. Every queued rank is an `ItemRef`. Why: float32 misplacement past about 2^24 px rules out absolute positions in the scene graph. Today rows cross as `int` (`crates/desktop/src/rows.rs` `to_row` and `qt_int`,
 `crates/desktop/src/shell.rs` `to_i32`, the model's `row_count` and `set_current_item(i32)`), and file ids as `f64`.
 
 - *Probe P1, absence at QML receivers:* a typed `int` receiver or parameter turns an absent value into 0, and `select(int)`
@@ -1749,7 +1671,9 @@ while the viewer is open) and `pending: BTreeMap<FileId, usize>`; versions are u
 - `to_i32` and `qt_int` are deleted; i32 conversions that remain carry a `qt-edge-bound` reason.
   `docs/plans/QT_SENTINEL_SWEEP.md` follows D29's id form.
 
-**7.10 QML WindowView.** A plain Flickable, plus a non-moving slots layer that is a sibling of its content item, plus a
+**7.10 QML WindowView.**
+
+**D30. View layer.** `WindowView.qml` (a plain Flickable plus a non-moving slot layer that is a sibling of its content item, P10) over a Rust `SlotWindow`. The ListView behaviours the views relied on are ported from Qt 6.12 and pinned by a golden table. `WheelListView.qml` is used today by `GalleryGrid.qml`, `FolderTree.qml` and `FolderPickerDialog.qml`. A plain Flickable, plus a non-moving slots layer that is a sibling of its content item, plus a
 Repeater. Typed scalar signals; doubles throughout; `'f',0` formatting; `file` strings.
 
 **7.11 Folder tree.** Today the tree is held whole three times: `FolderTree` (`crates/model/src/tree.rs`), the client's
@@ -1772,7 +1696,9 @@ Today the ids come from the client's entries (`crates/desktop/src/gallery/edits.
 
 **7.14 Live pages.**
 
-**7.15 Edit worker.** Re-based on `crates/desktop/src/worker.rs` (the window-writes thread, an unbounded FIFO, drained by
+**7.15 Edit worker.**
+
+**D33. GUI writes.** Ratings, turns, border marks and settings go through the window-writes thread (`crates/desktop/src/worker.rs`). Still on the GUI thread: `save_view` and `delete_view` (`crates/desktop/src/shell.rs`), `add_folder` and `remove_folder` (`crates/desktop/src/library.rs`), and the thumbnail cache's open and heal. Missing: the commit stamp and the client overlay held until it is covered (below). `docs/plans/GUI_THREAD_PLAN.md` overlaps this. On `crates/desktop/src/worker.rs` (the window-writes thread, an unbounded FIFO, drained by
 `worker::stop`). It gains the remaining GUI-thread writes (`save_view`, `delete_view`, `add_folder`, `remove_folder`), a
 FIFO cap of 1,024, and an ack carrying the commit stamp c, so the overlay (7.7) folds until c is covered. Deviation: an edit
 shows at once and reverts if the write fails.
@@ -1879,12 +1805,12 @@ Each entry was proposed and not adopted. The reason is given so that it is not p
   stamp as most of a rescan's cost; the per-scan temp set is kept, and moves to disk (D2, D38).
 - A per-root partition of the unpaired set, or anchors on folders: unnecessary, because `path_key` ranges are
   drive-exact and scan pairing reads the scan's own seen set (D9).
-- Persisting a journal pass's claims to resume it across a restart: rejected. A restart abandons the pass, which equals a
-  stop plus a rescan (3.9).
+- Persisting a journal pass's claims to resume it across a restart: superseded 2026-12-07 by the resume guards (C′): the claims
+  live in scan-keyed tables, and a resume checks guards (3.9). It was rejected while a restart abandoned the pass.
 
 **Thumbnails:**
 
-- Per-height laps, `todo`, `lost` and a walk cursor for every round (the 2026-11-07 D35): not built. The shipped
+- Per-height laps, `todo`, `lost` and a walk cursor for every round (the 2026-11-07 D35): rejected. The shipped
   checkpoints make incremental rounds O(changes); paging (4.6) bounds the rest.
 - A durability barrier, or synchronous=FULL, for the cache: not needed, because the cache is rebuildable.
 - Skipping the decode at cache-full unconditionally: rejected. The memo (Q-T4 a) skips only while the stored rejection
@@ -1899,11 +1825,9 @@ Each entry was proposed and not adopted. The reason is given so that it is not p
   timing (D25).
 - Keeping the whole stored side in RAM: it is today's design, and it fails above 268M pictures.
 
-**USN journal** (kept from 2026-11-07; each still holds unless marked):
+**USN journal:**
 
 - OpenFileById live values as the truth: the walk records directory-index values (§1.3, value truth).
-- ~~A links table: changes the walk's semantics.~~ Overturned 2026-11-25: the user adopted the MFT plan's links model for
-  the walk too (§1.3), so the walk's semantics change with it, and the journal pass drops its winner rules (3.9).
 - Ids in record order: changes the ids.
 - Sealing sub-walk entries: they need no scratch.
 - Opening every moved entry: moves under a DropSubtree skip the opens.
@@ -1913,10 +1837,10 @@ Each entry was proposed and not adopted. The reason is given so that it is not p
 - The per-folder count check, and polling every Foreign identity: too costly.
 - Reading `$UpCase`: not openable unprivileged.
 - Base-time link counts: admin-only, or O(n) opens.
-- An elevated helper process for scanning: the privileged read is used only when already elevated; the helper is for MFT
+- An elevated helper process for scanning: the privileged read is withdrawn (decided 2026-12-07); the helper is for MFT
   reads and journal sizing.
-- One cursor per volume (the MFT plan's `volumes.next_usn`): each root keeps its own cursor, because each root's base walk
-  or MFT read ends at its own position; roots with equal cursors share reads (Q-N1).
+- One cursor per volume (the MFT plan's `volumes.next_usn`), shared by the roots on it: rejected, because each root's base walk
+  or MFT read ends at its own position. The decided form is one cursor per root and volume (pairing rule C); roots with equal cursors on a volume share reads (Q-N1).
 - `OpenFileById` live values and a `links` table for journal passes (the MFT plan's 2026-11-14 journal-pass design):
   replaced by this plan's 3.9, under the value-truth decision (Q-N1).
 - ReturnOnlyOnClose or reason filtering.
@@ -1924,9 +1848,6 @@ Each entry was proposed and not adopted. The reason is given so that it is not p
 - Auto-resizing the journal: resizing needs consent (Q-S6).
 - Carrying `usn_*` through a rebuild: each NTFS root walks once after a rebuild.
 - An unfiltered watch: most records would be the app's own writes.
-- ~~Directory identity on `folders` rows: folder rows are created lazily, so they cannot carry it; a separate `usn_dirs`
-  mirror holds every directory.~~ Overturned 2026-11-25: with the MFT plan's model every directory has a folder row with
-  its identity, and the journal's per-directory state is a side table of it (`folder_journal`, 2.1).
 - An in-order DFS walk: changes row ids (R3). (Hard-link winners no longer exist with a row per link.)
 - A volume service: §1.3.
 
@@ -2009,35 +1930,9 @@ Each residual is a cost that no design in this plan avoids, with the argument fo
 
 ## 7. Open questions and accepted deviations
 
-**Decided** (recorded so that later steps can cite them):
-
-- PDQ radius stays exactly 31.
-- **Q3:** missing files are ignored when readers count pairs (`present_pdq_pairs`), while pairs form against every stored
-  picture (today's rule, D25).
-- **Q4:** scratch lives on the catalog volume, with typed out-of-space errors.
-- **Q6:** batched commits are accepted.
-- **Q10:** indeterminate progress while an unsized step runs. Built.
-- Exact global grid layout, provisional briefly while a list builds (7.4 and 7.6).
-- **Q-D:** the deviation set below is accepted as a whole.
-- **Q-T4 (a), cache-full memo** (4.6).
-- **Q-G1 (a), range-filter indexes:** none by default, opt-in per column, built as online Shadow access paths (7.17).
-- **Q-S1 (b), NTFS change journal:** step 3.9, with D37 and D38, the walk fallback, and deviations J-a to J-f.
-- **Q-S6, journal sizing:** the app offers a resize with consent, through the per-session helper. It never resizes
-  silently.
-- **Memory:** no caps (§1.2). Q5 (budgets) and Q-M1 (exposing them) are moot.
-- **Q-N1 (2026-11-25), the NTFS journal pass:** this plan's 3.9 is the one journal pass, under the value-truth decision.
-  It adopts the MFT plan's own-write bracket, data-change reasons and `content_gen`, and a complete walk or an MFT read
-  seeds the per-root cursors (decided 2026-12-05, option b). `docs/plans/NTFS_MFT_SCAN_PLAN.md` keeps the full MFT read, the helper and `ResizeJournal`; its Scope
-  paragraph points here.
-- **Q-N2 (2026-11-25), duplicate groups: deferred until `docs/plans/PLAN.md` M3 (duplicate review) is planned in
-  detail.** Groups are a planned feature (M3's group view, keeper and keep / quarantine / "not a duplicate";
-  `docs/plans/IMAGE_QUALITY_PLAN.md` phase 4), but PLAN.md groups by multicut over verified, signed tier 0-3 edges, with
-  union-find only for sharding, while the 2026-11-07 Phase 6 built connected components over tier 0-1 pairs for the
-  removed `dups` report. Phase 6's groups are designed with M3, after 5.0, and under the same rule: no structure holds a
-  whole component's edges in RAM. The Duplicates filter (6.5) is not deferred.
-- **Q-N3 (2026-11-25), order against the catalog-size plan:** `docs/plans/CATALOG_SIZE_PLAN.md`'s Phase 2 lands first,
-  and this plan's `order_key` statements are written in its terms. Then the MFT plan's step 1 (links, volumes,
-  volume-relative paths, a folder row per directory; decided the same day, §1.3), then this plan's Phase 2.
+The decisions that were listed here are folded into their sections, and the §1.3 index lists where each one lands:
+the PDQ radius and the grid layout in 5.0 and 7.6; Q3 in D25; Q4 in D14; Q6 in 1.4; Q10 in the status; Q-T4 in 4.6;
+Q-G1 in 7.17; Q-S1, Q-S6 and Q-N1 in 3.9; the memory rule in 1.2; Q-N2 in 6.1–6.4; Q-N3 in §4.
 
 **Accepted deviations (Q-D).**
 
@@ -2077,9 +1972,6 @@ Each residual is a cost that no design in this plan avoids, with the argument fo
 - **GUI edits** are optimistic, and revert on failure.
 - **Write-back:** offline parking cadence; PROBE_WAIT; a job whose file is missing waits for it instead of being
   dropped (4.3); rotation's peak memory is one file's input, output and codec state (4.3).
-- ~~D34's as-of counts during a removal; the removal stamp order; `file_by_path` ties; the borders CLI deviations; the
-  thumbnail steal and once-per-lap retry; the PDQ as-of note; concurrent CLI imports; legacy re-pairing.~~ Moot: the
-  designs they qualified were replaced or removed.
 
 **Open questions.** The recommended option applies unless the user says otherwise.
 
@@ -2214,32 +2106,6 @@ just scale-dhat <pass> <size>
 - **Facets:** the per-facet statements.
 - **ListView:** the golden table, reproduced by a real ListView.
 
-## 9. Dropped since 2026-11-07
-
-Each was in the 2026-11-07 plan and is gone, with the reason:
-
-- **The command line's work:** `borders --csv` and `--import-review` (4.8, R4, R7, Q-B1, Q-B2), `dups` and its waits,
-  `status --wait`, `import --again` (3.6), `gallery journal`, the thumbnail steal (Q-T1), the CLI matrix variant. The
-  command line was removed (2026-11-24).
-- **Every memory cap:** the Budget shares (D14), the W reservation, role caches as a budget, `hard_limit`, `run_in_job`,
-  the ABS assertion, Q5 and Q-M1. User decision, 2026-11-25.
-- **The one coordinated BASELINE edit and freeze** (D1): the baseline is edited in place until the first release.
-- **Anchors and `unpaired_anchor`** (D9, the `files_unpaired_*` indexes, the anchor lints): `path_key` is drive-exact, and
-  scan pairing reads the scan's own seen set.
-- **`file_seen`, `scans.floor` and the sentinel scan** (D38): the per-scan seen set replaced them.
-- **The reader mask for pending removals** (D34, its status corrections, as-of counts and deviations): removal hides files
-  by `missing` writes while its lanes are parked.
-- **`work_leases`, the counter heartbeat, the fence token and the lease helper** (D16, 1.9, R9): leases stay as scan leases.
-- **The PDQ session clock** (`pdq_batch`, `pend_batch`, `formed`, plane P, the legacy re-pair, Q-P3): the owed queue.
-- **The 2026-11-07 tier-1 layout and its figures** (5.2-5.10, R-PDQ1 to R-PDQ5, Q-P1, Q-P2): to be re-derived (5.0).
-- **The thumbnail laps, `todo`, `lost`, walk cursor, compaction and lease** (D35, 4.4-4.6 as designed, R-TH3, R-TH4,
-  Q-T2, Q-T3, Q-T5, Q-T6): the checkpoints.
-- **ConcurrentReader and the segment stack** (1.6): the adaptive readers, and the borders CSV.
-- **The outbox table** (3.5 as designed): an in-process temp spill.
-- **`pair_ambiguous`, `scan_skipped` and `scan_cleanup` tables:** today's `ambiguous` set (spilled when large) and
-  `folder_failures`.
-- **The `dups` groups report** (6.4): the command line. The rest of duplicate groups (6.1-6.3, 6.6-6.8) is deferred until M3 is planned (Q-N2).
-
 ## Critical files for implementation
 
 - `crates/catalog/src/baseline.sql`
@@ -2251,3 +2117,4 @@ Each was in the 2026-11-07 plan and is gone, with the reason:
 - `crates/import/src/pairs.rs`, `crates/dedup/src/join.rs`
 - `crates/client/src/grid.rs`, `crates/catalog/src/browse/read/grid.rs`
 - `crates/library/src/lane.rs`, `coordinator.rs`
+

@@ -1,25 +1,25 @@
 # Plan: scanning NTFS volumes from the MFT, kept current by the USN journal
 
-> Record: content as of commit `2e201491`, 2026-12-05.
+> Record: content as of commit `498ad896`, 2026-12-07.
 
-The design dates from commit `7eb43691` (2026-12-02). Status and line citations re-checked against `main` at `703cc034` (2026-12-05), and this rewrite made that day. The open items were validated and folded in on 2026-12-05; the ones left are under Open. Dates on decisions are the dates they were made. "User decision" marks the user's own decisions. Citations are given where they were re-checked; elsewhere a file is named. Alternatives weighed and not taken are under Rejected alternatives; the history is in git.
+Status and line citations were re-checked against `main` at `703cc034` (2026-12-05). Dates on decisions are the dates they were made, and "user decision" marks the user's own decisions. Step numbers name this plan's build steps, which keep their numbers; the build order is under Steps, and a sentence that depends on the order also names its build step. Alternatives weighed and not taken are under Rejected alternatives; the history is in git.
 
 ## Status
 
-Ledger: one row per task. "Checked" is 2026-12-05 unless the row gives another date. Evidence is a commit, a file and line, or a
-probe script (scratch, not in the repo). A row changes state only when its evidence is recorded in this table's row.
+Ledger: one row per task, grouped by build step (the Build order table, further down, gives the sequence). The IDs keep the plan's step numbers and the J and O ids that code and other plans cite. "Checked" is 2026-12-05 unless the row gives another date. Evidence is a commit, a file and line, or a probe script (scratch, not in the repo). A row changes state only when its evidence is recorded in this table's row.
 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
-| **Step 1. Catalog model** | | | | |
+| **Build step 0. Collation: retired (decided 2026-12-07); no rows** | | | | |
+| **Build step 1. Catalog model (plan step 1)** | | | | |
 | 1.1 | `links` table, indexes and per-name triggers (moved from `files`) | Built | `crates/catalog/src/baseline.sql` | — |
-| 1.2 | Folder tree per volume; `tree::move_folder` | Built | catalog `tree.rs` | — |
-| 1.3 | `ScanWriter` staged inserts | Built | catalog | — |
-| 1.4 | Mount table; `roots.folder_id`; drive bits; crop labels; picked-folder locate | Built | Step 1 status | — |
-| 1.5 | Grid keyed by link; the merge | Built | Step 1 status | — |
+| 1.2 | Folder tree per volume; `tree::move_folder` | Built | `crates/catalog/src/tree.rs` `move_folder` | — |
+| 1.3 | `ScanWriter` staged inserts | Built | `crates/catalog/src/writers.rs` `ScanWriter` | — |
+| 1.4 | Mount table; `roots.folder_id`; drive bits; crop labels; picked-folder locate | Built | `crates/platform/src/mounts.rs` (mount table); `crates/model/src/tree.rs` `bit()`; `crates/crop/src/lib.rs` `VolumeFolders`; picked-folder locate not re-read | — |
+| 1.5 | Grid keyed by link; the merge | Built | `crates/model/src/grid.rs` `Entry::link`; `crates/catalog/src/browse/read/grid.rs` (`FROM links l JOIN files f`); the merge: `crates/catalog/src/tree.rs` `merge_folder` | — |
 | 1.6 | Test: a link's `missing` | Built 2026-12-05 | `roots.rs` `a_link_the_walk_did_not_see_is_deleted_or_kept_missing_as_its_files_last`; `schema.rs:688,700` test a file's missing, not a link's | — |
 | 1.7 | Test: tier 3 on a link | Built 2026-12-05 | `pair.rs` `a_replacement_candidate_is_a_link_of_a_file_with_two_links` (both rules) | — |
-| 1.8 | Test: old place offline | Covered (accepted 2026-12-05) | `enter` skips any place on another volume and never asks the disk about it, so an offline old place takes the path `tree.rs:494` tests | — |
+| 1.8 | Test: old place offline | Covered (accepted 2026-12-05) | `enter` skips any place on another volume and never asks the disk about it, so an offline old place takes that path. `tree.rs` `a_directory_entered_on_another_volume_is_not_moved_from_a_place_on_the_first` tests it with a second volume number; no test uses an offline volume | — |
 | 1.8a | Shared drive bit for anchors 64 and later | Built | `crates/model/src/tree.rs:423` (65 volumes) | — |
 | 1.8b | Test: a folder added beside earlier rows shares their parent | Built 2026-12-05 | `tree.rs` `a_folder_added_beside_earlier_rows_shares_their_parent` (both rules) | — |
 | 1.8c | Test: `delete_empty_folders` goes leaf first and keeps a folder a root names | Built 2026-12-05 | `removal.rs` `delete_empty_folders_goes_leaf_first_and_keeps_a_folder_a_root_names` (both rules) | — |
@@ -27,84 +27,90 @@ probe script (scratch, not in the repo). A row changes state only when its evide
 | 1.9a | Carry test: two links of one file | Moved to the link tests 2026-12-05 | the layout before the split holds one name per file row, so the carry test cannot build it; `pair.rs` `a_replacement_candidate_is_a_link_of_a_file_with_two_links` covers two links of one file | — |
 | 1.10 | Detach/reattach and VHD placement tests | Built 2026-12-05, passing elevated | `platform/src/drive.rs` `elevated_vhd_root_is_its_hosts_drive`; `library/src/runner.rs` `elevated_a_detached_library_is_offline_and_comes_back_with_its_files` (detached scan refused `VolumeOffline`, rows stay present; reattached under another folder, same two rows). Reattach uses a folder mount, not a drive letter | — |
 | 1.11 | Host-disk resolution of file-backed VHDs (section 1) | Built and passing elevated 2026-12-05 | `platform/src/drive.rs`: `GetStorageDependencyInformation` with `HOST_VOLUMES`, recursive to 8 levels; `Win32_Storage_Vhd` added to the workspace `windows-sys`. Tests: `elevated_vhd_root_is_its_hosts_drive`, `elevated_nested_vhd_root_is_its_hosts_drive` (a VHD inside a VHD resolves through the outer one to C:). Not tested: a VHD on an opaque host stays opaque (no practical opaque host to make here) | — |
-| 1.12 | Offline mark in the grid and the viewer | Not built; premise corrected 2026-12-05 | `GridCell.qml` has no mark: line 185 is a comment. The app already finds a volume unmounted (`app/src/catalogs.rs` `path_of`), but no state reaches QML. Offline files stay present in the catalog (the detached-VHD test), so they are in the grid | Decide the design (recommendation in the chat: derive per item from `Mounts`, no stored state), then build. Visual, decided 2026-12-05: no dimming (an offline file's cached thumbnail stays browsable); a cloud-with-slash badge in the bottom-right corner of the grid cell and of the viewer: the picked badge's shape (a 22 px circle, 6 px in, `ResultTile.qml` 141–159) on `Theme.scrimBacking`, with ☁ in `Theme.symbolFamily` and a diagonal bar across it (a rectangle, so no emoji font is needed). The bottom-right corner of the grid cell is free (the top-left has the borders marker, the top-right the animated label, the bottom-left the badges row) |
-| 1.13 | Screenshot check | Not built | — | Needs app run (ask first) |
-| **Step 2. Walker records links and folders; entry filter** | | | | |
+| 1.12 | Offline mark in the grid and the viewer | Built, with open items | `VolumeOfflineMark.qml` is used by `GridCell.qml` and `Hud.qml`. Offline files stay present in the catalog (the detached-VHD test), so they are in the grid | Open items in `docs/plans/VOLUME_OFFLINE_PLAN.md` step 11. Visual, decided 2026-12-05: no dimming (an offline file's cached thumbnail stays browsable); a cloud-with-slash badge in the bottom-right corner of the grid cell and of the viewer: the picked badge's shape (a 22 px circle, 6 px in, `ResultTile.qml` 141–159) on `Theme.scrimBacking`, with ☁ in `Theme.symbolFamily` and a diagonal bar across it (a rectangle, so no emoji font is needed). The bottom-right corner of the grid cell is free (the top-left has the borders marker, the top-right the animated label, the bottom-left the badges row) |
+| 1.13 | Screenshot check | Not built | `VOLUME_OFFLINE_PLAN.md` step 11: the offscreen screenshots and the windowed run | The windowed run needs your OK |
+| 1.14 | Identity order: the representative link is computed at read; the total order is the merged folder key, the name key, the exact name bytes, the volume, then `file_ref` | Not built | the order is defined in `CATALOG_SIZE_PLAN.md` (Order); `file_link!` has 14 call sites; inline copies at `baseline.sql:532`, `pair.rs:1000–1001`, `pair.rs:1386`, `writers.rs:424`, `grid.rs:278` (line numbers not re-checked); `writers.rs:315` orders by `missing` only; `lookup.rs:178` gives the lowest id on ties | Build (build step 1) |
+| 1.15 | Journal schema: `folder_journal` without `counted` and `wkey`; `usn_roots` with one row per root and volume and no census; the frontier table and the scan-keyed seen tables | Not built | no journal table in `crates/catalog/src/baseline.sql` | Build (build step 1) |
+| J13 | Promotion needs `scans` columns `journal_id`, `start_usn`, one entry per volume (pairing rule C) | Not built | `baseline.sql:12–17` has neither | Build in build step 1 |
+| J20 | `counted` and `wkey` definitions (bounded §2.1) | Resolved 2026-12-07: both dropped (the census is derived from rows) | — | — |
+| **Build step 2. USN platform (bounded §1.6)** | | | | |
+| J8 | Unprivileged-read self-test on first use | Decided 2026-12-05 | bounded 3.9 | Build in build step 2 |
+| J9 | Unprivileged records carry no usable names | Validated 2026-12-05; re-read at three access masks (Probe evidence) | `usn_name.ps1` | — |
+| J14 | Unelevated query and read on C:, D:, E: | Validated 2026-12-05 | probes; Z: (not NTFS) fails with error 1 | — |
+| **Build step 3. Walker records links and folders; entry filter (plan step 2)** | | | | |
 | 2.1 | Refusals: NTFS, SMB, not-NTFS | Built | `crates/scan/src/refusal.rs:44–80` | — |
 | 2.2 | `FileId == 0` rule | Built | `walk.rs:164–165` | — |
 | 2.3 | Reparse-folder skip and file-row rule | Built | `walk.rs:901–915` | — |
-| 2.4 | Duplicate-identity refusal on Linux | Built | `crates/platform/src/mounts.rs:263–270` | — |
+| 2.4 | Duplicate-identity refusal (mount table) | Built | `Refusal::Shared` (`crates/platform/src/mounts.rs`), produced in `table` in `crates/platform/src/mounts/reader.rs`, which is not cfg-gated (only the per-OS `identify` and `listed` are) | — |
 | 2.5 | `filter.rs`: entry filter out of `walk.rs` | Not built | — | Build |
 | 2.6 | Links recorded for a second name | Not built | `tests.rs:352` pins the duplicate | Build; change test |
 | 2.7 | Folder row for every directory (decided 2026-11-25) | Not built | code writes media folders only; 827,945 C:, 225,391 D:, 587,166 E: | Build |
-| 2.8 | Tags in `DirEntry` and `TreeEntry` | Not built | — | Build |
+| 2.8 | Tags in `DirEntry` and `TreeEntry` | Partly built | The platform listing has `Entry::reparse_tag` (`crates/platform/src/dir/listing.rs`, set in `crates/platform/src/dir.rs`). Missing: `DirEntry` (`crates/scan/src/listing.rs`) and `TreeEntry` (`crates/scan/src/fake.rs`) carry only `reparse: bool`, so no tag reaches the scan | Build |
 | 2.9 | Cloud, sync-root and link rules | Not built | no test or code uses the cloud tag; `tests.rs:178` is not in conflict | Build |
 | 2.10 | Unknown list in `ScanStats` | Not built | — | Build |
 | 2.11 | Dedup keep rule | Not built | — | Build |
-| **Step 3. `crates/volume` parser** | | | | |
+| 2.12 | Walk changes for the pass: seed promotion (J1, J17, J23) and `folder_journal` writes (J7); the frontier and resume guards; `Walked` with `clean` and `volumes`; `SortedSink` and the walk keys removed | Not built | `SortedSink` (`crates/scan/src/order.rs:113–135`) has no production caller (line numbers not re-checked) | Build (build step 3) |
+| J1 | Cursor seeded by a complete walk, per volume, promoted in `finish_scan` (pairing rule C) | Decided 2026-12-05 | MFT 5.2; bounded 3.9 | Build in build step 3 (J13) |
+| J7 | `folder_journal` written in `visit_folder`'s transaction | Decided 2026-12-05 | bounded 3.9 | Build in build step 3, its columns in build step 1; `counted` and `wkey` are dropped (the census is derived from rows) |
+| J17 | Crash test between `mark_missing` and `finish_scan` | Not built | — | Build in build step 3 |
+| J23 | Rebuilds: each NTFS root walks once and seeds its cursor on each volume it spans (pairing rule C) | Decided 2026-12-05 | bounded §2.1 (journal tables, NOT_CARRIED) | Build in build step 3 |
+| **Build step 4. Journal pass (bounded §3.9)** | | | | |
+| J3 | Cursor checks: journal ID, `FirstUsn ≤ cursor ≤ NextUsn`, fingerprint | Decided 2026-12-05 | bounded 3.9 | Build in build step 4 |
+| J4 | Window overrun: promote only if `start_usn ≥ FirstUsn` | Decided 2026-12-05 | bounded 3.9 | Build in build step 4 |
+| J5 | Window overrun: repeated overruns offer the Q-S6 resize | Decided 2026-12-05 | bounded 3.9; step 5.6 | Build in build step 4 (the offer uses step 5.6) |
+| J6 | Several roots: one journal read per volume per pass (pairing rule C) | Decided 2026-12-05 | bounded 3.9 | Test (J18), build step 4 |
+| J10 | Create records carry the folder's file reference as parent | Validated 2026-12-05 | `usn_parent.ps1` | — |
+| J11 | Flush ordering: 100 creates; 30 appends, renames, deletes; all at or above the position | Validated 2026-12-05 | `usn_validate.ps1`, `usn_ops.ps1` | — |
+| J12 | `LowestValidUsn` reads 0; ladders test `FirstUsn` | Corrected 2026-12-05 | bounded-memory plan §3.9 ('Cursor checks', 'Window overrun', 'Offline volumes'), which tests `FirstUsn`; 5.2 'LowestValidUsn is not usable' | — |
+| J18 | Two-root test on a scratch volume | Not built | — | Build in build step 4 |
+| J19 | Repo flush test: create, rename, delete visible within seconds, in order | Not built | — | Build in build step 4 |
+| J22 | Journal-off volume (1179) | Run 2026-12-07; the privileged read withdrawn (see Probe evidence) | Scratch VHDX, root-directory handle, elevated child process (probe scratch, not in the repo). Unprivileged query and read: 1179 after `fsutil usn deletejournal /D`, unelevated and elevated. Journal ID changed on recreate. Privileged read: error 5 in the elevated process with no privileges enabled; it succeeds once SeBackupPrivilege and SeManageVolumePrivilege are enabled (2026-12-07). Journal-off nested volume through a mount-point handle: 1179 (2026-12-07) | The walk that follows 1179 (not tested); build step 4 |
+| O3 | The walk after a 1179 result (J22) | Open | — | Test in build step 4 |
+| **Build step 5. Own-write bracket (plan step 6)** | | | | |
+| 6.1 | Copy's sharing rule (`FILE_SHARE_READ`) | Built | `open_for_copy` in `crates/platform/src/file.rs` | — |
+| 6.2 | `files.own_usn` and `own_from` in `baseline.sql` | Not built | needs the schema (build step 1) and the USN platform (bounded §1.6, build step 2) | Build (build step 5) |
+| 6.3 | Bracket tests: a rating write is not pending again; an external change in the bracket is caught | Not built | — | Build after build step 4 |
+| **Build step 6. Parser (plan step 3)** | | | | |
 | 3.1 | Boot, fixups, records, runs, `$SDS` | Built | commit `7eb43691` (2026-12-02) | — |
 | 3.2 | Oracle: `mft` 0.10 parses the captures the same way | Built | volume `tests/captures/` | — |
 | 3.3 | Mutation test | Built, deviates | asserts no panic and ignores results; plan says changed bytes give errors | Align test or amend plan |
 | 3.4 | `cargo deny` run for the oracle | Unrecorded | license claim checked against manifests only | Run and record |
-| **Step 4. MFT reader** | | | | |
+| **Build step 7. MFT reader (plan step 4)** | | | | |
 | 4.1 | Record sweep | Not built | only the harness (`crates/volume/examples/measure.rs`, `records` mode) | Build |
 | 4.2 | Tree, link and value rows; join; spill; roots; access cache | Not built | — | Build |
-| 4.3 | Flush before the sweep, on a separate `GENERIC_WRITE` handle | Not built | 939 ms on C: in a prototype; the 2026-11-14 source is not in the repo | Build; measure |
+| 4.3 | Flush before the sweep, on a separate `GENERIC_WRITE` handle | Partly built: flush built, not wired | `flush` in `crates/platform/src/mft/windows.rs` exists; nothing calls it. 939 ms on C: in a prototype; the 2026-11-14 source is not in the repo | Build; measure |
 | 4.4 | Root-directory handle answers the geometry unelevated | Validated | `FSCTL_GET_NTFS_VOLUME_DATA` probe | — |
 | 4.5 | All step 4 tests | Not built | — | Build |
-| **Step 5. `pg-volume`, pipe, source choice** | | | | |
+| J2 | Cursor seeded by an MFT read (U0), per volume (pairing rule C) | Decided 2026-12-05 | MFT step 4, item 4 | Build in build step 7 |
+| **Build step 8. Helper, source, flags (plan step 5)** | | | | |
 | 5.1 | `pg-volume` bin target, protocol, helper, `build.rs` | Not built | no `crates/volume/src/bin/`, `protocol.rs`, `build.rs` | Build |
-| 5.2 | Launch with `ShellExecuteExW`; pipe server and client; DACL; PID checks | Not built | `crates/platform/src/mft.rs` absent | Build |
+| 5.2 | Launch with `ShellExecuteExW`; pipe server and client; DACL; PID checks | Not built | `crates/platform/src/mft.rs` exists (the module root: `VolumeReader`, `AlignedBuf`, `flush`, `AccessChecker`) but has no launch, pipe, DACL or PID code, and none exists in the repo | Build |
 | 5.3 | Cargo features for windows-sys (`Win32_UI_Shell`, `Win32_System_Pipes`, `Win32_Security_Authorization`) | Decided 2026-12-05 | — | Apply |
 | 5.4 | Cost rule and source choice | Not built | — | Build |
 | 5.5 | `--full` and `--walk` flags | Not built | — | Build |
 | 5.6 | `ResizeJournal` request (Q-S6) | Not built | MFT plan, Requests section | Build |
 | 5.7 | Pipe tests: first-instance refusal, DACL, PID check, frames | Not built | — | Build |
-| **Step 6. Own-write bracket** | | | | |
-| 6.1 | Copy's sharing rule (`FILE_SHARE_READ`) | Built | Step 6 status | — |
-| 6.2 | `files.own_usn` and `own_from` in `baseline.sql` | Not built, blocked | needs the USN platform (bounded-memory 3.9) | Blocked |
-| 6.3 | Bracket tests: a rating write is not pending again; an external change in the bracket is caught | Not built | — | Blocked |
-| **Step 7. Live following** | | | | |
-| 7.1 | Doorbell: `ReadDirectoryChangesW`, overlapped and cancellable | Not built | — | Build |
-| 7.2 | Device notification | Not built | — | Build |
+| O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Open | sections 1 and Measurements | Reconcile before build step 8 (Step 5, item 5.4) |
+| **Build step 9. Live following (plan step 7)** | | | | |
+| 7.1 | Doorbell per volume a root spans: `ReadDirectoryChangesW` on each volume's root, overlapped and cancellable (pairing rule C) | Not built | Probe evidence, below: a watch on a root did not report a file written inside a nested volume below it; a watch on the nested volume's own root did | Build (build step 9) |
+| 7.2 | Device notification for volume state: `CM_Register_Notification` (mount, dismount, eject) | Built (`VOLUME_OFFLINE_PLAN.md` step 7); the MFT guard is not | `crates/platform/src/mounts/source/windows.rs`: arrivals at `:297`, links at `:394`. Probes in the Probe evidence section: a device-handle listener fired for a drive-letter assign and remove on its volume, and for a dismount; a folder mount of another volume under it fired nothing on its listener, and one NAME_CHANGE on the nested volume's listener | The guard the doorbell needs (`GuardEvent::RemovePending`, `guard()`) is designed, not built (`VOLUME_OFFLINE_PLAN.md`, "The guard API") |
 | 7.3 | Debounce and the journal-pass runner | Not built | — | Build |
-| 7.4 | Four tests: one debounced pass; none outside roots; burst handling | Not built | — | Build |
-| **Step 8. Measure** | | | | |
-| 8.1 | Whole MFT read on E: against the 7.8 min sweep | Partly done | the 7.8 min figure is recorded in this plan only | Record elsewhere |
+| 7.4 | Tests: one debounced pass; a change inside a nested mount gives that volume's pass (pairing rule C); none outside roots; burst handling; the guard through the eject double | Not built | — | Build (build step 9) |
+| 7.5 | USB safe-eject capture, checked against the 7.4 double | Not built | — | The user runs one safe eject with an unelevated logger running |
+| **Build step 10. Measure (plan step 8)** | | | | |
+| 8.1 | Whole MFT read on E: against the 7.8 min sweep | Partly done | the 7.8 min figure is recorded in this plan's Measurements table | Record elsewhere |
 | 8.2 | Index and low-IO rows reproducible from HEAD | Not built | not in `docs/reference/IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md` | Build |
-| 8.3 | `peak_private_bytes` recorded, not capped; flat as the volume grows | Not built | — | Build |
+| 8.3 | `peak_private_bytes` recorded, not capped; flat as the volume grows | Partly built | The gauge `process.private_bytes` exists (`pg_span::gauge` in `crates/library/src/runner.rs`). Missing: a peak record, the 1x/10x comparison and the flatness check | Build |
 | 8.4 | RAM assertion: Δ ≤ max(4 MiB, 5%) (bounded-memory plan) | Not built | — | Build |
 | 8.5 | Final check after steps 4–5 | Not built | — | Build |
-| **Journal pass, option (b) (bounded-memory plan 3.9)** | | | | |
-| J1 | Cursor seeded by a complete walk, promoted in `finish_scan` | Decided 2026-12-05 | MFT 5.2; bounded 3.9 | Build (J13) |
-| J2 | Cursor seeded by an MFT read (U0) | Decided 2026-12-05 | MFT step 4, item 4 | Build |
-| J3 | Cursor checks: journal ID, `FirstUsn ≤ cursor ≤ NextUsn`, fingerprint | Decided 2026-12-05 | bounded 3.9 | Build |
-| J4 | Window overrun: promote only if `start_usn ≥ FirstUsn` | Decided 2026-12-05 | bounded 3.9 | Build |
-| J5 | Window overrun: repeated overruns offer the Q-S6 resize | Decided 2026-12-05 | bounded 3.9; step 5.6 | Build |
-| J6 | Several roots: one journal read per volume per pass | Decided 2026-12-05 | bounded 3.9 | Test (J18) |
-| J7 | `folder_journal` written in `visit_folder`'s transaction | Decided 2026-12-05 | bounded 3.9 | Define `counted`, `wkey` (J20) |
-| J8 | Unprivileged-read self-test on first use | Decided 2026-12-05 | bounded 3.9 | Build |
-| J9 | Unprivileged records carry no usable names | Validated 2026-12-05 | `usn_name.ps1` | — |
-| J10 | Create records carry the folder's file reference as parent | Validated 2026-12-05 | `usn_parent.ps1` | — |
-| J11 | Flush ordering: 100 creates; 30 appends, renames, deletes; all at or above the position | Validated 2026-12-05 | `usn_validate.ps1`, `usn_ops.ps1` | — |
-| J12 | `LowestValidUsn` reads 0; ladders test `FirstUsn` | Corrected 2026-12-05 | MFT line 90; bounded line 1295 | — |
-| J13 | Promotion needs `scans` columns `journal_id`, `start_usn` | Not built | `baseline.sql:12–17` has neither | Build |
-| J14 | Unelevated query and read on C:, D:, E: | Validated 2026-12-05 | probes; Z: (not NTFS) fails with error 1 | — |
 | J15 | Journal charge: 317 bytes per small create | Validated 2026-12-05 | `usn_validate.ps1` | — |
 | J16 | Idle write rates: C: 11.8–13.1 MB/h; D: 2.5 MB/h; E: none | Validated 2026-12-05 | `usn_rate.ps1`, 95 s | Under-load rate not measured |
-| J17 | Crash test between `mark_missing` and `finish_scan` | Not built | — | Build |
-| J18 | Two-root test on a scratch volume | Not built | — | Build |
-| J19 | Repo flush test: create, rename, delete visible within seconds, in order | Not built | — | Build |
-| J20 | `counted` and `wkey` definitions (bounded §2.1) | Open | — | Define |
-| J21 | E: walk duration from `scans` timings | Open | needs your OK for a read-only catalog query | Ask |
-| J22 | Journal-off volume (1179) | Not run | test plan: scratch VHDX, `fsutil usn deletejournal` | Run on scratch VHDX |
-| J23 | Rebuilds: each NTFS root walks once and seeds its cursor | Decided 2026-12-05 | bounded line 852 (NOT_CARRIED) | — |
-| **Open, outside option (b)** | | | | |
-| O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Open | sections 1 and Measurements | Reconcile |
+| J21 | E: walk duration from `scans` timings | Withdrawn 2026-12-07: no decision needs it | — | — |
+| **Open** | | | | |
 | O2 | Measurements table not validated (the owner dropped it) | Open | Measurements section | Decide |
+| O4 | Pairing rule C: gaps (c) and (d) of the 2026-11-07 rule (bounded §3.2) | Open | — | Decide with the user |
 
-The journal pass this plan depends on is the bounded-memory plan's step 3.9, which is not built. The decisions the plan has
-not made are under Open.
+The journal pass this plan depends on is the bounded-memory plan's §3.9 (build step 4), which is not built. The rows marked Open or Build are the open work.
 
 ## Context
 
@@ -122,9 +128,10 @@ ID)`. The 64-bit file ID is the MFT record number with the sequence number in th
 **Scope.** The MFT read is added beside the walk, not in place of it (decided 2026-12-02): a first scan or a Full rescan
 takes the walk or the read by cost (Which source a scan takes), and every rescan is a journal pass. The journal pass is
 `docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9 (its Q-N1, decided 2026-11-25), the app's one journal pass. It keeps a cursor
-per root, seeded by a complete walk of the root or by an MFT read with its start position (decided 2026-12-05, section 5.2), and it adopts three things from this plan: the own-write bracket
-rule, data-change reasons and `files.content_gen`. This plan owns the MFT read, its helper and the helper's requests, the
-catalog model the scans write (links, volumes, folders as a tree), and the bracket rule's write-back side.
+per root and volume (pairing rule C), seeded by a complete walk of the root or by an MFT read with its start position (decided
+2026-12-05, section 5.2). It adopts three things from this plan: the own-write bracket rule, data-change reasons and
+`files.content_gen`. This plan owns the MFT read, its helper and the helper's requests, the catalog model the scans write
+(links, volumes, folders as a tree), and the bracket rule's write-back side.
 
 **Values.** The walk and the journal pass record the values a directory listing returns: size, mtime and creation time
 from the directory index (the value truth, user decision 2026-11-07). The MFT read takes each file's own values from its
@@ -147,8 +154,8 @@ the bounded-memory plan.
   report the same serial with overlapping trees. Supporting them would be a design of its own.
 - **A volume whose serial equals another mounted volume's.** A cloned disk keeps its serial, and `files.volume` would merge
   two drives' files. No duplicate serials among the mounted volumes here (checked 2026-11-01, `Get-CimInstance
-  Win32_Volume`). `read_system` refuses both mounts that share an identity (`crates/platform/src/mounts.rs:263–270`,
-  `NoStableIdentity`). On Windows `Lister::device()` returns `None` (`crates/platform/src/dir.rs:555`), so the walk's
+  Win32_Volume`). `read_system` refuses both mounts that share an identity (`Refusal::Shared`, `table` in `crates/platform/src/mounts/reader.rs`).
+  On Windows `Lister::device()` returns `None` (`crates/platform/src/dir.rs:555`), so the walk's
   per-entry check does not run there; the effect on Windows is not verified end to end.
 - **A folder inside a registered sync root** (Cloud folders, section 4).
 - **A volume with no stable identity** (decided 2026-12-03): a Linux file system with no UUID from the kernel, udev or an
@@ -171,8 +178,8 @@ file-backed virtual disk as detachable, so its ladder walks such a root. Checked
 
 **Local NTFS:**
 
-- a root whose journal cursor is valid (`usn_roots`; the bounded-memory plan's ladder: same journal ID, USN ≥
-  `FirstUsn`) → **journal pass** (that plan's step 3.9);
+- a root whose journal cursors are valid on every volume it spans (`usn_roots`, one row per root and volume (pairing rule C); the
+  bounded-memory plan's ladder: same journal ID, USN ≥ `FirstUsn`) → **journal pass** (that plan's step 3.9);
 - otherwise (a first scan, a ladder failure, a Full rescan), where the helper can elevate and the parent's token has
   SeChangeNotifyPrivilege enabled (Access, section 2) → **the walk or the MFT read, by cost** (below);
 - otherwise → **the walk**.
@@ -229,8 +236,8 @@ its directory's record by its file ID (`FileIdInfo` on the root, unelevated).
 2. `FlushFileBuffers` on a **separate, short-lived** volume handle opened `GENERIC_WRITE` (the call requires it; 939 ms on
    C: in a prototype, one run). The reading handle stays read-only.
 3. The record sweep.
-4. Store U0 as the journal cursor of each root the read covered (`usn_roots`, the bounded-memory plan's step 3.9); the
-   journal pass from U0 replays what changed during the read.
+4. Store U0 as the journal cursor of each root and volume the read covered (`usn_roots`, one row per root and volume (pairing rule C);
+   the bounded-memory plan's step 3.9); the journal pass from U0 replays what changed during the read.
 
 The flush is needed because the records of recent changes can sit dirty in the cache. Measured 2026-11-14 on C:: 8 rounds of
 200 new files, read raw right after the files closed: before the flush, 0 to 28 of 200 records read as `present` (the name on
@@ -402,8 +409,8 @@ time in.
 needs an elevated handle, so it runs in a helper.
 
 **Journal reads are the parent's,** on every machine, through `pg_platform::usn` (the bounded-memory plan's step 1.6, not
-built): `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, and the privileged `FSCTL_READ_USN_JOURNAL` only when the process is already
-elevated, gated by its `unpriv_selftest` (D37). The unprivileged read is not on Microsoft Learn; it is declared in the SDK's
+built): `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, gated by its `unpriv_selftest` (bounded §3.9, D37). The privileged `FSCTL_READ_USN_JOURNAL` is
+withdrawn (decided 2026-12-07). The unprivileged read is not on Microsoft Learn; it is declared in the SDK's
 `winioctl.h` (10.0.26100.0, `CTL_CODE(9, 234, METHOD_NEITHER, ANY_ACCESS)` = `0x903AB`), and BuildXL uses it. Verified from an
 unelevated process on D: and E: (a prototype, not kept):
 
@@ -411,7 +418,7 @@ unelevated process on D: and E: (a prototype, not kept):
   so does `FSCTL_QUERY_USN_JOURNAL`; a handle to the volume device (`\\.\E:`) fails with error 1;
 - **names come back blank**; the file ref, parent ref, reason and attributes are present (the pass needs no names);
 - the start USN must be one the journal returned: a USN mid-record fails with 87;
-- the privileged `FSCTL_READ_USN_JOURNAL` fails unelevated with 5.
+- the privileged `FSCTL_READ_USN_JOURNAL` fails unelevated with 5. Elevated, it also fails with 5 until its privileges are enabled; with SeBackupPrivilege and SeManageVolumePrivilege enabled it succeeds and returns names (withdrawn, decided 2026-12-07).
 
 **The helper is `pg-volume.exe`,** the bin target of `crates/volume` (decided 2026-12-02):
 
@@ -557,7 +564,7 @@ The rules:
   environment list (`OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`, `%USERPROFILE%\Dropbox`) and adds the registered sync
   roots to it.
 
-**Hard links are modelled, not collapsed** (decided 2026-11-25 with the bounded-memory plan's links model, §1.3; not built). Today a second name of a file is counted as a duplicate and not
+**Hard links are modelled, not collapsed** (decided 2026-11-25 with the bounded-memory plan's links model, §1.2; not built). Today a second name of a file is counted as a duplicate and not
 recorded (`crates/scan/src/walk.rs`; `claim_identity` at `crates/scan/src/seen.rs:57`), and an existing test pins that
 (`crates/scan/src/tests.rs:352`); step 2 changes that test to expect a link row for the second path. Every name of a file under a
 root is a link (section 5). A hard-linked photo appears in each of
@@ -588,15 +595,14 @@ and the bounded-memory plan's Phase 2 (counters and their triggers, `folders.pre
 it, and moves to `links` what that plan keeps per name on `files`. If that plan's `files.name_key` (its 2.1) lands first, it moves
 to `links` with the name.
 
-**5.2 Journal state** is the bounded-memory plan's (neither table is in `baseline.sql` yet): the cursor per root in `usn_roots`,
-and the per-directory state in `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files, counted,
-wkey)` (its §2.1), a NOT_CARRIED side table of `folders`, which has a row for every directory (section 5.5).
+**5.2 Journal state** is the bounded-memory plan's (neither table is in `baseline.sql` yet): the cursor per root and volume in `usn_roots` (pairing rule C),
+and the per-directory state in `folder_journal(folder_id PK → folders, state, error, entries, media, reparse_files, cloud_entries)` (its §2.1; `counted` and `wkey` are dropped, since the census is derived from rows), a NOT_CARRIED side table of `folders`, which has a row for every directory (section 5.5).
 
-**Cursor seeding (decided 2026-12-05, option b).** A root's cursor is seeded by either of two complete reads of that root:
+**Pairing rule C (decided 2026-12-07): one cursor and one doorbell per root and volume.** A journal pass covers every volume its root spans, with one read per volume, and each (root, volume) pair has its own cursor. The cursor is seeded by either of two complete reads of the root (decided 2026-12-05):
 
-- **An MFT read** stores its start position U0 (step 1 of Consistency) as the cursor, after the flush (step 4 above).
-- **A complete walk** of the root takes the journal's ID and position before its first listing, keeps them on its `scans`
-  row, and promotes them to `usn_roots` in `finish_scan`'s transaction. Only a walk that completes the root promotes: a
+- **An MFT read** stores its start position U0 (step 1 of Consistency) as the cursor of each volume it covers, after the flush (step 4 above).
+- **A complete walk** of the root takes each volume's journal ID and position before its first listing on that volume, keeps them on its `scans`
+  row, and promotes them to `usn_roots` (one row per root and volume) in `finish_scan`'s transaction. Only a walk that completes the root promotes: a
   partial walk, a sub-folder walk or an aborted walk does not. `mark_missing` runs before that transaction, so a crash in
   between leaves the cursor unchanged and the next walk runs again.
 
@@ -621,20 +627,22 @@ window overrun).
   (`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, V2 records) returned records on all three, from the oldest retained record. Each record
   carries the parent folder's file reference, which equals the folder's on create records. Names are not usable on this path:
   each record is 64 bytes, the name length is 0, and only the first two characters fit at offset 60 (`usn_name.ps1`). Records are
-  matched by file reference instead. The 2026-11-14 measurement cited above has no source in the repo.
+  matched by file reference instead. The 2026-11-14 measurement cited above has no source in the repo. The unprivileged read also returned the records of a file the caller could not open, and of a file inside a folder the caller could not list (see Probe evidence).
 - **`LowestValidUsn` is not usable.** It reads 0, unelevated and elevated, on C: and E:. `FirstUsn` is the lower bound: about
-  338 MB below `NextUsn`, matching the 320 MB `MaximumSize`. Both ladder checks test `FirstUsn` (line 90 of this plan; the
-  bounded-memory plan's line 1295).
+  338 MB below `NextUsn`, matching the 320 MB `MaximumSize`. Both ladder checks test `FirstUsn` (the J12 row of the Status table;
+  the bounded-memory plan's §3.9, 'Cursor checks' and 'Window overrun').
 - **Journal window.** The journal is charged per operation, not per byte: 317 bytes per small create; 6.5 KB for 10 MB written in
   64 KB writes. Idle samples: C: 13.1 MB an hour (110 s) and 11.8 MB an hour (95 s, `usn_rate.ps1`); D: 2.5 MB an hour; E: no
   change. At 11.8 MB an hour, 320 MB lasts about 27 hours. A walk overruns only under sustained metadata load: a 3-hour walk needs
   about 340,000 creates an hour (94 a second). Walk duration on E: is not measured.
 - **Volumes without a journal.** Z: (not NTFS) fails the journal query with error 1, not 1179 as assumed earlier. Non-NTFS roots
   are refused before the journal is read. An NTFS volume with its journal off (1179, `ERROR_JOURNAL_NOT_ACTIVE`) cannot seed, so
-  it walks. Test plan, not run: a scratch VHDX, formatted NTFS, its journal deleted with `fsutil usn deletejournal` from an
-  elevated shell; expect 1179 and a walk.
-- **Rebuilds.** Every journal table is NOT_CARRIED (bounded-memory plan, line 852), so each NTFS root walks once after a rebuild,
-  and that walk seeds its cursor. Line 1906 of that plan is in its rejected alternatives.
+  it walks. Run 2026-12-07 on a scratch VHDX (formatted NTFS; a new volume has no journal, so the probe creates one, then deletes
+  it with `fsutil usn deletejournal /D` from an elevated child process). The unprivileged query and read on the root-directory
+  handle return 1179, unelevated and elevated, and the journal ID changes when the journal is recreated. The privileged read
+  returned 5 in the elevated process and is withdrawn (decided 2026-12-07). Through a mount-point handle, a journal-off volume nested under a volume with a journal also returns 1179 (2026-12-07). The walk that follows 1179 was not tested here.
+- **Rebuilds.** Every journal table is NOT_CARRIED (bounded-memory plan, §2.1), so each NTFS root walks once after a rebuild,
+  and that walk seeds its cursor. The bounded-memory plan's §5 entry on the links table is struck through and overturned there, so it does not support this.
 
 **5.3 Identity and location split.**
 
@@ -651,10 +659,10 @@ window overrun).
   - **Indexes move with them:** `files_mn` becomes `links_mn`, `files_fm` (`folder_id, mid, missing`) becomes `links_fm`, and
     `links_file` on `(file_id, missing)` is new. `files_identity` and `files_present_order` stay on `files`. The link a file is
     read and written through is its first present link by id (`file_link!`, `crates/catalog/src/sql.rs`).
-  - `files_unpaired`, keyed on `folder_id` before, is on `files(id) WHERE unpaired = 1` (`baseline.sql:498`; read at
+  - `files_unpaired`, keyed on `folder_id` before, is on `files(id) WHERE unpaired = 1` (index `files_unpaired` in `crates/catalog/src/baseline.sql`; read at
     `crates/catalog/src/pair.rs:521`), and the count joins to the root's folders through `links`.
   - **Triggers move by what they key on.** `folders.present` counts the folder's present links, so the `folders_present_*`
-    triggers (`baseline.sql:815–831`) move to `links`, and so do the ones that fire on a name or folder: `files_listing_changed`
+    triggers (in `crates/catalog/src/baseline.sql`) move to `links`, and so do the ones that fire on a name or folder: `files_listing_changed`
     (`UPDATE OF name, folder_id, …`), `files_removed_log` (the removal and rename log a client's list reads, RV-0529, one entry
     per grid entry, which is a link), and the folder half of `files_unpark_writes`. The ones keyed on a file's presence or state
     (the `counts` family, `files_pending_*`, `files_source_changed`, `file_failures_*`, the hash-run upkeep, the `missing` half of
@@ -692,6 +700,7 @@ window overrun).
   change number is the greater of its link's `changed` and its file's (built 2026-12-03): a link's own changes (a new link, a
   rename, a move, a missing flip) stamp the link, the file's changes stamp the file as they do today, so a change to a file needs
   no write to its links. `files_log` logs link ids (`link_id`).
+
   - Step 1 moves the catalog, the app's replies and the grid models to links (`Entry::link`, `Catalog::grid_entry(LinkId)`,
     `grid_entries` giving every present link of the files asked for), and the front end (`crates/client/src/grid.rs`, the
     desktop's model) keys its items by link: the selection and its anchor, a list's position (`Grid::position_of`) and the turns
@@ -715,16 +724,16 @@ window overrun).
 catalog-size plan's D8 as `volumes(id INTEGER PRIMARY KEY, serial INTEGER NOT NULL UNIQUE)` with `files.volume` its id and the
 serial stored signed (`identity_to_sql`, `crates/catalog/src/convert.rs`). Measured on C: 2026-11-14: `FileIdInfo` gives
 `2cac2355ac2318ba`, whose low half is `vol`'s; `FSCTL_GET_NTFS_VOLUME_DATA` gives the same. Step 1 adds `guid_path` and `label`
-(`baseline.sql:278–286`, built), which offline mounts need; `folders` and `roots` reference `volumes.id`. `volumes` has no journal
-columns: the cursors are per root.
+(the `volumes` table in `crates/catalog/src/baseline.sql`, built), which offline mounts need; `folders` and `roots` reference `volumes.id`. `volumes` has no journal
+columns: the cursors are per root and volume (pairing rule C).
 
 **Paths relative to their volume; the drive letter is never stored.**
 
 - `folders.path` and `folders.path_key` become the path inside the volume (spelling and key). Roots reference their folder row,
-  `roots.folder_id` (`baseline.sql:238`, built): the `(volume, rel_path)` form once given for `roots` is not used, and the folder
+  `roots.folder_id` (the `roots` table in `crates/catalog/src/baseline.sql`, built): the `(volume, rel_path)` form once given for `roots` is not used, and the folder
   row carries the volume. The merged folder key (`mfolders.key`, `PathRules::folder_key`) is drive-free already.
 - Where each volume is mounted is resolved from its GUID path at start, at each run, and on device arrival or removal
-  (`WM_DEVICECHANGE`; `GetVolumePathNamesForVolumeNameW`), by the mount table (below).
+  (device notifications through `CM_Register_Notification`, decided 2026-12-07; `GetVolumePathNamesForVolumeNameW`), by the mount table (below).
 - A full path is the current mount + `rel_path` + name, built in one place: `MountTable::full`, at the edges that open a file or
   show a path. An earlier draft built it in SQL (`pg_path`, over a process-wide table); the validation of 2026-12-03 dropped that.
 - `file_by_location` (`crates/catalog/src/lookup.rs:178`; the name in this plan, `file_by_path`, is retired) takes a location. Its
@@ -775,9 +784,9 @@ columns: the cursors are per root.
 - **The drive letter is the only thing that tells two volumes' folders apart today**: it leads `path_key`
   (`PathRules::path_key`, `crates/model/src/rules.rs`), and `is_under`/`same` compare anchors. So the volume joins every key and
   comparison in the same commit that drops the letter. As built, the volume's serial (8 bytes, big-endian) leads the stored
-  `path_key` of `folders` and `folder_failures` where the letter led it, so their unique keys and `under_range!`/`under_root!` stay
-  one range per subtree, on one volume; `UNIQUE(volume, path)` on `roots`, `root_removals`, `write_parked_roots` and
-  `temp_leftovers`; and the orders by path (`roots_on`, the ledger's, the removal's adoption) by `(volume, path)`.
+  `path_key` of `folders` where the letter led it, so its unique key and `under_range!`/`under_root!` stay
+  one range per subtree, on one volume; `PRIMARY KEY(volume, path)` on `temp_leftovers`, and `folder_id UNIQUE` (no path column) on `roots`,
+  `root_removals` and `write_parked_roots`; and the orders by path (`roots_on`, the ledger's, the removal's adoption) by `(volume, path)`.
 - **Besides the four above, these store full paths and become locations**: `scan_leases.root`, `root_removals.path`,
   `write_parked_roots.path`, `temp_leftovers.path` and `file_writes.temp`; and the notices that name a folder hold a location (the
   carry converts the stored ones it can locate, and keeps the rest as text). `scan_leases` keeps its place as bytes beside its
@@ -820,8 +829,9 @@ place are apart.
   a scan, its access check. The USN journal and the MFT read name a directory and its parent by their refs, so a journal record
   changes the identity once and reaches every place it is listed through it. Every part of it is read again by a scan, so it goes
   with its last place (a trigger on `folders`' delete and on a change of `directory_id`). The `directories` row holds the identity
-  only (`volume`, `file_ref`). The state a walk reads of a directory (the journal's per-directory state, the access check's result)
-  is deferred to steps 2 and 4, where the journal and the MFT read need it; no column for it is added in step 1.
+  only (`volume`, `file_ref`). The journal's per-directory state (`folder_journal`, bounded §2.1) is journal schema, so it lands in step 1 with the rest of
+  that schema (build step 1, decided 2026-12-07), beside the folder row. The access check's result stays deferred to the section that
+  reads it (section 4).
 - **`folders`** is a place: `parent_id`, `name` and `name_key` (the name's key under the path rules, case-folded on Windows) are the
   truth, with `UNIQUE(parent_id, name_key)`; `directory_id` points at its identity (NULL until a scan reads it; indexed, not unique);
   the place's `volume`, `path` and `path_key` are derived from the chain and indexed for `under_root!` range queries. The index is
@@ -1098,16 +1108,19 @@ behind a running volume read on that lane. Only a removed root, quitting or the 
   pass is resumable from the catalog; a non-resumable sweep makes that false when it lands.
 
 **Live following (decided 2026-12-02; not built).** It runs in the parent, unelevated, on every machine, so it never prompts and has
-one path. The journal is the source of what changed; what wakes the pass is a doorbell per root: `ReadDirectoryChangesW` on the root,
-watching its subtree (file and folder names, size, last write). No doorbell, `RegisterDeviceNotification`, debounce or journal pass
-exists in the code today. `crates/platform/src/live.rs` exists and is not this doorbell.
+one path. The journal is the source of what changed; what wakes the pass is a doorbell per volume a root spans:
+`ReadDirectoryChangesW` on each volume's root, watching its subtree (file and folder names, size, last write). The root's doorbell
+also reports mount points created or removed beneath it, which is how a new nested volume is found (pairing rule C). No doorbell,
+`RegisterDeviceNotification`, debounce or journal pass exists in the code today. `crates/platform/src/live.rs` exists and is not
+this doorbell.
 
-- It wakes only for changes under the root, and it is only a doorbell: its records are not read for content; a buffer overflow
-  (`ERROR_NOTIFY_ENUM_DIR`) or any notification means "changed". The runner debounces and runs a journal pass from the root's cursor,
-  which finds what changed.
+- It wakes only for changes under its own volume's root (a nested volume's contents need that volume's doorbell), and it is only a
+  doorbell: its records are not read for content; a buffer overflow
+  (`ERROR_NOTIFY_ENUM_DIR`) or any notification means "changed". The runner debounces and runs a journal pass from each volume's
+  cursor that the root spans, which finds what changed.
 - Its handle never pins a volume: it is opened with every share mode and registered for device notifications
-  (`RegisterDeviceNotification` on the handle), closed on `DBT_DEVICEQUERYREMOVE` and opened again on `DBT_DEVICEREMOVEFAILED` or the
-  volume's return; ejecting a drive is never refused because of it.
+  (`CM_Register_Notification` on the handle, decided 2026-12-07), closed on `CM_NOTIFY_ACTION_DEVICEQUERYREMOVE` and opened again
+  on `CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED` or the volume's return; ejecting a drive is never refused because of it.
 
 ## Measurements
 
@@ -1147,6 +1160,20 @@ removed (`crates/volume/examples/measure.rs`). The harness has `probe`, `records
   fails with `ERROR_NOACCESS`): Windows issues a handle's low-priority reads one at a time. On the same slice of E:'s index runs, 1, 2 and
   32 reads in flight at low priority each took 143–148 s; at normal priority 2 took 108 s, 8 took 72 s, 32 took 55 s; C:'s whole index took
   31 s low against 11.7 s normal. Large sequential reads were not affected (C:'s record sweep 441 MB/s low, 357–451 MB/s normal).
+
+## Probe evidence
+
+These scratch-VHDX runs are the evidence behind the 2026-12-07 decisions: pairing rule C, the eject test, and the withdrawal of the privileged read. The probe scripts and logs are in the session scratchpad, which is not durable, so the results are recorded here. The runs were `rdcw_mount_20261207_092818`, `nested_check_20261207_102523` and `multi_check_20261207_104531`.
+
+- **Unprivileged reads.** After `fsutil usn deletejournal /D`, the unprivileged query and read return 1179 (`ERROR_JOURNAL_NOT_ACTIVE`), unelevated and elevated, with access 0 and with `FILE_READ_ATTRIBUTES`. The journal ID changes when the journal is recreated. On a live but empty journal the read returns the next USN and no records. A new NTFS volume has no journal: `fsutil usn createjournal m=16777216 a=4194304` reported success, but the query then gave a maximum size of 1 MiB and an allocation delta of 256 KiB (not investigated). The volume device handle (`\\.\H:`) returns error 1 for every USN call.
+- **Journal off under a mount point.** A journal-off volume nested under a volume with a journal returns 1179 through a handle at the mount point, and the journal-on volume's query succeeds.
+- **Names.** No record on the unprivileged path carries a file name: each record is 64 bytes and the name length is 0 (J9). Thousands of records in three access masks (access 0, `FILE_LIST_DIRECTORY`, `GENERIC_READ`) show the same.
+- **Completeness.** With a file denied to the caller, the read returned three create-time records (CREATE, EXTEND|CREATE, EXTEND|CREATE|CLOSE) and two SECURITY records for it. For a file inside a folder the caller could not list, with the folder and the file both denied, it returned three create-time records and four SECURITY records. Reading the file and listing the folder failed at the time of the read. The ACLs were restored and the scratch folders removed.
+- **Privileged read.** Without privileges enabled, `FSCTL_READ_USN_JOURNAL` returned error 5 in the elevated process, for access 0, `FILE_READ_ATTRIBUTES` and `GENERIC_READ` alike. After `SeBackupPrivilege` and `SeManageVolumePrivilege` were enabled (each returned success), it succeeded for access 0 and for `GENERIC_READ`, returning 7 records, all with file names. Neither privilege was tested alone. The read is withdrawn: the unprivileged read was complete for the files the deny tests covered, and a path that exists only when elevated would make the launch context change results. Its one gain, names, would replace one OpenFileById per changed file; revisit only if a measurement shows OpenFileById is a bottleneck.
+- **Nested volumes.** A file written inside a nested volume was not reported by `ReadDirectoryChangesW` on the root above it. The same watch reported the host writes made in that run, and mount creation and removal were each reported as `modified` on the mount folder. With a journal on the nested volume, the unprivileged query and read work through a handle at the mount point; a file written there gave five records (a CREATE first, a CLOSE last), matched by file reference. `ReadDirectoryChangesW` on the nested volume's own root reported that file as added, then modified twice. The host journal over the same interval had 114 records, three of them control records on C:, and none with the nested file's reference.
+- **Mounts and device notifications.** `GetVolumeNameForVolumeMountPoint` returns the nested volume for its mount folder, and `GetVolumePathNamesForVolumeName` lists each volume's folder mounts. Assigning and then removing a drive letter on the hosting volume fired its device-handle listener, with NAME_CHANGE and PHYSICAL_CONFIGURATION_CHANGE on each change. Mounting the nested volume under the hosting volume fired nothing on the hosting volume's listener, and one NAME_CHANGE on the nested volume's listener; `ReadDirectoryChangesW` on the hosting root reported `mnt` added and then modified. Removing a folder mount fired NAME_CHANGE on the mounted volume, and `ReadDirectoryChangesW` reported `mnt` modified.
+- **Eject and forced removal.** An earlier run: `CM_Request_Device_EjectW` on a scratch VHDX returned `CR_REMOVE_VETOED` with `PNP_VetoIllegalDeviceRequest` (8), in both variants (handles open; handles closed after registration). No QUERYREMOVE or later action reached the instance, volume or disk registration, and the disk stayed present. Dismounting the scratch disk was not refused: both volumes' device-handle listeners received LOCK, DISMOUNT, UNLOCK and REMOVECOMPLETE. The hosting volume also received LOCK_FAILED while the watch's handle on its root was open; which handle caused it was not isolated. The interface class received REMOVAL for each volume. No QUERYREMOVE, QUERYREMOVEFAILED or REMOVEPENDING arrived.
+- **Cleanup.** Every scratch VHDX was dismounted and removed, and no mount was left behind.
 
 ## Rejected alternatives
 
@@ -1194,7 +1221,43 @@ Before step 1, the files it touches (`crates/catalog/src/`, `crates/catalog/src/
 other edit in progress. The schema is in `baseline.sql`; `schema.rs` holds the settings, `bring_to` and `register`. Recount this plan's
 line citations in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.sql` at the start of step 1.
 
-### Step 1. Catalog model: partly built
+### Build order
+
+The table gives the order the steps are built in; the plan's step numbers are kept. `Needs` lists the build steps that must land first.
+
+| Build step | Plan step | Status (2026-12-07) | Needs |
+|---|---|---|---|
+| 0 | Collation | Retired (decided 2026-12-07); the row stays so the numbers hold | none |
+| 1 | Step 1, catalog model | Partly built | none |
+| 2 | USN platform (bounded §1.6) | Not built | none |
+| 3 | Step 2, walker | Partly built | 1, 2 |
+| 4 | Journal pass (bounded §3.9) | Not built | 2, 3 |
+| 5 | Step 6, own-write bracket | Partly built (6.1) | 1, 2; its tests need 4 |
+| 6 | Step 3, parser | Built | none |
+| 7 | Step 4, MFT reader | Partly built | 1, 2, 3, 6 |
+| 8 | Step 5, helper, source, flags | Not built | 2, 4, 7; O1 |
+| 9 | Step 7, live following | Not built | 4, 8 |
+| 10 | Step 8, measure | Partly done | 3, 4, 7, 8; J21 withdrawn |
+
+Old to new: 1→1, 2→3, 3→6, 4→7, 5→8, 6→5, 7→9, 8→10. Build steps 0, 2 and 4 have no plan step of their own.
+
+What the decisions of 2026-12-07 change in each build step:
+
+- **Build step 1:** all journal schema lands here, before any cursor or writer (ledger 1.14–1.15 and J13).
+- **Build step 2:** the USN platform. The walker needs only its `query`; the journal pass needs `first_call` and `probe_entry`. The peak record is step 10.
+- **Build step 3:** the walk's changes (ledger 2.12): seed promotion, `folder_journal` writes, the frontier and the resume guards, `Walked` with `clean` and `volumes`, and no sorter.
+- **Build step 4:** the journal pass (bounded §3.9): cursor checks, the window, replay, and resume under the guards. Where a file needs one representative link, identity order decides it, not the minimum walk key.
+- **Build step 6** comes before the reader because only the reader depends on the parser.
+- **Build step 7** seeds the cursor from the MFT read (J2). Until then the pass seeds from walks.
+- **Build step 8** routes the journal branch of the source choice to step 4 and needs O1 reconciled before item 5.4.
+- **Build step 9:** the doorbell and the eject test (pairing rule C; the eject test below).
+- **Build step 10** runs after steps 7 and 8.
+
+### Step 0. Collation: retired
+
+Build step 0 is retired (decided 2026-12-07). `collate`, `collation_key`, `is_table_independent` and `collation_ok` are gone, and `crates/` names none of them. The name key stays `PathRules::name_key` (`crates/model/src/rules.rs:287`) with its embedded table. Collisions are recorded, not merged; `CATALOG_SIZE_PLAN.md` (Collisions) holds the rule.
+
+### Step 1. Catalog model: partly built (build step 1; needs nothing)
 
 **Files:** `crates/catalog/src/` (`baseline.sql`: `links` with its indexes and the per-name triggers moved from `files`,
 `volumes.guid_path` and `label`, the folder and root columns, `files_unpaired` re-keyed, the column defaults; `rebuild.rs`: the carry's
@@ -1210,7 +1273,7 @@ rule), `crates/crop/src/lib.rs` (the drive's part by label or serial), `crates/l
 `folders.rs`: roots as locations, a picked folder located at add), the typed-folder locate in the CLI's successors (`crates/cli` no longer
 exists; its role is `crates/driver` and `crates/client`), `crates/desktop-library/src/library.rs`, `crates/desktop-gallery/src/gallery.rs`,
 `crates/desktop-search/src/providers.rs`, and `crates/app/src/` (roots as locations; full paths made where a file is opened), the offline
-mark in the grid and viewer (`crates/desktop-gallery/qml/GridCell.qml` has the only one today).
+mark in the grid and viewer (built by `docs/plans/VOLUME_OFFLINE_PLAN.md` step 11).
 
 **Work:**
 
@@ -1226,6 +1289,8 @@ mark in the grid and viewer (`crates/desktop-gallery/qml/GridCell.qml` has the o
   `folder_failures` and `scans` naming their folder rows; the leaf-first deletes; one merge for re-keys and moves; and the walk's move
   rule with `move_folder`.
 
+**Build-step changes (build step 1, decided 2026-12-07).** Identity order: the representative link is computed at read and nothing is stored; the total order is the merged folder key, the name key, the exact name bytes, the volume, then `file_ref` (`CATALOG_SIZE_PLAN.md`, Order). The link order is also written inline in several places, and each needs the same change: `file_link!` (14 call sites, macro at `sql.rs:171`), `baseline.sql:532` (`thumb_sources`), `pair.rs:1000–1001` (TAKE_PLACE), `pair.rs:1386`, `writers.rs:424` (`places_of`), `grid.rs:278`. `writers.rs:315` orders by `missing` only, and `lookup.rs:178` (`file_by_location`) gives the lowest id on ties. Line numbers in this paragraph were recorded on 2026-12-07 and not re-checked. Journal schema lands here, before any cursor or writer: `folder_journal` without `counted` and `wkey` (the census is derived from rows), `usn_roots` with one row per root and volume and no census, the frontier table and the scan-keyed seen tables, and the `scans` journal columns (J13).
+
 **Tests:** catalog unit tests (links, a link's `missing`, missing files, pairing tiers 1 and 3 on a missing file's links, `move_folder`, a
 directory listed at two places and moved at one of them, a move whose old place is offline or leased, a re-key merge of two folders with
 children of one name, a library folder added around earlier ones, a removal that leaves the rows above it only where another place needs
@@ -1233,18 +1298,7 @@ them, the carry test with the tree whole); the existing suites; the app's grid a
 detach/reattach offline test (Testing); the VHD placement test (a file-backed virtual disk's root is placed on its host's drive; a VHD on
 an opaque host is refused); and the shared drive bit for anchors 64 and later (`tree.rs`'s `bit()` with 65 anchors).
 
-**Status (2026-12-05): partly built.**
-
-- Built: the tables and triggers, the folder tree and merge, `ScanWriter`'s staged inserts, the mount table, the grid keyed by link, the
-  drive bits, the crop labels and the picked-folder locate.
-- Built since, 2026-12-05: the tests for a link's `missing` and for tier 3 on a link (ledger rows 1.6 and 1.7). The old place
-  offline is covered (ledger row 1.8). Built and passing (1.9, 1.10, 1.11): the carry test with its counters, the detach/reattach test
-  and the VHD placement test (both elevated, passing), and host-disk resolution of file-backed VHDs (a VHD inside a VHD is tested too; its opaque-host case is not
-  tested yet). The two-link case moved to the link tests (1.9a). Not built: the viewer's offline mark (ledger row 1.12; `GridCell.qml`
-  has no mark, only a comment; offline files stay present and so are in the grid, but no offline state reaches QML); the screenshot check (1.13).
-- Named tests that exist but test less than the plan: the leased-place case and the other-volume case of `enter` have tests
-  (`crates/catalog/src/tree.rs`, added 2026-12-05); "a library folder added around earlier ones" now has its sibling case too
-  (`tree.rs`, 2026-12-05); `delete_empty_folders` now has its own test (`removal.rs`, 2026-12-05).
+**Status:** partly built; the state of each item is in ledger rows 1.1–1.15.
 
 ### Step 2. Walker records links and folders; the entry filter: partly built
 
@@ -1258,6 +1312,8 @@ work package 8). `pg-scan` stays its own crate (decided 2026-12-02): it keeps th
 (step 4) and the synthetic bench tree; `pg-library` keeps the scheduling (volume grouping, the source choice, uninterrupted reads, the
 helper's lifetime).
 
+**Build-step changes (build step 3, decided 2026-12-07).** Seed promotion (J1, J17, J23) and `folder_journal` writes (J7); the frontier and the resume guards (bounded §3.2 and §3.9); `Walked` with `clean` and `volumes`, the walk side of pairing rule C; and the sorted sink and the walk keys removed, since nothing in production calls the sorted sink (`crates/scan/src/order.rs:113–135`; no sorter). The walk takes no winner link (bounded §3.9).
+
 **Tests:** the existing `crates/scan/src/tests.rs` and `crates/library/tests/*.rs`, plus hard-link, reparse and unreadable-folder cases (a
 folder with a deny-list ACL); the cloud, symlink and junction tags on a fake listing (`fake.rs`'s `TreeEntry` has only `reparse: bool`
 today; beside `a_reparse_file_keeps_its_row_and_gets_no_content`); the sync-root refusal and walk skip with a fake sync-root list (behind a
@@ -1269,16 +1325,7 @@ the value-truth walker test (after editing a file through its second link, the w
 dedup keep rule (tag `0x80000013` on a fake listing: a new deduplicated photo is added as a plain file); and a real-placeholder check on
 this machine's Dropbox folder (ignored, not in CI).
 
-**Status (2026-12-05): partly built.**
-
-- Built: the refusals (`crates/scan/src/refusal.rs:44–80`), the `FileId == 0` rule (`walk.rs:164–165`), the reparse-folder skip and
-  file-row rule (`walk.rs:901–915`), and the duplicate-identity refusal on Linux (`crates/platform/src/mounts.rs:263–270`).
-- Not built: `filter.rs`; links recorded for a second name; the folder row for every directory (the code writes media folders); tags in
-  `DirEntry` or `TreeEntry`; the cloud, sync-root and link rules; the unknown list in `ScanStats`; the dedup keep rule. The named tests
-  listed above are missing.
-- Existing tests pin the opposite of planned behaviour: the second path is a duplicate (`crates/scan/src/tests.rs:352`). `tests.rs:178`
-  is not in conflict: it keeps a plain reparse file's row (no cloud tag), which the cloud rule leaves alone. No test uses the cloud tag yet.
-- On Windows `Lister::device()` is `None`, so the duplicate-serial check in the walk does not run there (section 1).
+**Status:** partly built; ledger rows 2.1–2.12. On Windows `Lister::device()` is `None`, so the duplicate-serial check in the walk does not run there (section 1).
 
 ### Step 3. `crates/volume`: the parser: built (2026-12-02, `7eb43691`)
 
@@ -1294,14 +1341,12 @@ in an extension record, a mutation test (`crates/volume/src/mutation.rs`), and t
 parses the captured records (`tests/captures/`: directory records read raw from C: and E:, with the bytes past what each uses zeroed) the
 same way: header, attributes, forms, sizes, runs, `$FILE_NAME` values. `cargo deny check licenses bans sources` passes with it.
 
-**Status (2026-12-05): built, with two unrecorded checks.** Not recorded: a `cargo deny` run for the oracle dependency (the license claim
-was checked against the manifests only); the mutation test asserts no panic and ignores the results, where the plan says changed bytes
-"give errors".
+**Status:** built (build step 6); ledger rows 3.1–3.4.
 
-### Step 4. The MFT reader, in-process when elevated: not built
+### Step 4. The MFT reader, in-process when elevated: partly built (build step 7; needs build steps 1, 2, 3 and 6)
 
 **Work:** the record sweep, the rows and their join, cut to the requested roots and sent root by root, the parent's access check and live
-listings, and U0 as each covered root's cursor (section 2).
+listings, and U0 as each covered (root, volume) cursor (section 2; pairing rule C).
 
 **Files:** `crates/volume/src/mft.rs` (the sweep over the `Device` trait: the tree, the link and value rows, the extension records,
 `$Secure:$SDS`; the join and the order through `pg-spill`), `tools/crate-layers.txt` (`volume: model platform spill`),
@@ -1325,10 +1370,9 @@ fixture's files, a hard link, a sparse file, a WOF file, a file whose `$DATA` is
 raw after the flush) whose swept values equal the live file's (`GetFileInformationByHandleEx` on the file opened by ID). The differential
 test runs on the test VHD, then on the real drives.
 
-**Status (2026-12-05): not built.** The only record sweep is the measurement harness (`records` mode). No tree, link or value rows, join,
-spill, roots, access cache, or step 4 test exists. `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated on the root directory's handle (checked 2026-12-05; section 2).
+**Status:** partly built (build step 7). The primitives are built (`VolumeReader`, `AlignedBuf`, `flush`, `AccessChecker`, `crates/platform/src/mft/`), and ledger 4.4 is validated: `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated on the root directory's handle (section 2). Ledger 4.1, 4.2 and 4.5 are not built, and 4.3's flush is not wired. The only record sweep is the measurement harness (`records` mode). J2, the U0 seed, lands with this step; until then the pass seeds from walks.
 
-### Step 5. `pg-volume.exe`, the pipe and the source choice: not built
+### Step 5. `pg-volume.exe`, the pipe and the source choice: not built (build step 8; needs build steps 2, 4 and 7; O1)
 
 **Files:** `crates/platform/src/mft.rs` (the `ShellExecuteExW` launch, the pipe server and client, the DACL, the PID checks),
 `crates/library/src/helper.rs` (the helper's lifetime per session, the requests, handing `FullRead`'s stream to the scan and
@@ -1342,7 +1386,9 @@ already imports (its Windows module uses no other), so the module has one bindin
 `ShellExecuteExW` is in `Win32::UI::Shell`, `CreateNamedPipeW` in `Win32::System::Pipes`, and the security calls in
 `Win32::Security::Authorization`. This step adds `Win32_UI_Shell`, `Win32_System_Pipes` and `Win32_Security_Authorization` to
 `windows-sys` (`Cargo.toml:71`); `Win32_System_Ioctl` is already there (step 4). `windows` (`Cargo.toml:70`) stays for the WinRT
-sync-root call.
+sync-root call. `VOLUME_OFFLINE_PLAN.md` step 7 added three more features on the same line: `Win32_Devices_DeviceAndDriverInstallation`, `Win32_Devices_Properties` and `Win32_System_Power`.
+
+**Build-step changes (build step 8, decided 2026-12-07).** The journal branch of the source choice routes to build step 4, the pass. The resize request is `ResizeJournal` (item 5.6, J5). O1, the cost-rule figures, must be reconciled before item 5.4.
 
 **Tests:** the pipe protocol with a fake client in-process (first-instance refusal, DACL, PID check, request frames); the built exe's
 imports (no DLL outside System32, no `LoadLibrary*` or `LdrLoadDll`); the source choice with a fake clock and fake costs (a known root far
@@ -1351,41 +1397,37 @@ keeps its rows, sweeps nothing, and the read scans the root; two roots on one vo
 source for any root); an added root queued behind a running full read, which it does not interrupt; a removed root stops it; changing the
 thumbnail height during a full read does not restart it; `ResizeJournal` resizes a test VHD's journal and keeps its ID.
 
-**Status (2026-12-05): not built.** No `crates/volume/src/bin/`, `protocol.rs`, `build.rs`, `crates/library/src/helper.rs`, pipe,
-`ShellExecuteExW` launch, cost rule, or `--full`/`--walk` flags exist. `pg-platform`'s `libloading` dependency is unconditional
-(`crates/platform/Cargo.toml`).
+**Status:** not built; ledger rows 5.1–5.7. `pg-platform`'s `libloading` dependency is unconditional (`crates/platform/Cargo.toml`).
 
-### Step 6. The own-write bracket: not built, blocked
+### Step 6. The own-write bracket: partly built, blocked in part (build step 5; needs build steps 1 and 2; its tests need build step 4)
 
 **Files:** `crates/catalog/src/baseline.sql` (`files.own_usn` and `own_from`, an edit in place), `crates/catalog/src/queue.rs`
 (`file_rewritten` records them), `crates/catalog/src/borders.rs` (`borders_cut` records them), `crates/writeback/src/lib.rs` and
 `crates/writeback/src/inplace.rs` (the bracket start and the `own_usn` read, through `pg_platform::usn`), `crates/crop/src/lib.rs` (the
-`borders_cut` call), and the W2 comment at the copy site. The pass's side of the rule is applied in step 3.9's pass, which reads these
+`borders_cut` call), and the W2 comment at the copy site. The pass's side of the rule is applied in bounded §3.9's pass (build step 4), which reads these
 columns.
 
 **Tests:** a rating written by the app is not pending again; a rating written while an external change sits inside the bracket is caught
 when the change moves size or mtime; both callers record through the same function (a change: see section 7); the sharing test (a program
 holding the original open for writing makes the copy's open fail, and one that tries to open it during the copy is refused); the
 cross-handle regression test (an external write while a reader holds the file open is reported by its close record, above `own_usn`); the
-content change without mtime (a rewrite at the same size that restores the mtime makes the thumbnails again), with step 3.9's pass.
+content change without mtime (a rewrite at the same size that restores the mtime makes the thumbnails again), with bounded §3.9's pass (build step 4).
 
-**Status (2026-12-05): not built, and blocked.** No `own_usn`, `own_from`, `pg_platform::usn`, or bracket code exists, so none of the named
-tests exists. "Step 3.9" is `docs/plans/BOUNDED_MEMORY_PLAN.md` step 3.9 (Journal rescan), which is also not built; this plan's own step list
-has no 3.9. The copy's sharing rule (W2) is built (`crates/platform/src/file.rs`, `open_for_copy`).
+**Status:** partly built. Ledger row 6.1, the copy's sharing rule (W2), is built (`crates/platform/src/file.rs`, `open_for_copy`). Ledger rows 6.2 and 6.3 wait: 6.2 for build steps 1 and 2, and the tests for the journal pass (bounded §3.9, build step 4).
 
-### Step 7. Live following: not built
+### Step 7. Live following: not built (build step 9; needs build steps 4 and 8)
 
 **Files:** `crates/platform/src/` (the doorbell: `ReadDirectoryChangesW` on a root, overlapped and cancellable, and the device
-notifications on its handle), `crates/library/src/` (one doorbell per root, the debounce, the journal pass it starts).
+notifications on its handle), `crates/library/src/` (one doorbell per volume a root spans, the debounce, the journal pass it starts).
 
-**Tests:** a change under a root while following gives one debounced journal pass; a change outside every root gives none; a burst that
-overflows the doorbell's buffer gives one pass that finds every change; the test VHD's root is ejected while followed (the eject succeeds,
-following resumes when it is attached again).
+**Tests:** a change under a root while following gives one debounced journal pass; a change inside a nested mount gives one pass that reads that volume's journal (pairing rule C); a change outside every root gives none; a burst that
+overflows the doorbell's buffer gives one pass that finds every change; the guard is tested through a double that feeds the sequences of the eject test (QUERYREMOVE then QUERYREMOVEFAILED; QUERYREMOVE, REMOVEPENDING, REMOVECOMPLETE; LOCK, DISMOUNT, UNLOCK, REMOVECOMPLETE with no query) and checks the state after each. One real USB safe-eject capture is checked against the double. Following resumes when the volume is attached again.
 
-**Status (2026-12-05): not built.** No doorbell, device notification, debounce or journal pass exists, and none of the four named tests
-exists.
+**Status:** the doorbell, its debounce and the journal-pass runner are not built (ledger 7.1, 7.3). The device-notification source is built by `VOLUME_OFFLINE_PLAN.md` step 7 (ledger 7.2). The guard the doorbell needs is not built; it gains `RemovePending` (`VOLUME_OFFLINE_PLAN.md` lists QueryRemove, RemoveFailed and RemoveComplete). The tests are ledger 7.4; the USB capture is 7.5.
 
-### Step 8. Measure: partly done
+**The eject test.** A scratch VHDX's eject is vetoed before any query, so it cannot assert the removal sequence there, and the veto's cause is not isolated. The test is a double through the guard, plus one real USB safe-eject capture checked against it (ledger 7.4 and 7.5). The probe results are in Probe evidence.
+
+### Step 8. Measure: partly done (build step 10; needs build steps 3, 4, 7 and 8; J21 withdrawn)
 
 **Work:** the whole MFT read on E: as built (the sweep, the join and the sends) against the 7.8 min of the sweep alone; the helper's peak
 memory (its `peak_private_bytes`, recorded and not capped, and flat as the volume grows: the same synthetic image at 1× and 10×
@@ -1396,9 +1438,7 @@ to `docs/reference/IO.md`, `docs/reference/STORAGE.md`, PLAN M1 (`docs/plans/PLA
 gains the Z: result as a note beside its FAT row (nonzero file IDs on Google Drive's FAT32 drive), and its FAT row's claim that file IDs are
 unstable is marked as not measured.
 
-**Status (2026-12-05): partly done.** The 7.8 min E: sweep figure is recorded in this plan only. The index and low-IO rows cannot be
-reproduced from HEAD (see Measurements). The results are not in `IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md`, and the Z: note and
-the FAT-row change are not made. The final check (after steps 4–5) has not run.
+**Status:** partly done; ledger rows 8.1–8.5. The index and low-IO rows cannot be reproduced from HEAD (see Measurements). The results are not in `IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md`, and the Z: note and the FAT-row change are not made. The final check (after steps 4–5) has not run.
 
 ## Testing
 
@@ -1407,7 +1447,7 @@ the FAT-row change are not made. The final check (after steps 4–5) has not run
   and non-BMP names; hard links across folders (enough for an `$ATTRIBUTE_LIST`); a fragmented file whose `$DATA` spills into extension
   records; junctions, symlinks and a mount point (followed, the MFT read handing their subtrees to the walk), and one whose target is refused
   (skipped as `LinkRefused`); WOF (made with `FSCTL_SET_EXTERNAL_BACKING`) and sparse files (kept); a file being written; a file created and
-  closed just before the read. This needs the host-disk resolution, which is not built, so the test cannot run on the production path yet.
+  closed just before the read. This needs the host-disk resolution, which step 1 built (row 1.11), so the test VHD is placed on its host's disk as production does; the MFT read it exercises (step 4) is not built, so the test cannot run yet.
 - **Elevated tests** are `#[ignore = "elevated shell and a test VHD"]` and named `elevated_*`. Steps 3–4's are in `pg-volume`, but for step
   4's consumer, access, token and progress tests, in `pg-scan`; steps 5–6's are in `pg-library`, and so are step 1's offline and VHD placement
   tests. Run them from an elevated shell with `cargo test -p pg-volume -- --ignored elevated_`, and the same for `pg-scan` and `pg-library`.
@@ -1415,36 +1455,16 @@ the FAT-row change are not made. The final check (after steps 4–5) has not run
 - **Differential:** on the VHD and on D:, E:, F: and G: (scratch catalogs, `PG_CATALOG_DIR`), `--walk` and `--full` agree exactly on files,
   links, folders, failed folders and skipped subtrees. On sizes, mtimes and creation times they agree but where a listing's copy is stale
   (J-g): there the walk equals an unelevated listing of the folder, and the MFT read the file's own values
-  (`GetFileInformationByHandleEx` on the file opened by ID). Any other mismatch is a bug in one of them.
+  (`GetFileInformationByHandleEx` on the file opened by ID). Any other mismatch is a bug in one of them. The comparison is by identity (file references), not by row id, and needs build steps 3 and 8.
 - **Volumes:** detach the test VHD → its files show offline, not missing; reattach it under another letter → the same rows, ratings and
   analysis, with no rescan and nothing marked moved (step 1).
 - **Unknowns:** a folder the walker can't list (deny ACL) and an MFT record corrupted in a VHD image read offline: their files stay present,
   and the scan reports the error.
 - **Dedup** is not testable here if `Enable-DedupVolume` is absent on this edition (not re-checked in the 2026-12-05 review); the keep rule for
   tag `0x80000013` is a unit test with a fake tag (step 2).
+- **Journal-off and protocol probes** (decided 2026-12-07): J22 (the 1179 path, through the root-directory handle and a mount-point handle) and a protocol probe run on a scratch VHDX, both in an elevated child process. J21 is withdrawn.
 - **Existing suites:** `cargo test --workspace` and `just lint`.
 - **Builds:** `crates/scan/src/`, `crates/catalog/src/` and `crates/library/src/` are edited by other work; each build phase runs only when
   no other edit is in progress.
 
-Status (2026-12-05): none of the elevated tests, the test VHD, the differential test or the volume-detach tests exists. The unelevated tests
-that exist are the step 1 and step 3 ones listed in their sections. The unknowns test cannot run without the VHD.
 
-## Open
-
-Still open after the 2026-12-05 validation. The settled items are folded into the sections above, and each section records its check.
-
-- **Measurements.** Not validated: the owner dropped this item from the validation on 2026-12-05, so it is unchanged. The index and
-  low-IO rows are not reproducible from HEAD. Either the harness modes come back, or the rows are recorded as the old run's numbers
-  with the commit they came from. The figures also disagree within this plan: E:'s random-read latency is 13–30 ms in the cost rule
-  (section 1) and 5.3–12 ms in the Measurements table and the cost rule's scale paragraph; the cost rule's index run count is 896,130
-  (section 1), while the Measurements table gives 935,822 runs and 896,131 reads for the same index.
-- **The final check after steps 4–5** (step 8), and the helper's peak measurement, which step 8 runs once step 5 is built. The
-  peak's criterion (flat as the volume grows) is folded into step 8.
-- **Journal pass, cursor seeding (option b, decided 2026-12-05; evidence in section 5.2). Still open:**
-  - the `counted` and `wkey` definitions (bounded-memory plan §2.1);
-  - the 1179 test on a scratch VHDX (test plan in section 5.2, Volumes without a journal);
-  - the E: walk duration, answered by a read-only query of the catalog's `scans` timings, which needs your OK; no volume I/O;
-  - build tests: the crash between `mark_missing` and `finish_scan`; promotion atomicity in `finish_scan`; a flush test in the
-    repo (create, rename and delete visible within a few seconds, in order); a two-root test on a scratch volume;
-  - not built: the `scans` columns (`journal_id`, `start_usn`) and the promotion in `finish_scan`.
-  The own-write bracket (step 6) and live following (step 7) both depend on 3.9, which is not built.

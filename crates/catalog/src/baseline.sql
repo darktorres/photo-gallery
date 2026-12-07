@@ -253,7 +253,8 @@ CREATE TABLE roots(
 );
 
 -- The write-back queue's parked roots and folders (step 4.3 uses them; `file_writes.parked_folder` names a parked folder).
--- `recheck_at` is when the root is probed again; `state` is its state, whose values the queue defines.
+-- `recheck_at` is when the root is probed again (0: now; i64::MAX: parked until its drive is connected; queue/park.rs);
+-- `state` is its state, whose values the queue defines.
 CREATE TABLE write_parked_roots(
     root_id    INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE,
     folder_id  INTEGER NOT NULL UNIQUE REFERENCES folders(id),
@@ -261,7 +262,7 @@ CREATE TABLE write_parked_roots(
     state      INTEGER NOT NULL
 );
 
--- A folder parked under its root: probed again at `recheck_at`.
+-- A folder parked under its root: probed again at `recheck_at` (the same values as the root's).
 CREATE TABLE write_parked_folders(
     folder_id  INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
     root_id    INTEGER NOT NULL REFERENCES roots(id) ON DELETE CASCADE,
@@ -1237,7 +1238,8 @@ END;
 -- ---------------------------------------------------------------------------------------------------------------------
 -- write-back follow-ups (outbox and allowlist worker)
 
--- The roots due for a probe (`DUE_ROOTS`: `recheck_at <= ?1 ORDER BY recheck_at, root_id`) are read by their recheck time
+-- The roots due for a probe (`DUE_ROOTS`: due at or before the time, or past the horizon, `ORDER BY recheck_at, root_id`)
+-- are read by their recheck time
 -- (write-back follow-up C).
 CREATE INDEX write_parked_roots_recheck ON write_parked_roots(recheck_at);
 

@@ -2,15 +2,17 @@
 //! `queue::park`), and applies the answers there.
 //!
 //! Each probe runs on a thread of its own, so a probe that hangs (a share that stopped answering) holds only its own
-//! answer. A tick never waits for a probe: a probe still running at [`PROBE_WAIT`] is taken as absent (its target is
-//! parked as away, which is not an attempt), and its target is not probed again until the probe answers. A tick starts
-//! at most [`PROBE_ROOTS`] library-folder probes and [`PROBE_FOLDERS`] folder probes, and only the ones due on the
-//! catalog's schedule. A folder is probed only under a library folder that is present, so while one is absent its
-//! folders cost nothing: the library folder is probed on its own.
+//! answer. A pass never waits for a probe: a probe still running at [`PROBE_WAIT`] is taken as away (its target is parked
+//! as away, which is not an attempt), and it stays in flight until it answers, so its target is not started again meanwhile.
+//! At most [`MAX_FLIGHTS`] probes are in flight, so a share that hangs for every probe cannot add a thread per probe.
 //!
-//! The writer ticks at least every [`PROBE_WAIT`] while anything is parked. Each tick takes the time from its caller, so a
-//! test drives the schedule with its own clock. An answer is applied as of the time its probe started (a folder probed at
-//! 30 s and found away is due again at 60 s, whenever its answer arrives).
+//! A pass does two things. It always applies the answers that came in, and the probes past their deadline (a wake for an
+//! answer comes at once). It starts the probes that are due, at most once per [`START_EVERY`]: a folder is probed only
+//! under a library folder that is present, and a drive that shows nothing is answered without a probe ([`absent_answer`]).
+//! The writer waits until the next thing to do ([`wait_for`]), so it is woken by an answer, a deadline or a due time.
+//!
+//! Each pass takes its clock from its caller, twice: the writer's [`Instant`] (the probes' deadlines, the start pace) and
+//! Unix seconds (the schedule in the catalog). So a test drives the schedule with its own clock.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,19 +21,21 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use pg_catalog::Catalog;
+use pg_catalog::queue::{Answer, RECHECK_HORIZON_SECS};
+use pg_jobs::service::Notifier;
 use pg_model::ids::{FolderId, RootId};
-use pg_platform::mounts::MountTable;
+use pg_model::location::Location;
+use pg_platform::mounts::{MountTable, Status};
 use pg_platform::names::disk_path;
 
 use crate::error::Result;
 
-/// How long a probe may take before it is taken as absent. A share slower than this is parked, not counted as an
-/// attempt.
+/// How long a probe may take before it is taken as away. A share slower than this is parked, not counted as an attempt.
 pub(crate) const PROBE_WAIT: Duration = Duration::from_secs(5);
-/// The most library-folder probes one tick starts.
-pub(crate) const PROBE_ROOTS: usize = 16;
-/// The most folder probes one tick starts.
-pub(crate) const PROBE_FOLDERS: usize = 16;
+/// The most probes in flight at once, library folders and folders together.
+pub(crate) const MAX_FLIGHTS: usize = 16;
+/// How often the start step runs: the probes that are due are started at most this often.
+pub(crate) const START_EVERY: Duration = Duration::from_secs(5);
 
 /// What a probe checks: a library folder, or a folder with parked jobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,11 +49,27 @@ pub(crate) enum Target {
 /// The check itself: whether the path is there now. The writer uses [`is_there`].
 pub(crate) type Probe = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
-/// A probe that has started and not answered: when it started (Unix seconds), and whether it was already taken as absent
-/// at [`PROBE_WAIT`].
+/// A probe that has started and not answered.
 struct Flight {
+    /// When it started, in Unix seconds: its answer is as of then.
     started: i64,
+    /// When it started, on the writer's clock: its deadline is this plus [`PROBE_WAIT`].
+    started_at: Instant,
+    /// The volume its path is on: a probe answered absent is offline when the volume is not connected.
+    volume: u64,
+    /// Set when it was taken as away at its deadline: it is still in flight until its answer comes.
     timed_out: bool,
+}
+
+/// One pass's sources and clocks: the catalog, the drives' table, the writer's notifier, and the time of the pass.
+struct Pass<'a> {
+    catalog: &'a Catalog,
+    table: &'a MountTable,
+    notifier: &'a Notifier,
+    /// The writer's clock: the probes' deadlines and the start pace are on it.
+    at: Instant,
+    /// Unix seconds: the schedule's clock.
+    now: i64,
 }
 
 /// The prober: the probes in flight, and the channel their answers come back on.
@@ -58,12 +78,36 @@ pub(crate) struct Prober {
     answers: Sender<(Target, bool)>,
     received: Receiver<(Target, bool)>,
     flights: BTreeMap<Target, Flight>,
-    next_tick: Instant,
+    /// The start step runs at or after this time.
+    next_start: Instant,
 }
 
 /// Whether the disk path is there (a folder, for a library folder or a folder with parked jobs).
 pub(crate) fn is_there(path: &Path) -> bool {
     path.is_dir()
+}
+
+/// The answer for a folder that is not there, or not checked, on `volume`: away when its drive is connected, offline when
+/// it is not (or has no usable mount: a probe of it could not reach the disk).
+pub(crate) fn absent_answer(table: &MountTable, volume: u64) -> Answer {
+    match table.status_of(volume) {
+        Status::Online => Answer::Away,
+        Status::Offline | Status::Unavailable => Answer::Offline,
+    }
+}
+
+/// The answer of a probe: there, or absent on its volume ([`absent_answer`]).
+fn answer_of(present: bool, volume: u64, table: &MountTable) -> Answer {
+    if present { Answer::Present } else { absent_answer(table, volume) }
+}
+
+/// Applies `answer` for `target` to the catalog, as of `as_of` (Unix seconds).
+fn apply_answer(catalog: &Catalog, target: Target, answer: Answer, as_of: i64) -> Result<()> {
+    match target {
+        Target::Root(root) => catalog.root_answer(root, answer, as_of)?,
+        Target::Folder(folder) => catalog.folder_answer(folder, answer, as_of)?,
+    }
+    Ok(())
 }
 
 impl Prober {
@@ -75,94 +119,123 @@ impl Prober {
     /// A prober that checks with `probe` (the tests': a probe that counts, or that hangs).
     pub(crate) fn with_probe(probe: Probe) -> Prober {
         let (answers, received) = channel();
-        Prober { probe, answers, received, flights: BTreeMap::new(), next_tick: Instant::now() }
+        Prober { probe, answers, received, flights: BTreeMap::new(), next_start: Instant::now() }
     }
 
-    /// Whether a tick is due at `at` (the writer asks before each job, so a tick comes at least every [`PROBE_WAIT`]).
-    pub(crate) fn due(&self, at: Instant) -> bool {
-        at >= self.next_tick
-    }
-
-    /// One tick at `now` (Unix seconds): applies the answers that came in, takes the probes that ran past [`PROBE_WAIT`]
-    /// as absent, and starts the probes that are due. Never waits for a probe.
-    /// A library folder or folder whose volume `mounts` places nowhere is away without a probe.
-    pub(crate) fn tick(&mut self, catalog: &Catalog, mounts: &MountTable, now: i64) -> Result<()> {
-        self.next_tick = Instant::now() + PROBE_WAIT;
-        // The answers that came in, each as of the time its probe started. One already taken as absent is applied at
-        // this tick: its time has passed.
-        while let Ok((target, present)) = self.received.try_recv() {
-            let at = match self.flights.remove(&target) {
-                Some(flight) if !flight.timed_out => flight.started,
-                _ => now,
-            };
-            apply(catalog, target, present, at)?;
+    /// One pass at `at` (the writer's clock) and `now` (Unix seconds). Applies the answers that came in and the probes past
+    /// their deadline; then, when the start pace is due, starts the probes that are due. Never waits for a probe.
+    pub(crate) fn tick(
+        &mut self,
+        catalog: &Catalog,
+        table: &MountTable,
+        notifier: &Notifier,
+        at: Instant,
+        now: i64,
+    ) -> Result<()> {
+        let pass = Pass { catalog, table, notifier, at, now };
+        self.apply(&pass)?;
+        if at >= self.next_start {
+            self.next_start = at + START_EVERY;
+            self.start_due(&pass)?;
         }
-        // The probes that ran past PROBE_WAIT: away for now. Each stays in flight until it answers, so it is not started
-        // again meanwhile.
-        let wait = i64::try_from(PROBE_WAIT.as_secs()).unwrap_or(i64::MAX);
+        Ok(())
+    }
+
+    /// How long the writer may wait after a pass at `at` (Unix seconds `now`), given the catalog's next probe time: see
+    /// [`wait_for`]. `cap` bounds the wait (a clock that jumps back must not sleep far too long).
+    pub(crate) fn wait(&self, next_probe: Option<i64>, at: Instant, now: i64, cap: Duration) -> Option<Duration> {
+        let deadlines = self.flights.values().filter(|f| !f.timed_out).map(|f| f.started_at + PROBE_WAIT);
+        wait_for(next_probe, deadlines, self.next_start, at, now, cap)
+    }
+
+    /// Applies the answers that came in, each as of the time its probe started (one taken as away at its deadline is
+    /// applied as of now), then takes the probes past [`PROBE_WAIT`] as away. Each of those stays in flight until its
+    /// answer, so it is not started again meanwhile.
+    fn apply(&mut self, pass: &Pass<'_>) -> Result<()> {
+        while let Ok((target, present)) = self.received.try_recv() {
+            let Some(flight) = self.flights.remove(&target) else { continue };
+            let as_of = if flight.timed_out { pass.now } else { flight.started };
+            apply_answer(pass.catalog, target, answer_of(present, flight.volume, pass.table), as_of)?;
+        }
         let late: Vec<Target> = self
             .flights
             .iter()
-            .filter(|(_, flight)| !flight.timed_out && now >= flight.started.saturating_add(wait))
+            .filter(|(_, flight)| !flight.timed_out && pass.at >= flight.started_at + PROBE_WAIT)
             .map(|(target, _)| *target)
             .collect();
         for target in late {
             if let Some(flight) = self.flights.get_mut(&target) {
                 flight.timed_out = true;
             }
-            apply(catalog, target, false, now)?;
+            apply_answer(pass.catalog, target, Answer::Away, pass.now)?;
         }
-        let rules = catalog.rules();
-        // The library folders due: at most PROBE_ROOTS, none already in flight.
-        let roots_in_flight = self.flights.keys().filter(|t| matches!(t, Target::Root(_))).count();
-        let mut started = 0;
-        for root in catalog.parked_roots_due(now, PROBE_ROOTS + roots_in_flight)? {
-            if started == PROBE_ROOTS {
-                break;
+        Ok(())
+    }
+
+    /// Starts the probes that are due, at most [`MAX_FLIGHTS`] in flight in all: the library folders first, then the
+    /// folders under the present ones. A target already in flight is not started again.
+    fn start_due(&mut self, pass: &Pass<'_>) -> Result<()> {
+        let mut budget = MAX_FLIGHTS.saturating_sub(self.flights.len());
+        if budget == 0 {
+            return Ok(());
+        }
+        for root in pass.catalog.parked_roots_due(pass.now, budget + self.flights.len())? {
+            if budget == 0 {
+                return Ok(());
             }
-            if self.flights.contains_key(&Target::Root(root.root)) {
+            let target = Target::Root(root.root);
+            if self.flights.contains_key(&target) {
                 continue;
             }
-            match mounts.full(&root.location) {
-                Some(full) => self.start(Target::Root(root.root), disk_path(rules, &full), now),
-                None => apply(catalog, Target::Root(root.root), false, now)?,
-            }
-            started += 1;
+            self.check(pass, target, &root.location)?;
+            budget -= 1;
         }
-        // The folders due under the present library folders: at most PROBE_FOLDERS.
-        let mut started = 0;
-        'roots: for root in catalog.parked_roots_present()? {
-            let folders_in_flight = self.flights.keys().filter(|t| matches!(t, Target::Folder(_))).count();
-            for folder in catalog.parked_folders_due(root.root, now, PROBE_FOLDERS + folders_in_flight)? {
-                if started == PROBE_FOLDERS {
-                    break 'roots;
+        for root in pass.catalog.parked_roots_present()? {
+            for folder in pass.catalog.parked_folders_due(root.root, pass.now, budget + self.flights.len())? {
+                if budget == 0 {
+                    return Ok(());
                 }
-                if self.flights.contains_key(&Target::Folder(folder.folder)) {
+                let target = Target::Folder(folder.folder);
+                if self.flights.contains_key(&target) {
                     continue;
                 }
-                match mounts.full(&folder.location) {
-                    Some(full) => self.start(Target::Folder(folder.folder), disk_path(rules, &full), now),
-                    None => apply(catalog, Target::Folder(folder.folder), false, now)?,
-                }
-                started += 1;
+                self.check(pass, target, &folder.location)?;
+                budget -= 1;
             }
         }
         Ok(())
     }
 
-    /// Starts the probe of `target` at `path` (its disk path), at `now`. A thread that can't be started is a failure
-    /// recorded, and the target stays due for the next tick.
-    fn start(&mut self, target: Target, path: PathBuf, now: i64) {
+    /// Checks one target at its disk path, when its drive shows that place; a drive that shows nothing answers without a
+    /// probe ([`absent_answer`]).
+    fn check(&mut self, pass: &Pass<'_>, target: Target, location: &Location) -> Result<()> {
+        let volume = location.volume();
+        match pass.table.full(location) {
+            Some(full) => {
+                let path = disk_path(pass.catalog.rules(), &full);
+                self.start(pass, target, path, volume);
+            }
+            None => apply_answer(pass.catalog, target, absent_answer(pass.table, volume), pass.now)?,
+        }
+        Ok(())
+    }
+
+    /// Starts the probe of `target` at `path` (its disk path), on `volume`, at the pass's time. The probe wakes the writer
+    /// when it answers. A thread that can't be started is a failure recorded, and the target stays due for the next start.
+    fn start(&mut self, pass: &Pass<'_>, target: Target, path: PathBuf, volume: u64) {
         let probe = self.probe.clone();
         let answers = self.answers.clone();
+        let notifier = pass.notifier.clone();
         let spawned = std::thread::Builder::new().name("write-probe".into()).spawn(move || {
             let present = probe(&path);
             // The writer may be gone by then: the answer has nowhere to go, and nothing is lost by it.
             let _ = answers.send((target, present));
+            notifier.wake();
         });
         match spawned {
             Ok(_) => {
-                self.flights.insert(target, Flight { started: now, timed_out: false });
+                let flight = Flight { started: pass.now, started_at: pass.at, volume, timed_out: false };
+                self.flights.insert(target, flight);
             }
             Err(e) => pg_platform::diag::failure("probe_not_started", &e.to_string()),
         }
@@ -181,13 +254,35 @@ impl Default for Prober {
     }
 }
 
-/// Applies a probe's answer to the catalog: a library folder's or a parked folder's state, as of `at`.
-fn apply(catalog: &Catalog, target: Target, present: bool, at: i64) -> Result<()> {
-    match target {
-        Target::Root(root) => catalog.root_answer(root, present, at)?,
-        Target::Folder(folder) => catalog.folder_answer(folder, present, at)?,
+/// How long the writer waits, from `at` (its clock) and `now` (Unix seconds): until the earliest of the probes' deadlines
+/// (`deadlines`, in flight and not taken as away), the catalog's next probe (`next_probe`, the earliest due time), and
+/// the start step (`next_start`), and never longer than `cap`. `None` when nothing is in flight and nothing is parked to
+/// probe: the writer then waits for a wake alone.
+///
+/// A probe due now, or due further ahead than the horizon (a clock that went back), waits for the start step: a due row
+/// never gives a zero wait, since the start step's pace is the floor. A time still ahead waits until it comes.
+pub(crate) fn wait_for(
+    next_probe: Option<i64>,
+    deadlines: impl Iterator<Item = Instant>,
+    next_start: Instant,
+    at: Instant,
+    now: i64,
+    cap: Duration,
+) -> Option<Duration> {
+    let mut wake: Option<Instant> = None;
+    let mut want = |when: Instant| wake = Some(wake.map_or(when, |earliest| earliest.min(when)));
+    for deadline in deadlines {
+        want(deadline);
     }
-    Ok(())
+    if let Some(due) = next_probe {
+        if due <= now || due > now.saturating_add(RECHECK_HORIZON_SECS) {
+            want(next_start);
+        } else {
+            want(at + Duration::from_secs(u64::try_from(due - now).unwrap_or(0)));
+        }
+    }
+    let wake = wake?;
+    Some(wake.saturating_duration_since(at).min(cap))
 }
 
 // The tests drive the probes on Windows (the disk paths and their `\p` folders are Windows's); elsewhere the module is not
@@ -199,6 +294,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pg_catalog::queue::ROOT_PRESENT;
+    use pg_jobs::service::Service;
     use pg_model::rules::PathRules;
 
     use super::*;
@@ -238,47 +334,70 @@ mod tests {
         (probe, roots, folders)
     }
 
-    /// Lets the probes the last tick started answer before the next tick (they are threads). Fifty milliseconds is ample
+    /// Lets the probes the last pass started answer before the next pass (they are threads). Fifty milliseconds is ample
     /// for a probe that does nothing; the schedule itself runs on the clock the tests pass.
     fn let_answer() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    /// The writer's clock for a test: `base` plus `secs` (the schedule runs on the test's own Unix seconds).
+    fn at(base: Instant, secs: i64) -> Instant {
+        base + Duration::from_secs(u64::try_from(secs).unwrap_or(0))
+    }
+
+    /// A notifier of a service whose body only waits: the stand-in for the writer's waker.
+    fn notifier() -> (Service, Notifier) {
+        let (tx, rx) = channel();
+        let service = Service::start("prober-test", move |waker| {
+            let _ = tx.send(waker.notifier());
+            waker.wait(None);
+        })
+        .unwrap();
+        (service, rx.recv().unwrap())
+    }
+
     /// 10^5 parked folders under an absent library folder: the library folder is probed once per recheck (30 s), and its
-    /// folders not at all. Ticks every 5 s for 300 s, on the test's clock.
+    /// folders not at all. Passes every 5 s for 300 s, on the test's clock.
     #[test]
     fn an_absent_root_is_probed_once_per_recheck_and_its_folders_not_at_all() {
         let c = parked_tree("prober-absent", 100_000, false, 0);
         let (probe, roots, folders) = counting(false, true);
         let mut prober = Prober::with_probe(probe);
+        let (_service, notifier) = notifier();
+        let base = Instant::now();
         for now in (0..=300).step_by(5) {
-            prober.tick(&c, &on_d(), now).unwrap();
+            prober.tick(&c, &on_d(), &notifier, at(base, now), now).unwrap();
             let_answer();
         }
         assert_eq!(roots.load(Ordering::SeqCst), 11, "one probe at 0, 30, ..., 300");
         assert_eq!(folders.load(Ordering::SeqCst), 0, "no folder under an absent library folder is probed");
     }
 
-    /// A present library folder's folders are probed, at most [`PROBE_FOLDERS`] per tick.
+    /// At most [`MAX_FLIGHTS`] probes are in flight: the library folder and the folders share the budget, and the answers
+    /// of the last start free it for the next.
     #[test]
-    fn a_tick_starts_at_most_sixteen_folder_probes() {
+    fn a_pass_starts_no_more_than_the_probes_in_flight_allow() {
         let c = parked_tree("prober-budget", 100, true, 0);
-        let (probe, _, folders) = counting(true, true);
+        let (probe, roots, folders) = counting(true, true);
         let mut prober = Prober::with_probe(probe);
-        prober.tick(&c, &on_d(), 0).unwrap();
+        let (_service, notifier) = notifier();
+        let base = Instant::now();
+        prober.tick(&c, &on_d(), &notifier, at(base, 0), 0).unwrap();
         let_answer();
-        assert_eq!(folders.load(Ordering::SeqCst), PROBE_FOLDERS, "the first tick's share");
-        prober.tick(&c, &on_d(), 5).unwrap();
+        let started = roots.load(Ordering::SeqCst) + folders.load(Ordering::SeqCst);
+        assert_eq!(started, MAX_FLIGHTS, "the first pass's share, the library folder among them");
+        prober.tick(&c, &on_d(), &notifier, at(base, 5), 5).unwrap();
         let_answer();
-        assert_eq!(folders.load(Ordering::SeqCst), 2 * PROBE_FOLDERS, "the next tick takes the next share");
+        let started = roots.load(Ordering::SeqCst) + folders.load(Ordering::SeqCst);
+        assert_eq!(started, 2 * MAX_FLIGHTS, "the answers freed the budget for the next share");
     }
 
-    /// A probe that blocks does not hold the tick: the tick returns at once, the probe is taken as absent at PROBE_WAIT,
+    /// A probe that blocks does not hold the pass: the pass returns at once, the probe is taken as away at [`PROBE_WAIT`],
     /// and it is not started again while it hangs. When it answers, the answer is applied.
     #[test]
-    fn a_hung_probe_does_not_stall_the_tick() {
-        // The folder is not due in the test: once the library folder is found present, only the root's probes are counted.
-        let c = parked_tree("prober-hung", 1, false, 1000);
+    fn a_hung_probe_does_not_stall_the_pass() {
+        // The library folder is due at once; its folders are not due in the test.
+        let c = parked_tree("prober-hung", 1, false, 0);
         let (release, hold) = channel::<()>();
         let hold = Arc::new(Mutex::new(hold));
         let starts = Arc::new(AtomicUsize::new(0));
@@ -290,37 +409,146 @@ mod tests {
             true
         });
         let mut prober = Prober::with_probe(probe);
+        let (_service, notifier) = notifier();
+        let base = Instant::now();
         let began = Instant::now();
-        prober.tick(&c, &on_d(), 0).unwrap();
-        assert!(began.elapsed() < Duration::from_secs(2), "the tick does not wait for the probe");
+        prober.tick(&c, &on_d(), &notifier, at(base, 0), 0).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2), "the pass does not wait for the probe");
         // The probe runs on its own thread, which may not have reached the probe yet: wait for it to start.
         let deadline = Instant::now() + Duration::from_secs(5);
         while starts.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(starts.load(Ordering::SeqCst), 1);
-        // At PROBE_WAIT the hung probe is away; the library folder is due again at 30 s, and is still in flight then.
-        prober.tick(&c, &on_d(), 5).unwrap();
-        prober.tick(&c, &on_d(), 30).unwrap();
-        prober.tick(&c, &on_d(), 60).unwrap();
+        // At PROBE_WAIT the hung probe is away, and the library folder is due again at its retry (35 s); it is still in
+        // flight then, so it is not started again.
+        prober.tick(&c, &on_d(), &notifier, at(base, 5), 5).unwrap();
+        prober.tick(&c, &on_d(), &notifier, at(base, 30), 30).unwrap();
+        prober.tick(&c, &on_d(), &notifier, at(base, 60), 60).unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1, "one probe per target while it hangs");
         assert_eq!(prober.in_flight(), 1);
-        // Released: its answer (present) comes back and is applied at the next tick.
+        // Released: its answer (present) comes back and is applied at the next pass.
         release.send(()).unwrap();
         let_answer();
-        prober.tick(&c, &on_d(), 61).unwrap();
+        prober.tick(&c, &on_d(), &notifier, at(base, 61), 61).unwrap();
         assert_eq!(prober.in_flight(), 0, "answered, so probed again when due");
     }
 
     /// Nothing is probed that is not due: a present library folder is due at once, its folders at their recheck time.
     #[test]
     fn nothing_is_probed_that_is_not_due() {
-        let c = parked_tree("prober-due", 10, true, 1000);
+        // A folder's time within the horizon ahead: not due yet (a time past the horizon is due, as a clock that went back).
+        let c = parked_tree("prober-due", 10, true, 20);
         let (probe, roots, folders) = counting(true, true);
         let mut prober = Prober::with_probe(probe);
-        prober.tick(&c, &on_d(), 0).unwrap();
+        let (_service, notifier) = notifier();
+        let base = Instant::now();
+        prober.tick(&c, &on_d(), &notifier, at(base, 0), 0).unwrap();
         let_answer();
         assert_eq!(folders.load(Ordering::SeqCst), 0);
         assert_eq!(roots.load(Ordering::SeqCst), 1, "the library folder is due at once, and is probed");
+    }
+
+    /// Answers are applied on a pass that starts nothing: a pass between two starts applies the answers, and the next
+    /// start waits for its pace.
+    #[test]
+    fn the_answers_are_applied_between_starts_and_the_starts_stay_paced() {
+        let c = parked_tree("prober-paced", 100, true, 0);
+        let (probe, _, folders) = counting(true, true);
+        let mut prober = Prober::with_probe(probe);
+        let (_service, notifier) = notifier();
+        let base = Instant::now();
+        prober.tick(&c, &on_d(), &notifier, at(base, 0), 0).unwrap();
+        let_answer();
+        let first = folders.load(Ordering::SeqCst);
+        // One second later: the answers are applied, but the start step waits for its pace.
+        prober.tick(&c, &on_d(), &notifier, at(base, 1), 1).unwrap();
+        let_answer();
+        assert_eq!(folders.load(Ordering::SeqCst), first, "no start before the pace");
+        assert_eq!(prober.in_flight(), 0, "the answers were applied");
+        prober.tick(&c, &on_d(), &notifier, at(base, 5), 5).unwrap();
+        let_answer();
+        assert!(folders.load(Ordering::SeqCst) > first, "the start step runs at its pace");
+    }
+
+    /// The wait is the earliest of a deadline, the due time and the start pace; nothing when nothing waits.
+    #[test]
+    fn the_wait_is_the_earliest_thing_to_do_and_none_when_nothing_waits() {
+        // The library folder is due at once and answered; the folder is due in 19 s, within the horizon.
+        let c = parked_tree("prober-wait", 1, true, 20);
+        let mut prober = Prober::with_probe(Arc::new(|_: &Path| true));
+        let (_service, notifier) = notifier();
+        let base = Instant::now();
+        prober.tick(&c, &on_d(), &notifier, at(base, 0), 0).unwrap();
+        let_answer();
+        prober.tick(&c, &on_d(), &notifier, at(base, 1), 1).unwrap();
+        let cap = Duration::from_secs(10);
+        let next = c.next_probe().unwrap();
+        assert_eq!(next, Some(20), "the folder's time is the next thing to do");
+        assert_eq!(prober.wait(next, at(base, 1), 1, cap), Some(cap), "19 s away, capped at 10 s");
+        assert_eq!(prober.wait(None, at(base, 1), 1, cap), None, "nothing parked, nothing in flight");
+    }
+}
+
+/// [`wait_for`] is pure: its tests run on every platform.
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    const CAP: Duration = Duration::from_secs(30);
+
+    fn base() -> Instant {
+        Instant::now()
+    }
+
+    #[test]
+    fn nothing_in_flight_and_nothing_to_probe_waits_for_nothing() {
+        let at = base();
+        assert_eq!(wait_for(None, std::iter::empty(), at, at, 100, CAP), None);
+    }
+
+    #[test]
+    fn a_flight_waits_to_its_deadline() {
+        let at = base();
+        let deadline = at + Duration::from_secs(3);
+        assert_eq!(wait_for(None, std::iter::once(deadline), at, at, 100, CAP), Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn a_due_row_waits_for_the_start_pace_and_never_for_zero() {
+        let at = base();
+        let next_start = at + Duration::from_secs(4);
+        assert_eq!(wait_for(Some(95), std::iter::empty(), next_start, at, 100, CAP), Some(Duration::from_secs(4)));
+        assert_eq!(wait_for(Some(100), std::iter::empty(), next_start, at, 100, CAP), Some(Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn a_time_ahead_waits_until_it_comes() {
+        let at = base();
+        assert_eq!(wait_for(Some(112), std::iter::empty(), at, at, 100, CAP), Some(Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn a_wait_is_capped_at_the_idle_check() {
+        let at = base();
+        let short = Duration::from_secs(10);
+        assert_eq!(wait_for(Some(125), std::iter::empty(), at, at, 100, short), Some(short), "25 s ahead, capped at 10");
+    }
+
+    #[test]
+    fn a_time_past_the_horizon_is_due_and_waits_for_the_start_pace() {
+        let at = base();
+        let next_start = at + Duration::from_secs(5);
+        let far = 100 + RECHECK_HORIZON_SECS + 1;
+        assert_eq!(wait_for(Some(far), std::iter::empty(), next_start, at, 100, CAP), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_earliest_of_the_deadlines_and_the_due_time_wins() {
+        let at = base();
+        let deadline = at + Duration::from_secs(2);
+        let next_start = at + Duration::from_secs(5);
+        let deadlines = vec![deadline].into_iter();
+        assert_eq!(wait_for(Some(110), deadlines, next_start, at, 100, CAP), Some(Duration::from_secs(2)));
     }
 }

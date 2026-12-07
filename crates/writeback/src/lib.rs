@@ -36,14 +36,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pg_catalog::queue::{Job, MAX_ATTEMPTS, Rewrite, TempRecord, WriteEffect};
+use pg_catalog::queue::{Answer, Job, MAX_ATTEMPTS, Rewrite, TempRecord, WriteEffect};
 use pg_catalog::{Catalog, Role, WriteTarget};
 use pg_edit::rotate::{Outcome, rotate};
 use pg_exiftool::ExifTool;
 use pg_jobs::NoticeSink;
 use pg_jobs::events::{Bus, Watch};
 use pg_jobs::panics;
-use pg_jobs::service::{Service, Waker, Woke};
+use pg_jobs::service::{Notifier, Service, Waker, Woke};
 use pg_metadata::{self, Meta, MetaScratch, patch_orientation};
 use pg_model::analysis::FileHash;
 use pg_model::format::Format;
@@ -79,8 +79,8 @@ use prober::{PROBE_WAIT, Prober};
 
 /// A rating is written once it has been left alone this long, so quick changes (triage) coalesce.
 const SETTLE_SECS: i64 = 2;
-/// How often the queue is looked at without being woken when nothing is parked (retries, the probes' schedule). A
-/// parked job is looked at each [`PROBE_WAIT`] instead.
+/// The longest the writer waits without a wake: the idle check of the queue (retries), and the cap of every wait for a
+/// parked folder's probe (`prober::wait_for`), so a clock that jumps is noticed within it.
 const IDLE_CHECK: Duration = Duration::from_secs(30);
 
 /// What the app shows about the queue.
@@ -288,6 +288,12 @@ impl Writer {
         self.service.wake();
     }
 
+    /// The drives changed: a drive that came back releases the rows parked on it (the writer's release is a level, so
+    /// this only wakes it to look).
+    pub fn mounts_changed(&self) {
+        self.service.wake();
+    }
+
     /// Whether the writer thread is still running. A panic in a job is that job's failure and the writer goes on; a
     /// panic outside one (where it reads the queue) ends the thread, and whoever waits for the queue to empty stops
     /// waiting when this is `false`.
@@ -350,8 +356,10 @@ impl Inner {
         };
         if !*retried {
             c.retry_write_copies()?;
-            // A job parked on a folder whose row a cascade removed is offered again (`release_orphan_parks`).
+            // A job parked on a folder whose row a cascade removed is offered again (`release_orphan_parks`). The parked rows
+            // below their offline mark are looked at again (`mark_parked_due`): a drive may be back, or a folder gone.
             c.release_orphan_parks()?;
+            c.mark_parked_due()?;
             *retried = true;
         }
         self.drain(waker, &c, exiftool)?;
@@ -394,35 +402,56 @@ impl Inner {
         dropped: &mut Dropped,
         failed: &mut BTreeMap<&'static str, usize>,
     ) -> Result<()> {
+        // The waker's clone for the probes, which wake the writer when they answer; the generation of the drives the online
+        // serials were read at (`seen`), and those serials.
+        let notifier = waker.notifier();
+        let mut seen: Option<u64> = None;
+        let mut online: Vec<i64> = Vec::new();
         loop {
             if waker.quitting() {
                 return Ok(());
             }
             #[cfg(any(test, feature = "fault"))]
             fault::in_drain(self.fault);
-            // The prober's tick, when one is due: the answers it has are applied, and its due probes are started. It
-            // never waits for a probe, so a probe that hangs holds nothing here.
-            self.tick_prober(catalog)?;
+            // One snapshot of the drives per pass: the release, the probes and the parks of this pass all read it. The
+            // generation is read first, so a table replaced after it is read again on the next pass.
+            let generation = self.mounts.generation();
+            let drives = self.mounts.table();
+            if seen != Some(generation) {
+                online = online_serials(&drives);
+                seen = Some(generation);
+            }
+            // A drive that is connected again releases the rows parked until it was (a level, not an edge: the release is
+            // not gated on the generation, so a row parked from a stale table, or by another process, is released too).
+            // Two index seeks when nothing is parked on a connected drive.
+            catalog.release_parked_on(&online)?;
+            // The prober's pass: the answers it has are applied, and its due probes are started. It never waits for a
+            // probe, so a probe that hangs holds nothing here.
+            self.tick_prober(catalog, &drives, &notifier)?;
             // The writes still to try (`counts.writes_left`, 2.6): an O(1) read, where it was a count of the queue per job.
             let queued = catalog.left_to_write()?;
             self.update_status(|s| s.queued = queued);
             // Finishing interrupted copies first; then the oldest settled change (`Catalog::next_write`).
             let Some(job) = catalog.next_write(SETTLE_SECS)? else {
+                // The prober's next wait: its next deadline or probe, or the pace of its starts. `None` is nothing in flight
+                // and nothing due, not even parked: the writer then waits for a wake, as it does when idle.
+                let pace = self.prober_wait(catalog)?;
                 if catalog.writes_attemptable()? {
                     self.tell_dropped(dropped);
-                    // Come back when the newest change has settled (or at once for a new one); a stop ends the wait.
-                    let settle = u64::try_from(SETTLE_SECS).unwrap_or(u64::MAX);
-                    if waker.wait(Some(Duration::from_secs(settle))) == Woke::Quit {
+                    // Come back when the newest change has settled (or at once for a new one), or sooner for the prober; a
+                    // stop ends the wait.
+                    let settle = Duration::from_secs(u64::try_from(SETTLE_SECS).unwrap_or(u64::MAX));
+                    let wait = pace.map_or(settle, |pace| pace.min(settle));
+                    if waker.wait(Some(wait)) == Woke::Quit {
                         return Ok(());
                     }
                     continue;
                 }
-                if catalog.any_parked()? {
-                    // Only parked writes are left: their folders are probed by the ticks, at most PROBE_WAIT apart, so
-                    // the drain comes round at that pace (a wake of any kind comes at once). Each try writes nothing.
+                if let Some(pace) = pace {
+                    // Only parked writes are left: their folders are probed as they come due, and the drain comes round at
+                    // the prober's pace (a wake of any kind comes at once). Each try writes nothing.
                     self.tell_dropped(dropped);
-                    let every = PROBE_WAIT.as_secs();
-                    if waker.wait(Some(Duration::from_secs(every))) == Woke::Quit {
+                    if waker.wait(Some(pace)) == Woke::Quit {
                         return Ok(());
                     }
                     continue;
@@ -438,7 +467,8 @@ impl Inner {
             // and otherwise waits; a write without a copy is dropped with no count, since the file is going anyway.
             let gone = catalog.file_gone(job.file_id)?;
             let removing = gone && catalog.under_marker(job.file_id)?;
-            let finish_removing_copy = removing && job.temp.is_some() && self.folder_present(catalog, job.file_id);
+            let finish_removing_copy =
+                removing && job.temp.is_some() && self.folder_present(catalog, job.file_id, &drives);
             if gone && !finish_removing_copy {
                 if let Some((temp, _)) = &job.temp {
                     let message = format!(
@@ -448,7 +478,7 @@ impl Inner {
                     );
                     // Parked on its folder, so it is not offered at each settle time; a job that can't be parked counts as a
                     // failure, which bounds its retries.
-                    let parked = catalog.park_write(&job, unix_now())?;
+                    let parked = catalog.park_write(&job, &|_: u64| Answer::Away, unix_now())?;
                     catalog.write_failed(&job, &message, parked)?;
                     tracing::trace!(
                         file = job.file_id.get(),
@@ -512,11 +542,14 @@ impl Inner {
                     // missing or refused file on a drive that is there (a read-only original, a folder the user
                     // can't write) is a failure, counted like any other, and so is a sharing violation (another
                     // program has the file open for writing) and a panic.
-                    let offline = !panicked
+                    let away = if !panicked
                         && io_kind(&e).is_some_and(|kind| {
                             matches!(kind, std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound)
-                                && self.folder_away(catalog, job.file_id)
-                        });
+                        }) {
+                        self.folder_away(catalog, job.file_id, &drives)
+                    } else {
+                        None
+                    };
                     // A copy that may have started, whose original was deleted outside the app since its folder's removal
                     // began: there is nothing left to finish it into. Its temp is the only whole copy, so it stays where it
                     // is, the user is told where, and the write goes.
@@ -544,7 +577,12 @@ impl Inner {
                     }
                     // An offline job is parked on its folder (`park_write`), and then its failure is not an attempt. One
                     // that can't be parked counts as an attempt, as any failure does.
-                    let parked = offline && catalog.park_write(&job, unix_now())?;
+                    let parked = match away {
+                        Some(answer @ (Answer::Offline | Answer::Away)) => {
+                            catalog.park_write(&job, &|_: u64| answer, unix_now())?
+                        }
+                        _ => false,
+                    };
                     let cause = Cause::from(&e);
                     let at_cap = !parked && job.attempts.saturating_add(1) >= MAX_ATTEMPTS;
                     // At the cap, a copy that may have started says so: the original may be incomplete, and its temp
@@ -593,53 +631,62 @@ impl Inner {
         }
     }
 
-    /// Whether the folder the file is in exists, so its drive is there (see [`Inner::folder_away`]).
-    fn folder_present(&self, catalog: &Catalog, file_id: FileId) -> bool {
-        !self.folder_away(catalog, file_id)
+    /// Whether the folder the file is in is there, so its drive is (see [`Inner::folder_away`]): every answer but the two
+    /// away ones, and no answer at all.
+    fn folder_present(&self, catalog: &Catalog, file_id: FileId, drives: &MountTable) -> bool {
+        !matches!(self.folder_away(catalog, file_id, drives), Some(Answer::Offline | Answer::Away))
     }
 
-    /// Whether the file's folder is away, for the offline rule: not there, or not answering within [`PROBE_WAIT`]. The check
-    /// runs on a thread of its own, so a share that has stopped answering is away at the wait and the drain goes on (the
-    /// check goes on, unwaited, on its thread). A slow share is parked, not counted as an attempt. A catalog error is not an
-    /// answer: the folder is taken as there, so the failure counts as an attempt and the job is retried, instead of
-    /// waiting as offline.
-    fn folder_away(&self, catalog: &Catalog, file_id: FileId) -> bool {
-        // A folder whose volume is mounted nowhere is away without a check.
+    /// The answer for the file's folder, for the offline rule: [`Answer::Present`] when the folder is there; [`Answer::Offline`]
+    /// when its drive is not connected (or shows no usable place for it: nothing to check); [`Answer::Away`] when the folder is
+    /// not there, or does not answer within [`PROBE_WAIT`]. The check runs on a thread of its own, so a share that has
+    /// stopped answering is away at the wait and the drain goes on (the check goes on, unwaited, on its thread). A slow share is
+    /// parked, not counted as an attempt. `None` is no answer: a catalog error, or a thread that could not start. The
+    /// failure is then not taken as offline, so it counts as an attempt and the job is retried.
+    fn folder_away(&self, catalog: &Catalog, file_id: FileId, drives: &MountTable) -> Option<Answer> {
         let folder = match catalog.file_folder(file_id) {
-            Ok(Some(folder)) => match self.mounts.table().full(&folder) {
-                Some(full) => disk_path(catalog.rules(), &full),
-                None => return true,
-            },
-            Ok(None) => return true,
+            Ok(Some(folder)) => folder,
+            Ok(None) => return Some(Answer::Away),
             Err(e) => {
                 pg_platform::diag::failure("folder_check_failed", &e.to_string());
-                return false;
+                return None;
             }
         };
+        let volume = folder.volume();
+        // A folder whose volume shows no place for it is not checked: it is offline, or away on a drive that shows nothing.
+        let Some(full) = drives.full(&folder) else { return Some(prober::absent_answer(drives, volume)) };
+        let path = disk_path(catalog.rules(), &full);
         let (answer, answered) = std::sync::mpsc::channel();
         let checked = std::thread::Builder::new().name("write-folder-check".into()).spawn(move || {
-            let _ = answer.send(prober::is_there(&folder));
+            let _ = answer.send(prober::is_there(&path));
         });
         match checked {
             Ok(_) => match answered.recv_timeout(PROBE_WAIT) {
-                Ok(present) => !present,
-                Err(_) => true,
+                Ok(true) => Some(Answer::Present),
+                Ok(false) => Some(prober::absent_answer(drives, volume)),
+                Err(_) => Some(Answer::Away),
             },
             Err(e) => {
                 pg_platform::diag::failure("folder_check_not_started", &e.to_string());
-                false
+                None
             }
         }
     }
 
-    /// The prober's tick, when one is due ([`Prober::due`]): the answers it has are applied and its due probes are
-    /// started. Never waits for a probe.
-    fn tick_prober(&self, catalog: &Catalog) -> Result<()> {
+    /// The prober's pass ([`Prober::tick`]): the answers it has are applied and its due probes are started. Never waits
+    /// for a probe.
+    fn tick_prober(&self, catalog: &Catalog, drives: &MountTable, notifier: &Notifier) -> Result<()> {
         let mut prober = self.prober.lock().unwrap_or_else(PoisonError::into_inner);
-        if prober.due(Instant::now()) {
-            prober.tick(catalog, &self.mounts.table(), unix_now())?;
-        }
-        Ok(())
+        prober.tick(catalog, drives, notifier, Instant::now(), unix_now())
+    }
+
+    /// How long the writer may wait for the prober: until its next probe, deadline or start pace ([`Prober::wait`]), and
+    /// `None` when nothing is in flight and nothing is parked to probe. Floored at a millisecond, so a bug in the schedule
+    /// cannot make the writer spin.
+    fn prober_wait(&self, catalog: &Catalog) -> Result<Option<Duration>> {
+        let next = catalog.next_probe()?;
+        let prober = self.prober.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(prober.wait(next, Instant::now(), unix_now(), IDLE_CHECK).map(|wait| wait.max(Duration::from_millis(1))))
     }
 
     fn process(&self, catalog: &Catalog, job: &Job, exiftool: &mut Option<ExifTool>) -> Result<()> {
@@ -1018,6 +1065,11 @@ impl Inner {
 /// recorded temp, or the one recorded in the attempt that failed. `None` when the original wasn't touched.
 fn copy_temp(show: &dyn ShowLocation, job: &Job, error: &pg_jobs::failure::Failed) -> Option<String> {
     copy_started_temp(error).or_else(|| job.temp.as_ref().map(|(temp, _)| show.show(temp)))
+}
+
+/// The serials of the connected drives, as the catalog stores them (the serial bit-cast to `i64`): the release's list.
+fn online_serials(drives: &MountTable) -> Vec<i64> {
+    drives.mounts().iter().map(|mount| mount.volume.cast_signed()).collect()
 }
 
 /// The error of a file or temp at `location` whose volume is mounted nowhere: not found, which the drain takes as its

@@ -40,10 +40,30 @@ pub enum Woke {
 
 /// The body's side of the wake-up.
 pub struct Waker<'a> {
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
+}
+
+/// A handle that wakes the body from anywhere: clonable, and sent to other threads (a probe that answers wakes the
+/// writer). The body takes one from its [`Waker`]; a wake through it is the same as [`Service::wake`].
+#[derive(Clone)]
+pub struct Notifier {
+    shared: Arc<Shared>,
+}
+
+impl Notifier {
+    /// Asks the body for a wake: its wait returns [`Woke::Work`] (or at once, if it is not waiting).
+    pub fn wake(&self) {
+        *self.shared.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.shared.ready.notify_one();
+    }
 }
 
 impl Waker<'_> {
+    /// A handle that wakes this body from another thread.
+    pub fn notifier(&self) -> Notifier {
+        Notifier { shared: Arc::clone(self.shared) }
+    }
+
     /// Wait for work, the quit, or, with `idle`, that long. Work asked for before the wait returns at once.
     pub fn wait(&self, idle: Option<Duration>) -> Woke {
         // The deadline is kept across the condvar's returns: a return with no wake (a spurious one) waits again, so an idle
@@ -182,6 +202,28 @@ mod tests {
         service.wake();
         assert!(service.stop_within(Duration::from_secs(5)));
         assert!(runs.load(Ordering::SeqCst) >= 1);
+    }
+
+    /// A notifier wakes the body's wait from another thread, as a probe that answers does; and a wake through it is
+    /// the same as the service's own.
+    #[test]
+    fn a_notifier_wakes_the_body_from_another_thread() {
+        let (notifier_tx, notifier_rx) = mpsc::channel();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let service = Service::start("test", move |waker| {
+            let _ = notifier_tx.send(waker.notifier());
+            // The first wait returns for the start's own wake; the second is the one the notifier makes.
+            let _first = waker.wait(Some(Duration::from_secs(5)));
+            let _ = woke_tx.send(waker.wait(Some(Duration::from_secs(5))));
+        })
+        .unwrap();
+        let notifier = notifier_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let other = notifier.clone();
+        std::thread::spawn(move || other.wake());
+        // The second wait returns as Work from the notifier's wake, not as Idle after the five seconds.
+        let woke = woke_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(woke, Woke::Work);
+        drop(service);
     }
 
     #[test]

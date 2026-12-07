@@ -287,6 +287,14 @@ impl Library {
         self.runner.stop(JOB_STOP_WAIT)
     }
 
+    /// The drives changed: the writer looks again at the rows parked on a drive that is connected now (a wake; nothing is
+    /// written when the library runs without a writer).
+    pub(crate) fn writer_mounts_changed(&self) {
+        if let Some(slot) = self.writer() {
+            slot.writer.mounts_changed();
+        }
+    }
+
     /// Ratings and turns were queued for the files. Nothing is written when the library runs without a writer.
     pub fn wake_writer(&self) {
         if let Some(mut slot) = self.writer() {
@@ -511,6 +519,7 @@ impl LibraryService {
     pub(crate) fn mounts_changed(&self) {
         if let Some(library) = self.cell.get() {
             library.runner.mounts_changed();
+            library.writer_mounts_changed();
         }
     }
 

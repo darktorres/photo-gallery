@@ -361,6 +361,12 @@ jobs:
         # The Unix-only modules (the cfg(unix) halves of pg-platform) are in this graph only.
         run: just modgraph
 
+      # Ubuntu 24.04 and later restrict unprivileged user namespaces for processes AppArmor does not allow, which stops the
+      # kernel test of the mount-watch source (`crates/platform/src/mounts/source/linux.rs`) from creating its namespace.
+      # Set before the tests, so that test can run on this job.
+      - name: Unprivileged user namespaces (for the mount-watch kernel test)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Tests (the whole workspace)
         # --no-fail-fast: a red run names every failing test, not the first test binary's (cargo stops at that one otherwise).
         run: just test --no-fail-fast
@@ -377,12 +383,6 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/cores"
           sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/cores/core.%e.%p"
-
-      # Ubuntu 24.04 and later restrict unprivileged user namespaces for processes AppArmor does not allow, which stops
-      # the kernel test of the mount-watch source from creating its namespace (the test is not written yet; it is step 7
-      # of docs/plans/VOLUME_OFFLINE_PLAN.md). Set here so that test can run on this job.
-      - name: Unprivileged user namespaces (for the mount-watch kernel test)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: QML tests
         id: qml

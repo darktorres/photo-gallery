@@ -32,7 +32,7 @@ mod source;
 pub use label::display_label;
 pub use points::{Identity, Listed, MountPoint};
 pub use reader::{CEILING, DEADLINE, Identify, Listing, Probe, SystemReader};
-pub use source::{Event, EventKind, MountSource, ReadKey, Sink, Watching};
+pub use source::{Event, EventKind, MountSource, ReadKey, Sink, Watching, system_source};
 
 /// One volume, as it is mounted now.
 #[derive(Clone, Debug, PartialEq, Eq)]

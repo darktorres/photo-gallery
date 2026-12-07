@@ -5,6 +5,15 @@
 use std::io;
 use std::sync::Arc;
 
+#[cfg(any(windows, test))]
+mod windows_facts;
+#[cfg(any(windows, test))]
+mod windows_watch;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// The identity-cache key of one volume instance: an opaque, ordered byte key. Built only by [`ReadKey::volume_guid`]
 /// (Windows) and [`ReadKey::mount`] (Linux), so the two kinds never compare equal.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,6 +93,36 @@ pub trait Watching: Send {
 
     /// Whether the watch is running with less than it was asked for (a registration failed and is not retried yet).
     fn degraded(&self) -> bool;
+}
+
+/// The system's source of volume events: the platform's (device registrations on Windows, the mount table's poll on Linux),
+/// or one that cannot watch at all where the platform has none (its `watch` is `Unsupported`, and the drives are read when
+/// asked for).
+#[must_use]
+pub fn system_source() -> Box<dyn MountSource> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::Source)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux::Source)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Box::new(Unsupported)
+    }
+}
+
+/// The source of a platform with no volume events.
+#[cfg(not(any(windows, target_os = "linux")))]
+struct Unsupported;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl MountSource for Unsupported {
+    fn watch(&self, _sink: Sink) -> io::Result<Box<dyn Watching>> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
 }
 
 #[cfg(test)]

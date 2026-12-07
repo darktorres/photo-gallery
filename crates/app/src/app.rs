@@ -23,7 +23,7 @@ use pg_thumbcache::{Effect, ThumbCache};
 
 use crate::catalogs::Catalogs;
 use crate::config::{Config, MountsSource};
-use crate::mount_watch::{MountWatch, NoNotifications};
+use crate::mount_watch::MountWatch;
 use crate::edit::Edit;
 use crate::error::{Error, Result};
 use crate::images::Images;
@@ -116,7 +116,7 @@ impl App {
         // the mount watch. The first read is made here, before the catalog opens, so the catalog's locations are placed by
         // the drives as they are; a test's holder has no source and no workers.
         let (mount_watch, registration) = match config.mounts {
-            MountsSource::System => MountWatch::start(Box::new(NoNotifications), SystemReader::system()),
+            MountsSource::System => MountWatch::start(pg_platform::mounts::system_source(), SystemReader::system()),
             MountsSource::Injected(parts) => MountWatch::start(parts.source, parts.reader),
             MountsSource::Fixed(mounts) => (MountWatch::fixed(mounts), None),
         };
@@ -361,6 +361,7 @@ fn forward_thumb_events(events: Arc<Bus<pg_thumbcache::Event>>, inbox: Arc<Inbox
 mod tests {
     use super::*;
     use crate::catalogs::path_of;
+    use crate::mount_watch::NoNotifications;
     use pg_model::ids::FileId;
 
     // A catalog path becomes the exact system path, a name with no UTF-8 form included, in the form that reaches the

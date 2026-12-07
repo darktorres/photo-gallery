@@ -15,8 +15,9 @@ use crate::yandex::YandexSource;
 /// go; a source and reader a caller made (a test's fake drives, a platform's own); or a holder a caller made, which nothing
 /// changes.
 pub enum MountsSource {
-    /// The system's mounted volumes, read with the platform's listing and identity read. The app's source has no device
-    /// notifications until the platforms' are wired in, so the drives are read when the app asks.
+    /// The system's mounted volumes, read with the platform's listing and identity read, and followed through the platform's
+    /// source of volume events (`pg_platform::mounts::system_source`). Where the platform has none, the drives are read when
+    /// the app asks.
     System,
     /// A source of volume events and the reader of its volumes, taken once when the app opens. The app starts its mount
     /// watch from them, so a test with a fake source runs the whole path.

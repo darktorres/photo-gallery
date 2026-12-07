@@ -6,7 +6,7 @@
 //! `flock`ed), so no other open takes it while the holder lives. A lock whose holder has ended is a file nothing holds:
 //! the next cleanup takes it, and removes the folder with it.
 
-#![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows short path call the test helpers use"))]
+#![cfg_attr(windows, expect(unsafe_code, reason = "FFI: the Windows short path and volume calls the test helpers use"))]
 
 pub mod held;
 mod lock;
@@ -146,6 +146,106 @@ pub fn located(path: &Path) -> io::Result<(std::sync::Arc<crate::mounts::MountTa
     let location =
         mounts.locate(&full).ok_or_else(|| io::Error::other(format!("{}: on no mounted volume", path.display())))?;
     Ok((mounts, location))
+}
+
+/// The elevated Windows tests' virtual disks: made, attached, given letters and mount points, and detached with `diskpart`
+/// (the tool the platform's other elevated tests use), and read back through the system's volume calls. Each function
+/// needs an elevated shell where it changes a disk; the read-only ones need none.
+#[cfg(windows)]
+pub mod vhd {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetLogicalDrives, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    };
+
+    /// The script that makes a fixed `64` MB virtual disk at `vhd`, attaches it, and makes one NTFS partition on it. The
+    /// partition is not given a letter or a mount point: the test does that itself, so it can wait for each event.
+    pub fn make_script(vhd: &Path) -> String {
+        format!(
+            "create vdisk file=\"{v}\" maximum=64 type=fixed\nselect vdisk file=\"{v}\"\nattach vdisk\n\
+             create partition primary\nformat fs=ntfs quick label=PGSOURCE\n",
+            v = vhd.display()
+        )
+    }
+
+    /// The script that runs `command` on the first partition of the disk at `vhd` (which must be attached).
+    pub fn on_partition(vhd: &Path, command: &str) -> String {
+        format!("select vdisk file=\"{}\"\nselect partition 1\n{command}\n", vhd.display())
+    }
+
+    /// The script that detaches the disk at `vhd`.
+    pub fn detach_script(vhd: &Path) -> String {
+        format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display())
+    }
+
+    /// Runs `diskpart /s` on `commands`, as the script file `name` in `dir`. A failure carries the tool's own output.
+    pub fn diskpart(dir: &Path, name: &str, commands: &str) -> io::Result<()> {
+        let script = dir.join(format!("{name}.txt"));
+        std::fs::write(&script, commands)?;
+        let out = Command::new("diskpart").arg("/s").arg(&script).output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "diskpart failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )))
+    }
+
+    /// The disk at `vhd`, detached when dropped, so a failed assertion leaves nothing attached.
+    pub struct Attached {
+        dir: PathBuf,
+        vhd: PathBuf,
+    }
+
+    impl Attached {
+        /// Guards the disk at `vhd`, whose script file goes in `dir`.
+        pub fn new(dir: &Path, vhd: &Path) -> Attached {
+            Attached { dir: dir.to_path_buf(), vhd: vhd.to_path_buf() }
+        }
+    }
+
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            let _ = diskpart(&self.dir, "detach", &detach_script(&self.vhd));
+        }
+    }
+
+    /// The first drive letter (from `D` on) that no drive has now, from the system's drive bitmask. `None` when all are in
+    /// use.
+    pub fn free_letter() -> Option<char> {
+        // SAFETY: a plain query of the system's drive bitmask; it takes no pointer.
+        let mask = unsafe { GetLogicalDrives() };
+        (u32::from('D')..=u32::from('Z')).find_map(|letter| {
+            let bit = letter - u32::from('A');
+            ((mask & (1u32 << bit)) == 0).then(|| char::from_u32(letter)).flatten()
+        })
+    }
+
+    /// The `\\?\Volume{GUID}\` name of the volume `path` is on, as the system reads it (the path's own mount point, so a
+    /// folder mount or a letter gives the volume it shows).
+    pub fn volume_name_of_path(path: &Path) -> io::Result<String> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut root = vec![0u16; 1024];
+        let root_len = u32::try_from(root.len()).map_err(io::Error::other)?;
+        // SAFETY: `wide` is NUL-terminated, and `root` is writable for `root_len` units.
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root_len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut name = vec![0u16; 50];
+        // SAFETY: `root` holds the NUL-terminated mount point the call above wrote; `name` is writable for 50 units, the
+        // length a volume GUID path takes.
+        if unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), 50) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let units: Vec<u16> = name.into_iter().take_while(|&unit| unit != 0).collect();
+        Ok(String::from_utf16_lossy(&units))
+    }
 }
 
 /// `dir` with its forward slashes made the native separator. On Windows this is done on the UTF-16 units, so every other

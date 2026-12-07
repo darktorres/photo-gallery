@@ -448,7 +448,17 @@ impl MountSource for Source {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PBT_APMRESUMESUSPEND, PBT_APMSUSPEND};
+
+    use super::super::{Event, EventKind};
     use super::*;
+    use crate::testing::{self, vhd};
 
     #[test]
     fn the_volume_events_map_to_their_bits() {
@@ -482,5 +492,295 @@ mod tests {
         let mut watch = Source.watch(sink).expect("the arrivals start unelevated");
         assert!(watch.stop());
         assert!(!watch.stop());
+    }
+
+    /// How long a system-driven step may take: a volume's key is read after a few retries with the backoff.
+    const SYSTEM_WAIT: Duration = Duration::from_secs(120);
+
+    /// The elevated tests take this in turn. Each one's new volume is found by a diff of the system's volume list, which
+    /// another test's attach would change.
+    static ELEVATED: Mutex<()> = Mutex::new(());
+
+    /// The events a real watch reports, and the sink that records them.
+    fn recorder() -> (Sink, Arc<Mutex<Vec<Event>>>) {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink_out = Arc::clone(&out);
+        (Arc::new(move |event| sink_out.lock().unwrap_or_else(PoisonError::into_inner).push(event)), out)
+    }
+
+    /// Polls `poll` until it answers, for at most [`SYSTEM_WAIT`]. A test that never sees its answer fails with `what`.
+    fn wait_for<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + SYSTEM_WAIT;
+        loop {
+            if let Some(found) = poll() {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until an event at or after index `from` satisfies `want`.
+    fn event_after(out: &Mutex<Vec<Event>>, from: usize, what: &str, want: impl Fn(&Event) -> bool) {
+        wait_for(what, || {
+            let events = out.lock().unwrap_or_else(PoisonError::into_inner);
+            events.iter().skip(from).any(&want).then_some(())
+        });
+    }
+
+    /// How many events the recorder holds now.
+    fn count(out: &Mutex<Vec<Event>>) -> usize {
+        out.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// The `\\?\Volume{GUID}\` names the system lists now, as the watch's keys spell them.
+    fn volume_guids() -> BTreeSet<String> {
+        dos_names().expect("the volume names are listed").into_iter().map(|(guid, _)| guid).collect()
+    }
+
+    /// The `Volume{GUID}` link of the Windows folder's volume: `SystemRoot` names it on every Windows install.
+    fn windows_volume() -> String {
+        let root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
+        vhd::volume_name_of_path(Path::new(&root)).expect("the Windows folder's volume")
+    }
+
+    /// `key_of` is the link-to-volume map: each device link the system lists maps to a volume the system lists, the same
+    /// way twice. The Windows folder's volume is among them (found by its path, not a drive letter). The links are the
+    /// system's own list, read unelevated.
+    #[test]
+    fn key_of_maps_each_listed_link_to_a_listed_volume() {
+        let listed: Vec<ReadKey> = volume_guids().iter().map(|guid| ReadKey::volume_guid(guid)).collect();
+        let links = Cm.present().expect("the volume links are listed unelevated");
+        let mapped: Vec<Option<ReadKey>> = links.iter().map(|link| Cm.key_of(link)).collect();
+        for (link, key) in links.iter().zip(&mapped) {
+            assert_eq!(&Cm.key_of(link), key, "{link} maps to the same volume twice");
+            if let Some(key) = key {
+                assert!(listed.contains(key), "{link} maps to a volume the system does not list");
+            }
+        }
+        let windows = ReadKey::volume_guid(&windows_volume());
+        assert!(mapped.contains(&Some(windows)), "the Windows folder's volume is mapped");
+    }
+
+    /// The system's power callback: a resume is acted on only when it is the automatic one, and then it wakes the helper to
+    /// relist. The helper's identity reads are not part of the callback, so the callback makes none.
+    #[test]
+    fn an_automatic_resume_relists_and_reads_no_identity() {
+        let counting = Arc::new(Counting::default());
+        let (sink, out) = recorder();
+        let mut watch = windows_watch::start(Arc::clone(&counting), sink, quick()).expect("the fake arrivals start");
+        wait_for("the start's listing and arrival", || (count(&out) == 1).then_some(()));
+        let listings = counting.listings.load(Ordering::SeqCst);
+        let identities = counting.identities.load(Ordering::SeqCst);
+        let wake =
+            counting.wake.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("the arrivals were started");
+        let ctx = WakeCtx { wake };
+        // SAFETY: `ctx` lives for the call, and the callback reads its context as a `WakeCtx` and nothing else.
+        let answer =
+            unsafe { on_power(std::ptr::from_ref(&ctx).cast::<c_void>(), PBT_APMRESUMEAUTOMATIC, std::ptr::null()) };
+        assert_eq!(answer, SUCCESS);
+        wait_for("the resume's relist", || (counting.listings.load(Ordering::SeqCst) > listings).then_some(()));
+        assert_eq!(counting.identities.load(Ordering::SeqCst), identities, "the resume reads no identity");
+        assert!(watch.stop());
+    }
+
+    /// The suspend and the user's resume are not acted on: they do not wake the helper, so nothing is relisted.
+    #[test]
+    fn only_the_automatic_resume_wakes_the_helper() {
+        let counting = Arc::new(Counting::default());
+        let (sink, out) = recorder();
+        let mut watch = windows_watch::start(Arc::clone(&counting), sink, quick()).expect("the fake arrivals start");
+        wait_for("the start's listing and arrival", || (count(&out) == 1).then_some(()));
+        let wake =
+            counting.wake.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("the arrivals were started");
+        let ctx = WakeCtx { wake };
+        let listings = counting.listings.load(Ordering::SeqCst);
+        for kind in [PBT_APMSUSPEND, PBT_APMRESUMESUSPEND] {
+            // SAFETY: as in the test above: `ctx` lives for the call and is read as a `WakeCtx`.
+            let answer = unsafe { on_power(std::ptr::from_ref(&ctx).cast::<c_void>(), kind, std::ptr::null()) };
+            assert_eq!(answer, SUCCESS);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            counting.listings.load(Ordering::SeqCst),
+            listings,
+            "neither the suspend nor the user's resume relists"
+        );
+        assert!(watch.stop());
+    }
+
+    /// Takes the elevated lock. A poisoned lock (an earlier elevated test failed) is still a lock.
+    fn serial() -> MutexGuard<'static, ()> {
+        ELEVATED.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The volume an attach made: the one listed now that was not listed before it. Waits for the system to list it.
+    fn new_volume(before: &BTreeSet<String>) -> String {
+        wait_for("the attached disk's volume to be listed", || volume_guids().difference(before).next().cloned())
+    }
+
+    /// Attaching a virtual disk is reported by the real source: the volume the attach made arrives with its own key (the
+    /// arrival that reads the key, or a mount event on it), and detaching it is a removal.
+    ///
+    /// Elevated only, so it is `#[ignore]`d. Run from an elevated shell with
+    /// `cargo test -p pg-platform -- --ignored elevated`; it compiles everywhere `cargo test -p pg-platform --no-run` does.
+    #[test]
+    #[ignore = "elevated shell: cargo test -p pg-platform -- --ignored elevated"]
+    fn elevated_attach_is_reported_by_the_source_windows() {
+        let _serial = serial();
+        let dir = testing::run_folder("scratch_platform", "vhd-attach").expect("a scratch folder");
+        let vhd_path = dir.join("attach.vhd");
+        let (sink, out) = recorder();
+        let mut watch = Source.watch(sink).expect("the real source starts on an elevated shell");
+        let before = volume_guids();
+        vhd::diskpart(&dir, "attach", &vhd::make_script(&vhd_path)).expect("the disk is made and attached");
+        let attached = vhd::Attached::new(&dir, &vhd_path);
+        let key = ReadKey::volume_guid(&new_volume(&before));
+        event_after(&out, 0, "the attached volume's arrival or mount, with its key", |event| {
+            event.key.as_ref() == Some(&key) && matches!(event.kind, EventKind::Arrival | EventKind::Mount)
+        });
+        let from = count(&out);
+        drop(attached);
+        event_after(&out, from, "the detached volume's removal", |event| event.kind == EventKind::Removal);
+        assert!(watch.stop());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A drive letter assigned to an attached volume, and removed again, is each reported as a name change under the
+    /// volume's key. The letter is the first free one, so no drive in use is touched.
+    ///
+    /// Elevated only: `cargo test -p pg-platform -- --ignored elevated` from an elevated shell.
+    #[test]
+    #[ignore = "elevated shell: cargo test -p pg-platform -- --ignored elevated"]
+    fn elevated_drive_letter_assign_and_remove_are_reported_windows() {
+        let _serial = serial();
+        let dir = testing::run_folder("scratch_platform", "vhd-letter").expect("a scratch folder");
+        let vhd_path = dir.join("letter.vhd");
+        let (sink, out) = recorder();
+        let mut watch = Source.watch(sink).expect("the real source starts on an elevated shell");
+        let before = volume_guids();
+        vhd::diskpart(&dir, "letter-make", &vhd::make_script(&vhd_path)).expect("the disk is made and attached");
+        let attached = vhd::Attached::new(&dir, &vhd_path);
+        let guid = new_volume(&before);
+        let key = ReadKey::volume_guid(&guid);
+        // The volume's link is registered once its arrival is reported, so the letter's changes are heard after that.
+        event_after(&out, 0, "the volume's arrival, with its key", |event| {
+            event.key.as_ref() == Some(&key) && matches!(event.kind, EventKind::Arrival | EventKind::Mount)
+        });
+        let letter = vhd::free_letter().expect("a free drive letter");
+        let root = PathBuf::from(format!("{letter}:\\"));
+
+        let from = count(&out);
+        vhd::diskpart(&dir, "letter-assign", &vhd::on_partition(&vhd_path, &format!("assign letter={letter}")))
+            .expect("the letter is assigned");
+        event_after(&out, from, "the letter's name change, under the volume's key", |event| {
+            event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
+        });
+        assert!(
+            vhd::volume_name_of_path(&root).is_ok_and(|name| name.eq_ignore_ascii_case(&guid)),
+            "the letter is on the attached volume"
+        );
+
+        let from = count(&out);
+        vhd::diskpart(&dir, "letter-remove", &vhd::on_partition(&vhd_path, &format!("remove letter={letter}")))
+            .expect("the letter is removed");
+        event_after(&out, from, "the letter's removal as a name change, under the volume's key", |event| {
+            event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
+        });
+        assert!(
+            vhd::volume_name_of_path(&root).map_or(true, |name| !name.eq_ignore_ascii_case(&guid)),
+            "the letter no longer names the attached volume"
+        );
+
+        drop(attached);
+        assert!(watch.stop());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder mount assigned to an attached volume, and removed again, is each reported as a name change under the
+    /// volume's key. The mount folder is made here, empty, and it is the only thing the test touches on the host.
+    ///
+    /// Elevated only: `cargo test -p pg-platform -- --ignored elevated` from an elevated shell.
+    #[test]
+    #[ignore = "elevated shell: cargo test -p pg-platform -- --ignored elevated"]
+    fn elevated_folder_mount_assign_and_remove_are_reported_windows() {
+        let _serial = serial();
+        let dir = testing::run_folder("scratch_platform", "vhd-mount").expect("a scratch folder");
+        let vhd_path = dir.join("mount.vhd");
+        let mount = dir.join("mnt");
+        std::fs::create_dir_all(&mount).expect("the mount folder");
+        let (sink, out) = recorder();
+        let mut watch = Source.watch(sink).expect("the real source starts on an elevated shell");
+        let before = volume_guids();
+        vhd::diskpart(&dir, "mount-make", &vhd::make_script(&vhd_path)).expect("the disk is made and attached");
+        let attached = vhd::Attached::new(&dir, &vhd_path);
+        let guid = new_volume(&before);
+        let key = ReadKey::volume_guid(&guid);
+        event_after(&out, 0, "the volume's arrival, with its key", |event| {
+            event.key.as_ref() == Some(&key) && matches!(event.kind, EventKind::Arrival | EventKind::Mount)
+        });
+
+        let from = count(&out);
+        let assign = vhd::on_partition(&vhd_path, &format!("assign mount=\"{}\"", mount.display()));
+        vhd::diskpart(&dir, "mount-assign", &assign).expect("the folder mount is assigned");
+        event_after(&out, from, "the folder mount's name change, under the volume's key", |event| {
+            event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
+        });
+        assert!(
+            vhd::volume_name_of_path(&mount).is_ok_and(|name| name.eq_ignore_ascii_case(&guid)),
+            "the folder shows the attached volume"
+        );
+
+        let from = count(&out);
+        let remove = vhd::on_partition(&vhd_path, &format!("remove mount=\"{}\"", mount.display()));
+        vhd::diskpart(&dir, "mount-remove", &remove).expect("the folder mount is removed");
+        event_after(&out, from, "the folder mount's removal as a name change, under the volume's key", |event| {
+            event.kind == EventKind::NameChange && event.key.as_ref() == Some(&key)
+        });
+
+        drop(attached);
+        assert!(watch.stop());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A fake registrar that counts what the engine asks of the system, and keeps the wake its arrivals were given.
+    #[derive(Default)]
+    struct Counting {
+        wake: Mutex<Option<Wake>>,
+        listings: AtomicUsize,
+        identities: AtomicUsize,
+    }
+
+    impl Registrar for Arc<Counting> {
+        type Link = ();
+        type Arrivals = ();
+
+        fn arrivals(&self, wake: Wake) -> io::Result<()> {
+            *self.wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake);
+            Ok(())
+        }
+
+        fn end_arrivals(&self, _: ()) {}
+
+        fn present(&self) -> io::Result<Vec<String>> {
+            self.listings.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![r"\\?\STORAGE#Volume#1".to_string()])
+        }
+
+        fn register(&self, _: &str, _: Hit) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn unregister(&self, _: ()) {}
+
+        fn key_of(&self, _: &str) -> Option<ReadKey> {
+            self.identities.fetch_add(1, Ordering::SeqCst);
+            Some(ReadKey::volume_guid(r"\\?\Volume{1}\"))
+        }
+    }
+
+    /// A short backoff for the fake, so a retry (none is needed here) would not wait long.
+    fn quick() -> Backoff {
+        Backoff::new(Duration::from_millis(1), Duration::from_millis(2))
     }
 }

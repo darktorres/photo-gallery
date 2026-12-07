@@ -223,7 +223,7 @@ The states are **Built** (the code is in, and a test or run named in Evidence co
 | 3.6 | `import --again` | Moot | The command line is gone: no `--again` in `crates/` | — |
 | 3.7 | Housekeeping (`prune_files_log`) | Built | `prune_files_log` (`lifecycle.rs:557`), with `LOG_KEEP` 1,000,000 and `LOG_PRUNED_TO` 512,000 (:546, :548); called after a walk from the Scans pass (`library/src/passes.rs:171`); the `files_log` comment (`baseline.sql:407`) describes it | — |
 | 3.8 | Missing-writer allowlist and fan-out | Built | `missing_writes.rs`: `ALLOWED` (16 entries, :19) and `FILES_ALLOWED` (:48), checked against the source; the authorizer's own test (`dbfile/src/write_tag.rs`) | — |
-| 3.9 | Journal pass (MFT build step 4) | Blocked | — | MFT build steps 1 to 3 (the catalog model, the USN platform (1.6), the walker) and the journal tables of 2.1, none of them built. The walk changes for the pass (MFT 2.12) and the Dirty consumer (3.1) wait on it |
+| 3.9 | Journal pass (MFT build step 4) | Blocked | — | MFT build steps 1 to 3 (the catalog model, the USN platform (1.6), the walker) and the journal tables of 2.1, none of them built. The walk changes for the pass (MFT 3.12) and the Dirty consumer (3.1) wait on it |
 | **Phase 4. Work lists, write-back, thumbnails** | | | | |
 | **4.1 Work-list cursors** | | | | |
 | 4.1.1 | Keyset cursors for import, borders, placeholders and hashes; `KeySeek::next_page` in its OR form | Built | `cursors.rs`; `keyset.rs:211` | — |
@@ -1441,7 +1441,7 @@ following, with the journal-pass runner, 7.3). The 2026-11-07 design stands with
 - **Runner and app.** The Scans pass tries J and walks on `NeedWalk(reason)` in the same pass, recording the reason in
   `usn_roots.last_reason` and the log. Rescan uses the journal; a Full rescan action skips the journal: the walk or
   the MFT read by cost where the helper can elevate, else the walk (the Fallbacks bullet). `pg-driver run --passes scans`
-  gains `--walk` (and `--full`, the MFT plan's step 5). The journal status and size commands become driver subcommands, not CLI ones.
+  gains `--walk` (and `--full`, the MFT plan's step 8). The journal status and size commands become driver subcommands, not CLI ones.
 - **Journal sizing with consent (Q-S6)** stands: the app offers an enlarge once per volume per size bucket, through the
   per-session helper's `ResizeJournal` request; it never resizes silently.
 

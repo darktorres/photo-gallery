@@ -1,4 +1,4 @@
-//! Step 8's measurements (`docs/plans/NTFS_MFT_SCAN_PLAN.md`): each part of the MFT read on its own, on a real volume.
+//! Step 10's measurements (`docs/plans/NTFS_MFT_SCAN_PLAN.md`): each part of the MFT read on its own, on a real volume.
 //! Run elevated (the raw reads need it), Windows only. Each subcommand is short enough to run alone; the record sweep
 //! takes a range of the MFT, so a large volume can be measured in pieces.
 //!

@@ -2,16 +2,16 @@
 
 > Record: content as of commit `703cc034`, 2026-12-05.
 
-Status and line citations were re-checked against `main` at `703cc034` (2026-12-05). Dates on decisions are the dates they were made, and "user decision" marks the user's own decisions. Step numbers name this plan's build steps, which keep their numbers; the build order is under Steps, and a sentence that depends on the order also names its build step. Alternatives weighed and not taken are under Rejected alternatives; the history is in git.
+Status and line citations were re-checked against `main` at `703cc034` (2026-12-05). Dates on decisions are the dates they were made, and "user decision" marks the user's own decisions. Step numbers are build steps, in the order they are built (the Build order table, under Steps). Alternatives weighed and not taken are under Rejected alternatives; the history is in git.
 
 ## Status
 
-Ledger: one row per task, grouped by build step (the Build order table, further down, gives the sequence). The IDs keep the plan's step numbers and the J and O ids that code and other plans cite. "Checked" is 2026-12-05 unless the row gives another date. Evidence is a commit, a file and line, or a probe script (scratch, not in the repo). A row changes state only when its evidence is recorded in this table's row. A partly built row is split into subrows, one per task (IDs such as 2.8a), and each subrow is Built or Not built.
+Ledger: one row per task, grouped by build step (the Build order table, under Steps, gives the sequence). The IDs are the build step numbers, and the J and O ids that code and other plans cite are kept. "Checked" is 2026-12-05 unless the row gives another date. Evidence is a commit, a file and line, or a probe script (scratch, not in the repo). A row changes state only when its evidence is recorded in this table's row. A partly built row is split into subrows, one per task (IDs such as 3.8a), and each subrow is Built or Not built.
 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
 | **Build step 0. Collation: retired (decided 2026-12-07); no rows** | | | | |
-| **Build step 1. Catalog model (plan step 1)** | | | | |
+| **Build step 1. Catalog model** | | | | |
 | 1.1 | `links` table, indexes and per-name triggers (moved from `files`) | Built | `crates/catalog/src/baseline.sql` | — |
 | 1.2 | Folder tree per volume; `tree::move_folder` | Built | `crates/catalog/src/tree.rs` `move_folder` | — |
 | 1.3 | `ScanWriter` staged inserts | Built | `crates/catalog/src/writers.rs` `ScanWriter` | — |
@@ -41,22 +41,22 @@ Ledger: one row per task, grouped by build step (the Build order table, further 
 | J8 | Unprivileged-read self-test on first use | Decided 2026-12-05 | bounded 3.9 | Build in build step 2 |
 | J9 | Unprivileged records carry no usable names | Validated 2026-12-05; re-read at three access masks (Probe evidence) | `usn_name.ps1` | — |
 | J14 | Unelevated query and read on C:, D:, E: | Validated 2026-12-05 | probes; Z: (not NTFS) fails with error 1 | — |
-| **Build step 3. Walker records links and folders; entry filter (plan step 2)** | | | | |
-| 2.1 | Refusals: NTFS, SMB, not-NTFS | Built | `crates/scan/src/refusal.rs:44–80` | — |
-| 2.2 | `FileId == 0` rule | Built | `walk.rs:164–165` | — |
-| 2.3 | Reparse-folder skip and file-row rule | Built | `walk.rs:901–915` | — |
-| 2.4 | Duplicate-identity refusal (mount table) | Built | `Refusal::Shared` (`crates/platform/src/mounts.rs`), produced in `table` in `crates/platform/src/mounts/reader.rs`, which is not cfg-gated (only the per-OS `identify` and `listed` are) | — |
-| 2.5 | `filter.rs`: entry filter out of `walk.rs` | Not built | — | Build |
-| 2.6 | Links recorded for a second name | Not built | `tests.rs:352` pins the duplicate | Build; change test |
-| 2.7 | Folder row for every directory (decided 2026-11-25) | Not built | code writes media folders only; 827,945 C:, 225,391 D:, 587,166 E: | Build |
-| **2.8 Tags in `DirEntry` and `TreeEntry`** | | | | |
-| 2.8a | The platform listing carries the reparse tag (`Entry::reparse_tag`) | Built | `crates/platform/src/dir/listing.rs`, set in `crates/platform/src/dir.rs` | — |
-| 2.8b | `DirEntry` carries the tag, not only `reparse: bool`, so the tag reaches the scan | Not built | `DirEntry` (`crates/scan/src/listing.rs`) | Build |
-| 2.8c | `TreeEntry` carries the tag, not only `reparse: bool` | Not built | `TreeEntry` (`crates/scan/src/fake.rs`) | Build |
-| 2.9 | Cloud, sync-root and link rules | Not built | no test or code uses the cloud tag; `tests.rs:178` is not in conflict | Build |
-| 2.10 | Unknown list in `ScanStats` | Not built | — | Build |
-| 2.11 | Dedup keep rule | Not built | — | Build |
-| 2.12 | Walk changes for the pass: seed promotion (J1, J17, J23) and `folder_journal` writes (J7); the frontier and resume guards; `Walked` with `clean` and `volumes`; `SortedSink` and the walk keys removed | Not built | `SortedSink` (`crates/scan/src/order.rs:113–135`) has no production caller (line numbers not re-checked) | Build (build step 3) |
+| **Build step 3. Walker records links and folders; entry filter** | | | | |
+| 3.1 | Refusals: NTFS, SMB, not-NTFS | Built | `crates/scan/src/refusal.rs:44–80` | — |
+| 3.2 | `FileId == 0` rule | Built | `walk.rs:164–165` | — |
+| 3.3 | Reparse-folder skip and file-row rule | Built | `walk.rs:901–915` | — |
+| 3.4 | Duplicate-identity refusal (mount table) | Built | `Refusal::Shared` (`crates/platform/src/mounts.rs`), produced in `table` in `crates/platform/src/mounts/reader.rs`, which is not cfg-gated (only the per-OS `identify` and `listed` are) | — |
+| 3.5 | `filter.rs`: entry filter out of `walk.rs` | Not built | — | Build |
+| 3.6 | Links recorded for a second name | Not built | `tests.rs:352` pins the duplicate | Build; change test |
+| 3.7 | Folder row for every directory (decided 2026-11-25) | Not built | code writes media folders only; 827,945 C:, 225,391 D:, 587,166 E: | Build |
+| **3.8 Tags in `DirEntry` and `TreeEntry`** | | | | |
+| 3.8a | The platform listing carries the reparse tag (`Entry::reparse_tag`) | Built | `crates/platform/src/dir/listing.rs`, set in `crates/platform/src/dir.rs` | — |
+| 3.8b | `DirEntry` carries the tag, not only `reparse: bool`, so the tag reaches the scan | Not built | `DirEntry` (`crates/scan/src/listing.rs`) | Build |
+| 3.8c | `TreeEntry` carries the tag, not only `reparse: bool` | Not built | `TreeEntry` (`crates/scan/src/fake.rs`) | Build |
+| 3.9 | Cloud, sync-root and link rules | Not built | no test or code uses the cloud tag; `tests.rs:178` is not in conflict | Build |
+| 3.10 | Unknown list in `ScanStats` | Not built | — | Build |
+| 3.11 | Dedup keep rule | Not built | — | Build |
+| 3.12 | Walk changes for the pass: seed promotion (J1, J17, J23) and `folder_journal` writes (J7); the frontier and resume guards; `Walked` with `clean` and `volumes`; `SortedSink` and the walk keys removed | Not built | `SortedSink` (`crates/scan/src/order.rs:113–135`) has no production caller (line numbers not re-checked) | Build (build step 3) |
 | J1 | Cursor seeded by a complete walk, per volume, promoted in `finish_scan` (pairing rule C) | Decided 2026-12-05 | MFT 5.2; bounded 3.9 | Build in build step 3 (J13) |
 | J7 | `folder_journal` written in `visit_folder`'s transaction | Decided 2026-12-05 | bounded 3.9 | Build in build step 3, its columns in build step 1; `counted` and `wkey` are dropped (the census is derived from rows) |
 | J17 | Crash test between `mark_missing` and `finish_scan` | Not built | — | Build in build step 3 |
@@ -64,7 +64,7 @@ Ledger: one row per task, grouped by build step (the Build order table, further 
 | **Build step 4. Journal pass (bounded §3.9)** | | | | |
 | J3 | Cursor checks: journal ID, `FirstUsn ≤ cursor ≤ NextUsn`, fingerprint | Decided 2026-12-05 | bounded 3.9 | Build in build step 4 |
 | J4 | Window overrun: promote only if `start_usn ≥ FirstUsn` | Decided 2026-12-05 | bounded 3.9 | Build in build step 4 |
-| J5 | Window overrun: repeated overruns offer the Q-S6 resize | Decided 2026-12-05 | bounded 3.9; step 5.6 | Build in build step 4 (the offer uses step 5.6) |
+| J5 | Window overrun: repeated overruns offer the Q-S6 resize | Decided 2026-12-05 | bounded 3.9; step 8.6 | Build in build step 4 (the offer uses step 8.6) |
 | J6 | Several roots: one journal read per volume per pass (pairing rule C) | Decided 2026-12-05 | bounded 3.9 | Test (J18), build step 4 |
 | J10 | Create records carry the folder's file reference as parent | Validated 2026-12-05 | `usn_parent.ps1` | — |
 | J11 | Flush ordering: 100 creates; 30 appends, renames, deletes; all at or above the position | Validated 2026-12-05 | `usn_validate.ps1`, `usn_ops.ps1` | — |
@@ -73,56 +73,56 @@ Ledger: one row per task, grouped by build step (the Build order table, further 
 | J19 | Repo flush test: create, rename, delete visible within seconds, in order | Not built | — | Build in build step 4 |
 | J22 | Journal-off volume (1179) | Run 2026-12-07; the privileged read withdrawn (see Probe evidence) | Scratch VHDX, root-directory handle, elevated child process (probe scratch, not in the repo). Unprivileged query and read: 1179 after `fsutil usn deletejournal /D`, unelevated and elevated. Journal ID changed on recreate. Privileged read: error 5 in the elevated process with no privileges enabled; it succeeds once SeBackupPrivilege and SeManageVolumePrivilege are enabled (2026-12-07). Journal-off nested volume through a mount-point handle: 1179 (2026-12-07) | The walk that follows 1179 (not tested); build step 4 |
 | O3 | The walk after a 1179 result (J22) | Open | — | Test in build step 4 |
-| **Build step 5. Own-write bracket (plan step 6)** | | | | |
-| 6.1 | Copy's sharing rule (`FILE_SHARE_READ`) | Built | `open_for_copy` in `crates/platform/src/file.rs` | — |
-| 6.2 | `files.own_usn` and `own_from` in `baseline.sql` | Not built | needs the schema (build step 1) and the USN platform (bounded §1.6, build step 2) | Build (build step 5) |
-| 6.3 | Bracket tests: a rating write is not pending again; an external change in the bracket is caught | Not built | — | Build after build step 4 |
-| **Build step 6. Parser (plan step 3)** | | | | |
-| 3.1 | Boot, fixups, records, runs, `$SDS` | Built | commit `7eb43691` (2026-12-02) | — |
-| 3.2 | Oracle: `mft` 0.10 parses the captures the same way | Built | volume `tests/captures/` | — |
-| **3.3 Mutation test** | | | | |
-| 3.3a | The mutation test asserts no panic | Built | asserts no panic | — |
-| 3.3b | The mutation test asserts errors on changed bytes, as the plan says | Not built | ignores results; the plan says changed bytes give errors | Align the test or amend the plan |
-| 3.4 | `cargo deny` run for the oracle | Unrecorded | license claim checked against manifests only | Run and record |
-| **Build step 7. MFT reader (plan step 4)** | | | | |
-| 4.1 | Record sweep | Not built | only the harness (`crates/volume/examples/measure.rs`, `records` mode) | Build |
-| 4.2 | Tree, link and value rows; join; spill; roots; access cache | Not built | — | Build |
-| **4.3 Flush before the sweep, on a separate `GENERIC_WRITE` handle** | | | | |
-| 4.3a | `flush` exists | Built | `crates/platform/src/mft/windows.rs` | — |
-| 4.3b | The flush runs before the sweep, on a separate `GENERIC_WRITE` handle | Not built | nothing calls `flush` | Build |
-| 4.3c | The flush cost is measured | Not built | 939 ms on C: in a prototype; the 2026-11-14 source is not in the repo | Measure |
-| 4.4 | Root-directory handle answers the geometry unelevated | Validated | `FSCTL_GET_NTFS_VOLUME_DATA` probe | — |
-| 4.5 | All step 4 tests | Not built | — | Build |
-| J2 | Cursor seeded by an MFT read (U0), per volume (pairing rule C) | Decided 2026-12-05 | MFT step 4, item 4 | Build in build step 7 |
-| **Build step 8. Helper, source, flags (plan step 5)** | | | | |
-| 5.1 | `pg-volume` bin target, protocol, helper, `build.rs` | Not built | no `crates/volume/src/bin/`, `protocol.rs`, `build.rs` | Build |
-| 5.2 | Launch with `ShellExecuteExW`; pipe server and client; DACL; PID checks | Not built | `crates/platform/src/mft.rs` exists (the module root: `VolumeReader`, `AlignedBuf`, `flush`, `AccessChecker`) but has no launch, pipe, DACL or PID code, and none exists in the repo | Build |
-| 5.3 | Cargo features for windows-sys (`Win32_UI_Shell`, `Win32_System_Pipes`, `Win32_Security_Authorization`) | Decided 2026-12-05 | — | Apply |
-| 5.4 | Cost rule and source choice | Not built | — | Build |
-| 5.5 | `--full` and `--walk` flags | Not built | — | Build |
-| 5.6 | `ResizeJournal` request (Q-S6) | Not built | MFT plan, Requests section | Build |
-| 5.7 | Pipe tests: first-instance refusal, DACL, PID check, frames | Not built | — | Build |
-| O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Open | sections 1 and Measurements | Reconcile before build step 8 (Step 5, item 5.4) |
-| **Build step 9. Live following (plan step 7)** | | | | |
-| 7.1 | Doorbell per volume a root spans: `ReadDirectoryChangesW` on each volume's root, overlapped and cancellable (pairing rule C) | Not built | Probe evidence, below: a watch on a root did not report a file written inside a nested volume below it; a watch on the nested volume's own root did | Build (build step 9) |
-| **7.2 Device notification for volume state: `CM_Register_Notification` (mount, dismount, eject)** | | | | |
-| 7.2a | `CM_Register_Notification` for mount, dismount and eject | Built | `crates/platform/src/mounts/source/windows.rs`: arrivals at `:297`, links at `:394`; built in `VOLUME_OFFLINE_PLAN.md` step 7. Probes in the Probe evidence section: a device-handle listener fired for a drive-letter assign and remove on its volume, and for a dismount; a folder mount of another volume under it fired nothing on its listener, and one NAME_CHANGE on the nested volume's listener | — |
-| 7.2b | The guard the doorbell needs (`GuardEvent::RemovePending`, `guard()`) | Not built | designed, not built (`VOLUME_OFFLINE_PLAN.md`, "The guard API") | Build with build step 9 (row 7.4) |
-| 7.3 | Debounce and the journal-pass runner | Not built | — | Build |
-| 7.4 | Tests: one debounced pass; a change inside a nested mount gives that volume's pass (pairing rule C); none outside roots; burst handling; the guard through the eject double | Not built | — | Build (build step 9) |
-| 7.5 | USB safe-eject capture, checked against the 7.4 double | Not built | — | The user runs one safe eject with an unelevated logger running |
-| **Build step 10. Measure (plan step 8)** | | | | |
-| **8.1 Whole MFT read on E: against the 7.8 min sweep** | | | | |
-| 8.1a | The 7.8-minute sweep figure is recorded | Built | this plan's Measurements table | — |
-| 8.1b | Whole MFT read on E: measured against the 7.8-minute sweep | Not built | — | Needs your OK (a raw read of E:); record the result outside this plan |
-| 8.2 | Index and low-IO rows reproducible from HEAD | Not built | not in `docs/reference/IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md` | Build |
-| **8.3 `peak_private_bytes` recorded, not capped; flat as the volume grows** | | | | |
-| 8.3a | The gauge `process.private_bytes` | Built | `pg_span::gauge` in `crates/library/src/runner.rs` | — |
-| 8.3b | A peak record of `peak_private_bytes`, not capped | Not built | — | Build |
-| 8.3c | The 1x/10x comparison | Not built | — | Build |
-| 8.3d | The flatness check as the volume grows | Not built | — | Build |
-| 8.4 | RAM assertion: Δ ≤ max(4 MiB, 5%) (bounded-memory plan) | Not built | — | Build |
-| 8.5 | Final check after steps 4–5 | Not built | — | Build |
+| **Build step 5. Own-write bracket** | | | | |
+| 5.1 | Copy's sharing rule (`FILE_SHARE_READ`) | Built | `open_for_copy` in `crates/platform/src/file.rs` | — |
+| 5.2 | `files.own_usn` and `own_from` in `baseline.sql` | Not built | needs the schema (build step 1) and the USN platform (bounded §1.6, build step 2) | Build (build step 5) |
+| 5.3 | Bracket tests: a rating write is not pending again; an external change in the bracket is caught | Not built | — | Build after build step 4 |
+| **Build step 6. Parser** | | | | |
+| 6.1 | Boot, fixups, records, runs, `$SDS` | Built | commit `7eb43691` (2026-12-02) | — |
+| 6.2 | Oracle: `mft` 0.10 parses the captures the same way | Built | volume `tests/captures/` | — |
+| **6.3 Mutation test** | | | | |
+| 6.3a | The mutation test asserts no panic | Built | asserts no panic | — |
+| 6.3b | The mutation test asserts errors on changed bytes, as the plan says | Not built | ignores results; the plan says changed bytes give errors | Align the test or amend the plan |
+| 6.4 | `cargo deny` run for the oracle | Unrecorded | license claim checked against manifests only | Run and record |
+| **Build step 7. MFT reader** | | | | |
+| 7.1 | Record sweep | Not built | only the harness (`crates/volume/examples/measure.rs`, `records` mode) | Build |
+| 7.2 | Tree, link and value rows; join; spill; roots; access cache | Not built | — | Build |
+| **7.3 Flush before the sweep, on a separate `GENERIC_WRITE` handle** | | | | |
+| 7.3a | `flush` exists | Built | `crates/platform/src/mft/windows.rs` | — |
+| 7.3b | The flush runs before the sweep, on a separate `GENERIC_WRITE` handle | Not built | nothing calls `flush` | Build |
+| 7.3c | The flush cost is measured | Not built | 939 ms on C: in a prototype; the 2026-11-14 source is not in the repo | Measure |
+| 7.4 | Root-directory handle answers the geometry unelevated | Validated | `FSCTL_GET_NTFS_VOLUME_DATA` probe | — |
+| 7.5 | All step 7 tests | Not built | — | Build |
+| J2 | Cursor seeded by an MFT read (U0), per volume (pairing rule C) | Decided 2026-12-05 | MFT section 2, Consistency item 4 | Build in build step 7 |
+| **Build step 8. Helper, source, flags** | | | | |
+| 8.1 | `pg-volume` bin target, protocol, helper, `build.rs` | Not built | no `crates/volume/src/bin/`, `protocol.rs`, `build.rs` | Build |
+| 8.2 | Launch with `ShellExecuteExW`; pipe server and client; DACL; PID checks | Not built | `crates/platform/src/mft.rs` exists (the module root: `VolumeReader`, `AlignedBuf`, `flush`, `AccessChecker`) but has no launch, pipe, DACL or PID code, and none exists in the repo | Build |
+| 8.3 | Cargo features for windows-sys (`Win32_UI_Shell`, `Win32_System_Pipes`, `Win32_Security_Authorization`) | Decided 2026-12-05 | — | Apply |
+| 8.4 | Cost rule and source choice | Not built | — | Build |
+| 8.5 | `--full` and `--walk` flags | Not built | — | Build |
+| 8.6 | `ResizeJournal` request (Q-S6) | Not built | MFT plan, Requests section | Build |
+| 8.7 | Pipe tests: first-instance refusal, DACL, PID check, frames | Not built | — | Build |
+| O1 | Cost-rule figures disagree: E: random-read latency (13–30 ms vs 5.3–12 ms); index runs (896,130 vs 935,822) and reads (896,131) | Open | sections 1 and Measurements | Reconcile before build step 8 (row 8.4) |
+| **Build step 9. Live following** | | | | |
+| 9.1 | Doorbell per volume a root spans: `ReadDirectoryChangesW` on each volume's root, overlapped and cancellable (pairing rule C) | Not built | Probe evidence, below: a watch on a root did not report a file written inside a nested volume below it; a watch on the nested volume's own root did | Build (build step 9) |
+| **9.2 Device notification for volume state: `CM_Register_Notification` (mount, dismount, eject)** | | | | |
+| 9.2a | `CM_Register_Notification` for mount, dismount and eject | Built | `crates/platform/src/mounts/source/windows.rs`: arrivals at `:297`, links at `:394`; built in `VOLUME_OFFLINE_PLAN.md` step 7. Probes in the Probe evidence section: a device-handle listener fired for a drive-letter assign and remove on its volume, and for a dismount; a folder mount of another volume under it fired nothing on its listener, and one NAME_CHANGE on the nested volume's listener | — |
+| 9.2b | The guard the doorbell needs (`GuardEvent::RemovePending`, `guard()`) | Not built | designed, not built (`VOLUME_OFFLINE_PLAN.md`, "The guard API") | Build with build step 9 (row 9.4) |
+| 9.3 | Debounce and the journal-pass runner | Not built | — | Build |
+| 9.4 | Tests: one debounced pass; a change inside a nested mount gives that volume's pass (pairing rule C); none outside roots; burst handling; the guard through the eject double | Not built | — | Build (build step 9) |
+| 9.5 | USB safe-eject capture, checked against the 9.4 double | Not built | — | The user runs one safe eject with an unelevated logger running |
+| **Build step 10. Measure** | | | | |
+| **10.1 Whole MFT read on E: against the 7.8 min sweep** | | | | |
+| 10.1a | The 7.8-minute sweep figure is recorded | Built | this plan's Measurements table | — |
+| 10.1b | Whole MFT read on E: measured against the 7.8-minute sweep | Not built | — | Needs your OK (a raw read of E:); record the result outside this plan |
+| 10.2 | Index and low-IO rows reproducible from HEAD | Not built | not in `docs/reference/IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md` | Build |
+| **10.3 `peak_private_bytes` recorded, not capped; flat as the volume grows** | | | | |
+| 10.3a | The gauge `process.private_bytes` | Built | `pg_span::gauge` in `crates/library/src/runner.rs` | — |
+| 10.3b | A peak record of `peak_private_bytes`, not capped | Not built | — | Build |
+| 10.3c | The 1x/10x comparison | Not built | — | Build |
+| 10.3d | The flatness check as the volume grows | Not built | — | Build |
+| 10.4 | RAM assertion: Δ ≤ max(4 MiB, 5%) (bounded-memory plan) | Not built | — | Build |
+| 10.5 | Final check after steps 7–8 | Not built | — | Build |
 | J15 | Journal charge: 317 bytes per small create | Validated 2026-12-05 | `usn_validate.ps1` | — |
 | J16 | Idle write rates: C: 11.8–13.1 MB/h; D: 2.5 MB/h; E: none | Validated 2026-12-05 | `usn_rate.ps1`, 95 s | Under-load rate not measured |
 | J21 | E: walk duration from `scans` timings | Withdrawn 2026-12-07: no decision needs it | — | — |
@@ -232,7 +232,7 @@ sends to the root (section 2); the walk costs the root's folders. So:
   to at most one root.
 
 **Flags and actions.** The flags are the driver's (`pg-driver run --passes`, `crates/driver/src/main.rs:62`). The driver has
-no `--full` or `--walk` yet (step 5): `--full` forces the MFT read for any root, `--walk` forces the walk (the differential
+no `--full` or `--walk` yet (step 8): `--full` forces the MFT read for any root, `--walk` forces the walk (the differential
 test); with neither, the cost rule chooses. In the app, "Full rescan" of a root takes the cost rule where the helper can
 elevate, else the walk; the rescan button is a fallback, since live following runs journal passes (section 8). The
 bounded-memory plan's step 3.9 says the same.
@@ -262,18 +262,18 @@ its directory's record by its file ID (`FileIdInfo` on the root, unelevated).
 The flush is needed because the records of recent changes can sit dirty in the cache. Measured 2026-11-14 on C:: 8 rounds of
 200 new files, read raw right after the files closed: before the flush, 0 to 28 of 200 records read as `present` (the name on
 disk), the rest `free`, `in-use-other-name` or `unreadable`; after it, 200 of 200 in every round, the flush taking 149–190
-ms. Control: the same files with no flush and a 160 ms wait were unchanged in all 4 rounds. Step 4's flush-consistency test
+ms. Control: the same files with no flush and a 160 ms wait were unchanged in all 4 rounds. Step 7's flush-consistency test
 is the check that matters.
 
 **Reads.** `FILE_FLAG_NO_BUFFERING`, 4 MiB sector-aligned chunks, 2 reads in flight, in extent order, at normal IO priority
 (Measurements: 2 in flight equals 1 on the HDD and is 12% faster on the SATA SSD; the low priority hint is rejected, Rejected
 alternatives). `pg_platform::mft::VolumeReader` is the unbuffered handle and `AlignedBuf` the sector-aligned buffer (both
-built, step 3); the step 8 harness reached 2 in flight with a handle per reader thread.
+built, step 6); the step 10 harness reached 2 in flight with a handle per reader thread.
 
 **Geometry.** `FSCTL_GET_NTFS_VOLUME_DATA` is not called by any code yet. It answers without elevation on a handle to the volume's root
 directory (`C:\`, opened with backup semantics) and fails on the device handle `\\.\E:` with error 1. Checked 2026-12-05 from an
 unelevated shell on C: and E: (not elevated: `fsutil dirty query` is refused): its `MftValidDataLength` matched the record counts in the
-Measurements table (C: 5,921,046,528 bytes = 5,782,272 records; E: 100,553,457,664 = 98,196,736). So step 4's reader opens the root
+Measurements table (C: 5,921,046,528 bytes = 5,782,272 records; E: 100,553,457,664 = 98,196,736). So step 7's reader opens the root
 directory for it, and the helper needs no `VolumeSize` request. Its offsets were checked against live output:
 `BytesPerCluster` 0x2C, `BytesPerFileRecordSegment` 0x30, `MftValidDataLength` 0x38, `MftStartLcn` 0x40. The boot-sector
 parser gives the same geometry offline (`crates/volume/src/boot.rs`, for a volume or an image read offline). Record 0's
@@ -281,7 +281,7 @@ unnamed `$DATA` runs give the `$MFT`'s extents; on E: they continue in extension
 (482 runs). The low 32 bits of `VolumeSerialNumber` equal `dwVolumeSerialNumber` (checked on D:, E:, F: and G:).
 
 **The parser is our own, in safe Rust** (`pg-volume`, `#![forbid(unsafe_code)]`): the input is untrusted data handled by an
-elevated process. The `mft` crate is its test oracle on captured records (step 3).
+elevated process. The `mft` crate is its test oracle on captured records (step 6).
 
 **The record sweep.** Every record in use is parsed:
 
@@ -300,7 +300,7 @@ elevated process. The `mft` crate is its test oracle on captured records (step 3
 copy of the times is stale: on a scratch file whose times were set with `SetFileTime` (2001), its raw record's `$STANDARD_INFORMATION`
 matched the API exactly, and its `$FILE_NAME` still held the creation time. A one-off elevated reader did this (not kept in the repo).
 `FileName::parse`'s times (`crates/volume/src/record.rs:265–274`) are therefore not the source. `record.rs` reads
-`$STANDARD_INFORMATION`'s security ID (+0x34) only, so step 4 adds the times and attributes reader, with a test that a captured
+`$STANDARD_INFORMATION`'s security ID (+0x34) only, so step 7 adds the times and attributes reader, with a test that a captured
 record's `$STANDARD_INFORMATION` equals the live file's (`GetFileInformationByHandleEx`).
 
 The record header's directory flag gives the listing's `FILE_ATTRIBUTE_DIRECTORY`; the bits of `$STANDARD_INFORMATION`'s
@@ -313,7 +313,7 @@ distinct security descriptor once, keyed by security ID. On C: the stream contin
 9's attribute list (`pg_volume::mft::Mft::attribute_runs`).
 
 **Values from the file records (user decision, 2026-12-02).** A listing returns the directory index's copy of each file's
-values; the record holds the file's own. Every index entry of C: and D: was compared with its file's records (step 8's
+values; the record holds the file's own. Every index entry of C: and D: was compared with its file's records (step 10's
 check: every index block in use and every `$INDEX_ROOT`, against the record sweep):
 
 |                                                                                         | C: (system)                      | D: (data)      |
@@ -370,7 +370,7 @@ fails, it goes on the pass's **unknown** list, and the scan reports it as an err
 
 The walker has the same rule through its skip list (`Vec<Skip>`, each with a `SkipReason`: `Unreadable`, `Reparse` or
 `RefusedMount`, `crates/scan/src/walk.rs`), which it passes to `ScanLease::mark_missing(&self, skipped: &[Skip])`, so the
-files under unreadable folders and refused mounts are left alone. Step 2 adds the walker's unknown list to the scan's report
+files under unreadable folders and refused mounts are left alone. Step 3 adds the walker's unknown list to the scan's report
 beside the MFT read's.
 
 **Aborted pass sweeps nothing.** A pass that is stopped, fails, or loses its helper (a crash or a broken pipe) commits no
@@ -408,7 +408,7 @@ applies the same rule, with no I/O per directory:
   checking, on for every user by default). A token without it enabled takes the walk (section 1), so the sources never
   disagree on a folder reached only through one the user may not traverse. The source choice reads the privilege from the
   parent's token.
-- **What it cannot see:** a filter driver that refuses an open the descriptor allows. Step 4's differential test is the
+- **What it cannot see:** a filter driver that refuses an open the descriptor allows. Step 7's differential test is the
   guard; a disagreement is settled against the walk.
 - The helper sends everything and checks nothing: the elevated process makes no access decision. `first_call` (the
   bounded-memory plan's step 1.6, in `pg_platform::dir`; not built) is the journal pass's check for the folders it relists;
@@ -449,7 +449,7 @@ unelevated process on D: and E: (a prototype, not kept):
   only in `pg-platform`): `pg_platform::mft` (Windows only; elsewhere every call is `Unsupported`) holds the volume geometry,
   the unbuffered reads, the flush, the `AccessCheck` against a descriptor, the pipe server and client, the `ShellExecuteExW`
   launch and the PID checks.
-- **Its layer line** (`tools/crate-layers.txt`) becomes `volume: model platform spill` in step 4 (`volume:` today). It needs no
+- **Its layer line** (`tools/crate-layers.txt`) becomes `volume: model platform spill` in step 7 (`volume:` today). It needs no
   `UNSAFE_CRATES` entry (`tools/test_ci_files.py`).
 - The media extensions come in the request (`pg_model::media` keeps the list). An elevated CLI runs the same code in-process.
 
@@ -497,7 +497,7 @@ sources agree; the helper's only filter is the media extension, which keeps the 
 `build.rs` as `cargo:rustc-link-arg-bin=pg-volume=/DEPENDENTLOADFLAG:0x800`, so no other target gets it), so its static imports
 resolve only from System32. The flag does not restrict run-time `LoadLibrary`, so the helper has none, structurally (decided
 2026-12-02): `pg-platform`'s run-time loader (the `dll` module and its `libloading` dependency, unconditional today in
-`crates/platform/Cargo.toml`) becomes an optional feature the helper does not enable. Step 5's import-table test asserts no
+`crates/platform/Cargo.toml`) becomes an optional feature the helper does not enable. Step 8's import-table test asserts no
 `LoadLibrary*` or `LdrLoadDll` import.
 
 **Known limit:** the exe in a user-writable folder could be replaced. On this machine, while silent elevation is on, any
@@ -527,12 +527,12 @@ The filter moves to its own module, `crates/scan/src/filter.rs`, so the walk and
   unless it is not local (`OFFLINE`, `RECALL_ON_DATA_ACCESS`). Today's rule loses such files: a deduplicated photo shows the
   reparse attribute in a listing, and the walk adds no new reparse file, so a photo on a dedup volume is never added.
 - The tag comes from `EaSize` of `FILE_ID_BOTH_DIR_INFO` when the reparse attribute is set (MS-FSCC; measured 2026-12-02 on
-  Dropbox's placeholders). Step 3 added it to `pg_platform::dir::Entry` (`reparse_tag`, beside `attributes`,
+  Dropbox's placeholders). Step 6 added it to `pg_platform::dir::Entry` (`reparse_tag`, beside `attributes`,
   `crates/platform/src/dir/listing.rs:30–33`); nothing in `pg-scan` reads it yet (`kept` ignores it, and the fake listing
   sets `None`). The MFT read takes a reparse file's tag from a live listing (section 2).
 - Today's reparse branch (`crates/scan/src/walk.rs:901–915`): a reparse folder is not descended (on the skip list as
   `SkipReason::Reparse`), and a reparse file gets a row only if it already has one (verified 2026-12-05). Links are not
-  followed. Step 2 replaces the branch with the rules above, the link following included.
+  followed. Step 3 replaces the branch with the rules above, the link following included.
 
 **WOF (measured 2026-11-14).** `C:\Windows\System32\notepad.exe` has the WOF tag `0x80000017`, the named `$DATA`
 `WofCompressedData`, and an unnamed `$DATA` in extension record `0x1516D`, non-resident, with a real size of 200704, the
@@ -570,7 +570,7 @@ The rules:
   message, and the walk skips a directory whose path is a registered sync root (a root above one, the profile say, reaches it
   otherwise).
 - **Tests (checked 2026-12-05).** No test in `crates` uses the cloud tag yet. `crates/scan/src/tests.rs:178` is a plain reparse
-  file with no tag, which this rule leaves as it is, so it does not conflict. The rule's test is new (step 2).
+  file with no tag, which this rule leaves as it is, so it does not conflict. The rule's test is new (step 3).
 - **Rows that became cloud files are no longer in the library.** A file the catalog has can turn into a placeholder after it
   was scanned: cloud-only storage turned on for a library folder (Dropbox's online-only, OneDrive's Files On-Demand) converts
   the files in place, keeping their file IDs; a library folder moved into a sync root; a catalog made before this rule. A full
@@ -586,7 +586,7 @@ The rules:
 
 **Hard links are modelled, not collapsed** (decided 2026-11-25 with the bounded-memory plan's links model, §1.2; not built). Today a second name of a file is counted as a duplicate and not
 recorded (`crates/scan/src/walk.rs`; `claim_identity` at `crates/scan/src/seen.rs:57`), and an existing test pins that
-(`crates/scan/src/tests.rs:352`); step 2 changes that test to expect a link row for the second path. Every name of a file under a
+(`crates/scan/src/tests.rs:352`); step 3 changes that test to expect a link row for the second path. Every name of a file under a
 root is a link (section 5). A hard-linked photo appears in each of
 its folders, as in Explorer; ratings and analysis stay per file. A link not seen by a full pass is deleted, or kept as missing
 when it was its file's last (section 5, A link's `missing`). The walk and the journal pass record each link's listed values
@@ -598,7 +598,7 @@ unreadable (in the validate pass, and at `:1173–1174` in the relist), and `unr
 `..` entry, whose ID is 0, is exempt (`is_dot`, `crates/model/src/name.rs:149`). Z: (Google Drive's virtual drive, FAT32, refused
 as not NTFS) gives nonzero IDs (13 of 13 on `Z:\Meu Drive`, measured 2026-11-14), so the comment at
 `crates/platform/src/dir.rs:508–509` ("`FileIdInfo` fails on FAT32") does not hold for it. `docs/reference/STORAGE.md`'s FAT row
-still says file IDs are unstable; it needs the Z: note and a "not measured" mark (step 8).
+still says file IDs are unstable; it needs the Z: note and a "not measured" mark (step 10).
 
 ### 5. Catalog
 
@@ -620,7 +620,7 @@ and the per-directory state in `folder_journal(folder_id PK → folders, state, 
 
 **Pairing rule C (decided 2026-12-07): one cursor and one doorbell per root and volume.** A journal pass covers every volume its root spans, with one read per volume, and each (root, volume) pair has its own cursor. The cursor is seeded by either of two complete reads of the root (decided 2026-12-05):
 
-- **An MFT read** stores its start position U0 (step 1 of Consistency) as the cursor of each volume it covers, after the flush (step 4 above).
+- **An MFT read** stores its start position U0 (item 1 of Consistency) as the cursor of each volume it covers, after the flush (item 4 above).
 - **A complete walk** of the root takes each volume's journal ID and position before its first listing on that volume, keeps them on its `scans`
   row, and promotes them to `usn_roots` (one row per root and volume) in `finish_scan`'s transaction. Only a walk that completes the root promotes: a
   partial walk, a sub-folder walk or an aborted walk does not. `mark_missing` runs before that transaction, so a crash in
@@ -728,7 +728,7 @@ window overrun).
     (`Grid::edit`); the bordered count and the crop lists count a file once; a reveal and the session's last file select the
     file's first item.
   - **A file under another root is still `Recorded::Foreign` in step 1** (`crates/catalog/src/writers.rs`): a file whose present
-    links are all under another root is that root's, and this root's walk writes no link of it. Step 2 gives it a link in every
+    links are all under another root is that root's, and this root's walk writes no link of it. Step 3 gives it a link in every
     root that lists it.
 - **Root removal** deletes the root's links (today `remove_root` takes the root's files out for good,
   `crates/catalog/src/roots.rs:180`); a file with a link under another root stays, and a file left with no link is deleted.
@@ -901,7 +901,7 @@ place are apart.
 - **Every directory has a folder row** (decided 2026-11-25 with the bounded-memory plan, which overturned its lazy rows; checked
   2026-12-05). The tree holds a row for every directory of a volume, with its identity (volume, file ID) and `parent_id`; the
   bounded-memory plan's `folder_journal` is a side table of those rows. Step 1's code writes the folders that hold media and every
-  folder above them to the volume's root; step 2's walker and step 4's MFT read complete the tree to every directory. The
+  folder above them to the volume's root; step 3's walker and step 7's MFT read complete the tree to every directory. The
   Measurements table counts 827,945 directories on C:, 225,391 on D: and 587,166 on E:, about 1.64 M rows, on the order of
   0.2–0.3 GB at the per-row sizes above. `ScanWriter`, writing the first file into a folder, makes the rows its chain lacks, the
   ones inside the root with the identity the walk read when it entered each; `add_root` makes the chain to the new library folder
@@ -1066,8 +1066,8 @@ called at `:852` and `:934`) and `write_done` (`crates/catalog/src/queue.rs:328`
 `pg_crop::cut` (`crates/crop/src/lib.rs:430`) reaches the catalog through `borders_cut` (called at `crates/crop/src/lib.rs:513`),
 because `replace` (`crates/writeback/src/inplace.rs:36`, called by `cut_original`, `crates/crop/src/lib.rs:565`, at `:591`) has no
 catalog and returns only the new size and mtime. The two callers do not record through one function today: `write_done` calls
-`file_rewritten`; `borders_cut` calls `rewrite_links` (`crates/catalog/src/borders.rs:40`). Step 6's "both callers record through the
-same function" is therefore a change to make, not a fact. Both callers are tested together in step 6. `finish_copy` keeps its unchecked
+`file_rewritten`; `borders_cut` calls `rewrite_links` (`crates/catalog/src/borders.rs:40`). Step 5's "both callers record through the
+same function" is therefore a change to make, not a fact. Both callers are tested together in step 5. `finish_copy` keeps its unchecked
 copy on purpose, since its original may already be partly the temp's. A write that fails before its record is taken is left to the
 journal, which counts its records as external: one extra re-import, and safe.
 
@@ -1082,7 +1082,7 @@ below the position, the later ones at or above it). Folding a write into an olde
 it cannot hide an external write: the copy's handle denies other writers (`open_for_copy`, W2), so no external write happens while it
 is open. A fold before or after that span can only make an external write show up later: with a reader still holding the file open,
 the reasons accumulate, and the close record that reports the external write is written when the last handle closes, above
-`own_usn`, so it counts as external. Step 6 keeps a cross-handle test as a regression check.
+`own_usn`, so it counts as external. Step 5 keeps a cross-handle test as a regression check.
 
 **What the bracket does not cover.** The windows left, none of them a journal issue (line numbers in `crates/writeback/src/lib.rs`,
 checked 2026-12-05):
@@ -1100,7 +1100,7 @@ checked 2026-12-05):
   closes. A turn's copy streams the staged temp made from the bytes read at `:692` (`:745–752`; or, when ExifTool writes the
   orientation, the temp it made in `write_orientation`, `:761`); a rating's copy writes the temp ExifTool made in `write_rating`
   (`:731`); neither can interleave with another program's save. What is left, accepted as a limit: a writer through a memory-mapped
-  view whose last handle is already closed, and kernel-mode writers; nothing at user level can detect them, and step 6 puts a comment
+  view whose last handle is already closed, and kernel-mode writers; nothing at user level can detect them, and step 5 puts a comment
   at the copy site naming them.
 - **W3, from the copy handle's drop at `:850` to the after-stat at `:851`.** An external write in this gap of a few microseconds is
   included in `after`: the catalog records it as ours and carries the analysis over with our hash, and USN reasons cannot separate it
@@ -1144,7 +1144,7 @@ this doorbell.
 
 ## Measurements
 
-Taken elevated with the step 8 harness (`crates/volume/examples/measure.rs`) on 2026-12-02 unless dated otherwise. C: is a SATA SSD
+Taken elevated with the step 10 harness (`crates/volume/examples/measure.rs`) on 2026-12-02 unless dated otherwise. C: is a SATA SSD
 (the system volume), D: an NVMe SSD (data), E: an Exos HDD (the photo library). F: and G: are SATA HDDs, as `docs/reference/IO.md:133` says; `Get-PhysicalDisk` on 2026-12-05 gives SATA for both, and neither is a
 USB disk. The earlier "USB HDDs" in this table was wrong, and the drive-kind figures below are for SATA HDDs.
 
@@ -1243,33 +1243,33 @@ line citations in `writers.rs`, `roots.rs`, `pair.rs`, `queue.rs` and `baseline.
 
 ### Build order
 
-The table gives the order the steps are built in; the plan's step numbers are kept. `Needs` lists the build steps that must land first.
+The table gives the order the steps are built in, and the steps are numbered in that order. `Needs` lists the steps that must land first.
 
-| Build step | Plan step | Status (2026-12-07) | Needs |
+| Build step | Name | Status (2026-12-07) | Needs |
 |---|---|---|---|
 | 0 | Collation | Retired (decided 2026-12-07); the row stays so the numbers hold | none |
-| 1 | Step 1, catalog model | Partly built | none |
+| 1 | Catalog model | Partly built | none |
 | 2 | USN platform (bounded §1.6) | Not built | none |
-| 3 | Step 2, walker | Partly built | 1, 2 |
+| 3 | Walker records links and folders; the entry filter | Partly built | 1, 2 |
 | 4 | Journal pass (bounded §3.9) | Not built | 2, 3 |
-| 5 | Step 6, own-write bracket | Partly built (6.1) | 1, 2; its tests need 4 |
-| 6 | Step 3, parser | Built | none |
-| 7 | Step 4, MFT reader | Partly built | 1, 2, 3, 6 |
-| 8 | Step 5, helper, source, flags | Not built | 2, 4, 7; O1 |
-| 9 | Step 7, live following | Not built | 4, 8 |
-| 10 | Step 8, measure | Partly done | 3, 4, 7, 8; J21 withdrawn |
+| 5 | Own-write bracket | Partly built (5.1) | 1, 2; its tests need 4 |
+| 6 | Parser (`crates/volume`) | Built | none |
+| 7 | MFT reader | Partly built | 1, 2, 3, 6 |
+| 8 | Helper, source, flags | Not built | 2, 4, 7; O1 |
+| 9 | Live following | Not built | 4, 8 |
+| 10 | Measure | Partly done | 3, 4, 7, 8; J21 withdrawn |
 
-Old to new: 1→1, 2→3, 3→6, 4→7, 5→8, 6→5, 7→9, 8→10. Build steps 0, 2 and 4 have no plan step of their own.
+Steps 2 and 4 are the bounded-memory plan's USN platform (§1.6) and journal pass (§3.9). Their headings below point there, so every number from 0 to 10 has a heading.
 
 What the decisions of 2026-12-07 change in each build step:
 
 - **Build step 1:** all journal schema lands here, before any cursor or writer (ledger 1.14–1.15 and J13).
 - **Build step 2:** the USN platform. The walker needs only its `query`; the journal pass needs `first_call` and `probe_entry`. The peak record is step 10.
-- **Build step 3:** the walk's changes (ledger 2.12): seed promotion, `folder_journal` writes, the frontier and the resume guards, `Walked` with `clean` and `volumes`, and no sorter.
+- **Build step 3:** the walk's changes (ledger 3.12): seed promotion, `folder_journal` writes, the frontier and the resume guards, `Walked` with `clean` and `volumes`, and no sorter.
 - **Build step 4:** the journal pass (bounded §3.9): cursor checks, the window, replay, and resume under the guards. Where a file needs one representative link, identity order decides it, not the minimum walk key.
 - **Build step 6** comes before the reader because only the reader depends on the parser.
 - **Build step 7** seeds the cursor from the MFT read (J2). Until then the pass seeds from walks.
-- **Build step 8** routes the journal branch of the source choice to step 4 and needs O1 reconciled before item 5.4.
+- **Build step 8** routes the journal branch of the source choice to step 4 and needs O1 reconciled before row 8.4.
 - **Build step 9:** the doorbell and the eject test (pairing rule C; the eject test below).
 - **Build step 10** runs after steps 7 and 8.
 
@@ -1277,7 +1277,7 @@ What the decisions of 2026-12-07 change in each build step:
 
 Build step 0 is retired (decided 2026-12-07). `collate`, `collation_key`, `is_table_independent` and `collation_ok` are gone, and `crates/` names none of them. The name key stays `PathRules::name_key` (`crates/model/src/rules.rs:287`) with its embedded table. Collisions are recorded, not merged; `CATALOG_SIZE_PLAN.md` (Collisions) holds the rule.
 
-### Step 1. Catalog model: partly built (build step 1; needs nothing)
+### Step 1. Catalog model: partly built (needs nothing)
 
 **Files:** `crates/catalog/src/` (`baseline.sql`: `links` with its indexes and the per-name triggers moved from `files`,
 `volumes.guid_path` and `label`, the folder and root columns, `files_unpaired` re-keyed, the column defaults; `rebuild.rs`: the carry's
@@ -1320,7 +1320,11 @@ an opaque host is refused); and the shared drive bit for anchors 64 and later (`
 
 **Status:** partly built; the state of each item is in ledger rows 1.1–1.15.
 
-### Step 2. Walker records links and folders; the entry filter: partly built
+### Step 2. USN platform: in the bounded-memory plan (§1.6)
+
+The USN platform (`usn.rs`, `token.rs`, `Journal`) is specified in `docs/plans/BOUNDED_MEMORY_PLAN.md` §1.6 and is not built. Its rows in the ledger are J8, J9 and J14, under step 2.
+
+### Step 3. Walker records links and folders; the entry filter: partly built
 
 **Files:** `crates/scan/src/` (`filter.rs`: the entry filter out of `walk.rs`, with the reparse and cloud rules; `walk.rs`;
 `listing.rs` and `fake.rs`: the tag on an entry), `crates/platform/src/dir.rs` (the registered sync roots, and `sync_folder`'s union with
@@ -1329,7 +1333,7 @@ them), `crates/library/src/folders.rs` (the sync-root refusal at add).
 **Work:** the walker records links and a folder row for every directory (section 5.5), keeps the listing's values, adds the unknown
 list to its report, refuses duplicate serials, and follows links whose target passes the root checks (`docs/plans/MOUNT_POINTS_PLAN.md`
 work package 8). `pg-scan` stays its own crate (decided 2026-12-02): it keeps the walk, the filter, the refusals, the MFT read's consumer
-(step 4) and the synthetic bench tree; `pg-library` keeps the scheduling (volume grouping, the source choice, uninterrupted reads, the
+(step 7) and the synthetic bench tree; `pg-library` keeps the scheduling (volume grouping, the source choice, uninterrupted reads, the
 helper's lifetime).
 
 **Build-step changes (build step 3, decided 2026-12-07).** Seed promotion (J1, J17, J23) and `folder_journal` writes (J7); the frontier and the resume guards (bounded §3.2 and §3.9); `Walked` with `clean` and `volumes`, the walk side of pairing rule C; and the sorted sink and the walk keys removed, since nothing in production calls the sorted sink (`crates/scan/src/order.rs:113–135`; no sorter). The walk takes no winner link (bounded §3.9).
@@ -1345,9 +1349,29 @@ the value-truth walker test (after editing a file through its second link, the w
 dedup keep rule (tag `0x80000013` on a fake listing: a new deduplicated photo is added as a plain file); and a real-placeholder check on
 this machine's Dropbox folder (ignored, not in CI).
 
-**Status:** partly built; ledger rows 2.1–2.12. On Windows `Lister::device()` is `None`, so the duplicate-serial check in the walk does not run there (section 1).
+**Status:** partly built; ledger rows 3.1–3.12. On Windows `Lister::device()` is `None`, so the duplicate-serial check in the walk does not run there (section 1).
 
-### Step 3. `crates/volume`: the parser: built (2026-12-02, `7eb43691`)
+### Step 4. Journal pass: in the bounded-memory plan (§3.9)
+
+The journal pass is specified in `docs/plans/BOUNDED_MEMORY_PLAN.md` §3.9 and is not built. Its rows in the ledger are under step 4.
+
+### Step 5. Own-write bracket: partly built, blocked in part (needs build steps 1 and 2; its tests need build step 4)
+
+**Files:** `crates/catalog/src/baseline.sql` (`files.own_usn` and `own_from`, an edit in place), `crates/catalog/src/queue.rs`
+(`file_rewritten` records them), `crates/catalog/src/borders.rs` (`borders_cut` records them), `crates/writeback/src/lib.rs` and
+`crates/writeback/src/inplace.rs` (the bracket start and the `own_usn` read, through `pg_platform::usn`), `crates/crop/src/lib.rs` (the
+`borders_cut` call), and the W2 comment at the copy site. The pass's side of the rule is applied in bounded §3.9's pass (build step 4), which reads these
+columns.
+
+**Tests:** a rating written by the app is not pending again; a rating written while an external change sits inside the bracket is caught
+when the change moves size or mtime; both callers record through the same function (a change: see section 7); the sharing test (a program
+holding the original open for writing makes the copy's open fail, and one that tries to open it during the copy is refused); the
+cross-handle regression test (an external write while a reader holds the file open is reported by its close record, above `own_usn`); the
+content change without mtime (a rewrite at the same size that restores the mtime makes the thumbnails again), with bounded §3.9's pass (build step 4).
+
+**Status:** partly built. Ledger row 5.1, the copy's sharing rule (W2), is built (`crates/platform/src/file.rs`, `open_for_copy`). Ledger rows 5.2 and 5.3 wait: 5.2 for build steps 1 and 2, and the tests for the journal pass (bounded §3.9, build step 4).
+
+### Step 6. `crates/volume`: the parser: built (2026-12-02, `7eb43691`)
 
 **Files:** `crates/volume/src/` (`#![forbid(unsafe_code)]`): `boot.rs` (the boot sector's geometry), `fixup.rs`, `record.rs` (the header,
 the attributes, `$FILE_NAME`, the security ID, the reparse tag, the attribute list), `runs.rs`, `sds.rs` (`$SDS` blocks), and `mft.rs` (the
@@ -1361,9 +1385,9 @@ in an extension record, a mutation test (`crates/volume/src/mutation.rs`), and t
 parses the captured records (`tests/captures/`: directory records read raw from C: and E:, with the bytes past what each uses zeroed) the
 same way: header, attributes, forms, sizes, runs, `$FILE_NAME` values. `cargo deny check licenses bans sources` passes with it.
 
-**Status:** built (build step 6); ledger rows 3.1–3.4.
+**Status:** built (build step 6); ledger rows 6.1–6.4.
 
-### Step 4. The MFT reader, in-process when elevated: partly built (build step 7; needs build steps 1, 2, 3 and 6)
+### Step 7. The MFT reader, in-process when elevated: partly built (needs build steps 1, 2, 3 and 6)
 
 **Work:** the record sweep, the rows and their join, cut to the requested roots and sent root by root, the parent's access check and live
 listings, and U0 as each covered (root, volume) cursor (section 2; pairing rule C).
@@ -1372,7 +1396,7 @@ listings, and U0 as each covered (root, volume) cursor (section 2; pairing rule 
 `$Secure:$SDS`; the join and the order through `pg-spill`), `tools/crate-layers.txt` (`volume: model platform spill`),
 `crates/platform/src/mft.rs` (the volume geometry; `Win32_System_Ioctl` is already in the workspace's `windows-sys` features),
 `crates/scan/src/` (the consumer: the filter, the access check cached per security ID, the live listings, the writes through
-`ScanWriter`, the `VolumeRead` phases), `crates/model/src/progress.rs` (`PassPhase::VolumeRead`). The flags arrive in step 5, so the
+`ScanWriter`, the `VolumeRead` phases), `crates/model/src/progress.rs` (`PassPhase::VolumeRead`). The flags arrive in step 8, so the
 differential test drives the reader through a test entry point. `FSCTL_GET_NTFS_VOLUME_DATA` is read from the root directory's handle (section 2, Geometry).
 
 **Tests:** a parent loop goes to the unknown list (a tree unit test); the flush-consistency test (a file created, and one resized, just
@@ -1390,9 +1414,9 @@ fixture's files, a hard link, a sparse file, a WOF file, a file whose `$DATA` is
 raw after the flush) whose swept values equal the live file's (`GetFileInformationByHandleEx` on the file opened by ID). The differential
 test runs on the test VHD, then on the real drives.
 
-**Status:** partly built (build step 7). The primitives are built (`VolumeReader`, `AlignedBuf`, `flush`, `AccessChecker`, `crates/platform/src/mft/`), and ledger 4.4 is validated: `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated on the root directory's handle (section 2). Ledger 4.1, 4.2 and 4.5 are not built, and 4.3's flush is not wired. The only record sweep is the measurement harness (`records` mode). J2, the U0 seed, lands with this step; until then the pass seeds from walks.
+**Status:** partly built (build step 7). The primitives are built (`VolumeReader`, `AlignedBuf`, `flush`, `AccessChecker`, `crates/platform/src/mft/`), and ledger 7.4 is validated: `FSCTL_GET_NTFS_VOLUME_DATA` answers unelevated on the root directory's handle (section 2). Ledger 7.1, 7.2 and 7.5 are not built, and 7.3's flush is not wired. The only record sweep is the measurement harness (`records` mode). J2, the U0 seed, lands with this step; until then the pass seeds from walks.
 
-### Step 5. `pg-volume.exe`, the pipe and the source choice: not built (build step 8; needs build steps 2, 4 and 7; O1)
+### Step 8. `pg-volume.exe`, the pipe and the source choice: not built (needs build steps 2, 4 and 7; O1)
 
 **Files:** `crates/platform/src/mft.rs` (the `ShellExecuteExW` launch, the pipe server and client, the DACL, the PID checks),
 `crates/library/src/helper.rs` (the helper's lifetime per session, the requests, handing `FullRead`'s stream to the scan and
@@ -1405,10 +1429,10 @@ cost rule and the probe walk, uninterrupted reads), `crates/driver` (`--full`, `
 already imports (its Windows module uses no other), so the module has one binding crate. Checked in the locked `windows-sys` 0.61.2:
 `ShellExecuteExW` is in `Win32::UI::Shell`, `CreateNamedPipeW` in `Win32::System::Pipes`, and the security calls in
 `Win32::Security::Authorization`. This step adds `Win32_UI_Shell`, `Win32_System_Pipes` and `Win32_Security_Authorization` to
-`windows-sys` (`Cargo.toml:71`); `Win32_System_Ioctl` is already there (step 4). `windows` (`Cargo.toml:70`) stays for the WinRT
+`windows-sys` (`Cargo.toml:71`); `Win32_System_Ioctl` is already there (step 7). `windows` (`Cargo.toml:70`) stays for the WinRT
 sync-root call. `VOLUME_OFFLINE_PLAN.md` step 7 added three more features on the same line: `Win32_Devices_DeviceAndDriverInstallation`, `Win32_Devices_Properties` and `Win32_System_Power`.
 
-**Build-step changes (build step 8, decided 2026-12-07).** The journal branch of the source choice routes to build step 4, the pass. The resize request is `ResizeJournal` (item 5.6, J5). O1, the cost-rule figures, must be reconciled before item 5.4.
+**Build-step changes (build step 8, decided 2026-12-07).** The journal branch of the source choice routes to build step 4, the pass. The resize request is `ResizeJournal` (row 8.6, J5). O1, the cost-rule figures, must be reconciled before row 8.4.
 
 **Tests:** the pipe protocol with a fake client in-process (first-instance refusal, DACL, PID check, request frames); the built exe's
 imports (no DLL outside System32, no `LoadLibrary*` or `LdrLoadDll`); the source choice with a fake clock and fake costs (a known root far
@@ -1417,25 +1441,9 @@ keeps its rows, sweeps nothing, and the read scans the root; two roots on one vo
 source for any root); an added root queued behind a running full read, which it does not interrupt; a removed root stops it; changing the
 thumbnail height during a full read does not restart it; `ResizeJournal` resizes a test VHD's journal and keeps its ID.
 
-**Status:** not built; ledger rows 5.1–5.7. `pg-platform`'s `libloading` dependency is unconditional (`crates/platform/Cargo.toml`).
+**Status:** not built; ledger rows 8.1–8.7. `pg-platform`'s `libloading` dependency is unconditional (`crates/platform/Cargo.toml`).
 
-### Step 6. The own-write bracket: partly built, blocked in part (build step 5; needs build steps 1 and 2; its tests need build step 4)
-
-**Files:** `crates/catalog/src/baseline.sql` (`files.own_usn` and `own_from`, an edit in place), `crates/catalog/src/queue.rs`
-(`file_rewritten` records them), `crates/catalog/src/borders.rs` (`borders_cut` records them), `crates/writeback/src/lib.rs` and
-`crates/writeback/src/inplace.rs` (the bracket start and the `own_usn` read, through `pg_platform::usn`), `crates/crop/src/lib.rs` (the
-`borders_cut` call), and the W2 comment at the copy site. The pass's side of the rule is applied in bounded §3.9's pass (build step 4), which reads these
-columns.
-
-**Tests:** a rating written by the app is not pending again; a rating written while an external change sits inside the bracket is caught
-when the change moves size or mtime; both callers record through the same function (a change: see section 7); the sharing test (a program
-holding the original open for writing makes the copy's open fail, and one that tries to open it during the copy is refused); the
-cross-handle regression test (an external write while a reader holds the file open is reported by its close record, above `own_usn`); the
-content change without mtime (a rewrite at the same size that restores the mtime makes the thumbnails again), with bounded §3.9's pass (build step 4).
-
-**Status:** partly built. Ledger row 6.1, the copy's sharing rule (W2), is built (`crates/platform/src/file.rs`, `open_for_copy`). Ledger rows 6.2 and 6.3 wait: 6.2 for build steps 1 and 2, and the tests for the journal pass (bounded §3.9, build step 4).
-
-### Step 7. Live following: not built (build step 9; needs build steps 4 and 8)
+### Step 9. Live following: not built (needs build steps 4 and 8)
 
 **Files:** `crates/platform/src/` (the doorbell: `ReadDirectoryChangesW` on a root, overlapped and cancellable, and the device
 notifications on its handle), `crates/library/src/` (one doorbell per volume a root spans, the debounce, the journal pass it starts).
@@ -1443,11 +1451,11 @@ notifications on its handle), `crates/library/src/` (one doorbell per volume a r
 **Tests:** a change under a root while following gives one debounced journal pass; a change inside a nested mount gives one pass that reads that volume's journal (pairing rule C); a change outside every root gives none; a burst that
 overflows the doorbell's buffer gives one pass that finds every change; the guard is tested through a double that feeds the sequences of the eject test (QUERYREMOVE then QUERYREMOVEFAILED; QUERYREMOVE, REMOVEPENDING, REMOVECOMPLETE; LOCK, DISMOUNT, UNLOCK, REMOVECOMPLETE with no query) and checks the state after each. One real USB safe-eject capture is checked against the double. Following resumes when the volume is attached again.
 
-**Status:** the doorbell, its debounce and the journal-pass runner are not built (ledger 7.1, 7.3). The device-notification source is built by `VOLUME_OFFLINE_PLAN.md` step 7 (ledger 7.2). The guard the doorbell needs is not built; it gains `RemovePending` (`VOLUME_OFFLINE_PLAN.md` lists QueryRemove, RemoveFailed and RemoveComplete). The tests are ledger 7.4; the USB capture is 7.5.
+**Status:** the doorbell, its debounce and the journal-pass runner are not built (ledger 9.1, 9.3). The device-notification source is built by `VOLUME_OFFLINE_PLAN.md` step 7 (ledger 9.2). The guard the doorbell needs is not built; it gains `RemovePending` (`VOLUME_OFFLINE_PLAN.md` lists QueryRemove, RemoveFailed and RemoveComplete). The tests are ledger 9.4; the USB capture is 9.5.
 
-**The eject test.** A scratch VHDX's eject is vetoed before any query, so it cannot assert the removal sequence there, and the veto's cause is not isolated. The test is a double through the guard, plus one real USB safe-eject capture checked against it (ledger 7.4 and 7.5). The probe results are in Probe evidence.
+**The eject test.** A scratch VHDX's eject is vetoed before any query, so it cannot assert the removal sequence there, and the veto's cause is not isolated. The test is a double through the guard, plus one real USB safe-eject capture checked against it (ledger 9.4 and 9.5). The probe results are in Probe evidence.
 
-### Step 8. Measure: partly done (build step 10; needs build steps 3, 4, 7 and 8; J21 withdrawn)
+### Step 10. Measure: partly done (needs build steps 3, 4, 7 and 8; J21 withdrawn)
 
 **Work:** the whole MFT read on E: as built (the sweep, the join and the sends) against the 7.8 min of the sweep alone; the helper's peak
 memory (its `peak_private_bytes`, recorded and not capped, and flat as the volume grows: the same synthetic image at 1× and 10×
@@ -1458,7 +1466,7 @@ to `docs/reference/IO.md`, `docs/reference/STORAGE.md`, PLAN M1 (`docs/plans/PLA
 gains the Z: result as a note beside its FAT row (nonzero file IDs on Google Drive's FAT32 drive), and its FAT row's claim that file IDs are
 unstable is marked as not measured.
 
-**Status:** partly done; ledger rows 8.1–8.5. The index and low-IO rows cannot be reproduced from HEAD (see Measurements). The results are not in `IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md`, and the Z: note and the FAT-row change are not made. The final check (after steps 4–5) has not run.
+**Status:** partly done; ledger rows 10.1–10.5. The index and low-IO rows cannot be reproduced from HEAD (see Measurements). The results are not in `IO.md`, `STORAGE.md`, PLAN M1 or `crates/README.md`, and the Z: note and the FAT-row change are not made. The final check (after steps 7 and 8) has not run.
 
 ## Testing
 
@@ -1467,9 +1475,9 @@ unstable is marked as not measured.
   and non-BMP names; hard links across folders (enough for an `$ATTRIBUTE_LIST`); a fragmented file whose `$DATA` spills into extension
   records; junctions, symlinks and a mount point (followed, the MFT read handing their subtrees to the walk), and one whose target is refused
   (skipped as `LinkRefused`); WOF (made with `FSCTL_SET_EXTERNAL_BACKING`) and sparse files (kept); a file being written; a file created and
-  closed just before the read. This needs the host-disk resolution, which step 1 built (row 1.11), so the test VHD is placed on its host's disk as production does; the MFT read it exercises (step 4) is not built, so the test cannot run yet.
-- **Elevated tests** are `#[ignore = "elevated shell and a test VHD"]` and named `elevated_*`. Steps 3–4's are in `pg-volume`, but for step
-  4's consumer, access, token and progress tests, in `pg-scan`; steps 5–6's are in `pg-library`, and so are step 1's offline and VHD placement
+  closed just before the read. This needs the host-disk resolution, which step 1 built (row 1.11), so the test VHD is placed on its host's disk as production does; the MFT read it exercises (step 7) is not built, so the test cannot run yet.
+- **Elevated tests** are `#[ignore = "elevated shell and a test VHD"]` and named `elevated_*`. Steps 6–7's are in `pg-volume`, but for step
+  7's consumer, access, token and progress tests, in `pg-scan`; steps 5 and 8's are in `pg-library`, and so are step 1's offline and VHD placement
   tests. Run them from an elevated shell with `cargo test -p pg-volume -- --ignored elevated_`, and the same for `pg-scan` and `pg-library`.
   `cargo test --workspace` runs unelevated and does not include them.
 - **Differential:** on the VHD and on D:, E:, F: and G: (scratch catalogs, `PG_CATALOG_DIR`), `--walk` and `--full` agree exactly on files,
@@ -1481,7 +1489,7 @@ unstable is marked as not measured.
 - **Unknowns:** a folder the walker can't list (deny ACL) and an MFT record corrupted in a VHD image read offline: their files stay present,
   and the scan reports the error.
 - **Dedup** is not testable here if `Enable-DedupVolume` is absent on this edition (not re-checked in the 2026-12-05 review); the keep rule for
-  tag `0x80000013` is a unit test with a fake tag (step 2).
+  tag `0x80000013` is a unit test with a fake tag (step 3).
 - **Journal-off and protocol probes** (decided 2026-12-07): J22 (the 1179 path, through the root-directory handle and a mount-point handle) and a protocol probe run on a scratch VHDX, both in an elevated child process. J21 is withdrawn.
 - **Existing suites:** `cargo test --workspace` and `just lint`.
 - **Builds:** `crates/scan/src/`, `crates/catalog/src/` and `crates/library/src/` are edited by other work; each build phase runs only when

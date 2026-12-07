@@ -15,7 +15,7 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 
-# `mft` is the oracle of `tests/capture.rs` (records captured raw from C: and E:). The example `measure` is step 8's
+# `mft` is the oracle of `tests/capture.rs` (records captured raw from C: and E:). The example `measure` is step 10's
 # measurement harness, run by hand, elevated.
 [dev-dependencies]
 mft.workspace = true

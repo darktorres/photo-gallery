@@ -47,8 +47,6 @@ use crate::tally::RoundEnd;
 
 /// How long a root's probe may run before its root is taken as unknown: the lanes collapse to one until it answers.
 const PROBE_DEADLINE: Duration = Duration::from_secs(5);
-/// How long a root's place is kept before it is probed again: an unplugged drive is found back this soon.
-const PLACE_TTL: Duration = Duration::from_secs(15);
 /// How long a retired lane gets to end its round.
 const RETIRE_WAIT: Duration = Duration::from_secs(10);
 /// How long the coordinator waits before it routes again after a round that failed.
@@ -64,11 +62,11 @@ pub(crate) struct Lane {
     roots: Vec<Location>,
 }
 
-/// A root's answer: its place, the table's fingerprint of the root that the probe read (its stamp), and when it came.
+/// A root's answer: its place, and the table's fingerprint of the root that the probe read (its stamp). It holds while the
+/// fingerprint does, and a drive's change reaches the coordinator as an event (the lanes' level-triggered wakes), not as a timer.
 struct Probed {
     place: Place,
     stamp: Fingerprint,
-    at: Instant,
 }
 
 /// A root's probe: its answer, a mark that makes the answer stale, when the probe running now began, and, after a broken
@@ -100,25 +98,23 @@ impl Probe {
     }
 
     /// Whether a probe is due now, and none runs: there is no answer yet, the answer is stale, or it was given against a table
-    /// the root's fingerprint no longer holds (`cur`), or it is older than its life (`PLACE_TTL`, kept until the drives
-    /// notify), or a scan was asked for the root newly (`fresh`), or a broken answer's retry is due.
+    /// the root's fingerprint no longer holds (`cur`), or a scan was asked for the root newly (`fresh`), or a broken answer's
+    /// retry is due. A good answer that holds is not asked again by time: there is no timer that probes a healthy root.
     fn wanted(&self, cur: &Fingerprint, now: Instant, fresh: bool) -> bool {
         self.running.is_none()
             && (fresh
                 || self.stale.is_some()
                 || self.retry_at.is_some_and(|at| at <= now)
-                || self.answer.as_ref().is_none_or(|answer| {
-                    !answer.stamp.still(cur) || now.saturating_duration_since(answer.at) >= PLACE_TTL
-                }))
+                || self.answer.as_ref().is_none_or(|answer| !answer.stamp.still(cur)))
     }
 
-    /// Keeps the answer of a probe that ended (`answered`, given at `answer.at`): a broken one backs off by `Backoff` of the broken
-    /// answers in a row, and a good one resets them. An answer clears a stale mark only when its probe began after the mark
-    /// (`started`): a probe that began before the change may have read the table before it.
-    fn answered(&mut self, answer: Probed, broken: bool, started: Instant) {
+    /// Keeps the answer of a probe that ended at `now`: a broken one backs off by `Backoff` of the broken answers in a row, and
+    /// a good one resets them. An answer clears a stale mark only when its probe began after the mark (`started`): a probe that
+    /// began before the change may have read the table before it.
+    fn answered(&mut self, answer: Probed, broken: bool, started: Instant, now: Instant) {
         self.running = None;
         self.attempts = if broken { self.attempts.saturating_add(1) } else { 0 };
-        self.retry_at = broken.then(|| answer.at + Backoff::default().delay(self.attempts));
+        self.retry_at = broken.then(|| now + Backoff::default().delay(self.attempts));
         if self.stale.is_some_and(|mark| started > mark) {
             self.stale = None;
         }
@@ -126,18 +122,16 @@ impl Probe {
     }
 
     /// When the coordinator must look at this probe again without a wake: a running probe's deadline, while it is still ahead;
-    /// otherwise the answer's expiry or a broken answer's retry, whichever is first. A deadline already past is not a time to
-    /// wake for (the probe's end wakes the coordinator), and a retry is not one while a probe runs.
+    /// otherwise a broken answer's retry. A good answer has no time to wake for: it holds until the table changes or a drive
+    /// notifies. A deadline already past is not a time to wake for (the probe's end wakes the coordinator), and a retry is not
+    /// one while a probe runs.
     fn due(&self, now: Instant) -> Option<Instant> {
         match self.running {
             Some(since) => {
                 let deadline = since + PROBE_DEADLINE;
                 (deadline > now).then_some(deadline)
             }
-            None => {
-                let expiry = self.answer.as_ref().map(|answer| answer.at + PLACE_TTL);
-                [expiry, self.retry_at].into_iter().flatten().min()
-            }
+            None => self.retry_at,
         }
     }
 }
@@ -638,7 +632,7 @@ impl Lanes {
                         // No thread to ask with: the root is unknown, and broken, until a probe can run (one lane, the fail-closed
                         // answer), and it is asked again after a backoff.
                         let probe = reg.probes.entry(key.clone()).or_default();
-                        probe.answered(Probed { place: Place::Unknown, stamp: cur, at: now }, true, now);
+                        probe.answered(Probed { place: Place::Unknown, stamp: cur }, true, now, now);
                     }
                 }
             }
@@ -896,7 +890,7 @@ impl Lanes {
                 {
                     let mut reg = lanes.registry();
                     if let Some(probe) = reg.probes.get_mut(&key) {
-                        probe.answered(Probed { place, stamp, at: Instant::now() }, broken, started);
+                        probe.answered(Probed { place, stamp }, broken, started, Instant::now());
                     }
                 }
                 lanes.wake_coordinator();
@@ -1554,10 +1548,10 @@ mod tests {
         Location::new(1, vec![Name::from("photos")])
     }
 
-    /// A probe whose answer `place` was given against `table` at `at`.
-    fn answered(table: &MountTable, place: Place, at: Instant) -> Probe {
+    /// A probe whose answer `place` was given against `table`.
+    fn answered(table: &MountTable, place: Place) -> Probe {
         Probe {
-            answer: Some(Probed { place, stamp: table.fingerprint(&photos()), at }),
+            answer: Some(Probed { place, stamp: table.fingerprint(&photos()) }),
             ..Probe::default()
         }
     }
@@ -1567,7 +1561,7 @@ mod tests {
         let now = Instant::now();
         let root = photos();
         let before = table(&["E:"], "g1");
-        let probe = answered(&before, Place::Unplugged, now);
+        let probe = answered(&before, Place::Unplugged);
         assert!(!probe.wanted(&before.fingerprint(&root), now, false), "the same table: the answer holds");
         assert!(
             !probe.wanted(&table(&["E:", "F:"], "g1").fingerprint(&root), now, false),
@@ -1579,7 +1573,10 @@ mod tests {
         );
         assert!(probe.wanted(&table(&["E:"], "g2").fingerprint(&root), now, false), "the volume's GUID changed");
         assert!(probe.wanted(&table(&["F:"], "g1").fingerprint(&root), now, false), "the root's own letter is gone");
-        assert!(probe.wanted(&before.fingerprint(&root), now + PLACE_TTL, false), "an answer past its life is asked again");
+        assert!(
+            !probe.wanted(&before.fingerprint(&root), now + Duration::from_secs(3600), false),
+            "an answer that holds is not asked again by time"
+        );
         assert!(probe.wanted(&before.fingerprint(&root), now, true), "a folder newly asked for is probed");
         assert!(Probe::default().wanted(&before.fingerprint(&root), now, false), "a root with no answer is probed");
     }
@@ -1590,9 +1587,26 @@ mod tests {
         // the probes the answer's life and its retry allow, not one per round.
         let now = Instant::now();
         let offline = MountTable::empty(PathRules::Windows);
-        let probe = answered(&offline, Place::Unplugged, now);
+        let probe = answered(&offline, Place::Unplugged);
         let asked = (0..100).filter(|_| probe.wanted(&offline.fingerprint(&photos()), now, false)).count();
-        assert_eq!(asked, 0, "a good answer that holds is not asked again within its life");
+        assert_eq!(asked, 0, "a good answer that holds is not asked again");
+    }
+
+    /// No timer probes a healthy root: a good answer that holds has no time to wake for, and an idle probe has no next time
+    /// at all (the coordinator's `next` is the minimum of these, and an idle coordinator with no retry waits for an event).
+    #[test]
+    fn no_timed_re_probe_of_a_healthy_root_remains() {
+        let now = Instant::now();
+        let before = table(&["E:"], "g1");
+        let probe = answered(&before, Place::Unplugged);
+        let much_later = now + Duration::from_secs(24 * 3600);
+        assert_eq!(probe.due(now), None, "a good answer has no time to wake for");
+        assert_eq!(probe.due(much_later), None, "not a day later either");
+        assert!(
+            !probe.wanted(&before.fingerprint(&photos()), much_later, false),
+            "and the answer is not asked again by time"
+        );
+        assert_eq!(Probe::default().due(now), None, "a root with nothing to probe has no time either");
     }
 
     #[test]
@@ -1616,8 +1630,8 @@ mod tests {
         let root = photos();
         let mounted = table(&["E:"], "g1");
         let mut probe = Probe { running: Some(now), ..Probe::default() };
-        let broken = Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root), at: now };
-        probe.answered(broken, true, now);
+        let broken = Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root) };
+        probe.answered(broken, true, now, now);
         assert_eq!(probe.attempts, 1);
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(5)), "the first broken answer waits the base");
         assert_eq!(probe.due(now), Some(now + Duration::from_secs(5)), "and the coordinator wakes for the retry");
@@ -1625,11 +1639,11 @@ mod tests {
         assert!(probe.wanted(&mounted.fingerprint(&root), now + Duration::from_secs(5), false), "due: asked again");
 
         probe.running = Some(now);
-        probe.answered(Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root), at: now }, true, now);
+        probe.answered(Probed { place: Place::Unknown, stamp: mounted.fingerprint(&root) }, true, now, now);
         assert_eq!(probe.retry_at, Some(now + Duration::from_secs(10)), "each broken answer in a row doubles the wait");
 
         probe.running = Some(now);
-        probe.answered(Probed { place: Place::Unplugged, stamp: MountTable::empty(PathRules::Windows).fingerprint(&root), at: now }, false, now);
+        probe.answered(Probed { place: Place::Unplugged, stamp: MountTable::empty(PathRules::Windows).fingerprint(&root) }, false, now, now);
         assert_eq!(probe.attempts, 0, "a good answer resets the count");
         assert_eq!(probe.retry_at, None, "and there is no retry for it");
     }
@@ -1641,10 +1655,15 @@ mod tests {
         let mounted = table(&["E:"], "g1");
         let fp = mounted.fingerprint(&photos());
         let mut probe = Probe { running: Some(now), stale: Some(mark), ..Probe::default() };
-        probe.answered(Probed { place: Place::Unplugged, stamp: fp.clone(), at: now + Duration::from_secs(2) }, false, now);
+        probe.answered(Probed { place: Place::Unplugged, stamp: fp.clone() }, false, now, now + Duration::from_secs(2));
         assert_eq!(probe.stale, Some(mark), "a probe that began before the change may have read the table before it");
         probe.running = Some(mark + Duration::from_millis(1));
-        probe.answered(Probed { place: Place::Unplugged, stamp: fp.clone(), at: now + Duration::from_secs(3) }, false, mark + Duration::from_millis(1));
+        probe.answered(
+            Probed { place: Place::Unplugged, stamp: fp.clone() },
+            false,
+            mark + Duration::from_millis(1),
+            now + Duration::from_secs(3),
+        );
         assert_eq!(probe.stale, None, "a probe that began after the mark answers for it");
         assert!(!probe.wanted(&fp, now + Duration::from_secs(3), false), "and nothing asks again");
     }

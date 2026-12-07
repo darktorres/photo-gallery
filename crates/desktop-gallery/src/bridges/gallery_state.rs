@@ -5,9 +5,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use cxx_qt_lib::{QRectF, QString, QStringList};
+use cxx_qt_lib::{QList, QRectF, QString, QStringList};
+use pg_app::Legend;
 use pg_client::grid::{Grid, TurnCount};
 use pg_client::revision::{Revisions, Ticket};
+use pg_desktop_core::mount_events::Registration;
 use pg_model::details::Details;
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::{FileId, LinkId};
@@ -103,6 +105,18 @@ pub struct GalleryRust {
     /// The last fit of a file that was made (`fit_outcome`): the file and its error code (0 when the fit was made). One
     /// slot, not a record per file, so it does not grow with the library: only the viewer's item's counts.
     pub last_fit_error: Option<(FileId, i32)>,
+    /// The legend of the volumes, read at each mount change (`volumes_changed`): what the cells and the viewer look up.
+    pub legend: Legend,
+    /// `volumeStates`: each volume's state code by its catalog id (the legend's states). Set when the legend differs.
+    pub volume_states: QList<i32>,
+    /// `volumeNotes`: each volume's tooltip by its catalog id, empty for an online volume.
+    pub volume_notes: QStringList,
+    /// `viewedVolumeState`: the viewer's item's volume state code (`refresh_viewed`).
+    pub viewed_volume_state: i32,
+    /// `viewedVolumeNote`: the viewer's item's volume tooltip, empty while its volume is online.
+    pub viewed_volume_note: QString,
+    /// The mount watch's registration of the model (`follow_volumes`): it lives as long as the model.
+    pub volumes: Option<Registration>,
     /// The list, its rows and the list session (`pg_client::grid`).
     pub grid: Grid,
     /// The details read last, of at most two files (the selection's and the viewer's), newest first, each as the
@@ -170,6 +184,12 @@ impl Default for GalleryRust {
             viewed_fix: false,
             viewed_fit_error: 0,
             last_fit_error: None,
+            legend: Legend::default(),
+            volume_states: QList::default(),
+            volume_notes: QStringList::default(),
+            viewed_volume_state: 0,
+            viewed_volume_note: QString::default(),
+            volumes: None,
             grid: Grid::default(),
             details: Vec::new(),
             details_revisions: Cell::new(Revisions::default()),
@@ -389,5 +409,48 @@ impl<R> Detail<R> {
             Detail::Loaded(value) => Some(value),
             Detail::Loading | Detail::Unavailable => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pg_model::grid::Borders;
+    use pg_model::media::Ext;
+    use pg_model::orientation::Orientation;
+
+    fn entry(id: i64, volume: u32, turns_queued: u32) -> Entry {
+        Entry {
+            link: LinkId::new(id),
+            id: FileId::new(id),
+            mtime: 0,
+            content_gen: 1,
+            turns_queued,
+            volume,
+            width: 4,
+            height: 3,
+            duration_ms: Entry::NO_DURATION,
+            ext: Ext::of("jpg").unwrap(),
+            turns: Turns::NONE,
+            pending_turns: Turns::NONE,
+            rating: None,
+            verdict: None,
+            fix: false,
+            animated: false,
+            orientation: Orientation::UPRIGHT,
+            exif_orientation: Orientation::UPRIGHT,
+            cut: [0; 4],
+            borders: Borders::Unknown,
+        }
+    }
+
+    #[test]
+    fn a_settled_entry_keeps_its_own_volume_when_the_shown_one_is_on_another() {
+        let mut state = GalleryRust::default();
+        // The shown entry is on volume 1 with more queued turns, so it wins the count; the entry itself is on volume 2.
+        let shown = entry(7, 1, 3);
+        let settled = state.settle_turns(vec![entry(7, 2, 1)], |_| Some(shown));
+        assert_eq!(settled[0].turns_queued, 3, "the shown entry's count is the newer one");
+        assert_eq!(settled[0].volume, 2, "the volume is the link's own folder's, not the shown entry's");
     }
 }

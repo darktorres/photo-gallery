@@ -18,9 +18,10 @@ use pg_catalog::VolumeRecord;
 use pg_jobs::events::{Bus, Subscription};
 use pg_jobs::service::{Service, Waker, Woke};
 use pg_model::notice::{MountsFault, Notice, Op, Trigger};
+use pg_model::volume::VolumeState;
 use pg_platform::backoff::Backoff;
 use pg_platform::mounts::{
-    Event, MountSource, MountTable, Mounts, MountsWriter, ReadKey, Sink, SystemReader, Watching,
+    Event, MountSource, MountTable, Mounts, MountsWriter, ReadKey, Sink, Status, SystemReader, Watching,
 };
 
 use crate::catalogs::Catalogs;
@@ -293,6 +294,62 @@ pub struct Snapshot {
     pub table: Arc<MountTable>,
     /// The catalog's volume rows now.
     pub records: Arc<VolumeRecords>,
+}
+
+/// Each volume's state and, for one that is not online, its name (the drive, or the serial while none is known): the
+/// grid's legend, indexed by the catalog's volume id (`volumes.id`). Built from one snapshot, so it is pure. Empty while the
+/// table is unknown (before the first read), and then every volume reads online.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Legend {
+    states: Vec<VolumeState>,
+    names: Vec<Option<String>>,
+}
+
+impl Legend {
+    /// The legend of `snapshot`: one entry per id up to the largest the records hold (volume ids are row numbers, so the
+    /// list is as long as the volumes ever made).
+    pub fn of(snapshot: &Snapshot) -> Legend {
+        if !snapshot.table.known() {
+            return Legend::default();
+        }
+        let rows = snapshot.records.rows();
+        let len = rows.iter().filter_map(|r| usize::try_from(r.id).ok()).max().map_or(0, |max| max + 1);
+        let mut states = vec![VolumeState::Online; len];
+        let mut names = vec![None; len];
+        for row in rows {
+            let Ok(index) = usize::try_from(row.id) else { continue };
+            let state = match snapshot.table.status_of(row.serial) {
+                Status::Online => VolumeState::Online,
+                Status::Offline => VolumeState::Offline,
+                Status::Unavailable => VolumeState::Unavailable,
+            };
+            states[index] = state;
+            if state != VolumeState::Online {
+                names[index] = Some(snapshot.table.volume_name(row.serial));
+            }
+        }
+        Legend { states, names }
+    }
+
+    /// The state of volume `id`: online when the legend does not hold it (an id the records lack reads so).
+    pub fn state(&self, id: i64) -> VolumeState {
+        usize::try_from(id).ok().and_then(|i| self.states.get(i)).copied().unwrap_or_default()
+    }
+
+    /// The name of volume `id` while it is not online, `None` for an online one.
+    pub fn name(&self, id: i64) -> Option<&str> {
+        usize::try_from(id).ok().and_then(|i| self.names.get(i)).and_then(|n| n.as_deref())
+    }
+
+    /// The states, by id (the grid's list).
+    pub fn states(&self) -> &[VolumeState] {
+        &self.states
+    }
+
+    /// The names, by id (`None` for an online volume).
+    pub fn names(&self) -> &[Option<String>] {
+        &self.names
+    }
 }
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
@@ -1049,6 +1106,60 @@ mod tests {
             "the next success clears it"
         );
         watch.stop();
+    }
+
+    fn mounted_at(volume: u64, drive: &str) -> pg_platform::mounts::Mount {
+        pg_platform::mounts::Mount {
+            volume,
+            label: String::new(),
+            guid_path: String::new(),
+            points: vec![pg_platform::mounts::MountPoint::whole(
+                pg_model::rules::PathRules::Windows.parse(drive).unwrap(),
+            )],
+        }
+    }
+
+    fn record(id: i64, serial: u64, label: &str) -> VolumeRecord {
+        VolumeRecord { id, serial, label: label.to_string(), guid_path: String::new() }
+    }
+
+    #[test]
+    fn the_legend_says_each_volume_by_its_mount_its_records_and_its_read() {
+        let rules = pg_model::rules::PathRules::Windows;
+        let records = Arc::new(VolumeRecords::new(vec![
+            record(1, 7, "Photos"),
+            record(2, 9, "Backup"),
+            record(4, 11, "Locked"),
+        ]));
+        let names: BTreeMap<u64, String> = [(9, "Backup".to_string())].into_iter().collect();
+        let unavailable: BTreeSet<u64> = [11].into_iter().collect();
+        let table = MountTable::new(rules, vec![mounted_at(7, "D:")]).with_overlay(&unavailable, &names);
+        let legend = Legend::of(&Snapshot { table: Arc::new(table), records });
+        assert_eq!(legend.state(1), VolumeState::Online);
+        assert_eq!(legend.state(2), VolumeState::Offline);
+        assert_eq!(legend.name(2), Some("Backup"));
+        assert_eq!(legend.name(1), None, "an online volume has no name in the legend");
+        assert_eq!(legend.state(4), VolumeState::Unavailable);
+        assert_eq!(legend.state(3), VolumeState::Online, "an id the records lack reads online");
+        assert_eq!(legend.states().len(), 5, "one entry per id up to the largest");
+    }
+
+    #[test]
+    fn an_unknown_table_gives_an_empty_legend_and_a_replug_changes_the_next_one() {
+        let rules = pg_model::rules::PathRules::Windows;
+        let records = Arc::new(VolumeRecords::new(vec![record(1, 7, "Photos"), record(2, 9, "Backup")]));
+        let unknown =
+            Legend::of(&Snapshot { table: Arc::new(MountTable::unknown(rules)), records: Arc::clone(&records) });
+        assert_eq!(unknown, Legend::default(), "before the first read every volume reads online");
+        assert_eq!(unknown.state(2), VolumeState::Online);
+
+        let away = Arc::new(MountTable::new(rules, vec![mounted_at(7, "D:")]));
+        let back = Arc::new(MountTable::new(rules, vec![mounted_at(7, "D:"), mounted_at(9, "E:")]));
+        let before = Legend::of(&Snapshot { table: away, records: Arc::clone(&records) });
+        let after = Legend::of(&Snapshot { table: back, records: Arc::clone(&records) });
+        assert_eq!(before.state(2), VolumeState::Offline);
+        assert_eq!(after.state(2), VolumeState::Online, "the drive came back: the next legend says so");
+        assert_ne!(before, after);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use pg_model::media::MediaType;
 use pg_model::orientation::Orientation;
 use pg_model::size::ThumbHeight;
 use pg_model::turns::Turns;
+use pg_model::volume::VolumeState;
 use pg_wording::FoundBorders;
 
 use super::qobject;
@@ -149,6 +150,28 @@ impl qobject::GalleryModel {
     /// Whether the item is marked as needing work (`ROLE_FIXES`, the cell's badge).
     pub(super) fn fix(&self, item: i32) -> bool {
         self.entry(item).is_some_and(|i| i.fix)
+    }
+
+    /// The catalog's id of the volume the item's folder is on (`ROLE_VOLUME_IDS`): the index of its state in the legend
+    /// (`volumeStates`). Saturates at `i32::MAX`, which the legend does not hold, so the cell reads it as online.
+    pub(super) fn volume_id(&self, item: i32) -> i32 {
+        self.entry(item).map_or(0, |i| qt_int(i.volume))
+    }
+
+    /// The state of the volume the item's folder is on, from the legend (online for an item with no entry).
+    pub(super) fn volume_state(&self, item: i32) -> VolumeState {
+        self.entry(item).map_or(VolumeState::Online, |i| self.legend.state(i64::from(i.volume)))
+    }
+
+    /// The tooltip for the item's volume (`viewedVolumeNote`): empty while the volume is online.
+    pub(super) fn volume_note(&self, item: i32) -> String {
+        match self.entry(item) {
+            Some(i) => {
+                let id = i64::from(i.volume);
+                pg_wording::volume_note(self.legend.state(id), self.legend.name(id))
+            }
+            None => String::new(),
+        }
     }
 
     /// What the grid marks on a thumbnail besides its rating (the row's `badges`): a video's length (`▶ 1:23`), the

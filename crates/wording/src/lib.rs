@@ -24,6 +24,7 @@ use pg_model::query::{
     BorderFacet, Choice, DateRange, ImportStatus, ListFacet, Query, Range, RatingFilter, Shape, VerdictFilter,
 };
 use pg_model::verdict::Verdict;
+use pg_model::volume::VolumeState;
 use pg_model::yandex::{RequestError, SaveFailure, Saved, SearchError, SimilarNote, YandexStatus};
 
 pub use message::{Message, refused_reason, render};
@@ -448,6 +449,41 @@ fn notice_line_with(notice: &Notice, places: &Places, plain: bool) -> String {
 pub const HINT_SEPARATOR: &str = "ui-hint-separator";
 /// The entry of the status bar's selection line: the item's info, then its rating symbol.
 pub const SELECTION_LINE: &str = "ui-selection-line";
+/// The entry of an offline volume's tooltip, without the drive's name (`locales/en/ui.ftl`).
+pub const VOLUME_OFFLINE: &str = "ui-volume-offline";
+/// The entry of an offline volume's tooltip, naming its drive.
+pub const VOLUME_OFFLINE_NAMED: &str = "ui-volume-offline-named";
+/// The entry of an unavailable volume's tooltip, without the drive's name.
+pub const VOLUME_UNAVAILABLE: &str = "ui-volume-unavailable";
+/// The entry of an unavailable volume's tooltip, naming its drive.
+pub const VOLUME_UNAVAILABLE_NAMED: &str = "ui-volume-unavailable-named";
+/// The status bar's word for a selected item whose volume is offline.
+pub const SELECTION_OFFLINE: &str = "ui-selection-offline";
+/// The status bar's word for a selected item whose volume is unavailable.
+pub const SELECTION_UNAVAILABLE: &str = "ui-selection-unavailable";
+
+/// The grid's tooltip for a volume: why its items can't be opened, naming the drive when `name` is known. Empty for an
+/// online volume, which has no note.
+pub fn volume_note(state: VolumeState, name: Option<&str>) -> String {
+    let (plain, named) = match state {
+        VolumeState::Online => return String::new(),
+        VolumeState::Offline => (VOLUME_OFFLINE, VOLUME_OFFLINE_NAMED),
+        VolumeState::Unavailable => (VOLUME_UNAVAILABLE, VOLUME_UNAVAILABLE_NAMED),
+    };
+    match name {
+        Some(name) => ui(named, 0.0, name, ""),
+        None => ui(plain, 0.0, "", ""),
+    }
+}
+
+/// The status bar's word for a selected item whose volume is not online, `None` for an online one.
+pub fn selection_volume_word(state: VolumeState) -> Option<String> {
+    match state {
+        VolumeState::Online => None,
+        VolumeState::Offline => Some(ui(SELECTION_OFFLINE, 0.0, "", "")),
+        VolumeState::Unavailable => Some(ui(SELECTION_UNAVAILABLE, 0.0, "", "")),
+    }
+}
 
 /// A key hint line: each label's key and label (`locales/en/ui.ftl`), a space between them, the lines joined by the separator
 /// entry.
@@ -596,6 +632,33 @@ mod tests {
     use pg_model::refusal::RefusedReason;
     use pg_model::rules::PathRules;
     use pg_model::write::WriteKind;
+
+    #[test]
+    fn a_volume_that_is_not_online_has_a_note_naming_its_drive_when_it_is_known() {
+        assert_eq!(volume_note(VolumeState::Online, Some("D:")), "", "an online volume has no note");
+        assert_eq!(volume_note(VolumeState::Online, None), "");
+        assert_eq!(volume_note(VolumeState::Offline, None), "Its drive isn't connected");
+        assert_eq!(volume_note(VolumeState::Offline, Some("D:")), "\u{2068}D:\u{2069} isn't connected");
+        assert_eq!(volume_note(VolumeState::Unavailable, None), "Its drive is locked or unreadable");
+        assert_eq!(
+            volume_note(VolumeState::Unavailable, Some("Photos 1A2B")),
+            "\u{2068}Photos 1A2B\u{2069} is locked or unreadable",
+            "a drive name with a space is shown whole, and the duplicate-label disambiguator is kept"
+        );
+    }
+
+    #[test]
+    fn the_selection_line_names_an_offline_or_unavailable_volume_and_no_online_one() {
+        assert_eq!(selection_volume_word(VolumeState::Online), None);
+        assert_eq!(selection_volume_word(VolumeState::Offline).as_deref(), Some("offline"));
+        assert_eq!(selection_volume_word(VolumeState::Unavailable).as_deref(), Some("locked or unreadable"));
+    }
+
+    #[test]
+    fn offline_and_unavailable_are_worded_apart() {
+        assert_ne!(volume_note(VolumeState::Offline, None), volume_note(VolumeState::Unavailable, None));
+        assert_ne!(selection_volume_word(VolumeState::Offline), selection_volume_word(VolumeState::Unavailable));
+    }
 
     #[test]
     fn timecodes_drop_the_hour_until_there_is_one() {

@@ -20,9 +20,12 @@ use super::roles::{
     ROLE_ANIMATED, ROLE_ASPECTS, ROLE_BADGES, ROLE_BORDERS_MARKED, ROLE_CONTENT_HEIGHT, ROLE_CONTENT_WIDTH,
     ROLE_CONTENT_X, ROLE_CONTENT_Y, ROLE_COUNT, ROLE_FIRST, ROLE_FIXES, ROLE_HEIGHT, ROLE_IDS, ROLE_IMAGE_ASPECTS,
     ROLE_NAMES, ROLE_PLAYER_MIRRORED, ROLE_PLAYER_TURNS, ROLE_RATINGS, ROLE_THUMB_URLS, ROLE_THUMBHASH_URLS,
-    ROLE_VERDICTS, row_change_roles,
+    ROLE_VERDICTS, ROLE_VOLUME_IDS, row_change_roles,
 };
+use pg_app::Legend;
 use pg_desktop_core::app;
+use pg_desktop_core::mount_events::Gate;
+use pg_desktop_core::pump;
 use pg_desktop_core::rows::{qt_int, qt_int_exact};
 
 impl qobject::GalleryModel {
@@ -62,6 +65,7 @@ impl qobject::GalleryModel {
             ROLE_RATINGS => QVariant::from(&items.map(|i| self.rating(i)).collect::<QList<i32>>()),
             ROLE_VERDICTS => QVariant::from(&items.map(|i| self.verdict(i)).collect::<QList<i32>>()),
             ROLE_FIXES => QVariant::from(&items.map(|i| self.fix(i)).collect::<QList<bool>>()),
+            ROLE_VOLUME_IDS => QVariant::from(&items.map(|i| self.volume_id(i)).collect::<QList<i32>>()),
             ROLE_BORDERS_MARKED => QVariant::from(&items.map(|i| self.border_marked(i)).collect::<QList<bool>>()),
             ROLE_IMAGE_ASPECTS => QVariant::from(&items.map(|i| self.image_aspect(i)).collect::<QList<f64>>()),
             ROLE_ASPECTS => QVariant::from(&items.map(|i| self.aspect(i)).collect::<QList<f64>>()),
@@ -423,18 +427,21 @@ impl qobject::GalleryModel {
     /// The status bar's selection text and the bordered count, the values the views call for.
     pub(super) fn refresh_derived(mut self: Pin<&mut Self>) {
         let selection = if self.current >= 0 {
-            // The item's marks, in the order rating, verdict, fix mark: the ones it has, separated by a space.
+            // The item's marks, in the order rating, verdict, fix mark, volume: the ones it has, separated by a space.
             let rating = self.rating(self.current);
             let verdict = u8::try_from(self.verdict(self.current)).unwrap_or(0);
-            let mut marks = Vec::new();
+            let mut marks: Vec<String> = Vec::new();
             if rating > 0 {
-                marks.push(pg_wording::rating_symbol(u8::try_from(rating.clamp(0, 5)).unwrap_or(0)));
+                marks.push(pg_wording::rating_symbol(u8::try_from(rating.clamp(0, 5)).unwrap_or(0)).to_string());
             }
             if verdict > 0 {
-                marks.push(pg_wording::verdict_symbol(verdict));
+                marks.push(pg_wording::verdict_symbol(verdict).to_string());
             }
             if self.fix(self.current) {
-                marks.push(pg_wording::FIX_SYMBOL);
+                marks.push(pg_wording::FIX_SYMBOL.to_string());
+            }
+            if let Some(word) = pg_wording::selection_volume_word(self.volume_state(self.current)) {
+                marks.push(word);
             }
             let symbol = marks.join(" ");
             pg_wording::ui(pg_wording::SELECTION_LINE, 0.0, &String::from(&self.info(self.current)), &symbol)
@@ -496,6 +503,10 @@ impl qobject::GalleryModel {
         self.as_mut().set_viewed_verdict(verdict);
         let fix = self.fix(item);
         self.as_mut().set_viewed_fix(fix);
+        let volume = self.volume_state(item);
+        self.as_mut().set_viewed_volume_state(i32::from(volume.code()));
+        let note = self.volume_note(item);
+        self.as_mut().set_viewed_volume_note(QString::from(&note));
         let fit = match (self.file_at(item), self.last_fit_error) {
             (Some(file), Some((fitted, code))) if fitted == file => code,
             _ => 0,
@@ -510,5 +521,46 @@ impl qobject::GalleryModel {
         if self.file_at(self.viewing) == Some(file) {
             self.as_mut().set_viewed_fit_error(code);
         }
+    }
+
+    /// Follows the mount table and the volume records: `volumes_changed` runs on each change, and once now, when the model
+    /// registers (the registration queues a run at once). The registration lives as long as the model.
+    pub(super) fn follow_volumes(mut self: Pin<&mut Self>) {
+        if self.volumes.is_some() {
+            return;
+        }
+        let model = self.qt_thread();
+        let gate = Gate::new();
+        let run = gate.clone();
+        let registration = app::mount_events().register(gate, move || {
+            let run = run.clone();
+            pump::deliver(&model, move |model| {
+                run.taken();
+                model.volumes_changed();
+            });
+        });
+        self.as_mut().rust_mut().volumes = Some(registration);
+    }
+
+    /// The mount table or the volume records changed: the legend is read again. When it differs, its states and notes are
+    /// set (the cells look their volume's state up in them, so no row changes), and the viewer and the status bar read the
+    /// legend again. A legend that is the same sets nothing.
+    fn volumes_changed(mut self: Pin<&mut Self>) {
+        let legend = Legend::of(&app::get().mount_watch().snapshot());
+        if legend == self.legend {
+            return;
+        }
+        let states: QList<i32> = legend.states().iter().map(|s| i32::from(s.code())).collect();
+        let notes: QStringList = legend
+            .states()
+            .iter()
+            .zip(legend.names())
+            .map(|(state, name)| QString::from(&pg_wording::volume_note(*state, name.as_deref())))
+            .collect();
+        self.as_mut().set_volume_states(states);
+        self.as_mut().set_volume_notes(notes);
+        self.as_mut().rust_mut().legend = legend;
+        self.as_mut().refresh_viewed();
+        self.as_mut().refresh_derived();
     }
 }

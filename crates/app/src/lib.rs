@@ -36,7 +36,7 @@ pub mod yandex;
 pub use app::{App, StartReads};
 pub use catalogs::Catalogs;
 pub use config::{Config, MountParts, MountsSource};
-pub use mount_watch::{MountWatch, NoNotifications, Snapshot, Ticket, VolumeRecords, Wait};
+pub use mount_watch::{Legend, MountWatch, NoNotifications, Snapshot, Ticket, VolumeRecords, Wait};
 pub use edit::Edit;
 pub use error::{Error, Result};
 pub use images::{Images, Keep, Thumbnail};

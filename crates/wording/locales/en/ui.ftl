@@ -336,3 +336,12 @@ ui-dev-reload-failed = The QML did not load. Fix the file and save it, and the w
 ui-quit = Quit
 # The selection's status line: the item's info, then its rating symbol
 ui-selection-line = { $text }{ "   " }{ $other }
+# A volume that is not online, as its grid tooltip: the drive's name (when the records know it) is wrapped in isolation marks
+# so it reads the same in a right-to-left line. "Unavailable" here is a volume whose mount cannot be read (locked or unreadable).
+ui-volume-offline = Its drive isn't connected
+ui-volume-offline-named = { "⁨" }{ $text }{ "⁩" } isn't connected
+ui-volume-unavailable = Its drive is locked or unreadable
+ui-volume-unavailable-named = { "⁨" }{ $text }{ "⁩" } is locked or unreadable
+# The status bar's word for the selected item's volume, among its marks.
+ui-selection-offline = offline
+ui-selection-unavailable = locked or unreadable

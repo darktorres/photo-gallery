@@ -36,10 +36,13 @@ pub(super) const ROLE_PLAYER_MIRRORED: i32 = 273;
 pub(super) const ROLE_VERDICTS: i32 = 274;
 /// Whether each item is marked as needing work (the fix mark).
 pub(super) const ROLE_FIXES: i32 = 275;
+/// The catalog's volume id of each item (`Entry.volume`): the cell looks its state up in the model's legend
+/// (`volumeStates`). A value role, so a row whose items change names it too; a mount change names nothing.
+pub(super) const ROLE_VOLUME_IDS: i32 = 276;
 
 /// The roles that name a row's values. The count is last: a row's change names its values in this order, so the count
 /// is the last of them to land (what GridRow's Repeater reads first is then already the new values).
-const VALUE_ROLES: [i32; 19] = [
+const VALUE_ROLES: [i32; 20] = [
     ROLE_IDS,
     ROLE_THUMB_URLS,
     ROLE_THUMBHASH_URLS,
@@ -57,12 +60,13 @@ const VALUE_ROLES: [i32; 19] = [
     ROLE_PLAYER_MIRRORED,
     ROLE_VERDICTS,
     ROLE_FIXES,
+    ROLE_VOLUME_IDS,
     ROLE_FIRST,
     ROLE_COUNT,
 ];
 
 /// Every role with its name in QML (the model's role names).
-pub(super) const ROLE_NAMES: [(i32, &str); 20] = [
+pub(super) const ROLE_NAMES: [(i32, &str); 21] = [
     (ROLE_FIRST, "first"),
     (ROLE_COUNT, "count"),
     (ROLE_IDS, "ids"),
@@ -82,6 +86,7 @@ pub(super) const ROLE_NAMES: [(i32, &str); 20] = [
     (ROLE_PLAYER_MIRRORED, "playerMirrored"),
     (ROLE_VERDICTS, "verdicts"),
     (ROLE_FIXES, "fixes"),
+    (ROLE_VOLUME_IDS, "volumeIds"),
     (ROLE_HEIGHT, "rowHeight"),
 ];
 

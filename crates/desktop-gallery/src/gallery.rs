@@ -109,5 +109,7 @@ impl cxx_qt::Initialize for qobject::GalleryModel {
         fit::set_sink(Some(Arc::new(move |outcome: FitOutcome| {
             pump::deliver(&fit_thread, move |model| model.fit_outcome(outcome.file, outcome.code));
         })));
+        // The volumes' legend follows the mount watch: read now, and again at each mount change (`volumes_changed`).
+        self.as_mut().follow_volumes();
     }
 }

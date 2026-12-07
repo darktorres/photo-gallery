@@ -67,6 +67,7 @@ pub mod turns;
 pub mod upcase;
 pub mod verdict;
 pub mod versions;
+pub mod volume;
 pub mod view;
 pub mod write;
 pub mod yandex;

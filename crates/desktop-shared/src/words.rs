@@ -196,7 +196,20 @@ mod tests {
             used.insert(hint.key_id().to_string());
             used.extend(hint.label_id().map(str::to_string));
         }
-        used.extend([pg_wording::HINT_SEPARATOR, pg_wording::SELECTION_LINE].map(str::to_string));
+        used.extend(
+            [
+                pg_wording::HINT_SEPARATOR,
+                pg_wording::SELECTION_LINE,
+                // A volume that is not online: its tooltip (`volume_note`) and the status bar's word (`selection_volume_word`).
+                pg_wording::VOLUME_OFFLINE,
+                pg_wording::VOLUME_OFFLINE_NAMED,
+                pg_wording::VOLUME_UNAVAILABLE,
+                pg_wording::VOLUME_UNAVAILABLE_NAMED,
+                pg_wording::SELECTION_OFFLINE,
+                pg_wording::SELECTION_UNAVAILABLE,
+            ]
+            .map(str::to_string),
+        );
         used.extend(references());
         // The rating chips' and filter line's "Unrated" is worded by `pg_wording::choice_label`, which is not in the desktop's
         // sources, so it is named here. So are the verdict chips' words and the fix box's choices, which `choice_label`

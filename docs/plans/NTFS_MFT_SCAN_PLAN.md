@@ -1488,5 +1488,3 @@ unstable is marked as not measured.
 - **Existing suites:** `cargo test --workspace` and `just lint`.
 - **Builds:** `crates/scan/src/`, `crates/catalog/src/` and `crates/library/src/` are edited by other work; each build phase runs only when
   no other edit is in progress.
-
-

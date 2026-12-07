@@ -79,6 +79,12 @@ pub(super) fn args(notice: &Notice, places: &Places, nested: &Nested<'_>, a: &mu
             a.set("root", shown(places, root, isolate));
             a.set("error", error.clone());
         }
+        Notice::ScanWaits { root } => {
+            a.set("root", shown(places, root, isolate));
+        }
+        Notice::TempWaits { path } => {
+            a.set("path", shown(places, path, isolate));
+        }
         Notice::ScanNote { root, note, count } => {
             a.set("root", shown(places, root, isolate));
             a.set("kind", note.key());
@@ -118,15 +124,16 @@ pub(super) fn args(notice: &Notice, places: &Places, nested: &Nested<'_>, a: &mu
             a.set("height", height.to_string());
             a.set("made", made.to_string());
         }
-        Notice::BordersCut { saved, skipped, failed, failures, unfinished } => {
+        Notice::BordersCut { saved, skipped, failed, failures, unfinished, offline } => {
             a.set("saved", saved.to_string());
             a.set("skipped", skipped.to_string());
             a.set("failed", *failed);
             // A number too: the entry says "not reached" only when there are some.
             a.set("unfinished", *unfinished);
+            a.set("offline", *offline);
             first_failure(a, places, failures, isolate);
         }
-        Notice::Cropped { folder, saved, skipped, failed, failures, unfinished, changed, missing } => {
+        Notice::Cropped { folder, saved, skipped, failed, failures, unfinished, changed, missing, offline } => {
             a.set("folder", isolated(folder, isolate));
             a.set("saved", saved.to_string());
             a.set("skipped", skipped.to_string());
@@ -136,6 +143,7 @@ pub(super) fn args(notice: &Notice, places: &Places, nested: &Nested<'_>, a: &mu
             // Numbers too: the entry says them only when there are some.
             a.set("changed", *changed);
             a.set("missing", *missing);
+            a.set("offline", *offline);
             first_failure(a, places, failures, isolate);
         }
         Notice::CatalogRebuilt { kept, why, carried } => {
@@ -366,6 +374,7 @@ mod tests {
             unfinished: 0,
             changed: 0,
             missing: 0,
+            offline: 0,
         });
         assert_eq!(text(&a, "folder"), isolate(r"D:\out"));
         assert_eq!(text(&a, "path"), "", "no first failure: nothing to isolate");

@@ -25,6 +25,7 @@ use pg_model::ids::FileId;
 use pg_model::path::PathArena;
 use pg_model::query::{Query, Sort};
 use pg_model::turns::Turns;
+use pg_platform::mounts::MountTable;
 
 /// The tests' result: any error of the crates they use.
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -177,6 +178,46 @@ fn cropped_copies_cut_the_borders_and_leave_the_originals() {
         assert_eq!(Format::sniff(&bytes), Format::sniff(&std::fs::read(&original).unwrap()));
     }
     assert!(!copies.join("b.png").exists() && !copies.join("c.webp").exists());
+}
+
+/// A cut of originals on a drive that isn't connected writes nothing, and counts them `offline`: they had borders to
+/// cut, so they are not "skipped", and they are not missing (their drive may come back).
+#[test]
+fn a_cut_of_originals_on_an_offline_drive_counts_them_offline() -> Result<()> {
+    if !pg_testkit::require_exiftool() {
+        return Ok(());
+    }
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-offline", &["images/sub"]).unwrap();
+    let files = make_files(&dir).unwrap();
+    let (c, found) = library_with_borders(&dir)?;
+    let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
+    let originals: Vec<Vec<u8>> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let none = MountTable::empty(common::mounts().rules());
+    let s = pg_crop::cut(&c, &none, &all, true, &opts(), &Control::new(), &|_: FileId| Ok(true)).unwrap();
+    assert_eq!((s.saved, s.skipped, s.offline, s.failed), (0, 0, all.len(), 0), "{:?}", s.failures);
+    for (path, original) in files.iter().zip(&originals) {
+        assert_eq!(&std::fs::read(path).unwrap(), original, "{path}: an original on an offline drive is left as it was");
+    }
+    Ok(())
+}
+
+/// A save of files on a drive that isn't connected copies nothing, and counts them `offline`, not `missing`.
+#[test]
+fn a_save_of_files_on_an_offline_drive_copies_nothing_and_counts_them_offline() -> Result<()> {
+    if !pg_testkit::require_exiftool() {
+        return Ok(());
+    }
+    let dir = pg_testkit::run_folder_with("scratch_library", "save-offline", &["images/sub"]).unwrap();
+    make_files(&dir).unwrap();
+    let (c, found) = library_with_borders(&dir)?;
+    let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out)?;
+    let none = MountTable::empty(common::mounts().rules());
+    let s = pg_crop::save(&c, &none, &all, &out, &opts(), &Control::new()).unwrap();
+    assert_eq!((s.saved, s.skipped, s.missing, s.offline), (0, 0, 0, all.len()), "{:?}", s.failures);
+    assert_eq!(std::fs::read_dir(&out)?.count(), 0, "no copy is made from an offline drive");
+    Ok(())
 }
 
 /// The files of `make_files`' library folder, scanned, imported and looked at for borders: the catalog, and the files'

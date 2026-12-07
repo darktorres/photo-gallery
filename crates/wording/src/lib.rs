@@ -457,6 +457,8 @@ pub const VOLUME_OFFLINE_NAMED: &str = "ui-volume-offline-named";
 pub const VOLUME_UNAVAILABLE: &str = "ui-volume-unavailable";
 /// The entry of an unavailable volume's tooltip, naming its drive.
 pub const VOLUME_UNAVAILABLE_NAMED: &str = "ui-volume-unavailable-named";
+/// The viewer's words for an animation that couldn't be opened, when its error has no words of its own.
+pub const PLAYER_OPEN_FAILED: &str = "ui-player-error-open";
 /// The status bar's word for a selected item whose volume is offline.
 pub const SELECTION_OFFLINE: &str = "ui-selection-offline";
 /// The status bar's word for a selected item whose volume is unavailable.
@@ -832,6 +834,7 @@ mod tests {
             unfinished: 0,
             changed: 0,
             missing: 0,
+            offline: 0,
         };
         let out = iso("D:/out");
         assert_eq!(worded(&cropped(0, Vec::new())).1, format!("2 saved in {out}; 1 had nothing to crop; none failed"));
@@ -853,6 +856,7 @@ mod tests {
             unfinished: 4,
             changed: 0,
             missing: 0,
+            offline: 0,
         };
         let out = iso("D:/out");
         assert_eq!(
@@ -869,12 +873,13 @@ mod tests {
             unfinished: 0,
             changed: 1,
             missing: 2,
+            offline: 3,
         };
         assert_eq!(
             worded(&gone).1,
             format!(
                 "2 saved in {out}; 1 had nothing to crop; 1 changed on disk since their borders were found, so left as they \
-                 are; 2 no longer in the library; none failed"
+                 are; 2 no longer in the library; 3 on a drive that isn't connected, so not copied; none failed"
             )
         );
     }

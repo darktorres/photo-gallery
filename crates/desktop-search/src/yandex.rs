@@ -166,8 +166,13 @@ impl qobject::YandexSearch {
                 self.as_mut().keep_picks();
                 self.as_mut().rust_mut().photo = None;
                 self.as_mut().show(Results::default());
-                self.as_mut()
-                    .set_status(QString::from(&render(&Message::YandexUnreadablePhoto { error: format!("{err:#}") })));
+                // An original that can't be read says why (its drive isn't connected): that is the reason, not the error's
+                // "original unavailable:" label.
+                let error = match &err {
+                    pg_app::Error::Original(why) => why.clone(),
+                    other => format!("{other:#}"),
+                };
+                self.as_mut().set_status(QString::from(&render(&Message::YandexUnreadablePhoto { error })));
             }
         }
     }

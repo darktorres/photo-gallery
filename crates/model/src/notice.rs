@@ -450,6 +450,9 @@ pub enum NothingKind {
     CropLibraryNotRunning,
     /// A border mark on a file that has no border to mark.
     BorderMarkNoBorders,
+    /// Find similar asked for a photo whose drive isn't connected or can't be read: the photo can't be sent, so nothing is
+    /// searched and the panel is not opened.
+    SimilarOffline,
 }
 
 impl NothingKind {
@@ -459,6 +462,7 @@ impl NothingKind {
             NothingKind::CropNoBorders => "crop-no-borders",
             NothingKind::CropLibraryNotRunning => "crop-library-not-running",
             NothingKind::BorderMarkNoBorders => "border-mark-no-borders",
+            NothingKind::SimilarOffline => "similar-offline",
         }
     }
 }
@@ -608,6 +612,12 @@ pub enum Notice {
         #[serde(default, skip_serializing_if = "core::ops::Not::not")]
         walk: bool,
     },
+    /// A scan of a library folder whose drive isn't connected: it waits for the drive, and is walked when the drive is back.
+    /// Said each time a walk is asked for it (a rescan, or adding the folder again).
+    ScanWaits {
+        /// The library folder that waits.
+        root: Location,
+    },
     /// What a scan of a folder counted that the user may want to know, `count` of them. A condition of the folder is
     /// kept; what one walk did is an event ([`ScanNote::lifecycle`]).
     ScanNote {
@@ -661,6 +671,9 @@ pub enum Notice {
         /// How many are missing from the library, so were left as they are.
         #[serde(default)]
         missing: u64,
+        /// How many are on a drive that isn't connected, so were left as they are (not missing: the drive may come back).
+        #[serde(default)]
+        offline: u64,
     },
     /// A crop job that failed before it could save anything.
     CropFailed {
@@ -682,6 +695,9 @@ pub enum Notice {
         /// end.
         #[serde(default)]
         unfinished: u64,
+        /// How many originals are on a drive that isn't connected, so were not cut (not skipped: they had borders to cut).
+        #[serde(default)]
+        offline: u64,
     },
     /// A cut that failed before it could change anything.
     CutFailed {
@@ -871,6 +887,12 @@ pub enum Notice {
     /// An event, keyless (the folder may be gone by the next try).
     TempLeftBehind {
         /// The temporary copy that is still on disk.
+        path: Location,
+    },
+    /// A temporary copy that a discard could not delete because its drive isn't connected: it is still on disk, and is deleted
+    /// when the drive is back (the record stays for the next start). Not a file in use.
+    TempWaits {
+        /// The temporary copy, on the drive that isn't connected.
         path: Location,
     },
     /// The library folder itself was asked to be revealed, which the window refuses (a file's folder can be revealed, the
@@ -1397,6 +1419,13 @@ kinds! {
     source: Source::Scan,
     lifecycle: if *walk { Keeping::State(Some(root), None, Resolver::RootWalk) } else { Keeping::Event },
     root: Some(root);
+    // A walk asked for an offline folder says so (the drive is the reason, and the walk runs when it is back): an event,
+    // as each request is.
+    ScanWaits { root } => "scan-waits",
+    level: Level::Warning,
+    source: Source::Scan,
+    lifecycle: Keeping::Event,
+    root: Some(root);
     ScanNote { root, note } => "scan-note",
     level: if note.is_warning() { Level::Warning } else { Level::Info },
     source: Source::Scan,
@@ -1446,6 +1475,7 @@ kinds! {
     source: match what {
         NothingKind::BorderMarkNoBorders => Source::Borders,
         NothingKind::CropNoBorders | NothingKind::CropLibraryNotRunning => Source::Crop,
+        NothingKind::SimilarOffline => Source::App,
     },
     lifecycle: Keeping::Transient,
     root: None;
@@ -1571,6 +1601,11 @@ kinds! {
     lifecycle: Keeping::Event,
     root: None;
     TempLeftBehind {} => "temp-left-behind",
+    level: Level::Warning,
+    source: Source::Writeback,
+    lifecycle: Keeping::Event,
+    root: None;
+    TempWaits {} => "temp-waits",
     level: Level::Warning,
     source: Source::Writeback,
     lifecycle: Keeping::Event,
@@ -1907,6 +1942,7 @@ impl Notice {
                 unfinished: 2,
                 changed: 1,
                 missing: 2,
+                offline: 1,
             },
             Notice::CropFailed { error: error() },
             Notice::CatalogRebuilt {
@@ -1977,6 +2013,7 @@ impl Notice {
                     panicked: false,
                 }],
                 unfinished: 3,
+                offline: 2,
             },
             Notice::CutFailed { error: error() },
             Notice::FolderRemovalUnfinished {
@@ -2000,6 +2037,8 @@ impl Notice {
             Notice::WriteCopyLost { file: r"D:\Photos\a.jpg".into() },
             Notice::PrefsNotRead { path: r"D:\Gallery\gallery.json".into(), error: "access is denied".into() },
             Notice::MountsUnreadable { fault: MountsFault::ReadFailed },
+            Notice::ScanWaits { root: root.clone() },
+            Notice::TempWaits { path: sample_location(&["Photos", ".a.jpg.rating.pg-write"]) },
         ]
     }
 }
@@ -2100,6 +2139,8 @@ mod tests {
             Notice::FolderRemovalUnfinished { .. } => 49,
             Notice::CacheNotSwept { .. } => 51,
             Notice::MountsUnreadable { .. } => 66,
+            Notice::ScanWaits { .. } => 67,
+            Notice::TempWaits { .. } => 68,
             Notice::CacheNotRead { .. } => 52,
             Notice::NothingToDo { .. } => 53,
             Notice::TempLeftBehind { .. } => 54,
@@ -2116,7 +2157,7 @@ mod tests {
         }
     }
 
-    const KINDS: usize = 67;
+    const KINDS: usize = 69;
 
     #[test]
     fn the_thumbs_pass_literal_is_its_key() {
@@ -2489,10 +2530,18 @@ mod tests {
             unfinished: 0,
             changed: 0,
             missing: 0,
+            offline: 0,
         };
         assert_eq!(cropped(0).level(), Level::Info);
         assert_eq!(cropped(1).level(), Level::Warning);
-        let cut = |failed| Notice::BordersCut { saved: 0, skipped: 0, failed, failures: Vec::new(), unfinished: 0 };
+        let cut = |failed| Notice::BordersCut {
+            saved: 0,
+            skipped: 0,
+            failed,
+            failures: Vec::new(),
+            unfinished: 0,
+            offline: 0,
+        };
         assert_eq!(cut(0).level(), Level::Info);
         assert_eq!(cut(1).level(), Level::Warning);
         let scan_note = |note| Notice::ScanNote { root: root.clone(), note, count: 1 };

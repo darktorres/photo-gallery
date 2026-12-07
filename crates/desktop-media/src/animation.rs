@@ -124,8 +124,15 @@ impl qobject::AnimationPlayer {
         match path {
             Ok(path) => self.as_mut().start_player(file_id, path),
             Err(err) => {
-                let text = format!("{err:#}");
-                tracing::warn!("file {}: {text}", file.get());
+                // The HUD gets words, not the error's text (which can carry the file's path): an original that can't be read
+                // says why, and anything else says the file couldn't be opened. The error is logged whole.
+                tracing::warn!("file {}: {err:#}", file.get());
+                let text = match &err {
+                    pg_app::Error::Original(why) => {
+                        pg_wording::player_error(&pg_model::player::PlayerError::Unreadable { text: why.clone() })
+                    }
+                    _ => pg_wording::ui(pg_wording::PLAYER_OPEN_FAILED, 0.0, "", ""),
+                };
                 self.animation_failed(file_id, &text);
             }
         }

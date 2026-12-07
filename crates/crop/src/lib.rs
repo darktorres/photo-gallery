@@ -111,6 +111,8 @@ pub struct Stats {
     pub changed: usize,
     /// The files that are missing from the library, or no longer in it: left as they are.
     pub missing: usize,
+    /// The files whose drive isn't connected: nothing is copied from them, and they are not missing (their drive may come back).
+    pub offline: usize,
     /// The files that failed, the first of them kept in `failures`.
     pub failed: usize,
     /// The first failures, each with its file, up to `FAILURES_KEPT`; `failed` counts them all. A panic on a file is a
@@ -220,8 +222,16 @@ pub fn save_with(
         .map_err(|e| Error::Invalid(format!("the folder for the copies isn't a path: {e}")))?;
     let roots: Vec<Location> = catalog.roots()?.into_iter().map(|r| r.location).collect();
     let volume_folders = VolumeFolders::read(catalog, mounts)?;
-    let mut stats =
-        Stats { saved: 0, skipped: 0, changed: 0, missing: 0, failed: 0, failures: Vec::new(), remaining: Vec::new() };
+    let mut stats = Stats {
+        saved: 0,
+        skipped: 0,
+        changed: 0,
+        missing: 0,
+        offline: 0,
+        failed: 0,
+        failures: Vec::new(),
+        remaining: Vec::new(),
+    };
     let mut jobs = Vec::with_capacity(ids.len());
     // The files whose borders' flags the Upgrade is still recomputing (D32): not done, so queued again, not skipped.
     let mut waiting = Vec::new();
@@ -250,8 +260,8 @@ pub fn save_with(
         };
         let (location, full) = located(rules, mounts, &source, &mut paths)?;
         let Some(full) = full else {
-            // Its drive isn't connected: not here to copy, as a missing file.
-            stats.missing += 1;
+            // Its drive isn't connected: not here to copy, and not missing (the drive may come back).
+            stats.offline += 1;
             tracing::trace!(file = id.get(), outcome = "offline", "crop.save.file");
             continue;
         };
@@ -378,6 +388,8 @@ pub struct CutStats {
     pub saved: usize,
     /// Nothing to cut now (no borders, marked, changed since), or not in the catalog any more.
     pub skipped: usize,
+    /// The originals whose drive isn't connected: not cut, and not skipped (they had something to cut; the drive is away).
+    pub offline: usize,
     /// The files that failed, the first of them kept in `failures`.
     pub failed: usize,
     /// The first failures, each with its file, up to `FAILURES_KEPT`; `failed` counts them all.
@@ -440,7 +452,7 @@ pub fn cut(
 }
 
 /// [`cut`], with the ExifTool program named (see [`save_with`]). Each original is read and written where `mounts` puts
-/// it; one whose volume is mounted nowhere is skipped (it is cut when its drive is back and it is asked again).
+/// it; one whose volume is mounted nowhere is counted `offline` (it is cut when its drive is back and it is asked again).
 #[expect(clippy::too_many_arguments, reason = "the pass's inputs, each its own")]
 pub fn cut_with(
     program: &OsStr,
@@ -476,7 +488,7 @@ pub fn cut_with(
         };
         let (location, full) = located(rules, mounts, &source, &mut paths)?;
         let Some(full) = full else {
-            stats.skipped += 1;
+            stats.offline += 1;
             tracing::trace!(file = id.get(), outcome = "offline", "crop.cut.file");
             continue;
         };

@@ -3,7 +3,7 @@
 {"kind":"round-failed","error":"access is denied"}
 {"kind":"round-panicked","message":"index out of bounds"}
 {"kind":"cache-full","height":220,"made":40}
-{"kind":"cropped","folder":"D:\\Crops","saved":5,"skipped":1,"failed":1,"failures":[{"path":{"volume":7,"parts":["Photos","a.jpg"]},"error":"unexpected end of file","panicked":false}],"unfinished":2,"changed":1,"missing":2}
+{"kind":"cropped","folder":"D:\\Crops","saved":5,"skipped":1,"failed":1,"failures":[{"path":{"volume":7,"parts":["Photos","a.jpg"]},"error":"unexpected end of file","panicked":false}],"unfinished":2,"changed":1,"missing":2,"offline":1}
 {"kind":"crop-failed","error":"access is denied"}
 {"kind":"catalog-rebuilt","kept":"D:\\Gallery\\catalog.sqlite.bad","why":"table files: column added","carried":{"carried":"rows","files":1200,"folders":2}}
 {"kind":"catalog-not-closed","error":"access is denied"}
@@ -44,7 +44,7 @@
 {"kind":"file-no-longer-in-library"}
 {"kind":"update-available","version":"1.2.0"}
 {"kind":"session-not-read","error":"access is denied"}
-{"kind":"borders-cut","saved":4,"skipped":1,"failed":1,"failures":[{"path":{"volume":7,"parts":["Photos","c.png"]},"error":"may be incomplete","panicked":false}],"unfinished":3}
+{"kind":"borders-cut","saved":4,"skipped":1,"failed":1,"failures":[{"path":{"volume":7,"parts":["Photos","c.png"]},"error":"may be incomplete","panicked":false}],"unfinished":3,"offline":2}
 {"kind":"cut-failed","error":"access is denied"}
 {"kind":"folder-removal-unfinished","folder":{"volume":7,"parts":["Photos"]},"temp":{"volume":7,"parts":["Photos",".a.jpg.rating.pg-write"]}}
 {"kind":"changes-unseen","error":"access is denied"}
@@ -64,3 +64,5 @@
 {"kind":"write-copy-lost","file":"D:\\Photos\\a.jpg"}
 {"kind":"prefs-not-read","path":"D:\\Gallery\\gallery.json","error":"access is denied"}
 {"kind":"mounts-unreadable","fault":"read-failed"}
+{"kind":"scan-waits","root":{"volume":7,"parts":["Photos"]}}
+{"kind":"temp-waits","path":{"volume":7,"parts":["Photos",".a.jpg.rating.pg-write"]}}

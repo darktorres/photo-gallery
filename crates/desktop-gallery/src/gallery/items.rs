@@ -60,6 +60,13 @@ impl qobject::GalleryModel {
         pg_desktop_core::rows::to_row(self.grid.positions_of(FileId::new(file_id)).first().copied())
     }
 
+    /// The volume state of the file's item in the list, `None` when the file is not in the list. The list's entries carry
+    /// the volume, so this is read without a catalog or mount read: a window's action on a file gates on it.
+    pub fn file_volume_state(&self, file_id: i64) -> Option<VolumeState> {
+        let item = self.index_of(file_id);
+        self.is_item(item).then(|| self.volume_state(item))
+    }
+
     /// Width ÷ height, as laid out (`ROLE_ASPECTS`).
     pub(super) fn aspect(&self, item: i32) -> f64 {
         self.entry(item).map_or(1.0, |i| layout::clamp_aspect(i.aspect()))

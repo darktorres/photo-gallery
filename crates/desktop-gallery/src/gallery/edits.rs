@@ -13,6 +13,7 @@ use pg_model::notice::{EditOp, NothingKind, Notice, Op};
 use pg_model::rating::Rating;
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
+use pg_model::volume::VolumeState;
 
 use super::qobject;
 use pg_desktop_core::rows::qt_int;
@@ -329,9 +330,11 @@ impl qobject::GalleryModel {
     }
 
     /// The listed files whose borders were found (and not marked as not a border, nor rejected: `is_bordered`), each once:
-    /// a file at two links is cropped once.
+    /// a file at two links is cropped once. An entry counts only on an online volume: a file on an offline drive can't be
+    /// copied or cut now, so the dialogs' counts leave it out up front (the library still says so for a drive that goes
+    /// away after the request).
     fn borders_found(&self) -> Vec<FileId> {
-        self.grid.files(is_bordered)
+        self.grid.files(|e| is_bordered(e) && self.legend.state(i64::from(e.volume)) == VolumeState::Online)
     }
 
     /// Hands those files to `act` when there are any, and returns how many there are.

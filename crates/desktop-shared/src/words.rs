@@ -207,6 +207,8 @@ mod tests {
                 pg_wording::VOLUME_UNAVAILABLE_NAMED,
                 pg_wording::SELECTION_OFFLINE,
                 pg_wording::SELECTION_UNAVAILABLE,
+                // An animation that couldn't be opened (`desktop-media`'s HUD words).
+                pg_wording::PLAYER_OPEN_FAILED,
             ]
             .map(str::to_string),
         );

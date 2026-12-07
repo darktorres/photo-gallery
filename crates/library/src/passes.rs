@@ -265,6 +265,8 @@ impl Pass<Cx<'_>> for Scans {
                 // was (a flap back online is not lost, and a folder on an offline volume is not walked again at CPU speed).
                 Err(ScanError::Refused(reason)) => {
                     if matches!(reason, RefusedReason::VolumeOffline) {
+                        // Said, so the rescan (or adding the folder again) that asked for it is not silent: the walk waits for the drive.
+                        cx.inner.notify(Notice::ScanWaits { root: path.clone() });
                         cx.inner.hand(Handed::Refused { path: path.clone(), table: Arc::clone(&table) });
                     }
                 }

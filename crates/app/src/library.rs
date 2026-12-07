@@ -717,7 +717,9 @@ impl LibraryService {
         // (the catalog kept it in the discard's transaction), is deleted at the next start, and is said here.
         for temp in &discarded.temps {
             if let Some(temp) = self.unlink_leftover(temp) {
-                self.inbox.post(Notice::TempLeftBehind { path: temp });
+                // One on a drive that isn't connected waits for the drive; any other that can't be deleted is in use (or worse).
+                let away = self.mounts().table().full(&temp).is_none();
+                self.inbox.post(if away { Notice::TempWaits { path: temp } } else { Notice::TempLeftBehind { path: temp } });
             }
         }
         // The thumbnails of the files the discard dropped (section 10, D11). A sweep that fails is said as its own state,

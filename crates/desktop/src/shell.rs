@@ -27,12 +27,13 @@ use pg_client::revision::{Revisions, Ticket};
 use pg_client::sort::choice_index;
 use pg_model::ids::{FileId, FileStamp};
 use pg_model::location::Location;
-use pg_model::notice::{Notice, Op, ViewOp};
+use pg_model::notice::{Notice, NothingKind, Op, ViewOp};
 use pg_model::rating::Rating;
 use pg_model::size::{Factor, GridWidth, RowHeight, Scale};
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
 use pg_model::view::SavedView;
+use pg_model::volume::VolumeState;
 
 use crate::test_hooks::{self, Hook};
 use pg_desktop_core::app;
@@ -751,9 +752,21 @@ impl qobject::Shell {
                 self.as_mut().later(move |shell| shell.select_requested(item));
             }
             // The window opens its similar-search panel on the file, and the search starts there.
+            // The photo's drive is checked on the model's lane first: a photo that is offline or unreadable is said, and the
+            // panel neither opens nor clears its results. A photo not in the list is searched as before (its read says why).
             Command::FindSimilar(file) => {
                 let file_id = pg_model::num::signed(file.get());
-                self.as_mut().later(move |shell| shell.similar_requested(file_id));
+                let shell = self.qt_thread();
+                gallery::post(move |model| {
+                    let searchable = model.file_volume_state(file.get()).is_none_or(|state| state == VolumeState::Online);
+                    pg_desktop_core::pump::deliver(&shell, move |s| {
+                        if searchable {
+                            s.similar_requested(file_id);
+                        } else {
+                            app::post(Notice::NothingToDo { what: NothingKind::SimilarOffline });
+                        }
+                    });
+                });
             }
             Command::FindSimilarCommandLine => {
                 self.as_mut().later(|shell| shell.similar_command_line_requested());

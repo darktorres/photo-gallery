@@ -67,3 +67,5 @@
 | `write-copy-lost` | error | writeback | event | — | — | — |
 | `prefs-not-read` | warning | prefs | event | — | — | — |
 | `mounts-unreadable` | warning | library | state | — | `next-success(mounts)` | — |
+| `scan-waits` | warning | scan | event | — | — | yes |
+| `temp-waits` | warning | writeback | event | — | — | — |

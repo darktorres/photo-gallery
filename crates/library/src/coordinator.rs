@@ -990,6 +990,7 @@ impl Lanes {
                             unfinished: count_u64(s.remaining.len()),
                             changed: count_u64(s.changed),
                             missing: count_u64(s.missing),
+                            offline: count_u64(s.offline),
                         });
                         if s.remaining.is_empty() {
                             Done::Finished
@@ -1029,6 +1030,7 @@ impl Lanes {
                         failed: count_u64(s.failed),
                         failures: s.failures.into_iter().map(cap_error).collect(),
                         unfinished: count_u64(s.remaining.len()),
+                        offline: count_u64(s.offline),
                     });
                     if s.remaining.is_empty() { Done::Finished } else { Done::Stopped(Job::Cut(s.remaining)) }
                 }

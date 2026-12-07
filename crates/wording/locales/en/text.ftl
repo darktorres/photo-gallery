@@ -241,6 +241,10 @@ msg-details-not-logged = Writing them to { $log } failed ({ $error }).
 # `mount-refused`, `root-refused`: now the folders of `scan-folders-failed`) have no words.
 msg-notice-scan-failed-title = A scan failed
 msg-notice-scan-failed-body = { $root }: { $error }
+msg-notice-scan-waits-title = A scan is waiting for its drive
+msg-notice-scan-waits-body = { $root } is on a drive that isn't connected: it is scanned when the drive is back.
+msg-notice-temp-waits-title = A temporary copy is waiting for its drive
+msg-notice-temp-waits-body = It holds an edit that was being written, and it is on a drive that isn't connected. It is kept at { $path }, and it is deleted when the drive is back.
 msg-notice-scan-note-title = { $kind ->
     [duplicates] Duplicate paths skipped
     [reparse] Links indexed without being followed
@@ -272,6 +276,9 @@ msg-notice-cropped-body = { $saved } saved in { $folder }; { $skipped } had noth
 }{ $missing ->
     [0] {""}
    *[other] ; { $missing } no longer in the library
+}{ $offline ->
+    [0] {""}
+   *[other] ; { $offline } on a drive that isn't connected, so not copied
 }; { $failed ->
     [0] none failed
    *[other] { $failed } failed, the first: { $path }: { $error }
@@ -282,7 +289,10 @@ msg-notice-cropped-body = { $saved } saved in { $folder }; { $skipped } had noth
 msg-notice-crop-failed-title = Saving cropped copies failed
 msg-notice-crop-failed-body = { $error }
 msg-notice-borders-cut-title = Borders cut from the originals
-msg-notice-borders-cut-body = { $saved } cut in place; { $skipped } had nothing to cut; { $failed ->
+msg-notice-borders-cut-body = { $saved } cut in place; { $skipped } had nothing to cut{ $offline ->
+    [0] {""}
+   *[other] ; { $offline } on a drive that isn't connected, so not cut
+}; { $failed ->
     [0] none failed
    *[other] { $failed } failed, the first: { $path }: { $error }
 }{ $unfinished ->
@@ -294,11 +304,13 @@ msg-notice-cut-failed-body = { $error }
 msg-notice-nothing-to-do-title = { $what ->
     [crop-no-borders] Nothing to crop
     [crop-library-not-running] Nothing cropped
+    [similar-offline] Find similar didn't search
    *[border-mark-no-borders] No border to mark
 }
 msg-notice-nothing-to-do-body = { $what ->
     [crop-no-borders] None of the selected files has borders to crop, so no copy was saved.
     [crop-library-not-running] The library's background work isn't running, so no copy was saved.
+    [similar-offline] This photo's drive isn't connected, or its mount can't be read, so there is no photo to send.
    *[border-mark-no-borders] This file has no border to mark.
 }
 msg-notice-catalog-rebuilt-title = The catalog was rebuilt

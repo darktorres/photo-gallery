@@ -130,7 +130,7 @@ eval = [
     "Pygments==2.21.0",
     "python-dateutil==4.0.0",
     "pyyaml==6.0.4",
-    "regex==2026.12.2",
+    "regex==2026.12.6",
     "rich==15.0.0",
     "safetensors==0.8.0",
     "setuptools==84.2.1",

@@ -383,6 +383,11 @@ msg-notice-rescan-failed-title = The library couldn't be scanned again
 msg-notice-rescan-failed-body = { $error }
 msg-notice-library-unavailable-title = The background work couldn't start
 msg-notice-library-unavailable-body = Nothing is scanned, imported or written into the files: { $error }
+msg-notice-mounts-unreadable-title = The drives aren't being followed
+msg-notice-mounts-unreadable-body = { $fault ->
+    [read] The drive list could not be read, so a drive connected or removed since may still show as it was. It is read again on the next change or request.
+   *[devices] The system's device notifications are unavailable, so a drive connected or removed is seen only when the drive list is read again.
+}
 msg-notice-changes-unseen-title = The window can't see the library's changes
 msg-notice-changes-unseen-body = Changes made in the background won't show until the app is started again: { $error }
 msg-notice-folders-unreadable-title = The library's folders couldn't be read

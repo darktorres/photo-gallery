@@ -35,3 +35,4 @@
 | `session-not-read` | — | `next-success(session)` |
 | `cache-not-swept` | — | `next-success(sweep)` |
 | `cache-not-read` | — | `next-success(cache-read)` |
+| `mounts-unreadable` | — | `next-success(mounts)` |

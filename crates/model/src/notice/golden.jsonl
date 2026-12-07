@@ -63,3 +63,4 @@
 {"kind":"copied"}
 {"kind":"write-copy-lost","file":"D:\\Photos\\a.jpg"}
 {"kind":"prefs-not-read","path":"D:\\Gallery\\gallery.json","error":"access is denied"}
+{"kind":"mounts-unreadable","fault":"read-failed"}

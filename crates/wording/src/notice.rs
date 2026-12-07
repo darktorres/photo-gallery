@@ -8,7 +8,7 @@
 
 use fluent_bundle::FluentArgs;
 use pg_model::location::Location;
-use pg_model::notice::{Carried, FileFailure, LedgerCounts, Notice, Source};
+use pg_model::notice::{Carried, FileFailure, LedgerCounts, MountsFault, Notice, Source};
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::Path as RulePath;
 use pg_model::write::WriteKind;
@@ -227,6 +227,13 @@ pub(super) fn args(notice: &Notice, places: &Places, nested: &Nested<'_>, a: &mu
         Notice::FolderRefused { folder, reason } => {
             a.set("folder", shown_path(places, folder, isolate));
             a.set("reason", (nested.refused)(reason));
+        }
+        Notice::MountsUnreadable { fault } => {
+            // The body's select on `fault` (`msg-notice-mounts-unreadable-body`): a word, not the variant's name.
+            a.set("fault", match fault {
+                MountsFault::ReadFailed => "read",
+                MountsFault::DevicesUnavailable => "devices",
+            });
         }
         Notice::FolderRemovalUnfinished { folder, temp } => {
             a.set("folder", shown(places, folder, isolate));

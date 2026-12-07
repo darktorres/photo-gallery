@@ -889,6 +889,12 @@ pub enum Notice {
         /// Why the background work couldn't start.
         error: String,
     },
+    /// The drives can't be followed as they change: the drive list could not be read, or the system's device
+    /// notifications are unavailable (`fault`). Kept until the next successful read while the notifications work.
+    MountsUnreadable {
+        /// Which of the two it is.
+        fault: MountsFault,
+    },
     /// The window's thread for the library's changes couldn't start: the changes the background work makes won't show
     /// until the app is started again.
     ChangesUnseen {
@@ -1123,6 +1129,8 @@ pub enum Op {
     Reload,
     /// The filter bar's counts.
     Facets,
+    /// The mounts worker's read of the drives (and of its device notifications).
+    Mounts,
     /// The folder tree.
     Tree,
     /// The window's save of its session.
@@ -1161,6 +1169,7 @@ impl Op {
             Op::Edit(EditOp::Verdict) => "edit-verdict",
             Op::Edit(EditOp::Fix) => "edit-fix",
             Op::Sweep => "sweep",
+            Op::Mounts => "mounts",
             Op::CacheRead => "cache-read",
         }
     }
@@ -1182,6 +1191,17 @@ pub enum Trigger {
     StoreRecovered,
     /// The preferences were saved.
     Save,
+}
+
+/// Why the drives can't be followed (`Notice::MountsUnreadable`): the drive list could not be read, or the system's device
+/// notifications are unavailable. The words differ by it (`msg-notice-mounts-unreadable-body`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MountsFault {
+    /// The drive list could not be read.
+    ReadFailed,
+    /// The system's device notifications are unavailable: changes to the drives are seen only when the list is read again.
+    DevicesUnavailable,
 }
 
 /// Whether `trigger` clears a kept state whose resolver is `resolver`. [`Resolver::RootWalk`] and
@@ -1569,6 +1589,11 @@ kinds! {
     level: Level::Error,
     source: Source::Library,
     lifecycle: Keeping::Event,
+    root: None;
+    MountsUnreadable {} => "mounts-unreadable",
+    level: Level::Warning,
+    source: Source::Library,
+    lifecycle: Keeping::State(None, None, Resolver::NextSuccess(Op::Mounts)),
     root: None;
     ChangesUnseen {} => "changes-unseen",
     level: Level::Error,
@@ -1974,6 +1999,7 @@ impl Notice {
             Notice::Copied,
             Notice::WriteCopyLost { file: r"D:\Photos\a.jpg".into() },
             Notice::PrefsNotRead { path: r"D:\Gallery\gallery.json".into(), error: "access is denied".into() },
+            Notice::MountsUnreadable { fault: MountsFault::ReadFailed },
         ]
     }
 }
@@ -2073,6 +2099,7 @@ mod tests {
             Notice::CutFailed { .. } => 48,
             Notice::FolderRemovalUnfinished { .. } => 49,
             Notice::CacheNotSwept { .. } => 51,
+            Notice::MountsUnreadable { .. } => 66,
             Notice::CacheNotRead { .. } => 52,
             Notice::NothingToDo { .. } => 53,
             Notice::TempLeftBehind { .. } => 54,
@@ -2089,7 +2116,7 @@ mod tests {
         }
     }
 
-    const KINDS: usize = 66;
+    const KINDS: usize = 67;
 
     #[test]
     fn the_thumbs_pass_literal_is_its_key() {

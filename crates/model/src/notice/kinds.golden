@@ -66,3 +66,4 @@
 | `copied` | info | app | transient | — | — | — |
 | `write-copy-lost` | error | writeback | event | — | — | — |
 | `prefs-not-read` | warning | prefs | event | — | — | — |
+| `mounts-unreadable` | warning | library | state | — | `next-success(mounts)` | — |

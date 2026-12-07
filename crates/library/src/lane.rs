@@ -49,16 +49,11 @@ pub(crate) fn streak_of<S: PartialEq>(failures: u32, failed_in: Option<&S>, stat
     Streak { failures, demoted: failures >= DEMOTE_AFTER && failed_in == Some(state) }
 }
 
-/// The first wait after a failed round (section 3); each failure in a row doubles it, up to [`BACKOFF_CAP_SECS`].
-const BACKOFF_FIRST_SECS: u64 = 5;
-/// The longest wait after failed rounds: a failure that stays is tried this often, with no give-up (goal 3).
-const BACKOFF_CAP_SECS: u64 = 60;
-
-/// The wait after `failures` failed rounds in a row: 5, 10, 20, 40 and then 60 seconds, from then on. None after none.
+/// The wait after `failures` failed rounds in a row: 5, 10, 20, 40 and then 60 seconds, from then on (the shared policy,
+/// `pg_platform::backoff::Backoff`: the first wait after a failure is 5 seconds, each failure in a row doubles it, and a
+/// failure that stays is tried once a minute, with no give-up). None after none.
 pub(crate) fn failure_backoff(failures: u32) -> Option<Duration> {
-    let doublings = failures.checked_sub(1)?;
-    let factor = 1u64.checked_shl(doublings.min(16)).unwrap_or(u64::MAX);
-    Some(Duration::from_secs(BACKOFF_FIRST_SECS.saturating_mul(factor).min(BACKOFF_CAP_SECS)))
+    (failures > 0).then(|| pg_platform::backoff::Backoff::default().delay(failures))
 }
 
 /// The earliest of two deadlines, either of which may be absent.

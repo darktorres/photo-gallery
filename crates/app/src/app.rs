@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use pg_jobs::events::Bus;
-use pg_platform::mounts::Mounts;
+use pg_platform::mounts::SystemReader;
 use pg_thumbcache::{Effect, ThumbCache};
 
 use crate::catalogs::Catalogs;
 use crate::config::{Config, MountsSource};
+use crate::mount_watch::{MountWatch, NoNotifications};
 use crate::edit::Edit;
 use crate::error::{Error, Result};
 use crate::images::Images;
@@ -55,6 +56,8 @@ pub struct App {
     /// The thumbnail cache, shared with the library's threads and closed at shutdown (`shutdown` closes it, and the
     /// last clone to go closes it too).
     thumbs: Arc<ThumbCache>,
+    /// The drives: the mount watch, stopped first at shutdown (its workers read the catalog and post notices).
+    mount_watch: Arc<MountWatch>,
     catalogs: Arc<Catalogs>,
     prefs: Arc<PrefStore>,
     images: Images,
@@ -109,16 +112,19 @@ impl App {
         // The catalog folder as SQLite opens it (an alias in the home for a folder it can't name).
         let layout = config.layout.for_sqlite().map_err(|e| Error::Failed(format!("{}: {e}", shown.display())))?;
         let catalog_path = layout.catalog_path();
-        // Where the volumes are mounted: the one holder every part of the app opens the catalog's locations by. The system's
-        // table is read here, and its writer (kept by the library) reads it again when a drive comes or goes; a test's holder
-        // has none.
-        let (mounts, mounts_writer) = match &config.mounts {
-            MountsSource::System => {
-                let (mounts, writer) = Mounts::open_system();
-                (mounts, Some(writer))
-            }
-            MountsSource::Fixed(mounts) => (mounts.clone(), None),
+        // Where the volumes are mounted: the one holder every part of the app opens the catalog's locations by, kept current by
+        // the mount watch. The first read is made here, before the catalog opens, so the catalog's locations are placed by
+        // the drives as they are; a test's holder has no source and no workers.
+        let (mount_watch, registration) = match config.mounts {
+            MountsSource::System => MountWatch::start(Box::new(NoNotifications), SystemReader::system()),
+            MountsSource::Injected(parts) => MountWatch::start(parts.source, parts.reader),
+            MountsSource::Fixed(mounts) => (MountWatch::fixed(mounts), None),
         };
+        if let Some(e) = registration.filter(|e| e.kind() != std::io::ErrorKind::Unsupported) {
+            tracing::warn!(error = %e, "the drives' device notifications are unavailable");
+        }
+        let mount_watch = Arc::new(mount_watch);
+        let mounts = mount_watch.mounts().clone();
         let keeper = pg_library::open_catalog(&layout, mounts.table())?;
         let catalog_id = keeper.catalog_id()?;
         let rebuilt = keeper.rebuilt().cloned();
@@ -127,6 +133,7 @@ impl App {
         // The journal of the user's inbox writes is in the home, beside the preferences: it does not depend on the catalog,
         // which may be locked or on a drive that is not connected.
         let inbox = Inbox::start(catalog_path.clone(), config.layout.home().join(JOURNAL_FILE))?;
+        mount_watch.attach(catalogs.clone(), inbox.clone());
         if let Some(r) = rebuilt {
             inbox.post(r.notice());
         }
@@ -170,8 +177,7 @@ impl App {
         let library = Arc::new(LibraryService::new(
             catalog_path,
             catalogs.clone(),
-            catalogs.mounts().clone(),
-            mounts_writer,
+            Arc::clone(&mount_watch),
             thumbs.clone(),
             inbox.clone(),
             inbox.retries_replayed(),
@@ -185,6 +191,7 @@ impl App {
             inbox,
             forwarder: Mutex::new(Some(forwarder)),
             thumbs,
+            mount_watch,
             images,
             views: Views::new(catalogs.clone(), saved),
             edit: Edit::new(catalogs.clone(), prefs.clone(), library.clone()),
@@ -206,6 +213,11 @@ impl App {
     /// The catalog connections, and a file's path as the system holds it.
     pub fn catalogs(&self) -> &Catalogs {
         &self.catalogs
+    }
+
+    /// The drives: the table every part of the app reads, the reads that refresh it, and its changes.
+    pub fn mount_watch(&self) -> &Arc<MountWatch> {
+        &self.mount_watch
     }
 
     /// The preferences: read them, and change them and save them.
@@ -281,6 +293,9 @@ impl App {
         if self.shut.swap(true, Ordering::AcqRel) {
             return;
         }
+        // The drives stop first: their workers write the catalog's names and post notices, so they end before the inbox and
+        // the catalog connections close.
+        self.mount_watch.stop();
         self.thumbs.close();
         // The cache's last events are posted before the inbox writes what it has queued and stops.
         if let Some(forwarder) = self.forwarder.lock().unwrap_or_else(PoisonError::into_inner).take()
@@ -359,6 +374,21 @@ mod tests {
         assert!(path_of(&mounts, &offline).is_err());
     }
 
+    // The failure says why the path can't be had: an unread table is not "not connected", which the read would contradict.
+    #[test]
+    fn path_of_says_why_a_file_cannot_be_opened() {
+        let mounts = pg_catalog::fixture::test_mounts(pg_platform::native::PATH_RULES);
+        let path = pg_platform::native::PATH_RULES.parse_bytes(b"D:\\a\\b.jpg").unwrap();
+        let location = mounts.locate(&path).expect("the test's drive is mounted");
+        let unread = pg_platform::mounts::MountTable::unknown(pg_platform::native::PATH_RULES);
+        let message = path_of(&unread, &location).unwrap_err().to_string();
+        assert!(message.contains("not been read yet"), "{message}");
+        assert!(!message.contains("isn't connected"), "{message}");
+        let offline = pg_model::location::Location::new(0xDEAD, location.parts().to_vec());
+        let message = path_of(&mounts, &offline).unwrap_err().to_string();
+        assert!(message.contains("isn't connected"), "{message}");
+    }
+
     // A file the catalog holds opens by its exact path, through the app's catalog connections: a folder and a name with
     // no UTF-8 form (a lone surrogate on Windows, a raw byte on Unix).
     #[test]
@@ -411,5 +441,77 @@ mod tests {
         drop(app);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!dir.exists());
+    }
+
+    // A folder on a drive the table doesn't know yet is added once the drives are read again: the add waits for that read
+    // (the ticket) and then locates the folder. Its drive comes into the listing only once the test asks, so the add's first
+    // try (against the table as it was) is refused and the second is not.
+    #[cfg(windows)]
+    #[test]
+    fn an_add_on_a_drive_the_table_lacks_waits_for_the_drives_to_be_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use pg_platform::mounts::{Identify, Identity, Listed, Listing, MountPoint, Probe, ReadKey, SystemReader};
+
+        use crate::config::MountParts;
+
+        let dir = pg_testkit::run_folder("scratch_app", "add-waits-for-drives").unwrap();
+        let folder = dir.join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        let drive = dir.to_string_lossy()[..2].to_string();
+        let present = Arc::new(AtomicBool::new(false));
+        let listing: Listing = {
+            let (present, drive) = (Arc::clone(&present), drive.clone());
+            Arc::new(move || {
+                if !present.load(Ordering::SeqCst) {
+                    return Ok(Vec::new());
+                }
+                let guid = r"\\?\Volume{77}\".to_string();
+                Ok(vec![Listed {
+                    guid_path: guid.clone(),
+                    points: vec![MountPoint::whole(pg_model::rules::PathRules::Windows.parse(&drive).unwrap())],
+                    key: ReadKey::volume_guid(&guid),
+                    device: None,
+                    fstype: String::new(),
+                    preset: None,
+                }])
+            })
+        };
+        let identify: Identify = Arc::new(|_| {
+            Ok(Probe::Identified(Identity { volume: 77, device: None, label: Some("Photos".to_string()) }))
+        });
+        let parts = MountParts {
+            source: Box::new(NoNotifications),
+            reader: SystemReader::new(listing, identify),
+        };
+        let app = App::open(Config { mounts: MountsSource::Injected(parts), ..Config::in_home(&dir) }).unwrap();
+
+        // The drive is there now, but the table is only replaced by a read, which the add asks for.
+        present.store(true, Ordering::SeqCst);
+        let added = app.library().add_folder(&folder).expect("the add waits for the read and locates the folder");
+        assert_eq!(added.location.volume(), 77, "the folder is on the drive the read found");
+        assert!(added.new);
+
+        // The add made the volume's row, after the read that found the drive: a request for the records writes its name
+        // (the label and the GUID path the drive gave), and the records then hold it.
+        app.mount_watch().request_records();
+        // The records worker writes the drive's name into its row (it panics with the wait if it doesn't).
+        pg_testkit::wait_until(
+            std::time::Duration::from_secs(10),
+            || "the drive's name in the records",
+            || {
+                app.catalogs()
+                    .with_catalog(|c| c.volume_records())
+                    .map(|rows| {
+                        rows.iter().any(|r| r.serial == 77 && r.label == "Photos" && r.guid_path == r"\\?\Volume{77}\")
+                    })
+                    .unwrap_or(false)
+            },
+        );
+
+        app.shutdown();
+        drop(app);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -26,12 +26,14 @@ use pg_model::progress::Progress;
 use pg_model::removal::Begun;
 use pg_model::size::ThumbHeight;
 use pg_platform::drive::SystemDrives;
-use pg_platform::mounts::{Mounts, MountsWriter};
+use pg_platform::mounts::Mounts;
+use pg_model::refusal::RefusedReason;
 use pg_thumbcache::ThumbCache;
 use pg_writeback::{WriteStatus, Writer};
 
 use crate::catalogs::Catalogs;
 use crate::error::{Error, Result, failed};
+use crate::mount_watch::{MountWatch, Wait};
 use crate::retry_wake::RetryWake;
 
 /// How long a stop waits for the job's file (or batch) in progress. A file that takes longer to read is left to end
@@ -384,6 +386,9 @@ impl Library {
     }
 }
 
+/// How long an add of a folder on a volume the table doesn't know waits for the drives to be read again.
+const ADD_WAIT: Duration = Duration::from_secs(15);
+
 /// The library's service: the job and the writer, started on first use, and the folder operations, which work on the catalog
 /// whether or not the job has started.
 pub struct LibraryService {
@@ -405,12 +410,9 @@ pub struct LibraryService {
     /// Set by the inbox when it replayed a queued Retry at the app's start: the job is woken once it starts, for the
     /// files the Retry marked.
     retry_wake: Arc<RetryWake>,
-    /// Where the volumes are mounted (the system's table): a folder added is located by it, the job and the writer
-    /// open the catalog's locations by it, and the words show them by it.
-    mounts: Arc<Mounts>,
-    /// The writer of `mounts` when the app reads the system's table (the drives change); `None` for a holder a test made.
-    /// A folder added reads the drives again first, through it.
-    mounts_writer: Option<MountsWriter>,
+    /// Where the volumes are mounted: a folder added is located by its table, the job and the writer open the catalog's
+    /// locations by it, and the words show them by it. The watch keeps the table current, and reads the drives on request.
+    mount_watch: Arc<MountWatch>,
 }
 
 impl LibraryService {
@@ -418,8 +420,7 @@ impl LibraryService {
     pub(crate) fn new(
         catalog_path: PathBuf,
         catalogs: Arc<Catalogs>,
-        mounts: Arc<Mounts>,
-        mounts_writer: Option<MountsWriter>,
+        mount_watch: Arc<MountWatch>,
         thumbs: Arc<ThumbCache>,
         inbox: Arc<dyn NoticeSink>,
         retry_wake: Arc<RetryWake>,
@@ -436,14 +437,13 @@ impl LibraryService {
             start: Mutex::new(start),
             cell: OnceLock::new(),
             retry_wake,
-            mounts,
-            mounts_writer,
+            mount_watch,
         }
     }
 
     /// Where the volumes are mounted: the table the job and the words read.
     pub fn mounts(&self) -> &Arc<Mounts> {
-        &self.mounts
+        self.mount_watch.mounts()
     }
 
     /// Sets the passes each round runs. Before the job starts it is the job's first setting; after, the next round uses it.
@@ -487,7 +487,7 @@ impl LibraryService {
             self.heights.clone(),
             self.features.clone(),
             self.inbox.clone(),
-            self.mounts.clone(),
+            self.mounts().clone(),
             start.clone(),
         )?;
         // The scans asked for before the app quit are walked now: their requests are kept until each complete walk ends.
@@ -539,13 +539,11 @@ impl LibraryService {
 
     /// Add a folder to the library, at the path given (exact): normalized, located on its volume, and scanned. Returns
     /// the folder (its location and its real path) and whether it was new; a folder already in the library is
-    /// rescanned. The mounts are read again first: the folder may be on a drive that came since they were.
+    /// rescanned. A folder whose volume the table doesn't know may be on a drive that came since the drives were read: the
+    /// drives are read again and the add tried once more (the wait is for that read, not for the catalog).
     pub fn add_folder(&self, path: &std::path::Path) -> Result<Added> {
-        if let Some(writer) = &self.mounts_writer {
-            writer.refresh();
-        }
         let add = || -> Result<Added> {
-            let mounts = self.mounts.table();
+            let mounts = self.mounts().table();
             self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(
                 |e| match e {
                     AddError::Refused { folder, reason } => Error::FolderRefused { folder, reason },
@@ -555,6 +553,20 @@ impl LibraryService {
             )
         };
         let added = match add() {
+            // The volume isn't in the table: the drives are read again, and the add is tried once more when that read has
+            // finished. A read that fails, or that doesn't finish in time, says so.
+            Err(Error::FolderRefused { folder, reason: RefusedReason::NoStableIdentity })
+                if self.mounts().table().locate(&folder).is_none() =>
+            {
+                let ticket = self.mount_watch.request_read();
+                match self.mount_watch.wait_for(ticket, Instant::now() + ADD_WAIT) {
+                    Wait::Read => add()?,
+                    Wait::Failed => return Err(Error::Failed("the drives could not be read".to_string())),
+                    Wait::Timeout | Wait::Stopped => {
+                        return Err(Error::FolderRefused { folder, reason: RefusedReason::NoStableIdentity });
+                    }
+                }
+            }
             // A removal kept for its unfinished writes refuses the add. With the library not running nothing else finishes
             // it, so the removals are finished here, and the add is tried again.
             Err(Error::FolderRefused { .. }) if self.running().is_none() => {
@@ -596,7 +608,7 @@ impl LibraryService {
     /// when it can't be deleted (its drive isn't connected, or it is in use) the record stays for the next start, and its
     /// location is returned so the caller says so.
     fn unlink_leftover(&self, temp: &Location) -> Option<Location> {
-        let mounts = self.mounts.table();
+        let mounts = self.mounts().table();
         match pg_writeback::discard_temps(&mounts, std::slice::from_ref(temp)).into_iter().next() {
             Some((at, e)) => {
                 tracing::warn!("{}: the temp file wasn't deleted: {e:#}", mounts.show(&at));

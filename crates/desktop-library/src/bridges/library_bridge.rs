@@ -65,6 +65,12 @@ pub mod qobject {
         #[cxx_name = "addPicked"]
         fn add_picked(self: Pin<&mut Library>);
 
+        /// The window was activated: the drives are read again when the system gives the app no device notifications, so a
+        /// drive that came while the window was away is seen. Asked for, not waited for.
+        #[qinvokable]
+        #[cxx_name = "refreshDrives"]
+        fn refresh_drives(self: Pin<&mut Library>);
+
         /// The Remove button, after the window asks: the folder at `row` of `roots` is the one a `confirmRemove` removes. Returns
         /// the folder's text for the dialog (`""` for none). The folder is kept by its id and exact path, not by the row.
         #[qinvokable]

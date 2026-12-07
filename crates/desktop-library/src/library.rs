@@ -356,9 +356,35 @@ impl qobject::Library {
         }
     }
 
-    /// Add the folder at `path` (exact), and say so when it was already there, or why it wasn't added.
-    fn add_path(mut self: Pin<&mut Self>, path: &Path) {
-        match app::get().library().add_folder(path) {
+    /// Add the folder at `path` (exact). The add runs on its own thread: it may wait for the drives to be read again
+    /// (`LibraryService::add_folder`), and the window's thread does not wait on them. The outcome is said on the window's
+    /// thread (`folder_added`).
+    fn add_path(self: Pin<&mut Self>, path: &Path) {
+        let window = self.qt_thread();
+        let path = path.to_path_buf();
+        let spawned = std::thread::Builder::new().name("add folder".into()).spawn(move || {
+            let outcome = app::get().library().add_folder(&path);
+            pg_desktop_core::pump::deliver(&window, move |window| window.folder_added(outcome));
+        });
+        if let Err(e) = spawned {
+            app::post(Notice::FolderNotAdded { error: pg_model::notice::error_text(&e) });
+        }
+    }
+
+    /// The window was activated: the drives are read again when the system gives the app no device notifications, so a
+    /// drive that came while the window was away is seen. Asked for, not waited for: the window's thread does not wait on a
+    /// read.
+    pub fn refresh_drives(self: Pin<&mut Self>) {
+        let watch = app::get().mount_watch();
+        if !watch.devices_notify() {
+            let _ = watch.request_read();
+        }
+    }
+
+    /// The outcome of an add, said on the window's thread: a folder already there is rescanned (the app scans it either way),
+    /// and why a folder wasn't added is said.
+    fn folder_added(mut self: Pin<&mut Self>, outcome: pg_app::Result<pg_app::Added>) {
+        match outcome {
             Ok(added) => {
                 // A folder already in the library is rescanned (the app scans it either way): a scan is asked for while the
                 // library runs.

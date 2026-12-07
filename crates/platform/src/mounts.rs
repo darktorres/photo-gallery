@@ -80,6 +80,32 @@ pub enum Status {
     Unavailable,
 }
 
+/// Whether a location can be opened now, and if not, why: the one answer every action on an item that is offline gives.
+/// The names are the volume's name ([`MountTable::volume_name`]): a drive letter, or the serial while none is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reachability {
+    /// The system opens the location through a mount.
+    Reachable,
+    /// Its volume is not mounted: it is not connected.
+    Offline(String),
+    /// Its volume is named by the records but its mount can't be read: it is locked or unreadable.
+    Unavailable(String),
+    /// No read of the drives has succeeded, so nothing is known about the volume.
+    UnknownTable,
+}
+
+impl Reachability {
+    /// Why the location at `shown` (its path as the user reads it) can't be opened, or `None` when it can.
+    pub fn reason(&self, shown: &str) -> Option<String> {
+        match self {
+            Reachability::Reachable => None,
+            Reachability::Offline(_) => Some(format!("{shown}: its drive isn't connected")),
+            Reachability::Unavailable(_) => Some(format!("{shown}: the drive is locked or unreadable")),
+            Reachability::UnknownTable => Some("the drives have not been read yet".to_string()),
+        }
+    }
+}
+
 /// What a root folder's place on its volume is, at one table: the volume's GUID, the mount point the system opens the root
 /// through (`None` when the volume is offline), and the mount points of the volume that show the root's place, sorted. A
 /// root's fingerprint changes only when its mount point or its volume's GUID changes; an added letter that shows another
@@ -276,6 +302,21 @@ impl MountTable {
         let point = self.mount_of(loc.volume())?.points.iter().find(|p| self.rules.is_under(loc.place(), &p.shows))?;
         let rest = loc.parts().get(point.shows.parts.len()..).unwrap_or_default();
         Some(RulePath { anchor: point.at.anchor.clone(), parts: point.at.parts.iter().chain(rest).cloned().collect() })
+    }
+
+    /// Whether `loc` can be opened at this table (see [`Reachability`]). An unknown table answers so, whatever it lists.
+    pub fn reachability(&self, loc: &Location) -> Reachability {
+        if !self.known {
+            return Reachability::UnknownTable;
+        }
+        if self.full(loc).is_some() {
+            return Reachability::Reachable;
+        }
+        let name = self.volume_name(loc.volume());
+        match self.status_of(loc.volume()) {
+            Status::Unavailable => Reachability::Unavailable(name),
+            Status::Offline | Status::Online => Reachability::Offline(name),
+        }
     }
 
     /// What `loc`'s place is on its volume at this table (see [`Fingerprint`]). Total: an offline volume's fingerprint has
@@ -924,6 +965,25 @@ mod tests {
         assert_eq!(table.locate(&path(w, r"E:\shared\x")), None, "a refused mount locates nothing");
         assert_eq!(table.locate(&path(w, r"G:\x")), None, "an unready mount locates nothing");
         assert_eq!(table.locate(&path(w, r"D:\x")).map(|l| l.volume()), Some(1));
+    }
+
+    #[test]
+    fn reachability_gives_the_one_answer_for_each_state() {
+        let w = PathRules::Windows;
+        let table = MountTable::new(w, vec![mount(1, &["D:"])])
+            .with_overlay(&BTreeSet::from([2]), &BTreeMap::from([(3, "F:".to_string())]));
+        let at = |volume: u64| Location::new(volume, vec![Name::from("photos")]);
+        assert_eq!(table.reachability(&at(1)), Reachability::Reachable);
+        assert_eq!(table.reachability(&at(2)), Reachability::Unavailable("[0000000000000002]".into()));
+        assert_eq!(table.reachability(&at(3)), Reachability::Offline("F:".into()), "named by its drive");
+        let unknown = MountTable::unknown(w).with_overlay(&BTreeSet::new(), &BTreeMap::new());
+        assert_eq!(unknown.reachability(&at(1)), Reachability::UnknownTable, "an unread table says so, not offline");
+        assert_eq!(Reachability::Reachable.reason("x"), None);
+        assert_eq!(Reachability::Offline("F:".into()).reason("F:\\p").as_deref(), Some("F:\\p: its drive isn't connected"));
+        assert_eq!(
+            Reachability::Unavailable("F:".into()).reason("F:\\p").as_deref(),
+            Some("F:\\p: the drive is locked or unreadable")
+        );
     }
 
     #[test]

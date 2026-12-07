@@ -61,6 +61,20 @@ use crate::types::{
     roots_on, stored_location, under_params, volume_id,
 };
 
+/// A volume row the catalog holds (`Catalog::volume_records`): its id, its serial, and the label and GUID path the mount
+/// table last named it with (empty when not known).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeRecord {
+    /// The row's id, the one locations refer to.
+    pub id: i64,
+    /// The volume's serial, its stable identity.
+    pub serial: u64,
+    /// The label last read for it (empty when none is known).
+    pub label: String,
+    /// The GUID path last read for it (empty when none is known).
+    pub guid_path: String,
+}
+
 /// The library folder at a location (`?1` its location's key, `PathRules::location_key`), as a subquery.
 const ROOT_AT: &str = "SELECT r.id FROM roots r JOIN folders f ON f.id = r.folder_id WHERE f.path_key = ?1";
 use pg_model::ledger::FolderFailure;
@@ -153,13 +167,39 @@ impl Catalog {
     }
 
     /// The volume `serial`'s label and GUID path as the mount table read them now (what names it while it is offline).
-    /// A volume the catalog holds nothing of gets no row.
-    pub fn name_volume(&self, serial: u64, label: &str, guid_path: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE volumes SET label = ?2, guid_path = ?3 WHERE serial = ?1 AND (label, guid_path) IS NOT (?2, ?3)",
+    ///
+    /// `label` is `None` when it could not be read, which keeps the stored label: an unreadable label is not an empty one.
+    /// An empty `guid_path` is "not known" and keeps the stored GUID path for the same reason. The write runs in a write
+    /// transaction, like every other writer's, and the result is the number of rows changed: a volume's row exists only
+    /// once a location or a file on it is written (`volume_id`), so before that nothing changes and the caller retries.
+    pub fn name_volume(&self, serial: u64, label: Option<&str>, guid_path: &str) -> Result<usize> {
+        let tx = write_transaction(&self.conn)?;
+        let changed = tx.execute(
+            "UPDATE volumes
+             SET label = COALESCE(?2, label),
+                 guid_path = CASE WHEN ?3 = '' THEN guid_path ELSE ?3 END
+             WHERE serial = ?1
+               AND (label IS NOT COALESCE(?2, label)
+                    OR guid_path IS NOT (CASE WHEN ?3 = '' THEN guid_path ELSE ?3 END))",
             params![identity_to_sql(serial), label, guid_path],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Every volume row the catalog holds, in id order: its serial, the label and GUID path the mount table last named it
+    /// with (an empty label or path is not known).
+    pub fn volume_records(&self) -> Result<Vec<VolumeRecord>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, serial, label, guid_path FROM volumes ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(VolumeRecord {
+                id: r.get(0)?,
+                serial: r.get::<_, i64>(1)?.cast_unsigned(),
+                label: r.get(2)?,
+                guid_path: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The labels the catalog keeps of its volumes (by serial), as the mount table last read them: what names a volume
@@ -1661,5 +1701,27 @@ mod tests {
         let folders: i64 = c.conn.query_row("SELECT count(*) FROM folders", [], |r| r.get(0)).unwrap();
         // The volume's root (the tree's place above the library folder) and the one library folder.
         assert_eq!(folders, 2, "the folders are the sweep's folder pages: the root and the library folder");
+    }
+
+    #[test]
+    fn name_volume_counts_the_rows_it_changed_and_never_erases_a_stored_name() {
+        let c = rooted(PathRules::Windows);
+        let guid = r"\\?\Volume{a}\";
+        // No row for the volume yet: nothing to name, and the caller retries once there is one.
+        assert_eq!(c.name_volume(7, Some("Photos"), guid).unwrap(), 0, "no row: nothing changes");
+        crate::types::volume_id(&c.conn, 7).unwrap();
+        assert_eq!(c.name_volume(7, Some("Photos"), guid).unwrap(), 1, "the new name is one changed row");
+        assert_eq!(c.name_volume(7, Some("Photos"), guid).unwrap(), 0, "the same name again changes nothing");
+        // A label that could not be read, and a GUID path not known, keep what is stored.
+        assert_eq!(c.name_volume(7, None, "").unwrap(), 0, "an unreadable label and an unknown GUID erase nothing");
+        let record = c.volume_records().unwrap().into_iter().find(|r| r.serial == 7).unwrap();
+        assert_eq!((record.serial, record.label.as_str(), record.guid_path.as_str()), (7, "Photos", guid));
+        // A new label with the GUID unknown: the label changes, the GUID stays.
+        assert_eq!(c.name_volume(7, Some("Backup"), "").unwrap(), 1);
+        let record = c.volume_records().unwrap().into_iter().find(|r| r.serial == 7).unwrap();
+        assert_eq!((record.label.as_str(), record.guid_path.as_str()), ("Backup", guid));
+        // An empty label that was read (the disk has none) is a name: it is kept as empty.
+        assert_eq!(c.name_volume(7, Some(""), "").unwrap(), 1);
+        assert_eq!(c.volume_records().unwrap().into_iter().find(|r| r.serial == 7).unwrap().label, "");
     }
 }

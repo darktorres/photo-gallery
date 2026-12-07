@@ -1023,10 +1023,9 @@ fn copy_temp(show: &dyn ShowLocation, job: &Job, error: &pg_jobs::failure::Faile
 /// The error of a file or temp at `location` whose volume is mounted nowhere: not found, which the drain takes as its
 /// folder away (`folder_away`), so the job waits, offline, instead of counting an attempt.
 fn offline(table: &MountTable, location: &Location) -> Error {
-    Error::io(
-        format!("{}: its drive isn't connected", table.show(location)),
-        std::io::Error::from(std::io::ErrorKind::NotFound),
-    )
+    // The kind stays NotFound for every state: the drain waits on it, whichever the wording says.
+    let why = table.reachability(location).reason(&table.show(location)).unwrap_or_default();
+    Error::io(why, std::io::Error::from(std::io::ErrorKind::NotFound))
 }
 
 /// The job's file as the user sees its path, or its id when the catalog can't say.

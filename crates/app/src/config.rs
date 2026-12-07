@@ -6,19 +6,32 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pg_library::layout::Layout;
-use pg_platform::mounts::{MountTable, Mounts};
+use pg_platform::mounts::{MountSource, MountTable, Mounts, SystemReader};
 
 use crate::library::StartConfig;
 use crate::yandex::YandexSource;
 
-/// Where the volumes are mounted, for the app: the system's table, read when the app opens and changed as drives come and
-/// go; or a holder a caller made (a test's drives), which nothing changes.
+/// Where the volumes are mounted, for the app: the system's table, read when the app opens and followed as drives come and
+/// go; a source and reader a caller made (a test's fake drives, a platform's own); or a holder a caller made, which nothing
+/// changes.
 pub enum MountsSource {
-    /// The system's mounted volumes (`Mounts::open_system`).
+    /// The system's mounted volumes, read with the platform's listing and identity read. The app's source has no device
+    /// notifications until the platforms' are wired in, so the drives are read when the app asks.
     System,
+    /// A source of volume events and the reader of its volumes, taken once when the app opens. The app starts its mount
+    /// watch from them, so a test with a fake source runs the whole path.
+    Injected(MountParts),
     /// A holder the caller has (`Mounts::fixed`, or `Mounts::with_writer` for a test that changes it itself): the app opens
     /// no writer of its own, and the holder's table is the one every part of the app reads.
     Fixed(Arc<Mounts>),
+}
+
+/// A source of volume events and the reader of the volumes it reports (see [`MountsSource::Injected`]).
+pub struct MountParts {
+    /// The source of volume events.
+    pub source: Box<dyn MountSource>,
+    /// The reader of the volumes, with its listing and identity read.
+    pub reader: SystemReader,
 }
 
 impl std::fmt::Debug for MountsSource {
@@ -26,6 +39,7 @@ impl std::fmt::Debug for MountsSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MountsSource::System => f.write_str("System"),
+            MountsSource::Injected(_) => f.write_str("Injected(..)"),
             MountsSource::Fixed(_) => f.write_str("Fixed(..)"),
         }
     }

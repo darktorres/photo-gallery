@@ -76,7 +76,7 @@ pub use batch::WriteBatch;
 pub use cursors::{Cursor, PAGE_ROWS, Page};
 pub use open::Prepare;
 pub use role::Role;
-pub use roots::FolderRowReader;
+pub use roots::{FolderRowReader, VolumeRecord};
 pub use scan_lease::ScanLease;
 pub use seen::{Probe, Relist};
 pub use step::Step;

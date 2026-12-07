@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use pg_model::analysis::FileHash;
-use pg_model::location::Location;
+use pg_model::location::{Location, ShowLocation};
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_model::write::WriteKind;
 use pg_platform::mounts::MountTable;
@@ -111,7 +111,9 @@ pub fn discard_temps(mounts: &MountTable, temps: &[Location]) -> Vec<(Location, 
         .filter_map(|temp| {
             let removed = match mounts.full(temp) {
                 Some(full) => remove_temp(mounts.rules(), &full),
-                None => Err(std::io::Error::other("its drive isn't connected")),
+                None => Err(std::io::Error::other(
+                    mounts.reachability(temp).reason(&mounts.show(temp)).unwrap_or_default(),
+                )),
             };
             match removed {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some((temp.clone(), e)),

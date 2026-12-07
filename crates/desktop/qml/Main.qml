@@ -454,10 +454,13 @@ ApplicationWindow {
         id: failedFilesModel
     }
     // What another process changed in the inbox shows when the window comes back; what the open inbox shows is read
-    // once the window is active again.
+    // once the window is active again. The drives are read again too, when the system doesn't notify the app of them
+    // (the library asks, and doesn't wait).
     onActiveChanged: {
-        if (active)
+        if (active) {
             inboxModel.poke();
+            library.refreshDrives();
+        }
         inboxModel.setViewing(inboxOpen, active);
     }
 

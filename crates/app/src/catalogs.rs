@@ -15,12 +15,15 @@ use crate::pool::Pool;
 const KEEP_CATALOGS: usize = 4;
 
 /// The path the file at `location` is opened by where `mounts` puts its volume (`pg_platform::names::disk_path`): the
-/// catalogs are opened under the native rules (`with_catalog`), so their paths are the native ones. A file whose volume
-/// is mounted nowhere is the original's failure: its drive isn't connected.
+/// catalogs are opened under the native rules (`with_catalog`), so their paths are the native ones. A file that can't be
+/// opened now is the original's failure, worded by its [`Reachability`]: not connected, unreadable, or the drives not read
+/// yet.
 pub(crate) fn path_of(mounts: &MountTable, location: &Location) -> Result<PathBuf> {
-    let full = mounts
-        .full(location)
-        .ok_or_else(|| Error::Original(format!("{}: its drive isn't connected", mounts.show(location))))?;
+    let Some(full) = mounts.full(location) else {
+        // `reachability` checks the same mounts, so a missing full path is never `Reachable`.
+        let why = mounts.reachability(location).reason(&mounts.show(location)).unwrap_or_default();
+        return Err(Error::Original(why));
+    };
     Ok(pg_platform::names::disk_path(pg_platform::native::PATH_RULES, &full))
 }
 

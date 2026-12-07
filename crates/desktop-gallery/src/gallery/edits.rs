@@ -6,6 +6,7 @@ use core::pin::Pin;
 use std::collections::BTreeMap;
 
 use cxx_qt::{CxxQtType, Threading};
+use pg_app::Legend;
 use pg_client::grid::{Changed, is_bordered};
 use pg_model::grid::{Borders, Entry};
 use pg_model::ids::FileId;
@@ -334,7 +335,7 @@ impl qobject::GalleryModel {
     /// copied or cut now, so the dialogs' counts leave it out up front (the library still says so for a drive that goes
     /// away after the request).
     fn borders_found(&self) -> Vec<FileId> {
-        self.grid.files(|e| is_bordered(e) && self.legend.state(i64::from(e.volume)) == VolumeState::Online)
+        self.grid.files(|e| bordered_online(e, &self.legend))
     }
 
     /// Hands those files to `act` when there are any, and returns how many there are.
@@ -348,6 +349,12 @@ impl qobject::GalleryModel {
     }
 }
 
+/// Whether an entry is one the border actions take: its borders were found and it is not rejected (`is_bordered`), and its
+/// volume is online now. An entry on an offline or unavailable volume is left out of the dialogs' counts and the requests.
+fn bordered_online(entry: &Entry, legend: &Legend) -> bool {
+    is_bordered(entry) && legend.state(i64::from(entry.volume)) == VolumeState::Online
+}
+
 /// The quarter turns `pending` less `taken` (the turns a write that failed takes back), modulo four.
 fn unturned(pending: Turns, taken: Turns) -> Turns {
     Turns::new(pending.get() + 4 - taken.get())
@@ -359,4 +366,69 @@ fn edit_outcome<T, E: core::error::Error + 'static>(op: EditOp, result: Result<T
         op,
         error: pg_model::notice::error_text(e),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use pg_app::{Snapshot, VolumeRecords};
+    use pg_catalog::VolumeRecord;
+    use pg_model::ids::LinkId;
+    use pg_model::media::Ext;
+    use pg_model::orientation::Orientation;
+    use pg_platform::mounts::MountTable;
+
+    use super::*;
+
+    /// An entry on `volume`, with its borders as given and no verdict.
+    fn entry(volume: u32, borders: Borders) -> Entry {
+        Entry {
+            link: LinkId::new(1),
+            id: FileId::new(1),
+            mtime: 0,
+            content_gen: 1,
+            turns_queued: 0,
+            volume,
+            width: 4,
+            height: 3,
+            duration_ms: Entry::NO_DURATION,
+            ext: Ext::of("jpg").unwrap(),
+            turns: Turns::NONE,
+            pending_turns: Turns::NONE,
+            rating: None,
+            verdict: None,
+            fix: false,
+            animated: false,
+            orientation: Orientation::UPRIGHT,
+            exif_orientation: Orientation::UPRIGHT,
+            cut: [0; 4],
+            borders,
+        }
+    }
+
+    // Volume 1 is named by a record and not mounted (offline); volume 2 is unavailable; volume 3 has no record, which reads
+    // online.
+    #[test]
+    fn borders_found_leaves_out_the_offline_and_unavailable_volumes() {
+        let unavailable = BTreeSet::from([2]);
+        let table = MountTable::empty(pg_platform::native::PATH_RULES).with_overlay(&unavailable, &BTreeMap::new());
+        let rows = vec![
+            VolumeRecord { id: 1, serial: 1, label: String::new(), guid_path: String::new() },
+            VolumeRecord { id: 2, serial: 2, label: String::new(), guid_path: String::new() },
+        ];
+        let legend = Legend::of(&Snapshot { table: Arc::new(table), records: Arc::new(VolumeRecords::new(rows)) });
+        assert_eq!(legend.state(1), VolumeState::Offline);
+        assert_eq!(legend.state(2), VolumeState::Unavailable);
+        assert_eq!(legend.state(3), VolumeState::Online);
+        assert!(!bordered_online(&entry(1, Borders::Found), &legend), "offline: not counted or requested");
+        assert!(!bordered_online(&entry(2, Borders::Found), &legend), "unavailable: not counted or requested");
+        assert!(bordered_online(&entry(3, Borders::Found), &legend), "online: counted and requested");
+        // The same volume, but no border found, or a rejected one: out whatever the volume.
+        assert!(!bordered_online(&entry(3, Borders::Unknown), &legend));
+        let mut rejected = entry(3, Borders::Found);
+        rejected.verdict = Some(Verdict::Reject);
+        assert!(!bordered_online(&rejected, &legend));
+    }
 }

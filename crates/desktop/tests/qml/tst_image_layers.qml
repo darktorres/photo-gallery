@@ -62,6 +62,20 @@ TestCase {
         tryCompare(layers.fitImage, "status", Image.Error);
     }
 
+    // The drive came back after a failed picture: the retry asks for it again, and the next step (a neighbour's fitted picture)
+    // shows, because the fitted picture's binding survived the retry.
+    function test_a_neighbour_step_after_a_retry_shows_its_picture() {
+        const layers = createTemporaryObject(layersC, tc, {
+            fitSource: "image://full/broken/100x100"
+        });
+        verify(layers !== null);
+        tryCompare(layers.fitImage, "status", Image.Error);
+        layers.retry();
+        layers.fitSource = "image://full/b/100x100";
+        tryCompare(layers.fitImage, "status", Image.Ready);
+        compare(String(layers.fitImage.source), "image://full/b/100x100");
+    }
+
     // The original's binding survives a retry too: the next original shown is the one asked for.
     function test_a_retry_keeps_the_original_bound() {
         const layers = createTemporaryObject(layersC, tc);

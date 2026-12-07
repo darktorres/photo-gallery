@@ -37,6 +37,7 @@ use pg_model::volume::VolumeState;
 
 use crate::test_hooks::{self, Hook};
 use pg_desktop_core::app;
+use pg_desktop_core::mount_events::{Gate, Registration};
 use pg_desktop_core::rows::{file_id_of, qt_int};
 use pg_desktop_core::worker;
 use pg_desktop_gallery::gallery;
@@ -84,6 +85,11 @@ thread_local! {
     /// How many Reveals are asked for and not yet delivered: `revealing` is on while there is one (each has its folder
     /// read off the window's thread).
     static REVEALS_OPEN: Cell<u32> = const { Cell::new(0) };
+    /// The notice behind `revealError`, kept so its words are said again from the drives as they are when they change
+    /// (`reveal_reworded`). Empty while no Reveal error is shown.
+    static REVEAL_NOTICE: RefCell<Option<Notice>> = const { RefCell::new(None) };
+    /// The window's registration with the drive events, made at the first Reveal error (`follow_drives`).
+    static REVEAL_DRIVES: RefCell<Option<Registration>> = const { RefCell::new(None) };
 }
 
 /// A size value the window sent that is not a valid one: logged and dropped, never applied.
@@ -96,6 +102,22 @@ fn refused(what: &str, value: f64) {
 fn verdict_arg(code: i32) -> Option<Option<Verdict>> {
     let code = u8::try_from(code).ok()?;
     if code == 0 { Some(None) } else { Verdict::from_code(code).map(Some) }
+}
+
+/// Find similar's gate for a photo whose volume is in `state` (`None`: the photo is not in the list, and is searched as it
+/// was; its read says why). A photo on an offline or unavailable drive is refused with its notice, and `open` (the panel
+/// opening and clearing its results) does not run.
+fn find_similar_gate<T>(state: Option<VolumeState>, open: impl FnOnce() -> T) -> Result<T, Notice> {
+    if state.is_none_or(|state| state == VolumeState::Online) {
+        Ok(open())
+    } else {
+        Err(Notice::NothingToDo { what: NothingKind::SimilarOffline })
+    }
+}
+
+/// The words of a Reveal message (`revealError`) from the locations as `places` shows them now.
+fn reveal_words(notice: &Notice, places: &pg_wording::Places) -> String {
+    pg_wording::notice_line(notice, places)
 }
 
 /// The listing change a click on a tree row makes. Recursion is the listing's one toggle, so the first two rows set it:
@@ -570,7 +592,7 @@ impl qobject::Shell {
         // The bridge's number becomes a file's id here, once: everything after it is typed. Not a file id: nothing to show.
         let Some(file) = file_id_of(file_id) else { return };
         // A new Reveal replaces the last one's message: the panel shows what the Reveal it asked for said.
-        self.as_mut().set_reveal_error(QString::default());
+        self.as_mut().clear_reveal_error();
         REVEALS_OPEN.with(|open| open.set(open.get() + 1));
         self.as_mut().set_revealing(true);
         let shell = self.qt_thread();
@@ -607,10 +629,47 @@ impl qobject::Shell {
     }
 
     /// A Reveal that could not show its file: its message is `revealError`, shown inline in the panel that asked. A toast
-    /// would sit under the open inbox's scrim, so it is not used for these.
-    fn reveal_failed(self: Pin<&mut Self>, notice: &Notice) {
-        let words = pg_wording::notice_line(notice, &app::places());
-        self.set_reveal_error(QString::from(&words));
+    /// would sit under the open inbox's scrim, so it is not used for these. The notice is kept, so a drive that changes
+    /// while the message shows is named as it is then (`reveal_reworded`).
+    fn reveal_failed(mut self: Pin<&mut Self>, notice: &Notice) {
+        REVEAL_NOTICE.with(|kept| *kept.borrow_mut() = Some(notice.clone()));
+        self.as_mut().follow_drives();
+        self.as_mut().reveal_reworded();
+    }
+
+    /// Takes the Reveal message away (a new Reveal or a folder's reveal starts).
+    fn clear_reveal_error(self: Pin<&mut Self>) {
+        REVEAL_NOTICE.with(|kept| kept.borrow_mut().take());
+        self.set_reveal_error(QString::default());
+    }
+
+    /// Says the kept Reveal notice again, its drives as the table shows them now (`revealError`). Nothing is said while no
+    /// Reveal error is kept.
+    fn reveal_reworded(self: Pin<&mut Self>) {
+        let words =
+            REVEAL_NOTICE.with(|kept| kept.borrow().as_ref().map(|notice| reveal_words(notice, &app::places())));
+        if let Some(words) = words {
+            self.set_reveal_error(QString::from(&words));
+        }
+    }
+
+    /// Registers the window's Reveal message with the drive events, once: a change of the drives queues `reveal_reworded`
+    /// on the Qt thread, and the gate is cleared before the words are read (`mount_events`).
+    fn follow_drives(self: Pin<&mut Self>) {
+        if REVEAL_DRIVES.with(|drives| drives.borrow().is_some()) {
+            return;
+        }
+        let shell = self.qt_thread();
+        let gate = Gate::new();
+        let run = gate.clone();
+        let registration = app::mount_events().register(gate, move || {
+            let run = run.clone();
+            pg_desktop_core::pump::deliver(&shell, move |shell| {
+                run.taken();
+                shell.reveal_reworded();
+            });
+        });
+        REVEAL_DRIVES.with(|drives| *drives.borrow_mut() = Some(registration));
     }
 
     /// Show the folder above the scans' failed folder at `row` of the expanded entry's list (`failed_files`), nothing
@@ -620,7 +679,7 @@ impl qobject::Shell {
         else {
             return;
         };
-        self.as_mut().set_reveal_error(QString::default());
+        self.as_mut().clear_reveal_error();
         // The library's folders are read on the point lane, to tell a library folder that was refused (a drive that can't
         // be walked) from one inside a folder. A newer listing or Reveal supersedes this one (`LISTING`).
         let ticket = LISTING.with(|listing| listing.borrow_mut().issue());
@@ -758,13 +817,10 @@ impl qobject::Shell {
                 let file_id = pg_model::num::signed(file.get());
                 let shell = self.qt_thread();
                 gallery::post(move |model| {
-                    let searchable =
-                        model.file_volume_state(file.get()).is_none_or(|state| state == VolumeState::Online);
+                    let state = model.file_volume_state(file.get());
                     pg_desktop_core::pump::deliver(&shell, move |s| {
-                        if searchable {
-                            s.similar_requested(file_id);
-                        } else {
-                            app::post(Notice::NothingToDo { what: NothingKind::SimilarOffline });
+                        if let Err(notice) = find_similar_gate(state, || s.similar_requested(file_id)) {
+                            app::post(notice);
                         }
                     });
                 });
@@ -979,6 +1035,8 @@ impl qobject::Shell {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use pg_client::controller::listing;
     use pg_client::tree::Tree;
     use pg_model::query::{Query, Sort};
@@ -1233,5 +1291,42 @@ mod tests {
         let (event, shown) = clicked(&tree, 2);
         assert_eq!(event, ListingEvent::OpenFolder(p.clone()));
         assert_eq!((shown.folder, shown.recursive), (p, true));
+    }
+
+    /// A Reveal message names its drive as the table shows it when the words are made: the serial while the drive has no
+    /// name, the name once the table has one. The same notice gives new words when the table changes (`reveal_reworded`
+    /// says them again on each drive change).
+    #[test]
+    fn a_reveal_message_names_its_drive_as_the_table_shows_it_now() {
+        use pg_platform::mounts::{MountTable, Mounts};
+        let rules = PathRules::Windows;
+        let (mounts, writer) = Mounts::with_writer(MountTable::empty(rules));
+        let places = pg_wording::Places::new(mounts.clone());
+        let folder = Location::new(81, vec![pg_model::name::Name::from("photos")]);
+        let notice = Notice::RevealRefusedRoot { folder };
+        let before = reveal_words(&notice, &places);
+        assert!(!before.contains("Photos"), "no name yet: {before}");
+        let named =
+            MountTable::empty(rules).with_overlay(&BTreeSet::new(), &BTreeMap::from([(81, "Photos".to_string())]));
+        writer.set(named);
+        let after = reveal_words(&notice, &places);
+        assert!(after.contains("Photos") && after != before, "the drive is named now: {after}");
+    }
+
+    /// Find similar on a photo whose drive is offline or unavailable is refused with its notice, and the panel's opening
+    /// does not run; a photo on a connected drive, or one not in the list, is searched as before.
+    #[test]
+    fn find_similar_on_an_offline_or_unavailable_photo_opens_nothing() {
+        for state in [VolumeState::Offline, VolumeState::Unavailable] {
+            let opened = Cell::new(false);
+            let refused = find_similar_gate(Some(state), || opened.set(true));
+            assert!(!opened.get(), "{state:?}: the panel is neither opened nor cleared");
+            assert!(matches!(refused, Err(Notice::NothingToDo { what: NothingKind::SimilarOffline })), "{state:?}");
+        }
+        for state in [Some(VolumeState::Online), None] {
+            let opened = Cell::new(false);
+            assert!(find_similar_gate(state, || opened.set(true)).is_ok(), "{state:?}");
+            assert!(opened.get(), "{state:?}: searched");
+        }
     }
 }

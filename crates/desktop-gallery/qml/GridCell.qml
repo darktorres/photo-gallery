@@ -318,6 +318,7 @@ Item {
     // The bottom-left badges: the rating, the verdict and the fix mark, in one row. A hidden badge takes no room in it, and
     // the row is clipped to the cell, so the three together stay in a narrow cell.
     Row {
+        objectName: "badges"
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         anchors.margins: 4

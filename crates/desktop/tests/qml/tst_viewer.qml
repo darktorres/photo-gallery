@@ -235,4 +235,60 @@ TestCase {
         tryVerify(() => String(fit.source) === resized, 2000);
         galleryStub.viewedKey = "";
     }
+
+    // The shown file's drive came back after its picture failed: the picture is asked again (recoverPictures), and the step to a
+    // neighbour on that drive shows the neighbour's picture (the layers' bindings survived the retry).
+    function test_a_neighbour_step_after_a_reconnect_shows_its_picture() {
+        galleryStub.viewedKey = "broken";
+        galleryStub.viewedVolumeState = 1;
+        const v = viewer(-1, 3);
+        v.index = 0;
+        const fit = findChild(v, "fitImage");
+        verify(fit !== null);
+        tryCompare(fit, "status", Image.Error);
+        galleryStub.viewedVolumeState = 0;
+        compare(v.recoveries, 1, "the drive's return asks for the shown picture again");
+        // The gallery's step: the key moves to the neighbour, and the viewer shows its picture.
+        galleryStub.viewedKey = "n";
+        const neighbour = "image://full/n/" + Math.round(800 * v.dpr) + "x" + Math.round(600 * v.dpr);
+        tryVerify(() => String(fit.source) === neighbour, 2000, "the neighbour's picture is asked for");
+        tryCompare(fit, "status", Image.Ready);
+        galleryStub.viewedKey = "";
+    }
+
+    // The drive comes back when the gallery sets the drive's state first, with the key still on the item that was away: that item
+    // is recovered once, and the viewer's away mark is cleared.
+    function test_a_drive_back_is_recovered_once_when_its_state_is_set_first() {
+        galleryStub.viewedKey = "k1";
+        galleryStub.viewedVolumeState = 1;
+        const v = viewer(-1, 3);
+        v.index = 0;
+        compare(v.awayKey, "k1");
+        compare(v.recoveries, 0);
+        galleryStub.viewedVolumeState = 0;
+        compare(v.recoveries, 1);
+        compare(v.awayKey, "");
+        galleryStub.viewedKey = "k2";
+        compare(v.recoveries, 1, "a step on a drive that is back asks for nothing");
+        galleryStub.viewedKey = "";
+        galleryStub.viewedVolumeState = 0;
+    }
+
+    // The drive comes back when the gallery sets the key first, to an item on the away drive, and then the state: the key is noted
+    // with the away state, and the return recovers that item once.
+    function test_a_drive_back_is_recovered_once_when_its_key_is_set_first() {
+        galleryStub.viewedKey = "k1";
+        galleryStub.viewedVolumeState = 1;
+        const v = viewer(-1, 3);
+        v.index = 0;
+        compare(v.awayKey, "k1");
+        galleryStub.viewedKey = "k2";
+        compare(v.awayKey, "k2", "the key is noted with the drive still away");
+        compare(v.recoveries, 0);
+        galleryStub.viewedVolumeState = 0;
+        compare(v.recoveries, 1);
+        compare(v.awayKey, "");
+        galleryStub.viewedKey = "";
+        galleryStub.viewedVolumeState = 0;
+    }
 }

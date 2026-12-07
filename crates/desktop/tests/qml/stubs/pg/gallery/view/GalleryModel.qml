@@ -1,8 +1,9 @@
-// A stub of the GalleryModel (crates/desktop/src/gallery.rs) for the QML tests: the viewed item's values, as the
-// viewer reads them. The real one is the Rust side of the window.
+// A stub of the GalleryModel (crates/desktop-gallery/src/bridges/gallery_bridge.rs) for the QML tests: the viewed item's values,
+// as the viewer reads them. The real one is the Rust side of the window, a list model, so the stub is a list model too, with no
+// rows: its count is 0, and a view made on it has no delegates (a plain object would be read as one row).
 import QtQuick
 
-QtObject {
+ListModel {
     // The media kinds, as the real enum (gallery.rs MediaKind) names them.
     enum MediaKind {
         Image,
@@ -45,6 +46,8 @@ QtObject {
     property list<string> volumeNotes: []
     // The list shown was asked for and could not be read (its rows are kept).
     property bool listingFailed: false
+    // Whether the list is being read (GalleryGrid's empty-list message shows for no rows and no read).
+    property bool loading: false
     // A rating was written for an item (the real one is emitted once the catalog and the file hold it).
     signal ratingWritten(int rating)
     // A verdict was written (its code, 0 for a clear), and the fix mark (whether it is now marked).

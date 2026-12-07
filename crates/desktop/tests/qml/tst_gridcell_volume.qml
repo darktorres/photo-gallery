@@ -80,6 +80,23 @@ TestCase {
         compare(picture.sourceSize.height, 22);
     }
 
+    // The picture's sourceSize is in logical pixels: at any pixel ratio (QT_SCALE_FACTOR=2 runs this too) the picture lays out at 22
+    // logical px, and its painted size is its implicit size. The mark does not multiply the size by Screen.devicePixelRatio: Qt
+    // loads an SVG for the window's ratio itself (QQuickImageBase::devicePixelRatioForLoading), so a multiplied size would load twice.
+    function test_the_mark_picture_is_22_logical_px_at_any_pixel_ratio() {
+        const cell = createTemporaryObject(cellC, tc);
+        verify(cell !== null);
+        const loader = findChild(cell, "volumeMark");
+        tryCompare(loader, "status", Loader.Ready);
+        const picture = findChild(loader.item, "volumeOfflinePicture");
+        verify(picture !== null);
+        tryCompare(picture, "status", Image.Ready);
+        compare(picture.sourceSize.width, 22);
+        compare(picture.implicitWidth, 22);
+        compare(picture.paintedWidth, 22);
+        compare(picture.paintedWidth, picture.implicitWidth);
+    }
+
     function test_a_file_on_an_online_drive_shows_no_mark() {
         const cell = createTemporaryObject(cellC, tc, {
             itemVolumeId: 1
@@ -114,6 +131,34 @@ TestCase {
         const mark = findChild(cell, "volumeMark");
         compare(mark.x + mark.width, cell.width - 4, "the mark sits 4 px in from the right");
         compare(mark.y + mark.height, cell.height - 4, "and 4 px up from the bottom");
+    }
+
+    // The bottom-left badges' row stops before the mark while the drive is away: at 60 px the row ends at 26 and the mark starts at
+    // 30, so a rating, a verdict and a fix mark cannot run under it. With the drive online the row takes the cell's full width.
+    function test_the_badges_row_stops_before_the_mark() {
+        const cell = createTemporaryObject(cellC, tc, {
+            rowHeight: 60,
+            itemRating: 5,
+            itemVerdict: 1,
+            itemFix: true
+        });
+        verify(cell !== null);
+        compare(cell.width, 60);
+        const badges = findChild(cell, "badges");
+        verify(badges !== null);
+        const mark = findChild(cell, "volumeMark");
+        compare(badges.width, cell.width - 8 - cell.markSpace);
+        verify(badges.x + badges.width <= mark.x, "the badges end at " + (badges.x + badges.width) + ", the mark starts at " + mark.x);
+        compare(badges.clip, true);
+        const online = createTemporaryObject(cellC, tc, {
+            rowHeight: 60,
+            itemVolumeId: 1,
+            itemRating: 5,
+            itemVerdict: 1,
+            itemFix: true
+        });
+        verify(online !== null);
+        compare(findChild(online, "badges").width, 52);
     }
 
     // A drive id the legend does not hold reads online: the first paint has no legend, and a stale id is no error.

@@ -30,6 +30,9 @@ cxx-qt-lib.workspace = true
 cxx-qt-lib.features = ["qt_gui", "qt_qml"]
 tracing.workspace = true
 
+[dev-dependencies]
+pg-catalog = { path = "../catalog" }
+
 [build-dependencies]
 cxx-qt-build.workspace = true
 

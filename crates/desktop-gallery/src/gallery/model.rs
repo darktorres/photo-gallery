@@ -546,10 +546,9 @@ impl qobject::GalleryModel {
     /// set (the cells look their volume's state up in them, so no row changes), and the viewer and the status bar read the
     /// legend again. A legend that is the same sets nothing.
     fn volumes_changed(mut self: Pin<&mut Self>) {
-        let legend = Legend::of(&app::get().mount_watch().snapshot());
-        if legend == self.legend {
+        let Some(legend) = changed_legend(&self.legend, Legend::of(&app::get().mount_watch().snapshot())) else {
             return;
-        }
+        };
         let states: QList<i32> = legend.states().iter().map(|s| i32::from(s.code())).collect();
         let notes: QStringList = legend
             .states()
@@ -562,5 +561,66 @@ impl qobject::GalleryModel {
         self.as_mut().rust_mut().legend = legend;
         self.as_mut().refresh_viewed();
         self.as_mut().refresh_derived();
+    }
+}
+
+/// The legend the model holds after a change of the table: `next` when it differs from `held`, and `None` when it is the same,
+/// which sets nothing and reads nothing again (`volumes_changed`). The notes are words of the names too, so a changed name
+/// with the same states is a change.
+fn changed_legend(held: &Legend, next: Legend) -> Option<Legend> {
+    (next != *held).then_some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use pg_app::{Snapshot, VolumeRecords};
+    use pg_catalog::VolumeRecord;
+    use pg_platform::mounts::MountTable;
+
+    use super::*;
+
+    /// A legend of `table` with the volume rows `rows` (id, serial, label).
+    fn legend(table: MountTable, rows: &[(i64, u64, &str)]) -> Legend {
+        let rows = rows
+            .iter()
+            .map(|&(id, serial, label)| VolumeRecord { id, serial, label: label.to_string(), guid_path: String::new() })
+            .collect();
+        Legend::of(&Snapshot { table: Arc::new(table), records: Arc::new(VolumeRecords::new(rows)) })
+    }
+
+    /// A table that mounts nothing, with `unavailable` serials and `names` (serial, name) given as the records name them.
+    fn table(unavailable: &[u64], names: &[(u64, &str)]) -> MountTable {
+        let unavailable: BTreeSet<u64> = unavailable.iter().copied().collect();
+        let names: BTreeMap<u64, String> = names.iter().map(|&(serial, name)| (serial, name.to_string())).collect();
+        MountTable::empty(pg_platform::native::PATH_RULES).with_overlay(&unavailable, &names)
+    }
+
+    #[test]
+    fn an_unchanged_legend_is_not_set_again() {
+        let held = legend(table(&[], &[]), &[(1, 7, "Photos")]);
+        assert_eq!(changed_legend(&held, legend(table(&[], &[]), &[(1, 7, "Photos")])), None);
+    }
+
+    #[test]
+    fn a_legend_the_model_has_not_read_yet_stays_unset_while_the_table_is_unknown() {
+        let unknown = MountTable::unknown(pg_platform::native::PATH_RULES);
+        assert_eq!(changed_legend(&Legend::default(), legend(unknown, &[(1, 7, "Photos")])), None);
+    }
+
+    #[test]
+    fn a_changed_state_is_the_legend_to_hold() {
+        let held = legend(table(&[], &[]), &[(1, 7, "Photos")]);
+        let next = legend(table(&[7], &[]), &[(1, 7, "Photos")]);
+        assert_eq!(changed_legend(&held, next.clone()), Some(next));
+    }
+
+    #[test]
+    fn a_changed_name_with_the_same_states_is_a_change() {
+        let held = legend(table(&[], &[(7, "Old")]), &[(1, 7, "Old")]);
+        let next = legend(table(&[], &[(7, "New")]), &[(1, 7, "New")]);
+        assert_eq!(changed_legend(&held, next.clone()), Some(next));
     }
 }

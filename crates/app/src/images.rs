@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use pg_catalog::ledger::Failure;
 use pg_model::ids::FileId;
 use pg_model::image::{ImageKey, Version, View};
-use pg_model::size::ThumbHeight;
+use pg_model::size::{THUMB_HEIGHT, ThumbHeight};
 use pg_model::state::FileSource;
 use pg_model::turns::Turns;
 use pg_render::display::{self, Rgba, Shown};
@@ -346,7 +346,16 @@ impl Images {
                 }
             })
         });
-        let (_, (img, fresh)) = decoded?;
+        let (_, (img, fresh)) = match decoded {
+            Ok(decoded) => decoded,
+            // The original can't be read (its drive isn't connected, or it is gone): the whole picture is the largest thumbnail
+            // of it the cache keeps, so the viewer shows that rather than nothing. A zoomed region is cut from the original, so
+            // only the whole picture falls back.
+            Err(unavailable @ Error::Original(_)) if matches!(view, View::Full) => {
+                return self.kept_thumbnail(file_id, unavailable);
+            }
+            Err(e) => return Err(e),
+        };
         // Kept once it is known to be of the file as the catalog has it.
         if let Some(fresh) = fresh {
             let mut last = self.last_decodes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -356,6 +365,24 @@ impl Images {
         }
         // The decode stays shared (`last_decodes`); what is shown is made from it, on a worker's resizer.
         self.makers.with_maker(|m| img.rgba(view, m.resizer()))?.map_err(failed)
+    }
+
+    /// The whole picture of a file whose original can't be read (`unavailable` says why): the largest thumbnail of it the cache
+    /// keeps, made from the file as the catalog has it now, turned by the turns not yet written. With no such thumbnail kept,
+    /// `unavailable` stands.
+    fn kept_thumbnail(&self, file_id: FileId, unavailable: Error) -> Result<Rgba> {
+        let mut jpeg = Vec::new();
+        let kept = self.consistent(file_id, |src| {
+            // The cache gives the smallest kept at least as high as asked for, else the largest below it: asked for the largest
+            // height, that is the largest kept.
+            let largest = ThumbHeight::new(*THUMB_HEIGHT.end()).expect("the largest thumbnail height is in range");
+            let at = self.thumbs.show_nearest_into(file_id, largest, source_now(src), &mut jpeg);
+            Ok((at.is_some(), src.state.pending_turns))
+        });
+        match kept {
+            Ok((_, (true, turns))) => self.turn_jpeg(&jpeg, turns),
+            _ => Err(unavailable),
+        }
     }
 
     /// Decode what `view` needs (`display::min_size`), turned as the catalog says, reusing a decode of the file in that
@@ -649,6 +676,40 @@ mod tests {
         // A JPEG's start, then nothing it can decode.
         std::fs::write(images.join("bad.jpg"), b"\xFF\xD8\xFF\xE0 cut short").unwrap();
         assert!(matches!(app.images().full_image(FileId::new(1), View::Full), Err(Error::Undecodable(_))));
+        app.stop().unwrap();
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A file whose original is gone shows its kept thumbnail as the whole picture: the viewer has something to show rather
+    // than nothing. The thumbnail is the one the file made, kept under the source the catalog has now.
+    #[test]
+    fn a_gone_original_shows_its_kept_thumbnail_as_the_whole_picture() {
+        const ID: i64 = 7420;
+        let (app, images, dir) = app_with("full-kept-thumb", ID, "kept.png");
+        let png = pg_codec::fixtures::png_rgb(8, 8, &[128; 192]).unwrap();
+        std::fs::write(images.join("kept.png"), &png).unwrap();
+        app.catalogs()
+            .with_catalog(|c| {
+                fixture::set_state(c, FileId::new(ID), i64::try_from(png.len()).unwrap(), 1).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let file = FileId::new(ID);
+        let key = ImageKey { file, version: None };
+        let made = app.images().thumbnail(key, ThumbHeight::of::<100>(), &mut Vec::new()).unwrap().made;
+        let (bytes, keep) = made.expect("a thumbnail made from the file");
+        app.images().keep(keep, bytes);
+        pg_testkit::wait_until(
+            Duration::from_secs(10),
+            || "the cache keeps the thumbnail",
+            || app.images().thumbs.get_nearest_into(file, keep.height, keep.source, &mut Vec::new()).unwrap().is_some(),
+        );
+        std::fs::remove_file(images.join("kept.png")).unwrap();
+        assert!(
+            app.images().full_image(file, View::Full).is_ok(),
+            "the kept thumbnail stands for the gone original"
+        );
         app.stop().unwrap();
         app.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

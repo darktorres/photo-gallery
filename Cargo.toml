@@ -25,7 +25,7 @@ cxx = "1"
 cxx-qt = "0.10"
 cxx-qt-build = "0.10"
 cxx-qt-lib = "0.10"
-dhat = { git = "https://github.com/darktorres/dhat-rs", rev = "da677e1a232fc69c240b1251831426dee812332c" } # pg-gallery's heap profiler
+dhat = { git = "https://github.com/darktorres/dhat-rs", rev = "a49b4c42ad06b5e291cb7d35c1a418e163232123" } # pg-gallery's heap profiler
 fast_image_resize = "6"
 fluent-bundle = "0.16"
 gif = "0.14"

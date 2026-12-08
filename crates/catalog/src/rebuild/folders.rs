@@ -106,8 +106,11 @@ pub(super) fn keys_page(tx: &Transaction<'_>, rules: PathRules, after: i64, batc
         let Some(location) = rules.parse_location(serial.cast_unsigned(), &path) else { continue };
         let values = tree::values(rules, &location);
         let mid = tree::merged_folder(tx, &values.merged)?;
-        tx.prepare_cached("UPDATE folders SET path_key = ?1, mid = ?2 WHERE id = ?3")?
-            .execute(params![values.path_key, mid, id])?;
+        tx.prepare_cached("UPDATE folders SET path_key = ?1, mid = ?2 WHERE id = ?3")?.execute(params![
+            values.path_key,
+            mid,
+            id
+        ])?;
     }
     Ok(last)
 }

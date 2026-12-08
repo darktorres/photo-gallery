@@ -444,7 +444,13 @@ fn drift_of(
 /// `prepare` judges a file, read only: the check of a rebuild a resume finds under way (`rebuild::resume`). A file it
 /// opens, migrates or refuses is not rebuilt. The marks are not read here: a file a later build marked is refused by
 /// `prepare` once it is back at its name, as it would have been.
-fn rebuild_owed(path: &Path, set: &SchemaSet<'_>, rules: PathRules, current: i64, current_schema: &Schema) -> Result<bool> {
+fn rebuild_owed(
+    path: &Path,
+    set: &SchemaSet<'_>,
+    rules: PathRules,
+    current: i64,
+    current_schema: &Schema,
+) -> Result<bool> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| Error::step(format!("catalog {}: opening it to judge it", path.display()), e))?;
     register(&conn, rules)?;

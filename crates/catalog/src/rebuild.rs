@@ -3030,7 +3030,10 @@ mod tests {
                     break;
                 }
                 Err(_) => {
-                    assert!(test_run(&path).give_up_if_unowed(&unowed).unwrap(), "point {point}: given up at the retry");
+                    assert!(
+                        test_run(&path).give_up_if_unowed(&unowed).unwrap(),
+                        "point {point}: given up at the retry"
+                    );
                     assert_given_up(&path, &before);
                 }
             }

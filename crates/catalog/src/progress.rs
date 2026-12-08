@@ -111,7 +111,8 @@ mod tests {
         let len = std::fs::metadata(&path).unwrap().len();
         let recorder = Recorder::default();
         let set = with_extra();
-        let catalog = Catalog::preparing(&path, versions(), PATH_RULES).schemas(&set).progress(&recorder).run().unwrap();
+        let catalog =
+            Catalog::preparing(&path, versions(), PATH_RULES).schemas(&set).progress(&recorder).run().unwrap();
         let tables: i64 = catalog
             .conn
             .query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('extra', 'extra2')", [], |r| r.get(0))

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use super::{Event, EventKind, MountSource, Sink, Watching};
+use super::types::{Event, EventKind, MountSource, Sink, Watching};
 
 /// The mount table of this thread's mount namespace (`/proc/self` is the leader's, which a thread that unshared does not have).
 const TABLE: &str = "/proc/thread-self/mountinfo";

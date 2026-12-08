@@ -1,7 +1,7 @@
 //! The entries of a mount listing: a mount point (`MountPoint`), a volume as the system lists it (`Listed`), the identity the
-//! reader reads for it (`Identity`), and the parse of a Linux mountinfo into listings. The table (`super`), the reader
-//! (`reader`) and the platform listings (`super::linux`, `windows`, `unsupported`) all use these, so this is a leaf: none of
-//! them is named back from here.
+//! reader reads for it (`Identity`), what an identity read finds (`Probe`), why a mount is refused (`Refusal`), and the
+//! parse of a Linux mountinfo into listings. The table (`table`), the reader (`reader`) and the platform listings (`linux`,
+//! `windows`, `unsupported`) all use these, so this is a leaf: none of them is named back from here.
 
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
@@ -11,7 +11,8 @@ use pg_model::rules::Path as RulePath;
 #[cfg(any(target_os = "linux", test))]
 use pg_model::rules::PathRules;
 
-use super::Refusal;
+#[cfg(any(target_os = "linux", test))]
+use super::label::display_label;
 use super::source::ReadKey;
 
 /// A place a volume is mounted at, and the place on the volume it shows there.
@@ -29,6 +30,17 @@ impl MountPoint {
     pub fn whole(at: RulePath) -> MountPoint {
         MountPoint { at, shows: RulePath { anchor: Name::from_raw(b""), parts: Vec::new() } }
     }
+}
+
+/// Why a mount point is refused: a folder under it has no volume to be located on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Refusal {
+    /// The volume has no stable identity of its own: a file system without file IDs, or a mount point another mount covers.
+    NoIdentity,
+    /// The volume's identity is shared with another device (a clone of a disk): both are refused.
+    Shared,
+    /// An automount point: the system mounts it on first use, so until then it is no volume.
+    Automount,
 }
 
 /// A mount as the system lists it, before its volume's identity is read: what the listing knows of the mount, and the key
@@ -53,7 +65,7 @@ pub struct Listed {
 }
 
 /// What a volume's identity read finds: its stable serial, the device it is on, and its label (cleaned with
-/// [`super::display_label`]) when it has one.
+/// `display_label`) when it has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     /// The volume's stable identity: its serial, as a scan reads it from a folder on it.
@@ -62,6 +74,18 @@ pub struct Identity {
     pub device: Option<u64>,
     /// The volume's label, cleaned, `None` when it has none.
     pub label: Option<String>,
+}
+
+/// What an identity read found for one listed mount.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// A volume, with its identity.
+    Identified(Identity),
+    /// A mount with no stable identity of its own: a file system without file IDs, or a mount point that another mount
+    /// covers. A folder under it is located nowhere.
+    NoIdentity,
+    /// Not a volume at all (a pseudo file system): left out of the table, and not refused.
+    Skipped,
 }
 
 /// The device a mountinfo `major:minor` pair names, packed as `major << 32 | minor`. `None` when the text is not a pair.
@@ -90,7 +114,7 @@ pub(super) fn udev_label(folder: &Path, packed: u64) -> Option<String> {
     let text = std::fs::read(folder.join(format!("b{major}:{minor}"))).ok()?;
     let line = text.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"E:ID_FS_LABEL="))?;
     let label = String::from_utf8_lossy(&unescape_hex(line)).into_owned();
-    let cleaned = super::display_label(&label);
+    let cleaned = display_label(&label);
     (!cleaned.is_empty()).then_some(cleaned)
 }
 

@@ -21,21 +21,9 @@ use pg_model::rules::Path as RulePath;
 use crate::backoff::Backoff;
 
 use super::label::display_label;
-use super::points::{Identity, Listed};
+use super::points::{Identity, Listed, Probe, Refusal};
 use super::source::ReadKey;
-use super::{Mount, MountTable, Refusal, Unready};
-
-/// What an identity read found for one listed mount.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Probe {
-    /// A volume, with its identity.
-    Identified(Identity),
-    /// A mount with no stable identity of its own: a file system without file IDs, or a mount point that another mount
-    /// covers. A folder under it is located nowhere.
-    NoIdentity,
-    /// Not a volume at all (a pseudo file system): left out of the table, and not refused.
-    Skipped,
-}
+use super::table::{Mount, MountTable, Unready};
 
 /// The identity read of one listed mount. It runs on a detached thread, so it may block (a hung mount).
 pub type Identify = Arc<dyn Fn(&Listed) -> io::Result<Probe> + Send + Sync>;
@@ -109,11 +97,6 @@ impl SystemReader {
             ceiling: CEILING,
             shared: Arc::new(ReaderShared::default()),
         }
-    }
-
-    /// The reader of this system's volumes, with the platform's listing and identity read.
-    pub fn system() -> SystemReader {
-        SystemReader::new(Arc::new(super::listed), Arc::new(super::identify))
     }
 
     /// The same reader with `deadline` for each wait (the clones keep their own cache: build the reader once, then clone).

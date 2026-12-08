@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::backoff::Backoff;
 
+use super::types::{Event, EventKind, ReadKey, Sink, Watching};
 use super::windows_facts::{self as facts, Reconciled};
-use super::{Event, EventKind, ReadKey, Sink, Watching};
 
 /// A change a registration heard, as a bit: a mount, a dismount, a name change (a label or a mount point) and an encryption
 /// state change. The order is the order events are reported in.

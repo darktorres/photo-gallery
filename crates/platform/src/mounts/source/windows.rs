@@ -43,9 +43,9 @@ use windows_sys::core::GUID;
 use crate::backoff::Backoff;
 use crate::native;
 
+use super::types::{MountSource, ReadKey, Sink, Watching};
 use super::windows_facts as facts;
 use super::windows_watch::{self, DISMOUNT, FVE, Hit, MOUNT, NAME_CHANGE, Registrar, Wake};
-use super::{MountSource, ReadKey, Sink, Watching};
 
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`: the link is opened without taking a share against anyone.
 const SHARE_ALL: u32 = 7;
@@ -456,7 +456,7 @@ mod tests {
 
     use windows_sys::Win32::UI::WindowsAndMessaging::{PBT_APMRESUMESUSPEND, PBT_APMSUSPEND};
 
-    use super::super::{Event, EventKind};
+    use super::super::types::{Event, EventKind};
     use super::*;
     use crate::testing::{self, windows};
 

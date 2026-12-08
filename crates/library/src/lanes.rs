@@ -27,7 +27,7 @@ pub enum Place {
         /// The drive the volume is on, as it could be told.
         drive: Drive,
     },
-    /// Not there (unplugged, not ready, the path gone): no lane until it is back.
+    /// Not there (its volume mounted nowhere, or its drive unplugged or not ready): no lane until it is back.
     Unplugged,
     /// Can't be told, or the probe ran past its deadline: fails closed.
     Unknown,
@@ -123,19 +123,35 @@ pub fn assign(drives: &[RootDrive]) -> Vec<usize> {
 }
 
 /// Where `root` is, as the lanes need it: its volume (its location's) and its drive, or that it is not there (its volume
-/// mounted nowhere, or its folder not on it), or that it can't be told.
+/// mounted nowhere, or its drive not there), or that it can't be told. A folder gone from a volume that is mounted is still
+/// on that volume: its drive is read at the volume's mount point, since a folder gone has no device of its own. Its root keeps
+/// a lane, and its scan refuses the folder into the folder ledger; a root with no lane would hold every run's quiet back.
 pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable, drives: &dyn Drives) -> Place {
     let Some(full) = mounts.full(root) else { return Place::Unplugged };
     let folder = pg_platform::names::disk_path(rules, &full);
-    if let Err(e) = std::fs::metadata(&folder) {
-        return if unplugged(&e) { Place::Unplugged } else { Place::Unknown };
-    }
+    let probed = match std::fs::metadata(&folder) {
+        Ok(_) => folder,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match mount_folder(rules, root, mounts) {
+            Some(mount) => mount,
+            None => return Place::Unplugged,
+        },
+        Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
+    };
     let volume = root.volume();
-    let drive = match drives.of(&folder) {
+    let drive = match drives.of(&probed) {
         Ok(drive) => drive,
         Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
     };
     place_on_volume(volume, drive)
+}
+
+/// The folder the root's volume is mounted at, where the root's place is shown (the mount point it is read through), when that
+/// folder is there: the one the drive of a folder gone is read from.
+fn mount_folder(rules: PathRules, root: &Location, mounts: &MountTable) -> Option<std::path::PathBuf> {
+    let mount = mounts.mount_of(root.volume())?;
+    let point = mount.points.iter().find(|p| rules.is_under(root.place(), &p.shows))?;
+    let at = pg_platform::names::disk_path(rules, &point.at);
+    std::fs::metadata(&at).is_ok().then_some(at)
 }
 
 /// A root on `volume` (the id the file system gives) and `drive`. The id is held as the file system gives it; the catalog

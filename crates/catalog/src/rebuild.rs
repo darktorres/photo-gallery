@@ -2680,8 +2680,9 @@ mod tests {
             old.execute_batch(crate::test_support::BEFORE_ORDER_KEY).unwrap();
             old.execute_batch(r"INSERT INTO roots VALUES ('D:\p', 1);").unwrap();
         }
-        let mut run = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
-            .mounts(Some(Arc::new(MountTable::empty(PATH_RULES))));
+        // The fixture's paths are Windows paths (`meta.path_rules` is `windows`), so the runs use those rules on every platform.
+        let mut run = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::NO_PROGRESS)
+            .mounts(Some(Arc::new(MountTable::empty(PathRules::Windows))));
         run.batch = 7;
         run.fail_at = Some(4);
         assert!(run.rebuild(Connection::open(&path).unwrap(), "a test's difference".to_string(), true).is_err());
@@ -2689,8 +2690,8 @@ mod tests {
         let m = Manifest::from_text(&std::fs::read_to_string(manifest_path(&path)).unwrap()).unwrap();
         assert_eq!(m.phase, Phase::Copy, "stopped in the copy, which is where the table is needed");
 
-        let mut unread = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
-            .mounts(Some(Arc::new(MountTable::unknown(PATH_RULES))));
+        let mut unread = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::NO_PROGRESS)
+            .mounts(Some(Arc::new(MountTable::unknown(PathRules::Windows))));
         unread.batch = 7;
         let err = unread.resume().expect_err("a table nobody read places none of the full paths");
         assert!(
@@ -2699,8 +2700,8 @@ mod tests {
         );
         assert!(pending(&path).unwrap(), "the manifest is kept for the next preparation");
 
-        let mut read = Run::new(&path, &SCHEMA, PATH_RULES, None, &crate::progress::NO_PROGRESS)
-            .mounts(Some(Arc::new(MountTable::empty(PATH_RULES))));
+        let mut read = Run::new(&path, &SCHEMA, PathRules::Windows, None, &crate::progress::NO_PROGRESS)
+            .mounts(Some(Arc::new(MountTable::empty(PathRules::Windows))));
         read.batch = 7;
         read.resume().unwrap();
         assert!(!pending(&path).unwrap(), "a table that was read finishes the rebuild");

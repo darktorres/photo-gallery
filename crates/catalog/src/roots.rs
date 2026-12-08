@@ -271,14 +271,20 @@ impl Catalog {
         Ok(ScanLease::new(self, scan, root.clone()))
     }
 
-    /// Records that the scan `scan` finished, stamping its `finished` time now.
+    /// Records that the scan `scan` finished, stamping its `finished` time now. A complete walk of a folder covers all of it, so
+    /// the walks of that folder that were cut short before it (their rows still open) are finished with it: a resumed walk
+    /// opens its own row, and the earlier one would otherwise stay open. Walks of one folder never overlap (`begin_scan`).
     pub fn finish_scan(&self, scan: ScanId) -> Result<()> {
-        self.conn.execute("UPDATE scans SET finished = unixepoch() WHERE id = ?1", [scan.get()])?;
+        self.conn.execute(
+            "UPDATE scans SET finished = unixepoch()
+             WHERE finished IS NULL AND folder_id = (SELECT folder_id FROM scans WHERE id = ?1)",
+            [scan.get()],
+        )?;
         Ok(())
     }
 
-    /// The scans begun and not finished: a walk that was cut short (a stop, a failure) and never finished. A run that was not
-    /// interrupted owes none.
+    /// The scans begun and not finished: a walk that was cut short (a stop, a failure) and not superseded by a complete walk
+    /// of its folder. A run that was not interrupted owes none.
     pub fn unfinished_scans(&self) -> Result<u64> {
         let count: i64 =
             self.conn.query_row("SELECT count(*) FROM scans WHERE finished IS NULL", [], |row| row.get(0))?;
@@ -970,6 +976,24 @@ mod tests {
         a_removed_newest_scan_id_is_not_reissued,
         a_removed_newest_scan_id_is_not_reissued_windows,
         a_removed_newest_scan_id_is_not_reissued_posix
+    );
+
+    // A walk cut short leaves its row open; the complete walk of its folder that resumes it finishes that row too.
+    fn a_complete_walk_finishes_the_cut_short_walks_of_its_folder(rules: PathRules) {
+        let mut c = rooted(rules);
+        let root = p(rules, r"D:\r");
+        let cut_short = c.begin_scan(&root).unwrap().id();
+        assert_eq!(c.unfinished_scans().unwrap(), 1, "the cut-short walk is open");
+        let complete = c.begin_scan(&root).unwrap().id();
+        assert_ne!(cut_short, complete, "the resumed walk has its own row");
+        c.finish_scan(complete).unwrap();
+        assert_eq!(c.unfinished_scans().unwrap(), 0, "the complete walk finishes its folder's cut-short walks");
+    }
+
+    under_both_rules!(
+        a_complete_walk_finishes_the_cut_short_walks_of_its_folder,
+        a_complete_walk_finishes_the_cut_short_walks_of_its_folder_windows,
+        a_complete_walk_finishes_the_cut_short_walks_of_its_folder_posix
     );
 
     // A folder refused before its walk began is a row of the ledger (one, however often refused); a walk already

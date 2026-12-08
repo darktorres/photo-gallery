@@ -18,7 +18,8 @@
 //! - [`live()`]: a span's `items`, `bytes`, `failed` and `total` as cheap atomic adds the watchdog reads while it runs.
 //! - Flows ([`Class::flow`], [`balance`]): counts through a stage, with a balance the subscriber checks at close.
 //! - The trace stream ([`trace()`], [`drain_traces`]): fixed-width binary records per file, in per-thread rings.
-//! - [`sql_stat`]: the per-statement SQL profile, as nested tallies.
+//! - [`sql_stat`]: the per-statement SQL profile, as nested tallies; [`sql_reprepared`]: the recompiles before a run, as
+//!   flows.
 //!
 //! Emitters use `tracing`'s own macros for events and for spans without counters; this crate adds only what `tracing`
 //! lacks. Nothing here writes a record or keeps a file, and nothing here decides a verdict (the one event it emits is a
@@ -49,7 +50,7 @@ pub use pulse::{
     Depth, Pulse, Statement, current, idle, idle_for, in_statement, note, parked, parked_for, paused, set_exit_hook,
     set_thread_label, snapshot, sql_tick, tick,
 };
-pub use sql::{MAX_KEY as SQL_MAX_KEY, sql_stat};
+pub use sql::{MAX_KEY as SQL_MAX_KEY, sql_reprepared, sql_stat};
 pub use steps::{OpenStep, STEP_DEPTH, StepKind};
 pub use tally::{
     Balance, Batched, BatchedTimer, Class, FLUSH_EVERY, SHARDS, Scope, TallyData, TallyHandle, Timer, Totals, balance,
@@ -338,6 +339,8 @@ mod integration {
             tally_here(Class::flow("test.flow.entries"), None, 10);
             sql_stat("SELECT x FROM t WHERE id = ?", Duration::from_micros(30), 1);
             sql_stat("SELECT x FROM t WHERE id = ?", Duration::from_micros(20), 0);
+            sql_reprepared("SELECT x FROM t WHERE id = ?", 3);
+            sql_reprepared("SELECT x FROM t WHERE id = ?", 0);
             let scope = pass
                 .with_subscriber(|(id, dispatch)| {
                     let registry = dispatch.downcast_ref::<tracing_subscriber::Registry>()?;
@@ -354,6 +357,10 @@ mod integration {
             let totals = sql.snapshot();
             assert_eq!((totals.count, totals.items), (2, 1));
             assert!((totals.total_ms - 0.05).abs() < 1e-6);
+            let recompiled = named("sql.reprepare:SELECT x FROM t WHERE id = ?").unwrap();
+            assert_eq!(recompiled.class().kind, StepKind::Flow);
+            let recompiled = recompiled.snapshot();
+            assert_eq!((recompiled.count, recompiled.items), (1, 3), "a count of 0 adds nothing");
             let flow = named("test.flow.entries").unwrap().snapshot();
             assert_eq!((flow.count, flow.items), (1, 10));
             assert!(flow.total_ms.abs() < 1e-12, "a flow is never timed");

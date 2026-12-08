@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::Connection;
+use rusqlite::config::DbConfig;
 
 use crate::profile::install_profile;
 
@@ -29,7 +30,17 @@ const CALLS_PER_TICK: u32 = 100;
 /// `pg_span::sql_stat`, which tallies them in the nearest scope) and the WAL hook (each commit's log size, for
 /// [`wal_high_water`] and [`wal_lag_frames`]). Each replaces the connection's earlier one, so a second call (a cancel
 /// flag set later) leaves one of each.
+///
+/// And it turns on SQLite's query planner stability guarantee (`SQLITE_DBCONFIG_ENABLE_QPSG`): a statement's plan does
+/// not depend on the values bound to it. Without it, SQLite marks a parameter whose value its planner looked at (the
+/// relist's probe has one: `WHERE file_id = ? ORDER BY missing` over the index `(file_id, missing)`), and
+/// `sqlite3_clear_bindings`, which rusqlite calls each time a cached statement goes back to its cache, expires a marked
+/// statement: every later use of it compiled it again. The probe spent two thirds of the relist's time so
+/// (IMPORT_TRACING_PLAN, C2). The plans this gives up are those that read a bound value: STAT4 statistics (the files
+/// never run `ANALYZE`), a `LIKE ?` prefix (no statement has one), and a partial index matched through a bound value (the
+/// statements write those conditions as literals).
 pub fn install_progress(conn: &mut Connection, cancel: Option<Arc<AtomicBool>>) -> rusqlite::Result<()> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     install_wal_hook(conn)?;
     install_profile(conn)?;
     let mut calls: u32 = 0;
@@ -222,6 +233,35 @@ mod tests {
         assert!(lag < DEFAULT_WAL_AUTOCHECKPOINT, "a checkpoint moved the log at the threshold: {lag} frames left");
         let (_, lag, _keep) = commits("off.sqlite", Some(0));
         assert!(lag > DEFAULT_WAL_AUTOCHECKPOINT, "no checkpoint ran with the threshold off: {lag} frames left");
+    }
+
+    /// The relist's probe has the shape `WHERE file_id = ? ORDER BY missing` over the index `(file_id, missing)`: on a
+    /// plain connection SQLite marks its parameter, and rusqlite's cache clears the bindings after each use, which expires
+    /// the statement, so each later use compiles it again. On a connection set up here (the planner stability guarantee)
+    /// it is compiled once. The plain case is the guard that the test still has the shape SQLite marks.
+    #[test]
+    fn a_cached_statement_is_not_compiled_again_for_its_bound_values() {
+        let sql = "SELECT id FROM links WHERE file_id = ?1 ORDER BY missing LIMIT 1";
+        let recompiles = |conn: &Connection| {
+            conn.execute_batch(
+                "CREATE TABLE links (id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, missing INTEGER NOT NULL);
+                 CREATE INDEX links_file ON links(file_id, missing);
+                 INSERT INTO links VALUES (1, 10, 0), (2, 11, 0), (3, 11, 1);",
+            )
+            .unwrap();
+            for file in [10, 11, 10, 11] {
+                let id: i64 = conn.prepare_cached(sql).unwrap().query_row([file], |r| r.get(0)).unwrap();
+                assert!(id > 0);
+            }
+            conn.prepare_cached(sql).unwrap().get_status(rusqlite::StatementStatus::RePrepare)
+        };
+        let plain = Connection::open_in_memory().unwrap();
+        let plain_count = recompiles(&plain);
+        let mut set_up = Connection::open_in_memory().unwrap();
+        install_progress(&mut set_up, None).unwrap();
+        let set_up_count = recompiles(&set_up);
+        assert_eq!(plain_count, 3, "a plain connection compiles it again at each later use (set up: {set_up_count})");
+        assert_eq!(set_up_count, 0, "a connection set up here compiles it once");
     }
 
     /// A long statement is stopped while the cancel flag is set, and runs to its end once the flag is cleared.

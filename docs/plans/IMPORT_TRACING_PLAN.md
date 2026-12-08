@@ -68,7 +68,7 @@ What the validation found and fixed, beyond compile and lint fixes:
 | F17 | Unspanned accounting (threads with no span), busy cadence from the first busy tick, UI heartbeat | Built | `watch.rs` tests; `desktop-shared/src/trace.rs` (`lateness` test); `Main.qml` | — |
 | **Coverage per phase (§3)** | | | | |
 | C1 | Startup, coordinator, drive probes, lane plan, lane waits and triggers, mount watch | Built | `library/src/coordinator.rs`, `lane.rs`, `lanes.rs`; `platform/src/mounts.rs` thread hooks; pg-library's tests | — |
-| C2 | Scan walk: relist, claims, spill, workers, setup and teardown, `write_batch` breakdown, counts, pacing | Built | `scan/src/walk.rs`, `run.rs`; `catalog/src/writers.rs`; `the_walks_exclusive_steps_cover_its_time` (90%) | A scratch-home walk of a folder past 16,384 entries, to read the relist's claim and probe split |
+| C2 | Scan walk: relist, claims, spill, workers, setup and teardown, `write_batch` breakdown, counts, pacing | Built | `scan/src/walk.rs`, `run.rs`; `catalog/src/writers.rs`; `the_walks_exclusive_steps_cover_its_time` (90%); the relist measured (§1): the probe was compiled again for every file, fixed by the planner stability guarantee (`a_cached_statement_is_not_compiled_again_for_its_bound_values`), and recompiles are now counted per statement (`sql.reprepare:` flows, `a_recompile_is_handed_over_once_with_its_statement`); `pg-driver sample` samples all threads in rounds (`rounds_sample_each_thread_once_per_round`) | Each batch write changes the schema: `SELECT id FROM volumes WHERE serial = ?` and the roots query are compiled again once per batch (17 and 34 times in a 17-batch scan). Cheap, but the cause is not yet read |
 | C3 | Rebind and missing marks | Built | `catalog/src/pair.rs` (`rebind.*`), `seen.rs` | — |
 | C4 | Shared pipeline: feed under the dispenser lock, live windows for every pass, clean stage clocks, failures | Built | `jobs/src/pipeline.rs`, `gate.rs`, `governor.rs`, `source.rs`; `pulse_coverage.rs` | — |
 | C5 | Import pass | Built | `import/src/lib.rs` (`import.run`); `pass_coverage.rs` | — |
@@ -103,9 +103,14 @@ scan of `E:\`).
   remaining ~26 s per window were in `Walker::relist` (`scan/src/walk.rs:1139`), the path for folders over
   `INLINE_ENTRIES` = 16,384 (`walk.rs:82`), which has no tally. The folders were `Wallhaven` (about 6 minutes),
   `Waifudaily` and nearly every `Tumblr\<blog>`; `Tumblr\ghostmafia` has 427,399 entries, which `ls` lists in 1.0 s.
-- What is still unknown: how the relist's time splits between the autocommit `claim_identity` INSERT
-  (`catalog/src/seen.rs:57`), the `probe` SELECT (`seen.rs:101`) and the rest of the loop. A stack sample or the C2
-  tallies answers it.
+- How the relist's time splits (measured 2026-12-08 on a scratch home, the 172,118-file `datasets\pinterest\Photos`
+  folder): the probe took 85% of a rescan's relist (24.4 s of 28.6 s), the claim 11%, the listing 2%. Only 3.4 s of
+  the probe was its query; stack samples put two thirds of the walk's thread in `sqlite3Reprepare`. The probe's
+  subqueries (`WHERE file_id = ? ORDER BY missing` over `links_file`) tie their plan to the bound value, and rusqlite's
+  statement cache clears the bindings after each use, which expires such a statement, so every file compiled the probe
+  again. Every connection now runs with SQLite's planner stability guarantee (`pg_dbfile::install_progress`): the
+  rescan's relist takes 4.2 s and the first scan's 2.7 s (from 18.2 s). The E: run's relist rate (100k–150k rows per
+  30 s) matches the slow rate measured here.
 - The log could not say any of that directly: the relist has no timer; `scan.walk`'s `items` and `unaccounted_ms` are
   written only at close (its rate showed 0 for the whole run); `scan.consume` (3.9M) and `scan.write_batch` (14.0M) do
   not reconcile; pacing is never logged; an 11 s gap at startup has no record at all (§3.1).

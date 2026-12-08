@@ -9,6 +9,14 @@
 //!
 //! The hook gives the statement's text as SQLite holds it, at the same address for every run of a prepared statement;
 //! a per-thread cache keyed by that address (and checked against the text) finds the name with no allocation.
+//!
+//! A statement's time is its run only: the profile times a run from its first step, after any recompile. A statement
+//! that SQLite compiled again before a run ([`sql_reprepared`]: its schema changed, or a value bound to it may change its
+//! plan)
+//! is counted in a flow named `sql.reprepare:` and the same normalised text. Each recompile parses and plans the
+//! statement again, which can cost more than its run; the catalog's connections turn on the query planner stability
+//! guarantee so that a bound value never asks for one (`pg_dbfile::install_progress`), so a count here is a schema change
+//! or a regression.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -26,12 +34,16 @@ const CUT_AT: usize = 140;
 /// Slots in the per-thread cache.
 const SLOTS: usize = 64;
 
-/// One cached statement: the text's address, the text, and its tally name.
+/// One cached statement: the text's address, the text, its tally name, and its recompile flow's name once one was counted.
 struct Entry {
     addr: usize,
     raw: Box<str>,
     name: &'static str,
+    reprepare: Option<&'static str>,
 }
+
+/// The prefix of a statement's recompile flow, in place of the statement tally's `sql:`.
+const REPREPARE_PREFIX: &str = "sql.reprepare:";
 
 thread_local! {
     static CACHE: RefCell<[Option<Entry>; SLOTS]> = const { RefCell::new([const { None }; SLOTS]) };
@@ -44,29 +56,59 @@ pub fn sql_stat(sql: &str, dur: Duration, rows: u64) {
     here_add(Class::nested(statement_name(sql)), Some(dur), rows, None);
 }
 
-/// The tally name of `sql`, from the cache or made and interned.
-fn statement_name(sql: &str) -> &'static str {
+/// Adds `times` recompiles of `sql` before a run (see the module notes): a flow named `sql.reprepare:` and the statement's
+/// normalised text, in the nearest scope above the calling thread's current span. Nothing for 0.
+pub fn sql_reprepared(sql: &str, times: u64) {
+    if times > 0 {
+        here_add(Class::flow(reprepare_name(sql)), None, times, None);
+    }
+}
+
+/// The cache slot of the statement whose text is `sql`.
+fn slot_of(sql: &str) -> usize {
     let addr = sql.as_ptr().addr();
-    let slot = (addr ^ (addr >> 9) ^ sql.len()) % SLOTS;
-    let cached = CACHE
+    (addr ^ (addr >> 9) ^ sql.len()) % SLOTS
+}
+
+/// Runs `f` on the cache's entry for `sql` if the cache holds it (its address and its text), else gives `None`.
+fn cached<T>(sql: &str, f: impl FnOnce(&mut Entry) -> T) -> Option<T> {
+    let addr = sql.as_ptr().addr();
+    CACHE
         .try_with(|cache| {
-            let cache = cache.try_borrow().ok()?;
-            let entry = cache.get(slot)?.as_ref()?;
-            (entry.addr == addr && *entry.raw == *sql).then_some(entry.name)
+            let mut cache = cache.try_borrow_mut().ok()?;
+            let entry = cache.get_mut(slot_of(sql))?.as_mut()?;
+            (entry.addr == addr && *entry.raw == *sql).then(|| f(entry))
         })
         .ok()
-        .flatten();
-    if let Some(name) = cached {
+        .flatten()
+}
+
+/// The tally name of `sql`, from the cache or made and interned.
+fn statement_name(sql: &str) -> &'static str {
+    if let Some(name) = cached(sql, |entry| entry.name) {
         return name;
     }
     let name = names::leak(normalise(sql));
     let _ = CACHE.try_with(|cache| {
         if let Ok(mut cache) = cache.try_borrow_mut()
-            && let Some(entry) = cache.get_mut(slot)
+            && let Some(entry) = cache.get_mut(slot_of(sql))
         {
-            *entry = Some(Entry { addr, raw: sql.into(), name });
+            *entry = Some(Entry { addr: sql.as_ptr().addr(), raw: sql.into(), name, reprepare: None });
         }
     });
+    name
+}
+
+/// The recompile flow's name of `sql` (`sql.reprepare:` and the statement's normalised text), from the cache or made and
+/// interned.
+fn reprepare_name(sql: &str) -> &'static str {
+    let named =
+        |name: &'static str| names::leak(format!("{REPREPARE_PREFIX}{}", name.strip_prefix("sql:").unwrap_or(name)));
+    if let Some(name) = cached(sql, |entry| *entry.reprepare.get_or_insert_with(|| named(entry.name))) {
+        return name;
+    }
+    let name = named(statement_name(sql));
+    let _ = cached(sql, |entry| entry.reprepare = Some(name));
     name
 }
 
@@ -178,5 +220,14 @@ mod tests {
         assert!(std::ptr::eq(statement_name(&sql), first), "the cache returns the interned name");
         let other = String::from("SELECT a FROM b WHERE c = 5");
         assert!(std::ptr::eq(statement_name(&other), first), "the same statement with another literal");
+    }
+
+    #[test]
+    fn a_recompile_flow_is_named_after_its_statement() {
+        let sql = String::from("SELECT  d FROM e WHERE f = ?2");
+        let first = reprepare_name(&sql);
+        assert_eq!(first, "sql.reprepare:SELECT d FROM e WHERE f = ?");
+        assert!(std::ptr::eq(reprepare_name(&sql), first), "the cache keeps the name");
+        assert_eq!(statement_name(&sql), "sql:SELECT d FROM e WHERE f = ?", "the statement's own name is unchanged");
     }
 }

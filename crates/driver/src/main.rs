@@ -118,8 +118,9 @@ enum Command {
     Borders,
     /// Samples the stacks of a running process's threads (another `pg-driver` or the gallery) and prints them folded (root
     /// first, one line per distinct stack with its count), each thread under a `# sample` header with the module table its
-    /// frames use (`module+0xoffset` frames, to be symbolised offline). Windows x64 only: Linux can't sample another
-    /// process (`ptrace` is refused for a process that is not the sampler's child).
+    /// frames use (`module+0xoffset` frames, to be symbolised offline). The threads are sampled in rounds, all over the
+    /// same window, and listed again each round, so a thread that starts meanwhile is sampled too. Windows x64 only:
+    /// Linux can't sample another process (`ptrace` is refused for a process that is not the sampler's child).
     Sample {
         /// The process id.
         #[arg(long)]
@@ -127,10 +128,10 @@ enum Command {
         /// One thread's id; every thread of the process by default.
         #[arg(long)]
         tid: Option<u64>,
-        /// Samples per thread.
+        /// Rounds of samples: one sample of each thread per round.
         #[arg(long, default_value_t = pg_log::pipeline::stacks::SAMPLES, value_name = "N")]
         count: u32,
-        /// Milliseconds between two samples of a thread.
+        /// Milliseconds between two rounds.
         #[arg(long, default_value_t = 50, value_name = "MS")]
         interval_ms: u64,
     },
@@ -313,22 +314,21 @@ fn run(command: Command) -> Result<()> {
     }
 }
 
-/// `pg-driver sample`: attaches a sampler to process `pid`, samples its thread `tid` (or each of its threads in turn)
-/// `count` times, `interval` apart, and prints each thread's folded stacks under its `# sample` header.
+/// `pg-driver sample`: attaches a sampler to process `pid`, takes `count` rounds of samples `interval` apart, each round
+/// sampling its thread `tid` (or every thread it has then, so all are sampled over the same window), and prints each
+/// thread's folded stacks under its `# sample` header. A thread's `samples=` is what it gave of the rounds it was in.
 fn sample(pid: u32, tid: Option<u64>, count: u32, interval: Duration) -> Result<()> {
     use pg_log::pipeline::stacks;
     let mut sampler =
         pg_platform::sampler::Sampler::attach(pid).with_context(|| format!("attaching a sampler to process {pid}"))?;
-    let threads = match tid {
-        Some(tid) => vec![tid],
-        None => sampler.threads(),
-    };
-    for thread in threads {
-        let folded = stacks::sample_thread(&mut sampler, thread, count, interval);
+    let one = tid.map(|tid| [tid]);
+    let sampled = stacks::sample_rounds(&mut sampler, one.as_ref().map(|t| t.as_slice()), count, interval);
+    for (thread, folded) in sampled {
         let mut header = format!(
-            "t={} pid={pid} tid={thread} reason=pg-driver samples={}/{count}",
+            "t={} pid={pid} tid={thread} reason=pg-driver samples={}/{}",
             pg_platform::clock::unix_now_ms(),
-            folded.taken
+            folded.taken,
+            folded.taken + folded.failed
         );
         if let Some(error) = &folded.last_error {
             header.push_str(&format!(" error={error}"));

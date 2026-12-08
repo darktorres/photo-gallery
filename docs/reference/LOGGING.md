@@ -28,7 +28,8 @@ Four parts, in this order:
    - live counters (`pg_span::live(&span)`): a span's `items`, `bytes`, `failed` and `total` as atomic adds the
      watchdog reads while the span runs (`Counts` sets them through `span.record`, which costs a subscriber call);
    - flows and balances (`Class::flow`, `balance`); the trace stream (`trace`, see "The trace stream"); the SQL profile
-     (`sql_stat`: one nested tally per normalised statement, named `sql:<text>`); gauges (`gauge`: named numbers the
+     (`sql_stat`: one nested tally per normalised statement, named `sql:<text>`; `sql_reprepared`: its recompiles, a flow
+     named `sql.reprepare:<text>`); gauges (`gauge`: named numbers the
      watchdog reads); and `adopt`, which keeps a span entered on a thread spawned inside it.
 
    Emitters never write a record and never open a file. Loops call `tick` and emit nothing.
@@ -426,7 +427,10 @@ flame-graph tools read. On Linux the walk follows frame pointers: CI's Linux job
 library without frame pointers (the Qt kit's, for one) can end a stack early.
 
 `pg-driver sample --pid <pid> [--tid <tid>] [--count N] [--interval-ms M]` samples another running process the same way
-and prints the sections on stdout (Windows x64; Linux can't attach to a process that is not its child).
+and prints the sections on stdout (Windows x64; Linux can't attach to a process that is not its child). It takes `N`
+rounds, `M` ms apart, each sampling every thread once (or the one `--tid`), so all the threads are sampled over the same
+window; the threads are listed again each round, so one that starts during the sampling is sampled too. A thread's
+`samples=` is what it gave of the rounds it was listed in.
 
 ## Reading a run file
 
@@ -491,7 +495,14 @@ recorded by the catalog's write transaction (`held by pulse N since X ms, thread
 the hold's age). A holder in another process is reported as `unknown (other process)`.
 
 The SQL profile (`sql:<statement>` tallies) times each statement from its start to its end event in the hook (SQLite's
-own profile time is quantised to 15.6 ms on Windows); its `items` are the result rows.
+own profile time is quantised to 15.6 ms on Windows); its `items` are the result rows. A run starts at its first step,
+after any recompile, so a statement's time never holds the time SQLite spent compiling it again. Those recompiles are
+the flows `sql.reprepare:<statement>` beside it: their `items` are the recompiles, read from the statement's own counter
+(`SQLITE_STMTSTATUS_REPREPARE`). Every connection runs with the query planner stability guarantee
+(`pg_dbfile::install_progress`), so a bound value never asks for one; a count is a schema change (a `CREATE TEMP TABLE`
+on the connection, an `ALTER`) or a regression. Without the guarantee, a cached statement whose plan SQLite tied to a
+bound value (the relist's probe: `WHERE file_id = ? ORDER BY missing` over `links_file`) was compiled again at every
+use: in the relist, that was two thirds of the walk's time (IMPORT_TRACING_PLAN, C2).
 
 ## Retention
 

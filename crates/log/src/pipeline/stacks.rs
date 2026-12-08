@@ -240,6 +240,48 @@ pub fn sample_thread(sampler: &mut Sampler, tid: u64, count: u32, interval: Dura
     folded
 }
 
+/// Takes `rounds` rounds of samples, `interval` apart, each sampling every thread once, and folds each thread's: the
+/// threads are sampled over the same window, not one after another (a thread sampled last would be sampled only after
+/// the others' windows, when what it was doing may be over). `threads` lists the threads to sample; `None` lists the
+/// process's threads again at each round, so a thread started during the sampling is sampled from its first round on. A
+/// sample that fails (a thread that ended) is counted, not fatal. The threads are in the order they were first listed.
+pub fn sample_rounds(
+    sampler: &mut Sampler,
+    threads: Option<&[u64]>,
+    rounds: u32,
+    interval: Duration,
+) -> Vec<(u64, Folded)> {
+    let mut folded: Vec<(u64, Folded)> = Vec::new();
+    for round in 0..rounds {
+        if round > 0 {
+            std::thread::sleep(interval);
+        }
+        let listed = match threads {
+            Some(threads) => threads.to_vec(),
+            None => sampler.threads(),
+        };
+        for tid in listed {
+            let at = match folded.iter().position(|(t, _)| *t == tid) {
+                Some(at) => at,
+                None => {
+                    folded.push((tid, Folded::default()));
+                    folded.len() - 1
+                }
+            };
+            let sample = sampler.sample(tid);
+            let Some((_, thread)) = folded.get_mut(at) else { continue };
+            match sample {
+                Ok(stack) => thread.add(&stack.frames, sampler.modules()),
+                Err(e) => {
+                    thread.failed += 1;
+                    thread.last_error = Some(e.to_string());
+                }
+            }
+        }
+    }
+    folded
+}
+
 /// Writes one section: the `# sample` header, the modules the stacks use, then the stacks, the most frequent first.
 pub fn write_section(out: &mut dyn Write, header: &str, folded: &Folded, modules: &[Module]) -> io::Result<()> {
     writeln!(out, "# sample {header}")?;
@@ -306,5 +348,46 @@ mod tests {
     fn a_long_stack_keeps_its_innermost_frames_in_the_record() {
         assert_eq!(innermost("a;b;c;d", 2), "...;c;d");
         assert_eq!(innermost("a;b", 2), "a;b");
+    }
+
+    /// Rounds sample every thread once each: two threads that block for the whole window both give a sample in every
+    /// round, and a thread that started after the first round is sampled from the round that lists it.
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "linux", target_pointer_width = "64")))]
+    #[test]
+    fn rounds_sample_each_thread_once_per_round() {
+        use std::sync::mpsc;
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let stop_rx = std::sync::Arc::new(Mutex::new(stop_rx));
+        let start = |name: &str| {
+            let (sent, received) = mpsc::channel();
+            let stop = std::sync::Arc::clone(&stop_rx);
+            let handle = std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    sent.send(pg_platform::process::current_thread_id()).unwrap();
+                    // Blocks until the test ends: the thread lives through every round.
+                    let _ = stop.lock().unwrap().recv();
+                })
+                .unwrap();
+            (received.recv().unwrap(), handle)
+        };
+        let (first, first_handle) = start("pg-rounds-a");
+        let (second, second_handle) = start("pg-rounds-b");
+        let mut sampler = Sampler::new().unwrap();
+        let sampled = sample_rounds(&mut sampler, Some(&[first, second]), 4, Duration::from_millis(5));
+        assert_eq!(sampled.iter().map(|(tid, _)| *tid).collect::<Vec<_>>(), [first, second], "in the order listed");
+        for (tid, folded) in &sampled {
+            assert_eq!(folded.taken + folded.failed, 4, "thread {tid}: one sample per round: {folded:?}");
+            assert!(folded.taken > 0, "thread {tid}: {folded:?}");
+        }
+        // Listed again each round: the whole process's threads include both, each sampled in every round.
+        let listed = sample_rounds(&mut sampler, None, 2, Duration::from_millis(5));
+        for tid in [first, second] {
+            let folded = listed.iter().find(|(t, _)| *t == tid).map(|(_, f)| f.clone()).expect("listed");
+            assert_eq!(folded.taken + folded.failed, 2, "{folded:?}");
+        }
+        drop(stop_tx);
+        first_handle.join().unwrap();
+        second_handle.join().unwrap();
     }
 }

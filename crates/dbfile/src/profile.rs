@@ -17,31 +17,55 @@
 //! a row is the innermost run's, and an end closes its own run and any left above it. The start of a trigger's program
 //! and of a statement run from inside another (SQLite passes those as `-- ` comments) are not runs of their own.
 //!
-//! Cost per statement run: one clock read at each end, a push and a pop on a stack allocated once per connection, and
-//! the text's length and UTF-8 check at each end (the start's is rusqlite's own); per row, one counter. Nothing is
-//! allocated per statement here; what `sql_stat` keeps is its own.
+//! A run's time starts at its first step, after any recompile SQLite made first (a schema change, or a value bound to a
+//! statement whose plan may depend on it), so the time does not hold the recompile. The end event reads the statement's
+//! own recompile counter (`SQLITE_STMTSTATUS_REPREPARE`, which SQLite keeps across its recompiles) and hands over the
+//! recompiles since the statement's last run ([`Recompiles`]), which `pg_span::sql_reprepared` counts.
+//!
+//! Cost per statement run: one clock read at each end, a push and a pop on a stack allocated once per connection, the
+//! text's length and UTF-8 check at each end (the start's is rusqlite's own), and the counter's read and a slot of a
+//! fixed table at the end; per row, one counter. Nothing is allocated per statement here; what `sql_stat` keeps is its
+//! own.
 
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use rusqlite::{Connection, StatementStatus};
 
 /// The runs one connection keeps open at most. Deeper runs are not timed by the hook (their end falls back to SQLite's
 /// time); the oldest open run makes room for a new one, since a run left open that long is one whose end was missed.
 const MAX_OPEN: usize = 16;
 
-/// Installs the statement profile on `conn`, with `pg_span::sql_stat` as its sink. Replaces any trace hook the
-/// connection had (SQLite keeps one per connection).
-pub(crate) fn install_profile(conn: &mut Connection) -> rusqlite::Result<()> {
-    install_profile_with(conn, pg_span::sql_stat)
+/// The statements one connection keeps a recompile count for ([`Recompiles`]).
+const RECOMPILE_SLOTS: usize = 64;
+
+/// One finished statement run, as the hook hands it to its sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Finished {
+    /// The run's time: from its first step to its end.
+    pub(crate) time: Duration,
+    /// The rows it returned.
+    pub(crate) rows: u64,
+    /// The times SQLite compiled the statement again since its last run.
+    pub(crate) recompiles: u64,
 }
 
-/// Installs the statement profile on `conn`, handing each finished statement's text, time and result rows to `sink`.
+/// Installs the statement profile on `conn`, with `pg_span::sql_stat` and `pg_span::sql_reprepared` as its sink. Replaces
+/// any trace hook the connection had (SQLite keeps one per connection).
+pub(crate) fn install_profile(conn: &mut Connection) -> rusqlite::Result<()> {
+    install_profile_with(conn, |sql, finished| {
+        pg_span::sql_stat(sql, finished.time, finished.rows);
+        pg_span::sql_reprepared(sql, finished.recompiles);
+    })
+}
+
+/// Installs the statement profile on `conn`, handing each finished statement's text and run ([`Finished`]) to `sink`.
 pub(crate) fn install_profile_with<F>(conn: &mut Connection, mut sink: F) -> rusqlite::Result<()>
 where
-    F: FnMut(&str, Duration, u64) + Send + 'static,
+    F: FnMut(&str, Finished) + Send + 'static,
 {
     let mut runs = Runs::new();
+    let mut recompiles = Recompiles::new();
     let mask =
         TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_ROW | TraceEventCodes::SQLITE_TRACE_PROFILE;
     conn.trace_v2(
@@ -56,8 +80,10 @@ where
             TraceEvent::Profile(stmt, sqlite_time) => {
                 let sql = stmt.sql();
                 let text: &str = &sql;
-                let (time, rows) = runs.end(text.as_ptr().addr(), Instant::now(), sqlite_time);
-                sink(text, time, rows);
+                let key = text.as_ptr().addr();
+                let (time, rows) = runs.end(key, Instant::now(), sqlite_time);
+                let recompiled = recompiles.since(key, stmt.get_status(StatementStatus::RePrepare));
+                sink(text, Finished { time, rows, recompiles: recompiled });
             }
             _ => {}
         }),
@@ -113,25 +139,99 @@ impl Runs {
     }
 }
 
+/// The recompile counts one connection last saw, per statement (its text's address, which a statement keeps across its
+/// recompiles): a fixed table of [`RECOMPILE_SLOTS`], so it does not grow with the statements a connection prepares.
+/// A statement not in its slot (seen first, or pushed out by another) counts its whole counter, which is its recompiles
+/// since it was prepared: exact for a new statement, and at most an earlier count again for one pushed out.
+#[derive(Debug)]
+struct Recompiles {
+    seen: [(usize, i32); RECOMPILE_SLOTS],
+}
+
+impl Recompiles {
+    fn new() -> Recompiles {
+        Recompiles { seen: [(0, 0); RECOMPILE_SLOTS] }
+    }
+
+    /// The recompiles of the statement whose text is at `key` since its last run, from its counter now (`count`).
+    fn since(&mut self, key: usize, count: i32) -> u64 {
+        let Some(slot) = self.seen.get_mut((key ^ (key >> 9)) % RECOMPILE_SLOTS) else { return 0 };
+        // A smaller count than the slot's is another statement prepared at a freed one's address.
+        let before = if slot.0 == key && slot.1 <= count { slot.1 } else { 0 };
+        *slot = (key, count);
+        u64::try_from(count.saturating_sub(before)).unwrap_or(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    /// What a test sink saw: each statement's text, time and rows, in the order they ended.
+    /// What a test sink saw: each statement's text and run, in the order they ended.
     type Seen = Arc<Mutex<Vec<(String, Duration, u64)>>>;
+
+    /// What a test sink saw with the recompiles: each statement's text and run.
+    type SeenRuns = Arc<Mutex<Vec<(String, Finished)>>>;
 
     fn recording(conn: &mut Connection) -> Seen {
         let seen: Seen = Arc::default();
         let sink = seen.clone();
-        install_profile_with(conn, move |sql, time, rows| sink.lock().unwrap().push((sql.to_string(), time, rows)))
+        install_profile_with(conn, move |sql, run| sink.lock().unwrap().push((sql.to_string(), run.time, run.rows)))
             .unwrap();
+        seen
+    }
+
+    fn recording_runs(conn: &mut Connection) -> SeenRuns {
+        let seen: SeenRuns = Arc::default();
+        let sink = seen.clone();
+        install_profile_with(conn, move |sql, run| sink.lock().unwrap().push((sql.to_string(), run))).unwrap();
         seen
     }
 
     /// The rows each run of the statement `sql` returned, in the order the runs ended.
     fn rows_of(seen: &[(String, Duration, u64)], sql: &str) -> Vec<u64> {
         seen.iter().filter(|(s, _, _)| s == sql).map(|(_, _, rows)| *rows).collect()
+    }
+
+    /// A schema change makes SQLite compile a prepared statement again before its next run: the statement's ends hand
+    /// over one recompile in all, after the change and none before it, and the read after that one none. (SQLite also
+    /// ends the run the change stopped, and the recompile can come with that end: the count is the statement's, not a
+    /// run's.)
+    #[test]
+    fn a_recompile_is_handed_over_once_with_its_statement() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);").unwrap();
+        let seen = recording_runs(&mut conn);
+        let sql = "SELECT x FROM t";
+        let read = |conn: &Connection| conn.prepare_cached(sql).unwrap().query_row([], |r| r.get::<_, i64>(0)).unwrap();
+        let ends = |seen: &SeenRuns| {
+            seen.lock().unwrap().iter().filter(|(s, _)| s == sql).map(|(_, run)| *run).collect::<Vec<_>>()
+        };
+        read(&conn);
+        let before = ends(&seen);
+        conn.execute_batch("CREATE TABLE other (y INTEGER)").unwrap();
+        read(&conn);
+        let changed = ends(&seen);
+        read(&conn);
+        let after = ends(&seen);
+        assert_eq!(before.iter().map(|run| run.recompiles).sum::<u64>(), 0, "{before:?}");
+        let recompiles: u64 = changed.iter().skip(before.len()).map(|run| run.recompiles).sum();
+        assert_eq!(recompiles, 1, "one recompile after the schema change: {changed:?}");
+        assert_eq!(after.iter().skip(changed.len()).map(|run| run.recompiles).collect::<Vec<_>>(), [0], "{after:?}");
+    }
+
+    /// The table's own rules: a statement's later runs count what its counter moved; a statement new to its slot counts
+    /// its whole counter; a smaller counter at the same address is a new statement.
+    #[test]
+    fn the_recompile_table_counts_what_each_statement_moved() {
+        let mut table = Recompiles::new();
+        assert_eq!(table.since(0x1000, 0), 0);
+        assert_eq!(table.since(0x1000, 2), 2);
+        assert_eq!(table.since(0x1000, 2), 0);
+        assert_eq!(table.since(0x1000, 0), 0, "a new statement at a freed one's address");
+        assert_eq!(table.since(0x1000, 1), 1);
+        assert_eq!(table.since(0x2000, 3), 3, "a statement first seen counts its whole counter");
     }
 
     /// A read's rows are counted, a write returns none, and each statement is handed over once, under its own text.

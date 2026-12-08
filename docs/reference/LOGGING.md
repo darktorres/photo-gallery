@@ -421,7 +421,9 @@ A frame is `<module file>+0x<offset>` (an RVA on Windows, the ELF address on Lin
 module. The module lines carry the debug id (the PDB's GUID and age, or the GNU build id), so the file is symbolised
 offline, on any machine with the build's symbols: on Windows with `tools/profiling/callgraph/symbolize.py`'s dbghelp
 setup (it names `module+0xrva` addresses), on Linux with `addr2line -e <module> <offset>`. The folded lines are what
-flame-graph tools read. Linux needs frame pointers (`-C force-frame-pointers=yes`) for deep stacks.
+flame-graph tools read. On Linux the walk follows frame pointers: CI's Linux job and the container build with
+`-C force-frame-pointers=yes` (their `RUSTFLAGS`). A Linux build made elsewhere needs the flag for deep stacks, and a
+library without frame pointers (the Qt kit's, for one) can end a stack early.
 
 `pg-driver sample --pid <pid> [--tid <tid>] [--count N] [--interval-ms M]` samples another running process the same way
 and prints the sections on stdout (Windows x64; Linux can't attach to a process that is not its child).

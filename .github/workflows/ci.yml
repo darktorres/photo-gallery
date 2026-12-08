@@ -263,7 +263,9 @@ jobs:
       # Link with mold (installed in the system step). qt-build-utils picks the linker when the build script runs, and
       # a cached run keeps its choice, so installing mold alone changes nothing: the cache's build script keeps ld.bfd and
       # replays its warning. Setting the flag here changes every unit's fingerprint, so the next run rebuilds once.
-      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      # Frame pointers: the Linux stack sampler (pg-platform's sampler) walks the frame-pointer chain, which optimised Rust
+      # omits. The container (docker/Dockerfile) sets the same flags; tools/test_ci_files.py checks that the two agree.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold -C force-frame-pointers=yes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

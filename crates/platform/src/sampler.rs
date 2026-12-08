@@ -25,8 +25,9 @@
 //!   frame-pointer chain from the interrupted registers into a fixed buffer and reports. The handler is async-signal-safe:
 //!   it reads memory only through `process_vm_readv` on this process (a bad frame pointer is an error, not a fault),
 //!   allocates nothing and takes no lock. The walk needs frame pointers: code built without them (the default for
-//!   optimised Rust, and for most distributions' C libraries) ends the chain early or skips frames, so the workspace's
-//!   Linux builds need `-C force-frame-pointers=yes` for deep stacks. A blocked system call the signal interrupts is
+//!   optimised Rust, and for most distributions' C libraries) ends the chain early or skips frames. The workspace's Linux
+//!   builds (CI's Linux job and the container, `RUSTFLAGS`) pass `-C force-frame-pointers=yes`; Ubuntu's own libraries
+//!   keep frame pointers since 24.04, and code from elsewhere (the Qt kit) may end a stack early. A blocked system call the signal interrupts is
 //!   restarted (`SA_RESTART`) where the kernel restarts it; the few it does not (`poll`, `nanosleep`, `epoll_wait`) return
 //!   `EINTR`, which their callers retry. A thread that blocks the signal does not answer, and its sample times out.
 //! - Linux, another process: not built ([`std::io::ErrorKind::Unsupported`]). It would need `ptrace`, which Yama's default
@@ -358,11 +359,23 @@ mod tests {
         }
     }
 
-    // Another thread of this process, spinning in this executable, is sampled there; on Windows its stack is unwound
-    // down to the thread's start in ntdll.
+    /// Calls itself `depth` times, then spins until `stop` is set: `depth + 1` frames of this executable above
+    /// [`spin_until`]'s. The `black_box` after the call keeps the call from being a tail call, which has no frame of its own.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[inline(never)]
+    fn nest_then_spin(depth: usize, stop: &std::sync::atomic::AtomicBool) {
+        if depth == 0 {
+            spin_until(stop);
+        } else {
+            nest_then_spin(std::hint::black_box(depth - 1), stop);
+        }
+        std::hint::black_box(depth);
+    }
+
+    /// Runs `work` on a thread of its own, named `pg-sampled`, and samples that thread 20 times while it runs. The
+    /// sampler and the samples that succeeded (at least one). `work` must return once its flag is set.
     #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "linux", target_pointer_width = "64")))]
-    #[test]
-    fn another_thread_of_this_process_is_sampled_where_it_spins() {
+    fn sample_while(work: impl FnOnce(&std::sync::atomic::AtomicBool) + Send + 'static) -> (Sampler, Vec<Stack>) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let stop = Arc::new(AtomicBool::new(false));
@@ -373,13 +386,13 @@ mod tests {
                 .name("pg-sampled".to_string())
                 .spawn(move || {
                     sent.send(crate::process::current_thread_id()).unwrap();
-                    spin_until(&stop);
+                    work(&stop);
                 })
                 .unwrap()
         };
         let tid = received.recv().unwrap();
         let mut sampler = Sampler::new().unwrap();
-        assert!(sampler.threads().contains(&tid), "the spinning thread {tid} is listed");
+        assert!(sampler.threads().contains(&tid), "the sampled thread {tid} is listed");
         let mut stacks = Vec::new();
         for _ in 0..20 {
             match sampler.sample(tid) {
@@ -391,6 +404,32 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
         assert!(!stacks.is_empty(), "no sample succeeded");
+        (sampler, stacks)
+    }
+
+    // The frame-pointer walk climbs a whole chain of calls in this executable. CI's Linux job and the container build with
+    // `-C force-frame-pointers=yes` (tools/test_ci_files.py checks both), so a walk that stops inside the chain is a frame
+    // without a frame pointer, or a walk that lost one.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_linux_sample_climbs_a_whole_chain_of_calls() {
+        const DEPTH: usize = 12;
+        let (sampler, stacks) = sample_while(|stop| nest_then_spin(DEPTH, stop));
+        let module_of = |frame: &Frame| sampler.modules().get(pg_model::num::index(frame.module));
+        let leading = |stack: &Stack| {
+            stack.frames.iter().take_while(|frame| module_of(frame).is_some_and(is_this_executable)).count()
+        };
+        // spin_until's frame, then the chain's DEPTH + 1, then the thread's closure.
+        let deepest = stacks.iter().map(leading).max().unwrap_or(0);
+        assert!(deepest >= DEPTH + 2, "the deepest walk has {deepest} frames of this executable: {stacks:?}");
+    }
+
+    // Another thread of this process, spinning in this executable, is sampled there; on Windows its stack is unwound
+    // down to the thread's start in ntdll.
+    #[cfg(any(all(windows, target_arch = "x86_64"), all(target_os = "linux", target_pointer_width = "64")))]
+    #[test]
+    fn another_thread_of_this_process_is_sampled_where_it_spins() {
+        let (sampler, stacks) = sample_while(spin_until);
         let module_of = |frame: &Frame| sampler.modules().get(pg_model::num::index(frame.module));
         for stack in &stacks {
             assert!(!stack.frames.is_empty() && stack.frames.len() <= MAX_FRAMES, "{stack:?}");

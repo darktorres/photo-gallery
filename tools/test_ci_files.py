@@ -374,6 +374,17 @@ class Consumers(unittest.TestCase):
             self.fail("docker/Dockerfile has no default for UV_VERSION")
         self.assertEqual(match.group(1), just_value("uv_version"))
 
+    def test_the_container_and_the_linux_job_build_with_the_same_rustflags(self):
+        # RUSTFLAGS replaces any rustflags of a cargo config, so the two Linux builds set it whole, and alike. Both keep frame
+        # pointers: the Linux stack sampler walks their chain (pg-platform's a_linux_sample_climbs_a_whole_chain_of_calls).
+        dockerfile = (REPO / "docker" / "Dockerfile").read_text(encoding="utf-8")
+        container = re.findall(r'^\s+RUSTFLAGS="([^"]*)" \\$', dockerfile, re.MULTILINE)
+        job = re.findall(r"^\s+RUSTFLAGS: (.+)$", WORKFLOW, re.MULTILINE)
+        self.assertEqual(len(container), 1, container)
+        self.assertEqual(len(job), 1, job)
+        self.assertEqual(container[0], job[0])
+        self.assertIn("-C force-frame-pointers=yes", job[0])
+
     def test_the_workflow_node_is_the_justfile_pin(self):
         # setup-node runs before the lint tools are set up (npm), so the workflow holds the literal too.
         self.assertIn(f'node-version: "{just_value("node_version")}"', WORKFLOW)
@@ -468,6 +479,7 @@ TEST_INPUTS = {
         "pg-platform's child-process keys, and a stdout marker of its test helper (PG_TESTING_HELD is not a variable)",
         "PG_PLATFORM_TESTING_CHILD_PREFIX",
         "PG_PLATFORM_MOUNT_NS_TARGET",
+        "PG_PLATFORM_SAMPLER_SLEEPER",
         "PG_PLATFORM_SPAWN_HELPER",
         "PG_TESTING_HELD",
     ),

@@ -27,6 +27,8 @@ ARG NODE_LINUX_X64_SHA256
 
 # Everything the checks use lives outside /root (Ubuntu makes it mode 0700): the checks run as the user `pg`, not as
 # root, because root ignores file permissions and the permission-based tests (testkit's `hold`) skip as root.
+# RUSTFLAGS is CI's Linux job's (tools/test_ci_files.py checks that the two agree): link with mold, and keep frame pointers,
+# which the Linux stack sampler (pg-platform's sampler) walks.
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
@@ -34,7 +36,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     UV_PROJECT_ENVIRONMENT=/opt/pg-venv \
     QT_QPA_PLATFORM=offscreen \
-    RUSTFLAGS="-C link-arg=-fuse-ld=mold" \
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-frame-pointers=yes" \
     CARGO_HOME=/home/pg/.cargo \
     RUSTUP_HOME=/home/pg/.rustup \
     CARGO_TARGET_DIR=/cargo-target \

@@ -7,7 +7,7 @@
 # change it under the pinned versions. Moving to a newer one is a commit, with its digest.
 # uv's own image, for uv's binary: the base stage copies it. Docker needs the version in a global ARG to name the image.
 # The default is the Justfile's uv_version: a test (tools/test_ci_files.py) fails when the two differ, so a bump changes both.
-ARG UV_VERSION=0.13.10
+ARG UV_VERSION=0.13.13
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
 FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS base

@@ -467,6 +467,7 @@ TEST_INPUTS = {
     **_family(
         "pg-platform's child-process keys, and a stdout marker of its test helper (PG_TESTING_HELD is not a variable)",
         "PG_PLATFORM_TESTING_CHILD_PREFIX",
+        "PG_PLATFORM_MOUNT_NS_TARGET",
         "PG_PLATFORM_SPAWN_HELPER",
         "PG_TESTING_HELD",
     ),

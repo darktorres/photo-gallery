@@ -292,7 +292,7 @@ def other_volume():
         workdir="/",
     )
     if device_run != 0:
-        sys.exit(f"{RAM_DEVICE}: no file system could be made on the Docker VM's RAM disk (see above)")
+        fail(f"{RAM_DEVICE}: no file system could be made on the Docker VM's RAM disk (see above)")
     inspect = subprocess.run(["docker", "volume", "inspect", RAM_VOLUME], capture_output=True, check=False)
     if inspect.returncode != 0:
         create = ["docker", "volume", "create", "--driver", "local", "--opt", "type=ext4", "--opt"]

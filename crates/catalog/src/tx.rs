@@ -6,12 +6,18 @@ use std::cell::Cell;
 use pg_model::ids::ScanId;
 use pg_model::location::Location;
 use pg_model::rules::PathRules;
+use pg_span::Class;
 
 use crate::core::Catalog;
 use crate::error::Result;
 use crate::seen_count::{Marks, SeenCount};
 use crate::transaction::{WriteTx, write_transaction};
 use crate::writers::{AnalysisWriter, BordersWriter, LedgerWriter, PairsWriter, PlaceholderWriter, ScanWriter};
+
+/// The write of a scan batch's staged new rows at its commit (`writers::flush_staged`: an `INSERT … SELECT` from
+/// `temp.scan_new`, with the triggers it fires), credited to the nearest scope as the walk's other batch steps are. A
+/// nested step: it runs inside the walk's batch write, and its commit is `catalog.tx.commit`.
+const CLASS_BATCH_FLUSH: Class = Class::nested("scan.batch_flush").rollup();
 
 /// A transaction on the catalog. It hands out the writers of the scan, the import, the borders and the failure
 /// ledger, so a batch of their writes commits together, with `commit`.
@@ -80,6 +86,8 @@ impl Tx<'_> {
     pub fn commit(self) -> Result<()> {
         let Tx { inner, marks, seen, staged, .. } = self;
         if staged.get() {
+            let _flush = pg_span::tally_timer(CLASS_BATCH_FLUSH);
+            let _statement = pg_span::in_statement("scan.batch_flush");
             crate::writers::flush_staged(&inner, &marks)?;
         }
         inner.commit()?;

@@ -946,8 +946,10 @@ pub(crate) const TRANSIENT: &[&str] = &["scan_leases"];
 
 /// The derived tables: a rebuild copies none of their rows, and recomputes them from the carried rows in the Derive phase
 /// (`folders.present`, `counts` and `hash_runs`, D27). `hash_runs` and `counts` are kept by their triggers afterwards.
+/// `placeholder_marks` is derived from the placeholders pass, not from rows: the rebuilt catalog starts without marks, and
+/// the next pass walks each volume once more and marks it again (D-6).
 #[cfg(test)]
-pub(crate) const NOT_CARRIED: &[&str] = &["hash_runs", "counts"];
+pub(crate) const NOT_CARRIED: &[&str] = &["hash_runs", "counts", "placeholder_marks"];
 
 /// The state of one rebuild: the catalog at `path` and what it is brought to, the batch size of the copy, the injected
 /// failure of a test, and the points the rebuild has reached.

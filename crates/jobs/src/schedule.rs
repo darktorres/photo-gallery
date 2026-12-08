@@ -22,13 +22,22 @@ pub trait Pass<C> {
 /// Run the passes in the given order. A pass that is preempted ends the round at once, and so does a stop requested
 /// while a pass ran (`stopped`), so the passes after it don't start. A pass that fails does not end the round: its error is
 /// kept, the passes after it still run, and the round returns the first error at its end (or at the preempt that ends it).
+///
+/// Every failure is in the log: the first is said by whoever runs the round (it is the round's error), and each later one,
+/// which the round does not return, is a `warn` record of its own here (`pass.failed`, with its position in the round), so
+/// a second pass's failure is not lost behind the first.
 pub fn round<C>(passes: &mut [&mut dyn Pass<C>], cx: &mut C, stopped: impl Fn(&C) -> bool) -> Result<Step, Failed> {
     let mut first: Option<Failed> = None;
-    for pass in passes.iter_mut() {
+    for (index, pass) in passes.iter_mut().enumerate() {
         let preempted = match pass.run(cx) {
             Ok(step) => step == Step::Preempted,
             Err(e) => {
-                first.get_or_insert(e);
+                if first.is_some() {
+                    tracing::warn!(index, error = e.text(), "pass.failed: a later pass of the round failed too");
+                } else {
+                    tracing::debug!(index, error = e.text(), "pass.failed: the round's first failure");
+                    first = Some(e);
+                }
                 false
             }
         };

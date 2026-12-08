@@ -10,17 +10,33 @@
 //! - [`read_gauges`]: named numbers the watchdog reads on each snapshot (database sizes, allocator use); registered with
 //!   [`gauge()`](crate::gauge()).
 //! - [`adopt`]: keeps a span entered on a thread that was spawned inside it, until that thread ends.
+//! - Open steps ([`Pulse::open_steps`]): every timer of an exclusive or nested [`Class`] is a step on its thread's
+//!   fixed-depth stack while it runs, so the watchdog sees a long step before it ends. Waits name their reason
+//!   ([`idle_for`], [`parked_for`]).
+//! - Units ([`UnitScope`], [`unit_here`], [`current_unit`], [`link_units`]): the file, folder or batch a thread works
+//!   on, its step breakdown, and the outlier event of a slow one.
+//! - [`live()`]: a span's `items`, `bytes`, `failed` and `total` as cheap atomic adds the watchdog reads while it runs.
+//! - Flows ([`Class::flow`], [`balance`]): counts through a stage, with a balance the subscriber checks at close.
+//! - The trace stream ([`trace()`], [`drain_traces`]): fixed-width binary records per file, in per-thread rings.
+//! - [`sql_stat`]: the per-statement SQL profile, as nested tallies.
 //!
 //! Emitters use `tracing`'s own macros for events and for spans without counters; this crate adds only what `tracing`
-//! lacks. Nothing here writes a record or keeps a file, and nothing here decides a verdict.
+//! lacks. Nothing here writes a record or keeps a file, and nothing here decides a verdict (the one event it emits is a
+//! slow unit's outlier record, which the subscriber writes like any other event).
 
 #![forbid(unsafe_code)]
 
 mod clock;
 mod gauge;
 mod holder;
+mod live;
+mod names;
 mod pulse;
+mod sql;
+mod steps;
 mod tally;
+mod trace;
+mod unit;
 
 use std::time::Duration;
 
@@ -28,10 +44,22 @@ use std::time::Duration;
 pub use clock::{mono_ms, set_timing, timing};
 pub use gauge::{gauge, read_all as read_gauges};
 pub use holder::{set_write_lock_holder, write_lock_holders};
+pub use live::{Live, LiveCounts, LiveSnapshot, live};
 pub use pulse::{
-    Depth, Pulse, Statement, current, idle, in_statement, note, parked, paused, set_exit_hook, snapshot, sql_tick, tick,
+    Depth, Pulse, Statement, current, idle, idle_for, in_statement, note, parked, parked_for, paused, set_exit_hook,
+    set_thread_label, snapshot, sql_tick, tick,
 };
-pub use tally::{Class, Scope, TallyData, TallyHandle, Timer, Totals, handle as tally_handle, tally_here, tally_timer};
+pub use sql::{MAX_KEY as SQL_MAX_KEY, sql_stat};
+pub use steps::{OpenStep, STEP_DEPTH, StepKind};
+pub use tally::{
+    Balance, Batched, BatchedTimer, Class, FLUSH_EVERY, SHARDS, Scope, TallyData, TallyHandle, Timer, Totals, balance,
+    handle as tally_handle, tally_here, tally_timer,
+};
+pub use trace::{
+    RING_RECORDS, TRACE_RECORD_BYTES, TraceChunk, TraceOp, TraceRecord, TraceRecords, decode_trace, drain_traces,
+    set_trace_enabled, trace, trace_names, trace_waits, wait_traces,
+};
+pub use unit::{BREAKDOWN, UNIT_DEPTH, Unit, UnitScope, current_unit, link_units, unit_here};
 
 /// Declares a span with the standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) as Empty fields, then
 /// the caller's fields. The level may be a runtime value, as `tracing`'s macros accept.
@@ -124,5 +152,257 @@ mod tests {
         assert!(timing());
         set_timing(before);
         assert_eq!(timing(), before);
+    }
+}
+
+/// Tests across the modules, under a subscriber that gives `tally_scope` spans a [`Scope`] as the real one does, and
+/// that keeps the events it sees.
+#[cfg(test)]
+mod integration {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::registry::LookupSpan;
+
+    use super::*;
+
+    /// One event the test layer saw: its target, its message and its fields as text.
+    #[derive(Debug, Clone, Default)]
+    struct Seen {
+        target: String,
+        message: String,
+        fields: Vec<(String, String)>,
+    }
+
+    impl Seen {
+        fn field(&self, name: &str) -> Option<&str> {
+            self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+        }
+    }
+
+    impl Visit for Seen {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            } else {
+                self.fields.push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.fields.push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    /// The test layer: a scope for each `tally_scope` span, and a copy of each event.
+    struct TestLayer {
+        events: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TestLayer {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            if attrs.metadata().fields().field("tally_scope").is_some()
+                && let Some(span) = ctx.span(id)
+            {
+                span.extensions_mut().insert(Arc::new(Scope::default()));
+            }
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            let mut seen = Seen { target: event.metadata().target().to_string(), ..Seen::default() };
+            event.record(&mut seen);
+            self.events.lock().unwrap().push(seen);
+        }
+    }
+
+    /// Runs `f` under the test layer and returns the events it saw.
+    fn with_layer(f: impl FnOnce()) -> Vec<Seen> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(TestLayer { events: Arc::clone(&events) });
+        tracing::subscriber::with_default(subscriber, f);
+        std::mem::take(&mut *events.lock().unwrap())
+    }
+
+    /// The totals of `name` in `span`'s scope.
+    fn totals_of(span: &tracing::Span, name: &'static str) -> Option<Totals> {
+        span.with_subscriber(|(id, dispatch)| {
+            let registry = dispatch.downcast_ref::<tracing_subscriber::Registry>()?;
+            let span_ref = registry.span(id)?;
+            let scope = span_ref.extensions().get::<Arc<Scope>>().cloned()?;
+            scope.all().into_iter().find(|t| t.class().name == name).map(|t| t.snapshot())
+        })
+        .flatten()
+    }
+
+    #[test]
+    fn a_slow_unit_reports_its_steps_and_a_fast_one_runs_no_label() {
+        const UNIT: Class = Class::step("test.unit.folder").outlier_ms(20);
+        const LIST: Class = Class::step("test.unit.list");
+        const CLAIM: Class = Class::nested("test.unit.claim");
+        let labels = std::sync::atomic::AtomicU32::new(0);
+        let label = || {
+            labels.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "folder a".to_string()
+        };
+        let events = with_layer(|| {
+            let pass = tracing::info_span!("test.unit.pass", tally_scope = true);
+            let _entered = pass.enter();
+            {
+                let _fast = unit_here(UNIT, Unit::Folder(1), &label);
+            }
+            {
+                let mut slow = unit_here(UNIT, Unit::Folder(2), &label);
+                // The list is the longest step by far, so a loaded machine's late wakes can't reorder the two.
+                {
+                    let _list = tally_timer(LIST);
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                for _ in 0..2 {
+                    let _claim = tally_timer(CLAIM);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                slow.add_items(3);
+            }
+            assert_eq!(totals_of(&pass, "test.unit.folder").map(|t| (t.count, t.items)), Some((2, 3)));
+            assert_eq!(totals_of(&pass, "test.unit.claim").map(|t| t.count), Some(2));
+        });
+        assert_eq!(labels.load(std::sync::atomic::Ordering::Relaxed), 1, "the label runs only for the outlier");
+        let slow: Vec<&Seen> = events.iter().filter(|e| e.target == "pg_span::unit").collect();
+        assert_eq!(slow.len(), 1, "{events:?}");
+        let event = slow[0];
+        assert_eq!(event.message, "test.unit.folder.slow");
+        assert_eq!(event.field("unit_kind"), Some("folder"));
+        assert_eq!(event.field("unit"), Some("2"));
+        assert_eq!(event.field("unit2"), Some("0"));
+        assert_eq!(event.field("label"), Some("folder a"));
+        let steps = event.field("steps").unwrap();
+        assert!(steps.starts_with("test.unit.list="), "the longest step first: {steps}");
+        assert!(steps.contains("test.unit.claim="), "{steps}");
+        let ms: f64 = event.field("ms").unwrap().parse().unwrap();
+        assert!(ms >= 20.0);
+        assert_eq!(event.field("cpu_ms"), Some("NaN"), "a class that does not read CPU has no CPU time");
+    }
+
+    #[test]
+    fn tally_here_follows_the_current_span_to_its_scope() {
+        const STEP: Class = Class::nested("test.here.step");
+        with_layer(|| {
+            let a = tracing::info_span!("test.here.a", tally_scope = true);
+            let b = tracing::info_span!("test.here.b", tally_scope = true);
+            {
+                let _a = a.enter();
+                let inner = tracing::info_span!("test.here.inner");
+                let _inner = inner.enter();
+                tally_here(STEP, Some(Duration::from_millis(1)), 1);
+                tally_here(STEP, None, 1);
+            }
+            {
+                let _b = b.enter();
+                tally_here(STEP, None, 5);
+            }
+            {
+                let _a = a.enter();
+                tally_here(STEP, None, 1);
+            }
+            assert_eq!(totals_of(&a, "test.here.step").map(|t| (t.count, t.items)), Some((3, 3)));
+            assert_eq!(totals_of(&b, "test.here.step").map(|t| (t.count, t.items)), Some((1, 5)));
+        });
+    }
+
+    #[test]
+    fn a_closed_scope_is_not_used_again() {
+        const STEP: Class = Class::nested("test.closed.step");
+        with_layer(|| {
+            {
+                let first = tracing::info_span!("test.closed.first", tally_scope = true);
+                let _first = first.enter();
+                tally_here(STEP, None, 1);
+            }
+            let second = tracing::info_span!("test.closed.second", tally_scope = true);
+            let _second = second.enter();
+            tally_here(STEP, None, 2);
+            assert_eq!(totals_of(&second, "test.closed.step").map(|t| t.items), Some(2));
+        });
+    }
+
+    #[test]
+    fn a_balance_and_sql_statements_land_on_the_scope() {
+        with_layer(|| {
+            let pass = tracing::info_span!("test.flow.pass", tally_scope = true);
+            balance(&pass, "test.flow.entries", &["test.flow.kept", "test.flow.ignored"]);
+            let _entered = pass.enter();
+            tally_here(Class::flow("test.flow.entries"), None, 10);
+            sql_stat("SELECT x FROM t WHERE id = ?", Duration::from_micros(30), 1);
+            sql_stat("SELECT x FROM t WHERE id = ?", Duration::from_micros(20), 0);
+            let scope = pass
+                .with_subscriber(|(id, dispatch)| {
+                    let registry = dispatch.downcast_ref::<tracing_subscriber::Registry>()?;
+                    let span_ref = registry.span(id)?;
+                    span_ref.extensions().get::<Arc<Scope>>().cloned()
+                })
+                .flatten()
+                .unwrap();
+            let declared = Balance { whole: "test.flow.entries", parts: &["test.flow.kept", "test.flow.ignored"] };
+            assert_eq!(scope.balances(), vec![declared]);
+            let named = |name: &str| scope.all().into_iter().find(|t| t.class().name == name);
+            let sql = named("sql:SELECT x FROM t WHERE id = ?").unwrap();
+            assert_eq!(sql.class().kind, StepKind::Nested);
+            let totals = sql.snapshot();
+            assert_eq!((totals.count, totals.items), (2, 1));
+            assert!((totals.total_ms - 0.05).abs() < 1e-6);
+            let flow = named("test.flow.entries").unwrap().snapshot();
+            assert_eq!((flow.count, flow.items), (1, 10));
+            assert!(flow.total_ms.abs() < 1e-12, "a flow is never timed");
+        });
+    }
+
+    #[test]
+    fn a_unit_writes_its_trace_records() {
+        let stream = trace::tests::Stream::on();
+        let serial = std::thread::spawn(|| {
+            {
+                let _unit = unit_here(Class::step("test.trace.unit"), Unit::File(77), &String::new);
+                let _step = tally_timer(Class::step("test.trace.child"));
+                trace("test.trace.event", 5);
+            }
+            link_units(Unit::Identity { volume: 1, file_ref: 2 }, Unit::File(77));
+            current().map(|p| p.serial())
+        })
+        .join()
+        .unwrap();
+        // The drain runs on a thread of its own: the draining thread's own trace calls are no-ops from then on.
+        let drained: Vec<TraceRecord> = std::thread::spawn(move || {
+            let mut records = Vec::new();
+            drain_traces(&mut |chunk| {
+                if Some(chunk.thread) == serial {
+                    records.extend(chunk.decode());
+                }
+            });
+            records
+        })
+        .join()
+        .unwrap();
+        drop(stream);
+        let names = trace_names();
+        let name_of = |code: u32| names.iter().find(|(c, _)| *c == code).map(|(_, n)| *n);
+        let ops: Vec<(TraceOp, Option<&str>, Option<Unit>)> =
+            drained.iter().map(|r| (r.op, name_of(r.name), r.unit)).collect();
+        let file = Some(Unit::File(77));
+        assert_eq!(
+            ops,
+            vec![
+                (TraceOp::UnitBegin, Some("test.trace.unit"), file),
+                (TraceOp::Event, Some("test.trace.event"), file),
+                (TraceOp::Step, Some("test.trace.child"), file),
+                (TraceOp::UnitEnd, Some("test.trace.unit"), file),
+                (TraceOp::LinkFrom, None, Some(Unit::Identity { volume: 1, file_ref: 2 })),
+                (TraceOp::LinkTo, None, file),
+            ]
+        );
+        assert!(drained.windows(2).all(|w| w[0].mono_us <= w[1].mono_us), "times only move forward");
     }
 }

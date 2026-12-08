@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pg_catalog::pair::Pairing;
+use pg_model::ids::ScanId;
 use pg_model::notice::FileFailure;
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::Path as RulePath;
@@ -39,6 +40,9 @@ pub struct ScanStats {
     pub refused_mount_list: Vec<RefusedMount>,
     /// What the pairing did: its counts, and the replaced rows and dropped temp files the caller acts on.
     pub pairing: Pairing,
+    /// The walk's `scans` row, which its writes are stamped with and its records name (`scan_id`); `None` only in a
+    /// `ScanStats` made by hand.
+    pub scan: Option<ScanId>,
 }
 
 /// A folder under a scanned root that the scan didn't walk into, because its file system is refused: the folder, and why.

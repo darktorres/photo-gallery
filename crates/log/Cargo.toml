@@ -9,32 +9,25 @@ publish.workspace = true
 workspace = true
 
 # The app's logging pipeline, the subscriber side (see `src/lib.rs`): one JSON line per record in a run file, the
-# watchdog, the panic hook. Qt-free; the local time is the platform's.
+# watchdog, the panic hook, the trace stream's file and the stack samples. Qt-free; the local time is the platform's.
 [dependencies]
 pg-env = { path = "../env" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
-# `pg-span` supplies the pulses, tallies and gauges the layer reads; `tracing` / `tracing-subscriber` / `tracing-log` are
-# the subscriber stack.
+# `pg-span` supplies the pulses, tallies, gauges, live counters and the trace rings the layer reads; `tracing` /
+# `tracing-subscriber` / `tracing-log` are the subscriber stack.
 pg-span = { path = "../span" }
 tracing.workspace = true
 tracing-log.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true
+# The trace stream's blocks in `<run>.trace` are zstd frames.
+zstd.workspace = true
 
+# No pg-testkit here, and no crate whose tests use it: pg-testkit depends on this crate (its test capture runs the real
+# file layer), and tools/boundaries.py refuses a cycle, dev edges included. The tests take their folders from
+# `pg_platform::testing`. (The attribution test that ran the real scan and import passes lived here; it belongs in a crate
+# above pg-library now.)
 [dev-dependencies]
-pg-testkit = { path = "../testkit" }
 # The test folders and the mount table of a run folder (`pg_platform::testing`), behind the platform's `testing` feature.
 pg-platform = { path = "../platform", features = ["testing"] }
-# The write-cost example's variant with an open write transaction opens one on a scratch catalog. Nothing in the catalog's
-# graph depends on this crate, so the dev edge is not a cycle (tools/boundaries.py checks dev edges for cycles only).
-pg-catalog = { path = "../catalog" }
-# The attribution test runs the real scan and import passes, through the library's entry points (`pg_library::versions`
-# names the catalog's version), as the library's pulse coverage test does. Nothing in pg-library's graph depends on this
-# crate (only `desktop` and `driver` depend on it), so the dev edges are not a cycle (tools/boundaries.py checks that).
-pg-library = { path = "../library" }
-pg-scan = { path = "../scan" }
-pg-import = { path = "../import" }
-pg-jobs = { path = "../jobs" }
-# The test's picture bytes (`fixtures::encode`), as the library's tests make them.
-pg-codec = { path = "../codec", features = ["fixture"] }

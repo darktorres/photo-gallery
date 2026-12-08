@@ -12,7 +12,7 @@ use pg_thumbcache::ThumbCache;
 pub fn forget_replaced(thumbs: &ThumbCache, ids: &[FileId]) -> Vec<(FileId, pg_thumbcache::Error)> {
     let mut failed = Vec::new();
     for &id in ids {
-        // A pulse per thumbnail: each forget is a statement of its own, and the owner's span (`after_pairing`) shows it.
+        // A pulse per thumbnail: each forget is a statement of its own, and the owner's span (`scan.forget`) shows it.
         pg_span::tick();
         if let Err(e) = thumbs.forget(id) {
             failed.push((id, e));

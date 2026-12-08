@@ -5,6 +5,7 @@
 //! reader gate is tested without real files.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use pg_platform::native::NativePath;
 
@@ -35,6 +36,51 @@ pub struct Opened {
 pub trait FileSource: Send + Sync {
     /// The file at `path`, opened for `access`, with its size. An error is the item's read error.
     fn open(&self, path: &NativePath, access: Access) -> io::Result<Opened>;
+}
+
+/// A file read through a meter: the time its reads and seeks spend in the source (the disk, for [`OsFiles`]), and the
+/// reads and bytes they came to. A gather reads through one, so the pipeline tells its I/O (`pipeline.gather_disk`) from
+/// its parse of the container (`pipeline.gather_parse`): a gather's own time is the two together. Each read ticks the
+/// thread, so a long gather shows movement. Two clock reads per call: a gather makes a handful of calls per file.
+pub(crate) struct Metered<'a> {
+    file: &'a mut dyn ReadSeek,
+    /// The time spent in the file's reads and seeks.
+    pub(crate) io: Duration,
+    /// The reads that returned bytes, and their bytes.
+    pub(crate) reads: u64,
+    pub(crate) bytes: u64,
+}
+
+impl<'a> Metered<'a> {
+    /// `file`, metered from now.
+    pub(crate) fn new(file: &'a mut dyn ReadSeek) -> Metered<'a> {
+        Metered { file, io: Duration::ZERO, reads: 0, bytes: 0 }
+    }
+}
+
+impl io::Read for Metered<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let reading = Instant::now();
+        let read = self.file.read(buf);
+        self.io += reading.elapsed();
+        if let Ok(n) = read
+            && n > 0
+        {
+            self.reads += 1;
+            self.bytes = self.bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            pg_span::tick();
+        }
+        read
+    }
+}
+
+impl io::Seek for Metered<'_> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        let seeking = Instant::now();
+        let sought = self.file.seek(pos);
+        self.io += seeking.elapsed();
+        sought
+    }
 }
 
 /// The system's files: `pg_platform::file::open_read` for a whole read, `open_read_random` for a gather, and the size

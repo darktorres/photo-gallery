@@ -9,6 +9,7 @@ use crate::bridges::library_bridge::qobject;
 
 use core::pin::Pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::path::Path;
 
@@ -30,6 +31,10 @@ use pg_desktop_core::app;
 use pg_desktop_core::pump::Pending;
 use pg_desktop_shared::bridges::picker_state::Purpose;
 use pg_desktop_shared::picker;
+
+/// Whether the window has seen a lane of the job yet (the startup stage `pg_stage_first_lane` is then reached). Read on
+/// the Qt thread's progress passes, so the lanes are counted only until the first one shows.
+static FIRST_LANE_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// The library, once `start` has started it: what the change pump, the folder operations and the lane rows read.
 pub fn running() -> Option<&'static pg_app::Library> {
@@ -273,6 +278,7 @@ impl qobject::Library {
             }
         };
         self.as_mut().rust_mut().started = true;
+        pg_trace::pg_stage_library_started();
         // Subscribed before the pump starts, so no change is missed between the start and the first one it handles.
         let changes = library.changes().subscribe();
         // Without its thread the window isn't told the library's changes; the log says why.
@@ -350,6 +356,11 @@ impl qobject::Library {
     /// pass's failed count (0 when no job runs), which `on_pass` pokes the inbox on.
     fn refresh_progress(mut self: Pin<&mut Self>) -> u64 {
         let Some(library) = running() else { return 0 };
+        // The first lane the window sees is a startup stage (`pg_stage_first_lane`): looked for until it is seen, then not.
+        if !FIRST_LANE_SEEN.load(Ordering::Relaxed) && !library.lane_lines().lanes.is_empty() {
+            FIRST_LANE_SEEN.store(true, Ordering::Relaxed);
+            pg_trace::pg_stage_first_lane();
+        }
         let p = &library.status().progress;
         // The job has shown itself: a scan asked for is no longer waited for on its account (`scanPending`).
         if p.phase != PassPhase::Idle {

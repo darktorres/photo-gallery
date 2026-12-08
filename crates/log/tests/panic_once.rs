@@ -5,7 +5,7 @@ use pg_log::pipeline::{Attach, attach, install, path, read, shutdown};
 
 #[test]
 fn a_panic_is_recorded_once_in_the_run_file() {
-    let home = pg_testkit::run_folder("pg_log_tests", "panic-once").unwrap();
+    let home = pg_platform::testing::run_folder("pg_log_tests", "panic-once").unwrap();
     let message = format!("panic once {}", std::process::id());
     install("panic-once test", Attach::Now);
     attach(&home).unwrap();

@@ -185,6 +185,7 @@ impl Library {
         )
         .map_err(failed)?;
         let writer = if start.writer {
+            let _writer = pg_span::pg_span!(tracing::Level::INFO, "library.start.writer").entered();
             let (path, notices, mounts) = (catalog_path.clone(), notices.clone(), mounts.clone());
             let writer =
                 spawn_writer(path, thumbs.clone(), changes.clone(), notices, mounts, &start).map_err(failed)?;
@@ -252,6 +253,14 @@ impl Library {
         }
         slot.retry_at = None;
         slot.restarts += 1;
+        // Each restart is said (`writer.restart`, warn): the writer's thread ended without being asked to, so its queue
+        // waited from then until now.
+        tracing::warn!(
+            restart = slot.restarts,
+            of = MAX_RESTARTS,
+            ran_ms = u64::try_from(slot.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "writer.restart: the writer's thread ended; it is started again"
+        );
         let restarted = Writer::start(
             self.catalog_path.clone(),
             self.thumbs.clone(),
@@ -490,6 +499,15 @@ impl LibraryService {
         if let Some(library) = self.cell.get() {
             return Ok(library);
         }
+        // The start is one span (`library.start`, info, owning its transactions' tallies), and its steps its children: the
+        // keys, the parks and the services (`pg_library`), the writer, the pending scans and the leftovers (here).
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "library.start",
+            outcome = tracing::field::Empty,
+            tally_scope = true
+        );
+        let _start = span.enter();
         let library = Library::start(
             self.catalog_path.clone(),
             self.thumbs.clone(),
@@ -498,17 +516,39 @@ impl LibraryService {
             self.inbox.clone(),
             self.mounts().clone(),
             start.clone(),
-        )?;
+        );
+        let library = match library {
+            Ok(library) => library,
+            Err(e) => {
+                span.record("outcome", "failed");
+                tracing::warn!(error = %e, "library.start: the library did not start; the next use tries again");
+                return Err(e);
+            }
+        };
         // The scans asked for before the app quit are walked now: their requests are kept until each complete walk ends.
-        match self.catalogs.with_catalog(|c| c.pending_scans()) {
-            Ok(roots) if roots.is_empty() => {}
-            Ok(roots) => library.scan(roots),
-            Err(e) => self.inbox.post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
+        {
+            let pending =
+                pg_span::pg_span!(tracing::Level::INFO, "library.start.pending_scans", roots = tracing::field::Empty);
+            let _pending = pending.enter();
+            match self.catalogs.with_catalog(|c| c.pending_scans()) {
+                Ok(roots) if roots.is_empty() => {
+                    pending.record("roots", 0u64);
+                }
+                Ok(roots) => {
+                    pending.record("roots", u64::try_from(roots.len()).unwrap_or(u64::MAX));
+                    library.scan(roots);
+                }
+                Err(e) => self.inbox.post(Notice::RescanFailed { error: pg_model::notice::error_text(&e) }),
+            }
         }
         // A queued Retry the inbox replayed has marked its files: the job is woken for them, now or as soon as the replay
         // finishes (`RetryWake` takes whichever comes second).
         self.retry_wake.start(library.job_waker());
-        self.retry_leftovers();
+        {
+            let _leftovers = pg_span::pg_span!(tracing::Level::INFO, "library.start.leftovers").entered();
+            self.retry_leftovers();
+        }
+        span.record("outcome", "started");
         let running = self.cell.get_or_init(|| library);
         // A table change that came before the job was in its cell was not heard: the coordinator compares its lanes again now.
         running.runner.mounts_changed();
@@ -562,7 +602,19 @@ impl LibraryService {
     /// the folder (its location and its real path) and whether it was new; a folder already in the library is
     /// rescanned. A folder whose volume the table doesn't know may be on a drive that came since the drives were read: the
     /// drives are read again and the add tried once more (the wait is for that read, not for the catalog).
+    ///
+    /// The add is one span (`library.add_folder`, info, owning its transactions' tallies), with whether it waited for a read
+    /// of the drives (`reread`) and whether it finished removals first (`finished_removals`).
     pub fn add_folder(&self, path: &std::path::Path) -> Result<Added> {
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "library.add_folder",
+            reread = tracing::field::Empty,
+            finished_removals = tracing::field::Empty,
+            running = self.running().is_some(),
+            tally_scope = true
+        );
+        let _add = span.enter();
         let add = || -> Result<Added> {
             let mounts = self.mounts().table();
             self.catalogs.with_catalog(|c| Ok(pg_library::folders::add_folder(c, &mounts, path)))?.map_err(
@@ -579,6 +631,7 @@ impl LibraryService {
             Err(Error::FolderRefused { folder, reason: RefusedReason::NoStableIdentity })
                 if self.mounts().table().locate(&folder).is_none() =>
             {
+                span.record("reread", true);
                 let ticket = self.mount_watch.request_read();
                 match self.mount_watch.wait_for(ticket, Instant::now() + ADD_WAIT) {
                     Wait::Read => add()?,
@@ -591,6 +644,7 @@ impl LibraryService {
             // A removal kept for its unfinished writes refuses the add. With the library not running nothing else finishes
             // it, so the removals are finished here, and the add is tried again.
             Err(Error::FolderRefused { .. }) if self.running().is_none() => {
+                span.record("finished_removals", true);
                 self.finish_removals_here()?;
                 add()?
             }
@@ -701,7 +755,8 @@ impl LibraryService {
             if c.removal_markers()?.is_empty() {
                 return Ok(None);
             }
-            let _pass = pg_span::pg_span!(tracing::Level::INFO, "pass.removal", pass = "removal").entered();
+            let _pass =
+                pg_span::pg_span!(tracing::Level::INFO, "pass.removal", pass = "removal", tally_scope = true).entered();
             pg_library::removals::finish(c, &self.thumbs, &mut |_| true)
                 .map(Some)
                 .map_err(|e| pg_catalog::Error::Step { what: pg_model::error::chain(&e), source: Box::new(e) })

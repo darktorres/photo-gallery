@@ -8,9 +8,23 @@
 //! every ancestor through `parent_sid`, so a span whose children move is not stalled. The thread's frames (the spans it is
 //! inside, innermost last) are kept in its pulse, where the watchdog can read them too.
 //!
+//! Each entry of a thread into a span is timed three ways: its wall time (`thread_ms`), its active time (the wall less the
+//! time the thread spent idle, paused or parked meanwhile), and its CPU time (the thread's CPU clock at the enter and at
+//! the exit, where the platform has one). The waits are measured, not sampled: each thread's pulse sums the time of its
+//! waits from their marks' own starts and ends (`Pulse::waited_ms`), and an entry's waits are that clock's difference
+//! between its enter and its exit. A span's `self_ms` is its
+//! active time less the active time of the children entered on the same thread, so an adopted worker that waits for work
+//! adds nothing to it.
+//!
+//! At a span's close its own tallies, the tallies rolled up from its children, and its flow counters are written apart
+//! (`own`, `rolled`, `flows`), and each balance declared on it (`pg_span::balance`) is checked: a mismatch is a `warn` record
+//! `flow imbalance`. An event made while its thread is on a unit of work carries the unit; an event of the target
+//! `pg_span::unit` (a slow unit's report) is a `unit` record.
+//!
 //! Callbacks are panic-free and never emit a `tracing` event: a record is made here and handed to the install module,
-//! which writes it. One mutex (`TABLE`) holds the live-span table; a callback takes it briefly and never while it holds a
-//! span's extension lock or calls out. A debug assertion guards against a callback that re-enters another one.
+//! which queues it for the writer. One mutex (`TABLE`) holds the live-span table; a callback takes it briefly and never
+//! while it holds a span's extension lock or calls out. A debug assertion guards against a callback that re-enters another
+//! one.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -20,7 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use pg_span::Pulse;
-use pg_span::{Class, Scope, TallyData, Totals};
+use pg_span::{Balance, Class, LiveCounts, Scope, StepKind, TallyData, Totals};
 use serde_json::{Map, Value, json};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record as SpanValues};
@@ -31,14 +45,14 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 
 use super::file::lock;
-use super::record::{End, Kind, Level, Record, num};
+use super::record::{End, Kind, Level, Record, num, unit_text};
 
-/// Where the layer's records are routed: the install's routing (the run file, the buffer, or the fallback). The install sets
-/// it once, before the subscriber takes its first record, so the layer does not depend on the install; a record made before
-/// that goes nowhere, as it does before the install.
+/// Where the layer's records are routed: the install's routing (the run file, the buffer, or the fallback), or a test
+/// capture's. Set once, before the subscriber takes its first record, so the layer does not depend on the install; a
+/// record made before that goes nowhere, as it does before the install.
 static SUBMIT: OnceLock<fn(Record)> = OnceLock::new();
 
-/// Sets where the layer's records are routed. Called once by the install.
+/// Sets where the layer's records are routed. Called once, by the install or by a test capture.
 pub(crate) fn set_submit(route: fn(Record)) {
     let _ = SUBMIT.set(route);
 }
@@ -50,6 +64,9 @@ fn submit(record: Record) {
     }
 }
 
+/// The target of the slow-unit events `pg_span` emits: the layer writes them as `unit` records.
+const UNIT_TARGET: &str = "pg_span::unit";
+
 /// The most frames a thread keeps, and the most steps a walk up the tree takes: a guard against a cycle or a runaway
 /// depth. A span entered past the cap is still counted in the live table; only its frame is not kept.
 const MAX_DEPTH: usize = 256;
@@ -59,6 +76,48 @@ const STALE_FRAME: Duration = Duration::from_secs(3600);
 
 /// The next span number. Monotonic for the process; registry ids are recycled, so they are never used as a number.
 static NEXT_SID: AtomicU64 = AtomicU64::new(1);
+
+/// One thread's entry into a span: the thread, and its clocks at the enter.
+#[derive(Debug, Clone, Copy)]
+struct Enter {
+    /// The thread's pulse serial.
+    serial: u64,
+    /// When the thread entered.
+    at: Instant,
+    /// The thread's wait clock at the enter (`Pulse::waited_ms`).
+    waited_ms: f64,
+    /// The thread's CPU clock at the enter, where the platform has one.
+    cpu_ns: Option<u64>,
+}
+
+/// What one entry cost when it ended: its wall, active and CPU time, in milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+struct Charge {
+    /// Wall time inside the span.
+    wall_ms: f64,
+    /// Wall time less the thread's waits.
+    active_ms: f64,
+    /// CPU time, when both ends were read.
+    cpu_ms: Option<f64>,
+}
+
+impl Enter {
+    /// The cost of this entry, ending now with the thread's wait clock at `waited_ms` and its CPU clock at `cpu_ns`.
+    fn charge(&self, waited_ms: f64, cpu_ns: Option<u64>) -> Charge {
+        let wall_ms = self.at.elapsed().as_secs_f64() * 1000.0;
+        let waited_ms = (waited_ms - self.waited_ms).max(0.0);
+        let cpu_ms = match (self.cpu_ns, cpu_ns) {
+            (Some(before), Some(after)) => Some(ns_ms(after.saturating_sub(before))),
+            _ => None,
+        };
+        Charge { wall_ms, active_ms: (wall_ms - waited_ms).max(0.0), cpu_ms }
+    }
+}
+
+/// Milliseconds of a count of nanoseconds.
+fn ns_ms(ns: u64) -> f64 {
+    Duration::from_nanos(ns).as_secs_f64() * 1000.0
+}
 
 /// One enabled span's live state. Created at `on_new_span`, removed at `on_close`.
 struct Live {
@@ -82,11 +141,15 @@ struct Live {
     last_moved_ms: u64,
     /// When the span was last left by its last thread (ms, monotonic): the creation time until it is first entered.
     idle_since_ms: u64,
-    /// One entry per thread currently inside the span: the thread's pulse serial and when it entered.
-    enters: Vec<(u64, Instant)>,
+    /// One entry per thread currently inside the span.
+    enters: Vec<Enter>,
     /// Milliseconds the span was entered, summed over its entries (the thread time).
     busy_ms: f64,
-    /// Milliseconds of children entered on the same thread, nested inside this span (not charged to its self time).
+    /// Milliseconds the span's entries were active (not idle, paused or parked), summed over them.
+    active_ms: f64,
+    /// CPU milliseconds of the span's entries, summed over those whose CPU was read.
+    cpu_ms: Option<f64>,
+    /// Active milliseconds of children entered on the same thread, nested inside this span (not its self time).
     child_same_ms: f64,
     /// Items the span has processed (its own counter, as last recorded).
     items: u64,
@@ -98,6 +161,8 @@ struct Live {
     paused_ms: f64,
     /// The total the span will process, where it has been declared.
     total: Option<u64>,
+    /// The span's live counters (`pg_span::live`), shared with the span's extension: cheap adds the watchdog reads.
+    live: Option<Arc<LiveCounts>>,
     /// The span's own tallies, when it declares `tally_scope` (shared with the span's extension).
     scope: Option<Arc<Scope>>,
     /// The rolled-up totals of the span's children (their rollup-flagged tallies, added at each child's close).
@@ -111,6 +176,43 @@ impl Live {
     fn entered(&self) -> bool {
         !self.enters.is_empty()
     }
+
+    /// Adds an ended entry's cost.
+    fn charge(&mut self, charge: Charge) {
+        self.busy_ms += charge.wall_ms;
+        self.active_ms += charge.active_ms;
+        if let Some(cpu) = charge.cpu_ms {
+            self.cpu_ms = Some(self.cpu_ms.unwrap_or(0.0) + cpu);
+        }
+    }
+
+    /// The span's counters: for each, the larger of the recorded one (`pg_span::Counts`) and the live one
+    /// (`pg_span::live`).
+    fn counts(&self) -> Counted {
+        let live = self.live.as_ref().map(|counts| counts.snapshot()).unwrap_or_default();
+        Counted {
+            items: self.items.max(live.items),
+            bytes: self.bytes.max(live.bytes),
+            failed: self.failed.max(live.failed),
+            total: match (self.total, live.total) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+}
+
+/// A span's counters as the records write them: the larger of the recorded and the live value of each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Counted {
+    /// Items processed.
+    items: u64,
+    /// Bytes processed.
+    bytes: u64,
+    /// Items failed.
+    failed: u64,
+    /// The declared total, if any.
+    total: Option<u64>,
 }
 
 /// The live-span table: every enabled span that is alive, by number.
@@ -121,6 +223,21 @@ struct Table {
 
 /// The table. Its lock is held only for the bookkeeping of one callback, never for a write or a call out.
 static TABLE: Mutex<Table> = Mutex::new(Table { spans: BTreeMap::new() });
+
+/// One tally of a span as the watchdog reads it: its name, its kind and its totals now.
+#[derive(Debug, Clone)]
+pub(crate) struct TallyRow {
+    /// The tally's name.
+    pub(crate) name: &'static str,
+    /// `step` (exclusive), `nested` or `flow`.
+    pub(crate) kind: &'static str,
+    /// Its totals now.
+    pub(crate) count: u64,
+    /// Items so far.
+    pub(crate) items: u64,
+    /// Timed milliseconds so far (thread time).
+    pub(crate) total_ms: f64,
+}
 
 /// The table's view of a live span, for the watchdog (its own copy, taken under the lock).
 pub(crate) struct Row {
@@ -142,10 +259,14 @@ pub(crate) struct Row {
     pub(crate) entered: bool,
     /// The declared total, if any.
     pub(crate) total: Option<u64>,
-    /// Items processed so far.
+    /// Items processed so far (the larger of the recorded and the live counter).
     pub(crate) items: u64,
-    /// The tallies (own and rolled up), by name.
-    pub(crate) tallies: Vec<(String, Totals)>,
+    /// Bytes processed so far.
+    pub(crate) bytes: u64,
+    /// Items failed so far.
+    pub(crate) failed: u64,
+    /// The span's own tallies (never the rolled ones: those repeat the children's), by name.
+    pub(crate) tallies: Vec<TallyRow>,
     /// Exited on a thread that had not entered it.
     pub(crate) unattributed: bool,
     /// Alive, not entered for the lingering threshold.
@@ -298,58 +419,182 @@ impl Visit for Counters {
     }
 }
 
-/// Nothing added yet: the start of a merge.
-fn zero() -> Totals {
-    Totals { count: 0, total_ms: 0.0, max_ms: 0.0, items: 0 }
+/// A tally's totals as the layer adds them up (the fields of `pg_span::Totals`, which the layer only reads).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Agg {
+    /// Occurrences.
+    count: u64,
+    /// Items.
+    items: u64,
+    /// Timed milliseconds (thread time).
+    total_ms: f64,
+    /// The longest occurrence.
+    max_ms: f64,
+    /// Thread CPU milliseconds (0 for a class that does not read the CPU).
+    cpu_ms: f64,
 }
 
-/// Adds `other` into `into`: counts and items sum, the times sum, the maximum is the larger.
-fn merge(into: &mut Totals, other: Totals) {
-    into.count = into.count.saturating_add(other.count);
-    into.items = into.items.saturating_add(other.items);
-    into.total_ms += other.total_ms;
-    into.max_ms = into.max_ms.max(other.max_ms);
-}
-
-/// Merges `totals` into the tally `name` of `merged`, starting it from nothing when it is new.
-fn add_to(merged: &mut BTreeMap<String, Totals>, name: &str, totals: Totals) {
-    merge(merged.entry(name.to_string()).or_insert_with(zero), totals);
-}
-
-/// A span's tallies, own and rolled up, by name.
-fn tallies_of(live: &Live) -> Vec<(String, Totals)> {
-    let mut merged: BTreeMap<String, Totals> = BTreeMap::new();
-    if let Some(scope) = &live.scope {
-        for data in scope.all() {
-            add_to(&mut merged, data.class().name, data.snapshot());
+impl Agg {
+    /// The fields of a `pg_span` reading.
+    fn of(totals: &Totals) -> Agg {
+        Agg {
+            count: totals.count,
+            items: totals.items,
+            total_ms: totals.total_ms,
+            max_ms: totals.max_ms,
+            cpu_ms: totals.cpu_ms,
         }
     }
-    for (name, data) in &live.rolled {
-        add_to(&mut merged, name, data.snapshot());
+
+    /// Adds `other`: counts and items sum, the times sum, the maximum is the larger.
+    fn add(&mut self, other: Agg) {
+        self.count = self.count.saturating_add(other.count);
+        self.items = self.items.saturating_add(other.items);
+        self.total_ms += other.total_ms;
+        self.max_ms = self.max_ms.max(other.max_ms);
+        self.cpu_ms += other.cpu_ms;
     }
-    merged.into_iter().collect()
 }
 
-/// The table's rows for the watchdog: every live span, with its tallies, read under the table's lock.
+/// A step kind's name in the records: `step` (exclusive), `nested` or `flow`.
+pub(crate) fn kind_name(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Exclusive => "step",
+        StepKind::Nested => "nested",
+        StepKind::Flow => "flow",
+    }
+}
+
+/// A tally of a class with its totals, as an `end` record's `own` or `rolled` entry: the totals, the kind, `timed: false`
+/// for a count-only tally and `rollup: true` for a tally its ancestors also total. The defaults are left out.
+fn tally_json(class: &Class, agg: Agg) -> Value {
+    let mut entry = Map::new();
+    let _ = entry.insert("count".to_string(), json!(agg.count));
+    let _ = entry.insert("total_ms".to_string(), num(agg.total_ms));
+    let _ = entry.insert("max_ms".to_string(), num(agg.max_ms));
+    let _ = entry.insert("items".to_string(), json!(agg.items));
+    let _ = entry.insert("kind".to_string(), json!(kind_name(class.kind)));
+    if agg.cpu_ms > 0.0 {
+        let _ = entry.insert("cpu_ms".to_string(), num(agg.cpu_ms));
+    }
+    if !class.timed {
+        let _ = entry.insert("timed".to_string(), Value::Bool(false));
+    }
+    if class.rollup {
+        let _ = entry.insert("rollup".to_string(), Value::Bool(true));
+    }
+    Value::Object(entry)
+}
+
+/// The sections of an `end` record: the own tallies, the rolled ones, and the flows (own and rolled added up), each by
+/// name, with the flows' totals kept for the balance check.
+struct Sections {
+    /// The span's own step tallies.
+    own: Map<String, Value>,
+    /// The rolled-up step tallies.
+    rolled: Map<String, Value>,
+    /// The flows, as the record writes them.
+    flows: Map<String, Value>,
+    /// The flows' totals, by name, for the balances.
+    flow_totals: BTreeMap<&'static str, Agg>,
+}
+
+/// The `end` record's sections of a span's own tallies and its rolled ones.
+fn sections(own: &[(Class, Agg)], rolled: &[(Class, Agg)]) -> Sections {
+    let mut out = Sections { own: Map::new(), rolled: Map::new(), flows: Map::new(), flow_totals: BTreeMap::new() };
+    for (into_rolled, list) in [(false, own), (true, rolled)] {
+        for (class, agg) in list {
+            if matches!(class.kind, StepKind::Flow) {
+                out.flow_totals.entry(class.name).or_default().add(*agg);
+            } else {
+                let map = if into_rolled { &mut out.rolled } else { &mut out.own };
+                let _ = map.insert(class.name.to_string(), tally_json(class, *agg));
+            }
+        }
+    }
+    for (name, agg) in &out.flow_totals {
+        let _ = out.flows.insert((*name).to_string(), json!({ "count": agg.count, "items": agg.items }));
+    }
+    out
+}
+
+/// A flow's quantity in a balance: its items (`pg_span::Balance` balances items), 0 for a flow never counted.
+fn flow_amount(agg: Option<&Agg>) -> u64 {
+    agg.map_or(0, |agg| agg.items)
+}
+
+/// The balances declared on a span that do not hold: for each, the whole, the parts and the difference, as the
+/// `flow imbalance` record's fields.
+fn imbalances(balances: &[Balance], flows: &BTreeMap<&'static str, Agg>) -> Vec<Map<String, Value>> {
+    let mut out = Vec::new();
+    for Balance { whole, parts } in balances {
+        let whole_n = flow_amount(flows.get(whole));
+        let mut part_map = Map::new();
+        let mut sum: u64 = 0;
+        for part in *parts {
+            let n = flow_amount(flows.get(part));
+            sum = sum.saturating_add(n);
+            let _ = part_map.insert((*part).to_string(), json!(n));
+        }
+        if sum != whole_n {
+            let mut fields = Map::new();
+            let _ = fields.insert("whole".to_string(), json!(whole));
+            let _ = fields.insert("whole_n".to_string(), json!(whole_n));
+            let _ = fields.insert("parts".to_string(), Value::Object(part_map));
+            let _ = fields.insert("parts_n".to_string(), json!(sum));
+            let diff = i128::from(whole_n) - i128::from(sum);
+            let _ = fields.insert("difference".to_string(), json!(i64::try_from(diff).unwrap_or(i64::MAX)));
+            out.push(fields);
+        }
+    }
+    out
+}
+
+/// A span's own tallies, as the watchdog reads them (the rolled ones are left out: they repeat the children's).
+fn tally_rows(live: &Live) -> Vec<TallyRow> {
+    let Some(scope) = &live.scope else { return Vec::new() };
+    scope
+        .all()
+        .iter()
+        .map(|data| {
+            let class = data.class();
+            let totals = data.snapshot();
+            TallyRow {
+                name: class.name,
+                kind: kind_name(class.kind),
+                count: totals.count,
+                items: totals.items,
+                total_ms: totals.total_ms,
+            }
+        })
+        .collect()
+}
+
+/// The table's rows for the watchdog: every live span, with its own tallies and live counters, read under the table's lock.
 pub(crate) fn view(now: u64, lingering_ms: u64) -> Vec<Row> {
     let table = lock(&TABLE);
     table
         .spans
         .iter()
-        .map(|(sid, live)| Row {
-            sid: *sid,
-            parent: live.parent,
-            name: live.name.to_string(),
-            lane: live.lane.clone(),
-            pass: live.pass.clone(),
-            first_entered_ms: live.first_entered_ms.unwrap_or(live.created_ms),
-            last_moved_ms: live.last_moved_ms,
-            entered: live.entered(),
-            total: live.total,
-            items: live.items,
-            tallies: tallies_of(live),
-            unattributed: live.unattributed,
-            lingering: !live.entered() && now.saturating_sub(live.idle_since_ms) >= lingering_ms,
+        .map(|(sid, live)| {
+            let counts = live.counts();
+            Row {
+                sid: *sid,
+                parent: live.parent,
+                name: live.name.to_string(),
+                lane: live.lane.clone(),
+                pass: live.pass.clone(),
+                first_entered_ms: live.first_entered_ms.unwrap_or(live.created_ms),
+                last_moved_ms: live.last_moved_ms,
+                entered: live.entered(),
+                total: counts.total,
+                items: counts.items,
+                bytes: counts.bytes,
+                failed: counts.failed,
+                tallies: tally_rows(live),
+                unattributed: live.unattributed,
+                lingering: !live.entered() && now.saturating_sub(live.idle_since_ms) >= lingering_ms,
+            }
         })
         .collect()
 }
@@ -360,13 +605,13 @@ pub(crate) fn stale_frames() -> Vec<(u64, &'static str)> {
     table
         .spans
         .iter()
-        .filter(|(_, live)| live.enters.iter().any(|(_, at)| at.elapsed() >= STALE_FRAME))
+        .filter(|(_, live)| live.enters.iter().any(|enter| enter.at.elapsed() >= STALE_FRAME))
         .map(|(sid, live)| (*sid, live.name))
         .collect()
 }
 
-/// Credits the movement of every thread at `now`. The watchdog calls it at each tick, so a span whose threads are moving
-/// is not judged stalled between two of the layer's own readings.
+/// Credits the movement of every thread at `now`. The watchdog calls it at each tick, so a span whose threads are moving is
+/// not judged stalled between two of the layer's own readings.
 pub(crate) fn credit_all(now: u64) {
     let pulses = pg_span::snapshot();
     {
@@ -380,15 +625,27 @@ pub(crate) fn credit_all(now: u64) {
 }
 
 /// Called when a thread's pulse ends: credits the movement it made since its last reading, so a worker that exits between
-/// two ticks still counts for its spans, and drops its entries (its spans can't be left by it any more).
+/// two ticks still counts for its spans, and ends its entries (charging their wall and active time; the CPU of a thread
+/// that is gone can't be read here, since the hook may run on another thread).
 pub(crate) fn exit_hook(pulse: &Pulse) {
     let now = pg_span::mono_ms();
     let serial = pulse.serial();
+    let waited = pulse.waited_ms();
     let mut table = lock(&TABLE);
     credit_pulse(&mut table.spans, pulse, now);
     for live in table.spans.values_mut() {
         let before = live.enters.len();
-        live.enters.retain(|(thread, _)| *thread != serial);
+        let mut ended = Vec::new();
+        live.enters.retain(|enter| {
+            let mine = enter.serial == serial;
+            if mine {
+                ended.push(*enter);
+            }
+            !mine
+        });
+        for enter in ended {
+            live.charge(enter.charge(waited, None));
+        }
         if before != 0 && live.enters.is_empty() {
             live.idle_since_ms = now;
         }
@@ -454,8 +711,13 @@ where
     scope.from_root().map(|span| span.metadata().name().to_string()).collect()
 }
 
+/// The unit the calling thread is on, as the records write it.
+fn current_unit_text() -> Option<String> {
+    pg_span::current_unit().map(|unit| unit_text(&unit))
+}
+
 /// The file layer. It holds no state of its own: the table and the counters are process-wide, and the pulses are the
-/// threads'. Its records go through the install module's router.
+/// threads'. Its records go through the install module's router (or a test capture's).
 pub(crate) struct FileLayer;
 
 impl<S> Layer<S> for FileLayer
@@ -476,12 +738,16 @@ where
         let parent = parent_id.as_ref().and_then(|pid| enabled_sid(&ctx, pid));
         let meta = attrs.metadata();
         let scope = markers.tally_scope.then(|| Arc::new(Scope::default()));
+        let live_counts = Arc::new(LiveCounts::default());
         if let Some(span) = ctx.span(id) {
             let mut ext = span.extensions_mut();
             ext.insert(SpanTag { sid });
             if let Some(scope) = &scope {
-                ext.insert(Arc::clone(scope));
+                // A second layer on the same registry (a test capture's) may have given the span its scope already.
+                let _previous = ext.replace(Arc::clone(scope));
             }
+            // The live counters `pg_span::live` finds, shared with the table for the watchdog.
+            let _previous = ext.replace(Arc::clone(&live_counts));
         }
         let now = pg_span::mono_ms();
         let level = Level::from_tracing(meta.level());
@@ -502,12 +768,15 @@ where
                 idle_since_ms: now,
                 enters: Vec::new(),
                 busy_ms: 0.0,
+                active_ms: 0.0,
+                cpu_ms: None,
                 child_same_ms: 0.0,
-                items: 0,
-                bytes: 0,
-                failed: 0,
-                paused_ms: 0.0,
-                total: None,
+                items: markers.items.unwrap_or(0),
+                bytes: markers.bytes.unwrap_or(0),
+                failed: markers.failed.unwrap_or(0),
+                paused_ms: markers.paused_ms.unwrap_or(0.0),
+                total: markers.total,
+                live: Some(live_counts),
                 scope,
                 rolled: BTreeMap::new(),
                 unattributed: false,
@@ -521,6 +790,7 @@ where
         record.lane = lane;
         record.span = span_path(&ctx, id);
         record.fields = fields.map;
+        record.unit = current_unit_text();
         submit(record);
     }
 
@@ -560,7 +830,10 @@ where
         let Some(sid) = sid_of(&ctx, id) else { return };
         let Some(current) = pg_span::current() else { return };
         let now = pg_span::mono_ms();
+        // The CPU clock is read before the table's lock, so the lock is not held across the platform's call.
+        let cpu_ns = pg_platform::process::current_thread_cpu_ns();
         let at = Instant::now();
+        let enter = Enter { serial: current.serial(), at, waited_ms: current.waited_ms(), cpu_ns };
         let mut table = lock(&TABLE);
         // The movement before this enter belongs to the frame that was innermost before it.
         credit_pulse(&mut table.spans, &current, now);
@@ -570,7 +843,7 @@ where
             }
         });
         if let Some(live) = table.spans.get_mut(&sid) {
-            live.enters.push((current.serial(), at));
+            live.enters.push(enter);
             if live.first_entered_ms.is_none() {
                 live.first_entered_ms = Some(now);
             }
@@ -583,6 +856,8 @@ where
         let Some(sid) = sid_of(&ctx, id) else { return };
         let Some(current) = pg_span::current() else { return };
         let now = pg_span::mono_ms();
+        let cpu = pg_platform::process::current_thread_cpu_ns();
+        let waited = current.waited_ms();
         let mut table = lock(&TABLE);
         // The movement inside this frame is credited while it is still the innermost one.
         credit_pulse(&mut table.spans, &current, now);
@@ -595,12 +870,12 @@ where
         });
         let mut charged = None;
         if let Some(live) = table.spans.get_mut(&sid) {
-            match live.enters.iter().rposition(|(thread, _)| *thread == serial) {
+            match live.enters.iter().rposition(|enter| enter.serial == serial) {
                 Some(pos) => {
-                    let (_, at) = live.enters.remove(pos);
-                    let dur = at.elapsed().as_secs_f64() * 1000.0;
-                    live.busy_ms += dur;
-                    charged = Some(dur);
+                    let enter = live.enters.remove(pos);
+                    let charge = enter.charge(waited, cpu);
+                    live.charge(charge);
+                    charged = Some(charge);
                 }
                 None => live.unattributed = true,
             }
@@ -608,11 +883,11 @@ where
                 live.idle_since_ms = now;
             }
         }
-        // A child entered on this thread is nested in the frame below it: its time is not this frame's self time.
-        if let (Some(dur), Some(below)) = (charged, top_after)
+        // A child entered on this thread is nested in the frame below it: its active time is not this frame's self time.
+        if let (Some(charge), Some(below)) = (charged, top_after)
             && let Some(parent) = table.spans.get_mut(&below)
         {
-            parent.child_same_ms += dur;
+            parent.child_same_ms += charge.active_ms;
         }
         credit_chain(&mut table.spans, sid, now);
     }
@@ -623,25 +898,29 @@ where
         let now = pg_span::mono_ms();
         let removed = lock(&TABLE).spans.remove(&sid);
         let Some(live) = removed else { return };
+        let balances = live.scope.as_ref().map(|scope| scope.balances()).unwrap_or_default();
         // The own tallies are read outside the table's lock (the scope has its own lock).
-        let own: Vec<(Class, Totals)> = live
+        let own: Vec<(Class, Agg)> = live
             .scope
             .as_ref()
             .map(|scope| scope.all())
             .unwrap_or_default()
             .iter()
-            .map(|data| (data.class(), data.snapshot()))
+            .map(|data| (data.class(), Agg::of(&data.snapshot())))
             .collect();
-        let mut merged: BTreeMap<String, Totals> = BTreeMap::new();
-        for (class, totals) in &own {
-            add_to(&mut merged, class.name, *totals);
-        }
-        for (name, data) in &live.rolled {
-            add_to(&mut merged, name, data.snapshot());
-        }
+        let rolled: Vec<(Class, Agg)> =
+            live.rolled.values().map(|data| (data.class(), Agg::of(&data.snapshot()))).collect();
         // Each child's rollup-flagged totals go to every ancestor once: the child's own tallies only, since its rolled-in
         // totals already reached its ancestors from the grandchildren.
-        let rolls: Vec<(Class, Totals)> = own.iter().filter(|(class, _)| class.rollup).copied().collect();
+        let rolls: Vec<(Class, Totals)> = live
+            .scope
+            .as_ref()
+            .map(|scope| scope.all())
+            .unwrap_or_default()
+            .iter()
+            .filter(|data| data.class().rollup)
+            .map(|data| (data.class(), data.snapshot()))
+            .collect();
         if !rolls.is_empty() {
             let mut table = lock(&TABLE);
             let mut cursor = live.parent;
@@ -662,35 +941,44 @@ where
                 cursor = ancestor.parent;
             }
         }
-        let tallies: Map<String, Value> = merged
-            .iter()
-            .map(|(name, t)| {
-                (
-                    name.clone(),
-                    json!({ "count": t.count, "total_ms": num(t.total_ms), "max_ms": num(t.max_ms), "items": t.items }),
-                )
-            })
-            .collect();
-        let busy = live.busy_ms;
+        let parts = sections(&own, &rolled);
+        let counts = live.counts();
+        let path = span_path(&ctx, &id);
         let mut record = Record::new(Kind::End, live.level, live.target, live.name);
         record.sid = Some(sid);
         record.parent_sid = live.parent;
         record.lane = live.lane.clone();
-        record.span = span_path(&ctx, &id);
+        record.span = path.clone();
         record.end = Some(End {
             dur_ms: pg_model::num::size(now.saturating_sub(live.created_ms)),
-            self_ms: (busy - live.child_same_ms).max(0.0),
-            thread_ms: busy,
-            items: live.items,
-            bytes: live.bytes,
-            failed: live.failed,
+            self_ms: (live.active_ms - live.child_same_ms).max(0.0),
+            thread_ms: live.busy_ms,
+            active_ms: live.active_ms,
+            cpu_ms: live.cpu_ms,
+            items: counts.items,
+            bytes: counts.bytes,
+            failed: counts.failed,
             paused_ms: live.paused_ms,
-            tallies,
+            own: parts.own,
+            rolled: parts.rolled,
+            flows: parts.flows,
         });
         if live.unattributed {
             let _ = record.fields.insert("unattributed".to_string(), Value::Bool(true));
         }
+        if let Some(total) = counts.total {
+            let _ = record.fields.insert("total".to_string(), json!(total));
+        }
         submit(record);
+        for fields in imbalances(&balances, &parts.flow_totals) {
+            let mut warn = Record::new(Kind::Event, Level::Warn, live.target, "flow imbalance");
+            warn.sid = Some(sid);
+            warn.lane = live.lane.clone();
+            warn.span = path.clone();
+            warn.fields = fields;
+            let _ = warn.fields.insert("span_name".to_string(), json!(live.name));
+            submit(warn);
+        }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
@@ -710,12 +998,24 @@ where
         let lane = innermost.and_then(|sid| lock(&TABLE).spans.get(&sid).and_then(|live| live.lane.clone()));
         let path: Vec<String> = spans.iter().rev().map(|span| span.metadata().name().to_string()).collect();
         let msg = fields.message.take().unwrap_or_default();
-        let mut record = Record::new(Kind::Event, level, &target, &msg);
+        let kind = if target == UNIT_TARGET { Kind::Unit } else { Kind::Event };
+        let mut record = Record::new(kind, level, &target, &msg);
         record.span = path;
         record.lane = lane;
+        record.sid = innermost.filter(|_| kind == Kind::Unit);
         record.fields = fields.map;
+        record.unit = current_unit_text();
         submit(record);
     }
+}
+
+/// The file layer for a test capture: the layer the install puts on the registry, unfiltered (every span and event is
+/// recorded), with the pulse exit hook set so an adopted worker's entries end with it. Its records go to `route` (once per
+/// process: the first route set stays).
+pub(crate) fn capture_layer(route: fn(Record)) -> FileLayer {
+    set_submit(route);
+    pg_span::set_exit_hook(exit_hook);
+    FileLayer
 }
 
 #[cfg(test)]
@@ -755,26 +1055,73 @@ mod tests {
     fn a_span_is_entered_while_a_thread_is_inside_it() {
         let mut live = bare(None);
         assert!(!live.entered());
-        live.enters.push((7, Instant::now()));
+        live.enters.push(Enter { serial: 7, at: Instant::now(), waited_ms: 0.0, cpu_ns: None });
         assert!(live.entered());
         live.enters.clear();
         assert!(!live.entered());
     }
 
     #[test]
-    fn a_rolled_up_tally_is_listed_by_name_with_its_totals() {
-        let class = Class { name: "catalog.tx.wait", timed: true, rollup: true };
+    fn an_entry_charges_its_wall_less_its_waits_and_its_cpu() {
+        let enter = Enter {
+            serial: 1,
+            at: Instant::now() - Duration::from_millis(100),
+            waited_ms: 5.0,
+            cpu_ns: Some(1_000_000),
+        };
+        let charge = enter.charge(65.0, Some(21_000_000));
+        assert!(charge.wall_ms >= 100.0, "{charge:?}");
+        assert!((charge.wall_ms - charge.active_ms - 60.0).abs() < 1e-6, "60 ms of waits are not active: {charge:?}");
+        assert_eq!(charge.cpu_ms, Some(20.0));
+        let unknown = Enter { cpu_ns: None, ..enter }.charge(5.0, Some(9));
+        assert_eq!(unknown.cpu_ms, None, "a CPU clock read at one end only is no CPU time");
         let mut live = bare(None);
-        let rolled = Arc::new(TallyData::new(class));
-        rolled.absorb(Totals { count: 2, total_ms: 5.0, max_ms: 4.0, items: 3 });
-        rolled.absorb(Totals { count: 1, total_ms: 1.0, max_ms: 6.0, items: 0 });
-        live.rolled.insert(class.name, rolled);
-        let tallies = tallies_of(&live);
-        assert_eq!(tallies.len(), 1);
-        let (name, totals) = &tallies[0];
-        assert_eq!(name, "catalog.tx.wait");
-        assert_eq!((totals.count, totals.items), (3, 3));
-        assert!((totals.max_ms - 6.0).abs() < 1e-6, "the maximum is the larger");
+        live.charge(charge);
+        live.charge(unknown);
+        assert_eq!(live.cpu_ms, Some(20.0));
+        assert!(live.active_ms > charge.active_ms, "both entries' active time adds up");
+    }
+
+    #[test]
+    fn the_sections_split_own_rolled_and_flows_and_mark_the_untimed_and_rollup_tallies() {
+        let step = Class::step("test.sections.list");
+        let nested = Class::nested("test.sections.hold").rollup();
+        let flow = Class::flow("test.sections.files");
+        let agg = |count, items, total_ms| Agg { count, items, total_ms, max_ms: total_ms, cpu_ms: 0.0 };
+        let untimed = Class::untimed("test.sections.count");
+        let own = vec![(step, agg(2, 10, 5.0)), (flow, agg(3, 7, 0.0)), (untimed, agg(1, 0, 0.0))];
+        let rolled = vec![(nested, agg(4, 0, 8.0)), (flow, agg(1, 2, 0.0))];
+        let parts = sections(&own, &rolled);
+        assert_eq!(parts.own["test.sections.list"]["kind"], json!("step"));
+        assert!(parts.own["test.sections.list"].get("timed").is_none(), "a timed tally leaves the default out");
+        assert_eq!(parts.own["test.sections.count"]["timed"], json!(false), "an untimed tally says so");
+        assert_eq!(parts.rolled["test.sections.hold"]["kind"], json!("nested"));
+        assert_eq!(parts.rolled["test.sections.hold"]["rollup"], json!(true));
+        assert!(parts.own.get("test.sections.files").is_none(), "a flow is not a step tally");
+        assert_eq!(
+            parts.flows["test.sections.files"],
+            json!({ "count": 4, "items": 9 }),
+            "own and rolled flows add up"
+        );
+    }
+
+    #[test]
+    fn a_balance_that_holds_says_nothing_and_one_that_does_not_names_the_difference() {
+        let flows: BTreeMap<&'static str, Agg> = BTreeMap::from([
+            ("test.entries", Agg { count: 1, items: 10, ..Agg::default() }),
+            ("test.files", Agg { count: 1, items: 7, ..Agg::default() }),
+            ("test.folders", Agg { count: 1, items: 3, ..Agg::default() }),
+            ("test.skipped", Agg { count: 2, items: 0, ..Agg::default() }),
+        ]);
+        let holds = [Balance { whole: "test.entries", parts: &["test.files", "test.folders"] }];
+        assert!(imbalances(&holds, &flows).is_empty());
+        let off = [Balance { whole: "test.entries", parts: &["test.files", "test.skipped", "test.missing"] }];
+        let found = imbalances(&off, &flows);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["whole_n"], json!(10));
+        assert_eq!(found[0]["parts_n"], json!(7), "a balance adds the items; a missing flow is 0");
+        assert_eq!(found[0]["difference"], json!(3));
+        assert_eq!(found[0]["parts"]["test.missing"], json!(0));
     }
 
     /// The monotonic clock, read once it has moved past `after`: a bounded wait (the clock moves every millisecond), so a
@@ -797,7 +1144,7 @@ mod tests {
         });
     }
 
-    /// The records the rollup test's layer routes (`set_submit` is set once, by this test).
+    /// The records the rollup test's layer routes (`set_submit` is set once, by this module's tests).
     static KEPT: Mutex<Vec<Record>> = Mutex::new(Vec::new());
 
     fn keep(record: Record) {
@@ -851,16 +1198,21 @@ mod tests {
         });
     }
 
+    /// The end record of the newest closed span named `name`, among the kept records.
+    fn end_of(name: &str) -> Option<Record> {
+        lock(&KEPT).iter().rev().find(|r| r.kind == Kind::End && r.msg == name).cloned()
+    }
+
     /// Each child's rollup-flagged tally reaches every span above it exactly once: two steps under a batch under a
     /// `pass.scan` total two occurrences at the pass, not four (the batch passes the steps' totals up, and does not
-    /// re-add its own).
+    /// re-add its own). The steps' own tallies stay in `own`, the ancestors' copies in `rolled`.
     #[test]
     fn a_rolled_up_tally_reaches_the_span_above_it_once() {
         set_submit(keep);
-        let class = Class { name: "test.rollup.wait", timed: false, rollup: true };
+        let class = Class::nested("test.rollup.wait").rollup();
         let subscriber = tracing_subscriber::registry().with(FileLayer);
         tracing::subscriber::with_default(subscriber, || {
-            let pass = tracing::info_span!("pass.scan", tally_scope = true);
+            let pass = tracing::info_span!("test.rollup.pass", tally_scope = true);
             let _pass = pass.enter();
             let batch = tracing::info_span!("test.rollup.batch", tally_scope = true);
             let _batch = batch.enter();
@@ -870,19 +1222,44 @@ mod tests {
                 pg_span::tally_here(class, None, items);
             }
         });
-        let kept = lock(&KEPT);
-        let tallies_of_end = |name: &str| -> Option<Map<String, Value>> {
-            kept.iter()
-                .rev()
-                .find(|r| r.kind == Kind::End && r.msg == name)
-                .and_then(|r| r.end.as_ref())
-                .map(|e| e.tallies.clone())
-        };
-        let pass = tallies_of_end("pass.scan").expect("the pass closed with an end record");
+        let rolled = |name: &str| end_of(name).and_then(|r| r.end).map(|e| e.rolled).expect("the span closed");
+        let pass = rolled("test.rollup.pass");
         assert_eq!(pass["test.rollup.wait"]["count"], json!(2), "two steps, each rolled up once");
         assert_eq!(pass["test.rollup.wait"]["items"], json!(5), "their items add up");
-        let batch = tallies_of_end("test.rollup.batch").expect("the batch closed with an end record");
+        let batch = rolled("test.rollup.batch");
         assert_eq!(batch["test.rollup.wait"]["count"], json!(2), "the batch carries the same two occurrences");
+        let step = end_of("test.rollup.step").and_then(|r| r.end).expect("a step closed");
+        assert!(step.rolled.is_empty(), "a step has no children to roll up");
+        assert_eq!(step.own["test.rollup.wait"]["kind"], json!("nested"), "its own tally, with its kind");
+    }
+
+    /// A span's self time is its active time: a thread that waits (idle) inside it adds its wall to `thread_ms` but not to
+    /// `self_ms`, and a child entered on the same thread takes its active time out of the parent's self time. The waits are
+    /// measured by the pulse, so nothing reads the pulses meanwhile: no watchdog tick is needed to see them.
+    #[test]
+    fn self_time_leaves_out_the_waits_and_the_same_thread_children() {
+        set_submit(keep);
+        let subscriber = tracing_subscriber::registry().with(FileLayer);
+        tracing::subscriber::with_default(subscriber, || {
+            let parent = tracing::info_span!("test.self.parent");
+            let _parent = parent.enter();
+            {
+                let _wait = pg_span::idle();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            let child = tracing::info_span!("test.self.child");
+            let _child = child.enter();
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        let parent = end_of("test.self.parent").and_then(|r| r.end).expect("the parent closed");
+        let child = end_of("test.self.child").and_then(|r| r.end).expect("the child closed");
+        assert!(parent.thread_ms >= 90.0, "the wall includes the wait: {parent:?}");
+        assert!(parent.active_ms + 50.0 <= parent.thread_ms, "the wait is not active: {parent:?}");
+        assert!(child.self_ms >= 25.0, "the child was busy: {child:?}");
+        assert!(
+            parent.self_ms + child.active_ms <= parent.active_ms + 1.0,
+            "the child is not the parent's self: {parent:?}"
+        );
     }
 
     /// A live span with no movement, entries or tallies, for the table's tests.
@@ -900,12 +1277,15 @@ mod tests {
             idle_since_ms: 0,
             enters: Vec::new(),
             busy_ms: 0.0,
+            active_ms: 0.0,
+            cpu_ms: None,
             child_same_ms: 0.0,
             items: 0,
             bytes: 0,
             failed: 0,
             paused_ms: 0.0,
             total: None,
+            live: None,
             scope: None,
             rolled: BTreeMap::new(),
             unattributed: false,

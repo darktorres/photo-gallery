@@ -132,7 +132,7 @@ pub struct Generation {
 }
 
 /// The volumes a removal has parked (section 1, D5 and D6). A lane whose volumes include one of them does not start its
-/// round until the removal releases them: `Control::begin_round` asks `is_blocked`, and the release wakes the lanes.
+/// round until the removal releases them: `Control::begin_round` asks `blocker`, and the release wakes the lanes.
 /// Each removal parks under its folder's display path, and releases that key.
 #[derive(Default)]
 pub(crate) struct Parks {
@@ -162,9 +162,23 @@ impl Parks {
         self.parked.lock().unwrap_or_else(PoisonError::into_inner).get(key).cloned()
     }
 
-    /// Whether a lane on `set` is parked now (by any removal, or by the startup parks).
+    /// Whether a lane on `set` is parked now (by any removal, or by the startup parks). The tests' reading: the lanes ask
+    /// [`Parks::blocker`], which also names the park.
+    #[cfg(test)]
     pub(crate) fn is_blocked(&self, set: &VolumeSet) -> bool {
         self.parked.lock().unwrap_or_else(PoisonError::into_inner).values().any(|volumes| blocks(volumes, set))
+    }
+
+    /// The key of the first park that blocks a lane on `set`, if one does: what a lane's admission names as its
+    /// `park_key` (`lane.admit`).
+    pub(crate) fn blocker(&self, set: &VolumeSet) -> Option<String> {
+        let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        parked.iter().find(|(_, volumes)| blocks(volumes, set)).map(|(key, _)| key.clone())
+    }
+
+    /// How many keys are parked now (the `removal.startup_park` record).
+    pub(crate) fn count(&self) -> usize {
+        self.parked.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 }
 

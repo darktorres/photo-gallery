@@ -126,10 +126,18 @@ pub fn assign(drives: &[RootDrive]) -> Vec<usize> {
 /// mounted nowhere, or its drive not there), or that it can't be told. A folder gone from a volume that is mounted is still
 /// on that volume: its drive is read at the volume's mount point, since a folder gone has no device of its own. Its root keeps
 /// a lane, and its scan refuses the folder into the folder ledger; a root with no lane would hold every run's quiet back.
+///
+/// Each call that can block on a drive is a child span of the caller's `drive.probe`: `drive.probe.metadata` (the folder's,
+/// or its mount folder's, `of`) and `drive.probe.disks` (the drive's IOCTLs, `Drives::of`). A spun-down disk or a dead
+/// drive shows as the one that is open, with its age, while the probe runs past its deadline.
 pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable, drives: &dyn Drives) -> Place {
     let Some(full) = mounts.full(root) else { return Place::Unplugged };
     let folder = pg_platform::names::disk_path(rules, &full);
-    let probed = match std::fs::metadata(&folder) {
+    let found = {
+        let _metadata = pg_span::pg_span!(tracing::Level::INFO, "drive.probe.metadata", of = "folder").entered();
+        std::fs::metadata(&folder)
+    };
+    let probed = match found {
         Ok(_) => folder,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match mount_folder(rules, root, mounts) {
             Some(mount) => mount,
@@ -138,7 +146,11 @@ pub(crate) fn probe_place(rules: PathRules, root: &Location, mounts: &MountTable
         Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
     };
     let volume = root.volume();
-    let drive = match drives.of(&probed) {
+    let asked = {
+        let _disks = pg_span::pg_span!(tracing::Level::INFO, "drive.probe.disks").entered();
+        drives.of(&probed)
+    };
+    let drive = match asked {
         Ok(drive) => drive,
         Err(e) => return if unplugged(&e) { Place::Unplugged } else { Place::Unknown },
     };
@@ -151,7 +163,18 @@ fn mount_folder(rules: PathRules, root: &Location, mounts: &MountTable) -> Optio
     let mount = mounts.mount_of(root.volume())?;
     let point = mount.points.iter().find(|p| rules.is_under(root.place(), &p.shows))?;
     let at = pg_platform::names::disk_path(rules, &point.at);
+    let _metadata = pg_span::pg_span!(tracing::Level::INFO, "drive.probe.metadata", of = "mount").entered();
     std::fs::metadata(&at).is_ok().then_some(at)
+}
+
+/// The place's kind, as the log names it (`drive.probe`'s `place`, `coord.plan`'s roots).
+pub(crate) fn place_name(place: Option<&Place>) -> &'static str {
+    match place {
+        Some(Place::Mounted { .. }) => "mounted",
+        Some(Place::Unplugged) => "unplugged",
+        Some(Place::Unknown) => "unknown",
+        None => "unprobed",
+    }
 }
 
 /// A root on `volume` (the id the file system gives) and `drive`. The id is held as the file system gives it; the catalog

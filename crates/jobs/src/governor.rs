@@ -9,6 +9,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// The CPU permits the run's workers share.
 pub struct CpuGate {
+    /// The permits the gate has in all (at least one).
+    permits: usize,
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -30,16 +32,22 @@ pub struct Permit {
 impl CpuGate {
     /// A gate of `permits` (at least one).
     pub fn new(permits: usize) -> CpuGate {
-        CpuGate { state: Mutex::new(GateState { free: permits.max(1), next: 0, serving: 0 }), changed: Condvar::new() }
+        let permits = permits.max(1);
+        CpuGate {
+            permits,
+            state: Mutex::new(GateState { free: permits, next: 0, serving: 0 }),
+            changed: Condvar::new(),
+        }
     }
 
-    /// Waits for a permit, in arrival order.
+    /// Waits for a permit, in arrival order. The wait is marked idle with the reason `cpu permit`: another lane's workers
+    /// hold the cores.
     pub fn acquire(self: &Arc<Self>) -> Permit {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let ticket = st.next;
         st.next += 1;
         while st.serving != ticket || st.free == 0 {
-            let _idle = pg_span::idle();
+            let _idle = pg_span::idle_for("cpu permit");
             st = self.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
         st.serving += 1;
@@ -53,10 +61,28 @@ impl CpuGate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).free
     }
 
+    /// The permits the gate has in all.
+    pub fn permits(&self) -> usize {
+        self.permits
+    }
+
     fn give_back(&self) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.free += 1;
         self.changed.notify_all();
+    }
+}
+
+impl Permit {
+    /// The permits of its gate not held now, this one counted as held: what a pass's window reports as `permits_free`
+    /// (read by the pipeline at each grant, so a pass needs no handle on the gate itself).
+    pub fn free(&self) -> usize {
+        self.gate.free()
+    }
+
+    /// The permits its gate has in all.
+    pub fn permits(&self) -> usize {
+        self.gate.permits
     }
 }
 

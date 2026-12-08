@@ -20,3 +20,7 @@ thiserror.workspace = true
 pg-span = { path = "../span" }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# The records capture (`capture_records`, `assert_coverage`): the real file layer of pg-log on the same subscriber, its
+# records handed back as JSON. pg-log has no dev-dependency on this crate, so the edge makes no cycle.
+pg-log = { path = "../log" }
+serde_json.workspace = true

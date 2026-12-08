@@ -304,7 +304,8 @@ fn the_pairs_writes_move_the_pulse_once_per_batch() {
 }
 
 /// The import pipeline's reader, worker and writer threads (`pipeline-rdN`, `pipeline-wkN`, `pipeline-write`, spawned by
-/// `pg_jobs::pipeline`) adopt the pass that runs them: every thread that moves during the import is inside `pass.import`.
+/// `pg_jobs::pipeline`) adopt the pass that runs them: every thread that moves during the import is inside its span,
+/// `import.run` (`pass.import` is the lane's, which this direct call has none of).
 #[test]
 fn the_import_pipeline_threads_resolve_to_the_import_pass() {
     let _gate = gate();
@@ -319,11 +320,11 @@ fn the_import_pipeline_threads_resolve_to_the_import_pass() {
     let window = open();
     pg_import::import_while(&mut c, &common::mounts(), &opts(), &VolumeSet::All, &|| true, &ctl).expect("the import");
     assert!(!window.movers().is_empty(), "the pipeline's threads moved");
-    let lost = window.unattributed("pass.import");
-    assert!(lost.is_empty(), "threads that moved outside pass.import: (serial, progress) {lost:?}");
+    let lost = window.unattributed("import.run");
+    assert!(lost.is_empty(), "threads that moved outside import.run: (serial, progress) {lost:?}");
 }
 
-/// The parts of `pairing_work_split` (`scan-part-k`, in `catalog::work`) each adopt the span their caller is in, and their
+/// The parts of `pairing_work_split` (`pair-load-k`, in `catalog::work`) each adopt the span their caller is in, and their
 /// rows move their pulses: those pulses resolve to the pairing span.
 #[test]
 fn a_bump_on_a_scan_part_thread_resolves_to_the_pairing_pass() {
@@ -340,10 +341,9 @@ fn a_bump_on_a_scan_part_thread_resolves_to_the_pairing_pass() {
     assert!(lost.is_empty(), "parts that moved outside pass.pairing: (serial, progress) {lost:?}");
 }
 
-/// The pairs join (`pg_dedup::join`) runs its members on threads spawned inside the `import-N-join` thread. That thread
-/// is adopted into `pass.pairing` (`pairs::spawn_named`), but the members do the join's work and call `control` (a
-/// tick) on threads that adopt nothing. EXPECTED TO FAIL until the members adopt the span they run in: their bumps
-/// resolve to no span, so the pass does not see the join move.
+/// The pairs join (`pg_dedup::join`) runs its members on threads spawned inside the `pair-join-k` thread, which is
+/// adopted into `pairing.run` (`pairs::spawn_named`); the members and the store's threads (`dedup-k-team`,
+/// `dedup-k-store`) adopt the span they were spawned in, so every bump of the join resolves to the pass.
 #[test]
 fn the_pairs_join_threads_resolve_to_the_pairing_pass() {
     let _gate = gate();
@@ -351,13 +351,13 @@ fn the_pairs_join_threads_resolve_to_the_pairing_pass() {
     let window = open();
     pg_import::pairs::pair(&mut c, &opts(), &ctl).expect("the pairing");
     assert!(!window.movers().is_empty(), "the join's threads moved");
-    let lost = window.unattributed("pass.pairing");
-    assert!(lost.is_empty(), "threads that moved outside pass.pairing: (serial, progress) {lost:?}");
+    let lost = window.unattributed("pairing.run");
+    assert!(lost.is_empty(), "threads that moved outside pairing.run: (serial, progress) {lost:?}");
 }
 
 /// The walk's workers (`scan-worker-N`, spawned in `walk_leased`) list folders ahead of the walk, and tick as they list.
-/// Forty folders give them work. EXPECTED TO FAIL until the workers adopt the walk's span: they enter no span, so their
-/// bumps are not credited to `pass.scan`.
+/// Forty folders give them work. They adopt the walk's span (`scan.walk`), so every bump resolves to the scan's own span,
+/// `scan.root` (`pass.scan` is the lane's, which this direct call has none of, as for the import above).
 #[test]
 fn a_bump_on_a_scan_worker_resolves_to_the_scan_pass() {
     let _gate = gate();
@@ -375,8 +375,8 @@ fn a_bump_on_a_scan_worker_resolves_to_the_scan_pass() {
     let window = open();
     pg_scan::scan(&mut c, &root, &common::mounts(), &ctl).expect("the scan");
     assert!(!window.movers().is_empty(), "the walk's workers listed folders and moved");
-    let lost = window.unattributed("pass.scan");
-    assert!(lost.is_empty(), "threads that moved outside pass.scan: (serial, progress) {lost:?}");
+    let lost = window.unattributed("scan.root");
+    assert!(lost.is_empty(), "threads that moved outside scan.root: (serial, progress) {lost:?}");
 }
 
 /// A service thread (`pg_jobs::service`, which the lanes run their rounds on) adopts the span its creator is in. A bump

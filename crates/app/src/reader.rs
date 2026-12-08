@@ -123,6 +123,9 @@ fn read_failed(c: &Catalog, kind: LedgerKind, limit: usize, seen_to: Option<i64>
     Ok(Failed { kind, items, counts })
 }
 
+/// A read this slow is an info record (`reader.slow`), not a debug one.
+const SLOW_READ: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A request, given the reader's connection (or why there is none).
 type Job = Box<dyn FnOnce(pg_catalog::Result<&Catalog, &pg_catalog::Error>) + Send>;
 
@@ -154,6 +157,15 @@ impl Reader {
             cancel: Arc::new(AtomicBool::new(false)),
             catalog_path,
             thread: Mutex::new(None),
+        });
+        // The requests waiting (`reader.queue`, a gauge read on each snapshot): at most one per session and kind, so a
+        // count that stays up is a reader that does not keep up.
+        let weak = Arc::downgrade(&reader);
+        pg_span::gauge("reader.queue", move || {
+            weak.upgrade().map_or(0, |reader| {
+                let waiting = reader.slots.lock().unwrap_or_else(PoisonError::into_inner).jobs.len();
+                u64::try_from(waiting).unwrap_or(u64::MAX)
+            })
         });
         let worker = reader.clone();
         let thread = std::thread::Builder::new()
@@ -193,7 +205,7 @@ impl Reader {
                         break (key, job);
                     }
                     // Nothing to read: the thread waits for the next request, which is idle, not stalled.
-                    let _idle = pg_span::idle();
+                    let _idle = pg_span::idle_for("reader_wait");
                     slots = self.wake.wait(slots).unwrap_or_else(PoisonError::into_inner);
                 }
             };
@@ -202,7 +214,8 @@ impl Reader {
             let opened = match catalog.take() {
                 Some(c) => Ok(c),
                 None => {
-                    Catalog::open(&self.catalog_path, pg_platform::native::PATH_RULES, Role::Grid).and_then(|mut c| {
+                    let rules = pg_platform::native::PATH_RULES;
+                    Catalog::open_for(&self.catalog_path, rules, Role::Grid, "app.reader").and_then(|mut c| {
                         c.cancel_when(self.cancel.clone())?;
                         Ok(c)
                     })
@@ -256,18 +269,20 @@ impl Session {
                 Err(e) => Err(ReadError::Unopened(format!("{e:#}"))),
             };
             // Every read the window asks for (the grid, the tree, the facets, the details) is one debug record: what it was
-            // for, how it ended, and how long the catalog took.
+            // for, how it ended, and how long the catalog took. A read of a second or more is an info record (`reader.slow`):
+            // the window waited that long for it.
             let outcome = match &result {
                 Ok(_) => "ok",
                 Err(ReadError::Catalog(pg_catalog::Error::Interrupted)) => "cut_short",
                 Err(_) => "err",
             };
-            tracing::debug!(
-                ?kind,
-                outcome,
-                ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "a read"
-            );
+            let took = started.elapsed();
+            let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+            if took >= SLOW_READ {
+                tracing::info!(?kind, outcome, ms, "reader.slow: a read took a second or more");
+            } else {
+                tracing::debug!(?kind, outcome, ms, "a read");
+            }
             // A read that the next request (or `stop`) cut short is not delivered. A delivery that panics is logged, and
             // the thread goes on, so the later reads are still served.
             if !matches!(&result, Err(ReadError::Catalog(pg_catalog::Error::Interrupted)))

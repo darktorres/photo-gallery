@@ -7,12 +7,44 @@
 //! A JPEG is read up to the end of its header (`pg_container::jpeg_import_bytes`: a block, then on as its segment lengths
 //! say), so a camera file is not read whole for its facts. A PNG is read at its two ends (`pg_container::png_import_bytes`):
 //! the chunks before its image data and those after it, without the image data; so a large PNG is not read whole either.
+//!
+//! **Tracing** (`docs/plans/IMPORT_TRACING_PLAN.md`, §3.5). Each pass opens one span of its own, `import.run`,
+//! `hashes.run` or `pairing.run`, inside the lane's `pass.<name>` (a pass is one span name: C15), at the round's level
+//! ([`PassLevel`]: debug while the lane's rounds keep failing). The span has a `tally_scope`: the pipeline's steps, the
+//! analysis's (`analysis.meta`, `hashes.decode`, ...) and the store's are its tallies, and its flows balance at its close
+//! (every item the cursor gave ends as exactly one outcome). Each pass logs its configuration first (`import.config`,
+//! `hashes.config`, `pairing.config`), and each file is a unit (`pg_span::Unit::File`) in the reader, the worker and the
+//! writer (`ListFeed`'s `unit`).
 
 #![forbid(unsafe_code)]
+
+/// A pass's own span at the round's level: `info`, or `debug` while the lane's rounds keep failing ([`PassLevel`]). The
+/// level of a `tracing` span is part of its callsite, so each level is a callsite of its own.
+macro_rules! run_span {
+    ($level:expr, $name:literal $(, $($fields:tt)*)?) => {
+        match $level {
+            $crate::PassLevel::Info => pg_span::pg_span!(tracing::Level::INFO, $name $(, $($fields)*)?),
+            $crate::PassLevel::Debug => pg_span::pg_span!(tracing::Level::DEBUG, $name $(, $($fields)*)?),
+        }
+    };
+}
+
+/// An event at the round's level ([`PassLevel`]), as [`run_span`] is a span at it.
+macro_rules! at_level {
+    ($level:expr, $($rest:tt)*) => {
+        match $level {
+            $crate::PassLevel::Info => tracing::info!($($rest)*),
+            $crate::PassLevel::Debug => tracing::debug!($($rest)*),
+        }
+    };
+}
 
 pub mod hashes;
 pub mod pairs;
 
+use std::sync::Arc;
+
+use pg_analysis::Failures;
 use pg_analysis::analyze::Analyzer;
 use pg_catalog::{Catalog, Cursor, PAGE_ROWS, Tx, WorkItem};
 use pg_model::analysis::Analysis;
@@ -28,9 +60,21 @@ use pg_jobs::pipeline::{self, Batch, Feed, FeedError, Halt, ItemError, Kept, Opt
 use pg_model::progress::PassPhase;
 use pg_span::Counts as _;
 
+/// The level of a pass's own span and its records: the lane's round's (a lane whose rounds keep failing runs its rounds at
+/// debug, so a repeated failure does not flood the log at info).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PassLevel {
+    /// The normal level.
+    #[default]
+    Info,
+    /// A demoted round's.
+    Debug,
+}
+
 /// A work cursor as a pipeline's feed: each page's totals go to the pass's control (a known total is left as it is, since a
 /// skipped row lowers a known total: D6; an unknown one goes up by the items it found), and the items are given at most as many
-/// as the pipeline asks for.
+/// as the pipeline asks for. Each item is a unit, its file (`pg_span::Unit::File`), labelled by its size, extension and
+/// kind; the rows the cursor examined are the feed's own count.
 /// The import's list and the hashes' are both cursors of work items (`pg_catalog::Cursor`).
 pub(crate) struct ListFeed<'a> {
     /// The cursor, which reads a page of its list at a time.
@@ -54,6 +98,25 @@ impl Feed for ListFeed<'_> {
     fn size_hint(&self) -> Option<usize> {
         self.cursor.size_hint()
     }
+
+    fn examined(&self) -> Option<u64> {
+        Some(self.cursor.examined())
+    }
+
+    fn unit(item: &WorkItem) -> Option<pg_span::Unit> {
+        Some(file_unit(item))
+    }
+}
+
+/// A work item's unit: its file.
+pub(crate) fn file_unit(item: &WorkItem) -> pg_span::Unit {
+    pg_span::Unit::File(item.id.get().cast_unsigned())
+}
+
+/// A work item's label, for a unit reported as slow: its size, its name's extension and its kind.
+pub(crate) fn file_label(item: &WorkItem) -> String {
+    let ext = item.name.rsplit(|&b| b == b'.').next().filter(|ext| ext.len() < item.name.len()).unwrap_or_default();
+    format!("{} bytes, .{}, {:?}", item.size, String::from_utf8_lossy(ext), item.kind)
 }
 
 /// A cursor's failure, as the pipeline's: a catalog read that fails is the pass's failure.
@@ -118,27 +181,63 @@ const PNG_GATHER_FROM: usize = 256 << 10;
 pub struct ImportStats {
     /// The files the pass had to import.
     pub pending: usize,
-    /// The files imported and stored.
+    /// The files imported and stored (their analyses, or their failures).
     pub files: usize,
-    /// The files that failed to import, recorded in the import ledger.
+    /// Of `files`, those that failed to import, recorded in the import ledger.
     pub failed: usize,
     /// Files changed while they were read (or being rewritten by the app): nothing stored, due again.
     pub changed: usize,
+    /// Files whose result the writer's guard refused: the file changed since it was listed (its size, time or turns), so
+    /// nothing was stored and it is due again.
+    pub guard_rejected: usize,
     /// The files that couldn't be read this time (a locked file, an offline drive): nothing stored and nothing
     /// recorded, so they stay pending and are due again at the next pass.
     pub unreadable: usize,
+    /// The files the cursor gave that a stop left unrun: still pending.
+    pub stopped: usize,
     /// Every pending file was looked at: the pass wasn't stopped before the last batch.
     pub complete: bool,
 }
 
-/// What the writer has stored so far.
+/// What the writer has stored so far, by outcome: each item the cursor gave ends as exactly one of these.
 #[derive(Default)]
 struct Counts {
-    files: usize,
+    /// Analyses stored.
+    analysed: usize,
+    /// Failures stored.
     failed: usize,
     changed: usize,
+    guard_rejected: usize,
     unreadable: usize,
+    stopped: usize,
+    /// The batches stored.
+    batches: u64,
 }
+
+impl Counts {
+    /// The files stored: analyses and failures.
+    fn files(&self) -> usize {
+        self.analysed + self.failed
+    }
+}
+
+// The import's steps and flows, on its span (`import.run`).
+/// The list's cursor opened: its connection, S0 and the counts (the pass's thread).
+const OPEN: pg_span::Class = pg_span::Class::step("import.open");
+/// The analyses stored, batch by batch: each is one write transaction of the writer's thread, inside its flush.
+const STORE: pg_span::Class = pg_span::Class::nested("import.store");
+/// One file's store in its batch: a unit, reported when slow.
+const STORE_FILE: pg_span::Class = pg_span::Class::nested("import.store_file").outlier_ms(1_000);
+/// The flows: every item the writer was given (`import.sunk`) is one of the outcomes after it.
+const SUNK: pg_span::Class = pg_span::Class::flow("import.sunk");
+const ANALYSED: pg_span::Class = pg_span::Class::flow("import.analysed");
+const FAILED: pg_span::Class = pg_span::Class::flow("import.failed");
+const CHANGED: pg_span::Class = pg_span::Class::flow("import.changed");
+const GUARD_REJECTED: pg_span::Class = pg_span::Class::flow("import.guard_rejected");
+const UNREADABLE: pg_span::Class = pg_span::Class::flow("import.unreadable");
+const STOPPED: pg_span::Class = pg_span::Class::flow("import.stopped");
+const OUTCOMES: &[&str] =
+    &[ANALYSED.name, FAILED.name, CHANGED.name, GUARD_REJECTED.name, UNREADABLE.name, STOPPED.name];
 
 /// The pending files analyzed, and never stopped but by `ctl`.
 pub fn import(
@@ -162,34 +261,68 @@ pub fn import_while(
     still_wanted: &(dyn Fn() -> bool + Sync),
     ctl: &Control,
 ) -> Result<ImportStats> {
+    import_at(catalog, mounts, opts, volumes, still_wanted, ctl, PassLevel::Info)
+}
+
+/// [`import_while`], its span and records at `level` (the lane's round's).
+pub fn import_at(
+    catalog: &mut Catalog,
+    mounts: &MountTable,
+    opts: &Options,
+    volumes: &pg_catalog::VolumeSet,
+    still_wanted: &(dyn Fn() -> bool + Sync),
+    ctl: &Control,
+    level: PassLevel,
+) -> Result<ImportStats> {
     // The pass's span: the pending query before its phase, the phase, and the store's share (the `import.store` tally it
     // owns). Its transactions' time is rolled up into it at each child's close.
-    let pass = pg_span::pg_span!(
-        tracing::Level::INFO,
-        "pass.import",
+    let pass = run_span!(
+        level,
+        "import.run",
         pass = "import",
         tally_scope = true,
         pending = tracing::field::Empty,
-        changed = tracing::field::Empty
+        analysed = tracing::field::Empty,
+        changed = tracing::field::Empty,
+        guard_rejected = tracing::field::Empty,
+        unreadable = tracing::field::Empty,
+        stopped = tracing::field::Empty,
+        complete = tracing::field::Empty
     );
     let _pass = pass.enter();
+    at_level!(
+        level,
+        batch = pg_catalog::PASS_BATCH,
+        page_rows = PAGE_ROWS,
+        jpeg_hint = JPEG_HINT,
+        png_hint = PNG_HINT,
+        png_gather_from = PNG_GATHER_FROM,
+        volumes = ?volumes,
+        "import.config"
+    );
     // The list is a cursor: its total is the counts' pending files at its start (S0), read with the first page's snapshot.
     // Gated on the Upgrade's import step (D32): while it waits, the pass has nothing to do, and is not complete.
-    let Some(cursor) = pg_catalog::skip_while_upgrading(catalog.import_cursor(volumes))? else {
-        return Ok(ImportStats { pending: 0, files: 0, failed: 0, changed: 0, unreadable: 0, complete: false });
+    let opened = {
+        let _open = pg_span::tally_timer(OPEN);
+        pg_catalog::skip_while_upgrading(catalog.import_cursor(volumes))?
+    };
+    let Some(cursor) = opened else {
+        tracing::debug!(pass = "import", reason = "upgrade pending", "pass.skipped");
+        return Ok(ImportStats { complete: false, ..ImportStats::default() });
     };
     // The count is known from the counts row: the pass's total (the rate's denominator) and the `pending` record.
     let total = cursor.total();
     let known = cursor.total_known();
     pass.total(total);
+    pg_span::live(&pass).total(total);
     let pending = usize::try_from(total).unwrap_or(usize::MAX);
     if total > 0 {
-        tracing::info!(count = total, "pending.import");
+        at_level!(level, count = total, known, "pending.import");
     } else {
-        tracing::debug!(count = 0_u64, "pending.import");
+        tracing::debug!(count = 0_u64, known, "pending.import");
     }
     let store_tally = pg_span::tally_handle(&pass, STORE);
-    let mut stats = ImportStats { pending, files: 0, failed: 0, changed: 0, unreadable: 0, complete: true };
+    let mut stats = ImportStats { pending, complete: true, ..ImportStats::default() };
     if cursor.total_known() && total == 0 {
         return Ok(stats);
     }
@@ -198,6 +331,8 @@ pub fn import_while(
     let _phase = ctl.begin(PassPhase::Import, total);
     let completion = Options { order: Order::Completion, ..opts.clone() };
     let feed = ListFeed { cursor, ctl };
+    // The pass's analysis failures by class, over its workers: logged when it ends.
+    let failures = Arc::new(Failures::default());
 
     let (state, result) = pipeline::batched_feed(
         pipeline::FeedPass { feed, opts: &completion, ctl },
@@ -222,11 +357,11 @@ pub fn import_while(
             }
             Read::File
         },
-        || Analyzer::new().map_err(Error::Analysis),
+        || Analyzer::with_failures(Arc::clone(&failures)).map_err(Error::Analysis),
         |analyzer, item: &WorkItem, bytes| {
             // An analysis that refuses the file is the file's failure: `Data` (recorded) when its bytes don't decode,
             // `Read` (left pending) when it couldn't be read. The one contract of the pipeline's passes (section 10, D4),
-            // which `Failed::from` keeps.
+            // which `Failed::from` keeps. The worker runs it under the file's unit (the pipeline's `pipeline.work`).
             let refused = |e| ItemError::File(Failed::from(Error::Analysis(e)));
             if item.kind == Kind::Video {
                 let disk = video_disk_path(item, mounts);
@@ -244,6 +379,7 @@ pub fn import_while(
             store(catalog, counts, batch, ctl, &store_tally).map(|()| still_wanted())
         }),
     );
+    failures.log("import");
     let ended = match result {
         Ok(ended) => ended,
         Err(halt) => return Err(halt.into_pass()),
@@ -255,27 +391,34 @@ pub fn import_while(
         return Err(Halt::<Error>::Pipeline(failed).into_pass());
     }
     let (_, counts) = state;
-    stats.files = counts.files;
+    // Every item the writer was given ended as one outcome: checked at the span's close.
+    pg_span::balance(&pass, SUNK.name, OUTCOMES);
+    stats.files = counts.files();
     stats.failed = counts.failed;
     stats.changed = counts.changed;
+    stats.guard_rejected = counts.guard_rejected;
     stats.unreadable = counts.unreadable;
+    stats.stopped = counts.stopped;
     stats.complete = complete;
     if !known {
         // Without a count at the start, the pending the pass saw is the files it ended.
-        stats.pending = counts.files + counts.changed + counts.unreadable;
+        stats.pending = counts.files() + counts.changed + counts.guard_rejected + counts.unreadable;
     }
     pass.items(count_u64(stats.files));
     pass.failed(count_u64(stats.failed));
     pass.record("pending", count_u64(stats.pending));
+    pass.record("analysed", count_u64(counts.analysed));
     pass.record("changed", count_u64(stats.changed));
+    pass.record("guard_rejected", count_u64(stats.guard_rejected));
+    pass.record("unreadable", count_u64(stats.unreadable));
+    pass.record("stopped", count_u64(stats.stopped));
+    pass.record("complete", complete);
     Ok(stats)
 }
 
-/// The analyses stored, batch by batch: each is one write transaction of the writer's thread.
-const STORE: pg_span::Class = pg_span::Class { name: "import.store", timed: true, rollup: false };
-
 /// Stores a batch of analyses (or failures) in one transaction. It runs on the writer's thread (`pipeline::batched`),
-/// while the workers analyze the next files; its time goes to `tally` (the pass's `import.store`).
+/// while the workers analyze the next files; its time goes to `tally` (the pass's `import.store`). Each file's store is a
+/// unit of its own (`import.store_file`), and the batch's outcomes are the pass's flows, added once the batch is in.
 fn store(
     catalog: &mut Catalog,
     counts: &mut Counts,
@@ -285,18 +428,25 @@ fn store(
 ) -> Result<()> {
     let mut store = tally.timer();
     store.items(count_u64(batch.len()));
-    // One debug span per batch, a child of the pass (the writer runs inside it): the batch's items and failures.
-    let batch_span = pg_span::pg_span!(tracing::Level::DEBUG, "import.store");
+    // One debug span per batch, a child of the pass (the writer runs inside it): the batch's number, its first file, its
+    // items and failures.
+    let first_id = batch.first().map_or(0, |(item, _)| item.id.get());
+    let batch_span =
+        pg_span::pg_span!(tracing::Level::DEBUG, "import.batch", batch = counts.batches + 1, first_id = first_id);
     batch_span.items(count_u64(batch.len()));
-    let failed_before = counts.failed;
     let _in_batch = batch_span.enter();
-    let stored = in_batch_tx(catalog, ctl, |tx| {
+    let mut done = Counts { batches: counts.batches, ..Counts::default() };
+    let sunk = batch.len();
+    in_batch_tx(catalog, ctl, |tx| {
         let mut writer = tx.analysis_writer(pg_model::versions::IMPORT_VERSION)?;
         for (item, settled) in batch.drain(..) {
             // A stopped item was not run: it has no result, and counts as nothing (its cursor keeps its place).
             let result = match settled {
                 Settled::Ran(result) => result,
-                Settled::Stopped => continue,
+                Settled::Stopped => {
+                    done.stopped += 1;
+                    continue;
+                }
             };
             let result = match result {
                 Ok(a) => Ok(a),
@@ -304,39 +454,54 @@ fn store(
                 // The pass's own error, met on an item: the batch stores nothing, and the pass ends with it.
                 Err(ItemError::Pass(e)) => return Err(e),
             };
+            let label = || file_label(&item);
+            let _unit = pg_span::unit_here(STORE_FILE, file_unit(&item), &label);
             match result {
                 Ok(a) => {
-                    if !writer.store_analysis(&item, &a)? {
-                        counts.changed += 1;
-                        continue;
+                    if writer.store_analysis(&item, &a)? {
+                        done.analysed += 1;
+                    } else {
+                        done.guard_rejected += 1;
                     }
                 }
                 // Changed while it was read whole (section 7): its bytes are no version of the file, so nothing is stored,
                 // and the file stays pending (its next scan sees the new size and time as well).
-                Err(e) if e.is_changed() => {
-                    counts.changed += 1;
-                    continue;
-                }
+                Err(e) if e.is_changed() => done.changed += 1,
                 // A read that failed is not a result of the file: nothing is stored or recorded, and the file stays
                 // pending, due again at the next pass (any media; BACKGROUND_JOB_AUDIT_FIXES D7).
-                Err(e) if e.is_read() => {
-                    counts.unreadable += 1;
-                    continue;
-                }
+                Err(e) if e.is_read() => done.unreadable += 1,
                 Err(e) => {
-                    if !writer.store_failure(&item, e.text())? {
-                        counts.changed += 1;
-                        continue;
+                    if writer.store_failure(&item, e.text())? {
+                        done.failed += 1;
+                    } else {
+                        done.guard_rejected += 1;
                     }
-                    counts.failed += 1;
                 }
             }
-            counts.files += 1;
         }
         Ok(())
-    });
-    batch_span.failed(count_u64(counts.failed.saturating_sub(failed_before)));
-    stored
+    })?;
+    // Counted once the batch is in: a batch that failed stored nothing.
+    counts.batches += 1;
+    counts.analysed += done.analysed;
+    counts.failed += done.failed;
+    counts.changed += done.changed;
+    counts.guard_rejected += done.guard_rejected;
+    counts.unreadable += done.unreadable;
+    counts.stopped += done.stopped;
+    batch_span.failed(count_u64(done.failed));
+    for (class, n) in [
+        (SUNK, sunk),
+        (ANALYSED, done.analysed),
+        (FAILED, done.failed),
+        (CHANGED, done.changed),
+        (GUARD_REJECTED, done.guard_rejected),
+        (UNREADABLE, done.unreadable),
+        (STOPPED, done.stopped),
+    ] {
+        pg_span::tally_here(class, None, count_u64(n));
+    }
+    Ok(())
 }
 
 /// The disk path a video of `work` is opened by where `mounts` puts it, for the analysis and the hash alike. FFmpeg

@@ -1,28 +1,35 @@
 //! The watchdog thread (`pg-watchdog`): one tick a second. Each tick credits the threads' movement, gathers the readings
-//! (every pulse, every live span, the process, the gauges, the write-lock holder), hands them to the pure classifier in
-//! [`watch`], and writes what it returns. It also checks the free space on the log's volume, reports a write that has run
-//! past five seconds or a write that failed (to the fallback file, since the run file is the thing that is stuck or
-//! failing), and applies the attach deadline. The background pass (the retention sweep and the restart story: the runs
-//! that died with spans open) is not on the tick: the attach starts it on its own thread (see [`start_background`]), so a
-//! command that exits within a second still gets it done.
+//! (every pulse with its waits and open steps, every OS thread's CPU, wait reason and context switches, every live span
+//! with its live counters and tallies, the process, the gauges, the write-lock holder, the log's own queue figures),
+//! hands them to the pure classifier in [`watch`], writes what it returns, and passes the threads it asks to sample to
+//! the sampler's thread ([`stacks`]). It also checks the free space on the log's volume, reports a write that has run past
+//! five seconds or a write that failed (to the fallback file, since the run file is the thing that is stuck or failing),
+//! and applies the attach deadline. The background pass (the retention sweeps and the restart story: the runs that died
+//! with spans open) is not on the tick: the attach starts it on its own thread (see [`start_background`]), so a command
+//! that exits within a second still gets it done.
+//!
+//! Each tick times itself, and the next tick hands that time to the classifier (a starve's evidence, and the snapshot's
+//! `tick_ms`). The watchdog's records go to the writer's queue with a bound (`install::submit_within`): a queue that stays
+//! full sends them to the fallback file, so the watchdog keeps ticking while the writer is stuck.
 //!
 //! The clock and the free-space reader are traits, so the tests drive a tick with synthetic readings. The thread never
 //! panics by design (its ticks use no indexing and no unwrap), and it never emits through `tracing`: its records are made
 //! directly and handed to the install module.
 //!
-//! The write-lock holders are read from `pg_span::write_lock_holders`, where the catalog sets them: the registry is in the emitting
-//! crate, so the catalog does not depend on this subscriber.
+//! The write-lock holders are read from `pg_span::write_lock_holders`, where the catalog sets them: the registry is in the
+//! emitting crate, so the catalog does not depend on this subscriber.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pg_platform::live::{self, Liveness};
 use pg_platform::process;
 use pg_platform::volume::{self, Space};
-use pg_span::Pulse;
+use pg_span::{Pulse, StepKind};
 use serde_json::Value;
 
 use super::file;
@@ -30,11 +37,15 @@ use super::filter;
 use super::install;
 use super::layer::{self, Row};
 use super::read;
-use super::record::{Kind, Level, Record};
-use super::watch::{self, Config, Emit, EmitLevel, Now, ProcessInput, SpanInput, State, ThreadInput};
+use super::record::{Kind, Level, Record, unit_text};
+use super::stacks;
+use super::watch::{
+    self, Config, Emit, EmitLevel, LogInput, Now, OsThreadInput, ProcessInput, Readings, SpanInput, State, StepInput,
+    TallyInput, ThreadInput,
+};
 
-/// Threads whose names the snapshot reads (the top of the CPU ranking): a name is one OS call per thread.
-const NAMED_THREADS: usize = 8;
+/// The bound on a watchdog record's wait for room in the writer's queue (then it goes to the fallback file).
+const EMIT_WAIT: Duration = Duration::from_millis(500);
 
 /// A tree walk's bound: the most ancestors one frame's chain is followed through.
 const MAX_WALK: usize = 256;
@@ -55,14 +66,36 @@ const RESTART_READ_BUDGET: u64 = 1 << 30;
 const GIB: u64 = 1 << 30;
 
 /// The holders as one text (`db: holder; ...`), or `None` when no database's write lock is held. The holders are
-/// `pg_span`'s: the catalog sets them around its write transactions.
-fn write_lock_text() -> Option<String> {
+/// `pg_span`'s: the catalog sets them around its write transactions, as `held by pulse N since X ms, thread T, span S,
+/// step P`; the hold's age at `now` (ms, monotonic) is added after its start.
+fn write_lock_text(now: u64) -> Option<String> {
     let holders = pg_span::write_lock_holders();
     if holders.is_empty() {
         None
     } else {
-        Some(holders.iter().map(|(db, holder)| format!("{db}: {holder}")).collect::<Vec<_>>().join("; "))
+        Some(
+            holders
+                .iter()
+                .map(|(db, holder)| format!("{db}: {}", with_age(holder, now)))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
     }
+}
+
+/// A holder text with the hold's age: `since X ms` becomes `since X ms (age A ms)`. A text without a start is kept as it
+/// is.
+fn with_age(holder: &str, now: u64) -> String {
+    const SINCE: &str = "since ";
+    let Some(at) = holder.find(SINCE) else { return holder.to_string() };
+    let start = at + SINCE.len();
+    let rest = holder.get(start..).unwrap_or("");
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(since) = digits.parse::<u64>() else { return holder.to_string() };
+    let tail = rest.get(digits.len()..).unwrap_or("");
+    let Some(after) = tail.strip_prefix(" ms") else { return holder.to_string() };
+    let head = holder.get(..start).unwrap_or("");
+    format!("{head}{since} ms (age {} ms){after}", now.saturating_sub(since))
 }
 
 /// The clock the watchdog reads and waits on. The real one is [`SystemClock`]; the tests pass their own.
@@ -177,6 +210,8 @@ pub(crate) struct Watchdog {
     prev_cpu: Option<(u64, f64)>,
     /// The frames already reported as open for over an hour.
     stale_reported: BTreeSet<u64>,
+    /// How long the previous tick's own work took (ms).
+    last_cost_ms: u64,
 }
 
 impl Watchdog {
@@ -191,16 +226,18 @@ impl Watchdog {
             failures_seen: 0,
             prev_cpu: None,
             stale_reported: BTreeSet::new(),
+            last_cost_ms: 0,
         }
     }
 
-    /// One tick: reads the clock, credits the movement, judges the spans and threads, writes the records, and runs the
-    /// checks that are not per-tick work.
+    /// One tick: reads the clock, credits the movement, judges the spans and threads, writes the records, hands the
+    /// samplings asked for to the sampler, and runs the checks that are not per-tick work.
     pub(crate) fn tick<C, F>(&mut self, clock: &C, space: &F)
     where
         C: WatchdogClock + ?Sized,
         F: FreeSpace + ?Sized,
     {
+        let started = Instant::now();
         let mono = clock.mono_ms();
         let wall = clock.wall_ms();
         install::expire(mono);
@@ -209,24 +246,46 @@ impl Watchdog {
         let busy = self.busy_hint(mono, stats.cpu_ms);
         let rows = layer::view(mono, self.cfg.lingering_ms);
         let lane_entered = rows.iter().any(|row| row.entered && row.lane.is_some());
+        let os = os_threads(lane_entered || busy);
         let pulses = pg_span::snapshot();
-        let threads = thread_inputs(&pulses, lane_entered || busy);
+        let threads = thread_inputs(&pulses, &os);
         // The pulses are released here, outside every lock this tick takes (see `credit_all`).
         drop(pulses);
         let spans = assemble(&rows, &threads);
         let process = ProcessInput {
             cpu_ms: stats.cpu_ms,
-            io_bytes: stats.io_read_bytes.saturating_add(stats.io_write_bytes),
+            io_bytes: stats.io.read_bytes.saturating_add(stats.io.write_bytes),
+            io_other_bytes: stats.io.other_bytes,
             page_faults: stats.page_faults,
             working_set: stats.working_set,
             private_bytes: stats.private_bytes,
         };
         let gauges = pg_span::read_gauges();
-        let holder = write_lock_text();
-        let now = Now { mono_ms: mono, wall_ms: wall };
-        let emits = watch::step(&mut self.state, &self.cfg, now, process, &threads, &spans, &gauges, holder.as_deref());
+        let holder = write_lock_text(mono);
+        let os_inputs: Vec<OsThreadInput> =
+            os.values().map(|thread| OsThreadInput { tid: thread.tid, cpu_ms: thread.cpu_ms }).collect();
+        let readings = Readings {
+            now: Now { mono_ms: mono, wall_ms: wall },
+            process,
+            threads: &threads,
+            os_threads: &os_inputs,
+            spans: &spans,
+            gauges: &gauges,
+            write_lock: holder.as_deref(),
+            tick_cost_ms: self.last_cost_ms,
+            log: LogInput {
+                queue_waits: file::queue_waits(),
+                queued: pg_model::num::count_u64(file::queued()),
+                trace_waits: pg_span::trace_waits(),
+            },
+            os_name: &process::thread_name,
+        };
+        let emits = watch::step(&mut self.state, &self.cfg, &readings);
         for emit in emits {
             write_emit(emit);
+        }
+        for request in self.state.take_samples() {
+            stacks::request(request);
         }
         self.stale_frames();
         if let Some(dir) = file::run_path().and_then(|path| path.parent().map(Path::to_path_buf)) {
@@ -234,6 +293,7 @@ impl Watchdog {
         }
         self.blocked_write(mono);
         self.failures();
+        self.last_cost_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
 
     /// Whether the process used about half a core since the last tick (the snapshot cadence's busy hint). Updates the
@@ -337,42 +397,93 @@ impl Watchdog {
     }
 }
 
-/// The threads' readings for the classifier: every pulse, with its waits, counters and frames. The OS's CPU figures and
-/// the names are read only when `detail` is set (a busy process or an entered lane), since they are one call per thread.
-fn thread_inputs(pulses: &[Arc<Pulse>], detail: bool) -> Vec<ThreadInput> {
-    let cpu: BTreeMap<u64, f64> = if detail {
-        process::threads().into_iter().map(|thread| (thread.id, thread.cpu_ms)).collect()
-    } else {
-        BTreeMap::new()
-    };
-    let mut ranked: Vec<(u64, f64)> = cpu.iter().map(|(tid, ms)| (*tid, *ms)).collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let named: BTreeSet<u64> = ranked.iter().take(NAMED_THREADS).map(|(tid, _)| *tid).collect();
+/// One OS thread's figures at a tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OsThread {
+    /// The OS thread id.
+    tid: u64,
+    /// Its cumulative CPU time (user and kernel), in milliseconds.
+    cpu_ms: f64,
+    /// Its cumulative context switches, where the OS gave them.
+    context_switches: Option<u64>,
+    /// What it waits on, when the OS says it is waiting.
+    wait: Option<&'static str>,
+}
+
+/// Every OS thread of the process, by id: `process::thread_stats` (one system call on Windows), each tick. Where it
+/// gives nothing (a platform without it, or a failed read), `process::threads` instead (CPU only), read only with
+/// `detail` set (a busy process or an entered lane), since it costs a call per thread.
+fn os_threads(detail: bool) -> BTreeMap<u64, OsThread> {
+    let stats = process::thread_stats();
+    if !stats.is_empty() {
+        return stats
+            .into_iter()
+            .map(|stat| {
+                let cpu_ns = stat.user_ns.saturating_add(stat.kernel_ns);
+                let thread = OsThread {
+                    tid: stat.tid,
+                    cpu_ms: pg_model::num::size(cpu_ns) / 1_000_000.0,
+                    context_switches: Some(stat.context_switches),
+                    wait: if stat.state == "waiting" { stat.wait_reason } else { None },
+                };
+                (stat.tid, thread)
+            })
+            .collect();
+    }
+    if !detail {
+        return BTreeMap::new();
+    }
+    process::threads()
+        .into_iter()
+        .map(|info| (info.id, OsThread { tid: info.id, cpu_ms: info.cpu_ms, context_switches: None, wait: None }))
+        .collect()
+}
+
+/// The threads' readings for the classifier: every pulse, with its name, waits and their reasons, counters, frames and
+/// open steps, and the OS's figures of its thread.
+fn thread_inputs(pulses: &[Arc<Pulse>], os: &BTreeMap<u64, OsThread>) -> Vec<ThreadInput> {
     pulses
         .iter()
         .map(|pulse| {
             let tid = pulse.tid();
+            let thread = os.get(&tid);
+            let steps = pulse
+                .open_steps()
+                .into_iter()
+                .map(|step| StepInput {
+                    name: step.name,
+                    exclusive: step.kind == StepKind::Exclusive,
+                    since_ms: step.since_ms,
+                    items: step.items,
+                    unit: step.unit.map(|unit| unit_text(&unit)),
+                })
+                .collect();
             ThreadInput {
                 serial: pulse.serial(),
                 tid,
-                name: if named.contains(&tid) { process::thread_name(tid) } else { None },
+                name: pulse.name(),
                 idle: pulse.is_idle(),
                 paused: pulse.is_paused(),
                 parked: pulse.is_parked(),
+                // A plain wait's reason is `unspecified`, which says nothing.
+                wait_reason: pulse.wait_reason().filter(|reason| *reason != "unspecified"),
+                os_wait: thread.and_then(|t| t.wait),
                 in_sql: pulse.is_in_sql(),
                 in_sql_since: pulse.in_sql_since(),
                 note: pulse.note(),
                 loop_progress: pulse.loop_progress(),
                 sql_ticks: pulse.sql_ticks(),
-                cpu_ms: cpu.get(&tid).copied(),
+                cpu_ms: thread.map(|t| t.cpu_ms),
+                context_switches: thread.and_then(|t| t.context_switches),
                 frames: pulse.with_frames(|frames| frames.clone()),
+                steps,
             }
         })
         .collect()
 }
 
 /// The classifier's spans: each live span from the table, with the threads inside its subtree (every thread's frames and
-/// their ancestors) and whether all of them are idle.
+/// their ancestors), whether all of them are idle, its live counters and its own tallies.
 fn assemble(rows: &[Row], threads: &[ThreadInput]) -> Vec<SpanInput> {
     let parents: BTreeMap<u64, Option<u64>> = rows.iter().map(|row| (row.sid, row.parent)).collect();
     let mut members: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -413,7 +524,19 @@ fn assemble(rows: &[Row], threads: &[ThreadInput]) -> Vec<SpanInput> {
                 entered: row.entered,
                 total: row.total,
                 items: row.items,
-                tallies: row.tallies.clone(),
+                bytes: row.bytes,
+                failed: row.failed,
+                tallies: row
+                    .tallies
+                    .iter()
+                    .map(|tally| TallyInput {
+                        name: tally.name.to_string(),
+                        kind: tally.kind,
+                        count: tally.count,
+                        items: tally.items,
+                        total_ms: tally.total_ms,
+                    })
+                    .collect(),
                 unattributed: row.unattributed,
                 lingering: row.lingering,
                 attached_threads_idle_all: idle_all,
@@ -432,7 +555,7 @@ fn write_emit(emit: Emit) {
     let kind = if emit.msg == "snapshot" { Kind::Snapshot } else { Kind::Event };
     let mut record = Record::new(kind, level, emit.target, &emit.msg);
     record.fields = emit.fields;
-    install::submit(record);
+    install::submit_within(record, EMIT_WAIT);
 }
 
 /// The restart story: for every run (the current one excluded) whose sidecar is dead and which has no session end, the last
@@ -509,7 +632,8 @@ pub(crate) fn wait_background(bound: Duration) {
     let _ = handle.join();
 }
 
-/// Spawns the background pass's thread over the run files in `logs`: the retention sweep of the run files, then (when
+/// Spawns the background pass's thread over the run files in `logs`: the retention sweep of the run files and of their
+/// trace and stacks files (the newest five runs keep theirs), then (when
 /// `sweep_temp`) the sweep of the temp folder's fallback files, then the restart story, which writes one warning per run it
 /// marks through the install. `current` is this process's own run file, which the restart story never claims. The tests pass
 /// `sweep_temp` as false, since the temp folder is the machine's and a test leaves it alone.
@@ -517,6 +641,7 @@ pub(crate) fn spawn_background(logs: PathBuf, current: PathBuf, sweep_temp: bool
     std::thread::Builder::new().name("pg-restart".to_string()).spawn(move || {
         let wall = pg_platform::clock::unix_now_ms();
         let _ = file::sweep_runs(&logs, wall);
+        let _ = file::sweep_side_files(&logs, &current);
         if sweep_temp {
             let _ = file::sweep_fallback(wall);
         }
@@ -593,45 +718,45 @@ mod tests {
     #[test]
     fn a_write_lock_holder_is_listed_until_it_is_released() {
         pg_span::set_write_lock_holder("scratch-db-a", Some("pass.scan (lane-2)".to_string()));
-        assert!(write_lock_text().is_some_and(|text| text.contains("scratch-db-a: pass.scan (lane-2)")));
+        assert!(write_lock_text(0).is_some_and(|text| text.contains("scratch-db-a: pass.scan (lane-2)")));
         pg_span::set_write_lock_holder("scratch-db-a", None);
-        assert!(!write_lock_text().is_some_and(|text| text.contains("scratch-db-a")));
+        assert!(!write_lock_text(0).is_some_and(|text| text.contains("scratch-db-a")));
+    }
+
+    #[test]
+    fn a_holder_text_gets_the_age_of_its_hold() {
+        let text = "held by pulse 4 since 1000 ms, thread lane-1-scan, span pass.scan, step scan.write";
+        assert_eq!(
+            with_age(text, 6_500),
+            "held by pulse 4 since 1000 ms (age 5500 ms), thread lane-1-scan, span pass.scan, step scan.write"
+        );
+        assert_eq!(with_age("pass.scan (lane-2)", 6_500), "pass.scan (lane-2)", "a text without a start is kept");
+    }
+
+    /// A table row with no counters or tallies.
+    fn row(sid: u64, parent: Option<u64>, name: &str, lane: Option<&str>) -> Row {
+        Row {
+            sid,
+            parent,
+            name: name.into(),
+            lane: lane.map(str::to_string),
+            pass: None,
+            first_entered_ms: 0,
+            last_moved_ms: 0,
+            entered: true,
+            total: None,
+            items: 0,
+            bytes: 0,
+            failed: 0,
+            tallies: Vec::new(),
+            unattributed: false,
+            lingering: false,
+        }
     }
 
     #[test]
     fn a_span_gets_the_threads_of_its_subtree_and_its_idle_verdict() {
-        let rows = vec![
-            Row {
-                sid: 1,
-                parent: None,
-                name: "pass.scan".into(),
-                lane: Some("lane-1".into()),
-                pass: None,
-                first_entered_ms: 0,
-                last_moved_ms: 0,
-                entered: true,
-                total: None,
-                items: 0,
-                tallies: Vec::new(),
-                unattributed: false,
-                lingering: false,
-            },
-            Row {
-                sid: 2,
-                parent: Some(1),
-                name: "scan.walk".into(),
-                lane: None,
-                pass: None,
-                first_entered_ms: 0,
-                last_moved_ms: 0,
-                entered: true,
-                total: None,
-                items: 0,
-                tallies: Vec::new(),
-                unattributed: false,
-                lingering: false,
-            },
-        ];
+        let rows = vec![row(1, None, "pass.scan", Some("lane-1")), row(2, Some(1), "scan.walk", None)];
         let threads = vec![
             ThreadInput { serial: 10, frames: vec![1, 2], idle: false, ..Default::default() },
             ThreadInput { serial: 11, frames: vec![1], idle: true, ..Default::default() },
@@ -645,7 +770,7 @@ mod tests {
 
     #[test]
     fn the_restart_pass_marks_only_a_dead_run_without_a_session_end() {
-        let dir = pg_testkit::run_folder("scratch_log", "restart").expect("a scratch folder");
+        let dir = pg_platform::testing::run_folder("scratch_log", "restart").expect("a scratch folder");
         let logs = file::logs_dir(&dir);
         std::fs::create_dir_all(&logs).expect("the logs folder");
         let dead = logs.join("20200101-000000-000-1.log");
@@ -668,7 +793,7 @@ mod tests {
 
     #[test]
     fn the_restart_pass_claims_every_dead_run_without_a_session_end_and_says_each_once() {
-        let dir = pg_testkit::run_folder("scratch_log", "restart-twenty").expect("a scratch folder");
+        let dir = pg_platform::testing::run_folder("scratch_log", "restart-twenty").expect("a scratch folder");
         let logs = file::logs_dir(&dir);
         std::fs::create_dir_all(&logs).expect("the logs folder");
         // Days 1 to 22 of January 2020 are dead runs; the run of day 23 is the current one, and it is live.
@@ -698,7 +823,7 @@ mod tests {
 
     #[test]
     fn the_background_pass_marks_a_dead_run_on_its_own_thread_without_a_watchdog_tick() {
-        let dir = pg_testkit::run_folder("scratch_log", "restart-at-attach").expect("a scratch folder");
+        let dir = pg_platform::testing::run_folder("scratch_log", "restart-at-attach").expect("a scratch folder");
         let logs = file::logs_dir(&dir);
         std::fs::create_dir_all(&logs).expect("the logs folder");
         let dead = logs.join("20200101-000000-000-1.log");
@@ -801,7 +926,7 @@ mod tests {
     /// The classifier's view of the live span named `name`: its threads, found through its number and the threads' frames.
     fn classifier_view(name: &str) -> Option<SpanInput> {
         let rows = layer::view(pg_span::mono_ms(), 0);
-        let threads = thread_inputs(&pg_span::snapshot(), false);
+        let threads = thread_inputs(&pg_span::snapshot(), &BTreeMap::new());
         let spans = assemble(&rows, &threads);
         // The newest span of that name: an older one may still be listed while its own last reference is held.
         let sid = rows.iter().filter(|row| row.name == name).map(|row| row.sid).max()?;

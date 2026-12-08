@@ -90,9 +90,14 @@ impl Drop for ScanLease<'_> {
 /// Give back the lease of walk `scan`, on `conn` (whose walk's count is `seen`); nothing is written when it is gone
 /// already (a complete walk gave it back in its last transaction).
 pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -> Result<()> {
-    // The walk's rows seen go with its lease: the next walk starts with none.
-    conn.execute("DELETE FROM temp.scan_seen", [])?;
+    // The walk's rows seen go with its lease: the next walk starts with none. A clear of a set of one row per file the
+    // walk saw (empty after a complete walk, whose last transaction cleared it), named for the watchdog.
+    {
+        let _statement = pg_span::in_statement("DELETE FROM temp.scan_seen (release)");
+        conn.execute("DELETE FROM temp.scan_seen", [])?;
+    }
     seen.reset();
+    let _statement = pg_span::in_statement("DELETE FROM scan_leases (release)");
     let held: bool = conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM scan_leases WHERE id = ?1)")?
         .query_row([scan.get()], |r| r.get(0))?;

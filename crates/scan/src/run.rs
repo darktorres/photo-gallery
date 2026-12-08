@@ -13,7 +13,7 @@ use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::dir::Lister;
 use pg_platform::mounts::MountTable;
 use pg_platform::names::units_of;
-use pg_span::Counts;
+use pg_span::{Class, Counts};
 
 use crate::error::{Error, ScanError, lost, out_of_space, removed};
 #[cfg(feature = "bench")]
@@ -25,6 +25,10 @@ use crate::place::RootAt;
 use crate::refusal;
 use crate::stats::ScanStats;
 use crate::walk::{FRAMES_RAM, INLINE_ENTRIES, WORKERS, walk_leased};
+
+/// The checks a folder must pass before its walk ([`check_folder`]: its file system and its drive, read from the disk), a
+/// step of the pass that runs the scan (its tally scope: the lane's `pass.scan`).
+const CHECK: Class = Class::step("scan.check");
 
 /// Whether the folder at the full path `root` may be scanned for its identities: the reason it may not, if not. The
 /// scan makes this check first, and so does adding a folder to the library.
@@ -53,7 +57,12 @@ pub fn scan(
         );
         return Err(ScanError::Refused(RefusedReason::VolumeOffline));
     };
-    if let Err(reason) = check_folder(catalog.rules(), &full) {
+    // The checks read the drive (the file system's name, the drive's kind): a step of the pass that calls the scan.
+    let checked = {
+        let _check = pg_span::tally_timer(CHECK);
+        check_folder(catalog.rules(), &full)
+    };
+    if let Err(reason) = checked {
         return Err(refuse(catalog, root, ctl, reason)?);
     }
     let rules = catalog.rules();
@@ -120,22 +129,25 @@ pub(crate) fn walk_paced<L: Listing>(
     holds: &mut dyn Holds,
     pacing: Pacing,
 ) -> Result<ScanStats, ScanError> {
-    // The scan's span: its setup, its walk and its post-walk work (pairing, missing marks) are its children. The
-    // transaction time they cause is rolled up into it at each child's close (`catalog.tx.*`, `rollup`).
+    // The walk of one root: its setup, its walk and its post-walk work (pairing, missing marks), and its teardown are its
+    // children. The transaction time they cause is rolled up into it at each child's close (`catalog.tx.*`, `rollup`). The
+    // pass is the caller's (`pass.scan`, one per lane round); this span is one root's walk in it, named by its scan.
     let rules = catalog.rules();
     let pass = pg_span::pg_span!(
         tracing::Level::INFO,
-        "pass.scan",
-        pass = "scan",
+        "scan.root",
         tally_scope = true,
         folder = %rules.display(full),
+        scan_id = tracing::field::Empty,
         changed = tracing::field::Empty,
         missing = tracing::field::Empty,
         folders = tracing::field::Empty,
         errors = tracing::field::Empty
     );
     let _pass = pass.enter();
-    let setup = pg_span::pg_span!(tracing::Level::DEBUG, "scan.setup", folder = %rules.display(full)).entered();
+    // The setup: the root opened and its volume read, the lease taken (its temporary sets cleared, each a named statement),
+    // and the walk's identity set emptied.
+    let setup = pg_span::pg_span!(tracing::Level::INFO, "scan.setup", folder = %rules.display(full)).entered();
     let root_dir =
         open_folder(lister, rules, full).map_err(|e| Error::step(format!("can't open {}", rules.display(full)), e))?;
     let root_device = lister.device(&root_dir);
@@ -158,38 +170,46 @@ pub(crate) fn walk_paced<L: Listing>(
         }
         e => ScanError::from(e),
     })?;
+    let scan_id = lease.id();
+    pass.record("scan_id", scan_id.get());
+    // The walk's identity set starts empty (a walk that ended early left it to this one).
+    lease.begin_identities().map_err(|e| classify(Error::from(e), Box::default()))?;
     drop(setup);
     // The lease is given back when it is dropped, however the walk ends (a complete walk gave it back already, in its
     // last transaction).
     let mut partial = Pairing::default();
     let walked = walk_leased(
         &mut lease,
-        Start { path: full, at: RootAt::new(root.clone(), full), dir: root_dir, device: root_device, volume: root_volume },
+        Start {
+            path: full,
+            at: RootAt::new(root.clone(), full),
+            dir: root_dir,
+            device: root_device,
+            volume: root_volume,
+        },
         ctl,
         lister,
         holds,
         pacing,
         &mut partial,
     )
-    .map_err(|error| {
-        let pairing = Box::new(std::mem::take(&mut partial));
-        if let Some(root) = removed(&error) {
-            tracing::info!(class = "removed", root = %root, "scan ends: its folder was removed from the library while it was walked");
-            ScanError::Removed { root, pairing }
-        } else if let Some(root) = lost(&error) {
-            tracing::info!(class = "lease_lost", root = %root, "scan ends: its lease expired while it was held up");
-            ScanError::LeaseLost { root, pairing }
-        } else if let Some(space) = out_of_space(&error) {
-            tracing::info!(class = "out_of_space", ?space, error = %error, "scan ends: a disk is full");
-            ScanError::OutOfSpace { space, pairing }
-        } else {
-            tracing::info!(class = "failed", error = %error, "scan failed");
-            ScanError::Failed { error, pairing }
-        }
-    });
+    .map_err(|error| classify(error, Box::new(std::mem::take(&mut partial))));
+    // The teardown: the walk's identity set emptied, a complete walk's scan stamped finished, and the lease given back
+    // (with the walk's seen set), each a named statement.
+    let teardown = pg_span::pg_span!(tracing::Level::INFO, "scan.teardown", scan_id = scan_id.get()).entered();
     // The walk's identity set is the walk's: it is emptied however the walk ended (a failure to empty it is left to the
     // next walk's start, which empties it too).
     let _ = lease.end_identities();
+    // A complete walk's scan is finished, with the walks of its folder cut short before it.
+    let walked = match walked {
+        Ok(mut stats) if stats.complete => match lease.finish_scan(scan_id) {
+            Ok(()) => Ok(stats),
+            Err(e) => Err(classify(Error::from(e), Box::new(std::mem::take(&mut stats.pairing)))),
+        },
+        other => other,
+    };
+    drop(lease);
+    drop(teardown);
     if let Ok(stats) = &walked {
         pass.items(stats.files);
         pass.record("changed", stats.changed);
@@ -198,4 +218,23 @@ pub(crate) fn walk_paced<L: Listing>(
         pass.record("errors", stats.errors);
     }
     walked
+}
+
+/// The [`ScanError`] a walk that failed with `error` ends as, carrying what its pairing's committed batches did
+/// (`pairing`), said at info with its class: its folder removed from the library, its lease lost, a disk full, or another
+/// failure.
+fn classify(error: Error, pairing: Box<Pairing>) -> ScanError {
+    if let Some(root) = removed(&error) {
+        tracing::info!(class = "removed", root = %root, "scan ends: its folder was removed from the library while it was walked");
+        ScanError::Removed { root, pairing }
+    } else if let Some(root) = lost(&error) {
+        tracing::info!(class = "lease_lost", root = %root, "scan ends: its lease expired while it was held up");
+        ScanError::LeaseLost { root, pairing }
+    } else if let Some(space) = out_of_space(&error) {
+        tracing::info!(class = "out_of_space", ?space, error = %error, "scan ends: a disk is full");
+        ScanError::OutOfSpace { space, pairing }
+    } else {
+        tracing::info!(class = "failed", error = %error, "scan failed");
+        ScanError::Failed { error, pairing }
+    }
 }

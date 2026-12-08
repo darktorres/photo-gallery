@@ -22,6 +22,8 @@ pg-jobs = { path = "../jobs" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-dbfile = { path = "../dbfile" }
+# The writer's steps, the callers' waits on it, its queue gauge and its write-lock holder, for the run's log.
+pg-span = { path = "../span" }
 rusqlite.workspace = true
 tracing.workspace = true
 

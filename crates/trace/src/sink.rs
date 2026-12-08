@@ -5,7 +5,10 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::stages::{FIRST_FRAME, INIT_DONE, LIST_SHOWN, MAIN, QML_LOAD, QML_LOADED, READY, ROUND_DONE, TREE_SHOWN};
+use crate::stages::{
+    FIRST_FRAME, FIRST_LANE, INIT_DONE, LIBRARY_STARTED, LIST_SHOWN, MAIN, QML_LOAD, QML_LOADED, READY, ROUND_DONE,
+    TREE_SHOWN,
+};
 
 /// An instant, with the process's age in milliseconds at that same moment.
 struct Anchor {
@@ -51,6 +54,21 @@ pub fn report() {
         list_shown_ms = since_process(&LIST_SHOWN),
         ready_ms = since_process(&READY),
         round_done_ms = since_process(&ROUND_DONE),
+        library_started_ms = since_process(&LIBRARY_STARTED),
+        first_lane_ms = since_process(&FIRST_LANE),
         "startup"
     );
+}
+
+/// A stage was just reached for the first time (`stage` is its function's name, `mark` its instant). When the start's
+/// report has been made already (`ready` was reached), the stage is not in it: it is said on its own, as the info event
+/// `startup.late`, with its milliseconds since the process was created and since `ready`. The first round of the
+/// library's job ending after the window was ready is the common one (`pg_stage_round_done`).
+pub(crate) fn late(stage: &'static str, mark: &'static OnceLock<Instant>) {
+    if std::ptr::eq(mark, &READY) {
+        return;
+    }
+    let (Some(at), Some(ready)) = (mark.get(), READY.get()) else { return };
+    let after_ready_ms = at.saturating_duration_since(*ready).as_secs_f64() * 1e3;
+    tracing::info!(stage, ms = since_process(mark), after_ready_ms, "startup.late");
 }

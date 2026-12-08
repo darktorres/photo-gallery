@@ -18,19 +18,26 @@ use pg_span::TallyHandle;
 
 use crate::display::{self, DECODE_MARGIN, Shown};
 
-/// The steps a worker's picture takes, each a tally of the pass that makes it: per file, so counted always and timed
-/// only under `pg_span::timing()`. The decode is a thumbnail's and a placeholder's alike; the resize and the encode are
-/// a thumbnail's, the resize and the hash a placeholder's.
-const DECODE: Class = Class { name: "render.decode", timed: false, rollup: false };
+/// The steps a worker's picture takes, each a tally of the pass that makes it. They are timed always (a clock read at
+/// each end of a step that takes milliseconds), and they are nested steps: they run inside the pipeline's work step of
+/// the worker, which is the step that partitions the worker's time. The decode is a thumbnail's and a placeholder's
+/// alike (items: the pixels decoded); the resize (items: the pixels it made), the turn (items: the pixels turned) and the
+/// encode (items: the JPEG's bytes) are a thumbnail's; the resize and the hash (items: the pixels hashed) a placeholder's.
+const DECODE: Class = Class::nested("render.decode");
 /// The resize step's class (see [`DECODE`]).
-const RESIZE: Class = Class { name: "render.resize", timed: false, rollup: false };
+const RESIZE: Class = Class::nested("render.resize");
+/// The orientation turn of a thumbnail's scaled pixels (see [`DECODE`]): a copy of the thumbnail, not of the decode.
+const TURN: Class = Class::nested("render.turn");
 /// The encode step's class (see [`DECODE`]).
-const ENCODE: Class = Class { name: "render.encode", timed: false, rollup: false };
+const ENCODE: Class = Class::nested("render.encode");
 /// The ThumbHash step's class (see [`DECODE`]).
-const THUMBHASH: Class = Class { name: "render.thumbhash", timed: false, rollup: false };
+const THUMBHASH: Class = Class::nested("render.thumbhash");
+/// A video's poster frame (see [`DECODE`]): FFmpeg's open, seek and decode of the frame, read from the file by FFmpeg
+/// itself (so it is disk time too). Items: the frame's pixels as converted.
+const VIDEO_FRAME: Class = Class::nested("render.video_frame");
 /// The decodes of a thumbnail or a placeholder that libjpeg-turbo refused and the full-size fallback took (one item
-/// each, with no time of its own): the thumbnail and placeholder passes count the files that took it.
-const JPEG_FALLBACK: Class = Class { name: "render.jpeg_fallback", timed: false, rollup: false };
+/// each, a count and no time): the thumbnail and placeholder passes count the files that took it.
+const JPEG_FALLBACK: Class = Class::flow("render.jpeg_fallback");
 
 /// The render steps' tallies of one pass: handles on the pass's span (which declares `tally_scope = true`), made with
 /// [`RenderTallies::new`]. A maker call takes one borrowed. It is never stored in a [`Maker`], which is pooled, and a
@@ -38,9 +45,16 @@ const JPEG_FALLBACK: Class = Class { name: "render.jpeg_fallback", timed: false,
 pub struct RenderTallies {
     decode: TallyHandle,
     resize: TallyHandle,
+    turn: TallyHandle,
     encode: TallyHandle,
     thumbhash: TallyHandle,
+    video_frame: TallyHandle,
     jpeg_fallback: TallyHandle,
+}
+
+/// The pixels of an image `width` × `height`, as a step's items.
+fn pixels(width: usize, height: usize) -> u64 {
+    pg_model::num::count_u64(width.saturating_mul(height))
 }
 
 impl RenderTallies {
@@ -49,8 +63,10 @@ impl RenderTallies {
         RenderTallies {
             decode: pg_span::tally_handle(span, DECODE),
             resize: pg_span::tally_handle(span, RESIZE),
+            turn: pg_span::tally_handle(span, TURN),
             encode: pg_span::tally_handle(span, ENCODE),
             thumbhash: pg_span::tally_handle(span, THUMBHASH),
+            video_frame: pg_span::tally_handle(span, VIDEO_FRAME),
             jpeg_fallback: pg_span::tally_handle(span, JPEG_FALLBACK),
         }
     }
@@ -101,8 +117,8 @@ pub const THUMBHASH_SIDE: usize = 100;
 pub const PLACEHOLDER_DECODE_SIDE: usize = 200;
 
 /// libjpeg-turbo q85, 4:2:0 (SSIMULACRA2 ~82). The cache format is JPEG (decided, `docs/plans/PLAN.md` section 6): the
-/// fastest to make on demand (~1 ms) and to show (~0.6 ms).
-const JPEG_QUALITY: u8 = 85;
+/// fastest to make on demand (~1 ms) and to show (~0.6 ms). Public for the thumbnail pass's `thumbs.config` record.
+pub const JPEG_QUALITY: u8 = 85;
 /// What a worker keeps of each buffer: a thumbnail decode is DCT-scaled to 4× its height, so this holds a 2048 px
 /// high one of a 3:2 photo. A larger image (a PNG, decoded at full size) frees its buffers once it is done. The
 /// analysis keeps more (`pg_analysis::analyze`'s full-size decodes, 96 MB): one value for both would over-retain in
@@ -294,8 +310,10 @@ impl Maker {
         // The decode is left as stored: the thumbnail's scale comes before its turn, so the turn touches the thumbnail
         // and not the decoded image, which is several times its size.
         let info = {
-            let _decode = tallies.decode.timer();
-            display::decode_stored_into(&mut self.decoder, bytes, min, turns, &mut self.image)?
+            let mut decode = tallies.decode.timer();
+            let info = display::decode_stored_into(&mut self.decoder, bytes, min, turns, &mut self.image)?;
+            decode.items(pixels(self.image.width, self.image.height));
+            info
         };
         count_fallback(tallies, info.jpeg_fallback);
         // The decode's full size is the stored one (it is not oriented): a quarter turn swaps its sides.
@@ -324,8 +342,11 @@ impl Maker {
         let min = MinSize::Sides(PLACEHOLDER_DECODE_SIDE, 0);
         self.then_trim(|maker| {
             let decoded = {
-                let _decode = tallies.decode.timer();
-                display::decode_into(&mut maker.decoder, bytes, min, turns, &mut maker.image, &mut maker.spare)
+                let mut decode = tallies.decode.timer();
+                let decoded =
+                    display::decode_into(&mut maker.decoder, bytes, min, turns, &mut maker.image, &mut maker.spare);
+                decode.items(pixels(maker.image.width, maker.image.height));
+                decoded
             };
             decoded.and_then(|info| {
                 count_fallback(tallies, info.jpeg_fallback);
@@ -350,15 +371,17 @@ impl Maker {
     ) -> Result<ThumbHash, MakeError> {
         self.then_trim(|maker| {
             let decoded = {
-                let _decode = tallies.decode.timer();
-                display::decode_into(
+                let mut decode = tallies.decode.timer();
+                let decoded = display::decode_into(
                     &mut maker.decoder,
                     jpeg,
                     MinSize::Full,
                     Turns::NONE,
                     &mut maker.image,
                     &mut maker.spare,
-                )
+                );
+                decode.items(pixels(maker.image.width, maker.image.height));
+                decoded
             };
             decoded.and_then(|info| {
                 count_fallback(tallies, info.jpeg_fallback);
@@ -384,7 +407,7 @@ impl Maker {
         tallies: &RenderTallies,
     ) -> Result<ThumbHash, MakeError> {
         self.then_trim(|maker| -> Result<ThumbHash, MakeError> {
-            maker.decode_frame(path, at_ms, turns, MinSize::Sides(PLACEHOLDER_DECODE_SIDE, 0))?;
+            maker.decode_frame(path, at_ms, turns, MinSize::Sides(PLACEHOLDER_DECODE_SIDE, 0), tallies)?;
             maker.thumbhash_of_image(tallies).map_err(MakeError::Undecodable)
         })
         .inspect_err(failed)
@@ -394,16 +417,19 @@ impl Maker {
     /// the RGB as it is: the hash of the same pixels as opaque RGBA.
     fn thumbhash_of_image(&mut self, tallies: &RenderTallies) -> crate::Result<ThumbHash> {
         let img = {
-            let _resize = tallies.resize.timer();
-            if self.resizer.fit_within(&self.image, THUMBHASH_SIDE, &mut self.small)? {
+            let mut resize = tallies.resize.timer();
+            let img = if self.resizer.fit_within(&self.image, THUMBHASH_SIDE, &mut self.small)? {
                 &self.small
             } else {
                 &self.image
-            }
+            };
+            resize.items(pixels(img.width, img.height));
+            img
         };
         let mut bytes = [0; THUMBHASH_MAX];
         let len = {
-            let _hash = tallies.thumbhash.timer();
+            let mut hash = tallies.thumbhash.timer();
+            hash.items(pixels(img.width, img.height));
             self.thumbhasher.rgb_to_thumb_hash_into(img.width, img.height, &img.pixels, &mut bytes)
         };
         Ok(ThumbHash::encoded(bytes, len))
@@ -412,12 +438,38 @@ impl Maker {
     /// Decode a video's frame (`video::frame`) into the maker, for [`Maker::encode_frame`]: at the size a `height`-px
     /// thumbnail of it is made from, as [`Maker::make`] decodes a still (the frame is scaled while it is converted).
     pub fn load_frame(&mut self, path: &Path, at_ms: i64, turns: Turns, height: usize) -> Result<(), MakeError> {
-        self.decode_frame(path, at_ms, turns, MinSize::Upright(0, height * DECODE_MARGIN)).inspect_err(failed)
+        self.load_frame_with(path, at_ms, turns, height, &RenderTallies::inert())
     }
 
-    /// [`Maker::load_frame`] at the size `min` asks for.
-    fn decode_frame(&mut self, path: &Path, at_ms: i64, turns: Turns, min: MinSize) -> Result<(), MakeError> {
-        let result = pg_video::frame_into(path, at_ms, turns, min, &mut self.image, &mut self.spare);
+    /// [`Maker::load_frame`], its frame counted into `tallies` (`render.video_frame`).
+    pub fn load_frame_with(
+        &mut self,
+        path: &Path,
+        at_ms: i64,
+        turns: Turns,
+        height: usize,
+        tallies: &RenderTallies,
+    ) -> Result<(), MakeError> {
+        self.decode_frame(path, at_ms, turns, MinSize::Upright(0, height * DECODE_MARGIN), tallies).inspect_err(failed)
+    }
+
+    /// [`Maker::load_frame`] at the size `min` asks for: FFmpeg's open, seek and decode, one `render.video_frame` step.
+    fn decode_frame(
+        &mut self,
+        path: &Path,
+        at_ms: i64,
+        turns: Turns,
+        min: MinSize,
+        tallies: &RenderTallies,
+    ) -> Result<(), MakeError> {
+        let result = {
+            let mut frame = tallies.video_frame.timer();
+            let result = pg_video::frame_into(path, at_ms, turns, min, &mut self.image, &mut self.spare);
+            if result.is_ok() {
+                frame.items(pixels(self.image.width, self.image.height));
+            }
+            result
+        };
         if result.is_err() {
             self.trim();
         }
@@ -463,21 +515,28 @@ impl Maker {
         tallies: &RenderTallies,
     ) -> crate::Result<()> {
         let scaled = {
-            let _resize = tallies.resize.timer();
-            if orientation.swaps_axes() {
+            let mut resize = tallies.resize.timer();
+            let scaled = if orientation.swaps_axes() {
                 self.resizer.to_width(&self.image, height, &mut self.small)?
             } else {
                 self.resizer.to_height(&self.image, height, &mut self.small)?
-            }
+            };
+            let made = if scaled { &self.small } else { &self.image };
+            resize.items(pixels(made.width, made.height));
+            scaled
         };
         let img = if scaled { &mut self.small } else { &mut self.image };
         if orientation != Orientation::UPRIGHT {
+            let mut turn = tallies.turn.timer();
+            turn.items(pixels(img.width, img.height));
             let (w, h) = transform_into(&img.pixels, img.width, img.height, 3, orientation, &mut self.spare);
             (img.width, img.height) = (w, h);
             std::mem::swap(&mut img.pixels, &mut self.spare);
         }
-        let _encode = tallies.encode.timer();
-        self.encoder.encode_into(img, out).map_err(crate::Error::Codec)
+        let mut encode = tallies.encode.timer();
+        let encoded = self.encoder.encode_into(img, out).map_err(crate::Error::Codec);
+        encode.items(pg_model::num::count_u64(out.len()));
+        encoded
     }
 
     /// Runs `make` on the maker and then trims what it grew (see [`Maker::trim`]), giving back its result: every method

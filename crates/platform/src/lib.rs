@@ -22,6 +22,7 @@ pub mod picker;
 pub mod priority;
 pub mod process;
 pub mod readers;
+pub mod sampler;
 pub mod sqlite;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

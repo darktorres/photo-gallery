@@ -5,17 +5,22 @@
 //! - the lock that orders the processes changing a file's layout, and the holds on an open file ([`Lock`], [`Live`]);
 //! - moving a file aside, replacing it and deleting it, with its sidecars ([`move_aside`], [`replace_database`],
 //!   [`remove_database`]);
-//! - the merge of the write-ahead log into the file, and the busy timeout every connection sets ([`merge_wal`],
-//!   [`BUSY_TIMEOUT`]);
-//! - the progress handler every connection installs, with the cancel check and the statement ticks ([`install_progress`]);
+//! - the checkpoints of the write-ahead log, with their result rows, and the busy timeout every connection sets
+//!   ([`checkpoint`], [`merge_wal`], [`BUSY_TIMEOUT`]);
+//! - the progress handler every connection installs, with the cancel check, the statement ticks, the statement profile
+//!   (each finished statement's time and rows, for `pg_span::sql_stat`) and the log marks ([`install_progress`],
+//!   [`wal_lag_frames`]);
+//! - the write-lock holder a write transaction names for the watchdog ([`WriteHolder`]);
 //! - the page cache a connection holds, read through SQLite's C API, the one `unsafe` call of the crate ([`cache_used`]).
 
 #![deny(unsafe_code)]
 
 mod cache;
 mod copy;
+mod holder;
 mod judge;
 mod lock;
+mod profile;
 mod progress;
 mod remove;
 mod schema;
@@ -24,14 +29,17 @@ mod write_tag;
 
 pub use cache::{cache_used, connection_id};
 pub use copy::open_copy_wal;
+pub use holder::WriteHolder;
 pub use judge::{Damage, Expected, Found, judge_conn};
 pub use lock::{BUSY_TIMEOUT, Live, Lock};
 #[cfg(feature = "instrumented")]
 pub use progress::progress_calls;
-pub use progress::{install_progress, wal_high_water};
+pub use progress::{
+    DEFAULT_WAL_AUTOCHECKPOINT, install_progress, set_wal_autocheckpoint, wal_high_water, wal_lag_frames,
+};
 pub use remove::{move_aside, remove_database, replace_database};
 pub use schema::{Difference, Schema, application_id, canonical, user_version};
-pub use wal::{Merge, merge_wal};
+pub use wal::{Checkpoint, CheckpointMode, Merge, checkpoint, merge_wal, wal_bytes};
 #[cfg(feature = "instrumented")]
 pub use write_tag::missing_writes_by_tag;
 pub use write_tag::{WriteTag, execute_write, guard_writes, write_tag};

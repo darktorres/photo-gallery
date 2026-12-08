@@ -153,13 +153,18 @@ impl Inner {
     }
 
     /// Keeps what the lane learned of its drive in the run's store, if it has one and the run is not pinned: when the
-    /// lane goes idle, and when it is retired. A failed write is not the lane's failure: the profile is a hint.
+    /// lane goes idle, and when it is retired. A failed write is not the lane's failure: the profile is a hint, so it is a
+    /// `warn` record (`lane.profiles`) and the lane goes on. The write is a debug span of its own (`lane.profiles`): it
+    /// reads and writes a file, so a slow disk shows there and not as the lane's idle time.
     pub(crate) fn save_profiles(&self) {
         if self.shared.pinned {
             return;
         }
         if let Some(store) = &self.shared.profiles {
-            let _ = self.tuning().write(store.as_ref(), unix_now());
+            let _span = pg_span::pg_span!(tracing::Level::DEBUG, "lane.profiles", lane = self.number).entered();
+            if let Err(error) = self.tuning().write(store.as_ref(), unix_now()) {
+                tracing::warn!(lane = self.number, error = %error, "lane.profiles: the drive profiles were not kept");
+            }
         }
     }
 

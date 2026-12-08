@@ -8,7 +8,7 @@ use pg_model::media::Ext;
 use pg_model::name::Name;
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::{Path as RulePath, PathRules};
-use pg_platform::dir::{Entry, Lister};
+use pg_platform::dir::{Entry, ListCounts, Lister};
 use pg_platform::names::units_of;
 use pg_platform::native::Unit;
 
@@ -40,6 +40,12 @@ pub trait Listing: Send {
     fn check_mount(&mut self, path: &[Unit]) -> Result<(), RefusedReason>;
     /// A lister of its own for a worker thread. A worker only lists, so it starts with no device identities.
     fn fresh(&self) -> Self;
+    /// What this lister has done since it was made (its opens, its reads of folder records, the entries it gave and the
+    /// entries that vanished as they were listed), for the walk's `dir.*` counts. Zero for a listing that keeps none (the
+    /// fake tree's).
+    fn counts(&self) -> ListCounts {
+        ListCounts::default()
+    }
 }
 
 impl Listing for Lister {
@@ -71,6 +77,10 @@ impl Listing for Lister {
 
     fn fresh(&self) -> Lister {
         Lister::new()
+    }
+
+    fn counts(&self) -> ListCounts {
+        Lister::counts(self)
     }
 }
 

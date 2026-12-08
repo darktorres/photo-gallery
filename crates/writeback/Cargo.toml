@@ -24,6 +24,8 @@ pg-jobs = { path = "../jobs" }
 pg-metadata = { path = "../metadata" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
+# The probe threads register with the watchdog's pulse, so a probe that hangs on a sleeping drive is seen.
+pg-span = { path = "../span" }
 pg-thumbcache = { path = "../thumbcache" }
 thiserror.workspace = true
 tracing.workspace = true

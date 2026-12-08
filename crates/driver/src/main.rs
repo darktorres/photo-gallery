@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use pg_driver::{Headless, Home, Setup};
 use pg_library::mask::{PassKind, PassMask};
-use pg_log::pipeline::{Attach, read, summary};
+use pg_log::pipeline::{Attach, read, reports, summary, trace};
 use pg_model::size::ThumbHeight;
 use serde_json::{Value, json};
 
@@ -116,6 +116,24 @@ enum Command {
     /// The border detector over a pipe, for the eval: each image on stdin as its width and height (u32, little-endian)
     /// and its RGB pixels; for each, `left top right bottom` of what is left without its borders, a line on stdout.
     Borders,
+    /// Samples the stacks of a running process's threads (another `pg-driver` or the gallery) and prints them folded (root
+    /// first, one line per distinct stack with its count), each thread under a `# sample` header with the module table its
+    /// frames use (`module+0xoffset` frames, to be symbolised offline). Windows x64 only: Linux can't sample another
+    /// process (`ptrace` is refused for a process that is not the sampler's child).
+    Sample {
+        /// The process id.
+        #[arg(long)]
+        pid: u32,
+        /// One thread's id; every thread of the process by default.
+        #[arg(long)]
+        tid: Option<u64>,
+        /// Samples per thread.
+        #[arg(long, default_value_t = pg_log::pipeline::stacks::SAMPLES, value_name = "N")]
+        count: u32,
+        /// Milliseconds between two samples of a thread.
+        #[arg(long, default_value_t = 50, value_name = "MS")]
+        interval_ms: u64,
+    },
 }
 
 /// The readers of a run file (`<home>/logs/<start>-<pid>.log`).
@@ -140,10 +158,40 @@ enum LogCommand {
         #[arg(long, default_value_t = TAIL_RECORDS, value_name = "N")]
         records: usize,
     },
+    /// The open steps of a run file's newest snapshot (the oldest first, with their threads, units and items), the time
+    /// each span's threads spent in each step over its interval with the time no step covered, and the newest stack
+    /// samplings.
+    Steps {
+        /// The run file.
+        file: PathBuf,
+        /// Only the steps open at least this long.
+        #[arg(long, default_value_t = 0, value_name = "MS")]
+        older_ms: u64,
+    },
+    /// The slow units of a run file (the `unit` records): a total per unit class, then the slowest units with their
+    /// labels, times and step breakdowns.
+    Units {
+        /// The run file.
+        file: PathBuf,
+        /// The most units to list.
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        top: usize,
+    },
+    /// The trace stream of a run (`<run>.trace` beside the run file), one record per line: its time, thread, op, name,
+    /// unit and value.
+    Trace {
+        /// The run file, or its `.trace` file.
+        file: PathBuf,
+        /// Only the records of this unit (`file:12`, `identity:3:77`, `folder:5`, `batch:2`), and of the units linked to
+        /// it (an identity and the file id it became).
+        #[arg(long, value_name = "KIND:ID")]
+        unit: Option<String>,
+    },
 }
 
-/// Ends the run's log when `main` returns: `session_end` is written to the run file, so a clean exit is told from a dead run.
-/// The log's writes are synchronous, so there is nothing else to flush.
+/// Ends the run's log when `main` returns: the trace stream is drained, `session_end` is written to the run file (so a
+/// clean exit is told from a dead run), and the writer thread's queue is flushed into the file (bounded), so every record
+/// made before the exit is in it.
 struct LogEnd;
 
 impl Drop for LogEnd {
@@ -157,7 +205,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     // The readers and the border detector never write a run file; the commands that open a home attach it when the home is known.
     let attach = match &cli.command {
-        Command::Log { .. } | Command::Borders => Attach::Never,
+        Command::Log { .. } | Command::Borders | Command::Sample { .. } => Attach::Never,
         _ => Attach::Later,
     };
     pg_log::pipeline::install_with_console(ABOUT, attach);
@@ -261,7 +309,35 @@ fn run(command: Command) -> Result<()> {
             pg_driver::borders::serve(io::stdin().lock(), io::stdout().lock())?;
             Ok(())
         }
+        Command::Sample { pid, tid, count, interval_ms } => sample(pid, tid, count, Duration::from_millis(interval_ms)),
     }
+}
+
+/// `pg-driver sample`: attaches a sampler to process `pid`, samples its thread `tid` (or each of its threads in turn)
+/// `count` times, `interval` apart, and prints each thread's folded stacks under its `# sample` header.
+fn sample(pid: u32, tid: Option<u64>, count: u32, interval: Duration) -> Result<()> {
+    use pg_log::pipeline::stacks;
+    let mut sampler =
+        pg_platform::sampler::Sampler::attach(pid).with_context(|| format!("attaching a sampler to process {pid}"))?;
+    let threads = match tid {
+        Some(tid) => vec![tid],
+        None => sampler.threads(),
+    };
+    for thread in threads {
+        let folded = stacks::sample_thread(&mut sampler, thread, count, interval);
+        let mut header = format!(
+            "t={} pid={pid} tid={thread} reason=pg-driver samples={}/{count}",
+            pg_platform::clock::unix_now_ms(),
+            folded.taken
+        );
+        if let Some(error) = &folded.last_error {
+            header.push_str(&format!(" error={error}"));
+        }
+        let mut text = Vec::new();
+        stacks::write_section(&mut text, &header, &folded, sampler.modules())?;
+        io::stdout().lock().write_all(&text)?;
+    }
+    Ok(())
 }
 
 /// Opens a command's home: the home step, then the log attaches to the home (its run file is made under `logs/`), then the
@@ -283,15 +359,11 @@ fn log_command(command: LogCommand) -> Result<()> {
                 pg_platform::live::Liveness::Dead => Some(false),
                 pg_platform::live::Liveness::Unknown => None,
             };
-            let mut records = read::tail_records(&file, usize::MAX, TAIL_BYTES)
-                .with_context(|| format!("reading {}", file.display()))?;
-            // The newest snapshot may be older than the tail: it is read from the file's end, and placed first so the verdict
-            // takes a newer one from the tail when there is one.
-            if let Some(snapshot) = read::last_snapshot(&file, TAIL_BYTES)? {
-                records.insert(0, snapshot);
-            }
+            // The whole file, read as a stream: the open spans are counted from its first begin, and the newest snapshot
+            // is found however old it is.
             let now = pg_platform::clock::unix_now_ms();
-            let report = read::open_report(&records, live, now);
+            let report =
+                read::open_report_path(&file, live, now).with_context(|| format!("reading {}", file.display()))?;
             print_json(&json!({
                 "command": "log open",
                 "file": file.display().to_string(),
@@ -317,7 +389,30 @@ fn log_command(command: LogCommand) -> Result<()> {
             }
             Ok(())
         }
+        LogCommand::Steps { file, older_ms } => {
+            let text = reports::steps_report(&file, older_ms).with_context(|| format!("reading {}", file.display()))?;
+            print_lines(&text)
+        }
+        LogCommand::Units { file, top } => {
+            let text = reports::units_report(&file, top).with_context(|| format!("reading {}", file.display()))?;
+            print_lines(&text)
+        }
+        LogCommand::Trace { file, unit } => {
+            let mut out = io::BufWriter::new(io::stdout().lock());
+            trace::print_trace(&file, unit.as_deref(), &mut out)
+                .with_context(|| format!("reading the trace of {}", file.display()))?;
+            out.flush()?;
+            Ok(())
+        }
     }
+}
+
+/// Writes a report's lines to stdout.
+fn print_lines(text: &str) -> Result<()> {
+    for line in text.lines() {
+        stdout_line(line)?;
+    }
+    Ok(())
 }
 
 /// A verdict as JSON: its name, and the running flags when the run is live.

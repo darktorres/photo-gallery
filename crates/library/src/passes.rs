@@ -16,7 +16,7 @@ use pg_model::notice::{ERROR_CAP, FileFailure, FilePass, Key, Notice, Op, Trigge
 use pg_model::num::count_u64;
 use pg_model::refusal::RefusedReason;
 use pg_scan::ScanError;
-use pg_span::Counts;
+use pg_span::{Class, Counts};
 use pg_thumbs::PassLevel;
 
 use crate::Error;
@@ -29,6 +29,12 @@ use crate::tuning::TunedPass;
 /// the round's level, as the lane's own pass spans have it (`Cx::demoted`).
 fn pass_level(demoted: bool) -> PassLevel {
     if demoted { PassLevel::Debug } else { PassLevel::Info }
+}
+
+/// The level of the import crate's own pass spans (`import.run`, `hashes.run`, `pairing.run`): the round's, as
+/// [`pass_level`] is the thumbnail passes'.
+fn import_level(demoted: bool) -> pg_import::PassLevel {
+    if demoted { pg_import::PassLevel::Debug } else { pg_import::PassLevel::Info }
 }
 
 /// A pass's span, with its `pass` and `lane` fields and the tallies its transactions credit: at `info`, or at `debug` while
@@ -69,15 +75,32 @@ pub(crate) fn cap_error(failure: FileFailure) -> FileFailure {
     FileFailure { error: tidy(&failure.error, ERROR_CAP), ..failure }
 }
 
+/// The cut originals' thumbnails forgotten, one file at a time (`cut_done`): the step of the span `cut.forget`.
+const CUT_FORGET: Class = Class::step("cut.forget");
+
 /// Originals were cut in place: their thumbnails are forgotten (they show the uncut pixels), and the import that follows
 /// analyzes them again. The app is told the files changed.
 pub(crate) fn cut_done(shared: &Shared, cut: &[FileId]) {
     if cut.is_empty() {
         return;
     }
+    // The forgets' span, with the count up front: they run after `pass.cut` closed, so a stall in them is this span's.
+    let span = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "cut.forget",
+        files = pg_model::num::count_u64(cut.len()),
+        tally_scope = true
+    );
+    let _entered = span.enter();
     // The cut itself went through: a thumbnail the cache refused to forget is the cache's failure, counted as its own
     // notice, and not a failed cut of the originals.
-    let refused = scans::forget_replaced(&shared.thumbs, cut).len();
+    let refused = {
+        let mut step = pg_span::tally_timer(CUT_FORGET);
+        step.items(count_u64(cut.len()));
+        scans::forget_replaced(&shared.thumbs, cut).len()
+    };
+    span.items(pg_model::num::count_u64(cut.len().saturating_sub(refused)));
+    span.failed(pg_model::num::count_u64(refused));
     if refused > 0 {
         shared.notices.post(Notice::ThumbnailForgetFailed { count: pg_model::num::count_u64(refused) });
     }
@@ -88,35 +111,60 @@ pub(crate) fn cut_done(shared: &Shared, cut: &[FileId]) {
 /// walked again quietly.
 pub(crate) const LOSSES_SAID: u32 = 3;
 
+/// The steps of a scan pass on the lane's thread, each credited to the nearest tally scope (the lane's `pass.scan`): the
+/// prelude of each walk (the roots and the mounts read, the walking mark set), and after a walk the thumbnails it replaced
+/// forgotten one at a time (`scan.forget_replaced`), the pairing's outbox drained (`scan.forget_outbox`) and the dropped
+/// writes' temp files deleted (`scan.discard_temps`).
+const PRELUDE: Class = Class::step("scan.prelude");
+const FORGET_REPLACED: Class = Class::step("scan.forget_replaced");
+const FORGET_OUTBOX: Class = Class::step("scan.forget_outbox");
+const DISCARD_TEMPS: Class = Class::step("scan.discard_temps");
+
 /// What the pairing of a walk committed, acted on after the commit: the thumbnails of the rows it replaced and of the fresh
 /// rows it deleted are forgotten (section 10, D14), and the temp files of the queued writes it dropped are deleted. A
-/// failure of either is said as an event (`ScanFailed`, not a walk's).
+/// failure of either is said as an event (`ScanFailed`, not a walk's). Its span is `scan.forget`, and each of its three
+/// steps a tally of the pass that runs it.
 pub(crate) fn after_pairing(inner: &Inner, catalog: &Catalog, path: &Location, pairing: &pg_catalog::pair::Pairing) {
     // The ids held in the pairing's lists (below one page): one statement at a time (`forget_replaced` pulses per
     // thumbnail). The ids of a pairing past one page are in the catalog's outbox, drained below.
     let stale: Vec<FileId> = pairing.replaced_ids.iter().chain(&pairing.deleted_ids).copied().collect();
     // This span is the owner of the thumbnails' forgetting, with the count up front, so a stall in them shows as this span's.
-    let span = pg_span::pg_span!(tracing::Level::INFO, "after_pairing");
+    let span = pg_span::pg_span!(tracing::Level::INFO, "scan.forget", outbox_pages = tracing::field::Empty);
     let _entered = span.enter();
     span.total(count_u64(stale.len()));
-    for (_, e) in scans::forget_replaced(&inner.shared.thumbs, &stale) {
-        inner.notify(Notice::ScanFailed { root: path.clone(), error: error_text(&e), walk: false });
+    {
+        let mut step = pg_span::tally_timer(FORGET_REPLACED);
+        step.items(count_u64(stale.len()));
+        for (_, e) in scans::forget_replaced(&inner.shared.thumbs, &stale) {
+            inner.notify(Notice::ScanFailed { root: path.clone(), error: error_text(&e), walk: false });
+        }
     }
     span.items(count_u64(stale.len()));
     // The outbox (3.5), a page at a time: each page's thumbnails go to the cache's `forget_many`, which chunks them by
     // files. A failed forget is said as the one-at-a-time forgets above say theirs, and the page's rows are dropped all the
     // same (a thumbnail left behind is an orphan, not a wrong one); a drain that fails to read is said too.
     let never = AtomicBool::new(false);
-    let drained = catalog.drain_pair_outbox(&never, |page| {
-        if let Err(e) = inner.shared.thumbs.forget_many(page) {
-            let error = tidy(&format!("{} thumbnails were not forgotten: {}", page.len(), error_text(&e)), ERROR_CAP);
-            inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });
-        }
-    });
+    let mut pages: u64 = 0;
+    let drained = {
+        let mut step = pg_span::tally_timer(FORGET_OUTBOX);
+        let mut forget = |page: &[FileId]| {
+            pages = pages.saturating_add(1);
+            step.add_items(count_u64(page.len()));
+            if let Err(e) = inner.shared.thumbs.forget_many(page) {
+                let error =
+                    tidy(&format!("{} thumbnails were not forgotten: {}", page.len(), error_text(&e)), ERROR_CAP);
+                inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });
+            }
+        };
+        catalog.drain_pair_outbox(&never, &mut forget)
+    };
+    span.record("outbox_pages", pages);
     if let Err(e) = drained {
         let error = tidy(&format!("the pairing's outbox was not drained: {e}"), ERROR_CAP);
         inner.notify(Notice::ScanFailed { root: path.clone(), error, walk: false });
     }
+    let mut discard = pg_span::tally_timer(DISCARD_TEMPS);
+    discard.items(count_u64(pairing.temps.len()));
     let mounts = inner.shared.mounts.table();
     for (temp, e) in pg_writeback::discard_temps(&mounts, &pairing.temps) {
         inner.notify(Notice::ScanFailed {
@@ -175,6 +223,8 @@ impl Pass<Cx<'_>> for Scans {
             };
             #[cfg(test)]
             shared.hooks.at_pop(&path);
+            // The walk's prelude (the roots and the mounts read) is a step of the pass.
+            let prelude = pg_span::tally_timer(PRELUDE);
             // The roots as they are at this pop, not at the pass's start: a folder added while an earlier walk ran is in
             // them (section 2). Roots are few, so this is one indexed read per walk. A read that fails puts the folder back.
             let library: Vec<Location> = match cx.catalog.roots() {
@@ -195,10 +245,11 @@ impl Pass<Cx<'_>> for Scans {
             let table = shared.mounts.table();
             let scanned = {
                 let _walking = Walking::begin(&cx.inner.scanning, &path);
+                drop(prelude);
                 pg_scan::scan(cx.catalog, &path, &table, &cx.inner.ctl)
             };
             // How the walk ended, for the log (the folder itself is traced by the scan): the losses and failures say so at
-            // info, the rest at debug.
+            // info, the rest at debug. A walk that ran names its scan, its files and its changes.
             let outcome = match &scanned {
                 Ok(s) if s.complete => "complete",
                 Ok(_) => "preempted",
@@ -209,10 +260,14 @@ impl Pass<Cx<'_>> for Scans {
                 Err(ScanError::Failed { .. }) => "failed",
                 Err(ScanError::OutOfSpace { .. }) => "out_of_space",
             };
+            let (scan_id, files, changed) = match &scanned {
+                Ok(s) => (s.scan.map(|id| id.get()), Some(s.files), Some(s.changed)),
+                Err(_) => (None, None, None),
+            };
             if matches!(outcome, "lease_lost" | "failed" | "out_of_space") {
-                tracing::info!(lane = cx.inner.number, outcome, "a walk ended");
+                tracing::info!(lane = cx.inner.number, outcome, scan_id, files, changed, "a walk ended");
             } else {
-                tracing::debug!(lane = cx.inner.number, outcome, "a walk ended");
+                tracing::debug!(lane = cx.inner.number, outcome, scan_id, files, changed, "a walk ended");
             }
             // What a scan leaves to the runner after the scan's phase has closed: the replaced thumbnails, the temp files, the
             // notices.
@@ -321,7 +376,8 @@ impl Pass<Cx<'_>> for Import {
         let volumes = cx.inner.volume_set();
         let opts = cx.inner.options(TunedPass::Import);
         let mounts = cx.inner.shared.mounts.table();
-        let s = pg_import::import_while(cx.catalog, &mounts, &opts, &volumes, &|| true, &cx.inner.ctl)?;
+        let level = import_level(cx.demoted);
+        let s = pg_import::import_at(cx.catalog, &mounts, &opts, &volumes, &|| true, &cx.inner.ctl, level)?;
         if s.files > 0 {
             cx.inner.imported();
         }
@@ -350,13 +406,14 @@ impl Pass<Cx<'_>> for Hashes {
             return Ok(Step::Done);
         }
         let volumes = cx.inner.volume_set();
-        let s = pg_import::hashes::hash(
+        let s = pg_import::hashes::hash_at(
             cx.catalog,
             &cx.inner.shared.mounts.table(),
             &cx.inner.options(TunedPass::Hashes),
             &volumes,
             &|| features.get().duplicates,
             &cx.inner.ctl,
+            import_level(cx.demoted),
         )?;
         // Its stored hashes are new pictures for the pairing pass, and the views list the duplicates again.
         if s.stored > 0 {
@@ -386,16 +443,25 @@ impl Pass<Cx<'_>> for Pairing {
         if !gate.begin() {
             return Ok(Step::Done);
         }
+        let level = import_level(cx.demoted);
+        let mut runs = 0_u64;
         while gate.next() {
             // A pulse per join step: one lane's join is a pass of seconds to minutes, and each step is a batch of pairs.
             pg_span::tick();
-            let s = match pg_import::pairs::pair(cx.catalog, &cx.inner.base_options(), &cx.inner.ctl) {
-                Ok(s) => s,
-                Err(e) => {
-                    gate.abandon();
-                    return Err(e.into());
-                }
-            };
+            runs += 1;
+            if runs > 1 {
+                // The gate asked for another run: another lane's import owed pairs while this one paired.
+                tracing::debug!(run = runs, "pairing.rerun");
+            }
+            let settings = pg_import::pairs::Settings::default();
+            let s =
+                match pg_import::pairs::pair_at(cx.catalog, &cx.inner.base_options(), settings, &cx.inner.ctl, level) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        gate.abandon();
+                        return Err(e.into());
+                    }
+                };
             // The duplicates the views list change with the pairs stored.
             if s.pairs > 0 || s.files > 0 {
                 cx.inner.imported();
@@ -421,6 +487,7 @@ impl Pass<Cx<'_>> for Borders {
         let features = cx.inner.shared.features.clone();
         if !features.get().borders {
             // Nothing is looked for, so nothing is unreadable: a notice from an earlier pass is no longer true.
+            tracing::debug!(pass = "borders", reason = "feature_off", "pass.skipped");
             cx.inner.files_read(FilePass::Borders, 0, true);
             return Ok(Step::Done);
         }
@@ -452,9 +519,11 @@ impl Pass<Cx<'_>> for Thumbs {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
         // No height yet: the grid has not said which thumbnails it wants, so there is nothing to make.
         let Some(height) = cx.inner.shared.heights.get() else {
+            tracing::debug!(pass = "thumbs", reason = "no_height", "pass.skipped");
             return Ok(Step::Done);
         };
         if cx.inner.shared.thumbs.suspended() {
+            tracing::debug!(pass = "thumbs", reason = "cache_off", height = height.get(), "pass.skipped");
             // The cache is off (the Library panel): nothing is made or stored. Nothing is unreadable now, and a lane that
             // never runs this pass has no tally entry, so the notices of the pass are settled here: a stale "cache full" or
             // "unreadable files" would otherwise stay (they re-post when the cache is back on and the pass runs).
@@ -533,6 +602,7 @@ pub(crate) struct Placeholders;
 impl Pass<Cx<'_>> for Placeholders {
     fn run(&mut self, cx: &mut Cx<'_>) -> Result<Step, Failed> {
         if cx.inner.shared.thumbs.suspended() {
+            tracing::debug!(pass = "placeholders", reason = "cache_off", "pass.skipped");
             return Ok(Step::Done);
         }
         // Its failures (the files that don't decode) are the Thumbs ledger's rows, which the pass writes in its batches.
@@ -551,7 +621,21 @@ impl Pass<Cx<'_>> for Placeholders {
             pass_level(cx.demoted),
         );
         match ran {
-            Ok(_) => Ok(Step::Done),
+            // Its stats are the pass's own `placeholders.finished` record; here they say what the round got of it.
+            Ok(s) => {
+                tracing::debug!(
+                    needed = pg_model::num::count_u64(s.needed),
+                    files = pg_model::num::count_u64(s.files),
+                    made = pg_model::num::count_u64(s.made),
+                    from_cache = pg_model::num::count_u64(s.from_cache),
+                    failed = pg_model::num::count_u64(s.failed),
+                    unreadable = pg_model::num::count_u64(s.unreadable),
+                    changed = pg_model::num::count_u64(s.changed),
+                    complete = s.complete,
+                    "placeholders.round"
+                );
+                Ok(Step::Done)
+            }
             Err(stopped) => cache_failure(cx, stopped.error),
         }
     }

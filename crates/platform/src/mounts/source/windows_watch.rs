@@ -115,8 +115,10 @@ fn lock<L>(shared: &Shared<L>) -> MutexGuard<'_, State<L>> {
     shared.state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Waits on the condition for at most `until` (or without a limit).
+/// Waits on the condition for at most `until` (or without a limit). The helper is marked idle meanwhile (`mount_events`):
+/// it waits for the system's notifications by design.
 fn sleep<'a, L>(cv: &Condvar, guard: MutexGuard<'a, State<L>>, until: Option<Duration>) -> MutexGuard<'a, State<L>> {
+    let _idle = crate::mounts::idle_for("mount_events");
     match until {
         Some(limit) => cv.wait_timeout(guard, limit).unwrap_or_else(PoisonError::into_inner).0,
         None => cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
@@ -292,7 +294,18 @@ fn helper<R: Registrar>(shared: Arc<Shared<R::Link>>, reg: Arc<R>, sink: Sink, h
             (relist, hits)
         };
         if relist {
+            let began = Instant::now();
             reconcile(&shared, &*reg, &sink, &hit, backoff);
+            let (links, retry) = {
+                let st = lock(&shared);
+                (st.links.len(), st.retry_at.is_some())
+            };
+            tracing::debug!(
+                links,
+                retry,
+                ms = crate::mounts::millis(began.elapsed()),
+                "mounts.reconcile: the device notifications' registrations were matched to the volumes"
+            );
         }
         for (key, bits) in hits {
             let link = lock(&shared).links.get(&key).map(|linked| linked.link.clone());
@@ -323,9 +336,10 @@ pub(super) fn start<R: Registrar>(registrar: R, sink: Sink, backoff: Backoff) ->
     lock(&shared).relist = true;
     let helper_shared = Arc::clone(&shared);
     let helper_reg = Arc::clone(&reg);
-    let spawned = std::thread::Builder::new()
-        .name("mount events".into())
-        .spawn(move || helper(helper_shared, helper_reg, sink, hit, backoff));
+    let spawned = std::thread::Builder::new().name("mount-events".into()).spawn(move || {
+        crate::mounts::thread_started("watching the device notifications");
+        helper(helper_shared, helper_reg, sink, hit, backoff);
+    });
     match spawned {
         Ok(helper) => Ok(Box::new(Watch { shared, reg, arrivals: Some(arrivals), helper: Some(helper) })),
         Err(error) => {

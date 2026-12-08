@@ -19,7 +19,7 @@ const END: &str = r#"{"kind":"end","sid":1,"t":3,"msg":"pass.import","mono_ms":1
 
 /// A run file in a folder of its own: three whole records, then `nul_tail` as the file's last bytes.
 fn run_file(name: &str, nul_tail: &[u8]) -> PathBuf {
-    let dir = pg_testkit::run_folder("pg_log_tests", name).unwrap();
+    let dir = pg_platform::testing::run_folder("pg_log_tests", name).unwrap();
     let path = dir.join("20260101-000000-000-4242.log");
     let mut bytes = Vec::new();
     for line in [SESSION, SNAPSHOT, END] {

@@ -18,6 +18,24 @@ use std::io;
 mod listing;
 pub use listing::Entry;
 
+/// What a [`Lister`] has done since it was made, for the scan's counts (it reads them at a folder's end and adds what
+/// moved): the folders it opened, the reads of a folder's records it made (one `FileIdBothDirectoryInfo` buffer of 64 KiB
+/// on Windows, about 500 to 600 entries; one `read_dir` per listing on Unix), the entries it gave, and the entries that
+/// vanished while they were listed (Unix: their metadata was gone, so the entry was skipped). Plain counts of the lister's
+/// own, which one thread holds: nothing here is shared or locked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListCounts {
+    /// The folders opened for listing (a failed open included).
+    pub opens: u64,
+    /// The reads of folder records: buffers on Windows, listings on Unix.
+    pub reads: u64,
+    /// The entries given to the listing's callers.
+    pub entries: u64,
+    /// The entries that vanished between their listing and their metadata (Unix only; 0 on Windows, whose listing
+    /// gives each entry's metadata with its name).
+    pub vanished: u64,
+}
+
 /// The folders in `dir`, by name, sorted (a folder's name is kept exactly: the path is the listing's own): the in-app
 /// folder dialog's listing. An error when `dir` can't be read, or one of its entries can't.
 pub fn folders_in(dir: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> {
@@ -482,6 +500,7 @@ pub use windows::{Dir, Lister};
 
 #[cfg(windows)]
 mod windows {
+    use super::ListCounts;
     use super::listing::Entry;
     use crate::native::{NativePath, SEP, Unit};
     use std::io;
@@ -526,6 +545,8 @@ mod windows {
         wide: NativePath,
         /// The records, as u64s to keep them 8-byte aligned as they must be.
         buf: Vec<u64>,
+        /// What this lister has done ([`Lister::counts`]).
+        counts: ListCounts,
     }
 
     impl Default for Lister {
@@ -537,7 +558,12 @@ mod windows {
     impl Lister {
         /// A lister with a buffer of its own.
         pub fn new() -> Lister {
-            Lister { wide: NativePath::default(), buf: vec![0; 8192] }
+            Lister { wide: NativePath::default(), buf: vec![0; 8192], counts: ListCounts::default() }
+        }
+
+        /// What this lister has done since it was made: its opens, its buffer reads and the entries it gave.
+        pub fn counts(&self) -> ListCounts {
+            self.counts
         }
 
         /// The volume a folder is on: NTFS's 64-bit volume serial number, which is the identity itself. Always there on
@@ -567,6 +593,7 @@ mod windows {
         /// opened with its trailing backslash, and in its verbatim form (`native`), which reaches a folder whose name
         /// ends in a dot and lifts the 260-character limit.
         pub fn open(&mut self, path: &[Unit]) -> io::Result<Dir> {
+            self.counts.opens = self.counts.opens.saturating_add(1);
             self.wide.set(&[path, &[SEP]]);
             // SAFETY: `wide` is NUL-terminated and outlives the call; the null pointers are optional arguments.
             let h = unsafe {
@@ -606,6 +633,7 @@ mod windows {
                     }
                     return Err(err);
                 }
+                self.counts.reads = self.counts.reads.saturating_add(1);
                 let base = self.buf.as_ptr().cast::<u8>();
                 let mut offset = 0usize;
                 loop {
@@ -620,6 +648,7 @@ mod windows {
                     };
                     let size = u64::try_from(info.EndOfFile).map_err(io::Error::other)?;
                     let reparse = info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+                    self.counts.entries = self.counts.entries.saturating_add(1);
                     let flow = each(Entry {
                         name,
                         folder: info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
@@ -648,6 +677,7 @@ mod windows {
 
 #[cfg(unix)]
 mod unix {
+    use super::ListCounts;
     use super::listing::Entry;
     use crate::native::Unit;
     use std::ffi::OsStr;
@@ -671,12 +701,20 @@ mod unix {
         volumes: std::collections::BTreeMap<u64, Option<u64>>,
         /// The device that holds each identity, so a second device with the same one is found.
         claimed: std::collections::BTreeMap<u64, u64>,
+        /// What this lister has done ([`Lister::counts`]).
+        counts: ListCounts,
     }
 
     impl Lister {
         /// A lister that has seen no volumes yet.
         pub fn new() -> Lister {
             Lister::default()
+        }
+
+        /// What this lister has done since it was made: its opens, its listings, the entries it gave and the entries
+        /// that vanished while listed.
+        pub fn counts(&self) -> ListCounts {
+            self.counts
         }
 
         /// The device a folder is on, as a listing numbers it (`Entry::device`).
@@ -732,6 +770,7 @@ mod unix {
 
         /// Opens the folder at `path`, a folder's name as units, and reads its volume's identity.
         pub fn open(&mut self, path: &[Unit]) -> io::Result<Dir> {
+            self.counts.opens = self.counts.opens.saturating_add(1);
             let path = PathBuf::from(OsStr::from_bytes(path));
             let meta = std::fs::metadata(&path)?;
             if !meta.is_dir() {
@@ -749,17 +788,22 @@ mod unix {
             dir: &Dir,
             mut each: impl FnMut(Entry<'_>) -> ControlFlow<()>,
         ) -> io::Result<ControlFlow<()>> {
-            for entry in std::fs::read_dir(&dir.path)? {
+            let listing = std::fs::read_dir(&dir.path)?;
+            self.counts.reads = self.counts.reads.saturating_add(1);
+            for entry in listing {
                 let entry = entry?;
                 let meta = match entry.metadata() {
                     Ok(meta) => meta,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // Counted (`ListCounts::vanished`, the scan's `dir.vanished`); the path only at trace.
+                        self.counts.vanished = self.counts.vanished.saturating_add(1);
                         tracing::trace!(path = %entry.path().display(), "dir.entry_vanished");
                         continue;
                     }
                     Err(e) => return Err(e),
                 };
                 let name = entry.file_name();
+                self.counts.entries = self.counts.entries.saturating_add(1);
                 let flow = each(Entry {
                     name: name.as_bytes(),
                     folder: meta.is_dir(),

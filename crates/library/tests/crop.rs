@@ -528,3 +528,28 @@ fn a_failure_mid_write_leaves_the_original_intact_and_the_rest_go_on() -> Result
     assert_ne!(std::fs::read(&files[1]).unwrap(), originals[1], "the rest are cut");
     Ok(())
 }
+
+/// A cut of originals in the run's log (section 3.7 of the import tracing plan): the pass's thread is covered by its
+/// steps (the plan, the pipeline's), its flows balance (every file asked for is done, left, failed, or not planned), and
+/// it ends with its `crop.finished` record.
+#[test]
+fn a_cut_is_covered_by_its_steps_and_its_flows_balance() -> Result<()> {
+    if !pg_testkit::require_exiftool() {
+        return Ok(());
+    }
+    let dir = pg_testkit::run_folder_with("scratch_library", "cut-coverage", &["images/sub"]).unwrap();
+    make_files(&dir).unwrap();
+    let (c, found) = library_with_borders(&dir)?;
+    let all: Vec<FileId> = found.iter().map(|(id, _)| FileId::new(*id)).collect();
+    let (cut, records) = pg_testkit::capture_records(|| {
+        pg_crop::cut(&c, &common::mounts(), &all, true, &opts(), &Control::new(), &|_: FileId| Ok(true))
+    });
+    let s = cut?;
+    assert_eq!((s.saved, s.failed), (all.len(), 0), "{:?}", s.failures);
+    pg_testkit::assert_coverage(&records, "pass.cut", 0.8);
+    let text: Vec<String> = records.iter().map(ToString::to_string).collect();
+    assert!(!text.iter().any(|r| r.contains("flow imbalance")), "the cut's flows balance");
+    assert!(text.iter().any(|r| r.contains("crop.finished")), "the cut says what it did");
+    assert!(text.iter().any(|r| r.contains("crop.exiftool.copy") || r.contains("crop.cut")), "its steps are tallied");
+    Ok(())
+}

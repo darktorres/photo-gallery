@@ -11,7 +11,7 @@ use pg_log::pipeline::{Attach, attach, install, path, shutdown};
 
 #[test]
 fn the_attach_starts_the_pass_that_marks_a_dead_run_and_warns_into_the_current_run_file() {
-    let home = pg_testkit::run_folder("pg_log_tests", "restart-at-attach").unwrap();
+    let home = pg_platform::testing::run_folder("pg_log_tests", "restart-at-attach").unwrap();
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     let dead = logs.join("20200101-000000-000-1.log");
@@ -44,9 +44,11 @@ fn the_attach_starts_the_pass_that_marks_a_dead_run_and_warns_into_the_current_r
     assert_eq!(text.matches("previous run ended with these spans open").count(), 1, "one warning for the one dead run");
 }
 
-/// The environment variable that names the home a child process attaches to (`pg_testkit::inputs`): its presence makes this
-/// test the child's scenario, and its absence makes the test the parent that runs the child.
-const CHILD_HOME: &str = pg_testkit::inputs::RESTART_CHILD_HOME;
+/// The environment variable that names the home a child process attaches to: its presence makes this test the child's
+/// scenario, and its absence makes the test the parent that runs the child. The same name as
+/// `pg_testkit::inputs::RESTART_CHILD_HOME`, written out here: pg-log's tests can't depend on pg-testkit, which depends on
+/// pg-log (tools/boundaries.py refuses the cycle, dev edges included).
+const CHILD_HOME: &str = "PG_LOG_RESTART_SHUTDOWN_HOME";
 
 /// The shutdown waits for the pass, so a quick exit does not cut it short: a dead run is marked by the time `shutdown`
 /// returns, with no poll after it. The pipeline is process-wide, so the parent prepares the dead run and runs this same test
@@ -61,7 +63,7 @@ fn shutdown_waits_for_the_pass_so_a_quick_exit_does_not_cut_it_short() {
 
 /// The parent: a dead run in a fresh home, then this test again in a child process with the home named.
 fn run_in_child() {
-    let home = pg_testkit::run_folder("pg_log_tests", "restart-shutdown").unwrap();
+    let home = pg_platform::testing::run_folder("pg_log_tests", "restart-shutdown").unwrap();
     let logs = home.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     let dead = logs.join("20200101-000000-000-1.log");

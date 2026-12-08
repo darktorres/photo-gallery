@@ -5,7 +5,7 @@ use pg_log::pipeline::{Attach, attach, install, path, read, shutdown};
 
 #[test]
 fn a_run_file_starts_with_its_session_holds_the_events_and_ends_with_session_end() {
-    let home = pg_testkit::run_folder("pg_log_tests", "run-file").unwrap();
+    let home = pg_platform::testing::run_folder("pg_log_tests", "run-file").unwrap();
     install("run-file test", Attach::Now);
     attach(&home).unwrap();
     tracing::info!(target: "pg_run_file_test", marker = "a7f1", "hello from the run file");

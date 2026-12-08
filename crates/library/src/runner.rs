@@ -70,6 +70,9 @@ impl std::fmt::Debug for RunnerConfig {
 /// The background job the module comment describes. It holds the lanes, one per drive the library's folders are on.
 pub struct Runner {
     pub(crate) lanes: Arc<Lanes>,
+    /// The connection [`Runner::quiescent`] reads with, opened on its first call and kept (a harness polls it often): `None`
+    /// until then, and again after a read failed on it.
+    quiet: std::sync::Mutex<Option<Catalog>>,
 }
 
 /// Wakes a job from any thread ([`Runner::waker`]). It holds the lanes weakly, so a handle does not keep a stopped job
@@ -80,10 +83,15 @@ pub struct JobWaker {
 }
 
 impl JobWaker {
-    /// Starts a round on every lane, as [`Runner::wake`] does.
+    /// Starts a round on every lane, as [`Runner::wake`] does. The wake's tag is `wake` (`lane.wait`'s `woken_by`).
     pub fn wake(&self) {
+        self.wake_by("wake");
+    }
+
+    /// [`JobWaker::wake`], tagged `by` (the caller's name: the inbox's retry, the app's own wake).
+    pub fn wake_by(&self, by: &'static str) {
         if let Some(lanes) = self.lanes.upgrade() {
-            lanes.wake_all(true);
+            lanes.wake_all(true, by);
         }
     }
 }
@@ -163,6 +171,11 @@ impl Runner {
 
     /// The job over `shared`, started: its lanes, its coordinator, its crop thread, and its hide and delete jobs. The settings
     /// are in place before the lanes start, so the first round already runs with them.
+    ///
+    /// The settings the job starts with are one `library.config` record (C14): the pinned counts, the passes, the pass
+    /// options (readers, workers, slots, priority), whether the readers are tuned and the profiles kept, the CPU permits the
+    /// lanes share, the drives' and the heights' state, and the coordinator's own constants (the probe deadline, the waits
+    /// it retires and retries with, the rechecks).
     fn start_built(
         shared: Shared,
         heights: HeightCell,
@@ -178,6 +191,7 @@ impl Runner {
         shared.pinned = pins.readers.is_some();
         shared.profiles = config.profiles;
         shared.on_tuning = config.on_tuning;
+        log_config(&shared, &heights, &features, pins);
         register_gauges(&shared.catalog_path, shared.thumbs.path());
         let shared = Arc::new(shared);
         let root = Arc::new(Control::new());
@@ -189,9 +203,9 @@ impl Runner {
         let lanes = Lanes::start(shared, root, drives)?;
         // A new height or a change of features wakes every lane; the passes they concern end after their batch, and the next
         // round reads the new values.
-        heights.listen(wake_all_lanes(&lanes));
-        features.listen(wake_all_lanes(&lanes));
-        Ok(Runner { lanes })
+        heights.listen(wake_all_lanes(&lanes, "height"));
+        features.listen(wake_all_lanes(&lanes, "features"));
+        Ok(Runner { lanes, quiet: std::sync::Mutex::new(None) })
     }
 
     /// Stop the job after the file (or the batch) in progress, as a new request does, and wait for its threads to end, for at
@@ -241,7 +255,7 @@ impl Runner {
     /// The catalog has new work outside a scan (a file turned in place needs its analysis redone): every lane starts a round,
     /// and the running ones stop at their next file.
     pub fn wake(&self) {
-        self.lanes.wake_all(true);
+        self.lanes.wake_all(true, "wake");
     }
 
     /// A handle that wakes the job from any thread, as [`Runner::wake`] does, for as long as the job runs.
@@ -290,13 +304,18 @@ impl Runner {
         if crop.phase != PassPhase::Idle {
             return false;
         }
-        match Catalog::open(&self.lanes.shared.catalog_path, PATH_RULES, Role::Lane) {
-            Ok(catalog) => {
-                catalog.left_to_write().is_ok_and(|left| left == 0)
-                    && catalog.removal_markers().is_ok_and(|markers| markers.is_empty())
-            }
-            Err(_) => false,
+        // One connection for every call (a harness polls this often): opened on the first, and again after a failed read.
+        let mut quiet = self.quiet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if quiet.is_none() {
+            *quiet =
+                Catalog::open_for(&self.lanes.shared.catalog_path, PATH_RULES, Role::Lane, "library.quiescent").ok();
         }
+        let Some(catalog) = quiet.as_ref() else { return false };
+        let (left, markers) = (catalog.left_to_write(), catalog.removal_markers());
+        if left.is_err() || markers.is_err() {
+            *quiet = None;
+        }
+        left.is_ok_and(|left| left == 0) && markers.is_ok_and(|markers| markers.is_empty())
     }
 
     /// The passes each round runs (`RunnerConfig::passes`, or the last `set_passes`).
@@ -365,15 +384,49 @@ impl Runner {
     }
 }
 
-/// The listener of a cell whose change wakes every lane. The lanes are held weakly: the cell (held by the library) must not
-/// keep the job alive.
-fn wake_all_lanes(lanes: &Arc<Lanes>) -> impl Fn() + Send + Sync + 'static {
+/// The listener of a cell whose change wakes every lane, tagged `by`. The lanes are held weakly: the cell (held by the
+/// library) must not keep the job alive.
+fn wake_all_lanes(lanes: &Arc<Lanes>, by: &'static str) -> impl Fn() + Send + Sync + 'static {
     let weak = Arc::downgrade(lanes);
     move || {
         if let Some(lanes) = weak.upgrade() {
-            lanes.wake_all(false);
+            lanes.wake_all(false, by);
         }
     }
+}
+
+/// Milliseconds of `d`, saturated, for the records.
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The job's settings at its start, as one `library.config` record (info): see `Runner::start_built`. Read once.
+fn log_config(shared: &Shared, heights: &HeightCell, features: &FeatureCell, pins: Pins) {
+    let options = &shared.options;
+    tracing::info!(
+        pin_readers = pins.readers.map(NonZeroUsize::get),
+        pin_workers = pins.workers.map(NonZeroUsize::get),
+        passes = ?shared.passes.get(),
+        readers_max = options.readers.max().get(),
+        workers = options.workers.get(),
+        slots = ?options.slots,
+        priority = ?options.priority,
+        tuned = !shared.pinned,
+        profiles = shared.profiles.is_some(),
+        cpu_permits = pg_jobs::pipeline::cpus(),
+        height = heights.get().map(|h| h.get()),
+        features = ?features.get(),
+        probe_deadline_ms = duration_ms(crate::coordinator::PROBE_DEADLINE),
+        retire_wait_ms = duration_ms(crate::coordinator::RETIRE_WAIT),
+        retry_after_failure_ms = duration_ms(crate::coordinator::RETRY_AFTER_FAILURE),
+        removal_recheck_ms = duration_ms(crate::coordinator::REMOVAL_RECHECK),
+        upgrade_recheck_ms = duration_ms(crate::coordinator::UPGRADE_RECHECK),
+        busy_retry_ms = duration_ms(crate::lane::BUSY_RETRY),
+        demote_after = crate::lane::DEMOTE_AFTER,
+        catalog = %shared.catalog_path.display(),
+        thumbs = shared.thumbs.path().map(|p| p.display().to_string()),
+        "library.config"
+    );
 }
 
 /// Registers the gauges the watchdog reads on each snapshot: the catalog's file and its `-wal`, and the thumbs database

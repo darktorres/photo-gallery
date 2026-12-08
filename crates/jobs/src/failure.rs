@@ -29,6 +29,18 @@ pub enum Class {
     Other,
 }
 
+impl Class {
+    /// The class's name, as the pipeline's report counts the failures by it (`failed_read`, `failed_data`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Panic => "panic",
+            Class::Read => "read",
+            Class::Data => "data",
+            Class::Other => "other",
+        }
+    }
+}
+
 /// A job's failure on one item, or a pass's own: its class, its text (the error's chain, as [`pg_model::error::chain`]
 /// writes it), and its source, which [`Error::source`] returns.
 #[derive(Debug)]

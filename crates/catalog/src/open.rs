@@ -15,7 +15,7 @@ use pg_platform::mounts::MountTable;
 use crate::cache::{CacheTally, register_gauge as register_cache_gauge};
 use crate::classify::{Action, Facts, LONGEST_NAME_SUFFIX, RELEASED, classify};
 use crate::convert::table_columns;
-use crate::core::Catalog;
+use crate::core::{Catalog, register_wal_gauge};
 use crate::error::{Error, Result, volumes_unknown};
 use crate::lifecycle::{
     check_rules, ensure_room_to_migrate, in_use, meta_text, newer_mark, refuse_read_only, take_lock, take_shared,
@@ -58,7 +58,16 @@ impl Catalog {
     /// the schema it is brought to, and the free space its volume is taken to have. [`Catalog::prepare`] is this with the
     /// defaults.
     pub fn preparing(path: &Path, versions: Versions, rules: PathRules) -> Prepare<'_> {
-        Prepare { path, versions, rules, schemas: None, progress: &NO_PROGRESS, free_space: None, mounts: None }
+        Prepare {
+            path,
+            versions,
+            rules,
+            schemas: None,
+            progress: &NO_PROGRESS,
+            free_space: None,
+            mounts: None,
+            caller: None,
+        }
     }
 
     /// Open a catalog this process has prepared ([`Catalog::prepare`], which makes it, brings it to this build's schema
@@ -69,8 +78,19 @@ impl Catalog {
     ///
     /// `role` says what the connection is for ([`Role`]); its page cache is the role's, fixed for the connection's life
     /// (BOUNDED_MEMORY_PLAN D3). A read-only role opens the file read-only, so it cannot write by accident.
+    ///
+    /// The open's span `catalog.open` names its caller: here the current span's name (`unnamed` outside every span). A
+    /// caller that can name itself opens with [`Catalog::open_for`].
     pub fn open(path: &Path, rules: PathRules, role: Role) -> Result<Catalog> {
-        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "open", role = role.key()).entered();
+        Catalog::open_for(path, rules, role, crate::transaction::caller_here())
+    }
+
+    /// [`Catalog::open`], with `caller` (the code that opens it: `app.pool`, `lane`, `coordinator.route`) as the
+    /// `caller` field of its span `catalog.open`, so a run's opens can be told apart by more than their role.
+    pub fn open_for(path: &Path, rules: PathRules, role: Role, caller: &str) -> Result<Catalog> {
+        let _open =
+            pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "open", role = role.key(), caller = caller)
+                .entered();
         // A rebuild under way (its manifest is there) is named, not waited for: the file at the path is not yet the catalog,
         // or is the old one still, and `Catalog::prepare` finishes the rebuild.
         if path != Path::new(":memory:") && pending(path)? {
@@ -109,6 +129,7 @@ impl Catalog {
         register(&conn, rules)?;
         register_gauges();
         register_cache_gauge();
+        register_wal_gauge(conn.path());
         let cache = CacheTally::new(&conn);
         Ok(Catalog {
             _cache: cache,
@@ -135,9 +156,18 @@ pub struct Prepare<'a> {
     /// Where the volumes are mounted, for a carry of a layout that stored full paths (`rebuild::Locator`). Such a carry
     /// needs a table that was read (`MountTable::known`); without one it is refused, and the catalog is left as it was.
     mounts: Option<Arc<MountTable>>,
+    /// The code that prepares the catalog, for the `caller` field of its span `catalog.open`; the current span's name when
+    /// `None`.
+    caller: Option<&'a str>,
 }
 
 impl<'a> Prepare<'a> {
+    /// Names the code that prepares the catalog (`app.open`, `driver`): the `caller` field of its span `catalog.open`.
+    pub fn caller(mut self, caller: &'a str) -> Self {
+        self.caller = Some(caller);
+        self
+    }
+
     /// Locates an older layout's full paths through `table`, the volumes' mount table as the app reads it.
     pub fn mounts(mut self, table: Arc<MountTable>) -> Self {
         self.mounts = Some(table);
@@ -167,8 +197,13 @@ impl<'a> Prepare<'a> {
 
     /// Prepares the catalog as [`Catalog::prepare`] describes.
     pub fn run(self) -> Result<Catalog> {
-        let Prepare { path, versions, rules, schemas, progress, free_space, mounts } = self;
-        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "prepare").entered();
+        let Prepare { path, versions, rules, schemas, progress, free_space, mounts, caller } = self;
+        let caller: &str = match caller {
+            Some(caller) => caller,
+            None => crate::transaction::caller_here(),
+        };
+        let role = Role::Prepare.key();
+        let _open = pg_span::pg_span!(tracing::Level::INFO, "catalog.open", mode = "prepare", role, caller).entered();
         progress.phase(PreparePhase::Check);
         pg_span::note("checking the catalog");
         let set = schemas.unwrap_or(&SCHEMA);
@@ -361,6 +396,7 @@ impl<'a> Prepare<'a> {
         let live = if memory { None } else { Some(take_shared(path)?) };
         register_gauges();
         register_cache_gauge();
+        register_wal_gauge(conn.path());
         let cache = CacheTally::new(&conn);
         Ok(Catalog {
             _cache: cache,
@@ -393,4 +429,34 @@ fn refused(path: &Path, conn: &Connection, refusal: Refusal) -> Error {
 /// Records a one-time upgrade of the catalog: the versions, and the copy of the old file that is kept.
 pub(crate) fn note_upgrade(from: i64, to: i64, copy: &Path) {
     tracing::info!(from, to, copy = %copy.display(), "catalog: one-time upgrade; the old file is kept");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::versions;
+
+    /// Each open's span names its caller and its role: the caller a call site gives, or the span it opens in.
+    #[test]
+    fn an_open_names_its_caller_and_its_role() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "open-caller").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let rules = pg_platform::native::PATH_RULES;
+        let ((), records) = pg_testkit::capture(|| {
+            let prepared =
+                Catalog::preparing(&path, versions(), rules).caller("test.open-caller.prepare").run().unwrap();
+            drop(Catalog::open_for(&path, rules, Role::Pool, "test.open-caller.named").unwrap());
+            let span = tracing::info_span!("test.open-caller.span");
+            drop(span.in_scope(|| Catalog::open(&path, rules, Role::Lane)).unwrap());
+            drop(prepared);
+        });
+        let opened = |caller: &str| {
+            records.iter().find(|r| r.name == "catalog.open" && r.field("caller") == Some(caller)).map(|r| {
+                (r.field("mode").unwrap_or_default().to_string(), r.field("role").unwrap_or_default().to_string())
+            })
+        };
+        assert_eq!(opened("test.open-caller.prepare"), Some(("prepare".to_string(), "prepare".to_string())));
+        assert_eq!(opened("test.open-caller.named"), Some(("open".to_string(), "pool".to_string())));
+        assert_eq!(opened("test.open-caller.span"), Some(("open".to_string(), "lane".to_string())));
+    }
 }

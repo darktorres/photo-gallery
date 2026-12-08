@@ -20,7 +20,7 @@ impl<S: tracing::Subscriber> Layer<S> for Bomb {
 
 #[test]
 fn a_panic_inside_a_layer_callback_is_recorded_once() {
-    let home = pg_testkit::run_folder("pg_log_tests", "panic-in-layer").unwrap();
+    let home = pg_platform::testing::run_folder("pg_log_tests", "panic-in-layer").unwrap();
     install_with_stderr("panic-in-layer test", Attach::Now, Some(Bomb));
     attach(&home).unwrap();
     let run = path().expect("the run file exists once attached");

@@ -114,6 +114,14 @@ ApplicationWindow {
     Stages {
         id: stages
     }
+    // The GUI thread's heartbeat (src/trace.rs in desktop-shared, `HEARTBEAT`): the watchdog's pulse of this thread, and
+    // the gauge of how late each beat came (`ui.lag_ms`).
+    Timer {
+        interval: 1000
+        repeat: true
+        running: true
+        onTriggered: stages.heartbeat()
+    }
     // The window's policy is the controller's (pg-client, held by Shell in src/shell.rs): the start, what the first list
     // selects, the listing (where the grid looks, with or without subfolders, in what order, with the filter bar's
     // query), the keys, the size and the pauses. Its commands come back as these signals; what is here is how each is

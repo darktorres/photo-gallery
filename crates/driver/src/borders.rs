@@ -8,6 +8,12 @@ use pg_analysis::borders::{Detector, Params};
 use pg_codec::pixels::Rgb;
 use pg_model::detection;
 
+/// One image served: its pixels read from the pipe and its borders looked for. Items: the pixels. A step of the span
+/// `borders.serve`, so the eval's run shows its time per image and where the pipe waited.
+const IMAGE: pg_span::Class = pg_span::Class::step("borders.serve.image");
+/// The threshold past which one image is reported as an outlier, in milliseconds.
+const IMAGE_OUTLIER_MS: u32 = 5000;
+
 /// The most pixels one image may have: the decoders' cap (`pg_codec::max_decode_bytes`) at three bytes a pixel. A
 /// header above it is refused before any pixel is read, so the pipe can't ask for a 3 GB buffer.
 fn max_pixels() -> usize {
@@ -19,27 +25,41 @@ fn max_pixels() -> usize {
 /// `left top right bottom` (right and bottom exclusive; the whole image when it has none, or is too small to look
 /// at). Returns how many it read.
 pub fn serve(mut input: impl BufRead, mut output: impl Write) -> Result<usize> {
-    let mut n = 0;
+    let span = pg_span::pg_span!(tracing::Level::INFO, "borders.serve", tally_scope = true);
+    let _entered = span.enter();
+    let image = pg_span::tally_handle(&span, IMAGE.outlier_ms(IMAGE_OUTLIER_MS));
+    let mut n: u64 = 0;
     let mut finder = Detector::default();
     let mut img = Rgb { width: 0, height: 0, pixels: Vec::new() };
     loop {
-        if input.fill_buf()?.is_empty() {
-            return Ok(n);
+        // The wait for the caller's next image is the pipe's, not a step: the thread is idle on its input.
+        let ended = {
+            let _idle = pg_span::idle_for("borders pipe");
+            input.fill_buf()?.is_empty()
+        };
+        if ended {
+            pg_span::Counts::items(&span, n);
+            return Ok(usize::try_from(n).unwrap_or(usize::MAX));
         }
+        pg_span::tick();
         let mut size = [[0u8; 4]; 2];
         input.read_exact(size.as_flattened_mut()).context("reading an image's size")?;
         let dims = size.map(u32::from_le_bytes);
         let [w, h] = dims.map(pg_model::num::index);
         ensure!(w.checked_mul(h).is_some_and(|p| p <= max_pixels()), "image {n}: {w} × {h} is too large");
+        let label = move || format!("{w} × {h}");
+        let mut unit = image.unit(pg_span::Unit::Other(n), &label);
         (img.width, img.height) = (w, h);
         img.pixels.resize(w * h * 3, 0);
         input.read_exact(&mut img.pixels).with_context(|| format!("reading image {n}'s pixels"))?;
+        unit.items(u64::try_from(w * h).unwrap_or(u64::MAX));
         let [l, t, r, b] = if w.min(h) >= detection::MIN_SIDE {
             finder.detect(&img, &Params::default())?.content
         } else {
             let [w, h] = dims;
             [0, 0, w, h]
         };
+        drop(unit);
         writeln!(output, "{l} {t} {r} {b}")?;
         output.flush()?;
         n += 1;

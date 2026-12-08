@@ -56,3 +56,6 @@ pg-borders = { path = "../borders", features = ["fault"] }
 pg-thumbcache = { path = "../thumbcache", features = ["fault"] }
 # The pairing probe's one-line JSON report (examples/pairs_probe.rs).
 serde_json.workspace = true
+# The attribution test installs the real logging pipeline and reads its run file (tests/attribution.rs). It moved here from
+# pg-log's own tests when pg-testkit came to depend on pg-log: pg-log can no longer take these crates as dev-dependencies.
+pg-log = { path = "../log" }

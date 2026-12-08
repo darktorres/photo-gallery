@@ -26,15 +26,14 @@ pg-query = { path = "../query" }
 pg-span = { path = "../span" }
 pg-spill = { path = "../spill" }
 pg-sqlite = { path = "../sqlite" }
-rusqlite.workspace = true
+# `trace`: the fork's `trace_v2`, on in every build (plan §5, Q8): every connection's statement profile is installed by
+# `pg-dbfile` (`install_progress`), and the `ledger` tests count the statements a ledger write runs with it.
+rusqlite = { workspace = true, features = ["trace"] }
 serde_json.workspace = true
 strum.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# The trace counts the statements a ledger write runs (`ledger` tests). The pinned rusqlite fork builds with it (unverified
-# until the build).
-rusqlite = { workspace = true, features = ["trace"] }
 pg-analysis = { path = "../analysis" }
 pg-render = { path = "../render" }
 pg-testkit = { path = "../testkit" }

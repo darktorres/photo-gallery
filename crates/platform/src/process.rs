@@ -1,7 +1,9 @@
 //! Child processes, and this process's own figures for the log's watchdog: its CPU time, memory and I/O counters ([`stats`]),
-//! and its threads with their creation times and CPU time ([`threads`]). ExifTool, which writes ratings and orientations,
-//! runs without a console window and ends with the process that started it: `spawn_background` arranges that (a job object
-//! on Windows, a parent-death signal on Linux). The figures are read at the call, and a figure the OS does not report is 0.
+//! its threads with their creation times and CPU time ([`threads`]), every thread's CPU time, state, wait reason and context
+//! switches in one call per watchdog tick ([`thread_stats`]), and the calling thread's precise CPU time for the steps that
+//! time their own CPU ([`current_thread_cpu_ns`]). ExifTool, which writes ratings and orientations, runs without a console
+//! window and ends with the process that started it: `spawn_background` arranges that (a job object on Windows, a
+//! parent-death signal on Linux). The figures are read at the call, and a figure the OS does not report is 0.
 
 use std::io;
 use std::process::{Child, Command};
@@ -179,10 +181,61 @@ pub struct ProcessStats {
     /// The page faults so far (Windows: all faults; Linux: minor and major faults together).
     pub page_faults: u64,
     /// The bytes read. Windows counts every read's transfer, cached or not; Linux counts the bytes that reached the
-    /// storage layer, so a read served from the page cache is not in it.
+    /// storage layer, so a read served from the page cache is not in it. The same figure as `io.read_bytes`, kept for the
+    /// callers that read it by this name.
     pub io_read_bytes: u64,
-    /// The bytes written, counted as `io_read_bytes` counts reads.
+    /// The bytes written, counted as `io_read_bytes` counts reads. The same figure as `io.write_bytes`.
     pub io_write_bytes: u64,
+    /// Every I/O counter the OS keeps for the process: reads, writes and the other operations, in bytes and in calls.
+    pub io: IoCounters,
+}
+
+/// A process's I/O counters since it started, read at the call. A counter the OS does not keep is 0.
+///
+/// Windows (`GetProcessIoCounters`) counts every call through the I/O manager, cached or not. "Other" is every operation
+/// that is neither a read nor a write: directory listings, metadata queries and device controls among them, so a scan that
+/// spends its time listing folders shows as other operations, not reads. Linux (`/proc/self/io`) counts bytes that reached
+/// the storage layer (`read_bytes`, `write_bytes`) and read and write system calls (`syscr`, `syscw`); it keeps no "other"
+/// counters, so those are 0 there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoCounters {
+    /// The bytes read.
+    pub read_bytes: u64,
+    /// The bytes written.
+    pub write_bytes: u64,
+    /// The bytes moved by operations that are neither reads nor writes (Windows only).
+    pub other_bytes: u64,
+    /// The read operations (Windows) or read system calls (Linux).
+    pub read_ops: u64,
+    /// The write operations (Windows) or write system calls (Linux).
+    pub write_ops: u64,
+    /// The operations that are neither reads nor writes: directory listings, queries, device controls (Windows only).
+    pub other_ops: u64,
+}
+
+/// One thread's figures from the OS, as [`thread_stats`] reads them for every thread at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadStat {
+    /// The OS's thread id: the value [`current_thread_id`] gives on that thread.
+    pub tid: u64,
+    /// The CPU time the thread has spent in user mode, in nanoseconds. Windows and Linux both count it in scheduler ticks
+    /// (15.625 ms on Windows by default, 1/`CLK_TCK` s on Linux), so it moves in those steps; a step's own CPU time is
+    /// [`current_thread_cpu_ns`].
+    pub user_ns: u64,
+    /// The CPU time the thread has spent in the kernel, in nanoseconds, counted as `user_ns` is.
+    pub kernel_ns: u64,
+    /// What the thread waits on, when its state is `"waiting"`: on Windows the kernel's wait reason in snake case
+    /// (`"user_request"`, `"wr_queue"`, `"wr_alert_by_thread_id"`, `"page_in"`, `"delay_execution"` and the others of
+    /// `KWAIT_REASON`); on Linux `"sleeping"` (an interruptible sleep), `"disk_sleep"` (uninterruptible, mostly I/O) or
+    /// `"idle"`. `None` for a thread that is not waiting.
+    pub wait_reason: Option<&'static str>,
+    /// The times the thread has been switched onto a processor (Windows), or its voluntary and involuntary context
+    /// switches together (Linux).
+    pub context_switches: u64,
+    /// The thread's scheduling state: `"running"`, `"ready"` (runnable, waiting for a processor; Windows only, Linux shows
+    /// it as running), `"waiting"`, `"standby"`, `"transition"`, `"initialized"`, `"terminated"`, `"stopped"`, `"zombie"`,
+    /// or `"unknown"`.
+    pub state: &'static str,
 }
 
 /// A thread of this process, read from the OS at the call.
@@ -240,8 +293,16 @@ pub fn stats() -> ProcessStats {
     let mut io = IO_COUNTERS::default();
     // SAFETY: GetProcessIoCounters writes only the IO_COUNTERS it is given.
     if unsafe { GetProcessIoCounters(me, &mut io) } != 0 {
-        out.io_read_bytes = io.ReadTransferCount;
-        out.io_write_bytes = io.WriteTransferCount;
+        out.io = IoCounters {
+            read_bytes: io.ReadTransferCount,
+            write_bytes: io.WriteTransferCount,
+            other_bytes: io.OtherTransferCount,
+            read_ops: io.ReadOperationCount,
+            write_ops: io.WriteOperationCount,
+            other_ops: io.OtherOperationCount,
+        };
+        out.io_read_bytes = out.io.read_bytes;
+        out.io_write_bytes = out.io.write_bytes;
     } else {
         crate::diag::failure(
             "process_figures_unread",
@@ -267,8 +328,16 @@ pub fn stats() -> ProcessStats {
     // VmData is reported in kibibytes.
     out.private_bytes = keyed(&status, "VmData:").saturating_mul(1024);
     let io = proc_text("/proc/self/io");
-    out.io_read_bytes = keyed(&io, "read_bytes:");
-    out.io_write_bytes = keyed(&io, "write_bytes:");
+    out.io = IoCounters {
+        read_bytes: keyed(&io, "read_bytes:"),
+        write_bytes: keyed(&io, "write_bytes:"),
+        other_bytes: 0,
+        read_ops: keyed(&io, "syscr:"),
+        write_ops: keyed(&io, "syscw:"),
+        other_ops: 0,
+    };
+    out.io_read_bytes = out.io.read_bytes;
+    out.io_write_bytes = out.io.write_bytes;
     out
 }
 
@@ -465,6 +534,422 @@ pub fn thread_name(_id: u64) -> Option<String> {
     None
 }
 
+/// Every thread of this process now, with its CPU time, state, wait reason and context switches: the watchdog's one read
+/// of the OS per tick. On Windows one `NtQuerySystemInformation(SystemProcessInformation)` call, which reports every
+/// process of the system with its threads, filtered to this one; no handle is opened per thread, so a thread that ends
+/// during the call is simply absent. On Linux `/proc/self/task/<tid>/stat` and `status` per thread. Elsewhere the list is
+/// empty. A failure is counted (`process_threads_unlisted`) and gives an empty list.
+#[cfg(windows)]
+pub fn thread_stats() -> Vec<ThreadStat> {
+    thread_stats_of(std::process::id())
+}
+
+/// The threads of process `pid`, from one `NtQuerySystemInformation(SystemProcessInformation)` call (see
+/// [`thread_stats`]); the stack sampler lists another process's threads with it.
+///
+/// The call writes a record per process of the system, each followed by a record per thread. The buffer it writes into is
+/// kept per calling thread and reused, so a tick does not allocate it again; it grows when the system has more processes
+/// and threads than it holds (by what the call says it needs, plus an eighth for the threads that start before the next
+/// call), so its size follows the system's thread count, not anything the app stores.
+///
+/// The records' fields that the SDK leaves unnamed are read by their NT names (stable since NT 4): in
+/// `SYSTEM_THREAD_INFORMATION`, `Reserved1` is `KernelTime`, `UserTime` and `CreateTime` (100 ns units), and `Reserved3` is
+/// `ContextSwitches`.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: NtQuerySystemInformation, and the reads of the records it writes into the buffer")]
+pub(crate) fn thread_stats_of(pid: u32) -> Vec<ThreadStat> {
+    use std::cell::RefCell;
+    use windows_sys::Win32::System::WindowsProgramming::{SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION};
+
+    thread_local! {
+        /// The buffer the system's process records are written into, in 8-byte words for the records' alignment.
+        static RECORDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+    RECORDS.with(|records| {
+        // The buffer is borrowed only here, and nothing in the call reenters it; a failed borrow lists nothing.
+        let Ok(mut records) = records.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let Some(filled) = query_processes(&mut records) else {
+            return Vec::new();
+        };
+        let Ok(pid) = usize::try_from(pid) else {
+            return Vec::new();
+        };
+        let base = records.as_ptr().cast::<u8>();
+        let process_size = std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>();
+        let thread_size = std::mem::size_of::<SYSTEM_THREAD_INFORMATION>();
+        let mut at = 0usize;
+        loop {
+            if at.checked_add(process_size).is_none_or(|end| end > filled) {
+                return Vec::new();
+            }
+            // SAFETY: the record lies within the part of the buffer the call filled (checked above); it is copied out
+            // unaligned, so its offset need not be a multiple of its alignment.
+            let process = unsafe { base.add(at).cast::<SYSTEM_PROCESS_INFORMATION>().read_unaligned() };
+            if process.UniqueProcessId.addr() == pid {
+                let count = usize::try_from(process.NumberOfThreads).unwrap_or(0);
+                let mut found = Vec::with_capacity(count);
+                let first = at + process_size;
+                for n in 0..count {
+                    let Some(start) = n.checked_mul(thread_size).and_then(|offset| offset.checked_add(first)) else {
+                        break;
+                    };
+                    if start.checked_add(thread_size).is_none_or(|end| end > filled) {
+                        break;
+                    }
+                    // SAFETY: the thread record lies within the filled part of the buffer (checked above), after its
+                    // process's record; it is copied out unaligned.
+                    let thread = unsafe { base.add(start).cast::<SYSTEM_THREAD_INFORMATION>().read_unaligned() };
+                    found.push(windows_thread_stat(&thread));
+                }
+                return found;
+            }
+            if process.NextEntryOffset == 0 {
+                return Vec::new();
+            }
+            let Some(next) = usize::try_from(process.NextEntryOffset).ok().and_then(|step| at.checked_add(step)) else {
+                return Vec::new();
+            };
+            at = next;
+        }
+    })
+}
+
+/// Fills `records` with the system's process and thread records, growing it until they fit; the bytes filled, or `None`
+/// (counted) when the call fails for another reason than the size. A few tries cover the system starting threads between
+/// the call that reports the size and the one that fills it.
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "FFI: NtQuerySystemInformation into the buffer")]
+fn query_processes(records: &mut Vec<u64>) -> Option<usize> {
+    use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+    use windows_sys::Win32::Foundation::{STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH};
+    /// The first size tried: room for a few hundred processes, so a first call usually fills at once.
+    const FIRST_BYTES: usize = 512 * 1024;
+    /// The tries before the call is counted as failed.
+    const TRIES: usize = 8;
+    if records.is_empty() {
+        records.resize(FIRST_BYTES / 8, 0);
+    }
+    for _ in 0..TRIES {
+        let bytes = records.len().saturating_mul(8);
+        let length = u32::try_from(bytes).unwrap_or(u32::MAX);
+        let mut needed = 0u32;
+        // SAFETY: the buffer is `length` bytes (at most its size) of 8-byte-aligned memory that the call may write; `needed`
+        // is the u32 it writes the size it needs into.
+        let status = unsafe {
+            NtQuerySystemInformation(SystemProcessInformation, records.as_mut_ptr().cast(), length, &mut needed)
+        };
+        if status >= 0 {
+            return usize::try_from(length).ok();
+        }
+        if status != STATUS_INFO_LENGTH_MISMATCH && status != STATUS_BUFFER_TOO_SMALL {
+            let detail = format!("NtQuerySystemInformation: status {status:#010x}");
+            crate::diag::failure("process_threads_unlisted", &detail);
+            return None;
+        }
+        // What it needs now (or more than it had, when it does not say), plus an eighth for threads that start meanwhile.
+        let want = usize::try_from(needed).unwrap_or(0).max(bytes.saturating_add(1));
+        let want = want.saturating_add(want / 8);
+        records.resize(want.div_ceil(8), 0);
+    }
+    let detail = "NtQuerySystemInformation: the records kept outgrowing the buffer";
+    crate::diag::failure("process_threads_unlisted", detail);
+    None
+}
+
+/// One thread's figures from its `SYSTEM_THREAD_INFORMATION` record (see [`thread_stats_of`] for the fields' NT names).
+#[cfg(windows)]
+fn windows_thread_stat(
+    thread: &windows_sys::Win32::System::WindowsProgramming::SYSTEM_THREAD_INFORMATION,
+) -> ThreadStat {
+    /// `KTHREAD_STATE`'s `Waiting`.
+    const WAITING: u32 = 5;
+    let [kernel, user, _created] = thread.Reserved1;
+    // 100 ns units; a negative time (never reported) reads as 0.
+    let nanos = |ticks: i64| u64::try_from(ticks).unwrap_or(0).saturating_mul(100);
+    ThreadStat {
+        tid: pg_model::num::count_u64(thread.ClientId.UniqueThread.addr()),
+        user_ns: nanos(user),
+        kernel_ns: nanos(kernel),
+        wait_reason: (thread.ThreadState == WAITING).then(|| windows_wait_reason(thread.WaitReason)),
+        context_switches: u64::from(thread.Reserved3),
+        state: windows_thread_state(thread.ThreadState),
+    }
+}
+
+/// A `KTHREAD_STATE` value's name.
+#[cfg(windows)]
+fn windows_thread_state(state: u32) -> &'static str {
+    match state {
+        0 => "initialized",
+        1 => "ready",
+        2 => "running",
+        3 => "standby",
+        4 => "terminated",
+        5 => "waiting",
+        6 => "transition",
+        7 => "deferred_ready",
+        8 => "gate_wait",
+        9 => "waiting_for_process_in_swap",
+        _ => "unknown",
+    }
+}
+
+/// A `KWAIT_REASON` value's name: the kernel's name in snake case (`WrQueue` is `"wr_queue"`). The reasons a user-mode
+/// thread of this app shows most: `"user_request"` (a wait on an object: an event, a mutex, a handle), `"wr_queue"` (an
+/// I/O completion port or a worker queue), `"wr_alert_by_thread_id"` (a `WaitOnAddress`, so std's locks, condvars and
+/// parks), `"delay_execution"` (a sleep), `"executive"` and `"page_in"` (a page fault, often a memory-mapped read).
+#[cfg(windows)]
+fn windows_wait_reason(reason: u32) -> &'static str {
+    match reason {
+        0 => "executive",
+        1 => "free_page",
+        2 => "page_in",
+        3 => "pool_allocation",
+        4 => "delay_execution",
+        5 => "suspended",
+        6 => "user_request",
+        7 => "wr_executive",
+        8 => "wr_free_page",
+        9 => "wr_page_in",
+        10 => "wr_pool_allocation",
+        11 => "wr_delay_execution",
+        12 => "wr_suspended",
+        13 => "wr_user_request",
+        14 => "wr_spare0",
+        15 => "wr_queue",
+        16 => "wr_lpc_receive",
+        17 => "wr_lpc_reply",
+        18 => "wr_virtual_memory",
+        19 => "wr_page_out",
+        20 => "wr_rendezvous",
+        21 => "wr_keyed_event",
+        22 => "wr_terminated",
+        23 => "wr_process_in_swap",
+        24 => "wr_cpu_rate_control",
+        25 => "wr_callout_stack",
+        26 => "wr_kernel",
+        27 => "wr_resource",
+        28 => "wr_push_lock",
+        29 => "wr_mutex",
+        30 => "wr_quantum_end",
+        31 => "wr_dispatch_int",
+        32 => "wr_preempted",
+        33 => "wr_yield_execution",
+        34 => "wr_fast_mutex",
+        35 => "wr_guarded_mutex",
+        36 => "wr_rundown",
+        37 => "wr_alert_by_thread_id",
+        38 => "wr_deferred_preempt",
+        39 => "wr_physical_fault",
+        40 => "wr_io_ring",
+        41 => "wr_mdl_cache",
+        42 => "wr_rcu",
+        _ => "other",
+    }
+}
+
+/// Every thread of this process now (see the Windows version), from `/proc/self/task`: each thread's `stat` gives its
+/// state and its user and kernel ticks, its `status` its voluntary and involuntary context switches. One text buffer is
+/// reused for every file of the call. A thread that ends while it is read is left out.
+#[cfg(target_os = "linux")]
+pub fn thread_stats() -> Vec<ThreadStat> {
+    use std::io::Read;
+    let tasks = match std::fs::read_dir("/proc/self/task") {
+        Ok(tasks) => tasks,
+        Err(e) => {
+            crate::diag::failure("process_threads_unlisted", &format!("/proc/self/task: {e}"));
+            return Vec::new();
+        }
+    };
+    let hz = clock_ticks();
+    let nanos = |ticks: u64| u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(hz)).unwrap_or(u64::MAX);
+    let mut text = String::new();
+    // Reads a file into the reused buffer; false when it can't (the thread has ended).
+    let read = |path: &std::path::Path, text: &mut String| -> bool {
+        text.clear();
+        std::fs::File::open(path).and_then(|mut file| file.read_to_string(text)).is_ok()
+    };
+    let mut found = Vec::new();
+    for task in tasks.flatten() {
+        let Some(tid) = task.file_name().to_str().and_then(|name| name.parse::<u64>().ok()) else {
+            continue;
+        };
+        if !read(&task.path().join("stat"), &mut text) {
+            continue;
+        }
+        let fields = stat_fields(&text);
+        // Field 3 is the state letter; 14 and 15 are utime and stime, in clock ticks (see proc(5)).
+        let letter = fields.first().and_then(|state| state.chars().next()).unwrap_or('?');
+        let (user, kernel) = (stat_field(&fields, 14), stat_field(&fields, 15));
+        let switches = if read(&task.path().join("status"), &mut text) {
+            keyed(&text, "voluntary_ctxt_switches:").saturating_add(keyed(&text, "nonvoluntary_ctxt_switches:"))
+        } else {
+            0
+        };
+        let (state, wait_reason) = linux_thread_state(letter);
+        found.push(ThreadStat {
+            tid,
+            user_ns: nanos(user),
+            kernel_ns: nanos(kernel),
+            wait_reason,
+            context_switches: switches,
+            state,
+        });
+    }
+    found
+}
+
+/// A `/proc` state letter as a state and, for a waiting thread, its reason.
+#[cfg(target_os = "linux")]
+fn linux_thread_state(letter: char) -> (&'static str, Option<&'static str>) {
+    match letter {
+        'R' => ("running", None),
+        'S' => ("waiting", Some("sleeping")),
+        'D' => ("waiting", Some("disk_sleep")),
+        'I' => ("waiting", Some("idle")),
+        'T' | 't' => ("stopped", None),
+        'Z' => ("zombie", None),
+        'X' | 'x' => ("terminated", None),
+        'P' => ("parked", None),
+        'W' => ("waking", None),
+        _ => ("unknown", None),
+    }
+}
+
+/// Elsewhere no thread is read: the list is empty.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn thread_stats() -> Vec<ThreadStat> {
+    Vec::new()
+}
+
+/// The calling thread's CPU time so far, user and kernel together, in nanoseconds, precise enough to time one step (a
+/// folder, a batch) rather than counted in scheduler ticks; `None` when the OS gives none. Linux reads
+/// `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`.
+///
+/// Windows has no per-thread CPU clock in time units finer than its 15.625 ms tick, so this reads
+/// `QueryThreadCycleTime`, the processor cycles the thread has run (the time-stamp counter, which the kernel accumulates
+/// per thread at each switch), and converts them with the counter's rate. The rate is measured once per process, on the
+/// first call: the time-stamp counter is read on both sides of the performance counter (`Instant`), twice, 10 ms apart,
+/// so that first call spins for 10 ms. Each end is uncertain by about the performance counter's 100 ns tick plus the
+/// width of the read pair, so the rate, and so every converted time, is off by about 3 parts in 100,000 (30 µs per CPU
+/// second). The conversion assumes an invariant time-stamp counter (constant rate whatever the core's frequency), which
+/// every x86-64 processor of the last fifteen years has; on an older one the times are off by the ratio of the core's
+/// frequency to its rate at the first call. On Windows on another processor than x86-64 the time is `GetThreadTimes`',
+/// in ticks.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[expect(unsafe_code, reason = "FFI: QueryThreadCycleTime on the calling thread")]
+pub fn current_thread_cpu_ns() -> Option<u64> {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let hz = cycle_clock::hz()?;
+    let mut cycles = 0u64;
+    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread; the call writes only `cycles`.
+    if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) } == 0 {
+        return None;
+    }
+    Some(cycle_clock::nanos(cycles, hz))
+}
+
+/// See the x86-64 version: here the calling thread's `GetThreadTimes`, in 100 ns units that move in scheduler ticks.
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+#[expect(unsafe_code, reason = "FFI: GetThreadTimes on the calling thread")]
+pub fn current_thread_cpu_ns() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread; the call writes only the four FILETIMEs.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    filetime_ticks(kernel).checked_add(filetime_ticks(user))?.checked_mul(100)
+}
+
+/// See the Windows version: the calling thread's CPU clock, `CLOCK_THREAD_CPUTIME_ID`.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "FFI: clock_gettime on the calling thread's CPU clock")]
+pub fn current_thread_cpu_ns() -> Option<u64> {
+    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime writes the timespec it is given when it succeeds, and only then is it read.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, now.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: the call succeeded, so it wrote the whole timespec.
+    let now = unsafe { now.assume_init() };
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// Elsewhere no thread CPU time is read.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn current_thread_cpu_ns() -> Option<u64> {
+    None
+}
+
+/// The time-stamp counter's rate, measured once, for [`current_thread_cpu_ns`]'s conversion of cycles to time.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod cycle_clock {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// How long the measurement spins between its two readings.
+    const SPAN: Duration = Duration::from_millis(10);
+    /// The widest read pair kept, in counter cycles (about 5 µs at 4 GHz): a wider one had the thread interrupted between
+    /// its reads, so its midpoint is not when the performance counter was read, and it is taken again.
+    const WIDEST_PAIR: u64 = 20_000;
+    /// The tries at a narrow read pair before the measurement gives up.
+    const PAIR_TRIES: usize = 64;
+
+    /// The time-stamp counter's cycles per second, or `None` when they could not be measured.
+    pub(super) fn hz() -> Option<u64> {
+        static HZ: OnceLock<Option<u64>> = OnceLock::new();
+        *HZ.get_or_init(measure)
+    }
+
+    /// `cycles` of the time-stamp counter in nanoseconds, at `hz` cycles per second (`hz` is never 0: `measure` refuses it).
+    pub(super) fn nanos(cycles: u64, hz: u64) -> u64 {
+        let nanos = u128::from(cycles) * 1_000_000_000 / u128::from(hz.max(1));
+        u64::try_from(nanos).unwrap_or(u64::MAX)
+    }
+
+    /// The counter's rate: the cycles between two read pairs `SPAN` apart over the performance counter's time between
+    /// them.
+    fn measure() -> Option<u64> {
+        let (first_cycles, first_time) = pair()?;
+        while first_time.elapsed() < SPAN {
+            std::hint::spin_loop();
+        }
+        let (last_cycles, last_time) = pair()?;
+        let nanos = u64::try_from(last_time.duration_since(first_time).as_nanos()).ok().filter(|&nanos| nanos > 0)?;
+        let cycles = last_cycles.checked_sub(first_cycles)?;
+        let hz = u128::from(cycles) * 1_000_000_000 / u128::from(nanos);
+        u64::try_from(hz).ok().filter(|&hz| hz > 0)
+    }
+
+    /// The time-stamp counter at the moment the performance counter is read: the midpoint of a counter read on each side
+    /// of an `Instant::now` (the performance counter), from the first pair no wider than `WIDEST_PAIR`.
+    #[expect(unsafe_code, reason = "the time-stamp counter read (rdtsc), an intrinsic")]
+    fn pair() -> Option<(u64, Instant)> {
+        // Through an `unsafe fn` pointer, which the intrinsic coerces to whether or not it is declared unsafe.
+        let read: unsafe fn() -> u64 = core::arch::x86_64::_rdtsc;
+        for _ in 0..PAIR_TRIES {
+            // SAFETY: rdtsc reads the processor's time-stamp counter; it has no preconditions on x86-64.
+            let before = unsafe { read() };
+            let now = Instant::now();
+            // SAFETY: as above.
+            let after = unsafe { read() };
+            let width = after.wrapping_sub(before);
+            if width <= WIDEST_PAIR {
+                return Some((before.wrapping_add(width / 2), now));
+            }
+        }
+        None
+    }
+}
+
 /// The OS's id of the calling thread: `GetCurrentThreadId` on Windows, `gettid` on Linux (the id `threads()` lists). Elsewhere
 /// there is no OS id read here, so this is a hash of Rust's thread id: unique within the process and stable for the
 /// thread's life, but not the OS's number, and so not matched by `threads()` (which is empty there).
@@ -605,6 +1090,98 @@ mod figures_tests {
             assert_eq!(found, name);
         }
         worker.join().unwrap();
+    }
+
+    // The I/O counters agree with the two figures kept by their old names, and reading a file counts read operations.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn reading_a_file_counts_read_operations() {
+        let before = stats();
+        assert_eq!(before.io.read_bytes, before.io_read_bytes);
+        assert_eq!(before.io.write_bytes, before.io_write_bytes);
+        let exe = std::env::current_exe().unwrap();
+        let bytes = std::fs::read(&exe).unwrap();
+        assert!(!bytes.is_empty());
+        let after = stats();
+        assert!(after.io.read_ops > before.io.read_ops, "{before:?} then {after:?}");
+    }
+
+    // The calling thread is listed, running (it is, while it reads the list).
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn the_thread_stats_list_the_calling_thread_as_running() {
+        let me = current_thread_id();
+        let listed = thread_stats();
+        let mine = listed.iter().find(|thread| thread.tid == me).expect("the calling thread is listed");
+        assert_eq!(mine.state, "running", "{mine:?}");
+        assert_eq!(mine.wait_reason, None, "{mine:?}");
+        assert!(listed.iter().all(|thread| thread.tid != 0), "{listed:?}");
+    }
+
+    // A thread that spun for 100 ms and then blocks is listed with CPU time, context switches, and a wait with a reason.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_thread_that_spun_and_blocks_shows_cpu_time_and_a_wait() {
+        let (spun, spun_done) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                std::hint::black_box(start);
+            }
+            let _ = spun.send(current_thread_id());
+            let _ = released.recv();
+        });
+        let worker_id = spun_done.recv().unwrap();
+        // The worker blocks soon after it reports; the list is read until it shows the wait, for up to 5 s.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let seen = loop {
+            let seen = thread_stats().into_iter().find(|thread| thread.tid == worker_id).expect("the worker is listed");
+            if seen.state == "waiting" || std::time::Instant::now() > deadline {
+                break seen;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = release.send(());
+        worker.join().unwrap();
+        assert_eq!(seen.state, "waiting", "{seen:?}");
+        assert!(seen.wait_reason.is_some(), "{seen:?}");
+        assert!(seen.user_ns.saturating_add(seen.kernel_ns) > 0, "{seen:?}");
+        assert!(seen.context_switches > 0, "{seen:?}");
+    }
+
+    // The thread CPU clock moves with the thread's own work, never faster than the wall clock (which bounds the
+    // conversion of cycles on Windows), and is monotonic.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn the_thread_cpu_clock_counts_a_spin_and_no_more_than_the_wall_clock() {
+        // The first call measures the cycle rate on Windows; it is made before the timed part.
+        let _ = current_thread_cpu_ns().expect("the thread CPU clock is read");
+        let wall = std::time::Instant::now();
+        let first = current_thread_cpu_ns().unwrap();
+        while wall.elapsed() < Duration::from_millis(50) {
+            std::hint::black_box(wall);
+        }
+        let last = current_thread_cpu_ns().unwrap();
+        let elapsed = u64::try_from(wall.elapsed().as_nanos()).unwrap();
+        assert!(last > first, "{first} then {last}");
+        let spent = last - first;
+        // At least a millisecond of the 50 ms spin ran, however loaded the machine; no more than the wall time plus 1%.
+        assert!(spent >= 1_000_000, "{spent} ns of CPU in {elapsed} ns");
+        assert!(spent <= elapsed + elapsed / 100, "{spent} ns of CPU in {elapsed} ns");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_windows_wait_reason_and_state_has_a_name() {
+        for reason in 0..43 {
+            assert_ne!(windows_wait_reason(reason), "other", "{reason}");
+        }
+        assert_eq!(windows_wait_reason(43), "other");
+        assert_eq!(windows_wait_reason(37), "wr_alert_by_thread_id");
+        for state in 0..10 {
+            assert_ne!(windows_thread_state(state), "unknown", "{state}");
+        }
     }
 }
 

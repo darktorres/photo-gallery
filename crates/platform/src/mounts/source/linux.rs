@@ -59,9 +59,12 @@ fn run(fd: RawFd, events: i16, cancel: std::io::PipeReader, sink: Sink, degraded
     loop {
         let mut fds =
             [libc::pollfd { fd, events, revents: 0 }, libc::pollfd { fd: cancel_fd, events: libc::POLLIN, revents: 0 }];
+        // The thread is marked idle while it polls: it waits for the table to change by design.
+        let idle = crate::mounts::idle_for("mount_events");
         // SAFETY: `fds` is a valid array of two pollfd, and the descriptors are open: `fd` is owned by the watch and
         // `cancel` lives until this function returns. No timeout: the wake is the change or the cancellation.
         let polled = unsafe { libc::poll(fds.as_mut_ptr(), libc::nfds_t::from(2u8), -1) };
+        drop(idle);
         if polled < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -89,7 +92,8 @@ fn spawn_watch<F: AsRawFd + Send + 'static>(table: F, events: i16, sink: Sink) -
     let (cancel_read, cancel_write) = std::io::pipe()?;
     let degraded = Arc::new(AtomicBool::new(false));
     let thread_degraded = Arc::clone(&degraded);
-    let thread = std::thread::Builder::new().name("mount table".into()).spawn(move || {
+    let thread = std::thread::Builder::new().name("mount-events".into()).spawn(move || {
+        crate::mounts::thread_started("watching the mount table");
         let fd = table.as_raw_fd();
         run(fd, events, cancel_read, sink, thread_degraded);
         drop(table);

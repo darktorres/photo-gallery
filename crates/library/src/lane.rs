@@ -80,6 +80,15 @@ impl Fault {
             Fault::Said => "a pass said its failure",
         }
     }
+
+    /// The failure's class, as the log names it (`round_failed`'s `class`).
+    fn class(&self) -> &'static str {
+        match self {
+            Fault::Failed(_) => "failed",
+            Fault::Panicked(_) => "panicked",
+            Fault::Said => "said",
+        }
+    }
 }
 
 /// A round that returned: how it ended, and whether a pass said a failure of its own (`Cx::said`), which makes the round a
@@ -89,9 +98,49 @@ pub(crate) struct Ran {
     pub(crate) said: bool,
 }
 
+/// What started a round, for its span (`round`'s `n`, `trigger`, `again`, `scans`): the lane's round number, what ended the
+/// wait before it (the waker's tag, `busy_retry`, `backoff`, or `again` for a round right after a preempted one), whether it
+/// follows a preempted round at once, and the walks queued when it began.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Trigger {
+    pub(crate) n: u64,
+    pub(crate) by: &'static str,
+    pub(crate) again: bool,
+    pub(crate) scans: usize,
+}
+
+/// Why a lane waits between rounds (`lane.wait`'s `reason`): for a wake only, for the busy retry of a walk refused by a lease,
+/// or for the backoff after failed rounds. The busy retry wins when both are due, as its deadline is the shorter.
+pub(crate) fn wait_reason(busy: Option<Duration>, backoff: Option<Duration>) -> &'static str {
+    match (busy, backoff) {
+        (Some(busy), Some(backoff)) if backoff < busy => "backoff",
+        (Some(_), _) => "busy_retry",
+        (None, Some(_)) => "backoff",
+        (None, None) => "idle",
+    }
+}
+
+/// The trigger of the round after a wait that ended as `woke` with the waker's tag `by`, for the wait's `reason`: the tag
+/// when a wake ended it, else the wait's own reason (the busy retry or the backoff came due).
+pub(crate) fn trigger_of(woke: &Woke, by: Option<&'static str>, reason: &'static str) -> &'static str {
+    match woke {
+        Woke::Work => by.unwrap_or(pg_jobs::service::UNSPECIFIED),
+        Woke::Idle | Woke::Quit => reason,
+    }
+}
+
+/// Milliseconds of `d`, saturated, for the records.
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 impl Inner {
     /// The lane's thread: rounds, one after another, each started by a request, a wake, the busy retry or the backoff
     /// after a failed round.
+    ///
+    /// Each wait between rounds is a `lane.wait` record (its `reason`, its deadline, how it ended, who woke it and how long
+    /// it took), and each admission that waited is a `lane.admit` record (a hold or a removal's park, its key, the holds,
+    /// how long), so the time between two rounds is accounted for in the log.
     pub(crate) fn run(&self, waker: &Waker<'_>) {
         // One connection for every round; after a round that failed, a new one.
         let mut catalog: Option<Catalog> = None;
@@ -105,6 +154,9 @@ impl Inner {
         let mut failed_in: Option<(VolumeSet, PassMask)> = None;
         // When the lane last said that its rounds keep failing (`round_failed`).
         let mut repeated_at: Option<Instant> = None;
+        // The lane's rounds so far, and what started the next one.
+        let mut n: u64 = 0;
+        let mut by: &'static str = "again";
         loop {
             if !again {
                 // Going idle: what the lane learned of its drive is kept (when it learned something new).
@@ -112,16 +164,21 @@ impl Inner {
                 // One deadline: the busy retry while a walk waits for a lease, the backoff while rounds fail.
                 let busy = (!self.busy().is_empty()).then_some(BUSY_RETRY);
                 let backoff = failure_backoff(failures);
-                if let Some(backoff) = backoff {
-                    tracing::debug!(
-                        lane = self.number,
-                        failures,
-                        backoff_secs = backoff.as_secs(),
-                        "the lane backs off after failed rounds"
-                    );
+                let reason = wait_reason(busy, backoff);
+                let deadline = earliest(busy, backoff);
+                let began = Instant::now();
+                let woke = waker.wait_for(deadline, reason);
+                let woken_by = waker.woken_by();
+                by = trigger_of(&woke, woken_by, reason);
+                // A lease held elsewhere retries every few seconds for as long as it is held: those waits are debug, the rest
+                // info (one per round at most).
+                let (lane, wakes, waited_ms, deadline_ms) =
+                    (self.number, waker.wakes(), ms(began.elapsed()), deadline.map(ms));
+                if reason == "busy_retry" && woke == Woke::Idle {
+                    tracing::debug!(lane, reason, deadline_ms, failures, woke = ?woke, woken_by, wakes, waited_ms, "lane.wait");
+                } else {
+                    tracing::info!(lane, reason, deadline_ms, failures, woke = ?woke, woken_by, wakes, waited_ms, "lane.wait");
                 }
-                let woke = waker.wait(earliest(busy, backoff));
-                tracing::debug!(lane = self.number, woke = ?woke, "the lane woke");
                 if woke == Woke::Quit {
                     return;
                 }
@@ -131,15 +188,36 @@ impl Inner {
             // hold to end (a crop or a cut works on its volumes meanwhile), and a removal parks the lanes on its folder's
             // volumes until it has hidden the folder's files, so a lane on one waits here, before any work (section 1, D5
             // and D6). The stop the last request set is cleared at admission, as each request queued its work. A quit ends
-            // the lane.
-            let blocked = || self.shared.parks.is_blocked(&self.volume_set());
+            // the lane. The park that blocked it first is kept for the admission's record.
+            let park_key: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+            let blocked = || {
+                let key = self.shared.parks.blocker(&self.volume_set());
+                let blocked = key.is_some();
+                if blocked && park_key.borrow().is_none() {
+                    *park_key.borrow_mut() = key;
+                }
+                blocked
+            };
             let Some(round) = self.ctl.begin_round(&blocked, &|| waker.quitting()) else {
                 return;
             };
+            if let Some(waited) = round.waited() {
+                tracing::info!(
+                    lane = self.number,
+                    reason = waited.reason.name(),
+                    park_key = park_key.borrow().as_deref(),
+                    holds = waited.holds,
+                    waited_ms = ms(waited.waited),
+                    "lane.admit"
+                );
+            }
             self.requeue_busy();
             let state = (self.volume_set(), self.shared.passes.get());
             let streak = streak_of(failures, failed_in.as_ref(), &state);
-            let outcome = self.round_caught(&mut catalog, streak);
+            n = n.saturating_add(1);
+            let trigger = Trigger { n, by, again: by == "again", scans: self.scans().len() };
+            let outcome = self.round_caught(&mut catalog, streak, trigger);
+            by = "again";
             drop(round);
             let end = match outcome {
                 // A round that ran to its end is the end of a failed one's notice, and of the backoff.
@@ -157,7 +235,7 @@ impl Inner {
                 Err(fault) => {
                     failures = failures.saturating_add(1);
                     failed_in = Some(state);
-                    self.round_failed(failures, fault.text(), &mut repeated_at);
+                    self.round_failed(failures, fault.class(), fault.text(), &mut repeated_at);
                     match fault {
                         Fault::Failed(error) => RoundEnd::Failed(error),
                         Fault::Panicked(message) => RoundEnd::Panicked(message),
@@ -172,8 +250,13 @@ impl Inner {
 
     /// A round, with a panic in it caught: the lane reports it (the inbox through the tally, and the log through the panic
     /// hook) and goes on with the next request. A round whose pass said its own failure is a failure too (`Fault::Said`).
-    fn round_caught(&self, catalog: &mut Option<Catalog>, streak: Streak) -> std::result::Result<Step, Fault> {
-        match panics::catch(AssertUnwindSafe(|| self.round(catalog, streak))) {
+    fn round_caught(
+        &self,
+        catalog: &mut Option<Catalog>,
+        streak: Streak,
+        trigger: Trigger,
+    ) -> std::result::Result<Step, Fault> {
+        match panics::catch(AssertUnwindSafe(|| self.round_with(catalog, streak, trigger))) {
             Ok(Ok(Ran { said: true, .. })) => Err(Fault::Said),
             Ok(Ok(Ran { step, said: false })) => Ok(step),
             Ok(Err(e)) => Err(Fault::Failed(tidy(&pg_model::error::chain(&e), ERROR_CAP))),
@@ -187,51 +270,68 @@ impl Inner {
 
     /// Logs a failed round, `failures` in a row: a warn at the first, tenth and hundredth, and from the `DEMOTE_AFTER`th on
     /// a `repeated` record every [`REPEATED_EVERY`] while the failures repeat.
-    fn round_failed(&self, failures: u32, error: &str, repeated_at: &mut Option<Instant>) {
+    fn round_failed(&self, failures: u32, class: &'static str, error: &str, repeated_at: &mut Option<Instant>) {
         if matches!(failures, 1 | 10 | 100) {
-            tracing::warn!(lane = self.number, failures, error, "a round failed");
+            tracing::warn!(lane = self.number, failures, class, error, "a round failed");
         }
         if failures >= DEMOTE_AFTER && repeated_at.is_none_or(|at| at.elapsed() >= REPEATED_EVERY) {
-            tracing::info!(lane = self.number, repeated = failures, error, "the lane's rounds keep failing");
+            tracing::info!(lane = self.number, repeated = failures, class, error, "the lane's rounds keep failing");
             *repeated_at = Some(Instant::now());
         }
     }
 
-    /// One round: the passes in order, on the connection the lane keeps between rounds. A pass that fails does not stop
-    /// the others (`schedule::round`); the round returns the first error.
+    /// One round with no trigger of its own (a test's): [`Inner::round_with`].
+    #[cfg(test)]
     pub(crate) fn round(&self, conn: &mut Option<Catalog>, streak: Streak) -> Result<Ran> {
+        self.round_with(conn, streak, Trigger::default())
+    }
+
+    /// One round: the passes in order, on the connection the lane keeps between rounds. A pass that fails does not stop
+    /// the others (`schedule::round`); the round returns the first error. `trigger` says what started it, for its span.
+    pub(crate) fn round_with(&self, conn: &mut Option<Catalog>, streak: Streak, trigger: Trigger) -> Result<Ran> {
         let volumes = self.volume_set();
         // The passes this round runs: the set the job holds now (`Runner::set_passes`), in round order. A pass left out is
         // not run, and what it owes stays owed for the next round that runs it.
         let mask = self.shared.passes.get();
         // The round's span in the log: the passes it runs are its children, and the catalog's open is timed apart. While the
-        // lane's rounds keep failing it is at debug (`Streak::demoted`).
+        // lane's rounds keep failing it is at debug (`Streak::demoted`). It owns the tallies of what its thread does outside
+        // a pass (`tally_scope`), so the open's and the checkpoint's transactions are not dropped.
         let round = if streak.demoted {
             pg_span::pg_span!(
                 tracing::Level::DEBUG,
                 "round",
                 lane = self.number,
+                n = trigger.n,
+                trigger = trigger.by,
+                again = trigger.again,
+                scans = trigger.scans,
                 mask = ?mask,
                 volumes = ?volumes,
                 failures = streak.failures,
-                step = tracing::field::Empty
+                step = tracing::field::Empty,
+                tally_scope = true
             )
         } else {
             pg_span::pg_span!(
                 tracing::Level::INFO,
                 "round",
                 lane = self.number,
+                n = trigger.n,
+                trigger = trigger.by,
+                again = trigger.again,
+                scans = trigger.scans,
                 mask = ?mask,
                 volumes = ?volumes,
                 failures = streak.failures,
-                step = tracing::field::Empty
+                step = tracing::field::Empty,
+                tally_scope = true
             )
         };
         let _round = round.enter();
         let open = pg_span::pg_span!(tracing::Level::DEBUG, "round.open").entered();
         let mut catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Lane)?,
+            None => Catalog::open_for(&self.shared.catalog_path, PATH_RULES, Role::Lane, "lane.round")?,
         };
         drop(open);
         #[cfg(test)]
@@ -265,6 +365,10 @@ impl Inner {
             if mask.contains(PassKind::Borders) {
                 list.push(&mut borders);
             }
+            // A pass the mask leaves out leaves a trace: its work stays owed, and the log says why it did not run.
+            for kind in PassKind::ALL.iter().filter(|kind| !mask.contains(**kind)) {
+                tracing::debug!(lane = self.number, pass = ?kind, "pass skipped by mask");
+            }
             schedule::round(&mut list, &mut cx, |cx| cx.inner.ctl.stop_requested())
         };
         round.record(
@@ -277,11 +381,12 @@ impl Inner {
         );
         // The round's writes are in the WAL: this thread moves them into the file at the end of its work, so no writer's
         // commit pays for the checkpoint. A round that failed is checkpointed too. The checkpoint is one statement the SQLite
-        // handler cannot see into, so it is named as a statement, and its span is always on (a stall in it must show).
+        // handler cannot see into, so it is named as a statement, and its span is always on (a stall in it must show). Its
+        // result (SQLite's row: busy, the WAL's frames and the frames moved, and the WAL's bytes before and after) is the
+        // catalog's `catalog.checkpoint` record inside the span, with the caller `lane.round`.
         let checked = {
-            let _checkpoint = pg_span::pg_span!(tracing::Level::INFO, "round.checkpoint").entered();
-            let _statement = pg_span::in_statement("checkpoint_passive");
-            catalog.checkpoint_passive()
+            let _checkpoint = pg_span::pg_span!(tracing::Level::INFO, "round.checkpoint", lane = self.number).entered();
+            catalog.checkpoint_passive_by("lane.round").map(|_| ())
         };
         *conn = Some(catalog);
         let step = step?;
@@ -312,6 +417,28 @@ mod tests {
         assert_eq!(earliest(None, Some(s(10))), Some(s(10)));
         assert_eq!(earliest(Some(s(5)), None), Some(s(5)));
         assert_eq!(earliest(None, None), None);
+    }
+
+    /// A lane's wait is named by the deadline that ends it first: the busy retry, the backoff, or none (a wake only).
+    #[test]
+    fn a_wait_is_named_by_its_earliest_deadline() {
+        let s = Duration::from_secs;
+        assert_eq!(wait_reason(None, None), "idle");
+        assert_eq!(wait_reason(Some(s(5)), None), "busy_retry");
+        assert_eq!(wait_reason(None, Some(s(10))), "backoff");
+        assert_eq!(wait_reason(Some(s(5)), Some(s(60))), "busy_retry", "the busy retry comes first");
+        assert_eq!(wait_reason(Some(s(5)), Some(s(5))), "busy_retry", "a tie is the busy retry");
+        assert_eq!(wait_reason(Some(BUSY_RETRY), failure_backoff(1)), "busy_retry");
+    }
+
+    /// The round after a wait is triggered by the waker's tag when a wake ended the wait, and by the wait's own reason
+    /// when its time came; a wake with no tag is the unspecified one.
+    #[test]
+    fn a_round_is_triggered_by_the_wake_or_by_the_wait_that_came_due() {
+        assert_eq!(trigger_of(&Woke::Work, Some("route"), "idle"), "route");
+        assert_eq!(trigger_of(&Woke::Work, None, "idle"), pg_jobs::service::UNSPECIFIED);
+        assert_eq!(trigger_of(&Woke::Idle, None, "busy_retry"), "busy_retry");
+        assert_eq!(trigger_of(&Woke::Idle, Some("stale"), "backoff"), "backoff");
     }
 
     /// A round is demoted once `DEMOTE_AFTER` rounds have failed in a row under the state it runs under: not before, not

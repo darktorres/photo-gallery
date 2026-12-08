@@ -1358,20 +1358,25 @@ one per command that opens a home. The lines are JSON records (their fields and 
 written.
 
 - `pg-driver log summary <file>`: the table of a run, one row per span name: the count, the total and self seconds, the
-  share of the top-level time, and the items and bytes per second. It replaces the old `pg-driver perf` table.
+  share of the top-level time, and the items and bytes per second, then the tallies and the flows. It replaces the old
+  `pg-driver perf` table. It reads the file as a stream, so a run that died, or one of many gigabytes, is summarised.
 - `pg-driver log open <file>`: the run's verdict (running and progressing, stalled, busy-quiet, idle, live but silent,
   ended cleanly, or died), with its last snapshot and the spans it had open.
 - `pg-driver log tail <file>`: the last records, one JSON object per line.
+- `pg-driver log steps <file>`, `log units <file>`, `log trace <file> [--unit kind:id]` and `pg-driver sample --pid <pid>`:
+  the open steps and step times, the slow units, one file's trace, and a live process's stacks
+  ([LOGGING.md](LOGGING.md), "Reading a run file").
 
-A span's `end` record has `msg` (the span's name: `cmd.driver.run`, `round`, `pass.scan`, `phase.scan`, `scan.walk`, `pending.import`, `pass.rebind`, `rebind.tier1`, `mark_missing.write`, ...), `sid` and `parent_sid`, `dur_ms` (wall, from creation to close), `self_ms` (wall less the time of the spans inside it on the same thread), `items`, `bytes`, `failed`, `paused_ms` where it applies, and `fields`. The pass's stage times are not a span: one `pipeline.report` event per pass carries them in `fields`. A tally (`scan.write_batch`, `catalog.tx.wait`, `catalog.tx.hold`, `catalog.tx.commit`, ...) is thread time: the sum over the threads that ran the step, so it can exceed the wall time of the step it is on. Names follow one rule: a pass's own span is `pass.<name>`, and a step
+A span's `end` record has `msg` (the span's name: `cmd.driver.run`, `round`, `pass.scan`, `phase.scan`, `scan.walk`, `pending.import`, `pass.rebind`, `rebind.tier1`, `mark_missing.write`, ...), `sid` and `parent_sid`, `dur_ms` (wall, from creation to close), `thread_ms` (the wall of every thread's entries, summed), `active_ms` (the same less the time those threads were idle, paused or parked), `self_ms` (the active time less the active time of the spans entered inside it on the same thread: the work the span did itself, without an adopted worker's waits), `cpu_ms` (the threads' CPU over their entries, where the platform reads it), `items`, `bytes`, `failed`, `paused_ms` where it applies, the tallies split into `own` and `rolled`, the `flows`, and `fields`. The pass's stage times are not a span: one `pipeline.report` event per pass carries them in `fields`. A tally (`scan.write_batch`, `catalog.tx.gate`, `catalog.tx.busy`, `catalog.tx.hold`, `catalog.tx.commit`, `sql:<statement>`, ...) is thread time: the sum over the threads that ran the step, so it can exceed the wall time of the step it is on. Names follow one rule: a pass's own span is `pass.<name>`, and a step
 inside it is `<name>.<step>`, with the same `<name>` (`pass.rebind` and `rebind.tier1`; `pass.pairing` and
-`pairing.probe`). The rule is stated where the span macro is, `pg_span::pg_span!` (`crates/span/src/lib.rs`).
+`pairing.has_owed`). The rule is stated where the span macro is, `pg_span::pg_span!` (`crates/span/src/lib.rs`).
 
 `log summary` gives the steps by name for the run: count, total and self seconds, share of the top-level time, items and
 items per second, bytes per second. The scan's post-walk time (its phase less its walk loop) is read from the same table.
 The pipelines' verdicts are in the `pipeline.report` events, not in the table: each carries the busy and waiting shares
 of its readers, workers, sink and writer, and `verdict`, the busiest of those stages (`readers`, `workers`, `sink`,
-`writer`, or `none`). A pass the user paused has `paused_ms` on its span; a lock is in `catalog.tx.wait`.
+`writer`, or `none`). A pass the user paused has `paused_ms` on its span; a wait for the write lock is in
+`catalog.tx.gate` (the process's own gate) and `catalog.tx.busy` (SQLite's busy wait).
 
 Every pass writes its span, including one with nothing pending (zero items). A run file is not rotated: it grows with
 what the run does, and [LOGGING.md](LOGGING.md) states the retention of the files that are left behind. The pass spans

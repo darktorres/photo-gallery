@@ -19,8 +19,10 @@ use crate::types::{FolderRow, FolderRows, Prior, ScannedFile, SeenRow, folder_ro
 /// the lane's connection, on disk (`temp_store = FILE`): a walk empties it when it begins ([`ScanLease::begin_identities`])
 /// and when it ends ([`ScanLease::end_identities`]).
 impl ScanLease<'_> {
-    /// Empties the walk's identity set, making the table on first use: a walk begins with none.
+    /// Empties the walk's identity set, making the table on first use: a walk begins with none. A clear of a set that may
+    /// hold a whole earlier walk's identities (when that walk ended early), named for the watchdog.
     pub fn begin_identities(&self) -> Result<()> {
+        let _statement = pg_span::in_statement("DELETE FROM temp.scan_ids (begin)");
         self.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS scan_ids(volume INTEGER NOT NULL, file_ref INTEGER NOT NULL,
                  PRIMARY KEY(volume, file_ref)) WITHOUT ROWID;
@@ -29,8 +31,10 @@ impl ScanLease<'_> {
         Ok(())
     }
 
-    /// Empties the walk's identity set, as the walk ends (a walk that ends early leaves it to the next walk's start).
+    /// Empties the walk's identity set, as the walk ends (a walk that ends early leaves it to the next walk's start). A
+    /// clear of every identity the walk claimed (one per file), named for the watchdog.
     pub fn end_identities(&self) -> Result<()> {
+        let _statement = pg_span::in_statement("DELETE FROM temp.scan_ids (end)");
         self.conn.execute("DELETE FROM temp.scan_ids", [])?;
         Ok(())
     }

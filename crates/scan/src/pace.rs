@@ -23,8 +23,12 @@ pub(crate) const LOCK_WAIT_WARN: Duration = Duration::from_secs(1);
 /// The lock-wait warnings a scan gives before it only counts them.
 pub(crate) const LOCK_WAITS_WARNED: u64 = 5;
 
-/// A wait for a worker's listing, or a worker's wait for work, that lasts this long is recorded at debug.
+/// The walk's wait for a worker's listing that lasts this long is recorded at debug. A worker's wait for work is not an
+/// event: it is the worker's `scan.worker_idle` tally, and its idle mark names why it waits.
 pub(crate) const LONG_WAIT: Duration = Duration::from_secs(5);
+
+/// A batch whose write (its lock wait, its records and its commit) took this long is recorded at info, not debug.
+pub(crate) const SLOW_BATCH: Duration = Duration::from_secs(1);
 
 /// A duration in whole milliseconds, for the records.
 pub(crate) fn millis(d: Duration) -> u64 {

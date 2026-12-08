@@ -373,12 +373,18 @@ impl Control {
     /// The mark a checkpoint's wait holds: paused when the user paused this lane or the run, parked when only a hold keeps
     /// it waiting (the stall rule exempts both).
     fn wait_mark(&self, own: &Pausing) -> pg_span::Depth {
-        if own.own || self.family.global_paused.load(Ordering::SeqCst) { pg_span::paused() } else { pg_span::parked() }
+        if own.own || self.family.global_paused.load(Ordering::SeqCst) {
+            pg_span::paused()
+        } else {
+            pg_span::parked_for("hold")
+        }
     }
 
     /// Pauses or resumes. On the root this is the global pause: every lane waits, and every lane's clock stops. On a lane
-    /// it is that lane's pause alone.
+    /// it is that lane's pause alone. Each call is the user's action, and is in the log (`job.pause`, info): the lane
+    /// (0 for the whole run), the run, and whether it pauses or resumes.
     pub fn set_paused(&self, paused: bool) {
+        tracing::info!(lane = self.lane.0, run = self.family.run, paused, "job.pause");
         if self.is_root() {
             self.family.global_paused.store(paused, Ordering::SeqCst);
             self.wake_family();
@@ -559,13 +565,15 @@ impl Control {
     /// ([`Control::request_stop`]), and waits for its round to end ([`Control::wait_idle`]): a hold placed before that
     /// wait keeps the lane from starting another round.
     pub fn hold(self: &Arc<Self>) -> Hold {
-        {
+        let holds = {
             let mut own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
             own.holds += 1;
             self.stamp_clock(&own, Instant::now());
-        }
+            own.holds
+        };
+        tracing::debug!(lane = self.lane.0, run = self.family.run, holds, "job.hold: the lane is held");
         self.changed();
-        Hold { ctl: Arc::clone(self) }
+        Hold { ctl: Arc::clone(self), since: Instant::now() }
     }
 
     /// Admits a round of this lane, or `None` when `quit` is asked first. The lane waits, under its pause lock, while it
@@ -575,21 +583,32 @@ impl Control {
     /// methods, which take the lock. The lane's own stop is cleared at admission: a stop asked before the round is the
     /// round's own work, and a stop asked after it stops the round. The lane is in a round until the returned [`Round`]
     /// drops. Whoever releases what `blocked` waits for wakes the lane ([`Control::wake`]).
+    ///
+    /// The returned [`Round`] says whether the admission waited, how long, and for what at first
+    /// ([`Round::waited`]): the lane's `lane.admit` record.
     pub fn begin_round(&self, blocked: &dyn Fn() -> bool, quit: &dyn Fn() -> bool) -> Option<Round<'_>> {
         let mut own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
+        // When the wait began, for what, and the holds on the lane then.
+        let mut waited: Option<(Instant, Admission, u32)> = None;
         loop {
             if quit() {
                 return None;
             }
-            if own.holds == 0 && !blocked() {
+            let reason = if own.holds > 0 {
+                Admission::Hold
+            } else if blocked() {
+                Admission::Park
+            } else {
                 break;
-            }
-            let _parked = pg_span::parked();
+            };
+            let first = *waited.get_or_insert((Instant::now(), reason, own.holds));
+            let _parked = pg_span::parked_for(first.1.name());
             own = self.resumed.wait(own).unwrap_or_else(PoisonError::into_inner);
         }
         self.stop.store(false, Ordering::SeqCst);
         own.running = true;
-        Some(Round { ctl: self })
+        let waited = waited.map(|(since, reason, holds)| Waited { reason, waited: since.elapsed(), holds });
+        Some(Round { ctl: self, waited })
     }
 
     /// Whether the lane is in a round now: from [`Control::begin_round`] to the drop of its [`Round`].
@@ -600,13 +619,16 @@ impl Control {
     /// Waits until the lane is not in a round, for as long as `stop` (the caller's own control, not this lane's) is not
     /// asked for: `false` when `stop` was asked first. A hold keeps the lane from starting another round, so the wait is
     /// for the round in progress, which ends after its batch.
+    ///
+    /// The caller is parked while it waits (`round_end`), not idle: it is blocked on another thread's work by design, and
+    /// the snapshot names it so.
     pub fn wait_idle(&self, stop: &Control) -> bool {
         let mut own = self.paused.lock().unwrap_or_else(PoisonError::into_inner);
         while own.running {
             if stop.stop_requested() {
                 return false;
             }
-            let _idle = pg_span::idle();
+            let _parked = pg_span::parked_for("round_end");
             own = self.resumed.wait_timeout(own, IDLE_POLL).unwrap_or_else(PoisonError::into_inner).0;
         }
         true
@@ -721,24 +743,72 @@ impl Default for Control {
 /// A hold on a lane ([`Control::hold`]): the lane waits until it is dropped.
 pub struct Hold {
     ctl: Arc<Control>,
+    /// When the hold was taken: its release says how long it held the lane (`job.hold`).
+    since: Instant,
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        {
+        let holds = {
             let mut own = self.ctl.paused.lock().unwrap_or_else(PoisonError::into_inner);
             own.holds = own.holds.saturating_sub(1);
             self.ctl.resumed.notify_all();
             self.ctl.stamp_clock(&own, Instant::now());
-        }
+            own.holds
+        };
+        tracing::debug!(
+            lane = self.ctl.lane.0,
+            run = self.ctl.family.run,
+            holds,
+            held_ms = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "job.hold: a hold on the lane is released"
+        );
         self.ctl.changed();
     }
+}
+
+/// What kept a round's admission waiting ([`Control::begin_round`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// A hold on the lane ([`Control::hold`]): a crop, a cut or a removal works on its volumes.
+    Hold,
+    /// The caller's `blocked` (a removal's park on the lane's volumes).
+    Park,
+}
+
+impl Admission {
+    /// The reason's name in the log and in the thread's wait mark.
+    pub fn name(self) -> &'static str {
+        match self {
+            Admission::Hold => "hold",
+            Admission::Park => "park",
+        }
+    }
+}
+
+/// How a round's admission waited: for what at first, how long in all, and the holds on the lane when the wait began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waited {
+    /// What kept the admission waiting when the wait began.
+    pub reason: Admission,
+    /// How long the admission waited.
+    pub waited: Duration,
+    /// The holds on the lane when the wait began.
+    pub holds: u32,
 }
 
 /// A round of a lane, admitted by [`Control::begin_round`]: the lane is in a round until this is dropped.
 #[must_use = "the lane is in a round until the guard drops: bind it (`let _round = ...`) for the round's length"]
 pub struct Round<'a> {
     ctl: &'a Control,
+    waited: Option<Waited>,
+}
+
+impl Round<'_> {
+    /// How the admission waited, or `None` when it was admitted at once.
+    pub fn waited(&self) -> Option<Waited> {
+        self.waited
+    }
 }
 
 impl Drop for Round<'_> {

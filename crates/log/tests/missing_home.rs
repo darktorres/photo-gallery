@@ -5,7 +5,7 @@ use pg_log::pipeline::{Attach, attach, install, path};
 
 #[test]
 fn attaching_to_a_missing_home_fails_and_makes_nothing() {
-    let scratch = pg_testkit::run_folder("pg_log_tests", "missing-home").unwrap();
+    let scratch = pg_platform::testing::run_folder("pg_log_tests", "missing-home").unwrap();
     let home = scratch.join("not-made-yet");
     install("missing-home test", Attach::Later);
     assert!(attach(&home).is_err(), "a home that is not a folder cannot take the run file");

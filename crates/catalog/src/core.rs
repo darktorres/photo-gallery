@@ -4,11 +4,13 @@
 //! `scan_lease`. Every other concern's methods are in its own module's `impl Catalog` (`roots`, `lookup`, `work`,
 //! `borders`, `browse`, `queue`, `dups`, `inbox`, `ledger`, `lifecycle`'s and the rest); this module calls none of them.
 
+use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use pg_dbfile::CheckpointMode;
 use rusqlite::{Connection, OpenFlags};
 
 use pg_model::rules::PathRules;
@@ -18,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::role::Role;
 use crate::schema::register;
 use crate::seen_count::SeenCount;
-use crate::transaction::checkpoint_truncate;
+use crate::transaction::{caller_here, checkpoint, checkpoint_truncate_by};
 use crate::types::Rebuilt;
 
 /// An open catalog: its connection, the path rules its paths are stored under, and the hold on the file while it is open.
@@ -52,19 +54,32 @@ impl Catalog {
 
     /// Merge the WAL into the file, then close the connection (on drop, too, without the merge). The last connection
     /// to a file to close deletes its WAL; the merge keeps the file whole if the process ends before the others close.
-    /// A merge that another connection's pages kept from finishing is an error ([`Error::WalNotMerged`]).
+    /// A merge that another connection's pages kept from finishing is an error ([`Error::WalNotMerged`]). The merge is
+    /// recorded as `catalog.checkpoint` with the caller `catalog.close`.
     pub fn close(self) -> Result<()> {
-        checkpoint_truncate(&self.conn)
+        checkpoint_truncate_by(&self.conn, "catalog.close")
     }
 
     /// Move the WAL's finished pages into the file, without waiting for readers (PASSIVE). The thread that wrote the WAL
     /// calls this at the end of its work (a lane's round, a removal's deletes, the writeback's drain), so no writer's commit
     /// pays for the checkpoint (`SETTINGS` turns the automatic one off). A reader in the way is not an error: the pages it
     /// holds are moved by a later checkpoint.
+    ///
+    /// Recorded as [`Catalog::checkpoint_passive_by`] records it, with the current span's name as the caller (`unnamed`
+    /// outside every span). A caller that can name itself calls that instead.
     pub fn checkpoint_passive(&self) -> Result<()> {
-        self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
-        self.passive.fetch_add(1, Ordering::SeqCst);
+        self.checkpoint_passive_by(caller_here())?;
         Ok(())
+    }
+
+    /// [`Catalog::checkpoint_passive`], run as the named statement `wal_checkpoint(passive)` and recorded as the event
+    /// `catalog.checkpoint` with `caller` (the code that asked for it: `lane.round`, `removal`, `writeback.drain`), the
+    /// mode, SQLite's result row (`busy`, `log_frames`, `ckpt_frames`), the frames it left, the WAL file's bytes before and
+    /// after, and its time. Returns what it did.
+    pub fn checkpoint_passive_by(&self, caller: &str) -> Result<pg_dbfile::Checkpoint> {
+        let done = checkpoint(&self.conn, CheckpointMode::Passive, caller)?;
+        self.passive.fetch_add(1, Ordering::SeqCst);
+        Ok(done)
     }
 
     /// How many PASSIVE checkpoints this catalog has run. The writers' call sites are checked through it: a lane's round,
@@ -73,22 +88,49 @@ impl Catalog {
         self.passive.load(Ordering::SeqCst)
     }
 
-    /// The WAL file's size in bytes: `0` for an in-memory catalog, which has none.
+    /// The WAL file's size in bytes: `0` for an in-memory catalog, which has none (`pg_dbfile::wal_bytes`).
     pub fn wal_bytes(&self) -> Result<u64> {
-        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else { return Ok(0) };
-        Ok(std::fs::metadata(format!("{path}-wal")).map(|m| m.len()).unwrap_or(0))
+        Ok(pg_dbfile::wal_bytes(&self.conn))
     }
 
     /// A PASSIVE checkpoint when the WAL is over `bytes`; `true` when it ran. For a writer that is not one of the three
     /// threads above and so has no round or drain to checkpoint at its end (the session's saves): its writes are bounded
-    /// by this, and the checkpoint is not a commit's.
+    /// by this, and the checkpoint is not a commit's. Recorded with the current span's name as its caller; see
+    /// [`Catalog::checkpoint_if_wal_over_by`].
     pub fn checkpoint_if_wal_over(&self, bytes: u64) -> Result<bool> {
+        self.checkpoint_if_wal_over_by(bytes, caller_here())
+    }
+
+    /// [`Catalog::checkpoint_if_wal_over`], its checkpoint recorded with `caller` ([`Catalog::checkpoint_passive_by`]).
+    pub fn checkpoint_if_wal_over_by(&self, bytes: u64, caller: &str) -> Result<bool> {
         if self.wal_bytes()? <= bytes {
             return Ok(false);
         }
-        self.checkpoint_passive()?;
+        self.checkpoint_passive_by(caller)?;
         Ok(true)
     }
+}
+
+/// The catalog files this process has opened, for the gauge `catalog.wal_ckpt_lag_frames`. Grows with the files opened
+/// (one in the app), not with the library.
+static CATALOG_FILES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Registers the gauge `catalog.wal_ckpt_lag_frames` (idempotent, as every gauge is) and adds `file`, a catalog file just
+/// opened (`None` in memory), to the files it reads. Its value is the sum over those files of the WAL frames no checkpoint
+/// has moved into the file yet, as this process last saw them (`pg_dbfile::wal_lag_frames`): the catalog turns the
+/// automatic checkpoint off (`SETTINGS`), so this is the lag its writers' checkpoints leave, and its growth between them.
+/// Derived from the commits' WAL hook and the checkpoints' result rows, so reading it costs no statement.
+pub(crate) fn register_wal_gauge(file: Option<&str>) {
+    if let Some(file) = file.filter(|f| !f.is_empty()) {
+        let mut files = CATALOG_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        if !files.contains(file) {
+            files.insert(file.to_owned());
+        }
+    }
+    pg_span::gauge("catalog.wal_ckpt_lag_frames", || {
+        let files = CATALOG_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        files.iter().map(|file| u64::from(pg_dbfile::wal_lag_frames(file))).sum()
+    });
 }
 
 impl Catalog {
@@ -605,6 +647,29 @@ mod tests {
         let c = Catalog::prepare(&dir.join("catalog.sqlite"), versions(), pg_platform::native::PATH_RULES).unwrap();
         let auto: i64 = c.conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0)).unwrap();
         assert_eq!(auto, 0);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A named PASSIVE checkpoint returns SQLite's row, and the WAL lag the commits made (the gauge
+    /// `catalog.wal_ckpt_lag_frames`'s share of this file) is gone once it moved every frame.
+    #[test]
+    fn a_passive_checkpoint_returns_its_row_and_the_lag_follows_it() {
+        let dir = pg_testkit::run_folder("scratch_catalog", "passive-row").unwrap();
+        let path = dir.join("catalog.sqlite");
+        let c = Catalog::prepare(&path, versions(), pg_platform::native::PATH_RULES).unwrap();
+        for i in 0..200 {
+            c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'taken_zone'", [format!("zone {i}")]).unwrap();
+        }
+        let file = c.file().unwrap().to_owned();
+        assert!(pg_dbfile::wal_lag_frames(&file) > 0, "the commits left frames no checkpoint moved");
+        let done = c.checkpoint_passive_by("test.passive-row").unwrap();
+        assert!(!done.busy, "{done:?}");
+        assert!(done.log_frames > 0 && done.frames_left() == 0, "every frame moved: {done:?}");
+        assert!(done.wal_bytes_before > 0, "{done:?}");
+        assert_eq!(c.passive_checkpoints(), 1, "a named checkpoint is counted as the others are");
+        assert_eq!(pg_dbfile::wal_lag_frames(&file), 0);
+        assert!(pg_span::read_gauges().iter().any(|(name, _)| *name == "catalog.wal_ckpt_lag_frames"));
         drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -70,7 +70,10 @@ struct HintState {
 
 impl Hint {
     /// A source's event: its key (when it has one) is read again, and the table is listed again.
+    /// Each event is a debug record (`mounts.event`: its kind and whether it named a volume), so a burst of device events
+    /// can be told from the read it caused.
     pub(crate) fn note(&self, event: Event) {
+        tracing::debug!(kind = ?event.kind, keyed = event.key.is_some(), "mounts.event");
         {
             let mut state = lock(&self.state);
             if let Some(key) = event.key {
@@ -78,19 +81,20 @@ impl Hint {
             }
             state.reasons |= RELIST;
         }
-        self.wake();
+        self.wake("event");
     }
 
     /// A late identity answer: the table is rebuilt from the kept listing.
     pub(crate) fn note_late(&self) {
+        tracing::debug!(kind = "late", "mounts.event");
         lock(&self.state).reasons |= REBUILD;
-        self.wake();
+        self.wake("late");
     }
 
     /// The records changed: the overlay is applied to the kept table again.
     pub(crate) fn note_records(&self) {
         lock(&self.state).reasons |= REMERGE;
-        self.wake();
+        self.wake("records");
     }
 
     /// A ticket: the table is read again, and the ticket is returned with its number (1 for the first request).
@@ -101,7 +105,8 @@ impl Hint {
             state.requested += 1;
             state.requested
         };
-        self.wake();
+        tracing::debug!(kind = "ticket", ticket = number, "mounts.event");
+        self.wake("ticket");
         number
     }
 
@@ -123,7 +128,7 @@ impl Hint {
     /// A retry after a failed read is due: the table is listed again.
     fn retry(&self) {
         lock(&self.state).reasons |= RELIST;
-        self.wake();
+        self.wake("retry");
     }
 
     /// Whether a read is pending.
@@ -136,11 +141,47 @@ impl Hint {
         let _ = self.svc.set(Arc::downgrade(svc));
     }
 
-    fn wake(&self) {
+    /// Wakes the mounts worker; `by` names the cause.
+    fn wake(&self, by: &'static str) {
         if let Some(svc) = self.svc.get().and_then(Weak::upgrade) {
-            svc.wake();
+            svc.wake_by(by);
         }
     }
+}
+
+/// The reasons of a read, as the log names them (`mounts.read`'s `reasons`).
+fn reason_names(reasons: u8) -> String {
+    let names: Vec<&str> = [(RELIST, "relist"), (REBUILD, "rebuild"), (REMERGE, "remerge")]
+        .into_iter()
+        .filter(|(bit, _)| reasons & bit != 0)
+        .map(|(_, name)| name)
+        .collect();
+    names.join("+")
+}
+
+/// The span of one read of the drives (`mounts.read`, info): its `reasons`, the `keys` it identifies again, and the `ticket`
+/// it covers; [`record_table`] and the caller add what it found (`mounts`, `unready`, `refused`, `visible`, `read_failed`). Its
+/// time is the span's own. The `mounts.list` and `mounts.identify` records of the reader's threads say which part was slow.
+fn read_span(reasons: u8, keys: usize, ticket: u64) -> tracing::Span {
+    pg_span::pg_span!(
+        tracing::Level::INFO,
+        "mounts.read",
+        reasons = %reason_names(reasons),
+        keys,
+        ticket,
+        mounts = tracing::field::Empty,
+        unready = tracing::field::Empty,
+        refused = tracing::field::Empty,
+        visible = tracing::field::Empty,
+        read_failed = tracing::field::Empty
+    )
+}
+
+/// Puts what a read found on its span (see [`read_span`]).
+fn record_table(span: &tracing::Span, table: &MountTable) {
+    span.record("mounts", table.mounts().len());
+    span.record("unready", table.unready().len());
+    span.record("refused", table.refusals().len());
 }
 
 /// A ticket for a read: it completes when a read that began after the ticket was asked for has finished.
@@ -204,7 +245,30 @@ impl Tickets {
     }
 
     /// Waits for `ticket` until `deadline`. `alive` tells whether the worker is still running.
+    ///
+    /// The waiter is parked meanwhile (`mounts_ticket`: it waits for the mounts worker by design), and the wait is a
+    /// `mounts.ticket_wait` record at its end (debug; info when it timed out or the watch stopped): the ticket, how it
+    /// ended, and how long it took.
     fn wait(&self, ticket: Ticket, deadline: Instant, alive: impl Fn() -> bool) -> Wait {
+        let began = Instant::now();
+        let outcome = {
+            let _parked = pg_span::parked_for("mounts_ticket");
+            self.wait_parked(ticket, deadline, alive)
+        };
+        let waited_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match outcome {
+            Wait::Read | Wait::Failed => {
+                tracing::debug!(ticket = ticket.0, outcome = ?outcome, waited_ms, "mounts.ticket_wait");
+            }
+            Wait::Timeout | Wait::Stopped => {
+                tracing::info!(ticket = ticket.0, outcome = ?outcome, waited_ms, "mounts.ticket_wait");
+            }
+        }
+        outcome
+    }
+
+    /// [`Tickets::wait`]'s wait, with the thread's mark held by the caller.
+    fn wait_parked(&self, ticket: Ticket, deadline: Instant, alive: impl Fn() -> bool) -> Wait {
         let mut done = lock(&self.done);
         loop {
             if let Some(outcome) = Self::outcome(&done, ticket.0) {
@@ -421,9 +485,20 @@ impl Shared {
     }
 
     /// The table was replaced visibly: the listeners are called (they only enqueue), the bus is published, and the records
-    /// are checked for names the table now has.
+    /// are checked for names the table now has. Said (`mounts.publish`, info): the table's mounts, unready and refused
+    /// points now, its generation, and the listeners told.
     fn publish(&self) {
+        let table = self.mounts.table();
         let listeners: Vec<Listener> = lock(&self.listeners).clone();
+        tracing::info!(
+            mounts = table.mounts().len(),
+            unready = table.unready().len(),
+            refused = table.refusals().len(),
+            known = table.known(),
+            generation = self.mounts.generation(),
+            listeners = listeners.len(),
+            "mounts.publish: the mount table changed"
+        );
         for listener in listeners {
             listener();
         }
@@ -432,7 +507,7 @@ impl Shared {
             bus.publish(());
         }
         if let Some(svc) = self.records_svc.get().and_then(Weak::upgrade) {
-            svc.wake();
+            svc.wake_by("published");
         }
     }
 }
@@ -466,7 +541,7 @@ impl MountWorker {
     fn run(mut self, waker: &Waker) {
         loop {
             let idle = self.retry_at.map(|at| at.saturating_duration_since(Instant::now()));
-            match waker.wait(idle) {
+            match waker.wait_for(idle, if self.retry_at.is_some() { "retry" } else { "wake" }) {
                 Woke::Quit => break,
                 Woke::Work => {}
                 // A retry is due: the table is listed again.
@@ -508,7 +583,14 @@ impl MountWorker {
             }
             return;
         }
-        match self.reader.read(&identify, relist) {
+        // The read is a `mounts.read` span: why it was made, the keys it identifies, the ticket it covers, and what it found.
+        let span = read_span(reasons, identify.len(), requested);
+        let _read = span.enter();
+        let read = self.reader.read(&identify, relist);
+        if let Ok(raw) = &read {
+            record_table(&span, raw);
+        }
+        match read {
             Ok(raw) => {
                 self.raw = raw;
                 self.failures = 0;
@@ -521,12 +603,14 @@ impl MountWorker {
                     self.shared.note(Note::Resolve(Trigger::Op(Op::Mounts)));
                 }
                 let visible = self.apply();
+                span.record("visible", visible);
                 self.shared.tickets.complete(requested, true);
                 if visible {
                     self.shared.publish();
                 }
             }
             Err(e) => {
+                span.record("read_failed", true);
                 // What the read was given is still owed: the next read does it, after the backoff.
                 self.shared.hint.merge_back(identify, reasons);
                 self.failures = self.failures.saturating_add(1);
@@ -575,13 +659,15 @@ impl MountWorker {
         self.writer.set(table).visible
     }
 
-    /// Waits out the rest of the gap since the last read, when events are pending. `stop` ends the wait.
+    /// Waits out the rest of the gap since the last read, when events are pending. `stop` ends the wait. The worker is
+    /// marked idle meanwhile (`pace`): it waits by design, so a burst of events is one read.
     fn pace(&self) {
         let Some(last) = self.last_start else { return };
         if !self.shared.hint.pending() {
             return;
         }
         let next = last + MIN_READ_GAP;
+        let _idle = pg_span::idle_for("pace");
         let mut cut = lock(&self.shared.gap_cut);
         while !*cut {
             let Some(left) = next.checked_duration_since(Instant::now()) else { break };
@@ -600,14 +686,23 @@ fn records_run(shared: &Shared, waker: &Waker) {
     let mut failures = 0;
     loop {
         let idle = owed.map(|at| at.saturating_duration_since(Instant::now()));
-        match waker.wait(idle) {
-            Woke::Quit => return,
-            Woke::Work | Woke::Idle => {}
+        let woke = waker.wait_for(idle, if owed.is_some() { "owed" } else { "wake" });
+        if woke == Woke::Quit {
+            return;
         }
         if waker.quitting() || shared.stopping.load(Ordering::SeqCst) {
             return;
         }
         let Some(catalogs) = lock(&shared.catalogs).clone() else { continue };
+        // Each pass is a span (`mounts.records`; a pass runs on a change of the table or the records, or when the owed
+        // writes' timer is due) that owns its transactions' tallies; each name written is a `mounts.name` record.
+        let by = match woke {
+            Woke::Idle => "owed",
+            _ => waker.woken_by().unwrap_or(pg_jobs::service::UNSPECIFIED),
+        };
+        let _pass =
+            pg_span::pg_span!(tracing::Level::INFO, "mounts.records", woken_by = by, failures, tally_scope = true)
+                .entered();
         if records_pass(shared, &catalogs) {
             owed = None;
             failures = 0;
@@ -648,7 +743,7 @@ fn records_pass(shared: &Shared, catalogs: &Catalogs) -> bool {
     if wrote {
         // The names changed the rows: they are loaded again at once, and the next pass finds nothing to change.
         if let Some(svc) = shared.records_svc.get().and_then(Weak::upgrade) {
-            svc.wake();
+            svc.wake_by("names_written");
         }
     }
     !owed
@@ -672,6 +767,13 @@ fn name_pass(catalogs: &Catalogs, table: &MountTable, records: &VolumeRecords) -
         }
         match catalogs.with_catalog(|c| c.name_volume(mount.volume, label, guid)) {
             Ok(changed) => {
+                tracing::info!(
+                    volume = mount.volume,
+                    label = label.unwrap_or_default(),
+                    guid,
+                    rows = changed,
+                    "mounts.name: a volume's name was written to its row"
+                );
                 wrote |= changed > 0;
                 owed |= changed == 0;
             }
@@ -715,7 +817,14 @@ impl MountWatch {
         reader.on_late(Arc::downgrade(&late));
         let mut pending = Vec::new();
         let mut read_failed = false;
-        let raw = match reader.read(&BTreeSet::new(), true) {
+        // The first read, on the caller's thread before the catalog opens (inside `app.open`): a `mounts.read` span too.
+        let first = read_span(RELIST, 0, 0);
+        let read = first.in_scope(|| reader.read(&BTreeSet::new(), true));
+        if let Ok(table) = &read {
+            record_table(&first, table);
+        }
+        drop(first);
+        let raw = match read {
             Ok(table) => table,
             Err(e) => {
                 tracing::warn!(error = %e, "the drives could not be read at start");
@@ -770,7 +879,7 @@ impl MountWatch {
                 hint.attach(&svc);
                 // A new service's first wait returns at once; this wake also covers an event that arrived before the
                 // handle was set.
-                svc.wake();
+                svc.wake_by(pg_jobs::service::START);
                 *lock(&watch.mounts_svc) = Some(svc);
             }
             Err(e) => {
@@ -825,7 +934,7 @@ impl MountWatch {
             Ok(svc) => {
                 let svc = Arc::new(svc);
                 let _ = self.shared.records_svc.set(Arc::downgrade(&svc));
-                svc.wake();
+                svc.wake_by(pg_jobs::service::START);
                 *lock(&self.records_svc) = Some(svc);
             }
             Err(e) => tracing::error!(error = %e, "the volume records worker could not start"),
@@ -855,7 +964,7 @@ impl MountWatch {
     /// Asks the records worker to load the volume rows again.
     pub fn request_records(&self) {
         if let Some(svc) = lock(&self.records_svc).as_ref() {
-            svc.wake();
+            svc.wake_by("records_asked");
         }
     }
 

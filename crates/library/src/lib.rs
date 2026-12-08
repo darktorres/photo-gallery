@@ -64,6 +64,17 @@ impl Error {
     pub(crate) fn step(what: impl Into<String>, source: impl std::error::Error + Send + Sync + 'static) -> Error {
         Error::Step { what: what.into(), source: Box::new(source) }
     }
+
+    /// The error's class in the log (`class` on a failure's record): which layer failed.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Error::Catalog(_) => "catalog",
+            Error::Cache(_) => "cache",
+            Error::Crop(_) => "crop",
+            Error::Pass(_) => "pass",
+            Error::Step { .. } => "step",
+        }
+    }
 }
 
 impl From<Error> for pg_jobs::failure::Failed {

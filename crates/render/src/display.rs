@@ -21,7 +21,7 @@ use pg_model::turns::Turns;
 /// The margin a DCT-scaled decode keeps over its target, per side: a decode at least `DECODE_MARGIN` times the target's
 /// width and height has `DECODE_MARGIN²` (16) times its pixels. The resize from such a decode matched a full decode with
 /// Lanczos3; not re-measured with MKS2021. The thumbnails' decode and the viewer's keep this margin.
-pub(crate) const DECODE_MARGIN: usize = 4;
+pub const DECODE_MARGIN: usize = 4;
 
 /// Decode `bytes` upright at the smallest DCT scale that keeps `min` (full size if the image is smaller) into a
 /// worker's buffers, which keep their capacity from file to file: the pixels go into `image`, oriented through

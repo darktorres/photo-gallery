@@ -5,6 +5,7 @@
 use core::pin::Pin;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use cxx_qt::{CxxQtThread, Threading};
 
@@ -30,8 +31,41 @@ impl<P: Default> Pending<P> {
 /// Queues `f` onto the Qt thread, to run on the object `thread` is for. The queue fails only when that object is gone (the
 /// window is closing), and then nothing is left to show the reply in, so the failure is ignored. This is the one place that
 /// rule is kept: every reply to the Qt thread goes through here.
+///
+/// So each handler that runs on the Qt thread is a span there (`ui.dispatch`, debug, owning its transactions' tallies): the
+/// object it is for, how long it waited in the Qt thread's queue (`queued_ms`), and its own time. A handler that holds the
+/// GUI thread for [`SLOW_DISPATCH`] or more is an info record (`ui.dispatch_slow`), whatever the level.
 pub fn deliver<T: Threading + 'static>(thread: &CxxQtThread<T>, f: impl FnOnce(Pin<&mut T>) + Send + 'static) {
-    let _ = thread.queue(f);
+    let queued = Instant::now();
+    let _ = thread.queue(move |object: Pin<&mut T>| dispatched(queued, object, f));
+}
+
+/// Runs `f` on the Qt thread's `object` as the `ui.dispatch` span says ([`deliver`]); `queued` is when it was queued.
+fn dispatched<T: 'static>(queued: Instant, object: Pin<&mut T>, f: impl FnOnce(Pin<&mut T>)) {
+    let began = Instant::now();
+    let object_name = short_type_name::<T>();
+    let queued_ms = millis(began.saturating_duration_since(queued));
+    let span =
+        pg_span::pg_span!(tracing::Level::DEBUG, "ui.dispatch", object = object_name, queued_ms, tally_scope = true);
+    span.in_scope(|| f(object));
+    let ran = began.elapsed();
+    if ran >= SLOW_DISPATCH {
+        tracing::info!(object = object_name, queued_ms, ran_ms = millis(ran), "ui.dispatch_slow");
+    }
+}
+
+/// A handler on the Qt thread this slow is said (`ui.dispatch_slow`): the window did not paint meanwhile.
+pub const SLOW_DISPATCH: Duration = Duration::from_millis(100);
+
+/// The last segment of `T`'s path (`GalleryModel`, not the module path), for the records.
+fn short_type_name<T>() -> &'static str {
+    let full = std::any::type_name::<T>();
+    full.rsplit("::").next().unwrap_or(full)
+}
+
+/// Milliseconds of `d`, saturated, for the records.
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Locks `shared`, the pending changes, for the pump and the Qt thread. A poisoned lock is taken as it is, so the changes
@@ -61,7 +95,7 @@ where
         .spawn(move || {
             // The wait for the bus's next change is idle: the thread has nothing to do until it comes.
             let mut next = move || {
-                let _idle = pg_span::idle();
+                let _idle = pg_span::idle_for("pump_wait");
                 recv()
             };
             while let Some(change) = next() {
@@ -73,7 +107,9 @@ where
                 };
                 if queue {
                     let pending = Arc::clone(&shared);
-                    if thread.queue(move |object| run(object, pending)).is_err() {
+                    let queued = Instant::now();
+                    let handle = move |object: Pin<&mut T>| dispatched(queued, object, |object| run(object, pending));
+                    if thread.queue(handle).is_err() {
                         break;
                     }
                 }

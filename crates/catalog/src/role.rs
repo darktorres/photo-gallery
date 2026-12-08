@@ -9,7 +9,8 @@
 pub enum Role {
     /// The application's own handle on the catalog, the one its window reads and its writes go through.
     Keeper,
-    /// A pooled connection that makes short reads and writes on the application's threads.
+    /// A pooled connection that makes short reads and writes on the application's threads (`Catalogs::with_catalog` in the
+    /// app: the image providers' fetches, the mount records' volume names, the views' checkpoint).
     Pool,
     /// A long grid or facet read on a connection of its own (`Catalog::reader`), which gives its pages back after each read.
     Grid,
@@ -17,8 +18,12 @@ pub enum Role {
     Inbox,
     /// One background lane (one per physical drive) running its passes.
     Lane,
-    /// The background coordinator: lane scheduling and the services that park lanes.
+    /// The background coordinator: lane scheduling and the services that park lanes. The jobs that run beside it on
+    /// threads of their own open with their own roles ([`Role::Removal`], [`Role::Crop`], [`Role::Upgrade`]).
     Coordinator,
+    /// The crop and cut jobs (`pg_crop`): their reads of the files to save or cut, the cut's presence check (on a
+    /// connection of its own), and their writes.
+    Crop,
     /// The PDQ pairing pass's reads and its writes (`pg_import::pairs`).
     Pairing,
     /// The preparation at startup (`Catalog::prepare`), while it brings the catalog to this build.
@@ -28,11 +33,13 @@ pub enum Role {
     Rebuild,
     /// The version recomputes' steps (`upgrade`, step 2.5).
     Upgrade,
-    /// A root removal's hide and delete steps (`removal`, step 3.4).
+    /// A root removal's hide and delete steps (`removal`, step 3.4): the removal job's connections (the hide job, the
+    /// delete job, the startup sweep of the cache's orphans, and the park of the removals an earlier run left).
     Removal,
     /// The roots reader (`roots`): the folder and file listings a scan compares against.
     RootsReader,
-    /// The name index's feeder (`names.sqlite`, step 7.16).
+    /// The name index's feeder (`names.sqlite`, BOUNDED_MEMORY_PLAN step 7.16, not built yet). Not the volume names the
+    /// mount records write (`name_volume`): those go through the app's pool ([`Role::Pool`]).
     Names,
     /// The journal watch's read-only reader (step 3.9). It never writes.
     Watch,
@@ -66,6 +73,7 @@ impl Role {
             | Role::Inbox
             | Role::Lane
             | Role::Coordinator
+            | Role::Crop
             | Role::Upgrade
             | Role::Removal
             | Role::Names
@@ -89,6 +97,7 @@ impl Role {
             Role::Inbox => "inbox",
             Role::Lane => "lane",
             Role::Coordinator => "coordinator",
+            Role::Crop => "crop",
             Role::Pairing => "pairing",
             Role::Prepare => "prepare",
             Role::Rebuild => "rebuild",
@@ -116,6 +125,7 @@ mod tests {
             Role::Inbox,
             Role::Lane,
             Role::Coordinator,
+            Role::Crop,
             Role::Pairing,
             Role::Prepare,
             Role::Rebuild,

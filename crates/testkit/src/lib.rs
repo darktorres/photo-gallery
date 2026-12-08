@@ -9,8 +9,9 @@
 #![forbid(unsafe_code)]
 
 mod capture;
-// The capture's items have one public path, the root: `pg_testkit::capture(...)`, `pg_testkit::Captured`, `pg_testkit::Kind`.
-pub use capture::{Captured, Kind, capture};
+// The capture's items have one public path, the root: `pg_testkit::capture(...)`, `pg_testkit::Captured`, `pg_testkit::Kind`,
+// `pg_testkit::capture_records(...)`, `pg_testkit::assert_coverage(...)`.
+pub use capture::{Captured, Kind, assert_coverage, capture, capture_records, coverage, own_records};
 pub mod holder;
 pub mod inputs;
 

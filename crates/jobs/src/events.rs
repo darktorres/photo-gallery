@@ -123,7 +123,7 @@ impl<E> Subscription<E> {
             if queue.closed {
                 return None;
             }
-            let _idle = pg_span::idle();
+            let _idle = pg_span::idle_for("bus event");
             queue = self.inbox.ready.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
     }

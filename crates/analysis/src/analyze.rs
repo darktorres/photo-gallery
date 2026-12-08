@@ -2,11 +2,12 @@
 //! decoding. The pixel work (the duplicate hashes, the thumbnails, the placeholders, the borders) is a pass of its own
 //! after the import.
 
-use crate::{Error, Result, count_failure, side};
+use crate::{Error, Failures, Result, count_failure, side};
 use pg_model::turns::Turns;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::borders::{self, Detector};
 use crate::pdq;
@@ -25,24 +26,59 @@ use pg_model::format::Format;
 /// not for the whole file (section 7: about 6 s per GB on a hard disk).
 pub const HASH_CHUNK: usize = 1 << 20;
 
+// The steps of a file's analysis and hashing, inside the worker's `pipeline.work` (or `pipeline.streamed`) step: nested.
+/// The import: the container's metadata (`Meta::read`).
+const META: pg_span::Class = pg_span::Class::nested("analysis.meta");
+/// The import: the decoder's dimensions and orientation, from the header.
+const DIMS: pg_span::Class = pg_span::Class::nested("analysis.dims");
+/// The import: a video's probe through FFmpeg (its disk I/O included).
+const PROBE: pg_span::Class = pg_span::Class::nested("analysis.probe");
+/// The Hashes pass: the decode at the hashing size.
+const DECODE: pg_span::Class = pg_span::Class::nested("hashes.decode");
+/// The Hashes pass: the file's content hash (BLAKE3 of its bytes).
+const FILE_HASH: pg_span::Class = pg_span::Class::nested("hashes.file_hash");
+/// The Hashes pass: the fit to PDQ's size, the eight PDQ hashes and the pixel hash.
+const PDQ: pg_span::Class = pg_span::Class::nested("hashes.pdq");
+/// The Hashes pass: one chunk of a video's file read for its hash (items: its bytes).
+const VIDEO_READ: pg_span::Class = pg_span::Class::nested("hashes.video_read");
+/// The Hashes pass: one chunk of a video's file hashed (items: its bytes).
+const VIDEO_HASH: pg_span::Class = pg_span::Class::nested("hashes.video_hash");
+/// The borders pass: the metadata, the full-size decode, and the detection.
+const BORDERS_META: pg_span::Class = pg_span::Class::nested("borders.meta");
+const BORDERS_DECODE: pg_span::Class = pg_span::Class::nested("borders.decode");
+const BORDERS_DETECT: pg_span::Class = pg_span::Class::nested("borders.detect");
+
 /// The content hash of a file streamed from `path`, for a video (not read whole): `FileHash::of` its bytes, read in
-/// chunks of [`HASH_CHUNK`] with `stopped` asked before each. `None` when it said stop first: not hashed yet.
+/// chunks of [`HASH_CHUNK`] with `stopped` asked before each. `None` when it said stop first: not hashed yet. Each chunk
+/// is a tick, a `hashes.video_read` and a `hashes.video_hash` step (items: its bytes), so a long video's hash moves and
+/// its I/O is told from its hashing.
 fn file_hash_of(path: &Path, stopped: &dyn Fn() -> bool) -> io::Result<Option<FileHash>> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut chunk = vec![0u8; HASH_CHUNK];
+    let mut total = 0u64;
     loop {
         if stopped() {
             return Ok(None);
         }
-        let read = match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+        let read = {
+            let mut step = pg_span::tally_timer(VIDEO_READ);
+            let read = match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            step.items(u64::try_from(read).unwrap_or(u64::MAX));
+            read
         };
+        pg_span::tick();
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        let mut step = pg_span::tally_timer(VIDEO_HASH);
         hasher.update(chunk.get(..read).unwrap_or_default());
+        step.items(u64::try_from(read).unwrap_or(u64::MAX));
     }
+    pg_span::trace("hashes.video_bytes", total);
     Ok(Some(FileHash(*hasher.finalize().as_bytes())))
 }
 
@@ -61,6 +97,8 @@ pub struct Analyzer {
     pdq_in: Rgb,
     /// What reading each file's metadata works in.
     meta: MetaScratch,
+    /// The pass's count of failures by class, when the pass keeps one ([`Analyzer::with_failures`]).
+    failures: Option<Arc<Failures>>,
 }
 
 /// What a worker keeps of each buffer: a 32 MP RGB image's pixels. A larger file's are freed once it is done. The analysis
@@ -80,26 +118,57 @@ impl Analyzer {
             spare: Vec::new(),
             pdq_in: Rgb::default(),
             meta: MetaScratch::default(),
+            failures: None,
         })
+    }
+
+    /// [`Analyzer::new`], counting its failures by class in `failures` too: a pass's workers share one, and the pass
+    /// reports its totals when it ends ([`Failures::log`]).
+    pub fn with_failures(failures: Arc<Failures>) -> Result<Analyzer> {
+        let mut analyzer = Analyzer::new()?;
+        analyzer.failures = Some(failures);
+        Ok(analyzer)
+    }
+
+    /// Counts a failure: in the process's count by class (`pg_platform::diag`), and in the pass's, if it keeps one.
+    fn count(&self, error: &Error) {
+        count_failure(error.class(), error);
+        if let Some(failures) = &self.failures {
+            failures.add(error);
+        }
     }
 
     /// The import's analysis of an image, from its header alone: no pixels are decoded. `turns`: the file's catalog
     /// rotation (quarter turns clockwise), part of what "upright" means.
     pub fn analyze(&mut self, bytes: &[u8], turns: Turns) -> Result<Analysis> {
-        self.analyze_image(bytes, turns).inspect_err(|e| count_failure(e.class(), e))
+        let analyzed = self.analyze_image(bytes, turns);
+        if let Err(e) = &analyzed {
+            self.count(e);
+        }
+        analyzed
     }
 
     /// The import's analysis of a video: upright size, duration, codec, recording date and frame count, from the
-    /// container's headers (`pg_video::probe`). The poster frame is decoded later, by the thumbnail and placeholder
-    /// passes. `turns` is the catalog rotation.
+    /// container's headers (`pg_video::probe`, an `analysis.probe` step). The poster frame is decoded later, by the
+    /// thumbnail and placeholder passes. `turns` is the catalog rotation.
     pub fn video(&mut self, path: &Path, turns: Turns) -> Result<Analysis> {
-        analyze_video(path, turns).inspect_err(|e| count_failure(e.class(), e))
+        let analyzed = {
+            let _step = pg_span::tally_timer(PROBE);
+            analyze_video(path, turns)
+        };
+        if let Err(e) = &analyzed {
+            self.count(e);
+        }
+        analyzed
     }
 
     /// The duplicate hashes of an image, for the Hashes pass: decoded at the hashing size, and the same values whenever
     /// they are made.
     pub fn hash_image(&mut self, bytes: &[u8], turns: Turns) -> Result<HashedImage> {
-        let result = self.hash_decoded(bytes, turns).inspect_err(|e| count_failure(e.class(), e));
+        let result = self.hash_decoded(bytes, turns);
+        if let Err(e) = &result {
+            self.count(e);
+        }
         self.trim();
         result
     }
@@ -109,13 +178,21 @@ impl Analyzer {
     pub fn video_file_hash(&self, path: &Path, stopped: &dyn Fn() -> bool) -> Result<Option<FileHash>> {
         file_hash_of(path, stopped)
             .map_err(|source| Error::Read { path: path.to_path_buf(), source })
-            .inspect_err(|e| count_failure(e.class(), e))
+            .inspect_err(|e| self.count(e))
     }
 
+    /// The import's analysis: the format sniffed, then the metadata (`analysis.meta`) and the dimensions from the header
+    /// (`analysis.dims`), each a step of its own.
     fn analyze_image(&mut self, bytes: &[u8], turns: Turns) -> Result<Analysis> {
         let format = Format::sniff(bytes).ok_or(Error::Invalid("unknown image format"))?;
-        let meta = Meta::read(bytes, format, &mut self.meta);
-        let dims = self.decoder.dimensions(bytes, format, meta.orientation, turns)?;
+        let meta = {
+            let _step = pg_span::tally_timer(META);
+            Meta::read(bytes, format, &mut self.meta)
+        };
+        let dims = {
+            let _step = pg_span::tally_timer(DIMS);
+            self.decoder.dimensions(bytes, format, meta.orientation, turns)?
+        };
         Ok(Analysis {
             version: pg_model::versions::IMPORT_VERSION,
             orientation: dims.orientation,
@@ -128,32 +205,60 @@ impl Analyzer {
         })
     }
 
-    /// Decodes an image for its duplicate hashes, at the hashing decode's size.
+    /// Decodes an image for its duplicate hashes, at the hashing decode's size: the metadata (`analysis.meta`), the decode
+    /// (`hashes.decode`), the file's content hash (`hashes.file_hash`) and the PDQ and pixel hashes (`hashes.pdq`), each a
+    /// step of its own.
     fn hash_decoded(&mut self, bytes: &[u8], turns: Turns) -> Result<HashedImage> {
         let format = Format::sniff(bytes).ok_or(Error::Invalid("unknown image format"))?;
-        let meta = Meta::read(bytes, format, &mut self.meta);
+        let meta = {
+            let _step = pg_span::tally_timer(META);
+            Meta::read(bytes, format, &mut self.meta)
+        };
         let min = MinSize::Sides(DECODE_MIN_LONG, DECODE_MIN_SHORT);
         let (image, spare) = (&mut self.image, &mut self.spare);
-        let info =
-            self.decoder.decode_into(bytes, Request { format, exif: meta.orientation, min, turns }, image, spare)?;
-        let hashes =
-            image_hashes(FileHash::of(bytes), &self.image, &mut self.resizer, &mut self.pdq_in, &mut self.hasher)?;
+        let info = {
+            let _step = pg_span::tally_timer(DECODE);
+            self.decoder.decode_into(bytes, Request { format, exif: meta.orientation, min, turns }, image, spare)?
+        };
+        let file = {
+            let mut step = pg_span::tally_timer(FILE_HASH);
+            step.items(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            FileHash::of(bytes)
+        };
+        let hashes = {
+            let _step = pg_span::tally_timer(PDQ);
+            image_hashes(file, &self.image, &mut self.resizer, &mut self.pdq_in, &mut self.hasher)?
+        };
         Ok(HashedImage { hashes, jpeg_fallback: info.jpeg_fallback })
     }
 
     /// The borders of a file ([`borders::detect`] on its stored pixels, at full size), looked for after the
     /// import, in a pass of their own. `None` for animated images and images too small to look at.
     pub fn borders(&mut self, bytes: &[u8], turns: Turns) -> Result<FileBorders> {
-        let result = self.find_borders(bytes, turns).inspect_err(|e| count_failure(e.class(), e));
+        let result = self.find_borders(bytes, turns);
+        if let Err(e) = &result {
+            self.count(e);
+        }
         self.trim();
         result
     }
 
+    /// The borders: the metadata (`borders.meta`), the full-size decode (`borders.decode`) and the detection
+    /// (`borders.detect`), each a step of its own.
     fn find_borders(&mut self, bytes: &[u8], turns: Turns) -> Result<FileBorders> {
         let format = Format::sniff(bytes).ok_or(Error::Invalid("unknown image format"))?;
-        let meta = Meta::read(bytes, format, &mut self.meta);
+        let meta = {
+            let _step = pg_span::tally_timer(BORDERS_META);
+            Meta::read(bytes, format, &mut self.meta)
+        };
         let request = Request { format, exif: meta.orientation, min: MinSize::Full, turns };
-        let info = self.decoder.decode_stored_into(bytes, request, &mut self.image)?;
+        let info = {
+            // Items: the pixels decoded (the stored size: the decode is full size).
+            let mut step = pg_span::tally_timer(BORDERS_DECODE);
+            let info = self.decoder.decode_stored_into(bytes, request, &mut self.image)?;
+            step.items(u64::from(info.full_width).saturating_mul(u64::from(info.full_height)));
+            info
+        };
         let frames = meta.frames;
         // The stored size, upright as `analysis.width/height` are (the crop's cut is of the stored pixels).
         let (width, height) = if info.orientation.swaps_axes() {
@@ -162,7 +267,10 @@ impl Analyzer {
             (info.full_width, info.full_height)
         };
         let borders = (frames <= 1 && pg_model::num::index(width.min(height)) >= detection::MIN_SIDE)
-            .then(|| self.detector.detect(&self.image, &borders::Params::default()))
+            .then(|| {
+                let _step = pg_span::tally_timer(BORDERS_DETECT);
+                self.detector.detect(&self.image, &borders::Params::default())
+            })
             .transpose()?;
         // Not looked for: animated, or too small to look at (the catalog stores none for it).
         let outcome = if borders.is_some() { "detected" } else { "not_looked_for" };

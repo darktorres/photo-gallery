@@ -22,6 +22,8 @@ pg-log = { path = "../log" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
 pg-render = { path = "../render" }
+# The image providers' Qt pool threads are named for the log and the watchdog (`pg_span::set_thread_label`).
+pg-span = { path = "../span" }
 pg-wording = { path = "../wording" }
 cxx.workspace = true
 thiserror.workspace = true

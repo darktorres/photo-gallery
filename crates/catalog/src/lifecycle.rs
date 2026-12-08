@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use pg_model::num::count_u64;
 use pg_model::rules::PathRules;
+use pg_span::Counts;
 
 use crate::core::Catalog;
 use crate::error::{Error, Result};
@@ -563,29 +564,77 @@ impl Catalog {
 /// of `page` rows, each page one write transaction. Each page moves `meta.log_horizon` to the newest seq it deleted (the
 /// largest seen, so it never moves back), so a client whose list is at a number at or above the horizon has every change
 /// after that number in the log: a change older than the horizon may have left the log. Returns the rows deleted.
+///
+/// The log is never counted whole (D-9: a `count(*)` walks every page of the table in one step that no progress tick
+/// sees, and the table can hold far more than `keep` rows after a large removal). Two seeks from its newest end decide
+/// instead, each walking at most `keep` rows, stepped and named: whether a row older than the newest `keep` is there (the
+/// prune is owed), and the seq of the newest row that goes (the one just older than the newest `to`). The pages then
+/// delete from the oldest row up to that seq, so the work is bounded by `keep` plus the rows deleted, not by the table.
+///
+/// The span `scan.prune_log` covers it, with `items` the rows deleted (live, a page at a time), `owed` whether a prune
+/// was owed, and `pages` the pages deleted.
 fn prune_log(conn: &Connection, keep: i64, to: i64, page: usize) -> Result<u64> {
-    let rows: i64 = conn.query_row("SELECT count(*) FROM files_log", [], |r| r.get(0))?;
-    if rows <= keep {
+    let span = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "scan.prune_log",
+        owed = tracing::field::Empty,
+        pages = tracing::field::Empty
+    );
+    let _entered = span.enter();
+    let live = pg_span::live(&span);
+    // The row just older than the newest `keep`: when there is one, the log holds more than `keep` rows.
+    let over_keep: Option<i64> = {
+        let _statement = pg_span::in_statement("scan.prune_log.over_keep");
+        conn.query_row("SELECT seq FROM files_log ORDER BY seq DESC LIMIT 1 OFFSET ?1", [keep.max(0)], |r| r.get(0))
+            .optional()?
+    };
+    span.record("owed", over_keep.is_some());
+    if over_keep.is_none() {
+        span.items(0);
         return Ok(0);
     }
+    // The newest row that goes: the one just older than the newest `to`, which stay.
+    let last: Option<i64> = {
+        let _statement = pg_span::in_statement("scan.prune_log.cut");
+        conn.query_row("SELECT seq FROM files_log ORDER BY seq DESC LIMIT 1 OFFSET ?1", [to.max(0)], |r| r.get(0))
+            .optional()?
+    };
+    let Some(last) = last else {
+        span.items(0);
+        return Ok(0);
+    };
     let page = i64::try_from(page).unwrap_or(i64::MAX).max(1);
-    let mut left = rows - to;
     let mut pruned: u64 = 0;
-    while left > 0 {
+    let mut pages: u64 = 0;
+    loop {
         let tx = write_transaction(conn)?;
-        // The oldest rows of this page: the page's newest seq is the largest of them, and every row at or below it is one of them.
-        let newest: Option<i64> = tx.query_row(
-            "SELECT max(seq) FROM (SELECT seq FROM files_log ORDER BY seq LIMIT ?1)",
-            [page.min(left)],
-            |r| r.get(0),
-        )?;
+        // The oldest rows up to the cut, a page of them: the page's newest seq is the largest, and every row at or below it
+        // is one of them.
+        let newest: Option<i64> = {
+            let _statement = pg_span::in_statement("scan.prune_log.page");
+            tx.query_row(
+                "SELECT max(seq) FROM (SELECT seq FROM files_log WHERE seq <= ?1 ORDER BY seq LIMIT ?2)",
+                [last, page],
+                |r| r.get(0),
+            )?
+        };
         let Some(newest) = newest else { break };
-        let deleted = tx.execute("DELETE FROM files_log WHERE seq <= ?1", [newest])?;
+        let deleted = {
+            let _statement = pg_span::in_statement("scan.prune_log.delete");
+            tx.execute("DELETE FROM files_log WHERE seq <= ?1", [newest])?
+        };
         tx.execute("UPDATE meta SET value = max(value, ?1) WHERE key = 'log_horizon'", [newest])?;
         tx.commit()?;
         pruned += count_u64(deleted);
-        left -= i64::try_from(deleted).unwrap_or(i64::MAX);
+        pages += 1;
+        live.items(count_u64(deleted));
+        pg_span::tick();
+        if newest >= last {
+            break;
+        }
     }
+    span.record("pages", pages);
+    span.items(pruned);
     Ok(pruned)
 }
 
@@ -641,6 +690,43 @@ mod log_prune_tests {
         // A later prune under the keep does nothing, and the horizon does not move back.
         assert_eq!(prune_log(&c.conn, 20, 12, 4).unwrap(), 0);
         assert_eq!(horizon(&c.conn), 13);
+    }
+
+    /// A log with gaps in its seqs (the change numbers its rows took are shared with every other change) is pruned by its
+    /// rows, not by its seqs: the newest `to` rows stay, whatever their numbers.
+    #[test]
+    fn a_log_with_gaps_keeps_its_newest_rows() {
+        let c = rooted(PathRules::Posix);
+        c.conn
+            .execute(
+                "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 30)
+                 INSERT INTO files_log(seq, link_id, kind) SELECT i * 10, 1, 'removed' FROM k",
+                [],
+            )
+            .unwrap();
+        assert_eq!(prune_log(&c.conn, 20, 5, 7).unwrap(), 25);
+        assert_eq!(seqs(&c.conn), (26..=30).map(|i| i * 10).collect::<Vec<i64>>());
+        assert_eq!(horizon(&c.conn), 250);
+    }
+
+    /// The prune is the span `scan.prune_log`: whether a prune was owed, the pages and the rows it deleted; a log at or
+    /// under its keep records the span with nothing owed.
+    #[test]
+    fn a_prune_is_recorded_as_its_span() {
+        let c = rooted(PathRules::Posix);
+        log_of(&c.conn, 25);
+        let ((), records) = pg_testkit::capture(|| {
+            assert_eq!(prune_log(&c.conn, 20, 12, 4).unwrap(), 13);
+            assert_eq!(prune_log(&c.conn, 20, 12, 4).unwrap(), 0);
+        });
+        // The capture takes every thread's records, so this test's prune is found by its count (no other test prunes 13
+        // rows while it runs); a prune that owed nothing can be any test's, and one is this test's.
+        let prunes: Vec<_> =
+            records.iter().filter(|r| r.kind == pg_testkit::Kind::Close && r.name == "scan.prune_log").collect();
+        let owed = prunes.iter().find(|r| r.field("items") == Some("13")).expect("the owed prune's span");
+        assert_eq!(owed.field("owed"), Some("true"));
+        assert_eq!(owed.field("pages"), Some("4"), "pages of 4, 4, 4 and 1 rows");
+        assert!(prunes.iter().any(|r| r.field("owed") == Some("false")), "the prune under its keep: {prunes:?}");
     }
 }
 

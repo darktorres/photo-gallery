@@ -33,11 +33,57 @@ use pg_model::ids::FileId;
 use pg_model::num::count_u64;
 use pg_model::size::ThumbHeight;
 use pg_model::turns::Turns;
+use pg_span::{Class as Step, TallyHandle};
 use pg_spill::SpillDir;
 use pg_spill::extsort::{DEFAULT_SORT_BUFFER, ExtSort, Sorted};
 use pg_thumbcache::{EntryRow, Marks, Snapshot, Source, ThumbCache, ThumbWork, WalkKey};
 
 use crate::error::{Error, Result};
+
+/// The changes' merge of the catalog's candidates with the cache's entries, on the pass's thread before its phase. Nested:
+/// inside the pass's setup step. Items: the owed files it kept.
+const MERGE: Step = Step::nested("thumbs.pending.merge");
+/// The changes' first spill: the owed files held in RAM moved to the external sort, once they outgrew a page.
+const SPILL: Step = Step::nested("thumbs.pending.spill");
+/// The changes' sort: the external sort's runs merged into the order the feed reads.
+const SORT: Step = Step::nested("thumbs.pending.sort");
+/// A walk's page of catalog rows (the keyset seek of `files_present_order`), under the pipeline's feed step. Items: rows.
+const WALK_PAGE: Step = Step::nested("thumbs.feed.walk_page");
+/// A walk page's probes of the cache's entries at the height (one index probe per row). Items: the rows probed.
+const ENTRIES: Step = Step::nested("thumbs.feed.entries");
+/// The changes' read-back of a page from the external sort. Items: the files read.
+const SORTED_READ: Step = Step::nested("thumbs.feed.sorted_read");
+/// The memo check of a batch about to be handed out (`ThumbCache::full_memo_matches`).
+const MEMO: Step = Step::nested("thumbs.feed.memo");
+/// The catalog rows a walk examined: the feed's own count, logged with the pass's end (the pass reads it by its class).
+pub(crate) const EXAMINED: Step = Step::flow("thumbs.flow.examined");
+/// The files the feed handed out: the whole of the thumbnail pass's balance (the pass reads it by its class).
+pub(crate) const FED: Step = Step::flow("thumbs.flow.fed");
+
+/// The feed's tallies: handles on the pass's span, given to the feed with [`Owed::count_into`]. A feed that is not a
+/// pass's (the bench's, a test's) keeps the inert ones it starts with.
+struct FeedTallies {
+    walk_page: TallyHandle,
+    entries: TallyHandle,
+    sorted_read: TallyHandle,
+    memo: TallyHandle,
+    examined: TallyHandle,
+    fed: TallyHandle,
+}
+
+impl FeedTallies {
+    fn new(span: &tracing::Span) -> FeedTallies {
+        let on = |class| pg_span::tally_handle(span, class);
+        FeedTallies {
+            walk_page: on(WALK_PAGE),
+            entries: on(ENTRIES),
+            sorted_read: on(SORTED_READ),
+            memo: on(MEMO),
+            examined: on(EXAMINED),
+            fed: on(FED),
+        }
+    }
+}
 
 /// The files one batch of a pass takes: the thumbnail pass's and the placeholder pass's (`placeholders`). It lives here, with
 /// the work the batches are cut from, so the crate root and the placeholder pass both name it without a cycle through the root.
@@ -166,6 +212,8 @@ fn changes<'a>(
     let mut bad = Bad::new(sort_root(catalog), rows);
     let mut bad_error: Option<Error> = None;
     let mut entry_error: Option<pg_thumbcache::Error> = None;
+    let mut merge_step = pg_span::tally_timer(MERGE);
+    let merging = pg_span::in_statement("thumbs.pending.merge");
     let read = cache
         .with_entries(height, |next| {
             let mut entry = pull(next, &mut entry_error);
@@ -204,6 +252,9 @@ fn changes<'a>(
             })
         })
         .map_err(Error::CacheRead)?;
+    drop(merging);
+    merge_step.items(count_u64(kept.count));
+    drop(merge_step);
     if let Some(e) = entry_error {
         return Err(Error::CacheRead(e));
     }
@@ -323,7 +374,7 @@ fn own_catalog(catalog: &Catalog) -> Result<Catalog> {
             source: std::io::Error::other("the catalog is in memory"),
         });
     };
-    Ok(Catalog::open(Path::new(file), pg_platform::native::PATH_RULES, Role::Pool)?)
+    Ok(Catalog::open_for(Path::new(file), pg_platform::native::PATH_RULES, Role::Pool, "thumbs.pending")?)
 }
 
 /// Maps a sort's error into the pass's.
@@ -430,6 +481,9 @@ impl Kept {
         }
         self.memory.push(item);
         if self.memory.len() > self.rows {
+            let mut spill = pg_span::tally_timer(SPILL);
+            spill.items(count_u64(self.memory.len()));
+            tracing::info!(rows = count_u64(self.memory.len()), "thumbs.pending.spill");
             let dir = SpillDir::create(&self.root.join(sort_folder_name())).map_err(sort_error)?;
             let mut sort = ExtSort::new(dir, DEFAULT_SORT_BUFFER, by_key);
             for item in self.memory.drain(..) {
@@ -447,7 +501,11 @@ impl Kept {
                 self.memory.sort_by_key(|item| (item.volume, item.place, item.work.id.get()));
                 Ok(Stored::Memory(self.memory))
             }
-            Some(sort) => Ok(Stored::Sorted(sort.merge_reduce::<Reduce>(no_reduce).map_err(sort_error)?)),
+            Some(sort) => {
+                let mut sorting = pg_span::tally_timer(SORT);
+                sorting.items(count_u64(self.count));
+                Ok(Stored::Sorted(sort.merge_reduce::<Reduce>(no_reduce).map_err(sort_error)?))
+            }
         }
     }
 }
@@ -547,12 +605,26 @@ struct Walker {
 impl Walker {
     /// The next page of owed items: a page of rows of the volume being read, probed against the cache at `height`, or `None`
     /// when every volume has been read. A page may hold no owed item (all current), which is not the end.
-    fn page(&mut self, cache: &ThumbCache, height: ThumbHeight, rows: usize) -> Result<Option<Vec<Item>>> {
+    fn page(
+        &mut self,
+        cache: &ThumbCache,
+        height: ThumbHeight,
+        rows: usize,
+        tallies: &FeedTallies,
+    ) -> Result<Option<Vec<Item>>> {
         loop {
             let Some(&volume) = self.volumes.get(self.at) else {
                 return Ok(None);
             };
-            let read = self.catalog.thumb_walk_page(volume, self.after, rows)?;
+            // A pulse per page of the walk.
+            pg_span::tick();
+            let read = {
+                let mut step = tallies.walk_page.timer();
+                let _named = pg_span::in_statement("thumbs.feed.walk_page");
+                let read = self.catalog.thumb_walk_page(volume, self.after, rows)?;
+                step.items(count_u64(read.len()));
+                read
+            };
             let Some(last) = read.last() else {
                 // The volume is read: the next one starts at its own resume point.
                 self.at += 1;
@@ -568,8 +640,13 @@ impl Walker {
             if let Some(slot) = self.resume.get_mut(self.at) {
                 *slot = Some(last);
             }
+            tallies.examined.add(None, count_u64(read.len()));
             let ids: Vec<FileId> = read.iter().map(|row| row.id).collect();
-            let entries = cache.entries_at(height, &ids).map_err(Error::CacheRead)?;
+            let entries = {
+                let mut step = tallies.entries.timer();
+                step.items(count_u64(ids.len()));
+                cache.entries_at(height, &ids).map_err(Error::CacheRead)?
+            };
             let mut items = Vec::with_capacity(read.len());
             for (row, entry) in read.into_iter().zip(entries) {
                 match entry {
@@ -634,6 +711,8 @@ pub(crate) struct Owed<'a> {
     memo_full: bool,
     /// The rows of a page.
     rows: usize,
+    /// The feed's steps and counts, on the pass's span once it is given one ([`Owed::count_into`]).
+    tallies: FeedTallies,
 }
 
 impl<'a> Owed<'a> {
@@ -663,7 +742,13 @@ impl<'a> Owed<'a> {
             memo_due: 0,
             memo_full: false,
             rows: rows.max(1),
+            tallies: FeedTallies::new(&tracing::Span::none()),
         }
+    }
+
+    /// Counts the feed's steps and items into the pass's span (`span`, a tally scope).
+    pub(crate) fn count_into(&mut self, span: &tracing::Span) {
+        self.tallies = FeedTallies::new(span);
     }
 
     /// The catalog rows a walk has examined so far (a test's check that each row is read once).
@@ -692,7 +777,7 @@ impl<'a> Owed<'a> {
     /// nothing left to read.
     fn refill(&mut self) -> Result<()> {
         if let Some(walker) = self.walk.as_mut() {
-            match walker.page(self.cache, self.height, self.rows)? {
+            match walker.page(self.cache, self.height, self.rows, &self.tallies)? {
                 Some(items) => {
                     self.ctl.raise_total(count_u64(items.len()));
                     self.ready.extend(items);
@@ -700,6 +785,9 @@ impl<'a> Owed<'a> {
                 None => self.finished = true,
             }
         } else if let Some(sorted) = self.sorted.as_mut() {
+            let mut step = self.tallies.sorted_read.timer();
+            // A pulse per page read back from the sort.
+            pg_span::tick();
             let mut read = 0;
             while read < self.rows {
                 match sorted.next() {
@@ -716,6 +804,7 @@ impl<'a> Owed<'a> {
                     }
                 }
             }
+            step.items(count_u64(read));
         } else {
             self.finished = true;
         }
@@ -738,7 +827,13 @@ impl<'a> Owed<'a> {
             self.memo_due = self.handed + BATCH;
             if !self.ready.is_empty() {
                 let digest = batch_digest(self.ready.iter().take(BATCH).map(|item| (item.work.id, item.work.seq)));
-                if self.cache.full_memo_matches(digest).map_err(Error::CacheRead)? {
+                let matches = {
+                    let _memo = self.tallies.memo.timer();
+                    self.cache.full_memo_matches(digest).map_err(Error::CacheRead)?
+                };
+                if matches {
+                    // The feed ends here: the pass stops as cache-full without decoding the batch the cache rejected.
+                    tracing::info!(handed = count_u64(self.handed), "thumbs.memo_full");
                     self.memo_full = true;
                     self.shared.memo_full.store(true, AtomicOrdering::Relaxed);
                     self.ready.clear();
@@ -758,6 +853,7 @@ impl<'a> Owed<'a> {
         }
         let n = want.max(1).min(self.ready.len());
         self.handed += n;
+        self.tallies.fed.add(None, count_u64(n));
         Ok(Some(self.ready.drain(..n).collect()))
     }
 }

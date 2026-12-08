@@ -10,11 +10,18 @@
 //! Which pairs a picture owns: a pair (a, b) with `a < b` (by file id) is owned by `b` if `b` is owed, else by `a` (it is
 //! owed: the pass never pairs two pictures that owe nothing). The owner's slice is the one that queries it, so each pair
 //! is found and written once, and a picture is done only after every pair it owns is written.
+//!
+//! **Tracing.** The pass's span is `pairing.run` (inside the lane's `pass.pairing`), and its phase begins before the load,
+//! so the load and the store's build are in it. Each stage is a step of the thread it runs on, added as it ends: the load
+//! (`pairing.load`, on threads `pair-load-k`), the store (`pairing.store`, on `dedup-k-store`), each slice's join
+//! (`pairing.join`, on `pair-join-k`, with its parts `pairing.join_sort`, `_scan`, `_starved`, `_paused`), the lane
+//! thread's wait for it (`pairing.join_wait`, idle), each slice's sort (`pairing.sort`), and each write transaction's
+//! statements and commit (`pairing.write`, `pairing.commit`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::Result;
+use crate::{PassLevel, Result};
 use pg_catalog::{Catalog, PairingWork, PairsBatch};
 use pg_dedup::join::{JoinTimes, Joined, Joiner, Pair, Tuning};
 use pg_jobs::control::Control;
@@ -24,13 +31,30 @@ use pg_model::progress::PassPhase;
 use pg_platform::priority;
 use pg_span::Counts as _;
 
-/// The pairing's stage times, one occurrence each per pass, always timed: recorded from `PairStats::timings` at the end,
-/// as tallies of the pass's span.
-const LOAD: pg_span::Class = pg_span::Class { name: "pairing.load", timed: true, rollup: false };
-const STORE: pg_span::Class = pg_span::Class { name: "pairing.store", timed: true, rollup: false };
-const JOIN: pg_span::Class = pg_span::Class { name: "pairing.join", timed: true, rollup: false };
-const CLASS_WRITE: pg_span::Class = pg_span::Class { name: "pairing.write", timed: true, rollup: false };
-const COMMIT: pg_span::Class = pg_span::Class { name: "pairing.commit", timed: true, rollup: false };
+// The pairing's steps, on the threads they run on, added to the pass's span as each ends.
+/// The lane's thread: the probe of whether anything is owed.
+const PROBE: pg_span::Class = pg_span::Class::step("pairing.has_owed");
+/// The lane's thread: the load (the id sets read there while the parts scan `analysis`, and the wait for the parts).
+const LOAD: pg_span::Class = pg_span::Class::step("pairing.load");
+/// The lane's thread: the malformed pictures made pending again.
+const REPEND: pg_span::Class = pg_span::Class::step("pairing.repend");
+/// The lane's thread: the join's store built on its threads (the wait for them is idle).
+const STORE: pg_span::Class = pg_span::Class::step("pairing.store");
+/// A join's thread: one slice's join (items: its pairs).
+const JOIN: pg_span::Class = pg_span::Class::step("pairing.join");
+/// A slice's join's parts, summed over its team's threads (thread time): its sorts, its scans, its waits with nothing to
+/// take, and its time in the pass's control (a pause, mostly).
+const JOIN_SORT: pg_span::Class = pg_span::Class::nested("pairing.join_sort");
+const JOIN_SCAN: pg_span::Class = pg_span::Class::nested("pairing.join_scan");
+const JOIN_STARVED: pg_span::Class = pg_span::Class::nested("pairing.join_starved");
+const JOIN_PAUSED: pg_span::Class = pg_span::Class::nested("pairing.join_paused");
+/// The lane's thread: waiting for a slice's join (idle).
+const JOIN_WAIT: pg_span::Class = pg_span::Class::step("pairing.join_wait");
+/// The lane's thread: a slice's pairs sorted by owner (items: its pairs).
+const SORT: pg_span::Class = pg_span::Class::step("pairing.sort");
+/// The lane's thread: a write transaction's statements (items: its pairs), and its commit.
+const CLASS_WRITE: pg_span::Class = pg_span::Class::step("pairing.write");
+const COMMIT: pg_span::Class = pg_span::Class::step("pairing.commit");
 
 /// The owed pictures per slice of the join: bounds a slice's query side and pairs in memory, and makes the writes
 /// incremental. Every slice sorts the whole stored side again and sets up every probe again, so fewer, larger slices
@@ -146,38 +170,69 @@ impl Drop for AbortOnDrop<'_> {
 
 /// [`pair`] with `settings`.
 pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl: &Control) -> Result<PairStats> {
-    // The pass's span. Its stages are timed already (`PairStats::timings`), and are added from those at the end, as its
-    // tallies; its transactions' time is rolled up into it at each child's close.
-    let pass = pg_span::pg_span!(
-        tracing::Level::INFO,
-        "pass.pairing",
+    pair_at(catalog, opts, settings, ctl, PassLevel::Info)
+}
+
+/// [`pair_with`], its span and records at `level` (the lane's round's).
+pub fn pair_at(
+    catalog: &mut Catalog,
+    opts: &Options,
+    settings: Settings,
+    ctl: &Control,
+    level: PassLevel,
+) -> Result<PairStats> {
+    // The pass's span. Each stage is a step added to it as it ends (on the thread it ran on); its transactions' time is
+    // rolled up into it at each child's close.
+    let pass = run_span!(
+        level,
+        "pairing.run",
         pass = "pairing",
         tally_scope = true,
         malformed = tracing::field::Empty,
-        pairs = tracing::field::Empty
+        repended = tracing::field::Empty,
+        pairs = tracing::field::Empty,
+        guarded = tracing::field::Empty,
+        slices = tracing::field::Empty,
+        complete = tracing::field::Empty
     );
     let _pass = pass.enter();
+    let workers = opts.workers.get();
+    let parts = settings.load_parts.unwrap_or(workers);
+    at_level!(
+        level,
+        slice = settings.slice,
+        cache_kib = settings.cache_kib,
+        write = settings.write,
+        load_parts = parts,
+        workers,
+        guard = settings.guard,
+        join = ?settings.join,
+        "pairing.config"
+    );
     let paused_before = ctl.paused_total();
-    let probe = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.probe").entered();
-    let owed = catalog.has_owed_pairs()?;
-    drop(probe);
+    let owed = {
+        let _probe = pg_span::tally_timer(PROBE);
+        catalog.has_owed_pairs()?
+    };
     if !owed {
         return Ok(PairStats { complete: true, ..PairStats::default() });
     }
-    // The catalog's cache is bounded until the pass returns, however it leaves.
-    let mut catalog = catalog.bounded_cache(settings.cache_kib)?;
+    // The phase begins before the load, so the load and the store's build are in it: its total is the owed pictures,
+    // known once the load has read them. It ends when this is dropped, however the pass leaves.
+    let _phase = ctl.begin(PassPhase::Pairing, 0);
     let start = || priority::set_current_thread(opts.priority);
     let loading = Instant::now();
+    // The load's step: the cache bounded, and the pictures read.
+    let load = pg_span::tally_timer(LOAD);
+    // The catalog's cache is bounded until the pass returns, however it leaves.
+    let mut catalog = catalog.bounded_cache(settings.cache_kib)?;
     // Read on connections of their own, `analysis` in as many parts as the join has threads, closed (their caches
     // freed) as soon as the pictures are read.
-    let workers = opts.workers.get();
-    let parts = settings.load_parts.unwrap_or(workers);
     // Gated on the Upgrade's pairing step (D32): while it waits, the pass has nothing to pair and is not complete.
-    let read = {
-        let _load = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.load").entered();
-        pg_catalog::skip_while_upgrading(catalog.reader(settings.cache_kib)?.pairing_work_split(parts, &start))?
-    };
+    let read = pg_catalog::skip_while_upgrading(catalog.reader(settings.cache_kib)?.pairing_work_split(parts, &start))?;
+    drop(load);
     let Some(mut work) = read else {
+        tracing::debug!(pass = "pairing", reason = "upgrade pending", "pass.skipped");
         return Ok(PairStats { complete: false, ..PairStats::default() });
     };
     if settings.guard {
@@ -186,30 +241,47 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     }
     let mut stats = PairStats { legacy: work.legacy, complete: true, ..PairStats::default() };
     stats.timings.load = loading.elapsed();
+    let owed_count = work.owed.iter().filter(|&&o| o).count();
+    at_level!(
+        level,
+        pictures = work.ids.len(),
+        owed = owed_count,
+        legacy = work.legacy,
+        malformed = work.malformed.len(),
+        version_matches = work.marks.version == pg_model::versions::PAIRING_VERSION,
+        load_ms = stats.timings.load.as_secs_f64() * 1e3,
+        "pairing.loaded"
+    );
     // Another build prepared the catalog since this one did: its pairing owes the pairs, and these would not be its.
     if work.marks.version != pg_model::versions::PAIRING_VERSION {
         stats.complete = false;
+        pass.record("complete", false);
         return Ok(stats);
     }
     // The stored hashes that don't read (section 6) were left out of the load, and are counted, said once per pass (its
     // span), and analysed again: their owed rows go and their files are pending, so no pass loads them again as they are.
     stats.malformed = work.malformed.len();
     if !work.malformed.is_empty() {
+        let _repend = pg_span::tally_timer(REPEND);
         pass.record("malformed", count_u64(stats.malformed));
         let tx = catalog.tx()?;
         stats.repended = tx.pairs_writer()?.repend_malformed(&work)?;
         tx.commit()?;
+        pass.record("repended", count_u64(stats.repended));
     }
     let owed: Vec<usize> = work.owed.iter().enumerate().filter(|&(_, &o)| o).map(|(i, _)| i).collect();
     // The owed pictures are the pass's total, and its `pending` record.
     pass.total(count_u64(owed.len()));
+    pg_span::live(&pass).total(count_u64(owed.len()));
+    ctl.raise_total(count_u64(owed.len()));
     let pending = count_u64(owed.len());
     if pending > 0 {
-        tracing::info!(count = pending, "pending.pairing");
+        at_level!(level, count = pending, "pending.pairing");
     } else {
         tracing::debug!(count = pending, "pending.pairing");
     }
     if owed.is_empty() {
+        pass.record("complete", true);
         return Ok(stats);
     }
     let building = Instant::now();
@@ -218,13 +290,12 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
     // proven 1% of a one-worker join for 300 owed), and the guard asks the join for a picture's (`Joiner::original`).
     let hashes = std::mem::take(&mut work.hashes);
     let joiner = {
-        let _store = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.store").entered();
+        let mut step = pg_span::tally_timer(STORE);
+        step.items(count_u64(hashes.len()));
         Joiner::new_on(&hashes, &work.owed, workers, &start)?.tuned(settings.join)
     };
     stats.timings.store = building.elapsed();
 
-    // The phase ends when this is dropped, however the pass leaves. Its progress is the owed pictures paired so far.
-    let _phase = ctl.begin(PassPhase::Pairing, count_u64(owed.len()));
     // The joins stop for the user's stop and pause, and for the pass's own stop (`AbortOnDrop`).
     let abort = AtomicBool::new(false);
     let control = || {
@@ -237,43 +308,70 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
         abort.store(true, Ordering::SeqCst);
         ctl.wake();
     };
-    // On a thread of its own at the pass's priority: the join's preparation (the slice's owed pictures) runs there.
+    // On a thread of its own at the pass's priority: the join's preparation (the slice's owed pictures) runs there. The
+    // join is a step of that thread; its parts, summed over its team, are the pass's as they end.
     let join = |slice: &[usize]| -> (Option<Joined>, Duration) {
         start();
-        let _join = pg_span::pg_span!(tracing::Level::DEBUG, "pairing.join").entered();
+        let mut step = pg_span::tally_timer(JOIN);
         let joining = Instant::now();
         let joined = match (slice.first(), slice.last()) {
             (Some(&first), Some(&last)) => joiner.join(first..last + 1, workers, &start, &control, &stop),
             _ => Some(Joined { pairs: Vec::new(), times: JoinTimes::default() }),
         };
+        if let Some(joined) = &joined {
+            step.items(count_u64(joined.pairs.len()));
+            let times = joined.times;
+            let parts = [
+                (JOIN_SORT, times.sort),
+                (JOIN_SCAN, times.scan),
+                (JOIN_STARVED, times.starved),
+                (JOIN_PAUSED, times.paused),
+            ];
+            for (class, took) in parts {
+                pg_span::tally_here(class, Some(took), 0);
+            }
+        }
         (joined, joining.elapsed())
     };
     let slices: Vec<&[usize]> = owed.chunks(settings.slice.max(1)).collect();
+    pass.record("slices", count_u64(slices.len()));
     std::thread::scope(|scope| -> Result<()> {
         // Dropped when this closure returns, before the scope joins a join still running.
         let _abort = AbortOnDrop { abort: &abort, ctl };
-        spawn_named(scope, "import-0-free".to_string(), pass.clone(), move || {
+        spawn_named(scope, "pair-free".to_string(), pass.clone(), move || {
             start();
             drop(hashes);
         });
         let join = &join;
         let mut next = slices
             .first()
-            .map(|&slice| spawn_named(scope, "import-0-join".to_string(), pass.clone(), move || join(slice)));
+            .map(|&slice| spawn_named(scope, "pair-join-0".to_string(), pass.clone(), move || join(slice)));
         for (k, &slice) in slices.iter().enumerate() {
             let Some(running) = next.take() else { break };
-            let (joined, took) = running.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            // The lane's thread waits for the slice's join: a step of its own, marked idle.
+            let (joined, took) = {
+                let _step = pg_span::tally_timer(JOIN_WAIT);
+                let _idle = pg_span::idle_for("pair join");
+                running.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            };
             stats.timings.join += took;
             let Some(joined) = joined else {
                 stats.complete = false;
                 break;
             };
             stats.timings.joins += joined.times;
+            tracing::debug!(
+                slice = k,
+                pictures = slice.len(),
+                pairs = joined.pairs.len(),
+                join_ms = took.as_secs_f64() * 1e3,
+                "pairing.slice"
+            );
             // The next slice's join runs while this one's pairs are written (a pair can come from any chunk, so no
             // picture is done before its slice's join ends).
             next = slices
                 .get(k + 1)
-                .map(|&slice| spawn_named(scope, format!("import-{}-join", k + 1), pass.clone(), move || join(slice)));
+                .map(|&slice| spawn_named(scope, format!("pair-join-{}", k + 1), pass.clone(), move || join(slice)));
             let batches = slice.chunks(settings.write.max(1));
             if !write_slice(&mut catalog, &work, &joiner, batches, joined.pairs, ctl, &mut stats)? {
                 stats.complete = false;
@@ -282,20 +380,18 @@ pub fn pair_with(catalog: &mut Catalog, opts: &Options, settings: Settings, ctl:
         }
         Ok(())
     })?;
-    let t = &stats.timings;
-    for (class, took) in [(LOAD, t.load), (STORE, t.store), (JOIN, t.join), (CLASS_WRITE, t.write), (COMMIT, t.commit)]
-    {
-        pg_span::tally_handle(&pass, class).add(Some(took), 0);
-    }
     pass.items(count_u64(stats.files));
     pass.record("pairs", count_u64(stats.pairs));
+    pass.record("guarded", count_u64(stats.guarded));
+    pass.record("complete", stats.complete);
     pass.paused(ctl.paused_total().saturating_sub(paused_before));
     Ok(stats)
 }
 
 /// Writes one slice's pairs and marks its pictures done, one transaction for each of `batches` (the slice's owed
 /// pictures, ascending, in runs of `Settings::write`). False when a stop came between two transactions, or the catalog's
-/// pairing became another build's: what was written stays, and the rest stays owed.
+/// pairing became another build's: what was written stays, and the rest stays owed. The sort is a `pairing.sort` step,
+/// and each transaction's statements and commit are `pairing.write` and `pairing.commit` steps.
 fn write_slice(
     catalog: &mut Catalog,
     work: &PairingWork,
@@ -305,7 +401,11 @@ fn write_slice(
     ctl: &Control,
     stats: &mut PairStats,
 ) -> Result<bool> {
-    pairs.sort_unstable_by_key(|p| owner(p, &work.owed));
+    {
+        let mut step = pg_span::tally_timer(SORT);
+        step.items(count_u64(pairs.len()));
+        pairs.sort_unstable_by_key(|p| owner(p, &work.owed));
+    }
     // The stored hashes as the guard compares them (`analysis.pdq_dihedral`), from the join's store.
     let hashes = |i: usize| joiner.original(i).map(|h| pg_model::pdq::to_blob(&h));
     let mut at = 0;
@@ -323,19 +423,29 @@ fn write_slice(
         owned.extend(pairs.get(at..end).unwrap_or(&[]).iter().map(|p| (index(p.a), index(p.b), p.distance)));
         at = end;
         let writing = Instant::now();
+        let mut step = pg_span::tally_timer(CLASS_WRITE);
+        step.items(count_u64(owned.len()));
         let tx = catalog.tx()?;
         let Some(written) = tx.pairs_writer()?.write(work, PairsBatch { owners, pairs: &owned }, &hashes)? else {
             // The pairing version is another build's: nothing of this batch was written (the transaction rolls back).
             return Ok(false);
         };
+        drop(step);
         let committing = Instant::now();
-        tx.commit()?;
-        stats.timings.commit += committing.elapsed();
-        stats.timings.write += committing.duration_since(writing);
+        {
+            let _step = pg_span::tally_timer(COMMIT);
+            tx.commit()?;
+        }
+        let commit = committing.elapsed();
+        let write = committing.duration_since(writing);
+        stats.timings.commit += commit;
+        stats.timings.write += write;
         tracing::debug!(
             pairs = count_u64(written.pairs),
             files = count_u64(written.done),
             guarded = written.guarded,
+            write_ms = write.as_secs_f64() * 1e3,
+            commit_ms = commit.as_secs_f64() * 1e3,
             "pairing.batch"
         );
         stats.pairs += written.pairs;
@@ -355,6 +465,8 @@ fn spawn_named<'scope, 'env, T: Send + 'scope>(
     span: tracing::Span,
     work: impl FnOnce() -> T + Send + 'scope,
 ) -> std::thread::ScopedJoinHandle<'scope, T> {
+    // On a lane's thread, the name carries the lane (`lane-K-pair-join-0`).
+    let name = pg_jobs::pipeline::lane_named(name);
     let spawned = std::thread::Builder::new().name(name).spawn_scoped(scope, move || {
         pg_span::adopt(&span);
         work()

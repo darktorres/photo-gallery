@@ -57,10 +57,11 @@ impl MountEvents {
     pub fn start(mut recv: impl FnMut() -> Option<()> + Send + 'static) -> io::Result<MountEvents> {
         let events = MountEvents::default();
         let thread_events = events.clone();
-        std::thread::Builder::new().name("mount events".into()).spawn(move || {
+        // Named apart from the platform's `mount-events` helper: this thread hands the table's changes to the models.
+        std::thread::Builder::new().name("mount-models".into()).spawn(move || {
             // The wait for the next change is idle: the thread has nothing to do until it comes.
             let mut next = move || {
-                let _idle = pg_span::idle();
+                let _idle = pg_span::idle_for("mount_change");
                 recv()
             };
             while next().is_some() {

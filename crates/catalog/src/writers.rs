@@ -59,7 +59,7 @@ const FLUSH_FILES: &str =
     "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed, content_gen)
      SELECT volume, file_ref, created, kind, size, mtime, 1, 1, change, change, 1 FROM temp.scan_new WHERE new_file = 1
      ORDER BY n
-     RETURNING id";
+     RETURNING id, volume, file_ref";
 /// The staged links, each of the file its identity names now (a new file's row is written by `FLUSH_FILES` first). Another
 /// file's link that holds the same name stays until the walk's sweep, which the pairing's replacement tier reads first.
 const FLUSH_LINKS: &str =
@@ -72,21 +72,58 @@ const FLUSH_LINKS: &str =
 /// Writes the batch's staged rows (`STAGE`), on the transaction that staged them, and marks them seen by the walk: the new
 /// files (unpaired) and every new link; a known file's own mark was made when its link was staged. The stage is emptied.
 /// `marks` counts the files the set took, as the transaction's other marks are counted.
+///
+/// Each statement is named for the watchdog (`in_statement`: the two inserts run the tables' triggers over the whole
+/// batch). Each new file's identity is linked to its new id in the trace stream (`pg_span::link_units`), so a file the
+/// scan traced by its identity is followed by its id from here on.
 pub(crate) fn flush_staged(conn: &Connection, marks: &Marks) -> Result<()> {
-    let files: Vec<i64> =
-        conn.prepare_cached(FLUSH_FILES)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let links: Vec<i64> =
-        conn.prepare_cached(FLUSH_LINKS)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 1)")?;
-    for file in files {
-        marks.count(seen.execute([file])?, true);
+    let files: Vec<(i64, i64, i64)> = {
+        let _statement = pg_span::in_statement("scan.flush_files");
+        conn.prepare_cached(FLUSH_FILES)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let links: Vec<i64> = {
+        let _statement = pg_span::in_statement("scan.flush_links");
+        conn.prepare_cached(FLUSH_LINKS)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    {
+        let _statement = pg_span::in_statement("scan.flush_seen");
+        // The volumes' serials by their interned ids, read once per volume of the batch (a batch has one or a few).
+        let mut serials: BTreeMap<i64, i64> = BTreeMap::new();
+        let mut serial_of = conn.prepare_cached("SELECT serial FROM volumes WHERE id = ?1")?;
+        let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 1)")?;
+        for (file, volume, file_ref) in files {
+            marks.count(seen.execute([file])?, true);
+            let serial = match serials.get(&volume) {
+                Some(&serial) => serial,
+                None => {
+                    let serial: i64 = serial_of.query_row([volume], |r| r.get(0))?;
+                    serials.insert(volume, serial);
+                    serial
+                }
+            };
+            link_identity(serial, file_ref, file);
+        }
+        let mut seen_link = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
+        for link in links {
+            seen_link.execute([link])?;
+        }
     }
-    let mut seen_link = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
-    for link in links {
-        seen_link.execute([link])?;
+    {
+        let _statement = pg_span::in_statement("DELETE FROM temp.scan_new");
+        conn.execute("DELETE FROM temp.scan_new", [])?;
     }
-    conn.execute("DELETE FROM temp.scan_new", [])?;
     Ok(())
+}
+
+/// Links a file's identity (its volume's serial and its reference, as stored) to its catalog id in the trace stream: one
+/// trace record, within a file's budget.
+fn link_identity(serial: i64, file_ref: i64, file: i64) {
+    pg_span::link_units(
+        pg_span::Unit::Identity { volume: serial.cast_unsigned(), file_ref: file_ref.cast_unsigned() },
+        pg_span::Unit::File(file.cast_unsigned()),
+    );
 }
 
 /// The statements a batch's new rows are staged with ([`ScanWriter::record_file`]), and the transaction's flag that it
@@ -95,12 +132,17 @@ struct LinkStatements<'tx> {
     stage: CachedStatement<'tx>,
     staged_file: CachedStatement<'tx>,
     staged: &'tx Cell<bool>,
+    /// The new files and the new links this writer staged, for the batch's record ([`ScanWriter::staged_counts`]).
+    files: u64,
+    links: u64,
 }
 
 impl LinkStatements<'_> {
     /// Stages a new file (`new_file`) at its first link at `folder`, or a new link of a file already there or staged, at
     /// the batch's change number `change` ([`change_number`]). `volume` is the volume's interned id ([`Volumes::id`]).
     fn stage(&mut self, new_file: bool, f: &ScannedFile, folder: &Folder, volume: i64, change: i64) -> Result<()> {
+        self.files = self.files.saturating_add(u64::from(new_file));
+        self.links = self.links.saturating_add(1);
         self.stage.execute(params![
             new_file,
             volume,
@@ -328,6 +370,8 @@ impl<'tx> ScanWriter<'tx> {
                 stage: tx.prepare_cached(STAGE)?,
                 staged_file: tx.prepare_cached(STAGED_FILE)?,
                 staged,
+                files: 0,
+                links: 0,
             },
             bump: tx.prepare_cached(BUMP_SEQ)?,
             folder_failed: tx.prepare_cached(FOLDER_FAILED)?,
@@ -335,6 +379,18 @@ impl<'tx> ScanWriter<'tx> {
             volumes: Volumes::new(tx)?,
             conn: tx,
         })
+    }
+
+    /// The batch's change number, once a new row of the batch has taken it (`None` for a batch that staged none; a known
+    /// row's update takes its number from its triggers): what the walk's batch record names.
+    pub fn change_number(&self) -> Option<i64> {
+        self.change
+    }
+
+    /// The new files and the new links this writer staged so far (written when the transaction commits): what the walk's
+    /// batch record names.
+    pub fn staged_counts(&self) -> (u64, u64) {
+        (self.links.files, self.links.links)
     }
 
     /// Record a folder the walk couldn't take (`failure`: unreadable, or a mount it refuses) with its error, in the
@@ -528,6 +584,7 @@ impl<'tx> ScanWriter<'tx> {
         // moved here with its data as a move within the root would be (or displaced, if the creation times say it is
         // another file).
         if !hit.missing && !hit.in_root {
+            link_identity(volume, file_ref, hit.id);
             return Ok(Recorded::Foreign);
         }
         if matches!((hit.created, f.created), (Some(a), Some(b)) if a != b) {
@@ -541,6 +598,8 @@ impl<'tx> ScanWriter<'tx> {
             links.stage(true, f, folder, volume, change_number(bump, change)?)?;
             return Ok(Recorded::Changed);
         }
+        // The identity is this file's: linked to its id in the trace stream (a new file's is linked when it is written).
+        link_identity(volume, file_ref, hit.id);
         if hit.created.is_none() && f.created.is_some() {
             backfill.execute(params![hit.id, f.created])?;
         }
@@ -728,7 +787,11 @@ impl<'tx> AnalysisWriter<'tx> {
     /// Whether the file is still as it was listed (`item`), with no write of the app's into it in progress: only
     /// then is what was read from it stored. Otherwise it is left as it is, due again (a changed file is stale; a
     /// file whose metadata was rewritten keeps the analysis made before, which the writer carried over).
+    ///
+    /// Every store asks it first, once per file: its tick is the writer's movement (a batch of thousands of files in one
+    /// transaction moves file by file, not only at its commit).
     fn current(&mut self, item: &WorkItem) -> Result<bool> {
+        pg_span::tick();
         crate::current::query_current(&mut self.current, item.id, &item.listed())
     }
 

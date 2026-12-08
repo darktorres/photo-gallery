@@ -40,10 +40,13 @@ pub(crate) struct Frame<D> {
     pub(crate) pooled: bool,
 }
 
-/// A folder's listing kept inline: its rows read before the listing, and its entries in listing order.
+/// A folder's listing kept inline: its rows read before the listing, its entries in listing order, and the count of the
+/// entries the listing gave that the walk does not keep (dot folders, files the library doesn't hold), for the walk's count
+/// flow.
 pub(crate) struct Listed {
     pub(crate) rows: FolderRows,
     pub(crate) entries: Vec<DirEntry>,
+    pub(crate) ignored: u64,
 }
 
 /// What listing a folder gave.
@@ -52,8 +55,9 @@ pub(crate) enum Outcome {
     Inline(Listed),
     /// The folder is too big to keep: it was listed to check it, and the walk relists it.
     Streamed,
-    /// The folder can't be opened or listed: it is unreadable, and the walk records it.
-    Unreadable(io::Error),
+    /// The folder can't be opened or listed: it is unreadable, and the walk records it, with the step that failed (`open`,
+    /// `list`, or `no_id` for an entry with no file ID).
+    Unreadable(io::Error, &'static str),
     /// The catalog couldn't be read for the folder: the walk fails.
     Failed(Error),
     /// The listing panicked: the walk raises the panic again, with its payload.

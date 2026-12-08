@@ -10,12 +10,24 @@
 //! pooled frame is offered when it is pushed and withdrawn once `window` newer offers sit above it, so the pool holds at
 //! most `window` jobs however many folders are pending: the look-ahead holds the next frames, not a second copy of every
 //! pending folder (3.1). The walk takes frames in the same order either way: the pool only changes who lists a folder.
+//!
+//! A spill withdraws the offers of the frames it moves. When the RAM part is empty and frames are spilled, the next pop
+//! first loads a window of them back ([`RELOAD`] of the RAM limit, the newest spilled first, kept in stack order), and the
+//! window is offered again from the top (D-1): the folders that come back from the spill are listed ahead as the others
+//! are. The order the walk takes frames in does not change (the walk's R3), and RAM still holds at most the limit: the
+//! reload is half of it, so the children the reloaded frames push have room before the next spill, and a spill rewrites
+//! the RAM part only after as many pushes as it reloaded.
+//!
+//! The frames' depths are gauges (`scan.frames_ram`, `scan.frames_spilled`): [`Frames::publish`] adds what changed of this
+//! walk's depths to process-wide sums, at most once per folder, and the walk's share leaves the sums when it is dropped.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use pg_model::name::Name;
 use pg_model::rules::Path as RulePath;
+use pg_span::{Class, TallyHandle};
 use pg_spill::owner::Owner;
 use pg_spill::scratch::{Priority, ScratchRoot};
 use pg_spill::{SpillDir, SpillStack};
@@ -23,6 +35,50 @@ use pg_spill::{SpillDir, SpillStack};
 use crate::error::{Error, Result};
 use crate::job::{Frame, Job, Key};
 use crate::pool::Pool;
+
+/// The share of the RAM limit a pop loads back from the spill when the RAM part is empty: half, so the reloaded frames'
+/// children fit before the next spill.
+const RELOAD: usize = 2;
+
+/// The frames held in RAM by the walks in flight, summed: the gauge `scan.frames_ram`.
+pub(crate) static RAM_NOW: AtomicU64 = AtomicU64::new(0);
+/// The frames spilled by the walks in flight, summed: the gauge `scan.frames_spilled`.
+pub(crate) static SPILLED_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// The spill's writes: each spill of the RAM part (items: the frames written). Nested in the step that pushed the frame.
+const SPILL: Class = Class::nested("scan.spill");
+/// The spill's reads: each window loaded back (items: the frames read). Nested in the walk's `scan.pop`.
+const UNSPILL: Class = Class::nested("scan.unspill");
+
+/// The frames' tallies, of the walk's span: the spill's writes and its reads.
+pub(crate) struct FrameTallies {
+    spill: TallyHandle,
+    unspill: TallyHandle,
+}
+
+impl FrameTallies {
+    /// The tallies of the walk span `walk` (a tally scope).
+    pub(crate) fn new(walk: &tracing::Span) -> FrameTallies {
+        FrameTallies { spill: pg_span::tally_handle(walk, SPILL), unspill: pg_span::tally_handle(walk, UNSPILL) }
+    }
+}
+
+/// What the frames have done in a walk, for its count flow (`scan.frames_*`, `scan.spilled`, `scan.unspilled`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameCounts {
+    /// Frames pushed (the root included).
+    pub(crate) pushed: u64,
+    /// Frames popped for the walk to take.
+    pub(crate) popped: u64,
+    /// Frames dropped by a failed relist (`truncate_to`).
+    pub(crate) dropped: u64,
+    /// Frames written to the spill (a frame reloaded and spilled again counts each time).
+    pub(crate) spilled: u64,
+    /// Frames read back from the spill.
+    pub(crate) unspilled: u64,
+    /// Spills of the RAM part.
+    pub(crate) spills: u64,
+}
 
 /// The frames of a walk: the RAM part (`ram`, from `lo` up offered, within the window) and the spilled part below it.
 pub(crate) struct Frames<D> {
@@ -40,6 +96,12 @@ pub(crate) struct Frames<D> {
     spilled: Option<SpillStack>,
     /// The catalog's file, whose scratch root holds the spill; `None` for a catalog in memory (the system's temporary folder).
     catalog: Option<PathBuf>,
+    /// The walk's tallies of the spill; `None` in the tests that drive the frames alone.
+    tallies: Option<FrameTallies>,
+    /// What the frames have done ([`Frames::counts`]).
+    counts: FrameCounts,
+    /// The depths this walk has added to the gauges' sums (RAM, spilled), as [`Frames::publish`] last left them.
+    published: [u64; 2],
 }
 
 impl<D> Frames<D> {
@@ -53,13 +115,41 @@ impl<D> Frames<D> {
             offered: 0,
             spilled: None,
             catalog: catalog.map(PathBuf::from),
+            tallies: None,
+            counts: FrameCounts::default(),
+            published: [0; 2],
         }
+    }
+
+    /// The same frames, with the spill's writes and reads timed in `tallies` (the walk's).
+    pub(crate) fn with_tallies(mut self, tallies: FrameTallies) -> Frames<D> {
+        self.tallies = Some(tallies);
+        self
     }
 
     /// The frames pending, in RAM and spilled.
     pub(crate) fn count(&self) -> u64 {
-        let spilled = self.spilled.as_ref().map_or(0, SpillStack::len);
-        u64::try_from(self.ram.len()).unwrap_or(u64::MAX).saturating_add(spilled)
+        u64::try_from(self.ram.len()).unwrap_or(u64::MAX).saturating_add(self.spilled_len())
+    }
+
+    /// The frames in the spill now.
+    pub(crate) fn spilled_len(&self) -> u64 {
+        self.spilled.as_ref().map_or(0, SpillStack::len)
+    }
+
+    /// What the frames have done so far in the walk.
+    pub(crate) fn counts(&self) -> FrameCounts {
+        self.counts
+    }
+
+    /// Adds what changed of this walk's depths (frames in RAM, frames spilled) to the gauges' sums since the last call.
+    /// The walk calls it once per folder.
+    pub(crate) fn publish(&mut self) {
+        let now = [u64::try_from(self.ram.len()).unwrap_or(u64::MAX), self.spilled_len()];
+        for ((gauge, was), now) in [&RAM_NOW, &SPILLED_NOW].into_iter().zip(self.published.iter_mut()).zip(now) {
+            move_gauge(gauge, *was, now);
+            *was = now;
+        }
     }
 
     /// Pushes `frame` on the top. A full RAM part spills first. A pooled frame is offered to the pool at once, as the new
@@ -70,6 +160,7 @@ impl<D> Frames<D> {
         }
         let offer = frame.pooled.then(|| frame.job.clone());
         self.ram.push(frame);
+        self.counts.pushed = self.counts.pushed.saturating_add(1);
         if let Some(job) = offer {
             pool.add(vec![job]);
             self.offered += 1;
@@ -78,8 +169,22 @@ impl<D> Frames<D> {
         Ok(())
     }
 
-    /// Pops the top frame, or `None` when none is pending. The window is filled again from below the offers.
+    /// Pops the top frame, or `None` when none is pending. A RAM part that is empty is first loaded back from the spill
+    /// (`reload`, D-1), and the window is filled again from below the offers, so the frames under the top are offered
+    /// whichever part they came from.
     pub(crate) fn pop(&mut self, pool: &Pool) -> Result<Option<Frame<D>>> {
+        let frame = self.take_top(pool)?;
+        if frame.is_some() {
+            self.counts.popped = self.counts.popped.saturating_add(1);
+        }
+        Ok(frame)
+    }
+
+    /// The top frame, the RAM part loaded back from the spill first when it is empty, and the window filled again.
+    fn take_top(&mut self, pool: &Pool) -> Result<Option<Frame<D>>> {
+        if self.ram.is_empty() {
+            self.reload()?;
+        }
         let frame = match self.ram.pop() {
             Some(frame) => {
                 // The popped frame sat at the index the RAM part now has as its length.
@@ -91,25 +196,50 @@ impl<D> Frames<D> {
                 }
                 Some(frame)
             }
-            None => match self.spilled.as_mut() {
-                Some(stack) => match stack.pop()? {
-                    Some(bytes) => Some(decode::<D>(&bytes)?),
-                    None => None,
-                },
-                None => None,
-            },
+            None => None,
         };
         self.grow(pool);
         Ok(frame)
+    }
+
+    /// Loads the newest spilled frames back into the empty RAM part, up to half the RAM limit, in stack order (the oldest
+    /// of them at the bottom). None of them is offered yet: the RAM part's offers start at its top (`lo` at its length),
+    /// and `grow` offers them downward within the window. A walk that never spilled loads nothing.
+    fn reload(&mut self) -> Result<()> {
+        let want = (self.limit / RELOAD).max(1);
+        let began = Instant::now();
+        let Some(stack) = self.spilled.as_mut() else { return Ok(()) };
+        if stack.is_empty() {
+            return Ok(());
+        }
+        let mut back: Vec<Frame<D>> = Vec::with_capacity(want.min(usize::try_from(stack.len()).unwrap_or(want)));
+        while back.len() < want {
+            match stack.pop()? {
+                Some(bytes) => back.push(decode::<D>(&bytes)?),
+                None => break,
+            }
+        }
+        // Popped newest first: reversed, the newest is the top again.
+        back.reverse();
+        let n = u64::try_from(back.len()).unwrap_or(u64::MAX);
+        self.ram = back;
+        self.lo = self.ram.len();
+        self.offered = 0;
+        self.counts.unspilled = self.counts.unspilled.saturating_add(n);
+        if let Some(tallies) = &self.tallies {
+            tallies.unspill.add(Some(began.elapsed()), n);
+        }
+        Ok(())
     }
 
     /// Pops frames until `count` remain: the frames a failed relist pushed are dropped, and the ones before it stay. A
     /// dropped frame's offer and any listing of it are discarded from the pool, as the walk will not take it.
     pub(crate) fn truncate_to(&mut self, pool: &Pool, count: u64) -> Result<()> {
         while self.count() > count {
-            let Some(frame) = self.pop(pool)? else {
+            let Some(frame) = self.take_top(pool)? else {
                 break;
             };
+            self.counts.dropped = self.counts.dropped.saturating_add(1);
             if frame.pooled {
                 pool.discard(&[frame.job.key]);
             }
@@ -144,8 +274,16 @@ impl<D> Frames<D> {
         }
     }
 
-    /// Moves the RAM part to the spill, oldest first, and withdraws its offers: a spilled frame is taken by the walk itself.
+    /// Moves the RAM part to the spill, oldest first, and withdraws its offers: a spilled frame is offered again when it is
+    /// loaded back (`reload`). The walk's first spill is said at info, with the limit it crossed.
     fn spill_all(&mut self, pool: &Pool) -> Result<()> {
+        let began = Instant::now();
+        if self.counts.spills == 0 {
+            tracing::info!(
+                limit = u64::try_from(self.limit).unwrap_or(u64::MAX),
+                "scan.first_spill: the walk's pending folders spill to the scratch disk"
+            );
+        }
         let keys: Vec<Key> = self
             .ram
             .get(self.lo..)
@@ -161,6 +299,12 @@ impl<D> Frames<D> {
         for frame in &ram {
             let bytes = encode(frame)?;
             self.stack()?.push(&bytes)?;
+        }
+        let n = u64::try_from(ram.len()).unwrap_or(u64::MAX);
+        self.counts.spilled = self.counts.spilled.saturating_add(n);
+        self.counts.spills = self.counts.spills.saturating_add(1);
+        if let Some(tallies) = &self.tallies {
+            tallies.spill.add(Some(began.elapsed()), n);
         }
         Ok(())
     }
@@ -194,6 +338,25 @@ impl<D> Frames<D> {
                 Ok(SpillDir::create(&path)?)
             }
         }
+    }
+}
+
+impl<D> Drop for Frames<D> {
+    /// The walk's share of the gauges leaves them with its frames.
+    fn drop(&mut self) {
+        for (gauge, was) in [&RAM_NOW, &SPILLED_NOW].into_iter().zip(self.published) {
+            move_gauge(gauge, was, 0);
+        }
+        self.published = [0; 2];
+    }
+}
+
+/// Moves `gauge` from this walk's share `was` to `now`.
+fn move_gauge(gauge: &AtomicU64, was: u64, now: u64) {
+    if now >= was {
+        gauge.fetch_add(now - was, Ordering::Relaxed);
+    } else {
+        gauge.fetch_sub(was - now, Ordering::Relaxed);
     }
 }
 
@@ -396,6 +559,58 @@ mod tests {
         let offered: BTreeMap<Key, ()> = pool.offered_keys().into_iter().map(|k| (k, ())).collect();
         let keys: Vec<Key> = offered.into_keys().collect();
         assert_eq!(keys, vec![vec![7], vec![8], vec![9]]);
+    }
+
+    /// A frame that comes back from the spill is offered to the workers again (D-1): once the RAM part is empty, a pop
+    /// loads a window of the spilled frames back, takes the top one, and offers the ones under it.
+    #[test]
+    fn frames_back_from_the_spill_are_offered_again() {
+        let pool = Pool::new();
+        let mut frames: Frames<()> = Frames::new(4, 10, None);
+        for i in 0..10u64 {
+            frames.push(&pool, job(vec![i], &["f"], true)).expect("pushes");
+        }
+        assert!(frames.counts().spills > 0, "the frames spilled");
+        // The walk takes 9 and 8 (their offers leave the pool as it takes them); 0 to 7 are spilled, none offered.
+        for want in [9u64, 8] {
+            let top = frames.pop(&pool).expect("pops").map(|f| f.job.key);
+            assert_eq!(top, Some(vec![want]));
+            pool.withdraw(&[vec![want]]);
+        }
+        assert!(pool.offered_keys().is_empty(), "the spilled frames' offers were withdrawn");
+        // The next pop loads 6 and 7 back (half the limit), takes 7, and offers 6.
+        let top = frames.pop(&pool).expect("pops").map(|f| f.job.key);
+        assert_eq!(top, Some(vec![7]));
+        assert_eq!(pool.offered_keys(), vec![vec![6]], "the frame under the top is offered again");
+        let counts = frames.counts();
+        assert_eq!((counts.pushed, counts.popped, counts.unspilled), (10, 3, 2));
+    }
+
+    /// A frame a worker listed before it was spilled is not offered again when it comes back: its listing is the one the
+    /// walk takes.
+    #[test]
+    fn a_frame_listed_before_its_spill_is_not_offered_twice() {
+        let pool = Pool::new();
+        let control = pg_jobs::control::Control::new();
+        let mut frames: Frames<()> = Frames::new(4, 10, None);
+        for i in 0..4u64 {
+            frames.push(&pool, job(vec![i], &["f"], true)).expect("pushes");
+        }
+        // A worker takes 2 (the others' offers are withdrawn first) and delivers its listing.
+        pool.withdraw(&[vec![0], vec![1], vec![3]]);
+        let (taken, _) = pool.claim(&control).expect("a folder is offered");
+        assert_eq!(taken.key, vec![2]);
+        pool.deliver(&taken.key, crate::job::Outcome::Streamed);
+        // 4 spills 0 to 3; the walk takes 5 and 4; then 2 and 3 come back, and the walk takes 3.
+        for i in 4..6u64 {
+            frames.push(&pool, job(vec![i], &["f"], true)).expect("pushes");
+        }
+        for want in [5u64, 4] {
+            assert_eq!(frames.pop(&pool).expect("pops").map(|f| f.job.key), Some(vec![want]));
+            pool.withdraw(&[vec![want]]);
+        }
+        assert_eq!(frames.pop(&pool).expect("pops").map(|f| f.job.key), Some(vec![3]));
+        assert!(pool.offered_keys().is_empty(), "2 has its listing already: it is not offered again");
     }
 
     /// Truncating to a count drops the frames pushed after it, and keeps the ones before.

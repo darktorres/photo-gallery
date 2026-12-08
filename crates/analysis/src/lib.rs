@@ -72,7 +72,60 @@ impl Error {
 }
 
 /// Counts one failure of `class` (`error`: its text) under the process's rule: the first of a class warns, the rest trace
-/// with their count (`pg_platform::diag`).
+/// with their count (`pg_platform::diag`). The warning carries the file it is about as its `unit`: the passes analyse each
+/// file under its unit (`pg_span::Unit::File`), which the log's layer adds to every event of the thread.
 pub(crate) fn count_failure(class: &'static str, error: &dyn std::fmt::Display) {
     pg_platform::diag::failure(class, &error.to_string());
+}
+
+/// A pass's failures of analysis, by class (the classes of `Error::class`): the pass's workers share one
+/// ([`analyze::Analyzer::with_failures`]), and the pass reports its totals when it ends ([`Failures::log`]). The process's
+/// own count (`pg_platform::diag`) is of every pass since the start; this is of one pass. Fixed counters: no growth.
+#[derive(Debug, Default)]
+pub struct Failures {
+    codec: std::sync::atomic::AtomicU64,
+    read: std::sync::atomic::AtomicU64,
+    video: std::sync::atomic::AtomicU64,
+    invalid: std::sync::atomic::AtomicU64,
+    size: std::sync::atomic::AtomicU64,
+}
+
+impl Failures {
+    /// Counts one failure of `error`'s class.
+    pub(crate) fn add(&self, error: &Error) {
+        let counter = match error.class() {
+            "analysis_codec" => &self.codec,
+            "analysis_read" => &self.read,
+            "analysis_video" => &self.video,
+            "analysis_invalid" => &self.invalid,
+            _ => &self.size,
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The failures counted so far, in all.
+    pub fn total(&self) -> u64 {
+        [&self.codec, &self.read, &self.video, &self.invalid, &self.size]
+            .iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Logs the totals by class as one `info` event, `analysis.failures`, with the pass's name (`import`, `hashes`,
+    /// `borders`) as its `pass`, when there was any; nothing for a pass with none.
+    pub fn log(&self, pass: &'static str) {
+        if self.total() == 0 {
+            return;
+        }
+        let get = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            pass,
+            analysis_codec = get(&self.codec),
+            analysis_read = get(&self.read),
+            analysis_video = get(&self.video),
+            analysis_invalid = get(&self.invalid),
+            analysis_size = get(&self.size),
+            "analysis.failures"
+        );
+    }
 }

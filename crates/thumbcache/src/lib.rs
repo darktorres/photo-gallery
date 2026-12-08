@@ -60,6 +60,7 @@ use pg_jobs::events::Bus;
 use pg_jobs::service::Service;
 use pg_model::ids::FileId;
 use pg_model::size::ThumbHeight;
+use pg_span::Class as Step;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::config::TOUCH_AGE;
@@ -103,6 +104,28 @@ macro_rules! nearest_from {
     };
 }
 
+/// A caller's wait on the writer's answer to a store (`ThumbCache::put_batch`): a nested step of the caller's thread, one
+/// class per op, so a pass's time shows how long it waited on the cache and for what. Items: none (the count is the calls).
+const WAIT_PUT: Step = Step::nested("thumbcache.call.wait.put");
+/// A wait on a retag.
+const WAIT_RETAG: Step = Step::nested("thumbcache.call.wait.retag");
+/// A wait on a file's thumbnails forgotten.
+const WAIT_FORGET: Step = Step::nested("thumbcache.call.wait.forget");
+/// A wait on many files' thumbnails forgotten.
+const WAIT_FORGET_MANY: Step = Step::nested("thumbcache.call.wait.forget_many");
+/// A wait on one height's thumbnail forgotten.
+const WAIT_FORGET_HEIGHT: Step = Step::nested("thumbcache.call.wait.forget_height");
+/// A wait on a rejected batch's memo stored.
+const WAIT_RECORD_FULL: Step = Step::nested("thumbcache.call.wait.record_full");
+/// A wait on a pass's walks stored.
+const WAIT_WALKS: Step = Step::nested("thumbcache.call.wait.walks");
+/// A wait on a pass's checkpoint stored.
+const WAIT_CHECKED: Step = Step::nested("thumbcache.call.wait.checked");
+/// A wait on a pass of shrinking.
+const WAIT_SHRINK: Step = Step::nested("thumbcache.call.wait.shrink");
+/// A wait on a flush of what was handed to the writer.
+const WAIT_FLUSH: Step = Step::nested("thumbcache.call.wait.flush");
+
 /// A height's entries in file-id order, for the thumbs pass's merge (`with_entries`): served by `entries_height`.
 const ENTRIES_OF_HEIGHT: &str =
     "SELECT file_id, mtime, rotation, content_gen FROM entries WHERE height = ?1 ORDER BY file_id";
@@ -145,13 +168,34 @@ impl ThumbCache {
         let read_events = events.clone();
         let writer = Service::start("thumbnail cache", move |waker| write_loop(conn, &body, &events, waker))
             .map_err(|e| Error::step("start the thumbnail cache writer", e))?;
-        Ok(ThumbCache {
+        // The ops waiting for the writers, read by the watchdog at each snapshot: a queue that grows is a writer that falls
+        // behind its callers. Registered once for the process (the first registration of a name stays).
+        pg_span::gauge("thumbcache.queue", writer::queued);
+        let cache = ThumbCache {
             store: Some(Store { readers: ReaderPool::new(path), inbox, writer, _live: live }),
             path: Some(path.to_path_buf()),
             suspended: AtomicBool::new(false),
             events: Mutex::new(Some(read_events)),
             read_failing: AtomicBool::new(false),
-        })
+        };
+        // What the cache runs with, once per open (C14): its cap and totals as the file has them, and its limits.
+        let cap_now = cache.cap().unwrap_or(-1);
+        let (bytes, entries) = cache.totals().unwrap_or((-1, -1));
+        tracing::info!(
+            cap_bytes = cap_now,
+            bytes,
+            entries,
+            heal_due,
+            thumbs_version,
+            evict_slice = writer::EVICT_SLICE,
+            forget_chunk = pg_model::num::count_u64(writer::FORGET_CHUNK),
+            put_ones_max = pg_model::num::count_u64(writer::PUT_ONES_MAX),
+            put_one_bytes_max = pg_model::num::count_u64(writer::PUT_ONE_BYTES_MAX),
+            touch_age_s = TOUCH_AGE.as_secs(),
+            heal_interval_s = config::HEAL_INTERVAL.as_secs(),
+            "thumbcache.config"
+        );
+        Ok(cache)
     }
 
     /// A cache that keeps nothing, for when the file can't be opened: a cache must never keep the app from
@@ -188,14 +232,19 @@ impl ThumbCache {
         if !store.inbox.push(op) {
             return Err(Error::invalid("thumbnail cache closed"));
         }
-        store.writer.wake();
+        store.writer.wake_by("thumbcache.op");
         Ok(())
     }
 
-    /// Hands the writer the op `op` makes around its reply channel, and waits for the answer.
-    fn call<T>(&self, op: impl FnOnce(mpsc::Sender<T>) -> Op) -> Result<T> {
+    /// Hands the writer the op `op` makes around its reply channel, and waits for the answer. The wait is the caller's
+    /// thread waiting on another (marked idle, reason `thumbnail cache`, so the watchdog does not take it for a stall),
+    /// and a nested step of the caller's (`wait`, one class per op: `thumbcache.call.wait.<op>`), so a pass shows how
+    /// long it waited on the cache and for which ops.
+    fn call<T>(&self, wait: Step, op: impl FnOnce(mpsc::Sender<T>) -> Op) -> Result<T> {
         let (reply, answer) = mpsc::channel();
         self.send(op(reply))?;
+        let _wait = pg_span::tally_timer(wait);
+        let _idle = pg_span::idle_for("thumbnail cache");
         answer.recv().map_err(|_| Error::invalid("thumbnail cache writer stopped"))
     }
 
@@ -354,7 +403,8 @@ impl ThumbCache {
         if self.store.is_none() || self.suspended() {
             return Ok(false);
         }
-        let (stored, back) = self.call(|reply| Op::Put { thumbs: std::mem::take(thumbs), keep_height, reply })?;
+        let (stored, back) =
+            self.call(WAIT_PUT, |reply| Op::Put { thumbs: std::mem::take(thumbs), keep_height, reply })?;
         *thumbs = back;
         stored
     }
@@ -366,7 +416,7 @@ impl ThumbCache {
         if self.store.is_none() {
             return Ok(());
         }
-        self.call(|reply| Op::Retag { file_id, old, new, reply })?
+        self.call(WAIT_RETAG, |reply| Op::Retag { file_id, old, new, reply })?
     }
 
     /// Drop the thumbnails of a file whose content was replaced under its id (the catalog's pairing says which). Waits.
@@ -374,7 +424,7 @@ impl ThumbCache {
         if self.store.is_none() {
             return Ok(());
         }
-        self.call(|reply| Op::Forget { file_id, reply })?
+        self.call(WAIT_FORGET, |reply| Op::Forget { file_id, reply })?
     }
 
     /// Drops the thumbnails of `file_ids` (a removed folder's files), in short writes of a few hundred files each, so no
@@ -383,7 +433,7 @@ impl ThumbCache {
         if self.store.is_none() || file_ids.is_empty() {
             return Ok(());
         }
-        self.call(|reply| Op::ForgetMany { file_ids: file_ids.to_vec(), reply })?
+        self.call(WAIT_FORGET_MANY, |reply| Op::ForgetMany { file_ids: file_ids.to_vec(), reply })?
     }
 
     /// Drop the thumbnail of `file_id` at `height`, for one that doesn't decode, and forget how far that height was
@@ -393,7 +443,7 @@ impl ThumbCache {
         if self.store.is_none() {
             return Ok(());
         }
-        self.call(|reply| Op::ForgetHeight { file_id, height, reply })?
+        self.call(WAIT_FORGET_HEIGHT, |reply| Op::ForgetHeight { file_id, height, reply })?
     }
 
     /// What the cache file at `path` holds and may hold, read without opening it for writing (nothing created, nothing
@@ -496,7 +546,7 @@ impl ThumbCache {
         if self.store.is_none() {
             return Ok(());
         }
-        self.call(|reply| Op::RecordFull { digest, reply })?
+        self.call(WAIT_RECORD_FULL, |reply| Op::RecordFull { digest, reply })?
     }
 
     /// Stores where the walks of `volumes` at the snapshot's height stopped (`walks`, each volume's key read up to), for the
@@ -506,7 +556,7 @@ impl ThumbCache {
         if self.store.is_none() || walks.is_empty() {
             return Ok(());
         }
-        self.call(|reply| Op::Walks {
+        self.call(WAIT_WALKS, |reply| Op::Walks {
             height: snapshot.height,
             seq: snapshot.seq,
             evictions: snapshot.evictions,
@@ -574,7 +624,7 @@ impl ThumbCache {
             return Ok(());
         }
         let through = first_failed.map_or(snapshot.seq, |seq| snapshot.seq.min(seq - 1));
-        self.call(|reply| Op::Checked { snapshot: snapshot.clone(), through, reply })?
+        self.call(WAIT_CHECKED, |reply| Op::Checked { snapshot: snapshot.clone(), through, reply })?
     }
 
     /// Give back free pages to the file system, a bounded amount (the task does this at idle).
@@ -582,7 +632,7 @@ impl ThumbCache {
         if self.store.is_none() {
             return Ok(());
         }
-        self.call(Op::Shrink)?.map(drop)
+        self.call(WAIT_SHRINK, Op::Shrink)?.map(drop)
     }
 
     /// Give back every free page above the cache's slack, in as many bounded passes as that takes: a removal's forgotten
@@ -594,7 +644,7 @@ impl ThumbCache {
         }
         let mut before = i64::MAX;
         loop {
-            let free = self.call(Op::Shrink)??;
+            let free = self.call(WAIT_SHRINK, Op::Shrink)??;
             if free <= maintenance::SHRINK_ABOVE_PAGES || free >= before {
                 return Ok(());
             }
@@ -607,7 +657,12 @@ impl ThumbCache {
         let (reply, done) = mpsc::channel();
         match self.send(Op::Flush(reply)) {
             Ok(()) => {
-                if done.recv().is_err() {
+                let answered = {
+                    let _wait = pg_span::tally_timer(WAIT_FLUSH);
+                    let _idle = pg_span::idle_for("thumbnail cache");
+                    done.recv()
+                };
+                if answered.is_err() {
                     pg_platform::diag::failure("flush_unanswered", "the writer stopped before it answered a flush");
                 }
             }

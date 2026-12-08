@@ -125,11 +125,22 @@ impl LaneTuner {
             .zip(store)
             .and_then(|(identity, store)| store.load().entries.remove(&DriveProfiles::key(identity, pass.name())))
             .filter(|entry| entry.trusted(kind_name(kind), now));
-        let prior =
+        let (prior, source) =
             match stored.and_then(|e| std::num::NonZeroUsize::new(usize::try_from(e.readers).ok()?).zip(Some(e))) {
-                Some((readers, entry)) => Prior::of_profile(readers, entry.mb_s * 1e6, kind),
-                None => Prior::of_kind(kind),
+                Some((readers, entry)) => (Prior::of_profile(readers, entry.mb_s * 1e6, kind), "profile"),
+                None => (Prior::of_kind(kind), "kind"),
             };
+        // Where the tuner starts, and why: the drive's stored profile, or its kind's prior (IMPORT_TRACING_PLAN, §3.5).
+        tracing::debug!(
+            pass = pass.name(),
+            kind = kind_name(kind),
+            source,
+            identity = self.binding.as_ref().and_then(|b| b.identity),
+            start = prior.start.get(),
+            expected_mb_s = prior.expected.map(|b| b / 1e6),
+            fallback = prior.fallback.get(),
+            "tuner.prior"
+        );
         let tuner = Arc::new(Mutex::new(Tuner::new(self.cfg, prior)));
         self.tuners.insert(pass, tuner.clone());
         tuner

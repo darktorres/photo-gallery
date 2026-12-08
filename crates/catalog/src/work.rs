@@ -450,14 +450,27 @@ pub(crate) const PRESENT_PENDING: &str =
     "SELECT id FROM files INDEXED BY files_to_import WHERE missing = 0 AND pending = 1";
 /// The pictures that owe their pairs.
 const OWED_IDS: &str = "SELECT file_id FROM pairs_owed ORDER BY file_id";
+/// The rows an id set's read takes between two ticks.
+const TICK_ROWS: usize = 4096;
 
 /// A set of file ids read by one statement, sorted: a sorted list rather than a bitmap, so a catalog's largest id does
 /// not size it.
 struct IdSet(Vec<i64>);
 
 impl IdSet {
-    fn read(tx: &Connection, sql: &str) -> Result<IdSet> {
-        let mut ids: Vec<i64> = tx.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    /// The set `sql` reads, as the statement `name` (the thread's note while it runs, `pairing.<set>`), ticking every
+    /// [`TICK_ROWS`] rows: a read of millions of ids moves, and is named while it runs.
+    fn read(tx: &Connection, sql: &str, name: &str) -> Result<IdSet> {
+        let _statement = pg_span::in_statement(name);
+        let mut stmt = tx.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        let mut ids: Vec<i64> = Vec::new();
+        while let Some(r) = rows.next()? {
+            ids.push(r.get(0)?);
+            if ids.len().is_multiple_of(TICK_ROWS) {
+                pg_span::tick();
+            }
+        }
         ids.sort_unstable();
         Ok(IdSet(ids))
     }
@@ -610,9 +623,13 @@ fn pairing_work_on(
             marks,
         });
     }
-    let identity = IdSet::read(&tx, WITH_IDENTITY)?;
+    let identity = IdSet::read(&tx, WITH_IDENTITY, "pairing.identity")?;
     let read_sets = || -> Result<[IdSet; 3]> {
-        Ok([IdSet::read(&tx, PRESENT)?, IdSet::read(&tx, PRESENT_PENDING)?, IdSet::read(&tx, OWED_IDS)?])
+        Ok([
+            IdSet::read(&tx, PRESENT, "pairing.present")?,
+            IdSet::read(&tx, PRESENT_PENDING, "pairing.present_pending")?,
+            IdSet::read(&tx, OWED_IDS, "pairing.owed")?,
+        ])
     };
     // Each picture is a file with an identity: the columns never grow.
     let bound = identity.0.len();
@@ -621,7 +638,10 @@ fn pairing_work_on(
         Some(opener) if parts > 1 => split_scan(&opener, &identity, parts, start, &read_sets)?,
         _ => {
             let mut columns = Grown::with_capacity(bound);
-            let left = scan_part(&tx, &identity, i64::MIN, i64::MAX, &mut columns)?;
+            let left = {
+                let _statement = pg_span::in_statement("pairing.pictures");
+                scan_part(&tx, &identity, i64::MIN, i64::MAX, &mut columns)?
+            };
             (columns, left, read_sets()?)
         }
     };
@@ -683,18 +703,27 @@ fn split_scan(
             split.push((lo, hi, Slots { ids: part_ids, hashes: part_hashes, quality: part_quality, filled: 0 }));
         }
         // The parts' threads are named, and each is adopted into the span the caller is in, so its movement is the pass's.
+        // On a lane's thread (`lane-K-…`), their names carry the lane (`lane-K-pair-load-0`).
         let span = tracing::Span::current();
+        let lane = std::thread::current()
+            .name()
+            .and_then(|n| n.strip_prefix("lane-"))
+            .and_then(|rest| rest.split_once('-'))
+            .map(|(k, _)| k)
+            .filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+            .map_or_else(String::new, |k| format!("lane-{k}-"));
         /// The parts' joined results: the read's id sets, and each part's outcome.
         type Joined = (Result<[IdSet; 3]>, Vec<Result<(usize, LeftOut)>>);
         std::thread::scope(|scope| -> Result<Joined> {
             let mut handles = Vec::with_capacity(parts);
             for (k, (lo, hi, mut slots)) in split.into_iter().enumerate() {
                 let span = span.clone();
-                let handle = std::thread::Builder::new().name(format!("scan-part-{k}")).spawn_scoped(
+                let handle = std::thread::Builder::new().name(format!("{lane}pair-load-{k}")).spawn_scoped(
                     scope,
                     move || -> Result<(usize, LeftOut)> {
                         pg_span::adopt(&span);
                         start();
+                        let _statement = pg_span::in_statement("pairing.pictures");
                         let left = scan_part(&opener.open()?, identity, lo, hi, &mut slots)?;
                         Ok((slots.filled, left))
                     },
@@ -702,7 +731,7 @@ fn split_scan(
                 handles.push(handle);
             }
             let sets = read_sets();
-            let waiting = pg_span::idle();
+            let waiting = pg_span::idle_for("pair load parts");
             let scanned: Vec<Result<(usize, LeftOut)>> = handles
                 .into_iter()
                 .map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))

@@ -18,11 +18,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use pg_dbfile::CheckpointMode;
 use pg_sqlite::{cache_writes, flush_cache, wal_frames};
 use rusqlite::{Connection, Transaction};
 
 use crate::error::{Error, Result};
-use crate::transaction::{WriteTx, patience_stop, write_transaction};
+use crate::transaction::{WriteTx, checkpoint, patience_stop, write_transaction};
 
 /// F: the bytes one batch's transaction may write to the WAL before it commits. The page count it stands for is this over
 /// the page size.
@@ -152,6 +153,11 @@ impl<'c> Open<'c> {
 /// Holds the WAL of `conn` under `ceiling` bytes before a batch begins (D18). Over it: a PASSIVE checkpoint, then a RESTART
 /// with [`RESTART_BUSY`] as its busy budget (the connection's own budget comes back after it), then a [`RESTART_PAUSE`].
 /// `stop` is checked before each step, and a set flag ends the work there.
+///
+/// The work over the ceiling is the span `catalog.wal_ceiling` (plan §3.1): the ceiling and the WAL's bytes when it was
+/// found over it, each checkpoint's result row (`passive_*`, `restart_*`: `busy`, `log_frames`, `ckpt_frames`), the WAL's
+/// bytes after them, and whether a stop cut it short. Each checkpoint is also a `catalog.checkpoint` record (callers
+/// `catalog.wal_ceiling.passive` and `.restart`), and the pause is parked (a wait by design, for the readers in the way).
 pub(crate) fn hold_wal_under_ceiling(conn: &Connection, ceiling: u64, stop: &AtomicBool) -> Result<()> {
     let stopped = || stop.load(Ordering::SeqCst);
     if stopped() {
@@ -159,21 +165,55 @@ pub(crate) fn hold_wal_under_ceiling(conn: &Connection, ceiling: u64, stop: &Ato
     }
     let page = page_size(conn)?;
     let frames = u64::from(wal_frames(conn)?);
-    if WAL_HEADER + frames * (page + WAL_FRAME_HEADER) <= ceiling {
+    let wal_bytes = WAL_HEADER + frames * (page + WAL_FRAME_HEADER);
+    if wal_bytes <= ceiling {
         return Ok(());
     }
-    conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+    let span = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "catalog.wal_ceiling",
+        ceiling,
+        wal_bytes,
+        passive_busy = tracing::field::Empty,
+        passive_log_frames = tracing::field::Empty,
+        passive_ckpt_frames = tracing::field::Empty,
+        restart_busy = tracing::field::Empty,
+        restart_log_frames = tracing::field::Empty,
+        restart_ckpt_frames = tracing::field::Empty,
+        wal_bytes_after = tracing::field::Empty,
+        stopped = tracing::field::Empty,
+    );
+    let _entered = span.enter();
+    let ended = |stopped_at: Option<&str>| {
+        span.record("wal_bytes_after", pg_dbfile::wal_bytes(conn));
+        if let Some(at) = stopped_at {
+            span.record("stopped", at);
+        }
+    };
+    let passive = checkpoint(conn, CheckpointMode::Passive, "catalog.wal_ceiling.passive")?;
+    span.record("passive_busy", passive.busy);
+    span.record("passive_log_frames", passive.log_frames);
+    span.record("passive_ckpt_frames", passive.ckpt_frames);
     if stopped() {
+        ended(Some("after the passive checkpoint"));
         return Ok(());
     }
     conn.busy_timeout(RESTART_BUSY)?;
-    let restart = conn.execute_batch("PRAGMA wal_checkpoint(RESTART)");
+    let restart = checkpoint(conn, CheckpointMode::Restart, "catalog.wal_ceiling.restart");
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
-    restart?;
+    let restart = restart?;
+    span.record("restart_busy", restart.busy);
+    span.record("restart_log_frames", restart.log_frames);
+    span.record("restart_ckpt_frames", restart.ckpt_frames);
     if stopped() {
+        ended(Some("after the restart checkpoint"));
         return Ok(());
     }
-    std::thread::sleep(RESTART_PAUSE);
+    {
+        let _parked = pg_span::parked_for("wal ceiling pause");
+        std::thread::sleep(RESTART_PAUSE);
+    }
+    ended(None);
     Ok(())
 }
 
@@ -283,5 +323,38 @@ mod tests {
         let began = Instant::now();
         hold_wal_under_ceiling(&conn, 0, &stop).unwrap();
         assert!(began.elapsed() >= RESTART_PAUSE, "clear, over the ceiling: the checkpoints run and pause");
+    }
+
+    /// The work over the ceiling is the span `catalog.wal_ceiling`, with the bytes it found, each checkpoint's row and the
+    /// bytes after; a WAL under the ceiling opens no span.
+    #[test]
+    fn the_wal_ceiling_records_its_checkpoints_in_its_span() {
+        let (_path, conn) = file_with_rows("batch-ceiling-span");
+        conn.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+        let never = AtomicBool::new(false);
+        // Ceilings no other test uses, so the records of other threads' ceilings (the capture takes every thread's) are
+        // told apart: a high one the WAL is under, and a low one it is over.
+        let (under, over) = (u64::MAX - 7, 1);
+        let ((), records) = pg_testkit::capture(|| {
+            hold_wal_under_ceiling(&conn, under, &never).unwrap();
+            hold_wal_under_ceiling(&conn, over, &never).unwrap();
+        });
+        let spans_at = |ceiling: u64| -> Vec<&pg_testkit::Captured> {
+            let ceiling = ceiling.to_string();
+            records
+                .iter()
+                .filter(|r| r.kind == pg_testkit::Kind::Close && r.name == "catalog.wal_ceiling")
+                .filter(|r| r.field("ceiling") == Some(ceiling.as_str()))
+                .collect()
+        };
+        assert!(spans_at(under).is_empty(), "a WAL under its ceiling opens no span");
+        let spans = spans_at(over);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        let span = spans.first().unwrap();
+        assert!(span.field("wal_bytes").and_then(|b| b.parse::<u64>().ok()).is_some_and(|b| b > 0), "{span:?}");
+        assert_eq!(span.field("passive_busy"), Some("false"), "{span:?}");
+        assert!(span.field("passive_log_frames").is_some() && span.field("restart_ckpt_frames").is_some(), "{span:?}");
+        assert!(span.field("wal_bytes_after").is_some(), "{span:?}");
+        assert_eq!(span.field("stopped"), None, "{span:?}");
     }
 }

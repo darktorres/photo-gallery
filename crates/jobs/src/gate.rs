@@ -6,12 +6,16 @@
 //! reader that parked holding a claimed index would hold every later item back. A parked reader wakes at least every
 //! [`PARK`], so it sees a stop, a pause's end or the items' end even without a notification.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest a parked reader waits before it looks at its pass again.
 pub(crate) const PARK: Duration = Duration::from_millis(100);
+
+/// A reader's wait at the gate, past the tuner's target: a step of its own on the reader's thread (idle while it waits),
+/// so a reader parked for a whole pass is named as parked at the gate, not as an unaccounted reader.
+const GATE_WAIT: pg_span::Class = pg_span::Class::step("pipeline.gate_wait");
 
 /// The gate the readers of one pass share.
 pub(crate) struct ReaderGate {
@@ -21,6 +25,10 @@ pub(crate) struct ReaderGate {
     closed: AtomicBool,
     lock: Mutex<()>,
     changed: Condvar,
+    /// The readers' time parked at the gate, summed over them, in nanoseconds: the pipeline's report and windows.
+    waited_ns: AtomicU64,
+    /// The times a reader parked (an entry that waited at least once).
+    parks: AtomicU64,
 }
 
 impl ReaderGate {
@@ -31,7 +39,19 @@ impl ReaderGate {
             closed: AtomicBool::new(false),
             lock: Mutex::new(()),
             changed: Condvar::new(),
+            waited_ns: AtomicU64::new(0),
+            parks: AtomicU64::new(0),
         }
+    }
+
+    /// The readers' time parked at the gate so far, summed over them, in nanoseconds.
+    pub(crate) fn waited_ns(&self) -> u64 {
+        self.waited_ns.load(Ordering::Relaxed)
+    }
+
+    /// The times a reader parked at the gate so far.
+    pub(crate) fn parks(&self) -> u64 {
+        self.parks.load(Ordering::Relaxed)
     }
 
     /// The readers let through now.
@@ -55,18 +75,32 @@ impl ReaderGate {
 
     /// Whether reader `id` may go on to claim an item. It waits while it is past the target. `false` once the gate is
     /// closed, or `leave` says the reader is done (its pass stopped, or every item is claimed): it then ends.
+    /// A wait is timed (the gate's `waited_ns` and `parks`, and the reader's `pipeline.gate_wait` step) only once the
+    /// reader actually parks: an entry under the target reads no clock.
     pub(crate) fn enter(&self, id: usize, leave: impl Fn() -> bool) -> bool {
         let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
+        let mut parked: Option<(Instant, pg_span::Timer<'static>)> = None;
+        let through = loop {
             if self.closed.load(Ordering::SeqCst) || leave() {
-                return false;
+                break false;
             }
             if id < self.target.load(Ordering::SeqCst) {
-                return true;
+                break true;
             }
-            let _idle = pg_span::idle();
+            if parked.is_none() {
+                self.parks.fetch_add(1, Ordering::Relaxed);
+                parked = Some((Instant::now(), pg_span::tally_timer(GATE_WAIT)));
+            }
+            let _idle = pg_span::idle_for("reader gate");
             guard = self.changed.wait_timeout(guard, PARK).unwrap_or_else(PoisonError::into_inner).0;
+        };
+        drop(guard);
+        if let Some((since, step)) = parked {
+            let waited = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.waited_ns.fetch_add(waited, Ordering::Relaxed);
+            drop(step);
         }
+        through
     }
 }
 

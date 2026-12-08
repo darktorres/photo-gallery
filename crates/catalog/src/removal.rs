@@ -38,10 +38,39 @@ use crate::keyset::{Dir, KeySeek};
 use crate::subtree::{FOLDER_PAGE, FolderPages};
 use crate::transaction::{checkpoint_truncate, durable_transaction, write_transaction};
 
+use crate::types::{SWEEP_BATCH, Subtree, roots_on, stored_location, under_params};
+use pg_span::Class as Step;
+
 /// One link a removal hides: still present (`missing = 0`), marked missing; its file goes missing with it unless it has a
 /// present link elsewhere (`links_file_updated`). A tagged write (`removal.hide`).
 const HIDE: &str = "UPDATE links SET missing = 1 WHERE id = ?1 AND missing = 0";
-use crate::types::{SWEEP_BATCH, Subtree, roots_on, stored_location, under_params};
+
+// The removal's steps (section 3.7 of the import tracing plan), each an exclusive step of the thread that runs it, tallied
+// into the nearest scope above it (the removal's span, `removal.drive` or the coordinator's): the steps of a drive do
+// not nest in one another, and the thumbnails' forget between them is the caller's (`removal.forget`).
+
+/// Step A, the marker made (`Catalog::begin_removal`).
+const BEGIN: Step = Step::step("removal.begin");
+/// The hidden folders an older build left given markers (`Catalog::adopt_hidden_folders`). Items: the markers made.
+const ADOPT: Step = Step::step("removal.adopt");
+/// One batch of step B: a page of a folder's present links read, and hidden in a transaction of its own. Items: the files
+/// hidden.
+const HIDE_BATCH: Step = Step::step("removal.hide.batch");
+/// A page of the removal's folders read (`FolderPages`). Items: the folders.
+const FOLDER_PAGE_STEP: Step = Step::step("removal.folder_page");
+/// A page of a folder's deletable links read (step C). Items: the links.
+const PAGE: Step = Step::step("removal.page");
+/// A batch's checks and the files its delete leaves with no link, read in a transaction. Items: the files.
+const BATCH_FILES_STEP: Step = Step::step("removal.batch_files");
+/// A batch's links and files deleted, the cascades with them. Items: the files deleted.
+const DELETE: Step = Step::step("removal.delete");
+/// A folder's watermark moved (or reset at the end of a drive).
+const WATERMARK: Step = Step::step("removal.watermark");
+/// Step D: the files still kept counted, then the folders and the marker gone or the count recorded. Items: the files
+/// kept.
+const FINISH: Step = Step::step("removal.finish");
+/// The files under the removals counted, for their progress's total (`Catalog::removal_files_of`).
+const FILES_OF: Step = Step::step("removal.files_of");
 
 /// The folder row of a removal's marker (`root_removals.folder_id`), at `loc`, if the marker is there. A marker names the
 /// folder row, so the row is what the removal's statements find; no row is made by a look-up.
@@ -110,6 +139,8 @@ impl Catalog {
     /// [`Catalog::hide_pages`] runs.
     pub fn begin_removal(&self, root: RootId, expected: &Location) -> Result<Begun> {
         let rules = self.rules;
+        let _step = pg_span::tally_timer(BEGIN);
+        let _named = pg_span::in_statement("removal.begin");
         let tx = durable_transaction(&self.conn)?;
         let stored: Option<i64> =
             tx.query_row("SELECT folder_id FROM roots WHERE id = ?1", [root.get()], |r| r.get(0)).optional()?;
@@ -149,22 +180,28 @@ impl Catalog {
         let keys = KeySeek::single("id", Dir::Asc);
         let mut hidden: u64 = 0;
         loop {
-            let page = folders.next_page()?;
+            let page = folder_page(&mut folders)?;
             if page.is_empty() {
                 return Ok(hidden);
             }
             for (_, folder) in page {
                 let mut last: Option<Vec<Value>> = None;
                 loop {
-                    let rows = keys.next_page(
-                        &self.conn,
-                        "SELECT id FROM links",
-                        "missing = 0 AND folder_id = ?1",
-                        &[Value::Integer(folder)],
-                        last.as_deref(),
-                        SWEEP_BATCH,
-                        |r| r.get::<_, i64>(0),
-                    )?;
+                    // A pulse per batch: a removal of many files shows it moves.
+                    pg_span::tick();
+                    let mut step = pg_span::tally_timer(HIDE_BATCH);
+                    let rows = {
+                        let _named = pg_span::in_statement("removal.hide.page");
+                        keys.next_page(
+                            &self.conn,
+                            "SELECT id FROM links",
+                            "missing = 0 AND folder_id = ?1",
+                            &[Value::Integer(folder)],
+                            last.as_deref(),
+                            SWEEP_BATCH,
+                            |r| r.get::<_, i64>(0),
+                        )?
+                    };
                     let Some(next) = rows.last().map(|(key, _)| key.clone()) else { break };
                     last = Some(next);
                     let tx = durable_transaction(&self.conn)?;
@@ -172,13 +209,17 @@ impl Catalog {
                         tx.commit()?;
                         return Ok(hidden);
                     }
+                    let mut batch: u64 = 0;
                     {
+                        let _named = pg_span::in_statement("removal.hide");
                         for (_, id) in rows {
                             let _tag = pg_dbfile::write_tag("removal.hide");
-                            hidden += count_u64(pg_dbfile::execute_write(&tx, HIDE, [id])?);
+                            batch += count_u64(pg_dbfile::execute_write(&tx, HIDE, [id])?);
                         }
                     }
                     tx.commit()?;
+                    step.items(batch);
+                    hidden += batch;
                 }
             }
         }
@@ -244,35 +285,51 @@ impl Catalog {
     /// older build left when it hid a removed folder's files and kept no marker. Their removal then finishes them like any
     /// other, deleting their rows and thumbnails. A folder that overlaps a library folder is left alone (its scan keeps
     /// its files), and so is one under a marker already. Returns how many markers were made.
+    ///
+    /// The candidates are streamed, not collected (D-7): the folders that hold a hidden link, in `path_key` order, read
+    /// through the folders' key index as the loop goes. In that order a folder's subtree is one run of keys right after
+    /// it, so a candidate is covered by the markers there were before (a handful: one per removal not finished) or by the
+    /// last marker this call made; none older can cover it, and none is kept.
     pub fn adopt_hidden_folders(&self) -> Result<u64> {
         let rules = self.rules;
-        let mut covering: Vec<Location> = self.removal_markers()?.into_iter().map(|m| m.location).collect();
+        let mut step = pg_span::tally_timer(ADOPT);
+        let existing: Vec<Location> = self.removal_markers()?.into_iter().map(|m| m.location).collect();
         let tx = durable_transaction(&self.conn)?;
         let roots: Vec<Location> = roots_on(&tx, rules)?.into_iter().map(|r| r.location).collect();
-        let candidates: Vec<(i64, i64, Vec<u8>)> = {
-            // By volume, then by their bytes: a folder comes before the folders under it, so the top one's marker covers
-            // the rest.
-            let mut stmt = tx.prepare(
-                "SELECT DISTINCT fo.id, v.serial, fo.path FROM links l JOIN folders fo ON fo.id = l.folder_id \
-                 JOIN volumes v ON v.id = fo.volume WHERE l.missing = 1 ORDER BY fo.volume, fo.path",
-            )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?
-        };
+        let mut last_made: Option<Location> = None;
         let mut made: u64 = 0;
-        for (folder_id, serial, bytes) in candidates {
-            let Some(folder) = rules.parse_location(serial.cast_unsigned(), &bytes) else { continue };
-            let overlaps_root = roots.iter().any(|r| overlaps(rules, r, &folder));
-            if overlaps_root || covering.iter().any(|m| rules.location_under(&folder, m)) {
-                continue;
-            }
-            tx.execute(
-                "INSERT OR IGNORE INTO root_removals(folder_id, started) VALUES (?1, unixepoch())",
-                [folder_id],
+        let mut examined: u64 = 0;
+        {
+            let _named = pg_span::in_statement("removal.adopt.candidates");
+            let mut stmt = tx.prepare(
+                "SELECT fo.id, v.serial, fo.path FROM folders fo JOIN volumes v ON v.id = fo.volume \
+                 WHERE EXISTS (SELECT 1 FROM links l WHERE l.folder_id = fo.id AND l.missing = 1) ORDER BY fo.path_key",
             )?;
-            covering.push(folder);
-            made += 1;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                examined += 1;
+                let (folder_id, serial, bytes): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let Some(folder) = rules.parse_location(serial.cast_unsigned(), &bytes) else { continue };
+                let overlaps_root = roots.iter().any(|r| overlaps(rules, r, &folder));
+                let covered = existing.iter().chain(last_made.as_ref()).any(|m| rules.location_under(&folder, m));
+                if overlaps_root || covered {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO root_removals(folder_id, started) VALUES (?1, unixepoch())",
+                    [folder_id],
+                )?;
+                last_made = Some(folder);
+                made += 1;
+            }
         }
         tx.commit()?;
+        step.items(made);
+        if made > 0 {
+            tracing::info!(made, examined, "removal.adopt");
+        } else {
+            tracing::debug!(made, examined, "removal.adopt");
+        }
         Ok(made)
     }
 
@@ -292,22 +349,31 @@ impl Catalog {
         Ok(markers)
     }
 
-    /// The files under the removals of `folders` (kept ones included): the total of their progress.
+    /// The files under the removals of `folders` (kept ones included): the total of their progress. One statement whose
+    /// folders are the key ranges of the removals' subtrees (`under_range!`, one pair of bounds per removal), so no list
+    /// of their folder ids is read into memory (D-7); a file with links under two of the removals is counted once.
     pub fn removal_files_of(&self, folders: &[Location]) -> Result<u64> {
-        let mut ids = Vec::new();
-        for folder in folders {
-            ids.extend(folder_ids_under(&self.conn, self.rules, folder)?);
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        if ids.is_empty() {
+        if folders.is_empty() {
             return Ok(0);
         }
-        Ok(self.conn.query_row(
-            "SELECT count(DISTINCT file_id) FROM links WHERE folder_id IN rarray(?1)",
-            [Rc::new(values(&ids))],
-            |r| r.get(0),
-        )?)
+        let _step = pg_span::tally_timer(FILES_OF);
+        let mut ranges = String::new();
+        let mut bounds: Vec<Value> = Vec::with_capacity(folders.len() * 2);
+        for (at, folder) in folders.iter().enumerate() {
+            let under = under_params(self.rules, folder);
+            let (low, high) = (at * 2 + 1, at * 2 + 2);
+            if at > 0 {
+                ranges.push_str(" OR ");
+            }
+            ranges.push_str(&format!("(path_key >= ?{low} AND (?{high} IS NULL OR path_key < ?{high}))"));
+            bounds.push(Value::Blob(under.key));
+            bounds.push(under.upper.map_or(Value::Null, Value::Blob));
+        }
+        let sql = format!(
+            "SELECT count(DISTINCT file_id) FROM links WHERE folder_id IN (SELECT id FROM folders WHERE {ranges})"
+        );
+        let _named = pg_span::in_statement("removal.files_of");
+        Ok(self.conn.query_row(&sql, rusqlite::params_from_iter(bounds), |r| r.get(0))?)
     }
 
     /// Whether `file` is under a removal not finished: its files are going, and no write of the app's may change them. A
@@ -447,51 +513,73 @@ fn drive_one(
     };
     let keys = KeySeek::single("id", Dir::Asc);
     loop {
-        let page = folders.next_page()?;
+        let page = folder_page(&mut folders)?;
         if page.is_empty() {
             break;
         }
         for (_, folder) in page {
             let mut last: Option<Vec<Value>> = None;
             loop {
-                let rows = keys.next_page(
-                    &catalog.conn,
-                    "SELECT id FROM links",
-                    FOLDER_DELETABLE,
-                    &[Value::Integer(folder)],
-                    last.as_deref(),
-                    SWEEP_BATCH,
-                    |r| r.get::<_, i64>(0),
-                )?;
+                // A pulse per batch: a removal of many files shows it moves.
+                pg_span::tick();
+                let rows = {
+                    let mut step = pg_span::tally_timer(PAGE);
+                    let _named = pg_span::in_statement("removal.page");
+                    let rows = keys.next_page(
+                        &catalog.conn,
+                        "SELECT id FROM links",
+                        FOLDER_DELETABLE,
+                        &[Value::Integer(folder)],
+                        last.as_deref(),
+                        SWEEP_BATCH,
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    step.items(count_u64(rows.len()));
+                    rows
+                };
                 let Some(next) = rows.last().map(|(key, _)| key.clone()) else { break };
                 last = Some(next);
                 let links: Vec<i64> = rows.into_iter().map(|(_, id)| id).collect();
                 // A batch the checks skip is not shown to `before_page`, so it forgets only the thumbnails of files it
                 // deletes: those the batch's links leave with none.
-                let tx = write_transaction(&catalog.conn)?;
-                let skipped = batch_skipped(&tx, rules, path, marker)?;
-                let files: Vec<i64> = tx
-                    .prepare_cached(BATCH_FILES)?
-                    .query_map([Rc::new(values(&links))], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                tx.commit()?;
+                let (skipped, files) = {
+                    let mut step = pg_span::tally_timer(BATCH_FILES_STEP);
+                    let tx = write_transaction(&catalog.conn)?;
+                    let skipped = batch_skipped(&tx, rules, path, marker)?;
+                    let files: Vec<i64> = {
+                        let _named = pg_span::in_statement("removal.batch_files");
+                        tx.prepare_cached(BATCH_FILES)?
+                            .query_map([Rc::new(values(&links))], |r| r.get(0))?
+                            .collect::<rusqlite::Result<_>>()?
+                    };
+                    tx.commit()?;
+                    step.items(count_u64(files.len()));
+                    (skipped, files)
+                };
                 if skipped {
                     return Ok(true);
                 }
                 if !before_page(&files) {
                     return Ok(false);
                 }
+                let mut step = pg_span::tally_timer(DELETE);
                 let tx = durable_transaction(&catalog.conn)?;
                 if batch_skipped(&tx, rules, path, marker)? {
                     tx.commit()?;
                     return Ok(true);
                 }
-                tx.prepare_cached(DELETE_LINKS)?.execute(params![Rc::new(values(&links)), folder])?;
-                let deleted = tx.prepare_cached(DELETE_UNLINKED)?.execute([Rc::new(values(&files))])?;
+                let deleted = {
+                    let _named = pg_span::in_statement("removal.delete");
+                    tx.prepare_cached(DELETE_LINKS)?.execute(params![Rc::new(values(&links)), folder])?;
+                    tx.prepare_cached(DELETE_UNLINKED)?.execute([Rc::new(values(&files))])?
+                };
                 tx.commit()?;
+                step.items(count_u64(deleted));
                 driven.files += count_u64(deleted);
             }
             // The folder is finished: the watermark moves past it, so a drive that stops here resumes after it.
+            let _step = pg_span::tally_timer(WATERMARK);
+            let _named = pg_span::in_statement("removal.watermark");
             catalog
                 .conn
                 .execute("UPDATE root_removals SET cursor = ?2 WHERE folder_id = ?1", params![marker, folder])?;
@@ -499,18 +587,27 @@ fn drive_one(
     }
     // Every folder has been visited: the next drive starts again from the first, so a file kept for a write that has since
     // finished (in a folder this drive passed) is deleted by it.
-    catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE folder_id = ?1", [marker])?;
+    {
+        let _step = pg_span::tally_timer(WATERMARK);
+        let _named = pg_span::in_statement("removal.watermark");
+        catalog.conn.execute("UPDATE root_removals SET cursor = 0 WHERE folder_id = ?1", [marker])?;
+    }
     // Step D: the folders that hold no file, the walks under the folder, and the marker, once nothing is kept.
+    let mut step = pg_span::tally_timer(FINISH);
     let tx = durable_transaction(&catalog.conn)?;
     if !marker_present(&tx, Some(marker))? {
         return Ok(true);
     }
     let under = under_params(rules, path);
-    let kept: u64 = tx.query_row(
-        concat!("SELECT count(DISTINCT file_id) FROM links WHERE folder_id IN (", under_root!(), ")"),
-        params![under.key, under.upper],
-        |r| r.get(0),
-    )?;
+    let kept: u64 = {
+        let _named = pg_span::in_statement("removal.finish.kept");
+        tx.query_row(
+            concat!("SELECT count(DISTINCT file_id) FROM links WHERE folder_id IN (", under_root!(), ")"),
+            params![under.key, under.upper],
+            |r| r.get(0),
+        )?
+    };
+    step.items(kept);
     driven.deferred += kept;
     if kept == 0 {
         finish_folders(&tx, rules, path, marker)?;
@@ -521,6 +618,15 @@ fn drive_one(
     }
     tx.commit()?;
     Ok(true)
+}
+
+/// The next page of a removal's folders, as the step `removal.folder_page`.
+fn folder_page(folders: &mut FolderPages<'_>) -> Result<Vec<(Vec<u8>, i64)>> {
+    let mut step = pg_span::tally_timer(FOLDER_PAGE_STEP);
+    let _named = pg_span::in_statement("removal.folder_page");
+    let page = folders.next_page()?;
+    step.items(count_u64(page.len()));
+    Ok(page)
 }
 
 /// The path key of the folder the watermark (`root_removals.cursor`, a folder id) names: the drive resumes after it. `None`
@@ -822,6 +928,27 @@ mod tests {
         assert!(c.removal_markers().unwrap().is_empty());
         assert_eq!(c.adopt_hidden_folders().unwrap(), 0);
     }
+
+    /// D-7: the candidates are streamed in key order, and a candidate is covered by the last marker made: two hidden trees
+    /// apart get a marker each, and neither's sub-folders get one of their own.
+    fn two_older_removals_are_adopted_apart(rules: PathRules) {
+        let c = library(rules);
+        crate::fixture::state::add_folder(&c, 3, &spelled(rules, r"D:\x")).unwrap();
+        fixture::insert(&c, &[File::new(FileId::new(3), FolderId::new(3), "c.jpg", 10, 100)]).unwrap();
+        c.conn.execute("DELETE FROM roots", []).unwrap();
+        c.conn.execute("UPDATE links SET missing = 1", []).unwrap();
+        assert_eq!(c.adopt_hidden_folders().unwrap(), 2, "D:\\r (with its sub-folder) and D:\\x");
+        let mut adopted: Vec<Location> = c.removal_markers().unwrap().into_iter().map(|m| m.location).collect();
+        adopted.sort_by_key(|l| rules.location_key(l));
+        assert_eq!(adopted, vec![p(rules, r"D:\r"), p(rules, r"D:\x")]);
+        assert_eq!(c.adopt_hidden_folders().unwrap(), 0, "the markers cover every hidden folder now");
+    }
+
+    under_both_rules!(
+        two_older_removals_are_adopted_apart,
+        two_older_removals_are_adopted_apart_windows,
+        two_older_removals_are_adopted_apart_posix
+    );
 
     /// A hidden file under a library folder is the scan's (a file gone from disk), not a removal's: nothing is adopted.
     fn a_hidden_file_a_library_folder_covers_is_not_adopted(rules: PathRules) {
@@ -1139,6 +1266,14 @@ mod tests {
         c.hide_pages(&r).unwrap();
         c.hide_pages(&x).unwrap();
         assert_eq!(c.removal_files_of(std::slice::from_ref(&x)).unwrap(), 1);
+        // D-7: the removals' subtrees are ranges of one statement, no folder ids read; each file is counted once.
+        assert_eq!(c.removal_files_of(&[r.clone(), x.clone()]).unwrap(), 3);
+        assert_eq!(
+            c.removal_files_of(&[x.clone(), x.clone()]).unwrap(),
+            1,
+            "a removal named twice counts its files once"
+        );
+        assert_eq!(c.removal_files_of(&[]).unwrap(), 0);
         let driven = c.drive_removals_of(std::slice::from_ref(&x), &mut |_| true).unwrap();
         assert_eq!(driven.files, 1);
         assert_eq!(rows(&c, "files"), 2, "the other removal's files are not deleted");

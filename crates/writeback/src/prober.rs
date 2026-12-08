@@ -227,10 +227,12 @@ impl Prober {
         let answers = self.answers.clone();
         let notifier = pass.notifier.clone();
         let spawned = std::thread::Builder::new().name("write-probe".into()).spawn(move || {
+            // Registers this thread's pulse, so a probe stuck on a sleeping drive is listed by the watchdog.
+            pg_span::tick();
             let present = probe(&path);
             // The writer may be gone by then: the answer has nowhere to go, and nothing is lost by it.
             let _ = answers.send((target, present));
-            notifier.wake();
+            notifier.wake_by("writeback.probe_answered");
         });
         match spawned {
             Ok(_) => {

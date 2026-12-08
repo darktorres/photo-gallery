@@ -68,7 +68,7 @@ impl Views {
     /// checkpoint that fails is logged, not reported as a failed save.
     pub fn save_listing(&self, listing: &Listing) -> Result<()> {
         self.catalogs.with_catalog(|c| c.save_session_listing(listing))?;
-        if let Err(e) = self.catalogs.with_catalog(|c| c.checkpoint_if_wal_over(WAL_CHECKPOINT_OVER)) {
+        if let Err(e) = self.catalogs.with_catalog(|c| c.checkpoint_if_wal_over_by(WAL_CHECKPOINT_OVER, "app.views")) {
             tracing::warn!("the WAL wasn't checkpointed: {e:#}");
         }
         Ok(())

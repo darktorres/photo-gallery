@@ -981,7 +981,7 @@ impl Writer {
     }
 
     fn run(mut self, catalog_path: &Path) {
-        let catalog = match Catalog::open(catalog_path, pg_platform::native::PATH_RULES, Role::Inbox) {
+        let catalog = match Catalog::open_for(catalog_path, pg_platform::native::PATH_RULES, Role::Inbox, "app.inbox") {
             Ok(catalog) => catalog,
             Err(e) => {
                 tracing::error!("the inbox can't open the catalog, so nothing is kept: {e:#}");
@@ -1024,7 +1024,7 @@ impl Writer {
                 break;
             }
             // The writer waits for its next batch: idle, not stalled, until the work comes.
-            let _idle = pg_span::idle();
+            let _idle = pg_span::idle_for("inbox_wait");
             work = self.shared.wake.wait_timeout(work, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         work.take()
@@ -1032,7 +1032,23 @@ impl Writer {
 
     /// Write `batch`, say what was lost, and read the inbox again when it may have changed. False once it was the last
     /// (the inbox closed).
+    ///
+    /// Each batch with something in it is a span (`inbox.batch`, debug, owning its transactions' tallies): its ops, the
+    /// notices it had no room for, and whether it was the close. The poll's empty batches are not recorded.
     fn handle(&mut self, store: &impl Store, batch: Batch) -> bool {
+        let span = if batch.ops.is_empty() && batch.overflow == 0 && !batch.stop {
+            tracing::Span::none()
+        } else {
+            pg_span::pg_span!(
+                tracing::Level::DEBUG,
+                "inbox.batch",
+                ops = u64::try_from(batch.ops.len()).unwrap_or(u64::MAX),
+                overflow = batch.overflow,
+                stop = batch.stop,
+                tally_scope = true
+            )
+        };
+        let _batch = span.enter();
         let mut deadline = batch.stop.then(|| Instant::now() + SHUTDOWN_DRAIN);
         self.lost = self.lost.saturating_add(batch.overflow);
         let drained = self.drain(store, batch.ops, &mut deadline);
@@ -1150,9 +1166,20 @@ impl Writer {
         mut op: impl FnMut() -> pg_catalog::Result<T>,
     ) -> std::result::Result<T, Unwritten> {
         let mut tries = 0u32;
+        let began = Instant::now();
         loop {
             match op() {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    // A write the catalog kept busy is said once it goes through (`inbox.busy_wait`): its tries and wait.
+                    if tries > 0 {
+                        tracing::debug!(
+                            tries,
+                            waited_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "inbox.busy_wait: a write waited for the busy catalog"
+                        );
+                    }
+                    return Ok(value);
+                }
                 Err(e) if store.is_busy(&e) => {
                     tries = tries.saturating_add(1);
                     if tries == BUSY_WARN {
@@ -1202,7 +1229,8 @@ impl Writer {
             },
             None => RETRY_PAUSE,
         };
-        let _idle = pg_span::idle();
+        // Parked, not idle: the write waits for another connection to let the catalog go (`busy`).
+        let _parked = pg_span::parked_for("busy");
         drop(self.shared.wake.wait_timeout(work, wait).unwrap_or_else(PoisonError::into_inner));
         true
     }
@@ -1235,7 +1263,13 @@ impl Writer {
     /// `toast`, each entry that is news is toasted (the toast rule, in the module's header). False when the read failed:
     /// nothing is published then.
     fn refresh(&mut self, store: &impl Store, toast: bool, through: u64) -> bool {
+        // Each read of the inbox is a span (`inbox.refresh`, debug) with the entries it read.
+        let span = pg_span::pg_span!(tracing::Level::DEBUG, "inbox.refresh", toast, entries = tracing::field::Empty);
+        let _refresh = span.enter();
         let read = store.marks().and_then(|marks| Ok((marks, store.entries(self.viewing)?)));
+        if let Ok((_, entries)) = &read {
+            span.record("entries", u64::try_from(entries.len()).unwrap_or(u64::MAX));
+        }
         let (marks, entries) = match read {
             Ok(read) => read,
             Err(e) => {

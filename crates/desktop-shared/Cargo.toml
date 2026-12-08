@@ -19,6 +19,8 @@ pg-desktop-core = { path = "../desktop-core" }
 pg-env = { path = "../env" }
 pg-model = { path = "../model" }
 pg-platform = { path = "../platform" }
+# The window's heartbeat (`Stages.heartbeat`): the GUI thread's pulse and the gauge `ui.lag_ms`.
+pg-span = { path = "../span" }
 pg-trace = { path = "../trace" }
 pg-wording = { path = "../wording" }
 cxx.workspace = true

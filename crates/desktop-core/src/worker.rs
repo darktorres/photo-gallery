@@ -26,7 +26,17 @@ static WORKER: OnceLock<Worker> = OnceLock::new();
 pub fn start() -> std::io::Result<()> {
     let (queue, writes) = mpsc::channel::<Write>();
     let thread = std::thread::Builder::new().name("window-writes".into()).spawn(move || {
-        for write in writes {
+        pg_span::tick();
+        loop {
+            // The wait for the next write is idle: the thread has nothing to do until one is asked for.
+            let next = {
+                let _idle = pg_span::idle_for("window_writes");
+                writes.recv()
+            };
+            let Ok(write) = next else { break };
+            // Each write is a span (`writes.job`, debug) that owns its transactions' tallies, so a write that waited for
+            // the catalog's lock shows as its own.
+            let _job = pg_span::pg_span!(tracing::Level::DEBUG, "writes.job", tally_scope = true).entered();
             // A write that panics is the panic hook's to report (the log, and its box). The writes queued behind it are
             // still carried out: a panic that unwound this thread would drop them with the queue.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));

@@ -293,34 +293,107 @@ pub struct OpenReport {
 /// `Some(false)` it is free (the run is dead), `None` unknown (treated as live: a file is never called dead on no
 /// evidence). `now_wall_ms` is the wall clock, against which the last record's write time is aged.
 pub fn open_report(records: &[Value], live: Option<bool>, now_wall_ms: u64) -> OpenReport {
-    let session_end = records.iter().rev().find(|v| kind(v) == Some("session_end"));
-    let died_mark = session_end.is_some_and(|v| {
-        v.get("fields").and_then(|f| f.get("died")).is_some_and(|d| !matches!(d, Value::Null | Value::Bool(false)))
-    });
-    let last_snapshot = records.iter().rev().find(|v| kind(v) == Some("snapshot")).cloned();
-    let last_record_age_ms =
-        records.iter().rev().find_map(|v| v.get("t").and_then(Value::as_u64)).map(|t| now_wall_ms.saturating_sub(t));
-    // The silence allowed is twice the interval the last snapshot declared (the alive interval before any snapshot).
-    let interval = last_snapshot
-        .as_ref()
-        .and_then(|s| s.get("fields")?.get("interval_ms")?.as_u64())
-        .unwrap_or(Config::default().snapshot_alive_ms);
-    let silent = last_record_age_ms.is_none_or(|age| age >= interval.saturating_mul(2));
-    let verdict = if session_end.is_some() {
-        if died_mark { OpenVerdict::Died } else { OpenVerdict::EndedCleanly }
-    } else if live == Some(false) {
-        OpenVerdict::Died
-    } else if silent {
-        OpenVerdict::LiveButSilent
-    } else {
-        running(last_snapshot.as_ref())
-    };
-    OpenReport {
-        verdict,
-        last_record_age_ms,
-        open_spans: open_spans(records),
-        session_end_present: session_end.is_some(),
-        last_snapshot,
+    let mut scan = OpenScan::default();
+    for record in records {
+        scan.add(record);
+    }
+    scan.report(live, now_wall_ms)
+}
+
+/// [`open_report`] of the run file at `path`, read as a stream: one line in memory at a time, plus the newest snapshot,
+/// the last session end and the numbers of the spans open at the point read (bounded by the spans open at once, not by
+/// the file).
+pub fn open_report_path(path: &Path, live: Option<bool>, now_wall_ms: u64) -> io::Result<OpenReport> {
+    let mut scan = OpenScan::default();
+    for_each_record(path, &mut |record| scan.add(&record))?;
+    Ok(scan.report(live, now_wall_ms))
+}
+
+/// What [`open_report`] keeps of the records it has read.
+#[derive(Debug, Default)]
+struct OpenScan {
+    /// The last `session_end`'s death mark, if a session end was read.
+    session_end: Option<bool>,
+    /// The newest snapshot.
+    last_snapshot: Option<Value>,
+    /// The newest write time (`t`).
+    last_t: Option<u64>,
+    /// The spans begun and not yet ended.
+    open: BTreeSet<u64>,
+}
+
+impl OpenScan {
+    /// Reads one record.
+    fn add(&mut self, record: &Value) {
+        if let Some(t) = record.get("t").and_then(Value::as_u64) {
+            self.last_t = Some(t);
+        }
+        match kind(record) {
+            Some("session_end") => {
+                let died = record
+                    .get("fields")
+                    .and_then(|f| f.get("died"))
+                    .is_some_and(|d| !matches!(d, Value::Null | Value::Bool(false)));
+                self.session_end = Some(died);
+            }
+            Some("snapshot") => self.last_snapshot = Some(record.clone()),
+            Some("begin") => {
+                if let Some(sid) = record.get("sid").and_then(Value::as_u64) {
+                    self.open.insert(sid);
+                }
+            }
+            Some("end") => {
+                if let Some(sid) = record.get("sid").and_then(Value::as_u64) {
+                    self.open.remove(&sid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The report of what was read.
+    fn report(self, live: Option<bool>, now_wall_ms: u64) -> OpenReport {
+        let last_record_age_ms = self.last_t.map(|t| now_wall_ms.saturating_sub(t));
+        // The silence allowed is twice the interval the last snapshot declared (the alive interval before any snapshot).
+        let interval = self
+            .last_snapshot
+            .as_ref()
+            .and_then(|s| s.get("fields")?.get("interval_ms")?.as_u64())
+            .unwrap_or(Config::default().snapshot_alive_ms);
+        let silent = last_record_age_ms.is_none_or(|age| age >= interval.saturating_mul(2));
+        let verdict = match self.session_end {
+            Some(true) => OpenVerdict::Died,
+            Some(false) => OpenVerdict::EndedCleanly,
+            None if live == Some(false) => OpenVerdict::Died,
+            None if silent => OpenVerdict::LiveButSilent,
+            None => running(self.last_snapshot.as_ref()),
+        };
+        OpenReport {
+            verdict,
+            last_record_age_ms,
+            open_spans: self.open.len(),
+            session_end_present: self.session_end.is_some(),
+            last_snapshot: self.last_snapshot,
+        }
+    }
+}
+
+/// Calls `each` with every record of the run file at `path`, in order, reading it as a stream (one line in memory at a
+/// time). As [`parse_lines`]: blank and NUL-only lines are skipped, a line that is not a JSON object is given as
+/// `{"text": ...}`, and a last line with no newline (still being written) is left out.
+pub fn for_each_record(path: &Path, each: &mut dyn FnMut(Value)) -> io::Result<()> {
+    use std::io::BufRead;
+    let mut input = io::BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = input.read_until(b'\n', &mut line)?;
+        if n == 0 || line.last() != Some(&b'\n') {
+            return Ok(());
+        }
+        if let Some(record) = line_record(&line) {
+            each(record);
+        }
     }
 }
 
@@ -337,24 +410,6 @@ fn running(snapshot: Option<&Value>) -> OpenVerdict {
     OpenVerdict::Running { progressing, stalled, busy_quiet, idle }
 }
 
-/// The spans begun in the records and not ended by one (a span's `sid` is unique in its run).
-fn open_spans(records: &[Value]) -> usize {
-    let mut open = BTreeSet::new();
-    for record in records {
-        let Some(sid) = record.get("sid").and_then(Value::as_u64) else { continue };
-        match kind(record) {
-            Some("begin") => {
-                open.insert(sid);
-            }
-            Some("end") => {
-                open.remove(&sid);
-            }
-            _ => {}
-        }
-    }
-    open.len()
-}
-
 /// A record's `kind`, if it has one.
 fn kind(record: &Value) -> Option<&str> {
     record.get("kind").and_then(Value::as_str)
@@ -366,10 +421,30 @@ mod tests {
 
     /// A scratch file with `text` written to it, in a folder of its own.
     fn file_with(name: &str, text: &[u8]) -> std::path::PathBuf {
-        let dir = pg_testkit::run_folder("pipeline_read", name).unwrap();
+        let dir = pg_platform::testing::run_folder("pipeline_read", name).unwrap();
         let path = dir.join("run.log");
         std::fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn the_streaming_open_report_matches_the_one_of_the_records() {
+        let mut text = String::new();
+        text.push_str(&line("session", 1));
+        text.push_str("{\"kind\":\"begin\",\"sid\":1,\"t\":2}\n{\"kind\":\"begin\",\"sid\":2,\"t\":3}\n");
+        text.push_str("{\"kind\":\"end\",\"sid\":2,\"t\":4}\n");
+        text.push_str("{\"kind\":\"snapshot\",\"t\":5,\"fields\":{\"verdict\":\"stalled\",\"interval_ms\":30000}}\n");
+        text.push_str("{\"kind\":\"event\",\"t\":6,\"msg\":\"torn");
+        let path = file_with("open-stream", text.as_bytes());
+        let streamed = open_report_path(&path, Some(true), 10).unwrap();
+        let whole = open_report(&parse_lines(text.as_bytes()), Some(true), 10);
+        assert_eq!(streamed, whole);
+        assert_eq!(streamed.open_spans, 1);
+        assert_eq!(streamed.last_record_age_ms, Some(5), "the torn last line is not read");
+        assert!(matches!(streamed.verdict, OpenVerdict::Running { stalled: true, .. }));
+        let mut count = 0;
+        for_each_record(&path, &mut |_| count += 1).unwrap();
+        assert_eq!(count, 5);
     }
 
     /// A record line of `kind` at write time `t`.
@@ -592,7 +667,7 @@ mod tests {
 
     #[test]
     fn the_run_files_are_listed_newest_first_and_only_run_names() {
-        let dir = pg_testkit::run_folder("pipeline_read", "run_files").unwrap();
+        let dir = pg_platform::testing::run_folder("pipeline_read", "run_files").unwrap();
         let logs = dir.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         for name in

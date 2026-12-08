@@ -172,6 +172,17 @@ impl SystemReader {
         // what arrived before it, leaves no answer neither path sees.
         round.store(true, Ordering::SeqCst);
         drain(&rx, &mut waiting, &mut settled);
+        // The volumes whose identity did not come in time are unready in this table, and said (`mounts.unready`): their
+        // answers, when they come, are `mounts.late` records and rebuild the table.
+        if !waiting.is_empty() {
+            let volumes: Vec<String> = listing.iter().filter(|l| waiting.contains(&l.key)).map(shown).collect();
+            tracing::info!(
+                late = waiting.len(),
+                volumes = ?volumes,
+                deadline_ms = super::millis(self.deadline),
+                "mounts.unready: identity reads ran past the read's deadline; their volumes are unready until they answer"
+            );
+        }
         for key in waiting {
             settled.insert(key, Entry::Unready);
         }
@@ -247,8 +258,15 @@ impl SystemReader {
         let round = Arc::new(AtomicBool::new(false));
         let late = Arc::clone(&round);
         let spawned = thread::Builder::new().name("mounts-listing".into()).spawn(move || {
+            super::thread_started("listing the mounts");
             let slot = ListingSlot(Arc::clone(&shared));
+            let began = Instant::now();
             let listed = listing().map(Arc::new);
+            let ms = super::millis(began.elapsed());
+            match &listed {
+                Ok(list) => tracing::debug!(mounts = list.len(), ms, "mounts.list"),
+                Err(e) => tracing::debug!(error = %e, ms, "mounts.list: the listing failed"),
+            }
             if let Ok(list) = &listed {
                 *lock(&shared.last) = Some(Arc::clone(list));
             }
@@ -258,6 +276,11 @@ impl SystemReader {
             // Checked after the send, as the identity reads check theirs: a read that set the flag and then took what had
             // arrived sees either this answer, or this check sees its flag.
             if late.load(Ordering::SeqCst) {
+                tracing::info!(
+                    kind = "listing",
+                    ms,
+                    "mounts.late: the mounts' listing answered after its read's deadline"
+                );
                 call_hooks(&shared);
             }
         });
@@ -313,16 +336,28 @@ impl SystemReader {
         let tx = tx.clone();
         let key = listed.key.clone();
         let spawned = thread::Builder::new().name("mounts-identify".into()).spawn(move || {
+            let volume = shown(&listed);
+            super::thread_started(&format!("identifying {volume}"));
             let mut slot = IdentitySlot { shared: Arc::clone(&shared), key: listed.key.clone(), panicking: true };
             let mut epoch = epoch;
             loop {
+                let began = Instant::now();
                 let answer = identify(&listed);
+                let ms = super::millis(began.elapsed());
                 let entry = match answer {
                     Ok(Probe::Identified(identity)) => Entry::Ready(identity),
                     Ok(Probe::NoIdentity) => Entry::Refused,
                     Ok(Probe::Skipped) => Entry::Skipped,
                     Err(_) => Entry::Unready,
                 };
+                let late = round.load(Ordering::SeqCst);
+                // Each identity read is a record (debug; info when it is slow or late): the volume, how it ended, its time.
+                let outcome = entry.name();
+                if late || began.elapsed() >= SLOW_IDENTIFY {
+                    tracing::info!(volume = %volume, outcome, ms, late, "mounts.identify");
+                } else {
+                    tracing::debug!(volume = %volume, outcome, ms, late, "mounts.identify");
+                }
                 if shared.epoch.load(Ordering::SeqCst) == epoch {
                     record(&shared, &listed.key, &entry);
                 }
@@ -331,6 +366,13 @@ impl SystemReader {
                 // Checked after the send: the read sets its flag before it takes what arrived, so either the read takes this
                 // answer, or this check sees the flag and the hooks are called.
                 if round.load(Ordering::SeqCst) {
+                    tracing::info!(
+                        kind = "identity",
+                        volume = %volume,
+                        outcome,
+                        ms,
+                        "mounts.late: an identity answered after its read's deadline; the table is rebuilt with it"
+                    );
                     call_hooks(&shared);
                 }
                 if !finish_or_again(&shared, &listed.key) {
@@ -348,6 +390,29 @@ impl SystemReader {
                 record(&self.shared, &key, &Entry::Unready);
                 Start::Failed
             }
+        }
+    }
+}
+
+/// An identity read this slow is an info record (`mounts.identify`), not a debug one.
+const SLOW_IDENTIFY: Duration = Duration::from_secs(1);
+
+/// A listed volume as the log names it: its GUID path (Windows), else its first mount point (Linux).
+fn shown(listed: &Listed) -> String {
+    if !listed.guid_path.is_empty() {
+        return listed.guid_path.clone();
+    }
+    listed.points.first().map_or_else(|| "(no mount point)".to_string(), |point| format!("{:?}", point.at))
+}
+
+impl Entry {
+    /// The answer's kind in the log (`mounts.identify`'s `outcome`).
+    fn name(&self) -> &'static str {
+        match self {
+            Entry::Ready(_) => "identified",
+            Entry::Refused => "no_identity",
+            Entry::Skipped => "skipped",
+            Entry::Unready => "unready",
         }
     }
 }

@@ -166,7 +166,10 @@ impl SkipSet {
 /// records. Temporary tables only, so no catalog write lock is taken (as `ScanLease::mark_seen` does).
 pub(crate) fn note_skips(conn: &Connection, rules: PathRules, skipped: &[Skip]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM temp.scan_skips", [])?;
+    {
+        let _statement = pg_span::in_statement("DELETE FROM temp.scan_skips (note_skips)");
+        tx.execute("DELETE FROM temp.scan_skips", [])?;
+    }
     {
         let mut insert = tx.prepare_cached(
             "INSERT OR IGNORE INTO temp.scan_skips(path_key, volume, path, failure) VALUES (?1, ?2, ?3, ?4)",

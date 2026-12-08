@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Role};
 use pg_model::grid::Entry;
@@ -43,8 +44,8 @@ type Job = Box<dyn FnOnce(Given<'_>) + Send>;
 
 #[derive(Default)]
 struct Queue {
-    /// The requests waiting, oldest first.
-    jobs: VecDeque<Job>,
+    /// The requests waiting, oldest first, each with when it was queued (its wait is in its `point.job` record).
+    jobs: VecDeque<(Instant, Job)>,
     /// Set by `stop`: nothing more is taken off the queue, and a request made from now on is answered at once.
     stop: bool,
 }
@@ -63,23 +64,27 @@ impl Shared {
 
     /// The lane's thread: takes the oldest request, runs it, and ends when `stop` is set. The connection is opened here,
     /// and opened again by a later request when that open failed.
+    ///
+    /// Each request is a `point.job` record (debug; info when it waited or ran for [`SLOW_JOB`] or more): how long it
+    /// waited in the queue, how long it ran (its read and its reply), and the requests still behind it.
     fn run(&self) {
         let mut catalog = open(&self.catalog_path);
         loop {
-            let job = {
+            let (queued, job, behind) = {
                 let mut queue = self.lock();
                 loop {
                     if queue.stop {
                         return;
                     }
-                    if let Some(job) = queue.jobs.pop_front() {
-                        break job;
+                    if let Some((queued, job)) = queue.jobs.pop_front() {
+                        break (queued, job, queue.jobs.len());
                     }
                     // The lane waits for its next job: idle, not stalled.
-                    let _idle = pg_span::idle();
+                    let _idle = pg_span::idle_for("point_wait");
                     queue = self.wake.wait(queue).unwrap_or_else(PoisonError::into_inner);
                 }
             };
+            let began = Instant::now();
             if catalog.is_err() {
                 catalog = open(&self.catalog_path);
             }
@@ -87,14 +92,30 @@ impl Shared {
                 Ok(connection) => Given::Connected(connection),
                 Err(why) => Given::Unopened(why.clone()),
             });
+            let waited = began.saturating_duration_since(queued);
+            let ran = began.elapsed();
+            let (waited_ms, ran_ms) = (millis(waited), millis(ran));
+            if waited >= SLOW_JOB || ran >= SLOW_JOB {
+                tracing::info!(waited_ms, ran_ms, behind, connected = catalog.is_ok(), "point.job: a slow request");
+            } else {
+                tracing::debug!(waited_ms, ran_ms, behind, connected = catalog.is_ok(), "point.job");
+            }
         }
     }
+}
+
+/// A request that waited or ran this long is an info record (`point.job`), not a debug one: the window waits on it.
+const SLOW_JOB: Duration = Duration::from_millis(250);
+
+/// Milliseconds of `d`, saturated, for the records.
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The lane's connection: the catalog opened for reading (`Catalog::open`, as the other read connections are). The lane
 /// makes no write, so it takes no part in the writer's queue.
 fn open(path: &Path) -> std::result::Result<Catalog, String> {
-    Catalog::open(path, pg_platform::native::PATH_RULES, Role::Pool).map_err(|e| format!("{e:#}"))
+    Catalog::open_for(path, pg_platform::native::PATH_RULES, Role::Pool, "app.point").map_err(|e| format!("{e:#}"))
 }
 
 /// The point lane, held by the app for its life. See the module comment.
@@ -144,7 +165,7 @@ impl Point {
             job(Given::Stopped);
             return;
         }
-        queue.jobs.push_back(job);
+        queue.jobs.push_back((Instant::now(), job));
         drop(queue);
         self.shared.wake.notify_one();
     }
@@ -159,7 +180,8 @@ impl Point {
         self.query(read, move |result| {
             let _ = answer.send(result);
         });
-        let _idle = pg_span::idle();
+        // Parked: the caller waits for the lane by design (the app's open, before the window exists).
+        let _parked = pg_span::parked_for("point_call");
         received.recv().unwrap_or_else(|_| Err(Error::Failed(STOPPED.to_string())))
     }
 
@@ -172,7 +194,7 @@ impl Point {
             std::mem::take(&mut queue.jobs)
         };
         self.shared.wake.notify_all();
-        for job in waiting {
+        for (_, job) in waiting {
             job(Given::Stopped);
         }
         if let Some(thread) = self.thread.lock().unwrap_or_else(PoisonError::into_inner).take() {

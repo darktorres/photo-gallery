@@ -1,11 +1,17 @@
-//! The run file: `<home>/logs/<start>-<pid>.log` and its liveness sidecar `<start>-<pid>.live`, plus the writer that appends
-//! each record to it, the fallback file under the platform's temp folder, and the retention sweep.
+//! The run file: `<home>/logs/<start>-<pid>.log` and its liveness sidecar `<start>-<pid>.live`, plus the writer thread that
+//! appends the records to it, the fallback file under the platform's temp folder, and the retention sweeps (the run files,
+//! and the trace and stacks files beside them).
 //!
 //! The run file is created with the first write (at attach), and only when the home directory already exists: a missing
-//! home is never fabricated. Writes take a short mutex that orders the lines and guards the `torn` flag (a write that
-//! failed part-way leaves a partial line, so the next write starts with a newline). A writer that can't take the mutex
-//! within 50 ms appends to a fixed ring of 4096 records instead, and the next writer that gets the mutex drains it. The
-//! watchdog reads the start of the write in progress, so a write that runs past five seconds can be reported to the
+//! home is never fabricated. The records go to the file through one writer thread (`pg-log-writer`), fed by a bounded queue
+//! ([`Pipe`]): an emitter hands its record over and returns; the writer serialises each record once and writes them in large
+//! buffered writes. A full queue makes the emitter wait for room (a condition variable, never a sleep loop); nothing is
+//! dropped, and the waits are counted ([`queue_waits`]) for the snapshot. The writer takes a short mutex around each write,
+//! which also guards the `torn` flag (a write that failed part-way leaves a partial line, so the next write starts with a
+//! newline). The panic path writes synchronously: it takes that mutex for at most 200 ms (else writes without it), first
+//! writes what the queue still holds, then its own line, so a panic that ends the process still reaches the file.
+//!
+//! The watchdog reads the start of the write in progress, so a write that runs past five seconds can be reported to the
 //! fallback file, which lives on the temp folder (usually another volume). Write failures are queued for whoever reports
 //! them. Nothing here emits a `tracing` event: a failure is queued, and the watchdog and the install module report it.
 
@@ -13,32 +19,37 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use pg_platform::append::{self, AppendFile};
 use pg_platform::dirs;
 use pg_platform::live::{self, LiveFile, Liveness};
 use pg_platform::readers;
-use serde_json::json;
 
-use super::record::{Kind, Level, Record};
+use super::record::Record;
 
 /// The folder under the temp folder that holds the fallback files.
 pub(crate) const FALLBACK_DIR: &str = "pg-gallery-fallback";
 
-/// The overflow ring's capacity, in records.
-const RING_CAP: usize = 4096;
+/// The writer queue's capacity, in records. A full queue makes the emitter wait; the memory is bounded by it (and by a
+/// record's own cap, `record::LINE_CAP`), never by the run's length.
+const QUEUE_CAP: usize = 4096;
 
-/// How long a writer waits for the mutex before it appends to the ring instead.
-const CONTENTION: Duration = Duration::from_millis(50);
+/// The writer gathers this many bytes of lines before it writes them in one call (a batch ends earlier when the queue is
+/// empty).
+const BATCH_BYTES: usize = 1 << 20;
 
 /// How many write failures are kept for the reporter; later ones are counted only.
 const FAILURE_CAP: usize = 64;
 
 /// The run files kept whatever their age: the newest this many are never deleted.
 pub(crate) const KEEP_NEWEST: usize = 20;
+
+/// The runs whose trace and stacks files are kept: the newest this many (those files are large, so fewer are kept than
+/// run files).
+pub(crate) const KEEP_SIDE_FILES: usize = 5;
 
 /// A dead run file older than this is deleted by the retention sweep.
 pub(crate) const RETENTION_MS: u64 = 90 * 24 * 3_600 * 1_000;
@@ -52,13 +63,19 @@ const DAY_MS: u64 = 86_400_000;
 /// The sidecar's extension, after the run file's.
 const SIDECAR_EXT: &str = "live";
 
+/// The trace stream's extension, beside the run file (`<run>.trace`).
+pub(crate) const TRACE_EXT: &str = "trace";
+
+/// The stack samples' extension, beside the run file (`<run>.stacks`).
+pub(crate) const STACKS_EXT: &str = "stacks";
+
 /// The run file once it exists: its path, the process's start, the held append handle and the liveness lock.
 pub(crate) struct Run {
     /// The run file's path.
     pub(crate) path: PathBuf,
     /// The process's start (ms since 1970), as the file name and the session record carry it.
     pub(crate) start_ms: u64,
-    /// The append handle every writer writes through (the panic path writes through its `&File` without the mutex).
+    /// The append handle the writer writes through (the panic path writes through its `&File` without the mutex).
     pub(crate) file: AppendFile,
     /// The sidecar's lock: held for the process's life, so the file reads as live to other processes.
     _live: LiveFile,
@@ -70,22 +87,162 @@ pub(crate) struct Writer {
     torn: bool,
 }
 
-/// The overflow ring: records that a contended writer could not write, oldest first, and how many were dropped.
-struct Ring {
-    /// The queued lines (each a whole record with its newline).
-    lines: VecDeque<Vec<u8>>,
-    /// Records dropped because the ring was full (the oldest go first).
-    dropped: u64,
+/// A bounded queue between the emitters and one consumer: a push into a full queue waits for room (and is counted), a pop
+/// waits for an item, and a flush waits until everything pushed before it has been taken and marked done. Nothing is
+/// dropped. Generic over the item so the tests drive it with plain values.
+pub(crate) struct Pipe<T> {
+    /// The items and the counts the waits compare.
+    state: Mutex<PipeState<T>>,
+    /// Signalled when the consumer frees room.
+    space: Condvar,
+    /// Signalled when an item is pushed.
+    work: Condvar,
+    /// Signalled when the consumer marks items done.
+    done: Condvar,
+    /// The most items the queue holds.
+    cap: usize,
+    /// Pushes that had to wait for room.
+    waits: AtomicU64,
+}
+
+/// The queue's items and its counts.
+struct PipeState<T> {
+    /// The items not yet taken, oldest first.
+    items: VecDeque<T>,
+    /// Items pushed so far.
+    pushed: u64,
+    /// Items the consumer has taken and finished.
+    finished: u64,
+}
+
+impl<T> Pipe<T> {
+    /// An empty queue of at most `cap` items.
+    pub(crate) const fn new(cap: usize) -> Pipe<T> {
+        Pipe {
+            state: Mutex::new(PipeState { items: VecDeque::new(), pushed: 0, finished: 0 }),
+            space: Condvar::new(),
+            work: Condvar::new(),
+            done: Condvar::new(),
+            cap,
+            waits: AtomicU64::new(0),
+        }
+    }
+
+    /// Pushes `item`, waiting for room while the queue is full. A wait is counted once per push.
+    pub(crate) fn push(&self, item: T) {
+        let mut state = lock(&self.state);
+        if state.items.len() >= self.cap {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            while state.items.len() >= self.cap {
+                state = self.space.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        state.items.push_back(item);
+        state.pushed = state.pushed.saturating_add(1);
+        drop(state);
+        self.work.notify_one();
+    }
+
+    /// Pushes `item` unless the queue stays full for `timeout`: then the item comes back, for the caller to put elsewhere.
+    pub(crate) fn push_within(&self, item: T, timeout: Duration) -> Result<(), T> {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        if state.items.len() >= self.cap {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            while state.items.len() >= self.cap {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(item);
+                }
+                state = self.space.wait_timeout(state, left).map_or_else(|e| e.into_inner().0, |(guard, _)| guard);
+            }
+        }
+        state.items.push_back(item);
+        state.pushed = state.pushed.saturating_add(1);
+        drop(state);
+        self.work.notify_one();
+        Ok(())
+    }
+
+    /// Takes every queued item, waiting while there is none. The caller marks them done with [`Pipe::finish`].
+    pub(crate) fn take_all(&self) -> Vec<T> {
+        let mut state = lock(&self.state);
+        while state.items.is_empty() {
+            state = self.work.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        let taken: Vec<T> = state.items.drain(..).collect();
+        drop(state);
+        self.space.notify_all();
+        taken
+    }
+
+    /// Takes every queued item without waiting (the panic path), if the queue's lock is free now.
+    fn try_take_all(&self) -> Vec<T> {
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Vec::new(),
+        };
+        let taken: Vec<T> = state.items.drain(..).collect();
+        state.finished = state.finished.saturating_add(pg_model::num::count_u64(taken.len()));
+        drop(state);
+        self.space.notify_all();
+        self.done.notify_all();
+        taken
+    }
+
+    /// Marks `n` taken items done, waking the flushes that wait for them.
+    pub(crate) fn finish(&self, n: usize) {
+        let mut state = lock(&self.state);
+        state.finished = state.finished.saturating_add(pg_model::num::count_u64(n));
+        drop(state);
+        self.done.notify_all();
+    }
+
+    /// Waits until every item pushed before this call is done, for at most `timeout`. Returns whether it got there.
+    pub(crate) fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        let target = state.pushed;
+        while state.finished < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self.done.wait_timeout(state, left).map_or_else(|e| e.into_inner().0, |(guard, _)| guard);
+        }
+        true
+    }
+
+    /// Pushes that had to wait for room, so far.
+    pub(crate) fn waits(&self) -> u64 {
+        self.waits.load(Ordering::Relaxed)
+    }
+
+    /// Items queued now (not yet taken).
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.state).items.len()
+    }
 }
 
 /// The run file, once it exists. Set once, at attach.
 static RUN: OnceLock<Run> = OnceLock::new();
 
-/// The writer mutex: orders the lines and guards `torn`.
+/// The writer mutex: held around each write, so the panic path's write does not interleave with the writer's, and guards
+/// `torn`.
 static WRITER: Mutex<Writer> = Mutex::new(Writer { torn: false });
 
-/// The overflow ring. Its lock is held only to push or take lines, never for a write.
-static RING: Mutex<Ring> = Mutex::new(Ring { lines: VecDeque::new(), dropped: 0 });
+/// The records on their way to the run file.
+static QUEUE: Pipe<Record> = Pipe::new(QUEUE_CAP);
+
+/// Whether the writer thread is running. Until it is (or when it could not be started), a record is written on the
+/// emitting thread.
+static WRITER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Set on the writer thread: a record it would queue (none, by design) is written at once, so it never waits on itself.
+    static ON_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// The mono time (ms) the write in progress started, or 0 when no write is running. The watchdog reads it.
 static WRITE_STARTED: AtomicU64 = AtomicU64::new(0);
@@ -153,9 +310,15 @@ pub(crate) fn run_file_name(start_ms: u64, pid: u32) -> String {
 
 /// The start and the pid of a run file's name, or `None` for a name that is not one (the sidecar, a stray file).
 pub(crate) fn parse_run_name(name: &str) -> Option<(u64, u32)> {
-    let parts: Vec<&str> = name.split('-').collect();
-    let [date, time, milli, rest] = parts.as_slice() else { return None };
-    let pid: u32 = rest.strip_suffix(".log")?.parse().ok()?;
+    let stem = name.strip_suffix(".log")?;
+    parse_run_stem(stem)
+}
+
+/// The start and the pid of a run's stem (`<start>-<pid>`, the name without its extension).
+fn parse_run_stem(stem: &str) -> Option<(u64, u32)> {
+    let parts: Vec<&str> = stem.split('-').collect();
+    let [date, time, milli, pid] = parts.as_slice() else { return None };
+    let pid: u32 = pid.parse().ok()?;
     Some((stamp_parts(date, time, milli)?, pid))
 }
 
@@ -174,8 +337,13 @@ pub(crate) fn run_path() -> Option<PathBuf> {
     RUN.get().map(|run| run.path.clone())
 }
 
-/// Creates the run file (and its sidecar, held) under `home/logs`, if the home directory exists. A run file that exists
-/// already is returned as it is. A missing home is an error: nothing creates a home here.
+/// A file beside the run file: `<run>.<ext>` (the trace stream, the stack samples), once the run file exists.
+pub(crate) fn side_path(ext: &str) -> Option<PathBuf> {
+    RUN.get().map(|run| run.path.with_extension(ext))
+}
+
+/// Creates the run file (and its sidecar, held) under `home/logs`, if the home directory exists, and starts the writer
+/// thread. A run file that exists already is returned as it is. A missing home is an error: nothing creates a home here.
 pub(crate) fn create(home: &Path, start_ms: u64, pid: u32) -> io::Result<&'static Run> {
     if let Some(run) = RUN.get() {
         return Ok(run);
@@ -189,29 +357,124 @@ pub(crate) fn create(home: &Path, start_ms: u64, pid: u32) -> io::Result<&'stati
     let live = LiveFile::hold(&path.with_extension(SIDECAR_EXT))?;
     let file = append::open(&path)?;
     let _ = RUN.set(Run { path, start_ms, file, _live: live });
-    RUN.get().ok_or_else(|| io::Error::other("the run file was not set"))
+    let run = RUN.get().ok_or_else(|| io::Error::other("the run file was not set"))?;
+    start_writer(run);
+    Ok(run)
 }
 
-/// Writes one whole record line to the run file, in order with the other writers. A writer that can't take the mutex
-/// within [`CONTENTION`] queues the line on the ring instead. Nothing is written before the run file exists.
-pub(crate) fn write_line(line: &[u8]) {
-    let Some(run) = RUN.get() else { return };
-    write_line_to(run, line);
-}
-
-/// [`write_line`] on the run file `run`: a writer that gets the mutex drains the ring first, then writes its line;
-/// one that can't get it within [`CONTENTION`] queues its line on the ring.
-fn write_line_to(run: &Run, line: &[u8]) {
-    match acquire(CONTENTION) {
-        Some(mut writer) => {
-            drain(run, &mut writer);
-            write_once(run, &mut writer, line);
+/// Starts the writer thread over `run`, once. A thread that can't be started leaves the records written on the emitting
+/// threads, as they were before the writer existed.
+fn start_writer(run: &'static Run) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("pg-log-writer".to_string()).spawn(move || {
+            let _ = ON_WRITER.try_with(|flag| flag.set(true));
+            writer_loop(run, &QUEUE);
+        });
+        if spawned.is_ok() {
+            WRITER_RUNNING.store(true, Ordering::SeqCst);
         }
-        None => push_ring(line),
+    });
+}
+
+/// The writer thread's loop: takes what is queued, serialises each record once into a buffer, and writes the buffer in
+/// calls of up to [`BATCH_BYTES`], then marks the records done.
+fn writer_loop(run: &Run, pipe: &Pipe<Record>) {
+    let mut buf: Vec<u8> = Vec::with_capacity(BATCH_BYTES);
+    loop {
+        let records = pipe.take_all();
+        let n = records.len();
+        for record in records {
+            buf.extend_from_slice(&record.into_line());
+            if buf.len() >= BATCH_BYTES {
+                write_buffer(run, &mut buf);
+            }
+        }
+        write_buffer(run, &mut buf);
+        pipe.finish(n);
     }
 }
 
-/// Takes the writer mutex, polling `try_lock` until `timeout` runs out (std has no timed lock).
+/// Writes the buffer's lines in one call under the writer mutex, and empties it (keeping its allocation).
+fn write_buffer(run: &Run, buf: &mut Vec<u8>) {
+    if buf.is_empty() {
+        return;
+    }
+    let mut writer = lock(&WRITER);
+    write_once(run, &mut writer, buf);
+    drop(writer);
+    buf.clear();
+}
+
+/// Hands a record to the writer thread, waiting while its queue is full. Before the writer thread runs (or on the writer
+/// thread itself) the record is written at once. Nothing is written before the run file exists.
+pub(crate) fn write_record(record: Record) {
+    let Some(run) = RUN.get() else { return };
+    let on_writer = ON_WRITER.try_with(std::cell::Cell::get).unwrap_or(true);
+    if WRITER_RUNNING.load(Ordering::SeqCst) && !on_writer {
+        QUEUE.push(record);
+    } else {
+        let line = record.into_line();
+        let mut writer = lock(&WRITER);
+        write_once(run, &mut writer, &line);
+    }
+}
+
+/// [`write_record`] for a writer that must not wait for long (the watchdog): when the queue stays full for `timeout`, the
+/// record comes back, for the caller to write to the fallback file. Nothing is dropped either way.
+pub(crate) fn write_record_within(record: Record, timeout: Duration) -> Result<(), Box<Record>> {
+    if RUN.get().is_none() {
+        return Ok(());
+    }
+    if WRITER_RUNNING.load(Ordering::SeqCst) && !ON_WRITER.try_with(std::cell::Cell::get).unwrap_or(true) {
+        // Boxed: a record is large, and the error path is the rare one.
+        QUEUE.push_within(record, timeout).map_err(Box::new)
+    } else {
+        write_record(record);
+        Ok(())
+    }
+}
+
+/// Waits until every record queued before this call is in the file, for at most `timeout`. Returns whether it got there
+/// (true at once when no writer thread runs: the writes were synchronous).
+pub(crate) fn flush(timeout: Duration) -> bool {
+    !WRITER_RUNNING.load(Ordering::SeqCst) || QUEUE.flush(timeout)
+}
+
+/// How many times an emitter waited for room in the writer's queue, so far (the snapshot reports it).
+pub(crate) fn queue_waits() -> u64 {
+    QUEUE.waits()
+}
+
+/// Records queued for the writer now.
+pub(crate) fn queued() -> usize {
+    QUEUE.len()
+}
+
+/// One `write_all` of `bytes` (whole lines) under the writer mutex. A failure marks the writer torn and is queued for the
+/// reporter.
+fn write_once(run: &Run, writer: &mut Writer, bytes: &[u8]) {
+    let started = pg_span::mono_ms().max(1);
+    WRITE_STARTED.store(started, Ordering::SeqCst);
+    let result = if writer.torn {
+        let mut joined = Vec::with_capacity(bytes.len() + 1);
+        joined.push(b'\n');
+        joined.extend_from_slice(bytes);
+        run.file.write_line(&joined)
+    } else {
+        run.file.write_line(bytes)
+    };
+    WRITE_STARTED.store(0, Ordering::SeqCst);
+    match result {
+        Ok(()) => writer.torn = false,
+        Err(error) => {
+            writer.torn = true;
+            post_failure(format!("writing the run file failed: {error}"));
+        }
+    }
+}
+
+/// Takes the writer mutex, polling `try_lock` until `timeout` runs out (std has no timed lock). The panic path's only.
 fn acquire(timeout: Duration) -> Option<MutexGuard<'static, Writer>> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -227,66 +490,32 @@ fn acquire(timeout: Duration) -> Option<MutexGuard<'static, Writer>> {
     }
 }
 
-/// Writes the ring's lines, then a note of how many were dropped, under the writer mutex the caller holds.
-fn drain(run: &Run, writer: &mut Writer) {
-    let (lines, dropped) = {
-        let mut ring = lock(&RING);
-        let lines: Vec<Vec<u8>> = ring.lines.drain(..).collect();
-        (lines, std::mem::take(&mut ring.dropped))
-    };
-    for line in &lines {
-        write_once(run, writer, line);
-    }
-    if dropped > 0 {
-        let mut note = Record::new(Kind::Event, Level::Warn, "pg_log::writer", "log records dropped under contention");
-        note.fields.insert("dropped".to_string(), json!(dropped));
-        write_once(run, writer, &note.to_line());
-    }
-}
-
-/// Queues a line the contended writer could not write. Drops the oldest when the ring is full, and counts it.
-fn push_ring(line: &[u8]) {
-    let mut ring = lock(&RING);
-    if ring.lines.len() >= RING_CAP {
-        ring.lines.pop_front();
-        ring.dropped = ring.dropped.saturating_add(1);
-    }
-    ring.lines.push_back(line.to_vec());
-}
-
-/// One `write_all` of a line under the writer mutex. A failure marks the writer torn and is queued for the reporter.
-fn write_once(run: &Run, writer: &mut Writer, line: &[u8]) {
-    let mut bytes = Vec::with_capacity(line.len() + 1);
-    if writer.torn {
-        bytes.push(b'\n');
-    }
-    bytes.extend_from_slice(line);
-    WRITE_STARTED.store(pg_span::mono_ms().max(1), Ordering::SeqCst);
-    let result = run.file.write_line(&bytes);
-    WRITE_STARTED.store(0, Ordering::SeqCst);
-    match result {
-        Ok(()) => writer.torn = false,
-        Err(error) => {
-            writer.torn = true;
-            post_failure(format!("writing the run file failed: {error}"));
+/// Writes a panic's line to the run file, synchronously: under the writer mutex when it can be had within 200 ms (else
+/// without it: the writer may be the thing that panicked, so a panic never waits for it for long). The records still in the
+/// writer's queue are written first, so the file keeps their order and has them even if the process ends with the panic.
+/// Nothing is written before the run file exists; the caller then uses the fallback.
+pub(crate) fn write_panic_line(line: &[u8]) {
+    let Some(run) = RUN.get() else { return };
+    let pending: Vec<u8> = QUEUE.try_take_all().into_iter().flat_map(Record::into_line).collect();
+    match acquire(Duration::from_millis(200)) {
+        Some(mut writer) => {
+            if !pending.is_empty() {
+                write_once(run, &mut writer, &pending);
+            }
+            write_once(run, &mut writer, line);
+        }
+        None => {
+            if !pending.is_empty() {
+                write_unlocked(&pending);
+            }
+            write_unlocked(line);
         }
     }
 }
 
-/// Writes a panic's line to the run file: under the writer mutex when it can be had within 200 ms, else without it (the
-/// writer may be the thing that panicked, so a panic never waits for it for long). Nothing is written before the run file
-/// exists; the caller then uses the fallback.
-pub(crate) fn write_panic_line(line: &[u8]) {
-    let Some(run) = RUN.get() else { return };
-    match acquire(Duration::from_millis(200)) {
-        Some(mut writer) => write_once(run, &mut writer, line),
-        None => write_unlocked(line),
-    }
-}
-
-/// Writes a line through the run file's handle without the writer mutex: the panic path's write, which must not wait for
-/// a writer that may be the thing that panicked. The line may interleave with a locked writer's line, so the caller
-/// accepts that. A failure is queued like any other.
+/// Writes lines through the run file's handle without the writer mutex: the panic path's write, which must not wait for a
+/// writer that may be the thing that panicked. The lines may interleave with a locked writer's, so the caller accepts that.
+/// A failure is queued like any other.
 fn write_unlocked(line: &[u8]) {
     let Some(run) = RUN.get() else { return };
     let mut file: &std::fs::File = run.file.file();
@@ -326,7 +555,8 @@ pub(crate) fn fallback_path() -> PathBuf {
 }
 
 /// Appends a line to the fallback file (creating its folder). Used when the run file can't take the record: before
-/// attach, after the buffer's deadline, and for the watchdog's own reports (a blocked write, a failed write).
+/// attach, after the buffer's deadline, and for the watchdog's own reports (a blocked write, a failed write, a record the
+/// full queue did not take in time).
 pub(crate) fn write_fallback(line: &[u8]) -> io::Result<()> {
     let path = fallback_path();
     if let Some(dir) = path.parent() {
@@ -387,6 +617,42 @@ pub(crate) fn sweep_runs(logs: &Path, now_ms: u64) -> io::Result<usize> {
     Ok(removed)
 }
 
+/// The side-file sweep: keeps the trace and stacks files of the newest [`KEEP_SIDE_FILES`] runs that have one, and deletes
+/// the older ones, never `current`'s and never one of a run whose sidecar is locked or can't be read (a live run may be
+/// writing it). The run files themselves are left to [`sweep_runs`]. Returns how many files were deleted.
+pub(crate) fn sweep_side_files(logs: &Path, current: &Path) -> io::Result<usize> {
+    let mut stems: Vec<String> = Vec::new();
+    for entry in fs::read_dir(logs)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stem = name
+            .strip_suffix(&format!(".{TRACE_EXT}"))
+            .or_else(|| name.strip_suffix(&format!(".{STACKS_EXT}")))
+            .filter(|stem| parse_run_stem(stem).is_some());
+        if let Some(stem) = stem
+            && !stems.iter().any(|seen| seen == stem)
+        {
+            stems.push(stem.to_string());
+        }
+    }
+    stems.sort_unstable_by(|a, b| b.cmp(a));
+    let current_stem = current.file_stem().map(|stem| stem.to_string_lossy().into_owned());
+    let mut removed = 0;
+    for stem in stems.iter().skip(KEEP_SIDE_FILES) {
+        if current_stem.as_deref() == Some(stem.as_str()) {
+            continue;
+        }
+        if live::liveness(&logs.join(format!("{stem}.{SIDECAR_EXT}"))) != Liveness::Dead {
+            continue;
+        }
+        for ext in [TRACE_EXT, STACKS_EXT] {
+            if fs::remove_file(logs.join(format!("{stem}.{ext}"))).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// The bytes that mark a clean end of a run, as the record writes them.
 const SESSION_END_NEEDLE: &[u8] = br#""kind":"session_end""#;
 
@@ -422,6 +688,10 @@ pub(crate) fn has_session_end(path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    use std::sync::Arc;
+
+    use super::super::record::{Kind, Level};
+
     #[test]
     fn a_stamp_is_utc_to_the_millisecond_and_parses_back() {
         // 1_700_000_000 s is 2023-11-14 22:13:20 UTC.
@@ -438,12 +708,13 @@ mod tests {
         assert_eq!(name, "20231114-221320-123-4242.log");
         assert_eq!(parse_run_name(&name), Some((1_700_000_000_123, 4242)));
         assert_eq!(parse_run_name("20231114-221320-123-4242.live"), None, "the sidecar is not a run file");
+        assert_eq!(parse_run_name("20231114-221320-123-4242.trace"), None, "nor is the trace stream");
         assert!(!name.contains(':'), "no colons in a Windows name");
     }
 
     #[test]
     fn the_retention_sweep_keeps_the_newest_live_and_recent_files() {
-        let dir = pg_testkit::run_folder("scratch_log", "sweep").expect("a scratch folder");
+        let dir = pg_platform::testing::run_folder("scratch_log", "sweep").expect("a scratch folder");
         let logs = logs_dir(&dir);
         fs::create_dir_all(&logs).expect("the logs folder");
         // Twenty-one dead runs in January 2020 (day 1 is the oldest), each with a free sidecar.
@@ -465,8 +736,34 @@ mod tests {
     }
 
     #[test]
+    fn the_side_file_sweep_keeps_the_newest_five_runs_and_never_a_live_one() {
+        let dir = pg_platform::testing::run_folder("scratch_log", "side-sweep").expect("a scratch folder");
+        let logs = logs_dir(&dir);
+        fs::create_dir_all(&logs).expect("the logs folder");
+        // Eight dead runs with a trace and a stacks file each (day 1 the oldest), and their free sidecars.
+        for day in 1..=8u32 {
+            let stem = format!("202001{day:02}-000000-000-{day}");
+            for ext in [TRACE_EXT, STACKS_EXT, "log"] {
+                fs::write(logs.join(format!("{stem}.{ext}")), "x").expect("a side file");
+            }
+            fs::write(logs.join(format!("{stem}.live")), "").expect("a free sidecar");
+        }
+        // Day 2 is still held by its process: its files stay.
+        let held = LiveFile::hold(&logs.join("20200102-000000-000-2.live")).expect("held");
+        let current = logs.join("20200109-000000-000-9.log");
+        let removed = sweep_side_files(&logs, &current).expect("the sweep");
+        assert_eq!(removed, 4, "days 1 and 3 lose both side files; day 2 is live");
+        assert!(!logs.join("20200101-000000-000-1.trace").exists());
+        assert!(!logs.join("20200103-000000-000-3.stacks").exists());
+        assert!(logs.join("20200102-000000-000-2.trace").exists(), "a live run keeps its trace");
+        assert!(logs.join("20200104-000000-000-4.trace").exists(), "the newest five are kept");
+        assert!(logs.join("20200101-000000-000-1.log").exists(), "the run files are the other sweep's");
+        drop(held);
+    }
+
+    #[test]
     fn a_session_end_is_found_by_the_backward_scan() {
-        let dir = pg_testkit::run_folder("scratch_log", "session-end").expect("a scratch folder");
+        let dir = pg_platform::testing::run_folder("scratch_log", "session-end").expect("a scratch folder");
         let with = dir.join("with.log");
         let without = dir.join("without.log");
         fs::write(&with, "{\"kind\":\"event\"}\n{\"kind\":\"session_end\",\"msg\":\"end\"}\n").expect("a file");
@@ -475,56 +772,78 @@ mod tests {
         assert!(!has_session_end(&without).expect("a scan"));
     }
 
-    /// The tests that use the process-wide writer mutex and overflow ring take this, one at a time.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    /// A full queue makes the next push wait (counted) until the consumer takes, and nothing is dropped.
+    #[test]
+    fn a_full_queue_makes_the_emitter_wait_and_drops_nothing() {
+        let pipe: Arc<Pipe<u32>> = Arc::new(Pipe::new(2));
+        pipe.push(1);
+        pipe.push(2);
+        let pusher = {
+            let pipe = Arc::clone(&pipe);
+            std::thread::spawn(move || pipe.push(3))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pipe.waits() == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(pipe.waits(), 1, "the third push waits for room");
+        assert_eq!(pipe.len(), 2, "and is not queued past the cap");
+        let first = pipe.take_all();
+        assert_eq!(first, vec![1, 2]);
+        pipe.finish(first.len());
+        pusher.join().expect("the waiting push completes once there is room");
+        let second = pipe.take_all();
+        assert_eq!(second, vec![3], "the waiting item arrives after the others, none dropped");
+        pipe.finish(second.len());
+        assert!(pipe.flush(Duration::from_secs(1)), "everything pushed is done");
+    }
 
-    /// An empty ring with no drops counted: the tests that fill it start from here, so their counts are their own.
-    fn clear_ring() {
-        let mut ring = lock(&RING);
-        ring.lines.clear();
-        ring.dropped = 0;
+    #[test]
+    fn a_push_within_a_bound_gives_its_item_back_when_the_queue_stays_full() {
+        let pipe: Pipe<u32> = Pipe::new(1);
+        pipe.push(1);
+        assert_eq!(pipe.push_within(2, Duration::from_millis(20)), Err(2), "the item comes back for the fallback");
+        assert_eq!(pipe.waits(), 1);
+        let _ = pipe.take_all();
+        assert_eq!(pipe.push_within(3, Duration::from_millis(20)), Ok(()));
+    }
+
+    #[test]
+    fn a_flush_waits_for_the_consumer_and_gives_up_at_its_bound() {
+        let pipe: Pipe<u32> = Pipe::new(4);
+        pipe.push(1);
+        assert!(!pipe.flush(Duration::from_millis(10)), "nothing has been taken yet");
+        let taken = pipe.take_all();
+        pipe.finish(taken.len());
+        assert!(pipe.flush(Duration::from_millis(10)));
     }
 
     /// A run file of its own in a scratch folder, with its sidecar held as a live run's is.
     fn scratch_run(name: &str) -> Run {
-        let dir = pg_testkit::run_folder("scratch_log", name).unwrap();
+        let dir = pg_platform::testing::run_folder("scratch_log", name).unwrap();
         let path = dir.join("run.log");
         let live = LiveFile::hold(&path.with_extension(SIDECAR_EXT)).unwrap();
         let file = append::open(&path).unwrap();
         Run { path, start_ms: 0, file, _live: live }
     }
 
+    /// The writer's loop, fed records on a queue of its own: each record becomes one line, in order, and the flush sees them
+    /// done.
     #[test]
-    fn a_contended_writer_queues_its_line_and_the_next_writer_drains_it_first() {
-        let _serial = lock(&SERIAL);
-        clear_ring();
-        let run = scratch_run("contention");
-        let held = lock(&WRITER);
-        write_line_to(&run, b"queued\n");
-        assert_eq!(lock(&RING).lines.len(), 1, "the writer that could not take the mutex queued its line");
-        drop(held);
-        write_line_to(&run, b"direct\n");
-        assert_eq!(lock(&RING).lines.len(), 0, "the next writer drained the ring");
-        let text = std::fs::read_to_string(&run.path).unwrap();
-        assert_eq!(text, "queued\ndirect\n", "the queued line is written before the next writer's line");
-    }
-
-    #[test]
-    fn a_full_ring_drops_its_oldest_record_and_the_drain_says_how_many() {
-        let _serial = lock(&SERIAL);
-        clear_ring();
-        let run = scratch_run("ring-drop");
-        for i in 0..=RING_CAP {
-            push_ring(format!("line {i}\n").as_bytes());
+    fn the_writer_loop_writes_each_record_as_one_line_in_order() {
+        let run: &'static Run = Box::leak(Box::new(scratch_run("writer-loop")));
+        let pipe: &'static Pipe<Record> = Box::leak(Box::new(Pipe::new(8)));
+        let _writer = std::thread::spawn(move || writer_loop(run, pipe));
+        for i in 0..20 {
+            pipe.push(Record::new(Kind::Event, Level::Info, "pg_test", &format!("n{i}")));
         }
-        assert_eq!(lock(&RING).lines.len(), RING_CAP, "the ring is capped");
-        assert_eq!(lock(&RING).dropped, 1, "the oldest record was dropped and counted");
-        write_line_to(&run, b"after\n");
+        assert!(pipe.flush(Duration::from_secs(10)), "the writer finishes what was queued");
         let text = std::fs::read_to_string(&run.path).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.first(), Some(&"line 1"), "the oldest queued line is gone, the rest keep their order");
-        assert!(lines.get(RING_CAP).is_some_and(|line| line.contains("\"dropped\":1")), "the drain notes the drop");
-        assert_eq!(lines.last(), Some(&"after"), "the writer's own line comes last");
-        assert_eq!(lines.len(), RING_CAP + 2);
+        let msgs: Vec<String> = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["msg"].as_str().unwrap().to_string())
+            .collect();
+        let expected: Vec<String> = (0..20).map(|i| format!("n{i}")).collect();
+        assert_eq!(msgs, expected);
     }
 }

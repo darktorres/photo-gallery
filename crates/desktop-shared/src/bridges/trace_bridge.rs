@@ -23,5 +23,10 @@ pub mod qobject {
         /// and runs the test hooks).
         #[qinvokable]
         fn ready(self: &Stages);
+
+        /// The window's heartbeat (Main.qml's one-second timer, on the GUI thread): the watchdog's pulse of the GUI
+        /// thread, and the gauge `ui.lag_ms` of how late it came.
+        #[qinvokable]
+        fn heartbeat(self: &Stages);
     }
 }

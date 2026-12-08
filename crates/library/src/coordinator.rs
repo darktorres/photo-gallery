@@ -48,11 +48,11 @@ use crate::shared::Shared;
 use crate::tally::RoundEnd;
 
 /// How long a root's probe may run before its root is taken as unknown: the lanes collapse to one until it answers.
-const PROBE_DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a retired lane gets to end its round.
-const RETIRE_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const RETIRE_WAIT: Duration = Duration::from_secs(10);
 /// How long the coordinator waits before it routes again after a round that failed.
-const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(15);
+pub(crate) const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(15);
 /// The tally's key for the coordinator's own failures (a lane's number is never this).
 const COORDINATOR: usize = usize::MAX;
 
@@ -73,6 +73,13 @@ struct Probed {
 
 /// A root's probe: its answer, a mark that makes the answer stale, when the probe running now began, and, after a broken
 /// answer, when the next probe is due and how many broken answers came in a row.
+///
+/// A probe that runs past its deadline is overdue (D-3): its root is unknown from then on, and the probe counts as a broken
+/// answer, so it is asked again after the backoff, on a new thread, while the overdue one is left to end on its own (a dead
+/// drive's call can't be cancelled). Each retry is a `drive.probe` record, so a drive that never answers is retried and
+/// logged with a growing wait, not left collapsing the lanes for good with nothing said. The overdue probes still out are
+/// counted (`hung`): a late answer of the overdue probe is taken when it is a good one, so a slow drive that does answer
+/// splits the lanes again at once, without waiting for the retry.
 #[derive(Default)]
 struct Probe {
     answer: Option<Probed>,
@@ -83,45 +90,134 @@ struct Probe {
     /// When a broken answer's next probe is due (`Backoff` of `attempts`). Only while no probe runs: a running probe's own
     /// deadline is what the coordinator waits for (`due`).
     retry_at: Option<Instant>,
-    /// The broken answers in a row (unknown, or unplugged on a mounted volume). A good answer resets it.
+    /// The broken answers in a row (unknown, or unplugged on a mounted volume, or a probe past its deadline). A good answer
+    /// resets it.
     attempts: u32,
+    /// When the last probe that ran past its deadline began, while no answer has come since: the root is unknown until one
+    /// does. A good late answer of that probe, or any answer of a later one, clears it.
+    overdue: Option<Instant>,
+    /// The probes of this root past their deadline whose threads have not returned yet: each is a thread blocked in the
+    /// drive's call. Bounded by the retries' backoff (one a minute at most once it is capped).
+    hung: u32,
     /// The fingerprint of the root when a scan under it was refused because its volume was offline (`Handed::Refused`): the scan
     /// is held while the root still holds it (`refusal_holds`), so it is not walked again at CPU speed while the volume is away.
     refused: Option<Fingerprint>,
 }
 
+/// How a probe's answer was taken (`Probe::answered`), for its record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// The answer of the probe that runs now.
+    Current,
+    /// The late answer of the overdue probe: taken when it is a good one (`kept`), else the root stays unknown.
+    Late { kept: bool },
+    /// The answer of an older probe, which a later one has replaced: dropped.
+    Superseded,
+}
+
+impl Taken {
+    /// The answer's kind in the log.
+    fn name(self) -> &'static str {
+        match self {
+            Taken::Current => "current",
+            Taken::Late { kept: true } => "late_kept",
+            Taken::Late { kept: false } => "late_dropped",
+            Taken::Superseded => "superseded",
+        }
+    }
+}
+
 impl Probe {
-    /// The root's place now: its answer, or unknown once a probe has run past its deadline. `None` before any answer.
+    /// The root's place now: its answer, or unknown once a probe has run past its deadline (and until an answer comes).
+    /// `None` before any answer.
     fn place(&self, now: Instant) -> Option<Place> {
-        if self.running.is_some_and(|since| now.saturating_duration_since(since) >= PROBE_DEADLINE) {
+        if self.overdue.is_some()
+            || self.running.is_some_and(|since| now.saturating_duration_since(since) >= PROBE_DEADLINE)
+        {
             return Some(Place::Unknown);
         }
         self.answer.as_ref().map(|answer| answer.place.clone())
     }
 
+    /// Takes a probe that has run past its deadline at `now` as a broken answer: the root is unknown (`overdue`), the
+    /// probe is counted as hung until its thread returns, and the next probe is due after the backoff of the broken answers
+    /// in a row. Returns how long the overdue probe has run, the first time it is seen past its deadline; `None` when no
+    /// probe is overdue.
+    fn overdue_at(&mut self, now: Instant) -> Option<Duration> {
+        let since = self.running?;
+        let age = now.saturating_duration_since(since);
+        if age < PROBE_DEADLINE {
+            return None;
+        }
+        self.running = None;
+        self.overdue = Some(since);
+        self.hung = self.hung.saturating_add(1);
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at = Some(now + Backoff::default().delay(self.attempts));
+        Some(age)
+    }
+
     /// Whether a probe is due now, and none runs: there is no answer yet, the answer is stale, or it was given against a table
     /// the root's fingerprint no longer holds (`cur`), or a scan was asked for the root newly (`fresh`), or a broken answer's
     /// retry is due. A good answer that holds is not asked again by time: there is no timer that probes a healthy root.
+    ///
+    /// While a broken answer's retry is ahead (`retry_at`), only a table the root's fingerprint no longer holds asks
+    /// early (the drive was plugged in again, or another volume took the letter): no answer yet, a stale mark and a fresh
+    /// scan wait for the retry. A probe past its deadline is such a broken answer (D-3), and leaves no answer when it was
+    /// the root's first: asked again at once, a hung drive would take a new blocked thread at every deadline.
     fn wanted(&self, cur: &Fingerprint, now: Instant, fresh: bool) -> bool {
-        self.running.is_none()
-            && (fresh
-                || self.stale.is_some()
-                || self.retry_at.is_some_and(|at| at <= now)
-                || self.answer.as_ref().is_none_or(|answer| !answer.stamp.still(cur)))
+        let moved = self.answer.as_ref().is_some_and(|answer| !answer.stamp.still(cur));
+        if self.running.is_some() {
+            return false;
+        }
+        if self.retry_at.is_some_and(|at| at > now) {
+            return moved;
+        }
+        fresh || self.stale.is_some() || self.retry_at.is_some() || self.answer.is_none() || moved
     }
 
     /// Keeps the answer of a probe that ended at `now`: a broken one backs off by `Backoff` of the broken answers in a row, and
     /// a good one resets them. An answer clears a stale mark only when its probe began no earlier than the mark (`started`): a
     /// probe that began before the change may have read the table before it. A round marks and asks against the same table and
     /// instant, so a probe the round itself began after marking it clears the mark (`>=`).
-    fn answered(&mut self, answer: Probed, broken: bool, started: Instant, now: Instant) {
-        self.running = None;
-        self.attempts = if broken { self.attempts.saturating_add(1) } else { 0 };
-        self.retry_at = broken.then(|| now + Backoff::default().delay(self.attempts));
+    ///
+    /// A probe is told apart by when it began (`started`): the answer of the probe that runs now is taken as above; the late
+    /// answer of the overdue probe (`overdue_at`) is taken only when it is a good one (the drive did answer: the root is
+    /// known again, at once), and a broken one changes nothing, since its overdue already counted as that broken answer; an
+    /// answer older than either is dropped. A probe's thread that returns after its deadline is no longer hung.
+    fn answered(&mut self, answer: Probed, broken: bool, started: Instant, now: Instant) -> Taken {
+        let taken = if self.running == Some(started) {
+            Taken::Current
+        } else if self.overdue == Some(started) {
+            Taken::Late { kept: !broken }
+        } else {
+            Taken::Superseded
+        };
+        if taken != Taken::Current {
+            self.hung = self.hung.saturating_sub(1);
+        }
+        match taken {
+            Taken::Current => {
+                self.running = None;
+                self.overdue = None;
+                self.attempts = if broken { self.attempts.saturating_add(1) } else { 0 };
+                self.retry_at = broken.then(|| now + Backoff::default().delay(self.attempts));
+            }
+            Taken::Late { kept: true } => {
+                self.overdue = None;
+                self.attempts = 0;
+                // A retry that runs now answers too, and is taken as the current answer then.
+                if self.running.is_none() {
+                    self.retry_at = None;
+                }
+            }
+            Taken::Late { kept: false } | Taken::Superseded => return taken,
+        }
         if self.stale.is_some_and(|mark| started >= mark) {
             self.stale = None;
         }
         self.answer = Some(answer);
+        taken
     }
 
     /// When the coordinator must look at this probe again without a wake: a running probe's deadline, while it is still ahead;
@@ -137,6 +233,66 @@ impl Probe {
             None => self.retry_at,
         }
     }
+}
+
+/// The shape of a lane plan, as `coord.plan` compares two: each lane's roots (by their display keys) and its volume set, in
+/// the lanes' order, and whether a root was unknown (which collapses the plan into one lane).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PlanShape {
+    lanes: Vec<(Vec<String>, String)>,
+    unknown: bool,
+}
+
+/// Why the plan changed from `before` to `after`, or `None` when it did not (`coord.plan`'s `reason`):
+///
+/// - `unknown_root`: a root's place became unknown (a probe past its deadline, an unknown drive), so the lanes collapsed;
+/// - `root_known`: no root is unknown any more, so the lanes split by drive again;
+/// - `roots_joined`, `roots_left`, `roots_changed`: roots came into the lanes (a probe answered, a folder was added), went
+///   (unplugged, removed), or both;
+/// - `drives_changed`: the same roots, grouped otherwise (a root's drive changed);
+/// - `volumes_changed`: the same lanes, with other volume sets.
+fn plan_change(before: &PlanShape, after: &PlanShape) -> Option<&'static str> {
+    if before == after {
+        return None;
+    }
+    if after.unknown && !before.unknown {
+        return Some("unknown_root");
+    }
+    if before.unknown && !after.unknown {
+        return Some("root_known");
+    }
+    let roots = |shape: &PlanShape| -> BTreeSet<String> { shape.lanes.iter().flat_map(|(r, _)| r.clone()).collect() };
+    let (was, now) = (roots(before), roots(after));
+    if was != now {
+        return Some(if now.is_superset(&was) {
+            "roots_joined"
+        } else if was.is_superset(&now) {
+            "roots_left"
+        } else {
+            "roots_changed"
+        });
+    }
+    let groups = |shape: &PlanShape| -> Vec<Vec<String>> { shape.lanes.iter().map(|(r, _)| r.clone()).collect() };
+    if groups(before) != groups(after) {
+        return Some("drives_changed");
+    }
+    Some("volumes_changed")
+}
+
+/// What a coordinator round did, for its span (`coord.route`).
+#[derive(Default)]
+struct Routed {
+    probes_started: u64,
+    overdue: u64,
+    unknown: u64,
+    unplugged: u64,
+    scans_routed: u64,
+    scans_held: u64,
+}
+
+/// Milliseconds of `d`, saturated, for the records.
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The coordinator's registry, under one lock.
@@ -163,6 +319,8 @@ struct Registry {
     fresh: Vec<Location>,
     /// The files turned since the coordinator last routed: the lanes of their volumes start again (`Lanes::wake_files`).
     turned: Vec<FileId>,
+    /// The plan the last round left, compared with the next round's (`coord.plan` on a change).
+    plan: PlanShape,
 }
 
 /// The indexes of the lanes whose volumes include one of `volumes`: the lanes that read the files on those volumes.
@@ -257,10 +415,17 @@ fn stamp_lanes(reg: &mut Registry, rules: &PathRules, table: &MountTable, now: I
                 Some(stamp) if stamp.still(&cur) => {}
                 Some(stamp) => {
                     let keep = change_keeps_full_read(lane.inner.full_read(), root, &stamp, &cur);
+                    tracing::info!(
+                        lane = lane.inner.number,
+                        root = %key,
+                        kept_full_read = keep,
+                        shown = cur.shown_now(),
+                        "coord.stamp_stop: a root's fingerprint changed under its lane"
+                    );
                     reg.stamps.insert(key.clone(), cur);
                     if !keep {
                         lane.inner.ctl.request_stop();
-                        lane.service.wake();
+                        lane.service.wake_by("stamp");
                         if let Some(probe) = reg.probes.get_mut(&key) {
                             probe.stale = Some(now);
                         }
@@ -306,11 +471,11 @@ pub(crate) struct Lanes {
 }
 
 /// How often the removals are looked at without a wake: a removal kept for an unfinished write is tried again then.
-const REMOVAL_RECHECK: Duration = Duration::from_secs(30);
+pub(crate) const REMOVAL_RECHECK: Duration = Duration::from_secs(30);
 
 /// How often the Upgrade is looked at without a wake: a step that is due runs at the first look, and one that a run ended
 /// early (another instance's lease, an error) is tried again at the next.
-const UPGRADE_RECHECK: Duration = Duration::from_secs(30);
+pub(crate) const UPGRADE_RECHECK: Duration = Duration::from_secs(30);
 
 /// One crop or cut, as the crop thread takes it from the queues.
 enum Job {
@@ -324,6 +489,16 @@ enum Done {
     Stopped(Job),
 }
 
+/// A probe the round begins (`Lanes::spawn_probe`): the root and its key, when the round began it, the broken answers in a
+/// row before it, and the overdue probes of the root still out.
+struct Asked {
+    root: Location,
+    key: String,
+    started: Instant,
+    attempts: u32,
+    hung: u32,
+}
+
 impl Lanes {
     /// Starts the coordinator and the crop thread. No lane yet: the coordinator makes them when it has the roots' places.
     /// The folders' keys are current before any of it starts (`keys_first`).
@@ -332,7 +507,12 @@ impl Lanes {
         root: Arc<Control>,
         drives: Arc<dyn Drives + Send + Sync>,
     ) -> Result<Arc<Lanes>> {
-        keys_first(&shared)?;
+        // Each step of the start is a child of `library.start` (`Runner::start_built`), so the 11 s a start can take is
+        // split by them: the keys, the parks of the earlier removals, the services.
+        {
+            let _keys = pg_span::pg_span!(tracing::Level::INFO, "library.start.keys").entered();
+            keys_first(&shared)?;
+        }
         let crop_ctl = root.lane();
         let removal_ctl = root.lane();
         let upgrade_ctl = root.lane();
@@ -360,7 +540,24 @@ impl Lanes {
             rounds_done: AtomicUsize::new(0),
         });
         // The removals an earlier run left are parked before any lane starts (D5), and released by the hide job once hidden.
-        park_earlier_removals(&lanes.shared);
+        {
+            let _parks = pg_span::pg_span!(tracing::Level::INFO, "library.start.parks").entered();
+            park_earlier_removals(&lanes.shared);
+        }
+        let _services = pg_span::pg_span!(tracing::Level::INFO, "library.start.services").entered();
+        // The crops and cuts waiting for the crop thread, read on each snapshot (the registry's lock, held for a count).
+        let weak = Arc::downgrade(&lanes);
+        pg_span::gauge("crop.queue", move || {
+            weak.upgrade().map_or(0, |lanes| {
+                let reg = lanes.registry();
+                count_u64(reg.crops.len().saturating_add(reg.cuts.len()))
+            })
+        });
+        // The folders asked for that no lane has yet (their root has none, or a refusal holds them).
+        let weak = Arc::downgrade(&lanes);
+        pg_span::gauge("coord.scans_unrouted", move || {
+            weak.upgrade().map_or(0, |lanes| count_u64(lanes.registry().scans.len()))
+        });
         let weak = Arc::downgrade(&lanes);
         let coordinator = Service::start("lane-coord", move |waker| coordinate(&weak, waker))
             .map_err(|e| Error::step("can't start the lane coordinator", e))?;
@@ -440,29 +637,30 @@ impl Lanes {
         controls
     }
 
-    fn wake_coordinator(&self) {
+    /// Wakes the coordinator for a round; `by` names the cause (`coord.route`'s `trigger`).
+    fn wake_coordinator(&self, by: &'static str) {
         if let Some(service) = self.coordinator.get() {
-            service.wake();
+            service.wake_by(by);
         }
     }
 
-    fn wake_cropper(&self) {
+    fn wake_cropper(&self, by: &'static str) {
         if let Some(service) = self.cropper.get() {
-            service.wake();
+            service.wake_by(by);
         }
     }
 
     /// A removal was begun (`Catalog::begin_removal`): the hide job hides its folder now, and not at its next recheck.
     pub(crate) fn wake_removals(&self) {
         if let Some(service) = self.hide.get() {
-            service.wake();
+            service.wake_by("removal_begun");
         }
     }
 
     /// A removal's folder was hidden: the delete job deletes the files of the hidden removals now.
     fn wake_deletes(&self) {
         if let Some(service) = self.deletes.get() {
-            service.wake();
+            service.wake_by("hidden");
         }
     }
 
@@ -478,14 +676,16 @@ impl Lanes {
                     reg.scans.push_back(root);
                 }
             }
+            tracing::debug!(source = "scan", queued = reg.scans.len(), "coord.request: folders to walk");
         }
-        self.wake_coordinator();
+        self.wake_coordinator("scan");
     }
 
     /// The mount table was replaced: the coordinator reads the roots' answers again, and compares each lane's stamps with the
     /// table it now has. Only the wake: the comparison is the coordinator's, under its lock.
     pub(crate) fn mounts_changed(&self) {
-        self.wake_coordinator();
+        tracing::debug!(source = "mounts_changed", "coord.request: the mount table was replaced");
+        self.wake_coordinator("mounts_changed");
     }
 
     /// Whether every request has been given to a lane: no crop or cut is waiting for one, no turned file is waiting for its lane to
@@ -509,33 +709,37 @@ impl Lanes {
                 let running = lane.inner.scanning.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 if running.is_some_and(|path| rules.location_under(&path, root)) {
                     lane.inner.ctl.request_stop();
-                    lane.service.wake();
+                    lane.service.wake_by("folder_removed");
                 }
             }
         }
-        self.wake_coordinator();
+        self.wake_coordinator("folder_removed");
     }
 
     pub(crate) fn request_crop(&self, ids: Vec<FileId>, folder: PathBuf) {
+        tracing::debug!(source = "crop", files = ids.len(), "crop.request");
         self.registry().crops.push_back((ids, folder));
-        self.wake_cropper();
+        self.wake_cropper("crop");
     }
 
     pub(crate) fn request_cut(&self, ids: Vec<FileId>) {
+        tracing::debug!(source = "cut", files = ids.len(), "crop.request");
         self.registry().cuts.push_back(ids);
-        self.wake_cropper();
+        self.wake_cropper("cut");
     }
 
     /// The catalog has new work outside a scan (a file was turned): every lane starts a round, and one that is running
-    /// stops its round at its next file to do it. `stop` says whether the running rounds stop.
-    pub(crate) fn wake_all(&self, stop: bool) {
+    /// stops its round at its next file to do it. `stop` says whether the running rounds stop; `by` names the cause, for
+    /// the lanes' `lane.wait` and the coordinator's `coord.route`.
+    pub(crate) fn wake_all(&self, stop: bool, by: &'static str) {
+        tracing::debug!(source = by, stop, "coord.request: every lane is woken");
         for lane in self.all() {
             if stop {
                 lane.inner.ctl.request_stop();
             }
-            lane.service.wake();
+            lane.service.wake_by(by);
         }
-        self.wake_coordinator();
+        self.wake_coordinator(by);
     }
 
     /// Files were turned (their analysis is stale): the lanes of their volumes stop their rounds and start again, and the
@@ -544,8 +748,9 @@ impl Lanes {
         if ids.is_empty() {
             return;
         }
+        tracing::debug!(source = "turned", files = ids.len(), "coord.request: files were turned");
         self.registry().turned.extend(ids);
-        self.wake_coordinator();
+        self.wake_coordinator("turned");
     }
 
     /// The number of cuts queued and not yet begun (tests: a cut is queued only once confirmed).
@@ -582,10 +787,33 @@ impl Lanes {
 
     /// The coordinator's round: the roots' places, the lanes they make, the scans routed, and the lanes retired. Returns
     /// when the coordinator must look again, if it must without a wake (a probe's deadline, an answer's expiry).
-    fn route(self: &Arc<Self>, catalog: &mut Option<Catalog>) -> Result<Option<Duration>> {
+    ///
+    /// The round is a `coord.route` span (it owns its transactions' tallies), with what woke it (`trigger`) and what it did:
+    /// the roots, the probes it started, the roots unknown and unplugged, the lanes before and after, the scans routed and
+    /// held, the turned files, and when it must look again. A probe found past its deadline is a `coord.probe_overdue` warn,
+    /// and a plan that changed is a `coord.plan` record with its reason.
+    fn route(self: &Arc<Self>, catalog: &mut Option<Catalog>, trigger: &'static str) -> Result<Option<Duration>> {
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "coord.route",
+            trigger,
+            roots = tracing::field::Empty,
+            probes_started = tracing::field::Empty,
+            overdue = tracing::field::Empty,
+            unknown = tracing::field::Empty,
+            unplugged = tracing::field::Empty,
+            lanes_before = tracing::field::Empty,
+            lanes_after = tracing::field::Empty,
+            scans_routed = tracing::field::Empty,
+            scans_held = tracing::field::Empty,
+            turned = tracing::field::Empty,
+            next_due_ms = tracing::field::Empty,
+            tally_scope = true
+        );
+        let _route = span.enter();
         let conn = match catalog.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator)?,
+            None => Catalog::open_for(&self.shared.catalog_path, PATH_RULES, Role::Coordinator, "coordinator.route")?,
         };
         let rules = conn.rules();
         // The requests are taken before the roots are read (section 2): the app adds a root before it asks for its scan, so
@@ -598,40 +826,42 @@ impl Lanes {
                 return Err(e.into());
             }
         };
+        span.record("roots", count_u64(roots.len()));
         let now = Instant::now();
         // The table this round reads, once: every answer's stamp is this table's fingerprint of its root, and the stamps are
         // compared with it below, so the lanes and the answers agree on what the drives were.
         let table = self.shared.mounts.table();
         let turned = std::mem::take(&mut self.registry().turned);
+        span.record("turned", count_u64(turned.len()));
         if !turned.is_empty() {
-            // The volumes the turned files are on. A file with no volume (not in the catalog, or the lookup failed) wakes every
-            // lane: the safe answer, since no lane can be shown to be unaffected. Each file is looked up on its own, so one such
-            // file among known ones still wakes them all.
-            let mut volumes = BTreeSet::new();
-            let mut unknown = false;
-            for id in &turned {
-                match conn.volumes_of(std::slice::from_ref(id)) {
-                    Ok(found) if !found.is_empty() => volumes.extend(found),
-                    _ => unknown = true,
-                }
-            }
-            let reg = self.registry();
-            let sets: Vec<VolumeSet> = reg.lanes.iter().map(|lane| lane.inner.volume_set()).collect();
-            let wake = if unknown { (0..sets.len()).collect() } else { lanes_with(&sets, &volumes) };
-            for (index, lane) in reg.lanes.iter().enumerate() {
-                if wake.contains(&index) {
-                    lane.inner.ctl.request_stop();
-                    lane.service.wake();
-                }
-            }
+            self.wake_turned(&conn, &turned);
         }
+        let mut routed = Routed::default();
         let (retiring, next) = {
             let mut guard = self.registry();
             let reg: &mut Registry = &mut guard;
+            span.record("lanes_before", count_u64(reg.lanes.len()));
             // The probes are keyed by each root as it is displayed (a location is not ordered, so it is not a key itself).
             let keys: Vec<String> = roots.iter().map(|root| rules.display_location(root)).collect();
             reg.probes.retain(|key, _| keys.contains(key));
             reg.fresh.retain(|path| roots.iter().any(|root| rules.location_under(path, root)));
+            // A probe past its deadline is a broken answer from now on (D-3): its root is unknown, and it is asked again on a
+            // new thread after the backoff. Said once per overdue probe, here, where the deadline is seen.
+            for (key, probe) in &mut reg.probes {
+                let hung = probe.hung;
+                if let Some(age) = probe.overdue_at(now) {
+                    routed.overdue += 1;
+                    tracing::warn!(
+                        root = %key,
+                        ran_ms = ms(age),
+                        deadline_ms = ms(PROBE_DEADLINE),
+                        attempts = probe.attempts,
+                        hung = hung.saturating_add(1),
+                        retry_in_ms = probe.retry_at.map(|at| ms(at.saturating_duration_since(now))),
+                        "coord.probe_overdue: the drive's probe ran past its deadline; the root is unknown until it answers"
+                    );
+                }
+            }
             for (root, key) in roots.iter().zip(&keys) {
                 let fresh = reg.fresh.iter().any(|path| rules.location_under(path, root));
                 let cur = table.fingerprint(root);
@@ -639,10 +869,14 @@ impl Lanes {
                 if probe.wanted(&cur, now, fresh) {
                     probe.running = Some(now);
                     probe.retry_at = None;
+                    let (attempts, hung) = (probe.attempts, probe.hung);
                     reg.fresh.retain(|path| !rules.location_under(path, root));
-                    if self.spawn_probe(root.clone(), key.clone(), rules, table.clone(), now).is_err() {
+                    routed.probes_started += 1;
+                    let asked = Asked { root: root.clone(), key: key.clone(), started: now, attempts, hung };
+                    if self.spawn_probe(asked, rules, table.clone()).is_err() {
                         // No thread to ask with: the root is unknown, and broken, until a probe can run (one lane, the fail-closed
                         // answer), and it is asked again after a backoff.
+                        tracing::warn!(root = %key, "drive.probe: no thread to probe the root's drive on");
                         let probe = reg.probes.entry(key.clone()).or_default();
                         probe.answered(Probed { place: Place::Unknown, stamp: cur }, true, now, now);
                     }
@@ -673,6 +907,10 @@ impl Lanes {
                     _ => None,
                 })
                 .collect();
+            routed.unknown =
+                count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unknown))).count());
+            routed.unplugged =
+                count_u64(places.iter().filter(|(_, place)| matches!(place, Some(Place::Unplugged))).count());
             let groups = lanes::plan(&places);
             let before = lane_names(&reg.lanes);
             let (retiring, moved) = match self.assign_lanes(reg, &groups, &volumes) {
@@ -682,6 +920,7 @@ impl Lanes {
                     return Err(e);
                 }
             };
+            self.note_plan(reg, &rules, &places, routed.unknown > 0);
             // The scans a shrunk lane gave up join this round's, so they are routed below, not left for a wake that may not come.
             let mut pending = pending;
             pending.extend(moved);
@@ -712,14 +951,108 @@ impl Lanes {
                 });
                 if hold { held.push_back(path) } else { ready.push_back(path) }
             }
+            routed.scans_held = count_u64(held.len());
             requeue(&mut reg.scans, held);
-            route_scans(reg, &rules, &roots, ready);
+            let (to_lanes, waiting) = route_scans(reg, &rules, &roots, ready);
+            routed.scans_routed = to_lanes;
+            routed.scans_held = routed.scans_held.saturating_add(waiting);
+            span.record("lanes_after", count_u64(reg.lanes.len()));
             let next = reg.probes.values().filter_map(|probe| probe.due(now)).min();
             (retiring, next.map(|due| due.saturating_duration_since(Instant::now())))
         };
+        span.record("probes_started", routed.probes_started);
+        span.record("overdue", routed.overdue);
+        span.record("unknown", routed.unknown);
+        span.record("unplugged", routed.unplugged);
+        span.record("scans_routed", routed.scans_routed);
+        span.record("scans_held", routed.scans_held);
+        if let Some(next) = next {
+            span.record("next_due_ms", ms(next));
+        }
         self.retire(retiring);
         *catalog = Some(conn);
         Ok(next)
+    }
+
+    /// Files were turned since the last round (`coord.turned`): the lanes of their volumes are stopped and woken. A file with
+    /// no volume (not in the catalog, or the lookup failed) wakes every lane: the safe answer, since no lane can be shown to be
+    /// unaffected. Each file is looked up on its own, so one such file among known ones still wakes them all.
+    fn wake_turned(&self, conn: &Catalog, turned: &[FileId]) {
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "coord.turned",
+            files = count_u64(turned.len()),
+            volumes = tracing::field::Empty,
+            unknown = tracing::field::Empty,
+            lanes_woken = tracing::field::Empty
+        );
+        let _turned = span.enter();
+        let mut volumes = BTreeSet::new();
+        let mut unknown = false;
+        for id in turned {
+            match conn.volumes_of(std::slice::from_ref(id)) {
+                Ok(found) if !found.is_empty() => volumes.extend(found),
+                _ => unknown = true,
+            }
+            pg_span::tick();
+        }
+        let reg = self.registry();
+        let sets: Vec<VolumeSet> = reg.lanes.iter().map(|lane| lane.inner.volume_set()).collect();
+        let wake = if unknown { (0..sets.len()).collect() } else { lanes_with(&sets, &volumes) };
+        for (index, lane) in reg.lanes.iter().enumerate() {
+            if wake.contains(&index) {
+                lane.inner.ctl.request_stop();
+                lane.service.wake_by("turned");
+            }
+        }
+        span.record("volumes", count_u64(volumes.len()));
+        span.record("unknown", unknown);
+        span.record("lanes_woken", count_u64(wake.len()));
+    }
+
+    /// Compares the plan this round made with the last one, and says a change (`coord.plan`, info): the reason
+    /// (`plan_change`), each lane's number, roots, volume set and drive, and each root's place. Under the registry lock: it
+    /// only formats and emits.
+    fn note_plan(&self, reg: &mut Registry, rules: &PathRules, places: &[(Location, Option<Place>)], unknown: bool) {
+        let shape = PlanShape {
+            lanes: reg
+                .lanes
+                .iter()
+                .map(|lane| {
+                    let roots = lane.roots.iter().map(|root| rules.display_location(root)).collect();
+                    (roots, format!("{:?}", lane.inner.volume_set()))
+                })
+                .collect(),
+            unknown,
+        };
+        let Some(reason) = plan_change(&reg.plan, &shape) else { return };
+        let lanes: Vec<String> = reg
+            .lanes
+            .iter()
+            .zip(&shape.lanes)
+            .map(|(lane, (roots, set))| {
+                let place_of =
+                    |root: &Location| places.iter().find(|(path, _)| path == root).and_then(|(_, place)| place.clone());
+                let drive = crate::lanes::lane_drive(&lane.roots, place_of)
+                    .map_or_else(|| "unknown".to_string(), |drive| format!("{} {:?}", drive.label, drive.kind));
+                format!("lane {}: {} on {set} ({drive})", lane.inner.number, roots.join(", "))
+            })
+            .collect();
+        let roots: Vec<String> = places
+            .iter()
+            .map(|(root, place)| {
+                format!("{}={}", rules.display_location(root), crate::lanes::place_name(place.as_ref()))
+            })
+            .collect();
+        tracing::info!(
+            reason,
+            lanes_before = reg.plan.lanes.len(),
+            lanes_after = shape.lanes.len(),
+            plan = ?lanes,
+            roots = ?roots,
+            "coord.plan"
+        );
+        reg.plan = shape;
     }
 
     /// Matches the lanes to the groups of roots the plan made: a group keeps the lane that holds most of its roots, and
@@ -788,8 +1121,14 @@ impl Lanes {
             let set = crate::lanes::lane_volumes(single, lane.roots.iter().filter_map(|root| volume_of(volumes, root)));
             // A change of the lane's volumes stops its round, unless the lane is in a non-resumable read that the change leaves alone.
             if lane.inner.volume_set() != set && !guards_full_read(lane.inner.full_read(), &set) {
+                tracing::info!(
+                    lane = lane.inner.number,
+                    before = ?lane.inner.volume_set(),
+                    after = ?set,
+                    "coord.volumes: the lane's volumes changed; its round stops"
+                );
                 lane.inner.ctl.request_stop();
-                lane.service.wake();
+                lane.service.wake_by("volumes");
             }
             lane.inner.set_volumes(set);
         }
@@ -827,8 +1166,13 @@ impl Lanes {
         }
         let weak = Arc::downgrade(self);
         let ending = retiring.clone();
-        let spawned =
-            std::thread::Builder::new().name("lane-retire".into()).spawn(move || finish_retired(&weak, ending));
+        // Named by the lanes it ends (`lane-retire-3`, `lane-retire-3-4`), so two retirements at once are told apart.
+        let numbers: Vec<String> = retiring.iter().map(|lane| lane.inner.number.to_string()).collect();
+        let spawned = std::thread::Builder::new().name(format!("lane-retire-{}", numbers.join("-"))).spawn(move || {
+            // Registered with the watchdog at once: its waits are marked, so a lane that does not end shows here.
+            pg_span::tick();
+            finish_retired(&weak, ending);
+        });
         // No thread to end them on: they are ended here, which waits as the coordinator's own round would.
         if spawned.is_err() {
             finish_retired(&Arc::downgrade(self), retiring);
@@ -839,6 +1183,14 @@ impl Lanes {
     /// root's probe, with the fingerprint the walk's table gave the root, and queued; a folder under no root of a lane is dropped
     /// (the lane's root is gone, so is the folder's).
     fn handed(&self, handed: Handed) {
+        match &handed {
+            Handed::Refused { path, .. } => {
+                tracing::info!(kind = "refused", folder = %PATH_RULES.display_location(path), "coord.handed");
+            }
+            Handed::Failed { path } => {
+                tracing::info!(kind = "failed", folder = %PATH_RULES.display_location(path), "coord.handed");
+            }
+        }
         match handed {
             Handed::Refused { path, table } => {
                 {
@@ -859,7 +1211,7 @@ impl Lanes {
                         }
                     }
                 }
-                self.wake_coordinator();
+                self.wake_coordinator("refused");
             }
             Handed::Failed { path } => {
                 let now = Instant::now();
@@ -882,7 +1234,7 @@ impl Lanes {
                         }
                     }
                 }
-                self.wake_coordinator();
+                self.wake_coordinator("walk_failed");
             }
         }
     }
@@ -908,21 +1260,35 @@ impl Lanes {
 
     /// Asks a root's drive on a thread of its own, against `table` (the table this round read, so the answer's stamp is the
     /// table the probe used). The answer is kept on the root's probe, and wakes the coordinator. A broken answer (unknown, or
-    /// unplugged on a volume that is mounted) backs off by `Backoff` from the broken answers in a row. `started` is when the
-    /// round began the probe, which decides whether a stale mark is cleared by its answer.
-    fn spawn_probe(
-        self: &Arc<Self>,
-        root: Location,
-        key: String,
-        rules: PathRules,
-        table: Arc<MountTable>,
-        started: Instant,
-    ) -> std::io::Result<()> {
+    /// unplugged on a volume that is mounted) backs off by `Backoff` from the broken answers in a row. `asked.started` is when
+    /// the round began the probe, which decides whether a stale mark is cleared by its answer, and tells its answer from a
+    /// later probe's.
+    ///
+    /// The thread is registered with the watchdog and runs in a `drive.probe` span of its own (a root span: it outlives the
+    /// round that began it): the root, the attempt (the broken answers before it), the overdue probes of the root still out,
+    /// and at its end the place, whether it was broken, how it was taken (`Taken`), and the retry it set. Its children
+    /// (`probe_place`) say which call a slow probe is in. An answer after the deadline is a `coord.probe_late` record.
+    fn spawn_probe(self: &Arc<Self>, asked: Asked, rules: PathRules, table: Arc<MountTable>) -> std::io::Result<()> {
         let weak = Arc::downgrade(self);
         let drives = self.drives.clone();
         #[cfg(test)]
         self.probes_asked.fetch_add(1, Ordering::SeqCst);
         std::thread::Builder::new().name("drive-probe".into()).spawn(move || {
+            pg_span::tick();
+            let Asked { root, key, started, attempts, hung } = asked;
+            pg_span::note(&format!("drive probe of {key}"));
+            let span = pg_span::pg_span!(
+                tracing::Level::INFO,
+                "drive.probe",
+                root = %key,
+                attempts,
+                hung,
+                place = tracing::field::Empty,
+                broken = tracing::field::Empty,
+                taken = tracing::field::Empty,
+                retry_in_ms = tracing::field::Empty
+            );
+            let _probe = span.enter();
             let place = probe_place(rules, &root, &table, drives.as_ref());
             let stamp = table.fingerprint(&root);
             // Unplugged on a volume that is mounted is a folder gone or renamed: that is retried, not seen by an event.
@@ -931,15 +1297,35 @@ impl Lanes {
                 Place::Unplugged => table.full(&root).is_some(),
                 Place::Mounted { .. } => false,
             };
-            if let Some(lanes) = weak.upgrade() {
-                {
-                    let mut reg = lanes.registry();
-                    if let Some(probe) = reg.probes.get_mut(&key) {
-                        probe.answered(Probed { place, stamp }, broken, started, Instant::now());
+            span.record("place", crate::lanes::place_name(Some(&place)));
+            span.record("broken", broken);
+            let Some(lanes) = weak.upgrade() else { return };
+            let now = Instant::now();
+            let (taken, retry_in) = {
+                let mut reg = lanes.registry();
+                match reg.probes.get_mut(&key) {
+                    Some(probe) => {
+                        let taken = probe.answered(Probed { place, stamp }, broken, started, now);
+                        (Some(taken), probe.retry_at.map(|at| at.saturating_duration_since(now)))
                     }
+                    None => (None, None),
                 }
-                lanes.wake_coordinator();
+            };
+            span.record("taken", taken.map_or("root_gone", Taken::name));
+            if let Some(retry_in) = retry_in {
+                span.record("retry_in_ms", ms(retry_in));
             }
+            let ran = now.saturating_duration_since(started);
+            if ran >= PROBE_DEADLINE {
+                tracing::info!(
+                    root = %key,
+                    ms = ms(ran),
+                    broken,
+                    taken = taken.map_or("root_gone", Taken::name),
+                    "coord.probe_late: a probe past its deadline answered"
+                );
+            }
+            lanes.wake_coordinator("probe");
         })?;
         Ok(())
     }
@@ -962,25 +1348,44 @@ impl Lanes {
 
     /// Holds the lanes that own `parked`'s volumes, asks them to stop, and waits until each has ended its round. `stop` is
     /// the caller's control: when it is asked first, `None` (the holds are given back, and nothing was changed).
+    ///
+    /// The wait is a `lane.park` span: the lanes held, the volumes, how long it waited for their rounds to end, and whether
+    /// it was stopped. The thread is parked meanwhile (`Control::wait_idle`), not idle: it waits on the lanes by design.
     pub(crate) fn park_owners(&self, parked: &Volumes, stop: &Control) -> Option<Vec<Hold>> {
         let owners = self.lanes_on(parked);
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "lane.park",
+            lanes = ?owners.iter().map(|lane| lane.inner.number).collect::<Vec<_>>(),
+            volumes = ?parked.volumes,
+            all = parked.all,
+            waited_ms = tracing::field::Empty,
+            stopped = tracing::field::Empty
+        );
+        let _park = span.enter();
+        let began = Instant::now();
         let holds: Vec<Hold> = owners
             .iter()
             .map(|lane| {
                 let hold = lane.inner.ctl.hold();
                 lane.inner.ctl.request_stop();
-                lane.service.wake();
+                lane.service.wake_by("park");
                 hold
             })
             .collect();
+        let mut parked_all = true;
         for lane in &owners {
             if !lane.inner.ctl.wait_idle(stop) {
-                return None;
+                parked_all = false;
+                break;
             }
         }
         // `wait_idle` looks at the stop only while it waits: a stop asked while the lanes were parked is seen here too, when
         // they were already idle and it did not wait (the removal then leaves its park, as a stop during the wait does).
-        if stop.stop_requested() {
+        let stopped = !parked_all || stop.stop_requested();
+        span.record("waited_ms", ms(began.elapsed()));
+        span.record("stopped", stopped);
+        if stopped {
             return None;
         }
         Some(holds)
@@ -995,24 +1400,57 @@ impl Lanes {
         self.shared.parks.park(&park_key(path), volumes.clone());
         for lane in self.lanes_on(volumes) {
             lane.inner.ctl.request_stop();
-            lane.service.wake();
+            lane.service.wake_by("removal_park");
         }
     }
 
     /// One crop or cut: its files' volumes are parked, and it runs on a connection of the crop thread's.
+    ///
+    /// The job is a `crop.job` span (it owns its transactions' tallies): its kind, its files, and how it ended (`outcome`:
+    /// `finished`, `stopped`, `failed`). Its connection, the volumes' lookup and the park are a `crop.park` span inside it.
     fn job(&self, conn: &mut Option<Catalog>, job: Job) -> Result<Done> {
+        let (kind, files) = match &job {
+            Job::Save(ids, _) => ("save", ids.len()),
+            Job::Cut(ids) => ("cut", ids.len()),
+        };
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "crop.job",
+            kind,
+            files = count_u64(files),
+            outcome = tracing::field::Empty,
+            tally_scope = true
+        );
+        let _job = span.enter();
+        let done = self.job_in(conn, job);
+        span.record(
+            "outcome",
+            match &done {
+                Ok(Done::Finished) => "finished",
+                Ok(Done::Stopped(_)) => "stopped",
+                Err(_) => "failed",
+            },
+        );
+        done
+    }
+
+    /// [`Lanes::job`]'s work, inside its span.
+    fn job_in(&self, conn: &mut Option<Catalog>, job: Job) -> Result<Done> {
+        let park = pg_span::pg_span!(tracing::Level::INFO, "crop.park", volumes = tracing::field::Empty).entered();
         let catalog = match conn.take() {
             Some(c) => c,
-            None => Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator)?,
+            None => Catalog::open_for(&self.shared.catalog_path, PATH_RULES, Role::Crop, "crop.job")?,
         };
         let ids = match &job {
             Job::Save(ids, _) | Job::Cut(ids) => ids,
         };
         let volumes = catalog.volumes_of(ids)?;
+        park.record("volumes", tracing::field::debug(&volumes));
         let Some(_holds) = self.park(&volumes) else {
             *conn = Some(catalog);
             return Ok(Done::Stopped(job));
         };
+        drop(park);
         let opts = Options::new(Priority::BelowNormal);
         let done = match job {
             Job::Save(ids, folder) => {
@@ -1045,39 +1483,42 @@ impl Lanes {
             }
             // The presence check runs on its own connection, shared by the cut's writers: a folder removed while the cut runs
             // is not written to.
-            Job::Cut(ids) => match Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator)
-                .map(Mutex::new)
-                .map_err(Error::from)
-                .and_then(|checker| {
-                    // A failed check fails its file (the cut counts it), never reads as "gone". A poisoned lock is taken as it
-                    // is: the checker only reads a row, so a panic that poisoned it left nothing half done.
-                    let present = |id: FileId| {
-                        let guard = checker.lock().unwrap_or_else(PoisonError::into_inner);
-                        guard.is_present(id)
-                    };
-                    let mounts = self.shared.mounts.table();
-                    pg_crop::cut(&catalog, &mounts, &ids, true, &opts, &self.crop_ctl, &present).map_err(Error::from)
-                }) {
-                Ok(s) => {
-                    // The cut's files are forgotten and analyzed again, whether or not the cut is done.
-                    cut_done(&self.shared, &s.cut);
-                    // A stop tells the originals it cut (or skipped, or failed) by then, and how many were not reached: the rest is
-                    // queued again, and the notice says so.
-                    self.shared.notices.post(Notice::BordersCut {
-                        saved: count_u64(s.saved),
-                        skipped: count_u64(s.skipped),
-                        failed: count_u64(s.failed),
-                        failures: s.failures.into_iter().map(cap_error).collect(),
-                        unfinished: count_u64(s.remaining.len()),
-                        offline: count_u64(s.offline),
-                    });
-                    if s.remaining.is_empty() { Done::Finished } else { Done::Stopped(Job::Cut(s.remaining)) }
+            Job::Cut(ids) => {
+                match Catalog::open_for(&self.shared.catalog_path, PATH_RULES, Role::Crop, "crop.cut_check")
+                    .map(Mutex::new)
+                    .map_err(Error::from)
+                    .and_then(|checker| {
+                        // A failed check fails its file (the cut counts it), never reads as "gone". A poisoned lock is taken as it
+                        // is: the checker only reads a row, so a panic that poisoned it left nothing half done.
+                        let present = |id: FileId| {
+                            let guard = checker.lock().unwrap_or_else(PoisonError::into_inner);
+                            guard.is_present(id)
+                        };
+                        let mounts = self.shared.mounts.table();
+                        pg_crop::cut(&catalog, &mounts, &ids, true, &opts, &self.crop_ctl, &present)
+                            .map_err(Error::from)
+                    }) {
+                    Ok(s) => {
+                        // The cut's files are forgotten and analyzed again, whether or not the cut is done.
+                        cut_done(&self.shared, &s.cut);
+                        // A stop tells the originals it cut (or skipped, or failed) by then, and how many were not reached: the rest is
+                        // queued again, and the notice says so.
+                        self.shared.notices.post(Notice::BordersCut {
+                            saved: count_u64(s.saved),
+                            skipped: count_u64(s.skipped),
+                            failed: count_u64(s.failed),
+                            failures: s.failures.into_iter().map(cap_error).collect(),
+                            unfinished: count_u64(s.remaining.len()),
+                            offline: count_u64(s.offline),
+                        });
+                        if s.remaining.is_empty() { Done::Finished } else { Done::Stopped(Job::Cut(s.remaining)) }
+                    }
+                    Err(e) => {
+                        self.shared.notices.post(Notice::CutFailed { error: error_text(&e) });
+                        Done::Finished
+                    }
                 }
-                Err(e) => {
-                    self.shared.notices.post(Notice::CutFailed { error: error_text(&e) });
-                    Done::Finished
-                }
-            },
+            }
         };
         *conn = Some(catalog);
         Ok(done)
@@ -1128,7 +1569,9 @@ impl Lanes {
 
 /// Gives each folder of `pending` (the requests taken before `roots` were read, section 2) to the lane of its root. A folder
 /// under no library root is dropped (it isn't in the library: it was removed); one whose root has no lane yet waits for it.
-fn route_scans(reg: &mut Registry, rules: &PathRules, roots: &[Location], pending: VecDeque<Location>) {
+/// Returns the folders given to a lane, and the ones that wait (for `coord.route`).
+fn route_scans(reg: &mut Registry, rules: &PathRules, roots: &[Location], pending: VecDeque<Location>) -> (u64, u64) {
+    let (mut routed, mut waiting) = (0u64, 0u64);
     for path in pending {
         let Some(root) = roots.iter().find(|root| rules.location_under(&path, root)) else { continue };
         match reg.lanes.iter().find(|lane| lane.roots.contains(root)) {
@@ -1141,29 +1584,58 @@ fn route_scans(reg: &mut Registry, rules: &PathRules, roots: &[Location], pendin
                 if !lane.inner.scans().contains(&path) {
                     lane.inner.scans().push_back(path);
                 }
+                routed += 1;
                 // A new folder for a lane: its round stops at the next file, and the folder is walked next.
                 lane.inner.ctl.request_stop();
-                lane.service.wake();
+                lane.service.wake_by("route");
             }
             None => {
+                waiting += 1;
                 if !reg.scans.contains(&path) {
                     reg.scans.push_back(path);
                 }
             }
         }
     }
+    (routed, waiting)
 }
 
 /// Ends the retired lanes, in turn: each is waited for up to [`RETIRE_WAIT`], then what it learned of its drive is kept, and
 /// its queued and refused scans go back to the coordinator. A lane that doesn't end in time is left to its own end: its walk
 /// stops by its lease (`Busy`) if another lane takes its folder meanwhile.
+///
+/// Each lane's end is a `lane.retire` span: how long it was waited for, and whether its thread stopped; a lane still running
+/// when the wait is spent is a `warn`. The wait is parked (it waits on the lane by design), so it is not taken for a stall.
 fn finish_retired(weak: &Weak<Lanes>, retiring: Vec<Lane>) {
     let deadline = Instant::now() + RETIRE_WAIT;
     for lane in retiring {
-        lane.service.stop_within(deadline.saturating_duration_since(Instant::now()));
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "lane.retire",
+            lane = lane.inner.number,
+            waited_ms = tracing::field::Empty,
+            stopped = tracing::field::Empty,
+            moved = tracing::field::Empty
+        );
+        let _retire = span.enter();
+        let began = Instant::now();
+        let stopped = {
+            let _parked = pg_span::parked_for("lane_retire");
+            lane.service.stop_within(deadline.saturating_duration_since(Instant::now()))
+        };
+        span.record("waited_ms", ms(began.elapsed()));
+        span.record("stopped", stopped);
+        if !stopped {
+            tracing::warn!(
+                lane = lane.inner.number,
+                waited_ms = ms(began.elapsed()),
+                "lane.retire: the retired lane is still running; it is left to end on its own"
+            );
+        }
         // What the lane learned of its drive is kept for the next lane on it.
         lane.inner.save_profiles();
         let moved = lane.inner.take_scans();
+        span.record("moved", count_u64(moved.len()));
         lane.inner.shared.tally.lane_retired(lane.inner.number);
         tracing::info!(lane = lane.inner.number, "lane retired");
         if let Some(lanes) = weak.upgrade() {
@@ -1177,7 +1649,7 @@ fn finish_retired(weak: &Weak<Lanes>, retiring: Vec<Lane>) {
         }
     }
     if let Some(lanes) = weak.upgrade() {
-        lanes.wake_coordinator();
+        lanes.wake_coordinator("retired");
     }
 }
 
@@ -1190,21 +1662,53 @@ fn requeue(queue: &mut VecDeque<Location>, pending: VecDeque<Location>) {
     }
 }
 
-/// The coordinator's thread: a round each time it is woken, or when the next probe is due.
+/// The coordinator's thread: a round each time it is woken, or when the next probe is due. The wait is marked with its reason
+/// (`due`: a probe's deadline or retry is ahead; `retry`: after a failed round; `wake`: only a wake ends it), and the round
+/// names what ended it (`coord.route`'s `trigger`: the waker's tag, or the reason when its time came). A failed round is a
+/// `warn` with its class, besides the tally's notice.
 fn coordinate(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     let mut catalog: Option<Catalog> = None;
     let mut next: Option<Duration> = None;
+    let mut failed = false;
     loop {
-        if waker.wait(next) == Woke::Quit {
+        let reason = match (next, failed) {
+            (Some(_), true) => "retry",
+            (Some(_), false) => "due",
+            (None, _) => "wake",
+        };
+        let began = Instant::now();
+        let woke = waker.wait_for(next, reason);
+        if woke == Woke::Quit {
             return;
         }
+        let trigger = match woke {
+            Woke::Work => waker.woken_by().unwrap_or(pg_jobs::service::UNSPECIFIED),
+            Woke::Idle | Woke::Quit => reason,
+        };
+        // The wait before each route is a debug record (`coord.wait`): what it waited for, what ended it, and how long.
+        tracing::debug!(
+            reason,
+            trigger,
+            wakes = waker.wakes(),
+            due_ms = next.map(ms),
+            waited_ms = ms(began.elapsed()),
+            "coord.wait"
+        );
         let Some(lanes) = weak.upgrade() else { return };
-        next = match lanes.route(&mut catalog) {
+        next = match lanes.route(&mut catalog, trigger) {
             Ok(next) => {
+                failed = false;
                 lanes.shared.tally.round(COORDINATOR, RoundEnd::Done);
                 next
             }
             Err(e) => {
+                failed = true;
+                tracing::warn!(
+                    class = e.class(),
+                    error = %error_text(&e),
+                    retry_in_ms = ms(RETRY_AFTER_FAILURE),
+                    "coord.route: the coordinator's round failed"
+                );
                 lanes.shared.tally.round(COORDINATOR, RoundEnd::Failed(error_text(&e)));
                 Some(RETRY_AFTER_FAILURE)
             }
@@ -1222,28 +1726,67 @@ fn coordinate(weak: &Weak<Lanes>, waker: &Waker<'_>) {
 /// other jobs keep theirs.
 fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     let mut catalog: Option<Catalog> = None;
+    // The open's failure last told: one that repeats at each look is told once, until it changes or the open succeeds.
+    let mut told: Option<String> = None;
     // The first look is at once, not after a recheck: the service starts woken (`Service::start`), so the first wait returns at
     // once, and a step the preparation started runs without waiting for a recheck.
     loop {
-        if waker.wait(Some(UPGRADE_RECHECK)) == Woke::Quit {
+        if waker.wait_for(Some(UPGRADE_RECHECK), "recheck") == Woke::Quit {
             return;
         }
         let Some(lanes) = weak.upgrade() else { return };
+        // Each look is a span of its own (debug: one every 30 s), which owns its transactions' tallies.
+        let look = pg_span::pg_span!(
+            tracing::Level::DEBUG,
+            "upgrade.look",
+            due = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            tally_scope = true
+        );
+        let _look = look.enter();
         if catalog.is_none() {
-            catalog = Catalog::open(&lanes.shared.catalog_path, PATH_RULES, Role::Upgrade).ok();
+            match Catalog::open_for(&lanes.shared.catalog_path, PATH_RULES, Role::Upgrade, "upgrade.look") {
+                Ok(open) => {
+                    told = None;
+                    catalog = Some(open);
+                }
+                Err(error) => {
+                    let text = error_text(&error);
+                    if told.as_deref() != Some(text.as_str()) {
+                        tracing::warn!(
+                            error = %text,
+                            recheck_ms = ms(UPGRADE_RECHECK),
+                            "upgrade.look: the catalog could not be opened for the upgrade; it is tried again at the next look"
+                        );
+                        told = Some(text);
+                    }
+                    look.record("outcome", "open_failed");
+                }
+            }
         }
         if let Some(open) = &catalog {
             // The passes a due step gated were skipped (not failed): when this run lands the steps, the lanes and the crop
             // thread are woken to run them. A failed check of what is due counts as due (a wake is cheap).
             let due = open.upgrade_due().unwrap_or(true);
+            look.record("due", due);
             // The Upgrade's phase is shown while a step is due: it ends when the run returns (done, busy, stopped or failed).
             let shown = due.then(|| lanes.upgrade_ctl.begin(PassPhase::Upgrade, 0));
             let run = open.run_upgrades(&|| waker.quitting());
             drop(shown);
+            look.record(
+                "outcome",
+                match &run {
+                    Ok(pg_catalog::Progress::Done) => "done",
+                    Ok(pg_catalog::Progress::Busy) => "busy",
+                    Ok(pg_catalog::Progress::Stopped) => "stopped",
+                    Ok(_) => "batch",
+                    Err(_) => "failed",
+                },
+            );
             match run {
                 Ok(pg_catalog::Progress::Done) if due => {
-                    lanes.wake_all(false);
-                    lanes.wake_cropper();
+                    lanes.wake_all(false, "upgraded");
+                    lanes.wake_cropper("upgraded");
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -1258,20 +1801,104 @@ fn run_upgrades(weak: &Weak<Lanes>, waker: &Waker<'_>) {
 /// How often the start waits again for another instance's lease on the keys (its keys run meanwhile).
 const KEYS_RECHECK: Duration = Duration::from_millis(100);
 
+/// How often a start that waits for another instance's keys says so (`upgrade.keys_wait`).
+const KEYS_WAIT_SAID: Duration = Duration::from_secs(30);
+
+/// How long a start waits for another instance's lease on the keys before it gives up (D-4).
+const KEYS_GIVE_UP: Duration = Duration::from_secs(10 * 60);
+
+/// What a start that waits for another instance's keys does next, after it has waited `waited` and last said so at
+/// `said` (the wait's start, at first).
+#[derive(Debug, PartialEq, Eq)]
+enum KeysWait {
+    /// Wait on, and say nothing.
+    Wait,
+    /// Wait on, and say how long it has waited (`upgrade.keys_wait`, every [`KEYS_WAIT_SAID`]).
+    Say,
+    /// Give up: the wait passed [`KEYS_GIVE_UP`].
+    GiveUp,
+}
+
+/// The step of a keys wait that has waited `waited`, and last said so `since_said` ago (D-4's bound, pure for its test).
+fn keys_wait(waited: Duration, since_said: Duration) -> KeysWait {
+    if waited >= KEYS_GIVE_UP {
+        KeysWait::GiveUp
+    } else if since_said >= KEYS_WAIT_SAID {
+        KeysWait::Say
+    } else {
+        KeysWait::Wait
+    }
+}
+
+/// Another instance held the folders' keys past [`KEYS_GIVE_UP`] (D-4): the library is not started now.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "another instance has held the catalog's folder keys for {minutes} minutes; the library starts once they are done"
+)]
+struct KeysHeld {
+    minutes: u64,
+}
+
 /// The folders' keys, run to their end before any lane or scan starts (BOUNDED_MEMORY_PLAN 2.5, `upgrade.rs`). A scan inserts
 /// folders under this build's keys, and a folder whose key is stale can collide with another's on the unique index
 /// (`folders_path_key`), which the keys step's placeholders prevent only when it has finished first. Synchronous: the start
 /// waits for the keys, and for another instance's lease on them (held a batch at a time, and expired if its holder dies).
 /// Nothing when the catalog file is not there yet: then no folder is there to collide with.
+///
+/// The wait is bounded (D-4). The keys must be done before any lane starts, so the start does not go on without them; it
+/// waits for another instance's lease with the thread marked parked (`keys_lease`, so the watchdog does not take it for a
+/// stall), says how long it has waited every [`KEYS_WAIT_SAID`] (`upgrade.keys_wait`, info), and after [`KEYS_GIVE_UP`]
+/// gives up with a `warn` and an error: the library's start fails and is tried again at its next use
+/// (`LibraryService::start`), instead of holding its caller's thread for as long as the other instance runs. The keys
+/// themselves are an `upgrade.keys` span, with the batches run and the time waited.
 fn keys_first(shared: &Shared) -> Result<()> {
     if !shared.catalog_path.exists() {
         return Ok(());
     }
-    let catalog = Catalog::open(&shared.catalog_path, PATH_RULES, Role::Upgrade)?;
+    let span = pg_span::pg_span!(
+        tracing::Level::INFO,
+        "upgrade.keys",
+        waited_ms = tracing::field::Empty,
+        busy = tracing::field::Empty,
+        tally_scope = true
+    );
+    let _keys = span.enter();
+    let catalog = Catalog::open_for(&shared.catalog_path, PATH_RULES, Role::Upgrade, "upgrade.keys")?;
+    let began = Instant::now();
+    let mut said = began;
+    let mut busy: u64 = 0;
     loop {
         if catalog.run_keys(&|| false)? == pg_catalog::Progress::Done {
+            if busy > 0 {
+                span.record("waited_ms", ms(began.elapsed()));
+                span.record("busy", busy);
+            }
             return Ok(());
         }
+        busy += 1;
+        let now = Instant::now();
+        match keys_wait(now.saturating_duration_since(began), now.saturating_duration_since(said)) {
+            KeysWait::Wait => {}
+            KeysWait::Say => {
+                said = now;
+                tracing::info!(
+                    waited_ms = ms(now.saturating_duration_since(began)),
+                    give_up_ms = ms(KEYS_GIVE_UP),
+                    "upgrade.keys_wait: another instance holds the folder keys; the library's start waits for them"
+                );
+            }
+            KeysWait::GiveUp => {
+                span.record("waited_ms", ms(began.elapsed()));
+                span.record("busy", busy);
+                tracing::warn!(
+                    waited_ms = ms(began.elapsed()),
+                    "upgrade.keys_wait: another instance held the folder keys too long; the library is not started now"
+                );
+                let minutes = KEYS_GIVE_UP.as_secs() / 60;
+                return Err(Error::step("wait for the catalog's folder keys", KeysHeld { minutes }));
+            }
+        }
+        let _parked = pg_span::parked_for("keys_lease");
         std::thread::sleep(KEYS_RECHECK);
     }
 }
@@ -1301,10 +1928,19 @@ fn hide_removals(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     // The first pass is at once, not after a recheck: the service starts woken (`Service::start`), so the first wait returns at
     // once, and a removal a command left (with the app closed) is hidden at start.
     loop {
-        if waker.wait(Some(REMOVAL_RECHECK)) == Woke::Quit {
+        if waker.wait_for(Some(REMOVAL_RECHECK), "recheck") == Woke::Quit {
             return;
         }
         let Some(lanes) = weak.upgrade() else { return };
+        // Each look is a debug span that owns its reads' tallies; each hide is an info span of its own (`removal.hide`).
+        let _look = pg_span::pg_span!(
+            tracing::Level::DEBUG,
+            "removal.look",
+            job = "hide",
+            woken_by = waker.woken_by(),
+            tally_scope = true
+        )
+        .entered();
         match lanes.run_hides(&mut catalog, &mut adopted) {
             Ok(()) => told = None,
             Err(error) => {
@@ -1332,12 +1968,22 @@ fn delete_removals(weak: &Weak<Lanes>, waker: &Waker<'_>) {
     // The first pass is at once, not after a recheck: the service starts woken (`Service::start`), so the first wait returns at
     // once, and a hidden removal left by an earlier run is deleted at start.
     loop {
-        if waker.wait(Some(REMOVAL_RECHECK)) == Woke::Quit {
+        if waker.wait_for(Some(REMOVAL_RECHECK), "recheck") == Woke::Quit {
             return;
         }
         let Some(lanes) = weak.upgrade() else { return };
+        // Each look is a debug span that owns its reads' tallies; the deletes and the sweep are info spans of their own.
+        let _look = pg_span::pg_span!(
+            tracing::Level::DEBUG,
+            "removal.look",
+            job = "delete",
+            woken_by = waker.woken_by(),
+            tally_scope = true
+        )
+        .entered();
         // Until it succeeds, tried again at each recheck (section 10, D12); its failure is the kept `CacheNotSwept`.
         if !swept {
+            let _sweep = pg_span::pg_span!(tracing::Level::INFO, "removal.startup_sweep", tally_scope = true).entered();
             swept = lanes.startup_sweep(&mut catalog);
         }
         match lanes.run_deletes(&mut catalog) {
@@ -1377,9 +2023,8 @@ impl Lanes {
         let _try = self.removal_ctl.begin_round(&|| false, &|| false);
         let catalog = match conn.take() {
             Some(c) => c,
-            None => {
-                Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator).map_err(|e| error_text(&e))?
-            }
+            None => Catalog::open_for(&self.shared.catalog_path, PATH_RULES, Role::Removal, "removal.hide")
+                .map_err(|e| error_text(&e))?,
         };
         let result = self.hide_markers(&catalog, adopted);
         if matches!(result, Ok(true)) {
@@ -1423,9 +2068,8 @@ impl Lanes {
     fn run_deletes(&self, conn: &mut Option<Catalog>) -> std::result::Result<(), String> {
         let catalog = match conn.take() {
             Some(c) => c,
-            None => {
-                Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator).map_err(|e| error_text(&e))?
-            }
+            None => Catalog::open_for(&self.shared.catalog_path, PATH_RULES, Role::Removal, "removal.delete")
+                .map_err(|e| error_text(&e))?,
         };
         let result = self.delete_hidden(&catalog);
         *conn = Some(catalog);
@@ -1444,6 +2088,14 @@ impl Lanes {
         if ready.is_empty() {
             return Ok(());
         }
+        // The deletes are a span of their own that owns their transactions' tallies (the phase's span is a child of it).
+        let _delete = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "removal.delete",
+            folders = count_u64(ready.len()),
+            tally_scope = true
+        )
+        .entered();
         let total = catalog.removal_files_of(&ready).unwrap_or(0);
         let _phase = self.removal_ctl.begin(PassPhase::Removing, total);
         let mut done = 0u64;
@@ -1464,9 +2116,10 @@ impl Lanes {
     /// The sweep of the cache's orphans at the removal job's start, on its connection (opened if it has none): what a command
     /// removed with the app closed. Whether it succeeded; a failure is said, and the sweep is tried again at the recheck.
     fn startup_sweep(&self, conn: &mut Option<Catalog>) -> bool {
+        let path = &self.shared.catalog_path;
         let catalog = match conn.take() {
             Some(c) => c,
-            None => match Catalog::open(&self.shared.catalog_path, PATH_RULES, Role::Coordinator) {
+            None => match Catalog::open_for(path, PATH_RULES, Role::Removal, "removal.startup_sweep") {
                 Ok(c) => c,
                 Err(e) => {
                     self.swept(&Err(e.into()));
@@ -1493,13 +2146,48 @@ impl Lanes {
     /// the grid is told (D4), and then the park is released. A stop, or a failed hide, keeps the park: the folder may be
     /// partly hidden, and no lane may work on it until the hide completes at a later try. `false` when a stop came while
     /// the lanes were being parked.
+    ///
+    /// The hide is a `removal.hide` span (it owns its transactions' tallies): the folder, how long its lanes took to park
+    /// (`parked_ms`; the park itself is the `lane.park` span inside), and how it ended (`outcome`).
     fn hide_marker(&self, catalog: &Catalog, path: &Location) -> std::result::Result<bool, String> {
+        let key = park_key(path);
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "removal.hide",
+            folder = %key,
+            parked_ms = tracing::field::Empty,
+            outcome = tracing::field::Empty,
+            tally_scope = true
+        );
+        let _hide = span.enter();
+        let hidden = self.hide_marker_in(catalog, path, &key, &span);
+        span.record(
+            "outcome",
+            match &hidden {
+                Ok(true) => "hidden",
+                Ok(false) => "stopped",
+                Err(_) => "failed",
+            },
+        );
+        hidden
+    }
+
+    /// [`Lanes::hide_marker`]'s work, inside its span.
+    fn hide_marker_in(
+        &self,
+        catalog: &Catalog,
+        path: &Location,
+        key: &str,
+        span: &tracing::Span,
+    ) -> std::result::Result<bool, String> {
         #[cfg(test)]
         self.shared.hooks.at_hide(path);
-        let key = park_key(path);
         let volumes = catalog.removal_volumes(path).map_err(|e| error_text(&e))?;
-        self.shared.parks.park(&key, volumes.clone());
-        let Some(holds) = self.park_owners(&volumes, &self.removal_ctl) else {
+        self.shared.parks.park(key, volumes.clone());
+        let parking = Instant::now();
+        let parked = self.park_owners(&volumes, &self.removal_ctl);
+        span.record("parked_ms", ms(parking.elapsed()));
+        let Some(holds) = parked else {
             return Ok(false);
         };
         // A test's failure here is the failure of the hide with the park held (see `TestHooks::on_parked`). The holds drop
@@ -1510,7 +2198,7 @@ impl Lanes {
         self.shared.changes.publish(Change::Scanned);
         drop(holds);
         hidden.map_err(|e| error_text(&e))?;
-        self.release_parks(&key);
+        self.release_parks(key);
         Ok(true)
     }
 }
@@ -1527,18 +2215,36 @@ const STARTUP_KEY: &str = "startup removals";
 /// Parks the volumes of the removals an earlier run left, before any lane starts (section 1, D5): no lane works on a folder
 /// whose files are not hidden yet. A marker whose volumes can't be read parks every lane, under [`STARTUP_KEY`], until the
 /// removals are hidden. No catalog yet means no removal.
+///
+/// The parks taken are said (`removal.startup_park`, info): they can hold every lane until the hide job's first pass, so a
+/// lane that waits at its admission at start is explained by this record.
 fn park_earlier_removals(shared: &Shared) {
-    let Ok(catalog) = Catalog::open(&shared.catalog_path, PATH_RULES, Role::Coordinator) else { return };
+    let Ok(catalog) = Catalog::open_for(&shared.catalog_path, PATH_RULES, Role::Removal, "removal.startup_park") else {
+        return;
+    };
+    let mut every_lane = false;
     match catalog.removal_markers() {
         Ok(markers) => {
             for marker in markers {
-                let volumes = catalog
-                    .removal_volumes(&marker.location)
-                    .unwrap_or(Volumes { volumes: BTreeSet::new(), all: true });
+                let volumes = catalog.removal_volumes(&marker.location).unwrap_or_else(|_| {
+                    every_lane = true;
+                    Volumes { volumes: BTreeSet::new(), all: true }
+                });
                 shared.parks.park(&park_key(&marker.location), volumes);
             }
         }
-        Err(_) => shared.parks.park(STARTUP_KEY, Volumes { volumes: BTreeSet::new(), all: true }),
+        Err(_) => {
+            every_lane = true;
+            shared.parks.park(STARTUP_KEY, Volumes { volumes: BTreeSet::new(), all: true });
+        }
+    }
+    let parks = shared.parks.count();
+    if parks > 0 {
+        tracing::info!(
+            parks,
+            every_lane,
+            "removal.startup_park: an earlier run's removals park their lanes until hidden"
+        );
     }
 }
 
@@ -1789,6 +2495,104 @@ mod tests {
         assert!(!refusal_holds(&mut refused, &back), "the volume came back: the folder is routed again");
         assert_eq!(refused, None, "and the refusal is cleared with it");
         assert!(!refusal_holds(&mut None, &offline), "no refusal, nothing holds");
+    }
+
+    /// A probe past its deadline is a broken answer (D-3): its root is unknown, it is counted as hung, and it is retried after
+    /// the backoff rather than left collapsing the lanes for good. Each overdue retry backs off further.
+    #[test]
+    fn an_overdue_probe_is_retried_after_the_backoff() {
+        let now = Instant::now();
+        let mounted = table(&["E:"], "g1");
+        let fp = mounted.fingerprint(&photos());
+        let mut probe = answered(&mounted, Place::Unplugged);
+        probe.running = Some(now);
+        assert_eq!(probe.overdue_at(now + Duration::from_secs(1)), None, "before the deadline it is not overdue");
+        let late = now + PROBE_DEADLINE;
+        assert_eq!(probe.overdue_at(late), Some(PROBE_DEADLINE), "at the deadline it is");
+        assert_eq!(probe.overdue_at(late), None, "and it is said once");
+        assert_eq!(probe.place(late), Some(Place::Unknown), "its root is unknown");
+        assert_eq!((probe.attempts, probe.hung), (1, 1), "a broken answer, and a thread still out");
+        assert_eq!(probe.due(late), Some(late + Duration::from_secs(5)), "the coordinator wakes for the retry");
+        assert!(!probe.wanted(&fp, late, false), "not before the retry is due");
+        let retry = late + Duration::from_secs(5);
+        assert!(probe.wanted(&fp, retry, false), "due: a new probe is asked, on a new thread");
+        // The retry hangs too: it is overdue in turn, with a longer wait.
+        probe.running = Some(retry);
+        probe.retry_at = None;
+        let again = retry + PROBE_DEADLINE;
+        assert!(probe.overdue_at(again).is_some());
+        assert_eq!((probe.attempts, probe.hung), (2, 2));
+        assert_eq!(probe.retry_at, Some(again + Duration::from_secs(10)), "each overdue in a row doubles the wait");
+    }
+
+    /// The late answer of an overdue probe is taken when it is good (the root is known again at once), and changes nothing when
+    /// it is broken (its overdue already counted); an answer older than the overdue one is dropped. Each returned thread is no
+    /// longer hung.
+    #[test]
+    fn a_late_answer_is_kept_only_when_it_is_good() {
+        let now = Instant::now();
+        let mounted = table(&["E:"], "g1");
+        let fp = mounted.fingerprint(&photos());
+        let mut probe = Probe { running: Some(now), ..Probe::default() };
+        let late = now + PROBE_DEADLINE;
+        assert!(probe.overdue_at(late).is_some());
+        let broken = Probed { place: Place::Unknown, stamp: fp.clone() };
+        assert_eq!(probe.answered(broken, true, now, late), Taken::Late { kept: false });
+        assert_eq!((probe.attempts, probe.hung), (1, 0), "the broken late answer is not counted twice");
+        assert_eq!(probe.place(late), Some(Place::Unknown), "the root stays unknown");
+        let good = Probed { place: Place::Unplugged, stamp: fp.clone() };
+        assert_eq!(probe.answered(good, false, now, late), Taken::Late { kept: true });
+        assert_eq!(probe.place(late), Some(Place::Unplugged), "a good late answer makes the root known at once");
+        assert_eq!((probe.attempts, probe.retry_at), (0, None), "and ends the retries");
+        let older = Probed { place: Place::Unknown, stamp: fp };
+        assert_eq!(
+            probe.answered(older, true, now - Duration::from_secs(1), late),
+            Taken::Superseded,
+            "an older probe's answer is dropped"
+        );
+        assert_eq!(probe.place(late), Some(Place::Unplugged));
+    }
+
+    fn shape(lanes: &[&[&str]], unknown: bool) -> PlanShape {
+        PlanShape {
+            lanes: lanes
+                .iter()
+                .map(|roots| (roots.iter().map(|root| (*root).to_string()).collect(), "All".to_string()))
+                .collect(),
+            unknown,
+        }
+    }
+
+    /// The plan's change is named: a collapse by an unknown root, a split when none is unknown any more, roots that came or
+    /// went, the same roots grouped otherwise, and the same lanes with other volumes; no change, no record.
+    #[test]
+    fn a_plan_change_is_named_by_what_changed() {
+        let one = shape(&[&["a", "b"]], false);
+        assert_eq!(plan_change(&one, &one), None);
+        assert_eq!(plan_change(&shape(&[&["a"], &["b"]], false), &shape(&[&["a", "b"]], true)), Some("unknown_root"));
+        assert_eq!(plan_change(&shape(&[&["a", "b"]], true), &shape(&[&["a"], &["b"]], false)), Some("root_known"));
+        assert_eq!(plan_change(&shape(&[&["a"]], false), &shape(&[&["a"], &["b"]], false)), Some("roots_joined"));
+        assert_eq!(plan_change(&shape(&[&["a"], &["b"]], false), &shape(&[&["a"]], false)), Some("roots_left"));
+        assert_eq!(plan_change(&shape(&[&["a"]], false), &shape(&[&["b"]], false)), Some("roots_changed"));
+        assert_eq!(
+            plan_change(&shape(&[&["a", "b"]], false), &shape(&[&["a"], &["b"]], false)),
+            Some("drives_changed")
+        );
+        let mut other = one.clone();
+        other.lanes[0].1 = "Only([1])".to_string();
+        assert_eq!(plan_change(&one, &other), Some("volumes_changed"));
+        assert_eq!(plan_change(&PlanShape::default(), &one), Some("roots_joined"), "the first plan");
+    }
+
+    /// The start's wait for another instance's keys says so every 30 seconds and gives up after its bound (D-4).
+    #[test]
+    fn a_keys_wait_says_so_and_gives_up_at_its_bound() {
+        let s = Duration::from_secs;
+        assert_eq!(keys_wait(s(1), s(1)), KeysWait::Wait);
+        assert_eq!(keys_wait(s(31), s(30)), KeysWait::Say);
+        assert_eq!(keys_wait(s(45), s(14)), KeysWait::Wait, "said at 31 s: not again before 61 s");
+        assert_eq!(keys_wait(KEYS_GIVE_UP, s(0)), KeysWait::GiveUp);
+        assert_eq!(keys_wait(KEYS_GIVE_UP + s(1), s(40)), KeysWait::GiveUp, "the bound wins over the saying");
     }
 
     // The coordinator run for real: a runner over two library folders `a` and `b`, their drives faked, their mounts the

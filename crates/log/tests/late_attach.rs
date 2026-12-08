@@ -7,7 +7,7 @@ use pg_log::pipeline::{Attach, attach, install, path, read, shutdown};
 
 #[test]
 fn a_late_attach_after_a_detach_writes_one_dropped_count_and_does_not_copy_the_fallback() {
-    let home = pg_testkit::run_folder("pg_log_tests", "late-attach").unwrap();
+    let home = pg_platform::testing::run_folder("pg_log_tests", "late-attach").unwrap();
     let tag = format!("late-{}", std::process::id());
     install("late-attach test", Attach::Later);
     tracing::info!(target: "pg_late_attach_test", "quiet {tag}");

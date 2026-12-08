@@ -27,13 +27,101 @@ use pg_model::progress::PassPhase;
 use pg_model::size::ThumbHeight;
 use pg_platform::clock::unix_now;
 use pg_platform::mounts::MountTable;
-use pg_span::Counts;
+use pg_span::{Class as Step, Counts, TallyHandle, Unit};
 
 mod error;
 mod pending;
 pub mod placeholders;
 
 use pending::{BATCH, Item, Pending};
+
+/// A file whose thumbnail takes at least this long is reported on its own (`thumbs.file.slow`, with its steps): a
+/// thumbnail is a DCT-scaled decode, a resize and an encode, tens of milliseconds for a large photo.
+const FILE_OUTLIER_MS: u32 = 2_000;
+
+/// The pass's own thread before its phase: the catalog's open, the work's read (`pending.thumbs`), the cache's totals and
+/// the ledger's retry count. With the pipeline's steps and [`FINISH`], it partitions the thread's time.
+const SETUP: Step = Step::step("thumbs.setup");
+/// The pass's own thread after its phase: the last ledger write, the walks saved, the checkpoint, the shrink, the counts.
+const FINISH: Step = Step::step("thumbs.finish");
+/// One file's thumbnail on a worker, a unit of its own (`Unit::File`), with its `render.*` steps. Nested in the
+/// pipeline's work step.
+const FILE: Step = Step::nested("thumbs.file").outlier_ms(FILE_OUTLIER_MS);
+/// A batch's check of its made files against the catalog (`Catalog::currents`). Items: the files checked.
+const WRITE_CURRENTS: Step = Step::nested("thumbs.write.currents");
+/// The failures written to the ledger, or the made files cleared from it. Items: the rows.
+const WRITE_LEDGER: Step = Step::nested("thumbs.write.ledger");
+/// A batch's probe of the ledger for its made files (`Catalog::thumb_failures_among`). Items: the files probed.
+const WRITE_LEDGER_PROBE: Step = Step::nested("thumbs.write.ledger_probe");
+/// A batch's store in the thumbnail cache (`ThumbCache::put_batch`), the wait for the cache's writer included (which the
+/// cache marks idle, `thumbcache.call.wait`). Items: the thumbnails.
+const WRITE_CACHE_STORE: Step = Step::nested("thumbs.write.cache_store");
+
+/// Thumbnails made and stored in the cache.
+const MADE: Step = Step::flow("thumbs.flow.made");
+/// Thumbnails made and not stored: the cache had no room, or was turned off.
+const NOT_STORED: Step = Step::flow("thumbs.flow.not_stored");
+/// Files changed since they were listed (or being rewritten): their thumbnails are not kept.
+const CHANGED: Step = Step::flow("thumbs.flow.changed");
+/// Files whose thumbnail couldn't be made.
+const FAILED: Step = Step::flow("thumbs.flow.failed");
+/// Files the pipeline did not run (the pass stopped).
+const STOPPED: Step = Step::flow("thumbs.flow.stopped");
+/// Files of a batch that came after the stop was asked for: read ahead, not kept.
+const DISCARDED: Step = Step::flow("thumbs.flow.discarded");
+
+/// The parts of the feed's count (`thumbs.flow.fed`) in the pass's balance.
+const OUTCOMES: &[&str] = &[
+    "thumbs.flow.made",
+    "thumbs.flow.not_stored",
+    "thumbs.flow.changed",
+    "thumbs.flow.failed",
+    "thumbs.flow.stopped",
+    "thumbs.flow.discarded",
+];
+
+/// The pass's tallies for its workers and its writer: handles on its span.
+struct Tallies {
+    file: TallyHandle,
+    currents: TallyHandle,
+    ledger: TallyHandle,
+    ledger_probe: TallyHandle,
+    cache_store: TallyHandle,
+    made: TallyHandle,
+    not_stored: TallyHandle,
+    changed: TallyHandle,
+    failed: TallyHandle,
+    stopped: TallyHandle,
+    discarded: TallyHandle,
+}
+
+impl Tallies {
+    fn new(span: &tracing::Span) -> Tallies {
+        let on = |class| pg_span::tally_handle(span, class);
+        Tallies {
+            file: on(FILE),
+            currents: on(WRITE_CURRENTS),
+            ledger: on(WRITE_LEDGER),
+            ledger_probe: on(WRITE_LEDGER_PROBE),
+            cache_store: on(WRITE_CACHE_STORE),
+            made: on(MADE),
+            not_stored: on(NOT_STORED),
+            changed: on(CHANGED),
+            failed: on(FAILED),
+            stopped: on(STOPPED),
+            discarded: on(DISCARDED),
+        }
+    }
+}
+
+/// The label of a file's unit record (`thumbs.file.slow`): what was made of what.
+fn file_label(bytes: &[u8], video: bool, height: ThumbHeight) -> String {
+    if video {
+        return format!("video frame, {}px high", height.get());
+    }
+    let format: &'static str = pg_model::format::Format::sniff(bytes).map_or("unknown", <&'static str>::from);
+    format!("{format}, {} bytes, {}px high", bytes.len(), height.get())
+}
 
 pub use error::{Error, Result, Stopped};
 
@@ -82,14 +170,15 @@ pub enum PassLevel {
     Debug,
 }
 
-/// The thumbnail pass's span at `level`: `pass.thumbs`, with its tallies its own (`tally_scope`).
-fn pass_span(level: PassLevel) -> tracing::Span {
+/// The thumbnail pass's span at `level`: `pass.thumbs`, with its tallies its own (`tally_scope`) and the height it makes.
+fn pass_span(level: PassLevel, height: ThumbHeight) -> tracing::Span {
+    let height = height.get();
     match level {
         PassLevel::Info => {
-            pg_span::pg_span!(tracing::Level::INFO, "pass.thumbs", pass = "thumbs", tally_scope = true)
+            pg_span::pg_span!(tracing::Level::INFO, "pass.thumbs", pass = "thumbs", tally_scope = true, height)
         }
         PassLevel::Debug => {
-            pg_span::pg_span!(tracing::Level::DEBUG, "pass.thumbs", pass = "thumbs", tally_scope = true)
+            pg_span::pg_span!(tracing::Level::DEBUG, "pass.thumbs", pass = "thumbs", tally_scope = true, height)
         }
     }
 }
@@ -112,6 +201,10 @@ pub struct ThumbStats {
     pub failures: Vec<FileFailure>,
     /// Files changed while they were read (or being rewritten by the app): not kept, tried again.
     pub changed: usize,
+    /// Thumbnails made of a batch that came after the stop was asked for (read ahead): not kept, made again.
+    pub discarded: usize,
+    /// Thumbnails made and not stored: the cache had no room for their batch, or was turned off.
+    pub not_stored: usize,
     /// Whether the cache had no room for the next thumbnail.
     pub cache_full: bool,
     /// The cache was turned off during the pass (`ThumbCache::set_suspended`): a batch it was asked to store was not
@@ -220,13 +313,22 @@ struct Unwritten {
 }
 
 impl Unwritten {
-    /// Write the failures waiting, in a transaction of their own. A write that changed rows is announced
-    /// (`Control::ledger_changed`); one that failed holds their files' change numbers back.
-    fn write(&mut self, catalog: &Catalog, first_failed: &mut Option<i64>, ledger: &mut LedgerOutcome, ctl: &Control) {
+    /// Write the failures waiting, in a transaction of their own (a `thumbs.write.ledger` step of `step`). A write that
+    /// changed rows is announced (`Control::ledger_changed`); one that failed holds their files' change numbers back.
+    fn write(
+        &mut self,
+        catalog: &Catalog,
+        first_failed: &mut Option<i64>,
+        ledger: &mut LedgerOutcome,
+        ctl: &Control,
+        step: &TallyHandle,
+    ) {
         self.since = Instant::now();
         if self.failures.is_empty() {
             return;
         }
+        let mut written = step.timer();
+        written.items(count_u64(self.failures.len()));
         let failures: Vec<LedgerFailure> = self.failures.iter().map(|(f, _)| f.clone()).collect();
         match catalog.record_failures_since(FilePass::Thumbs, &failures, unix_now(), self.retries) {
             Ok(changed) => {
@@ -256,6 +358,8 @@ struct Writing {
     first_failed: Option<i64>,
     resume_at: BTreeMap<i64, (i64, i64)>,
     stats: ThumbStats,
+    /// The pass's failed files by class (`Failed::class`), for its one warn per class at the end.
+    by_class: BTreeMap<&'static str, usize>,
 }
 
 /// One pass at `height`: the files changed since the last complete one (or all of them, `pending::work`). The
@@ -304,6 +408,8 @@ impl ThumbStats {
             unreadable: 0,
             failures: Vec::new(),
             changed: 0,
+            discarded: 0,
+            not_stored: 0,
             cache_full: false,
             stopped: false,
             complete: false,
@@ -333,47 +439,74 @@ pub fn run_while(
     ctl: &Control,
     level: PassLevel,
 ) -> Ran<ThumbStats> {
-    // The pass's span in the run's log: the pending query and the setup before its phase, the phase, and the finish
-    // after. It owns the tallies of the write transactions made inside it (`pg_catalog` credits the nearest scope).
-    let pass = pass_span(level);
+    // The pass's span in the run's log: the setup before its phase (the catalog's open, the work, the cache's totals), the
+    // phase, and the finish after. It owns the pass's tallies: its steps, its flows, and the write transactions made
+    // inside it (`pg_catalog` credits the nearest scope).
+    let pass = pass_span(level, thumb);
     let _pass = pass.enter();
+    let tallies = Tallies::new(&pass);
+    let setup_tally = pg_span::tally_handle(&pass, SETUP);
+    let setup_step = setup_tally.timer();
+    let setup = pg_span::pg_span!(tracing::Level::DEBUG, "thumbs.setup");
+    let setup_entered = setup.enter();
     // To read the candidates from, check each file against before its thumbnail is kept, and for the failure ledger.
-    let catalog = Catalog::open(catalog_path, pg_platform::native::PATH_RULES, Role::Pool)
+    let catalog = Catalog::open_for(catalog_path, pg_platform::native::PATH_RULES, Role::Pool, "thumbs.pass")
         .map_err(Error::from)
         .map_err(stopped(ThumbStats::empty(None)))?;
     // The work: the changes since the checkpoints, or a walk of the volumes, read a page at a time (`pending`). Its feed reads
-    // the catalog on a connection of its own; the stop request and the feed's read errors are shared with the pass.
+    // the catalog on a connection of its own; the stop request and the feed's read errors are shared with the pass. Its
+    // span ends with the read: a walk's pages are the feed's, in the pipeline.
     let shared = pending::Shared::default();
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.thumbs");
-    let Pending { feed, snapshot, needed } = pending_span
+    let Pending { mut feed, snapshot, needed } = pending_span
         .in_scope(|| pending::work(cache, &catalog, thumb, volumes, &shared, ctl, pending::PAGE))
         .map_err(stopped(ThumbStats::empty(None)))?;
+    drop(pending_span);
+    feed.count_into(&pass);
     // The count of the work, when it is known (a walk's is not: its total grows as its pages are read). The pass's total is it.
     match needed {
         Some(owed) => {
             let owed = count_u64(owed);
             if owed > 0 {
-                tracing::info!(count = owed, "pending.thumbs");
+                tracing::info!(count = owed, height = thumb.get(), "pending.thumbs");
             } else {
-                tracing::debug!(count = owed, "pending.thumbs");
+                tracing::debug!(count = owed, height = thumb.get(), "pending.thumbs");
             }
             pass.total(owed);
+            pg_span::live(&pass).total(owed);
         }
-        None => tracing::debug!("pending.thumbs.walk"),
+        None => {
+            tracing::info!(height = thumb.get(), volumes = count_u64(snapshot.volumes.len()), "pending.thumbs.walk")
+        }
     }
     let mut stats = ThumbStats::empty(needed);
-    stats.cache_bytes = match cache.totals().map_err(Error::CacheRead) {
-        Ok((bytes, _)) => bytes,
+    let (cache_bytes, cache_count) = match cache.totals().map_err(Error::CacheRead) {
+        Ok(totals) => totals,
         Err(error) => return Err(stopped(stats)(error)),
     };
-    let setup = pg_span::pg_span!(tracing::Level::DEBUG, "thumbs.setup");
-    let setup_entered = setup.enter();
+    stats.cache_bytes = cache_bytes;
+    // What the pass runs with, once per pass (C14): the cache's own limits are logged when it opens (`thumbcache.config`).
+    tracing::info!(
+        height = thumb.get(),
+        batch = count_u64(BATCH),
+        page = count_u64(pending::PAGE),
+        jpeg_quality = pg_render::maker::JPEG_QUALITY,
+        chroma = "4:2:0",
+        decode_margin = count_u64(pg_render::display::DECODE_MARGIN),
+        ledger_every_ms = u64::try_from(LEDGER_EVERY.as_millis()).unwrap_or(u64::MAX),
+        version = pg_model::versions::THUMBS_VERSION,
+        cache_bytes = stats.cache_bytes,
+        cache_entries = cache_count,
+        file_outlier_ms = FILE_OUTLIER_MS,
+        "thumbs.config"
+    );
     // The Retry count the pass's failures are recorded under: a Retry made while the pass runs makes them stale.
     let retries = match catalog.failure_retries() {
         Ok(retries) => retries,
         Err(e) => return Err(stopped(stats)(Error::Catalog(e))),
     };
     drop(setup_entered);
+    drop(setup_step);
     // The thumbnails' buffers, back from the cache's writer with each batch (and from the ones not kept), for the
     // workers to make the next ones in: about a batch's worth and one per worker and slot, not one per file.
     let spare: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -388,21 +521,27 @@ pub fn run_while(
         first_failed: None,
         resume_at: BTreeMap::new(),
         stats,
+        by_class: BTreeMap::new(),
     };
 
     // A batch of results, written by the writer's thread: the thumbnails made from the file as listed are kept, the
-    // failures recorded; false once the cache is full.
+    // failures recorded; false once the cache is full. Each file's outcome is counted in the pass's flows as it is met.
     let flush = |writing: &mut Writing, batch: &mut Kept<Item, Vec<u8>, Error>| -> Result<bool> {
-        let Writing { catalog, thumbs, unwritten, first_failed, resume_at, stats } = writing;
+        let Writing { catalog, thumbs, unwritten, first_failed, resume_at, stats, by_class } = writing;
         // A batch that comes after the stop was asked for is read-ahead: its files were decoded before the stop was seen, and
         // a stopped pass keeps none of them. They stay changed, and their walk resumes before the earliest of their pages (as
         // for a stopped item, below); the sink's `false` ends the pass at once.
         if shared.stop.load(Ordering::Relaxed) {
+            let discarded = batch.len();
             for (item, _) in batch.drain(..) {
                 if let Some(page) = item.page {
                     let at = resume_at.entry(item.volume).or_insert(page);
                     *at = (*at).min(page);
                 }
+            }
+            stats.discarded += discarded;
+            if discarded > 0 {
+                tallies.discarded.add(None, count_u64(discarded));
             }
             return Ok(false);
         }
@@ -430,7 +569,11 @@ pub fn run_while(
                 _ => None,
             })
             .collect();
-        let mut current = catalog.currents(&checks)?.into_iter();
+        let mut current = {
+            let mut step = tallies.currents.timer();
+            step.items(count_u64(checks.len()));
+            catalog.currents(&checks)?.into_iter()
+        };
         // The batch's files at their change numbers, as the memo of a rejection keys it (`record_full`).
         let digest = pending::batch_digest(batch.iter().filter_map(|(item, settled)| match settled {
             Settled::Ran(Ok(_)) => Some((item.work.id, item.work.seq)),
@@ -446,6 +589,7 @@ pub fn run_while(
                 // A stopped item was not run: it is not counted, and its walk resumes before its page (`resume_at`).
                 Settled::Stopped => {
                     all_made = false;
+                    tallies.stopped.add(None, 1);
                     if let Some(page) = item.page {
                         let at = resume_at.entry(item.volume).or_insert(page);
                         *at = (*at).min(page);
@@ -468,6 +612,7 @@ pub fn run_while(
                     } else {
                         spare.lock().unwrap_or_else(PoisonError::into_inner).push(data);
                         stats.changed += 1;
+                        tallies.changed.add(None, 1);
                         all_made = false;
                         tracing::trace!(file = item.work.id.get(), "thumbs.changed_since_listed");
                         fold(first_failed, item.work.seq);
@@ -476,7 +621,9 @@ pub fn run_while(
                 Err(e) => {
                     all_made = false;
                     stats.failed += 1;
+                    tallies.failed.add(None, 1);
                     let failed = Failed::of(&e);
+                    *by_class.entry(failed.class()).or_default() += 1;
                     let retry = failed.recorded();
                     if matches!(failed, Failed::Unreadable) {
                         stats.unreadable += 1;
@@ -504,7 +651,7 @@ pub fn run_while(
             }
         }
         if unwritten.failures.len() >= BATCH || unwritten.since.elapsed() >= LEDGER_EVERY {
-            unwritten.write(catalog, first_failed, &mut stats.ledger, ctl);
+            unwritten.write(catalog, first_failed, &mut stats.ledger, ctl, &tallies.ledger);
         }
         if thumbs.is_empty() {
             // Nothing to keep: the pass goes on unless it is no longer wanted, and then no further item is given.
@@ -517,13 +664,25 @@ pub fn run_while(
         // The failures the ledger holds, among the files made: they leave it (a clear of every file made would take the
         // catalog's write lock at every batch, so only these are asked for, in one statement).
         let ids: Vec<FileId> = thumbs.iter().map(|t| t.file_id).collect();
-        let made_known = catalog.thumb_failures_among(&ids)?;
-        let stored = cache.put_batch(thumbs, Some(thumb)).map_err(Error::CacheStore)?;
+        let made_known = {
+            let mut step = tallies.ledger_probe.timer();
+            step.items(count_u64(ids.len()));
+            catalog.thumb_failures_among(&ids)?
+        };
+        let stored = {
+            let mut step = tallies.cache_store.timer();
+            step.items(count_u64(n));
+            cache.put_batch(thumbs, Some(thumb)).map_err(Error::CacheStore)?
+        };
         spare.lock().unwrap_or_else(PoisonError::into_inner).extend(thumbs.drain(..).map(|t| t.data));
         if stored {
             stats.made += n;
+            tallies.made.add(None, count_u64(n));
+            pg_span::live(&pass).items(count_u64(n));
             let made_known: Vec<FileId> = made_known.into_iter().collect();
             if !made_known.is_empty() {
+                let mut step = tallies.ledger.timer();
+                step.items(count_u64(made_known.len()));
                 match catalog.clear_failures(FilePass::Thumbs, &made_known) {
                     Ok(changed) => {
                         stats.ledger.written();
@@ -534,15 +693,20 @@ pub fn run_while(
                     Err(e) => stats.ledger.failed(&e),
                 }
             }
-        } else if cache.suspended() {
-            // Turned off during the pass: not full, and the batch is not stored. Nothing it did not store is counted as done.
-            stats.stopped = true;
         } else {
-            stats.cache_full = true;
-            // A batch the cache rejected for want of room, all of whose files were made: the same batch in the same state is
-            // not decoded again (`ThumbCache::full_memo_matches`, checked by the feed at each batch).
-            if all_made {
-                cache.record_full(digest).map_err(Error::CacheStore)?;
+            stats.not_stored += n;
+            tallies.not_stored.add(None, count_u64(n));
+            if cache.suspended() {
+                // Turned off during the pass: not full, and the batch is not stored. Nothing it did not store is counted as
+                // done.
+                stats.stopped = true;
+            } else {
+                stats.cache_full = true;
+                // A batch the cache rejected for want of room, all of whose files were made: the same batch in the same
+                // state is not decoded again (`ThumbCache::full_memo_matches`, checked by the feed at each batch).
+                if all_made {
+                    cache.record_full(digest).map_err(Error::CacheStore)?;
+                }
             }
         }
         if stored && !still_wanted() {
@@ -552,7 +716,7 @@ pub fn run_while(
     };
 
     // The render steps of this pass's pictures, counted into the pass's span.
-    let tallies = RenderTallies::new(&pass);
+    let render = RenderTallies::new(&pass);
     // The feed's results are sunk in the feed's order where a stop allows it, as they complete otherwise (`Order::Completion`).
     let completion = Options { order: Order::Completion, ..opts.clone() };
     let (writing, ran) = pipeline::batched_feed(
@@ -574,6 +738,9 @@ pub fn run_while(
         |maker, item: &Item, bytes| {
             // A pulse per thumbnail made, on the worker that makes it.
             pg_span::tick();
+            // The file is a unit of its own: a slow one is reported with its `render.*` steps and what it was.
+            let label = || file_label(bytes, item.work.poster_ms.is_some(), thumb);
+            let _unit = tallies.file.unit(Unit::File(item.work.id.get().cast_unsigned()), &label);
             #[cfg(test)]
             tests::fault(item.work.id);
             #[cfg(test)]
@@ -586,15 +753,15 @@ pub fn run_while(
                     let disk = pg_platform::names::disk_path_of(&item.work.full(mounts).unwrap_or_default());
                     let height = pg_model::num::index(thumb.get());
                     maker
-                        .load_frame(&disk, at, item.work.source.turns, height)
-                        .and_then(|()| maker.encode_frame_into_with(height, &mut out, &tallies))
+                        .load_frame_with(&disk, at, item.work.source.turns, height, &render)
+                        .and_then(|()| maker.encode_frame_into_with(height, &mut out, &render))
                 }
                 None => maker.make_into_with(
                     bytes,
                     pg_model::num::index(thumb.get()),
                     item.work.source.turns,
                     &mut out,
-                    &tallies,
+                    &render,
                 ),
             };
             match made {
@@ -610,9 +777,17 @@ pub fn run_while(
         None,
         pipeline::Sink { writer: writing, flush },
     );
-    let Writing { catalog, mut unwritten, mut first_failed, resume_at, mut stats, .. } = writing;
+    // The finish: everything after the pipeline, the last ledger write and the walks' save included.
+    let finish = pg_span::pg_span!(tracing::Level::INFO, "thumbs.finish");
+    let _finish_entered = finish.enter();
+    let finish_tally = pg_span::tally_handle(&pass, FINISH);
+    let _finish_step = finish_tally.timer();
+    let Writing { catalog, mut unwritten, mut first_failed, resume_at, mut stats, by_class, .. } = writing;
     // The failures are written whatever ended the pass (an error, a stop, the cache full), before its checkpoint.
-    unwritten.write(&catalog, &mut first_failed, &mut stats.ledger, ctl);
+    unwritten.write(&catalog, &mut first_failed, &mut stats.ledger, ctl, &tallies.ledger);
+    for (class, count) in &by_class {
+        tracing::warn!(class = *class, count = count_u64(*count), "thumbs.failed");
+    }
     let ended = match ran {
         Ok(ended) => ended,
         Err(halt) => {
@@ -654,21 +829,39 @@ pub fn run_while(
             return Err(stopped(stats)(Error::CacheStore(e)));
         }
     }
-    let finish = pg_span::pg_span!(tracing::Level::INFO, "thumbs.finish");
-    let finish_entered = finish.enter();
     // The checks after the pipeline are the cache's stores: an error comes back with the stats so far (D6).
     let checked = if stats.complete { cache.checked(&snapshot, first_failed) } else { Ok(()) };
     if let Err(e) = checked.and_then(|()| cache.shrink()) {
         return Err(stopped(stats)(Error::CacheStore(e)));
     }
+    // A pass that ran its work to the end accounts for every file its feed handed out: each one is an outcome of a flush.
+    // A pass that stopped, or that the cache filled, may leave files in flight no flush saw, so it is not held to it.
+    if stats.complete {
+        pg_span::balance(&pass, pending::FED.name, OUTCOMES);
+    }
+    let read = |class| pg_span::tally_handle(&pass, class).totals().map_or(0, |t| t.items);
+    let (fed, examined) = (read(pending::FED), read(pending::EXAMINED));
     tracing::info!(
+        height = thumb.get(),
+        needed = needed.map(count_u64),
         made = count_u64(stats.made),
         failed = count_u64(stats.failed),
         unreadable = count_u64(stats.unreadable),
+        changed = count_u64(stats.changed),
+        discarded = count_u64(stats.discarded),
+        not_stored = count_u64(stats.not_stored),
+        failures_kept = count_u64(stats.failures.len()),
+        ledger = ?stats.ledger,
+        cache_full = stats.cache_full,
+        cache_off = stats.stopped,
+        memo_full = shared.memo_full.load(Ordering::Relaxed),
+        stop_requested,
+        since_checked = snapshot.since_checked,
+        fed,
+        examined,
         complete = stats.complete,
-        "the thumbnails pass finished"
+        "thumbs.finished"
     );
-    drop(finish_entered);
     pass.items(count_u64(stats.made));
     pass.failed(count_u64(stats.failed));
     Ok(stats)
@@ -770,6 +963,35 @@ mod tests {
         .unwrap();
         assert!(second.cache_full, "the second round is full too");
         assert_eq!(decodes() - decoded_first, 0, "the memo stops the batch before its decode");
+    }
+
+    /// The pass in the run's log (section 3.6 of the import tracing plan): `pass.thumbs` is covered by its steps (the
+    /// setup, the pipeline's, the finish), its flows balance (every file fed is made, not stored, changed, failed, stopped
+    /// or discarded), and it says what it ran with (`thumbs.config`, `thumbcache.config` at the cache's open) and what it
+    /// did (`thumbs.finished`).
+    #[test]
+    fn the_pass_is_covered_by_its_steps_and_its_flows_balance() {
+        let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_dir, catalog_path, _c, cache, _quiet) = imported("thumbs-coverage", &["a.png", "b.png"], 1 << 30);
+        let (ran, records) = pg_testkit::capture_records(|| {
+            run(
+                &cache,
+                &catalog_path,
+                &test_mounts(),
+                ThumbHeight::of::<64>(),
+                &Options::new(Priority::Normal),
+                &Control::new(),
+                PassLevel::Info,
+            )
+        });
+        let stats = ran.unwrap();
+        assert_eq!((stats.made, stats.failed, stats.complete), (2, 0, true));
+        pg_testkit::assert_coverage(&records, "pass.thumbs", 0.8);
+        let text: Vec<String> = records.iter().map(ToString::to_string).collect();
+        assert!(!text.iter().any(|r| r.contains("flow imbalance")), "the pass's flows balance");
+        assert!(text.iter().any(|r| r.contains("thumbs.flow.made")), "the made flow is tallied");
+        assert!(text.iter().any(|r| r.contains("thumbs.config")), "the pass says what it runs with");
+        assert!(text.iter().any(|r| r.contains("thumbs.finished")), "the pass says what it did");
     }
 
     // A panic is counted as a failure, but doesn't hold the pass's checkpoint back: the next pass doesn't list the

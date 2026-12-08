@@ -58,10 +58,11 @@ use pg_model::notice::FilePass;
 use pg_model::path::FolderCache;
 use pg_model::turns::Turns;
 use pg_model::versions::PLACEHOLDER_VERSION;
+use pg_span::Counts as _;
 use pg_spill::SpillDir;
 use pg_spill::extsort::{DEFAULT_SORT_BUFFER, ExtSort, Sorted};
 use rusqlite::types::Value;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::core::{Catalog, read_only};
 use crate::counts;
@@ -157,6 +158,12 @@ struct Reads<T> {
     make: fn(WorkItem, i64) -> T,
     /// The folder a hashes sort's files are made in (created on the first spill).
     scratch: PathBuf,
+    /// The items yielded so far, and the volumes an index walk has finished.
+    yielded: u64,
+    volumes_done: u64,
+    /// The last folder whose volume a probe read, with that volume: the rows of a page are mostly of one folder, so one
+    /// remembered folder saves most of the probes' volume lookups (one entry: no growth).
+    last_volume: Option<(i64, u64)>,
 }
 
 /// How a cursor walks its list.
@@ -186,6 +193,10 @@ struct IndexWalk {
     at: usize,
     /// The key of the last row read in the current volume.
     last: Option<Vec<Value>>,
+    /// The placeholders' marks, one per volume of `volumes` (empty for the other shapes): the change number a complete
+    /// pass checked the volume through ([`Catalog::placeholders_checked`]). A volume with a mark is read by its changes
+    /// since the mark ([`changes_page`]), not by its whole index: D-6.
+    marks: Vec<Option<i64>>,
 }
 
 /// A hashes row's sort key: the volume, the record and the file id.
@@ -201,6 +212,8 @@ struct OwedWalk {
     sort: Option<ExtSort>,
     /// The key order, once the build has read every owed row.
     ready: Option<Ready>,
+    /// The owed rows the build kept (owed now, in the volume set): the set's size once it is built.
+    owed: u64,
 }
 
 /// The key order of the owed set: sorted in memory, or the external sort's merged stream.
@@ -243,6 +256,59 @@ impl<T> Cursor<T> {
     /// The rows examined so far, read or skipped.
     pub fn examined(&self) -> u64 {
         self.reads.examined
+    }
+
+    /// The items yielded so far (of the rows examined, those that qualified).
+    pub fn yielded(&self) -> u64 {
+        self.reads.yielded
+    }
+
+    /// The volumes an index walk has finished so far (0 for the hashes' list).
+    pub fn volumes_done(&self) -> u64 {
+        self.reads.volumes_done
+    }
+
+    /// Builds the hashes' owed set now, to the end, and sorts it (D-2 of `docs/plans/IMPORT_TRACING_PLAN.md`): a pass
+    /// calls it before its readers start, so the build is a step of its own (the `cursor.build` span, info, with its
+    /// pages' `cursor.build_page` steps, then `cursor.sort`), and the owed set's size is then the cursor's known total
+    /// (an upper bound on what it yields, as D6 asks: a row is yielded only if it still qualifies). `stopped` is asked
+    /// before each page: `None` when it said stop (nothing is lost: the next start builds again). An index walk has
+    /// nothing to build: its total as it stands. Without this call, the hashes' list builds itself in its first pages, as
+    /// before.
+    pub fn build(&mut self, stopped: &dyn Fn() -> bool) -> Result<Option<u64>> {
+        let Walk::Owed(walk) = &mut self.walk else {
+            return Ok(Some(self.reads.total));
+        };
+        if walk.ready.is_none() {
+            let span = pg_span::pg_span!(
+                tracing::Level::INFO,
+                "cursor.build",
+                shape = "hashes",
+                page = self.reads.page,
+                sort_buffer = DEFAULT_SORT_BUFFER,
+                spilled = tracing::field::Empty
+            );
+            let entered = span.enter();
+            let live = pg_span::live(&span);
+            loop {
+                if stopped() {
+                    return Ok(None);
+                }
+                let before = self.reads.examined;
+                if !build_page(walk, &mut self.reads, BUILD_PAGE_STEP)? {
+                    break;
+                }
+                live.items(self.reads.examined.saturating_sub(before));
+            }
+            span.record("spilled", walk.sort.is_some());
+            span.items(self.reads.examined);
+            span.total(walk.owed);
+            drop(entered);
+            walk.ready = Some(walk.finish(SORT_STEP)?);
+        }
+        self.reads.known = true;
+        self.reads.total = walk.owed;
+        Ok(Some(walk.owed))
     }
 
     /// The files of `ids` that `pass`'s failure ledger holds, read on the cursor's own connection in one statement: a
@@ -309,19 +375,26 @@ fn index_page<T>(walk: &mut IndexWalk, reads: &mut Reads<T>) -> Result<Option<Pa
             return Ok(None);
         };
         let tx = reads.conn.unchecked_transaction()?;
-        let rows = walk.seek.next_page(
-            &tx,
-            walk.select,
-            walk.filter,
-            &[Value::Integer(volume)],
-            walk.last.as_deref(),
-            reads.page,
-            |_: &rusqlite::Row<'_>| Ok::<(), rusqlite::Error>(()),
-        )?;
+        // The page's statements, named while they run (the keyset read and its probes).
+        let _statement = pg_span::in_statement("cursor.index_page");
+        // A placeholders volume with a mark is read by its changes since the mark (D-6); every other volume by its index.
+        let rows = match walk.marks.get(walk.at).copied().flatten() {
+            Some(through) => changes_page(&tx, volume, through, walk.last.as_deref(), reads.page)?,
+            None => walk.seek.next_page(
+                &tx,
+                walk.select,
+                walk.filter,
+                &[Value::Integer(volume)],
+                walk.last.as_deref(),
+                reads.page,
+                |_: &rusqlite::Row<'_>| Ok::<(), rusqlite::Error>(()),
+            )?,
+        };
         if rows.is_empty() {
             tx.commit()?;
             walk.at += 1;
             walk.last = None;
+            reads.volumes_done += 1;
             continue;
         }
         walk.last = rows.last().map(|(key, _)| key.clone());
@@ -333,12 +406,14 @@ fn index_page<T>(walk: &mut IndexWalk, reads: &mut Reads<T>) -> Result<Option<Pa
                 continue;
             };
             if let Some(found) =
-                probe_row(&tx, &reads.probe, &mut reads.folders, reads.shape, id)?.filter(|found| found.seq <= reads.s0)
+                probe_row(&tx, &reads.probe, &mut reads.folders, &mut reads.last_volume, reads.shape, id)?
+                    .filter(|found| found.seq <= reads.s0)
             {
                 items.push((reads.make)(found.item, found.poster));
             }
         }
         tx.commit()?;
+        reads.yielded += u64::try_from(items.len()).unwrap_or(u64::MAX);
         return Ok(Some(reads.page(items)));
     }
 }
@@ -347,21 +422,12 @@ fn index_page<T>(walk: &mut IndexWalk, reads: &mut Reads<T>) -> Result<Option<Pa
 /// over); then the key order, a page of it, each probed.
 fn owed_page<T>(walk: &mut OwedWalk, reads: &mut Reads<T>) -> Result<Option<Page<T>>> {
     if walk.ready.is_none() {
-        let tx = reads.conn.unchecked_transaction()?;
-        let ids = owed_ids(&tx, walk.after, reads.page)?;
-        if let Some(&last) = ids.last() {
-            walk.after = Some(last);
-            reads.examined += u64::try_from(ids.len()).unwrap_or(u64::MAX);
-            for id in ids {
-                if let Some(key) = owed_key(&tx, &reads.key_probe, id)? {
-                    walk.push(key, reads.page, &reads.scratch)?;
-                }
-            }
-            tx.commit()?;
+        // Built here, in the list's first pages, when the pass did not build it first (`Cursor::build`): each page is a
+        // nested step of the feed's page.
+        if build_page(walk, reads, BUILD_PAGE_NESTED)? {
             return Ok(Some(reads.page(Vec::new())));
         }
-        tx.commit()?;
-        walk.ready = Some(walk.finish()?);
+        walk.ready = Some(walk.finish(SORT_NESTED)?);
     }
     let Some(ready) = walk.ready.as_mut() else {
         return Ok(None);
@@ -374,26 +440,56 @@ fn owed_page<T>(walk: &mut OwedWalk, reads: &mut Reads<T>) -> Result<Option<Page
     let tx = reads.conn.unchecked_transaction()?;
     let mut items = Vec::with_capacity(keys.len());
     for (_, _, id) in keys {
-        if let Some(found) =
-            probe_row(&tx, &reads.probe, &mut reads.folders, reads.shape, id)?.filter(|found| found.seq <= reads.s0)
+        if let Some(found) = probe_row(&tx, &reads.probe, &mut reads.folders, &mut reads.last_volume, reads.shape, id)?
+            .filter(|found| found.seq <= reads.s0)
         {
             items.push((reads.make)(found.item, found.poster));
         }
     }
     tx.commit()?;
+    reads.yielded += u64::try_from(items.len()).unwrap_or(u64::MAX);
     Ok(Some(reads.page(items)))
+}
+
+/// One page of the owed set's build, as a step of `class` (items: the owed rows it read): the next `hashes_owed` ids by
+/// file id (the statement `cursor.owed_ids`), each probed for its sort key and pushed to the sort. Whether there was a page
+/// (false: the build has read every owed row).
+fn build_page<T>(walk: &mut OwedWalk, reads: &mut Reads<T>, class: pg_span::Class) -> Result<bool> {
+    let mut step = pg_span::tally_timer(class);
+    let tx = reads.conn.unchecked_transaction()?;
+    let ids = {
+        let _statement = pg_span::in_statement("cursor.owed_ids");
+        owed_ids(&tx, walk.after, reads.page)?
+    };
+    let Some(&last) = ids.last() else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    walk.after = Some(last);
+    let examined = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+    reads.examined += examined;
+    step.items(examined);
+    for id in ids {
+        if let Some(key) = owed_key(&tx, &reads.key_probe, id)? {
+            walk.push(key, reads.page, &reads.scratch)?;
+        }
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
 impl OwedWalk {
     /// Adds an owed row to the build. The keys stay in memory while they fit `page` rows; the one past it moves them all
     /// into an external sort, which takes the rest.
     fn push(&mut self, key: OwedKey, page: usize, scratch: &Path) -> Result<()> {
+        self.owed += 1;
         if let Some(sort) = self.sort.as_mut() {
             return sort.push(&encode(key)).map_err(Error::bare);
         }
         self.keys.push(key);
         if self.keys.len() > page {
             let dir = SpillDir::create(&scratch.join(sort_folder_name())).map_err(Error::bare)?;
+            tracing::debug!(owed = self.keys.len(), sort_buffer = DEFAULT_SORT_BUFFER, "cursor.spill");
             let mut sort = ExtSort::new(dir, DEFAULT_SORT_BUFFER, by_key);
             for key in self.keys.drain(..) {
                 sort.push(&encode(key)).map_err(Error::bare)?;
@@ -403,8 +499,11 @@ impl OwedWalk {
         Ok(())
     }
 
-    /// The build is over: the key order of what it read.
-    fn finish(&mut self) -> Result<Ready> {
+    /// The build is over: the key order of what it read, as a step of `class` (`cursor.sort`; items: the owed rows):
+    /// the keys sorted in memory, or the external sort's runs merged.
+    fn finish(&mut self, class: pg_span::Class) -> Result<Ready> {
+        let mut step = pg_span::tally_timer(class);
+        step.items(self.owed);
         match self.sort.take() {
             None => {
                 self.keys.sort_unstable();
@@ -414,6 +513,13 @@ impl OwedWalk {
         }
     }
 }
+
+// The steps of the hashes' build: as steps of their own when the pass builds the set first (`Cursor::build`, on the
+// pass's thread), and nested in the feed's page when the list builds itself in its first pages.
+const BUILD_PAGE_STEP: pg_span::Class = pg_span::Class::step("cursor.build_page");
+const BUILD_PAGE_NESTED: pg_span::Class = pg_span::Class::nested("cursor.build_page");
+const SORT_STEP: pg_span::Class = pg_span::Class::step("cursor.sort");
+const SORT_NESTED: pg_span::Class = pg_span::Class::nested("cursor.sort");
 
 impl Ready {
     /// The next keys in order, at most `limit` of them (none at the end).
@@ -460,8 +566,16 @@ fn owed_key(conn: &Connection, sql: &str, id: i64) -> Result<Option<OwedKey>> {
     Ok(Some((r.get(0)?, r.get(1)?, id)))
 }
 
-/// The row of file `id` as the shape's probe reads it, if it still qualifies.
-fn probe_row(conn: &Connection, sql: &str, folders: &mut FolderCache, shape: Shape, id: i64) -> Result<Option<Found>> {
+/// The row of file `id` as the shape's probe reads it, if it still qualifies. Its folder's volume is read once for a run
+/// of rows of one folder (`last_volume`, the last folder's).
+fn probe_row(
+    conn: &Connection,
+    sql: &str,
+    folders: &mut FolderCache,
+    last_volume: &mut Option<(i64, u64)>,
+    shape: Shape,
+    id: i64,
+) -> Result<Option<Found>> {
     let params: Vec<Value> = if shape == Shape::Placeholders {
         vec![Value::Integer(PLACEHOLDER_VERSION), Value::Integer(id)]
     } else {
@@ -475,9 +589,17 @@ fn probe_row(conn: &Connection, sql: &str, folders: &mut FolderCache, shape: Sha
     };
     let folder_id: i64 = r.get(1)?;
     let folder = folders.get_or_insert_with(FolderId::new(folder_id), || folder_bytes(conn, folder_id))?;
+    let volume = match *last_volume {
+        Some((folder, volume)) if folder == folder_id => volume,
+        _ => {
+            let volume = folder_volume(conn, folder_id)?;
+            *last_volume = Some((folder_id, volume));
+            volume
+        }
+    };
     let item = WorkItem {
         id: FileId::new(r.get(0)?),
-        folder_volume: folder_volume(conn, folder_id)?,
+        folder_volume: volume,
         folder,
         name: Box::from(r.get_ref(2)?.as_blob()?),
         size: r.get(3)?,
@@ -538,6 +660,93 @@ fn index_filter(shape: Shape) -> &'static str {
         Shape::Borders => "f.missing = 0 AND f.pending = 0 AND f.borders_due = 1 AND f.volume = ?1",
         Shape::Placeholders => "f.missing = 0 AND f.volume = ?1",
         Shape::Hashes => "1",
+    }
+}
+
+/// The placeholders' changes page (D-6): the rows of `files_seq` past a volume's mark, in change-number order. The volume
+/// and the presence are checked on each row (`+f.volume` keeps the planner on the change index), and the probe checks the
+/// rest, as it does for an index page.
+const CHANGES_SELECT: &str = "SELECT f.seq, f.id FROM files f INDEXED BY files_seq";
+
+/// The changes page's condition: the volume (`?1`), past the mark (`?2`), present.
+const CHANGES_FILTER: &str = "f.seq > ?2 AND +f.volume = ?1 AND f.missing = 0";
+
+/// The change number of a stored mark (`placeholder_marks`' `version` and `through`), when it was made at the current
+/// placeholder version and is not past `s0` (a mark past the change number now belongs to another history of the file,
+/// and is not trusted).
+fn mark_through(version: i64, through: i64, s0: i64) -> Option<i64> {
+    (version == PLACEHOLDER_VERSION && through <= s0).then_some(through)
+}
+
+/// The keyset of a changes page: the change number, then the file id (`files_seq`'s order, the rowid last).
+fn changes_seek() -> KeySeek {
+    KeySeek::new(vec![Key { column: "f.seq", dir: Dir::Asc }, Key { column: "f.id", dir: Dir::Asc }])
+}
+
+/// One page of a placeholders volume's changes since its mark `through`: at most `limit` rows of the change index, after
+/// `last`. Each row's key is (change number, file id), so the index walk reads the file id where it does for an index page.
+fn changes_page(
+    conn: &Connection,
+    volume: i64,
+    through: i64,
+    last: Option<&[Value]>,
+    limit: usize,
+) -> Result<Vec<(Vec<Value>, ())>> {
+    let _named = pg_span::in_statement("placeholders.changes_page");
+    changes_seek().next_page(
+        conn,
+        CHANGES_SELECT,
+        CHANGES_FILTER,
+        &[Value::Integer(volume), Value::Integer(through)],
+        last,
+        limit,
+        |_: &rusqlite::Row<'_>| Ok::<(), rusqlite::Error>(()),
+    )
+}
+
+/// The placeholders' marks of `volumes` (their ids, ascending), read in the cursor's first transaction: each volume's
+/// mark when one is stored at the current version and not past `s0`.
+fn placeholder_marks(conn: &Connection, volumes: &[i64], s0: i64) -> Result<Vec<Option<i64>>> {
+    let _named = pg_span::in_statement("placeholders.marks");
+    let mut mark_of = conn.prepare_cached("SELECT version, through FROM placeholder_marks WHERE volume = ?1")?;
+    let mut marks = Vec::with_capacity(volumes.len());
+    for &volume in volumes {
+        let stored: Option<(i64, i64)> = mark_of.query_row([volume], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        marks.push(stored.and_then(|(version, through)| mark_through(version, through, s0)));
+    }
+    Ok(marks)
+}
+
+/// What a placeholders pass checked, when it ran its list to the end: the cursor's start (S0) and the volumes it read.
+/// Given back to [`Catalog::placeholders_checked`], it marks those volumes as checked through S0, so the next pass reads
+/// their changes since (D-6) and not every present file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceholderMark {
+    /// S0: the change number the cursor started at. A file changed after it is past the mark.
+    through: i64,
+    /// The ids of the volumes the cursor read.
+    volumes: Vec<i64>,
+    /// Whether the cursor read every volume by its changes (true) or walked at least one whole (false).
+    changes_only: bool,
+}
+
+impl PlaceholderMark {
+    /// Whether every volume the cursor read had a mark, so the pass read changes only (the log's `mode`).
+    pub fn changes_only(&self) -> bool {
+        self.changes_only
+    }
+}
+
+impl Cursor<PlaceholderWork> {
+    /// What this cursor would mark as checked once its pass has run the list to its end ([`PlaceholderMark`]).
+    pub fn placeholder_mark(&self) -> PlaceholderMark {
+        let (volumes, changes_only) = match &self.walk {
+            Walk::Index(walk) if !walk.marks.is_empty() => {
+                (walk.volumes.clone(), walk.marks.iter().all(Option::is_some))
+            }
+            Walk::Index(_) | Walk::Owed(_) => (Vec::new(), false),
+        };
+        PlaceholderMark { through: self.reads.s0, volumes, changes_only }
     }
 }
 
@@ -664,8 +873,44 @@ impl Catalog {
         })
     }
 
+    /// A placeholders pass ran its list to the end with nothing left owed by it (no file it could not read, none changed
+    /// under it): its volumes are checked through the cursor's start (`mark`), and the next pass reads only the files
+    /// changed since on each of them (D-6), instead of every present file. Every way a file comes to owe a placeholder
+    /// stamps its change number: it is analyzed, changed, turned, back from missing, or relisted by a Retry of the Thumbs
+    /// ledger (`failures_relisted!`); a new placeholder version is a new mark. A file left out because the app is writing
+    /// it is the one owed file no stamp may follow (a write that is discarded leaves the file as it was), so no mark is
+    /// stored while any write is recorded: the next pass walks those volumes again. Returns whether the marks were stored.
+    pub fn placeholders_checked(&self, mark: &PlaceholderMark) -> Result<bool> {
+        if mark.volumes.is_empty() {
+            return Ok(false);
+        }
+        let tx = crate::transaction::write_transaction(&self.conn)?;
+        let writing: bool = {
+            let _named = pg_span::in_statement("placeholders.checked.writes");
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM file_writes WHERE temp IS NOT NULL)", [], |r| r.get(0))?
+        };
+        if writing {
+            tx.commit()?;
+            return Ok(false);
+        }
+        {
+            let _named = pg_span::in_statement("placeholders.checked.store");
+            // A volume removed since the cursor read it has no row to mark: the join leaves it out.
+            let mut store = tx.prepare_cached(
+                "INSERT INTO placeholder_marks(volume, version, through) SELECT id, ?2, ?3 FROM volumes WHERE id = ?1
+                 ON CONFLICT(volume) DO UPDATE SET version = excluded.version, through = excluded.through",
+            )?;
+            for &volume in &mark.volumes {
+                store.execute(rusqlite::params![volume, PLACEHOLDER_VERSION, mark.through])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// The hashes' list: the owed hashes of present, not pending files in `volumes`, in (volume, place) order. The owed
-    /// set is sorted in `scratch` (a folder that exists) only when it does not fit one page. The total is unknown.
+    /// set is sorted in `scratch` (a folder that exists) only when it does not fit one page. The total is unknown until
+    /// the set is built ([`Cursor::build`]), and the owed set's size after.
     ///
     /// Gated (D32) on the import's step.
     pub fn hashes_cursor(&self, volumes: &VolumeSet, scratch: &Path) -> Result<Cursor<WorkItem>> {
@@ -698,7 +943,10 @@ impl Catalog {
                 tx.prepare(&format!("SELECT id FROM volumes WHERE 1{} ORDER BY id", volumes.and_in("id")))?;
             stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?
         };
+        // The placeholders' marks are read with S0, in the same snapshot (D-6).
+        let marks = if shape == Shape::Placeholders { placeholder_marks(&tx, &volume_ids, s0)? } else { Vec::new() };
         tx.commit()?;
+        let volumes_listed = volume_ids.len();
         // The counts are of every volume: a total is known only when the list is of every volume too.
         let (known, total) = match shape {
             Shape::Import if *volumes == VolumeSet::All => (true, totals.pending),
@@ -706,7 +954,9 @@ impl Catalog {
             _ => (false, 0),
         };
         let walk = match shape {
-            Shape::Hashes => Walk::Owed(Box::new(OwedWalk { after: None, keys: Vec::new(), sort: None, ready: None })),
+            Shape::Hashes => {
+                Walk::Owed(Box::new(OwedWalk { after: None, keys: Vec::new(), sort: None, ready: None, owed: 0 }))
+            }
             _ => Walk::Index(IndexWalk {
                 seek: index_seek(),
                 select: index_select(shape),
@@ -714,6 +964,7 @@ impl Catalog {
                 volumes: volume_ids,
                 at: 0,
                 last: None,
+                marks,
             }),
         };
         let reads = Reads {
@@ -729,7 +980,11 @@ impl Catalog {
             examined: 0,
             make,
             scratch,
+            yielded: 0,
+            volumes_done: 0,
+            last_volume: None,
         };
+        tracing::debug!(shape = ?shape, s0, known, total, volumes = volumes_listed, "cursor.open");
         Ok(Cursor { reads, walk, ready: VecDeque::new(), ended: false })
     }
 }
@@ -1015,6 +1270,69 @@ mod tests {
         assert!(seek, "the owed page is not a primary-key seek: {:?}", steps_of(&plan));
         assert_bounded(&plan, &[]);
         assert_streaming(&plan);
+    }
+
+    /// D-6: once a placeholders pass has marked its volumes checked, the next cursor reads only the files changed since on
+    /// them (`files_seq`), not every present file: an unchanged owed file is not examined, and a changed one is yielded.
+    #[test]
+    fn a_marked_volume_reads_only_its_changes() {
+        let (c, _dir) = catalog();
+        let first = c.placeholders_cursor(&VolumeSet::All).unwrap();
+        let mark = first.placeholder_mark();
+        assert!(!mark.changes_only(), "no volume has a mark yet: the first pass walks them");
+        // The walk reads in (volume, place) order, not by id.
+        let mut owed = drain(first, 1024, |p| p.item.id.get());
+        owed.sort_unstable();
+        assert_eq!(owed, vec![1, 3, 4], "the analysed files owe their placeholders");
+        assert!(c.placeholders_checked(&mark).unwrap(), "no write is recorded: the marks are stored");
+        // The marks are rows of their own: the catalog's `meta` keys stay the schema's, so it reopens without a drift.
+        let stray: i64 =
+            c.conn.query_row("SELECT count(*) FROM meta WHERE key LIKE 'placeholders%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stray, 0);
+
+        // Nothing changed since the mark: the cursor reads the changes only, and there are none.
+        let mut quiet = c.placeholders_cursor(&VolumeSet::All).unwrap();
+        assert!(quiet.placeholder_mark().changes_only());
+        while quiet.take(1024).unwrap().is_some() {}
+        assert_eq!(quiet.examined(), 0, "no present file is walked when nothing changed");
+
+        // File 3's analysis changes (its poster time; `analysis_changed` stamps the file and it stays analysed): its change
+        // number passes the mark, and it alone is read and yielded. A turn would not do: it makes the file pending, and a
+        // pending file owes its import first, not a placeholder.
+        c.conn.execute("UPDATE analysis SET poster_ms = coalesce(poster_ms, 0) + 1 WHERE file_id = 3", []).unwrap();
+        let mut changed = c.placeholders_cursor(&VolumeSet::All).unwrap();
+        let mut yielded = Vec::new();
+        while let Some(page) = changed.take(1024).unwrap() {
+            yielded.extend(page.items.iter().map(|p| p.item.id.get()));
+        }
+        assert_eq!(yielded, vec![3]);
+        assert_eq!(changed.examined(), 1, "only the changed file is examined");
+    }
+
+    /// A mark is trusted only at the current placeholder version and not past the change number now: a new version, or a
+    /// catalog whose history is behind the mark (a restore), walks the volume again.
+    #[test]
+    fn a_mark_of_another_version_or_past_s0_is_not_trusted() {
+        assert_eq!(mark_through(PLACEHOLDER_VERSION, 5, 9), Some(5));
+        assert_eq!(mark_through(PLACEHOLDER_VERSION, 9, 9), Some(9));
+        assert_eq!(mark_through(PLACEHOLDER_VERSION, 10, 9), None, "past S0");
+        assert_eq!(mark_through(PLACEHOLDER_VERSION + 1, 5, 9), None, "another version");
+    }
+
+    /// The changes page is a range search of `files_seq` with no scan, no sort and no temp structure, with the planner's
+    /// statistics and with those of a 1B-row library.
+    #[test]
+    fn the_changes_page_is_a_seek_of_the_change_index() {
+        let (c, _dir) = catalog();
+        let last = [Value::Integer(7), Value::Integer(3)];
+        let base = [Value::Integer(3), Value::Integer(5)];
+        let statement =
+            changes_seek().page_statement(CHANGES_SELECT, CHANGES_FILTER, &base, Some(&last[..]), PAGE_ROWS).0;
+        let plan = Plan::of(&c.conn, &statement).unwrap();
+        assert_index_seek(&plan, "files_seq", Shape::Placeholders);
+        let stats = [("files", None, "1000000000"), ("files", Some("files_seq"), "1000000000 1")];
+        let plan = with_billion_stats(&c.conn, &stats, |conn| Plan::of(conn, &statement)).unwrap();
+        assert_index_seek(&plan, "files_seq", Shape::Placeholders);
     }
 
     /// A page's probe of the failure ledger is the pass's rows among the page's files: the whole ledger (`recorded_failures`)

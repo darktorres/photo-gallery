@@ -16,56 +16,82 @@ it was read from. Paths are under `crates/` unless they start with `docs/` or `t
 
 ## Status
 
-The table is the status record for this plan. The states are **Not started**, **Built** (code in, covered by a test or
-run named in Evidence), **Blocked** (Next names the prerequisite), **Deferred** and **Moot**. Decision ids are this
-plan's Q-numbers (§5). No row is started: the decisions in §5 are proposed, not yet made.
+The table is the status record for this plan. The states are **Not started**, **Written** (code in; it compiles and
+passes `just lint`, but its tests have not run), **Built** (code in, covered by a test or run named in Evidence),
+**Blocked** (Next names the prerequisite), **Deferred** and **Moot**. Decision ids are this plan's Q-numbers (§5). The
+decisions in §5 are made (2026-12-07); the API every task builds on is §7.
+
+Every task was written at once and validated together (2026-12-08). On Windows, `just test --no-fail-fast` passes (139
+test binaries, no failure) and so does the whole of `just lint` (rustfmt, every clippy variant, rustdoc, machete, ruff,
+markdownlint, `tools/boundaries.py`, `check_doc_refs.py`). The Linux check has not run: it is every row's remaining Next
+unless the row names more.
+
+What the validation found and fixed, beyond compile and lint fixes:
+
+- **D-6's marks were `meta` rows** (`placeholders_checked:<serial>`). `meta`'s keys are the schema's, so a catalog a
+  placeholders pass had marked was refused as drifted on its next open (the driver tests hung on it). The marks are now
+  the table `placeholder_marks` (by volume id; not carried by a rebuild, which costs one full walk).
+- **The catalog's WAL hook was never installed** (already so before this plan). `PRAGMA wal_autocheckpoint` is itself a
+  WAL callback, and the settings ran it after `install_progress`, removing the hook: `wal_high_water` and the new
+  `wal_lag_frames` read 0 for every catalog. The other way round, the hook replaces SQLite's automatic checkpoint, so the
+  thumbnail cache (which relies on it) has never checkpointed until its last connection closed. The hook now runs the
+  automatic checkpoint itself, at a per-file threshold (`pg_dbfile::set_wal_autocheckpoint`: SQLite's 1,000 frames by
+  default, 0 for the catalog), and the pragma is gone from the catalog's settings.
+- **D-3's fix defeated the backoff**: an overdue probe stops being `running`, and a root that had never answered was then
+  probed again at once, so a hung drive would take a new blocked thread at every deadline. `Probe::wanted` now honours
+  a pending retry (only a changed mount table asks early).
+- **Waits are measured, not sampled** (F2): each pulse sums its waits from their marks, and the layer takes the
+  difference across an entry. The 2 ms test sampler (`with_wait_sampling`) is gone.
+- **Coverage tests judged other tests' spans**: a capture holds every thread's records. `pg_testkit::own_records` keeps
+  the span trees begun on the calling test's thread, and `assert_coverage` uses it. The scan's coverage tree grew to
+  21,600 files (a 4,600-file walk was mostly fixed setup), and the D-1 test no longer depends on thread scheduling.
 
 | ID | Task | State | Evidence | Next |
 |---|---|---|---|---|
 | **Framework (§2)** | | | | |
-| F1 | Per-thread open-step stack; `Timer` pushes and pops; snapshots list open steps with age and items | Not started | — | Decide Q-list |
-| F2 | Watchdog credits each thread's wall and CPU to its innermost open step; live `unaccounted` per span and thread | Not started | — | After F1 |
-| F3 | Snapshot restructure (threads once, interval deltas over the real `dt`, defaults dropped) and a record schema version | Not started | — | Q5 |
-| F4 | Overshoot handling: no reset on a short starve, deltas over the real `dt`, the tick's own time recorded | Not started | — | — |
-| F5 | Cheap hot path: per-thread sharded tally cells, scope resolved once, live atomic `items` on spans | Not started | — | — |
-| F6 | Own vs rolled tallies split; `timed` flag on tallies; `log summary` same-name check for tallies; `self_ms` redefined; LOGGING.md fixed | Not started | — | Q9 |
-| F7 | Exclusive vs nested step classes; test capture through the real file layer with tallies; per-pass coverage harness | Not started | — | — |
-| F8 | Unit outlier records (`Timer::unit`, per-class thresholds, step breakdown, `Kind::Unit`) | Not started | — | — |
-| F9 | Record writer off the emitting threads (bounded queue, one serialisation, buffered writes, no sleeps on emitters) | Not started | — | Q6 |
-| F10 | OS data: per-thread CPU, wait time, wait reason and context switches in one call per tick; precise thread CPU for per-folder and per-batch steps; Linux equivalents | Not started | — | Q7 |
-| F11 | SQL visibility: per-statement profile tallies; gate wait split from busy wait; checkpoint results; holder with span and age | Not started | — | Q8 |
-| F12 | Binary per-file trace stream (`<run>.trace`) | Not started | — | Q1 |
-| F13 | Correlation id (`unit`) on events, outlier records and the trace stream | Not started | — | Q4 |
-| F14 | Readers: `log steps`, `log units`, streaming `summary` and `open` | Not started | — | After F3, F8 |
-| F15 | Stack sampler (`<run>.stacks`, `pg-driver sample`, watchdog-triggered) and the cdb recipe in LOGGING.md | Not started | — | Q2 |
-| F16 | Flow counters with a balance check at span close | Not started | — | — |
-| F17 | Unspanned accounting (threads with no span), busy cadence from the first busy tick, UI heartbeat | Not started | — | — |
+| F1 | Per-thread open-step stack; `Timer` pushes and pops; snapshots list open steps with age and items | Built | `span/src/steps.rs` and its tests | — |
+| F2 | Watchdog credits each thread's wall and CPU to its innermost open step; live `unaccounted` per span and thread | Built | `log/src/pipeline/watch.rs`; exact waits (`Pulse::waited_ms`, `pulse::tests::the_wait_clock_adds_each_outermost_wait_once`) | — |
+| F3 | Snapshot restructure (threads once, interval deltas over the real `dt`, defaults dropped) and a record schema version | Built | `schema: 2`; the readers take 1 and 2; pg-log's tests | — |
+| F4 | Overshoot handling: no reset on a short starve, deltas over the real `dt`, the tick's own time recorded | Built | `suspend` vs `starve` in `watch.rs`, with tests | — |
+| F5 | Cheap hot path: per-thread sharded tally cells, scope resolved once, live atomic `items` on spans | Built | `span/src/tally.rs`, `span/src/live.rs`, with tests | Measure the per-entry cost on a real walk |
+| F6 | Own vs rolled tallies split; `timed` flag on tallies; `log summary` same-name check for tallies; `self_ms` redefined; LOGGING.md fixed | Built | `log/src/pipeline/layer.rs`, `summary.rs`; LOGGING.md | — |
+| F7 | Exclusive vs nested step classes; test capture through the real file layer with tallies; per-pass coverage harness | Built | `testkit/src/capture.rs` (`own_records`); `library/tests/pass_coverage.rs`, `crop.rs`, `borders.rs`; the scan's and thumbs' coverage tests | pg-testkit now depends on pg-log, so the attribution test moved to `library/tests/attribution.rs` |
+| F8 | Unit outlier records (`Timer::unit`, per-class thresholds, step breakdown, `Kind::Unit`) | Built | `span/src/unit.rs`; `a_slow_unit_reports_its_steps_and_a_fast_one_runs_no_label` | — |
+| F9 | Record writer off the emitting threads (bounded queue, one serialisation, buffered writes, no sleeps on emitters) | Built | `log/src/pipeline/file.rs`, with tests | A process that exits without `shutdown` loses its queued records (the panic path stays synchronous) |
+| F10 | OS data: per-thread CPU, wait time, wait reason and context switches in one call per tick; precise thread CPU for per-folder and per-batch steps; Linux equivalents | Built | `platform/src/process.rs`, with tests (Windows) | The Linux check |
+| F11 | SQL visibility: per-statement profile tallies; gate wait split from busy wait; checkpoint results; holder with span and age | Built | `dbfile/src/profile.rs`, `holder.rs`; `catalog/src/transaction.rs`; the WAL hook fix (`the_hook_runs_the_automatic_checkpoint_at_the_files_threshold`, `a_passive_checkpoint_returns_its_row_and_the_lag_follows_it`) | — |
+| F12 | Binary per-file trace stream (`<run>.trace`) | Built | `span/src/trace.rs`; `log/src/pipeline/trace.rs`; the round-trip test | — |
+| F13 | Correlation id (`unit`) on events, outlier records and the trace stream | Built | `span/src/unit.rs`; `log trace --unit` link-following test | — |
+| F14 | Readers: `log steps`, `log units`, streaming `summary` and `open` | Built | `log/src/pipeline/reports.rs`; `driver/src/main.rs`, with tests | — |
+| F15 | Stack sampler (`<run>.stacks`, `pg-driver sample`, watchdog-triggered) and the cdb recipe in LOGGING.md | Built | `platform/src/sampler*` (in-process and cross-process tests, Windows); `log/src/pipeline/stacks.rs` | Frames are `module+offset`, symbolised offline. `pg-driver sample` can't attach to another process on Linux. Linux stacks need frame pointers (`-C force-frame-pointers=yes`): undecided where the flag goes |
+| F16 | Flow counters with a balance check at span close | Built | `Scope::balances()`; the `flow imbalance` warning; `the_walks_flows_balance` and the passes' flow tests | — |
+| F17 | Unspanned accounting (threads with no span), busy cadence from the first busy tick, UI heartbeat | Built | `watch.rs` tests; `desktop-shared/src/trace.rs` (`lateness` test); `Main.qml` | — |
 | **Coverage per phase (§3)** | | | | |
-| C1 | Startup, coordinator, drive probes, lane plan, lane waits and triggers, mount watch | Not started | — | After F1, F7 |
-| C2 | Scan walk: relist, claims, spill, workers, setup and teardown, `write_batch` breakdown, counts, pacing | Not started | — | After F1, F7 |
-| C3 | Rebind and missing marks | Not started | — | — |
-| C4 | Shared pipeline: feed under the dispenser lock, live windows for every pass, clean stage clocks, failures | Not started | — | — |
-| C5 | Import pass | Not started | — | After C4 |
-| C6 | Hashes pass (owed-set build and sort) | Not started | — | After C4 |
-| C7 | Pairing pass (load, store build, join, writes) | Not started | — | — |
-| C8 | Borders pass | Not started | — | After C4 |
-| C9 | Thumbnails pass and the thumbnail cache | Not started | — | After C4 |
-| C10 | Placeholders pass | Not started | — | After C4 |
-| C11 | Crop and cut | Not started | — | — |
-| C12 | Removal | Not started | — | — |
-| C13 | App threads and the UI thread during an import | Not started | — | — |
-| C14 | A `<pass>.config` event per pass and a `library.config` event per job start | Not started | — | — |
-| C15 | Naming: one span per pass name, the `<area>.<step>` rule, thread names, connection roles | Not started | — | — |
+| C1 | Startup, coordinator, drive probes, lane plan, lane waits and triggers, mount watch | Built | `library/src/coordinator.rs`, `lane.rs`, `lanes.rs`; `platform/src/mounts.rs` thread hooks; pg-library's tests | — |
+| C2 | Scan walk: relist, claims, spill, workers, setup and teardown, `write_batch` breakdown, counts, pacing | Built | `scan/src/walk.rs`, `run.rs`; `catalog/src/writers.rs`; `the_walks_exclusive_steps_cover_its_time` (90%) | A scratch-home walk of a folder past 16,384 entries, to read the relist's claim and probe split |
+| C3 | Rebind and missing marks | Built | `catalog/src/pair.rs` (`rebind.*`), `seen.rs` | — |
+| C4 | Shared pipeline: feed under the dispenser lock, live windows for every pass, clean stage clocks, failures | Built | `jobs/src/pipeline.rs`, `gate.rs`, `governor.rs`, `source.rs`; `pulse_coverage.rs` | — |
+| C5 | Import pass | Built | `import/src/lib.rs` (`import.run`); `pass_coverage.rs` | — |
+| C6 | Hashes pass (owed-set build and sort) | Built | `import/src/hashes.rs` (`hashes.run`); `pass_coverage.rs` | — |
+| C7 | Pairing pass (load, store build, join, writes) | Built | `import/src/pairs.rs`; `dedup/src/join.rs`; `pass_coverage.rs` | — |
+| C8 | Borders pass | Built | `borders/src/lib.rs`; `analysis` (`borders.meta`, `decode`, `detect`); `library/tests/borders.rs` coverage | — |
+| C9 | Thumbnails pass and the thumbnail cache | Built | `thumbs/src/lib.rs` coverage test; `thumbcache/src/lib.rs`, `writer.rs` | — |
+| C10 | Placeholders pass | Built | `thumbs/src/placeholders.rs`; `catalog/src/cursors.rs` | — |
+| C11 | Crop and cut | Built | `crop/src/lib.rs`; `a_cut_is_covered_by_its_steps_and_its_flows_balance` | — |
+| C12 | Removal | Built | `library/src/removals.rs`; `catalog/src/removal.rs`; the removal tests | — |
+| C13 | App threads and the UI thread during an import | Built | `app/src/*`; `writeback` probe and folder-check threads; `desktop-*`; the driver's headless tests | An offscreen app run on a scratch home |
+| C14 | A `<pass>.config` event per pass and a `library.config` event per job start | Built | `library/src/tuning.rs`, `passes.rs` | — |
+| C15 | Naming: one span per pass name, the `<area>.<step>` rule, thread names, connection roles | Built | LOGGING.md name list; `tools/crate-layers.txt`; `pulse_coverage.rs` reads `scan.root` | — |
 | **Defects found by the audit (§4)** | | | | |
-| D-1 | Spilled scan frames are never offered to the workers again | Not started | `scan/src/frames.rs:94-98, 147-166` (read) | Q3 |
-| D-2 | The hashes owed-set build runs inside one claim, under the dispenser lock | Not started | `catalog/src/cursors.rs:348-415`; `jobs/src/pipeline.rs:939, 965` | Q3 |
-| D-3 | A hung drive probe keeps every root collapsed into one lane for good | Not started | `library/src/coordinator.rs:95-111` | Q3 |
-| D-4 | `keys_first` sleeps in an unbounded 100 ms loop while another instance holds the lease | Not started | `library/src/coordinator.rs:1266-1277` | Q3 |
-| D-5 | Connection roles are wrong (pool opens as `keeper`; hide, del, crop and the cut checker as `coordinator`) | Not started | `app/src/catalogs.rs:75` | Q3 |
-| D-6 | The placeholder feed walks every present file on a volume even when nothing is owed | Not started | `thumbs/src/placeholders.rs:65-76` → `catalog/src/cursors.rs:306-344` | Q3 |
-| D-7 | Unbounded `Vec`s: `sweep_orphans`, `removal_files_of`, `adopt_hidden_folders` | Not started | `library/src/removals.rs:99`; `catalog/src/removal.rs:247-277, 296-311` | Q3 |
-| D-8 | Scan workers never break a listing when the walk stops | Not started | `scan/src/walk.rs:443-447` | Q3 |
-| D-9 | `prune_files_log` counts with `count(*)` | Not started | `catalog/src/lifecycle.rs:557, 567` | Q3 |
+| D-1 | Spilled scan frames are never offered to the workers again | Built | The walk offers frames again as it reloads them from the spill (`scan/src/frames.rs`); `folders_back_from_the_spill_are_listed_by_the_workers` | — |
+| D-2 | The hashes owed-set build runs inside one claim, under the dispenser lock | Built | A `pipeline-feed` thread builds the set outside the lock (`jobs/src/pipeline.rs`) | — |
+| D-3 | A hung drive probe keeps every root collapsed into one lane for good | Built | `library/src/coordinator.rs`: an overdue probe is a broken answer, with backoff kept (`Probe::wanted`); `a_scan_held_by_a_hung_probe_is_routed_at_its_deadline_and_backed_off` | — |
+| D-4 | `keys_first` sleeps in an unbounded 100 ms loop while another instance holds the lease | Built | `library/src/coordinator.rs` | — |
+| D-5 | Connection roles are wrong (pool opens as `keeper`; hide, del, crop and the cut checker as `coordinator`) | Built | `Role::Pool`, `Role::Crop`; `app/src/catalogs.rs`; writeback opens as `Pool` | — |
+| D-6 | The placeholder feed walks every present file on a volume even when nothing is owed | Built | `PlaceholderMark` and the `placeholder_marks` table (`catalog/src/cursors.rs`, `baseline.sql`); `a_marked_volume_reads_only_its_changes` | — |
+| D-7 | Unbounded `Vec`s: `sweep_orphans`, `removal_files_of`, `adopt_hidden_folders` | Built | `library/src/removals.rs` (`SWEEP_CHUNK`); `catalog/src/removal.rs` | — |
+| D-8 | Scan workers never break a listing when the walk stops | Built | `scan/src/walk.rs`; `a_stopped_walks_workers_break_their_listings` | — |
+| D-9 | `prune_files_log` counts with `count(*)` | Built | `catalog/src/lifecycle.rs` | — |
 
 ## 1. The run that prompted this
 
@@ -492,8 +518,8 @@ start, `EVICT_SLICE` 256 MiB, `FORGET_CHUNK` 256, `PUT_ONES_MAX` 32; `CACHED_HEI
 
 ## 5. Decisions
 
-Each is **proposed** with a recommendation; none is decided. The recommendations assume churn across crates is
-acceptable and pick the most complete option.
+All nine were **decided on 2026-12-07 as recommended** (the user accepted every recommendation). The
+recommendations assume churn across crates is acceptable and pick the most complete option.
 
 | ID | Question | Options | Recommendation |
 |---|---|---|---|
@@ -516,3 +542,120 @@ acceptable and pick the most complete option.
 4. Per-file and outlier layers: F8, F13, F12, F11.
 5. Readers and sampling: F14, F15.
 6. Defects D-1 to D-9, each after the coverage of its phase, measured before and after.
+
+The user asked (2026-12-07) for everything to be done in one go and validated at the end, so the work runs in parallel
+by crate against the contract in §7, and `cargo check`, clippy, the tests and markdownlint run once all of it is in.
+
+## 7. Implementation contract
+
+Every crate codes against these signatures. The owner of a crate implements its part exactly as written; a change to a
+signature is made here first.
+
+### 7.1 `pg-span` (owner: framework, span)
+
+```rust
+// Classes. Every existing `Class { name, timed, rollup }` literal moves to these constructors.
+pub enum StepKind { Exclusive, Nested, Flow }
+pub struct Class { pub name: &'static str, pub timed: bool, pub rollup: bool, pub kind: StepKind, pub outlier_ms: u32, pub cpu: bool }
+impl Class {
+    pub const fn step(name: &'static str) -> Class;    // Exclusive, timed: partitions its thread's time
+    pub const fn nested(name: &'static str) -> Class;  // Nested, timed: inside another step (tx.hold inside write_batch)
+    pub const fn flow(name: &'static str) -> Class;    // Flow: count and items only, never timed, no step stack entry
+    pub const fn rollup(self) -> Class;
+    pub const fn outlier_ms(self, ms: u32) -> Class;   // a unit class: occurrences at or over `ms` are reported (§7.1 units)
+    pub const fn cpu(self) -> Class;                   // also read the thread's CPU at start and drop (per-folder/batch steps only)
+}
+// `timed: false` no longer exists for new code: every step is timed. `Class::untimed(name)` stays only for
+// count-only uses that are not steps, and the record marks such a tally `"timed": false`.
+
+// Timers. Creating any Exclusive or Nested timer pushes an open step on the calling thread's step stack; dropping pops it.
+impl TallyHandle {
+    pub fn timer(&self) -> Timer<'_>;
+    pub fn add(&self, dur: Option<Duration>, items: u64);
+    pub fn batched(&self) -> Batched<'_>;              // per-entry use: accumulates locally, flushes every 1,024 adds and on drop
+    pub fn unit<'a>(&'a self, unit: Unit, label: &'a dyn Fn() -> String) -> UnitScope<'a>;
+    pub fn totals(&self) -> Option<Totals>;
+}
+impl Timer<'_> { pub fn items(&mut self, n: u64); pub fn add_items(&mut self, n: u64); } // add_items is visible live
+impl Batched<'_> { pub fn timer(&mut self) -> BatchedTimer<'_>; pub fn add(&mut self, dur: Option<Duration>, items: u64); pub fn flush(&mut self); }
+pub fn tally_timer(class: Class) -> Timer<'static>;   // unchanged; scope resolved once per thread and span, then cached
+pub fn tally_here(class: Class, dur: Option<Duration>, items: u64);
+pub fn unit_here<'a>(class: Class, unit: Unit, label: &'a dyn Fn() -> String) -> UnitScope<'a>;
+
+// Units and correlation (Q4). A UnitScope is a timer of its class that also sets the thread's current unit, sums the
+// child steps closed under it, writes the unit's trace records (§7.1 trace) and, when its class has `outlier_ms` and the
+// unit took at least that long, emits one `info` event, target `pg_span::unit`, message `<class>.slow`, fields `unit_kind`,
+// `unit`, `unit2`, `label`, `ms`, `cpu_ms`, `steps` (text `name=ms,…`). The label closure runs only then.
+pub enum Unit { File(u64), Identity { volume: u64, file_ref: u64 }, Folder(u64), Batch(u64), Other(u64) }
+pub fn current_unit() -> Option<Unit>;
+pub fn link_units(from: Unit, to: Unit);               // one trace record: the scan's identity becomes a catalog file id
+
+// Live span counters (F5): cheap adds the watchdog reads; the close record takes the larger of these and `Counts`.
+pub fn live(span: &tracing::Span) -> Live;            // inert for a disabled span
+impl Live { pub fn items(&self, n: u64); pub fn bytes(&self, n: u64); pub fn failed(&self, n: u64); pub fn total(&self, n: u64); }
+
+// Flows (F16): `Class::flow` tallies plus a declared balance, checked at the span's close; a mismatch is a `warn`
+// record `flow imbalance` with the whole, the parts and the difference.
+pub fn balance(span: &tracing::Span, whole: &'static str, parts: &'static [&'static str]);
+
+// Waits with a reason (checklist 4). The plain `idle()`, `paused()`, `parked()` stay and mean reason "unspecified".
+pub fn idle_for(reason: &'static str) -> Depth;
+pub fn parked_for(reason: &'static str) -> Depth;
+
+// The watchdog's view of a thread (F1, F2).
+pub struct OpenStep { pub name: &'static str, pub kind: StepKind, pub since_ms: u64, pub items: u64, pub unit: Option<Unit> }
+impl Pulse {
+    pub fn open_steps(&self) -> Vec<OpenStep>;         // innermost last; lock-free read of a fixed-depth stack
+    pub fn wait_reason(&self) -> Option<&'static str>;
+    pub fn name(&self) -> Option<String>;              // the thread's name, captured at registration (or set_thread_label)
+}
+pub fn set_thread_label(label: &str);                  // for threads with no Rust name (Qt pool threads)
+
+// Trace stream (F12, Q1). Always on once the subscriber enables it; one record per call, tagged with the current unit.
+// Per-thread rings; a full ring makes the caller wait for the drain (never drops); the wait is counted.
+pub fn trace(name: &'static str, value: u64);
+pub fn set_trace_enabled(on: bool);
+pub fn drain_traces(sink: &mut dyn FnMut(&TraceChunk<'_>));  // pg-log's drain thread
+pub fn trace_names() -> Vec<(u32, &'static str)>;
+pub fn trace_waits() -> u64;                            // times an emitter waited on a full ring
+
+// SQL statement profile (F11): one call per finished statement, from pg-dbfile's trace_v2 hook.
+pub fn sql_stat(sql: &str, dur: Duration, rows: u64);   // a Nested tally per normalised statement text in the nearest scope
+```
+
+### 7.2 `pg-platform` (owner: platform)
+
+```rust
+// F10: one call per watchdog tick (Windows: NtQuerySystemInformation(SystemProcessInformation); Linux: /proc/self/task).
+pub struct ThreadStat { pub tid: u64, pub user_ns: u64, pub kernel_ns: u64, pub wait_reason: Option<&'static str>, pub context_switches: u64, pub state: &'static str }
+pub fn process::thread_stats() -> Vec<ThreadStat>;
+pub fn process::current_thread_cpu_ns() -> Option<u64>; // QueryThreadCycleTime-based (Windows) / CLOCK_THREAD_CPUTIME_ID
+pub struct IoCounters { pub read_bytes: u64, pub write_bytes: u64, pub other_bytes: u64, pub read_ops: u64, pub write_ops: u64, pub other_ops: u64 }
+// (the existing process I/O reading gains the "other" transfers)
+
+// F15: stack sampling. `new` samples threads of this process (the watchdog's automatic sampling); `attach` samples
+// another process (`pg-driver sample`; Windows through dbghelp's StackWalkEx, Linux through ptrace, where permitted).
+pub struct Sampler;
+impl Sampler { pub fn new() -> io::Result<Sampler>; pub fn attach(pid: u32) -> io::Result<Sampler>; pub fn threads(&self) -> Vec<u64>; pub fn sample(&mut self, tid: u64) -> io::Result<Stack>; }
+pub struct Stack { pub frames: Vec<Frame> }
+pub struct Frame { pub module: u32, pub offset: u64 }   // module index into modules()
+pub struct Module { pub path: PathBuf, pub base: u64, pub size: u64, pub debug_id: Option<String> }
+pub fn sampler::modules() -> Vec<Module>;
+```
+
+### 7.3 `pg-log` and `pg-driver` (owner: framework, log)
+
+- Records: `session` gets `schema: 2`; new kinds `unit` (from target `pg_span::unit`) and `stacks` (a sampling result);
+  end records split `tallies` into `own` and `rolled`, mark untimed tallies, and add `flows`; `self_ms` is time not idle,
+  paused or parked.
+- Snapshots: `threads` listed once (with `open_steps`, `wait_reason`, CPU over the interval, context switches); spans
+  without thread lists, with interval tally deltas, live counters and live `unaccounted_ms`; `dt_ms` the real interval.
+- Files beside the run file: `<run>.trace` (zstd blocks of binary trace records plus the name table) and `<run>.stacks`
+  (folded stacks with the module table). Retention for both: the newest 5 runs.
+- Test capture (F7), in `pg-testkit` for every crate's tests:
+  `pub fn capture_records<R>(f: impl FnOnce() -> R) -> (R, Vec<serde_json::Value>)` runs `f` under the real file layer
+  (tallies, units and flows included) and returns its records; `pub fn assert_coverage(records: &[serde_json::Value],
+  span: &str, min: f64)` asserts that, for every closed span of that name, the exclusive steps cover at least `min` of
+  its active (not idle, paused or parked) thread time, and names the uncovered share on failure.
+- `pg-driver log steps <file>`, `pg-driver log units <file>`, `pg-driver log trace <file> [--unit …]`,
+  `pg-driver sample --pid <pid> [--tid <tid>] [--count N] [--interval-ms M]`; `summary` and `open` stream the file.

@@ -1,20 +1,74 @@
 //! A thread that does work when it is woken: the app's background job, the file writer. The body runs on the thread
 //! and asks its [`Waker`] for the next wake (work to do, or the idle time passed, or a quit). `wake` and `stop` are
 //! called from elsewhere, and the thread ends when its body returns.
+//!
+//! A wake carries a tag that names who asked for it ([`Service::wake_by`], [`Notifier::wake_by`]): the body reads the tag
+//! of the wake its wait took ([`Waker::woken_by`]), so the log says what started each unit of work (a lane's `lane.wait`
+//! names it as `woken_by`). Wakes that arrive together are one wake: the first tag is kept and the rest are counted.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// The tag of a wake whose caller named none ([`Service::wake`], [`Notifier::wake`]).
+pub const UNSPECIFIED: &str = "unspecified";
+
+/// The tag of the wake a service starts with: its body's first wait returns at once.
+pub const START: &str = "start";
+
+/// The wakes asked for and not yet taken by the body's wait, and the ones its last wait took.
+struct Wakes {
+    /// Whether a wake is pending (set by `wake_by`, cleared by the body's wait).
+    pending: bool,
+    /// The tag of the first pending wake.
+    by: &'static str,
+    /// The pending wakes, the first included (wakes that arrive together are one).
+    count: u32,
+    /// What the body's last wait took: the first tag and the count. `None` when it took no wake (the idle time passed).
+    taken: Option<(&'static str, u32)>,
+}
+
+impl Wakes {
+    /// Asks for a wake tagged `by`: the first pending tag stays, and the count goes up.
+    fn ask(&mut self, by: &'static str) {
+        if !self.pending {
+            self.pending = true;
+            self.by = by;
+            self.count = 0;
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// Takes the pending wake, if there is one: `true` when there was. What it took is kept in `taken`.
+    fn take(&mut self) -> bool {
+        let pending = std::mem::take(&mut self.pending);
+        self.taken = pending.then_some((self.by, self.count));
+        self.count = 0;
+        pending
+    }
+}
+
 struct Shared {
     /// Set by `wake`, cleared by the body's wait.
-    woken: Mutex<bool>,
+    woken: Mutex<Wakes>,
     ready: Condvar,
     quit: AtomicBool,
     /// Set when the body has returned (or panicked), and signalled, so a bounded stop can wait for it.
     exited: Mutex<bool>,
     exited_signal: Condvar,
+}
+
+impl Shared {
+    fn wakes(&self) -> MutexGuard<'_, Wakes> {
+        self.woken.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the body for a wake tagged `by`, and signals its wait.
+    fn wake_by(&self, by: &'static str) {
+        self.wakes().ask(by);
+        self.ready.notify_one();
+    }
 }
 
 /// Marks the thread as exited when the body's frame is left, by a return or by a panic.
@@ -51,10 +105,15 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    /// Asks the body for a wake: its wait returns [`Woke::Work`] (or at once, if it is not waiting).
+    /// Asks the body for a wake: its wait returns [`Woke::Work`] (or at once, if it is not waiting). The wake's tag is
+    /// [`UNSPECIFIED`]; a caller that can name itself uses [`Notifier::wake_by`].
     pub fn wake(&self) {
-        *self.shared.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.shared.ready.notify_one();
+        self.wake_by(UNSPECIFIED);
+    }
+
+    /// [`Notifier::wake`], tagged `by`: the body's wait reads the tag ([`Waker::woken_by`]).
+    pub fn wake_by(&self, by: &'static str) {
+        self.shared.wake_by(by);
     }
 }
 
@@ -64,14 +123,21 @@ impl Waker<'_> {
         Notifier { shared: Arc::clone(self.shared) }
     }
 
-    /// Wait for work, the quit, or, with `idle`, that long. Work asked for before the wait returns at once.
+    /// Wait for work, the quit, or, with `idle`, that long. Work asked for before the wait returns at once. The thread is
+    /// marked idle with the reason "wake" while it waits; [`Waker::wait_for`] names another.
     pub fn wait(&self, idle: Option<Duration>) -> Woke {
+        self.wait_for(idle, "wake")
+    }
+
+    /// [`Waker::wait`], with the thread marked idle for `reason` while it waits (`pg_span::idle_for`): what the snapshot
+    /// says the thread is waiting for (a lane's `idle`, `busy_retry` or `backoff`).
+    pub fn wait_for(&self, idle: Option<Duration>, reason: &'static str) -> Woke {
         // The deadline is kept across the condvar's returns: a return with no wake (a spurious one) waits again, so an idle
         // wait ends at the wake, the quit, or the time, and never early.
         let deadline = idle.map(|timeout| Instant::now() + timeout);
-        let mut woken = self.shared.woken.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*woken && !self.quitting() {
-            let _idle = pg_span::idle();
+        let mut woken = self.shared.wakes();
+        while !woken.pending && !self.quitting() {
+            let _idle = pg_span::idle_for(reason);
             woken = match deadline {
                 None => self.shared.ready.wait(woken).unwrap_or_else(PoisonError::into_inner),
                 Some(deadline) => {
@@ -81,9 +147,21 @@ impl Waker<'_> {
             };
         }
         if self.quitting() {
+            woken.taken = None;
             return Woke::Quit;
         }
-        if std::mem::take(&mut *woken) { Woke::Work } else { Woke::Idle }
+        if woken.take() { Woke::Work } else { Woke::Idle }
+    }
+
+    /// The tag of the wake the last wait took (the first, when several came together), or `None` when it took none (the
+    /// idle time passed, or the service is quitting).
+    pub fn woken_by(&self) -> Option<&'static str> {
+        self.shared.wakes().taken.map(|(by, _)| by)
+    }
+
+    /// How many wakes the last wait took together (0 when it took none).
+    pub fn wakes(&self) -> u32 {
+        self.shared.wakes().taken.map_or(0, |(_, count)| count)
     }
 
     /// Whether the service is stopping (checked between units of work, so a body can end early).
@@ -103,7 +181,7 @@ impl Service {
     pub fn start(name: &str, body: impl FnOnce(&Waker) + Send + 'static) -> std::io::Result<Service> {
         // Woken from the start: the body's first wait returns at once, so a new service does its first pass.
         let shared = Arc::new(Shared {
-            woken: Mutex::new(true),
+            woken: Mutex::new(Wakes { pending: true, by: START, count: 1, taken: None }),
             ready: Condvar::new(),
             quit: AtomicBool::new(false),
             exited: Mutex::new(false),
@@ -119,10 +197,16 @@ impl Service {
         Ok(Service { shared, thread: Mutex::new(Some(thread)) })
     }
 
-    /// Ask the body for a wake: it returns from its wait with [`Woke::Work`].
+    /// Ask the body for a wake: it returns from its wait with [`Woke::Work`]. The wake's tag is [`UNSPECIFIED`]; a caller
+    /// that can name itself uses [`Service::wake_by`].
     pub fn wake(&self) {
-        *self.shared.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.shared.ready.notify_one();
+        self.wake_by(UNSPECIFIED);
+    }
+
+    /// [`Service::wake`], tagged `by` (a static name of the caller: `route`, `stamp`, `park`): the body's wait reads it
+    /// ([`Waker::woken_by`]), so the log says what started the body's next unit of work.
+    pub fn wake_by(&self, by: &'static str) {
+        self.shared.wake_by(by);
     }
 
     /// Whether the body is still running: `false` once it has returned, or ended by a panic it didn't catch (a
@@ -134,7 +218,7 @@ impl Service {
     /// Ask the body to return at its next wait (or as soon as it checks [`Waker::quitting`]).
     pub fn quit(&self) {
         // Under the lock, so a body between its check and its wait can't miss it.
-        let _woken = self.shared.woken.lock().unwrap_or_else(PoisonError::into_inner);
+        let _woken = self.shared.wakes();
         self.shared.quit.store(true, Ordering::SeqCst);
         self.shared.ready.notify_all();
     }
@@ -224,6 +308,33 @@ mod tests {
         let woke = woke_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(woke, Woke::Work);
         drop(service);
+    }
+
+    /// The body reads who woke it: the start's own wake first, then the first tag of the wakes that came together, with
+    /// their count; an idle return took no wake.
+    #[test]
+    fn the_body_reads_the_tag_and_the_count_of_the_wake_it_took() {
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let service = Service::start("test", move |waker| {
+            let first = waker.wait(None);
+            let _ = seen_tx.send((first, waker.woken_by(), waker.wakes()));
+            // The test wakes twice while the body waits for its go, so the next wait takes both at once.
+            let _ = go_rx.recv();
+            let second = waker.wait_for(None, "test");
+            let _ = seen_tx.send((second, waker.woken_by(), waker.wakes()));
+            let third = waker.wait(Some(Duration::from_millis(5)));
+            let _ = seen_tx.send((third, waker.woken_by(), waker.wakes()));
+        })
+        .unwrap();
+        let five = Duration::from_secs(5);
+        assert_eq!(seen_rx.recv_timeout(five).unwrap(), (Woke::Work, Some(START), 1));
+        service.wake_by("first");
+        service.wake();
+        go_tx.send(()).unwrap();
+        assert_eq!(seen_rx.recv_timeout(five).unwrap(), (Woke::Work, Some("first"), 2));
+        assert_eq!(seen_rx.recv_timeout(five).unwrap(), (Woke::Idle, None, 0));
+        service.stop();
     }
 
     #[test]

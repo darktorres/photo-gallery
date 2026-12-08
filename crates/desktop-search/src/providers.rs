@@ -16,7 +16,8 @@
 
 use crate::bridges::providers_bridge::ffi;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use cxx::UniquePtr;
@@ -192,8 +193,29 @@ fn fit_code(error: &Error) -> i32 {
     }
 }
 
+/// The pool threads labelled so far (`qt-thumb-1`, `qt-full-2`, ...), across the providers: each label's number.
+static POOL_THREADS: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    /// Whether this pool thread has its label already.
+    static LABELLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Names the calling thread, one of a provider's Qt pool threads (cpp/providers.cpp: Qt names them none, so the log showed
+/// them as `tid N`), for the log and the watchdog (`pg_span::set_thread_label`), on its first request: `qt-<kind>-<n>`,
+/// the kind of the provider that first used it.
+fn label_pool_thread(kind: ImageKind) {
+    if LABELLED.with(|labelled| labelled.replace(true)) {
+        return;
+    }
+    let number = POOL_THREADS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let kind = format!("{kind:?}").to_lowercase();
+    pg_span::set_thread_label(&format!("qt-{kind}-{number}"));
+}
+
 /// The image a request for `kind` and `id` (the URL's part after the provider's name, `pg_client::image`) asks for.
 pub fn load_image(kind: ImageKind, id: &str) -> Pixels {
+    label_pool_thread(kind);
     let provider = Provider::ALL.into_iter().find(|&p| kind_of(p) == kind);
     let Some(request) = provider.and_then(|provider| ImageRequest::parse(provider, id)) else {
         tracing::warn!("image {kind:?} {id}: not a request");

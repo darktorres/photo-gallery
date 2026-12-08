@@ -41,7 +41,7 @@ use pg_model::location::Location;
 use pg_model::num::count_u64;
 use pg_model::root::Root;
 use pg_model::rules::PathRules;
-use pg_span::Counts;
+use pg_span::{Class, Counts, TallyHandle};
 
 use crate::convert::identity_to_sql;
 use crate::core::Catalog;
@@ -244,7 +244,10 @@ impl Catalog {
         if covering_root(&tx, rules, root)?.is_none() {
             return Err(Error::RootRemoved { root: root.clone() });
         }
-        tx.execute("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1", [SCAN_LEASE_SECS])?;
+        {
+            let _statement = pg_span::in_statement("DELETE FROM scan_leases (expired)");
+            tx.execute("DELETE FROM scan_leases WHERE heartbeat < unixepoch() - ?1", [SCAN_LEASE_SECS])?;
+        }
         let held: Vec<(i64, Vec<u8>, String)> = tx
             .prepare(
                 "SELECT v.serial, l.root, l.holder FROM scan_leases l JOIN volumes v ON v.id = l.volume
@@ -260,13 +263,22 @@ impl Catalog {
         }
         let scan = open_walk(&tx, rules, root, &lease_holder())?;
         // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already). Its skip set and
-        // the pairing's position and ambiguous rows are the walk's too, and go with it.
-        tx.execute("DELETE FROM temp.scan_seen", [])?;
-        tx.execute("DELETE FROM temp.scan_seen_links", [])?;
-        tx.execute("DELETE FROM temp.scan_skips", [])?;
-        tx.execute("DELETE FROM temp.pair_ambiguous", [])?;
-        tx.execute("DELETE FROM temp.pair_cursor", [])?;
-        tx.commit()?;
+        // the pairing's position and ambiguous rows are the walk's too, and go with it. Each clear is named for the
+        // watchdog: a set an earlier walk left (one that ended early) holds a row per file it saw.
+        for clear in [
+            "DELETE FROM temp.scan_seen",
+            "DELETE FROM temp.scan_seen_links",
+            "DELETE FROM temp.scan_skips",
+            "DELETE FROM temp.pair_ambiguous",
+            "DELETE FROM temp.pair_cursor",
+        ] {
+            let _statement = pg_span::in_statement(clear);
+            tx.execute(clear, [])?;
+        }
+        {
+            let _statement = pg_span::in_statement("begin_scan commit");
+            tx.commit()?;
+        }
         self.seen.reset();
         Ok(ScanLease::new(self, scan, root.clone()))
     }
@@ -318,14 +330,21 @@ impl ScanLease<'_> {
         let pass =
             pg_span::pg_span!(tracing::Level::INFO, "pass.mark_missing", pass = "mark_missing", tally_scope = true);
         let _pass = pass.enter();
-        ensure_seen(&self.conn)?;
-        // The walk's skip list is the sweep's set: written where the sweep's merges read it (`temp.scan_skips`), so every
-        // folder the caller says the walk did not list is out of the sweep, a reparse folder included (it has no ledger row).
-        note_skips(&self.conn, rules, skipped)?;
+        let steps = MarkSteps::new(&pass);
+        {
+            // The walk's skip list is the sweep's set: written where the sweep's merges read it (`temp.scan_skips`), so
+            // every folder the caller says the walk did not list is out of the sweep, a reparse folder included (it has no
+            // ledger row).
+            let mut skips = steps.skips.timer();
+            skips.items(count_u64(skipped.len()));
+            ensure_seen(&self.conn)?;
+            note_skips(&self.conn, rules, skipped)?;
+        }
         let sweep_span = pg_span::pg_span!(tracing::Level::INFO, "mark_missing.sweep");
         let sweeping = sweep_span.enter();
-        let marked = sweep_unseen(&self.conn, rules, self.root(), held)?;
-        sweep_ledger(&self.conn, rules, self.root(), scan, held)?;
+        let marked = sweep_unseen(&self.conn, rules, self.root(), held, &steps)?;
+        sweep_ledger(&self.conn, rules, self.root(), scan, held, &steps)?;
+        let _close = steps.close.timer();
         let tx = write_transaction(&self.conn)?;
         held.hold(&tx)?;
         tx.execute("DELETE FROM scan_leases WHERE id = ?1", [scan.get()])?;
@@ -556,6 +575,31 @@ pub(crate) fn open_walk(conn: &Connection, rules: PathRules, root: &Location, ho
     Ok(scan)
 }
 
+/// The steps of [`ScanLease::mark_missing`], each a tally of its `pass.mark_missing` span, which partition the pass's
+/// time on its thread: the skip set written (`mark_missing.skips`), the sweep's reads of folders and unseen links
+/// (`mark_missing.read`) and its batches of marks (`mark_missing.write`), the folder ledger's sweep
+/// (`mark_missing.ledger`), and the last transaction that gives the lease back (`mark_missing.close`).
+struct MarkSteps {
+    skips: TallyHandle,
+    read: TallyHandle,
+    write: TallyHandle,
+    ledger: TallyHandle,
+    close: TallyHandle,
+}
+
+impl MarkSteps {
+    /// The steps of the pass span `pass` (a tally scope).
+    fn new(pass: &tracing::Span) -> MarkSteps {
+        MarkSteps {
+            skips: pg_span::tally_handle(pass, Class::step("mark_missing.skips")),
+            read: pg_span::tally_handle(pass, Class::step("mark_missing.read")),
+            write: pg_span::tally_handle(pass, Class::step("mark_missing.write")),
+            ledger: pg_span::tally_handle(pass, Class::step("mark_missing.ledger")),
+            close: pg_span::tally_handle(pass, Class::step("mark_missing.close")),
+        }
+    }
+}
+
 /// The folder-mark sweep of [`ScanLease::mark_missing`]: the present links of every folder under `root` that the walk did
 /// not skip and did not see go: deleted where their file has another present link (that name is gone, the file is not),
 /// else kept and marked missing as the file's last place (its file goes missing with it, `links_file_updated`). The
@@ -564,46 +608,69 @@ pub(crate) fn open_walk(conn: &Connection, rules: PathRules, root: &Location, ho
 /// with no write transaction open, and their marks are written in batches of `SWEEP_BATCH` rows, a folder's rows batched
 /// together with the next folder's (so a batch is a full page, not a folder). The rows read and not yet written are at
 /// most two pages, whatever the root holds. Returns the links marked missing: the files that went missing.
-fn sweep_unseen(conn: &Connection, rules: PathRules, root: &Location, held: HeldLease<'_>) -> Result<u64> {
+///
+/// The reads (a page of folders, the skip set's merge, a page of a folder's unseen links) are `mark_missing.read`, the
+/// batches of marks `mark_missing.write` (`steps`); the thread's note names the folder and the marks so far, per folder.
+fn sweep_unseen(
+    conn: &Connection,
+    rules: PathRules,
+    root: &Location,
+    held: HeldLease<'_>,
+    steps: &MarkSteps,
+) -> Result<u64> {
     let mut skips = SkipMerge::new(conn, rules, SkipSet::All);
     let mut folders = FolderPages::new(conn, rules, root, FOLDER_PAGE);
     let keys = KeySeek::single("id", Dir::Asc);
     let mut pending: Vec<(i64, i64)> = Vec::new();
     let mut marked: u64 = 0;
     loop {
-        let page = folders.next_page()?;
+        let page = {
+            let mut read = steps.read.timer();
+            let page = folders.next_page()?;
+            read.items(count_u64(page.len()));
+            page
+        };
         if page.is_empty() {
             break;
         }
         for (key, folder) in page {
             pg_span::tick();
-            pg_span::note(&format!("mark_missing: reading folder {folder}"));
-            if skips.skipped(&key)? {
+            pg_span::note(&format!("mark_missing.read folder {folder} marked {marked}"));
+            let skipped = {
+                let _read = steps.read.timer();
+                skips.skipped(&key)?
+            };
+            if skipped {
                 continue;
             }
             let mut last: Option<Vec<Value>> = None;
             loop {
-                let rows = keys.next_page(
-                    conn,
-                    "SELECT id FROM links",
-                    FOLDER_UNSEEN,
-                    &[Value::Integer(folder)],
-                    last.as_deref(),
-                    SWEEP_BATCH,
-                    |r| r.get::<_, i64>(0),
-                )?;
+                let rows = {
+                    let mut read = steps.read.timer();
+                    let rows = keys.next_page(
+                        conn,
+                        "SELECT id FROM links",
+                        FOLDER_UNSEEN,
+                        &[Value::Integer(folder)],
+                        last.as_deref(),
+                        SWEEP_BATCH,
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    read.items(count_u64(rows.len()));
+                    rows
+                };
                 let Some(next) = rows.last().map(|(key, _)| key.clone()) else { break };
                 last = Some(next);
                 pending.extend(rows.into_iter().map(|(_, id)| (id, folder)));
                 while pending.len() >= SWEEP_BATCH {
                     let rest = pending.split_off(SWEEP_BATCH);
-                    marked += write_marks(conn, held, &pending)?;
+                    marked += write_marks(conn, held, &pending, steps)?;
                     pending = rest;
                 }
             }
         }
     }
-    marked += write_marks(conn, held, &pending)?;
+    marked += write_marks(conn, held, &pending, steps)?;
     Ok(marked)
 }
 
@@ -626,10 +693,12 @@ const MARK_MISSING: &str =
 /// if it is still present, unseen and in its folder, in one write transaction that holds the lease first. The predicate
 /// repeats the read's, so a link seen or changed since the read is left alone. Nothing is written for an empty batch (no
 /// transaction either). Returns the links marked missing.
-fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)]) -> Result<u64> {
+fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)], steps: &MarkSteps) -> Result<u64> {
     if marks.is_empty() {
         return Ok(0);
     }
+    let mut write = steps.write.timer();
+    write.items(count_u64(marks.len()));
     let tx = write_transaction(conn)?;
     held.hold(&tx)?;
     let mut marked: u64 = 0;
@@ -650,8 +719,16 @@ fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)]) -> 
 /// The folder ledger's sweep of [`ScanLease::mark_missing`]: the rows under `root` that the walk `scan` did not see (`walk`
 /// before it), except those strictly below a folder the walk could not read or mount-refused (`SkipSet::Failures`: it never
 /// looked there, so it can't say they resolved). A reparse folder spares nothing. Read a page at a time by path key; each
-/// page's rows that go are deleted in one transaction that holds the lease first.
-fn sweep_ledger(conn: &Connection, rules: PathRules, root: &Location, scan: ScanId, held: HeldLease<'_>) -> Result<()> {
+/// page's rows that go are deleted in one transaction that holds the lease first. Each page is `mark_missing.ledger`
+/// (`steps`), with a tick, and the thread's note names the pages and rows so far.
+fn sweep_ledger(
+    conn: &Connection,
+    rules: PathRules,
+    root: &Location,
+    scan: ScanId,
+    held: HeldLease<'_>,
+    steps: &MarkSteps,
+) -> Result<()> {
     let under = under_params(rules, root);
     let base = [
         Value::Blob(under.key.clone()),
@@ -661,7 +738,10 @@ fn sweep_ledger(conn: &Connection, rules: PathRules, root: &Location, scan: Scan
     let keys = KeySeek::single("path_key", Dir::Asc);
     let mut unseen = SkipMerge::new(conn, rules, SkipSet::Failures);
     let mut last: Option<Vec<Value>> = None;
+    let (mut pages, mut seen): (u64, u64) = (0, 0);
     loop {
+        pg_span::tick();
+        let mut page = steps.ledger.timer();
         let rows = keys.next_page(
             conn,
             "SELECT f.path_key, ff.id, ff.folder_id FROM folder_failures ff JOIN folders f ON f.id = ff.folder_id",
@@ -673,6 +753,10 @@ fn sweep_ledger(conn: &Connection, rules: PathRules, root: &Location, scan: Scan
         )?;
         let Some(next) = rows.last().map(|(key, _)| key.clone()) else { return Ok(()) };
         last = Some(next);
+        pages = pages.saturating_add(1);
+        seen = seen.saturating_add(count_u64(rows.len()));
+        page.items(count_u64(rows.len()));
+        pg_span::note(&format!("mark_missing.ledger pages {pages} rows {seen}"));
         let tx = write_transaction(conn)?;
         held.hold(&tx)?;
         {

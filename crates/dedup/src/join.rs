@@ -369,6 +369,22 @@ impl Tuning {
     }
 }
 
+// The join's steps, on the threads that run them (`pg_span::Class`): the team's and the store's threads' steps partition
+// their threads' time; the joining thread's are nested in its caller's.
+/// A store thread: its run of the pictures permuted into the store (items: the pictures).
+const STORE_STEP: pg_span::Class = pg_span::Class::step("dedup.store");
+/// The pictures a store thread permutes between two ticks.
+const PERMUTE_TICK: usize = 4096;
+/// The join's thread: the slice's query side (its owed pictures). Nested: the caller's step holds the whole join
+/// (`pairing.join`).
+const PREPARE_STEP: pg_span::Class = pg_span::Class::nested("dedup.prepare");
+/// The join's thread: waiting for its team (idle). Nested, as the preparation is.
+const TEAM_WAIT: pg_span::Class = pg_span::Class::nested("dedup.team_wait");
+/// A team thread: one task (a pass of a sort, or a block of a scan).
+const TASK_STEP: pg_span::Class = pg_span::Class::step("dedup.task");
+/// A team thread: waiting with nothing to claim (idle).
+const STARVED_STEP: pg_span::Class = pg_span::Class::step("dedup.starved");
+
 /// Where a join's time went: the slice's preparation on the thread that runs the join, and the rest as the team's
 /// threads' time, summed over them (on `n` threads, about `n` times the wall clock in all).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -482,18 +498,37 @@ impl<'a> Joiner<'a> {
             None => permute(hashes, store),
             Some((threads, start)) => {
                 let run = hashes.len().div_ceil(threads.max(1)).max(1);
+                // Each store thread adopts the span the build was asked in (the pass's), so its movement and its step
+                // are the pass's; the caller waits for them marked idle.
+                let span = tracing::Span::current();
                 std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(threads.max(1));
                     for (id, (from, to)) in hashes.chunks(run).zip(store.chunks_mut(run)).enumerate() {
+                        let span = span.clone();
                         let spawned = std::thread::Builder::new().name(format!("dedup-{id}-store")).spawn_scoped(
                             scope,
                             move || {
+                                pg_span::adopt(&span);
                                 start();
-                                permute(from, to);
+                                let mut step = pg_span::tally_timer(STORE_STEP);
+                                step.items(u64::try_from(from.len()).unwrap_or(u64::MAX));
+                                // A tick per run of pictures, so a long permutation shows movement.
+                                for (from, to) in from.chunks(PERMUTE_TICK).zip(to.chunks_mut(PERMUTE_TICK)) {
+                                    permute(from, to);
+                                    pg_span::tick();
+                                }
                             },
                         );
                         // A thread the OS refuses to start is the failure `Scope::spawn` panics with.
-                        if let Err(error) = spawned {
-                            std::panic::resume_unwind(Box::new(error));
+                        match spawned {
+                            Ok(handle) => handles.push(handle),
+                            Err(error) => std::panic::resume_unwind(Box::new(error)),
+                        }
+                    }
+                    let _idle = pg_span::idle_for("join store");
+                    for handle in handles {
+                        if let Err(panic) = handle.join() {
+                            std::panic::resume_unwind(panic);
                         }
                     }
                 });
@@ -581,7 +616,12 @@ impl<'a> Joiner<'a> {
     ) -> Option<Joined> {
         let threads = threads.max(1);
         let preparing = Instant::now();
-        let pictures: Vec<u32> = queries.filter(|&i| self.owes(i)).filter_map(|i| u32::try_from(i).ok()).collect();
+        let pictures: Vec<u32> = {
+            let mut step = pg_span::tally_timer(PREPARE_STEP);
+            let pictures: Vec<u32> = queries.filter(|&i| self.owes(i)).filter_map(|i| u32::try_from(i).ok()).collect();
+            step.items(u64::try_from(pictures.len()).unwrap_or(u64::MAX));
+            pictures
+        };
         let sides = Sides { joiner: self, pictures: &pictures };
         let prepare = preparing.elapsed();
         let queries = pictures.len() * QUERY_ORIENTATIONS;
@@ -1706,6 +1746,9 @@ fn run_team<S: Schedule>(
             .collect();
         let mut done = Vec::new();
         let mut panic = None;
+        // The thread that asked for the join waits for its team: a step of its own, marked idle.
+        let waiting = pg_span::tally_timer(TEAM_WAIT);
+        let idle = pg_span::idle_for("join team");
         for member in members {
             match member.join() {
                 Ok(result) => done.push(result),
@@ -1714,6 +1757,8 @@ fn run_team<S: Schedule>(
                 }
             }
         }
+        drop(idle);
+        drop(waiting);
         if let Some(payload) = panic {
             std::panic::resume_unwind(payload);
         }
@@ -1765,15 +1810,23 @@ fn member<S: Schedule>(
             Claim::Done => break,
             Claim::Wait => {
                 let waiting = Instant::now();
-                shared = team.changed.wait(shared).unwrap_or_else(PoisonError::into_inner);
+                let step = pg_span::tally_timer(STARVED_STEP);
+                shared = {
+                    let _idle = pg_span::idle_for("join starved");
+                    team.changed.wait(shared).unwrap_or_else(PoisonError::into_inner)
+                };
                 drop(shared);
+                drop(step);
                 spent.starved += waiting.elapsed();
                 continue;
             }
         };
         drop(shared);
         let working = Instant::now();
-        let (kind, report) = work(task, &mut out, &mut read);
+        let (kind, report) = {
+            let _step = pg_span::tally_timer(TASK_STEP);
+            work(task, &mut out, &mut read)
+        };
         match kind {
             Kind::Sort => spent.sort += working.elapsed(),
             Kind::Scan => spent.scan += working.elapsed(),

@@ -1,0 +1,606 @@
+//! The trace stream's file (F12): `<run>.trace` beside the run file, written by one drain thread (`pg-trace`), and its
+//! reader (`pg-driver log trace`).
+//!
+//! The emitters write fixed-width binary records into per-thread rings (`pg_span::trace`); this module's thread drains
+//! them ([`pg_span::drain_traces`]) whenever a ring passes half full, a writer waits, or a quarter of a second has passed,
+//! and appends them to the file in zstd-compressed blocks. Nothing goes through `tracing` or the run file's queue: a trace
+//! record is a ring store for its emitter, and a compressed block write for the drain. The stream is turned on once the
+//! drain runs (`start`, at the attach) and off at the shutdown (`stop`), which drains what is left.
+//!
+//! **The file.** A header, then blocks:
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 0..8 | the magic `PGTRACE\0` |
+//! | 8..12 | the file format version, `u32` little-endian ([`VERSION`]) |
+//! | 12..16 | the record width in bytes, `u32` (`pg_span::TRACE_RECORD_BYTES`, 32) |
+//!
+//! Each block is a kind byte, the uncompressed length (`u32`), the compressed length (`u32`), then the zstd frame:
+//!
+//! - `N` (names): entries of a code (`u32`), a length (`u16`) and the name's UTF-8 bytes. The name table only grows, and
+//!   each drain writes the names added since its previous one after its records, so a reader that has read the whole
+//!   file knows every code (the reader reads the names first, in a pass of its own).
+//! - `R` (records): chunks, each the writing thread's pulse serial (`u64`), its OS id (`u64`), the chunk's base time
+//!   (`u64`, µs on `pg_span::mono_ms`'s anchor), the records' byte length (`u32`), then the records as
+//!   `pg_span::decode_trace` reads them.
+//!
+//! A block is at most about a mebibyte uncompressed. A file cut short by a crash ends in a partial block, which the reader
+//! stops at. Memory: the drain's buffer is one block; the reader's is one block, the name table, and for `--unit` the set
+//! of units linked to the one asked about.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use pg_span::{TraceOp, Unit};
+
+use super::file;
+use super::record::unit_text;
+
+/// The file's magic bytes.
+pub const MAGIC: &[u8; 8] = b"PGTRACE\0";
+
+/// The file format version this module writes and reads.
+pub const VERSION: u32 = 1;
+
+/// The kind byte of a names block.
+const NAMES: u8 = b'N';
+
+/// The kind byte of a records block.
+const RECORDS: u8 = b'R';
+
+/// The uncompressed size at which a records block is written out (a drain also writes its last, smaller one).
+const BLOCK_BYTES: usize = 1 << 20;
+
+/// The largest block a reader accepts (a length beyond it is a torn or foreign file).
+const MAX_BLOCK: usize = 64 << 20;
+
+/// The zstd level: fast, and still several times smaller than the raw records.
+const LEVEL: i32 = 3;
+
+/// The longest the drain sleeps between two drains when no ring asks for one.
+const DRAIN_EVERY: Duration = Duration::from_millis(250);
+
+/// A chunk's header in a records block: serial, OS id, base time and length.
+const CHUNK_HEADER: usize = 8 + 8 + 8 + 4;
+
+/// Set by [`stop`]: the drain drains once more and ends.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// The drain thread, once started.
+static DRAIN: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// Creates `<run>.trace`, writes its header, turns the trace stream on and starts the drain thread (`pg-trace`), once per
+/// process. Nothing happens before the run file exists, and a file or thread that can't be made leaves the stream off
+/// (each failure is counted with the log's write failures).
+pub(crate) fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Some(path) = file::side_path(file::TRACE_EXT) else { return };
+        let made = File::create(&path).and_then(|out| {
+            let mut writer = TraceWriter::new(BufWriter::new(out));
+            writer.header()?;
+            Ok(writer)
+        });
+        let writer = match made {
+            Ok(writer) => writer,
+            Err(e) => {
+                file::post_failure(format!("trace file: {e}"));
+                return;
+            }
+        };
+        pg_span::set_trace_enabled(true);
+        match std::thread::Builder::new().name("pg-trace".to_string()).spawn(move || drain_loop(writer)) {
+            Ok(handle) => *file::lock(&DRAIN) = Some(handle),
+            Err(e) => {
+                pg_span::set_trace_enabled(false);
+                file::post_failure(format!("trace file: {e}"));
+            }
+        }
+    });
+}
+
+/// Turns the stream off, and waits at most `bound` for the drain to write what is left and end. A drain still running at
+/// the bound is left (the process is ending; the file then ends at its last whole block).
+pub(crate) fn stop(bound: Duration) {
+    STOP.store(true, Ordering::SeqCst);
+    pg_span::set_trace_enabled(false);
+    let Some(handle) = file::lock(&DRAIN).take() else { return };
+    let deadline = Instant::now() + bound;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
+/// The drain thread's loop: waits for a ring to ask (or a quarter of a second), drains every ring, writes the blocks and
+/// the new names. A write that fails turns the stream off (so no emitter waits on a drain that can't write) and ends.
+fn drain_loop(mut writer: TraceWriter<BufWriter<File>>) {
+    loop {
+        let stopping = STOP.load(Ordering::SeqCst);
+        if !stopping {
+            let _ = pg_span::wait_traces(DRAIN_EVERY);
+        }
+        if let Err(e) = writer.drain_once() {
+            pg_span::set_trace_enabled(false);
+            file::post_failure(format!("trace file: {e}"));
+            return;
+        }
+        if stopping {
+            return;
+        }
+    }
+}
+
+/// The trace file's writer: the header, the records blocks and the names blocks, over any output (a file; a buffer in
+/// the tests).
+pub(crate) struct TraceWriter<W: Write> {
+    out: W,
+    /// The records block being filled.
+    block: Vec<u8>,
+    /// The highest name code written so far.
+    names_through: u32,
+}
+
+impl<W: Write> TraceWriter<W> {
+    /// A writer that has written nothing.
+    pub(crate) fn new(out: W) -> TraceWriter<W> {
+        TraceWriter { out, block: Vec::new(), names_through: 0 }
+    }
+
+    /// Writes the header.
+    pub(crate) fn header(&mut self) -> io::Result<()> {
+        self.out.write_all(MAGIC)?;
+        self.out.write_all(&VERSION.to_le_bytes())?;
+        let width = u32::try_from(pg_span::TRACE_RECORD_BYTES).unwrap_or(u32::MAX);
+        self.out.write_all(&width.to_le_bytes())?;
+        self.out.flush()
+    }
+
+    /// Drains every ring into records blocks, then writes the names added since the last drain, and flushes.
+    fn drain_once(&mut self) -> io::Result<()> {
+        let mut failed: Option<io::Error> = None;
+        pg_span::drain_traces(&mut |chunk| {
+            if failed.is_none()
+                && let Err(e) = self.chunk(chunk.thread, chunk.tid, chunk.base_us, chunk.records)
+            {
+                failed = Some(e);
+            }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        self.end_block()?;
+        self.names(&pg_span::trace_names())?;
+        self.out.flush()
+    }
+
+    /// Adds one thread's chunk to the block being filled, writing the block out first when the chunk would overfill it.
+    pub(crate) fn chunk(&mut self, thread: u64, tid: u64, base_us: u64, records: &[u8]) -> io::Result<()> {
+        if !self.block.is_empty() && self.block.len().saturating_add(records.len()) > BLOCK_BYTES {
+            self.end_block()?;
+        }
+        let len = u32::try_from(records.len()).map_err(|_| io::Error::other("a trace chunk over 4 GiB"))?;
+        self.block.extend_from_slice(&thread.to_le_bytes());
+        self.block.extend_from_slice(&tid.to_le_bytes());
+        self.block.extend_from_slice(&base_us.to_le_bytes());
+        self.block.extend_from_slice(&len.to_le_bytes());
+        self.block.extend_from_slice(records);
+        Ok(())
+    }
+
+    /// Writes out the records block being filled, if it has anything.
+    pub(crate) fn end_block(&mut self) -> io::Result<()> {
+        if self.block.is_empty() {
+            return Ok(());
+        }
+        let block = std::mem::take(&mut self.block);
+        let written = write_block(&mut self.out, RECORDS, &block);
+        // The buffer is kept for the next block (its capacity is one block).
+        self.block = block;
+        self.block.clear();
+        written
+    }
+
+    /// Writes the names of `table` whose codes are above the last one written, as one names block.
+    pub(crate) fn names(&mut self, table: &[(u32, &str)]) -> io::Result<()> {
+        let mut raw = Vec::new();
+        let mut through = self.names_through;
+        for (code, name) in table.iter().filter(|(code, _)| *code > self.names_through) {
+            let bytes = name.as_bytes();
+            let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+            raw.extend_from_slice(&code.to_le_bytes());
+            raw.extend_from_slice(&len.to_le_bytes());
+            raw.extend_from_slice(bytes.get(..usize::from(len)).unwrap_or(bytes));
+            through = through.max(*code);
+        }
+        if raw.is_empty() {
+            return Ok(());
+        }
+        write_block(&mut self.out, NAMES, &raw)?;
+        self.names_through = through;
+        Ok(())
+    }
+
+    /// The output, flushed (for the tests).
+    #[cfg(test)]
+    fn into_inner(mut self) -> io::Result<W> {
+        self.end_block()?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+/// Writes one block: its kind, its lengths and its zstd frame.
+fn write_block<W: Write>(out: &mut W, kind: u8, raw: &[u8]) -> io::Result<()> {
+    let packed = zstd::bulk::compress(raw, LEVEL)?;
+    let raw_len = u32::try_from(raw.len()).map_err(|_| io::Error::other("a trace block over 4 GiB"))?;
+    let packed_len = u32::try_from(packed.len()).map_err(|_| io::Error::other("a trace block over 4 GiB"))?;
+    out.write_all(&[kind])?;
+    out.write_all(&raw_len.to_le_bytes())?;
+    out.write_all(&packed_len.to_le_bytes())?;
+    out.write_all(&packed)
+}
+
+/// One record of a trace file, as the reader gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceLine {
+    /// The writing thread's pulse serial.
+    pub thread: u64,
+    /// The writing thread's OS id.
+    pub tid: u64,
+    /// The record.
+    pub record: pg_span::TraceRecord,
+}
+
+/// Reads a trace file's blocks one at a time.
+struct Blocks<R: Read> {
+    input: R,
+}
+
+impl<R: Read> Blocks<R> {
+    /// Checks the header and returns the block reader. A file of another version or width is refused.
+    fn open(mut input: R) -> io::Result<Blocks<R>> {
+        let mut header = [0u8; 16];
+        input.read_exact(&mut header)?;
+        let (magic, rest) = header.split_at(8);
+        if magic != MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a trace file (bad magic)"));
+        }
+        let version = u32_at(rest, 0);
+        let width = u32_at(rest, 4);
+        if version != VERSION || usize::try_from(width).ok() != Some(pg_span::TRACE_RECORD_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("trace file version {version}, record width {width}: this reader reads version {VERSION}"),
+            ));
+        }
+        Ok(Blocks { input })
+    }
+
+    /// The next block's kind and uncompressed bytes; `None` at the end, or at a block cut short.
+    fn next_block(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+        let mut head = [0u8; 9];
+        match self.input.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let (kind, lengths) = head.split_at(1);
+        let raw_len = usize::try_from(u32_at(lengths, 0)).unwrap_or(usize::MAX);
+        let packed_len = usize::try_from(u32_at(lengths, 4)).unwrap_or(usize::MAX);
+        if raw_len > MAX_BLOCK || packed_len > MAX_BLOCK {
+            return Ok(None);
+        }
+        let mut packed = vec![0u8; packed_len];
+        match self.input.read_exact(&mut packed) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let raw = zstd::bulk::decompress(&packed, raw_len)?;
+        Ok(Some((kind.first().copied().unwrap_or(0), raw)))
+    }
+}
+
+/// The little-endian `u32` at `at` of `bytes` (0 past the end).
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    bytes.get(at..at.saturating_add(4)).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+/// The little-endian `u64` at `at` of `bytes` (0 past the end).
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    bytes.get(at..at.saturating_add(8)).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
+}
+
+/// The names of a names block, into `names`.
+fn read_names(raw: &[u8], names: &mut BTreeMap<u32, String>) {
+    let mut at = 0usize;
+    while at.saturating_add(6) <= raw.len() {
+        let code = u32_at(raw, at);
+        let len = raw.get(at + 4..at + 6).and_then(|b| b.try_into().ok()).map_or(0, u16::from_le_bytes);
+        let start = at + 6;
+        let end = start.saturating_add(usize::from(len));
+        let Some(bytes) = raw.get(start..end) else { return };
+        let _ = names.insert(code, String::from_utf8_lossy(bytes).into_owned());
+        at = end;
+    }
+}
+
+/// Calls `each` with every record of a records block, in the order written.
+fn read_records(raw: &[u8], each: &mut dyn FnMut(TraceLine)) {
+    let mut at = 0usize;
+    while at.saturating_add(CHUNK_HEADER) <= raw.len() {
+        let thread = u64_at(raw, at);
+        let tid = u64_at(raw, at + 8);
+        let base_us = u64_at(raw, at + 16);
+        let len = usize::try_from(u32_at(raw, at + 24)).unwrap_or(usize::MAX);
+        let start = at + CHUNK_HEADER;
+        let end = start.saturating_add(len).min(raw.len());
+        let Some(records) = raw.get(start..end) else { return };
+        for record in pg_span::decode_trace(records, base_us) {
+            each(TraceLine { thread, tid, record });
+        }
+        at = end;
+    }
+}
+
+/// The trace file of `path`: the path itself when it is a `.trace` file, else the `.trace` beside the run file.
+pub fn trace_path(path: &Path) -> std::path::PathBuf {
+    if path.extension().is_some_and(|ext| ext == file::TRACE_EXT) {
+        path.to_path_buf()
+    } else {
+        path.with_extension(file::TRACE_EXT)
+    }
+}
+
+/// Every name code of the trace file at `path` with its name: one pass over the file's names blocks.
+pub fn read_trace_names(path: &Path) -> io::Result<BTreeMap<u32, String>> {
+    let mut blocks = Blocks::open(BufReader::new(File::open(path)?))?;
+    let mut names = BTreeMap::new();
+    while let Some((kind, raw)) = blocks.next_block()? {
+        if kind == NAMES {
+            read_names(&raw, &mut names);
+        }
+    }
+    Ok(names)
+}
+
+/// Calls `each` with every record of the trace file at `path`, in file order (each thread's records in the order it wrote
+/// them; threads interleave by drain). Streams: one block in memory at a time.
+pub fn for_each_trace(path: &Path, each: &mut dyn FnMut(TraceLine)) -> io::Result<()> {
+    let mut blocks = Blocks::open(BufReader::new(File::open(path)?))?;
+    while let Some((kind, raw)) = blocks.next_block()? {
+        if kind == RECORDS {
+            read_records(&raw, each);
+        }
+    }
+    Ok(())
+}
+
+/// The units linked to `unit` in the trace file at `path` (it included): a `link_from` record followed by its `link_to`
+/// joins the two units, both ways, and the joins are followed until the set stops growing. Bounded by the links that
+/// touch the set; a file's passes are repeated at most a few times (a chain of links is short).
+pub fn linked_units(path: &Path, unit: Unit) -> io::Result<Vec<Unit>> {
+    let mut set = BTreeSet::from([UnitKey(unit)]);
+    // A pass adds every unit joined to one in the set; a chain written out of order needs another pass.
+    for _ in 0..8 {
+        let before = set.len();
+        let mut from: BTreeMap<u64, Unit> = BTreeMap::new();
+        for_each_trace(path, &mut |line| match line.record.op {
+            TraceOp::LinkFrom => {
+                if let Some(u) = line.record.unit {
+                    let _ = from.insert(line.thread, u);
+                }
+            }
+            TraceOp::LinkTo => {
+                if let (Some(a), Some(b)) = (from.remove(&line.thread), line.record.unit)
+                    && (set.contains(&UnitKey(a)) || set.contains(&UnitKey(b)))
+                {
+                    let _ = set.insert(UnitKey(a));
+                    let _ = set.insert(UnitKey(b));
+                }
+            }
+            _ => {}
+        })?;
+        if set.len() == before {
+            break;
+        }
+    }
+    Ok(set.into_iter().map(|key| key.0).collect())
+}
+
+/// A unit as an ordered key (`Unit` itself is not `Ord`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnitKey(Unit);
+
+impl Ord for UnitKey {
+    fn cmp(&self, other: &UnitKey) -> std::cmp::Ordering {
+        self.0.parts().cmp(&other.0.parts())
+    }
+}
+
+impl PartialOrd for UnitKey {
+    fn partial_cmp(&self, other: &UnitKey) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A unit from its text as the records write it (`file:12`, `identity:3:77`, `folder:5`, `batch:2`, `other:9`).
+pub fn unit_of_text(text: &str) -> Option<Unit> {
+    let (kind, a, b) = super::record::parse_unit(text)?;
+    let code = match kind {
+        "file" => 1,
+        "identity" => 2,
+        "folder" => 3,
+        "batch" => 4,
+        "other" => 5,
+        _ => return None,
+    };
+    Unit::from_parts(code, a, b)
+}
+
+/// One record as a line of text: its time (ms since the process's anchor), thread, op, name, unit and value.
+pub fn line_text(line: &TraceLine, names: &BTreeMap<u32, String>) -> String {
+    let r = &line.record;
+    let name = match r.name {
+        0 => String::new(),
+        code => names.get(&code).cloned().unwrap_or_else(|| format!("#{code}")),
+    };
+    let unit = r.unit.map(|u| unit_text(&u)).unwrap_or_default();
+    let value = match r.op {
+        TraceOp::UnitEnd | TraceOp::Step => format!("{:.3} ms", pg_model::num::size(r.value) / 1000.0),
+        _ => r.value.to_string(),
+    };
+    format!(
+        "{:>12.3} tid {:<6} {:<10} {:<28} {:<20} {}",
+        pg_model::num::size(r.mono_us) / 1000.0,
+        line.tid,
+        r.op.as_str(),
+        name,
+        unit,
+        value
+    )
+}
+
+/// Writes the trace file of `path` (a run file or its `.trace`) to `out`, one line per record; with `unit`, only the
+/// records of that unit and the units linked to it. Returns the records written.
+pub fn print_trace(path: &Path, unit: Option<&str>, out: &mut dyn Write) -> io::Result<u64> {
+    let path = trace_path(path);
+    let names = read_trace_names(&path)?;
+    let wanted: Option<BTreeSet<UnitKey>> = match unit {
+        Some(text) => {
+            let unit = unit_of_text(text).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("not a unit: {text} (kind:id, as file:12)"))
+            })?;
+            Some(linked_units(&path, unit)?.into_iter().map(UnitKey).collect())
+        }
+        None => None,
+    };
+    let mut written = 0u64;
+    let mut failed: Option<io::Error> = None;
+    for_each_trace(&path, &mut |line| {
+        if failed.is_some() {
+            return;
+        }
+        if let Some(set) = &wanted
+            && !line.record.unit.is_some_and(|u| set.contains(&UnitKey(u)))
+        {
+            return;
+        }
+        match writeln!(out, "{}", line_text(&line, &names)) {
+            Ok(()) => written += 1,
+            Err(e) => failed = Some(e),
+        }
+    })?;
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(written),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One raw record as `pg_span` writes it: the delta, the tag (name code, op, unit kind), the unit's ids, the value.
+    fn raw(dt_us: u32, code: u32, op: TraceOp, unit: Option<Unit>, value: u64) -> Vec<u8> {
+        let (kind, a, b) = unit.map_or((0, 0, 0), Unit::parts);
+        let tag = (code & 0x00FF_FFFF) | (u32::from(op.code()) << 24) | (u32::from(kind) << 28);
+        let mut out = Vec::new();
+        out.extend_from_slice(&dt_us.to_le_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+
+    /// A synthetic trace file: two threads, a unit that becomes another through a link, and the names after the records.
+    fn synthetic() -> Vec<u8> {
+        let identity = Unit::Identity { volume: 3, file_ref: 77 };
+        let file = Unit::File(12);
+        let mut writer = TraceWriter::new(Vec::new());
+        writer.header().expect("a header");
+        let mut first = Vec::new();
+        first.extend(raw(0, 1, TraceOp::UnitBegin, Some(identity), 0));
+        first.extend(raw(10, 2, TraceOp::Step, Some(identity), 1_500));
+        first.extend(raw(5, 0, TraceOp::LinkFrom, Some(identity), 0));
+        first.extend(raw(0, 0, TraceOp::LinkTo, Some(file), 0));
+        first.extend(raw(7, 3, TraceOp::Event, Some(file), 42));
+        writer.chunk(1, 101, 1_000_000, &first).expect("a chunk");
+        let second = raw(3, 3, TraceOp::Event, Some(Unit::File(99)), 7);
+        writer.chunk(2, 102, 2_000_000, &second).expect("a chunk");
+        writer.end_block().expect("a block");
+        writer.names(&[(1, "scan.file"), (2, "scan.hash"), (3, "import.sample")]).expect("the names");
+        writer.names(&[(1, "scan.file"), (2, "scan.hash"), (3, "import.sample")]).expect("no new names");
+        writer.into_inner().expect("the bytes")
+    }
+
+    /// Writes the synthetic trace to a scratch file and returns its path.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = pg_platform::testing::run_folder("scratch_log", name).expect("a scratch folder");
+        let path = dir.join("20200101-000000-000-1.trace");
+        std::fs::write(&path, synthetic()).expect("the trace file");
+        path
+    }
+
+    #[test]
+    fn a_written_trace_reads_back_with_its_names_times_and_units() {
+        let path = scratch("trace-read");
+        let names = read_trace_names(&path).expect("the names");
+        assert_eq!(names.get(&2).map(String::as_str), Some("scan.hash"));
+        assert_eq!(names.len(), 3, "a name is written once");
+        let mut lines = Vec::new();
+        for_each_trace(&path, &mut |line| lines.push(line)).expect("the records");
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[1].record.mono_us, 1_000_010, "the deltas add to the chunk's base");
+        assert_eq!(lines[1].record.op, TraceOp::Step);
+        assert_eq!(lines[5].tid, 102);
+        let text = line_text(&lines[1], &names);
+        assert!(text.contains("scan.hash") && text.contains("identity:3:77") && text.contains("1.500 ms"), "{text}");
+    }
+
+    #[test]
+    fn a_unit_filter_follows_its_links() {
+        let path = scratch("trace-links");
+        let mut out = Vec::new();
+        let written = print_trace(&path, Some("identity:3:77"), &mut out).expect("the trace");
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(written, 5, "the identity's records and the file's it became: {text}");
+        assert!(text.contains("file:12") && !text.contains("file:99"), "{text}");
+        let mut out = Vec::new();
+        assert_eq!(print_trace(&path, Some("file:12"), &mut out).expect("the trace"), 5, "the link goes both ways");
+        assert!(print_trace(&path, Some("nonsense"), &mut Vec::new()).is_err(), "a unit that is not one is refused");
+    }
+
+    #[test]
+    fn a_file_cut_short_reads_up_to_its_last_whole_block_and_another_version_is_refused() {
+        let mut bytes = synthetic();
+        bytes.truncate(bytes.len() - 3);
+        let dir = pg_platform::testing::run_folder("scratch_log", "trace-torn").expect("a scratch folder");
+        let path = dir.join("torn.trace");
+        std::fs::write(&path, &bytes).expect("the torn file");
+        let mut count = 0;
+        for_each_trace(&path, &mut |_| count += 1).expect("a torn file reads");
+        assert_eq!(count, 6, "the records block is whole; only the names block is cut");
+        let mut other = synthetic();
+        other[8] = 9;
+        std::fs::write(&path, &other).expect("another version");
+        assert!(for_each_trace(&path, &mut |_| {}).is_err(), "another version is refused, not misread");
+    }
+
+    #[test]
+    fn a_run_file_path_reads_its_trace_beside_it() {
+        assert_eq!(trace_path(Path::new("logs/a.log")), Path::new("logs/a.trace"));
+        assert_eq!(trace_path(Path::new("logs/a.trace")), Path::new("logs/a.trace"));
+    }
+}

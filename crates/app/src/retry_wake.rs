@@ -32,8 +32,9 @@ impl RetryWake {
                 }
             }
         };
+        tracing::debug!(delivered = job.is_some(), "retry.wake: the inbox replayed a Retry");
         if let Some(job) = job {
-            job.wake();
+            job.wake_by("retry_replayed");
         }
     }
 
@@ -45,7 +46,8 @@ impl RetryWake {
             std::mem::take(&mut state.owed)
         };
         if owed {
-            job.wake();
+            tracing::debug!("retry.wake: a Retry replayed before the library started is delivered to its job");
+            job.wake_by("retry_owed");
         }
     }
 

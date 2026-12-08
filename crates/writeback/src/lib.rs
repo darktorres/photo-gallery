@@ -285,13 +285,13 @@ impl Writer {
 
     /// Something was queued.
     pub fn wake(&self) {
-        self.service.wake();
+        self.service.wake_by("writeback.queued");
     }
 
     /// The drives changed: a drive that came back releases the rows parked on it (the writer's release is a level, so
     /// this only wakes it to look).
     pub fn mounts_changed(&self) {
-        self.service.wake();
+        self.service.wake_by("writeback.mounts_changed");
     }
 
     /// Whether the writer thread is still running. A panic in a job is that job's failure and the writer goes on; a
@@ -331,7 +331,7 @@ impl Inner {
         let mut catalog: Option<Catalog> = None;
         // Whether the stuck copies were given their attempts back (`Catalog::retry_write_copies`), once per start.
         let mut retried = false;
-        while waker.wait(Some(IDLE_CHECK)) != Woke::Quit {
+        while waker.wait_for(Some(IDLE_CHECK), "no write queued") != Woke::Quit {
             if let Err(e) = self.open_and_drain(waker, &mut catalog, &mut exiftool, &mut retried) {
                 pg_platform::diag::failure("drain_failed", &format!("{e:#}"));
                 self.update_status(|s| {
@@ -352,7 +352,9 @@ impl Inner {
     ) -> Result<()> {
         let c = match catalog.take() {
             Some(c) => c,
-            None => Catalog::open(&self.catalog_path, pg_platform::native::PATH_RULES, Role::Pool)?,
+            None => {
+                Catalog::open_for(&self.catalog_path, pg_platform::native::PATH_RULES, Role::Pool, "writeback.drain")?
+            }
         };
         if !*retried {
             c.retry_write_copies()?;
@@ -384,7 +386,8 @@ impl Inner {
         drained?;
         // The drain's writes are in the WAL: this thread moves them into the file at the end of its work (PASSIVE), so
         // no writer's commit pays for the checkpoint. After a failed drain the next one does it.
-        Ok(catalog.checkpoint_passive()?)
+        catalog.checkpoint_passive_by("writeback.drain")?;
+        Ok(())
     }
 
     /// [`Inner::drain`]'s loop, counting the writes it drops into `dropped` and its failures by class into `failed`.
@@ -442,7 +445,7 @@ impl Inner {
                     // stop ends the wait.
                     let settle = Duration::from_secs(u64::try_from(SETTLE_SECS).unwrap_or(u64::MAX));
                     let wait = pace.map_or(settle, |pace| pace.min(settle));
-                    if waker.wait(Some(wait)) == Woke::Quit {
+                    if waker.wait_for(Some(wait), "a change settling") == Woke::Quit {
                         return Ok(());
                     }
                     continue;
@@ -451,7 +454,7 @@ impl Inner {
                     // Only parked writes are left: their folders are probed as they come due, and the drain comes round at
                     // the prober's pace (a wake of any kind comes at once). Each try writes nothing.
                     self.tell_dropped(dropped);
-                    if waker.wait(Some(pace)) == Woke::Quit {
+                    if waker.wait_for(Some(pace), "parked writes") == Woke::Quit {
                         return Ok(());
                     }
                     continue;
@@ -658,6 +661,8 @@ impl Inner {
         let path = disk_path(catalog.rules(), &full);
         let (answer, answered) = std::sync::mpsc::channel();
         let checked = std::thread::Builder::new().name("write-folder-check".into()).spawn(move || {
+            // Registers this thread's pulse, so a check stuck on a sleeping drive is listed by the watchdog.
+            pg_span::tick();
             let _ = answer.send(prober::is_there(&path));
         });
         match checked {

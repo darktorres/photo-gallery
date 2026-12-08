@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pg_catalog::{Catalog, Role};
 use pg_jobs::control::Control;
@@ -153,7 +153,10 @@ fn an_entry_with_no_file_id_makes_its_folder_unreadable() {
     // The folder's other entries are not recorded either: the listing fails as a whole.
     let mut lister = fake_listing(1, &[("", vec![file("a.jpg", 7, 1), file("b.jpg", 0, 1)])]);
     let root = units_of(crate::fake::path_of(pg_platform::native::PATH_RULES, "").as_bytes());
-    assert!(crate::walk::gather(&mut lister, &root, INLINE_ENTRIES, &mut || ControlFlow::Continue(())).is_err());
+    assert!(matches!(
+        crate::walk::gather(&mut lister, &root, INLINE_ENTRIES, &mut || ControlFlow::Continue(())),
+        Ok(crate::walk::Gathered::NoId)
+    ));
 }
 
 #[test]
@@ -162,7 +165,7 @@ fn the_dot_entries_may_have_no_file_id() {
     let root = units_of(crate::fake::path_of(pg_platform::native::PATH_RULES, "").as_bytes());
     assert!(matches!(
         crate::walk::gather(&mut lister, &root, INLINE_ENTRIES, &mut || ControlFlow::Continue(())),
-        Ok(crate::walk::Gathered::Entries(entries)) if entries.len() == 1
+        Ok(crate::walk::Gathered::Entries { entries, ignored: 2 }) if entries.len() == 1
     ));
 }
 
@@ -1194,6 +1197,128 @@ fn a_stop_during_a_relist_marks_nothing_missing() {
     let status = c.status().unwrap();
     assert!(resumed.complete);
     assert_eq!((resumed.files, status.files, status.missing), (10, 10, 0));
+}
+
+// The walk's tracing (IMPORT_TRACING_PLAN §3.2, C2): its exclusive steps cover its time, its flows balance, a folder that
+// comes back from the spill is listed ahead again (D-1), and a stopped walk's workers break their listings (D-8).
+
+/// A tree whose walk is mostly its steps: eight inline folders of 200 files, and a folder of 20,000 that is streamed under
+/// [`coverage_pacing`]. 21,600 files: enough entries that work done per entry outside the steps (what the coverage is
+/// there to catch, as the untimed relist was) outweighs the walk's fixed setup, which a few thousand did not.
+fn coverage_tree() -> Vec<(String, Vec<TreeEntry>)> {
+    let mut root: Vec<TreeEntry> = (0..8u64).map(|f| folder(&format!("f{f}"), 1_000_000 + f)).collect();
+    root.push(folder("big", 2_000_000));
+    let mut tree = vec![(String::new(), root)];
+    for f in 0..8u64 {
+        let files = (0..200u64).map(|i| file(&format!("{i:03}.jpg"), 10_000 + f * 1_000 + i, 1)).collect();
+        tree.push((format!("f{f}"), files));
+    }
+    tree.push(("big".to_string(), (0..20_000u64).map(|i| file(&format!("b{i:05}.jpg"), 500_000 + i, 1)).collect()));
+    tree
+}
+
+/// The coverage walk's pacing: no workers, batches of 1,000 entries, and folders of more than 1,000 entries streamed.
+fn coverage_pacing() -> Pacing {
+    Pacing { batch: 1_000, renew_every: RENEW_EVERY, workers: 0, frames_ram: FRAMES_RAM, inline_entries: 1_000 }
+}
+
+/// Whether any of the calling test's own `records` (their JSON text; `pg_testkit::own_records`, so another test's walk
+/// running meanwhile is not read) holds `text`.
+fn records_mention(records: &[serde_json::Value], text: &str) -> bool {
+    pg_testkit::own_records(records).iter().any(|r| r.to_string().contains(text))
+}
+
+/// The walk's exclusive steps cover its thread's active time, a streamed folder's relist included: what the log can't
+/// say of a walk is a small share of it.
+#[test]
+fn the_walks_exclusive_steps_cover_its_time() {
+    let ((stats, files, _), records) =
+        pg_testkit::capture_records(|| walk_with("walk-coverage", &coverage_tree(), coverage_pacing()));
+    assert!(stats.complete);
+    assert_eq!((stats.files, files), (21_600, 21_600));
+    assert!(records_mention(&records, "scan.relist"), "the streamed folder's relist is in the records");
+    pg_testkit::assert_coverage(&records, "scan.walk", 0.9);
+}
+
+/// The walk's flows balance (no `flow imbalance` record) for a tree with everything the walk judges, with workers, and
+/// for a streamed walk whose frames spill.
+#[test]
+fn the_walks_flows_balance() {
+    let ((judged, _, _), records) = pg_testkit::capture_records(|| walk_of_tree("walk-flows", &judged_tree(), 4));
+    assert!(judged.complete);
+    assert!(records_mention(&records, "scan.listed"), "the walk's flows are recorded");
+    assert!(!records_mention(&records, "flow imbalance"), "the judged walk's flows balance");
+
+    let mut tree: Vec<(String, Vec<TreeEntry>)> =
+        vec![(String::new(), (0..8).map(|i| folder(&format!("f{i}"), 40 + i)).collect())];
+    for i in 0..8u64 {
+        tree.push((format!("f{i}"), (0..3).map(|j| file(&format!("p{i}-{j}.jpg"), 100 + i * 10 + j, 1)).collect()));
+    }
+    let ((spilled, _, _), records) =
+        pg_testkit::capture_records(|| walk_with("walk-flows-spill", &tree, streamed(1, 4)));
+    assert!(spilled.complete);
+    assert_eq!(spilled.files, 24);
+    assert!(!records_mention(&records, "flow imbalance"), "the streamed, spilled walk's flows balance");
+}
+
+/// A folder that comes back from the spill is offered to the workers again (D-1): with four frames in RAM, the root's
+/// first four folders spill, and the worker lists some of them as the walk takes the others. The walk's own listing of
+/// one of those folders waits (up to 5 s) until a worker has listed another, so the result doesn't depend on which thread
+/// the machine runs first: with the frames offered again a worker takes one at once; without, none ever does, and the
+/// walk goes on after the bound.
+#[test]
+fn folders_back_from_the_spill_are_listed_by_the_workers() {
+    let mut tree: Vec<(String, Vec<TreeEntry>)> =
+        vec![(String::new(), (0..8).map(|i| folder(&format!("f{i}"), 40 + i)).collect())];
+    for i in 0..8u64 {
+        tree.push((format!("f{i}"), vec![file(&format!("p{i}.jpg"), 100 + i, 1)]));
+    }
+    let by_worker = Arc::new(AtomicU64::new(0));
+    let mut lister = fake_listing(1, &tree);
+    for i in 0..4 {
+        let counted = Arc::clone(&by_worker);
+        lister = lister.on_listing(&format!("f{i}"), move || {
+            if std::thread::current().name().is_some_and(|n| n.contains("scan-worker")) {
+                counted.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            let bound = Instant::now() + Duration::from_secs(5);
+            while counted.load(Ordering::SeqCst) == 0 && Instant::now() < bound {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    }
+    let pacing = Pacing { frames_ram: 4, ..paced(1) };
+    let path = on_disk("spill-relisted");
+    let stats = walk_paced(&mut open(&path), &fake_root(), &Control::new(), &mut lister, pacing).unwrap();
+    assert!(stats.complete);
+    assert_eq!((stats.files, stats.folders), (8, 9));
+    assert!(by_worker.load(Ordering::SeqCst) > 0, "a folder that came back from the spill was listed by a worker");
+}
+
+/// A stopped walk's workers break their listings (D-8): the stop is asked as the wide folder's listing begins, and no
+/// listing of it, the walk's or a worker's, runs to its end.
+#[test]
+fn a_stopped_walks_workers_break_their_listings() {
+    let wide: Vec<TreeEntry> = (0..3_000u64).map(|i| file(&format!("w{i}.jpg"), 1_000 + i, 1)).collect();
+    let tree = vec![
+        ("", vec![folder("wide", 20), folder("b", 21), folder("c", 22)]),
+        ("wide", wide),
+        ("b", vec![file("b.jpg", 2, 1)]),
+        ("c", vec![file("c.jpg", 3, 1)]),
+    ];
+    let ctl = Arc::new(Control::new());
+    let stop = Arc::clone(&ctl);
+    let ended = Arc::new(AtomicU64::new(0));
+    let ending = Arc::clone(&ended);
+    let mut lister =
+        fake_listing(1, &tree).on_listing("wide", move || stop.request_stop()).after_listing("wide", move || {
+            ending.fetch_add(1, Ordering::SeqCst);
+        });
+    let path = on_disk("stop-breaks-workers");
+    let stats = walk_paced(&mut open(&path), &fake_root(), &ctl, &mut lister, paced(4)).unwrap();
+    assert!(!stats.complete, "the walk stopped");
+    assert_eq!(ended.load(Ordering::SeqCst), 0, "a listing of the wide folder ran to its end after the stop");
 }
 
 /// Out of space is typed (3.1, "Out of space"): a full scratch disk is `Space::Scratch`, and other errors are not out of space.

@@ -96,10 +96,37 @@ fn caution_text(folder: &std::path::Path, caution: pg_platform::dir::Caution) ->
     }
 }
 
+/// One step of `App::open`, as a child span of `app.open` (its name is a literal per step, so each has its own call).
+fn open_stage(name: &'static str) -> tracing::span::EnteredSpan {
+    match name {
+        "app.mounts" => pg_span::pg_span!(tracing::Level::INFO, "app.mounts").entered(),
+        "app.catalog" => pg_span::pg_span!(tracing::Level::INFO, "app.catalog").entered(),
+        "app.point" => pg_span::pg_span!(tracing::Level::INFO, "app.point").entered(),
+        "app.inbox" => pg_span::pg_span!(tracing::Level::INFO, "app.inbox").entered(),
+        "app.thumbs" => pg_span::pg_span!(tracing::Level::INFO, "app.thumbs").entered(),
+        "app.prefs" => pg_span::pg_span!(tracing::Level::INFO, "app.prefs").entered(),
+        "app.start_reads" => pg_span::pg_span!(tracing::Level::INFO, "app.start_reads").entered(),
+        "app.reading" => pg_span::pg_span!(tracing::Level::INFO, "app.reading").entered(),
+        _ => pg_span::pg_span!(tracing::Level::INFO, "app.step", step = name).entered(),
+    }
+}
+
 impl App {
     /// Open (and migrate) the catalog, the thumbnail cache, and the preferences. A cache that can't be opened only means
     /// thumbnails aren't kept (a notice says why). The library starts on first use ([`LibraryService::start`]).
+    ///
+    /// The open is an `app.open` span, with a child for each step that can wait on a drive or the catalog (`app.mounts`,
+    /// with the first `mounts.read` in it; `app.catalog`; `app.point`; `app.inbox`; `app.thumbs`; `app.prefs`;
+    /// `app.start_reads`; `app.reading`), so a slow start says which step it was in.
     pub fn open(config: Config) -> Result<App> {
+        let _open = pg_span::pg_span!(tracing::Level::INFO, "app.open", tally_scope = true).entered();
+        // The mounts' own threads (the listing, the identity reads, the events helper) are registered with the watchdog
+        // and mark their waits through these hooks: `pg-platform` cannot call `pg-span`, which depends on it.
+        pg_platform::mounts::set_thread_hooks(pg_platform::mounts::ThreadHooks {
+            started: pg_span::tick,
+            note: pg_span::note,
+            idle: |reason| -> Box<dyn std::any::Any> { Box::new(pg_span::idle_for(reason)) },
+        });
         let shown = config.layout.catalog_dir();
         config.layout.ensure_catalog_dir(false).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::FolderMissing(shown.to_path_buf()),
@@ -115,6 +142,7 @@ impl App {
         // Where the volumes are mounted: the one holder every part of the app opens the catalog's locations by, kept current by
         // the mount watch. The first read is made here, before the catalog opens, so the catalog's locations are placed by
         // the drives as they are; a test's holder has no source and no workers.
+        let mounts_stage = open_stage("app.mounts");
         let (mount_watch, registration) = match config.mounts {
             MountsSource::System => MountWatch::start(pg_platform::mounts::system_source(), SystemReader::system()),
             MountsSource::Injected(parts) => MountWatch::start(parts.source, parts.reader),
@@ -123,20 +151,29 @@ impl App {
         if let Some(e) = registration.filter(|e| e.kind() != std::io::ErrorKind::Unsupported) {
             tracing::warn!(error = %e, "the drives' device notifications are unavailable");
         }
+        drop(mounts_stage);
         let mount_watch = Arc::new(mount_watch);
         let mounts = mount_watch.mounts().clone();
+        let catalog_stage = open_stage("app.catalog");
         let keeper = pg_library::open_catalog(&layout, mounts.table())?;
         let catalog_id = keeper.catalog_id()?;
         let rebuilt = keeper.rebuilt().cloned();
         let catalogs = Arc::new(Catalogs::new(catalog_path.clone(), keeper, mounts.clone()));
-        let point = Point::start(catalog_path.clone(), mounts)?;
+        drop(catalog_stage);
+        let point = {
+            let _point = open_stage("app.point");
+            Point::start(catalog_path.clone(), mounts)?
+        };
         // The journal of the user's inbox writes is in the home, beside the preferences: it does not depend on the catalog,
         // which may be locked or on a drive that is not connected.
+        let inbox_stage = open_stage("app.inbox");
         let inbox = Inbox::start(catalog_path.clone(), config.layout.home().join(JOURNAL_FILE))?;
         mount_watch.attach(catalogs.clone(), inbox.clone());
         if let Some(r) = rebuilt {
             inbox.post(r.notice());
         }
+        drop(inbox_stage);
+        let thumbs_stage = open_stage("app.thumbs");
         let thumb_events = Arc::new(Bus::new(64));
         let forwarder = forward_thumb_events(thumb_events.clone(), inbox.clone())?;
         let thumbs =
@@ -145,11 +182,16 @@ impl App {
                 ThumbCache::disabled()
             });
         let thumbs = Arc::new(thumbs);
-        let prefs = Arc::new(PrefStore::open(config.layout.prefs().to_path_buf(), inbox.clone()));
+        drop(thumbs_stage);
+        let prefs = {
+            let _prefs = open_stage("app.prefs");
+            Arc::new(PrefStore::open(config.layout.prefs().to_path_buf(), inbox.clone()))
+        };
         thumbs.set_suspended(!prefs.get().thumb_cache);
         // The reads the window starts from, made now on the point lane: the saved views (held by `Views` from here on),
         // the session's listing, and the remembered file. The lane answers each with its result or its error; a failure
         // is kept as its text, for the window to say.
+        let reads_stage = open_stage("app.start_reads");
         let saved = point.call(pg_catalog::Catalog::views).map_err(|e| error_text(&e));
         let start_reads = StartReads {
             session: point
@@ -161,8 +203,12 @@ impl App {
                 None => Ok(None),
             },
         };
+        drop(reads_stage);
         let makers = Arc::new(Makers::new());
-        let reading = Reading::start(catalog_path.clone(), catalogs.clone())?;
+        let reading = {
+            let _reading = open_stage("app.reading");
+            Reading::start(catalog_path.clone(), catalogs.clone())?
+        };
         let features = prefs.get().features();
         // The lanes keep what they learn of their drives beside the preferences (a run's own home for the driver), and
         // each change of a lane's reader count is a line in the log (the dev-mode log view).

@@ -5,7 +5,7 @@ use pg_log::pipeline::{Attach, attach, install, path, read, shutdown};
 
 #[test]
 fn the_session_record_is_first_and_the_buffered_records_follow_in_their_order() {
-    let home = pg_testkit::run_folder("pg_log_tests", "attach-order").unwrap();
+    let home = pg_platform::testing::run_folder("pg_log_tests", "attach-order").unwrap();
     install("attach-order test", Attach::Later);
     tracing::info!(target: "pg_attach_order_test", marker = "first", "buffered first");
     tracing::info!(target: "pg_attach_order_test", marker = "second", "buffered second");

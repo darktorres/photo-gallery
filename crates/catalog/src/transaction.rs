@@ -1,4 +1,5 @@
-//! The catalog's write transaction, which every module that writes begins: a leaf, below `core`.
+//! The catalog's write transaction, which every module that writes begins: a leaf, below `core`. With it, the catalog's
+//! checkpoints of its write-ahead log, each recorded as the event `catalog.checkpoint` ([`checkpoint`]).
 //!
 //! The tests of the crates around the catalog measure how long each write transaction holds the write lock
 //! (`watch_holds`, through `crate::fixture::WriteHolds`): a walk must never hold it across a listing or a pause.
@@ -10,43 +11,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use pg_dbfile::{Checkpoint, CheckpointMode, WriteHolder};
 use pg_span::Class;
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-/// The three intervals of a write transaction, for the span records: the wait for the write lock (`BEGIN IMMEDIATE`,
-/// retries included), the hold from the begin to the end of the commit (or the rollback), and the commit alone. Each is
-/// credited to the nearest enabled tally scope above the thread's span (the pass or batch that began the transaction),
-/// and rolled up into every enclosing span's totals when each closes. They time always: a transaction is a per-batch step.
-const CLASS_TX_WAIT: Class = Class { name: "catalog.tx.wait", timed: true, rollup: true };
-const CLASS_TX_HOLD: Class = Class { name: "catalog.tx.hold", timed: true, rollup: true };
-const CLASS_TX_COMMIT: Class = Class { name: "catalog.tx.commit", timed: true, rollup: true };
+/// The four intervals of a write transaction, for the span records (plan F11):
+/// - `catalog.tx.gate`: the wait for this thread's turn at the file's write gate (the other writers of this process);
+/// - `catalog.tx.busy`: the wait for SQLite's write lock once the turn is taken (`BEGIN IMMEDIATE`, with the connection's
+///   busy timeout and this thread's [`Patience`] retries: another process, or a connection the gate does not see);
+/// - `catalog.tx.hold`: the hold, from the begin to the end of the commit (or the rollback);
+/// - `catalog.tx.commit`: the commit alone.
+///
+/// Each is credited to the nearest enabled tally scope above the thread's span (the pass or batch that began the
+/// transaction), and rolled up into every enclosing span's totals when each closes. They are nested steps: each runs
+/// inside the caller's own step (a batch's write), so they do not partition the thread's time. Every transaction counts
+/// one of each, waited or not, and a wait is timed whether or not the transaction then begins.
+const CLASS_TX_GATE: Class = Class::nested("catalog.tx.gate").rollup();
+const CLASS_TX_BUSY: Class = Class::nested("catalog.tx.busy").rollup();
+const CLASS_TX_HOLD: Class = Class::nested("catalog.tx.hold").rollup();
+const CLASS_TX_COMMIT: Class = Class::nested("catalog.tx.commit").rollup();
 
-/// The write-lock marker of one write transaction: set on the database when it begins (in `pg_span`'s holder registry,
-/// which the watchdog reads: the holding thread's pulse and the time the hold began), cleared when it is dropped (on a
-/// commit, a rollback, or an error). An in-memory database has no file name to key it by, so it has no marker.
-struct HolderMark(Option<String>);
-
-impl HolderMark {
-    /// Marks the calling thread as the holder of `conn`'s database, if the thread has a pulse to name it by.
-    fn begin(conn: &Connection) -> HolderMark {
-        let db = conn.path().filter(|p| !p.is_empty()).map(str::to_string);
-        if let (Some(db), Some(pulse)) = (&db, pg_span::current()) {
-            let since = pg_span::mono_ms();
-            pg_span::set_write_lock_holder(db, Some(format!("held by pulse {} since {since} ms", pulse.serial())));
-        }
-        HolderMark(db)
-    }
-}
-
-impl Drop for HolderMark {
-    fn drop(&mut self) {
-        if let Some(db) = &self.0 {
-            pg_span::set_write_lock_holder(db, None);
-        }
-    }
-}
+/// The reason a thread waiting for a write transaction's turn or lock gives (`pg_span::parked_for`): the wait is by
+/// design, on another holder, whom the watchdog names from the holder registry (`pg_dbfile::WriteHolder`).
+const WRITE_LOCK_WAIT: &str = "write lock";
 
 /// How long a write waits between its tries to begin while another connection holds the write lock.
 const RETRY_EVERY: Duration = Duration::from_millis(50);
@@ -84,7 +73,8 @@ impl Drop for PatienceGuard {
     }
 }
 
-/// Whether this thread tries to begin once more: its patience holds, and it sleeps a step first.
+/// Whether this thread tries to begin once more: its patience holds, and it sleeps a step first. The caller marks the wait
+/// (`begin`'s busy loop is parked for the write lock as a whole).
 fn keep_waiting() -> bool {
     let patient = PATIENCE
         .with_borrow(|p| p.as_ref().is_some_and(|p| !p.stop.load(Ordering::SeqCst) && Instant::now() < p.until));
@@ -161,6 +151,9 @@ fn take_turn(conn: &Connection) -> rusqlite::Result<Option<GateTurn>> {
     let mut line = lock_line(&gate.line);
     let ticket = line.next_ticket;
     line.next_ticket += 1;
+    // A thread in the line waits by design for the holders ahead of it: parked, so the watchdog does not take a thread that
+    // does not move for a stalled one. Marked only when there is a line to wait in.
+    let parked = (line.now_serving != ticket).then(|| pg_span::parked_for(WRITE_LOCK_WAIT));
     while line.now_serving != ticket {
         if !gate_patient(waited) {
             line.abandoned.insert(ticket);
@@ -169,6 +162,7 @@ fn take_turn(conn: &Connection) -> rusqlite::Result<Option<GateTurn>> {
         line = gate.turn.wait_timeout(line, RETRY_EVERY).unwrap_or_else(PoisonError::into_inner).0;
     }
     drop(line);
+    drop(parked);
     HELD_GATES.with_borrow_mut(|held| held.push(path.clone()));
     Ok(Some(GateTurn { gate, path, since: Instant::now() }))
 }
@@ -206,14 +200,70 @@ impl Drop for GateTurn {
     }
 }
 
-/// Merges the whole write-ahead log of `conn` into its file and empties the log (`pg_dbfile::merge_wal`, the one truncate
-/// checkpoint). A merge that did not finish is [`Error::WalNotMerged`], and the file is whole regardless (its changes stay
-/// in the log).
+/// Merges the whole write-ahead log of `conn` into its file and empties the log (the one truncate checkpoint), recorded as
+/// [`checkpoint`] records it, with the current span's name as its caller ([`caller_here`]). A merge that did not finish
+/// is [`Error::WalNotMerged`], and the file is whole regardless (its changes stay in the log).
 pub(crate) fn checkpoint_truncate(conn: &Connection) -> Result<()> {
-    match pg_dbfile::merge_wal(conn)? {
-        pg_dbfile::Merge::Complete => Ok(()),
-        pg_dbfile::Merge::Busy => Err(Error::WalNotMerged { path: conn.path().unwrap_or_default().to_string() }),
+    checkpoint_truncate_by(conn, caller_here())
+}
+
+/// [`checkpoint_truncate`], recorded with `caller` as its caller.
+pub(crate) fn checkpoint_truncate_by(conn: &Connection, caller: &str) -> Result<()> {
+    if checkpoint(conn, CheckpointMode::Truncate, caller)?.busy {
+        return Err(Error::WalNotMerged { path: conn.path().unwrap_or_default().to_string() });
     }
+    Ok(())
+}
+
+/// Runs a checkpoint of `conn`'s catalog in `mode` (`pg_dbfile::checkpoint`: the named statement `wal_checkpoint(<mode>)`
+/// on the calling thread, its result row, and the log file's size around it) and records it as the event
+/// `catalog.checkpoint`, with `caller`, the code that asked for it (a lane's round, a removal, the close). The record is
+/// `info` when the log held anything or the checkpoint could not finish, `debug` for one that found the log empty.
+pub(crate) fn checkpoint(conn: &Connection, mode: CheckpointMode, caller: &str) -> rusqlite::Result<Checkpoint> {
+    let done = pg_dbfile::checkpoint(conn, mode)?;
+    record_checkpoint(&done, caller);
+    Ok(done)
+}
+
+/// Records the checkpoint `done` as the event `catalog.checkpoint` (see [`checkpoint`]).
+fn record_checkpoint(done: &Checkpoint, caller: &str) {
+    let ms = done.time.as_secs_f64() * 1000.0;
+    let (mode, busy, log_frames, ckpt_frames) = (done.mode.key(), done.busy, done.log_frames, done.ckpt_frames);
+    let (wal_bytes_before, wal_bytes_after) = (done.wal_bytes_before, done.wal_bytes_after);
+    let frames_left = done.frames_left();
+    if done.log_frames > 0 || done.busy {
+        tracing::info!(
+            caller,
+            mode,
+            busy,
+            log_frames,
+            ckpt_frames,
+            frames_left,
+            wal_bytes_before,
+            wal_bytes_after,
+            ms,
+            "catalog.checkpoint"
+        );
+    } else {
+        tracing::debug!(
+            caller,
+            mode,
+            busy,
+            log_frames,
+            ckpt_frames,
+            frames_left,
+            wal_bytes_before,
+            wal_bytes_after,
+            ms,
+            "catalog.checkpoint"
+        );
+    }
+}
+
+/// The name of the calling thread's current span, as the `caller` of a record whose caller did not say: the span the work
+/// runs in (a lane's `round`, a pass) names it well enough. `"unnamed"` outside every span.
+pub(crate) fn caller_here() -> &'static str {
+    tracing::Span::current().metadata().map_or("unnamed", |meta| meta.name())
 }
 
 /// A transaction that writes: it takes its turn at the file's write gate (arrival order, within this process), then the
@@ -234,30 +284,38 @@ pub(crate) fn durable_transaction(conn: &Connection) -> rusqlite::Result<WriteTx
 }
 
 fn begin(conn: &Connection, durable: bool) -> rusqlite::Result<WriteTx<'_>> {
-    // The wait for the lock, the gate's line and the retries included: timed whether or not the transaction begins.
-    let span_wait = pg_span::tally_timer(CLASS_TX_WAIT);
-    // The turn at the file's gate comes first: a thread in line holds neither the sync level nor the SQLite lock.
-    let turn = take_turn(conn)?;
+    // The turn at the file's gate comes first: a thread in line holds neither the sync level nor the SQLite lock. Its wait
+    // is `catalog.tx.gate`, timed whether or not the turn comes.
+    let turn = {
+        let _gate = pg_span::tally_timer(CLASS_TX_GATE);
+        take_turn(conn)?
+    };
     // The sync level is set before the transaction begins (its commit is the one it governs), and restored when the
     // transaction ends, however it ends: a failed begin drops the guard here.
-    let mut durable = durable.then(|| Durable::set(conn)).transpose()?;
-    loop {
-        match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
-            Ok(inner) => {
-                drop(span_wait);
-                return Ok(WriteTx {
-                    inner,
-                    _hold: Hold::begin(),
-                    span_hold: pg_span::tally_timer(CLASS_TX_HOLD),
-                    _durable: durable.take(),
-                    _holder: HolderMark::begin(conn),
-                    _gate: turn,
-                });
+    let durable = durable.then(|| Durable::set(conn)).transpose()?;
+    // The wait for SQLite's lock: the busy timeout inside each `BEGIN IMMEDIATE` and the patience's retries between them,
+    // `catalog.tx.busy`. Parked as a whole: the thread waits by design for the holder of the lock.
+    let inner = {
+        let _busy = pg_span::tally_timer(CLASS_TX_BUSY);
+        let _parked = pg_span::parked_for(WRITE_LOCK_WAIT);
+        loop {
+            match Transaction::new_unchecked(conn, TransactionBehavior::Immediate) {
+                Ok(inner) => break inner,
+                Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && keep_waiting() => {}
+                Err(e) => return Err(e),
             }
-            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) && keep_waiting() => {}
-            Err(e) => return Err(e),
         }
-    }
+    };
+    // The holder is named before the hold's timer starts, so the step it names is the caller's, not the hold's own.
+    let holder = WriteHolder::begin(conn);
+    Ok(WriteTx {
+        inner,
+        _hold: Hold::begin(),
+        span_hold: pg_span::tally_timer(CLASS_TX_HOLD),
+        _durable: durable,
+        _holder: holder,
+        _gate: turn,
+    })
 }
 
 /// A connection held at `synchronous = FULL` (a durable transaction's commit), back at the catalog's `NORMAL` when dropped
@@ -290,7 +348,7 @@ pub(crate) struct WriteTx<'c> {
     /// The sync level a [`durable_transaction`] set, restored after the transaction ends.
     _durable: Option<Durable<'c>>,
     /// Clears the database's write-lock marker when the transaction ends.
-    _holder: HolderMark,
+    _holder: WriteHolder,
     /// The gate's turn, passed on last: after the marker is cleared, so the next holder's marker is not cleared by this one.
     _gate: Option<GateTurn>,
 }
@@ -311,7 +369,11 @@ impl WriteTx<'_> {
         // The connection's cache is read before the commit, between statements; the reading is the batch's own.
         crate::cache::sample(&inner);
         let span_commit = pg_span::tally_timer(CLASS_TX_COMMIT);
-        let result = inner.commit();
+        // The commit is a statement of its own for the watchdog: its WAL writes and sync can take long, with no steps.
+        let result = {
+            let _statement = pg_span::in_statement("commit");
+            inner.commit()
+        };
         drop(span_commit);
         drop(span_hold);
         // Locals drop in reverse declaration order, which would pass the gate on first: the ends are taken in the order
@@ -459,12 +521,19 @@ mod tests {
         holder.execute_batch("COMMIT").unwrap();
     }
 
+    /// The `since` of a holder text (`held by pulse N since X ms, …`) whose pulse is `serial`, if the text is one.
+    fn holder_since(text: &str, serial: u64) -> Option<u64> {
+        let prefix = format!("held by pulse {serial} since ");
+        text.strip_prefix(prefix.as_str())?.split(" ms").next()?.parse().ok()
+    }
+
     /// The holder registry while a write waits. A first catalog's write transaction holds the lock; a second catalog on the
-    /// same file waits for it on its own thread, on a connection with no busy timeout of its own, so the wait is the
-    /// catalog's retry loop (`keep_waiting`). While the waiter waits, the registry names the first transaction's holder:
-    /// its pulse, and the time its hold began. The waiter's wait is one occurrence on its scope's tally. When the first
-    /// transaction ends, the waiter begins and is named in its turn, and the name goes when its transaction does. The
-    /// handshakes are channels, each received with a bound; nothing here sleeps for correctness.
+    /// same file waits for it on its own thread. Both are in this process, so the waiter waits at the file's write gate
+    /// (`catalog.tx.gate`), parked for the write lock. While the waiter waits, the registry names the first transaction's
+    /// holder: its pulse, the time its hold began, and the span it began in. The waiter's wait is one occurrence on its
+    /// scope's gate tally. When the first transaction ends, the waiter begins and is named in its turn, and the name goes
+    /// when its transaction does. The handshakes are channels, each received with a bound; nothing here sleeps for
+    /// correctness.
     #[test]
     fn a_write_transaction_names_its_holder_while_it_holds_the_lock() {
         use std::sync::mpsc;
@@ -484,12 +553,14 @@ mod tests {
             // The waiter's span: its tally scope is where its wait is counted.
             let scope = pg_span::pg_span!(tracing::Level::INFO, "pass.write-wait", tally_scope = true);
             let waiter_scope = scope.clone();
-            let (waiting_tx, waiting_rx) = mpsc::channel::<()>();
+            let (waiting_tx, waiting_rx) = mpsc::channel::<u64>();
             let (begun_tx, begun_rx) = mpsc::channel::<u64>();
             let (release_tx, release_rx) = mpsc::channel::<()>();
 
+            // The holder begins in a span of its own, which its holder text names.
+            let holder_span = tracing::info_span!("test.write-holder");
             let before = pg_span::mono_ms();
-            let holder = write_transaction(&first.conn).unwrap();
+            let holder = holder_span.in_scope(|| write_transaction(&first.conn).unwrap());
             let after = pg_span::mono_ms();
             let me = pg_span::current().expect("the test thread has a pulse").serial();
 
@@ -501,7 +572,7 @@ mod tests {
                         until: Instant::now() + Duration::from_secs(30),
                     });
                     let serial = pg_span::current().map_or(0, |pulse| pulse.serial());
-                    waiting_tx.send(()).unwrap();
+                    waiting_tx.send(serial).unwrap();
                     let tx = write_transaction(&second.conn).expect("the waiter begins once the holder lets go");
                     begun_tx.send(serial).unwrap();
                     // Holds its transaction until the test has read the registry; a dropped sender ends the hold too.
@@ -509,30 +580,109 @@ mod tests {
                     drop(tx);
                 });
 
-                waiting_rx.recv_timeout(Duration::from_secs(30)).expect("the waiter reached its write");
+                let waiting = waiting_rx.recv_timeout(Duration::from_secs(30)).expect("the waiter reached its write");
+                // In the gate's line, the waiter is parked for the write lock: a wait by design, not a stall.
+                let parked = || {
+                    pg_span::snapshot().iter().any(|pulse| {
+                        pulse.serial() == waiting && pulse.is_parked() && pulse.wait_reason() == Some(WRITE_LOCK_WAIT)
+                    })
+                };
+                pg_testkit::wait_until(Duration::from_secs(30), || "the waiter to park for the write lock", &parked);
                 let text = named().expect("the registry names the holder while it holds the lock");
-                let prefix = format!("held by pulse {me} since ");
-                let since = text
-                    .strip_prefix(prefix.as_str())
-                    .and_then(|rest| rest.strip_suffix(" ms"))
-                    .and_then(|ms| ms.parse::<u64>().ok());
                 assert!(
-                    since.is_some_and(|since| before <= since && since <= after),
+                    holder_since(&text, me).is_some_and(|since| before <= since && since <= after),
                     "{text}: the hold began between {before} and {after} ms"
                 );
+                assert!(text.contains(", span test.write-holder"), "{text}: the span the hold began in");
                 assert!(begun_rx.try_recv().is_err(), "the waiter does not begin while the holder holds the lock");
 
                 drop(holder);
                 let waiter = begun_rx.recv_timeout(Duration::from_secs(30)).expect("the waiter begins");
                 assert_ne!(waiter, me, "the waiter is another thread");
-                let wait = pg_span::tally_handle(&scope, CLASS_TX_WAIT).totals().expect("the scope tallies its waits");
-                assert_eq!(wait.count, 1, "one wait, however many tries it took: {wait:?}");
-                assert!(wait.total_ms > 0.0, "the wait took time: {wait:?}");
+                assert!(!parked(), "the waiter is no longer parked once it begins");
+                let gate = pg_span::tally_handle(&scope, CLASS_TX_GATE).totals().expect("the scope tallies its waits");
+                assert_eq!(gate.count, 1, "one wait at the gate, however long: {gate:?}");
+                assert!(gate.total_ms > 0.0, "the wait at the gate took time: {gate:?}");
+                let busy = pg_span::tally_handle(&scope, CLASS_TX_BUSY).totals().expect("the scope tallies its waits");
+                assert_eq!(busy.count, 1, "one begin, with the gate's turn taken: {busy:?}");
                 let text = named().expect("the waiter's transaction is named");
-                assert!(text.starts_with(format!("held by pulse {waiter} since ").as_str()), "{text}");
+                assert!(holder_since(&text, waiter).is_some(), "{text}");
                 release_tx.send(()).unwrap();
             });
             assert_eq!(named(), None, "the name goes with the waiter's transaction");
+        });
+    }
+
+    /// A lock the gate does not see (a connection outside the catalog's transactions, as another process's would be) is
+    /// waited for in the busy loop: the wait is `catalog.tx.busy`, while the gate's turn came at once. The holder is a raw
+    /// `BEGIN IMMEDIATE`, released after a pause the waiter's patience outlasts.
+    #[test]
+    fn a_lock_the_gate_does_not_see_is_waited_for_as_busy() {
+        pg_testkit::capture(|| {
+            let (_setup, holder, mine) = two_connections("write-busy-split");
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let scope = pg_span::pg_span!(tracing::Level::INFO, "pass.write-busy", tally_scope = true);
+            let entered = scope.enter();
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                holder.execute_batch("COMMIT").unwrap();
+            });
+            let _patience = wait_for_writers(Patience {
+                stop: Arc::new(AtomicBool::new(false)),
+                until: Instant::now() + Duration::from_secs(30),
+            });
+            let tx = write_transaction(&mine).unwrap();
+            tx.execute("INSERT INTO t (x) VALUES (1)", []).unwrap();
+            tx.commit().unwrap();
+            drop(entered);
+            releaser.join().unwrap();
+            let totals =
+                |class| pg_span::tally_handle(&scope, class).totals().expect("the scope tallies the transaction");
+            let (gate, busy, hold, commit) =
+                (totals(CLASS_TX_GATE), totals(CLASS_TX_BUSY), totals(CLASS_TX_HOLD), totals(CLASS_TX_COMMIT));
+            assert_eq!((gate.count, busy.count, hold.count, commit.count), (1, 1, 1, 1), "one of each per transaction");
+            assert!(busy.total_ms >= 100.0, "the wait for the lock is the busy one: {busy:?}");
+            assert!(gate.total_ms < busy.total_ms, "the gate's turn came at once: {gate:?} against {busy:?}");
+        });
+    }
+
+    /// A checkpoint is recorded as `catalog.checkpoint`, with its caller, its mode and SQLite's row, and the log's size
+    /// before it; a truncate's record says the log file is empty after it.
+    #[test]
+    fn a_checkpoint_is_recorded_with_its_caller_and_its_row() {
+        let ((), records) = pg_testkit::capture(|| {
+            let (_setup, _holder, mine) = two_connections("checkpoint-record");
+            for i in 0..20 {
+                mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap();
+            }
+            let done = checkpoint(&mine, CheckpointMode::Passive, "test.checkpoint-record").unwrap();
+            assert!(!done.busy && done.log_frames > 0 && done.ckpt_frames == done.log_frames, "{done:?}");
+            checkpoint_truncate_by(&mine, "test.checkpoint-record").unwrap();
+        });
+        let ours: Vec<_> = records
+            .iter()
+            .filter(|r| r.field("message") == Some("catalog.checkpoint"))
+            .filter(|r| r.field("caller") == Some("test.checkpoint-record"))
+            .collect();
+        assert_eq!(ours.len(), 2, "{records:?}");
+        let passive = ours.first().unwrap();
+        assert_eq!(passive.level, tracing::Level::INFO, "the log held frames");
+        assert_eq!(passive.field("mode"), Some("passive"));
+        assert_eq!(passive.field("busy"), Some("false"));
+        assert_eq!(passive.field("log_frames"), passive.field("ckpt_frames"));
+        assert!(passive.field("wal_bytes_before").and_then(|b| b.parse::<u64>().ok()).is_some_and(|b| b > 0));
+        let truncate = ours.get(1).unwrap();
+        assert_eq!(truncate.field("mode"), Some("truncate"));
+        assert_eq!(truncate.field("wal_bytes_after"), Some("0"));
+    }
+
+    /// The caller of a record whose caller did not say is the current span's name, and `unnamed` outside every span.
+    #[test]
+    fn the_caller_here_is_the_current_span() {
+        pg_testkit::capture(|| {
+            assert_eq!(caller_here(), "unnamed");
+            let span = tracing::info_span!("test.caller-here");
+            assert_eq!(span.in_scope(caller_here), "test.caller-here");
         });
     }
 

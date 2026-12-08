@@ -90,6 +90,27 @@ fn an_unreadable_file_stays_due_for_the_next_pass() -> Result<()> {
     Ok(())
 }
 
+/// The borders pass in the run's log (section 3.6 of the import tracing plan): `borders.find` is covered by its steps (the
+/// setup, the pipeline's, the finish), its flows balance (every file fed is found, none, undecodable, unreadable, changed
+/// or stopped), and it says what it ran with (`borders.config`) and what it did (`borders.finished`).
+#[test]
+fn the_borders_pass_is_covered_by_its_steps_and_its_flows_balance() -> Result<()> {
+    let _one = ONE_PASS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_a, _png, mut c) = imported("borders-coverage")?;
+    let (found, records) = pg_testkit::capture_records(|| {
+        pg_borders::find(&mut c, &common::mounts(), &opts(), &pg_catalog::VolumeSet::All, &Control::new())
+    });
+    let stats = found.unwrap();
+    assert_eq!((stats.files, stats.stored, stats.complete), (1, 1, true));
+    pg_testkit::assert_coverage(&records, "borders.find", 0.8);
+    let text: Vec<String> = records.iter().map(ToString::to_string).collect();
+    assert!(!text.iter().any(|r| r.contains("flow imbalance")), "the pass's flows balance");
+    assert!(text.iter().any(|r| r.contains("borders.flow.fed")), "the fed flow is tallied");
+    assert!(text.iter().any(|r| r.contains("borders.config")), "the pass says what it runs with");
+    assert!(text.iter().any(|r| r.contains("borders.finished")), "the pass says what it did");
+    Ok(())
+}
+
 /// A file that doesn't decode is stored as having none, so the pass doesn't look at it again until it changes, and the
 /// ledger has it; once its borders are found (here, looked for again as an analysis made again asks) it leaves it.
 #[test]

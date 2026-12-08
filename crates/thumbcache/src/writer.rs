@@ -3,16 +3,101 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use pg_dbfile::WriteHolder;
 use pg_jobs::events::Bus;
 use pg_jobs::service::{Service, Waker, Woke};
 use pg_model::ids::FileId;
+use pg_model::num::count_u64;
 use pg_model::size::ThumbHeight;
+use pg_span::Class as Step;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+/// The ops queued for every cache's writer in this process, not yet taken: the `thumbcache.queue` gauge. One count for
+/// the process (a process has one cache open, two at most while it changes its home), kept by the queues' pushes and pops.
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// The ops queued for the writers now (the `thumbcache.queue` gauge's reader).
+pub(crate) fn queued() -> u64 {
+    QUEUED.load(Ordering::Relaxed)
+}
+
+/// `n` ops left a queue (taken, shed, or dropped at its close).
+fn dequeued(n: usize) {
+    let n = count_u64(n);
+    // A count that would go below zero is clamped: the gauge is a reading, not an invariant.
+    // A compare-exchange loop: `fetch_update` is deprecated on newer toolchains and `try_update` is past the MSRV.
+    let mut q = QUEUED.load(Ordering::Relaxed);
+    while let Err(now) = QUEUED.compare_exchange_weak(q, q.saturating_sub(n), Ordering::Relaxed, Ordering::Relaxed) {
+        q = now;
+    }
+}
+
+/// The writer's steps, each a tally of its span (`thumbcache.writer`, the writer thread's scope for its life). An op is
+/// one exclusive step of the writer's thread (`thumbcache.op.<op>`), named as the statement the thread is in
+/// (`thumbcache.<op>`); a store's transaction, eviction and commit are nested steps of its op.
+const OP_PUT: Step = Step::step("thumbcache.op.put");
+/// The on-demand thumbnails stored together (`PutOne`s in a row).
+const OP_PUT_ONES: Step = Step::step("thumbcache.op.put_ones");
+/// A touch recorded (no write: the touches are written by a flush).
+const OP_TOUCH: Step = Step::step("thumbcache.op.touch");
+/// A retag of a file's thumbnails.
+const OP_RETAG: Step = Step::step("thumbcache.op.retag");
+/// A file's thumbnails forgotten.
+const OP_FORGET: Step = Step::step("thumbcache.op.forget");
+/// Many files' thumbnails forgotten, in chunks.
+const OP_FORGET_MANY: Step = Step::step("thumbcache.op.forget_many");
+/// One height's thumbnail of a file forgotten.
+const OP_FORGET_HEIGHT: Step = Step::step("thumbcache.op.forget_height");
+/// A pass's checkpoint stored.
+const OP_CHECKED: Step = Step::step("thumbcache.op.checked");
+/// A pass's walks stored.
+const OP_WALKS: Step = Step::step("thumbcache.op.walks");
+/// A rejected batch's memo stored.
+const OP_RECORD_FULL: Step = Step::step("thumbcache.op.record_full");
+/// One bounded pass of shrinking.
+const OP_SHRINK: Step = Step::step("thumbcache.op.shrink");
+/// A flush of the touches a caller waits for.
+const OP_FLUSH: Step = Step::step("thumbcache.op.flush");
+/// The day's check queued (no work of its own: its chunks are [`HEAL_CHUNK`]).
+const OP_HEAL_IF_DUE: Step = Step::step("thumbcache.op.heal_if_due");
+/// The touches written when they fall due, between the ops.
+const TOUCHES: Step = Step::step("thumbcache.touches");
+/// One chunk of the day's check of the totals (`maintenance::heal_chunk`), between the ops.
+const HEAL_CHUNK: Step = Step::step("thumbcache.heal_chunk");
+/// A store's transaction up to its commit: the replaced entries dropped, the totals read, eviction, the inserts. Items:
+/// the thumbnails.
+const PUT_TX: Step = Step::nested("thumbcache.put.tx");
+/// An eviction inside a store's transaction. Items: the bytes freed.
+const EVICT: Step = Step::nested("thumbcache.evict");
+/// A store's commit (an eviction slice's commit included).
+const PUT_COMMIT: Step = Step::nested("thumbcache.put.commit");
+/// One chunk of a forget of many files, its own transaction. Items: the files.
+const FORGET_CHUNK_STEP: Step = Step::nested("thumbcache.forget_chunk");
+
+/// The step and the statement name of an op.
+fn op_step(op: &Op) -> (Step, &'static str) {
+    match op {
+        Op::Put { .. } => (OP_PUT, "thumbcache.put"),
+        Op::PutOne(_) => (OP_PUT_ONES, "thumbcache.put_ones"),
+        Op::Touch(_) => (OP_TOUCH, "thumbcache.touch"),
+        Op::Retag { .. } => (OP_RETAG, "thumbcache.retag"),
+        Op::Forget { .. } => (OP_FORGET, "thumbcache.forget"),
+        Op::ForgetMany { .. } => (OP_FORGET_MANY, "thumbcache.forget_many"),
+        Op::ForgetHeight { .. } => (OP_FORGET_HEIGHT, "thumbcache.forget_height"),
+        Op::Checked { .. } => (OP_CHECKED, "thumbcache.checked"),
+        Op::Walks { .. } => (OP_WALKS, "thumbcache.walks"),
+        Op::RecordFull { .. } => (OP_RECORD_FULL, "thumbcache.record_full"),
+        Op::Shrink(_) => (OP_SHRINK, "thumbcache.shrink"),
+        Op::Flush(_) => (OP_FLUSH, "thumbcache.flush"),
+        Op::HealIfDue => (OP_HEAL_IF_DUE, "thumbcache.heal_if_due"),
+    }
+}
 
 use crate::config::TOUCH_FLUSH;
 use crate::maintenance::{Drift, HealStep, heal_chunk, shrink};
@@ -26,12 +111,12 @@ const EVICT_SLACK_MAX: i64 = 64 << 20;
 
 /// How many thumbnails made on demand (`Op::PutOne`) one transaction stores. A grid that fills with misses queues one
 /// op each: a transaction (and its commit) per thumbnail was the writer's overhead.
-const PUT_ONES_MAX: usize = 32;
+pub(crate) const PUT_ONES_MAX: usize = 32;
 
 /// The payload bytes of the thumbnails made on demand that the queue may hold. Past it the oldest are dropped: a thumbnail
 /// still shown is made again when it is next needed (`ThumbCache::put` is a best-effort store), so a writer that stalls
 /// costs work, not memory. (A deviation from the plan's bound only in that a drop is not an error: nothing is reported.)
-const PUT_ONE_BYTES_MAX: usize = 32 << 20;
+pub(crate) const PUT_ONE_BYTES_MAX: usize = 32 << 20;
 
 /// Entries deleted per step of an eviction (`evict`): one step's victims are held together in RAM, and a step is one bounded
 /// run of deletes.
@@ -39,7 +124,7 @@ const EVICT_STEP_VICTIMS: usize = 1024;
 
 /// No transaction evicts much more than this: a cache far over its cap (the cap lowered) is brought down in slices,
 /// each its own transaction, so the file is never locked for long (another process waits `pg_dbfile::BUSY_TIMEOUT` at most).
-const EVICT_SLICE: i64 = if cfg!(test) { 1000 } else { 256 << 20 };
+pub(crate) const EVICT_SLICE: i64 = if cfg!(test) { 1000 } else { 256 << 20 };
 
 pub(crate) struct Store {
     /// The cache file's read connections, shared by every reader (`ReaderPool`).
@@ -67,6 +152,7 @@ impl Queue {
     /// Takes the front op. A `PutOne` leaves the byte count with it.
     fn pop(&mut self) -> Option<Op> {
         let op = self.ops.pop_front()?;
+        dequeued(1);
         if let Op::PutOne(thumb) = &op {
             self.put_one_bytes = self.put_one_bytes.saturating_sub(thumb.data.len());
         }
@@ -78,6 +164,7 @@ impl Queue {
         while self.put_one_bytes > PUT_ONE_BYTES_MAX {
             let Some(at) = self.ops.iter().position(|op| matches!(op, Op::PutOne(_))) else { break };
             if let Some(Op::PutOne(thumb)) = self.ops.remove(at) {
+                dequeued(1);
                 self.put_one_bytes = self.put_one_bytes.saturating_sub(thumb.data.len());
             }
             tracing::debug!("thumbcache.put_one_shed");
@@ -101,6 +188,7 @@ impl Inbox {
             queue.put_one_bytes += thumb.data.len();
         }
         queue.ops.push_back(op);
+        QUEUED.fetch_add(1, Ordering::Relaxed);
         queue.shed_put_ones();
         true
     }
@@ -137,6 +225,7 @@ impl Drop for Closing<'_> {
         queue.open = false;
         let dropped = queue.ops.len();
         queue.ops.clear();
+        dequeued(dropped);
         queue.put_one_bytes = 0;
         drop(queue);
         if dropped > 0 {
@@ -242,8 +331,10 @@ impl Touches {
         if self.ids.is_empty() {
             return Ok(());
         }
+        let _named = pg_span::in_statement("thumbcache.touches");
         let written =
             conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(Error::from).and_then(|tx| {
+                let _holder = WriteHolder::begin(&tx);
                 self.write(&tx)?;
                 Ok(tx.commit()?)
             });
@@ -322,10 +413,15 @@ impl Failing {
 pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event>, waker: &Waker<'_>) {
     // However the loop ends, the queue closes: no caller is left waiting for an answer that won't come.
     let _closing = Closing(inbox);
+    // The writer's span, for its life: the scope of its steps (`thumbcache.op.*`, its transactions, its heal chunks), so
+    // a snapshot shows what the writer is doing and how its time went, whichever pass is waiting on it.
+    let span = pg_span::pg_span!(tracing::Level::INFO, "thumbcache.writer", tally_scope = true);
+    let _entered = span.enter();
     let mut touches = Touches::default();
     let mut failing = Failing::default();
     // Whether the day's check is running. While it runs the loop does not wait for ops: its chunks are the work then.
     let mut healing = false;
+    let mut ops: u64 = 0;
     loop {
         // Read before the queue: `close` closes the queue before it quits, so a quit seen here means nothing more
         // will be queued, and an empty queue after it is the end.
@@ -335,14 +431,23 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
             Some(Op::PutOne(thumb)) => {
                 let mut thumbs = vec![thumb];
                 thumbs.extend(inbox.next_puts(PUT_ONES_MAX - 1));
+                ops += 1;
+                let mut step = pg_span::tally_timer(OP_PUT_ONES);
+                step.items(count_u64(thumbs.len()));
+                let _named = pg_span::in_statement("thumbcache.put_ones");
                 put_ones(&mut conn, &thumbs, &mut touches, &mut failing, events);
             }
-            Some(op) => apply(op, &mut conn, &mut touches, &mut failing, &mut healing, events),
+            Some(op) => {
+                ops += 1;
+                apply(op, &mut conn, &mut touches, &mut failing, &mut healing, events);
+            }
             None if quitting => break,
             // The check's next chunk is the work when the queue is empty (below); the loop does not wait.
             None if healing => {}
             None => {
-                if waker.wait(touches.due()) == Woke::Idle {
+                if waker.wait_for(touches.due(), "thumbcache.ops") == Woke::Idle {
+                    let mut step = pg_span::tally_timer(TOUCHES);
+                    step.items(count_u64(touches.ids.len()));
                     failing.touches(touches.flush(&mut conn), events);
                 }
             }
@@ -351,19 +456,33 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
             heal_step(&mut conn, &mut healing, events);
             // The loop does not wait while the check runs, so the touches are flushed when they fall due here.
             if touches.due() == Some(Duration::ZERO) {
+                let mut step = pg_span::tally_timer(TOUCHES);
+                step.items(count_u64(touches.ids.len()));
                 failing.touches(touches.flush(&mut conn), events);
             }
         }
     }
+    span.record("items", ops);
     failing.touches(touches.flush(&mut conn), events);
     // The writer's last act: the WAL merged into the file, so the file is whole even if the process ends before the
     // readers close (the last connection to close deletes the WAL, and a reader may still be open). A merge that a reader
     // kept from finishing is told as one that failed.
-    match pg_dbfile::merge_wal(&conn) {
-        Ok(pg_dbfile::Merge::Complete) => {}
-        Ok(pg_dbfile::Merge::Busy) => {
-            tracing::trace!("thumbcache.wal_busy");
-            events.publish(Event::WalNotMerged { error: "a reader kept the log from being merged".to_string() });
+    match pg_dbfile::checkpoint(&conn, pg_dbfile::CheckpointMode::Truncate) {
+        Ok(done) => {
+            tracing::info!(
+                caller = "thumbcache.close",
+                busy = done.busy,
+                log_frames = done.log_frames,
+                ckpt_frames = done.ckpt_frames,
+                wal_bytes_before = done.wal_bytes_before,
+                wal_bytes_after = done.wal_bytes_after,
+                ms = u64::try_from(done.time.as_millis()).unwrap_or(u64::MAX),
+                "thumbcache.checkpoint"
+            );
+            if done.busy {
+                tracing::trace!("thumbcache.wal_busy");
+                events.publish(Event::WalNotMerged { error: "a reader kept the log from being merged".to_string() });
+            }
         }
         Err(e) => {
             pg_platform::diag::failure("wal_not_merged", &format!("{e:#}"));
@@ -379,7 +498,13 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
 /// file aside and makes it anew; the file is not moved aside here, since it is open. Any other failure is retried at the
 /// next open, as it was.
 fn heal_step(conn: &mut Connection, healing: &mut bool, events: &Bus<Event>) {
-    match heal_chunk(conn) {
+    let _step = pg_span::tally_timer(HEAL_CHUNK);
+    let _named = pg_span::in_statement("thumbcache.heal_chunk");
+    let chunk = {
+        let _holder = WriteHolder::begin(conn);
+        heal_chunk(conn)
+    };
+    match chunk {
         Ok(HealStep::Chunk { fixed: false }) => {}
         Ok(HealStep::Chunk { fixed: true }) => tracing::warn!("thumbcache.chunk_fixed"),
         Ok(HealStep::Done(drift)) => {
@@ -427,6 +552,23 @@ fn apply(
     healing: &mut bool,
     events: &Bus<Event>,
 ) {
+    // The op is one step of the writer's thread, and the statement it is in, whatever it writes.
+    let (step, name) = op_step(&op);
+    let _step = pg_span::tally_timer(step);
+    let _named = pg_span::in_statement(name);
+    // The ops that write in one statement (or one short transaction of their own) hold the file's write lock for their
+    // whole step; a store and a forget of many name it per transaction (`put`, `forget_many_entries`).
+    let _holder = matches!(
+        op,
+        Op::Retag { .. }
+            | Op::Forget { .. }
+            | Op::ForgetHeight { .. }
+            | Op::Checked { .. }
+            | Op::Walks { .. }
+            | Op::RecordFull { .. }
+            | Op::Shrink(_)
+    )
+    .then(|| WriteHolder::begin(conn));
     match op {
         Op::Touch(id) => {
             touches.ids.insert(id);
@@ -539,8 +681,11 @@ fn put(
     let incoming: i64 = thumbs.iter().map(|t| i64::try_from(t.data.len()).unwrap_or(i64::MAX)).sum();
     // The cap is read inside the write transaction, the one the batch is written in, so the check and the write see the
     // same cache. Far over the cap: down to a slice of it first, a slice per transaction (each commits, and the next
-    // one is begun and read again).
+    // one is begun and read again). Each transaction names the writer as the file's write-lock holder while it is open.
+    let mut tx_step = pg_span::tally_timer(PUT_TX);
+    tx_step.items(count_u64(thumbs.len()));
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut holder = WriteHolder::begin(&tx);
     loop {
         let (total, cap_bytes) = total_and_cap(&tx)?;
         let excess = total + incoming - cap_bytes;
@@ -550,14 +695,19 @@ fn put(
         write_touches(&tx, touches, failing, events)?;
         // A slice is freed even when this batch can't fit in the end: a cache far over its cap comes down. `must` is 1, so
         // nothing is walked only when the other heights hold nothing.
-        let freed = evict(&tx, EVICT_SLICE, 1, keep_height)?;
-        tx.commit()?;
+        let freed = evict_step(&tx, EVICT_SLICE, 1, keep_height)?;
+        {
+            let _commit = pg_span::tally_timer(PUT_COMMIT);
+            tx.commit()?;
+        }
+        drop(holder);
         touches.clear();
         failing.touches(Ok(()), events);
         if freed == 0 {
             return Ok(false);
         }
         tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        holder = WriteHolder::begin(&tx);
     }
     {
         let mut replaced = tx.prepare_cached("DELETE FROM entries WHERE file_id = ?1 AND height = ?2")?;
@@ -573,10 +723,11 @@ fn put(
         write_touches(&tx, touches, failing, events)?;
         touched = true;
         // `must` is the excess: when the other heights hold less than that, nothing is walked and there is no room.
-        if evict(&tx, excess + (cap_bytes / 100).min(EVICT_SLACK_MAX), excess, keep_height)? < excess {
+        if evict_step(&tx, excess + (cap_bytes / 100).min(EVICT_SLACK_MAX), excess, keep_height)? < excess {
             // No room: store nothing (the replaced and evicted entries come back), but write the touches. If that
             // fails they stay queued for the next flush, which reports it.
             drop(tx);
+            drop(holder);
             tracing::debug!(batch = pg_model::num::count_u64(thumbs.len()), "thumbcache.put.no_room");
             failing.touches(touches.flush(conn), events);
             return Ok(false);
@@ -613,12 +764,27 @@ fn put(
             tracing::trace!(file = file_id.get(), height = height.get(), outcome = "stored", "thumbcache.put");
         }
     }
-    tx.commit()?;
+    {
+        let _commit = pg_span::tally_timer(PUT_COMMIT);
+        tx.commit()?;
+    }
+    drop(holder);
     if touched {
         touches.clear();
         failing.touches(Ok(()), events);
     }
     Ok(true)
+}
+
+/// [`evict`] as a step of its own (`thumbcache.evict`), its items the bytes it freed.
+fn evict_step(tx: &Transaction, target: i64, must: i64, keep_height: Option<ThumbHeight>) -> Result<i64> {
+    let mut step = pg_span::tally_timer(EVICT);
+    let freed = evict(tx, target, must, keep_height)?;
+    step.items(u64::try_from(freed).unwrap_or(0));
+    if freed > 0 {
+        tracing::debug!(freed, target, keep = keep_height.map(|h| h.get()), "thumbcache.evict");
+    }
+    Ok(freed)
 }
 
 fn total_and_cap(conn: &Connection) -> Result<(i64, i64)> {
@@ -776,7 +942,10 @@ pub(crate) const FORGET_CHUNK: usize = 256;
 /// The thumbnails of `file_ids` dropped, in transactions of [`FORGET_CHUNK`] files (`entries_removed` keeps the totals).
 fn forget_many_entries(conn: &mut Connection, file_ids: &[FileId]) -> Result<()> {
     for chunk in file_ids.chunks(FORGET_CHUNK) {
+        let mut step = pg_span::tally_timer(FORGET_CHUNK_STEP);
+        step.items(count_u64(chunk.len()));
         let tx = conn.transaction()?;
+        let _holder = WriteHolder::begin(&tx);
         {
             let mut delete = tx.prepare_cached("DELETE FROM entries WHERE file_id = ?1")?;
             for id in chunk {

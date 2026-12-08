@@ -32,6 +32,103 @@ use pg_platform::names::{set_path, shown};
 use pg_platform::native::NativePath;
 use pg_writeback::{ReplaceError, replace};
 
+use pg_model::num::count_u64;
+use pg_span::{Class as Step, Counts, TallyHandle, Unit};
+
+// The run's log of a save and a cut (section 3.7 of the import tracing plan). Each pass's span (`pass.crop`, `pass.cut`)
+// is the scope of its tallies. On the pass's thread, the plan is a step (`crop.plan`) with each file's catalog reads in
+// it (`crop.plan.source`). On the pipeline's workers, each file is a unit (`crop.file`) whose steps are nested in the
+// pipeline's: the presence check of a cut (`cut.present`, through the library's shared catalog), the check that the file
+// is still the one listed (`cut.check`), the cut itself (`crop.cut`), ExifTool's start and tag copy
+// (`crop.exiftool.start`, `crop.exiftool.copy`) and the write (`crop.write`).
+
+/// The plan of a pass: each file's source read from the catalog, and its job made. Items: the files asked for.
+const PLAN: Step = Step::step("crop.plan");
+/// One file's source read from the catalog (and, with none, why: `crop_gap`), inside the plan.
+const PLAN_SOURCE: Step = Step::nested("crop.plan.source");
+/// The threshold past which one file's crop is reported as an outlier, in milliseconds.
+const FILE_OUTLIER_MS: u32 = 5000;
+/// One file of a pass, on its worker: a unit, its steps the ones below. Items: the bytes read.
+const FILE: Step = Step::nested("crop.file").outlier_ms(FILE_OUTLIER_MS);
+/// A cut's check that the file is still in the library (`present`, which waits on the library's shared catalog).
+const PRESENT: Step = Step::nested("cut.present");
+/// The check that the file on disk is still the one listed (its size and time).
+const CHECK: Step = Step::nested("cut.check");
+/// The borders cut off the bytes read (`pg_edit::crop`). Items: the bytes read.
+const CUT: Step = Step::nested("crop.cut");
+/// The worker's ExifTool started, for its first file that needs its tags copied.
+const EXIFTOOL_START: Step = Step::nested("crop.exiftool.start");
+/// The original's tags copied by ExifTool onto the cut bytes.
+const EXIFTOOL_COPY: Step = Step::nested("crop.exiftool.copy");
+/// The cut written: the original replaced (a cut), or the copy published (a save). Items: the bytes written.
+const WRITE: Step = Step::nested("crop.write");
+
+/// The files a pass was asked for: the whole its other flows split.
+const FLOW_ASKED: Step = Step::flow("crop.flow.asked");
+/// Asked for while the Upgrade recomputes their borders' flags: queued again (D32).
+const FLOW_WAITING: Step = Step::flow("crop.flow.waiting");
+/// Not planned: nothing to cut, changed, missing, or offline when the plan read them.
+const FLOW_NOT_PLANNED: Step = Step::flow("crop.flow.not_planned");
+/// Planned, and cut: the copy saved, or the original cut.
+const FLOW_DONE: Step = Step::flow("crop.flow.done");
+/// Planned, and left as it was when its worker came to it (changed on disk, or no longer in the library).
+const FLOW_LEFT: Step = Step::flow("crop.flow.left");
+/// Planned, and failed.
+const FLOW_FAILED: Step = Step::flow("crop.flow.failed");
+/// Planned, and not run: a stop came first.
+const FLOW_NOT_RUN: Step = Step::flow("crop.flow.not_run");
+/// The flows the files asked for are split into.
+const FLOW_PARTS: &[&str] =
+    &[FLOW_WAITING.name, FLOW_NOT_PLANNED.name, FLOW_DONE.name, FLOW_LEFT.name, FLOW_FAILED.name, FLOW_NOT_RUN.name];
+
+/// The counts of a pass's flows, added to its span once the pass has run ([`Flows::add_to`]).
+#[derive(Default)]
+struct Flows {
+    asked: usize,
+    waiting: usize,
+    not_planned: usize,
+    done: usize,
+    left: usize,
+    failed: usize,
+    not_run: usize,
+}
+
+impl Flows {
+    /// Adds the counts to `span`'s flows and declares their balance: the pass ran to its end (a stop's files are
+    /// `not_run`), so every file asked for is in one part.
+    fn add_to(&self, span: &tracing::Span) {
+        for (class, n) in [
+            (FLOW_ASKED, self.asked),
+            (FLOW_WAITING, self.waiting),
+            (FLOW_NOT_PLANNED, self.not_planned),
+            (FLOW_DONE, self.done),
+            (FLOW_LEFT, self.left),
+            (FLOW_FAILED, self.failed),
+            (FLOW_NOT_RUN, self.not_run),
+        ] {
+            pg_span::tally_handle(span, class).add(None, count_u64(n));
+        }
+        pg_span::balance(span, FLOW_ASKED.name, FLOW_PARTS);
+    }
+}
+
+/// A file of a pass as a unit of its worker: a slow one is reported with its steps, its size and its format.
+fn file_unit<'a>(file: &'a TallyHandle, id: FileId, label: &'a dyn Fn() -> String) -> pg_span::UnitScope<'a> {
+    file.unit(Unit::File(id.get().cast_unsigned()), label)
+}
+
+/// The tags of `source` copied onto `dest` by the worker's ExifTool, started first if the worker has none yet: the start
+/// and the copy are steps of their own.
+fn copy_tags_timed(exiftool: &mut Option<ExifTool>, program: &OsStr, source: &Path, dest: &Path) -> Result<()> {
+    let tool = {
+        let _start = exiftool.is_none().then(|| pg_span::tally_timer(EXIFTOOL_START));
+        ExifTool::running(exiftool, program)?
+    };
+    let _copy = pg_span::tally_timer(EXIFTOOL_COPY);
+    tool.copy_tags(source, dest)?;
+    Ok(())
+}
+
 /// What a crop couldn't do: a step of the crop that failed (`Io`), a value it can't use (`Invalid`), the catalog, the
 /// edit, ExifTool or the write-back, or the pass's own pipeline failure (`Pass`).
 #[derive(Debug, thiserror::Error)]
@@ -211,9 +308,11 @@ pub fn save_with(
     opts: &Options,
     ctl: &Control,
 ) -> Result<Stats> {
-    // The pass's span in the run's log: its phase is its child, and the phase records what it did.
-    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.crop", pass = "crop");
+    // The pass's span in the run's log: its phase is its child, and the phase records what it did. It is the scope of the
+    // pass's tallies, and of the transactions made inside it.
+    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.crop", pass = "crop", tally_scope = true);
     let _pass = pass.enter();
+    let mut flows = Flows { asked: ids.len(), ..Flows::default() };
     let rules = catalog.rules();
     // The folder is chosen by the user. It is taken as the disk spells it, not as text: a lossy text form would write
     // the copies into a different folder from the one named.
@@ -236,15 +335,28 @@ pub fn save_with(
     // The files whose borders' flags the Upgrade is still recomputing (D32): not done, so queued again, not skipped.
     let mut waiting = Vec::new();
     let mut paths = PathArena::default();
+    let plan_tally = pg_span::tally_handle(&pass, PLAN);
+    let source_tally = pg_span::tally_handle(&pass, PLAN_SOURCE);
+    let mut plan_step = plan_tally.timer();
+    plan_step.items(count_u64(ids.len()));
     for &id in ids {
-        let Some(read) = pg_catalog::skip_while_upgrading(catalog.crop_source(id, &mut paths))? else {
+        // A pulse per file planned: two catalog reads each.
+        pg_span::tick();
+        let read = {
+            let _source = source_tally.timer();
+            pg_catalog::skip_while_upgrading(catalog.crop_source(id, &mut paths))?
+        };
+        let Some(read) = read else {
             waiting.push(id);
             continue;
         };
         let Some(source) = read else {
             // No source: the file went or changed since its borders were found, or it has nothing to crop (no borders, or
             // marked). Only the last is "nothing to crop".
-            let gap = catalog.crop_gap(id)?;
+            let gap = {
+                let _source = source_tally.timer();
+                catalog.crop_gap(id)?
+            };
             let outcome = if gap.missing {
                 stats.missing += 1;
                 "missing"
@@ -309,8 +421,25 @@ pub fn save_with(
         let out = paths.push(&out);
         jobs.push(Job { id, source, location, full, out });
     }
+    drop(plan_step);
+    flows.waiting = waiting.len();
+    flows.not_planned = stats.skipped + stats.changed + stats.missing + stats.offline;
+    pass.total(count_u64(jobs.len()));
+    pg_span::live(&pass).total(count_u64(jobs.len()));
+    tracing::info!(
+        asked = count_u64(ids.len()),
+        planned = count_u64(jobs.len()),
+        waiting = count_u64(waiting.len()),
+        skipped = count_u64(stats.skipped),
+        changed = count_u64(stats.changed),
+        missing = count_u64(stats.missing),
+        offline = count_u64(stats.offline),
+        "crop.plan"
+    );
     if jobs.is_empty() {
         stats.remaining = waiting;
+        flows.add_to(&pass);
+        finished("save", &pass, &stats.counts());
         return Ok(stats);
     }
 
@@ -318,6 +447,7 @@ pub fn save_with(
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
     let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let file_tally = pg_span::tally_handle(&pass, FILE);
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
         |job, native| {
@@ -327,6 +457,9 @@ pub fn save_with(
         || Ok::<CopyWorker, Error>(CopyWorker { exiftool: None, program: program.to_os_string() }),
         |worker: &mut CopyWorker, i, bytes| {
             let job = jobs.get(i).ok_or_else(|| Error::Invalid("an item outside the pass".into()))?;
+            let label = || format!("{} bytes, {:?}", bytes.len(), job.source.format);
+            let mut unit = file_unit(&file_tally, job.id, &label);
+            unit.items(count_u64(bytes.len()));
             write_copy(job, &paths, bytes, worker)
         },
         |i, result, len| {
@@ -339,14 +472,19 @@ pub fn save_with(
             match result {
                 Ok(Written::Saved) => {
                     stats.saved += 1;
+                    flows.done += 1;
+                    pg_span::live(&pass).items(1);
                     tracing::trace!(file = job.id.get(), outcome = "saved", "crop.save.file");
                 }
                 Ok(Written::Changed) => {
                     stats.changed += 1;
+                    flows.left += 1;
                     tracing::trace!(file = job.id.get(), outcome = "changed", "crop.save.file");
                 }
                 Err(e) => {
                     stats.failed += 1;
+                    flows.failed += 1;
+                    pg_span::live(&pass).failed(1);
                     *failed_by_class.entry(failure_class(&e)).or_default() += 1;
                     tracing::trace!(file = job.id.get(), outcome = "failed", "crop.save.file");
                     if stats.failures.len() < FAILURES_KEPT {
@@ -363,8 +501,77 @@ pub fn save_with(
         tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.save.failed");
     }
     stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
+    flows.not_run = stats.remaining.len();
     stats.remaining.extend(waiting);
+    flows.add_to(&pass);
+    pass.items(count_u64(stats.saved));
+    pass.failed(count_u64(stats.failed));
+    finished("save", &pass, &stats.counts());
     Ok(stats)
+}
+
+/// A pass's counts, for its `crop.finished` record.
+struct Counted {
+    saved: usize,
+    skipped: usize,
+    changed: usize,
+    missing: usize,
+    offline: usize,
+    failed: usize,
+    remaining: usize,
+    cut: usize,
+}
+
+impl Stats {
+    /// The counts of a save.
+    fn counts(&self) -> Counted {
+        Counted {
+            saved: self.saved,
+            skipped: self.skipped,
+            changed: self.changed,
+            missing: self.missing,
+            offline: self.offline,
+            failed: self.failed,
+            remaining: self.remaining.len(),
+            cut: 0,
+        }
+    }
+}
+
+impl CutStats {
+    /// The counts of a cut (a cut has no `changed` nor `missing` of its own: both are `skipped`).
+    fn counts(&self) -> Counted {
+        Counted {
+            saved: self.saved,
+            skipped: self.skipped,
+            changed: 0,
+            missing: 0,
+            offline: self.offline,
+            failed: self.failed,
+            remaining: self.remaining.len(),
+            cut: self.cut.len(),
+        }
+    }
+}
+
+/// The info record of a pass that ran (`crop.finished`): every count, and the pass's steps' totals as far as the
+/// pass's span has them.
+fn finished(mode: &'static str, pass: &tracing::Span, counts: &Counted) {
+    let spent = |class| pg_span::tally_handle(pass, class).totals().map_or(0.0, |t| t.total_ms);
+    tracing::info!(
+        mode,
+        saved = count_u64(counts.saved),
+        skipped = count_u64(counts.skipped),
+        changed = count_u64(counts.changed),
+        missing = count_u64(counts.missing),
+        offline = count_u64(counts.offline),
+        failed = count_u64(counts.failed),
+        remaining = count_u64(counts.remaining),
+        cut = count_u64(counts.cut),
+        plan_ms = spent(PLAN),
+        exiftool_ms = spent(EXIFTOOL_COPY),
+        "crop.finished"
+    );
 }
 
 enum Written {
@@ -465,19 +672,30 @@ pub fn cut_with(
     present: &(dyn Fn(FileId) -> pg_catalog::Result<bool> + Sync),
 ) -> Result<CutStats> {
     // The pass's span in the run's log: its phase is its child, and the phase records what it did.
-    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.cut", pass = "cut");
+    let pass = pg_span::pg_span!(tracing::Level::INFO, "pass.cut", pass = "cut", tally_scope = true);
     let _pass = pass.enter();
     if !confirmed {
         return Err(Error::Invalid("the originals are changed only once the user has confirmed it".into()));
     }
     let rules = catalog.rules();
     let mut stats = CutStats::default();
+    let mut flows = Flows { asked: ids.len(), ..Flows::default() };
     let mut jobs = Vec::with_capacity(ids.len());
     // The originals whose borders' flags the Upgrade is still recomputing (D32): not cut yet, so queued again, not skipped.
     let mut waiting = Vec::new();
     let mut paths = PathArena::default();
+    let plan_tally = pg_span::tally_handle(&pass, PLAN);
+    let source_tally = pg_span::tally_handle(&pass, PLAN_SOURCE);
+    let mut plan_step = plan_tally.timer();
+    plan_step.items(count_u64(ids.len()));
     for &id in ids {
-        let Some(read) = pg_catalog::skip_while_upgrading(catalog.crop_source(id, &mut paths))? else {
+        // A pulse per file planned.
+        pg_span::tick();
+        let read = {
+            let _source = source_tally.timer();
+            pg_catalog::skip_while_upgrading(catalog.crop_source(id, &mut paths))?
+        };
+        let Some(read) = read else {
             waiting.push(id);
             continue;
         };
@@ -494,14 +712,30 @@ pub fn cut_with(
         };
         jobs.push(CutJob { id, source, location, full });
     }
+    drop(plan_step);
+    flows.waiting = waiting.len();
+    flows.not_planned = stats.skipped + stats.offline;
+    pass.total(count_u64(jobs.len()));
+    pg_span::live(&pass).total(count_u64(jobs.len()));
+    tracing::info!(
+        asked = count_u64(ids.len()),
+        planned = count_u64(jobs.len()),
+        waiting = count_u64(waiting.len()),
+        skipped = count_u64(stats.skipped),
+        offline = count_u64(stats.offline),
+        "cut.plan"
+    );
     if jobs.is_empty() {
         stats.remaining = waiting;
+        flows.add_to(&pass);
+        finished("cut", &pass, &stats.counts());
         return Ok(stats);
     }
 
     let phase = ctl.begin(PassPhase::Crop, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
     let mut done = vec![false; jobs.len()];
     let mut failed_by_class: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let file_tally = pg_span::tally_handle(&pass, FILE);
     pipeline::run(
         pipeline::Pass { items: &jobs, opts, ctl },
         |job, native| {
@@ -511,6 +745,9 @@ pub fn cut_with(
         || Ok::<CutWorker, Error>(CutWorker { exiftool: None, program: program.to_os_string() }),
         |worker: &mut CutWorker, i, bytes| {
             let job = jobs.get(i).ok_or_else(|| Error::Invalid("an item outside the pass".into()))?;
+            let label = || format!("{} bytes, {:?}", bytes.len(), job.source.format);
+            let mut unit = file_unit(&file_tally, job.id, &label);
+            unit.items(count_u64(bytes.len()));
             cut_original(job, &paths, bytes, worker, present)
         },
         |i, result, len| {
@@ -542,15 +779,20 @@ pub fn cut_with(
             match result {
                 Ok(CutWritten::Saved { .. }) => {
                     stats.saved += 1;
+                    flows.done += 1;
+                    pg_span::live(&pass).items(1);
                     tracing::trace!(file = job.id.get(), outcome = "saved", "crop.cut.file");
                 }
                 Ok(CutWritten::Skipped) => {
                     stats.skipped += 1;
+                    flows.left += 1;
                     tracing::trace!(file = job.id.get(), outcome = "skipped", "crop.cut.file");
                 }
                 // `Failed` is turned into an error above; the arm is here because the variant is in the type.
                 Err(e) | Ok(CutWritten::Failed(e)) => {
                     stats.failed += 1;
+                    flows.failed += 1;
+                    pg_span::live(&pass).failed(1);
                     *failed_by_class.entry(failure_class(&e)).or_default() += 1;
                     tracing::trace!(file = job.id.get(), outcome = "failed", "crop.cut.file");
                     if stats.failures.len() < FAILURES_KEPT {
@@ -567,7 +809,12 @@ pub fn cut_with(
         tracing::warn!(class = *class, count = pg_model::num::count_u64(*count), "crop.cut.failed");
     }
     stats.remaining = jobs.iter().zip(&done).filter(|(_, d)| !**d).map(|(j, _)| j.id).collect();
+    flows.not_run = stats.remaining.len();
     stats.remaining.extend(waiting);
+    flows.add_to(&pass);
+    pass.items(count_u64(stats.saved));
+    pass.failed(count_u64(stats.failed));
+    finished("cut", &pass, &stats.counts());
     Ok(stats)
 }
 
@@ -583,7 +830,12 @@ fn cut_original(
 ) -> Result<CutWritten> {
     // Removed since the pass chose it: its original is not written (a removal's files are the user's to be rid of). A check
     // that fails fails this file: its original is not written either.
-    if !present(job.id)? {
+    let present_now = {
+        // The library's catalog is shared (one lock for every worker and the lanes): the wait for it is in the step.
+        let _step = pg_span::tally_timer(PRESENT);
+        present(job.id)?
+    };
+    if !present_now {
         return Ok(CutWritten::Skipped);
     }
     let s = &job.source;
@@ -591,7 +843,11 @@ fn cut_original(
     if !still_listed(&path, s, bytes.len())? {
         return Ok(CutWritten::Skipped);
     }
-    let cropped = crop::cut(bytes, s.format, s.width, s.height, s.cut)?;
+    let cropped = {
+        let mut step = pg_span::tally_timer(CUT);
+        step.items(count_u64(bytes.len()));
+        crop::cut(bytes, s.format, s.width, s.height, s.cut)?
+    };
     let new = if cropped.metadata {
         cropped.bytes
     } else {
@@ -600,6 +856,8 @@ fn cut_original(
     let mut native = NativePath::default();
     set_path(&mut native, paths.get(job.full));
     let temp = temp_beside(&path, ".cut.pg-write").ok_or_else(|| Error::Invalid("a file without a name".into()))?;
+    let mut step = pg_span::tally_timer(WRITE);
+    step.items(count_u64(new.len()));
     match replace(&path, &native, &temp, &new, (s.size, s.mtime)) {
         Ok(after) => Ok(CutWritten::Saved { after }),
         // Nothing was copied into it: the original is as it was, but the replace was attempted.
@@ -631,7 +889,7 @@ fn with_tags(original: &Path, bytes: &[u8], exiftool: &mut Option<ExifTool>, pro
     let temp = tags_temp_beside(original).ok_or_else(|| Error::Invalid("a file without a name".into()))?;
     let guard = TempFile::new(&temp);
     std::fs::write(&temp, bytes).map_err(|e| io(format!("writing {}", shown(&temp)), e))?;
-    ExifTool::running(exiftool, program)?.copy_tags(original, &temp)?;
+    copy_tags_timed(exiftool, program, original, &temp)?;
     let tagged = std::fs::read(&temp).map_err(|e| io(format!("reading {}", shown(&temp)), e))?;
     drop(guard);
     Ok(tagged)
@@ -653,6 +911,7 @@ fn tags_temp_beside(path: &Path) -> Option<PathBuf> {
 /// Whether the file at `path` is still the source the pass listed: its size and mtime are the listed ones, and the bytes
 /// read are that size. A file changed since it was listed is left as it is.
 fn still_listed(path: &Path, source: &CropSource, read_len: usize) -> Result<bool> {
+    let _step = pg_span::tally_timer(CHECK);
     let now =
         pg_platform::file::stat(path).map_err(|e| io(format!("reading {}", pg_platform::names::shown(path)), e))?;
     let Ok(listed_len) = usize::try_from(source.size) else {
@@ -674,7 +933,11 @@ fn write_copy(job: &Job, paths: &PathArena, bytes: &[u8], worker: &mut CopyWorke
     if !still_listed(&source_path, s, bytes.len())? {
         return Ok(Written::Changed);
     }
-    let cropped = crop(bytes, s.format, s.width, s.height, s.cut)?;
+    let cropped = {
+        let mut step = pg_span::tally_timer(CUT);
+        step.items(count_u64(bytes.len()));
+        crop(bytes, s.format, s.width, s.height, s.cut)?
+    };
     if let Some(dir) = out_path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| io(format!("creating {}", shown(dir)), e))?;
     }
@@ -693,13 +956,15 @@ fn write_copy(job: &Job, paths: &PathArena, bytes: &[u8], worker: &mut CopyWorke
     };
     // Complete or not there: written beside it, then renamed over whatever an earlier save left.
     let temp_path = temp_beside(&out_path, ".pg-crop").ok_or_else(|| Error::Invalid("a file without a name".into()))?;
+    let mut step = pg_span::tally_timer(WRITE);
+    step.items(count_u64(bytes.len()));
     publish(&temp_path, &out_path, &bytes, &source_path)?;
     Ok(Written::Saved)
 }
 
 /// Give the published copy at `out` the tags of `source` that the crop left out (ExifTool), and its modification time.
 fn tag_copy(exiftool: &mut Option<ExifTool>, program: &OsStr, source: &Path, out: &Path) -> Result<()> {
-    ExifTool::running(exiftool, program)?.copy_tags(source, out)?;
+    copy_tags_timed(exiftool, program, source, out)?;
     keep_time(source, out)
 }
 

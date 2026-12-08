@@ -123,21 +123,26 @@ const SEEDS: &[(&str, &str)] = &[("meta", "key")];
 /// `synchronous = NORMAL`: a commit is not synced, so a power loss can drop the last commits. The changes that a rerun
 /// can't remake are the exception: their transactions are durable (`transaction::durable_transaction`, FULL for their
 /// commit), and everything else (derived data) is remade.
-/// `wal_autocheckpoint = 0`: a commit never runs a checkpoint, so no writer's commit pays for one. The thread that wrote
-/// the WAL runs a PASSIVE checkpoint at the end of its work (`Catalog::checkpoint_passive`).
+/// No automatic checkpoint (`pg_dbfile::set_wal_autocheckpoint` with 0, in [`apply_settings`]): a commit never runs a
+/// checkpoint, so no writer's commit pays for one. The thread that wrote the WAL runs a PASSIVE checkpoint at the end of
+/// its work (`Catalog::checkpoint_passive`, recorded as `catalog.checkpoint`); the frames the commits leave between those
+/// checkpoints are the gauge `catalog.wal_ckpt_lag_frames` (`core::register_wal_gauge`). Not `PRAGMA
+/// wal_autocheckpoint = 0`: that pragma is a WAL callback too, and would remove the hook that counts those frames.
 /// `temp_store = FILE`: SQLite's temporary data (sorters, temp tables such as the scan's seen set) lives on disk, never
 /// in RAM, so no temp structure grows the process (BOUNDED_MEMORY_PLAN D2). The compile-time default is the fork's to
 /// set (`SQLITE_TEMP_STORE=0`); this pragma makes every catalog connection take it regardless of that default.
 /// `journal_size_limit = 64 MiB`: after a reset the WAL file is truncated to at most this, instead of keeping its
 /// largest size for the life of the process (BOUNDED_MEMORY_PLAN D18).
 pub(crate) const SETTINGS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-     PRAGMA cache_size = -8192; PRAGMA temp_store = FILE; PRAGMA wal_autocheckpoint = 0;
-     PRAGMA journal_size_limit = 67108864;";
+     PRAGMA cache_size = -8192; PRAGMA temp_store = FILE; PRAGMA journal_size_limit = 67108864;";
 
-/// Give `conn` the busy timeout (`pg_dbfile::BUSY_TIMEOUT`), then run [`SETTINGS`] on it.
+/// Give `conn` the busy timeout (`pg_dbfile::BUSY_TIMEOUT`), run [`SETTINGS`] on it, and turn the file's automatic
+/// checkpoint off.
 pub(crate) fn apply_settings(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;
-    conn.execute_batch(SETTINGS)
+    conn.execute_batch(SETTINGS)?;
+    pg_dbfile::set_wal_autocheckpoint(conn, 0);
+    Ok(())
 }
 
 /// The version this build's catalogs are at: the baseline, then each migration.

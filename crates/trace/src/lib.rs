@@ -39,5 +39,16 @@ mod tests {
         assert!(event.field("main_ms").is_some_and(|ms| ms.parse::<f64>().is_ok_and(|ms| ms >= 0.0)), "{event:?}");
         assert!(event.field("ready_ms").is_some(), "{event:?}");
         assert!(event.field("init_done_ms").is_none(), "a stage not reached is absent: {event:?}");
+        // A stage first reached after `ready` is said on its own, once, by its name.
+        let ((), records) = capture(|| {
+            pg_stage_first_lane();
+            pg_stage_first_lane();
+        });
+        let late: Vec<_> = records
+            .iter()
+            .filter(|record| record.target.starts_with("pg_trace") && record.field("message") == Some("startup.late"))
+            .collect();
+        assert_eq!(late.len(), 1, "one startup.late event: {records:?}");
+        assert_eq!(late[0].field("stage"), Some("pg_stage_first_lane"), "{:?}", late[0]);
     }
 }

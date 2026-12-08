@@ -65,16 +65,17 @@ impl Catalogs {
     }
 
     /// Run `f` with a catalog connection: an idle one, or one opened for it (and kept for the next borrower, up to a few).
-    /// The window's reads do not come here: they go to the point lane (`Point`), which keeps its own connection.
+    /// The window's reads do not come here: they go to the point lane (`Point`), which keeps its own connection. A pooled
+    /// connection opens as [`Role::Pool`] (the keeper is the one above), and its `catalog.open` names the pool as caller.
     pub(crate) fn with_catalog<R>(&self, f: impl FnOnce(&Catalog) -> pg_catalog::Result<R>) -> Result<R> {
         let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
         if !*open {
             return Err(Error::Failed("the catalog is closed".to_string()));
         }
-        self.pool.with(
-            || Catalog::open(&self.path, pg_platform::native::PATH_RULES, Role::Keeper).map_err(Error::from),
-            |c| f(c).map_err(Error::from),
-        )
+        let open_one = || {
+            Catalog::open_for(&self.path, pg_platform::native::PATH_RULES, Role::Pool, "app.pool").map_err(Error::from)
+        };
+        self.pool.with(open_one, |c| f(c).map_err(Error::from))
     }
 
     /// Close the pooled connections, then the keeper, so the last connection to the file deletes its WAL. Returns the

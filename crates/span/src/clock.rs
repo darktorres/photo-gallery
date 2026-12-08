@@ -28,6 +28,32 @@ pub fn mono_ms() -> u64 {
     u64::try_from(ANCHOR.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Microseconds since the same anchor as [`mono_ms`]: the open steps' start times and the trace stream's clock.
+pub(crate) fn mono_us() -> u64 {
+    us_of(Instant::now())
+}
+
+/// The instant `at` on the [`mono_us`] clock (0 for an instant before the anchor, which only a caller that read the
+/// clock before the first use of this crate can hold).
+pub(crate) fn us_of(at: Instant) -> u64 {
+    u64::try_from(at.saturating_duration_since(*ANCHOR).as_micros()).unwrap_or(u64::MAX)
+}
+
+/// Nanoseconds of a duration, saturated at `u64::MAX` (584 years).
+pub(crate) fn ns_of(dur: std::time::Duration) -> u64 {
+    u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Milliseconds of a count of nanoseconds, for the records (a float, as the records hold times).
+pub(crate) fn ms_of_ns(ns: u64) -> f64 {
+    std::time::Duration::from_nanos(ns).as_secs_f64() * 1000.0
+}
+
+/// The calling thread's CPU time (user and kernel) in nanoseconds, where the platform can read it.
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+    pg_platform::process::current_thread_cpu_ns()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

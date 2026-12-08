@@ -5,8 +5,11 @@
 //! ## Storage
 //!
 //! The layout is [`BASELINE`], a literal SQL file (`baseline.sql`): every table, index, view and trigger the catalog
-//! has, and the rows creation seeds in `meta`. Before the first release it is edited in place and the version stays
-//! [`BASELINE_SCHEMA`]; from the release on every change is a migration ([`MIGRATIONS`]) and the baseline is frozen.
+//! had at [`BASELINE_SCHEMA`], and the rows creation seeds in `meta`, then the migrations ([`MIGRATIONS`]). The baseline
+//! is frozen: every change to the layout is a migration, so a catalog of an earlier version is brought forward in place
+//! (`Catalog::prepare`'s Upgrade: a copy aside, then the migrations), and the rebuild is left for a file whose layout no
+//! version describes (`classify`'s `RebuildCarry`, while nothing is released). A new catalog is made at the baseline and
+//! migrated to the current version, so the layout checked is the layout every catalog reaches.
 //! The ids of `files`, `folders`, `roots` and `scans` are AUTOINCREMENT, so a removed id is never reissued (a scan's lease
 //! is matched by its id); `notices` is bounded
 //! by its trigger; `file_failures` keeps an import row hidden while its file is pending or missing.
@@ -32,10 +35,7 @@ pub(crate) const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 /// One step of a migration: SQL that changes the layout, or a conversion of rows (`Source`: the old shape it reads from),
 /// which is idempotent. `PathRules`: the rules the catalog's paths are stored under.
 #[derive(Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no migration yet: before the first release the baseline is edited in place")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "no migration converts rows yet: every one so far is SQL alone"))]
 pub(crate) enum Step {
     Sql(&'static str),
     Rust(fn(&Transaction<'_>, Source, PathRules) -> Result<()>),
@@ -64,9 +64,17 @@ const _: () = assert!(pg_model::versions::PAIRING_VERSION == 1);
 /// with foreign keys on, which cascades into its children (their analyses, ratings, queued writes), so such a migration
 /// runs with foreign keys off and `legacy_alter_table` on (see [`ForeignKeysOff`]), and checks that they are off before
 /// its first step. The pragma is a no-op inside a transaction, so it is set around the migration, not in it.
+#[derive(Clone, Copy)]
 pub(crate) struct Migration {
     pub(crate) steps: &'static [Step],
     pub(crate) rebuilds_tables: bool,
+}
+
+/// This build's schema with `more` migrations after its own: the layout a later build makes, for a test of a migration.
+#[cfg(test)]
+pub(crate) fn schema_and(more: &[Migration]) -> SchemaSet<'static> {
+    let all: Vec<Migration> = MIGRATIONS.iter().chain(more).copied().collect();
+    SchemaSet { baseline: BASELINE, migrations: Box::leak(all.into_boxed_slice()) }
 }
 
 /// A baseline and the migrations after it: the layout a catalog has at each version. The build's own is `SCHEMA`.
@@ -82,9 +90,12 @@ pub(crate) const BASELINE: &str = include_str!("baseline.sql");
 /// This build's schema: [`BASELINE`] and [`MIGRATIONS`].
 pub(crate) const SCHEMA: SchemaSet<'static> = SchemaSet { baseline: BASELINE, migrations: MIGRATIONS };
 
-/// The migrations after the baseline, in order: `MIGRATIONS[i]` takes version `BASELINE_SCHEMA + i` to the next. None
-/// before the first release, while the baseline is edited in place (see the module docs).
-pub(crate) const MIGRATIONS: &[Migration] = &[];
+/// The migrations after the baseline, in order: `MIGRATIONS[i]` takes version `BASELINE_SCHEMA + i` to the next. Each
+/// one's SQL is a file of `migrations/`, named for the version it makes.
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    // 2: the placeholders pass's marks (D-6), a new table.
+    Migration { steps: &[Step::Sql(include_str!("migrations/v2_placeholder_marks.sql"))], rebuilds_tables: false },
+];
 
 /// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault
 /// points come through this same parameter, so the signature of [`bring_to`] changes once.
@@ -181,6 +192,8 @@ pub(crate) fn bring_to(
     // The schema's name index is on a registered function (`links_mn`, the rules' name key): the baseline's creation and a
     // migration's writes of the links need it on the connection, whoever opened it.
     register(conn, rules)?;
+    // A catalog this call makes is new, not migrated: its migrations are part of its making, and report no progress.
+    let mut made_here = false;
     loop {
         // The version is read outside the transaction first, so a migration that needs foreign keys off has them off
         // before its transaction begins: the pragma does nothing inside one. It is read again inside it, and when it has
@@ -210,6 +223,7 @@ pub(crate) fn bring_to(
             if mode != AUTO_VACUUM_INCREMENTAL {
                 tx.execute("UPDATE meta SET value = 1 WHERE key = 'vacuum_owed'", [])?;
             }
+            made_here = true;
         } else {
             let index = usize::try_from(version - BASELINE_SCHEMA).map_err(|e| {
                 Error::step(format!("schema version {version}, older than the baseline {BASELINE_SCHEMA}"), e)
@@ -223,12 +237,14 @@ pub(crate) fn bring_to(
             }
             let context = || format!("migration to schema version {}", version + 1);
             for (step_index, step) in migration.steps.iter().enumerate() {
-                hooks.progress.phase(PreparePhase::Migrate {
-                    from: version,
-                    to: version + 1,
-                    step: step_index,
-                    steps: migration.steps.len(),
-                });
+                if !made_here {
+                    hooks.progress.phase(PreparePhase::Migrate {
+                        from: version,
+                        to: version + 1,
+                        step: step_index,
+                        steps: migration.steps.len(),
+                    });
+                }
                 match *step {
                     Step::Sql(sql) => tx.execute_batch(sql).map_err(|e| Error::step(context(), e))?,
                     Step::Rust(convert) => convert(&tx, Source::Main, rules).map_err(|e| Error::step(context(), e))?,
@@ -961,13 +977,14 @@ mod tests {
         assert_eq!(count(&conn, "file_writes"), 2);
     }
 
-    /// A new catalog made by `prepare` is the baseline at version 1, with incremental auto-vacuum and no VACUUM owed.
+    /// A new catalog made by `prepare` is the baseline brought to this build's version, with incremental auto-vacuum and
+    /// no VACUUM owed.
     #[test]
     fn a_new_catalog_is_the_baseline_with_no_vacuum_owed() {
         let dir = pg_testkit::run_folder("scratch_catalog", "fresh-catalog").unwrap();
         let path = dir.join("catalog.sqlite");
         let c = crate::core::Catalog::prepare(&path, crate::test_support::versions(), PathRules::Windows).unwrap();
-        assert_eq!(version(&c.conn), BASELINE_SCHEMA);
+        assert_eq!(version(&c.conn), current_version().unwrap());
         let mode: i64 = c.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
         assert_eq!(mode, AUTO_VACUUM_INCREMENTAL, "incremental");
         let owed: i64 = c.conn.query_row("SELECT value FROM meta WHERE key = 'vacuum_owed'", [], |r| r.get(0)).unwrap();

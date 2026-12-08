@@ -2,14 +2,16 @@
 //! upper-cased mark it drives in `meta` (`import_version` is `IMPORT_VERSION`, `thumb_output_version` is
 //! `THUMB_OUTPUT_VERSION`; `KEY_ALGO_VERSION` is the one exception: it drives the `key_version` mark, and its doc says why).
 //!
-//! **Before the first release nothing versioned is bumped.** That covers every constant here and every other version,
-//! layout name or format mark in the repository: the catalog's schema version, the bench data's layout names
-//! (`BENCH_LAYOUT` in `crates/bench/benches/ir/catalog.rs`), a fixture's or a file's format number. Each stays at 1 (a
-//! name at `v1`), and a change to what an artifact stores, or to what its stored values mean, is made in place. An
-//! artifact an earlier build made is not told apart by its number: the catalog and the thumbnail cache notice a changed
-//! schema by themselves (a rebuild, a start over), a mark that carries its inputs' identity notices those (the
-//! `key_version` mark's table hash), and anything else a development build made (a catalog's analyses, bench data, a
-//! dataset) is deleted and made again by hand. Docs and plans write a change as an edit at version 1, never as a bump.
+//! **Before the first release nothing versioned is bumped, but the catalog's schema.** That covers every constant here and
+//! every other version, layout name or format mark in the repository: the bench data's layout names (`BENCH_LAYOUT` in
+//! `crates/bench/benches/ir/catalog.rs`), a fixture's or a file's format number. Each stays at 1 (a name at `v1`), and a
+//! change to what an artifact stores, or to what its stored values mean, is made in place. An artifact an earlier build
+//! made is not told apart by its number: the thumbnail cache notices a changed schema by itself (a start over), a mark
+//! that carries its inputs' identity notices those (the `key_version` mark's table hash), and anything else a development
+//! build made (a catalog's analyses, bench data, a dataset) is deleted and made again by hand. Docs and plans write such a
+//! change as an edit at version 1, never as a bump. The catalog's schema is the exception: a library's catalog is too
+//! costly to rebuild for a change a migration makes in place, so its baseline is frozen at version 1 and each change to
+//! its layout is a migration, one version each ([`CATALOG_SCHEMA_VERSION`]; `crates/catalog/src/schema.rs`).
 //!
 //! From the first release on, a bump is a change to what the artifact stores, or to what its stored values mean. Its rule
 //! is written beside each constant. `tools/test_versions.py` fails on a `*VERSION` constant anywhere in the workspace that is not in this
@@ -55,8 +57,9 @@ pub const CACHE_VERSION: i64 = 1;
 pub const REPLAY_FORMAT_VERSION: i64 = 1;
 
 /// The version of the catalog's schema this build makes (`pg_catalog`'s current version): the baseline, then each
-/// migration. The catalog checks it against its baseline and migrations (`schema.rs`).
-pub const CATALOG_SCHEMA_VERSION: i64 = 1;
+/// migration. The catalog checks it against its baseline and migrations (`schema.rs`). Raised by one with each migration,
+/// before the first release too (see the module docs).
+pub const CATALOG_SCHEMA_VERSION: i64 = 2;
 
 /// The version of the thumbnail pixels this build makes: the resize, the JPEG and
 /// WebP settings, the chroma. A cache whose `meta.thumb_output_version` is another starts over; a newer one is left

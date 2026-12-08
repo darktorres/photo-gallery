@@ -349,9 +349,10 @@ can be added later against the same crates.
   with the reason noted. The thumbnail cache starts over the same way. Nothing is deleted. Some catalogs are refused
   instead of rebuilt: a newer schema or mark, a catalog open elsewhere, a read-only folder, a catalog missing
   `key_version` (`crates/catalog/src/lifecycle.rs`).
-  **Status (2026-11-25):** the schema is version 1 with no migrations (`MIGRATIONS` is empty,
-  `crates/catalog/src/schema.rs`), so the next migration would be `TO_2`. A schema that differs at its version is
-  rebuilt, as above, not refused.
+  **Status (2026-12-08):** the baseline is frozen at version 1, and every change to the layout is a migration
+  (`MIGRATIONS` in `crates/catalog/src/schema.rs`; the first, to version 2, adds `placeholder_marks`), so a catalog of
+  an earlier version is migrated in place, not rebuilt. A schema that differs at its version is still rebuilt, as
+  above, not refused.
 - **Taken time frame (decided 2026-11-05, by the code's design, recorded here; not a user decision):** the date
   filters and the date sort compare `analysis.taken` as wall-clock time. A camera's clock is kept as it is. A
   video's UTC creation time is converted to this computer's zone at import and kept as the instant in

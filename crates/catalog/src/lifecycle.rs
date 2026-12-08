@@ -228,9 +228,10 @@ fn placeholder(namespace: u8, id: i64) -> Vec<u8> {
     std::iter::once(namespace).chain(id.to_be_bytes()).collect()
 }
 
-/// The folders' keys follow this build's key algorithm, in full, in the caller's transaction: the rebuild's copy calls it. It
-/// is the Upgrade's keys step run to its end, paged (`upgrade::recompute_keys_all`): no page of folders is held past its
-/// batch, so the recompute's memory does not grow with the library. The name index is the caller's to rebuild.
+/// The folders' keys follow this build's key algorithm, in full, in the caller's transaction: the Upgrade's keys step run to
+/// its end, paged (`upgrade::recompute_keys_all`). The rebuild's copy did this before it made its folders ahead of the
+/// links (`rebuild::folders`); its oracle still does. The name index is the caller's to rebuild.
+#[cfg(test)]
 pub(crate) fn recompute_keys(tx: &Transaction<'_>, rules: PathRules) -> Result<()> {
     crate::upgrade::recompute_keys_all(tx, rules)
 }

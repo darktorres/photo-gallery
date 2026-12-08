@@ -1,6 +1,7 @@
 -- The catalog's schema: every table, index, view and trigger, then the rows creation seeds in `meta`. Plain SQL: the
 -- shared SQL macros (`sql.rs`) are expanded in it. `bring_to` adds the `path_rules` row, the application id and the
--- version. Before the first release this file is edited in place; after it, it is frozen and each change is a migration.
+-- version. Frozen at version 1: each change after it is a migration (`schema::MIGRATIONS`, their SQL in `migrations/`),
+-- so a catalog of an earlier version is migrated in place, not rebuilt.
 -- `vacuum_owed` is 0 here: `bring_to` sets it when the file has no incremental auto-vacuum.
 
 -- tables
@@ -425,16 +426,6 @@ CREATE TABLE hash_runs(
     present_xor INTEGER NOT NULL,
     PRIMARY KEY(kind, hash)
 ) WITHOUT ROWID;
-
--- The placeholders pass's marks (D-6): a volume whose present files a complete pass checked through change number
--- `through`, at placeholder version `version`. The next pass reads only the volume's files changed since
--- (`cursors::changes_page`). A table of its own, not `meta` rows: `meta`'s keys are the schema's. Derived, not carried: a
--- rebuild drops the marks (`rebuild::NOT_CARRIED`), and the next pass walks each volume once more.
-CREATE TABLE placeholder_marks(
-    volume  INTEGER PRIMARY KEY REFERENCES volumes(id) ON DELETE CASCADE,
-    version INTEGER NOT NULL,
-    through INTEGER NOT NULL
-);
 
 -- indexes
 -- The hash indexes hold only the hashed rows: a row with no hash (not hashed yet, a video's pixel hash) is never looked

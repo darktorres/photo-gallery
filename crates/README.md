@@ -322,17 +322,18 @@ file selected, dev mode) are in `gallery.json`, so they survive rebuilding the c
 where you were (folder, subfolders, filters, sort) are in the catalog. Each of these is resolved in one place,
 `crates/library/src/layout.rs`; for now they share the home folder.
 
-The catalog's schema is `crates/catalog/src/baseline.sql`: every table, index, view and trigger, and the seeds of
-`meta`, at version 1. Before the first release that file is edited in place and the version stays 1 (as every version
-does then: the rule is in `crates/model/src/versions.rs`). From the release
-on, every change is a migration (`MIGRATIONS` in `crates/catalog/src/schema.rs`) and the baseline is frozen; the
-migration machinery is kept for that, and has no migration yet. A catalog at a version after this build's is refused,
+The catalog's schema is `crates/catalog/src/baseline.sql` (every table, index, view and trigger, and the seeds of
+`meta`, at version 1), then the migrations (`MIGRATIONS` in `crates/catalog/src/schema.rs`, their SQL in
+`crates/catalog/src/migrations/`). The baseline is frozen: every change to the layout is a migration, so a catalog of an
+earlier version is copied aside and migrated in place, not rebuilt. A catalog at a version after this build's is refused,
 as made by another build. Each start checks the catalog's schema against this build's for its version (`pg-dbfile`),
 and a difference (a changed column, index or trigger, an extra object, another application id) is rebuilt before the
 release: a new catalog is made beside it, the rows are copied into it with their ids, and the old file is kept beside
 the name (`catalog.sqlite.replaced`, with its sidecars; a hard link, or a flushed copy where the volume has no links).
 The new file then takes the name in one rename, so the path holds a catalog at every step: a failure or a crash before
-the rename leaves the old catalog there. Nothing is deleted. A catalog made under the other platform's path rules is refused, not moved: open it on the platform
+the rename leaves the old catalog there. Nothing is deleted. A rebuild under way that a later build would not start (a
+migration of that build makes the change it was started for) is given up by that build: the old file takes its name
+back and is migrated. A catalog made under the other platform's path rules is refused, not moved: open it on the platform
 that made it.
 
 The ids of `files`, `folders`, `roots` and `scans` are `AUTOINCREMENT`, so a deleted row's id is never given to a later one (a

@@ -30,7 +30,9 @@ What the validation found and fixed, beyond compile and lint fixes:
 
 - **D-6's marks were `meta` rows** (`placeholders_checked:<serial>`). `meta`'s keys are the schema's, so a catalog a
   placeholders pass had marked was refused as drifted on its next open (the driver tests hung on it). The marks are now
-  the table `placeholder_marks` (by volume id; not carried by a rebuild, which costs one full walk).
+  the table `placeholder_marks` (by volume id; not carried by a rebuild, which costs one full walk). The table was first
+  added to the baseline in place, which made every existing catalog drift and be rebuilt (D-11); it is now the
+  migration to version 2.
 - **The catalog's WAL hook was never installed** (already so before this plan). `PRAGMA wal_autocheckpoint` is itself a
   WAL callback, and the settings ran it after `install_progress`, removing the hook: `wal_high_water` and the new
   `wal_lag_frames` read 0 for every catalog. The other way round, the hook replaces SQLite's automatic checkpoint, so the
@@ -88,10 +90,12 @@ What the validation found and fixed, beyond compile and lint fixes:
 | D-3 | A hung drive probe keeps every root collapsed into one lane for good | Built | `library/src/coordinator.rs`: an overdue probe is a broken answer, with backoff kept (`Probe::wanted`); `a_scan_held_by_a_hung_probe_is_routed_at_its_deadline_and_backed_off` | — |
 | D-4 | `keys_first` sleeps in an unbounded 100 ms loop while another instance holds the lease | Built | `library/src/coordinator.rs` | — |
 | D-5 | Connection roles are wrong (pool opens as `keeper`; hide, del, crop and the cut checker as `coordinator`) | Built | `Role::Pool`, `Role::Crop`; `app/src/catalogs.rs`; writeback opens as `Pool` | — |
-| D-6 | The placeholder feed walks every present file on a volume even when nothing is owed | Built | `PlaceholderMark` and the `placeholder_marks` table (`catalog/src/cursors.rs`, `baseline.sql`); `a_marked_volume_reads_only_its_changes` | — |
+| D-6 | The placeholder feed walks every present file on a volume even when nothing is owed | Built | `PlaceholderMark` and the `placeholder_marks` table (`catalog/src/cursors.rs`; the migration to version 2, `catalog/src/migrations/v2_placeholder_marks.sql`); `a_marked_volume_reads_only_its_changes` | — |
 | D-7 | Unbounded `Vec`s: `sweep_orphans`, `removal_files_of`, `adopt_hidden_folders` | Built | `library/src/removals.rs` (`SWEEP_CHUNK`); `catalog/src/removal.rs` | — |
 | D-8 | Scan workers never break a listing when the walk stops | Built | `scan/src/walk.rs`; `a_stopped_walks_workers_break_their_listings` | — |
 | D-9 | `prune_files_log` counts with `count(*)` | Built | `catalog/src/lifecycle.rs` | — |
+| D-10 | A rebuild's keys step scans every link once per folder | Built | The folders are made before any table that names one is copied, and each link is written once with its final merged folder (`catalog/src/rebuild/folders.rs`; BOUNDED_MEMORY_PLAN 2.2.11, 2.2.12); `the_folders_are_made_before_any_row_that_names_one_is_copied`, `folders_that_are_one_place_are_merged_and_what_named_them_names_the_kept_one`, `every_column_that_names_a_folder_is_listed` | — |
+| D-11 | A new table in the baseline makes every existing catalog drift and be rebuilt | Built | The baseline is frozen; the change is the migration to version 2 (`catalog/src/schema.rs` `MIGRATIONS`). A rebuild under way that the build would not start is given up and the old file migrated (`Run::give_up_if_unowed`); `a_rebuild_this_build_would_not_start_is_given_up_and_the_catalog_migrated`, `a_give_up_stopped_at_any_point_ends_with_the_old_file_back` | — |
 
 ## 1. The run that prompted this
 
@@ -522,6 +526,8 @@ start, `EVICT_SLICE` 256 MiB, `FORGET_CHUNK` 256, `PUT_ONES_MAX` 32; `CACHED_HEI
 | D-7 | Unbounded collections, against the bounded-memory rule: `sweep_orphans` collects every orphan; `removal_files_of` and `adopt_hidden_folders` collect every folder id or candidate. | `library/src/removals.rs:99`; `catalog/src/removal.rs:247-277, 296-311` |
 | D-8 | Scan workers never break a listing when the walk stops; the walk's scope join waits for them. | `scan/src/walk.rs:443-447, 1446` |
 | D-9 | `prune_files_log` runs `SELECT count(*) FROM files_log`, a full B-tree walk the progress handler cannot see. | `catalog/src/lifecycle.rs:567` |
+| D-10 | A rebuild's `copy:keys` ran the Upgrade's per-folder keys step in one transaction on the building file, whose indexes are set aside during the copy. Every folder's merged folder changes there (the folders are copied on a placeholder), so `UPDATE links SET mid = ? WHERE folder_id = ?` scanned all the links once per folder. On a catalog of 27,338 folders and 14.8M links, cdb showed the app on that statement (`sqlite3VdbeExec` under `keys_finals`), at 2.45 s per folder: about 18 hours, with no GUI. | `catalog/src/upgrade.rs:680` (as it was); `catalog/src/rebuild.rs` `copy:keys` |
+| D-11 | `placeholder_marks` (D-6) was added to `baseline.sql` in place, as the schema rule then said before a release. Every existing catalog then differed from its version's schema ("table placeholder_marks is missing"), and was rebuilt with its rows carried (D-10's 18 hours) for one empty table. | `catalog/src/baseline.sql` (00e13c0d); `catalog/src/classify.rs` (`RebuildCarry`) |
 
 ## 5. Decisions
 

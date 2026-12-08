@@ -702,9 +702,10 @@ fn placeholder(namespace: u8, id: i64) -> Vec<u8> {
     std::iter::once(namespace).chain(id.to_be_bytes()).collect()
 }
 
-/// The whole keys recompute, in the caller's transaction, paged (`lifecycle::recompute_keys`, the rebuild's copy): the same
-/// phases as the Upgrade's, each page of [`BATCH_ROWS`] folders at a time, so no page of folders is held in RAM. The name
-/// index is the caller's to rebuild.
+/// The whole keys recompute, in the caller's transaction, paged (`lifecycle::recompute_keys`, the rebuild oracle's): the
+/// same phases as the Upgrade's, each page of [`BATCH_ROWS`] folders at a time, so no page of folders is held in RAM. The
+/// name index is the caller's to rebuild.
+#[cfg(test)]
 pub(crate) fn recompute_keys_all(tx: &Transaction<'_>, rules: PathRules) -> crate::error::Result<()> {
     for phase in 0..KEYS_LAST {
         let mut lo = 0;

@@ -331,33 +331,49 @@ fn respell_row(conn: &Connection, rules: PathRules, id: i64, loc: &Location) -> 
     rekey(conn, rules, id, loc)
 }
 
-/// Links the folder rows a rebuild's copy carried: each row's name and parent, from its own place. The copy gave every row
-/// placeholders (`carry_columns`: a volume's root its NULL parent and empty name, any other row itself as its parent, unique
-/// to it, until this links it), and the keys step made the path keys, so a row's parent is the row of its parent place,
-/// made with its chain when the old layout had no row for that place ([`ensure_place`]). A row whose stored place does not
-/// read under the rules is dropped with its links (its files keep their other links, if any). Returns the rows dropped.
-pub(crate) fn link_carried(conn: &Connection, rules: PathRules) -> Result<u64> {
-    let rows: Vec<(i64, i64, Vec<u8>)> = conn
-        .prepare("SELECT f.id, v.serial, f.path FROM folders f JOIN volumes v ON v.id = f.volume WHERE f.path <> X''")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+/// Links the folder rows a rebuild's copy carried, the rows after id `after`, at most `batch` of them in id order: each
+/// row's name and parent, from its own place. The copy gave every row placeholders (`carry_columns`: a volume's root its
+/// NULL parent and empty name, any other row itself as its parent, unique to it, until this links it), and the keys step
+/// made the path keys and their index, so a row's parent is the row of its parent place, found by its key, and made with
+/// its chain when the old layout had no row for that place ([`ensure_place`]). A row made so is linked as it is made, and
+/// linking it again when a later page reaches it changes nothing. A row whose stored place does not read under the rules
+/// is dropped (the copy carries no link of it: the links are copied after, `rebuild::DEFERRED`). Returns the page's last
+/// id, or `None` when no row is after `after`.
+pub(crate) fn link_carried_page(conn: &Connection, rules: PathRules, after: i64, batch: i64) -> Result<Option<i64>> {
+    let page: Vec<(i64, i64, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT f.id, v.serial, f.path FROM folders f JOIN volumes v ON v.id = f.volume
+             WHERE f.id > ?1 ORDER BY f.id LIMIT ?2",
+        )?
+        .query_map(params![after, batch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut dropped = 0;
-    for (id, serial, path) in rows {
+    let last = page.last().map(|&(id, _, _)| id);
+    for (id, serial, path) in page {
+        if path.is_empty() {
+            // A volume's root: no parent, and its name is the empty one the copy gave it.
+            continue;
+        }
         let Some(loc) = rules.parse_location(serial.cast_unsigned(), &path) else {
             tracing::warn!(folder = id, "a carried folder's place doesn't parse under the path rules; not carried");
-            conn.execute("DELETE FROM links WHERE folder_id = ?1", [id])?;
-            conn.execute("DELETE FROM folders WHERE id = ?1", [id])?;
-            dropped += 1;
+            conn.prepare_cached("DELETE FROM folders WHERE id = ?1")?.execute([id])?;
             continue;
         };
         let v = values(rules, &loc);
         let (parent, _) = ensure_place(conn, rules, &parent_of(&loc))?;
-        conn.execute(
-            "UPDATE folders SET parent_id = ?1, name = ?2, name_key = ?3 WHERE id = ?4",
-            params![parent, v.name, v.name_key, id],
-        )?;
+        conn.prepare_cached("UPDATE folders SET parent_id = ?1, name = ?2, name_key = ?3 WHERE id = ?4")?
+            .execute(params![parent, v.name, v.name_key, id])?;
     }
-    Ok(dropped)
+    Ok(last)
+}
+
+/// [`link_carried_page`] over every row, in pages of `batch` (the rebuild oracle's whole pass).
+#[cfg(test)]
+pub(crate) fn link_carried(conn: &Connection, rules: PathRules, batch: i64) -> Result<()> {
+    let mut after = 0;
+    while let Some(last) = link_carried_page(conn, rules, after, batch)? {
+        after = last;
+    }
+    Ok(())
 }
 
 /// The place above `loc` (a place that is not a volume's root).

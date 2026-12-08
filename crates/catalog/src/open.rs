@@ -222,13 +222,25 @@ impl<'a> Prepare<'a> {
             tracing::warn!(folder = %folder.display(), %error, "catalog.sweep_staged_failed");
         }
         let current = version_in(set)?;
+        // The build's current schema is built once per process; a custom one, and an earlier version, are built here.
+        let custom;
+        let current_schema: &Schema = match schemas {
+            None => current_expected()?,
+            Some(_) => {
+                custom = expected_for(set, current)?;
+                &custom
+            }
+        };
         // A rebuild that was under way (its manifest beside the catalog) is finished before the file is judged: the phase its
         // manifest names is run on, and the file at the path is then the replacement (or the old file is still to be moved
-        // aside, which the rebuild does first). Under the exclusive hold, as a rebuild is made.
+        // aside, which the rebuild does first). Under the exclusive hold, as a rebuild is made. A rebuild this build would
+        // not start (its old file is one this build migrates or opens) is given up, and the old file is put back to be
+        // judged below as any other.
         let mut rebuilt: Option<Rebuilt> = None;
         if !memory && pending(path)? {
             let exclusive = try_exclusive(path)?.ok_or_else(|| in_use(path))?;
-            rebuilt = Some(resume(path, set, rules, free_space, progress, mounts.clone())?);
+            let owed = |old: &Path| rebuild_owed(old, set, rules, current, current_schema);
+            rebuilt = resume(path, set, rules, free_space, progress, mounts.clone(), &owed)?;
             drop(exclusive);
         }
         let mut conn = Connection::open(db_file(path)?)
@@ -241,24 +253,7 @@ impl<'a> Prepare<'a> {
         // creation, a migration, a key recompute and every write of a link call it.
         register(&conn, rules)?;
         let version = version_of(&conn)?;
-        // The build's current schema is built once per process; a custom one, and an earlier version, are built here.
-        let custom;
-        let current_schema: &Schema = match schemas {
-            None => current_expected()?,
-            Some(_) => {
-                custom = expected_for(set, current)?;
-                &custom
-            }
-        };
-        // How the file's schema compares with the one this build expects for its version. A later build's schema has none
-        // here, and a file that is not a database has no version: `classify` decides those, not this comparison.
-        let drift = match version {
-            None => None,
-            Some(found) if found > current => None,
-            Some(found) if found == current => mismatch(&conn, current_schema)?,
-            Some(found) => mismatch(&conn, &expected_for(set, found)?)?,
-        }
-        .map(|m| m.to_string());
+        let drift = drift_of(&conn, version, set, current, current_schema)?;
         // The lock order of a change: the exclusive hold first, kept through the change. Without it a change is refused
         // before anything is moved; a catalog that needs no change is held shared, below, as any open catalog is.
         // A catalog whose `key_version` mark is another's (or missing) has its keys recomputed under the lock: a change.
@@ -424,6 +419,45 @@ fn refused(path: &Path, conn: &Connection, refusal: Refusal) -> Error {
         other => other,
     };
     Error::Refused { path: path.display().to_string(), reason: Box::new(refusal) }
+}
+
+/// How the schema of the file at `conn`, at `version`, differs from the one this build expects for that version (`None`:
+/// as expected). A later build's schema has no expected one here, and a file that is not a database has no version:
+/// `classify` decides those, not this comparison. `current_schema` is the expected schema of `current`, this build's.
+fn drift_of(
+    conn: &Connection,
+    version: Option<i64>,
+    set: &SchemaSet<'_>,
+    current: i64,
+    current_schema: &Schema,
+) -> Result<Option<String>> {
+    Ok(match version {
+        None => None,
+        Some(found) if found > current => None,
+        Some(found) if found == current => mismatch(conn, current_schema)?,
+        Some(found) => mismatch(conn, &expected_for(set, found)?)?,
+    }
+    .map(|m| m.to_string()))
+}
+
+/// Whether this build rebuilds the file at `path` (`classify`'s `RebuildCarry` or `MoveAsideThenCreate`), judged as
+/// `prepare` judges a file, read only: the check of a rebuild a resume finds under way (`rebuild::resume`). A file it
+/// opens, migrates or refuses is not rebuilt. The marks are not read here: a file a later build marked is refused by
+/// `prepare` once it is back at its name, as it would have been.
+fn rebuild_owed(path: &Path, set: &SchemaSet<'_>, rules: PathRules, current: i64, current_schema: &Schema) -> Result<bool> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| Error::step(format!("catalog {}: opening it to judge it", path.display()), e))?;
+    register(&conn, rules)?;
+    let version = version_of(&conn)?;
+    let drift = drift_of(&conn, version, set, current, current_schema)?;
+    let facts = Facts {
+        version,
+        current,
+        drift: drift.as_deref(),
+        has_key_version: meta_text(&conn, "key_version").is_some(),
+        newer_mark: None,
+    };
+    Ok(matches!(classify(&facts, RELEASED), Action::RebuildCarry { .. } | Action::MoveAsideThenCreate))
 }
 
 /// Records a one-time upgrade of the catalog: the versions, and the copy of the old file that is kept.

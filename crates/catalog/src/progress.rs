@@ -74,15 +74,17 @@ mod tests {
     use pg_platform::native::PATH_RULES;
 
     use crate::core::Catalog;
-    use crate::schema::{BASELINE, Migration, SchemaSet, Step};
+    use crate::schema::{Migration, SchemaSet, Step, current_version, schema_and};
     use crate::test_support::versions;
 
     /// The steps of the migration the tests make: two tables, so a report names each step.
     static EXTRA_STEPS: &[Step] =
         &[Step::Sql("CREATE TABLE extra (x INTEGER)"), Step::Sql("CREATE TABLE extra2 (x INTEGER)")];
     static ONE_MIGRATION: &[Migration] = &[Migration { steps: EXTRA_STEPS, rebuilds_tables: false }];
-    /// The baseline and that one migration: a catalog at the baseline migrates to version 2 under it.
-    const WITH_EXTRA: SchemaSet<'static> = SchemaSet { baseline: BASELINE, migrations: ONE_MIGRATION };
+    /// This build's schema and that one migration: a catalog of this build migrates one version on under it.
+    fn with_extra() -> SchemaSet<'static> {
+        schema_and(ONE_MIGRATION)
+    }
 
     fn phases(recorder: &Recorder) -> Vec<PreparePhase> {
         recorder.phases.lock().map(|phases| phases.clone()).unwrap_or_default()
@@ -108,16 +110,17 @@ mod tests {
         drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
         let len = std::fs::metadata(&path).unwrap().len();
         let recorder = Recorder::default();
-        let catalog =
-            Catalog::preparing(&path, versions(), PATH_RULES).schemas(&WITH_EXTRA).progress(&recorder).run().unwrap();
+        let set = with_extra();
+        let catalog = Catalog::preparing(&path, versions(), PATH_RULES).schemas(&set).progress(&recorder).run().unwrap();
         let tables: i64 = catalog
             .conn
             .query_row("SELECT count(*) FROM sqlite_master WHERE name IN ('extra', 'extra2')", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tables, 2, "both steps ran");
         drop(catalog);
-        assert!(crate::rebuild::backup_path(&path, 1).exists(), "the catalog as it was is kept");
-        let migrate = |step| PreparePhase::Migrate { from: 1, to: 2, step, steps: 2 };
+        let from = current_version().unwrap();
+        assert!(crate::rebuild::backup_path(&path, from).exists(), "the catalog as it was is kept");
+        let migrate = |step| PreparePhase::Migrate { from, to: from + 1, step, steps: 2 };
         let backup = vec![PreparePhase::Check, PreparePhase::Backup, PreparePhase::Checkpoint, PreparePhase::Fsync];
         assert_eq!(phases(&recorder), [backup, vec![migrate(0), migrate(1)]].concat());
         let last_copied = recorder.bytes.lock().unwrap().last().copied();
@@ -203,11 +206,13 @@ mod tests {
         let path = dir.join("catalog.sqlite");
         drop(Catalog::prepare(&path, versions(), PATH_RULES).unwrap());
         let no_room = |_: &Path| Some(0_u64);
-        let refused = Catalog::preparing(&path, versions(), PATH_RULES).schemas(&WITH_EXTRA).free_space(&no_room).run();
+        let set = with_extra();
+        let refused = Catalog::preparing(&path, versions(), PATH_RULES).schemas(&set).free_space(&no_room).run();
         assert!(refused.is_err(), "no room is refused");
         let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(message.contains("free some space"), "{message}");
-        assert!(!crate::rebuild::backup_path(&path, 1).exists(), "nothing was copied aside");
-        assert!(Catalog::open(&path, PATH_RULES, Role::Keeper).is_ok(), "the catalog is still at the baseline");
+        let from = current_version().unwrap();
+        assert!(!crate::rebuild::backup_path(&path, from).exists(), "nothing was copied aside");
+        assert!(Catalog::open(&path, PATH_RULES, Role::Keeper).is_ok(), "the catalog is still at this build's version");
     }
 }

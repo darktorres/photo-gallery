@@ -148,8 +148,8 @@ The states are **Built** (the code is in, and a test or run named in Evidence co
 | 2.2.8 | Copy every rowid table by `rowid` | Not built | — | — |
 | 2.2.9 | Fold `copy:borders` (`rebuild.rs:1351`) and the `volumes` step into the batched copies | Not built | — | — |
 | 2.2.10 | Verify in `CARRIED` order | Not built | verified by table name today | — |
-| 2.2.11 | The keys step does not run after the copy as `copy:keys` (O(F²)) | Not built | runs after the copy as `copy:keys` (`rebuild.rs:1325`) | — |
-| 2.2.12 | `rebuild_folder_map` | Not built | not built | — |
+| 2.2.11 | The keys step does not run after the copy as `copy:keys` (O(F²)) | Built | the folders are made before any table that names one is copied (`rebuild/folders.rs`; `DEFERRED` holds `links` and `file_writes`); `the_folders_are_made_before_any_row_that_names_one_is_copied` | — |
+| 2.2.12 | `rebuild_folder_map` | Built | `REBUILD_TABLES` (`rebuild.rs`), read by `folders::carried_folder`; `folders_that_are_one_place_are_merged_and_what_named_them_names_the_kept_one` | — |
 | 2.2.13 | The `view_epoch` seed | Not built | — | With 7.1 |
 | 2.2.14 | A `SQLITE_FULL` test | Not built | — | — |
 | 2.2.15 | A kill-and-resume child-process test | Not built | — | — |
@@ -998,15 +998,19 @@ The steps below name today's tables where they describe today's code, and that c
      - The reads that today take a whole table in one statement (`copy:borders` over `carried.analysis`, the
        `volumes` step over `carried.files`) become converted columns of the batched copies, so salvage (step 8)
        covers them.
-     - **Keys** run between the `folders` copy and the `files` copy, not after the copy. Today `copy:keys` runs after
-       it, in one transaction with every index dropped: `folder_holder` scans `folders` once per folder, and
-       `UPDATE files ... WHERE folder_id` scans `files` once per folder (O(F²) + O(F·N), not stoppable).
-       - `path_key` and the merged key are computed in id pages, resumable through `rebuild_cursor`.
-       - A temporary non-unique index on (`path_key`, id) is walked in key order; adjacent equal keys go into
-         `rebuild_folder_map(old, kept)`.
-       - `mfolders` is filled in pages, and `folders.mid` set through its key.
-       - The `files` copy maps `folder_id` and `mid` through those tables in its batches, and computes `name_key`
-         (2.1), so `files` is written once.
+     - **Keys** run before any table that names a folder is copied, not after the copy (built, 2.2.11). Before, `copy:keys`
+       ran after it, in one transaction with every index dropped: `folder_holder` scanned `folders` once per folder,
+       and `UPDATE links ... WHERE folder_id` scanned the links once per folder (O(F²) + O(F·N), not stoppable; a
+       14.8M-link catalog spent 2.45 s per folder on it, 18 hours for 27k folders). Now (`rebuild/folders.rs`):
+       - `path_key` and `mid` are computed in id pages (`copy:keys`), each page its own transaction, resumable through
+         `rebuild_cursor`; `mfolders` is filled through its unique key as they go.
+       - One grouped read of `folders` by `path_key` finds the folders that share a key (`copy:merge`): each group is
+         kept as its lowest id, and the others go into `rebuild_folder_map(dropped, kept)` and are deleted.
+       - `folders_path_key` is made then, ahead of the Index phase, and the tree is linked in id pages through it
+         (`copy:tree`); the merged folders none is in are deleted.
+       - The tables that name a folder (`folders::FOLDER_NAMERS`: `links`, `scans`, the one-row-per-folder tables, and
+         `file_writes.parked_folder`) are copied after, in the second pass: each row's folder through the map, `mid`
+         from it, so `links` is written once.
   5. **Index.** One saved index per transaction, from its exact text.
   6. **Verify.** For each FK child, in `CARRIED` order (parents before children; not by table name), a paged,
      resumable, ordered merge over the child's FK index, which step 5 has built. An orphan whose parent key falls in a

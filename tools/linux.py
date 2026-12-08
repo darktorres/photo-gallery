@@ -246,10 +246,12 @@ def run(image, command, mounts_list, flags=(), env=(), workdir="/work", tty=Fals
     return subprocess.run(cmd, check=False).returncode
 
 
-def other_volume():
-    """The second volume the park test needs (crates/library/src/park_tests.rs): a Docker named volume, which is a file system
-    of its own beside the container's root. The test reads its path from PG_TEST_OTHER_VOLUME, and it is skipped without it.
-    A new volume belongs to root, so it is handed to the container's user first (as docker/README.md does for the caches)."""
+def owned_volume(name, path):
+    """A Docker named volume at `path` in the container: a file system of its own beside the container's root, which is an
+    overlay. The identity read on Linux takes only block-backed file systems (volume-offline plan, Linux reader), so a test
+    folder on the root gets no volume: the named volume is an ext4 file system on Docker's VM disk, as CI's /tmp is on its
+    runner. A new volume belongs to root, so it is handed to the container's user first (as docker/README.md does for the
+    caches)."""
     subprocess.run(
         [
             "docker",
@@ -260,15 +262,49 @@ def other_volume():
             "--entrypoint",
             "chown",
             "-v",
-            "pg-other-volume:/other-volume",
+            f"{name}:{path}",
             CHECKS,
             "-R",
             "pg:pg",
-            "/other-volume",
+            path,
         ],
         check=True,
     )
-    return ["-v", "pg-other-volume:/other-volume"]
+    return ["-v", f"{name}:{path}"]
+
+
+RAM_DEVICE = "/dev/ram0"
+RAM_VOLUME = "pg-ram-volume"
+
+
+def other_volume():
+    """The second volume the park test needs (crates/library/src/park_tests.rs), read from PG_TEST_OTHER_VOLUME: an ext4 file
+    system on the Docker VM's RAM disk (`/dev/ram0`). The test needs its two folders on different volumes, and both named
+    volumes are the VM disk's one file system, so a second volume must be a second device. The RAM disk is made with a file
+    system if it has none (`blkid` reads the superblock and writes nothing), in a throwaway container that gets the device and
+    no capabilities. The Docker daemon mounts it as a volume, so the test container needs no privileges. Its contents are the
+    test files: a restart of the Docker VM empties it. The test is skipped without PG_TEST_OTHER_VOLUME."""
+    device_run = run(
+        CHECKS,
+        ["bash", "-c", f"blkid -p -o value -s TYPE {RAM_DEVICE} || mkfs.ext4 -q -F {RAM_DEVICE}"],
+        [],
+        flags=["--device", RAM_DEVICE, "--user", "root"],
+        workdir="/",
+    )
+    if device_run != 0:
+        sys.exit(f"{RAM_DEVICE}: no file system could be made on the Docker VM's RAM disk (see above)")
+    inspect = subprocess.run(["docker", "volume", "inspect", RAM_VOLUME], capture_output=True, check=False)
+    if inspect.returncode != 0:
+        create = ["docker", "volume", "create", "--driver", "local", "--opt", "type=ext4", "--opt"]
+        subprocess.run([*create, f"device={RAM_DEVICE}", RAM_VOLUME], check=True)
+    return owned_volume(RAM_VOLUME, "/other-volume")
+
+
+def test_volume():
+    """The base of the tests' folders (PG_TEST_DIR), on a block-backed volume: an overlay root gives no volume identity, so
+    the tests that add a folder to a library would find it on no volume. It is not the other volume: the park test needs
+    its two folders on different volumes."""
+    return owned_volume("pg-test-volume", "/test-volume")
 
 
 def check(head):
@@ -278,9 +314,9 @@ def check(head):
     return run(
         CHECKS,
         ["python3", "docker/check.py"],
-        [*mounts(), *other_volume()],
+        [*mounts(), *other_volume(), *test_volume()],
         flags=CHECK_FLAGS,
-        env=["PG_TEST_OTHER_VOLUME=/other-volume"],
+        env=["PG_TEST_OTHER_VOLUME=/other-volume", "PG_TEST_DIR=/test-volume"],
         workdir="/head" if head else "/work",
     )
 

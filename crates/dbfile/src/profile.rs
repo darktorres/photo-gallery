@@ -23,10 +23,11 @@
 //! recompiles since the statement's last run ([`Recompiles`]), which `pg_span::sql_reprepared` counts.
 //!
 //! Cost per statement run: one clock read at each end, a push and a pop on a stack allocated once per connection, the
-//! text's length and UTF-8 check at each end (the start's is rusqlite's own), and the counter's read and a slot of a
-//! fixed table at the end; per row, one counter. Nothing is allocated per statement here; what `sql_stat` keeps is its
-//! own.
+//! text's length and UTF-8 check at each end (the start's is rusqlite's own), and the counter's read and a lookup in a
+//! bounded ordered map at the end; per row, one counter. Nothing is allocated per run here (the map takes an entry per
+//! statement it first sees); what `sql_stat` keeps is its own.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
@@ -36,8 +37,9 @@ use rusqlite::{Connection, StatementStatus};
 /// time); the oldest open run makes room for a new one, since a run left open that long is one whose end was missed.
 const MAX_OPEN: usize = 16;
 
-/// The statements one connection keeps a recompile count for ([`Recompiles`]).
-const RECOMPILE_SLOTS: usize = 64;
+/// The statements one connection keeps a recompile count for ([`Recompiles`]): more than the statements a connection
+/// keeps prepared at once (rusqlite's statement cache and the statements in use).
+const RECOMPILE_KEPT: usize = 256;
 
 /// One finished statement run, as the hook hands it to its sink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,25 +142,40 @@ impl Runs {
 }
 
 /// The recompile counts one connection last saw, per statement (its text's address, which a statement keeps across its
-/// recompiles): a fixed table of [`RECOMPILE_SLOTS`], so it does not grow with the statements a connection prepares.
-/// A statement not in its slot (seen first, or pushed out by another) counts its whole counter, which is its recompiles
-/// since it was prepared: exact for a new statement, and at most an earlier count again for one pushed out.
+/// recompiles), with the run each was last seen at. At most [`RECOMPILE_KEPT`] statements, so it does not grow with the
+/// statements a connection prepares over its life: past that, the one seen longest ago makes room. A statement not held
+/// counts its whole counter, which is its recompiles since it was prepared: exact for a new statement. One that was
+/// pushed out would count its earlier recompiles again, which needs more live statements on one connection than the
+/// bound. (A table of hashed slots did that whenever two statements shared a slot, and reported recompiles that never
+/// happened.)
 #[derive(Debug)]
 struct Recompiles {
-    seen: [(usize, i32); RECOMPILE_SLOTS],
+    seen: BTreeMap<usize, (i32, u64)>,
+    runs: u64,
 }
 
 impl Recompiles {
     fn new() -> Recompiles {
-        Recompiles { seen: [(0, 0); RECOMPILE_SLOTS] }
+        Recompiles { seen: BTreeMap::new(), runs: 0 }
     }
 
     /// The recompiles of the statement whose text is at `key` since its last run, from its counter now (`count`).
     fn since(&mut self, key: usize, count: i32) -> u64 {
-        let Some(slot) = self.seen.get_mut((key ^ (key >> 9)) % RECOMPILE_SLOTS) else { return 0 };
-        // A smaller count than the slot's is another statement prepared at a freed one's address.
-        let before = if slot.0 == key && slot.1 <= count { slot.1 } else { 0 };
-        *slot = (key, count);
+        self.runs += 1;
+        let before = match self.seen.get(&key) {
+            // A smaller count than the one held is another statement, prepared at a freed one's address.
+            Some(&(held, _)) if held <= count => held,
+            Some(_) => 0,
+            None => {
+                if self.seen.len() >= RECOMPILE_KEPT
+                    && let Some(oldest) = self.seen.iter().min_by_key(|(_, (_, run))| *run).map(|(key, _)| *key)
+                {
+                    let _ = self.seen.remove(&oldest);
+                }
+                0
+            }
+        };
+        let _ = self.seen.insert(key, (count, self.runs));
         u64::try_from(count.saturating_sub(before)).unwrap_or(0)
     }
 }
@@ -221,8 +238,10 @@ mod tests {
         assert_eq!(after.iter().skip(changed.len()).map(|run| run.recompiles).collect::<Vec<_>>(), [0], "{after:?}");
     }
 
-    /// The table's own rules: a statement's later runs count what its counter moved; a statement new to its slot counts
-    /// its whole counter; a smaller counter at the same address is a new statement.
+    /// The table's own rules: a statement's later runs count what its counter moved; a statement first seen counts its
+    /// whole counter; a smaller counter at the same address is a new statement. Statements that alternate keep their
+    /// own counts (any number of them up to the bound: no slot is shared), and past the bound the one seen longest ago
+    /// makes room.
     #[test]
     fn the_recompile_table_counts_what_each_statement_moved() {
         let mut table = Recompiles::new();
@@ -232,6 +251,20 @@ mod tests {
         assert_eq!(table.since(0x1000, 0), 0, "a new statement at a freed one's address");
         assert_eq!(table.since(0x1000, 1), 1);
         assert_eq!(table.since(0x2000, 3), 3, "a statement first seen counts its whole counter");
+        for round in 0..3 {
+            for key in 0..200usize {
+                assert_eq!(
+                    table.since(0x10_0000 + key * 8, 1),
+                    u64::from(round == 0),
+                    "statement {key}, round {round}"
+                );
+            }
+        }
+        for key in 0..RECOMPILE_KEPT {
+            let _ = table.since(0x100_0000 + key * 8, 0);
+        }
+        assert_eq!(table.seen.len(), RECOMPILE_KEPT, "bounded");
+        assert!(!table.seen.contains_key(&0x1000), "the statement seen longest ago made room");
     }
 
     /// A read's rows are counted, a write returns none, and each statement is handed over once, under its own text.

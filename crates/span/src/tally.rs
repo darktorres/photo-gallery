@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use tracing_subscriber::registry::{LookupSpan, Registry};
 
+use crate::breakdown;
 use crate::clock;
 use crate::names;
 use crate::pulse;
@@ -318,8 +319,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The scope of `span` itself, if the subscriber gave it one.
-fn scope_of(span: &tracing::Span) -> Option<Arc<Scope>> {
+/// The scope of `span` itself, if the subscriber gave it one (a span created with `tally_scope = true` under the run's
+/// subscriber or a test's capture). A crate outside the subscriber stack reads a scope's tallies through this, without
+/// the registry.
+pub fn scope_of(span: &tracing::Span) -> Option<Arc<Scope>> {
     span.with_subscriber(|(id, dispatch)| {
         let registry = dispatch.downcast_ref::<Registry>()?;
         let span_ref = registry.span(id)?;
@@ -562,7 +565,8 @@ impl<'a> Timer<'a> {
         let dur = self.start.map(|s| s.elapsed());
         let cpu_ns = self.cpu_start.and_then(|s| clock::thread_cpu_ns().map(|e| e.saturating_sub(s)));
         if let Some(token) = self.step {
-            pulse::pop_step(token, dur.map_or(0, clock::ns_of));
+            pulse::pop_step(token);
+            breakdown::child_closed(token.level, token.code, dur.map_or(0, clock::ns_of));
         }
         match &self.owner {
             Owner::Handle(handle) => handle.add_full(dur, self.items, cpu_ns),
@@ -710,7 +714,8 @@ impl Drop for BatchedTimer<'_> {
         let dur = self.start.map(|s| s.elapsed());
         let cpu_ns = self.cpu_start.and_then(|s| clock::thread_cpu_ns().map(|e| e.saturating_sub(s)));
         if let Some(token) = self.step {
-            pulse::pop_step(token, dur.map_or(0, clock::ns_of));
+            pulse::pop_step(token);
+            breakdown::child_closed(token.level, token.code, dur.map_or(0, clock::ns_of));
         }
         self.sums.add(self.data, self.class, dur, self.items, cpu_ns);
     }

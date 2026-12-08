@@ -9,6 +9,8 @@
 //!   to the span that owns it.
 //! - [`read_gauges`]: named numbers the watchdog reads on each snapshot (database sizes, allocator use); registered with
 //!   [`gauge()`](crate::gauge()).
+//! - [`resident!`]: the root span of a thread that lives as long as its service and waits for work between jobs, which
+//!   the watchdog does not call stalled for waiting.
 //! - [`adopt`]: keeps a span entered on a thread that was spawned inside it, until that thread ends.
 //! - Open steps ([`Pulse::open_steps`]): every timer of an exclusive or nested [`Class`] is a step on its thread's
 //!   fixed-depth stack while it runs, so the watchdog sees a long step before it ends. Waits name their reason
@@ -27,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+mod breakdown;
 mod clock;
 mod gauge;
 mod holder;
@@ -38,10 +41,12 @@ mod steps;
 mod tally;
 mod trace;
 mod unit;
+mod unit_scope;
 
 use std::time::Duration;
 
 // Every item has one public path: the root. The modules are private; their items are re-exported here.
+pub use breakdown::{BREAKDOWN, UNIT_DEPTH};
 pub use clock::{mono_ms, set_timing, timing};
 pub use gauge::{gauge, read_all as read_gauges};
 pub use holder::{set_write_lock_holder, write_lock_holders};
@@ -54,13 +59,14 @@ pub use sql::{MAX_KEY as SQL_MAX_KEY, sql_reprepared, sql_stat};
 pub use steps::{OpenStep, STEP_DEPTH, StepKind};
 pub use tally::{
     Balance, Batched, BatchedTimer, Class, FLUSH_EVERY, SHARDS, Scope, TallyData, TallyHandle, Timer, Totals, balance,
-    handle as tally_handle, tally_here, tally_timer,
+    handle as tally_handle, scope_of, tally_here, tally_timer,
 };
 pub use trace::{
     RING_RECORDS, TRACE_RECORD_BYTES, TraceChunk, TraceOp, TraceRecord, TraceRecords, decode_trace, drain_traces,
     set_trace_enabled, trace, trace_names, trace_waits, wait_traces,
 };
-pub use unit::{BREAKDOWN, UNIT_DEPTH, Unit, UnitScope, current_unit, link_units, unit_here};
+pub use unit::{Unit, current_unit};
+pub use unit_scope::{UnitScope, link_units, unit_here};
 
 /// Declares a span with the standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) as Empty fields, then
 /// the caller's fields. The level may be a runtime value, as `tracing`'s macros accept.
@@ -81,6 +87,35 @@ macro_rules! pg_span {
             failed = ::tracing::field::Empty,
             paused_ms = ::tracing::field::Empty,
             total = ::tracing::field::Empty,
+            $($($rest)*)?
+        )
+    };
+}
+
+/// Declares a resident span: the span of a thread that lives as long as the service it runs (a `pg_jobs::Service`'s
+/// body, such as the thumbnail cache's writer or a lane's rounds) and waits for work between its jobs. It is a root
+/// (`parent: None`), so it never keeps open the span its thread was started in (a step of the app's open, a round), and it
+/// is the scope of its own tallies (`tally_scope`). `resident = true` tells the watchdog that its threads all waiting is
+/// the span at rest, not a stall: it is not given the `stalled (all idle)` verdict, while the spans of its work below it
+/// still are. The standard counters are declared as with [`pg_span!`], and other fields follow the name.
+///
+/// ```ignore
+/// let span = pg_span::resident!("service.mounts");
+/// ```
+#[macro_export]
+macro_rules! resident {
+    ($name:expr $(, $($rest:tt)*)?) => {
+        ::tracing::span!(
+            parent: None,
+            ::tracing::Level::INFO,
+            $name,
+            items = ::tracing::field::Empty,
+            bytes = ::tracing::field::Empty,
+            failed = ::tracing::field::Empty,
+            paused_ms = ::tracing::field::Empty,
+            total = ::tracing::field::Empty,
+            resident = true,
+            tally_scope = true,
             $($($rest)*)?
         )
     };

@@ -559,23 +559,27 @@ impl Lanes {
             weak.upgrade().map_or(0, |lanes| count_u64(lanes.registry().scans.len()))
         });
         let weak = Arc::downgrade(&lanes);
-        let coordinator = Service::start("lane-coord", move |waker| coordinate(&weak, waker))
+        let span = pg_span::resident!("service.lane_coord");
+        let coordinator = Service::start("lane-coord", span, move |waker| coordinate(&weak, waker))
             .map_err(|e| Error::step("can't start the lane coordinator", e))?;
         let _ = lanes.coordinator.set(Arc::new(coordinator));
         let weak = Arc::downgrade(&lanes);
-        let cropper = Service::start("crop-job", move |waker| crop(&weak, waker))
+        let cropper = Service::start("crop-job", pg_span::resident!("service.crop"), move |waker| crop(&weak, waker))
             .map_err(|e| Error::step("start the crop job", e))?;
         let _ = lanes.cropper.set(Arc::new(cropper));
         let weak = Arc::downgrade(&lanes);
-        let hide = Service::start("hide-job", move |waker| hide_removals(&weak, waker))
+        let span = pg_span::resident!("service.hide");
+        let hide = Service::start("hide-job", span, move |waker| hide_removals(&weak, waker))
             .map_err(|e| Error::step("start the hide job", e))?;
         let _ = lanes.hide.set(Arc::new(hide));
         let weak = Arc::downgrade(&lanes);
-        let deletes = Service::start("del-job", move |waker| delete_removals(&weak, waker))
+        let span = pg_span::resident!("service.delete");
+        let deletes = Service::start("del-job", span, move |waker| delete_removals(&weak, waker))
             .map_err(|e| Error::step("start the delete job", e))?;
         let _ = lanes.deletes.set(Arc::new(deletes));
         let weak = Arc::downgrade(&lanes);
-        let upgrader = Service::start("upgrade-job", move |waker| run_upgrades(&weak, waker))
+        let span = pg_span::resident!("service.upgrade");
+        let upgrader = Service::start("upgrade-job", span, move |waker| run_upgrades(&weak, waker))
             .map_err(|e| Error::step("start the upgrade job", e))?;
         let _ = lanes.upgrader.set(Arc::new(upgrader));
         Ok(lanes)
@@ -1252,7 +1256,9 @@ impl Lanes {
         });
         let inner = Arc::new(Inner::new(self.shared.clone(), number, self.root.lane(), hand));
         let job = inner.clone();
-        let service = Service::start(&format!("lane-{number}-round"), move |waker| job.run(waker))
+        // The lane's thread runs its rounds in a span of its own, not in the coordinator's routing span it is started in.
+        let span = pg_span::resident!("service.lane", lane = number);
+        let service = Service::start(&format!("lane-{number}-round"), span, move |waker| job.run(waker))
             .map_err(|e| Error::step("start a background job lane", e))?;
         tracing::info!(lane = number, "lane created");
         Ok(Lane { inner, service: Arc::new(service), roots: Vec::new() })

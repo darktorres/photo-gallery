@@ -244,6 +244,10 @@ pub struct SpanInput {
     pub lane: Option<String>,
     /// The pass the span belongs to, if it declares one (`scan`).
     pub pass: Option<String>,
+    /// The span is resident (`pg_span::resident!`): the span of a thread that lives as long as its service. Its threads
+    /// all waiting is its rest, so it is not given the all-idle verdict, and it is not a lane at work nor a sign that
+    /// anything is running (the snapshot cadence).
+    pub resident: bool,
     /// When the span was first entered (ms, monotonic): the snapshot's age.
     pub first_entered_ms: u64,
     /// The last movement credited to the span or any descendant (ms, monotonic), already propagated up the tree.
@@ -725,10 +729,12 @@ pub fn step(state: &mut State, cfg: &Config, readings: &Readings<'_>) -> Vec<Emi
         ask_samples(state, cfg, readings.threads, &view);
     }
     let stuck = judged.iter().any(|(rule, _)| *rule != Rule::MainQuiet);
-    let lane_now = readings.spans.iter().any(|s| s.entered && s.lane.is_some());
+    // A resident span is entered for its service's life: it says nothing about a lane at work or anything running.
+    let working = || readings.spans.iter().filter(|s| s.entered && !s.resident);
+    let lane_now = working().any(|s| s.lane.is_some());
     let lane_active = lane_now || state.lane_entered;
     state.lane_entered = lane_now;
-    let entered_any = readings.spans.iter().any(|s| s.entered);
+    let entered_any = working().next().is_some();
     // The cadence: 30 s while a lane is entered or the process is busy, 5 min while stuck, 10 min when nothing is entered.
     let cadence = if lane_active || busy {
         Some((cfg.snapshot_busy_ms, "busy"))
@@ -854,6 +860,10 @@ fn judge_stalls(
             continue;
         }
         let rule = judge(&subtree, quiet, view, cfg);
+        // A resident span whose threads all wait is its service at rest (the spans of its work are judged for themselves).
+        if rule == Rule::AllIdle && span.resident {
+            continue;
+        }
         judged.push((rule, span.sid));
         let level = level_of(rule, quiet, cfg);
         if due(&mut state.repeats, (span.sid, rule, level == EmitLevel::Warn), view.now.mono_ms) {
@@ -1168,6 +1178,7 @@ fn snapshot(
         put(&mut row, "name", json!(span.name));
         put(&mut row, "lane", json!(span.lane));
         put(&mut row, "pass", json!(span.pass));
+        put(&mut row, "resident", json!(span.resident));
         put(&mut row, "age_ms", json!(now.mono_ms.saturating_sub(span.first_entered_ms)));
         put(&mut row, "quiet_ms", json!(quiet));
         put(&mut row, "thread_count", json!(subtree.len()));
@@ -1451,6 +1462,51 @@ mod tests {
         });
         let warn = first(&out, "stalled (all idle)", EmitLevel::Warn).expect("an all-idle subtree warns");
         assert_eq!(warn.fields["quiet_ms"], json!(120_000));
+    }
+
+    /// A resident span whose thread waits for work (a service between its jobs) is at rest: no all-idle warning, however
+    /// long it waits.
+    #[test]
+    fn a_resident_span_whose_threads_all_wait_is_not_stalled() {
+        let mut d = Driver::new();
+        let out = run_for(&mut d, 1_000_000 / TICK, 0.0, 0, 0, |_| {
+            let idle = ThreadInput { idle: true, ..busy_thread(1, &[1], 0) };
+            (vec![idle], vec![SpanInput { resident: true, ..span(1, &[1], 0) }])
+        });
+        assert!(out.iter().all(|(_, e)| e.level != EmitLevel::Warn), "a resident span at rest is not a stall");
+    }
+
+    /// The work under a resident span is still judged: a round in a lane's service whose threads all wait warns, as the
+    /// round's own span.
+    #[test]
+    fn the_work_under_a_resident_span_is_still_judged() {
+        let mut d = Driver::new();
+        let out = run_for(&mut d, 200, 0.0, 0, 0, |_| {
+            let idle = ThreadInput { idle: true, ..busy_thread(1, &[1, 2], 0) };
+            let service = SpanInput { resident: true, ..span(1, &[1], 0) };
+            let round = SpanInput { parent_sid: Some(1), ..span(2, &[1], 0) };
+            (vec![idle], vec![service, round])
+        });
+        let warns: Vec<Emit> = out.into_iter().filter(|(_, e)| e.msg == "stalled (all idle)").map(|(_, e)| e).collect();
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(warns[0].fields["sid"], json!(2), "the round warns, its service does not");
+    }
+
+    /// A resident span is entered for its service's life: an app with only its services waiting snapshots on the idle
+    /// cadence, not the busy one, even when the service is a lane's.
+    #[test]
+    fn resident_spans_alone_snapshot_on_the_idle_cadence() {
+        let mut d = Driver::new();
+        let out = run_for(&mut d, 1_300_000 / TICK, 0.0, 0, 0, |_| {
+            let idle = ThreadInput { idle: true, ..busy_thread(1, &[1], 0) };
+            let service = SpanInput { resident: true, lane: Some("lane-1".into()), ..span(1, &[1], 0) };
+            (vec![idle], vec![service])
+        });
+        let snaps: Vec<(u64, Emit)> = out.into_iter().filter(|(_, e)| e.msg == "snapshot").collect();
+        let times: Vec<u64> = snaps.iter().map(|(t, _)| *t).collect();
+        assert_eq!(times, vec![1_000, 601_000, 1_201_000]);
+        assert!(snaps.iter().all(|(_, e)| e.fields["cadence"] == json!("alive")));
+        assert_eq!(snaps[0].1.fields["spans"][0]["resident"], json!(true), "the snapshot marks the span resident");
     }
 
     #[test]

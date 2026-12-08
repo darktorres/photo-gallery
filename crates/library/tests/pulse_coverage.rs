@@ -379,18 +379,22 @@ fn a_bump_on_a_scan_worker_resolves_to_the_scan_pass() {
     assert!(lost.is_empty(), "threads that moved outside scan.root: (serial, progress) {lost:?}");
 }
 
-/// A service thread (`pg_jobs::service`, which the lanes run their rounds on) adopts the span its creator is in. A bump
-/// in its body resolves to that span. The thread and its adoption are the service's; the body is the test's.
+/// A service thread (`pg_jobs::service`, which the lanes run their rounds on) runs in the resident span it is given, a
+/// root: a bump in its body resolves to that span, and not to the span its creator was in, which the service would
+/// otherwise keep open for its whole life. The thread and its span are the service's; the body is the test's.
 #[test]
-fn a_bump_on_a_service_thread_resolves_to_the_span_it_started_in() {
+fn a_bump_on_a_service_thread_resolves_to_its_own_span_not_its_creators() {
     let _gate = gate();
     let window = open();
-    let span = pg_span::pg_span!(tracing::Level::INFO, "pass.service-test");
-    let entered = span.enter();
-    let service = Service::start("service-test", |_waker| pg_span::tick()).expect("the service starts");
+    let creator = pg_span::pg_span!(tracing::Level::INFO, "pass.service-creator");
+    let entered = creator.enter();
+    let resident = pg_span::resident!("service.coverage-test");
+    let service = Service::start("service-test", resident, |_waker| pg_span::tick()).expect("the service starts");
     drop(entered);
     assert!(service.stop_within(Duration::from_secs(30)), "the service's body ends");
     assert!(!window.movers().is_empty(), "the service's body moved its pulse");
-    let lost = window.unattributed("pass.service-test");
-    assert!(lost.is_empty(), "threads that moved outside pass.service-test: (serial, progress) {lost:?}");
+    let lost = window.unattributed("service.coverage-test");
+    assert!(lost.is_empty(), "threads that moved outside service.coverage-test: (serial, progress) {lost:?}");
+    let in_creator = window.movers().len() - window.unattributed("pass.service-creator").len();
+    assert_eq!(in_creator, 0, "the service's body moved inside its creator's span");
 }

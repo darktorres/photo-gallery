@@ -278,7 +278,8 @@ impl Writer {
     fn spawn(inner: Inner) -> Result<Writer> {
         let inner = Arc::new(inner);
         let job = inner.clone();
-        let service = Service::start("file writer", move |waker| job.run(waker))
+        let span = pg_span::resident!("service.file_writer");
+        let service = Service::start("file writer", span, move |waker| job.run(waker))
             .map_err(|e| Error::io("start the file writer", e))?;
         Ok(Writer { inner, service })
     }
@@ -1161,7 +1162,8 @@ mod tests {
         );
         let counted = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         let seen = counted.clone();
-        let service = Service::start("writeback-checkpoint-probe", move |waker| {
+        let span = pg_span::resident!("service.test");
+        let service = Service::start("writeback-checkpoint-probe", span, move |waker| {
             let c = Catalog::open(&inner.catalog_path, pg_platform::native::PATH_RULES, Role::Pool).unwrap();
             let mut exiftool = None;
             inner.drain(waker, &c, &mut exiftool).unwrap();

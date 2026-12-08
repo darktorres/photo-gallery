@@ -873,7 +873,7 @@ impl MountWatch {
             _late: late,
         };
         let mut watch = MountWatch { shared, mounts_svc: Mutex::new(None), records_svc: Mutex::new(None), live: true };
-        match Service::start("mounts", move |waker| worker.run(waker)) {
+        match Service::start("mounts", pg_span::resident!("service.mounts"), move |waker| worker.run(waker)) {
             Ok(svc) => {
                 let svc = Arc::new(svc);
                 hint.attach(&svc);
@@ -930,7 +930,8 @@ impl MountWatch {
             return;
         }
         let shared = Arc::clone(&self.shared);
-        match Service::start("mount-records", move |waker| records_run(&shared, waker)) {
+        let span = pg_span::resident!("service.mount_records");
+        match Service::start("mount-records", span, move |waker| records_run(&shared, waker)) {
             Ok(svc) => {
                 let svc = Arc::new(svc);
                 let _ = self.shared.records_svc.set(Arc::downgrade(&svc));

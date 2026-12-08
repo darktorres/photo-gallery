@@ -12,9 +12,22 @@ pub(crate) fn first_reached(mark: &OnceLock<Instant>) -> bool {
     mark.set(Instant::now()).is_ok()
 }
 
+/// A stage was just reached for the first time (`stage` is its function's name, `mark` its instant). When the start's
+/// report has been made already (`ready` was reached), the stage is not in it: it is said on its own, as the info event
+/// `startup.late`, with its milliseconds since the process was created and since `ready`. The first round of the
+/// library's job ending after the window was ready is the common one (`pg_stage_round_done`).
+fn late(stage: &'static str, mark: &'static OnceLock<Instant>) {
+    if std::ptr::eq(mark, &READY) {
+        return;
+    }
+    let (Some(at), Some(ready)) = (mark.get(), READY.get()) else { return };
+    let after_ready_ms = at.saturating_duration_since(*ready).as_secs_f64() * 1e3;
+    tracing::info!(stage, ms = crate::anchor::since_process(mark), after_ready_ms, "startup.late");
+}
+
 /// Each stage is a function with its own mark, the instant it was first reached. Each body names its mark, so no two are
 /// identical and the linker can't fold them into one function. A stage first reached after the start's report (`ready`)
-/// is not in the `startup` event: it is a `startup.late` event of its own (`sink::late`).
+/// is not in the `startup` event: it is a `startup.late` event of its own (`late`).
 macro_rules! stages {
     ($($(#[$doc:meta])* $name:ident => $mark:ident),* $(,)?) => {
         $(
@@ -27,7 +40,7 @@ macro_rules! stages {
             #[inline(never)]
             pub extern "C" fn $name() {
                 if first_reached(&$mark) {
-                    crate::sink::late(stringify!($name), &$mark);
+                    late(stringify!($name), &$mark);
                 }
             }
         )*

@@ -118,7 +118,7 @@ fn lock<L>(shared: &Shared<L>) -> MutexGuard<'_, State<L>> {
 /// Waits on the condition for at most `until` (or without a limit). The helper is marked idle meanwhile (`mount_events`):
 /// it waits for the system's notifications by design.
 fn sleep<'a, L>(cv: &Condvar, guard: MutexGuard<'a, State<L>>, until: Option<Duration>) -> MutexGuard<'a, State<L>> {
-    let _idle = crate::mounts::idle_for("mount_events");
+    let _idle = crate::mounts::threads::idle_for("mount_events");
     match until {
         Some(limit) => cv.wait_timeout(guard, limit).unwrap_or_else(PoisonError::into_inner).0,
         None => cv.wait(guard).unwrap_or_else(PoisonError::into_inner),
@@ -303,7 +303,7 @@ fn helper<R: Registrar>(shared: Arc<Shared<R::Link>>, reg: Arc<R>, sink: Sink, h
             tracing::debug!(
                 links,
                 retry,
-                ms = crate::mounts::millis(began.elapsed()),
+                ms = crate::mounts::threads::millis(began.elapsed()),
                 "mounts.reconcile: the device notifications' registrations were matched to the volumes"
             );
         }
@@ -337,7 +337,7 @@ pub(super) fn start<R: Registrar>(registrar: R, sink: Sink, backoff: Backoff) ->
     let helper_shared = Arc::clone(&shared);
     let helper_reg = Arc::clone(&reg);
     let spawned = std::thread::Builder::new().name("mount-events".into()).spawn(move || {
-        crate::mounts::thread_started("watching the device notifications");
+        crate::mounts::threads::thread_started("watching the device notifications");
         helper(helper_shared, helper_reg, sink, hit, backoff);
     });
     match spawned {

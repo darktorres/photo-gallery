@@ -133,6 +133,8 @@ struct Live {
     lane: Option<String>,
     /// The pass the span belongs to, if it declares one.
     pass: Option<String>,
+    /// The span is resident (`pg_span::resident!`): its threads waiting is its rest, not a stall.
+    resident: bool,
     /// When the span was created (ms, monotonic).
     created_ms: u64,
     /// When the span was first entered (ms, monotonic), if it has been.
@@ -251,6 +253,8 @@ pub(crate) struct Row {
     pub(crate) lane: Option<String>,
     /// The pass, if any.
     pub(crate) pass: Option<String>,
+    /// The span is resident (`pg_span::resident!`).
+    pub(crate) resident: bool,
     /// When the span was first entered (ms, monotonic), or its creation.
     pub(crate) first_entered_ms: u64,
     /// The last movement in the subtree (ms, monotonic).
@@ -376,6 +380,8 @@ struct Counters {
     pass: Option<String>,
     /// `tally_scope`: the span owns tallies.
     tally_scope: bool,
+    /// `resident`: the span of a thread that lives as long as its service (`pg_span::resident!`).
+    resident: bool,
 }
 
 impl Visit for Counters {
@@ -407,8 +413,10 @@ impl Visit for Counters {
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        if field.name() == "tally_scope" {
-            self.tally_scope = value;
+        match field.name() {
+            "tally_scope" => self.tally_scope = value,
+            "resident" => self.resident = value,
+            _ => {}
         }
     }
 
@@ -584,6 +592,7 @@ pub(crate) fn view(now: u64, lingering_ms: u64) -> Vec<Row> {
                 name: live.name.to_string(),
                 lane: live.lane.clone(),
                 pass: live.pass.clone(),
+                resident: live.resident,
                 first_entered_ms: live.first_entered_ms.unwrap_or(live.created_ms),
                 last_moved_ms: live.last_moved_ms,
                 entered: live.entered(),
@@ -762,6 +771,7 @@ where
                 level,
                 lane: lane.clone(),
                 pass: markers.pass.clone(),
+                resident: markers.resident,
                 created_ms: now,
                 first_entered_ms: None,
                 last_moved_ms: now,
@@ -1271,6 +1281,7 @@ mod tests {
             level: Level::Info,
             lane: None,
             pass: None,
+            resident: false,
             created_ms: 0,
             first_entered_ms: None,
             last_moved_ms: 0,

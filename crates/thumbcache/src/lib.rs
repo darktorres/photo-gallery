@@ -166,7 +166,10 @@ impl ThumbCache {
         }
         let body = inbox.clone();
         let read_events = events.clone();
-        let writer = Service::start("thumbnail cache", move |waker| write_loop(conn, &body, &events, waker))
+        // The writer's span, for its life: the scope of its steps (`thumbcache.op.*`, its transactions, its heal chunks), so
+        // a snapshot shows what the writer is doing and how its time went, whichever pass is waiting on it.
+        let span = pg_span::resident!("thumbcache.writer");
+        let writer = Service::start("thumbnail cache", span, move |waker| write_loop(conn, &body, &events, waker))
             .map_err(|e| Error::step("start the thumbnail cache writer", e))?;
         // The ops waiting for the writers, read by the watchdog at each snapshot: a queue that grows is a writer that falls
         // behind its callers. Registered once for the process (the first registration of a name stays).

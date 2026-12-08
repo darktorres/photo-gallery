@@ -28,12 +28,14 @@ mod points;
 mod reader;
 mod source;
 mod table;
+mod threads;
 
 pub use label::display_label;
 pub use points::{Identity, Listed, MountPoint, Probe, Refusal};
 pub use reader::{CEILING, DEADLINE, Identify, Listing, SystemReader};
 pub use source::{Event, EventKind, MountSource, ReadKey, Sink, Watching, system_source};
 pub use table::{Fingerprint, Mount, MountTable, Reachability, Status, Unready};
+pub use threads::{ThreadHooks, set_thread_hooks};
 
 /// A location is shown by the table as it is now: one holder, kept by the words, follows the drives as they come and go.
 impl ShowLocation for Mounts {
@@ -129,46 +131,6 @@ impl MountsWriter {
             Err(e) => crate::diag::failure("mounts_unreadable", &e.to_string()),
         }
     }
-}
-
-/// What the mounts' own threads tell the watchdog, installed by the app ([`set_thread_hooks`]). This crate cannot call
-/// `pg-span` (which depends on it), so the threads it starts (the listing, the identity reads, the platform's
-/// mount-events helper) go through these: each registers itself when it starts, says what it is on, and marks its waits.
-/// Before they are set (a command, a test), each hook is a no-op.
-#[derive(Clone, Copy)]
-pub struct ThreadHooks {
-    /// Called first on each thread the mounts start: registers the thread with the watchdog (`pg_span::tick`).
-    pub started: fn(),
-    /// Says what the calling thread is on now (`pg_span::note`).
-    pub note: fn(&str),
-    /// Marks a wait of the calling thread with its reason until the returned guard drops (`pg_span::idle_for`).
-    pub idle: fn(&'static str) -> Box<dyn std::any::Any>,
-}
-
-/// The hooks the app installed, if it did.
-static THREAD_HOOKS: std::sync::OnceLock<ThreadHooks> = std::sync::OnceLock::new();
-
-/// Installs the mounts' thread hooks (see [`ThreadHooks`]). The first call stays; later ones are ignored.
-pub fn set_thread_hooks(hooks: ThreadHooks) {
-    let _ = THREAD_HOOKS.set(hooks);
-}
-
-/// A thread the mounts started is running: registered with the watchdog, with `note` as what it is on.
-pub(crate) fn thread_started(note: &str) {
-    if let Some(hooks) = THREAD_HOOKS.get() {
-        (hooks.started)();
-        (hooks.note)(note);
-    }
-}
-
-/// Marks a wait of the calling thread for `reason` until the guard drops (nothing before the hooks are set).
-pub(crate) fn idle_for(reason: &'static str) -> Option<Box<dyn std::any::Any>> {
-    THREAD_HOOKS.get().map(|hooks| (hooks.idle)(reason))
-}
-
-/// Milliseconds of `d`, saturated, for the records.
-pub(crate) fn millis(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The system's table as it is read now, or, when it can't be read, [`MountTable::unknown`] (no volume is known to be

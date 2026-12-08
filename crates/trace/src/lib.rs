@@ -8,6 +8,7 @@
 //! Otherwise a stage costs a call and one `Instant`. The tree and the list are marked each time one is shown; the first of
 //! each is the start's. The library does not print: the record is the log's.
 
+mod anchor;
 mod sink;
 mod stages;
 

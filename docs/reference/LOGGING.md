@@ -30,7 +30,9 @@ Four parts, in this order:
    - flows and balances (`Class::flow`, `balance`); the trace stream (`trace`, see "The trace stream"); the SQL profile
      (`sql_stat`: one nested tally per normalised statement, named `sql:<text>`; `sql_reprepared`: its recompiles, a flow
      named `sql.reprepare:<text>`); gauges (`gauge`: named numbers the
-     watchdog reads); and `adopt`, which keeps a span entered on a thread spawned inside it.
+     watchdog reads); `resident!`, the root span of a thread that lives as long as its service and waits for work
+     between jobs (every `pg_jobs::Service` is started in one: `service.<name>`, or `thumbcache.writer`), so a service
+     never keeps open the span it was started in; and `adopt`, which keeps a span entered on a thread spawned inside it.
 
    Emitters never write a record and never open a file. Loops call `tick` and emit nothing.
 2. **The subscriber.** The crate `log` (`pg-log`), in its `pipeline` module, is the only place that installs a
@@ -177,7 +179,8 @@ from its listing to its thumbnail (`pg-driver log trace --unit`).
 
 The watchdog writes a `snapshot` every 30 s while a lane span is entered or the process is busy (from the first busy
 tick: half a core or more), every 5 min while a span is stuck, and every 10 min when nothing is entered and the process
-is idle (`cadence`: `busy`, `stuck`, `alive`). Every figure is over the real interval since the last snapshot, `dt_ms`
+is idle (`cadence`: `busy`, `stuck`, `alive`). A resident span (`resident`) counts as neither: it is entered for its
+service's life. Every figure is over the real interval since the last snapshot, `dt_ms`
 (a late tick does not shorten or lengthen it). A field at its default (false, null, zero, empty) is left out. Fields:
 
 - `cadence`, `interval_ms` (the cadence's interval), `dt_ms`, `verdict` (the worst stall judged on this tick, else
@@ -204,7 +207,7 @@ is idle (`cadence`: `busy`, `stuck`, `alive`). Every figure is over the real int
   `failed`, `total`, `rate_per_s` and `rate_peak_per_s`, `tallies` (its own tallies' deltas over the interval: `count`,
   `items`, `total_ms`, `kind`), `active_ms` and `unaccounted_ms` (its threads' active time over the interval, and the part
   with no exclusive step open), `steps` (the wall and CPU its threads spent with each step as their innermost one over
-  the interval, sampled each second), and the flags `paused`, `parked`, `unattributed`, `lingering`,
+  the interval, sampled each second), and the flags `resident`, `paused`, `parked`, `unattributed`, `lingering`,
   `attached_threads_idle` when they are true. A span does not list its threads: they are in `threads`, with their frames.
 - `gauges`: the registered gauges (`catalog.wal_ckpt_lag_frames`, `thumbcache.queue`, `scan.pool_pending`, `ui.lag_ms`,
   ...).
@@ -319,6 +322,7 @@ Span fields the callers pass:
 | `pass`                                                         | string | The pass's name, one word (see the naming rule).                                             |
 | `lane`                                                         | u64    | The lane number.                                                                             |
 | `tally_scope`                                                  | bool   | The span owns the tallies of its children: a `tally_here` credits the nearest such ancestor. |
+| `resident`                                                     | bool   | A service's root span (`pg_span::resident!`): its threads all waiting is its rest, not a stall. |
 | `rollup`                                                       | bool   | The span's tallies are added to every ancestor's totals at close.                            |
 | `batches`                                                      | u64    | Batches the rebind pass has made so far (`rebind.replace_clear`).                            |
 | `rebound`, `replaced`, `ambiguous_found`, `unpaired_with_data` | u64    | The rebind tiers and the pass, as counts at close.                                           |
@@ -365,7 +369,7 @@ As they appear in the `msg` of a record:
 
 | Verdict                                    | Level                   | When                                                                                                                                                                                                                             |
 | ------------------------------------------ | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stalled (all idle)`                       | warn                    | The span's subtree has not moved for 120 s, and every thread in it is idle, none paused or parked.                                                                                                                               |
+| `stalled (all idle)`                       | warn                    | The span's subtree has not moved for 120 s, and every thread in it is idle, none paused or parked. Not for a resident span, whose threads wait for work between jobs; the spans of its work below it are judged for themselves.     |
 | `stalled`                                  | warn                    | The same, with CPU about zero, I/O about zero and page faults flat.                                                                                                                                                              |
 | `blocked in I/O, progressing`              | info                    | The subtree is quiet, but I/O or faults are moving.                                                                                                                                                                              |
 | `busy-quiet`                               | info, warn after 30 min | CPU is high and the subtree has not moved. Its active threads are sampled (see "Stack samples").                                                                                                                                |

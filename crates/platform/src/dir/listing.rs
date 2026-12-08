@@ -1,8 +1,26 @@
-//! A directory listing's entry: what the two backends of `dir` (`unix` and `windows`) fill in, each with its own
-//! `Lister`. A leaf of `dir`: the backends import it from here, and `dir` re-exports it, so its public path does not
-//! change.
+//! A directory listing's entry and a lister's counts: what the two backends of `dir` (`unix` and `windows`) fill in,
+//! each with its own `Lister`. A leaf of `dir`: the backends import them from here, and `dir` re-exports them, so their
+//! public paths do not change.
 
 use crate::native::Unit;
+
+/// What a `Lister` has done since it was made, for the scan's counts (it reads them at a folder's end and adds what
+/// moved): the folders it opened, the reads of a folder's records it made (one `FileIdBothDirectoryInfo` buffer of 64 KiB
+/// on Windows, about 500 to 600 entries; one `read_dir` per listing on Unix), the entries it gave, and the entries that
+/// vanished while they were listed (Unix: their metadata was gone, so the entry was skipped). Plain counts of the lister's
+/// own, which one thread holds: nothing here is shared or locked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListCounts {
+    /// The folders opened for listing (a failed open included).
+    pub opens: u64,
+    /// The reads of folder records: buffers on Windows, listings on Unix.
+    pub reads: u64,
+    /// The entries given to the listing's callers.
+    pub entries: u64,
+    /// The entries that vanished between their listing and their metadata (Unix only; 0 on Windows, whose listing
+    /// gives each entry's metadata with its name).
+    pub vanished: u64,
+}
 
 /// A directory entry as the listing gives it. The name is borrowed from the lister's buffer until the next entry.
 pub struct Entry<'a> {

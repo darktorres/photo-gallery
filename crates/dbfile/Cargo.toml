@@ -28,5 +28,3 @@ tracing.workspace = true
 
 [dev-dependencies]
 pg-testkit = { path = "../testkit" }
-# The profile test reads its span's tally scope through the registry, as `pg-span` does.
-tracing-subscriber.workspace = true

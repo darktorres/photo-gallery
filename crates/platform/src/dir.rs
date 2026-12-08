@@ -16,25 +16,7 @@ use crate::native::Unit;
 use std::io;
 
 mod listing;
-pub use listing::Entry;
-
-/// What a [`Lister`] has done since it was made, for the scan's counts (it reads them at a folder's end and adds what
-/// moved): the folders it opened, the reads of a folder's records it made (one `FileIdBothDirectoryInfo` buffer of 64 KiB
-/// on Windows, about 500 to 600 entries; one `read_dir` per listing on Unix), the entries it gave, and the entries that
-/// vanished while they were listed (Unix: their metadata was gone, so the entry was skipped). Plain counts of the lister's
-/// own, which one thread holds: nothing here is shared or locked.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ListCounts {
-    /// The folders opened for listing (a failed open included).
-    pub opens: u64,
-    /// The reads of folder records: buffers on Windows, listings on Unix.
-    pub reads: u64,
-    /// The entries given to the listing's callers.
-    pub entries: u64,
-    /// The entries that vanished between their listing and their metadata (Unix only; 0 on Windows, whose listing
-    /// gives each entry's metadata with its name).
-    pub vanished: u64,
-}
+pub use listing::{Entry, ListCounts};
 
 /// The folders in `dir`, by name, sorted (a folder's name is kept exactly: the path is the listing's own): the in-app
 /// folder dialog's listing. An error when `dir` can't be read, or one of its entries can't.
@@ -500,8 +482,7 @@ pub use windows::{Dir, Lister};
 
 #[cfg(windows)]
 mod windows {
-    use super::ListCounts;
-    use super::listing::Entry;
+    use super::listing::{Entry, ListCounts};
     use crate::native::{NativePath, SEP, Unit};
     use std::io;
     use std::ops::ControlFlow;
@@ -677,8 +658,7 @@ mod windows {
 
 #[cfg(unix)]
 mod unix {
-    use super::ListCounts;
-    use super::listing::Entry;
+    use super::listing::{Entry, ListCounts};
     use crate::native::Unit;
     use std::ffi::OsStr;
     use std::io;

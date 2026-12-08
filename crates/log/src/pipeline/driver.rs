@@ -245,7 +245,8 @@ impl Watchdog {
         let stats = process::stats();
         let busy = self.busy_hint(mono, stats.cpu_ms);
         let rows = layer::view(mono, self.cfg.lingering_ms);
-        let lane_entered = rows.iter().any(|row| row.entered && row.lane.is_some());
+        // A resident span (a lane's service, waiting for its next round) is not a lane at work.
+        let lane_entered = rows.iter().any(|row| row.entered && !row.resident && row.lane.is_some());
         let os = os_threads(lane_entered || busy);
         let pulses = pg_span::snapshot();
         let threads = thread_inputs(&pulses, &os);
@@ -518,6 +519,7 @@ fn assemble(rows: &[Row], threads: &[ThreadInput]) -> Vec<SpanInput> {
                 name: row.name.clone(),
                 lane: row.lane.clone(),
                 pass: row.pass.clone(),
+                resident: row.resident,
                 first_entered_ms: row.first_entered_ms,
                 last_moved_ms: row.last_moved_ms,
                 threads: serials,
@@ -741,6 +743,7 @@ mod tests {
             name: name.into(),
             lane: lane.map(str::to_string),
             pass: None,
+            resident: false,
             first_entered_ms: 0,
             last_moved_ms: 0,
             entered: true,

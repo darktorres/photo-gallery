@@ -17,6 +17,9 @@ allow = [
     "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
+    # Inflector (the case conversion of specta's derive: pg-model's optional `specta` feature) and zstd-sys (zstd's C
+    # library, which `BSD-3-Clause AND BSD-2-Clause` covers: pg-log's trace blocks).
+    "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
     # libloading, pg-video's run-time loader of FFmpeg (and bindgen's, in its build script).
@@ -38,11 +41,6 @@ allow = ["CDLA-Permissive-2.0"]
 [[licenses.exceptions]]
 crate = "xxhash-rust"
 allow = ["BSL-1.0"]
-# Inflector, the case conversion of specta's derive (pg-model's optional `specta` feature, reached now that the graph
-# includes every feature).
-[[licenses.exceptions]]
-crate = "Inflector"
-allow = ["BSD-2-Clause"]
 
 # Our own crates are `publish = false` and carry no license field.
 [licenses.private]

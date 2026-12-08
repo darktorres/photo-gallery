@@ -284,10 +284,10 @@ pub(crate) fn push_step(code: u32, kind: StepKind, since_us: u64, unit: Option<U
     SLOT.try_with(|p| p.steps.push(code, kind, since_us, unit)).ok()
 }
 
-/// Pops the step of `token` from the calling thread's stack, after `ns` of it; a unit open around it counts it.
-pub(crate) fn pop_step(token: StepToken, ns: u64) {
+/// Pops the step of `token` from the calling thread's stack. The timer that popped it hands its time to the unit open
+/// around it (`breakdown::child_closed`).
+pub(crate) fn pop_step(token: StepToken) {
     let _ = SLOT.try_with(|p| p.steps.pop(token));
-    crate::unit::child_closed(token.level, token.code, ns);
 }
 
 /// Sets the live items of the step of `token` on the calling thread's stack.

@@ -7,7 +7,7 @@
 )]
 
 use super::debug_id;
-use super::{Located, MAX_FRAMES, Module, ModuleTable, Stack};
+use super::stack::{Located, MAX_FRAMES, Module, ModuleTable, Stack};
 use std::ffi::{OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStringExt;

@@ -366,7 +366,7 @@ mod tests {
     /// A notifier of a service whose body only waits: the stand-in for the writer's waker.
     fn notifier() -> (Service, Notifier) {
         let (tx, rx) = channel();
-        let service = Service::start("prober-test", move |waker| {
+        let service = Service::start("prober-test", pg_span::resident!("service.test"), move |waker| {
             let _ = tx.send(waker.notifier());
             waker.wait(None);
         })

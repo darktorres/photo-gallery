@@ -179,7 +179,7 @@ impl SystemReader {
             tracing::info!(
                 late = waiting.len(),
                 volumes = ?volumes,
-                deadline_ms = super::millis(self.deadline),
+                deadline_ms = super::threads::millis(self.deadline),
                 "mounts.unready: identity reads ran past the read's deadline; their volumes are unready until they answer"
             );
         }
@@ -258,11 +258,11 @@ impl SystemReader {
         let round = Arc::new(AtomicBool::new(false));
         let late = Arc::clone(&round);
         let spawned = thread::Builder::new().name("mounts-listing".into()).spawn(move || {
-            super::thread_started("listing the mounts");
+            super::threads::thread_started("listing the mounts");
             let slot = ListingSlot(Arc::clone(&shared));
             let began = Instant::now();
             let listed = listing().map(Arc::new);
-            let ms = super::millis(began.elapsed());
+            let ms = super::threads::millis(began.elapsed());
             match &listed {
                 Ok(list) => tracing::debug!(mounts = list.len(), ms, "mounts.list"),
                 Err(e) => tracing::debug!(error = %e, ms, "mounts.list: the listing failed"),
@@ -337,13 +337,13 @@ impl SystemReader {
         let key = listed.key.clone();
         let spawned = thread::Builder::new().name("mounts-identify".into()).spawn(move || {
             let volume = shown(&listed);
-            super::thread_started(&format!("identifying {volume}"));
+            super::threads::thread_started(&format!("identifying {volume}"));
             let mut slot = IdentitySlot { shared: Arc::clone(&shared), key: listed.key.clone(), panicking: true };
             let mut epoch = epoch;
             loop {
                 let began = Instant::now();
                 let answer = identify(&listed);
-                let ms = super::millis(began.elapsed());
+                let ms = super::threads::millis(began.elapsed());
                 let entry = match answer {
                     Ok(Probe::Identified(identity)) => Entry::Ready(identity),
                     Ok(Probe::NoIdentity) => Entry::Refused,

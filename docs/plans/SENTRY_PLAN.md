@@ -102,9 +102,9 @@ Each requirement is testable. Section 17 gives the check and section 20 the phas
   `PrefStore`. Its path is `layout.prefs()`, overridable by `PG_PREFS`. A corrupt file is moved aside and defaults load
   (`prefs.rs:180-186`).
 - **Dependencies and policy.** `unsafe_code = "deny"` at the workspace (`Cargo.toml:88`), with `#[expect(unsafe_code, reason)]`
-  at each use. `deny.toml` allows 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-3-Clause, CC0-1.0, ISC, MIT,
-  MIT-0, Unicode-3.0, Unlicense and Zlib, and has three per-crate licence exceptions (`webpki-root-certs`, `xxhash-rust`,
-  `Inflector`). Its `bans.deny` list restricts several crates to named wrapper crates (`deny.toml:60-90`).
+  at each use. `deny.toml` allows 0BSD, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause,
+  CC0-1.0, ISC, MIT, MIT-0, Unicode-3.0, Unlicense and Zlib, and has two per-crate licence exceptions
+  (`webpki-root-certs`, `xxhash-rust`). Its `bans.deny` list restricts several crates to named wrapper crates (`deny.toml:60-90`).
   `rust-version = "1.89"`. The workspace has `proptest` (`Cargo.toml:45`), `crossbeam-channel` (`:23`) and `tracing-subscriber`
   (`:62`).
 - **TLS.** The app's network stack is Windows Schannel: `ureq` with `native-tls` (`Cargo.toml`), and Qt's

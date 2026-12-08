@@ -1756,7 +1756,6 @@ dependencies = [
  "pg-testkit",
  "rusqlite",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

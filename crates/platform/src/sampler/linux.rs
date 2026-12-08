@@ -8,7 +8,7 @@
 )]
 
 use super::debug_id;
-use super::{Located, MAX_FRAMES, Module, ModuleTable, Stack};
+use super::stack::{Located, MAX_FRAMES, Module, ModuleTable, Stack};
 use std::ffi::{CStr, OsStr, c_int, c_void};
 use std::io;
 use std::os::unix::ffi::OsStrExt;

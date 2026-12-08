@@ -38,7 +38,8 @@ fn dequeued(n: usize) {
     }
 }
 
-/// The writer's steps, each a tally of its span (`thumbcache.writer`, the writer thread's scope for its life). An op is
+/// The writer's steps, each a tally of its span (`thumbcache.writer`, the resident span its service runs in, the writer
+/// thread's scope for its life). An op is
 /// one exclusive step of the writer's thread (`thumbcache.op.<op>`), named as the statement the thread is in
 /// (`thumbcache.<op>`); a store's transaction, eviction and commit are nested steps of its op.
 const OP_PUT: Step = Step::step("thumbcache.op.put");
@@ -413,10 +414,6 @@ impl Failing {
 pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event>, waker: &Waker<'_>) {
     // However the loop ends, the queue closes: no caller is left waiting for an answer that won't come.
     let _closing = Closing(inbox);
-    // The writer's span, for its life: the scope of its steps (`thumbcache.op.*`, its transactions, its heal chunks), so
-    // a snapshot shows what the writer is doing and how its time went, whichever pass is waiting on it.
-    let span = pg_span::pg_span!(tracing::Level::INFO, "thumbcache.writer", tally_scope = true);
-    let _entered = span.enter();
     let mut touches = Touches::default();
     let mut failing = Failing::default();
     // Whether the day's check is running. While it runs the loop does not wait for ops: its chunks are the work then.
@@ -462,7 +459,8 @@ pub(crate) fn write_loop(mut conn: Connection, inbox: &Inbox, events: &Bus<Event
             }
         }
     }
-    span.record("items", ops);
+    // The writer's span is the resident one its service runs in (`thumbcache.writer`), the thread's current span.
+    tracing::Span::current().record("items", ops);
     failing.touches(touches.flush(&mut conn), events);
     // The writer's last act: the WAL merged into the file, so the file is whole even if the process ends before the
     // readers close (the last connection to close deletes the WAL, and a reader may still be open). A merge that a reader

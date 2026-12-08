@@ -360,8 +360,6 @@ mod tests {
     /// the scope after it ran, with the rows it returned as its items.
     #[test]
     fn a_statement_is_tallied_in_the_scope_it_ran_under() {
-        use tracing_subscriber::registry::{LookupSpan, Registry};
-
         pg_testkit::capture(|| {
             let mut conn = Connection::open_in_memory().unwrap();
             crate::install_progress(&mut conn, None).unwrap();
@@ -380,15 +378,7 @@ mod tests {
                 .sum();
             assert_eq!(sum, 6);
             drop(entered);
-            let tallies = scope
-                .with_subscriber(|(id, dispatch)| {
-                    let registry = dispatch.downcast_ref::<Registry>()?;
-                    let span = registry.span(id)?;
-                    let scope = span.extensions().get::<Arc<pg_span::Scope>>().cloned()?;
-                    Some(scope.all())
-                })
-                .flatten()
-                .expect("the capture gives the span a tally scope");
+            let tallies = pg_span::scope_of(&scope).expect("the capture gives the span a tally scope").all();
             let read = tallies
                 .iter()
                 .map(|t| (t.class().name, t.snapshot()))

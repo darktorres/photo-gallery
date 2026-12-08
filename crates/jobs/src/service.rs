@@ -5,6 +5,10 @@
 //! A wake carries a tag that names who asked for it ([`Service::wake_by`], [`Notifier::wake_by`]): the body reads the tag
 //! of the wake its wait took ([`Waker::woken_by`]), so the log says what started each unit of work (a lane's `lane.wait`
 //! names it as `woken_by`). Wakes that arrive together are one wake: the first tag is kept and the rest are counted.
+//!
+//! The thread runs in a span of its own, which the caller declares with `pg_span::resident!`: a root span, for the
+//! service's life. It does not adopt the span its caller is in, which would keep that span (a step of the app's open, a
+//! round) open for as long as the service lives and make it look stalled whenever the service waits for work.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -177,8 +181,13 @@ pub struct Service {
 }
 
 impl Service {
-    /// Start the thread, running `body`. An error if the thread can't be spawned (the body is not run).
-    pub fn start(name: &str, body: impl FnOnce(&Waker) + Send + 'static) -> std::io::Result<Service> {
+    /// Start the thread `name`, running `body` inside `span` (the service's resident span, `pg_span::resident!`), which
+    /// the thread holds entered until the body returns. An error if the thread can't be spawned (the body is not run).
+    pub fn start(
+        name: &str,
+        span: tracing::Span,
+        body: impl FnOnce(&Waker) + Send + 'static,
+    ) -> std::io::Result<Service> {
         // Woken from the start: the body's first wait returns at once, so a new service does its first pass.
         let shared = Arc::new(Shared {
             woken: Mutex::new(Wakes { pending: true, by: START, count: 1, taken: None }),
@@ -188,9 +197,8 @@ impl Service {
             exited_signal: Condvar::new(),
         });
         let job = shared.clone();
-        let span = tracing::Span::current();
         let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
-            pg_span::adopt(&span);
+            let _resident = span.entered();
             let _exit = Exit(job.clone());
             body(&Waker { shared: &job });
         })?;
@@ -274,7 +282,7 @@ mod tests {
     fn the_body_runs_for_each_wake_and_returns_on_quit() {
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = runs.clone();
-        let service = Service::start("test", move |waker| {
+        let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             while waker.wait(None) == Woke::Work {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
@@ -294,7 +302,7 @@ mod tests {
     fn a_notifier_wakes_the_body_from_another_thread() {
         let (notifier_tx, notifier_rx) = mpsc::channel();
         let (woke_tx, woke_rx) = mpsc::channel();
-        let service = Service::start("test", move |waker| {
+        let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             let _ = notifier_tx.send(waker.notifier());
             // The first wait returns for the start's own wake; the second is the one the notifier makes.
             let _first = waker.wait(Some(Duration::from_secs(5)));
@@ -316,7 +324,7 @@ mod tests {
     fn the_body_reads_the_tag_and_the_count_of_the_wake_it_took() {
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let (seen_tx, seen_rx) = mpsc::channel();
-        let service = Service::start("test", move |waker| {
+        let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             let first = waker.wait(None);
             let _ = seen_tx.send((first, waker.woken_by(), waker.wakes()));
             // The test wakes twice while the body waits for its go, so the next wait takes both at once.
@@ -340,7 +348,7 @@ mod tests {
     #[test]
     fn an_idle_wait_times_out_without_work() {
         let (tx, rx) = mpsc::channel();
-        let service = Service::start("test", move |waker| {
+        let service = Service::start("test", pg_span::resident!("service.test"), move |waker| {
             let first = waker.wait(Some(Duration::from_millis(5)));
             let second = waker.wait(Some(Duration::from_millis(5)));
             let _ = tx.send((first, second));
@@ -354,7 +362,7 @@ mod tests {
     #[test]
     fn a_body_that_is_stuck_is_left_running_past_a_bounded_stop() {
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let service = Service::start("test", move |_| {
+        let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
             let _ = release_rx.recv();
         })
         .unwrap();
@@ -369,7 +377,7 @@ mod tests {
     #[test]
     fn dropping_a_service_whose_bounded_stop_timed_out_does_not_wait_for_the_stuck_body() {
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let service = Service::start("test", move |_| {
+        let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
             let _ = release_rx.recv();
         })
         .unwrap();
@@ -388,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_panicking_body_counts_as_exited() {
-        let service = Service::start("test", |_| panic!("the body fails")).unwrap();
+        let service = Service::start("test", pg_span::resident!("service.test"), |_| panic!("the body fails")).unwrap();
         assert!(service.stop_within(Duration::from_secs(5)));
         assert!(!service.is_running());
     }
@@ -396,7 +404,7 @@ mod tests {
     #[test]
     fn a_body_is_running_until_it_returns() {
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let service = Service::start("test", move |_| {
+        let service = Service::start("test", pg_span::resident!("service.test"), move |_| {
             let _ = release_rx.recv();
         })
         .unwrap();

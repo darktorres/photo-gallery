@@ -389,19 +389,34 @@ pub struct SeenRow {
     pub unpaired: bool,
 }
 
-/// A folder's links as a walk reads them just before it lists the folder (`Catalog::folder_rows`): each one by its file's
-/// identity, and the catalog's change number then (`meta.seq`), the mark. A write-back that rewrites a file commits its
-/// new size and mtime, which bumps the file's change number (`files.changed`) past the mark; so a row read later, by
-/// identity, whose change number (the greater of its link's and its file's) is past the mark, changed after the listing
-/// began, and the listing may be older than it.
+/// A folder's links as a walk reads them just before it lists the folder (`Catalog::folder_rows`): each one by its name
+/// and its file's identity ([`LinkKey`]), and the catalog's change number then (`meta.seq`), the mark. A write-back that
+/// rewrites a file commits its new size and mtime, which bumps the file's change number (`files.changed`) past the mark;
+/// so a row read later, by identity, whose change number (the greater of its link's and its file's) is past the mark,
+/// changed after the listing began, and the listing may be older than it.
 #[derive(Debug, Default)]
 pub struct FolderRows {
     pub(crate) mark: i64,
     /// The folder's merged folder (`folders.mid`): a link in it is in the folder's place in the order.
     pub(crate) mid: i64,
-    /// The links by their file's identity: the volume's serial (`volumes.serial`) and the file reference, both as stored.
-    /// A folder that holds two names of one file keeps one of them here; the other is decided by the batch.
-    pub(crate) rows: BTreeMap<(i64, i64), FolderRow>,
+    /// The links, each by its name and its file's identity.
+    pub(crate) rows: BTreeMap<LinkKey, FolderRow>,
+}
+
+/// A folder's link as [`FolderRows`] keys it: its name (the bytes as listed) and its file's identity (the volume's serial,
+/// `volumes.serial`, and the file reference, both as stored). Neither alone is one link's: a folder can hold two names
+/// of one file (hard links, each its own link), and a name's link can be another file's until the walk's sweep (a file
+/// replaced by another of the same name).
+pub(crate) type LinkKey = (Vec<u8>, (i64, i64));
+
+/// The key of the link named `name` of the file `identity` ([`LinkKey`]).
+pub(crate) fn link_key(name: &[u8], identity: FileIdentity) -> LinkKey {
+    (name.to_vec(), (identity_to_sql(identity.volume), identity_to_sql(identity.file_index)))
+}
+
+/// A folder's row read with its file's identity as stored (`identity`), keyed as [`FolderRows`] keeps it.
+pub(crate) fn keyed(identity: (i64, i64), row: FolderRow) -> (LinkKey, FolderRow) {
+    ((row.name.clone(), identity), row)
 }
 
 /// One of a folder's links, as the folder's read saw it: the link's own values, and its file's.
@@ -431,7 +446,7 @@ impl FolderRows {
     /// listing's name, extension, size, mtime and merged folder, a file of the listing's kind, and a creation time that
     /// needs neither a displacement nor a backfill (`ScanWriter::record_file`).
     pub fn unchanged(&self, f: &ScannedFile) -> Option<SeenRow> {
-        let row = self.rows.get(&(identity_to_sql(f.identity.volume), identity_to_sql(f.identity.file_index)))?;
+        let row = self.rows.get(&link_key(f.name.as_bytes(), f.identity))?;
         let created = match (row.created, f.created) {
             (Some(a), Some(b)) => a == b,
             (None, Some(_)) => false,
@@ -607,24 +622,19 @@ pub enum Recorded {
     /// Recorded as it was, or the row changed since the folder was listed (its listing is older than the row): only
     /// marked seen by this scan.
     Same,
-    /// A new file, moved, renamed, rewritten, back from missing, or the file that now has an identity another row had.
+    /// A new file or a new name of one (a hard link, here or in another library folder), moved, renamed, rewritten, back
+    /// from missing, or the file that now has an identity another row had.
     Changed,
-    /// The identity is a present file whose present links are all under another root, which this scan doesn't write.
-    Foreign,
 }
 
 /// The row a file's identity has, as the scan needs it, with its link at the listed folder and name if it has one.
 pub(crate) struct Hit {
     pub(crate) id: i64,
     pub(crate) created: Option<i64>,
-    /// The file is missing: no link of it is present.
-    pub(crate) missing: bool,
     /// The row is unpaired (a new or displaced row the pairing has not settled).
     pub(crate) unpaired: bool,
     /// The file's kind is the listing's.
     pub(crate) kind_same: bool,
-    /// A present link of the file is in a folder under the scanned root, so the file is this root's to write.
-    pub(crate) in_root: bool,
     /// The file's link at the listed folder and name.
     pub(crate) link: Option<HitLink>,
 }

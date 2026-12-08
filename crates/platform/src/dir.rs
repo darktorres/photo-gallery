@@ -59,6 +59,55 @@ pub fn file_ids(paths: &[std::path::PathBuf]) -> io::Result<Vec<u64>> {
     Ok(ids)
 }
 
+/// The identity of the one entry at `path` (a file, or a folder), not following a link: the file ID its folder's listing
+/// gives it ([`file_ids`]), read from the entry itself with one open for its attributes (NTFS's file reference, from
+/// `GetFileInformationByHandle`; the inode of `lstat` on Unix), so no folder is listed: the answer for one name in a
+/// folder of any size. An error when the path names no entry (`NotFound`, the entry or its folder gone) or the entry
+/// can't be opened.
+pub fn file_id(path: &std::path::Path) -> io::Result<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the null pointers are optional arguments. Only the
+        // attributes are asked for, and a reparse point is opened itself (its target is not followed).
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a handle just opened, owned by nothing else; the `OwnedHandle` closes it.
+        let handle = unsafe { OwnedHandle::from_raw_handle(h) };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: an open handle; `info` is the struct the call fills.
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &raw mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(std::fs::symlink_metadata(path)?.ino())
+    }
+}
+
 /// The entries directly in `folder`, files and folders, by name, each with its file ID (see [`file_ids`]).
 fn file_ids_in(folder: &std::path::Path) -> io::Result<std::collections::BTreeMap<std::ffi::OsString, u64>> {
     let mut lister = Lister::new();

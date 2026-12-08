@@ -27,8 +27,6 @@ pub struct ScanStats {
     pub complete: bool,
     /// The first folders that couldn't be read (`FAILURES_KEPT`).
     pub failures: Vec<FileFailure>,
-    /// Paths of the same file (a hard link, or a row of another root) that were skipped, not recorded.
-    pub duplicates: u64,
     /// Reparse points indexed without following them: a file's row is kept, a folder's subtree is kept.
     pub skipped_reparse: u64,
     /// Folders not descended into because they were already on the path (a bind-mount cycle).

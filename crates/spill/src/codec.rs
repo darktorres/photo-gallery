@@ -1,15 +1,19 @@
-//! The walk frames' block codec. A frame (a file's volume, its id on that volume, and its name) is written into blocks of at
-//! most 64 KiB, and each block decodes on its own: a block resets the state the frames are coded against, so it can be read
-//! from anywhere. Within a block a frame is:
+//! The walk frames' block codec. A frame (a file's volume, its id on that volume, its name, and the caller's flag bits,
+//! extra field and aux value) is written into blocks of at most 64 KiB, and each block decodes on its own: a block resets
+//! the state the frames are coded against, so it can be read from anywhere. A block closes when the next frame would take
+//! it past [`BLOCK_BYTES`], when it holds the encoder's most frames ([`BlockEncoder::with_max_frames`]), or when the caller
+//! closes it ([`BlockEncoder::close`]). Within a block a frame is:
 //!
 //! - a flags byte: bit 0 set when the suffix is UTF-16LE (else WTF-8), bit 1 set when the volume follows (it differs from
-//!   the previous frame's);
+//!   the previous frame's), bit 2 set when the aux value follows, and bits 3 to 7 the caller's flags ([`CALLER_FLAGS`]);
 //! - the shared prefix's length in code units, as a varint: the name starts with the previous frame's name, that long;
 //! - the suffix's length in bytes, as a varint, and the suffix: the rest of the name, in the shorter of WTF-8 and UTF-16LE;
 //! - the id's difference from the previous frame's id, zigzag-mapped, as a varint;
-//! - the volume, as 8 little-endian bytes, only when bit 1 is set.
+//! - the volume, as 8 little-endian bytes, only when bit 1 is set;
+//! - the extra field's difference from the previous frame's, zigzag-mapped, as a varint;
+//! - the aux value, as 8 little-endian bytes, only when bit 2 is set.
 //!
-//! The fixed parts are at most 25 bytes and the name at most 2 bytes per unit, so a worst frame is 27 + 2·units bytes, and
+//! The fixed parts are at most 43 bytes and the name at most 2 bytes per unit, so a worst frame is 43 + 2·units bytes, and
 //! a name of at most [`MAX_NAME_UNITS`] units always fits a block by itself.
 
 use crate::error::{Error, Result};
@@ -21,9 +25,16 @@ pub const BLOCK_BYTES: usize = 64 * 1024;
 /// The longest name the codec takes, in UTF-16 code units. It is sized so that the worst frame fits an empty block.
 pub const MAX_NAME_UNITS: usize = 32_000;
 
-/// One walk frame: the volume of the file, its id on that volume, and its name as UTF-16 code units. A name may hold unpaired
-/// surrogates, as a Windows name can.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The flag bits a caller may set on a frame ([`Frame::flags`]): five, stored in the frame's flags byte beside the codec's.
+pub const CALLER_FLAGS: u8 = 0b1_1111;
+
+/// The codec's own bits of a frame's flags byte; the caller's are above them.
+const CODEC_BITS: u32 = 3;
+
+/// One walk frame: the volume of the file, its id on that volume, its name as UTF-16 code units, and the caller's flag
+/// bits ([`CALLER_FLAGS`]), extra field (coded as its difference from the previous frame's, so a run of near values is
+/// small) and aux value (8 bytes when present). A name may hold unpaired surrogates, as a Windows name can.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
     /// The volume the file is on.
     pub volume: u64,
@@ -31,6 +42,12 @@ pub struct Frame {
     pub id: u64,
     /// The name, as UTF-16 code units.
     pub name: Vec<u16>,
+    /// The caller's flag bits, within [`CALLER_FLAGS`].
+    pub flags: u8,
+    /// The caller's extra field.
+    pub extra: u64,
+    /// The caller's aux value, when the frame has one.
+    pub aux: Option<u64>,
 }
 
 /// What a frame is coded against: the frame before it in its block, or the empty state at a block's start.
@@ -39,6 +56,7 @@ struct Prev {
     name: Vec<u16>,
     id: u64,
     volume: u64,
+    extra: u64,
 }
 
 impl Prev {
@@ -47,42 +65,70 @@ impl Prev {
         self.name.extend_from_slice(&frame.name);
         self.id = frame.id;
         self.volume = frame.volume;
+        self.extra = frame.extra;
     }
 }
 
-/// Encodes frames into blocks. [`push`](Self::push) returns the block a frame closed, and [`finish`](Self::finish) the last one.
-#[derive(Debug, Default)]
+/// Encodes frames into blocks. [`push`](Self::push) returns the block a frame closed, [`close`](Self::close) closes the
+/// current block on the caller's word, and [`finish`](Self::finish) returns the last one.
+#[derive(Debug)]
 pub struct BlockEncoder {
     block: Vec<u8>,
     prev: Prev,
+    /// The frames in the current block.
+    frames: usize,
+    /// The most frames a block holds.
+    max_frames: usize,
+}
+
+impl Default for BlockEncoder {
+    fn default() -> BlockEncoder {
+        BlockEncoder { block: Vec::new(), prev: Prev::default(), frames: 0, max_frames: usize::MAX }
+    }
 }
 
 impl BlockEncoder {
-    /// An encoder with no frames.
+    /// An encoder with no frames, whose blocks close on their size alone.
     pub fn new() -> BlockEncoder {
         BlockEncoder::default()
     }
 
-    /// Adds `frame` to the current block. When it would take the block past [`BLOCK_BYTES`], the block is closed and returned,
-    /// and `frame` starts the next one.
+    /// An encoder whose blocks also close once they hold `max_frames` frames (at least one).
+    pub fn with_max_frames(max_frames: usize) -> BlockEncoder {
+        BlockEncoder { max_frames: max_frames.max(1), ..BlockEncoder::default() }
+    }
+
+    /// Adds `frame` to the current block. When the block holds its most frames, or `frame` would take it past
+    /// [`BLOCK_BYTES`], the block is closed and returned, and `frame` starts the next one.
     pub fn push(&mut self, frame: &Frame) -> Result<Option<Vec<u8>>> {
+        let closed = if self.frames >= self.max_frames { self.close() } else { None };
         let start = self.block.len();
         encode_frame(&mut self.block, &self.prev, frame)?;
         if self.block.len() <= BLOCK_BYTES {
             self.prev.set(frame);
-            return Ok(None);
+            self.frames += 1;
+            return Ok(closed);
         }
+        // Only a block that held a frame can overflow (a worst frame fits an empty one), so `closed` is none here.
         self.block.truncate(start);
-        let closed = std::mem::take(&mut self.block);
-        self.prev = Prev::default();
+        let full = self.close();
         encode_frame(&mut self.block, &self.prev, frame)?;
         self.prev.set(frame);
-        Ok(Some(closed))
+        self.frames = 1;
+        Ok(full.or(closed))
+    }
+
+    /// Closes the current block and returns it, when it holds a frame: the next frame starts a block of its own.
+    pub fn close(&mut self) -> Option<Vec<u8>> {
+        self.prev = Prev::default();
+        self.frames = 0;
+        let block = std::mem::take(&mut self.block);
+        if block.is_empty() { None } else { Some(block) }
     }
 
     /// The current block, when it holds a frame.
-    pub fn finish(self) -> Option<Vec<u8>> {
-        if self.block.is_empty() { None } else { Some(self.block) }
+    pub fn finish(mut self) -> Option<Vec<u8>> {
+        self.close()
     }
 }
 
@@ -99,10 +145,14 @@ pub fn decode_block(bytes: &[u8]) -> Result<Vec<Frame>> {
     Ok(frames)
 }
 
-/// Appends `frame`, coded against `prev`, to `out`. Nothing is appended when the name is too long.
+/// Appends `frame`, coded against `prev`, to `out`. Nothing is appended when the name is too long or a flag is past the
+/// caller's bits.
 fn encode_frame(out: &mut Vec<u8>, prev: &Prev, frame: &Frame) -> Result<()> {
     if frame.name.len() > MAX_NAME_UNITS {
         return Err(Error::TooLarge { len: frame.name.len(), max: MAX_NAME_UNITS });
+    }
+    if frame.flags & !CALLER_FLAGS != 0 {
+        return Err(Error::TooLarge { len: usize::from(frame.flags), max: usize::from(CALLER_FLAGS) });
     }
     let prefix = frame.name.iter().zip(&prev.name).take_while(|(a, b)| a == b).count();
     let suffix = frame.name.get(prefix..).unwrap_or(&[]);
@@ -112,7 +162,12 @@ fn encode_frame(out: &mut Vec<u8>, prev: &Prev, frame: &Frame) -> Result<()> {
     let bytes = if utf16 { utf16_bytes } else { wtf8_bytes };
     let volume_changed = frame.volume != prev.volume;
 
-    out.push(u8::from(utf16) | (u8::from(volume_changed) << 1));
+    out.push(
+        u8::from(utf16)
+            | (u8::from(volume_changed) << 1)
+            | (u8::from(frame.aux.is_some()) << 2)
+            | (frame.flags << CODEC_BITS),
+    );
     put_varint(out, widen(prefix));
     put_varint(out, widen(bytes));
     if utf16 {
@@ -126,17 +181,19 @@ fn encode_frame(out: &mut Vec<u8>, prev: &Prev, frame: &Frame) -> Result<()> {
     if volume_changed {
         out.extend_from_slice(&frame.volume.to_le_bytes());
     }
+    put_varint(out, zigzag(frame.extra.cast_signed().wrapping_sub(prev.extra.cast_signed())));
+    if let Some(aux) = frame.aux {
+        out.extend_from_slice(&aux.to_le_bytes());
+    }
     Ok(())
 }
 
 /// Reads one frame of a block from `reader`, coded against `prev`.
 fn decode_frame(reader: &mut Reader<'_>, prev: &Prev) -> Result<Frame> {
     let flags = reader.byte()?;
-    if flags & !0b11 != 0 {
-        return Err(Error::Corrupt { what: "a frame's flags" });
-    }
-    let utf16 = (flags & 0b01) != 0;
-    let volume_changed = (flags & 0b10) != 0;
+    let utf16 = (flags & 0b001) != 0;
+    let volume_changed = (flags & 0b010) != 0;
+    let has_aux = (flags & 0b100) != 0;
     let prefix = usize_of(reader.varint()?)?;
     let bytes = usize_of(reader.varint()?)?;
     let suffix = reader.take(bytes)?;
@@ -159,7 +216,14 @@ fn decode_frame(reader: &mut Reader<'_>, prev: &Prev) -> Result<Frame> {
     } else {
         prev.volume
     };
-    Ok(Frame { volume, id, name })
+    let extra = prev.extra.cast_signed().wrapping_add(unzigzag(reader.varint()?)).cast_unsigned();
+    let aux = if has_aux {
+        let raw: [u8; 8] = reader.take(8)?.try_into().map_err(|_| Error::Corrupt { what: "a frame's aux value" })?;
+        Some(u64::from_le_bytes(raw))
+    } else {
+        None
+    };
+    Ok(Frame { volume, id, name, flags: flags >> CODEC_BITS, extra, aux })
 }
 
 /// A block's bytes, read from the front.
@@ -345,11 +409,14 @@ mod tests {
     use proptest::collection::vec;
     use proptest::prelude::*;
 
-    /// Frames whose names mix ordinary units, CJK, and unpaired and paired surrogates, with random 64-bit ids and volumes.
+    /// Frames whose names mix ordinary units, CJK, and unpaired and paired surrogates, with random 64-bit ids, volumes and
+    /// extra fields, any of the caller's flags, and an aux value or none.
     fn frame_strategy() -> impl Strategy<Value = Frame> {
         let name =
             vec(prop_oneof![any::<u16>(), 0x4E00u16..0x9FFF, Just(0xD800u16), Just(0xDC00u16), 0x41u16..0x5B,], 0..40);
-        (any::<u64>(), any::<u64>(), name).prop_map(|(volume, id, name)| Frame { volume, id, name })
+        (any::<u64>(), any::<u64>(), name, 0..=CALLER_FLAGS, any::<u64>(), proptest::option::of(any::<u64>())).prop_map(
+            |(volume, id, name, flags, extra, aux)| Frame { volume, id, name, flags, extra, aux },
+        )
     }
 
     /// Every block of `frames`, in order.
@@ -387,6 +454,7 @@ mod tests {
                 volume: n / 50,
                 id: n.wrapping_mul(0x9E37_79B9_7F4A_7C15),
                 name: vec![0x4E2D; usize::try_from(n * 167).unwrap() % (MAX_NAME_UNITS + 1)],
+                ..Frame::default()
             })
             .collect();
         let blocks = encode_all(&frames);
@@ -398,20 +466,54 @@ mod tests {
         assert_eq!(decoded, frames);
     }
 
-    // The worst frame (a longest name whose units cost two bytes each, a changed volume, a far id) fits one block, within
-    // its bound of 27 + 2·units bytes.
+    // The worst frame (a longest name whose units cost two bytes each, a changed volume, a far id, a far extra field and
+    // an aux value) fits one block, within its bound of 43 + 2·units bytes.
     #[test]
     fn a_worst_frame_is_within_its_bound_and_fits_a_block() {
-        let frame = Frame { volume: u64::MAX, id: 0x8000_0000_0000_0001, name: vec![0x4E2D; MAX_NAME_UNITS] };
+        let frame = Frame {
+            volume: u64::MAX,
+            id: 0x8000_0000_0000_0001,
+            name: vec![0x4E2D; MAX_NAME_UNITS],
+            flags: CALLER_FLAGS,
+            extra: 0x8000_0000_0000_0001,
+            aux: Some(u64::MAX),
+        };
         let mut encoder = BlockEncoder::new();
         assert!(encoder.push(&frame).unwrap().is_none());
         let block = encoder.finish().unwrap();
-        assert!(block.len() <= 27 + 2 * MAX_NAME_UNITS, "{} bytes", block.len());
+        assert!(block.len() <= 43 + 2 * MAX_NAME_UNITS, "{} bytes", block.len());
         assert_eq!(decode_block(&block).unwrap(), vec![frame]);
     }
 
-    // A million NTFS-like frames (one volume, ids a step apart, names sharing a long prefix) take at most 20 bytes each on
-    // average, blocks included.
+    // A block closes at the encoder's most frames, and on the caller's word; each closed block decodes to its own frames.
+    #[test]
+    fn a_block_closes_at_its_frame_count_and_when_closed() {
+        let frame = |i: u64| Frame { volume: 1, id: i, name: format!("f{i}").encode_utf16().collect(), ..Frame::default() };
+        let mut encoder = BlockEncoder::with_max_frames(3);
+        let mut blocks = Vec::new();
+        for i in 0..7 {
+            blocks.extend(encoder.push(&frame(i)).unwrap());
+        }
+        assert_eq!(blocks.len(), 2, "two full blocks of three");
+        blocks.extend(encoder.close());
+        assert!(encoder.close().is_none(), "an empty block is not returned");
+        blocks.extend(encoder.push(&frame(7)).unwrap());
+        blocks.extend(encoder.finish());
+        let counts: Vec<usize> = blocks.iter().map(|b| decode_block(b).unwrap().len()).collect();
+        assert_eq!(counts, [3, 3, 1, 1]);
+        let all: Vec<Frame> = blocks.iter().flat_map(|b| decode_block(b).unwrap()).collect();
+        assert_eq!(all, (0..8).map(frame).collect::<Vec<_>>());
+    }
+
+    // A flag past the caller's bits is refused before anything is written.
+    #[test]
+    fn a_flag_past_the_callers_bits_is_refused() {
+        let frame = Frame { flags: CALLER_FLAGS + 1, ..Frame::default() };
+        assert!(matches!(BlockEncoder::new().push(&frame), Err(Error::TooLarge { .. })));
+    }
+
+    // A million NTFS-like frames (one volume, ids a step apart, names sharing a long prefix, the extra field counting up
+    // as a walk's places in a listing do, the caller's flags set) take at most 20 bytes each on average, blocks included.
     #[test]
     fn a_million_ntfs_like_frames_average_at_most_twenty_bytes() {
         let mut encoder = BlockEncoder::new();
@@ -421,6 +523,9 @@ mod tests {
                 volume: 0xABCD,
                 id: 1_000_000 + i * 2,
                 name: format!("IMG_{i:07}.JPG").encode_utf16().collect(),
+                flags: 1,
+                extra: i,
+                aux: None,
             };
             if let Some(block) = encoder.push(&frame).unwrap() {
                 total += block.len();
@@ -433,12 +538,12 @@ mod tests {
     // A block cut short is corrupt, and a name past the limit is refused before anything is written.
     #[test]
     fn a_cut_block_is_corrupt_and_a_long_name_is_refused() {
-        let frame = Frame { volume: 3, id: 9, name: "cut".encode_utf16().collect() };
+        let frame = Frame { volume: 3, id: 9, name: "cut".encode_utf16().collect(), aux: Some(4), ..Frame::default() };
         let mut encoder = BlockEncoder::new();
         encoder.push(&frame).unwrap();
         let block = encoder.finish().unwrap();
         assert!(decode_block(&block[..block.len() - 1]).is_err());
-        let long = Frame { volume: 0, id: 0, name: vec![0x61; MAX_NAME_UNITS + 1] };
+        let long = Frame { name: vec![0x61; MAX_NAME_UNITS + 1], ..Frame::default() };
         assert!(matches!(BlockEncoder::new().push(&long), Err(Error::TooLarge { .. })));
     }
 }

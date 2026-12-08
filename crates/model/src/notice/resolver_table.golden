@@ -1,7 +1,6 @@
 | Kind | Part | Cleared by |
 |---|---|---|
 | `scan-failed` | — | `root-walk`, `root-removal` |
-| `scan-note` | `duplicates` | `root-walk`, `root-removal` |
 | `scan-note` | `reparse` | `root-walk`, `root-removal` |
 | `scan-note` | `ambiguous` | `root-walk`, `root-removal` |
 | `scan-note` | `unpaired` | `root-walk`, `root-removal` |

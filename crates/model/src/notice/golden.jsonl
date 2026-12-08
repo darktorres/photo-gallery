@@ -1,5 +1,5 @@
 {"kind":"scan-failed","root":{"volume":7,"parts":["Photos"]},"error":"access is denied","walk":true}
-{"kind":"scan-note","root":{"volume":7,"parts":["Photos"]},"note":"duplicates","count":2}
+{"kind":"scan-note","root":{"volume":7,"parts":["Photos"]},"note":"reparse","count":2}
 {"kind":"round-failed","error":"access is denied"}
 {"kind":"round-panicked","message":"index out of bounds"}
 {"kind":"cache-full","height":220,"made":40}

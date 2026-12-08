@@ -38,6 +38,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use pg_model::ids::{FileIdentity, RootId, ScanId};
 use pg_model::location::Location;
+use pg_model::name::Name;
 use pg_model::num::count_u64;
 use pg_model::root::Root;
 use pg_model::rules::PathRules;
@@ -57,8 +58,8 @@ use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::tree;
 use crate::types::{
-    FOLDER_FAILED, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, SeenRow, Skip, covering_root, folder_row_at,
-    roots_on, stored_location, under_params, volume_id,
+    FOLDER_FAILED, FolderRows, Prior, SCAN_LEASE_SECS, SWEEP_BATCH, SeenRow, Skip, covering_root, folder_row_at, keyed,
+    link_key, roots_on, stored_location, under_params, volume_id,
 };
 
 /// A volume row the catalog holds (`Catalog::volume_records`): its id, its serial, and the label and GUID path the mount
@@ -392,21 +393,27 @@ impl Catalog {
         folder_rows_on(&self.conn, self.rules, folder)
     }
 
-    /// The rows of `identities`, the files a walk listed in the folder whose rows are `rows` (read before the listing,
-    /// [`Catalog::folder_rows`]), as the batch is to compare them ([`crate::types::ScannedFile::prior`]): `None` for an
-    /// identity with no row.
+    /// The rows of `listed`, the files a walk listed in the folder whose rows are `rows` (read before the listing,
+    /// [`Catalog::folder_rows`]), each by its identity and the name it was listed by, as the batch is to compare them
+    /// ([`crate::types::ScannedFile::prior`]): `None` for a file with no row.
     ///
-    /// A listed file's row is among the folder's but for a file new to the folder (or to the catalog); those are looked
-    /// up by identity, one by one, in one snapshot, after the listing (it gives the identities). Order alone doesn't
+    /// A listed name's row is its link among the folder's (two names of one file are two links, each with its own
+    /// values), but for a name new to the folder (or a file new to the catalog); those are looked up by identity, one by
+    /// one, in one snapshot, after the listing (it gives the identities). Order alone doesn't
     /// make that read safe: a write-back opens the file by its row's path, and a hard link, or a file moved away and
     /// back, reaches the same file by another name, so it can rewrite the file the walk listed in this folder, and commit,
     /// before this read. So a row whose change number is past the folder's mark, which changed after the listing began,
     /// is `None` too: the file is only marked seen, and the next walk records it. An import or a rating in that
     /// window bumps the number as well, and recording the file's move waits for the next walk; nothing is lost.
-    pub fn prior_states(&self, rows: &FolderRows, identities: &[FileIdentity]) -> Result<Vec<Option<Prior>>> {
+    pub fn prior_states(&self, rows: &FolderRows, listed: &[(FileIdentity, &Name)]) -> Result<Vec<Option<Prior>>> {
         let key = |identity: &FileIdentity| (identity_to_sql(identity.volume), identity_to_sql(identity.file_index));
-        let mut out: Vec<Option<Prior>> =
-            identities.iter().map(|i| rows.rows.get(&key(i)).map(|r| Prior { size: r.size, mtime: r.mtime })).collect();
+        let mut out: Vec<Option<Prior>> = listed
+            .iter()
+            .map(|(identity, name)| {
+                rows.rows.get(&link_key(name.as_bytes(), *identity)).map(|r| Prior { size: r.size, mtime: r.mtime })
+            })
+            .collect();
+        let identities: Vec<FileIdentity> = listed.iter().map(|(identity, _)| *identity).collect();
         if out.iter().all(Option::is_some) {
             return Ok(out);
         }
@@ -447,10 +454,11 @@ pub(crate) fn folder_rows_on(conn: &Connection, rules: PathRules, folder: &Locat
             .query_row([&path_key], |r| r.get(0))
             .optional()?
             .unwrap_or(0);
-        // The folder's links by their file's identity: the volume's serial (the interned id's), and the reference.
+        // The folder's links by their name and their file's identity: the volume's serial (the interned id's), and the
+        // reference.
         let rows = snapshot
             .prepare_cached(FOLDER_LINKS)?
-            .query_map([&path_key], |r| Ok(((r.get(0)?, r.get(1)?), folder_row_at(r, 2)?)))?
+            .query_map([&path_key], |r| Ok(keyed((r.get(0)?, r.get(1)?), folder_row_at(r, 2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         FolderRows { mark, mid, rows }
     };
@@ -1222,12 +1230,12 @@ mod tests {
             let name = Name::from("a.jpg");
             let ext = Ext::of_name("a.jpg").unwrap();
             let file = ScannedFile { identity, name: &name, ext, size, mtime, created: None, prior };
-            let recorded = writer.record_file(&folder, &file).unwrap();
+            let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
             drop(writer);
             tx.commit().unwrap();
             recorded
         };
-        let listed = |c: &Catalog| listed(c, &root, &[identity]).remove(0);
+        let listed = |c: &Catalog| listed(c, &root, &[(identity, "a.jpg")]).remove(0);
         let scan = begin(&mut c, &root);
         let prior = listed(&c);
         assert_eq!(found(&mut c, scan, 10, 100, prior), Recorded::Changed);
@@ -1237,18 +1245,19 @@ mod tests {
         // has none.
         let new = p(rules, r"D:\r\new");
         let rows = c.folder_rows(&new).unwrap();
-        let elsewhere = c.prior_states(&rows, &[identity, FileIdentity::new(1, 8)]).unwrap();
+        let a = Name::from("a.jpg");
+        let elsewhere = c.prior_states(&rows, &[(identity, &a), (FileIdentity::new(1, 8), &a)]).unwrap();
         assert_eq!(elsewhere, [Some(Prior { size: 10, mtime: 100 }), None]);
         // Unless that row changed after the folder's rows were read, its listing begun: a write-back through the row's
         // own name can have rewritten the file the folder listed. It has no row to compare with then, and is only seen.
         c.conn.execute("UPDATE links SET mtime = 101 WHERE file_id = ?1", [id.get()]).unwrap();
-        assert_eq!(c.prior_states(&rows, &[identity]).unwrap(), [None]);
+        assert_eq!(c.prior_states(&rows, &[(identity, &a)]).unwrap(), [None]);
         assert_eq!(found(&mut c, scan, 10, 100, None), Recorded::Same);
         assert_eq!(raw::file_row(&c).2, 101, "the write-back's row is kept");
         // A row of the folder itself was read before the listing, so it is as it was then, whatever changed since.
         let rows = c.folder_rows(&root).unwrap();
         c.conn.execute("UPDATE links SET mtime = 100 WHERE file_id = ?1", [id.get()]).unwrap();
-        assert_eq!(c.prior_states(&rows, &[identity]).unwrap(), [Some(Prior { size: 10, mtime: 101 })]);
+        assert_eq!(c.prior_states(&rows, &[(identity, &a)]).unwrap(), [Some(Prior { size: 10, mtime: 101 })]);
         // Listed, then rewritten by the app before the batch: the row is the newer.
         let prior = listed(&c);
         assert_eq!(prior, Some(Prior { size: 10, mtime: 100 }));
@@ -1331,7 +1340,7 @@ mod tests {
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, &root).unwrap();
         let folder = writer.folder(&root).unwrap();
-        writer.record_file(&folder, &file(10)).unwrap();
+        writer.record_file(&folder, &file(10), &mut crate::test_support::left).unwrap();
         drop(writer);
         tx.commit().unwrap();
         let rows = c.folder_rows(&root).unwrap();
@@ -1369,14 +1378,14 @@ mod tests {
     fn record_in(c: &mut Catalog, scan: ScanId, root: &str, folder: &str, name: &str, file_ref: u64) {
         let rules = c.rules();
         let identity = FileIdentity::new(1, file_ref);
-        let prior = listed(c, &p(rules, folder), &[identity]).remove(0);
+        let prior = listed(c, &p(rules, folder), &[(identity, name)]).remove(0);
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, &p(rules, root)).unwrap();
         let folder = writer.folder(&p(rules, folder)).unwrap();
         let ext = Ext::of_name(name).unwrap();
         let name = Name::from(name);
         let file = ScannedFile { identity, name: &name, ext, size: 1, mtime: 1, created: None, prior };
-        writer.record_file(&folder, &file).unwrap();
+        writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
         drop(writer);
         tx.commit().unwrap();
     }
@@ -1404,7 +1413,7 @@ mod tests {
                 created: None,
                 prior: None,
             };
-            writer.record_file(&folder, &file).unwrap();
+            writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
             drop(writer);
         }
         assert_eq!((c.seen.seen(), c.seen.fresh()), (0, 0), "rolled back: nothing counted");

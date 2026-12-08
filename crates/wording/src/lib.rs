@@ -900,10 +900,10 @@ mod tests {
             "Nothing is scanned, imported or written into the files: no thread"
         );
         assert_eq!(
-            worded(&Notice::ScanNote { root: at(r"D:\p"), note: ScanNote::Duplicates, count: 2 }),
+            worded(&Notice::ScanNote { root: at(r"D:\p"), note: ScanNote::SkippedReparse, count: 2 }),
             (
-                "Duplicate paths skipped".to_string(),
-                format!("{}: 2 files were skipped as duplicates (another path to the same file)", iso(r"D:\p"))
+                "Links indexed without being followed".to_string(),
+                format!("{}: 2 links or placeholders were indexed without being followed", iso(r"D:\p"))
             )
         );
         // The counts that keep a file's marks name them: the ratings, verdicts and fix marks.

@@ -59,6 +59,8 @@ pub struct TreeListing {
     listings: Arc<Mutex<BTreeMap<Vec<Unit>, usize>>>,
     /// The listing of each folder that fails, by its number (1 is its first listing).
     failing: Arc<BTreeMap<Vec<Unit>, usize>>,
+    /// The listing of each folder that fails after giving all its entries, by its number.
+    failing_after: Arc<BTreeMap<Vec<Unit>, usize>>,
 }
 
 impl TreeListing {
@@ -74,7 +76,16 @@ impl TreeListing {
             after: Arc::default(),
             listings: Arc::default(),
             failing: Arc::default(),
+            failing_after: Arc::default(),
         }
+    }
+
+    /// The same tree, with the `nth` listing of the folder at `rel` failing after it gave all its entries (an error at
+    /// the end of a directory's read): the walk has decided them all, and pushed its subfolders, when it fails.
+    pub fn failing_after(mut self, rel: &str, nth: usize) -> TreeListing {
+        let folder = at(self.rules, rel);
+        Arc::make_mut(&mut self.failing_after).insert(folder, nth);
+        self
     }
 
     /// The same tree, with the `nth` listing of the folder at `rel` failing (1 is its first listing, 2 its second: a
@@ -116,6 +127,49 @@ impl TreeListing {
         let hook: Hook = Arc::new(Mutex::new(hook));
         Arc::make_mut(&mut self.after).entry(folder).or_default().push(hook);
         self
+    }
+
+    /// The tree's answers to whether a place holds a directory or a file ([`TreeHolds`]): the disk the walk asks.
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> TreeHolds {
+        TreeHolds { rules: self.rules, folders: Arc::clone(&self.folders) }
+    }
+}
+
+/// Whether a place of the fake tree holds a directory or a file, as the disk would answer it (`crate::holds::Holds`): the
+/// entry at the place's name in its folder has the identity's file ID. A place outside the fake root, in a folder the tree
+/// lacks, or whose entry is gone or another, does not hold it.
+#[cfg(test)]
+pub(crate) struct TreeHolds {
+    rules: PathRules,
+    folders: Arc<BTreeMap<Vec<Unit>, Vec<TreeEntry>>>,
+}
+
+#[cfg(test)]
+impl TreeHolds {
+    /// Whether the entry at `place` is a folder (`folder`) or a file with the file ID of `identity`.
+    fn held(&self, place: &pg_model::location::Location, identity: pg_model::ids::FileIdentity, folder: bool) -> bool {
+        // The fake root is the folder `x` at the anchor (`path_of`): a place's parts are `x` and its parts under it.
+        let Some((parent, name)) = place.split_last() else { return false };
+        let Some((root, rel)) = parent.parts().split_first() else { return false };
+        if root.as_bytes() != b"x" {
+            return false;
+        }
+        let rel: Vec<String> = rel.iter().map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned()).collect();
+        let Some(entries) = self.folders.get(&at(self.rules, &rel.join("/"))) else { return false };
+        let name = units_of(name.as_bytes());
+        entries.iter().any(|e| e.name == name && e.folder == folder && e.file_id == identity.file_index)
+    }
+}
+
+#[cfg(test)]
+impl crate::holds::Holds for TreeHolds {
+    fn holds(&mut self, place: &pg_model::location::Location, identity: pg_model::ids::FileIdentity) -> bool {
+        self.held(place, identity, true)
+    }
+
+    fn holds_file(&mut self, place: &pg_model::location::Location, identity: pg_model::ids::FileIdentity) -> bool {
+        self.held(place, identity, false)
     }
 }
 
@@ -184,6 +238,9 @@ impl Listing for TreeListing {
             if flow.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
+        }
+        if self.failing_after.get(dir) == Some(&nth) {
+            return Err(io::Error::other("the fake listing fails at its end"));
         }
         run(self.after.get(dir));
         Ok(ControlFlow::Continue(()))

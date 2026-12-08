@@ -43,7 +43,6 @@ impl ScanNotices {
 /// are its kept failures (the files it skipped).
 pub fn scan_notices(root: &Location, stats: &ScanStats) -> ScanNotices {
     let notes = [
-        (ScanNote::Duplicates, stats.duplicates),
         (ScanNote::SkippedReparse, stats.skipped_reparse),
         (ScanNote::Ambiguous, stats.pairing.ambiguous),
         (ScanNote::UnpairedWithData, stats.pairing.unpaired_with_data),
@@ -85,13 +84,13 @@ mod tests {
                 mount,
                 reason: RefusedReason::NotNtfs { file_system: "vfat".into() },
             }],
-            duplicates: 3,
+            skipped_reparse: 3,
             ..ScanStats::default()
         };
         stats.pairing.rebound = 4;
         let notices = scan_notices(&root, &stats);
         let note = |note, count| Notice::ScanNote { root: root.clone(), note, count };
-        assert_eq!(notices.conditions, [note(ScanNote::Duplicates, 3)]);
+        assert_eq!(notices.conditions, [note(ScanNote::SkippedReparse, 3)]);
         assert_eq!(notices.events, [note(ScanNote::Rebound, 4)]);
         assert_eq!(notices.all().count(), 2);
         let a = Location::new(1, rules.parse("/a").unwrap().parts);
@@ -103,7 +102,7 @@ mod tests {
     fn every_note_is_a_condition_or_an_event() {
         let rules = pg_model::rules::PathRules::Posix;
         let root = Location::new(1, rules.parse("/photos").unwrap().parts);
-        let mut stats = ScanStats { duplicates: 1, skipped_reparse: 1, ..ScanStats::default() };
+        let mut stats = ScanStats { skipped_reparse: 1, ..ScanStats::default() };
         stats.pairing.ambiguous = 1;
         stats.pairing.unpaired_with_data = 1;
         stats.pairing.replaced = 1;

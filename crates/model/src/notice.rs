@@ -216,9 +216,6 @@ impl Source {
 /// What a scan counted that the user may want to know, by its code (`scan-note`'s selector).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScanNote {
-    /// Files skipped because another path (a hard link) or another folder of the library holds them.
-    #[serde(rename = "duplicates")]
-    Duplicates,
     /// Reparse points (links, cloud placeholders) indexed without being followed.
     #[serde(rename = "reparse")]
     SkippedReparse,
@@ -238,8 +235,7 @@ pub enum ScanNote {
 
 impl ScanNote {
     /// Every note, in the inbox's order.
-    pub const ALL: [ScanNote; 6] = [
-        ScanNote::Duplicates,
+    pub const ALL: [ScanNote; 5] = [
         ScanNote::SkippedReparse,
         ScanNote::Ambiguous,
         ScanNote::UnpairedWithData,
@@ -250,7 +246,6 @@ impl ScanNote {
     /// The note's code: what it is stored as, and what its words select on.
     pub fn key(self) -> &'static str {
         match self {
-            ScanNote::Duplicates => "duplicates",
             ScanNote::SkippedReparse => "reparse",
             ScanNote::Ambiguous => "ambiguous",
             ScanNote::UnpairedWithData => "unpaired",
@@ -270,12 +265,16 @@ impl ScanNote {
     /// walk, with its count.
     pub fn lifecycle(self) -> NoteLifecycle {
         match self {
-            ScanNote::Duplicates | ScanNote::SkippedReparse | ScanNote::Ambiguous | ScanNote::UnpairedWithData => {
-                NoteLifecycle::Condition
-            }
+            ScanNote::SkippedReparse | ScanNote::Ambiguous | ScanNote::UnpairedWithData => NoteLifecycle::Condition,
             ScanNote::Replaced | ScanNote::Rebound => NoteLifecycle::Event,
         }
     }
+
+    /// The codes of the notes removed: never a note's code again. A stored note of one reads as [`Notice::Unknown`]
+    /// with no error (as a retired kind's does, [`Notice::RETIRED`]), until the next walk of its whole library folder
+    /// replaces the folder's notes. `duplicates`: the files a walk skipped because another library folder held them,
+    /// retired 2026-12-08, when every name of a file became a link of it.
+    pub const RETIRED: &'static [&'static str] = &["duplicates"];
 }
 
 /// What a [`ScanNote`] describes ([`ScanNote::lifecycle`]).
@@ -1878,6 +1877,14 @@ impl Notice {
         text
     }
 
+    /// Whether a stored row of kind `code` in `part` (its part's code, if it has one) is of something removed: a retired
+    /// kind ([`Notice::RETIRED`]) or a retired scan note ([`ScanNote::RETIRED`]). Such a row reads as [`Notice::Unknown`]
+    /// as expected, not as an error.
+    pub fn is_retired(code: &str, part: Option<&str>) -> bool {
+        Notice::RETIRED.contains(&code)
+            || (code == "scan-note" && part.is_some_and(|part| ScanNote::RETIRED.contains(&part)))
+    }
+
     /// What clears the kept kind `code` (a [`Notice::code`]) in `part` (its part's code, if it has one), as the table
     /// has it: the resolvers of the notice the table was made from, so a stored row is cleared by the same rule a
     /// posted notice is. Empty for a kind the table doesn't keep.
@@ -1929,7 +1936,7 @@ impl Notice {
         let error = || "access is denied".to_string();
         vec![
             Notice::ScanFailed { root: root.clone(), error: error(), walk: true },
-            Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 2 },
+            Notice::ScanNote { root: root.clone(), note: ScanNote::SkippedReparse, count: 2 },
             Notice::RoundFailed { error: error() },
             Notice::RoundPanicked { message: "index out of bounds".into() },
             Notice::CacheFull { height: crate::size::ThumbHeight::DEFAULT, made: 40 },
@@ -2305,6 +2312,20 @@ mod tests {
         }
     }
 
+    /// A retired scan note is no note's code, and a stored row of one doesn't read (the decoder makes it
+    /// [`Notice::Unknown`], with no error: [`Notice::is_retired`]).
+    #[test]
+    fn a_retired_scan_note_is_no_note_and_its_rows_do_not_read() {
+        for code in ScanNote::RETIRED {
+            assert!(ScanNote::ALL.iter().all(|n| n.key() != *code), "{code} is retired and a note's");
+            assert!(Notice::is_retired("scan-note", Some(code)));
+        }
+        assert!(!Notice::is_retired("scan-note", Some("reparse")));
+        assert!(Notice::is_retired(Notice::RETIRED[0], None));
+        let row = r#"{"kind":"scan-note","root":{"volume":7,"parts":["Photos"]},"note":"duplicates","count":2}"#;
+        assert!(serde_json::from_str::<Notice>(row).is_err(), "{row} still reads");
+    }
+
     /// A row an older build wrote, without the fields added since, still reads: its one `first_error` is the list of one,
     /// and a null one is none. A row with the list reads as it is.
     #[test]
@@ -2382,8 +2403,8 @@ mod tests {
     fn a_folders_kept_notices_are_keyed_by_their_part() {
         let root = sample_location(&["Photos"]);
         let note = |note, count| Notice::ScanNote { root: root.clone(), note, count };
-        assert_ne!(note(ScanNote::Duplicates, 1).lifecycle(), note(ScanNote::SkippedReparse, 1).lifecycle());
-        assert_eq!(note(ScanNote::Duplicates, 1).lifecycle(), note(ScanNote::Duplicates, 9).lifecycle());
+        assert_ne!(note(ScanNote::Ambiguous, 1).lifecycle(), note(ScanNote::SkippedReparse, 1).lifecycle());
+        assert_eq!(note(ScanNote::Ambiguous, 1).lifecycle(), note(ScanNote::Ambiguous, 9).lifecycle());
     }
 
     /// The scan notes split by what they describe: the folder's conditions are kept under `(root, code)` until the
@@ -2393,9 +2414,7 @@ mod tests {
         let root = sample_location(&["Photos"]);
         for note in ScanNote::ALL {
             let expected = match note {
-                ScanNote::Duplicates | ScanNote::SkippedReparse | ScanNote::Ambiguous | ScanNote::UnpairedWithData => {
-                    NoteLifecycle::Condition
-                }
+                ScanNote::SkippedReparse | ScanNote::Ambiguous | ScanNote::UnpairedWithData => NoteLifecycle::Condition,
                 ScanNote::Replaced | ScanNote::Rebound => NoteLifecycle::Event,
             };
             assert_eq!(note.lifecycle(), expected, "{note:?}");
@@ -2546,7 +2565,7 @@ mod tests {
         assert_eq!(cut(1).level(), Level::Warning);
         let scan_note = |note| Notice::ScanNote { root: root.clone(), note, count: 1 };
         assert_eq!(scan_note(ScanNote::Ambiguous).level(), Level::Warning);
-        assert_eq!(scan_note(ScanNote::Duplicates).level(), Level::Info);
+        assert_eq!(scan_note(ScanNote::SkippedReparse).level(), Level::Info);
         for what in [NothingKind::CropNoBorders, NothingKind::CropLibraryNotRunning, NothingKind::BorderMarkNoBorders] {
             let source = if what == NothingKind::BorderMarkNoBorders { Source::Borders } else { Source::Crop };
             assert_eq!(Notice::NothingToDo { what }.source(), source, "{what:?}");
@@ -2585,7 +2604,8 @@ mod tests {
             assert_eq!(row.resolvers.iter().filter(|r| **r != Resolver::RootRemoval).count(), 1, "{row:?}");
         }
         let row = |code, part| table.iter().find(|r| r.code == code && r.part == part).map(|r| r.resolvers.clone());
-        assert_eq!(row("scan-note", Some("duplicates")), Some(vec![Resolver::RootWalk, Resolver::RootRemoval]));
+        assert_eq!(row("scan-note", Some("reparse")), Some(vec![Resolver::RootWalk, Resolver::RootRemoval]));
+        assert_eq!(row("scan-note", Some("duplicates")), None, "a retired note");
         assert_eq!(row("scan-note", Some("replaced")), None);
         assert_eq!(row("write-dropped", None), None);
         assert_eq!(row("cache-touches-not-written", None), Some(vec![Resolver::TouchesRecovered]));
@@ -2610,7 +2630,7 @@ mod tests {
         assert_eq!(used.len(), 8, "{used:?}");
         let markdown = Notice::resolver_markdown();
         assert_eq!(markdown.lines().count(), table.len() + 2);
-        assert!(markdown.contains("| `scan-note` | `duplicates` | `root-walk`, `root-removal` |"), "{markdown}");
+        assert!(markdown.contains("| `scan-note` | `reparse` | `root-walk`, `root-removal` |"), "{markdown}");
         assert!(markdown.contains("| `prefs-not-saved` | — | `next-save` |"), "{markdown}");
     }
 

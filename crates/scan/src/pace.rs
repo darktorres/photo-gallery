@@ -46,8 +46,9 @@ pub(crate) struct Start<'a, D> {
 }
 
 /// The walk's pacing: its batch size, how often its lease is renewed, how many workers list ahead of it, how many pending
-/// frames are held in RAM before they spill (`FRAMES_RAM`), and the most rows and entries a folder is kept inline
-/// (`INLINE_ENTRIES`); production uses those two constants, and the tests use small ones.
+/// frames are held in RAM before they spill (`FRAMES_RAM`), the most rows and entries a folder is kept inline
+/// (`INLINE_ENTRIES`), and the bound on the workers' listings held ahead of the walk (`AHEAD_ENTRIES`); production uses
+/// those three constants, and the tests use small ones.
 #[derive(Clone, Copy)]
 pub(crate) struct Pacing {
     pub(crate) batch: usize,
@@ -55,4 +56,5 @@ pub(crate) struct Pacing {
     pub(crate) workers: usize,
     pub(crate) frames_ram: usize,
     pub(crate) inline_entries: usize,
+    pub(crate) ahead_entries: usize,
 }

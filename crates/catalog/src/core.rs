@@ -457,13 +457,13 @@ mod tests {
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
         let put = |c: &mut Catalog, scan: pg_model::ids::ScanId, folder: &str, name: &str, file_ref: u64| {
             let identity = FileIdentity::new(1, file_ref);
-            let prior = listed(c, &p(rules, folder), &[identity]).remove(0);
+            let prior = listed(c, &p(rules, folder), &[(identity, name)]).remove(0);
             let tx = c.tx().unwrap();
             let mut writer = tx.scan_writer(scan, &p(rules, r"D:\x")).unwrap();
             let folder = writer.folder(&p(rules, folder)).unwrap();
             let ext = Ext::of_name(name).unwrap();
             let file = ScannedFile { identity, name: &Name::from(name), ext, size: 1, mtime: 1, created: None, prior };
-            writer.record_file(&folder, &file).unwrap();
+            writer.record_file(&folder, &file, &mut left).unwrap();
             drop(writer);
             tx.commit().unwrap();
         };

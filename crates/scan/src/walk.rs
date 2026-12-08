@@ -48,15 +48,16 @@
 //!   (`scan.wait_listing`), its own listing (`scan.list_here`), an inline folder's decisions (`scan.consume`), a streamed
 //!   folder's relist (`scan.relist`), a batch's write (`scan.write_batch`), a worker's start (`scan.spawn`) and the end's
 //!   marks (`scan.finish`). The finer steps are *nested* in those: a folder's open, rows and listing (`scan.open`,
-//!   `scan.folder_rows`, `scan.list`), the claims and the probes (`scan.claim`, `scan.probe`, per entry through a batched
-//!   tally in a relist), the batch's lock wait, folder entries, records and commit (`scan.batch_*`), the spill. A worker's
+//!   `scan.folder_rows`, `scan.list`), the probes (`scan.probe`, per entry through a batched tally in a relist), the
+//!   batch's lock wait, folder entries, records and commit (`scan.batch_*`, with the disk's answers, `scan.holds`), the
+//!   spill. A worker's
 //!   thread has its own exclusive steps (`scan.worker_open`, `scan.worker_list`), and waits idle with a reason.
 //! - **Units.** Each folder the walk takes is a unit (`scan.folder`, `Unit::Folder` of the walk's ordinal of the folder),
 //!   reported when it took 5 s or more, with its mode, its entries and its path. Each media file is a trace record
 //!   (`scan.file`, its file reference), tagged with its folder's unit.
 //! - **Flows.** What the walk counts is a flow of the walk's span, published per folder and every [`CHECK_EVERY`] entries
 //!   of a relist, with its balances declared at the walk's end ([`declare_balances`]): every listed entry is kept, ignored
-//!   or has no ID; every kept entry ends one way; every file is a lost claim, unchanged, or in a batch; and so on.
+//!   or has no ID; every kept entry ends one way; every file is unchanged or in a batch; and so on.
 //! - **Configuration.** The pacing and the walk's constants are logged once, as fields of `scan.walk` and the info event
 //!   `scan.config`.
 
@@ -89,7 +90,7 @@ use pg_platform::priority::{self, Priority};
 use pg_span::{Class, Counts, TallyHandle, Unit};
 
 use crate::error::{Error, Result};
-use crate::frames::{FrameTallies, Frames};
+use crate::frames::{Child, FrameTallies, Frames, RelistMark};
 use crate::holds::Holds;
 use crate::job::{Frame, Job, Key, Listed, Outcome};
 use crate::listing::{DirEntry, Listing, open_folder, other_device};
@@ -97,7 +98,7 @@ use crate::pace::{
     BATCH, LOCK_WAIT_WARN, LOCK_WAITS_WARNED, LONG_WAIT, Pacing, RENEW_EVERY, SLOW_BATCH, Start, WARNED_FOLDERS, millis,
 };
 use crate::place::RootAt;
-use crate::pool::{AHEAD, Pool};
+use crate::pool::{OFFER_WINDOW, Pool};
 use crate::skip::skipped_name;
 use crate::stats::{RefusedMount, SEEN_ROWS, ScanStats, SeenCount};
 
@@ -425,9 +426,11 @@ fn take(
     let mut renewed_at: Option<u64> = None;
     let mut checked = Instant::now();
     loop {
-        if let Some(outcome) = st.results.remove(key) {
-            st.held = st.held.saturating_sub(outcome.weight());
+        if let Some(outcome) = st.take_result(key) {
             st.publish();
+            drop(st);
+            // Room under the bound: a worker waiting on a full look-ahead may take a folder now.
+            pool.changed.notify_all();
             return Ok(Taken::Listed(outcome));
         }
         if st.pending.remove(key).is_some() {
@@ -588,7 +591,6 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
         };
         let Some((job, progress)) = claimed else { break };
         listed = listed.saturating_add(1);
-        let key = job.key.clone();
         pg_span::note(&format!("scan.worker_list {}", rules.display(&job.path)));
         let outcome = {
             let mut step = tallies.list.timer();
@@ -615,7 +617,7 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
         };
         flow.set_dir(lister.counts(), ListCounts::default());
         tallies.flows.publish(&flow, &mut published);
-        pool.deliver(&key, outcome);
+        pool.deliver(job, outcome);
     }
     tracing::debug!(worker = index, folders = listed, "scan worker ended");
 }
@@ -695,8 +697,9 @@ struct BatchCx<'b> {
 /// which rolls the batch back.
 ///
 /// The batch's steps are nested in `scan.write_batch`: the wait for the write lock (`scan.batch_tx`), each folder's entry
-/// (`scan.batch_enter`, with the disk's answers, `scan.holds`), each file's record (`scan.batch_record`, batched per file)
-/// and the commit with its staged rows (`scan.batch_flush`). The batch's record names its number in the walk, its change
+/// (`scan.batch_enter`), each file's record (`scan.batch_record`, batched per file), the disk's answers to whether a
+/// folder's or a file's old place still holds it (`scan.holds`, inside those two) and the commit with its staged rows
+/// (`scan.batch_flush`). The batch's record names its number in the walk, its change
 /// number, the scan, and the new files and links it staged; it is info when the batch took [`SLOW_BATCH`] or more.
 fn write_batch(
     lease: &mut ScanLease<'_>,
@@ -769,17 +772,18 @@ fn write_batch(
                 };
                 let recorded = {
                     let _record = record.timer();
-                    writer.record_file(&folder, &file)?
+                    // Asked of the disk only for a file listed at a name it has no link at, while it has links
+                    // elsewhere: whether their places still hold it (a move, or a hard link's other name).
+                    writer.record_file(&folder, &file, &mut |place, identity| {
+                        let _asked = tallies.holds.timer();
+                        holds.holds_file(place, identity)
+                    })?
                 };
                 match recorded {
                     Recorded::Same => flow.recorded_same = flow.recorded_same.saturating_add(1),
                     Recorded::Changed => {
                         stats.changed += 1;
                         flow.recorded_changed = flow.recorded_changed.saturating_add(1);
-                    }
-                    Recorded::Foreign => {
-                        stats.duplicates += 1;
-                        flow.foreign = flow.foreign.saturating_add(1);
                     }
                 }
             }
@@ -883,7 +887,6 @@ const WORKER_LIST: Class = Class::step("scan.worker_list");
 const OPEN: Class = Class::nested("scan.open");
 const FOLDER_ROWS: Class = Class::nested("scan.folder_rows");
 const LIST: Class = Class::nested("scan.list");
-const CLAIM: Class = Class::nested("scan.claim");
 const PROBE: Class = Class::nested("scan.probe");
 const COMPARE: Class = Class::nested("scan.compare");
 const MARK_SEEN: Class = Class::nested("scan.mark_seen");
@@ -950,12 +953,10 @@ flows! {
     skipped_name => "scan.skipped_name",
     loops => "scan.loops",
     files_unidentified => "scan.files_unidentified",
-    claim_lost => "scan.claim_lost",
     unchanged => "scan.unchanged",
     to_batch => "scan.to_batch",
     batch_entries => "scan.batch_entries",
     recorded_changed => "scan.recorded_changed",
-    foreign => "scan.foreign",
     recorded_same => "scan.recorded_same",
     folders_taken => "scan.folders_taken",
     from_worker => "scan.from_worker",
@@ -975,7 +976,9 @@ flows! {
     spilled => "scan.spilled",
     unspilled => "scan.unspilled",
     spill_left => "scan.spill_left",
+    spill_dropped => "scan.spill_dropped",
     spills => "scan.spills",
+    ahead_dropped => "scan.ahead_dropped",
     dir_opens => "dir.opens",
     dir_reads => "dir.reads",
     dir_entries => "dir.entries",
@@ -999,7 +1002,7 @@ impl FlowCounts {
 /// - Every entry a listing gave the walk is kept, ignored, or has no ID.
 /// - Every kept entry ends one way: a file, a subfolder pushed, a reparse file or folder, a refused mount, a folder skipped
 ///   by its name, a loop, or a file on a device with no identity.
-/// - Every file is a claim lost (a second path), unchanged (marked seen), or handed to a batch.
+/// - Every file is unchanged (marked seen) or handed to a batch: each path to a file is a link of it, decided on its own.
 /// - A batch's entries are its files and its reparse files; each file it records is changed, another root's, or the same.
 /// - Every folder taken was inline, streamed, unreadable, stopped or failed (and was listed by a worker or by the walk:
 ///   `scan.from_worker` and `scan.listed_by_walk` sum to it by construction, so that is not declared; a balance is one per
@@ -1022,9 +1025,9 @@ fn declare_balances(walk: &tracing::Span) {
             "scan.files_unidentified",
         ],
     );
-    pg_span::balance(walk, "scan.files", &["scan.claim_lost", "scan.unchanged", "scan.to_batch"]);
+    pg_span::balance(walk, "scan.files", &["scan.unchanged", "scan.to_batch"]);
     pg_span::balance(walk, "scan.batch_entries", &["scan.to_batch", "scan.reparse_files"]);
-    pg_span::balance(walk, "scan.to_batch", &["scan.recorded_changed", "scan.foreign", "scan.recorded_same"]);
+    pg_span::balance(walk, "scan.to_batch", &["scan.recorded_changed", "scan.recorded_same"]);
     pg_span::balance(
         walk,
         "scan.folders_taken",
@@ -1037,7 +1040,7 @@ fn declare_balances(walk: &tracing::Span) {
         ],
     );
     pg_span::balance(walk, "scan.frames_pushed", &["scan.frames_popped", "scan.frames_dropped", "scan.frames_left"]);
-    pg_span::balance(walk, "scan.spilled", &["scan.unspilled", "scan.spill_left"]);
+    pg_span::balance(walk, "scan.spilled", &["scan.unspilled", "scan.spill_dropped", "scan.spill_left"]);
 }
 
 /// The walk's tallies, owned by its `scan.walk` span (its scope): one handle for each class above, and the flows.
@@ -1055,7 +1058,6 @@ pub(crate) struct WalkTallies {
     spawn: TallyHandle,
     finish: TallyHandle,
     listing: ListTallies,
-    claim: TallyHandle,
     probe: TallyHandle,
     compare: TallyHandle,
     mark_seen: TallyHandle,
@@ -1090,7 +1092,6 @@ impl WalkTallies {
             spawn: handle(SPAWN),
             finish: handle(FINISH),
             listing: ListTallies::new(walk),
-            claim: handle(CLAIM),
             probe: handle(PROBE),
             compare: handle(COMPARE),
             mark_seen: handle(MARK_SEEN),
@@ -1130,7 +1131,6 @@ impl WalkTallies {
 /// The steps the walk times per entry: each a batched tally (a local sum, added to the shared tally every 1,024 entries
 /// and when the walk ends), within the per-entry budget (IMPORT_TRACING_PLAN §2.4).
 struct PerEntry<'a> {
-    claim: pg_span::Batched<'a>,
     probe: pg_span::Batched<'a>,
     list: pg_span::Batched<'a>,
     volume_probe: pg_span::Batched<'a>,
@@ -1139,7 +1139,6 @@ struct PerEntry<'a> {
 impl<'a> PerEntry<'a> {
     fn new(tallies: &'a WalkTallies) -> PerEntry<'a> {
         PerEntry {
-            claim: tallies.claim.batched(),
             probe: tallies.probe.batched(),
             list: tallies.listing.list.batched(),
             volume_probe: tallies.volume_probe.batched(),
@@ -1148,7 +1147,6 @@ impl<'a> PerEntry<'a> {
 
     /// Adds what is held to the shared tallies.
     fn flush(&mut self) {
-        self.claim.flush();
         self.probe.flush();
         self.list.flush();
         self.volume_probe.flush();
@@ -1176,12 +1174,11 @@ enum Halt {
     Failed(Error),
 }
 
-/// What the walk hands back at its end ([`Walker::finish`]): its stats and skip list, its flow, its batches and the time
-/// it was paused.
+/// What the walk hands back at its end ([`Walker::finish`]): its stats and skip list, its batches and the time it was
+/// paused (its flow is published by then).
 struct WalkEnd {
     stats: ScanStats,
     skipped: Vec<Skip>,
-    flow: FlowCounts,
     batches: u64,
     paused: Duration,
 }
@@ -1204,7 +1201,7 @@ pub(crate) struct Walker<'a, 'c, L: Listing> {
     skipped: Vec<Skip>,
     /// The verdict on each device a folder under the root is on, by its identity: one check per mount, not per folder.
     mounts: BTreeMap<u64, std::result::Result<(), RefusedReason>>,
-    /// The identities this walk has claimed, counted for the gauge `scan.seen_rows`.
+    /// The files this walk has decided (marked seen, or handed to a batch), counted for the gauge `scan.seen_rows`.
     seen_count: SeenCount,
     batch: Batch,
     renewal: Renewal,
@@ -1252,7 +1249,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             tallies,
             holds,
             pacing,
-            frames: Frames::new(pacing.frames_ram, AHEAD, file.as_deref()).with_tallies(FrameTallies::new(walk)),
+            frames: Frames::new(pacing.frames_ram, OFFER_WINDOW, file.as_deref()).with_tallies(FrameTallies::new(walk)),
             stats: ScanStats::default(),
             skipped: Vec::new(),
             mounts: BTreeMap::new(),
@@ -1285,6 +1282,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         self.flow.frames_dropped = frames.dropped;
         self.flow.spilled = frames.spilled;
         self.flow.unspilled = frames.unspilled;
+        self.flow.spill_dropped = frames.spill_dropped;
         self.flow.spills = frames.spills;
         if let Some(counts) = lister {
             self.flow.set_dir(counts, self.dir_base);
@@ -1414,8 +1412,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
 
     /// Decides one kept entry of folder `job`, at place `at` of its listing. A folder is pushed as a frame (a child, or
     /// recorded as skipped: a reparse folder, a folder whose name is skipped, a cycle, or a refused mount). A reparse file
-    /// is marked seen by its identity. A media file is returned, for the caller to claim and decide: the inline path
-    /// claims them together, the relist one at a time. `lister` is given for an entry on another device, whose volume and
+    /// is marked seen by its identity. A media file is returned, for the caller to decide: the inline path decides a
+    /// folder's together, the relist one at a time. `lister` is given for an entry on another device, whose volume and
     /// mount the walk asks of the platform; the relist passes none for those (it defers them, see [`Walker::relist`]).
     ///
     /// Each outcome is counted in the walk's flow (the parts of `scan.kept`); a media file is a trace record (`scan.file`).
@@ -1423,7 +1421,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         let rules = self.lease.rules();
         let other = other_device(&e, job.device);
         // The identity of an entry on another device is the walk's to find, here, in walk order: the same probes and the
-        // same claims a walk with no workers makes.
+        // same decisions a walk with no workers makes.
         let identity = if other {
             match (lister.as_deref_mut(), e.device) {
                 (Some(lister), Some(device)) => {
@@ -1509,9 +1507,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                     return Ok(None);
                 }
             }
-            let next = child_job(job, &e, at, volume);
             // A folder on the folder's device may be listed by a worker: the walk offers it as it pushes it.
-            self.frames.push(self.pool, Frame { job: next, dir: None, pooled: !other })?;
+            self.frames.push(self.pool, Child::of(job, &e, at, volume, !other))?;
             self.flow.subfolders = self.flow.subfolders.saturating_add(1);
             return Ok(None);
         };
@@ -1554,27 +1551,16 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         Ok(())
     }
 
-    /// Decides an inline folder's media files against its rows, read before its listing: they are claimed together (the
-    /// first path to a file wins, in listing order), an unchanged row is marked seen, and the rest go to the batch with
-    /// the prior their row had when the folder's rows were read.
+    /// Decides an inline folder's media files against its rows, read before its listing: each name is a link of its file
+    /// (two names of one file, hard links, are two links), so an unchanged link is marked seen, and the rest go to the
+    /// batch with the prior their link had when the folder's rows were read.
     fn settle_inline(&mut self, job: &Job, rows: &FolderRows, candidates: Vec<ListedFile>) -> Result<()> {
         let tallies = self.tallies;
-        let ids: Vec<FileIdentity> = candidates.iter().map(|f| f.identity).collect();
-        let claimed = {
-            let mut claim = tallies.claim.timer();
-            claim.items(count(ids.len()));
-            self.lease.claim_identities(&ids)?
-        };
         let mut unchanged = Vec::new();
         let mut changed: Vec<ListedFile> = Vec::with_capacity(candidates.len());
         let mut compare = tallies.compare.timer();
         compare.items(count(candidates.len()));
-        for (f, claimed) in candidates.into_iter().zip(claimed) {
-            if !claimed {
-                self.stats.duplicates += 1;
-                self.flow.claim_lost = self.flow.claim_lost.saturating_add(1);
-                continue;
-            }
+        for f in candidates {
             self.seen_count.added();
             let scanned = ScannedFile {
                 identity: f.identity,
@@ -1598,14 +1584,14 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             self.lease.mark_seen(&unchanged)?;
         }
         if !changed.is_empty() {
-            // The rows the batch compares with: the folder's, read before the listing, and the others' by identity, read
-            // now but none changed since the listing began (`Catalog::prior_states`). The batch, written later, changes
-            // only those still so, so a write-back from the folder's listing on is kept.
-            let identities: Vec<FileIdentity> = changed.iter().map(|f| f.identity).collect();
+            // The rows the batch compares with: the folder's links, read before the listing, and the others' by identity,
+            // read now but none changed since the listing began (`Catalog::prior_states`). The batch, written later,
+            // changes only those still so, so a write-back from the folder's listing on is kept.
+            let listed: Vec<(FileIdentity, &Name)> = changed.iter().map(|f| (f.identity, &f.name)).collect();
             let priors = {
                 let mut prior = tallies.prior_states.timer();
-                prior.items(count(identities.len()));
-                self.lease.prior_states(rows, &identities)?
+                prior.items(count(listed.len()));
+                self.lease.prior_states(rows, &listed)?
             };
             if priors.len() != changed.len() {
                 return Err(Error::invalid(format!(
@@ -1628,19 +1614,10 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         Ok(())
     }
 
-    /// Decides one media file of a relisted folder: claimed on its own, probed against its row as the relist's mark
-    /// allows (`ScanLease::probe`), and either marked seen or queued for the batch. The claim and the probe are timed per
-    /// entry, batched (`scan.claim`, `scan.probe`).
+    /// Decides one media file of a relisted folder: probed against its link (its name's, else its file's) as the
+    /// relist's mark allows (`ScanLease::probe`), and either marked seen or queued for the batch. The probe is timed per
+    /// entry, batched (`scan.probe`).
     fn settle_one(&mut self, relist: &Relist, mut file: ListedFile) -> Result<()> {
-        let claimed = {
-            let _claim = self.per_entry.claim.timer();
-            self.lease.claim_identity(file.identity)?
-        };
-        if !claimed {
-            self.stats.duplicates += 1;
-            self.flow.claim_lost = self.flow.claim_lost.saturating_add(1);
-            return Ok(());
-        }
         self.seen_count.added();
         let decided = {
             let scanned = ScannedFile {
@@ -1759,8 +1736,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     /// begins again after it (the listing is the same on the second pass, so the entries before it are skipped). Returns
     /// how it ended and the entries it decided.
     ///
-    /// The relist is a span of its own (`scan.relist`, debug, with its entries, files, changed and unchanged files, lost
-    /// claims and restarts), and the walk's step `scan.relist`, closed over each checkpoint inside it (whose batch write,
+    /// The relist is a span of its own (`scan.relist`, debug, with its entries, files, changed and unchanged files, and
+    /// restarts), and the walk's step `scan.relist`, closed over each checkpoint inside it (whose batch write,
     /// renewal and pause are their own steps). The listing's own time between entries is `scan.list`, batched per entry.
     ///
     /// A failure after some entries were recorded keeps those rows (the batch takes them), records the folder as
@@ -1777,7 +1754,6 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             files = tracing::field::Empty,
             changed = tracing::field::Empty,
             unchanged = tracing::field::Empty,
-            claim_lost = tracing::field::Empty,
             restarts = tracing::field::Empty
         );
         let entered = span.enter();
@@ -1788,7 +1764,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             let _mark = tallies.relist_mark.timer();
             self.lease.relist(&self.at.of(&job.path))?
         };
-        let mark = self.frames.count();
+        let mark = self.frames.relist_mark();
         self.stats.folders += 1;
         let mut skip: u64 = 0;
         let mut restarts: u64 = 0;
@@ -1878,12 +1854,13 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                 }
             }
         };
+        // The relist is over: a failure truncated to its mark already, and the children it pushed otherwise stay.
+        self.frames.end_relist();
         drop(step);
         span.record("entries", entries);
         span.record("files", self.stats.files.saturating_sub(files_before));
         span.record("changed", self.flow.to_batch.saturating_sub(before.to_batch));
         span.record("unchanged", self.flow.unchanged.saturating_sub(before.unchanged));
-        span.record("claim_lost", self.flow.claim_lost.saturating_sub(before.claim_lost));
         span.record("restarts", restarts);
         drop(entered);
         Ok((ended, entries))
@@ -1894,7 +1871,7 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
     fn relist_failed(
         &mut self,
         job: &Job,
-        mark: u64,
+        mark: RelistMark,
         error: io::Error,
         reason: &'static str,
         entries: u64,
@@ -1937,27 +1914,18 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             );
         }
         self.flow.frames_left = self.frames.count();
+        // The workers' listings dropped to make room for nearer folders, listed again when the walk came near them.
+        self.flow.ahead_dropped = self.pool.lock().dropped;
         self.flow.spill_left = self.frames.spilled_len();
         self.publish(Some(lister));
         self.per_entry.flush();
         Ok(WalkEnd {
             stats: std::mem::take(&mut self.stats),
             skipped: std::mem::take(&mut self.skipped),
-            flow: self.flow,
             batches: self.batches,
             paused: self.paused,
         })
     }
-}
-
-/// The job of child `e` (entry `at` of its folder) of folder `job`, on `volume`: its key (the parent's, then its place,
-/// `u64::MAX - at`, so the last entry sorts first), its path, its device and its chain.
-fn child_job(job: &Job, e: &DirEntry, at: u64, volume: u64) -> Job {
-    let mut key = job.key.clone();
-    key.push(u64::MAX.saturating_sub(at));
-    let mut chain = job.chain.clone();
-    chain.push((volume, e.file_id));
-    Job { key, path: job.path.child(&e.name), device: e.device.or(job.device), volume, chain }
 }
 
 /// Registers the scan's gauges, once per process: the workers' pool depths and the frames' depths, summed over the walks
@@ -1988,7 +1956,8 @@ fn log_config(scan_id: i64, pacing: Pacing) {
         check_every = CHECK_EVERY,
         mark_every = count(MARK_EVERY),
         poll_ms = millis(POLL),
-        ahead = count(AHEAD),
+        offer_window = count(OFFER_WINDOW),
+        ahead_entries = count(pacing.ahead_entries),
         slow_folder_ms = SLOW_FOLDER_MS,
         slow_batch_ms = millis(SLOW_BATCH),
         lock_wait_warn_ms = millis(LOCK_WAIT_WARN),
@@ -2020,7 +1989,7 @@ pub(crate) fn walk_leased<L: Listing>(
     let scan_id = lease.id();
     let file = lease.file().map(str::to_owned);
     register_gauges();
-    let pool = Pool::new();
+    let pool = Pool::new(pacing.ahead_entries);
     std::thread::scope(|scope| -> Result<ScanStats> {
         // The workers' threads, joined last (after the pool's stop below breaks off their listings).
         let mut joiner = Joiner { handles: Vec::new() };
@@ -2046,9 +2015,6 @@ pub(crate) fn walk_leased<L: Listing>(
             changed = tracing::field::Empty,
             unreadable = tracing::field::Empty,
             refused_mounts = tracing::field::Empty,
-            duplicates = tracing::field::Empty,
-            claim_lost = tracing::field::Empty,
-            foreign = tracing::field::Empty,
             loops = tracing::field::Empty,
             skipped_reparse = tracing::field::Empty,
             batches = tracing::field::Empty,
@@ -2063,7 +2029,7 @@ pub(crate) fn walk_leased<L: Listing>(
             Walker::new(lease, (root, at), ctl, &pool, &tallies, holds, pacing, &walk, lister.counts());
         let root_job =
             Job { key: Vec::new(), path: root.clone(), device: root_device, volume: root_volume, chain: Vec::new() };
-        walker.frames.push(&pool, Frame { job: root_job, dir: Some(root_dir), pooled: false })?;
+        walker.frames.push_root(Frame { job: root_job, dir: Some(root_dir), pooled: false });
         let mut complete = true;
         let mut spawned = 0usize;
         let mut ordinal: u64 = 0;
@@ -2186,16 +2152,13 @@ pub(crate) fn walk_leased<L: Listing>(
                 spawn_worker(scope, cx, lister.fresh(), &mut joiner);
             }
         }
-        let WalkEnd { mut stats, skipped, flow, batches, paused } = walker.finish(lister.counts())?;
+        let WalkEnd { mut stats, skipped, batches, paused } = walker.finish(lister.counts())?;
         walk.items(stats.files);
         walk.paused(paused);
         walk.record("folders", stats.folders);
         walk.record("changed", stats.changed);
         walk.record("unreadable", stats.errors);
         walk.record("refused_mounts", stats.refused_mounts);
-        walk.record("duplicates", stats.duplicates);
-        walk.record("claim_lost", flow.claim_lost);
-        walk.record("foreign", flow.foreign);
         walk.record("loops", stats.loops);
         walk.record("skipped_reparse", stats.skipped_reparse);
         walk.record("batches", batches);

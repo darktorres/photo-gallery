@@ -124,11 +124,26 @@ pub(crate) fn lease<'c>(c: &'c mut Catalog, scan: ScanId, root: &Location) -> Ma
     ManuallyDrop::new(ScanLease::new(c, scan, root.clone()))
 }
 
-/// The rows a walk compares `identities` with, the files it listed in `folder` just now: the folder's rows, read
-/// before the listing ([`Catalog::folder_rows`]), then the others' by identity ([`Catalog::prior_states`]).
-pub(crate) fn listed(c: &Catalog, folder: &Location, identities: &[FileIdentity]) -> Vec<Option<Prior>> {
+/// The rows a walk compares `listed` with, the files it listed in `folder` just now, each by its identity and the name it
+/// was listed by: the folder's links, read before the listing ([`Catalog::folder_rows`]), then the others' by identity
+/// ([`Catalog::prior_states`]).
+pub(crate) fn listed(c: &Catalog, folder: &Location, listed: &[(FileIdentity, &str)]) -> Vec<Option<Prior>> {
     let rows = c.folder_rows(folder).unwrap();
-    c.prior_states(&rows, identities).unwrap()
+    let names: Vec<Name> = listed.iter().map(|(_, name)| Name::from(*name)).collect();
+    let listed: Vec<(FileIdentity, &Name)> = listed.iter().zip(&names).map(|((identity, _), name)| (*identity, name)).collect();
+    c.prior_states(&rows, &listed).unwrap()
+}
+
+/// The disk's answer a test's walk gives `ScanWriter::record_file` when a file is listed at a new name: the places of its
+/// other links no longer hold it (it moved), so the first of them moves to the listed name.
+pub(crate) fn left(_place: &Location, _identity: FileIdentity) -> bool {
+    false
+}
+
+/// The disk's answer for a file with another name (a hard link): the places of its other links still hold it, so the
+/// listed name is a new link.
+pub(crate) fn still_there(_place: &Location, _identity: FileIdentity) -> bool {
+    true
 }
 
 /// The scanner finding file 7 on volume 1 in D:\x like this, its folder listed just before; whether that changed the
@@ -136,13 +151,13 @@ pub(crate) fn listed(c: &Catalog, folder: &Location, identities: &[FileIdentity]
 pub(crate) fn scanned(c: &mut Catalog, scan: pg_model::ids::ScanId, name: &str, size: u64, mtime: i64) -> bool {
     let rules = c.rules();
     let identity = FileIdentity::new(1, 7);
-    let prior = listed(c, &p(rules, r"D:\x"), &[identity]).remove(0);
+    let prior = listed(c, &p(rules, r"D:\x"), &[(identity, name)]).remove(0);
     let tx = c.tx().unwrap();
     let mut writer = tx.scan_writer(scan, &p(rules, r"D:\x")).unwrap();
     let folder = writer.folder(&p(rules, r"D:\x")).unwrap();
     let ext = Ext::of_name(name).unwrap();
     let file = ScannedFile { identity, name: &Name::from(name), ext, size, mtime, created: None, prior };
-    let changed = writer.record_file(&folder, &file).unwrap() == Recorded::Changed;
+    let changed = writer.record_file(&folder, &file, &mut left).unwrap() == Recorded::Changed;
     drop(writer);
     tx.commit().unwrap();
     changed

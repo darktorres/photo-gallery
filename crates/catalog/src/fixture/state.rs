@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::queue::MAX_ATTEMPTS;
-use pg_model::ids::FileId;
+use pg_model::ids::{FileId, LinkId};
 use pg_model::turns::Turns;
 use pg_model::verdict::Verdict;
 use rusqlite::{OptionalExtension, params};
@@ -124,6 +124,17 @@ pub fn present_files(c: &Catalog) -> Result<Vec<(FileId, String)>> {
     let rows = stmt.query_map([], |r| {
         let name: Vec<u8> = r.get(1)?;
         Ok((FileId::new(r.get(0)?), pg_model::name::Name::from_raw(&name).display().into_owned()))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The present links (the grid's entries), by id: each with its file and its name, so a test can tell an entry that
+/// kept its id (a rename) from one deleted and made again.
+pub fn present_links(c: &Catalog) -> Result<Vec<(LinkId, FileId, String)>> {
+    let mut stmt = c.conn.prepare("SELECT id, file_id, name FROM links WHERE missing = 0 ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        let name: Vec<u8> = r.get(2)?;
+        Ok((LinkId::new(r.get(0)?), FileId::new(r.get(1)?), pg_model::name::Name::from_raw(&name).display().into_owned()))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

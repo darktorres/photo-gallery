@@ -46,7 +46,7 @@ Ledger: one row per task, grouped by build step (the Build order table, under St
 | 3.3 | Reparse-folder skip and file-row rule | Built | `walk.rs:901–915` | — |
 | 3.4 | Duplicate-identity refusal (mount table) | Built | `Refusal::Shared` (`crates/platform/src/mounts.rs`), produced in `table` in `crates/platform/src/mounts/reader.rs`, which is not cfg-gated (only the per-OS `identify` and `listed` are) | — |
 | 3.5 | `filter.rs`: entry filter out of `walk.rs` | Not built | — | Build |
-| 3.6 | Links recorded for a second name | Not built | `tests.rs:352` pins the duplicate | Build; change test |
+| 3.6 | Links recorded for a second name | Built 2026-12-08 | the walk's identity set (`temp.scan_ids`) is gone; every listed name is decided on its own (`settle_inline`, `settle_one`); a name a file has no link at moves the unseen link whose place the disk says no longer holds the file, else is a new link (`link_to_move` in `crates/catalog/src/writers.rs`, `Holds::holds_file`, `pg_platform::dir::file_id`); the pairing carries a fresh row's other names (`take_names` in `crates/catalog/src/pair.rs`); `FolderRows` keyed by name and identity; a name of a file another library folder holds is a link too (`Recorded::Foreign`, `ScanStats::duplicates` and the `duplicates` scan note removed; the note's code retired, `ScanNote::RETIRED`); tests `a_file_of_another_root_gets_a_link_here_and_a_missing_one_moves_here`, `a_second_path_to_a_file_is_a_link_of_its_own_and_neither_flips`, `a_renamed_hard_link_keeps_its_entry_and_the_other_name_keeps_its_own`, `a_new_name_moves_the_link_whose_place_left_it_and_is_a_new_link_beside_a_held_one`, `a_rebound_file_keeps_every_name_the_walk_listed` | — |
 | 3.7 | Folder row for every directory (decided 2026-11-25) | Not built | code writes media folders only; 827,945 C:, 225,391 D:, 587,166 E: | Build |
 | **3.8 Tags in `DirEntry` and `TreeEntry`** | | | | |
 | 3.8a | The platform listing carries the reparse tag (`Entry::reparse_tag`) | Built | `crates/platform/src/dir/listing.rs`, set in `crates/platform/src/dir.rs` | — |
@@ -583,9 +583,14 @@ The rules:
   environment list (`OneDrive`, `OneDriveConsumer`, `OneDriveCommercial`, `%USERPROFILE%\Dropbox`) and adds the registered sync
   roots to it.
 
-**Hard links are modelled, not collapsed** (decided 2026-11-25 with the bounded-memory plan's links model, §1.2; not built). Today a second name of a file is counted as a duplicate and not
-recorded (`crates/scan/src/walk.rs`; `claim_identity` at `crates/scan/src/seen.rs:57`), and an existing test pins that
-(`crates/scan/src/tests.rs:352`); step 3 changes that test to expect a link row for the second path. Every name of a file under a
+**Hard links are modelled, not collapsed** (decided 2026-11-25 with the bounded-memory plan's links model, §1.2; built
+2026-12-08, row 3.6). The walk keeps no identity set: every name it lists is decided on its own, and a file listed at a name it
+has no link at either moved there or has another name there. The writer asks the disk (`Holds::holds_file`, one open of the
+entry, `pg_platform::dir::file_id`) whether the places of the file's unseen links still hold it: the first that does not is the
+link that moves (the entry keeps its id, logged as a rename), and when all still do, the name is a new link. So the outcome does
+not depend on which name the walk lists first. A file another library folder holds is no exception: the walk never moves that
+folder's links, so the name listed here is a link of its own, and nothing is skipped (the `duplicates` scan note is retired). A directory reached at two paths that is not an ancestor (a Linux bind mount, a
+followed link) is listed at each, and its files get a link at each path (decided 2026-12-08). Every name of a file under a
 root is a link (section 5). A hard-linked photo appears in each of
 its folders, as in Explorer; ratings and analysis stay per file. A link not seen by a full pass is deleted, or kept as missing
 when it was its file's last (section 5, A link's `missing`). The walk and the journal pass record each link's listed values
@@ -1339,7 +1344,7 @@ trait, as `sync_folder` takes its environment today); a folder of plain files un
 `sync_folder`'s union with a fake environment and list (the pattern of `a_folder_under_a_sync_root_is_named_by_its_client`,
 `crates/platform/src/dir.rs`); a file with a row that turns into a cloud file (same file ID, the cloud tag) is marked missing by the next
 full pass with its rating kept and is present again when the tag goes, and the same for a folder; duplicate serials on two fake volumes;
-the value-truth walker test (after editing a file through its second link, the walker records the first link's listed, stale values); the second path of a file is a link row (`tests.rs:352` changes to expect it); the
+the value-truth walker test (after editing a file through its second link, the walker records the first link's listed, stale values); the second path of a file is a link row (built, row 3.6); the
 dedup keep rule (tag `0x80000013` on a fake listing: a new deduplicated photo is added as a plain file); and a real-placeholder check on
 this machine's Dropbox folder (ignored, not in CI).
 

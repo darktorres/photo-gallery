@@ -869,15 +869,15 @@ mod tests {
     }
 
     /// The scan notes split by what they describe (`ScanNote::lifecycle`): a complete walk of the library folder
-    /// replaces the folder's conditions with what it found (here, a second path to a file: a hard link); a walk of a
-    /// folder inside it says nothing of them.
+    /// replaces the folder's conditions with what it found (here, a link to a folder, indexed without being followed);
+    /// a walk of a folder inside it says nothing of them.
     #[test]
     fn only_a_walk_of_the_whole_library_folder_replaces_its_conditions() {
         let (dir, catalog_path, root) = library("runner-notes", &["a.png"]);
         let images = dir.join("images");
         std::fs::create_dir_all(images.join("sub")).unwrap();
-        let linked = std::fs::hard_link(images.join("a.png"), images.join("sub").join("b.png")).is_ok();
-        if !pg_platform::testing::require(linked, "hard links") {
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        if !pg_platform::testing::require(folder_link(&dir.join("elsewhere"), &images.join("link")), "folder links") {
             return;
         }
         let (cache, _quiet) = thumbs(&dir, &catalog_path, None);
@@ -886,15 +886,33 @@ mod tests {
         let sub = location(&images.join("sub"));
         inner.scans().extend([root.clone(), sub]);
         assert_eq!(run(&mut Scans, &inner), Step::Done);
-        let duplicates = Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 1 };
+        let reparse = Notice::ScanNote { root: root.clone(), note: ScanNote::SkippedReparse, count: 1 };
         // A failed walk of it is a condition too (section 9): the complete walk clears it.
         assert_eq!(
             sink.take(),
             [
-                Call::Replace(Key::all("scan-note", Some(&root)).to_buf(), vec![duplicates]),
+                Call::Replace(Key::all("scan-note", Some(&root)).to_buf(), vec![reparse]),
                 Call::Replace(Key::all("scan-failed", Some(&root)).to_buf(), Vec::new())
             ]
         );
+    }
+
+    /// A link at `link` to the folder `target`, which a listing doesn't follow: a junction on Windows (made without the
+    /// symbolic-link privilege), a symbolic link elsewhere. Whether it was made.
+    fn folder_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
     }
 
     /// A library folder added while the scans pass walks another is walked, not dropped (section 2): the pass reads the

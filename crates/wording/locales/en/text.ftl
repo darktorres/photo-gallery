@@ -246,7 +246,6 @@ msg-notice-scan-waits-body = { $root } is on a drive that isn't connected: it is
 msg-notice-temp-waits-title = A temporary copy is waiting for its drive
 msg-notice-temp-waits-body = It holds an edit that was being written, and it is on a drive that isn't connected. It is kept at { $path }, and it is deleted when the drive is back.
 msg-notice-scan-note-title = { $kind ->
-    [duplicates] Duplicate paths skipped
     [reparse] Links indexed without being followed
     [ambiguous] Files that couldn't be matched
     [unpaired] Missing files kept
@@ -255,7 +254,6 @@ msg-notice-scan-note-title = { $kind ->
    *[other] A scan note
 }
 msg-notice-scan-note-body = { $root }: { $kind ->
-    [duplicates] { $text } files were skipped as duplicates (another path to the same file)
     [reparse] { $text } links or placeholders were indexed without being followed
     [ambiguous] { $text } files matched more than one earlier row, so nothing was carried over
     [unpaired] { $text } missing files kept their ratings, verdicts and fix marks; no file was found for them

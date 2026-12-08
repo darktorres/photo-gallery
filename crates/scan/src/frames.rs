@@ -1,22 +1,31 @@
 //! The walk's pending frames (3.1, "Frames"): the folders the walk has yet to take, last in, first out.
 //!
-//! The newest `limit` frames are held in RAM. When that part is full, all of it goes to a `pg_spill::SpillStack` on the
-//! scratch disk, so RAM holds at most `limit` frames however many folders are pending. A spilled frame is one record: its
-//! job (the walk key, the chain of folders above it, the path, the volume and the device) and whether a worker may take
-//! it. The record carries the whole job, so it is larger than the 8-20 B the plan estimates for a frame; that estimate
-//! needs one record per group of siblings, which this does not build.
+//! **Relative to their parent** (3.1.6). A pending frame holds only what differs from its parent ([`Child`]): its name, its
+//! file ID and volume, its place in the parent's listing, its device when that differs from the parent's, and whether a
+//! worker may list it. The frames keep an **ancestor stack**: the folders on the walk's path, each with its whole job and
+//! its count of pending children. The pending frames are those children in stack order, the deepest ancestor's on top,
+//! then the next one's, and so on down; so a frame's parent is found from the counts, and its job (key, path, chain,
+//! device) is rebuilt from the parent's ([`Child::job_under`]). Popping a frame first drops the ancestors with no pending
+//! children left; the top one left is its parent, and the frame becomes the deepest ancestor (the folder the walk is in).
+//! The ancestor stack is as deep as the path, and a frame's size does not grow with its depth.
 //!
-//! The workers' look-ahead (the pool, `pool::Pool`) holds jobs for the frames nearest the top of the RAM part only. A
-//! pooled frame is offered when it is pushed and withdrawn once `window` newer offers sit above it, so the pool holds at
-//! most `window` jobs however many folders are pending: the look-ahead holds the next frames, not a second copy of every
-//! pending folder (3.1). The walk takes frames in the same order either way: the pool only changes who lists a folder.
+//! **RAM and spill** (3.1.4). The newest `limit` frames are held in RAM. When that part is full, its older half goes to a
+//! `pg_spill::SpillStack` on the scratch disk, as codec blocks (`pg_spill::codec`) of at most a quarter of the limit each,
+//! so RAM holds at most `limit` frames however many folders are pending, and the frames nearest the top stay. When no
+//! more than a quarter of the limit are left in RAM, a pop first loads the newest spilled blocks back under them until
+//! more are (one block, at production sizes), so the window ahead of the walk is filled from below as the walk drains
+//! it, and the frame under the top is there to offer; a frame is written to the spill about once or twice.
 //!
-//! A spill withdraws the offers of the frames it moves. When the RAM part is empty and frames are spilled, the next pop
-//! first loads a window of them back ([`RELOAD`] of the RAM limit, the newest spilled first, kept in stack order), and the
-//! window is offered again from the top (D-1): the folders that come back from the spill are listed ahead as the others
-//! are. The order the walk takes frames in does not change (the walk's R3), and RAM still holds at most the limit: the
-//! reload is half of it, so the children the reloaded frames push have room before the next spill, and a spill rewrites
-//! the RAM part only after as many pushes as it reloaded.
+//! **Offers.** The workers' look-ahead (`pool::Pool`) holds jobs for the frames nearest the top of the RAM part only: a
+//! pooled frame is offered when it is pushed and withdrawn once `window` newer offers sit above it, and the frames below
+//! are offered downward as the window frees up, frames loaded back from the spill included (D-1). A spill withdraws the
+//! offers of the frames it moves (none while the window lies in the newer half). The walk takes frames in the same order
+//! whoever lists them: the pool only changes who lists a folder.
+//!
+//! **Relist mark.** A relist pushes its folder's children as it streams the folder; if it fails, they are dropped
+//! ([`Frames::truncate_to`]). The mark it takes first ([`Frames::relist_mark`]) makes a spill close its block at the mark,
+//! so the spilled part above the mark is dropped with one `SpillStack::truncate_to`, without being read back, and the
+//! dropped children's offers and listings are discarded from the pool by their parent's key.
 //!
 //! The frames' depths are gauges (`scan.frames_ram`, `scan.frames_spilled`): [`Frames::publish`] adds what changed of this
 //! walk's depths to process-wide sums, at most once per folder, and the walk's share leaves the sums when it is dropped.
@@ -26,19 +35,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use pg_model::name::Name;
-use pg_model::rules::Path as RulePath;
+use pg_platform::names::{name_from_native, units_of};
+use pg_platform::native::Unit;
 use pg_span::{Class, TallyHandle};
+use pg_spill::codec::{BlockEncoder, decode_block};
 use pg_spill::owner::Owner;
 use pg_spill::scratch::{Priority, ScratchRoot};
 use pg_spill::{SpillDir, SpillStack};
 
 use crate::error::{Error, Result};
 use crate::job::{Frame, Job, Key};
+use crate::listing::DirEntry;
 use crate::pool::Pool;
 
-/// The share of the RAM limit a pop loads back from the spill when the RAM part is empty: half, so the reloaded frames'
-/// children fit before the next spill.
-const RELOAD: usize = 2;
+/// The share of the RAM limit a spilled block holds at most, and the low-water mark below which a pop loads one back: a
+/// quarter, so a block loaded back fits under the frames left with room to spare.
+const QUARTER: usize = 4;
+
+/// A spilled frame's flag: a worker may list it (the codec's caller flags).
+const POOLED: u8 = 1;
 
 /// The frames held in RAM by the walks in flight, summed: the gauge `scan.frames_ram`.
 pub(crate) static RAM_NOW: AtomicU64 = AtomicU64::new(0);
@@ -47,7 +62,7 @@ pub(crate) static SPILLED_NOW: AtomicU64 = AtomicU64::new(0);
 
 /// The spill's writes: each spill of the RAM part (items: the frames written). Nested in the step that pushed the frame.
 const SPILL: Class = Class::nested("scan.spill");
-/// The spill's reads: each window loaded back (items: the frames read). Nested in the walk's `scan.pop`.
+/// The spill's reads: each block loaded back (items: the frames read). Nested in the walk's `scan.pop`.
 const UNSPILL: Class = Class::nested("scan.unspill");
 
 /// The frames' tallies, of the walk's span: the spill's writes and its reads.
@@ -72,18 +87,91 @@ pub(crate) struct FrameCounts {
     pub(crate) popped: u64,
     /// Frames dropped by a failed relist (`truncate_to`).
     pub(crate) dropped: u64,
-    /// Frames written to the spill (a frame reloaded and spilled again counts each time).
+    /// Frames written to the spill (a frame loaded back and spilled again counts each time).
     pub(crate) spilled: u64,
     /// Frames read back from the spill.
     pub(crate) unspilled: u64,
+    /// Spilled frames dropped by a failed relist without being read back (`truncate_to`).
+    pub(crate) spill_dropped: u64,
     /// Spills of the RAM part.
     pub(crate) spills: u64,
 }
 
-/// The frames of a walk: the RAM part (`ram`, from `lo` up offered, within the window) and the spilled part below it.
+/// A pending folder as the frames hold it: what differs from its parent, whose job the rest is rebuilt from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Child {
+    /// The folder's name in its parent.
+    pub(crate) name: Name,
+    /// The folder's file ID.
+    pub(crate) id: u64,
+    /// The folder's volume.
+    pub(crate) volume: u64,
+    /// The folder's place in its parent's listing.
+    pub(crate) at: u64,
+    /// The folder's device as its listing numbers it, when it differs from the parent's.
+    pub(crate) device: Option<u64>,
+    /// A worker may list the folder (it is not on another device, whose mount is checked first).
+    pub(crate) pooled: bool,
+}
+
+impl Child {
+    /// The child `e` (entry `at` of its folder's listing) of folder `parent`, on `volume`; a worker may list it when
+    /// `pooled`.
+    pub(crate) fn of(parent: &Job, e: &DirEntry, at: u64, volume: u64, pooled: bool) -> Child {
+        let device = e.device.filter(|device| Some(*device) != parent.device);
+        Child { name: e.name.clone(), id: e.file_id, volume, at, device, pooled }
+    }
+
+    /// The folder's key under `parent`: the parent's, then its place, `u64::MAX - at`, so the last entry sorts first.
+    pub(crate) fn key_under(&self, parent: &Job) -> Key {
+        let mut key = parent.key.clone();
+        key.push(u64::MAX.saturating_sub(self.at));
+        key
+    }
+
+    /// The folder's whole job under `parent`: its key, its path, its device (the parent's unless its own differs) and its
+    /// chain (the parent's, then itself).
+    pub(crate) fn job_under(&self, parent: &Job) -> Job {
+        let mut chain = parent.chain.clone();
+        chain.push((self.volume, self.id));
+        Job {
+            key: self.key_under(parent),
+            path: parent.path.child(&self.name),
+            device: self.device.or(parent.device),
+            volume: self.volume,
+            chain,
+        }
+    }
+}
+
+/// A folder on the walk's path: its job, and how many of its children are pending.
+struct Ancestor {
+    job: Job,
+    pending: u64,
+}
+
+/// A relist's mark ([`Frames::relist_mark`]): the frames pending when the relist began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RelistMark {
+    frames: u64,
+}
+
+/// The relist in progress: its mark, and the spill's position once a spill has moved every frame below the mark (the
+/// block is closed there, so the position holds exactly those frames).
+struct Relist {
+    frames: u64,
+    spill: Option<pg_spill::Mark>,
+}
+
+/// The frames of a walk: the root until it is taken, the ancestor stack, the RAM part (from `lo` up offered, within the
+/// window) and the spilled part below it.
 pub(crate) struct Frames<D> {
+    /// The root's frame, whole (its listing is open), until the walk takes it.
+    root: Option<Frame<D>>,
+    /// The folders on the walk's path, the deepest last.
+    ancestors: Vec<Ancestor>,
     /// The newest frames, the top at the end.
-    ram: Vec<Frame<D>>,
+    ram: Vec<Child>,
     /// The most frames held in RAM before they spill.
     limit: usize,
     /// The most pooled frames offered to the workers at once (the look-ahead window).
@@ -92,8 +180,12 @@ pub(crate) struct Frames<D> {
     lo: usize,
     /// The pooled frames at or above `lo`: the offers the pool holds for this walk's RAM part.
     offered: usize,
-    /// The spilled frames, made on the first spill (`stack`).
+    /// The spilled frames' blocks, made on the first spill (`stack`).
     spilled: Option<SpillStack>,
+    /// The frames in the spilled blocks.
+    spilled_frames: u64,
+    /// The relist in progress, if any.
+    relist: Option<Relist>,
     /// The catalog's file, whose scratch root holds the spill; `None` for a catalog in memory (the system's temporary folder).
     catalog: Option<PathBuf>,
     /// The walk's tallies of the spill; `None` in the tests that drive the frames alone.
@@ -108,12 +200,16 @@ impl<D> Frames<D> {
     /// No frames, with at most `limit` in RAM, `window` of them offered, and the spill beside `catalog` (its file).
     pub(crate) fn new(limit: usize, window: usize, catalog: Option<&str>) -> Frames<D> {
         Frames {
+            root: None,
+            ancestors: Vec::new(),
             ram: Vec::new(),
             limit: limit.max(1),
             window,
             lo: 0,
             offered: 0,
             spilled: None,
+            spilled_frames: 0,
+            relist: None,
             catalog: catalog.map(PathBuf::from),
             tallies: None,
             counts: FrameCounts::default(),
@@ -127,14 +223,14 @@ impl<D> Frames<D> {
         self
     }
 
-    /// The frames pending, in RAM and spilled.
+    /// The frames pending: the root until it is taken, and the frames in RAM and spilled.
     pub(crate) fn count(&self) -> u64 {
-        u64::try_from(self.ram.len()).unwrap_or(u64::MAX).saturating_add(self.spilled_len())
+        u64::from(self.root.is_some()).saturating_add(count(self.ram.len())).saturating_add(self.spilled_frames)
     }
 
     /// The frames in the spill now.
     pub(crate) fn spilled_len(&self) -> u64 {
-        self.spilled.as_ref().map_or(0, SpillStack::len)
+        self.spilled_frames
     }
 
     /// What the frames have done so far in the walk.
@@ -145,21 +241,30 @@ impl<D> Frames<D> {
     /// Adds what changed of this walk's depths (frames in RAM, frames spilled) to the gauges' sums since the last call.
     /// The walk calls it once per folder.
     pub(crate) fn publish(&mut self) {
-        let now = [u64::try_from(self.ram.len()).unwrap_or(u64::MAX), self.spilled_len()];
+        let now = [count(self.ram.len()), self.spilled_frames];
         for ((gauge, was), now) in [&RAM_NOW, &SPILLED_NOW].into_iter().zip(self.published.iter_mut()).zip(now) {
             move_gauge(gauge, *was, now);
             *was = now;
         }
     }
 
-    /// Pushes `frame` on the top. A full RAM part spills first. A pooled frame is offered to the pool at once, as the new
-    /// top, and the oldest offer past the window is withdrawn.
-    pub(crate) fn push(&mut self, pool: &Pool, frame: Frame<D>) -> Result<()> {
+    /// Pushes the root's frame: the first the walk takes, whole (its listing is open).
+    pub(crate) fn push_root(&mut self, frame: Frame<D>) {
+        self.root = Some(frame);
+        self.counts.pushed = self.counts.pushed.saturating_add(1);
+    }
+
+    /// Pushes `child` on the top, a child of the folder the walk is in (the deepest ancestor). A full RAM part spills its
+    /// older half first. A pooled frame is offered to the pool at once, as the new top, and the oldest offer past the
+    /// window is withdrawn.
+    pub(crate) fn push(&mut self, pool: &Pool, child: Child) -> Result<()> {
         if self.ram.len() >= self.limit {
-            self.spill_all(pool)?;
+            self.spill_older_half(pool)?;
         }
-        let offer = frame.pooled.then(|| frame.job.clone());
-        self.ram.push(frame);
+        let parent = self.ancestors.last_mut().ok_or_else(no_parent)?;
+        parent.pending = parent.pending.saturating_add(1);
+        let offer = child.pooled.then(|| child.job_under(&parent.job));
+        self.ram.push(child);
         self.counts.pushed = self.counts.pushed.saturating_add(1);
         if let Some(job) = offer {
             pool.add(vec![job]);
@@ -169,82 +274,106 @@ impl<D> Frames<D> {
         Ok(())
     }
 
-    /// Pops the top frame, or `None` when none is pending. A RAM part that is empty is first loaded back from the spill
-    /// (`reload`, D-1), and the window is filled again from below the offers, so the frames under the top are offered
-    /// whichever part they came from.
+    /// Pops the top frame, with its whole job, or `None` when none is pending; the folder becomes the deepest ancestor. A
+    /// RAM part at or below the low-water mark first loads spilled blocks back under it until it is above the mark, and the
+    /// window is filled again from below the offers, so the frames under the top are offered whichever part they came from.
     pub(crate) fn pop(&mut self, pool: &Pool) -> Result<Option<Frame<D>>> {
-        let frame = self.take_top(pool)?;
-        if frame.is_some() {
+        if let Some(root) = self.root.take() {
+            self.ancestors.push(Ancestor { job: root.job.clone(), pending: 0 });
             self.counts.popped = self.counts.popped.saturating_add(1);
+            return Ok(Some(root));
         }
-        Ok(frame)
-    }
-
-    /// The top frame, the RAM part loaded back from the spill first when it is empty, and the window filled again.
-    fn take_top(&mut self, pool: &Pool) -> Result<Option<Frame<D>>> {
-        if self.ram.is_empty() {
-            self.reload()?;
+        while self.ram.len() <= self.low_water() && self.refill()? {}
+        let Some(child) = self.ram.pop() else { return Ok(None) };
+        // The popped frame sat at the index the RAM part now has as its length.
+        if child.pooled && self.ram.len() >= self.lo {
+            self.offered = self.offered.saturating_sub(1);
         }
-        let frame = match self.ram.pop() {
-            Some(frame) => {
-                // The popped frame sat at the index the RAM part now has as its length.
-                if frame.pooled && self.ram.len() >= self.lo {
-                    self.offered = self.offered.saturating_sub(1);
-                }
-                if self.lo > self.ram.len() {
-                    self.lo = self.ram.len();
-                }
-                Some(frame)
-            }
-            None => None,
-        };
+        self.lo = self.lo.min(self.ram.len());
+        while self.ancestors.last().is_some_and(|a| a.pending == 0) {
+            self.ancestors.pop();
+        }
+        let parent = self.ancestors.last_mut().ok_or_else(no_parent)?;
+        parent.pending -= 1;
+        let job = child.job_under(&parent.job);
+        self.ancestors.push(Ancestor { job: job.clone(), pending: 0 });
+        self.counts.popped = self.counts.popped.saturating_add(1);
         self.grow(pool);
-        Ok(frame)
+        Ok(Some(Frame { job, dir: None, pooled: child.pooled }))
     }
 
-    /// Loads the newest spilled frames back into the empty RAM part, up to half the RAM limit, in stack order (the oldest
-    /// of them at the bottom). None of them is offered yet: the RAM part's offers start at its top (`lo` at its length),
-    /// and `grow` offers them downward within the window. A walk that never spilled loads nothing.
-    fn reload(&mut self) -> Result<()> {
-        let want = (self.limit / RELOAD).max(1);
-        let began = Instant::now();
-        let Some(stack) = self.spilled.as_mut() else { return Ok(()) };
-        if stack.is_empty() {
+    /// Marks the frames pending as a relist of the folder the walk is in begins: the children it pushes are above the
+    /// mark, and [`truncate_to`](Self::truncate_to) drops them if it fails. A spill closes its block at the mark.
+    pub(crate) fn relist_mark(&mut self) -> RelistMark {
+        let frames = self.count();
+        self.relist = Some(Relist { frames, spill: None });
+        RelistMark { frames }
+    }
+
+    /// The relist ended (it does not truncate): spills no longer close their blocks at its mark.
+    pub(crate) fn end_relist(&mut self) {
+        self.relist = None;
+    }
+
+    /// Drops the frames pushed since `mark` (a failed relist's children; the frames before it stay), with their offers
+    /// and any listings of them. The spilled part above the mark goes in O(1), as a spill closed its block at the mark.
+    pub(crate) fn truncate_to(&mut self, pool: &Pool, mark: RelistMark) -> Result<()> {
+        let relist = self.relist.take().filter(|r| r.frames == mark.frames);
+        let total = self.count();
+        if total <= mark.frames {
             return Ok(());
         }
-        let mut back: Vec<Frame<D>> = Vec::with_capacity(want.min(usize::try_from(stack.len()).unwrap_or(want)));
-        while back.len() < want {
-            match stack.pop()? {
-                Some(bytes) => back.push(decode::<D>(&bytes)?),
-                None => break,
+        let dropped = total - mark.frames;
+        match relist.and_then(|r| r.spill) {
+            // A spill moved every frame below the mark: the spill keeps those, and every frame in RAM is above the mark.
+            Some(spill_mark) => {
+                self.stack()?.truncate_to(spill_mark)?;
+                let unread = self.spilled_frames.saturating_sub(mark.frames);
+                self.counts.spill_dropped = self.counts.spill_dropped.saturating_add(unread);
+                self.spilled_frames = mark.frames;
+                self.ram.clear();
+            }
+            // No spill crossed the mark: every frame above it is in RAM.
+            None => {
+                let keep = mark
+                    .frames
+                    .checked_sub(self.spilled_frames)
+                    .and_then(|keep| usize::try_from(keep).ok())
+                    .ok_or_else(|| Error::invalid("a relist's frames were spilled past its mark"))?;
+                self.ram.truncate(keep);
             }
         }
-        // Popped newest first: reversed, the newest is the top again.
-        back.reverse();
-        let n = u64::try_from(back.len()).unwrap_or(u64::MAX);
-        self.ram = back;
-        self.lo = self.ram.len();
-        self.offered = 0;
-        self.counts.unspilled = self.counts.unspilled.saturating_add(n);
-        if let Some(tallies) = &self.tallies {
-            tallies.unspill.add(Some(began.elapsed()), n);
-        }
+        self.lo = self.lo.min(self.ram.len());
+        self.offered = self.ram.get(self.lo..).unwrap_or(&[]).iter().filter(|c| c.pooled).count();
+        let parent = self.ancestors.last_mut().ok_or_else(no_parent)?;
+        parent.pending = parent.pending.saturating_sub(dropped);
+        pool.discard_children(&parent.job.key);
+        self.counts.dropped = self.counts.dropped.saturating_add(dropped);
+        self.grow(pool);
         Ok(())
     }
 
-    /// Pops frames until `count` remain: the frames a failed relist pushed are dropped, and the ones before it stay. A
-    /// dropped frame's offer and any listing of it are discarded from the pool, as the walk will not take it.
-    pub(crate) fn truncate_to(&mut self, pool: &Pool, count: u64) -> Result<()> {
-        while self.count() > count {
-            let Some(frame) = self.take_top(pool)? else {
-                break;
-            };
-            self.counts.dropped = self.counts.dropped.saturating_add(1);
-            if frame.pooled {
-                pool.discard(&[frame.job.key]);
+    /// The RAM part's low-water mark: at or below it, a pop loads spilled blocks back first.
+    fn low_water(&self) -> usize {
+        (self.limit / QUARTER).max(1)
+    }
+
+    /// The job of the parent of the RAM frame at `index`: its place from the top of all pending frames, counted down
+    /// through the ancestors' pending children (the deepest's are on top).
+    fn parent_of(&self, index: usize) -> Option<&Job> {
+        let mut from_top = count(self.ram.len().checked_sub(index.checked_add(1)?)?);
+        for ancestor in self.ancestors.iter().rev() {
+            if from_top < ancestor.pending {
+                return Some(&ancestor.job);
             }
+            from_top -= ancestor.pending;
         }
-        Ok(())
+        None
+    }
+
+    /// The key of the RAM frame at `index`.
+    fn key_at(&self, index: usize) -> Option<Key> {
+        Some(self.ram.get(index)?.key_under(self.parent_of(index)?))
     }
 
     /// Withdraws the oldest offers while more than `window` are held: the pooled frame nearest `lo` is no longer offered.
@@ -253,8 +382,8 @@ impl<D> Frames<D> {
             let Some(at) = (self.lo..self.ram.len()).find(|&i| self.ram.get(i).is_some_and(|f| f.pooled)) else {
                 break;
             };
-            if let Some(frame) = self.ram.get(at) {
-                pool.withdraw(std::slice::from_ref(&frame.job.key));
+            if let Some(key) = self.key_at(at) {
+                pool.withdraw(std::slice::from_ref(&key));
             }
             self.offered = self.offered.saturating_sub(1);
             self.lo = at + 1;
@@ -265,42 +394,91 @@ impl<D> Frames<D> {
     fn grow(&mut self, pool: &Pool) {
         while self.offered < self.window && self.lo > 0 {
             self.lo -= 1;
-            if let Some(frame) = self.ram.get(self.lo)
-                && frame.pooled
-            {
-                pool.add(vec![frame.job.clone()]);
+            let job = match (self.ram.get(self.lo), self.parent_of(self.lo)) {
+                (Some(child), Some(parent)) if child.pooled => Some(child.job_under(parent)),
+                _ => None,
+            };
+            if let Some(job) = job {
+                pool.add(vec![job]);
                 self.offered += 1;
             }
         }
     }
 
-    /// Moves the RAM part to the spill, oldest first, and withdraws its offers: a spilled frame is offered again when it is
-    /// loaded back (`reload`). The walk's first spill is said at info, with the limit it crossed.
-    fn spill_all(&mut self, pool: &Pool) -> Result<()> {
+    /// Loads the newest spilled block back under the RAM frames, in stack order; whether there was one. None of it is
+    /// offered yet (`lo` moves up with the frames above it), and `grow` offers it downward within the window.
+    fn refill(&mut self) -> Result<bool> {
+        let began = Instant::now();
+        let Some(stack) = self.spilled.as_mut() else { return Ok(false) };
+        let Some(block) = stack.pop()? else { return Ok(false) };
+        let mut back = decode_block(&block)?.into_iter().map(child_of).collect::<Result<Vec<Child>>>()?;
+        let n = back.len();
+        back.append(&mut self.ram);
+        self.ram = back;
+        self.lo += n;
+        self.spilled_frames = self.spilled_frames.saturating_sub(count(n));
+        self.counts.unspilled = self.counts.unspilled.saturating_add(count(n));
+        if let Some(tallies) = &self.tallies {
+            tallies.unspill.add(Some(began.elapsed()), count(n));
+        }
+        Ok(true)
+    }
+
+    /// Moves the older half of the RAM part to the spill, oldest first, as blocks of at most a quarter of the limit (every
+    /// spilled frame is older than every RAM frame, so the stack order holds), and withdraws the offers among them: a
+    /// spilled frame is offered again when it is loaded back (`refill`). A block closes at a relist's mark, and the
+    /// spill's position there is kept for its truncation. The newer half stays, with its offers. The walk's first spill
+    /// is said at info, with the limit it crossed.
+    fn spill_older_half(&mut self, pool: &Pool) -> Result<()> {
         let began = Instant::now();
         if self.counts.spills == 0 {
             tracing::info!(
-                limit = u64::try_from(self.limit).unwrap_or(u64::MAX),
+                limit = count(self.limit),
                 "scan.first_spill: the walk's pending folders spill to the scratch disk"
             );
         }
-        let keys: Vec<Key> = self
-            .ram
-            .get(self.lo..)
-            .unwrap_or(&[])
-            .iter()
-            .filter(|frame| frame.pooled)
-            .map(|frame| frame.job.key.clone())
+        let half = (self.ram.len() / 2).max(1).min(self.ram.len());
+        let keys: Vec<Key> = (self.lo.min(half)..half)
+            .filter(|&i| self.ram.get(i).is_some_and(|c| c.pooled))
+            .filter_map(|i| self.key_at(i))
             .collect();
         pool.withdraw(&keys);
-        self.offered = 0;
-        self.lo = 0;
-        let ram = std::mem::take(&mut self.ram);
-        for frame in &ram {
-            let bytes = encode(frame)?;
-            self.stack()?.push(&bytes)?;
+        self.offered = self.offered.saturating_sub(keys.len());
+        self.lo = self.lo.saturating_sub(half);
+        // Where the relist's mark falls in the frames moved, if it does: the block closes there.
+        let boundary = self
+            .relist
+            .as_ref()
+            .filter(|r| r.spill.is_none())
+            .and_then(|r| r.frames.checked_sub(self.spilled_frames))
+            .filter(|&at| at <= count(half));
+        let older: Vec<Child> = self.ram.drain(..half).collect();
+        let block_frames = (self.limit / QUARTER).max(1);
+        let stack = self.stack()?;
+        let mut encoder = BlockEncoder::with_max_frames(block_frames);
+        let mut spill_mark = None;
+        for (i, child) in older.iter().enumerate() {
+            if boundary == Some(count(i)) {
+                if let Some(block) = encoder.close() {
+                    stack.push(&block)?;
+                }
+                spill_mark = Some(stack.mark());
+            }
+            if let Some(block) = encoder.push(&frame_of(child))? {
+                stack.push(&block)?;
+            }
         }
-        let n = u64::try_from(ram.len()).unwrap_or(u64::MAX);
+        if let Some(block) = encoder.finish() {
+            stack.push(&block)?;
+        }
+        if boundary == Some(count(half)) {
+            spill_mark = Some(stack.mark());
+        }
+        if let (Some(mark), Some(relist)) = (spill_mark, self.relist.as_mut()) {
+            relist.spill = Some(mark);
+        }
+        let n = count(half);
+        self.spilled_frames = self.spilled_frames.saturating_add(n);
         self.counts.spilled = self.counts.spilled.saturating_add(n);
         self.counts.spills = self.counts.spills.saturating_add(1);
         if let Some(tallies) = &self.tallies {
@@ -351,6 +529,11 @@ impl<D> Drop for Frames<D> {
     }
 }
 
+/// A count as the gauges and the counts hold it.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
 /// Moves `gauge` from this walk's share `was` to `now`.
 fn move_gauge(gauge: &AtomicU64, was: u64, now: u64) {
     if now >= was {
@@ -360,273 +543,266 @@ fn move_gauge(gauge: &AtomicU64, was: u64, now: u64) {
     }
 }
 
-/// The corrupt-record error of a spilled frame.
-fn corrupt() -> Error {
-    Error::invalid("a walk frame in the spill is corrupt")
+/// The error of a frame pushed or popped with no folder above it: the walk pushes children only of the folder it is in.
+fn no_parent() -> Error {
+    Error::invalid("a walk frame has no parent on the ancestor stack")
 }
 
-/// Encodes a frame as one spill record: the job's key, volume, device, chain and path, then whether a worker may take it.
-/// A frame whose listing is open is never spilled (only the root's is, and it is popped first).
-fn encode<D>(frame: &Frame<D>) -> Result<Vec<u8>> {
-    if frame.dir.is_some() {
-        return Err(Error::invalid("a folder whose listing is open is never spilled"));
+/// A frame as the spill's codec writes it: the folder's volume, file ID and name, its place in its parent's listing as
+/// the extra field (siblings are pushed in listing order, so the difference is small), its device as the aux value when
+/// it differs from the parent's, and whether a worker may list it as a caller flag.
+fn frame_of(child: &Child) -> pg_spill::codec::Frame {
+    pg_spill::codec::Frame {
+        volume: child.volume,
+        id: child.id,
+        name: wide(units_of(child.name.as_bytes())),
+        flags: if child.pooled { POOLED } else { 0 },
+        extra: child.at,
+        aux: child.device,
     }
-    let job = &frame.job;
-    let mut out = Vec::new();
-    put_count(&mut out, job.key.len())?;
-    for part in &job.key {
-        out.extend_from_slice(&part.to_le_bytes());
-    }
-    out.extend_from_slice(&job.volume.to_le_bytes());
-    match job.device {
-        Some(device) => {
-            out.push(1);
-            out.extend_from_slice(&device.to_le_bytes());
-        }
-        None => out.push(0),
-    }
-    put_count(&mut out, job.chain.len())?;
-    for (volume, id) in &job.chain {
-        out.extend_from_slice(&volume.to_le_bytes());
-        out.extend_from_slice(&id.to_le_bytes());
-    }
-    put_bytes(&mut out, job.path.anchor.as_bytes())?;
-    put_count(&mut out, job.path.parts.len())?;
-    for part in &job.path.parts {
-        put_bytes(&mut out, part.as_bytes())?;
-    }
-    out.push(u8::from(frame.pooled));
-    Ok(out)
 }
 
-/// Decodes a spill record written by [`encode`]; a record that doesn't decode is corrupt.
-fn decode<D>(bytes: &[u8]) -> Result<Frame<D>> {
-    let mut reader = Reader { rest: bytes };
-    let keys = reader.count()?;
-    let mut key = Vec::with_capacity(keys.min(64));
-    for _ in 0..keys {
-        key.push(reader.u64()?);
-    }
-    let volume = reader.u64()?;
-    let device = match reader.u8()? {
-        0 => None,
-        1 => Some(reader.u64()?),
-        _ => return Err(corrupt()),
-    };
-    let links = reader.count()?;
-    let mut chain = Vec::with_capacity(links.min(64));
-    for _ in 0..links {
-        let volume = reader.u64()?;
-        let id = reader.u64()?;
-        chain.push((volume, id));
-    }
-    let anchor = Name::from_raw(reader.bytes()?);
-    let parts_n = reader.count()?;
-    let mut parts = Vec::with_capacity(parts_n.min(64));
-    for _ in 0..parts_n {
-        parts.push(Name::from_raw(reader.bytes()?));
-    }
-    let pooled = match reader.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(corrupt()),
-    };
-    Ok(Frame { job: Job { key, path: RulePath { anchor, parts }, device, volume, chain }, dir: None, pooled })
+/// The frame a spilled codec frame holds ([`frame_of`]'s inverse).
+fn child_of(frame: pg_spill::codec::Frame) -> Result<Child> {
+    Ok(Child {
+        name: name_from_native(&narrow(frame.name)?),
+        id: frame.id,
+        volume: frame.volume,
+        at: frame.extra,
+        device: frame.aux,
+        pooled: frame.flags & POOLED != 0,
+    })
 }
 
-/// A count as the record stores it: a `u32`.
-fn put_count(out: &mut Vec<u8>, n: usize) -> Result<()> {
-    let n = u32::try_from(n).map_err(|_| Error::invalid("a walk frame is too long to spill"))?;
-    out.extend_from_slice(&n.to_le_bytes());
-    Ok(())
+/// A name's native units as the codec's UTF-16 units: the same units on Windows.
+#[cfg(windows)]
+fn wide(units: Vec<Unit>) -> Vec<u16> {
+    units
 }
 
-/// Bytes with their count before them.
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
-    put_count(out, bytes.len())?;
-    out.extend_from_slice(bytes);
-    Ok(())
+/// A name's native units as the codec's UTF-16 units: each byte one unit, which [`narrow`] gives back.
+#[cfg(not(windows))]
+fn wide(units: Vec<Unit>) -> Vec<u16> {
+    units.into_iter().map(u16::from).collect()
 }
 
-/// Reads a spill record's fields in order, each checked against what is left.
-struct Reader<'a> {
-    rest: &'a [u8],
+/// The codec's units as the name's native units ([`wide`]'s inverse).
+#[cfg(windows)]
+fn narrow(units: Vec<u16>) -> Result<Vec<Unit>> {
+    Ok(units)
 }
 
-impl<'a> Reader<'a> {
-    /// The next `n` bytes.
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let rest = self.rest;
-        let head = rest.get(..n).ok_or_else(corrupt)?;
-        self.rest = rest.get(n..).unwrap_or(&[]);
-        Ok(head)
-    }
-
-    /// One byte.
-    fn u8(&mut self) -> Result<u8> {
-        self.take(1)?.first().copied().ok_or_else(corrupt)
-    }
-
-    /// A `u32`, little-endian.
-    fn u32(&mut self) -> Result<u32> {
-        let bytes: [u8; 4] = self.take(4)?.try_into().map_err(|_| corrupt())?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    /// A `u64`, little-endian.
-    fn u64(&mut self) -> Result<u64> {
-        let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| corrupt())?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    /// A count (a `u32`, as a `usize`).
-    fn count(&mut self) -> Result<usize> {
-        usize::try_from(self.u32()?).map_err(|_| corrupt())
-    }
-
-    /// Bytes with their count before them.
-    fn bytes(&mut self) -> Result<&'a [u8]> {
-        let n = self.count()?;
-        self.take(n)
-    }
+/// The codec's units as the name's native units ([`wide`]'s inverse): a unit past a byte is corrupt.
+#[cfg(not(windows))]
+fn narrow(units: Vec<u16>) -> Result<Vec<Unit>> {
+    units.into_iter().map(|unit| Unit::try_from(unit).map_err(|_| Error::invalid("a walk frame in the spill is corrupt"))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use crate::pool::AHEAD_ENTRIES;
+    use pg_model::rules::Path as RulePath;
 
-    fn job(key: Vec<u64>, parts: &[&str], pooled: bool) -> Frame<()> {
-        Frame {
-            job: Job {
-                key,
-                path: RulePath { anchor: Name::from("D:"), parts: parts.iter().map(|p| Name::from(*p)).collect() },
-                device: Some(7),
-                volume: 3,
-                chain: vec![(3, 11), (3, 12)],
-            },
-            dir: None,
-            pooled,
-        }
+    /// The root's frame: D:\r, on volume 3, device 7.
+    fn root() -> Frame<()> {
+        let path = RulePath { anchor: Name::from("D:"), parts: vec![Name::from("r")] };
+        Frame { job: Job { key: Vec::new(), path, device: Some(7), volume: 3, chain: Vec::new() }, dir: None, pooled: false }
     }
 
-    /// A frame spilled and popped back is the frame that was pushed: its key, path, chain, device and pooled flag.
-    #[test]
-    fn a_spilled_frame_decodes_as_it_was_pushed() {
-        let frame = job(vec![u64::MAX, 4], &["Pics", "2026"], true);
-        let bytes = encode(&frame).expect("encodes");
-        let back: Frame<()> = decode(&bytes).expect("decodes");
-        assert_eq!(back.job.key, frame.job.key);
-        assert_eq!(back.job.path, frame.job.path);
-        assert_eq!(back.job.chain, frame.job.chain);
-        assert_eq!((back.job.volume, back.job.device), (3, Some(7)));
-        assert!(back.pooled);
-        assert!(back.dir.is_none());
+    /// The child `name` (file ID `id`, place `at`) of the folder the walk is in, on volume 3, pooled.
+    fn child(name: &str, id: u64, at: u64) -> Child {
+        Child { name: Name::from(name), id, volume: 3, at, device: None, pooled: true }
     }
 
-    /// A record cut short is corrupt, not a panic.
-    #[test]
-    fn a_truncated_record_is_corrupt() {
-        let bytes = encode(&job(vec![1], &["a"], false)).expect("encodes");
-        let cut = bytes.get(..bytes.len() - 1).unwrap_or(&[]);
-        assert!(decode::<()>(cut).is_err());
+    /// Frames of `limit` in RAM and a window of `window`, with the root pushed and taken.
+    fn walking(pool: &Pool, limit: usize, window: usize) -> Frames<()> {
+        let mut frames: Frames<()> = Frames::new(limit, window, None);
+        frames.push_root(root());
+        assert!(frames.pop(pool).unwrap().is_some_and(|f| f.job.key.is_empty()), "the root comes first");
+        frames
     }
 
-    /// Past the RAM limit the frames spill and come back in LIFO order, the same as with no spill.
+    /// The last name of a popped frame's path.
+    fn last(frame: &Frame<()>) -> String {
+        frame.job.path.parts.last().map(|n| n.display().into_owned()).unwrap_or_default()
+    }
+
+    /// Past the RAM limit the frames spill and come back in LIFO order, the same as with no spill, whatever the limit.
     #[test]
     fn frames_past_the_ram_limit_spill_and_pop_last_in_first_out() {
-        let pool = Pool::new();
-        let mut frames: Frames<()> = Frames::new(2, 1, None);
-        for i in 0..7u64 {
-            frames.push(&pool, job(vec![i], &["f"], i % 2 == 0)).expect("pushes");
+        for limit in [1, 2, 3, 8, 100] {
+            let pool = Pool::new(AHEAD_ENTRIES);
+            let mut frames = walking(&pool, limit, 1);
+            for i in 0..21u64 {
+                let mut c = child(&format!("f{i}"), 100 + i, i);
+                c.pooled = i % 2 == 0;
+                frames.push(&pool, c).unwrap();
+            }
+            assert_eq!(frames.count(), 21);
+            let mut order = Vec::new();
+            while let Some(frame) = frames.pop(&pool).unwrap() {
+                order.push(last(&frame));
+            }
+            let want: Vec<String> = (0..21).rev().map(|i| format!("f{i}")).collect();
+            assert_eq!(order, want, "limit {limit}");
+            if limit < 21 {
+                assert!(frames.counts().spills > 0, "limit {limit} spilled");
+                assert_eq!(frames.counts().spilled, frames.counts().unspilled, "limit {limit}: every spilled frame came back");
+            }
         }
-        assert_eq!(frames.count(), 7);
-        let mut order = Vec::new();
-        while let Some(frame) = frames.pop(&pool).expect("pops") {
-            order.push(frame.job.key.first().copied().unwrap_or(u64::MAX));
+    }
+
+    /// A frame's job is rebuilt from its parent's: the key, the path, the chain and the device, at every depth and
+    /// through the spill (a name that is not ASCII, and a device of its own, come back as they went).
+    #[test]
+    fn a_frame_is_rebuilt_from_its_parent_at_every_depth_and_through_the_spill() {
+        for limit in [1, 2, 100] {
+            let pool = Pool::new(AHEAD_ENTRIES);
+            let mut frames = walking(&pool, limit, 4);
+            frames.push(&pool, child("a", 10, 0)).unwrap();
+            frames.push(&pool, Child { device: Some(9), ..child("bé😀", 11, 1) }).unwrap();
+            let b = frames.pop(&pool).unwrap().unwrap();
+            assert_eq!(b.job.key, vec![u64::MAX - 1]);
+            assert_eq!(last(&b), "bé😀");
+            assert_eq!((b.job.device, b.job.volume, b.job.chain.clone()), (Some(9), 3, vec![(3, 11)]));
+            frames.push(&pool, child("x", 20, 0)).unwrap();
+            frames.push(&pool, child("y", 21, 1)).unwrap();
+            let y = frames.pop(&pool).unwrap().unwrap();
+            assert_eq!(y.job.key, vec![u64::MAX - 1, u64::MAX - 1]);
+            assert_eq!(y.job.path.parts.iter().map(|n| n.display().into_owned()).collect::<Vec<_>>(), ["r", "bé😀", "y"]);
+            assert_eq!((y.job.device, y.job.chain.clone()), (Some(9), vec![(3, 11), (3, 21)]), "the device is inherited");
+            let x = frames.pop(&pool).unwrap().unwrap();
+            assert_eq!((x.job.key, x.job.chain), (vec![u64::MAX - 1, u64::MAX], vec![(3, 11), (3, 20)]));
+            // b and its children are done: a's parent is the root again.
+            let a = frames.pop(&pool).unwrap().unwrap();
+            assert_eq!((a.job.key, a.job.device, a.job.chain), (vec![u64::MAX], Some(7), vec![(3, 10)]), "limit {limit}");
+            assert!(frames.pop(&pool).unwrap().is_none());
         }
-        assert_eq!(order, vec![6, 5, 4, 3, 2, 1, 0]);
     }
 
     /// The pool holds at most the window's offers, and they are the frames nearest the top.
     #[test]
     fn the_pool_holds_the_window_nearest_the_top() {
-        let pool = Pool::new();
-        let mut frames: Frames<()> = Frames::new(100, 3, None);
+        let pool = Pool::new(AHEAD_ENTRIES);
+        let mut frames = walking(&pool, 100, 3);
         for i in 0..10u64 {
-            frames.push(&pool, job(vec![i], &["f"], true)).expect("pushes");
+            frames.push(&pool, child(&format!("f{i}"), 100 + i, i)).unwrap();
         }
-        let offered: BTreeMap<Key, ()> = pool.offered_keys().into_iter().map(|k| (k, ())).collect();
-        let keys: Vec<Key> = offered.into_keys().collect();
-        assert_eq!(keys, vec![vec![7], vec![8], vec![9]]);
+        assert_eq!(pool.offered_keys(), vec![vec![u64::MAX - 9], vec![u64::MAX - 8], vec![u64::MAX - 7]]);
     }
 
-    /// A frame that comes back from the spill is offered to the workers again (D-1): once the RAM part is empty, a pop
-    /// loads a window of the spilled frames back, takes the top one, and offers the ones under it.
+    /// The frame the walk takes next is offered whenever one is pending, spilled or not: the RAM part keeps its newer
+    /// half with its offers when it spills, and a block is loaded back under it before it runs dry, then offered (D-1).
     #[test]
-    fn frames_back_from_the_spill_are_offered_again() {
-        let pool = Pool::new();
-        let mut frames: Frames<()> = Frames::new(4, 10, None);
-        for i in 0..10u64 {
-            frames.push(&pool, job(vec![i], &["f"], true)).expect("pushes");
+    fn the_next_frame_is_offered_through_spills_and_refills() {
+        let pool = Pool::new(AHEAD_ENTRIES);
+        let mut frames = walking(&pool, 8, 2);
+        for i in 0..40u64 {
+            frames.push(&pool, child(&format!("f{i}"), 100 + i, i)).unwrap();
         }
         assert!(frames.counts().spills > 0, "the frames spilled");
-        // The walk takes 9 and 8 (their offers leave the pool as it takes them); 0 to 7 are spilled, none offered.
-        for want in [9u64, 8] {
-            let top = frames.pop(&pool).expect("pops").map(|f| f.job.key);
-            assert_eq!(top, Some(vec![want]));
-            pool.withdraw(&[vec![want]]);
+        assert!(pool.offered_keys().len() <= 2, "the window bounds the offers");
+        let mut popped = 0;
+        while frames.count() > 0 {
+            let top = frames.key_at(frames.ram.len() - 1).unwrap();
+            assert!(pool.offered_keys().contains(&top), "the next frame {top:?} is offered (after {popped} pops)");
+            let frame = frames.pop(&pool).unwrap().unwrap();
+            assert_eq!(frame.job.key, top);
+            // The walk takes the offer with the folder.
+            pool.withdraw(&[top]);
+            popped += 1;
         }
-        assert!(pool.offered_keys().is_empty(), "the spilled frames' offers were withdrawn");
-        // The next pop loads 6 and 7 back (half the limit), takes 7, and offers 6.
-        let top = frames.pop(&pool).expect("pops").map(|f| f.job.key);
-        assert_eq!(top, Some(vec![7]));
-        assert_eq!(pool.offered_keys(), vec![vec![6]], "the frame under the top is offered again");
-        let counts = frames.counts();
-        assert_eq!((counts.pushed, counts.popped, counts.unspilled), (10, 3, 2));
+        assert_eq!(popped, 40);
+        assert!(frames.counts().unspilled > 0, "frames came back from the spill");
     }
 
     /// A frame a worker listed before it was spilled is not offered again when it comes back: its listing is the one the
     /// walk takes.
     #[test]
     fn a_frame_listed_before_its_spill_is_not_offered_twice() {
-        let pool = Pool::new();
+        let pool = Pool::new(AHEAD_ENTRIES);
         let control = pg_jobs::control::Control::new();
-        let mut frames: Frames<()> = Frames::new(4, 10, None);
+        let mut frames = walking(&pool, 4, 4);
         for i in 0..4u64 {
-            frames.push(&pool, job(vec![i], &["f"], true)).expect("pushes");
+            frames.push(&pool, child(&format!("f{i}"), 100 + i, i)).unwrap();
         }
-        // A worker takes 2 (the others' offers are withdrawn first) and delivers its listing.
-        pool.withdraw(&[vec![0], vec![1], vec![3]]);
+        // A worker takes f0 (the others' offers are withdrawn first) and delivers its listing.
+        let f0 = vec![u64::MAX];
+        pool.withdraw(&[vec![u64::MAX - 1], vec![u64::MAX - 2], vec![u64::MAX - 3]]);
         let (taken, _) = pool.claim(&control).expect("a folder is offered");
-        assert_eq!(taken.key, vec![2]);
-        pool.deliver(&taken.key, crate::job::Outcome::Streamed);
-        // 4 spills 0 to 3; the walk takes 5 and 4; then 2 and 3 come back, and the walk takes 3.
-        for i in 4..6u64 {
-            frames.push(&pool, job(vec![i], &["f"], true)).expect("pushes");
+        assert_eq!(taken.key, f0);
+        pool.deliver(taken, crate::job::Outcome::Streamed);
+        for i in 4..9u64 {
+            frames.push(&pool, child(&format!("f{i}"), 100 + i, i)).unwrap();
         }
-        for want in [5u64, 4] {
-            assert_eq!(frames.pop(&pool).expect("pops").map(|f| f.job.key), Some(vec![want]));
-            pool.withdraw(&[vec![want]]);
+        assert!(frames.counts().spills > 0);
+        let mut order = Vec::new();
+        while let Some(frame) = frames.pop(&pool).unwrap() {
+            assert!(!pool.offered_keys().contains(&f0), "f0 has its listing already: it is not offered again");
+            pool.withdraw(std::slice::from_ref(&frame.job.key));
+            order.push(last(&frame));
         }
-        assert_eq!(frames.pop(&pool).expect("pops").map(|f| f.job.key), Some(vec![3]));
-        assert!(pool.offered_keys().is_empty(), "2 has its listing already: it is not offered again");
+        assert_eq!(order, (0..9).rev().map(|i| format!("f{i}")).collect::<Vec<_>>());
+        assert!(pool.lock().results.contains_key(&f0), "its listing is still held for the walk");
     }
 
-    /// Truncating to a count drops the frames pushed after it, and keeps the ones before.
+    /// A failed relist's children are dropped back to its mark, with their offers and listings, and the frames before
+    /// the mark stay: in RAM, and across a spill that crossed the mark (dropped without reading the spill back).
     #[test]
-    fn truncate_drops_the_frames_pushed_after_the_mark() {
-        let pool = Pool::new();
-        let mut frames: Frames<()> = Frames::new(2, 1, None);
-        frames.push(&pool, job(vec![0], &["a"], false)).expect("pushes");
-        frames.push(&pool, job(vec![1], &["a"], false)).expect("pushes");
-        let mark = frames.count();
-        for i in 2..6u64 {
-            frames.push(&pool, job(vec![i], &["a"], false)).expect("pushes");
+    fn a_failed_relists_children_are_dropped_to_its_mark() {
+        for limit in [100, 4, 1] {
+            let pool = Pool::new(AHEAD_ENTRIES);
+            let control = pg_jobs::control::Control::new();
+            let mut frames = walking(&pool, limit, 2);
+            frames.push(&pool, child("before", 10, 0)).unwrap();
+            frames.push(&pool, child("relisted", 11, 1)).unwrap();
+            let relisted = frames.pop(&pool).unwrap().unwrap();
+            pool.withdraw(std::slice::from_ref(&relisted.job.key));
+            let mark = frames.relist_mark();
+            assert_eq!(frames.count(), 1);
+            for i in 0..12u64 {
+                frames.push(&pool, child(&format!("c{i}"), 100 + i, i)).unwrap();
+            }
+            // A worker is listing the nearest child as the relist fails.
+            let (taken, _) = pool.claim(&control).expect("a child is offered");
+            assert!(taken.key.starts_with(&relisted.job.key));
+            frames.truncate_to(&pool, mark).unwrap();
+            pool.deliver(taken, crate::job::Outcome::Streamed);
+            assert_eq!(frames.count(), 1, "limit {limit}");
+            assert_eq!(frames.counts().dropped, 12);
+            let c = frames.counts();
+            assert_eq!(c.spilled, c.unspilled + c.spill_dropped + frames.spilled_len(), "limit {limit}: the spill balances");
+            if limit < 12 {
+                assert!(c.spill_dropped > 0, "limit {limit}: spilled children were dropped unread");
+            }
+            assert!(pool.lock().results.is_empty(), "the child's listing is dropped as it is delivered");
+            assert!(
+                pool.offered_keys().iter().all(|k| !k.starts_with(&relisted.job.key)),
+                "limit {limit}: no child is offered"
+            );
+            let next = frames.pop(&pool).unwrap().unwrap();
+            assert_eq!((last(&next), next.job.chain), ("before".to_string(), vec![(3, 10)]), "limit {limit}");
+            assert!(frames.pop(&pool).unwrap().is_none());
         }
-        frames.truncate_to(&pool, mark).expect("truncates");
-        assert_eq!(frames.count(), 2);
-        let top = frames.pop(&pool).expect("pops").map(|f| f.job.key);
-        assert_eq!(top, Some(vec![1]));
+    }
+
+    /// A relist that did not fail leaves its children, whatever spilled while it ran.
+    #[test]
+    fn an_ended_relist_keeps_its_children() {
+        let pool = Pool::new(AHEAD_ENTRIES);
+        let mut frames = walking(&pool, 2, 1);
+        frames.push(&pool, child("relisted", 11, 0)).unwrap();
+        frames.pop(&pool).unwrap();
+        let _mark = frames.relist_mark();
+        for i in 0..6u64 {
+            frames.push(&pool, child(&format!("c{i}"), 100 + i, i)).unwrap();
+        }
+        frames.end_relist();
+        let mut order = Vec::new();
+        while let Some(frame) = frames.pop(&pool).unwrap() {
+            order.push(last(&frame));
+        }
+        assert_eq!(order, (0..6).rev().map(|i| format!("c{i}")).collect::<Vec<_>>());
     }
 }

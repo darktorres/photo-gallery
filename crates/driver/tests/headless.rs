@@ -248,7 +248,7 @@ fn a_removed_folder_takes_its_kept_notices_and_the_others_stay() {
     headless.run(PassMask::ALL, WAIT).unwrap();
 
     let root = |folder: &str| pg_platform::testing::located(&dir.join(folder)).unwrap().1;
-    let note = |root: &Location| Notice::ScanNote { root: root.clone(), note: ScanNote::Duplicates, count: 1 };
+    let note = |root: &Location| Notice::ScanNote { root: root.clone(), note: ScanNote::SkippedReparse, count: 1 };
     let catalog = Catalog::open(&Layout::in_home(dir.join("home")).catalog_path(), PATH_RULES, Role::Keeper).unwrap();
     catalog.post_notice(&note(&root("a")), 0).unwrap();
     catalog.post_notice(&note(&root("b")), 0).unwrap();

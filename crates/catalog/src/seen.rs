@@ -1,10 +1,9 @@
-//! The walk's identity set (`temp.scan_ids`) and its probes: the identities a walk has claimed, its marks of the rows it
-//! has seen (`temp.scan_seen`, counted in `seen_count`), and what a relist and a probe read of the folder's rows. The
-//! methods are `ScanLease`'s (the walk's lease, [`ScanLease`]), and the sets are temporary tables of the lease's connection.
+//! The walk's probes of the rows it lists: what a relist and a probe read of a folder's rows. The methods are
+//! `ScanLease`'s (the walk's lease, [`ScanLease`]). Every path the walk lists is decided on its own, a file's second
+//! name (a hard link) included: each name is a link of the file (`ScanWriter::record_file`).
 
 use std::collections::BTreeMap;
 
-use pg_model::ids::FileIdentity;
 use pg_model::location::Location;
 use pg_model::rules::PathRules;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,60 +11,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 use crate::scan_lease::ScanLease;
-use crate::types::{FolderRow, FolderRows, Prior, ScannedFile, SeenRow, folder_row_at};
+use crate::types::{FolderRow, FolderRows, LinkKey, Prior, ScannedFile, SeenRow, folder_row_at, keyed};
 
-/// The walk's identity set (`temp.scan_ids`, 3.1): the identities the walk has claimed, so that a second path to a file
-/// is skipped. It replaces the walk's in-RAM `BTreeSet`, which held 25-35 B per file of the root. A temporary table of
-/// the lane's connection, on disk (`temp_store = FILE`): a walk empties it when it begins ([`ScanLease::begin_identities`])
-/// and when it ends ([`ScanLease::end_identities`]).
 impl ScanLease<'_> {
-    /// Empties the walk's identity set, making the table on first use: a walk begins with none. A clear of a set that may
-    /// hold a whole earlier walk's identities (when that walk ended early), named for the watchdog.
-    pub fn begin_identities(&self) -> Result<()> {
-        let _statement = pg_span::in_statement("DELETE FROM temp.scan_ids (begin)");
-        self.conn.execute_batch(
-            "CREATE TEMP TABLE IF NOT EXISTS scan_ids(volume INTEGER NOT NULL, file_ref INTEGER NOT NULL,
-                 PRIMARY KEY(volume, file_ref)) WITHOUT ROWID;
-             DELETE FROM temp.scan_ids;",
-        )?;
-        Ok(())
-    }
-
-    /// Empties the walk's identity set, as the walk ends (a walk that ends early leaves it to the next walk's start). A
-    /// clear of every identity the walk claimed (one per file), named for the watchdog.
-    pub fn end_identities(&self) -> Result<()> {
-        let _statement = pg_span::in_statement("DELETE FROM temp.scan_ids (end)");
-        self.conn.execute("DELETE FROM temp.scan_ids", [])?;
-        Ok(())
-    }
-
-    /// Claims each identity of `ids` in the walk's set, in order: `true` for one the set did not hold (the walk meets
-    /// it first), `false` for a second path to it. One deferred transaction on the temporary database, which neither
-    /// waits for nor holds the catalog's write lock.
-    pub fn claim_identities(&self, ids: &[FileIdentity]) -> Result<Vec<bool>> {
-        let tx = self.conn.unchecked_transaction()?;
-        let mut claimed = Vec::with_capacity(ids.len());
-        {
-            let mut insert =
-                tx.prepare_cached("INSERT OR IGNORE INTO temp.scan_ids(volume, file_ref) VALUES (?1, ?2)")?;
-            for id in ids {
-                let changed = insert.execute(params![identity_to_sql(id.volume), identity_to_sql(id.file_index)])?;
-                claimed.push(changed == 1);
-            }
-        }
-        tx.commit()?;
-        Ok(claimed)
-    }
-
-    /// Claims one identity in the walk's set: `true` when the set did not hold it (see [`ScanLease::claim_identities`]).
-    pub fn claim_identity(&self, id: FileIdentity) -> Result<bool> {
-        let changed = self
-            .conn
-            .prepare_cached("INSERT OR IGNORE INTO temp.scan_ids(volume, file_ref) VALUES (?1, ?2)")?
-            .execute(params![identity_to_sql(id.volume), identity_to_sql(id.file_index)])?;
-        Ok(changed == 1)
-    }
-
     /// The mark of a folder's relist, read in one snapshot before the folder is listed again (3.1): the change number
     /// (`meta.seq`), and the folder row's id and merged folder (none when the folder has no row).
     pub fn relist(&self, folder: &Location) -> Result<Relist> {
@@ -123,8 +71,7 @@ impl ScanLease<'_> {
             .optional()?;
         let Some(found) = found else { return Ok(Probe::Changed { prior: None }) };
         if found.folder == relist.folder {
-            let rows =
-                FolderRows { mark: relist.mark, mid: relist.mid, rows: BTreeMap::from([(key, found.row.clone())]) };
+            let rows = FolderRows { mark: relist.mark, mid: relist.mid, rows: BTreeMap::from([keyed(key, found.row.clone())]) };
             if let Some(row) = rows.unchanged(f) {
                 return Ok(Probe::Unchanged(row));
             }
@@ -197,8 +144,8 @@ pub(crate) fn folder_rows_upto_on(
     Ok(rows)
 }
 
-/// The links of the folder with id `folder_id`, by their file's identity (the shape [`FolderRows`] keeps).
-fn folder_rows_of(conn: &Connection, folder_id: i64) -> Result<BTreeMap<(i64, i64), FolderRow>> {
+/// The links of the folder with id `folder_id`, by their name and their file's identity (the shape [`FolderRows`] keeps).
+fn folder_rows_of(conn: &Connection, folder_id: i64) -> Result<BTreeMap<LinkKey, FolderRow>> {
     let rows = conn
         .prepare_cached(concat!(
             "SELECT v.serial, f.file_ref, ",
@@ -206,7 +153,7 @@ fn folder_rows_of(conn: &Connection, folder_id: i64) -> Result<BTreeMap<(i64, i6
             " FROM links l JOIN files f ON f.id = l.file_id JOIN volumes v ON v.id = f.volume
              WHERE l.folder_id = ?1"
         ))?
-        .query_map([folder_id], |r| Ok(((r.get(0)?, r.get(1)?), folder_row_at(r, 2)?)))?
+        .query_map([folder_id], |r| Ok(keyed((r.get(0)?, r.get(1)?), folder_row_at(r, 2)?)))?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     Ok(rows)
 }

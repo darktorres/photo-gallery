@@ -101,7 +101,8 @@ commit (the Linux job runs the catalog, scan and platform tests).
   way (`refusal::check_mount`). Every other type is accepted, `9p` (WSL's drvfs) included. The other Unix systems refuse every
   root (`refusal::check_root` fails closed). Each refusal is a `pg_model::refusal::RefusedReason`, worded by the client.
 - **Bind mounts:** a folder whose identity is already on the walk's path is not descended and is counted as a loop
-  (`ScanStats::loops`, S-17.7 decision 11).
+  (`ScanStats::loops`, S-17.7 decision 11). A folder reached at two paths neither of which is above the other (a bind
+  mount of a sibling) is listed at each, and its files have a link at each path, as a hard-linked file has one per name.
 - **Open files:** a catalog or thumbnail cache that another process has open is not rebuilt or started over. Each holds
   `<db>.live` shared while it is open, and a rebuild or a start-over takes it exclusively (`crates/dbfile/src/lock.rs`). Before
   S-17 Unit F, Linux moved an open catalog aside and the other process went on writing to the moved file, while Windows

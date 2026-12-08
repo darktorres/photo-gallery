@@ -22,6 +22,7 @@ use crate::holds::{Holds, OnDisk};
 use crate::listing::{Listing, open_folder};
 use crate::pace::{BATCH, Pacing, RENEW_EVERY, Start};
 use crate::place::RootAt;
+use crate::pool::AHEAD_ENTRIES;
 use crate::refusal;
 use crate::stats::ScanStats;
 use crate::walk::{FRAMES_RAM, INLINE_ENTRIES, WORKERS, walk_leased};
@@ -111,9 +112,16 @@ pub(crate) fn walk<L: Listing>(
 
 /// The pacing of a walk that writes a batch once it holds `batch_size` entries (`BATCH`; the tests use small ones, to cross
 /// it), and renews the lease once `renew_every` has passed since the last renewal (`RENEW_EVERY`; the tests use a shorter
-/// one). The workers and the frames are the walk's own.
+/// one). The workers, the frames and the look-ahead are the walk's own.
 pub(crate) fn pacing_of(batch_size: usize, renew_every: Duration) -> Pacing {
-    Pacing { batch: batch_size, renew_every, workers: WORKERS, frames_ram: FRAMES_RAM, inline_entries: INLINE_ENTRIES }
+    Pacing {
+        batch: batch_size,
+        renew_every,
+        workers: WORKERS,
+        frames_ram: FRAMES_RAM,
+        inline_entries: INLINE_ENTRIES,
+        ahead_entries: AHEAD_ENTRIES,
+    }
 }
 
 /// [`walk`] with its pacing given whole: `pacing.workers` workers list folders ahead of the walk, each on a
@@ -172,8 +180,6 @@ pub(crate) fn walk_paced<L: Listing>(
     })?;
     let scan_id = lease.id();
     pass.record("scan_id", scan_id.get());
-    // The walk's identity set starts empty (a walk that ended early left it to this one).
-    lease.begin_identities().map_err(|e| classify(Error::from(e), Box::default()))?;
     drop(setup);
     // The lease is given back when it is dropped, however the walk ends (a complete walk gave it back already, in its
     // last transaction).
@@ -194,12 +200,9 @@ pub(crate) fn walk_paced<L: Listing>(
         &mut partial,
     )
     .map_err(|error| classify(error, Box::new(std::mem::take(&mut partial))));
-    // The teardown: the walk's identity set emptied, a complete walk's scan stamped finished, and the lease given back
-    // (with the walk's seen set), each a named statement.
+    // The teardown: a complete walk's scan stamped finished, and the lease given back (with the walk's seen set), each a
+    // named statement.
     let teardown = pg_span::pg_span!(tracing::Level::INFO, "scan.teardown", scan_id = scan_id.get()).entered();
-    // The walk's identity set is the walk's: it is emptied however the walk ended (a failure to empty it is left to the
-    // next walk's start, which empties it too).
-    let _ = lease.end_identities();
     // A complete walk's scan is finished, with the walks of its folder cut short before it.
     let walked = match walked {
         Ok(mut stats) if stats.complete => match lease.finish_scan(scan_id) {

@@ -87,7 +87,7 @@ The states are **Built** (the code is in, and a test or run named in Evidence co
 | 1.6.8 | `detachable()`, `mount_root`, `peak_private_bytes`, `probe_entry`, `access_projection`, `unpriv_selftest`, `VolumeGuard` | Not built | none in `crates/` | With the USN platform (1.6.7) |
 | 1.6.9 | `collate`, `collation_key`, `is_table_independent`, `collation_ok` | Not built | none in `crates/` | Retired (decided 2026-12-07); not to be built |
 | 1.6.10 | `first_call` | Not built | no definition in `crates/` | Check against the plan's version |
-| 1.6.11 | Codec's caller-defined flag bits, one extra varint field, and a block closed at a frame count | Not built | §1.6 | For the walk's frames (3.1) |
+| 1.6.11 | Codec's caller-defined flag bits, one extra varint field, and a block closed at a frame count | Built 2026-12-08 | `pg_spill::codec`: five caller flag bits (`CALLER_FLAGS`), the extra field (zigzag delta against the previous frame), an aux value (8 bytes when present), `BlockEncoder::with_max_frames` and `close`; the worst frame is 43 + 2·units bytes; tests `a_block_closes_at_its_frame_count_and_when_closed`, `a_flag_past_the_callers_bits_is_refused`, the round-trip proptest with the new fields | — |
 | **1.7 `pg-model` shared types** | | | | |
 | 1.7.1 | `ItemRef`, `GlobalRow` and `ListEpoch` derive serde | Built | `model/src/grid.rs:91–127` | — |
 | 1.7.2 | `FolderCache` with its 8 MiB LRU | Built | `path.rs:134`; its test at `path.rs:328` | — |
@@ -188,11 +188,12 @@ The states are **Built** (the code is in, and a test or run named in Evidence co
 | **Phase 3. Scanner and pairing** | | | | |
 | **3.1 Walk** | | | | |
 | 3.1.1 | `scan/src/walk.rs`, `frames.rs` (spills past 16,384 frames; walk order kept) and `order.rs` | Built | `walk.rs:88` (`FRAMES_RAM` = 16,384) | — |
-| 3.1.2 | Identity set `temp.scan_ids` and seen set `temp.scan_seen`, with the seen-row probe | Built | `seen.rs:25`; `ensure_seen` (`roots.rs:483`); the probe's insert (`pair.rs:1015`) | — |
+| 3.1.2 | Seen set `temp.scan_seen`, with the seen-row probe; the identity set `temp.scan_ids` removed 2026-12-08 | Built | `ensure_seen` (`roots.rs`); the probe (`seen.rs`). The identity set skipped a file's second name, which the links model (§1.2) records as a link; it went with the MFT plan's row 3.6 (every listed name decided on its own, the move rule asking the disk) | — |
 | 3.1.3 | Scan split into leaf modules: `error`, `listing`, `skip`, `pace`, `stats`, `job`, `pool`, `run` | Built | `scan/src/lib.rs:62–76` | — |
-| 3.1.4 | Pooled offers only for RAM frames | Not built | a spilled folder walks on the main thread | §3.1 design: offers from the top `OFFER_WINDOW` of RAM only |
+| 3.1.4 | Pooled offers only for RAM frames | Built 2026-12-08 | `AHEAD` split into `OFFER_WINDOW` (1,024 offers, the frames' window) and `AHEAD_ENTRIES` (50,000, the held listings' weight; a `Pacing` knob); a full RAM part spills its older half as codec blocks of at most a quarter of the limit, so the offers at the top stay (`frames.rs`, `spill_older_half`); at or below the low-water mark (a quarter) a pop loads blocks back under the RAM frames until it is above it, and they are offered downward (D-1); the relist mark closes a block, so a failed relist's spilled children go with one `SpillStack::truncate_to` (counted as the flow `scan.spill_dropped`, in the `scan.spilled` balance), and their offers and listings by their parent's key (`Pool::discard_children`). Tests `the_next_frame_is_offered_through_spills_and_refills`, `a_failed_relists_children_are_dropped_to_its_mark`, `a_relist_that_fails_after_its_subfolders_drops_them_whatever_spilled`, `folders_back_from_the_spill_are_listed_by_the_workers` | — |
+| 3.1.4a | Nearest work first: far listings make room for nearer offers | Built 2026-12-08 | with the bound full and an offer nearer in walk order waiting, a worker's claim drops the farthest inline listings held and offers their folders again (`PoolState::make_room`, `pool.rs`; streamed and unreadable listings kept); `take` wakes the workers when it frees room; the walk span's `ahead_dropped`. The E: import of 2026-12-08 had far siblings' listings fill the bound (`pool_held` 53k) while the walk listed the nearer folders itself, the workers idle "look-ahead full". Tests `a_nearer_offer_drops_the_farthest_inline_listings_held`, `a_farther_offer_drops_nothing`, `a_small_look_ahead_drops_far_listings_and_judges_as_the_walk_alone` | — |
 | 3.1.5 | Two-stage split: the lister emits a classified stream, and one consumer trait | Not built | `SortedSink` (`order.rs:113`) is built but unwired (`order.rs:21`) | The Dirty consumer waits for 3.9 (MFT build steps 1–3); no sorter (decided 2026-12-07) |
-| 3.1.6 | Frames relative to their parent: an ancestor stack, with `at` delta and flags | Not built | a frame holds its key, chain and full path: about 290 B at depth 6 | The bound is 27 + 2 B per name unit |
+| 3.1.6 | Frames relative to their parent: an ancestor stack, with `at` delta and flags | Built 2026-12-08 | `frames::Child` holds the name, file ID, volume, `at` and a device that differs; the ancestor stack holds each folder on the path with its job and pending children, and a frame's parent is found from the counts (`parent_of`), its job rebuilt (`Child::job_under`); spilled as codec frames (`at` the extra field, the device the aux value, pooled a caller flag). The spilled bound is 43 + 2 B per name unit (1.6.11). Test `a_frame_is_rebuilt_from_its_parent_at_every_depth_and_through_the_spill` | — |
 | 3.1.7 | `Walker.skipped` (`Vec<Skip>`) stops growing with the skipped folders | Not built | still a `Vec<Skip>` | Skips already go to `temp.scan_skips` (`roots.rs:495`) |
 | 3.1.8 | A stopped pairing is recorded as an incomplete walk; tier 1 takes only the root's stop | Not built | today `mark_missing` and `finish_scan` still run, and tiers 2 and 3 are skipped (not re-checked) | — |
 | 3.1.9 | Cloud entries are not skips: no row, not descended, Cloud Files tag `0x9000001A` | Not built | no tag check; the walk keeps the row (`scan/src/tests.rs:179`) | — |
@@ -1186,7 +1187,9 @@ usn.rs, token.rs}`, `crates/catalog/src/{roots.rs, pair.rs, removal.rs, subtree.
 **3.1 Walk.**
 
 - **Identity set.** The walk's `BTreeSet<FileIdentity>` becomes a temp table on the lane's connection,
-  `temp.scan_ids(volume, file_ref, PK) WITHOUT ROWID`, probed with INSERT OR IGNORE (on disk after 1.1).
+  `temp.scan_ids(volume, file_ref, PK) WITHOUT ROWID`, probed with INSERT OR IGNORE (on disk after 1.1). *Removed
+  2026-12-08 (row 3.1.2):* the walk keeps no identity set; every name it lists is a link (§1.2), and a name a file has no
+  link at moves the unseen link whose place no longer holds the file, else is a new link.
 - **Inline pass.** Up to 16,384 kept entries in the reused Vec, with the folder's rows read before the listing, as today
   (`docs/plans/SCAN_OPTIMIZATION_PLAN.md` Phase F).
 - **Validate pass,** when a folder overflows: O(1) state (no-id flag, I/O result, count). A failure leaves the folder

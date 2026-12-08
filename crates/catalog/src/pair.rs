@@ -972,16 +972,92 @@ fn fresh_rows(conn: &Connection, under: &Subtree, after: i64, limit: usize) -> R
 /// Give the old row `id` the identity and the place of the fresh row `from`, which is deleted: the old row keeps its
 /// id, ratings, rotation, analysis and content. The fresh row's id, which is gone (its thumbnail is the caller's to forget).
 fn rebind(tx: &Transaction, id: i64, from: &Fresh) -> Result<FileId> {
-    forget_fresh(tx, from)?;
-    take_identity(tx, REBIND, id, from)?;
+    let others = forget_fresh(tx, from)?;
+    take_identity(tx, REBIND, id, from, &others)?;
     Ok(FileId::new(from.id))
 }
 
-/// The fresh row `from` goes, with its link (the cascade), out of the walk's sets: its file is the old row's now.
-fn forget_fresh(tx: &Transaction, from: &Fresh) -> Result<()> {
+/// A present link of a fresh row other than the one the pairing takes the place of (`Fresh`'s): another name of the new
+/// file the walk listed (a hard link), which the old row takes too ([`take_names`]).
+struct OtherName {
+    folder_id: i64,
+    mid: i64,
+    name: Vec<u8>,
+    ext: i64,
+    size: i64,
+    mtime: i64,
+    created: Option<i64>,
+}
+
+/// The fresh row `from` goes, with its links (the cascade), out of the walk's sets: its file is the old row's now.
+/// Returns its other names (its present links but the one at `from`'s place), which the old row takes once it has the
+/// identity: until then it may have none, and a row with no identity has no present link.
+fn forget_fresh(tx: &Transaction, from: &Fresh) -> Result<Vec<OtherName>> {
+    let others = tx
+        .prepare_cached(
+            "SELECT folder_id, mid, name, ext, size, mtime, created FROM links
+             WHERE file_id = ?1 AND missing = 0 AND NOT (folder_id = ?2 AND name = ?3) ORDER BY id",
+        )?
+        .query_map(params![from.id, from.folder_id, from.name], |r| {
+            Ok(OtherName {
+                folder_id: r.get(0)?,
+                mid: r.get(1)?,
+                name: r.get(2)?,
+                ext: r.get(3)?,
+                size: r.get(4)?,
+                mtime: r.get(5)?,
+                created: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     tx.execute("DELETE FROM temp.scan_seen_links WHERE id IN (SELECT id FROM links WHERE file_id = ?1)", [from.id])?;
     tx.execute("DELETE FROM files WHERE id = ?1", [from.id])?;
     tx.execute("DELETE FROM temp.scan_seen WHERE id = ?1", [from.id])?;
+    Ok(others)
+}
+
+/// The old row `id` takes the fresh row's other names (`others`), each seen by the walk: its own link at the name's
+/// folder and name when it has one (the entry keeps its id, with the listing's values), else a new link.
+fn take_names(tx: &Transaction, id: i64, others: &[OtherName]) -> Result<()> {
+    for other in others {
+        let kept: Option<i64> = tx
+            .prepare_cached(
+                "UPDATE links SET mid = ?3, ext = ?4, size = ?5, mtime = ?6, created = coalesce(?7, created), missing = 0
+                 WHERE id = (SELECT id FROM links WHERE file_id = ?1 AND folder_id = ?2 AND name = ?8
+                             ORDER BY missing LIMIT 1)
+                 RETURNING id",
+            )?
+            .query_row(
+                params![id, other.folder_id, other.mid, other.ext, other.size, other.mtime, other.created, other.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let link = match kept {
+            Some(link) => link,
+            None => {
+                let change: i64 = tx.query_row(concat!(next_seq!(), " RETURNING value"), [], |r| r.get(0))?;
+                tx.prepare_cached(
+                    "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9) RETURNING id",
+                )?
+                .query_row(
+                    params![
+                        id,
+                        other.folder_id,
+                        other.mid,
+                        other.name,
+                        other.ext,
+                        other.size,
+                        other.mtime,
+                        other.created,
+                        change
+                    ],
+                    |r| r.get(0),
+                )?
+            }
+        };
+        tx.execute("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)", [link])?;
+    }
     Ok(())
 }
 
@@ -1015,10 +1091,10 @@ const TAKE_PLACE: &str = "UPDATE links SET folder_id = ?2, mid = ?3, name = ?4, 
                          (SELECT id FROM links WHERE file_id = ?1 ORDER BY missing, id LIMIT 1))
      RETURNING id";
 
-/// Runs `sql` (a take of [`take_identity!`]) for the row `id` and the fresh row `from`, and moves its place
-/// (`TAKE_PLACE`). The taken row and its link are seen by the walk, and the row is paired (`unpaired = 0`), so it joins the
-/// walk's set as paired.
-fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh) -> Result<()> {
+/// Runs `sql` (a take of [`take_identity!`]) for the row `id` and the fresh row `from`, moves its place (`TAKE_PLACE`),
+/// and gives it the fresh row's other names (`others`, [`take_names`]). The taken row and its links are seen by the
+/// walk, and the row is paired (`unpaired = 0`), so it joins the walk's set as paired.
+fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh, others: &[OtherName]) -> Result<()> {
     let _tag = pg_dbfile::write_tag("pair.identity");
     tx.execute(sql, params![id, from.volume, from.file_ref, from.created, from.kind.code()])?;
     let link: i64 = tx.query_row(
@@ -1028,7 +1104,7 @@ fn take_identity(tx: &Transaction, sql: &str, id: i64, from: &Fresh) -> Result<(
     )?;
     tx.execute("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 0)", [id])?;
     tx.execute("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)", [link])?;
-    Ok(())
+    take_names(tx, id, others)
 }
 
 /// Give the replaced row `id` the identity of the new file `from` (deleted), and reset what was made from the old file:
@@ -1074,8 +1150,8 @@ fn replace(tx: &Transaction, rules: PathRules, id: i64, from: &Fresh, temps: &mu
     // Another file's content now: what failed on the old one is not known to fail (the file's own trigger misses a
     // replacement with the same size, time and turn).
     tx.execute("DELETE FROM file_failures WHERE file_id = ?1", [id])?;
-    forget_fresh(tx, from)?;
-    take_identity(tx, REPLACE, id, from)?;
+    let others = forget_fresh(tx, from)?;
+    take_identity(tx, REPLACE, id, from, &others)?;
     Ok(FileId::new(from.id))
 }
 
@@ -1135,7 +1211,7 @@ mod tests {
     fn found_in(c: &mut Catalog, scan: ScanId, folder: &str, what: Found<'_>) -> Recorded {
         let rules = c.rules();
         let identity = FileIdentity::new(what.volume, what.file);
-        let prior = crate::test_support::listed(c, &p(rules, folder), &[identity]).remove(0);
+        let prior = crate::test_support::listed(c, &p(rules, folder), &[(identity, what.name)]).remove(0);
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, &p(rules, r"D:\x")).unwrap();
         let folder = writer.folder(&p(rules, folder)).unwrap();
@@ -1143,7 +1219,7 @@ mod tests {
         let name = Name::from(what.name);
         let file =
             ScannedFile { identity, name: &name, ext, size: what.size, mtime: 100, created: what.created, prior };
-        let recorded = writer.record_file(&folder, &file).unwrap();
+        let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
         drop(writer);
         tx.commit().unwrap();
         recorded
@@ -1234,6 +1310,52 @@ mod tests {
         assert!(done.replaced_ids.is_empty() && done.temps.is_empty(), "{done:?}");
         let b_ref: i64 = c.conn.query_row("SELECT file_ref FROM files WHERE id = ?1", [old_b], |r| r.get(0)).unwrap();
         assert_eq!(b_ref, 8, "the replacement rolled back");
+    }
+
+    /// A file with two names (hard links) found again under a new identity keeps both names: the old row takes the
+    /// fresh row's other name too, not only the one its pairing matched. A name the old row has is its own link, which
+    /// keeps its id (the entry stays); a name it lacks is a new link of it.
+    #[test]
+    fn a_rebound_file_keeps_every_name_the_walk_listed() {
+        let rules = PathRules::Windows;
+        let mut c = catalog(rules);
+        let links = |c: &Catalog| -> Vec<(i64, i64, String)> {
+            let mut stmt = c
+                .conn
+                .prepare("SELECT id, file_id, CAST(name AS TEXT) FROM links WHERE missing = 0 ORDER BY name")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let first = begin(&mut c);
+        found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
+        pair(&mut c, first, true);
+        let old = id_of(&c, 1, 7);
+        let old_a = links(&c).first().map(|l| l.0).unwrap();
+        // The volume renumbered, and the file has a second name now: the old row takes both.
+        let second = begin(&mut c);
+        found(&mut c, second, 2, 7, "a.jpg", 10, Some(5));
+        found(&mut c, second, 2, 7, "b.jpg", 10, Some(5));
+        assert_eq!(pair(&mut c, second, true).rebound, 1);
+        let after = links(&c);
+        assert_eq!(count(&c), 1, "one file: {after:?}");
+        assert_eq!(after.first(), Some(&(old_a, old, "a.jpg".to_string())), "a.jpg keeps its entry: {after:?}");
+        assert_eq!(after.get(1).map(|l| (l.1, l.2.as_str())), Some((old, "b.jpg")), "b.jpg is the old row's: {after:?}");
+        let old_b = after.get(1).map(|l| l.0).unwrap();
+        // Renumbered again with both names: each keeps its entry.
+        let third = begin(&mut c);
+        found(&mut c, third, 3, 7, "a.jpg", 10, Some(5));
+        found(&mut c, third, 3, 7, "b.jpg", 10, Some(5));
+        assert_eq!(pair(&mut c, third, true).rebound, 1);
+        assert_eq!(
+            links(&c),
+            [(old_a, old, "a.jpg".to_string()), (old_b, old, "b.jpg".to_string())],
+            "both names keep their entries"
+        );
+        let seen: i64 = c
+            .conn
+            .query_row("SELECT count(*) FROM temp.scan_seen_links WHERE id IN (?1, ?2)", [old_a, old_b], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, 2, "both are seen by the walk, so its sweep keeps them");
     }
 
     /// A rebind and a replacement name the fresh rows they deleted (D14), so their thumbnails can be forgotten.

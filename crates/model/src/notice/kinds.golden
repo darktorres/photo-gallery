@@ -1,7 +1,7 @@
 | Kind | Level | Source | Lifecycle | Part | Cleared by | Folder |
 |---|---|---|---|---|---|---|
 | `scan-failed` | error | scan | state | — | `root-walk`, `root-removal` | yes |
-| `scan-note` | info | scan | state | `duplicates` | `root-walk`, `root-removal` | yes |
+| `scan-note` | info | scan | state | `reparse` | `root-walk`, `root-removal` | yes |
 | `round-failed` | error | library | state | — | `next-success(round)` | — |
 | `round-panicked` | error | library | state | — | `next-success(round)` | — |
 | `cache-full` | warning | thumbs | state | — | `complete-pass(thumbs)` | — |

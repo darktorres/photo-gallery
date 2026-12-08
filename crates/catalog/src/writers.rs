@@ -17,6 +17,7 @@ use pg_model::detection::Detection;
 use pg_model::grid::Entry;
 use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
 use pg_model::location::Location;
+use pg_model::name::Name;
 use pg_model::notice::FilePass;
 use pg_model::rating::Rating;
 use pg_model::rules::PathRules;
@@ -183,8 +184,8 @@ const CHANGED_LINK: &str = concat!(
     not_being_written!(links)
 );
 
-/// A file's only link moved here (a move or a rename within the root, or a missing file found elsewhere): updated in
-/// place, so the entry keeps its id, under `CHANGED_LINK`'s guard (`?9`, `?10`).
+/// A file's link moved here (a move or a rename within the root, or a missing file found elsewhere): updated in place,
+/// so the entry keeps its id, under `CHANGED_LINK`'s guard (`?9`, `?10`).
 const MOVED_LINK: &str = concat!(
     "UPDATE links SET folder_id = ?2, mid = ?3, name = ?4, ext = ?5, size = ?6, mtime = ?7,
         created = coalesce(created, ?8), missing = 0
@@ -192,11 +193,47 @@ const MOVED_LINK: &str = concat!(
     not_being_written!(links)
 );
 
-/// The file's only link, when no walk has seen it yet: the link a file listed at a new name moves (`MOVED_LINK`). A file
-/// with several links keeps them, and the listed name is a new one.
-const SOLE_LINK: &str =
-    "SELECT id FROM links WHERE file_id = ?1 AND (SELECT count(*) FROM links WHERE file_id = ?1) = 1
-     AND NOT EXISTS (SELECT 1 FROM temp.scan_seen_links s WHERE s.id = links.id)";
+/// The links of file `?1` this walk has not seen, the ones a file listed at a new name may move (`MOVED_LINK`), in the
+/// order they are tried: the missing ones first (their place was found not to hold the file), then by id. Each with
+/// whether it is missing, whether its folder is under the walked root (`?2`, `?3`: `under_params`), and its place: its
+/// folder's volume serial and path, and its name.
+const UNSEEN_LINKS: &str = "SELECT l.id, l.missing, (d.path_key >= ?2 AND (?3 IS NULL OR d.path_key < ?3)), v.serial,
+        d.path, l.name
+     FROM links l JOIN folders d ON d.id = l.folder_id JOIN volumes v ON v.id = d.volume
+     WHERE l.file_id = ?1 AND NOT EXISTS (SELECT 1 FROM temp.scan_seen_links s WHERE s.id = l.id)
+     ORDER BY l.missing DESC, l.id";
+
+/// The link of the file `file` that its listing at a new name moves (`MOVED_LINK`), if one does: the first of its links
+/// this walk has not seen (`UNSEEN_LINKS`) whose place no longer holds the file. A missing link's place was found not
+/// to; a present link under the walked root is asked of the disk (`holds`, with the file's identity); a present link
+/// outside the root is its own root's to settle, and is not moved. When every unseen link's place still holds the
+/// file, the listed name is another name of it (a hard link the walk has not reached the other name of), and none moves.
+/// The disk is asked only here, for a name the file has no link at: a rename, a move, or a hard link's new name.
+fn link_to_move(
+    unseen_links: &mut Statement<'_>,
+    rules: PathRules,
+    under: &Subtree,
+    file: i64,
+    identity: FileIdentity,
+    holds: &mut dyn FnMut(&Location, FileIdentity) -> bool,
+) -> Result<Option<i64>> {
+    let mut rows = unseen_links.query(params![file, under.key, under.upper])?;
+    while let Some(r) = rows.next()? {
+        let (id, missing, in_root): (i64, bool, bool) = (r.get(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0);
+        if missing {
+            return Ok(Some(id));
+        }
+        if !in_root {
+            continue;
+        }
+        let (serial, path, name): (i64, Vec<u8>, Vec<u8>) = (r.get(3)?, r.get(4)?, r.get(5)?);
+        let place = crate::types::stored_location(rules, serial, &path)?.child(&Name::from_raw(&name));
+        if !holds(&place, identity) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
 
 /// Write a known link's changed fields (`CHANGED_LINK`), while it is as the walk read it when it listed the folder
 /// (`f.prior`). The rows written: 0 when the link changed since the listing. A tagged write (`scan.changed`).
@@ -303,7 +340,7 @@ pub struct ScanWriter<'tx> {
     backfill: CachedStatement<'tx>,
     /// A file whose listed extension is of another kind takes the kind.
     set_kind: CachedStatement<'tx>,
-    sole_link: CachedStatement<'tx>,
+    unseen_links: CachedStatement<'tx>,
     /// A new file's row and a new link (`write_new`, `write_link`); a known link's changed fields, a moved link and a
     /// displaced row are written by `execute_write`.
     links: LinkStatements<'tx>,
@@ -343,17 +380,13 @@ impl<'tx> ScanWriter<'tx> {
             under: under_params(rules, root),
             covering,
             // The file of the identity (`?1` the volume's serial, `?2` the reference); whether its kind is the listing's
-            // (`?5`); whether a present link of it is under the root (`?3`, `?4`: `under_params`); and its link at the
-            // listed folder and name (`?6`, `?7`), a present one before a missing one, with whether it equals the listing
-            // (`?8` the extension, `?9` the size, `?10` the mtime, `?11` the merged folder).
+            // (`?3`); and its link at the listed folder and name (`?4`, `?5`), a present one before a missing one, with
+            // whether it equals the listing (`?6` the extension, `?7` the size, `?8` the mtime, `?9` the merged folder).
             known: tx.prepare_cached(
-                "SELECT f.id, f.created, f.missing, f.unpaired, f.kind = ?5,
-                    EXISTS (SELECT 1 FROM links o JOIN folders d ON d.id = o.folder_id
-                            WHERE o.file_id = f.id AND o.missing = 0
-                              AND d.path_key >= ?3 AND (?4 IS NULL OR d.path_key < ?4)),
-                    l.id, (l.missing = 0 AND l.ext = ?8 AND l.size = ?9 AND l.mtime = ?10 AND l.mid = ?11)
+                "SELECT f.id, f.created, f.unpaired, f.kind = ?3,
+                    l.id, (l.missing = 0 AND l.ext = ?6 AND l.size = ?7 AND l.mtime = ?8 AND l.mid = ?9)
                  FROM files f
-                 LEFT JOIN links l ON l.id = (SELECT id FROM links WHERE file_id = f.id AND folder_id = ?6 AND name = ?7
+                 LEFT JOIN links l ON l.id = (SELECT id FROM links WHERE file_id = f.id AND folder_id = ?4 AND name = ?5
                                               ORDER BY missing LIMIT 1)
                  WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = ?2",
             )?,
@@ -365,7 +398,7 @@ impl<'tx> ScanWriter<'tx> {
             marks,
             backfill: tx.prepare_cached("UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL")?,
             set_kind: tx.prepare_cached("UPDATE files SET kind = ?2 WHERE id = ?1 AND kind <> ?2")?,
-            sole_link: tx.prepare_cached(SOLE_LINK)?,
+            unseen_links: tx.prepare_cached(UNSEEN_LINKS)?,
             links: LinkStatements {
                 stage: tx.prepare_cached(STAGE)?,
                 staged_file: tx.prepare_cached(STAGED_FILE)?,
@@ -511,17 +544,26 @@ impl<'tx> ScanWriter<'tx> {
         Ok(false)
     }
 
-    /// Record a file the scan found at `folder`, by identity. A file moved or renamed keeps its row, and so does one whose
-    /// `created` is unknown on either side; its only link moves with it (the entry keeps its id), and a file with several
-    /// links gets a new one for the listed name (the sweep deletes the names not seen). A missing file of another root
-    /// counts as moved here; a present file whose present links are all under another root is [`Recorded::Foreign`]. A
+    /// Record a file the scan found at `folder`, by identity: every name of a file is a link of it, so a file listed at
+    /// a name it has no link at either moved there or has another name there (a hard link). A file moved or renamed
+    /// keeps its row, and so does one whose `created` is unknown on either side; the link whose place no longer holds it
+    /// moves with it, so the entry keeps its id (`link_to_move`: `holds(place, identity)` answers whether `place` still
+    /// holds the file, `true` when it can't tell). A file whose every other link's place still holds it gets a new link
+    /// for the listed name, and the sweep deletes the names a complete walk did not see. A missing file of another root
+    /// counts as moved here; a present one gets a link here, beside its links there (which this walk never moves). A
     /// hit whose `created` differs is a different file: the row is displaced (it keeps its id, its links as missing, its
     /// ratings and content, and loses its identity), and a new row is made for the identity. A new row is `unpaired`
     /// until the pairing at the end of the scan. New files and new links are staged, and written when the batch's
     /// transaction commits (`flush_staged`). A link that changed since the folder was listed (`f.prior`), or whose
     /// file the app is writing into, is only marked seen ([`Recorded::Same`]): the listing is older than the row.
-    pub fn record_file(&mut self, folder: &Folder, f: &ScannedFile) -> Result<Recorded> {
+    pub fn record_file(
+        &mut self,
+        folder: &Folder,
+        f: &ScannedFile,
+        holds: &mut dyn FnMut(&Location, FileIdentity) -> bool,
+    ) -> Result<Recorded> {
         let ScanWriter {
+            rules,
             under,
             known,
             insert_seen,
@@ -529,7 +571,7 @@ impl<'tx> ScanWriter<'tx> {
             marks,
             backfill,
             set_kind,
-            sole_link,
+            unseen_links,
             links,
             conn,
             bump,
@@ -541,30 +583,16 @@ impl<'tx> ScanWriter<'tx> {
         let kind = f.ext.kind().code();
         let hit = known
             .query_row(
-                params![
-                    volume,
-                    file_ref,
-                    under.key,
-                    under.upper,
-                    kind,
-                    folder.id.get(),
-                    f.name.as_bytes(),
-                    f.ext.code(),
-                    f.size,
-                    f.mtime,
-                    folder.mid
-                ],
+                params![volume, file_ref, kind, folder.id.get(), f.name.as_bytes(), f.ext.code(), f.size, f.mtime, folder.mid],
                 |r| {
-                    let link: Option<i64> = r.get(6)?;
+                    let link: Option<i64> = r.get(4)?;
                     Ok(Hit {
                         id: r.get(0)?,
                         created: r.get(1)?,
-                        missing: r.get::<_, i64>(2)? != 0,
-                        unpaired: r.get::<_, i64>(3)? != 0,
-                        kind_same: r.get::<_, i64>(4)? != 0,
-                        in_root: r.get::<_, i64>(5)? != 0,
+                        unpaired: r.get::<_, i64>(2)? != 0,
+                        kind_same: r.get::<_, i64>(3)? != 0,
                         link: match link {
-                            Some(id) => Some(HitLink { id, same: r.get::<_, i64>(7)? != 0 }),
+                            Some(id) => Some(HitLink { id, same: r.get::<_, i64>(5)? != 0 }),
                             None => None,
                         },
                     })
@@ -579,14 +607,10 @@ impl<'tx> ScanWriter<'tx> {
             links.stage(new_file, f, folder, volume, change_number(bump, change)?)?;
             return Ok(Recorded::Changed);
         };
-        // A present file whose present links are all under another root is that root's (a second path to its file). A
-        // missing one does not keep the identity from this root: its file is here now, so the row is this root's hit,
-        // moved here with its data as a move within the root would be (or displaced, if the creation times say it is
-        // another file).
-        if !hit.missing && !hit.in_root {
-            link_identity(volume, file_ref, hit.id);
-            return Ok(Recorded::Foreign);
-        }
+        // A file of another library folder is a file of this one too when the walk lists a name of it here: its links
+        // there are that folder's to settle and never move (`link_to_move`), so the listed name is a link of its own. A
+        // missing file found here is moved here with its data, as a move within the root would be (or displaced, if the
+        // creation times say it is another file).
         if matches!((hit.created, f.created), (Some(a), Some(b)) if a != b) {
             {
                 let _tag = pg_dbfile::write_tag("scan.displace");
@@ -612,16 +636,17 @@ impl<'tx> ScanWriter<'tx> {
                 mark_row(insert_seen, insert_seen_link, marks, seen(id))?;
                 written
             }
-            None => match sole_link.query_row([hit.id], |r| r.get::<_, i64>(0)).optional()? {
-                // The file's only link, not seen by this walk: moved here, or only marked seen when it changed since the
-                // listing (so the sweep leaves it, and the next walk records the move).
+            None => match link_to_move(unseen_links, *rules, under, hit.id, f.identity, holds)? {
+                // A link of the file whose place no longer holds it, not seen by this walk: moved here, or only marked
+                // seen when it changed since the listing (so the sweep leaves it, and the next walk records the move).
                 Some(id) => {
                     let written = write_moved(conn, f, folder, id)? > 0;
                     mark_row(insert_seen, insert_seen_link, marks, seen(id))?;
                     written
                 }
-                // Another name of a file with several links, or of one whose only link this walk saw already: the link is
-                // staged (written and marked seen when the batch commits), the file is marked seen now.
+                // Another name of the file (a hard link): every link this walk has not seen is still at its place, or
+                // the walk saw them all already. The link is staged (written and marked seen when the batch commits), the
+                // file is marked seen now.
                 None => {
                     let volume = volumes.id(volume)?;
                     links.stage(false, f, folder, volume, change_number(bump, change)?)?;
@@ -1350,6 +1375,7 @@ mod tests {
     use pg_model::analysis::{Analysis, FileHash, ImageHashes, PixelHashes, Taken};
     use pg_model::detection::Detection;
     use pg_model::ids::{FileId, FileIdentity, FolderId, ScanId};
+    use pg_model::location::Location;
     use pg_model::media::Ext;
     use pg_model::name::Name;
     use pg_model::orientation::Orientation;
@@ -1395,7 +1421,7 @@ mod tests {
     /// The scanner finding a file in D:\x with this identity and creation time (a.jpg, 10 bytes, mtime 100).
     fn found_as(c: &mut Catalog, scan: ScanId, identity: FileIdentity, created: Option<i64>) -> Recorded {
         let rules = c.rules();
-        let prior = listed(c, &p(rules, r"D:\x"), &[identity]).remove(0);
+        let prior = listed(c, &p(rules, r"D:\x"), &[(identity, "a.jpg")]).remove(0);
         let tx = c.tx().unwrap();
         let mut writer = tx.scan_writer(scan, &p(rules, r"D:\x")).unwrap();
         let folder = writer.folder(&p(rules, r"D:\x")).unwrap();
@@ -1408,7 +1434,7 @@ mod tests {
             created,
             prior,
         };
-        let recorded = writer.record_file(&folder, &file).unwrap();
+        let recorded = writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
         drop(writer);
         tx.commit().unwrap();
         recorded
@@ -1425,7 +1451,7 @@ mod tests {
             let name = Name::from(*name);
             let ext = Ext::of_name(&name.display()).unwrap();
             let file = ScannedFile { identity, name: &name, ext, size: 10, mtime: 100, created: None, prior: None };
-            assert_eq!(writer.record_file(&folder, &file).unwrap(), Recorded::Changed);
+            assert_eq!(writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap(), Recorded::Changed);
         }
         drop(writer);
         if commit {
@@ -1460,6 +1486,70 @@ mod tests {
         assert_eq!(count(&c, "SELECT count(*) FROM temp.scan_new"), 0, "the stage is emptied");
         assert_eq!(count(&c, "SELECT present FROM folders WHERE present > 0"), 2, "the folder counts both links");
     }
+
+    /// The known file `identity` listed in D:\x as `name`, in a batch of its own, the disk answering `holds` for the
+    /// places of its other links.
+    fn record_name(
+        c: &mut Catalog,
+        scan: ScanId,
+        identity: FileIdentity,
+        name: &str,
+        holds: &mut dyn FnMut(&Location, FileIdentity) -> bool,
+    ) -> Recorded {
+        let rules = c.rules();
+        let prior = listed(c, &p(rules, r"D:\x"), &[(identity, name)]).remove(0);
+        let tx = c.tx().unwrap();
+        let mut writer = tx.scan_writer(scan, &p(rules, r"D:\x")).unwrap();
+        let folder = writer.folder(&p(rules, r"D:\x")).unwrap();
+        let name = Name::from(name);
+        let ext = Ext::of_name(&name.display()).unwrap();
+        let file = ScannedFile { identity, name: &name, ext, size: 10, mtime: 100, created: None, prior };
+        let recorded = writer.record_file(&folder, &file, holds).unwrap();
+        drop(writer);
+        tx.commit().unwrap();
+        recorded
+    }
+
+    /// Every name of a file is a link of it. A file listed at a new name while the place of its link still holds it (a
+    /// hard link's other name) gets a second link, whichever name the walk lists first; and a hard-linked file renamed
+    /// keeps the entry of the name it left, which the disk says no longer holds it, instead of a new one beside a stale one.
+    fn a_new_name_moves_the_link_whose_place_left_it_and_is_a_new_link_beside_a_held_one(rules: PathRules) {
+        let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+        c.add_root(&p(rules, r"D:\x")).unwrap();
+        let identity = FileIdentity::new(1, 7);
+        let links = |c: &Catalog| -> Vec<(i64, String)> {
+            raw::rows_of(c, "SELECT id, CAST(name AS TEXT) FROM links WHERE missing = 0 ORDER BY id", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+        };
+        let scan = begin(&mut c, &p(rules, r"D:\x"));
+        batch_of_names(&mut c, scan, identity, &["a.jpg"], true);
+        assert_eq!(links(&c).len(), 1);
+        let a = links(&c).first().map(|(id, _)| *id).unwrap();
+        // A second name, listed first by the next walk: a.jpg still holds the file, so b.jpg is a link of its own.
+        let scan = begin(&mut c, &p(rules, r"D:\x"));
+        assert_eq!(record_name(&mut c, scan, identity, "b.jpg", &mut still_there), Recorded::Changed);
+        assert_eq!(record_name(&mut c, scan, identity, "a.jpg", &mut still_there), Recorded::Same);
+        let both = links(&c);
+        assert_eq!(both.first(), Some(&(a, "a.jpg".to_string())), "a.jpg keeps its entry: {both:?}");
+        assert_eq!(both.len(), 2, "{both:?}");
+        let b = both.get(1).map(|(id, _)| *id).unwrap();
+        // b.jpg renamed to c.jpg, listed before a.jpg: a.jpg still holds the file and b.jpg does not, so b.jpg's link moves.
+        let scan = begin(&mut c, &p(rules, r"D:\x"));
+        let b_left = &mut |place: &Location, _: FileIdentity| place.parts().last() != Some(&Name::from("b.jpg"));
+        assert_eq!(record_name(&mut c, scan, identity, "c.jpg", b_left), Recorded::Changed);
+        assert_eq!(record_name(&mut c, scan, identity, "a.jpg", b_left), Recorded::Same);
+        assert_eq!(links(&c), [(a, "a.jpg".to_string()), (b, "c.jpg".to_string())], "c.jpg is b.jpg's entry, renamed");
+        let renamed: i64 =
+            c.conn.query_row("SELECT count(*) FROM files_log WHERE kind = 'renamed' AND link_id = ?1", [b], |r| r.get(0)).unwrap();
+        assert_eq!(renamed, 1, "logged as the entry's rename");
+    }
+
+    under_both_rules!(
+        a_new_name_moves_the_link_whose_place_left_it_and_is_a_new_link_beside_a_held_one,
+        a_new_name_moves_the_link_whose_place_left_it_and_is_a_new_link_beside_a_held_one_windows,
+        a_new_name_moves_the_link_whose_place_left_it_and_is_a_new_link_beside_a_held_one_posix
+    );
 
     under_both_rules!(
         a_new_file_at_two_names_in_one_batch_is_one_file_at_two_links,
@@ -1613,7 +1703,7 @@ mod tests {
                 created,
                 prior: None,
             };
-            writer.record_file(&folder, &file).unwrap();
+            writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
         }
         drop(writer);
         tx.commit().unwrap();
@@ -1975,7 +2065,7 @@ mod tests {
                 created: None,
                 prior: None,
             };
-            writer.record_file(&folder, &file).unwrap();
+            writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
             drop(writer);
             tx.commit().unwrap();
             let item = c.pending_import(&crate::types::VolumeSet::All).unwrap().items.remove(0);

@@ -229,13 +229,14 @@ impl Catalog {
         let snapshot = self.conn.unchecked_transaction()?;
         let mut out: Vec<Entry> = {
             let mut stmt = snapshot.prepare_cached(
-                "SELECT id, uid, rev, kind, data, count, created, updated, read IS NOT NULL FROM notices
+                "SELECT id, uid, rev, kind, data, count, created, updated, read IS NOT NULL, part FROM notices
                  WHERE dismissed IS NULL ORDER BY updated DESC, id DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
                 let kind: String = r.get(3)?;
                 let data: String = r.get(4)?;
-                let Decoded { notice, error } = decode(&kind, &data);
+                let part: Option<String> = r.get(9)?;
+                let Decoded { notice, error } = decode(&kind, part.as_deref(), &data);
                 Ok(Entry {
                     id: EntryId::Row { id: r.get(0)?, uid: r.get(1)?, rev: r.get(2)? },
                     notice,
@@ -459,14 +460,15 @@ struct Decoded {
     error: Option<String>,
 }
 
-/// A stored notice, or [`Notice::Unknown`] when this build can't read it (a kind it doesn't know or retired, or a field
-/// it needs that the row lacks). Only the last is an error worth reporting: the others are expected.
-fn decode(kind: &str, data: &str) -> Decoded {
+/// A stored notice, or [`Notice::Unknown`] when this build can't read it (a kind it doesn't know, a kind or a part of
+/// one retired ([`Notice::is_retired`]: `part` is the row's), or a field it needs that the row lacks). Only the last is an
+/// error worth reporting: the others are expected.
+fn decode(kind: &str, part: Option<&str>, data: &str) -> Decoded {
     match serde_json::from_str(data) {
         Ok(notice) => Decoded { notice, error: None },
         Err(e) => Decoded {
             notice: Notice::Unknown { code: kind.to_string() },
-            error: Notice::CODES.contains(&kind).then(|| e.to_string()),
+            error: (Notice::CODES.contains(&kind) && !Notice::is_retired(kind, part)).then(|| e.to_string()),
         },
     }
 }
@@ -659,15 +661,15 @@ mod tests {
         let under = path(rules, &["p", "q_%x"]);
         // Not in the library yet: not kept.
         let note = |root: &Location, note| Notice::ScanNote { root: root.clone(), note, count: 1 };
-        assert!(!c.post_notice(&note(&root, ScanNote::Duplicates), 1).unwrap());
+        assert!(!c.post_notice(&note(&root, ScanNote::UnpairedWithData), 1).unwrap());
         assert!(c.add_root(&root).unwrap());
-        assert!(c.post_notice(&note(&under, ScanNote::Duplicates), 2).unwrap());
-        assert!(c.post_notice(&note(&root, ScanNote::Duplicates), 3).unwrap());
+        assert!(c.post_notice(&note(&under, ScanNote::UnpairedWithData), 2).unwrap());
+        assert!(c.post_notice(&note(&root, ScanNote::UnpairedWithData), 3).unwrap());
         assert!(c.post_notice(&note(&root, ScanNote::SkippedReparse), 3).unwrap());
         // The note of the sub-folder and the root's are one key (the folder is the root's).
         assert_eq!(c.inbox_entries(10, false).unwrap().len(), 2);
-        let duplicates = Key { code: "scan-note", root: Some(&root), part: Some(Part::Code("duplicates")) };
-        assert!(c.clear_notices(&duplicates).unwrap());
+        let unpaired = Key { code: "scan-note", root: Some(&root), part: Some(Part::Code("unpaired")) };
+        assert!(c.clear_notices(&unpaired).unwrap());
         assert_eq!(c.inbox_entries(10, false).unwrap().len(), 1);
         // A root walk's replace: the one found again keeps its row, the others go.
         assert!(c.post_notice(&note(&root, ScanNote::Ambiguous), 4).unwrap());
@@ -718,12 +720,41 @@ mod tests {
         assert!(entries[0].decode_error.is_some());
         assert_eq!(entries[1].decode_error, None);
         let retired = Notice::RETIRED[0];
-        assert!(decode(retired, "{}").error.is_none());
+        assert!(decode(retired, None, "{}").error.is_none());
         // Unknown is never written.
         for notice in Notice::samples().into_iter().filter(|n| !matches!(n, Notice::Unknown { .. })) {
-            assert_eq!(decode(notice.code(), &serde_json::to_string(&notice).unwrap()).notice, notice);
+            assert_eq!(decode(notice.code(), None, &serde_json::to_string(&notice).unwrap()).notice, notice);
         }
     }
+
+    // A kept scan note of a retired code (`ScanNote::RETIRED`: `duplicates`, as an earlier build kept it) reads as
+    // Unknown with no error, and the next walk of the whole folder replaces it with what it found.
+    fn a_retired_scan_note_reads_as_unknown_until_the_folders_next_walk(rules: PathRules) {
+        let c = catalog(rules);
+        let root = path(rules, &["p"]);
+        assert!(c.add_root(&root).unwrap());
+        let id = c.roots().unwrap()[0].id.get();
+        let data = r#"{"kind":"scan-note","root":{"volume":1,"parts":["p"]},"note":"duplicates","count":2}"#;
+        c.conn
+            .execute(
+                "INSERT INTO notices(key, part, root, level, source, kind, data, created, updated)
+                 VALUES (?1, 'duplicates', ?2, 0, 'scan', 'scan-note', ?3, 1, 1)",
+                params![key_text("scan-note", Some(id), Some("duplicates")), id, data],
+            )
+            .unwrap();
+        let entries = c.inbox_entries(10, false).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].notice, Notice::Unknown { code: "scan-note".into() });
+        assert_eq!(entries[0].decode_error, None, "a retired note is expected, not an error");
+        c.replace_notices(&Key::all("scan-note", Some(&root)), &[], 2).unwrap();
+        assert!(c.inbox_entries(10, false).unwrap().is_empty(), "the folder's walk replaced it");
+    }
+
+    under_both_rules!(
+        a_retired_scan_note_reads_as_unknown_until_the_folders_next_walk,
+        a_retired_scan_note_reads_as_unknown_until_the_folders_next_walk_windows,
+        a_retired_scan_note_reads_as_unknown_until_the_folders_next_walk_posix
+    );
 
     // A pass's failures are one entry, among the rows by its time; it is marked and dismissed as listed, and its counts
     // are read only while the inbox is viewed.

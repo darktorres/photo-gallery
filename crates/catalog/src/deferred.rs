@@ -71,10 +71,10 @@ pub(crate) fn gate(conn: &Connection, needs: &[&str]) -> Result<()> {
 }
 
 impl ScanLease<'_> {
-    /// Sets aside the indexes of [`DEFERRABLE`] for this walk, when the catalog has no files (D2): each one's statement is
-    /// saved in `deferred_ddl` under the walk's scan and the index dropped, in one transaction. The names set aside; none
-    /// on a catalog with files, or with an index already set aside (another walk's, or a crashed one's that `prepare` has
-    /// not made yet).
+    /// Sets aside the indexes of `DEFERRABLE` (this module's set) for this walk, when the catalog has no files (D2): each
+    /// one's statement is saved in `deferred_ddl` under the walk's scan and the index dropped, in one transaction. The
+    /// names set aside; none on a catalog with files, or with an index already set aside (another walk's, or a crashed
+    /// one's that `prepare` has not made yet).
     pub fn set_aside_indexes(&self) -> Result<Vec<String>> {
         let span = pg_span::pg_span!(
             tracing::Level::INFO,
@@ -122,9 +122,10 @@ impl Catalog {
         Ok(built)
     }
 
-    /// Makes the indexes set aside by walks whose lease is gone ([`orphaned`]): a walk calls it as it begins. A crash's are
-    /// `prepare`'s to make, but the app starts again within the dead walk's lease, which still looks live then; the walk of
-    /// that folder is asked for again, and once the lease has expired and it begins, it makes them. The names made.
+    /// Makes the indexes set aside by walks whose lease is gone (this module's `orphaned`): a walk calls it as it begins.
+    /// A crash's are `prepare`'s to make, but the app starts again within the dead walk's lease, which still looks live
+    /// then; the walk of that folder is asked for again, and once the lease has expired and it begins, it makes them. The
+    /// names made.
     pub fn build_orphaned(&self) -> Result<Vec<String>> {
         let built = build_orphaned(&self.conn)?;
         self.indexes_built.set(self.indexes_built.get() + pg_model::num::count_u64(built.len()));

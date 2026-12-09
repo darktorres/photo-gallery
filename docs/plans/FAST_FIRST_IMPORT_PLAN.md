@@ -39,6 +39,7 @@ in the row.
 sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/s (DATABASE.md §9).
 
 **Today's path.**
+
 - The walk (`crates/scan/src/walk.rs:1977`) commits a batch every 10,000 entries (`write_batch`, `walk.rs:704-797`).
 - `ScanWriter::record_file` (`crates/catalog/src/writers.rs:559-659`) looks each file up by identity (`known`,
   `writers.rs:385-392`). It stages new rows in `temp.scan_new` (`writers.rs:48-53`).
@@ -48,6 +49,7 @@ sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/
   marks missing (`walk.rs:2187-2191`).
 
 **Measured.**
+
 - **The real import of E:** 2,000–6,500 files/s over 5.4M files, bound by `scan.write_batch`, with link inserts at
   12–28 µs/row. Run log `D:\PhotoGallery\logs\20261208-181433-720-59472.log` (not in the repo).
 - **Bench A** (DATABASE.md §9): one SQLite file loaded in rowid order without secondary indexes, then the 10 indexes,
@@ -60,6 +62,7 @@ sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/
 - **A rescan's relist** costs about 24 µs per entry on the walk's own thread (`IMPORT_TRACING_PLAN.md:58`, F5).
 
 **What bench A left out.**
+
 - **Its settings:** `journal_mode = OFF`, `synchronous = OFF`, `locking_mode = EXCLUSIVE` and `foreign_keys = OFF`
   (`sqlite.rs:174-178`). The app runs WAL, `synchronous = NORMAL`, foreign keys on and `journal_size_limit`
   (`crates/catalog/src/schema.rs:147-148`).
@@ -69,6 +72,7 @@ sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/
 
 **What this suggests (inferred).** Today's real import runs 5–18× slower than S, so most of its cost is not live index
 maintenance. The candidates, which M1/M2 must separate before a variant is chosen:
+
 - the per-file lookups (`known`, `writers.rs:385-392`; the identity re-join, `writers.rs:66-71`);
 - the trigger subqueries (`baseline.sql:776-784`);
 - the end pairing over every fresh row;
@@ -76,6 +80,7 @@ maintenance. The candidates, which M1/M2 must separate before a variant is chose
   of hundreds of MB.
 
 **Rules this plan keeps.**
+
 - RAM doesn't grow with the library, and nothing is capped. A fixed working set chosen for speed is allowed
   (`BOUNDED_MEMORY_PLAN.md:399-404`).
 - The WAL ceiling is 512 MiB (D18, `BOUNDED_MEMORY_PLAN.md:709`).
@@ -102,6 +107,7 @@ maintenance. The candidates, which M1/M2 must separate before a variant is chose
 ## Index use during an import (evidence for the deferrable set; step 0 turns it into tests)
 
 For each new file and link, today writes:
+
 - the `files` rowid and 5 `files` indexes. `files_borders_due` gets no entry, because new rows are `pending = 1`
   (`baseline.sql:509-510`);
 - the `links` rowid and 4 `links` indexes;
@@ -344,6 +350,7 @@ the 1M pairing and 1.2 GB at 5M, in the probe and so in the app's lane too (infe
 
 **Build P first, then step 3. V2's deferral after that, if the user wants the third of the walk it gives** (D1 is the
 user's decision). The reasons from before the measurements:
+
 1. It keeps LIVE_SCAN_VIEW_PLAN whole. V1 blanks the view for exactly the case that plan is for.
 2. It keeps the triggers (`NTFS_MFT_SCAN_PLAN.md:936`).
 3. Most of today's 5–18× gap to S is not live indexes (inferred). V2 plus the M2 fixes (cache, the identity re-join,
@@ -352,6 +359,7 @@ user's decision). The reasons from before the measurements:
 5. A crash leaves only indexes owed.
 
 **When V1 is the better choice:**
+
 - if M1 shows the walk alone feeds at least 3× what V2 achieves, so V1's extra speed is reachable and worth its costs;
 - once the MFT sweep exists (rows 7.1 and 7.2), V1 becomes the sweep's bulk sink. Its design is kept below for then.
 
@@ -409,6 +417,7 @@ begins (`holds_no_link`, in `begin_scan`'s transaction) settles its new rows. Ev
 fresh row's folder (tiers 1 and the replacement) or under the root (tier 2) that the walk did not see, or is a row it
 displaced. Only walks and their pairings write links there, and the lease keeps every other walk of the folder out. So
 a library folder added beside others settles too (the second-root case of Results), and no other lease matters.
+
 - **The set's mark.** A settled row is written `unpaired = 0` and marked `2` (`seen_count::SETTLED`) in
   `temp.scan_seen`: not fresh (the pairing reads marks of 1), and told apart from a known file's 0.
 - **A displace** un-settles the walk's settled rows in its transaction (`writers::unsettle`: those marked 2 become
@@ -426,6 +435,7 @@ a library folder added beside others settles too (the second-root case of Result
 
 **The rule as planned.** On a catalog that has no `files` rows when the walk takes its lease, and no other scan lease,
 no tier can match a fresh row:
+
 - tiers 1 and 3 need a row the walk didn't see (`not_seen!`, `sql.rs:185-193`, used at `pair.rs:867-892`), or a
   displaced row, which only `DISPLACE` makes (`writers.rs:173-174`);
 - tier 2 needs a volume the walk didn't see, so it returns early (`pair.rs:356-358`);
@@ -484,12 +494,14 @@ See Verification.
 ### If V1 is chosen (D1): its steps, in place of 4
 
 **V1a. The source hook** (`crates/scan/src/walk.rs`):
+
 - A bulk mode skips `folder_rows_upto` (:514, :598) and `probe` (:1633). Without `links_fm`, `links_name` or
   `files_identity` they would scan the whole table for every folder or entry (`seen.rs:133-136, 57-67`). On an empty
   catalog under the bulk mode's hold they find nothing anyway.
 - `write_batch` (:747) makes a `BulkWriter` in place of `scan_writer`.
 
 **V1b. `BulkWriter`** (new, `crates/catalog/src/bulk.rs`):
+
 - It keeps `enter` and `folder` as today, with the folder indexes live.
 - Files: each listed name is staged in a `bulk_names` heap table, in walk order.
 - Hard links: there is no identity index during the load (D5). M3 measures both options:
@@ -505,6 +517,7 @@ files with several links with the triggers live.
 `crates/library/src/coordinator.rs:1341`). Other roots' requests can't preempt the walk (D6).
 
 **V1e. Crash** (D3):
+
 - (a) Finish: build the indexes, recompute and restore the triggers on what was loaded. A later normal walk records the
   rest on today's path. This is valid because the loaded rows are settled (step 3).
 - (b) Truncate (`DELETE FROM links; DELETE FROM files` with no triggers and foreign keys off, so SQLite can clear the

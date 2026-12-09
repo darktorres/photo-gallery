@@ -40,6 +40,7 @@ Windows. It is its own workspace: RocksDB and the Postgres client aren't the app
 | `w k` | One file; SQLite's `CREATE INDEX links_name` timed, then dropped and rebuilt by the page writer on `k` threads through `sqlite_dbpage` |
 
 Each run prints the phases, then a `RESULT` line with:
+
 - the wall and CPU time
 - peak private memory
 - size on disk and bytes written

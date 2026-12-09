@@ -41,6 +41,7 @@ use pg_catalog::{Catalog, Role, Versions};
 use pg_jobs::control::Control;
 use pg_model::location::Location;
 use pg_model::name::Name;
+use pg_model::num::{count_u64, f64_to_u64, signed, size};
 use pg_model::rules::{Path as RulePath, PathRules};
 use pg_platform::names::units_of;
 use pg_platform::native::Unit;
@@ -89,7 +90,7 @@ fn main() -> Result<()> {
     let files: u64 = args.get(1).ok_or(usage)?.replace('_', "").parse()?;
     let dir = PathBuf::from(args.get(2).ok_or(usage)?);
     let mut opts = Opts::default();
-    for option in &args[3..] {
+    for option in args.iter().skip(3) {
         match option.split_once('=') {
             Some(("cache", kib)) => opts.cache_kib = Some(kib.parse::<u32>()?),
             Some(("drop", names)) => opts.drop.extend(names.split(',').map(str::to_string)),
@@ -156,7 +157,7 @@ fn resume(files: u64, dir: &Path) -> Result<()> {
         "RESUME holds {files_now} files, {links_now} links; {objects} indexes and triggers on files and links"
     ))?;
     drop_conn(raw);
-    let (mut tree, _, _) = generate(&root, files, VOLUME, 0);
+    let (mut tree, _, _) = generate(&root, files, VOLUME, 0)?;
     let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
     // The crashed walk's lease is held until it is `SCAN_LEASE_SECS` without a heartbeat: until then the walk is
     // refused as busy, and the app's lane would try again later. The wait is timed apart.
@@ -221,7 +222,7 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     }
     if let Some(pct) = opts.rescan_pct {
         // The first import, of the tree less `pct` percent of its files; the timed walk below is the rescan that finds them.
-        let (mut first, _, names) = generate(&root, files, VOLUME, pct);
+        let (mut first, _, names) = generate(&root, files, VOLUME, pct)?;
         let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
         if let Some(kib) = cache_kib {
             catalog.set_cache_kib(kib)?;
@@ -235,7 +236,7 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         ))?;
     }
     let t = Instant::now();
-    let (mut tree, folders, links) = generate(&root, files, VOLUME, 0);
+    let (mut tree, folders, links) = generate(&root, files, VOLUME, 0)?;
     say(format!(
         "tree: {files} files, {links} names, {folders} folders, made in {:.1} s (not counted)",
         t.elapsed().as_secs_f64()
@@ -306,7 +307,7 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     drop_conn(tree);
     say(format!(
         "RESULT walk {walk:.1} s, {:.0} files/s; {} files, {} folders, complete {}; cache {} KiB; dropped {}{}{}; WAL peak {} MB",
-        stats.files as f64 / walk,
+        size(stats.files) / walk,
         stats.files,
         stats.folders,
         stats.complete,
@@ -361,7 +362,7 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         // A second library folder, on another volume, imported into the catalog the walk above filled.
         let root2 = RULES.parse(r"F:\library").ok_or("the root does not parse")?;
         let location2 = Location::new(VOLUME + 1, root2.parts.clone());
-        let (mut tree2, _, names) = generate(&root2, n, VOLUME + 1, 0);
+        let (mut tree2, _, names) = generate(&root2, n, VOLUME + 1, 0)?;
         let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
         if let Some(kib) = cache_kib {
             catalog.set_cache_kib(kib)?;
@@ -434,7 +435,7 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
             }
             say(format!(
                 "PAIRQ {what}: {:.2} ms per page of 1,000 ({rows} rows over {pages} pages)",
-                t.elapsed().as_secs_f64() * 1000.0 / pages as f64
+                t.elapsed().as_secs_f64() * 1000.0 / signed(pages)
             ))?;
         }
     }
@@ -514,21 +515,23 @@ struct Folder {
 /// The E:-shaped tree: the listing, the number of folders, and the number of names (files plus their second names).
 /// The E:-shaped tree of `files` files under `root` on `volume`, less the files a `leave_out_pct` percent draw leaves
 /// out (the same draw on every call, so a later call with 0 holds them as new).
-fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (TreeListing, usize, u64) {
+fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> Result<(TreeListing, usize, u64)> {
+    const OUT_OF_TREE: &str = "the generator indexed past its own tree";
     let mut rng = Rng::new(0x5eed_f00d ^ volume);
     let count = usize::try_from((files / PER_FOLDER).max(1)).unwrap_or(usize::MAX);
     // Pareto sizes (shape 1.2), scaled to `files`; the root holds folder 0's.
     let raw: Vec<f64> = (0..count)
         .map(|_| {
-            let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            // 53 random bits over 2^53: both below 2^53, so exact as f64.
+            let u = size(rng.next_u64() >> 11) / size(1u64 << 53);
             1.0 / (1.0 - u).max(1e-9).powf(1.0 / 1.2)
         })
         .collect();
     let sum: f64 = raw.iter().sum();
-    let mut sizes: Vec<u64> = raw.iter().map(|r| ((r / sum) * files as f64).floor() as u64).collect();
+    let mut sizes: Vec<u64> = raw.iter().map(|r| f64_to_u64(((r / sum) * size(files)).floor())).collect();
     let assigned: u64 = sizes.iter().sum();
     for i in 0..usize::try_from(files - assigned).unwrap_or(0) {
-        sizes[i % count] += 1;
+        *sizes.get_mut(i % count).ok_or(OUT_OF_TREE)? += 1;
     }
     let mut folders: Vec<Folder> = Vec::with_capacity(count);
     for (j, &size) in sizes.iter().enumerate() {
@@ -540,10 +543,10 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
             let name = match j % 4 {
                 0 => format!("Album {j}"),
                 1 => format!("{}-{:02}-{:02} trip {j}", 2005 + j % 20, 1 + j % 12, 1 + j % 28),
-                2 => format!("{:012x}", mix(j as u64)),
+                2 => format!("{:012x}", mix(count_u64(j))),
                 _ => format!("DCIM {j}"),
             };
-            (parent, folders[parent].path.child(&Name::from(name.as_str())))
+            (parent, folders.get(parent).ok_or(OUT_OF_TREE)?.path.child(&Name::from(name.as_str())))
         };
         folders.push(Folder { parent, path, files: size, style: j % 4, file_id: 0 });
     }
@@ -557,7 +560,7 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
         if f.files > 1_000 || rng.below(5) == 0 {
             let mut at = 0;
             while at < f.files {
-                let len = (1 + rng.below(50) as u64).min(f.files - at);
+                let len = (1 + count_u64(rng.below(50))).min(f.files - at);
                 runs.push((j, at, len));
                 at += len;
             }
@@ -571,8 +574,9 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
     let mut record_of: Vec<Vec<u64>> = folders.iter().map(|f| vec![0; usize::try_from(f.files).unwrap_or(0)]).collect();
     let mut next = 64u64;
     for (j, first, len) in runs {
+        let records = record_of.get_mut(j).ok_or(OUT_OF_TREE)?;
         for k in first..first + len {
-            record_of[j][usize::try_from(k).unwrap_or(0)] = next;
+            *records.get_mut(usize::try_from(k).unwrap_or(0)).ok_or(OUT_OF_TREE)? = next;
             next += 1;
         }
     }
@@ -584,8 +588,9 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
     let mut entries: Vec<Vec<TreeEntry>> = (0..folders.len()).map(|_| Vec::new()).collect();
     let mut names = 0u64;
     for (j, f) in folders.iter().enumerate() {
+        let records = record_of.get(j).ok_or(OUT_OF_TREE)?;
         for k in 0..f.files {
-            let record = record_of[j][usize::try_from(k).unwrap_or(0)];
+            let record = *records.get(usize::try_from(k).unwrap_or(0)).ok_or(OUT_OF_TREE)?;
             if mix(record ^ 99) % 100 < leave_out_pct {
                 // Not on the disk yet: a later walk of the full tree finds it new (`rescan=PCT`).
                 continue;
@@ -598,7 +603,7 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
             let size = 50_000 + mix(record ^ 7 ^ salt) % 20_000_000;
             let mtime = 1_200_000_000 + i64::try_from(mix(record ^ 11 ^ salt) % 600_000_000).unwrap_or(0);
             let name = file_name(f.style, k, record);
-            entries[j].push(TreeEntry {
+            entries.get_mut(j).ok_or(OUT_OF_TREE)?.push(TreeEntry {
                 name: units_of(name.as_bytes()),
                 folder: false,
                 reparse: false,
@@ -608,11 +613,11 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
                 device: None,
             });
             names += 1;
-            if record % HARD_LINK_EVERY == 0 && folders.len() > 1 {
-                let other =
-                    (j + 1 + usize::try_from(mix(record) % (folders.len() as u64 - 1)).unwrap_or(0)) % folders.len();
+            if record.is_multiple_of(HARD_LINK_EVERY) && folders.len() > 1 {
+                let other = (j + 1 + usize::try_from(mix(record) % (count_u64(folders.len()) - 1)).unwrap_or(0))
+                    % folders.len();
                 let name = format!("link-{record}.jpg");
-                entries[other].push(TreeEntry {
+                entries.get_mut(other).ok_or(OUT_OF_TREE)?.push(TreeEntry {
                     name: units_of(name.as_bytes()),
                     folder: false,
                     reparse: false,
@@ -627,7 +632,7 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
     }
     for f in folders.iter().skip(1) {
         let name = f.path.parts.last().map(|p| p.to_string()).unwrap_or_default();
-        entries[f.parent].push(TreeEntry {
+        entries.get_mut(f.parent).ok_or(OUT_OF_TREE)?.push(TreeEntry {
             name: units_of(name.as_bytes()),
             folder: true,
             reparse: false,
@@ -641,7 +646,7 @@ fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (Tr
     for (f, list) in folders.iter().zip(entries) {
         map.insert(units_of(&RULES.join(&f.path)), list);
     }
-    (TreeListing::new(RULES, volume, map), folders.len(), names)
+    Ok((TreeListing::new(RULES, volume, map), folders.len(), names))
 }
 
 fn file_name(style: usize, k: u64, record: u64) -> String {

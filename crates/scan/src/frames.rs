@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use pg_model::name::Name;
-use pg_platform::names::{name_from_native, units_of};
+use pg_platform::names::{name_from_native, units_from_utf16, units_of, units_to_utf16};
 use pg_platform::native::Unit;
 use pg_span::{Class, TallyHandle};
 use pg_spill::codec::{BlockEncoder, decode_block};
@@ -574,31 +574,14 @@ fn child_of(frame: pg_spill::codec::Frame) -> Result<Child> {
     })
 }
 
-/// A name's native units as the codec's UTF-16 units: the same units on Windows.
-#[cfg(windows)]
+/// A name's native units as the codec's UTF-16 units (`pg_platform::names::units_to_utf16`).
 fn wide(units: Vec<Unit>) -> Vec<u16> {
-    units
+    units_to_utf16(units)
 }
 
-/// A name's native units as the codec's UTF-16 units: each byte one unit, which [`narrow`] gives back.
-#[cfg(not(windows))]
-fn wide(units: Vec<Unit>) -> Vec<u16> {
-    units.into_iter().map(u16::from).collect()
-}
-
-/// The codec's units as the name's native units ([`wide`]'s inverse).
-#[cfg(windows)]
+/// The codec's units as the name's native units ([`wide`]'s inverse): one that can't be a native unit is corrupt.
 fn narrow(units: Vec<u16>) -> Result<Vec<Unit>> {
-    Ok(units)
-}
-
-/// The codec's units as the name's native units ([`wide`]'s inverse): a unit past a byte is corrupt.
-#[cfg(not(windows))]
-fn narrow(units: Vec<u16>) -> Result<Vec<Unit>> {
-    units
-        .into_iter()
-        .map(|unit| Unit::try_from(unit).map_err(|_| Error::invalid("a walk frame in the spill is corrupt")))
-        .collect()
+    units_from_utf16(units).ok_or_else(|| Error::invalid("a walk frame in the spill is corrupt"))
 }
 
 #[cfg(test)]

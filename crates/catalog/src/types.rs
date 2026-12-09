@@ -390,7 +390,7 @@ pub struct SeenRow {
 }
 
 /// A folder's links as a walk reads them just before it lists the folder (`Catalog::folder_rows`): each one by its name
-/// and its file's identity ([`LinkKey`]), and the catalog's change number then (`meta.seq`), the mark. A write-back that
+/// and its file's identity (the crate's `LinkKey`), and the catalog's change number then (`meta.seq`), the mark. A write-back that
 /// rewrites a file commits its new size and mtime, which bumps the file's change number (`files.changed`) past the mark;
 /// so a row read later, by identity, whose change number (the greater of its link's and its file's) is past the mark,
 /// changed after the listing began, and the listing may be older than it.

@@ -1,6 +1,6 @@
 # Database
 
-> Record: content as of commit `3ee33730`, 2026-11-28; §9 added 2026-12-09.
+> Record: content as of commit `eed7b881`, 2026-12-09.
 
 Whether the catalog should move off SQLite before the 70M library, and what should hold text search, vectors and
 the duplicate graph (2026-11-01; code and live-catalog figures refreshed 2026-11-13).
@@ -317,6 +317,7 @@ catalog keeps pace with the sweep only if it is written at about 210k records/s 
 each engine build the catalog's `files` and `links` with their indexes in bulk?
 
 **Setup:**
+
 - **Bench:** `eval/catalog-ceiling` (its README has the variants and how to rerun them).
 - **Machine:** i7-8700 (12 threads), 64 GB, D: (NVMe, Kingston NV2) holding the output. About 2.3 cores were busy with
   other load throughout.

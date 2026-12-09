@@ -2574,7 +2574,7 @@ mod tests {
     /// Every row of `table` by id, each column as `name=value`, but the columns in `leave_out`.
     fn dump(c: &Catalog, table: &str, leave_out: &[&str]) -> Vec<String> {
         let mut stmt = c.conn.prepare(&format!("SELECT * FROM {table} ORDER BY id")).unwrap();
-        let names: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+        let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
         stmt.query_map([], |r| {
             let mut row = Vec::new();
             for (i, name) in names.iter().enumerate() {
@@ -2594,10 +2594,13 @@ mod tests {
         (dump(c, "files", leave_out), dump(c, "links", leave_out))
     }
 
-    /// A random first walk of D:\x: what it lists, in order (the folder, then the file's facts). Few identities, names and
-    /// creation times over three folders and two volumes, so a walk lists files at several names (hard links), moves
-    /// them, lists a name another identity held, and lists an identity again with another creation time (a displace).
-    fn random_first_walk(rng: &mut pg_testrng::Rng) -> Vec<(&'static str, u64, u64, &'static str, u64, Option<i64>)> {
+    /// One entry a walk lists: its folder, then the file's volume, identity, name, size and creation time.
+    type Listed = (&'static str, u64, u64, &'static str, u64, Option<i64>);
+
+    /// A random first walk of D:\x: what it lists, in order. Few identities, names and creation times over three folders
+    /// and two volumes, so a walk lists files at several names (hard links), moves them, lists a name another identity
+    /// held, and lists an identity again with another creation time (a displace).
+    fn random_first_walk(rng: &mut pg_testrng::Rng) -> Vec<Listed> {
         const FOLDERS: [&str; 3] = [r"D:\x", r"D:\x\a", r"D:\x\a\b"];
         const NAMES: [&str; 4] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"];
         const CREATED: [Option<i64>; 3] = [None, Some(5), Some(6)];
@@ -2605,8 +2608,8 @@ mod tests {
         (0..events)
             .map(|_| {
                 let folder = FOLDERS[rng.below(FOLDERS.len())];
-                let volume = 1 + rng.below(2) as u64;
-                let file = 1 + rng.below(8) as u64;
+                let volume = 1 + count_u64(rng.below(2));
+                let file = 1 + count_u64(rng.below(8));
                 let name = NAMES[rng.below(NAMES.len())];
                 let size = [10, 20][rng.below(2)];
                 (folder, volume, file, name, size, CREATED[rng.below(CREATED.len())])
@@ -2617,12 +2620,7 @@ mod tests {
     /// The first walk `listing` of D:\x into a new catalog, settled (`test_support::begin`: D:\x holds no link) or left to
     /// the pairing, and its pairing, `complete` or stopped; and whether the walk still settled when it ended (no displace
     /// un-settled it).
-    fn first_walk(
-        rules: PathRules,
-        listing: &[(&str, u64, u64, &str, u64, Option<i64>)],
-        settled: bool,
-        complete: bool,
-    ) -> (Catalog, Pairing, bool) {
+    fn first_walk(rules: PathRules, listing: &[Listed], settled: bool, complete: bool) -> (Catalog, Pairing, bool) {
         let mut c = catalog(rules);
         let scan = if settled { begin(&mut c) } else { begin_unsettled(&mut c) };
         for &(folder, volume, file, name, size, created) in listing {

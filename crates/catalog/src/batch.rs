@@ -157,7 +157,7 @@ pub(crate) fn background_transaction(conn: &Connection) -> Result<WriteTx<'_>> {
     Ok(write_transaction(conn)?)
 }
 
-/// The WAL ceiling the background batches hold: [`WAL_CEILING`], or a test's own on its thread ([`with_ceiling`]).
+/// The WAL ceiling the background batches hold: [`WAL_CEILING`], or a test's own on its thread (`with_ceiling`, in test builds only).
 fn ceiling() -> u64 {
     #[cfg(test)]
     if let Some(ceiling) = TEST_CEILING.get() {

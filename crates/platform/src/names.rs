@@ -35,6 +35,32 @@ pub fn units_of(canonical: &[u8]) -> Vec<Unit> {
     }
 }
 
+/// A name's native units as UTF-16 units, for a format that stores names as UTF-16 (the scan's spill codec): the same
+/// units on Windows; elsewhere each byte one unit, which [`units_from_utf16`] gives back.
+pub fn units_to_utf16(units: Vec<Unit>) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        units
+    }
+    #[cfg(unix)]
+    {
+        units.into_iter().map(u16::from).collect()
+    }
+}
+
+/// The native units of UTF-16 units [`units_to_utf16`] made: `None` when one can't be a native unit (elsewhere than
+/// Windows, a unit past a byte: the stored name is corrupt).
+pub fn units_from_utf16(units: Vec<u16>) -> Option<Vec<Unit>> {
+    #[cfg(windows)]
+    {
+        Some(units)
+    }
+    #[cfg(unix)]
+    {
+        units.into_iter().map(|unit| Unit::try_from(unit).ok()).collect()
+    }
+}
+
 /// `path` set to the full path `full` (its canonical bytes, `MountTable::full_bytes`), or to no path at all when there
 /// is none (a file whose volume is mounted nowhere): the open of no path fails as for a file not found, so the file is
 /// its read's failure and is tried again, and nothing is ever opened relative to the working folder.
@@ -313,6 +339,19 @@ fn pick_stored<F: FnOnce() -> Option<(u64, u64)>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name's units come back exactly from their UTF-16 form, a name no text form holds too (an unpaired surrogate on
+    /// Windows, a byte past ASCII elsewhere); elsewhere than Windows a unit past a byte is refused.
+    #[test]
+    fn native_units_round_trip_through_utf16() {
+        #[cfg(windows)]
+        let name: Vec<Unit> = vec![0x61, 0xD800, 0x7A];
+        #[cfg(unix)]
+        let name: Vec<Unit> = vec![0x61, 0xFF, 0x7A];
+        assert_eq!(units_from_utf16(units_to_utf16(name.clone())), Some(name));
+        #[cfg(unix)]
+        assert_eq!(units_from_utf16(vec![0x61, 0x100]), None);
+    }
 
     #[test]
     fn a_root_whose_real_name_is_not_unicode_keeps_it() {

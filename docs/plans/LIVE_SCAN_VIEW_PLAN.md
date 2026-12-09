@@ -39,23 +39,27 @@ Simply publishing more often would be wrong in three ways:
 Also, batches are only written by size, so a slow or sparse tree commits nothing for a long time.
 
 **Outcome:**
+
 - Rows appear about once a second as the walk goes, and every visible row is final: never deleted or re-identified later, and never a duplicate.
 - Refreshes are paced by how long reads take and never disturb the user.
 - The batch transaction no longer touches the disk while holding the write lock (user decision).
 
 **Verified corrections from the investigation:**
+
 - `links.mid` already follows a folder move: `FOREIGN KEY(folder_id, mid) … ON UPDATE CASCADE`, `crates/catalog/src/baseline.sql:403`, with foreign keys on. So the tree and the grid agree mid-walk; only a test is added.
 - `folders.present` (`baseline.sql:310`, triggers at `:856`) is exact and has no reader. The tree can read it in O(folders).
 
 ## Design in one paragraph
 
 **Scan side:**
+
 - The batch writer asks the disk before its transaction.
 - At commit it settles every new file whose pairing outcome can no longer change (*pair as you go*). The rest are deferred and hidden from browse until the end-of-walk pass settles them, and the import skips them.
 - Batches are written by size **or age** (1 s).
 - After each commit that changes what the views show, the lane's `Control` fires a new hook. The runner turns it into `Change::Recorded`.
 
 **Desktop side:**
+
 - The controller (Qt-free `pg_client`) owns a refresh scheduler, with one slot per target (grid, tree, facets).
 - Reads are completion-driven: at most one in flight, spaced by measured read time, deferred while the user types, a reveal waits or the viewer is open. They never cancel a user read.
 - Background reads run on their own low-priority reader threads.
@@ -67,6 +71,7 @@ Also, batches are only written by size, so a slow or sparse tree commits nothing
 ## Steps (implementation order)
 
 ### 1. The batch asks the disk before its transaction (user decision)
+
 Today `ScanWriter::enter` and `record_file` call `holds`/`holds_file` inside the write tx (`crates/catalog/src/writers.rs:469-504, 559-…`, called at `crates/scan/src/walk.rs:758-780`), and `OnDisk` reads the disk (`crates/scan/src/holds.rs:40-54, 74-91`).
 
 - **`crates/catalog`:** add `ScanLease::batch_questions(&self, folders: &[(Location, Option<FileIdentity>)], files: &[(FolderLoc, FileIdentity, &Name)]) -> Result<Questions>`. It runs, read-only and outside any write tx, the lookups at the two decision points:
@@ -83,6 +88,7 @@ Today `ScanWriter::enter` and `record_file` call `holds`/`holds_file` inside the
 - **Docs:** fix the claim in `crates/scan/src/lib.rs:17,28`, which becomes true.
 
 ### 2. Pair as you go (catalog + walk)
+
 Settle at commit time exactly the fresh rows whose end-of-walk outcome is already fixed. Leave the rest `unpaired` for the existing end pass.
 
 - **`crates/catalog/src/pair.rs`:** new `pub(crate) fn settle_batch(tx, held, ids) -> Result<(Pairing, u64 /*deferred*/)>`.
@@ -124,6 +130,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
   - Rows of a relist that fails partway are settled by the same sound rule. This is the one documented change: today they stay unpaired.
 
 ### 3. Hide unsettled rows; the import skips them; the tree reads `folders.present`
+
 - **`crates/catalog/src/sql.rs`:** `has_children!` takes a table alias (the no-arg form stays as `files`). Add `shown!("f")` = `(f.unpaired = 0 OR has_children(f))`. Unpaired rows with data (`unpaired_with_data`) stay visible.
 - **`crates/catalog/src/browse/read/grid.rs`:** `AND shown!("f")` in `grid_sql` (`:276`) and the hidden count (`:224`). `f` is already joined, so this adds no cost. The bound count stays as an upper bound.
 - **`crates/catalog/src/browse/read/facets.rs:56`:** same predicate.
@@ -133,6 +140,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 - No schema change, so no migration.
 
 ### 4. Batches written by size or age
+
 - **`crates/scan/src/pace.rs`:** `BATCH_AGE = 1 s`, `Pacing.batch_age`; `pacing_of` (`crates/scan/src/run.rs:116`) sets it.
 - **`crates/scan/src/walk.rs`:**
   - `Batch` gets `opened: Option<Instant>`, set by small push methods that replace the direct pushes (`:866, 1410, 1455, 1506, 1608, 1646, 1673`).
@@ -142,6 +150,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 - Tests set `batch_age` explicitly: `ZERO` = a batch per folder; an hour = size only.
 
 ### 5. The signal: `Control::catalog_changed` → `Change::Recorded`
+
 - **`crates/jobs/src/control.rs`:** `Family.on_catalog`, `Control::on_catalog_change(hook)`, `Control::catalog_changed()`, set-once and unthrottled, like `on_ledger_change`/`ledger_changed` (`:481-491`).
 - **`crates/model/src/job.rs`:** `Change::Recorded`, documented as "a walk committed rows the views show; it goes on, and `Scanned` says it ended".
 - **`crates/scan/src/walk.rs`:** call `ctl.catalog_changed()`:
@@ -154,13 +163,16 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 - No backend throttle: the event is idempotent, the pump coalesces, and the bus drops oldest.
 
 ### 6. Background reader lanes
+
 **`crates/app/src/reader.rs`:**
+
 - `Reader::start(path, name, Priority)`.
 - `Reading` gets one lazily started lane per refresh target (`catalog-refresh-grid|tree|facets`, `BelowNormal`, `crates/platform/src/priority.rs`).
 - `Reading::refresh_session(Target)` and `Session::cancel(kind)`; `stop` stops the lanes.
 - User reads stay on today's reader, so they never queue behind a background tree or facets read.
 
 ### 7. The refresh scheduler in the controller
+
 - **New `crates/client/src/controller/refresh.rs`** (no clock; `now_ms` in, like `deadlines.rs`).
   - `Target {Grid, Tree, Facets}` and `Cause {Recorded, Scanned, Imported}`. `Imported` doesn't dirty the tree.
   - One `Slot` per target: dirty, in-flight (user or background, generation), landed time, last read/apply time, failures, stats.
@@ -191,6 +203,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 - Bump `REPLAY_FORMAT_VERSION` (`crates/model/src/versions.rs:57`) and re-record `crates/client/tests/replay/session.jsonl`.
 
 ### 8. Background grid list
+
 - **`crates/client/src/grid.rs`:**
   - `request(keep, in_flight, generation, background)`. A background request never takes over a user request in flight; this fixes `:379-386` resetting `keep`/`edited`.
   - Add `in_flight()`, `mark_shown`, and `arrive(..., Hold{viewing, moving})`: a background list is held while the view moves or the viewer is open, a user list only for the viewer, as today (`:437-451`).
@@ -213,6 +226,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
   - Update `QML_FUNCTION_PLACEMENT.md`.
 
 ### 9. Tree without a model reset
+
 - **`crates/client/src/tree.rs`:**
   - `prepare(&self, FolderTree) -> Replacement{…, plan: RowsPlan{removed, inserted, changed}}`, plus `remove_rows`, `swap_in` and `insert_rows`.
   - Expansion is carried by key, as now (`:86-93`).
@@ -225,13 +239,17 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
   - `refresh()` reads on the tree lane with its own ticket and no reveal. `ui.tree.read` logs the inserted/removed/changed counts.
 
 ### 10. Facets on the scheduler
+
 **`crates/desktop-search/src/filters.rs`:**
+
 - `count_facets` (`:251`) reports `controller::facets_asked()`.
 - New `refresh_counts()` keeps the counts shown (no `supersede`/`ask_facets`) and reads on the facets lane.
 - `counted()` → `Event::FacetsCounted`.
 
 ### 11. The pump
+
 **`crates/desktop-library/src/library.rs`:**
+
 - `Changes` gets `recorded`.
 - `on_pass` reports `LibraryChanged(Recorded|Scanned|Imported)` through a new `desktop-shared::controller::report(event)`, which queues into `Shell::dispatch` and re-arms the timer (`crates/desktop/src/shell.rs:756`).
 - `scanned` keeps `set_scan_pending(false)` + `load_roots()`. `Recorded` touches neither.
@@ -239,6 +257,7 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 - The QML `onScanned`/`onImported` handlers and those signals are removed (`Main.qml:180-181`, `library_bridge.rs:43`).
 
 ### 12. Tracing
+
 - **New `desktop-shared::refresh_trace`:** one INFO `ui.refresh` span per target.
   - Opened with `target, reason, causes, absorbed, waited_ms, spacing_ms`.
   - Closed with `read_ms, apply_ms, items, outcome{shown, held, failed, superseded}`.
@@ -247,7 +266,9 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 - Scan side: the fields in step 4. Document them in `docs/reference/LOGGING.md`.
 
 ### 13. Docs
+
 **In code:**
+
 - `crates/catalog/src/pair.rs` module docs (`:1-28`) and `Pairing`;
 - `crates/scan/src/lib.rs` (`:13-43`), the `crates/scan/src/walk.rs` header (a new "Batches" section), `crates/scan/src/pace.rs`;
 - `crates/catalog/src/writers.rs:55,547`, `crates/catalog/src/tx.rs:83`, `seen_count.rs`;
@@ -255,12 +276,14 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 - `crates/client/src/tree.rs`, `crates/client/src/controller.rs`, `crates/app/src/reader.rs`.
 
 **Plans:**
+
 - `GUI_THREAD_PLAN.md:996-999` and R3 `:490-498`: superseded by the scheduler.
 - `DECODE_ONCE_PLAN.md:936-941`: the tree refresh is per change, adaptive, not per `Round`.
 - `BOUNDED_MEMORY_PLAN.md:1735-1743` (stamp rule), `:1783`, `:1811`, and row 7.11 (`folders.present` now read).
 - `OPEN_ITEMS.md:148` (cause closed: rows are hidden and not imported until settled) and `:161`.
 
 ### 14. Measure, then fix the constants
+
 - Use the synthetic scan bench (`pg_scan::scan_with`, feature `bench`) for the batch hold time with settling and asking, and the `scan.batch_settle`/`scan.batch_ask` tallies, against the existing 200k-walk hold-bound test (`crates/scan/src/tests.rs:874`).
 - If settling pushes holds toward the bound, settle in a second tx right after the commit; the hide rule keeps the gap invisible.
 - In an offscreen run (step 15), read the `ui.refresh` read/apply times and confirm or adjust `BATCH_AGE`, the floors, `K_READ`, `K_APPLY` and the 15 s budget. Record them in the plan's Status table.
@@ -272,12 +295,14 @@ Settle at commit time exactly the fresh rows whose end-of-walk outcome is alread
 Build and test natively on Windows with plain `cargo` from PowerShell (no QT_DIR/PG_QT_DIR/PATH changes). Batch the checks after the fixes, not after each one. Lint and check-linux run only if asked.
 
 **Catalog (`cargo test -p pg-catalog`):**
+
 - `settle_batch` unit tests: a new file at a free place clears in its batch; a live unseen row at the name defers, and tier 3 at the end replaces it; renumbered rows are deferred and hidden, the old row shown, then rebound at the end; a displaced row with one link is replaced in-batch; one with two links defers; two displaced rows are ambiguous and cleared; a possible move origin defers, and tier 2 rebinds it; a clear stamps `changed`.
 - **Equivalence property test** (`crates/testrng`): random old rows (live, missing, displaced; 2-3 volumes; created known or unknown; 1-2 links) and random walks split into random batches. "commit + end pairing" and "commit_batch + end pairing" must give the same canonical dump: files without seq/changed, links without ids, children tables, pairing totals, and the union of replaced/deleted ids. This is the gate for step 2.
 - Browse/import: unsettled rows hidden from the grid, hidden count, facets and tree under both path rules; unpaired-with-data rows stay visible; the import skips unsettled rows; the tree from `folders.present` equals the old count query on fixtures.
 - A moved folder's grandchild links take the new `mid` (the cascade).
 
 **Scan (`cargo test -p pg-scan`):**
+
 - On-disk catalog, 0 workers, `TreeListing::on_listing` opening a second connection: earlier folders' rows are visible and none unsettled.
 - A renumbered volume lists each file once mid-walk.
 - The hook fires per view-changing batch, and 0 times on an unchanged rescan.
@@ -287,11 +312,13 @@ Build and test natively on Windows with plain `cargo` from PowerShell (no QT_DIR
 - The 200k hold-bound test still passes.
 
 **Jobs/library:**
+
 - The `Control` catalog hook is set once and shared by the lanes.
 - The runner wiring publishes `Recorded`, not `Scanned`.
 - An integration test via `Runner::start_with_drives` with a subscribed bus: `Recorded` arrives before `Scanned`.
 
 **Client (`cargo test -p pg-client`):**
+
 - Scheduler tests with a fake clock: coalescing, landing + spacing, a slow read widens the gap, a terminal cause uses the floor, the 15 s budget, failure backoff, user-read absorb, unshown facets, `pending()` excluding viewer holds.
 - Controller tests (new `tests/controller/refresh.rs`): a background refresh keeps a waiting reveal and never lists a half-typed query; a user read supersedes and is never superseded; the viewer defers and closing issues; no tree refresh before `Started`; `Flush` issues nothing; generations rise.
 - Tree law (`tests/tree_laws.rs`): applying removed (desc), swap, then inserted (asc) to the old rows gives the new rows, every range is in bounds, `changed` is exact, and ops ≤ V_old+V_new. Collapse-all stays collapsed; the first tree auto-opens.
@@ -301,6 +328,7 @@ Build and test natively on Windows with plain `cargo` from PowerShell (no QT_DIR
 **QML (`tools/qmltest.py`):** `keepAt` keeps the top row's offset across inserts above; `wheeling` and `moving`; inserts above keep the visible delegates and `currentIndex`.
 
 **End to end (offscreen, scratch only):**
+
 - Set `QT_QPA_PLATFORM=offscreen` and point `PG_HOME`/`PG_CATALOG_DIR`/`PG_PREFS` at a scratch dir. Generate a synthetic library of about 50k small images over about 2k folders. Never use `D:/PhotoGallery` or the real catalog.
 - Run with `--add-folder=<scratch lib>` and debug logging. In the log, check:
   - `scan batch written` about once a second with `settled ≈ new files`;

@@ -71,7 +71,11 @@ impl ScanLease<'_> {
             .optional()?;
         let Some(found) = found else { return Ok(Probe::Changed { prior: None }) };
         if found.folder == relist.folder {
-            let rows = FolderRows { mark: relist.mark, mid: relist.mid, rows: BTreeMap::from([keyed(key, found.row.clone())]) };
+            let rows = FolderRows {
+                mark: relist.mark,
+                mid: relist.mid,
+                rows: BTreeMap::from([keyed(key, found.row.clone())]),
+            };
             if let Some(row) = rows.unchanged(f) {
                 return Ok(Probe::Unchanged(row));
             }

@@ -88,7 +88,12 @@ fn on<S: AsRef<str> + Clone>(volume: u64, tree: &[(S, Vec<TreeEntry>)]) -> Vec<(
 }
 
 /// [`run::walk`] of the folder at the fake full path `full`, the tree answering for the disk (`TreeListing::holds`).
-fn walk(catalog: &mut Catalog, full: &RulePath, ctl: &Control, lister: &mut TreeListing) -> Result<ScanStats, ScanError> {
+fn walk(
+    catalog: &mut Catalog,
+    full: &RulePath,
+    ctl: &Control,
+    lister: &mut TreeListing,
+) -> Result<ScanStats, ScanError> {
     let mut holds = lister.holds();
     run::walk(catalog, &at(full), full, ctl, lister, &mut holds)
 }
@@ -1278,7 +1283,11 @@ fn a_relist_that_fails_after_its_subfolders_drops_them_whatever_spilled() {
             walk_paced(&mut c, &fake_root(), &Control::new(), &mut lister, streamed(0, frames_ram)).unwrap()
         });
         assert!(stats.complete, "frames_ram {frames_ram}");
-        assert_eq!((stats.errors, stats.files), (1, 3), "frames_ram {frames_ram}: r.jpg, s.jpg and a.jpg; nothing below s");
+        assert_eq!(
+            (stats.errors, stats.files),
+            (1, 3),
+            "frames_ram {frames_ram}: r.jpg, s.jpg and a.jpg; nothing below s"
+        );
         assert_eq!(c.status().unwrap().files, 3, "frames_ram {frames_ram}");
         assert!(!records_mention(&records, "flow imbalance"), "frames_ram {frames_ram}: the flows balance");
     }

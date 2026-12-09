@@ -178,12 +178,26 @@ impl Pool {
     pub(crate) fn discard_children(&self, parent: &Key) {
         let under = |key: &Key| key.len() > parent.len() && key.starts_with(parent);
         let mut st = self.lock();
-        let pending: Vec<Key> = st.pending.range(parent.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(parent)).filter(|k| under(k)).cloned().collect();
+        let pending: Vec<Key> = st
+            .pending
+            .range(parent.clone()..)
+            .map(|(k, _)| k)
+            .take_while(|k| k.starts_with(parent))
+            .filter(|k| under(k))
+            .cloned()
+            .collect();
         for key in &pending {
             st.pending.remove(key);
         }
         st.taken.retain(|key, _| !under(key));
-        let held: Vec<Key> = st.results.range(parent.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(parent)).filter(|k| under(k)).cloned().collect();
+        let held: Vec<Key> = st
+            .results
+            .range(parent.clone()..)
+            .map(|(k, _)| k)
+            .take_while(|k| k.starts_with(parent))
+            .filter(|k| under(k))
+            .cloned()
+            .collect();
         for key in &held {
             st.take_result(key);
         }
@@ -314,7 +328,11 @@ mod tests {
             device: None,
             created: None,
         };
-        Outcome::Inline(Listed { rows: pg_catalog::FolderRows::default(), entries: (0..entries).map(entry).collect(), ignored: 0 })
+        Outcome::Inline(Listed {
+            rows: pg_catalog::FolderRows::default(),
+            entries: (0..entries).map(entry).collect(),
+            ignored: 0,
+        })
     }
 
     /// A worker's claim of the next folder, which must be `key`, and its delivery of `outcome`.

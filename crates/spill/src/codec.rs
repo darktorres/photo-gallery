@@ -414,9 +414,8 @@ mod tests {
     fn frame_strategy() -> impl Strategy<Value = Frame> {
         let name =
             vec(prop_oneof![any::<u16>(), 0x4E00u16..0x9FFF, Just(0xD800u16), Just(0xDC00u16), 0x41u16..0x5B,], 0..40);
-        (any::<u64>(), any::<u64>(), name, 0..=CALLER_FLAGS, any::<u64>(), proptest::option::of(any::<u64>())).prop_map(
-            |(volume, id, name, flags, extra, aux)| Frame { volume, id, name, flags, extra, aux },
-        )
+        (any::<u64>(), any::<u64>(), name, 0..=CALLER_FLAGS, any::<u64>(), proptest::option::of(any::<u64>()))
+            .prop_map(|(volume, id, name, flags, extra, aux)| Frame { volume, id, name, flags, extra, aux })
     }
 
     /// Every block of `frames`, in order.
@@ -488,7 +487,8 @@ mod tests {
     // A block closes at the encoder's most frames, and on the caller's word; each closed block decodes to its own frames.
     #[test]
     fn a_block_closes_at_its_frame_count_and_when_closed() {
-        let frame = |i: u64| Frame { volume: 1, id: i, name: format!("f{i}").encode_utf16().collect(), ..Frame::default() };
+        let frame =
+            |i: u64| Frame { volume: 1, id: i, name: format!("f{i}").encode_utf16().collect(), ..Frame::default() };
         let mut encoder = BlockEncoder::with_max_frames(3);
         let mut blocks = Vec::new();
         for i in 0..7 {

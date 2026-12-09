@@ -44,7 +44,9 @@ pub(crate) const WALKS_NEED: &[&str] = &["files_present_order", "files_seq"];
 /// migration, does not).
 fn has_table(conn: &Connection) -> Result<bool> {
     Ok(conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'deferred_ddl')")?
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'deferred_ddl')",
+        )?
         .query_row([], |r| r.get(0))?)
 }
 
@@ -63,7 +65,8 @@ pub(crate) fn missing(conn: &Connection) -> Result<Vec<(String, String)>> {
 /// Checks that none of the indexes `needs` names is set aside: [`Error::IndexesSetAside`] names those that are. The reads
 /// that need one call it before they read, so their pass is skipped for the run rather than failed or left scanning.
 pub(crate) fn gate(conn: &Connection, needs: &[&str]) -> Result<()> {
-    let owed: Vec<String> = missing(conn)?.into_iter().map(|(_, name)| name).filter(|n| needs.contains(&n.as_str())).collect();
+    let owed: Vec<String> =
+        missing(conn)?.into_iter().map(|(_, name)| name).filter(|n| needs.contains(&n.as_str())).collect();
     if owed.is_empty() { Ok(()) } else { Err(Error::IndexesSetAside { names: owed }) }
 }
 
@@ -73,7 +76,12 @@ impl ScanLease<'_> {
     /// on a catalog with files, or with an index already set aside (another walk's, or a crashed one's that `prepare` has
     /// not made yet).
     pub fn set_aside_indexes(&self) -> Result<Vec<String>> {
-        let span = pg_span::pg_span!(tracing::Level::INFO, "scan.defer", scan_id = self.id().get(), set_aside = tracing::field::Empty);
+        let span = pg_span::pg_span!(
+            tracing::Level::INFO,
+            "scan.defer",
+            scan_id = self.id().get(),
+            set_aside = tracing::field::Empty
+        );
         let _entered = span.enter();
         let tx = write_transaction(&self.conn)?;
         self.held().hold(&tx)?;
@@ -86,7 +94,9 @@ impl ScanLease<'_> {
         let mut names = Vec::new();
         for &name in DEFERRABLE {
             let sql: Option<String> = tx
-                .query_row("SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = ?1", [name], |r| r.get(0))
+                .query_row("SELECT sql FROM main.sqlite_schema WHERE type = 'index' AND name = ?1", [name], |r| {
+                    r.get(0)
+                })
                 .optional()?;
             let Some(sql) = sql else { continue };
             tx.execute(
@@ -223,9 +233,11 @@ mod tests {
     fn present(c: &Catalog) -> Vec<String> {
         let has = |name: &&&str| -> bool {
             c.conn
-                .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)", [**name], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    [**name],
+                    |r| r.get(0),
+                )
                 .unwrap()
         };
         let mut names: Vec<String> = DEFERRABLE.iter().filter(has).map(|name| (*name).to_string()).collect();
@@ -256,7 +268,10 @@ mod tests {
         let other = Catalog::open(&path, RULES, Role::Lane).expect("set aside, not drift: the catalog opens");
 
         let import = other.import_cursor(&VolumeSet::All).err().unwrap();
-        assert!(matches!(&import, Error::IndexesSetAside { names } if names == &["files_to_import".to_string()]), "{import:?}");
+        assert!(
+            matches!(&import, Error::IndexesSetAside { names } if names == &["files_to_import".to_string()]),
+            "{import:?}"
+        );
         assert!(skip_while_upgrading(other.import_cursor(&VolumeSet::All)).unwrap().is_none(), "the pass is skipped");
         assert!(skip_while_upgrading(other.placeholders_cursor(&VolumeSet::All)).unwrap().is_none());
         assert!(skip_while_upgrading(other.walks_ready()).unwrap().is_none());

@@ -143,7 +143,8 @@ pub(crate) fn lease<'c>(c: &'c mut Catalog, scan: ScanId, root: &Location) -> Ma
 pub(crate) fn listed(c: &Catalog, folder: &Location, listed: &[(FileIdentity, &str)]) -> Vec<Option<Prior>> {
     let rows = c.folder_rows(folder).unwrap();
     let names: Vec<Name> = listed.iter().map(|(_, name)| Name::from(*name)).collect();
-    let listed: Vec<(FileIdentity, &Name)> = listed.iter().zip(&names).map(|((identity, _), name)| (*identity, name)).collect();
+    let listed: Vec<(FileIdentity, &Name)> =
+        listed.iter().zip(&names).map(|((identity, _), name)| (*identity, name)).collect();
     c.prior_states(&rows, &listed).unwrap()
 }
 

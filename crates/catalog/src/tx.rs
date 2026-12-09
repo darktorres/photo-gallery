@@ -8,10 +8,10 @@ use pg_model::location::Location;
 use pg_model::rules::PathRules;
 use pg_span::Class;
 
+use crate::batch::background_transaction;
 use crate::core::Catalog;
 use crate::error::Result;
 use crate::seen_count::{Marks, SeenCount};
-use crate::batch::background_transaction;
 use crate::transaction::WriteTx;
 use crate::writers::{AnalysisWriter, BordersWriter, LedgerWriter, PairsWriter, PlaceholderWriter, ScanWriter};
 

@@ -134,7 +134,11 @@ pub fn present_links(c: &Catalog) -> Result<Vec<(LinkId, FileId, String)>> {
     let mut stmt = c.conn.prepare("SELECT id, file_id, name FROM links WHERE missing = 0 ORDER BY id")?;
     let rows = stmt.query_map([], |r| {
         let name: Vec<u8> = r.get(2)?;
-        Ok((LinkId::new(r.get(0)?), FileId::new(r.get(1)?), pg_model::name::Name::from_raw(&name).display().into_owned()))
+        Ok((
+            LinkId::new(r.get(0)?),
+            FileId::new(r.get(1)?),
+            pg_model::name::Name::from_raw(&name).display().into_owned(),
+        ))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }

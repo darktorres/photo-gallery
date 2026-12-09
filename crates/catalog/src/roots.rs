@@ -44,6 +44,7 @@ use pg_model::root::Root;
 use pg_model::rules::PathRules;
 use pg_span::{Class, Counts, TallyHandle};
 
+use crate::batch::background_transaction;
 use crate::convert::identity_to_sql;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
@@ -55,7 +56,6 @@ use crate::scan_lease::ScanLease;
 use crate::seen::folder_rows_upto_on;
 use crate::seen_count::Marks;
 use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
-use crate::batch::background_transaction;
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::tree;
 use crate::types::{
@@ -1472,7 +1472,8 @@ mod tests {
         };
 
         let first = begin(&mut c, &root);
-        let ((), records) = pg_testkit::capture(|| with_ceiling(19, || record_in(&mut c, first, r"D:\r", r"D:\r", "a.jpg", 7)));
+        let ((), records) =
+            pg_testkit::capture(|| with_ceiling(19, || record_in(&mut c, first, r"D:\r", r"D:\r", "a.jpg", 7)));
         assert_eq!(held_at(19, &records), 1, "the walk's batch");
         lease(&mut c, first, &root).mark_missing(&[]).unwrap();
 
@@ -1489,7 +1490,8 @@ mod tests {
 
         // A walk that saw neither file: the sweep marks them.
         let third = begin(&mut c, &root);
-        let (marked, records) = pg_testkit::capture(|| with_ceiling(29, || lease(&mut c, third, &root).mark_missing(&[])));
+        let (marked, records) =
+            pg_testkit::capture(|| with_ceiling(29, || lease(&mut c, third, &root).mark_missing(&[])));
         assert_eq!(marked.unwrap(), 2);
         assert!(held_at(29, &records) >= 1, "the sweep's marks");
     }

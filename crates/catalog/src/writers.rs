@@ -605,7 +605,17 @@ impl<'tx> ScanWriter<'tx> {
         let kind = f.ext.kind().code();
         let hit = known
             .query_row(
-                params![volume, file_ref, kind, folder.id.get(), f.name.as_bytes(), f.ext.code(), f.size, f.mtime, folder.mid],
+                params![
+                    volume,
+                    file_ref,
+                    kind,
+                    folder.id.get(),
+                    f.name.as_bytes(),
+                    f.ext.code(),
+                    f.size,
+                    f.mtime,
+                    folder.mid
+                ],
                 |r| {
                     let link: Option<i64> = r.get(4)?;
                     Ok(Hit {
@@ -1568,8 +1578,10 @@ mod tests {
         assert_eq!(record_name(&mut c, scan, identity, "c.jpg", b_left), Recorded::Changed);
         assert_eq!(record_name(&mut c, scan, identity, "a.jpg", b_left), Recorded::Same);
         assert_eq!(links(&c), [(a, "a.jpg".to_string()), (b, "c.jpg".to_string())], "c.jpg is b.jpg's entry, renamed");
-        let renamed: i64 =
-            c.conn.query_row("SELECT count(*) FROM files_log WHERE kind = 'renamed' AND link_id = ?1", [b], |r| r.get(0)).unwrap();
+        let renamed: i64 = c
+            .conn
+            .query_row("SELECT count(*) FROM files_log WHERE kind = 'renamed' AND link_id = ?1", [b], |r| r.get(0))
+            .unwrap();
         assert_eq!(renamed, 1, "logged as the entry's rename");
     }
 

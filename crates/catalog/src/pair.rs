@@ -38,6 +38,7 @@ use pg_model::rules::PathRules;
 use pg_span::{Class, Counts, TallyHandle};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::batch::background_transaction;
 use crate::core::Catalog;
 use crate::error::{Error, Result};
 use crate::lease::HeldLease;
@@ -45,7 +46,6 @@ use crate::roots::ensure_seen;
 use crate::scan_lease::ScanLease;
 use crate::seen_count::SeenCount;
 use crate::subtree::SkipCover;
-use crate::batch::background_transaction;
 use crate::types::{SWEEP_BATCH, Subtree, stored_location, under_params};
 
 mod coverage;

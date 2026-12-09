@@ -595,7 +595,10 @@ fn narrow(units: Vec<u16>) -> Result<Vec<Unit>> {
 /// The codec's units as the name's native units ([`wide`]'s inverse): a unit past a byte is corrupt.
 #[cfg(not(windows))]
 fn narrow(units: Vec<u16>) -> Result<Vec<Unit>> {
-    units.into_iter().map(|unit| Unit::try_from(unit).map_err(|_| Error::invalid("a walk frame in the spill is corrupt"))).collect()
+    units
+        .into_iter()
+        .map(|unit| Unit::try_from(unit).map_err(|_| Error::invalid("a walk frame in the spill is corrupt")))
+        .collect()
 }
 
 #[cfg(test)]
@@ -607,7 +610,11 @@ mod tests {
     /// The root's frame: D:\r, on volume 3, device 7.
     fn root() -> Frame<()> {
         let path = RulePath { anchor: Name::from("D:"), parts: vec![Name::from("r")] };
-        Frame { job: Job { key: Vec::new(), path, device: Some(7), volume: 3, chain: Vec::new() }, dir: None, pooled: false }
+        Frame {
+            job: Job { key: Vec::new(), path, device: Some(7), volume: 3, chain: Vec::new() },
+            dir: None,
+            pooled: false,
+        }
     }
 
     /// The child `name` (file ID `id`, place `at`) of the folder the walk is in, on volume 3, pooled.
@@ -648,7 +655,11 @@ mod tests {
             assert_eq!(order, want, "limit {limit}");
             if limit < 21 {
                 assert!(frames.counts().spills > 0, "limit {limit} spilled");
-                assert_eq!(frames.counts().spilled, frames.counts().unspilled, "limit {limit}: every spilled frame came back");
+                assert_eq!(
+                    frames.counts().spilled,
+                    frames.counts().unspilled,
+                    "limit {limit}: every spilled frame came back"
+                );
             }
         }
     }
@@ -670,13 +681,24 @@ mod tests {
             frames.push(&pool, child("y", 21, 1)).unwrap();
             let y = frames.pop(&pool).unwrap().unwrap();
             assert_eq!(y.job.key, vec![u64::MAX - 1, u64::MAX - 1]);
-            assert_eq!(y.job.path.parts.iter().map(|n| n.display().into_owned()).collect::<Vec<_>>(), ["r", "bé😀", "y"]);
-            assert_eq!((y.job.device, y.job.chain.clone()), (Some(9), vec![(3, 11), (3, 21)]), "the device is inherited");
+            assert_eq!(
+                y.job.path.parts.iter().map(|n| n.display().into_owned()).collect::<Vec<_>>(),
+                ["r", "bé😀", "y"]
+            );
+            assert_eq!(
+                (y.job.device, y.job.chain.clone()),
+                (Some(9), vec![(3, 11), (3, 21)]),
+                "the device is inherited"
+            );
             let x = frames.pop(&pool).unwrap().unwrap();
             assert_eq!((x.job.key, x.job.chain), (vec![u64::MAX - 1, u64::MAX], vec![(3, 11), (3, 20)]));
             // b and its children are done: a's parent is the root again.
             let a = frames.pop(&pool).unwrap().unwrap();
-            assert_eq!((a.job.key, a.job.device, a.job.chain), (vec![u64::MAX], Some(7), vec![(3, 10)]), "limit {limit}");
+            assert_eq!(
+                (a.job.key, a.job.device, a.job.chain),
+                (vec![u64::MAX], Some(7), vec![(3, 10)]),
+                "limit {limit}"
+            );
             assert!(frames.pop(&pool).unwrap().is_none());
         }
     }
@@ -772,7 +794,11 @@ mod tests {
             assert_eq!(frames.count(), 1, "limit {limit}");
             assert_eq!(frames.counts().dropped, 12);
             let c = frames.counts();
-            assert_eq!(c.spilled, c.unspilled + c.spill_dropped + frames.spilled_len(), "limit {limit}: the spill balances");
+            assert_eq!(
+                c.spilled,
+                c.unspilled + c.spill_dropped + frames.spilled_len(),
+                "limit {limit}: the spill balances"
+            );
             if limit < 12 {
                 assert!(c.spill_dropped > 0, "limit {limit}: spilled children were dropped unread");
             }

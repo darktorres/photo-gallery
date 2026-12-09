@@ -367,8 +367,9 @@ impl<'a> Prepare<'a> {
         if !crate::deferred::orphaned(&conn)?.is_empty() {
             progress.phase(PreparePhase::Index);
             pg_span::note("making the indexes a walk set aside");
-            crate::deferred::build_orphaned(&conn)
-                .map_err(|e| Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e))?;
+            crate::deferred::build_orphaned(&conn).map_err(|e| {
+                Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e)
+            })?;
         }
         pg_span::note("checking the schema");
         if let Some(why) = mismatch(&conn, current_schema)? {

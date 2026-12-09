@@ -893,18 +893,19 @@ const REPLACED_BY: &str = concat!(
 
 /// Tier 2's candidates: the files with the fresh row's file ID, size, mtime and extension (their link's, `file_link!`) on
 /// the volumes this scan did not see (`?3`, a `rarray`), that the walk did not see either, under the root. A seek of the
-/// identity index per volume.
+/// identity index per volume. The subtree is tested per candidate through its link's folder (`link_folder_under_root!`):
+/// this runs once per fresh row.
 const MOVED: &str = concat!(
-    "SELECT files.id, files.volume, l.folder_id, (SELECT path_key FROM folders WHERE id = l.folder_id)
+    "SELECT files.id, files.volume, l.folder_id, lf.path_key
      FROM files JOIN links l ON l.id = ",
     file_link!("files"),
+    " ",
+    link_folder_under_root!(),
     " WHERE files.volume IN rarray(?3) AND files.file_ref = ?4
      AND files.size = ?5 AND files.mtime = ?6 AND l.ext = ?7 AND (files.created IS NULL OR ?8 IS NULL OR files.created = ?8)
      AND ",
     not_seen!(),
-    " AND files.id <> ?9 AND l.folder_id IN (",
-    under_root!(),
-    ") ORDER BY files.id"
+    " AND files.id <> ?9 ORDER BY files.id"
 );
 
 /// Every volume with a file row, by an index seek per volume on the identity index (volume, file_ref): the cost is
@@ -921,6 +922,20 @@ fn all_volumes(tx: &Transaction) -> Result<Vec<i64>> {
     Ok(volumes)
 }
 
+/// [`fresh_rows`]' statement: ?1 and ?2 the root's key range, ?3 the id to start after, ?4 the batch's size.
+const FRESH_ROWS: &str = concat!(
+    "SELECT files.id, files.volume, files.file_ref, files.created, l.folder_id, l.name, l.ext,
+            files.kind, l.size, l.mtime, l.mid, lf.path_key
+     FROM temp.scan_seen s CROSS JOIN files ON files.id = s.id JOIN links l ON l.id = ",
+    file_link!("files"),
+    " ",
+    link_folder_under_root!(),
+    " WHERE s.unpaired = 1 AND files.unpaired = 1 AND files.volume IS NOT NULL AND s.id > ?3
+       AND NOT ",
+    has_children!(),
+    " ORDER BY s.id LIMIT ?4"
+);
+
 /// The fresh rows of the root that this scan saw (the walk's set, unpaired), with an identity and no children: the rows to
 /// pair, the next batch of them, at most [`SWEEP_BATCH`] with an id after `after`, by id. A row with children is counted
 /// by [`crate::scan_lease::ScanLease::pair_after_scan`] and left alone. A fresh row the scan did not see may be in a folder it did not list,
@@ -933,20 +948,12 @@ fn all_volumes(tx: &Transaction) -> Result<Vec<i64>> {
 /// `CROSS JOIN` keeps the set as the outer loop. With a plain `JOIN` the planner drove the query from the folder's
 /// files and sorted every match for each batch: the cost grew with the square of the library (12.9 s for 85,071 rows
 /// in 172 batches of 500, the batch size of that run, against 0.27 s with the set outside).
+///
+/// The root's subtree is tested per row through the link's folder (`link_folder_under_root!`), not with an `IN` list of
+/// the root's folders, which SQLite built again on each of the statement's runs (two a batch): 42 ms a batch of 1,000
+/// at 5M files in 29k folders, against 1.7 ms (`docs/plans/FAST_FIRST_IMPORT_PLAN.md`, Results).
 fn fresh_rows(conn: &Connection, under: &Subtree, after: i64, limit: usize) -> Result<Vec<Fresh>> {
-    let mut stmt = conn.prepare_cached(concat!(
-        "SELECT files.id, files.volume, files.file_ref, files.created, l.folder_id, l.name, l.ext,
-                files.kind, l.size, l.mtime, l.mid,
-                (SELECT path_key FROM folders WHERE id = l.folder_id)
-         FROM temp.scan_seen s CROSS JOIN files ON files.id = s.id JOIN links l ON l.id = ",
-        file_link!("files"),
-        " WHERE s.unpaired = 1 AND files.unpaired = 1 AND files.volume IS NOT NULL AND s.id > ?3
-           AND l.folder_id IN (",
-        under_root!(),
-        ") AND NOT ",
-        has_children!(),
-        " ORDER BY s.id LIMIT ?4"
-    ))?;
+    let mut stmt = conn.prepare_cached(FRESH_ROWS)?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = stmt
         .query_map(params![under.key, under.upper, after, limit], |r| {
@@ -1339,7 +1346,11 @@ mod tests {
         let after = links(&c);
         assert_eq!(count(&c), 1, "one file: {after:?}");
         assert_eq!(after.first(), Some(&(old_a, old, "a.jpg".to_string())), "a.jpg keeps its entry: {after:?}");
-        assert_eq!(after.get(1).map(|l| (l.1, l.2.as_str())), Some((old, "b.jpg")), "b.jpg is the old row's: {after:?}");
+        assert_eq!(
+            after.get(1).map(|l| (l.1, l.2.as_str())),
+            Some((old, "b.jpg")),
+            "b.jpg is the old row's: {after:?}"
+        );
         let old_b = after.get(1).map(|l| l.0).unwrap();
         // Renumbered again with both names: each keeps its entry.
         let third = begin(&mut c);
@@ -1990,6 +2001,10 @@ mod tests {
         let jpg = Ext::of("jpg").unwrap().code();
         let plan = raw::query_plan(&c, MOVED, params![b"".to_vec(), None::<Vec<u8>>, unseen, 7, 10, 100, jpg, 5, 0]);
         assert!(plan.contains("(volume=? AND file_ref=?)") && !plan.contains("SCAN files"), "{plan}");
+        // The subtree is the candidate's folder, by its id: no list of the root's folders built on each run (the plan's one
+        // list is the unseen volumes' `rarray`).
+        assert!(plan.contains("SEARCH lf USING INTEGER PRIMARY KEY (rowid=?)"), "{plan}");
+        assert!(!plan.contains("folders_path_key") && !plan.contains("SEARCH folders"), "{plan}");
         let tx = c.conn.unchecked_transaction().unwrap();
         // The files' one volume (serial 1), interned after the folder's (the test drive's).
         let files_volume: i64 = tx.query_row("SELECT id FROM volumes WHERE serial = 1", [], |r| r.get(0)).unwrap();
@@ -1997,6 +2012,24 @@ mod tests {
         drop(tx);
         let plan = raw::query_plan(&c, "SELECT min(volume) FROM files WHERE volume > ?1", [1]);
         assert!(plan.contains("SEARCH files USING COVERING INDEX"), "{plan}");
+    }
+
+    /// A batch of fresh rows is a seek in the walk's set from the batch's start, each row's file, link and folder by
+    /// their ids: the set stays the outer loop, and the root's subtree is the link's folder's key, not a list of the
+    /// root's folders built on each of the statement's runs (which made the pairing cost batches × folders).
+    #[test]
+    fn a_batch_of_fresh_rows_seeks_the_set_and_tests_each_rows_folder() {
+        use crate::fixture::raw;
+        let mut c = catalog(PathRules::Windows);
+        let scan = begin(&mut c);
+        found(&mut c, scan, 1, 7, "a.jpg", 10, Some(5));
+        let plan = raw::query_plan(&c, FRESH_ROWS, params![b"".to_vec(), None::<Vec<u8>>, 0, 500]);
+        assert!(plan.starts_with("SEARCH s USING COVERING INDEX scan_seen_unpaired (id>?)"), "{plan}");
+        assert!(plan.contains("SEARCH lf USING INTEGER PRIMARY KEY (rowid=?)"), "{plan}");
+        assert!(
+            !plan.contains("LIST SUBQUERY") && !plan.contains("folders_path_key") && !plan.contains("SCAN"),
+            "{plan}"
+        );
     }
 
     /// Tier 1's and the replacement's name lookups seek the merged folder's name index (`links_mn`), by its key, for

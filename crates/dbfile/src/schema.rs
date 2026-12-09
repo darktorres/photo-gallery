@@ -103,6 +103,17 @@ impl Schema {
         self.objects.is_empty()
     }
 
+    /// This schema without the objects `left_out` names, each by its kind and name (`index`, `files_seq`): the schema
+    /// expected of a file that set them aside for a while (a catalog's walk drops some indexes for its run). A name the
+    /// schema doesn't have is passed over.
+    pub fn without<'n>(&self, left_out: impl IntoIterator<Item = (&'n str, &'n str)>) -> Schema {
+        let mut schema = self.clone();
+        for (kind, name) in left_out {
+            schema.objects.remove(&(kind.to_string(), name.to_string()));
+        }
+        schema
+    }
+
     /// The first difference between this schema (the file's) and `expected`, in this order: the objects of `expected`
     /// that are missing or changed, the objects this schema has that `expected` doesn't, then the seeded keys. `None`
     /// when they are the same.
@@ -224,6 +235,18 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(sql).unwrap();
         conn
+    }
+
+    /// A schema without an object expects a file that lacks it, and still expects the rest; a name it doesn't have is
+    /// passed over.
+    #[test]
+    fn a_schema_without_an_object_expects_a_file_that_lacks_it() {
+        let whole = Schema::read(&db("CREATE TABLE t(a INTEGER); CREATE INDEX t_a ON t(a);"), &[]).unwrap();
+        let lacking = Schema::read(&db("CREATE TABLE t(a INTEGER);"), &[]).unwrap();
+        assert_eq!(lacking.difference(&whole), Some(Difference::Missing { kind: "index".into(), name: "t_a".into() }));
+        assert_eq!(lacking.difference(&whole.without([("index", "t_a"), ("index", "none")])), None);
+        let neither = Schema::read(&db("CREATE TABLE u(a INTEGER);"), &[]).unwrap();
+        assert!(neither.difference(&whole.without([("index", "t_a")])).is_some(), "the table is still expected");
     }
 
     #[test]

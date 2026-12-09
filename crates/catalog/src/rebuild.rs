@@ -1004,10 +1004,11 @@ pub(crate) const CARRIED: &[&str] = &[
 ];
 
 /// The tables whose rows hold only while the processes that wrote them run: a rebuilt catalog starts without them. The
-/// scan leases (no walk runs across a rebuild, which needs the catalog to itself).
+/// scan leases (no walk runs across a rebuild, which needs the catalog to itself), and the objects a walk set aside
+/// (`deferred_ddl`: a rebuild makes every object of the schema).
 /// (Only the test of `CARRIED` reads it: a rebuild copies none of these, so outside the tests the list has no reader.)
 #[cfg(test)]
-pub(crate) const TRANSIENT: &[&str] = &["scan_leases"];
+pub(crate) const TRANSIENT: &[&str] = &["scan_leases", "deferred_ddl"];
 
 /// The derived tables: a rebuild copies none of their rows, and recomputes them from the carried rows in the Derive phase
 /// (`folders.present`, `counts` and `hash_runs`, D27). `hash_runs` and `counts` are kept by their triggers afterwards.

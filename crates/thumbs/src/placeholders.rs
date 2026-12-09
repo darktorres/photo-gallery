@@ -279,9 +279,14 @@ pub fn run_while(
     // The list is a cursor. Its total is not known before the pass (no counts row holds the owed set): the items it finds
     // make the total, so the phase starts at 0 and grows. Its span ends with the open: the pages are the feed's.
     let pending_span = pg_span::pg_span!(tracing::Level::INFO, "pending.placeholders");
-    let opened = pending_span.in_scope(|| catalog.placeholders_cursor(volumes));
+    let opened = pending_span.in_scope(|| pg_catalog::skip_while_upgrading(catalog.placeholders_cursor(volumes)));
     drop(pending_span);
-    let cursor = opened.map_err(Error::from).map_err(stopped(stats))?;
+    // While a first import's walk has the indexes the list reads set aside, the pass has nothing to do now and is not
+    // complete: the lanes are woken once they are made (`pg_catalog::Error::IndexesSetAside`).
+    let Some(cursor) = opened.map_err(Error::from).map_err(stopped(stats))? else {
+        tracing::debug!(pass = "placeholders", reason = "indexes set aside", "pass.skipped");
+        return Ok(stats);
+    };
     // What a complete pass marks as checked (D-6), and how the list reads: every volume by its changes since its mark, or
     // at least one walked whole. The count is not known before the pass reads it (see above).
     let mark = cursor.placeholder_mark();

@@ -16,6 +16,11 @@
 //!   without their state) and put back after it.
 //! - `rebuild`: after the walk, every index on `files` and `links` is dropped and built again, one at a time, each timed
 //!   with the WAL it wrote; then the set-based recomputes a bulk load would need are timed.
+//! - `nodefer`: the walk keeps its indexes live (V2 off): one file row on another volume, with no link, is written
+//!   before it, so the catalog is not empty and the walk sets nothing aside. Its pairing is still settled: the root
+//!   holds no link.
+//!
+//! The WAL file's size is sampled every 200 ms during the walk; its peak is reported (`WAL peak`).
 //!
 //! - `rescan=PCT`: the first import walks the tree less PCT percent of its files; the timed walk is then the rescan
 //!   of the full tree, which finds them new.
@@ -100,6 +105,7 @@ fn main() -> Result<()> {
             None if option == "notrig" => opts.notrig = true,
             None if option == "rebuild" => opts.rebuild = true,
             None if option == "pairq" => opts.pairq = true,
+            None if option == "nodefer" => opts.nodefer = true,
             _ => return Err(format!("{option}: unknown option\n{usage}").into()),
         }
     }
@@ -169,6 +175,18 @@ fn resume(files: u64, dir: &Path) -> Result<()> {
         stats.changed,
         stats.complete
     ))?;
+    drop_conn(catalog);
+    // After that walk: the indexes a crashed first import set aside are back (the walk makes them as it begins, once the
+    // dead walk's lease has expired), and none is owed.
+    let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
+    let (objects, owed): (i64, i64) = raw.query_row(
+        "SELECT (SELECT count(*) FROM sqlite_schema WHERE tbl_name IN ('files', 'links') AND type IN ('index', 'trigger')
+                 AND sql IS NOT NULL),
+                (SELECT count(*) FROM deferred_ddl)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    say(format!("RESUME after the walk: {objects} indexes and triggers on files and links; {owed} owed"))?;
     Ok(())
 }
 
@@ -188,6 +206,7 @@ struct Opts {
     rescan_pct: Option<u64>,
     second: Option<u64>,
     pairq: bool,
+    nodefer: bool,
 }
 
 fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
@@ -251,19 +270,42 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         raw.execute_batch(&format!("DROP {kind} {name}"))?;
         say(format!("dropped for the walk: {kind} {name}"))?;
     }
+    if opts.nodefer {
+        // One file of another volume, with no link: the catalog is not empty, so the walk sets no index aside.
+        raw.execute_batch(
+            "INSERT INTO volumes(serial) VALUES (424242);
+             INSERT INTO files(volume, file_ref, kind, size, mtime, pending, seq, changed, content_gen)
+             VALUES ((SELECT id FROM volumes WHERE serial = 424242), 1, 1, 1, 1, 1, 0, 0, 1);",
+        )?;
+    }
     drop_conn(raw);
 
     let ctl = Control::new();
     if let Some(Abort::Walk(seconds)) = abort {
         abort_in(seconds);
     }
+    // The WAL's peak during the walk, sampled from its file's size.
+    let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sampler = {
+        let (sampling, wal) = (sampling.clone(), wal_of(&path));
+        std::thread::spawn(move || {
+            let mut peak = 0;
+            while sampling.load(std::sync::atomic::Ordering::Relaxed) {
+                peak = peak.max(file_len(&wal));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            peak
+        })
+    };
     let t = Instant::now();
     let stats = pg_scan::scan_with(&mut catalog, &location, &root, &ctl, &mut tree)?;
     let walk = t.elapsed().as_secs_f64();
+    sampling.store(false, std::sync::atomic::Ordering::Relaxed);
+    let wal_peak = sampler.join().map_err(|_| "the WAL sampler panicked")?;
     drop_conn(catalog);
     drop_conn(tree);
     say(format!(
-        "RESULT walk {walk:.1} s, {:.0} files/s; {} files, {} folders, complete {}; cache {} KiB; dropped {}{}",
+        "RESULT walk {walk:.1} s, {:.0} files/s; {} files, {} folders, complete {}; cache {} KiB; dropped {}{}{}; WAL peak {} MB",
         stats.files as f64 / walk,
         stats.files,
         stats.folders,
@@ -271,6 +313,8 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         cache_kib.unwrap_or(8 * 1024),
         if drop.is_empty() { "-".to_string() } else { drop.join(",") },
         if notrig { "; INSERT triggers off" } else { "" },
+        if opts.nodefer { "; indexes kept live" } else { "" },
+        mb(wal_peak),
     ))?;
 
     let raw = pg_catalog::fixture::open_raw(&path, RULES)?;

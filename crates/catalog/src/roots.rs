@@ -55,6 +55,7 @@ use crate::scan_lease::ScanLease;
 use crate::seen::folder_rows_upto_on;
 use crate::seen_count::Marks;
 use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
+use crate::batch::background_transaction;
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::tree;
 use crate::types::{
@@ -729,7 +730,7 @@ fn write_marks(conn: &Connection, held: HeldLease<'_>, marks: &[(i64, i64)], ste
     }
     let mut write = steps.write.timer();
     write.items(count_u64(marks.len()));
-    let tx = write_transaction(conn)?;
+    let tx = background_transaction(conn)?;
     held.hold(&tx)?;
     let mut marked: u64 = 0;
     {
@@ -787,7 +788,7 @@ fn sweep_ledger(
         seen = seen.saturating_add(count_u64(rows.len()));
         page.items(count_u64(rows.len()));
         pg_span::note(&format!("mark_missing.ledger pages {pages} rows {seen}"));
-        let tx = write_transaction(conn)?;
+        let tx = background_transaction(conn)?;
         held.hold(&tx)?;
         {
             let mut delete = tx.prepare_cached("DELETE FROM folder_failures WHERE id = ?1")?;
@@ -1446,6 +1447,51 @@ mod tests {
         let settled = begin(&mut c, &p(rules, r"D:\r\s"));
         record_in(&mut c, settled, r"D:\r\s", r"D:\r\s", "a.jpg", 8);
         assert_eq!((c.seen.seen(), c.seen.fresh()), (1, 0), "settled: marked, not fresh");
+    }
+
+    /// A walk's batches, its pairing's pages and its sweep's marks are background batches: each begins with the WAL held
+    /// under the ceiling (`batch::background_transaction`, D18), so a long walk's WAL stays bounded though the lane
+    /// checkpoints only at the end of its round. Each is checked with a ceiling of its own, under the WAL it finds.
+    #[test]
+    fn a_walks_batches_pairing_and_sweep_hold_the_wal_under_its_ceiling() {
+        use crate::batch::with_ceiling;
+        let rules = pg_platform::native::PATH_RULES;
+        let dir = pg_testkit::run_folder("scratch_catalog", "walk-wal-ceiling").unwrap();
+        let mut c = Catalog::prepare(&dir.join("catalog.sqlite"), versions(), rules).unwrap();
+        crate::fixture::state::add_folder(&c, 1, &spelled(rules, r"D:\r")).unwrap();
+        assert!(c.add_root(&p(rules, r"D:\r")).unwrap());
+        let root = p(rules, r"D:\r");
+        // The ceiling spans of one ceiling (one no other test uses: the capture takes every thread's records).
+        let held_at = |ceiling: u64, records: &[pg_testkit::Captured]| -> usize {
+            let ceiling = ceiling.to_string();
+            records
+                .iter()
+                .filter(|r| r.kind == pg_testkit::Kind::Close && r.name == "catalog.wal_ceiling")
+                .filter(|r| r.field("ceiling") == Some(ceiling.as_str()))
+                .count()
+        };
+
+        let first = begin(&mut c, &root);
+        let ((), records) = pg_testkit::capture(|| with_ceiling(19, || record_in(&mut c, first, r"D:\r", r"D:\r", "a.jpg", 7)));
+        assert_eq!(held_at(19, &records), 1, "the walk's batch");
+        lease(&mut c, first, &root).mark_missing(&[]).unwrap();
+
+        // D:\r holds a link now: the next walk's new file is the pairing's.
+        let second = begin(&mut c, &root);
+        record_in(&mut c, second, r"D:\r", r"D:\r", "a.jpg", 7);
+        record_in(&mut c, second, r"D:\r", r"D:\r", "b.jpg", 8);
+        let coverage = crate::pair::Coverage { complete: true, skipped: &[] };
+        let (paired, records) =
+            pg_testkit::capture(|| with_ceiling(23, || lease(&mut c, second, &root).pair_after_scan(coverage)));
+        paired.unwrap();
+        assert!(held_at(23, &records) >= 1, "the pairing's page");
+        lease(&mut c, second, &root).mark_missing(&[]).unwrap();
+
+        // A walk that saw neither file: the sweep marks them.
+        let third = begin(&mut c, &root);
+        let (marked, records) = pg_testkit::capture(|| with_ceiling(29, || lease(&mut c, third, &root).mark_missing(&[])));
+        assert_eq!(marked.unwrap(), 2);
+        assert!(held_at(29, &records) >= 1, "the sweep's marks");
     }
 
     /// `mark_missing`'s read loop ticks the thread's pulse once per folder it reads: a walk that saw both files, in two

@@ -31,6 +31,9 @@ pub(crate) enum Handed {
     Refused { path: Location, table: Arc<MountTable> },
     /// A folder whose walk failed (`ScanError::Failed`): the coordinator asks the mounted roots of its lane again.
     Failed { path: Location },
+    /// A first import's walk made again the indexes it had set aside (`pg_catalog::Catalog::indexes_built`): the passes
+    /// other lanes skipped meanwhile can run, so every lane is woken.
+    IndexesBuilt,
 }
 
 /// The hook a lane hands its news through: the coordinator's, which records the news and wakes itself.

@@ -95,6 +95,8 @@ pub(crate) const SCHEMA: SchemaSet<'static> = SchemaSet { baseline: BASELINE, mi
 pub(crate) const MIGRATIONS: &[Migration] = &[
     // 2: the placeholders pass's marks (D-6), a new table.
     Migration { steps: &[Step::Sql(include_str!("migrations/v2_placeholder_marks.sql"))], rebuilds_tables: false },
+    // 3: the objects a walk set aside (FAST_FIRST_IMPORT_PLAN step 1), a new table.
+    Migration { steps: &[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))], rebuilds_tables: false },
 ];
 
 /// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault
@@ -366,8 +368,17 @@ impl std::fmt::Display for Mismatch {
 
 /// Why the file at `conn` is not this build's catalog, given `want` (its [`expected_for`] schema): `None` when it is. It
 /// reads only. A file that is not a database is not a catalog, and neither is one whose application id is not the
-/// catalog's, once it has objects (`pg_dbfile::judge_conn`: a new file has none, and no id yet).
+/// catalog's, once it has objects (`pg_dbfile::judge_conn`: a new file has none, and no id yet). An object a walk set
+/// aside (`deferred_ddl`) and the file lacks is not expected of it: it is owed, not drift (`crate::deferred`).
 pub(crate) fn mismatch(conn: &Connection, want: &Schema) -> Result<Option<Mismatch>> {
+    let set_aside = crate::deferred::missing(conn)?;
+    let without;
+    let want = if set_aside.is_empty() {
+        want
+    } else {
+        without = want.without(set_aside.iter().map(|(kind, name)| (kind.as_str(), name.as_str())));
+        &without
+    };
     Ok(match pg_dbfile::judge_conn(conn, SEEDS, want, APPLICATION_ID) {
         Ok(pg_dbfile::Found::New | pg_dbfile::Found::Usable) => None,
         Ok(pg_dbfile::Found::Differs(difference)) => Some(Mismatch::Layout(difference)),

@@ -43,6 +43,8 @@ pub struct Catalog {
     /// The rows this connection's walk has marked in its set (`temp.scan_seen`), and the fresh ones: the pairing's total,
     /// and the gauges' share of the process ([`SeenCount`]).
     pub(crate) seen: SeenCount,
+    /// The set-aside indexes this connection has made again (`Catalog::indexes_built`).
+    pub(crate) indexes_built: std::cell::Cell<u64>,
 }
 
 impl Catalog {

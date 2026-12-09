@@ -243,11 +243,17 @@ impl Pass<Cx<'_>> for Scans {
             // The mounts as they are now: a drive that came or went since the last walk is where it is now. Bound here, so a
             // refusal can hand the table it was made against to the coordinator.
             let table = shared.mounts.table();
+            let built_before = cx.catalog.indexes_built();
             let scanned = {
                 let _walking = Walking::begin(&cx.inner.scanning, &path);
                 drop(prelude);
                 pg_scan::scan(cx.catalog, &path, &table, &cx.inner.ctl)
             };
+            // A first import's walk made again the indexes it set aside, however it ended: the passes the other lanes
+            // skipped meanwhile can run.
+            if cx.catalog.indexes_built() > built_before {
+                cx.inner.hand(Handed::IndexesBuilt);
+            }
             // How the walk ended, for the log (the folder itself is traced by the scan): the losses and failures say so at
             // info, the rest at debug. A walk that ran names its scan, its files and its changes.
             let outcome = match &scanned {

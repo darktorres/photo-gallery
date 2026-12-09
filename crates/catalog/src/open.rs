@@ -140,6 +140,7 @@ impl Catalog {
             _live: live,
             passive: AtomicU64::new(0),
             seen: SeenCount::default(),
+            indexes_built: std::cell::Cell::new(0),
         })
     }
 }
@@ -361,6 +362,14 @@ impl<'a> Prepare<'a> {
         });
         drop(migrate);
         brought?;
+        // The indexes a first import's walk set aside and did not make again, its lease gone (a crash): made now, before
+        // the catalog opens (D4). A live walk's are left to it, and the schema check passes them as owed.
+        if !crate::deferred::orphaned(&conn)?.is_empty() {
+            progress.phase(PreparePhase::Index);
+            pg_span::note("making the indexes a walk set aside");
+            crate::deferred::build_orphaned(&conn)
+                .map_err(|e| Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e))?;
+        }
         pg_span::note("checking the schema");
         if let Some(why) = mismatch(&conn, current_schema)? {
             return Err(refused(path, &conn, Refusal::Drift { found: current, why: why.to_string() }));
@@ -402,6 +411,7 @@ impl<'a> Prepare<'a> {
             _live: live,
             passive: AtomicU64::new(0),
             seen: SeenCount::default(),
+            indexes_built: std::cell::Cell::new(0),
         })
     }
 }

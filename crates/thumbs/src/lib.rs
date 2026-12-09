@@ -453,6 +453,15 @@ pub fn run_while(
     let catalog = Catalog::open_for(catalog_path, pg_platform::native::PATH_RULES, Role::Pool, "thumbs.pass")
         .map_err(Error::from)
         .map_err(stopped(ThumbStats::empty(None)))?;
+    // While a first import's walk has the indexes the walk reads set aside, the pass has nothing to do now and is not
+    // complete: the lanes are woken once they are made (`Catalog::walks_ready`).
+    let ready = pg_catalog::skip_while_upgrading(catalog.walks_ready())
+        .map_err(Error::from)
+        .map_err(stopped(ThumbStats::empty(None)))?;
+    if ready.is_none() {
+        tracing::debug!(pass = "thumbs", reason = "indexes set aside", "pass.skipped");
+        return Ok(ThumbStats::empty(None));
+    }
     // The work: the changes since the checkpoints, or a walk of the volumes, read a page at a time (`pending`). Its feed reads
     // the catalog on a connection of its own; the stop request and the feed's read errors are shared with the pass. Its
     // span ends with the read: a walk's pages are the feed's, in the pipeline.

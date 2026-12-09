@@ -41,6 +41,7 @@ mod core;
 mod counts;
 mod current;
 mod cursors;
+mod deferred;
 mod keyset;
 mod lease;
 mod lifecycle;

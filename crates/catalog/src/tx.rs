@@ -11,7 +11,8 @@ use pg_span::Class;
 use crate::core::Catalog;
 use crate::error::Result;
 use crate::seen_count::{Marks, SeenCount};
-use crate::transaction::{WriteTx, write_transaction};
+use crate::batch::background_transaction;
+use crate::transaction::WriteTx;
 use crate::writers::{AnalysisWriter, BordersWriter, LedgerWriter, PairsWriter, PlaceholderWriter, ScanWriter};
 
 /// The write of a scan batch's staged new rows at its commit (`writers::flush_staged`: an `INSERT … SELECT` from
@@ -34,10 +35,12 @@ pub struct Tx<'c> {
 }
 
 impl Catalog {
-    /// Begin a transaction on the catalog (see [`Tx`]).
+    /// Begin a transaction on the catalog (see [`Tx`]). Its writers are the background passes' (the walk, the import, the
+    /// borders, the placeholders), so it begins as a background batch: the WAL held under its ceiling first
+    /// (`batch::background_transaction`, D18).
     pub fn tx(&mut self) -> Result<Tx<'_>> {
         Ok(Tx {
-            inner: write_transaction(&self.conn)?,
+            inner: background_transaction(&self.conn)?,
             rules: self.rules,
             marks: Marks::of_walk(&self.seen),
             seen: &self.seen,

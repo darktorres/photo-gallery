@@ -22,13 +22,13 @@ in the row.
 | M4 | `eval/catalog-ceiling` A with the app's PRAGMAs (WAL, synchronous NORMAL, foreign keys on) at 25M | Measured 2026-12-09 | Results: M4 | — |
 | M5 | Crash restart at each phase, 1M, scratch | Measured 2026-12-09 (mid-walk; mid-build without the marker) | Results: M5 | Mid-build with the marker: after step 1 |
 | P | The pairing's subtree test joins the link's own folder instead of `IN (SELECT … folders under the root)`, in `fresh_rows` and `MOVED` | Built 2026-12-09; measured | `link_folder_under_root!` (`sql.rs`); `FRESH_ROWS` and `MOVED` (`pair.rs`); plan tests `a_batch_of_fresh_rows_seeks_the_set_and_tests_each_rows_folder`, `tier_two_seeks_the_identity_index`; Results: after P | — |
-| W | The walk and the pairing hold the WAL under D18's ceiling | Not started | Results: WAL (1.1–1.2 GB during a scan's pairing) | — |
-| D1 | User decision: V1 or V2, after M1–M4 | Not started | Results: what they say for D1 | — |
-| 1 | Deferred-objects marker; the schema check accepts it; Prepare finishes the owed DDL | Not started | — | — |
-| 2 | Gates: passes and readers that need a deferred index wait for it | Not started | — | — |
+| W | The walk and the pairing hold the WAL under D18's ceiling | Built 2026-12-09 (uncommitted) | `batch::background_transaction` begins `Catalog::tx` (every background pass's batch), the pairing's pages and the sweep's marks; test `a_walks_batches_pairing_and_sweep_hold_the_wal_under_its_ceiling`; measured (Results: V2 and W): WAL peak 538–554 MB at 1M and 5M; 13 ceiling checkpoints, 20.6 s, in a 5M walk | — |
+| D1 | User decision: V1 or V2, after M1–M4 | Decided 2026-12-09: V2, with W | User: "do both v2 and w"; D2 empty catalog only, D4 in Prepare, the builds an exception to the WAL ceiling (each followed by a TRUNCATE checkpoint) | — |
+| 1 | Deferred-objects marker; the schema check accepts it; Prepare finishes the owed DDL | Built 2026-12-09 (uncommitted) | Migration v3 `deferred_ddl` (`migrations/v3_deferred_ddl.sql`); `schema::mismatch` leaves out what is set aside and missing (`pg_dbfile::Schema::without`); `open.rs` Prepare builds the rows of walks whose lease is gone (`deferred::build_orphaned`, `PreparePhase::Index`); tests in `deferred.rs` | — |
+| 2 | Gates: passes and readers that need a deferred index wait for it | Built 2026-12-09 (uncommitted) | `deferred::gate` in `import_cursor`, `pairing_work_on`, `placeholders_cursor`, `thumb_walk_page`, `thumb_candidates` (with a checkpoint); `Error::IndexesSetAside`, skipped by `skip_while_upgrading`; the Thumbs and Placeholders passes skip (`Catalog::walks_ready`); `Handed::IndexesBuilt` wakes every lane | — |
 | 3 | A first import into an empty catalog writes its rows settled (`unpaired = 0`) and skips the end pairing | Built 2026-12-09, per folder (step 3, as built) | `roots::holds_no_link`, `seen_count::SETTLED`, `writers::unsettle`; equivalence test `a_settled_first_walk_ends_as_the_one_the_pairing_decides`; Results: after step 3 (5M: 493 to 274 s) | — |
-| 4 | Defer the set around the walk; build it after the walk, before the Import pass | Not started | — | — |
-| 5 | Crash and stop: owed builds resume | Not started | — | — |
+| 4 | Defer the set around the walk; build it after the walk, before the Import pass | Built 2026-12-09 (uncommitted) | `ScanLease::set_aside_indexes` after the lease (`pg_scan::run::walk_paced`), `Catalog::build_set_aside` when the walk ends however it ends; set `deferred::DEFERRABLE`; test `a_first_import_sets_its_indexes_aside_and_makes_them_again_however_it_ends`; measured (Results: V2 and W): 1M 49.5 → 42.0 s, 5M 298.0 → 262.8 s, builds 3.9 s and 20.6 s | — |
+| 5 | Crash and stop: owed builds resume | Built 2026-12-09 (uncommitted) | A stopped or failed walk builds before it returns; a crash's are built by the next Prepare once the dead lease has expired (test `prepare_makes_a_crashed_walks_indexes_and_leaves_a_live_walks`), or by the next walk as it begins (`Catalog::build_orphaned`, test `a_walk_makes_a_crashed_walks_indexes_once_its_lease_has_expired`); a crash 30 s into a 1M walk measured: clean, rebuilt by the next walk, none owed after it | A crash mid-build (`abort=build`), not run: each build is one transaction, so it is the walk's case |
 | 6 | Tracing and docs | Not started | — | — |
 | 7 | Verification | Not started | — | — |
 | M6 | Real E: run with the chosen variant | Not started | — | The user's to start |
@@ -248,6 +248,30 @@ half of the time at 1M and two thirds at 5M.
   are what M2 measured for it.
 - Scaled to 100M (inferred): about 5,500 s, or 1.5 hours, if the rate stays flat; the MFT sweep's 7.8 minutes is the
   bound the walk can't reach.
+
+### V2 and W (2026-12-09), one run at a time, about 2 threads of other load
+
+Every run holds the WAL under the ceiling (W). `nodefer` keeps the indexes live (one file row on another volume makes
+the catalog non-empty); the other runs set the four indexes aside and build them when the walk ends.
+
+| | Total | Walk loop | Index builds | Ceiling checkpoints | WAL peak |
+|---|---|---|---|---|---|
+| 1M, indexes live (two runs) | 50.9 / 48.1 s | 50.4 s | — | 2, 1.5 s | 545 MB |
+| 1M, V2 (two runs) | **41.2 / 42.8 s** | 36.8 s | 3.9 s | 1, 0.8 s | 538 MB |
+| 5M, indexes live | 298.0 s | 295.4 s | — | 13, 20.6 s | 554 MB |
+| 5M, V2 | **262.8 s** | 239.8 s | 20.6 s | 8, 11.3 s | 549 MB |
+
+- **V2:** 15% off the 1M import and 12% off the 5M one, net of the builds; the walk loop itself is 19–27% shorter.
+- **W:** the WAL peaked at 538–554 MB, the ceiling (537 MB) plus about one batch, at both sizes. Before W, a 1M walk's
+  WAL reached 813 MB 40 s in, and grew with the walk. The ceiling's checkpoints took 20.6 s of the 5M walk (13 of
+  them, each a PASSIVE and a RESTART and a 100 ms pause). The earlier 5M run without W took 274.3 s, against 298.0 s
+  with the indexes live: about the checkpoints' time. Most of it is the copy into the file that the round's last
+  checkpoint did after the walk before (that last checkpoint isn't in these times), so W moves the cost more than it
+  adds (inferred).
+- **A crash 30 s into a deferred 1M walk:** the WAL was 538 MB (bounded). Prepare took 0.55 s and left the four
+  indexes, since the dead walk's lease looked live; `integrity_check` was clean (3.2 s). The next walk waited out the
+  lease, built the four as it began, and ran to its end: 81.4 s from its first try; after it, 34 indexes and
+  triggers on `files` and `links`, none owed.
 
 ### Later imports
 
@@ -582,11 +606,14 @@ on an idle machine.
 
 ## User decisions owed
 
-- **D1:** V1 or V2.
+- **D1:** V1 or V2. *Decided 2026-12-09: V2, built with W.*
 - **D2:** when the mode engages: only on an empty catalog, or from a size estimate from `FSCTL_GET_NTFS_VOLUME_DATA`
-  (validated, `NTFS_MFT_SCAN_PLAN.md` row 7.4).
+  (validated, `NTFS_MFT_SCAN_PLAN.md` row 7.4). *Decided 2026-12-09: only on an empty catalog (a build covers the
+  whole table).*
 - **D3 (V1):** finish or truncate after a crash.
-- **D4:** whether owed builds run in Prepare or in the background.
+- **D4:** whether owed builds run in Prepare or in the background. *Decided 2026-12-09: in Prepare.*
+- **The builds and D18** (the Risks' first item). *Decided 2026-12-09: an exception for the owed builds, each followed
+  by a TRUNCATE checkpoint; the ceiling holds for every walk, pairing and sweep batch.*
 - **D5 (V1):** how hard links are handled.
 - **D6 (V1):** whether the walk can be preempted.
 

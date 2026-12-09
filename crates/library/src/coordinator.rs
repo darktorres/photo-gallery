@@ -1194,8 +1194,11 @@ impl Lanes {
             Handed::Failed { path } => {
                 tracing::info!(kind = "failed", folder = %PATH_RULES.display_location(path), "coord.handed");
             }
+            Handed::IndexesBuilt => tracing::info!(kind = "indexes_built", "coord.handed"),
         }
         match handed {
+            // The passes skipped while the indexes were set aside run now, on every lane.
+            Handed::IndexesBuilt => self.wake_all(false, "indexes built"),
             Handed::Refused { path, table } => {
                 {
                     let mut guard = self.registry();

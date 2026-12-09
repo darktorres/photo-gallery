@@ -128,13 +128,8 @@ impl<'c> Open<'c> {
     /// Begins a batch's transaction. Before it, unless the batch is foreground, the WAL is held under [`WAL_CEILING`]; the
     /// stop flag of this thread's patience, when it has one, ends that work early.
     fn start(conn: &'c Connection, foreground: bool) -> Result<Open<'c>> {
-        if !foreground {
-            let patience = patience_stop();
-            let never = AtomicBool::new(false);
-            hold_wal_under_ceiling(conn, WAL_CEILING, patience.as_deref().unwrap_or(&never))?;
-        }
         let page = page_size(conn)?;
-        let tx = write_transaction(conn)?;
+        let tx = if foreground { write_transaction(conn)? } else { background_transaction(conn)? };
         let cache_mark = cache_writes(conn)?;
         Ok(Open { tx, began: Instant::now(), rows: 0, pages: 0, cache_mark, budget: FRAME_BUDGET / page })
     }
@@ -148,6 +143,42 @@ impl<'c> Open<'c> {
         self.cache_mark = now;
         Ok(())
     }
+}
+
+/// Begins a background batch's write transaction on `conn`: the WAL held under [`WAL_CEILING`] first (D18), with the stop
+/// flag of this thread's patience, when it has one, ending that work early. Every background writer begins its batches
+/// here (a [`WriteBatch`] that is not foreground, the catalog's `Tx`, the pairing's pages, the sweep's marks), so a long
+/// run of them, a walk's above all, keeps the WAL bounded: the lane checkpoints only at the end of its round. A write a
+/// user waits for begins with `write_transaction` and is exempt.
+pub(crate) fn background_transaction(conn: &Connection) -> Result<WriteTx<'_>> {
+    let patience = patience_stop();
+    let never = AtomicBool::new(false);
+    hold_wal_under_ceiling(conn, ceiling(), patience.as_deref().unwrap_or(&never))?;
+    Ok(write_transaction(conn)?)
+}
+
+/// The WAL ceiling the background batches hold: [`WAL_CEILING`], or a test's own on its thread ([`with_ceiling`]).
+fn ceiling() -> u64 {
+    #[cfg(test)]
+    if let Some(ceiling) = TEST_CEILING.get() {
+        return ceiling;
+    }
+    WAL_CEILING
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CEILING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with the background batches of this thread holding the WAL under `ceiling` bytes, not [`WAL_CEILING`]: a test
+/// of which writers hold it, without writing half a gigabyte.
+#[cfg(test)]
+pub(crate) fn with_ceiling<T>(ceiling: u64, f: impl FnOnce() -> T) -> T {
+    let before = TEST_CEILING.replace(Some(ceiling));
+    let out = f();
+    TEST_CEILING.set(before);
+    out
 }
 
 /// Holds the WAL of `conn` under `ceiling` bytes before a batch begins (D18). Over it: a PASSIVE checkpoint, then a RESTART

@@ -88,6 +88,13 @@ pub enum Error {
         /// The steps still due, in the order the Upgrade runs them.
         steps: Vec<Step>,
     },
+    /// A read needs an index a first import's walk set aside (`deferred`), which is made again when the walk ends. Nothing
+    /// was read; the pass is skipped for this run (`skip_while_upgrading`), and the lanes are woken once it is made.
+    #[error("the catalog's indexes are being made ({} still to make)", .names.join(", "))]
+    IndexesSetAside {
+        /// The indexes the read needs that are set aside.
+        names: Vec<String>,
+    },
     /// A value read from a row that its column can't hold (a `FromSqlError`).
     #[error(transparent)]
     Value(#[from] rusqlite::types::FromSqlError),
@@ -334,17 +341,19 @@ impl Error {
         }
     }
 
-    /// Whether this is a gated read waiting for an Upgrade step (`UpgradePending`, D32): the pass that asked is skipped for
-    /// this run, not failed. Use [`skip_while_upgrading`], which is the one place that rule is applied.
+    /// Whether this is a gated read waiting for an Upgrade step (`UpgradePending`, D32) or for an index a walk set aside
+    /// (`IndexesSetAside`): the pass that asked is skipped for this run, not failed. Use [`skip_while_upgrading`], which is
+    /// the one place that rule is applied.
     pub fn is_upgrade_pending(&self) -> bool {
-        matches!(self, Error::UpgradePending { .. })
+        matches!(self, Error::UpgradePending { .. } | Error::IndexesSetAside { .. })
     }
 }
 
-/// A pass's gated read (D32) as the pass sees it: `Ok(None)` when the read waits for an Upgrade step, so the pass returns as
-/// if it had nothing to do (no failure notice, no checkpoint moved; the lane runs it again once the step has landed), and
-/// every other result unchanged. Every caller of a gated reader (`import_cursor`, `hashes_cursor`, `borders_cursor`,
-/// `crop_source`, `pairing_work_split`) reads through this, so the skip is decided in one place.
+/// A pass's gated read (D32) as the pass sees it: `Ok(None)` when the read waits for an Upgrade step or a set-aside index,
+/// so the pass returns as if it had nothing to do (no failure notice, no checkpoint moved; the lane runs it again once the
+/// step has landed or the index is made), and every other result unchanged. Every caller of a gated reader
+/// (`import_cursor`, `hashes_cursor`, `borders_cursor`, `crop_source`, `pairing_work_split`, `placeholders_cursor`, the
+/// thumbnails' walk) reads through this, so the skip is decided in one place.
 pub fn skip_while_upgrading<T>(read: Result<T>) -> Result<Option<T>> {
     match read {
         Ok(value) => Ok(Some(value)),

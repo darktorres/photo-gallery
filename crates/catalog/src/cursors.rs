@@ -851,9 +851,11 @@ impl Catalog {
     /// volume is listed, the total is `counts.pending` at the start, read with S0 in one transaction (a file that changed
     /// after S0 is skipped and does not lower it: D6); a set of some volumes has no count of its own, so its total is unknown.
     ///
-    /// Gated (D32): `Error::UpgradePending` while the import's Upgrade step has not landed (`upgrade`).
+    /// Gated (D32): `Error::UpgradePending` while the import's Upgrade step has not landed (`upgrade`), and
+    /// `Error::IndexesSetAside` while a first import's walk has its index set aside (`deferred`).
     pub fn import_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<WorkItem>> {
         self.gate(crate::upgrade::Need::Import)?;
+        crate::deferred::gate(&self.conn, crate::deferred::IMPORT_NEEDS)?;
         self.open_cursor(Shape::Import, volumes, PathBuf::new(), |item, _| item)
     }
 
@@ -865,8 +867,10 @@ impl Catalog {
     }
 
     /// The placeholders' list: the present files in `volumes` that owe a placeholder (the anti-join on `placeholders`,
-    /// `OWED_PLACEHOLDERS`), in (volume, place) order. The total is unknown: the items found raise it.
+    /// `OWED_PLACEHOLDERS`), in (volume, place) order. The total is unknown: the items found raise it. Gated:
+    /// `Error::IndexesSetAside` while a first import's walk has the indexes it reads set aside (`deferred`).
     pub fn placeholders_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<PlaceholderWork>> {
+        crate::deferred::gate(&self.conn, crate::deferred::WALKS_NEED)?;
         self.open_cursor(Shape::Placeholders, volumes, PathBuf::new(), |item, poster_ms| PlaceholderWork {
             item,
             poster_ms,

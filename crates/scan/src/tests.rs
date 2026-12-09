@@ -512,6 +512,33 @@ fn a_stop_mid_walk_keeps_what_it_listed_and_marks_nothing_missing() {
     assert_eq!((complete.changed, complete.missing), (1, 1));
 }
 
+/// A first import sets aside the indexes its batches would keep in order, and makes them again when it ends, complete
+/// or stopped: while it walks, another connection's walks of the present files are gated; after it, nothing is owed and
+/// the reads that need the indexes open.
+#[test]
+fn a_first_import_sets_its_indexes_aside_and_makes_them_again_however_it_ends() {
+    for stop in [false, true] {
+        let path = on_disk(if stop { "first-import-stopped" } else { "first-import" });
+        let mut c = open(&path);
+        let ctl = Arc::new(Control::new());
+        let gated = Arc::new(std::sync::Mutex::new(None));
+        let (stopping, gated_in, path_in) = (ctl.clone(), gated.clone(), path.clone());
+        let mut lister = fake_listing(1, &three_folders()).on_listing("b", move || {
+            let other = open(&path_in);
+            *gated_in.lock().unwrap() = Some(other.walks_ready().is_err());
+            if stop {
+                stopping.request_stop();
+            }
+        });
+        let walked = walk(&mut c, &fake_root(), &ctl, &mut lister).unwrap();
+        assert_eq!(walked.complete, !stop);
+        assert_eq!(*gated.lock().unwrap(), Some(true), "stop {stop}: set aside while it walked");
+        assert!(c.walks_ready().is_ok(), "stop {stop}: made again");
+        assert!(c.import_cursor(&pg_catalog::VolumeSet::All).is_ok(), "stop {stop}: the import's list opens");
+        assert!(c.indexes_built() > 0, "stop {stop}: by this walk");
+    }
+}
+
 #[test]
 fn a_walk_that_panics_gives_its_lease_back() {
     let mut c = catalog();

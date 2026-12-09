@@ -45,7 +45,7 @@ use crate::roots::ensure_seen;
 use crate::scan_lease::ScanLease;
 use crate::seen_count::SeenCount;
 use crate::subtree::SkipCover;
-use crate::transaction::write_transaction;
+use crate::batch::background_transaction;
 use crate::types::{SWEEP_BATCH, Subtree, stored_location, under_params};
 
 mod coverage;
@@ -730,9 +730,10 @@ fn in_batches(
         if !more {
             return Ok(false);
         }
-        // The batch's read: the write transaction begun (its wait for the lock included) and its rows read.
+        // The batch's read: the write transaction begun (its wait for the lock included, and the WAL held under its
+        // ceiling first) and its rows read.
         let mut reading = steps.read.timer();
-        let tx = write_transaction(conn)?;
+        let tx = background_transaction(conn)?;
         held.hold(&tx)?;
         let batch = fresh_rows(&tx, under, after, page)?;
         reading.items(count_u64(batch.len()));
@@ -1169,6 +1170,7 @@ mod tests {
 
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::test_support::lease;
+    use crate::transaction::write_transaction;
     use crate::types::skipped_folders;
     use crate::{Catalog, Recorded, ScannedFile, Versions};
     use pg_model::ids::FileIdentity;

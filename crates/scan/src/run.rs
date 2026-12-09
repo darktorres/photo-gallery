@@ -180,6 +180,12 @@ pub(crate) fn walk_paced<L: Listing>(
     })?;
     let scan_id = lease.id();
     pass.record("scan_id", scan_id.get());
+    // The indexes a crashed walk set aside are made first, once its lease has expired (the app may have started again
+    // within it, when `prepare` left them to that walk). Then a first import (a catalog with no files) sets the indexes
+    // its batches would keep in order aside for the walk, and makes them again when it ends (`pg_catalog`'s `deferred`).
+    // A walk that can't do either writes nothing.
+    lease.build_orphaned().map_err(ScanError::from)?;
+    let set_aside = lease.set_aside_indexes().map_err(ScanError::from)?;
     drop(setup);
     // The lease is given back when it is dropped, however the walk ends (a complete walk gave it back already, in its
     // last transaction).
@@ -200,6 +206,21 @@ pub(crate) fn walk_paced<L: Listing>(
         &mut partial,
     )
     .map_err(|error| classify(error, Box::new(std::mem::take(&mut partial))));
+    // The indexes set aside are made again however the walk ended (complete, stopped or failed), so a preemption never
+    // leaves them owed: the Import pass after it reads them. A build that fails fails a walk that didn't, and is said
+    // after one that did; `Catalog::prepare` makes what is left at the next start.
+    let walked = if set_aside.is_empty() {
+        walked
+    } else {
+        match (walked, lease.build_set_aside(scan_id)) {
+            (walked, Ok(_)) => walked,
+            (Ok(mut stats), Err(e)) => Err(classify(Error::Catalog(e), Box::new(std::mem::take(&mut stats.pairing)))),
+            (Err(walk_error), Err(e)) => {
+                tracing::warn!(error = %e, "the indexes the walk set aside were not made again; the next start makes them");
+                Err(walk_error)
+            }
+        }
+    };
     // The teardown: a complete walk's scan stamped finished, and the lease given back (with the walk's seen set), each a
     // named statement.
     let teardown = pg_span::pg_span!(tracing::Level::INFO, "scan.teardown", scan_id = scan_id.get()).entered();

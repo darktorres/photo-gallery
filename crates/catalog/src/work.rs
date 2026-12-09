@@ -79,13 +79,17 @@ impl Catalog {
     /// The files of `volumes` that can have a thumbnail, in file-id order, each given to `each` (section 10, D10; it
     /// returns `Break` to stop). With `since` (a checkpoint's change number) no later than the catalog's, only the files
     /// changed after it; otherwise every one. The files that failed and haven't changed are left out (`thumbs_not_failed!`).
-    /// The change number and the candidates are one read's.
+    /// The change number and the candidates are one read's. Gated with `since`: `Error::IndexesSetAside` while a first
+    /// import's walk has the change index set aside (`deferred`), which that read seeks.
     pub fn thumb_candidates(
         &self,
         volumes: &[i64],
         since: Option<i64>,
         each: &mut dyn FnMut(&ThumbCandidate<'_>) -> std::ops::ControlFlow<()>,
     ) -> Result<CandidateRead> {
+        if since.is_some() {
+            crate::deferred::gate(&self.conn, &["files_seq"])?;
+        }
         let tx = self.conn.unchecked_transaction()?;
         let seq: i64 = tx.query_row("SELECT seq FROM thumb_clock", [], |r| r.get(0))?;
         let since = since.filter(|&c| c <= seq);
@@ -167,7 +171,10 @@ impl Catalog {
     /// for the first page): the files of the volume that can have a thumbnail (the conditions of `thumb_sources`, with
     /// `files_present_order` as the index), in place order, at most `limit` of them. The page is one keyset seek on that
     /// index (`WALK_KEYS`), so it costs the same wherever it is on the volume. An empty page is the end of the volume.
+    /// Gated: `Error::IndexesSetAside` while a first import's walk has that index set aside (`deferred`): without it each
+    /// page would scan the table.
     pub fn thumb_walk_page(&self, volume: i64, after: Option<(i64, i64)>, limit: usize) -> Result<Vec<WalkCandidate>> {
+        crate::deferred::gate(&self.conn, &["files_present_order"])?;
         let tx = self.conn.unchecked_transaction()?;
         let Some(volume_id): Option<i64> =
             tx.query_row("SELECT id FROM volumes WHERE serial = ?1", [volume], |r| r.get(0)).optional()?
@@ -607,6 +614,8 @@ fn pairing_work_on(
 ) -> Result<PairingWork> {
     // Gated (D32): the pairs' flags and the owed set are read as they stand, which only the Upgrade's steps make exact.
     crate::upgrade::gate_at(conn, crate::upgrade::Need::Pairing)?;
+    // And while a first import's walk has the present files' indexes set aside (`deferred`): `PRESENT` names them.
+    crate::deferred::gate(conn, crate::deferred::PAIRING_NEEDS)?;
     let tx = conn.unchecked_transaction()?;
     let marks = pairing_marks(&tx)?;
     // Another build prepared the catalog's pairing (section 6): its rows may be in its layout, and its pairing owes the

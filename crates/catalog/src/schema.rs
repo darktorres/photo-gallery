@@ -373,7 +373,7 @@ impl std::fmt::Display for Mismatch {
 /// catalog's, once it has objects (`pg_dbfile::judge_conn`: a new file has none, and no id yet). An object a walk set
 /// aside (`deferred_ddl`) and the file lacks is not expected of it: it is owed, not drift (`crate::deferred`).
 pub(crate) fn mismatch(conn: &Connection, want: &Schema) -> Result<Option<Mismatch>> {
-    let set_aside = crate::deferred::missing(conn)?;
+    let set_aside = crate::deferred_ddl::missing(conn)?;
     let without;
     let want = if set_aside.is_empty() {
         want

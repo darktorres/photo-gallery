@@ -88,7 +88,7 @@ impl Catalog {
         each: &mut dyn FnMut(&ThumbCandidate<'_>) -> std::ops::ControlFlow<()>,
     ) -> Result<CandidateRead> {
         if since.is_some() {
-            crate::deferred::gate(&self.conn, &["files_seq"])?;
+            crate::deferred_ddl::gate(&self.conn, &["files_seq"])?;
         }
         let tx = self.conn.unchecked_transaction()?;
         let seq: i64 = tx.query_row("SELECT seq FROM thumb_clock", [], |r| r.get(0))?;
@@ -174,7 +174,7 @@ impl Catalog {
     /// Gated: `Error::IndexesSetAside` while a first import's walk has that index set aside (`deferred`): without it each
     /// page would scan the table.
     pub fn thumb_walk_page(&self, volume: i64, after: Option<(i64, i64)>, limit: usize) -> Result<Vec<WalkCandidate>> {
-        crate::deferred::gate(&self.conn, &["files_present_order"])?;
+        crate::deferred_ddl::gate(&self.conn, &["files_present_order"])?;
         let tx = self.conn.unchecked_transaction()?;
         let Some(volume_id): Option<i64> =
             tx.query_row("SELECT id FROM volumes WHERE serial = ?1", [volume], |r| r.get(0)).optional()?
@@ -615,7 +615,7 @@ fn pairing_work_on(
     // Gated (D32): the pairs' flags and the owed set are read as they stand, which only the Upgrade's steps make exact.
     crate::upgrade::gate_at(conn, crate::upgrade::Need::Pairing)?;
     // And while a first import's walk has the present files' indexes set aside (`deferred`): `PRESENT` names them.
-    crate::deferred::gate(conn, crate::deferred::PAIRING_NEEDS)?;
+    crate::deferred_ddl::gate(conn, crate::deferred_ddl::PAIRING_NEEDS)?;
     let tx = conn.unchecked_transaction()?;
     let marks = pairing_marks(&tx)?;
     // Another build prepared the catalog's pairing (section 6): its rows may be in its layout, and its pairing owes the

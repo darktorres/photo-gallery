@@ -366,10 +366,10 @@ impl<'a> Prepare<'a> {
         brought?;
         // The indexes a first import's walk set aside and did not make again, its lease gone (a crash): made now, before
         // the catalog opens (D4). A live walk's are left to it, and the schema check passes them as owed.
-        if !crate::deferred::orphaned(&conn)?.is_empty() {
+        if !crate::deferred_ddl::orphaned(&conn)?.is_empty() {
             progress.phase(PreparePhase::Index);
             pg_span::note("making the indexes a walk set aside");
-            crate::deferred::build_orphaned(&conn).map_err(|e| {
+            crate::deferred_ddl::build_orphaned(&conn).map_err(|e| {
                 Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e)
             })?;
         }

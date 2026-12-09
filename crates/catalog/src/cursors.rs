@@ -855,7 +855,7 @@ impl Catalog {
     /// `Error::IndexesSetAside` while a first import's walk has its index set aside (`deferred`).
     pub fn import_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<WorkItem>> {
         self.gate(crate::upgrade::Need::Import)?;
-        crate::deferred::gate(&self.conn, crate::deferred::IMPORT_NEEDS)?;
+        crate::deferred_ddl::gate(&self.conn, crate::deferred_ddl::IMPORT_NEEDS)?;
         self.open_cursor(Shape::Import, volumes, PathBuf::new(), |item, _| item)
     }
 
@@ -870,7 +870,7 @@ impl Catalog {
     /// `OWED_PLACEHOLDERS`), in (volume, place) order. The total is unknown: the items found raise it. Gated:
     /// `Error::IndexesSetAside` while a first import's walk has the indexes it reads set aside (`deferred`).
     pub fn placeholders_cursor(&self, volumes: &VolumeSet) -> Result<Cursor<PlaceholderWork>> {
-        crate::deferred::gate(&self.conn, crate::deferred::WALKS_NEED)?;
+        crate::deferred_ddl::gate(&self.conn, crate::deferred_ddl::WALKS_NEED)?;
         self.open_cursor(Shape::Placeholders, volumes, PathBuf::new(), |item, poster_ms| PlaceholderWork {
             item,
             poster_ms,

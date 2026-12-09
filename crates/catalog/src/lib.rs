@@ -42,6 +42,7 @@ mod counts;
 mod current;
 mod cursors;
 mod deferred;
+mod deferred_ddl;
 mod keyset;
 mod lease;
 mod lifecycle;

@@ -1,0 +1,22 @@
+[package]
+name = "ceiling"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+description = "Write ceilings of catalog engines for a fresh import of a 100M-file volume (docs/plans/DATABASE.md §9)"
+
+# The SQLite is the gallery's own build: the same rusqlite fork, revision and `photo-gallery-defaults` features.
+[dependencies]
+rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "6f5c6dabe091ff96a521670f0f831ee8689743ba", features = ["bundled", "photo-gallery-defaults", "functions", "load_extension"] }
+rocksdb = "0.25"
+pg-spill = { path = "../../crates/spill" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+postgres = "0.19"
+
+[profile.release]
+debug = 1
+opt-level = 3
+
+# Not a member of the app's workspace: RocksDB and the Postgres client aren't the app's dependencies.
+[workspace]

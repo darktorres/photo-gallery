@@ -38,6 +38,10 @@ pg-thumbs = { path = "../thumbs" }
 pg-codec = { path = "../codec", features = ["fixture"] }
 pg-testkit = { path = "../testkit" }
 pg-testrng = { path = "../testrng" }
+# The first-import probe (examples/first_import_probe.rs): the catalog's raw connection to drop and build indexes and
+# triggers around the walk (`fixture::open_raw`), and the app's log, which records the walk's steps and statements.
+pg-catalog = { path = "../catalog", features = ["fixture"] }
+pg-log = { path = "../log" }
 
 [[bench]]
 name = "ir"

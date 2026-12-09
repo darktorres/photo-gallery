@@ -1,6 +1,6 @@
 # Database
 
-> Record: content as of commit `3ee33730`, 2026-11-28.
+> Record: content as of commit `3ee33730`, 2026-11-28; §9 added 2026-12-09.
 
 Whether the catalog should move off SQLite before the 70M library, and what should hold text search, vectors and
 the duplicate graph (2026-11-01; code and live-catalog figures refreshed 2026-11-13).
@@ -17,6 +17,8 @@ How it was found:
   disagreed.
 - **Hands-on:** small tests on this machine (i7-8700, Windows 10) with prebuilt wheels and binaries, no builds: 1–2M rows
   for the catalog engines, 1M random 768-d vectors for the vector engines. Nothing ran at 70M; §8 is that benchmark.
+- **Bulk build at 100M** (2026-12-08/09): the write ceiling of each engine for a fresh import of E: (§9), with the bench
+  in `eval/catalog-ceiling`.
 
 ## What the catalog needs
 
@@ -299,6 +301,165 @@ A synthetic catalog with 70M rows, the same schema (~79 GB at today's ratio; `D:
 - Folder tree and facets: today's GROUP BY, trigger-kept counters, and the in-RAM facet columns.
 - The grid paged by `order_key`: first page, jump to row N, scrolling. `pending()`. Opening and the first frame.
 - The app writing ratings while `gallery` imports.
+- After §9, before choosing between RocksDB and sharded SQLite:
+  - an incremental rescan of 100M files with 1% changed, 0.1% deleted and some folder renames, on C and on B with 4
+    shards: throughput, write stalls, space growth, the compaction backlog;
+  - C with every index A builds, for parity (§9 "What each variant builds");
+  - a grid page with all its joins (7 tables), cold and warm, while a scan writes;
+  - facet and tree counts over 1M and 10M scopes;
+  - RocksDB's memory at 100M with index and filter blocks in the block cache (the bounded-memory rule);
+  - crash and power-cut recovery on NTFS; RocksDB's cold build time and binary size in CI.
+
+## 9. Bulk build at 25M and 100M records
+
+Measured 2026-12-08/09. The question: E: holds about 100M files, and the MFT sweep reads them in 7.8 minutes, so a
+catalog keeps pace with the sweep only if it is written at about 210k records/s (100M in under 468 s). How fast can
+each engine build the catalog's `files` and `links` with their indexes in bulk?
+
+**Setup:**
+- **Bench:** `eval/catalog-ceiling` (its README has the variants and how to rerun them).
+- **Machine:** i7-8700 (12 threads), 64 GB, D: (NVMe, Kingston NV2) holding the output. About 2.3 cores were busy with
+  other load throughout.
+- **Input:** a synthetic E:-shaped volume (`gen.rs`) in MFT order. One folder per ~170 files, Pareto-sized; four
+  naming styles; folders split into runs scattered over the reference range. Generating 25M records costs 2.6 s
+  (0.5 µs CPU each).
+- **Reads after the build**, each timed per query and checking its own answer:
+  - r1: a file by its NTFS reference, joined to a link (the change path);
+  - r2: the first 200 present names of a folder in name order (a grid page; the 50 largest folders and 50 random);
+  - r3: a folder's present count (the tree).
+
+  At 100M they are cold: each build had just written tens of GB.
+
+**What each variant builds** (it matters for the comparison):
+
+| Variant | Builds |
+|---|---|
+| A, B, T, U | The gallery's schema: `files` and `links`, 10 secondary indexes, the triggers. B and U split by folder range into k files |
+| F, P | The same tables and indexes in Postgres, plus an id index per table (Postgres tables are heaps) |
+| C | RocksDB: the two tables and 6 of A's 10 indexes. No `files_seq`, `files_borders_due`, `files_unpaired` or `links_fm`; LZ4-compressed; no triggers |
+| D | The volume's mirror only (reference, folder, name, size, mtime) in codec segments. Not a catalog |
+
+### Results at 100M
+
+| Variant | Wall | Rate | CPU per record | Peak memory | On disk (per record) | r1 | r2 | r3 |
+|---|---|---|---|---|---|---|---|---|
+| D: segments, 12 threads | 64 s | 1.56M/s | 4.2 µs | 1.8 GiB | 5.6 GiB (60 B) | 1,110 µs | 1,428 µs | 1,067 µs |
+| C: RocksDB, 12 threads | 151 s | 662k/s | 8.3 µs | 3.0 GiB | 14.7 GiB (158 B) | 113 µs | 359 µs | 73 µs |
+| B: SQLite, 12 shards | 321 s | 312k/s | 21.0 µs | 3.5 GiB | 35.0 GiB (375 B) | 1,366 µs | 1,867 µs | 326 µs |
+| B: SQLite, 4 shards | 323 s | 310k/s | 14.8 µs | 5.4 GiB | 31.6 GiB (339 B) | 782 µs | 2,283 µs | 292 µs |
+| P: Postgres, 6 partitions per table | 396 s | 253k/s | 17.5 µs | 8.6 GiB | 57.0 GiB (612 B) | 765 µs | 1,676 µs | 506 µs |
+| P, 3 GB sort memory per session | 405 s | 247k/s | 17.1 µs | 12.6 GiB | 57.0 GiB | 734 µs | 2,311 µs | 444 µs |
+| A: SQLite, one file | 604 s | 166k/s | 10.6 µs | 5.9 GiB | 30.3 GiB (325 B) | 396 µs | 1,293 µs | 431 µs |
+
+D, C, B and P keep pace with the sweep; A doesn't. P wrote 93.5 GB to make its 57 GB (83.5 GB with 3 GB of sort
+memory).
+
+### Results at 25M
+
+| Variant | Wall | Rate | CPU per record | Peak memory | On disk (per record) | r1 | r2 | r3 |
+|---|---|---|---|---|---|---|---|---|
+| D: segments | 14.2 s | 1.76M/s | 4.4 µs | 1.2 GiB | 1.4 GiB (61 B) | 1,087 µs | 1,171 µs | 1,126 µs |
+| C: RocksDB | 30.1 s | 831k/s | 8.7 µs | 2.0 GiB | 3.7 GiB (159 B) | 65 µs | 495 µs | 74 µs |
+| B: 12 shards | 44.5 s | 562k/s | 15.9 µs | 3.3 GiB | 8.5 GiB (366 B) | 255 µs | 413 µs | 21 µs |
+| U: 4 shards, tuned | 52.2 s | 479k/s | 8.3 µs | 4.8 GiB | 8.5 GiB (365 B) | 94 µs | 423 µs | 20 µs |
+| B: 8 shards | 54.0 s | 463k/s | 13.0 µs | 3.1 GiB | 8.2 GiB (350 B) | 191 µs | 501 µs | 36 µs |
+| U: 12 shards, tuned | 56.2 s | 445k/s | 12.6 µs | 9.1 GiB | 9.2 GiB (397 B) | 262 µs | 426 µs | 21 µs |
+| B: 4 shards | 57.4 s | 435k/s | 10.3 µs | 4.2 GiB | 7.8 GiB (334 B) | 106 µs | 401 µs | 20 µs |
+| P: 6 partitions per table | 59.9 s | 418k/s | 19.6 µs | 3.4 GiB | 14.4 GiB (617 B) | 275 µs | 495 µs | 236 µs |
+| P: 12 partitions per table | 70.6 s | 354k/s | 20.3 µs | 3.2 GiB | 14.4 GiB (618 B) | 350 µs | 602 µs | 253 µs |
+| T: one file, tuned | 172.8 s | 145k/s | 9.3 µs | 3.3 GiB | 8.2 GiB (354 B) | 49 µs | 503 µs | 26 µs |
+| F: Postgres, 4 COPY workers, 6 sessions × 2 workers | 176.3 s | 142k/s | 29.0 µs | 6.6 GiB | 14.9 GiB (640 B) | 441 µs | 1,806 µs | 424 µs |
+| A: one file | 178.9 s | 140k/s | 9.8 µs | 3.3 GiB | 7.5 GiB (323 B) | 57 µs | 440 µs | 21 µs |
+| F: 8 COPY workers, 12 sessions | 208.3 s | 120k/s | 34.8 µs | 11.5 GiB | 14.9 GiB | 212 µs | 1,389 µs | 191 µs |
+| S: stock SQLite, live indexes, one writer | 693.9 s | 36k/s | 21.7 µs | 0.3 GiB | 8.1 GiB (350 B) | 60 µs | 480 µs | 24 µs |
+| E: multiwriter, live indexes, 4 writers | 765.2 s | 33k/s | 38.4 µs | 1.1 GiB | 8.4 GiB (362 B) | 66 µs | 614 µs | 25 µs |
+| R: parallel REINDEX through multiwriter | failed | | | | | | | |
+| W: page writer, `links_name` only | 16.7 s against `CREATE INDEX`'s 18.4 s | | | | | | | |
+
+E with 12 writers was stopped: 4 writers had already shown that live writers don't scale.
+
+### What it showed
+
+- **SQLite builds each index on one core.** `CREATE INDEX` (`sqlite3RefillIndex`) scans, sorts, then inserts one cell
+  at a time: about 440 ns per row, 30–45 MB/s per index, CPU-bound. Sharding is the only parallelism; 4 shards are 3×
+  one file at 25M and 1.9× at 100M.
+- **Tuning SQLite's sorter doesn't help.**
+  - What T and U changed: sort files on D: instead of C: (`GetTempPath`), 8 sort threads (the most SQLite allows), at
+    least 512 MiB of sort memory, and the name key stored so `links_mn` doesn't call `path_name_key` per row.
+  - Results: one file 3% faster; 4 shards 9% faster; 12 shards *slower*, because 12 × 8 sort threads oversubscribe 12
+    hardware threads (the load phase went from 14 s to 26 s).
+  - The stored name key costs about 30 B per record; `links_mn` then builds as fast as `links_name` (18.6 s against
+    18.1 s).
+- **Live writers are hopeless for a first import:** 33–36k records/s with the indexes in place, with one writer or
+  four (multiwriter retried 295 commits).
+- **Parallel REINDEX through multiwriter can't work at this size.** Multiwriter holds a transaction's log in one
+  memory buffer that doubles as it grows (`multiwriter_lane.c` `wal_write`), and SQLite refuses any single
+  allocation over 2,147,483,391 bytes (`SQLITE_MAX_ALLOCATION_SIZE`, a compile-time cap that can't be raised). So no
+  multiwriter transaction can write more than about 1 GiB of pages. `links_name` alone is 1.07 GB at 25M; both runs
+  failed on `links_mn` with "out of memory". The method itself (indexes created empty on a dummy table, repointed
+  through `writable_schema`, then one REINDEX per connection) works at 300k.
+- **A page writer works but gains little as built.** W rebuilt `links_name` outside SQLite:
+  - Keys from the stream, sorted by folder range in parallel, encoded as SQLite index records, laid out into leaf and
+    interior pages (index b-trees hold each key once: a key between two pages sits in the parent), written through
+    `sqlite_dbpage` in one transaction and registered in `sqlite_schema`.
+  - Same page count as `CREATE INDEX` (261,205), `integrity_check(links)` clean, every sampled lookup right, and the
+    planner uses it unasked.
+  - 16.7 s against 18.4 s. About 6 s of it runs on one thread (layout, the `sqlite_dbpage` writes, the sync), and the
+    parallel steps allocate per key. Its promise is building all ten indexes at once from one stream, which W doesn't do.
+  - `sqlite_dbpage` grows the file but leaves the header's page count (offset 28); the writer has to set it, or
+    SQLite reports "invalid rootpage".
+- **Postgres has to be built the Postgres way.**
+  - F loaded like SQLite (UNLOGGED tables, then `SET LOGGED`, then the indexes): 176 s at 25M. `SET LOGGED` rewrites
+    the tables (45–55 s), and it wrote 64 GB.
+  - P partitions `files` by reference range and `links` by folder range. Each partition is created, filled with
+    `COPY … FREEZE` and indexed in one transaction under `wal_level = minimal`, so nothing goes to the WAL, rows are
+    born frozen, and attaching a partition with a matching CHECK constraint skips validation. 60 s at 25M, as fast as
+    4 SQLite shards.
+  - Partitioned-index rules met on the way: a unique index on a partitioned table must contain the partition key; a
+    partition's index that matches the parent's is attached automatically; a unique child index doesn't match a
+    non-unique parent.
+  - P slowed more than its size grew: 4× the records took 6.6× the time. Tripling the sort memory sped up `links_mn`
+    (701 s summed over partitions → 426 s) but not the wall (396 → 405 s). P averaged 4.2 busy cores; the likely cause
+    is that 57 GB of tables plus the server's memory no longer fit the file cache, so each of a partition's index
+    builds re-reads it from disk (inferred, not traced).
+- **Splitting by folder costs r1.** Shards and partitions are by folder, so a lookup by file reference asks each in
+  turn: B's r1 is 2–3× A's, and P's plan scans every `links` partition.
+- **What A would take in the app** (bulk mode on an empty catalog, or only some indexes deferred) is planned in
+  `FAST_FIRST_IMPORT_PLAN.md`, with the measurements that come first.
+- **C's numbers are a ceiling, not a like-for-like.** It builds 6 of A's 10 indexes with no triggers. The 2× over
+  sharded SQLite may shrink with the other four, and incremental work (deletes, renames, compaction during a live scan)
+  wasn't measured.
+
+### RocksDB for the whole catalog: feasibility (2026-12-09)
+
+A read-only study of the code and plans; effort figures are estimates.
+
+- **Blockers:**
+  - RocksDB allows one read-write process per database. Today a second process can open the catalog
+    (`crates/catalog/tests/other_process.rs`), two `pg-driver` imports can share a home
+    (`crates/driver/tests/two_instances.rs`), and scan leases in the catalog coordinate them. This lifts only once the
+    server is the catalog's single writer: decided in `WEB_CLIENT.md`, not built (`GUI_THREAD_PLAN.md`: "a plan, not
+    started").
+  - "The INSERT triggers stay" (`NTFS_MFT_SCAN_PLAN.md`, 2026-12-02). RocksDB has no triggers, so that decision would
+    be reversed.
+- **What moves to Rust:**
+  - `baseline.sql` has 79 `CREATE TRIGGER`, 77 live: file state from its links, folder present counts, the counts
+    row, duplicate runs, the `meta.seq` change feed that sync relies on, the import queues. A write path that skips
+    the Rust hook silently breaks counts, duplicates or sync.
+  - About 1,600 lines of SQL and 599 functions in `pg-catalog`, plus `pg-query`'s run-time SQL builder, with no planner.
+  - The 31 secondary indexes (13 partial, 5 on expressions), unique and foreign-key rules, and cascades, kept by hand.
+  - Migrations without DDL; a dump tool and a consistency checker in place of `sqlite3` and `integrity_check`.
+- **Other costs:**
+  - **Memory:** with the defaults, bloom filters and index blocks grow with the library (about 1 GB at 100M). Caching
+    them in the block cache bounds them, at some cost to cold reads.
+  - **Tools and tests:** 11 Python tools open the catalog with `sqlite3`, 343+ catalog tests use SQL fixtures, and the
+    thumbnail cache reads catalog views and `sqlite_sequence`.
+  - **Build:** RocksDB builds here with the repo's compiler settings (this bench). Unmeasured: CI cold-build time and
+    binary size. It would need a fork under the fork policy.
+- **Effort, as estimated:** 40–60 person-weeks for RocksDB everywhere; 15–25 for a hybrid (RocksDB for `files` and
+  `links`, SQLite for the rest), which keeps both engines' costs and loses atomic commits across them and the grid's
+  single snapshot; 8–15 for sharded SQLite, which keeps the triggers, SQL and tools but needs merges across shards for
+  folder pages and global counts, and loses atomic commits across shards.
 
 ## Not verified
 
@@ -306,3 +467,7 @@ Turso's two-process mode under load, its crash recovery and speed at 70M; GlueSQ
 benchmark dataset size; seekdb's IVF_PQ on disk; Qdrant Edge, DiskANN3 and AlayaLite hands-on; multi-process access
 for turbovec and Qdrant Edge; Lance on Windows rename semantics; Lightroom's own limits (Adobe's pages refused the
 fetch); index sizes of trigram FTS5 on file names.
+
+From §9: the cause of P's slowdown at 100M (the file cache is inferred, not traced); RocksDB under incremental
+rescans, deletes and a live scan; C with all of A's indexes; the effort estimates of the RocksDB study; any engine
+on the real E: rather than the synthetic volume.

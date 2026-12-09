@@ -1,0 +1,624 @@
+//! The first import of a large volume, measured (`docs/plans/FAST_FIRST_IMPORT_PLAN.md`, M1–M3):
+//! `cargo run --release -p pg-bench --example first_import_probe -- <files> <run folder> [option...]`.
+//!
+//! The walk is the app's (`pg_scan::scan_with`), over a synthetic E:-shaped tree with no file system under it: about
+//! one folder per 170 files, Pareto-sized, in a random tree; four naming styles; NTFS-style references whose record
+//! numbers come in runs, each folder's files one run or (big folders and a fifth of the small ones) scattered pieces,
+//! shuffled together, as on E:; and a half percent of the files with a second name in another folder (hard links).
+//! The catalog is a new file in the run folder, prepared as the app prepares it, then opened as a lane opens it
+//! (`Role::Lane`), so the walk writes through the lane's own settings. The run's log is the app's (`pg_log`), attached
+//! to the run folder: `pg-driver log summary` and `log steps` on it give the walk's steps and statements.
+//!
+//! Options, each a change from today's path:
+//! - `cache=KIB`: the lane connection's page cache, in KiB (today 8,192).
+//! - `drop=NAME,...`: these indexes are dropped before the walk and built after it, each timed with the WAL it wrote.
+//! - `notrig`: the INSERT triggers on `files` and `links` are dropped for the walk (a reference: the catalog is left
+//!   without their state) and put back after it.
+//! - `rebuild`: after the walk, every index on `files` and `links` is dropped and built again, one at a time, each timed
+//!   with the WAL it wrote; then the set-based recomputes a bulk load would need are timed.
+//!
+//! - `rescan=PCT`: the first import walks the tree less PCT percent of its files; the timed walk is then the rescan
+//!   of the full tree, which finds them new.
+//! - `second=N`: after the walk, a second library folder (another volume) of N files is imported into that catalog.
+//! - `pairq`: after everything, the pairing's page query is timed in today's shape and in a join shape.
+//! - `abort=walk:S` or `abort=build:S`: the process ends itself as a crash would, S seconds into the walk or into the
+//!   builds after it (M5). `first_import_probe resume <files> <run folder>` then opens that catalog as the app does at
+//!   startup, checks it, and walks the same tree again, each timed.
+//!
+//! The run folder must not exist (except for `resume`). Nothing outside it is written.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use pg_catalog::{Catalog, Role, Versions};
+use pg_jobs::control::Control;
+use pg_model::location::Location;
+use pg_model::name::Name;
+use pg_model::rules::{Path as RulePath, PathRules};
+use pg_platform::names::units_of;
+use pg_platform::native::Unit;
+use pg_scan::fake::{TreeEntry, TreeListing};
+use pg_testrng::Rng;
+
+/// The probe's result: any error of the crates it uses.
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const RULES: PathRules = PathRules::Windows;
+const VOLUME: u64 = 1;
+/// Files per folder, on average (E:'s 100M files in about 590k folders).
+const PER_FOLDER: u64 = 170;
+/// One file in this many has a second name in another folder.
+const HARD_LINK_EVERY: u64 = 200;
+
+/// When the probe ends itself as a crash would (`abort=PHASE:SECONDS`, M5): `std::process::abort`, which on Windows ends
+/// the process at once (no destructor, no SQLite close), so the catalog is left as a power cut or a kill leaves it.
+#[derive(Clone, Copy, PartialEq)]
+enum Abort {
+    Walk(u64),
+    Build(u64),
+}
+
+fn abort_in(seconds: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        let _ = writeln!(std::io::stdout(), "ABORT now");
+        std::process::abort();
+    });
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "usage: first_import_probe <files> <run folder> [cache=KIB] [drop=NAME,...] [notrig] [rebuild] \
+                 [abort=walk:S|build:S]\n       first_import_probe resume <files> <run folder>";
+    if args.get(1).map(String::as_str) == Some("resume") {
+        let files: u64 = args.get(2).ok_or(usage)?.replace('_', "").parse()?;
+        let dir = PathBuf::from(args.get(3).ok_or(usage)?);
+        pg_log::pipeline::install("first_import_probe", pg_log::pipeline::Attach::Now);
+        pg_log::pipeline::attach(&dir)?;
+        let outcome = resume(files, &dir);
+        pg_log::pipeline::shutdown();
+        return outcome;
+    }
+    let files: u64 = args.get(1).ok_or(usage)?.replace('_', "").parse()?;
+    let dir = PathBuf::from(args.get(2).ok_or(usage)?);
+    let mut opts = Opts::default();
+    for option in &args[3..] {
+        match option.split_once('=') {
+            Some(("cache", kib)) => opts.cache_kib = Some(kib.parse::<u32>()?),
+            Some(("drop", names)) => opts.drop.extend(names.split(',').map(str::to_string)),
+            Some(("rescan", pct)) => opts.rescan_pct = Some(pct.parse()?),
+            Some(("second", n)) => opts.second = Some(n.replace('_', "").parse()?),
+            Some(("abort", at)) => {
+                opts.abort = Some(match at.split_once(':') {
+                    Some(("walk", s)) => Abort::Walk(s.parse()?),
+                    Some(("build", s)) => Abort::Build(s.parse()?),
+                    _ => return Err(format!("{option}: unknown abort\n{usage}").into()),
+                });
+            }
+            None if option == "notrig" => opts.notrig = true,
+            None if option == "rebuild" => opts.rebuild = true,
+            None if option == "pairq" => opts.pairq = true,
+            _ => return Err(format!("{option}: unknown option\n{usage}").into()),
+        }
+    }
+    if dir.exists() {
+        return Err(format!("{} exists", dir.display()).into());
+    }
+    std::fs::create_dir_all(&dir)?;
+    pg_log::pipeline::install("first_import_probe", pg_log::pipeline::Attach::Now);
+    pg_log::pipeline::attach(&dir)?;
+    let outcome = run(files, &dir, &opts);
+    pg_log::pipeline::shutdown();
+    outcome
+}
+
+/// After a crash (M5): the catalog opened again as the app opens it at startup (`Catalog::prepare`, timed: the WAL's
+/// recovery, and whatever the preparation decides about what it finds), its integrity check (timed), what it holds, and
+/// the same walk run again over it (timed), as the next scan would.
+fn resume(files: u64, dir: &Path) -> Result<()> {
+    let path = dir.join("catalog.sqlite");
+    let root = RULES.parse(r"E:\library").ok_or("the root does not parse")?;
+    let location = Location::new(VOLUME, root.parts.clone());
+    say(format!("before: catalog {} MB, WAL {} MB", mb(file_len(&path)), mb(file_len(&wal_of(&path)))))?;
+    let t = Instant::now();
+    let prepared = Catalog::prepare(&path, Versions::current(), RULES);
+    say(format!(
+        "RESUME prepare: {:.2} s, {}",
+        t.elapsed().as_secs_f64(),
+        match &prepared {
+            Ok(_) => "ok".to_string(),
+            Err(e) => format!("error {e:?}"),
+        }
+    ))?;
+    drop_conn(prepared?);
+    let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
+    let t = Instant::now();
+    let verdict: String = raw.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    say(format!("RESUME integrity_check: {:.2} s, {verdict}", t.elapsed().as_secs_f64()))?;
+    let (files_now, links_now): (i64, i64) =
+        raw.query_row("SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM links)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let objects: i64 = raw.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE tbl_name IN ('files', 'links') AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    say(format!(
+        "RESUME holds {files_now} files, {links_now} links; {objects} indexes and triggers on files and links"
+    ))?;
+    drop_conn(raw);
+    let (mut tree, _, _) = generate(&root, files, VOLUME, 0);
+    let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
+    // The crashed walk's lease is held until it is `SCAN_LEASE_SECS` without a heartbeat: until then the walk is
+    // refused as busy, and the app's lane would try again later. The wait is timed apart.
+    let t = Instant::now();
+    let stats = loop {
+        match pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut tree) {
+            Err(e) if format!("{e:?}").contains("Busy") => std::thread::sleep(std::time::Duration::from_secs(2)),
+            other => break other?,
+        }
+    };
+    let total = t.elapsed().as_secs_f64();
+    say(format!(
+        "RESUME walk again: {total:.1} s from the first try (the dead walk's lease lasts {} s); {} files, {} changed, complete {}",
+        pg_catalog::SCAN_LEASE_SECS,
+        stats.files,
+        stats.changed,
+        stats.complete
+    ))?;
+    Ok(())
+}
+
+fn say(line: String) -> Result<()> {
+    writeln!(std::io::stdout(), "{line}")?;
+    Ok(())
+}
+
+/// The probe's options (the module doc lists them).
+#[derive(Default)]
+struct Opts {
+    cache_kib: Option<u32>,
+    drop: Vec<String>,
+    notrig: bool,
+    rebuild: bool,
+    abort: Option<Abort>,
+    rescan_pct: Option<u64>,
+    second: Option<u64>,
+    pairq: bool,
+}
+
+fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
+    let (cache_kib, drop, notrig, rebuild, abort) =
+        (opts.cache_kib, &opts.drop[..], opts.notrig, opts.rebuild, opts.abort);
+    let path = dir.join("catalog.sqlite");
+    let root = RULES.parse(r"E:\library").ok_or("the root does not parse")?;
+    let location = Location::new(VOLUME, root.parts.clone());
+    {
+        let catalog = Catalog::prepare(&path, Versions::current(), RULES)?;
+        catalog.add_root(&location)?;
+    }
+    if let Some(pct) = opts.rescan_pct {
+        // The first import, of the tree less `pct` percent of its files; the timed walk below is the rescan that finds them.
+        let (mut first, _, names) = generate(&root, files, VOLUME, pct);
+        let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
+        if let Some(kib) = cache_kib {
+            catalog.set_cache_kib(kib)?;
+        }
+        let t = Instant::now();
+        let stats = pg_scan::scan_with(&mut catalog, &location, &root, &Control::new(), &mut first)?;
+        say(format!(
+            "FIRST walk (the tree less {pct}% of its files): {:.1} s; {} of {names} names",
+            t.elapsed().as_secs_f64(),
+            stats.files
+        ))?;
+    }
+    let t = Instant::now();
+    let (mut tree, folders, links) = generate(&root, files, VOLUME, 0);
+    say(format!(
+        "tree: {files} files, {links} names, {folders} folders, made in {:.1} s (not counted)",
+        t.elapsed().as_secs_f64()
+    ))?;
+
+    // The lane's catalog is opened first: its open checks the schema and would refuse a dropped object as drift (the
+    // plan's first binding fact). Nothing on the walk's path opens it again with the check: its readers open read-only.
+    let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
+    if let Some(kib) = cache_kib {
+        catalog.set_cache_kib(kib)?;
+    }
+    // What the walk runs without: these objects' DDL, kept to put them back.
+    let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
+    let mut held: Vec<(String, String)> = Vec::new();
+    for name in drop {
+        let sql: String =
+            raw.query_row("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1", [name], |r| r.get(0))?;
+        held.push((name.clone(), sql));
+    }
+    if notrig {
+        let mut st = raw.prepare(
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('files', 'links')
+             AND instr(upper(sql), ' INSERT ON ') > 0 ORDER BY name",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            held.push(row?);
+        }
+    }
+    for (name, sql) in &held {
+        let kind = if sql.trim_start().to_uppercase().starts_with("CREATE TRIGGER") { "TRIGGER" } else { "INDEX" };
+        raw.execute_batch(&format!("DROP {kind} {name}"))?;
+        say(format!("dropped for the walk: {kind} {name}"))?;
+    }
+    drop_conn(raw);
+
+    let ctl = Control::new();
+    if let Some(Abort::Walk(seconds)) = abort {
+        abort_in(seconds);
+    }
+    let t = Instant::now();
+    let stats = pg_scan::scan_with(&mut catalog, &location, &root, &ctl, &mut tree)?;
+    let walk = t.elapsed().as_secs_f64();
+    drop_conn(catalog);
+    drop_conn(tree);
+    say(format!(
+        "RESULT walk {walk:.1} s, {:.0} files/s; {} files, {} folders, complete {}; cache {} KiB; dropped {}{}",
+        stats.files as f64 / walk,
+        stats.files,
+        stats.folders,
+        stats.complete,
+        cache_kib.unwrap_or(8 * 1024),
+        if drop.is_empty() { "-".to_string() } else { drop.join(",") },
+        if notrig { "; INSERT triggers off" } else { "" },
+    ))?;
+
+    let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
+    let exec = |sql: &str| -> Result<()> {
+        raw.execute_batch(sql)?;
+        Ok(())
+    };
+    if let Some(Abort::Build(seconds)) = abort {
+        // Counted from the first build, after the walk's checkpoint below.
+        exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        abort_in(seconds);
+    }
+    let read = |sql: &str| -> Result<()> {
+        let mut st = raw.prepare(sql)?;
+        let mut rows = st.query([])?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    };
+    exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    say(format!("after the walk: catalog {} MB", mb(file_len(&path))))?;
+    for (name, sql) in &held {
+        build(&exec, &path, name, sql)?;
+    }
+    if rebuild {
+        let mut st = raw.prepare(
+            "SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND tbl_name IN ('files', 'links') AND sql IS NOT NULL
+             ORDER BY tbl_name, name",
+        )?;
+        let all: Vec<(String, String)> = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop_conn(st);
+        let mut total = 0.0;
+        for (name, sql) in &all {
+            exec(&format!("DROP INDEX {name}; PRAGMA wal_checkpoint(TRUNCATE);"))?;
+            total += build(&exec, &path, name, sql)?;
+        }
+        say(format!("REBUILD all {} indexes on files and links: {total:.1} s", all.len()))?;
+        recomputes(&exec, &read)?;
+    }
+    let verdict: String = raw.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    say(format!("quick_check: {verdict}; catalog {} MB", mb(file_len(&path))))?;
+    if let Some(n) = opts.second {
+        // A second library folder, on another volume, imported into the catalog the walk above filled.
+        let root2 = RULES.parse(r"F:\library").ok_or("the root does not parse")?;
+        let location2 = Location::new(VOLUME + 1, root2.parts.clone());
+        let (mut tree2, _, names) = generate(&root2, n, VOLUME + 1, 0);
+        let mut catalog = Catalog::open(&path, RULES, Role::Lane)?;
+        if let Some(kib) = cache_kib {
+            catalog.set_cache_kib(kib)?;
+        }
+        catalog.add_root(&location2)?;
+        let t = Instant::now();
+        let stats = pg_scan::scan_with(&mut catalog, &location2, &root2, &Control::new(), &mut tree2)?;
+        say(format!(
+            "SECOND root walk: {:.1} s; {} of {names} names, complete {}",
+            t.elapsed().as_secs_f64(),
+            stats.files,
+            stats.complete
+        ))?;
+    }
+    if opts.pairq {
+        // The pairing's page of fresh rows (`pair.rs` `fresh_rows`, its macros written out), on the walked catalog with
+        // every file taken as fresh: today's shape, whose subtree test is `l.folder_id IN (SELECT id FROM folders WHERE
+        // <range>)`, against one that tests the link's own folder through a join. `files.unpaired = 1` is left out (the
+        // pairing has cleared it); the rest of the plan is the same. Each shape's plan, rows and time per page.
+        exec(
+            "CREATE TEMP TABLE IF NOT EXISTS pq_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
+             DELETE FROM temp.pq_seen; INSERT INTO temp.pq_seen SELECT id, 1 FROM files;",
+        )?;
+        let low: Vec<u8> = raw.query_row("SELECT path_key FROM folders ORDER BY path_key LIMIT 1", [], |r| r.get(0))?;
+        let max_id: i64 = raw.query_row("SELECT max(id) FROM files", [], |r| r.get(0))?;
+        let head = "SELECT files.id, files.volume, files.file_ref, files.created, l.folder_id, l.name, l.ext, files.kind, \
+                    l.size, l.mtime, l.mid, (SELECT path_key FROM folders WHERE id = l.folder_id) \
+                    FROM temp.pq_seen s CROSS JOIN files ON files.id = s.id \
+                    JOIN links l ON l.id = (SELECT id FROM links WHERE file_id = files.id ORDER BY missing, id LIMIT 1)";
+        let children = "(files.turns <> 0 OR EXISTS (SELECT 1 FROM ratings WHERE file_id = files.id) \
+                        OR EXISTS (SELECT 1 FROM file_ratings WHERE file_id = files.id) \
+                        OR EXISTS (SELECT 1 FROM verdicts WHERE file_id = files.id) \
+                        OR EXISTS (SELECT 1 FROM fixes WHERE file_id = files.id) \
+                        OR EXISTS (SELECT 1 FROM analysis WHERE file_id = files.id) \
+                        OR EXISTS (SELECT 1 FROM file_writes WHERE file_id = files.id))";
+        let shapes = [
+            (
+                "today: IN (folders under the root)",
+                format!(
+                    "{head} WHERE s.unpaired = 1 AND files.volume IS NOT NULL AND s.id > ?3 \
+                     AND l.folder_id IN (SELECT id FROM folders WHERE path_key >= ?1 AND (?2 IS NULL OR path_key < ?2)) \
+                     AND NOT {children} ORDER BY s.id LIMIT ?4"
+                ),
+            ),
+            (
+                "join: the link's folder in the range",
+                format!(
+                    "{head} JOIN folders fo ON fo.id = l.folder_id \
+                     WHERE s.unpaired = 1 AND files.volume IS NOT NULL AND s.id > ?3 \
+                     AND fo.path_key >= ?1 AND (?2 IS NULL OR fo.path_key < ?2) \
+                     AND NOT {children} ORDER BY s.id LIMIT ?4"
+                ),
+            ),
+        ];
+        for (what, sql) in &shapes {
+            let plan: Vec<String> = raw
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(rusqlite_params(&low, 0, 1000), |r| r.get::<_, String>(3))?
+                .collect::<std::result::Result<_, _>>()?;
+            say(format!("PAIRQ {what}: plan {}", plan.join(" | ")))?;
+            let mut st = raw.prepare(sql)?;
+            let (mut rows, pages) = (0usize, 20i64);
+            let t = Instant::now();
+            for p in 0..pages {
+                let after = max_id * p / pages;
+                let mut q = st.query(rusqlite_params(&low, after, 1000))?;
+                while q.next()?.is_some() {
+                    rows += 1;
+                }
+            }
+            say(format!(
+                "PAIRQ {what}: {:.2} ms per page of 1,000 ({rows} rows over {pages} pages)",
+                t.elapsed().as_secs_f64() * 1000.0 / pages as f64
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// The fresh-row page's parameters: the subtree's low key and no upper one, the id to start after, the page's size.
+fn rusqlite_params(low: &[u8], after: i64, limit: i64) -> (&[u8], Option<&[u8]>, i64, i64) {
+    (low, None, after, limit)
+}
+
+/// Runs SQL on the probe's raw connection (`pg_catalog::fixture::open_raw`; this crate doesn't name its type).
+type Exec<'a> = &'a dyn Fn(&str) -> Result<()>;
+
+/// Builds one dropped object again, timed, with the WAL it wrote and the checkpoint that folds it in. The seconds.
+fn build(exec: Exec<'_>, path: &Path, name: &str, sql: &str) -> Result<f64> {
+    let t = Instant::now();
+    exec(sql)?;
+    let secs = t.elapsed().as_secs_f64();
+    let wal = file_len(&wal_of(path));
+    let t = Instant::now();
+    exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    say(format!("BUILD {name}: {secs:.2} s, WAL {} MB, checkpoint {:.2} s", mb(wal), t.elapsed().as_secs_f64()))?;
+    Ok(secs)
+}
+
+/// The set-based statements a bulk load would run for the INSERT triggers' state (the plan's V1 table): each folder's
+/// present count, the counts row's totals, and the files with more than one link. `read` runs a query to its end.
+fn recomputes(exec: Exec<'_>, read: Exec<'_>) -> Result<()> {
+    let statements = [
+        (
+            "folders.present",
+            "UPDATE folders SET present = (SELECT count(*) FROM links AS l WHERE l.folder_id = folders.id AND l.missing = 0)",
+        ),
+        ("counts totals", "SELECT count(*), sum(missing = 0), sum(pending), sum(borders_due) FROM files"),
+        ("multi-link files", "SELECT count(*) FROM (SELECT file_id FROM links GROUP BY file_id HAVING count(*) > 1)"),
+    ];
+    for (what, sql) in statements {
+        let t = Instant::now();
+        if sql.starts_with("UPDATE") {
+            exec(&format!("BEGIN; {sql}; COMMIT;"))?;
+        } else {
+            read(sql)?;
+        }
+        say(format!("RECOMPUTE {what}: {:.2} s", t.elapsed().as_secs_f64()))?;
+    }
+    Ok(())
+}
+
+fn drop_conn<T>(value: T) {
+    drop(value);
+}
+
+fn wal_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-wal");
+    PathBuf::from(name)
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn mb(bytes: u64) -> u64 {
+    bytes / 1_000_000
+}
+
+/// One folder of the synthetic tree.
+struct Folder {
+    parent: usize,
+    path: RulePath,
+    files: u64,
+    style: usize,
+    file_id: u64,
+}
+
+/// The E:-shaped tree: the listing, the number of folders, and the number of names (files plus their second names).
+/// The E:-shaped tree of `files` files under `root` on `volume`, less the files a `leave_out_pct` percent draw leaves
+/// out (the same draw on every call, so a later call with 0 holds them as new).
+fn generate(root: &RulePath, files: u64, volume: u64, leave_out_pct: u64) -> (TreeListing, usize, u64) {
+    let mut rng = Rng::new(0x5eed_f00d ^ volume);
+    let count = usize::try_from((files / PER_FOLDER).max(1)).unwrap_or(usize::MAX);
+    // Pareto sizes (shape 1.2), scaled to `files`; the root holds folder 0's.
+    let raw: Vec<f64> = (0..count)
+        .map(|_| {
+            let u = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            1.0 / (1.0 - u).max(1e-9).powf(1.0 / 1.2)
+        })
+        .collect();
+    let sum: f64 = raw.iter().sum();
+    let mut sizes: Vec<u64> = raw.iter().map(|r| ((r / sum) * files as f64).floor() as u64).collect();
+    let assigned: u64 = sizes.iter().sum();
+    for i in 0..usize::try_from(files - assigned).unwrap_or(0) {
+        sizes[i % count] += 1;
+    }
+    let mut folders: Vec<Folder> = Vec::with_capacity(count);
+    for (j, &size) in sizes.iter().enumerate() {
+        let (parent, path) = if j == 0 {
+            (0, root.clone())
+        } else {
+            // A random earlier folder: a random recursive tree, a few levels deep.
+            let parent = rng.below(j);
+            let name = match j % 4 {
+                0 => format!("Album {j}"),
+                1 => format!("{}-{:02}-{:02} trip {j}", 2005 + j % 20, 1 + j % 12, 1 + j % 28),
+                2 => format!("{:012x}", mix(j as u64)),
+                _ => format!("DCIM {j}"),
+            };
+            (parent, folders[parent].path.child(&Name::from(name.as_str())))
+        };
+        folders.push(Folder { parent, path, files: size, style: j % 4, file_id: 0 });
+    }
+    // Record numbers: each folder's files are one run, or (big folders, and one small one in five) pieces of 1 to 50;
+    // all the runs are shuffled together and numbered in that order.
+    let mut runs: Vec<(usize, u64, u64)> = Vec::new(); // (folder, first file index, length)
+    for (j, f) in folders.iter().enumerate() {
+        if f.files == 0 {
+            continue;
+        }
+        if f.files > 1_000 || rng.below(5) == 0 {
+            let mut at = 0;
+            while at < f.files {
+                let len = (1 + rng.below(50) as u64).min(f.files - at);
+                runs.push((j, at, len));
+                at += len;
+            }
+        } else {
+            runs.push((j, 0, f.files));
+        }
+    }
+    for i in (1..runs.len()).rev() {
+        runs.swap(i, rng.below(i + 1));
+    }
+    let mut record_of: Vec<Vec<u64>> = folders.iter().map(|f| vec![0; usize::try_from(f.files).unwrap_or(0)]).collect();
+    let mut next = 64u64;
+    for (j, first, len) in runs {
+        for k in first..first + len {
+            record_of[j][usize::try_from(k).unwrap_or(0)] = next;
+            next += 1;
+        }
+    }
+    for f in &mut folders {
+        f.file_id = next;
+        next += 1;
+    }
+    // The listings: each folder's files, then its subfolders.
+    let mut entries: Vec<Vec<TreeEntry>> = (0..folders.len()).map(|_| Vec::new()).collect();
+    let mut names = 0u64;
+    for (j, f) in folders.iter().enumerate() {
+        for k in 0..f.files {
+            let record = record_of[j][usize::try_from(k).unwrap_or(0)];
+            if mix(record ^ 99) % 100 < leave_out_pct {
+                // Not on the disk yet: a later walk of the full tree finds it new (`rescan=PCT`).
+                continue;
+            }
+            let sequence = 1 + (mix(record) % 5);
+            let file_id = (sequence << 48) | record;
+            // Record numbers repeat across volumes, as on NTFS; a volume's sizes and times are its own (volume 1's are
+            // those of the first measurements), so a file on another volume matches only by chance.
+            let salt = (volume - 1) << 40;
+            let size = 50_000 + mix(record ^ 7 ^ salt) % 20_000_000;
+            let mtime = 1_200_000_000 + i64::try_from(mix(record ^ 11 ^ salt) % 600_000_000).unwrap_or(0);
+            let name = file_name(f.style, k, record);
+            entries[j].push(TreeEntry {
+                name: units_of(name.as_bytes()),
+                folder: false,
+                reparse: false,
+                file_id,
+                size,
+                mtime,
+                device: None,
+            });
+            names += 1;
+            if record % HARD_LINK_EVERY == 0 && folders.len() > 1 {
+                let other =
+                    (j + 1 + usize::try_from(mix(record) % (folders.len() as u64 - 1)).unwrap_or(0)) % folders.len();
+                let name = format!("link-{record}.jpg");
+                entries[other].push(TreeEntry {
+                    name: units_of(name.as_bytes()),
+                    folder: false,
+                    reparse: false,
+                    file_id,
+                    size,
+                    mtime,
+                    device: None,
+                });
+                names += 1;
+            }
+        }
+    }
+    for f in folders.iter().skip(1) {
+        let name = f.path.parts.last().map(|p| p.to_string()).unwrap_or_default();
+        entries[f.parent].push(TreeEntry {
+            name: units_of(name.as_bytes()),
+            folder: true,
+            reparse: false,
+            file_id: f.file_id,
+            size: 0,
+            mtime: 0,
+            device: None,
+        });
+    }
+    let mut map: BTreeMap<Vec<Unit>, Vec<TreeEntry>> = BTreeMap::new();
+    for (f, list) in folders.iter().zip(entries) {
+        map.insert(units_of(&RULES.join(&f.path)), list);
+    }
+    (TreeListing::new(RULES, volume, map), folders.len(), names)
+}
+
+fn file_name(style: usize, k: u64, record: u64) -> String {
+    match style {
+        0 => format!("IMG_{:04}.JPG", k % 10_000 + k / 10_000 * 10_000),
+        1 => format!("DSC{k:05}.jpg"),
+        2 => format!("{:016x}.jpg", mix(record)),
+        _ => {
+            if k % 10 == 9 {
+                format!("clip ({k}).mp4")
+            } else {
+                format!("photo ({k}).png")
+            }
+        }
+    }
+}
+
+/// A 64-bit mix (splitmix64's finalizer): the synthetic values' source.
+fn mix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}

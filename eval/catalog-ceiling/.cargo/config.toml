@@ -1,0 +1,5 @@
+# This crate is its own workspace. Cargo also reads the repository root's .cargo/config.toml (this machine's compiler
+# settings, untracked) after this one.
+[env]
+# The bench's SQLite also has the sqlite_dbpage virtual table: the page writer (variant w) writes its pages through it.
+LIBSQLITE3_FLAGS = '-DSQLITE_ENABLE_DBPAGE_VTAB'

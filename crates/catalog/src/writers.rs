@@ -26,7 +26,7 @@ use pg_model::versions::PLACEHOLDER_VERSION;
 use crate::convert::identity_to_sql;
 use crate::error::{Error, Result};
 use crate::ledger::failure::{Failure, kept_error};
-use crate::seen_count::Marks;
+use crate::seen_count::{Marks, SETTLED};
 use crate::tree;
 use crate::types::PairingWork;
 use crate::types::{
@@ -52,13 +52,14 @@ const STAGE: &str =
 /// Whether the identity (`?1` the interned volume, `?2` the reference) is staged as a new file in this batch.
 const STAGED_FILE: &str = "SELECT 1 FROM temp.scan_new WHERE volume = ?1 AND file_ref = ?2 AND new_file = 1";
 
-/// The staged new files (`STAGE`): unpaired (the pairing at the end of the scan decides what each is), pending (no analysis,
-/// so due), changed at their batch's number, which the insert sets itself (no trigger does), and at their first content
-/// generation. The identities were looked up in this transaction, so the insert cannot conflict. A file's values are its
-/// first link's, which the link's insert then keeps (`links_file_inserted`).
+/// The staged new files (`STAGE`): unpaired (`?1` 1: the pairing at the end of the scan decides what each is) or, for a
+/// walk that settles (`?1` 0, `seen_count`), settled; pending (no analysis, so due), changed at their batch's number,
+/// which the insert sets itself (no trigger does), and at their first content generation. The identities were looked up
+/// in this transaction, so the insert cannot conflict. A file's values are its first link's, which the link's insert then
+/// keeps (`links_file_inserted`).
 const FLUSH_FILES: &str =
     "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed, content_gen)
-     SELECT volume, file_ref, created, kind, size, mtime, 1, 1, change, change, 1 FROM temp.scan_new WHERE new_file = 1
+     SELECT volume, file_ref, created, kind, size, mtime, ?1, 1, change, change, 1 FROM temp.scan_new WHERE new_file = 1
      ORDER BY n
      RETURNING id, volume, file_ref";
 /// The staged links, each of the file its identity names now (a new file's row is written by `FLUSH_FILES` first). Another
@@ -71,17 +72,19 @@ const FLUSH_LINKS: &str =
      RETURNING id";
 
 /// Writes the batch's staged rows (`STAGE`), on the transaction that staged them, and marks them seen by the walk: the new
-/// files (unpaired) and every new link; a known file's own mark was made when its link was staged. The stage is emptied.
-/// `marks` counts the files the set took, as the transaction's other marks are counted.
+/// files (unpaired, or settled when the transaction settles, `Marks::settles`) and every new link; a known file's own
+/// mark was made when its link was staged. The stage is emptied. `marks` counts the files the set took, as the
+/// transaction's other marks are counted.
 ///
 /// Each statement is named for the watchdog (`in_statement`: the two inserts run the tables' triggers over the whole
 /// batch). Each new file's identity is linked to its new id in the trace stream (`pg_span::link_units`), so a file the
 /// scan traced by its identity is followed by its id from here on.
 pub(crate) fn flush_staged(conn: &Connection, marks: &Marks) -> Result<()> {
+    let settles = marks.settles();
     let files: Vec<(i64, i64, i64)> = {
         let _statement = pg_span::in_statement("scan.flush_files");
         conn.prepare_cached(FLUSH_FILES)?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map([i64::from(!settles)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
     let links: Vec<i64> = {
@@ -93,9 +96,10 @@ pub(crate) fn flush_staged(conn: &Connection, marks: &Marks) -> Result<()> {
         // The volumes' serials by their interned ids, read once per volume of the batch (a batch has one or a few).
         let mut serials: BTreeMap<i64, i64> = BTreeMap::new();
         let mut serial_of = conn.prepare_cached("SELECT serial FROM volumes WHERE id = ?1")?;
-        let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, 1)")?;
+        let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
+        let mark = if settles { SETTLED } else { 1 };
         for (file, volume, file_ref) in files {
-            marks.count(seen.execute([file])?, true);
+            marks.count(seen.execute([file, mark])?, !settles);
             let serial = match serials.get(&volume) {
                 Some(&serial) => serial,
                 None => {
@@ -115,6 +119,23 @@ pub(crate) fn flush_staged(conn: &Connection, marks: &Marks) -> Result<()> {
         let _statement = pg_span::in_statement("DELETE FROM temp.scan_new");
         conn.execute("DELETE FROM temp.scan_new", [])?;
     }
+    Ok(())
+}
+
+/// Un-settles the rows this settling walk wrote settled (marked [`SETTLED`] in its set): unpaired again and fresh in
+/// the set, as a walk that does not settle would have written them, counted in `marks`, whose transaction writes its new
+/// rows unpaired from here (and the walk from its commit). A pass over the walk's set, once a walk: a settling walk
+/// displaces a row only when a file it listed is listed again with another creation time.
+fn unsettle(conn: &Connection, marks: &Marks) -> Result<()> {
+    let _tag = pg_dbfile::write_tag("scan.unsettle");
+    let _statement = pg_span::in_statement("scan.unsettle");
+    pg_dbfile::execute_write(
+        conn,
+        "UPDATE files SET unpaired = 1 WHERE unpaired = 0 AND id IN (SELECT id FROM temp.scan_seen WHERE unpaired = ?1)",
+        [SETTLED],
+    )?;
+    let rows = conn.execute("UPDATE temp.scan_seen SET unpaired = 1 WHERE unpaired = ?1", [SETTLED])?;
+    marks.unsettle(rows);
     Ok(())
 }
 
@@ -552,8 +573,9 @@ impl<'tx> ScanWriter<'tx> {
     /// for the listed name, and the sweep deletes the names a complete walk did not see. A missing file of another root
     /// counts as moved here; a present one gets a link here, beside its links there (which this walk never moves). A
     /// hit whose `created` differs is a different file: the row is displaced (it keeps its id, its links as missing, its
-    /// ratings and content, and loses its identity), and a new row is made for the identity. A new row is `unpaired`
-    /// until the pairing at the end of the scan. New files and new links are staged, and written when the batch's
+    /// ratings and content, and loses its identity), and a new row is made for the identity; on a walk that settles, the
+    /// displace un-settles the walk's rows (`unsettle`). A new row is `unpaired` until the pairing at the end of the scan,
+    /// or settled when the walk settles (`seen_count`). New files and new links are staged, and written when the batch's
     /// transaction commits (`flush_staged`). A link that changed since the folder was listed (`f.prior`), or whose
     /// file the app is writing into, is only marked seen ([`Recorded::Same`]): the listing is older than the row.
     pub fn record_file(
@@ -616,6 +638,11 @@ impl<'tx> ScanWriter<'tx> {
                 let _tag = pg_dbfile::write_tag("scan.displace");
                 pg_dbfile::execute_write(conn, DISPLACE_LINKS, params![hit.id])?;
                 pg_dbfile::execute_write(conn, DISPLACE, params![hit.id])?;
+            }
+            // The displaced row is a replacement candidate for the fresh rows at its names: a settling walk un-settles
+            // the rows it wrote settled, so the pairing reads them as it would have (`seen_count`).
+            if marks.settles() {
+                unsettle(conn, marks)?;
             }
             // The identity is free now: a new file takes it, staged as above.
             let volume = volumes.id(volume)?;
@@ -1369,6 +1396,7 @@ fn file_ids_json(files: &[FileId]) -> Result<String> {
 mod tests {
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, raw};
+    use crate::seen_count::SETTLED;
     use crate::test_support::*;
     use crate::writers::PairsWritten;
     use crate::{Catalog, PairingWork, PairsBatch, Recorded, ScannedFile, WorkItem, queue};
@@ -1461,11 +1489,11 @@ mod tests {
 
     /// A batch's new rows are staged and written when it commits: a new file listed at two names in one batch is one file
     /// at two links, the file seen (and fresh, once) and both links seen; a batch dropped before its commit writes none,
-    /// and leaves nothing staged.
+    /// and leaves nothing staged. (A walk that does not settle: its new rows are fresh.)
     fn a_new_file_at_two_names_in_one_batch_is_one_file_at_two_links(rules: PathRules) {
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
         c.add_root(&p(rules, r"D:\x")).unwrap();
-        let scan = begin(&mut c, &p(rules, r"D:\x"));
+        let scan = begin_unsettled(&mut c, &p(rules, r"D:\x"));
         let identity = FileIdentity::new(1, 7);
         let count = |c: &Catalog, sql: &str| -> i64 { c.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         batch_of_names(&mut c, scan, identity, &["a.jpg", "b.jpg"], false);
@@ -1722,11 +1750,12 @@ mod tests {
 
     /// A walk's batch records its new files pending (they have no analysis) and unpaired, all changed at one change
     /// number: the one past `meta.seq` before the batch. The next batch takes the next number. (The `files_added` trigger
-    /// that did this is gone: a new row's change is set by its insert.)
+    /// that did this is gone: a new row's change is set by its insert.) A walk that does not settle; one that does is
+    /// [`a_walk_of_a_folder_with_no_link_writes_its_new_files_settled`].
     fn a_scans_new_files_are_pending_and_unpaired_under_one_change_number(rules: PathRules) {
         let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
         let root = p(rules, &spelled(rules, r"D:\x"));
-        let scan = begin(&mut c, &root);
+        let scan = begin_unsettled(&mut c, &root);
         let before = raw::meta_seq(&c);
         record_batch(&mut c, scan, &root, &[(1, "a.jpg", None), (2, "b.jpg", None)]);
         assert_eq!(raw::meta_seq(&c), before + 1, "the batch takes one number");
@@ -1740,6 +1769,75 @@ mod tests {
         a_scans_new_files_are_pending_and_unpaired_under_one_change_number,
         a_scans_new_files_are_pending_and_unpaired_under_one_change_number_windows,
         a_scans_new_files_are_pending_and_unpaired_under_one_change_number_posix
+    );
+
+    /// The marks of the walk's set, `(id, unpaired)` by id.
+    fn set_marks(c: &Catalog) -> Vec<(i64, i64)> {
+        raw::rows_of(c, "SELECT id, unpaired FROM temp.scan_seen ORDER BY id", [], |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    /// A walk of a folder that holds no link writes its new files settled: pending as any new file, not unpaired, marked
+    /// settled in the walk's set and not counted fresh, so the pairing reads none of them. A second name of a file it wrote
+    /// keeps the mark. A walk of a folder that holds a link writes its new files unpaired.
+    fn a_walk_of_a_folder_with_no_link_writes_its_new_files_settled(rules: PathRules) {
+        let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+        let root = p(rules, &spelled(rules, r"D:\x"));
+        let scan = begin(&mut c, &root);
+        let before = raw::meta_seq(&c);
+        record_batch(&mut c, scan, &root, &[(1, "a.jpg", None), (2, "b.jpg", None)]);
+        assert_eq!(new_row_columns(&c), vec![(1, 0, before + 1, before + 1); 2]);
+        record_batch(&mut c, scan, &root, &[(1, "c.jpg", None)]);
+        assert_eq!(set_marks(&c), vec![(1, SETTLED), (2, SETTLED)]);
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (2, 0));
+
+        let again = begin(&mut c, &root);
+        record_batch(&mut c, again, &root, &[(3, "d.jpg", None)]);
+        assert_eq!(new_row_columns(&c)[2].1, 1, "the folder holds links: unpaired");
+        assert_eq!(set_marks(&c), vec![(3, 1)]);
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (1, 1));
+    }
+
+    under_both_rules!(
+        a_walk_of_a_folder_with_no_link_writes_its_new_files_settled,
+        a_walk_of_a_folder_with_no_link_writes_its_new_files_settled_windows,
+        a_walk_of_a_folder_with_no_link_writes_its_new_files_settled_posix
+    );
+
+    /// A settling walk that displaces a row (a file it wrote, listed again with another creation time) un-settles the rows
+    /// it wrote settled, the displaced one's too: each is unpaired and fresh in the set, as a walk that does not settle
+    /// would have them, and the walk writes its new rows unpaired from then on. A displace in a batch that rolls back
+    /// un-settles nothing, and the walk still settles.
+    fn a_displace_unsettles_the_walks_rows_and_ends_its_settling(rules: PathRules) {
+        let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+        let root = p(rules, &spelled(rules, r"D:\x"));
+        let scan = begin(&mut c, &root);
+        record_batch(&mut c, scan, &root, &[(1, "a.jpg", Some(5)), (2, "b.jpg", None)]);
+        {
+            let tx = c.tx().unwrap();
+            let mut writer = tx.scan_writer(scan, &root).unwrap();
+            let folder = writer.folder(&root).unwrap();
+            let name = Name::from("a.jpg");
+            let ext = Ext::of_name("a.jpg").unwrap();
+            let identity = FileIdentity::new(1, 1);
+            let file = ScannedFile { identity, name: &name, ext, size: 10, mtime: 100, created: Some(6), prior: None };
+            writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+        }
+        assert!(c.seen.settles(), "rolled back: still settling");
+        assert_eq!(set_marks(&c), vec![(1, SETTLED), (2, SETTLED)]);
+        record_batch(&mut c, scan, &root, &[(1, "a.jpg", Some(6))]);
+        assert!(!c.seen.settles());
+        // Row 1 displaced (no identity), row 2 written settled before, row 3 the identity's new row: all unpaired.
+        assert_eq!(new_row_columns(&c).iter().map(|r| r.1).collect::<Vec<_>>(), vec![1, 1, 1]);
+        assert_eq!(set_marks(&c), vec![(1, 1), (2, 1), (3, 1)]);
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (3, 3));
+        record_batch(&mut c, scan, &root, &[(4, "e.jpg", None)]);
+        assert_eq!(new_row_columns(&c)[3].1, 1, "written unpaired after the displace");
+    }
+
+    under_both_rules!(
+        a_displace_unsettles_the_walks_rows_and_ends_its_settling,
+        a_displace_unsettles_the_walks_rows_and_ends_its_settling_windows,
+        a_displace_unsettles_the_walks_rows_and_ends_its_settling_posix
     );
 
     /// The same identity with another creation time is another file: its row is displaced (it keeps its id and loses

@@ -1641,7 +1641,8 @@ mod tests {
         let mut c = Catalog::prepare(&path, versions(), rules).unwrap();
         assert_eq!(mark(&c), pg_model::media::held_exts(), "a new catalog's first start looks, and marks");
         c.add_root(&p(rules, r"D:\x")).unwrap();
-        let scan = begin(&mut c, &p(rules, r"D:\x"));
+        // A walk whose new rows the pairing decides, so the pairing writes (a settling walk's leaves it nothing to do).
+        let scan = begin_unsettled(&mut c, &p(rules, r"D:\x"));
         for (n, name) in ["a.jpg", "b.jpg"].into_iter().enumerate() {
             // Each batch of the scan runs while the other build's set is the mark: its writer stamps this build's.
             c.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'held_exts'", [other]).unwrap();

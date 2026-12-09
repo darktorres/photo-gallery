@@ -236,6 +236,11 @@ impl Catalog {
     /// `root` (either is inside the other, by the rules) holds an unexpired lease, in this process or another; a lease
     /// with no heartbeat for [`SCAN_LEASE_SECS`] is a crashed walk's, and goes. The walk reads and writes through the
     /// lease, which gives itself back when the walk ends however it ends ([`ScanLease`]).
+    ///
+    /// A walk of a folder that holds no link when it begins (a first import, or a library folder added beside others)
+    /// writes its new rows settled (`seen_count`): no tier of the pairing can match one, since every tier's candidate is
+    /// a row with a link in the folder that the walk did not see, or a row it displaced. Only walks write links there,
+    /// and the lease keeps every other walk of the folder out meanwhile.
     pub fn begin_scan(&mut self, root: &Location) -> Result<ScanLease<'_>> {
         let rules = self.rules;
         ensure_seen(&self.conn)?;
@@ -262,6 +267,7 @@ impl Catalog {
                 return Err(Error::ScanBusy { root: other, holder });
             }
         }
+        let settles = holds_no_link(&tx, rules, root)?;
         let scan = open_walk(&tx, rules, root, &lease_holder())?;
         // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already). Its skip set and
         // the pairing's position and ambiguous rows are the walk's too, and go with it. Each clear is named for the
@@ -281,6 +287,7 @@ impl Catalog {
             tx.commit()?;
         }
         self.seen.reset();
+        self.seen.begin_settling(settles);
         Ok(ScanLease::new(self, scan, root.clone()))
     }
 
@@ -566,6 +573,21 @@ impl ScanLease<'_> {
 /// Who holds a lease this process takes, for the words of another's refusal.
 fn lease_holder() -> String {
     format!("process {}", std::process::id())
+}
+
+/// Whether no link is in `root` or below it, on `conn`: a walk that begins on such a folder writes its new rows settled
+/// (`Catalog::begin_scan`). The root's folders in key order, each asked for a link through the folder index
+/// (`links_fm`), up to the first that has one: on a folder the library has walked, that is its first folder with files.
+pub(crate) fn holds_no_link(conn: &Connection, rules: PathRules, root: &Location) -> Result<bool> {
+    let under = under_params(rules, root);
+    let _statement = pg_span::in_statement("holds_no_link");
+    Ok(conn
+        .prepare_cached(concat!(
+            "SELECT NOT EXISTS (SELECT 1 FROM folders WHERE ",
+            under_range!(),
+            " AND EXISTS (SELECT 1 FROM links WHERE links.folder_id = folders.id))"
+        ))?
+        .query_row(params![under.key, under.upper], |r| r.get(0))?)
 }
 
 /// Opens a walk of the folder `root`: its `scans` row, and its lease held by `holder`, on `conn` (a transaction, for
@@ -1391,13 +1413,14 @@ mod tests {
     }
 
     /// A write's marks count when its transaction commits: one dropped without a commit (rolled back, as an error leaves
-    /// it) counts none, as the rows it marked are gone with it.
+    /// it) counts none, as the rows it marked are gone with it. A new file is fresh on a walk that does not settle, and
+    /// only marked on one that does.
     #[test]
     fn a_rolled_back_write_counts_none_of_its_marks() {
         let rules = pg_platform::native::PATH_RULES;
         let mut c = rooted(rules);
         let root = p(rules, r"D:\r");
-        let scan = begin(&mut c, &root);
+        let scan = crate::test_support::begin_unsettled(&mut c, &root);
         {
             let tx = c.tx().unwrap();
             let mut writer = tx.scan_writer(scan, &root).unwrap();
@@ -1419,6 +1442,10 @@ mod tests {
         assert_eq!((c.seen.seen(), c.seen.fresh()), (0, 0), "rolled back: nothing counted");
         record_in(&mut c, scan, r"D:\r", r"D:\r", "a.jpg", 7);
         assert_eq!((c.seen.seen(), c.seen.fresh()), (1, 1), "committed: the new file is marked, and fresh");
+        // A walk of a folder that held no link (one below the library folder) writes it settled: marked, not fresh.
+        let settled = begin(&mut c, &p(rules, r"D:\r\s"));
+        record_in(&mut c, settled, r"D:\r\s", r"D:\r\s", "a.jpg", 8);
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (1, 0), "settled: marked, not fresh");
     }
 
     /// `mark_missing`'s read loop ticks the thread's pulse once per folder it reads: a walk that saw both files, in two

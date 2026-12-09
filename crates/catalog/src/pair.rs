@@ -1186,10 +1186,17 @@ mod tests {
         Catalog::prepare(std::path::Path::new(":memory:"), Versions::current(), rules).unwrap()
     }
 
-    /// A walk of D:\x begun, its lease kept (`test_support::begin`: the tests begin walks one after another).
+    /// A walk of D:\x begun, its lease kept (`test_support::begin`: the tests begin walks one after another). A first
+    /// walk settles its new rows: D:\x holds no link.
     fn begin(c: &mut Catalog) -> ScanId {
         let rules = c.rules();
         crate::test_support::begin(c, &p(rules, r"D:\x"))
+    }
+
+    /// [`begin`], with the new rows left to the pairing even on a first walk (`test_support::begin_unsettled`).
+    fn begin_unsettled(c: &mut Catalog) -> ScanId {
+        let rules = c.rules();
+        crate::test_support::begin_unsettled(c, &p(rules, r"D:\x"))
     }
 
     /// The facts of one scanned file: its volume and file identity, its name, its size and its creation time.
@@ -1745,7 +1752,7 @@ mod tests {
 
     fn a_new_file_is_cleared_only_by_a_clean_scan(rules: PathRules) {
         let mut c = catalog(rules);
-        let first = begin(&mut c);
+        let first = begin_unsettled(&mut c);
         found(&mut c, first, 1, 7, "a.jpg", 10, Some(5));
         pair(&mut c, first, false);
         assert!(row(&c, "a.jpg").2, "an incomplete scan leaves it unpaired");
@@ -2560,6 +2567,113 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
+    }
+
+    /// Every row of `table` by id, each column as `name=value`, but the columns in `leave_out`.
+    fn dump(c: &Catalog, table: &str, leave_out: &[&str]) -> Vec<String> {
+        let mut stmt = c.conn.prepare(&format!("SELECT * FROM {table} ORDER BY id")).unwrap();
+        let names: Vec<String> = stmt.column_names().into_iter().map(str::to_string).collect();
+        stmt.query_map([], |r| {
+            let mut row = Vec::new();
+            for (i, name) in names.iter().enumerate() {
+                if !leave_out.contains(&name.as_str()) {
+                    row.push(format!("{name}={:?}", r.get_ref(i)?));
+                }
+            }
+            Ok(row.join(" "))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// The rows a walk's end leaves: every column of `files` and `links` but those in `leave_out`.
+    fn rows_after(c: &Catalog, leave_out: &[&str]) -> (Vec<String>, Vec<String>) {
+        (dump(c, "files", leave_out), dump(c, "links", leave_out))
+    }
+
+    /// A random first walk of D:\x: what it lists, in order (the folder, then the file's facts). Few identities, names and
+    /// creation times over three folders and two volumes, so a walk lists files at several names (hard links), moves
+    /// them, lists a name another identity held, and lists an identity again with another creation time (a displace).
+    fn random_first_walk(rng: &mut pg_testrng::Rng) -> Vec<(&'static str, u64, u64, &'static str, u64, Option<i64>)> {
+        const FOLDERS: [&str; 3] = [r"D:\x", r"D:\x\a", r"D:\x\a\b"];
+        const NAMES: [&str; 4] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"];
+        const CREATED: [Option<i64>; 3] = [None, Some(5), Some(6)];
+        let events = 1 + rng.below(24);
+        (0..events)
+            .map(|_| {
+                let folder = FOLDERS[rng.below(FOLDERS.len())];
+                let volume = 1 + rng.below(2) as u64;
+                let file = 1 + rng.below(8) as u64;
+                let name = NAMES[rng.below(NAMES.len())];
+                let size = [10, 20][rng.below(2)];
+                (folder, volume, file, name, size, CREATED[rng.below(CREATED.len())])
+            })
+            .collect()
+    }
+
+    /// The first walk `listing` of D:\x into a new catalog, settled (`test_support::begin`: D:\x holds no link) or left to
+    /// the pairing, and its pairing, `complete` or stopped; and whether the walk still settled when it ended (no displace
+    /// un-settled it).
+    fn first_walk(
+        rules: PathRules,
+        listing: &[(&str, u64, u64, &str, u64, Option<i64>)],
+        settled: bool,
+        complete: bool,
+    ) -> (Catalog, Pairing, bool) {
+        let mut c = catalog(rules);
+        let scan = if settled { begin(&mut c) } else { begin_unsettled(&mut c) };
+        for &(folder, volume, file, name, size, created) in listing {
+            found_in(&mut c, scan, folder, Found { volume, file, name, size, created });
+        }
+        let settling = c.seen.settles();
+        let pairing = pair(&mut c, scan, complete);
+        (c, pairing, settling)
+    }
+
+    /// A first walk that settles its new rows ends as the same walk whose rows the pairing decides. Complete, the two
+    /// leave the same rows and the same pairing (a displace un-settles the walk's rows, so its replacements run as they
+    /// would). Stopped, they differ only in `unpaired` (settled, against left for a later walk), and a later complete
+    /// walk that lists the same files leaves the same rows.
+    #[test]
+    fn a_settled_first_walk_ends_as_the_one_the_pairing_decides() {
+        // The walks that settled to their end, and those a displace un-settled: the property covers both.
+        let (mut settled_to_the_end, mut unsettled_by_a_displace) = (0, 0);
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            for seed in 0..150u64 {
+                let mut rng = pg_testrng::Rng::new(seed);
+                let listing = random_first_walk(&mut rng);
+                for complete in [true, false] {
+                    let (settled, got, settling) = first_walk(rules, &listing, true, complete);
+                    if settling {
+                        settled_to_the_end += 1;
+                    } else {
+                        unsettled_by_a_displace += 1;
+                    }
+                    let (reference, want, _) = first_walk(rules, &listing, false, complete);
+                    let case = format!("{rules:?}, seed {seed}, complete {complete}: {listing:?}");
+                    assert_eq!(got, want, "the pairing, {case}");
+                    let leave_out: &[&str] = if complete { &[] } else { &["unpaired"] };
+                    assert_eq!(rows_after(&settled, leave_out), rows_after(&reference, leave_out), "{case}");
+                    if !complete {
+                        let mut both = [settled, reference];
+                        for c in &mut both {
+                            let again = begin(c);
+                            for &(folder, volume, file, name, size, created) in &listing {
+                                found_in(c, again, folder, Found { volume, file, name, size, created });
+                            }
+                            pair(c, again, true);
+                        }
+                        let [settled, reference] = both;
+                        assert_eq!(rows_after(&settled, &[]), rows_after(&reference, &[]), "a later walk: {case}");
+                    }
+                }
+            }
+        }
+        assert!(
+            settled_to_the_end > 50 && unsettled_by_a_displace > 50,
+            "{settled_to_the_end}, {unsettled_by_a_displace}"
+        );
     }
 
     /// The pairing of the second walk of [`two_walks`] skips `D:\x\locked` (its files were not listed).

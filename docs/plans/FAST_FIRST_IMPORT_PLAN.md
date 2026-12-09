@@ -26,7 +26,7 @@ in the row.
 | D1 | User decision: V1 or V2, after M1–M4 | Not started | Results: what they say for D1 | — |
 | 1 | Deferred-objects marker; the schema check accepts it; Prepare finishes the owed DDL | Not started | — | — |
 | 2 | Gates: passes and readers that need a deferred index wait for it | Not started | — | — |
-| 3 | A first import into an empty catalog writes its rows settled (`unpaired = 0`) and skips the end pairing | Not started | — | Proof test first |
+| 3 | A first import into an empty catalog writes its rows settled (`unpaired = 0`) and skips the end pairing | Built 2026-12-09, per folder (step 3, as built) | `roots::holds_no_link`, `seen_count::SETTLED`, `writers::unsettle`; equivalence test `a_settled_first_walk_ends_as_the_one_the_pairing_decides`; Results: after step 3 (5M: 493 to 274 s) | — |
 | 4 | Defer the set around the walk; build it after the walk, before the Import pass | Not started | — | — |
 | 5 | Crash and stop: owed builds resume | Not started | — | — |
 | 6 | Tracing and docs | Not started | — | — |
@@ -231,6 +231,24 @@ half of the time at 1M and two thirds at 5M.
 - On an empty catalog all of that finds nothing, so step 3 would still remove the 172 s from a first import.
 - `pg-catalog`, `pg-scan` and `pg-library` tests pass with P.
 
+### After step 3 (settled writes), one run each, alone
+
+| | Total | Walk loop | Pairing | Before P | After P |
+|---|---|---|---|---|---|
+| 1M first import | 54.7 s | 54.3 s | 0.00 s | 96 s | 82.1 s |
+| 5M first import | **274.3 s** | 271.3 s | 0.00 s | 941 s | 492.7 s |
+| A second root of 1M files into the 5M catalog | 49.6 s | 49.1 s | 0.00 s | 149 s (parallel) | 96.1 s |
+
+- The rate is flat now: 18.4k files/s at 1M and 18.3k at 5M (10.5k and 5.3k before P). The import is 3.4× faster at
+  5M than before P.
+- A second root settles as a first import does: it held no link when its walk began.
+- The catalog is smaller without the pairing's churn: 1,298 MB at 5M against 1,367 MB. `quick_check` was clean on
+  both.
+- What is left is the walk: at 5M the batch inserts and their triggers. Deferring indexes (V2) and the bigger lane cache
+  are what M2 measured for it.
+- Scaled to 100M (inferred): about 5,500 s, or 1.5 hours, if the rate stays flat; the MFT sweep's 7.8 minutes is the
+  bound the walk can't reach.
+
 ### Later imports
 
 | | Walk | Pairing | Total |
@@ -362,8 +380,28 @@ See Measurements. D1 follows them.
 
 ### 3. Settled writes on a first import (both variants)
 
-**The rule.** On a catalog that has no `files` rows when the walk takes its lease, and no other scan lease, no tier can
-match a fresh row:
+**As built (2026-12-09).** The rule is per folder, not per catalog: a walk of a folder that holds no link when it
+begins (`holds_no_link`, in `begin_scan`'s transaction) settles its new rows. Every tier's candidate has a link in the
+fresh row's folder (tiers 1 and the replacement) or under the root (tier 2) that the walk did not see, or is a row it
+displaced. Only walks and their pairings write links there, and the lease keeps every other walk of the folder out. So
+a library folder added beside others settles too (the second-root case of Results), and no other lease matters.
+- **The set's mark.** A settled row is written `unpaired = 0` and marked `2` (`seen_count::SETTLED`) in
+  `temp.scan_seen`: not fresh (the pairing reads marks of 1), and told apart from a known file's 0.
+- **A displace** un-settles the walk's settled rows in its transaction (`writers::unsettle`: those marked 2 become
+  unpaired and fresh), and the walk writes unpaired from that transaction's commit (`Marks::unsettle`,
+  `SeenCount::add`). The catalog and the set are then as a walk that never settled would have left them, so the
+  pairing's outcome is today's. One pass over the set, once a walk.
+- **A stopped walk** leaves its rows settled, where today's leaves them unpaired for a later walk to clear. They behave
+  as the rows of a complete first import do.
+- **Tests:** `a_settled_first_walk_ends_as_the_one_the_pairing_decides` (random first walks, 150 seeds × both rules ×
+  complete or stopped; both settled-to-the-end and displaced walks are covered): equal rows and pairing when complete,
+  equal but for `unpaired` when stopped, and equal after a later complete walk. Also
+  `a_walk_of_a_folder_with_no_link_writes_its_new_files_settled`, `a_displace_unsettles_the_walks_rows_and_ends_its_settling`,
+  `an_unsettle_counts_its_rows_fresh_and_ends_the_walks_settling_at_its_commit`. The tests whose subject is the
+  pairing of a first walk's unpaired rows begin with `test_support::begin_unsettled`.
+
+**The rule as planned.** On a catalog that has no `files` rows when the walk takes its lease, and no other scan lease,
+no tier can match a fresh row:
 - tiers 1 and 3 need a row the walk didn't see (`not_seen!`, `sql.rs:185-193`, used at `pair.rs:867-892`), or a
   displaced row, which only `DISPLACE` makes (`writers.rs:173-174`);
 - tier 2 needs a volume the walk didn't see, so it returns early (`pair.rs:356-358`);

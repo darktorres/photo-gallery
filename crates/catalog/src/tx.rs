@@ -25,6 +25,7 @@ pub struct Tx<'c> {
     inner: WriteTx<'c>,
     rules: PathRules,
     /// The walk's marks this transaction has made: they join the connection's count when it commits, and not otherwise.
+    /// They carry whether the transaction writes the walk's new rows settled (`seen_count`).
     marks: Marks,
     /// The connection's count of its walk's marks.
     seen: &'c SeenCount,
@@ -38,7 +39,7 @@ impl Catalog {
         Ok(Tx {
             inner: write_transaction(&self.conn)?,
             rules: self.rules,
-            marks: Marks::default(),
+            marks: Marks::of_walk(&self.seen),
             seen: &self.seen,
             staged: Cell::new(false),
         })

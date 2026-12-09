@@ -109,12 +109,25 @@ pub(crate) fn state(c: &Catalog, id: FileId) -> (bool, i64) {
 /// writers begin walks one after another, or several of one folder, without ending them (the lease's own rules are
 /// tested through `begin_scan`).
 pub(crate) fn begin(c: &mut Catalog, root: &Location) -> ScanId {
+    let settles = crate::roots::holds_no_link(&c.conn, c.rules(), root).unwrap();
+    begin_settling(c, root, settles)
+}
+
+/// [`begin`], with the walk's new rows written unpaired even when `root` holds no link: the pairing at the walk's end
+/// decides them, as on a folder with links (the reference the settled writes are checked against).
+pub(crate) fn begin_unsettled(c: &mut Catalog, root: &Location) -> ScanId {
+    begin_settling(c, root, false)
+}
+
+fn begin_settling(c: &mut Catalog, root: &Location, settles: bool) -> ScanId {
     let rules = c.rules();
     crate::roots::ensure_seen(&c.conn).unwrap();
-    // As `begin_scan` does: a walk starts with no rows seen (the previous walk's set went with its lease).
+    // As `begin_scan` does: a walk starts with no rows seen (the previous walk's set went with its lease), and settles
+    // its new rows when the folder holds no link.
     c.conn.execute("DELETE FROM temp.scan_seen", []).unwrap();
     c.conn.execute("DELETE FROM temp.scan_seen_links", []).unwrap();
     c.seen.reset();
+    c.seen.begin_settling(settles);
     crate::roots::open_walk(&c.conn, rules, root, "a test").unwrap()
 }
 

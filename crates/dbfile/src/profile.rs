@@ -34,7 +34,10 @@
 //! and the end reads the statement's text (`sqlite3_sql`) and recompile counter from SQLite directly. The hook's state is
 //! the connection's client data, which SQLite frees when the connection closes or the hook is installed again.
 
-#![expect(unsafe_code, reason = "SQLite's trace callback and client data, which rusqlite wraps only with a lossy conversion")]
+#![expect(
+    unsafe_code,
+    reason = "SQLite's trace callback and client data, which rusqlite wraps only with a lossy conversion"
+)]
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};

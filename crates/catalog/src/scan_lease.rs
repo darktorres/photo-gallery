@@ -13,9 +13,9 @@ use pg_model::name::Name;
 
 use crate::core::Catalog;
 use crate::error::Result;
-use crate::types::{FolderRows, Prior};
 use crate::lease::HeldLease;
 use crate::seen_count::SeenCount;
+use crate::types::{FolderRows, Prior};
 
 /// A walk's lease of the folder it walks, which [`Catalog::begin_scan`] takes: while it holds, no other walk of a
 /// folder that overlaps it begins (one is inside the other), in this process or another, so two walks never interleave

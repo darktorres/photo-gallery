@@ -10,17 +10,21 @@
 //! to the run folder: `pg-driver log summary` and `log steps` on it give the walk's steps and statements.
 //!
 //! Options, each a change from today's path:
-//! - `cache=KIB`: the lane connection's page cache, in KiB (today 8,192).
+//! - `cache=KIB`: the lane connection's page cache, in KiB (today 8,192). The walk raises it to at least
+//!   `pg_scan::WALK_CACHE_KIB` for its run, so only a larger size changes the walk's.
 //! - `drop=NAME,...`: these indexes are dropped before the walk and built after it, each timed with the WAL it wrote.
 //! - `notrig`: the INSERT triggers on `files` and `links` are dropped for the walk (a reference: the catalog is left
 //!   without their state) and put back after it.
+//! - `droptrig=NAME,...`: these triggers alone are dropped for the walk and put back after it, as `notrig` does.
 //! - `rebuild`: after the walk, every index on `files` and `links` is dropped and built again, one at a time, each timed
 //!   with the WAL it wrote; then the set-based recomputes a bulk load would need are timed.
 //! - `nodefer`: the walk keeps its indexes live (V2 off): one file row on another volume, with no link, is written
 //!   before it, so the catalog is not empty and the walk sets nothing aside. Its pairing is still settled: the root
 //!   holds no link.
 //!
-//! The WAL file's size is sampled every 200 ms during the walk; its peak is reported (`WAL peak`).
+//! The WAL file's size is sampled every 200 ms during the walk; its peak is reported (`WAL peak`). The process's CPU
+//! time and its I/O counters (bytes and operations read and written) are read as the walk begins and ends, and
+//! reported for the walk (`PROC`): the walk's index builds included, as they end it.
 //!
 //! - `rescan=PCT`: the first import walks the tree less PCT percent of its files; the timed walk is then the rescan
 //!   of the full tree, which finds them new.
@@ -76,7 +80,8 @@ fn abort_in(seconds: u64) {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: first_import_probe <files> <run folder> [cache=KIB] [drop=NAME,...] [notrig] [rebuild] \
+    let usage = "usage: first_import_probe <files> <run folder> [cache=KIB] [drop=NAME,...] [notrig] \
+                 [droptrig=NAME,...] [nodefer] [rebuild] \
                  [abort=walk:S|build:S]\n       first_import_probe resume <files> <run folder>";
     if args.get(1).map(String::as_str) == Some("resume") {
         let files: u64 = args.get(2).ok_or(usage)?.replace('_', "").parse()?;
@@ -94,6 +99,7 @@ fn main() -> Result<()> {
         match option.split_once('=') {
             Some(("cache", kib)) => opts.cache_kib = Some(kib.parse::<u32>()?),
             Some(("drop", names)) => opts.drop.extend(names.split(',').map(str::to_string)),
+            Some(("droptrig", names)) => opts.drop_triggers.extend(names.split(',').map(str::to_string)),
             Some(("rescan", pct)) => opts.rescan_pct = Some(pct.parse()?),
             Some(("second", n)) => opts.second = Some(n.replace('_', "").parse()?),
             Some(("abort", at)) => {
@@ -208,6 +214,7 @@ struct Opts {
     second: Option<u64>,
     pairq: bool,
     nodefer: bool,
+    drop_triggers: Vec<String>,
 }
 
 fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
@@ -256,6 +263,11 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
             raw.query_row("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1", [name], |r| r.get(0))?;
         held.push((name.clone(), sql));
     }
+    for name in &opts.drop_triggers {
+        let sql: String =
+            raw.query_row("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1", [name], |r| r.get(0))?;
+        held.push((name.clone(), sql));
+    }
     if notrig {
         let mut st = raw.prepare(
             "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('files', 'links')
@@ -298,24 +310,37 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
             peak
         })
     };
+    let before = pg_platform::process::stats();
     let t = Instant::now();
     let stats = pg_scan::scan_with(&mut catalog, &location, &root, &ctl, &mut tree)?;
     let walk = t.elapsed().as_secs_f64();
+    let after = pg_platform::process::stats();
     sampling.store(false, std::sync::atomic::Ordering::Relaxed);
     let wal_peak = sampler.join().map_err(|_| "the WAL sampler panicked")?;
     drop_conn(catalog);
     drop_conn(tree);
+    let dropped: Vec<&str> = drop.iter().chain(&opts.drop_triggers).map(String::as_str).collect();
     say(format!(
         "RESULT walk {walk:.1} s, {:.0} files/s; {} files, {} folders, complete {}; cache {} KiB; dropped {}{}{}; WAL peak {} MB",
         size(stats.files) / walk,
         stats.files,
         stats.folders,
         stats.complete,
-        cache_kib.unwrap_or(8 * 1024),
-        if drop.is_empty() { "-".to_string() } else { drop.join(",") },
+        cache_kib.unwrap_or(8 * 1024).max(pg_scan::WALK_CACHE_KIB),
+        if dropped.is_empty() { "-".to_string() } else { dropped.join(",") },
         if notrig { "; INSERT triggers off" } else { "" },
         if opts.nodefer { "; indexes kept live" } else { "" },
         mb(wal_peak),
+    ))?;
+    let (io0, io1) = (before.io, after.io);
+    say(format!(
+        "PROC walk: cpu {:.1} s over {walk:.1} s; read {} MB in {} ops; written {} MB in {} ops; other {} ops",
+        (after.cpu_ms - before.cpu_ms) / 1000.0,
+        mb(io1.read_bytes.saturating_sub(io0.read_bytes)),
+        io1.read_ops.saturating_sub(io0.read_ops),
+        mb(io1.write_bytes.saturating_sub(io0.write_bytes)),
+        io1.write_ops.saturating_sub(io0.write_ops),
+        io1.other_ops.saturating_sub(io0.other_ops),
     ))?;
 
     let raw = pg_catalog::fixture::open_raw(&path, RULES)?;

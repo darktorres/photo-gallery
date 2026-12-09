@@ -105,6 +105,7 @@ impl Catalog {
         let live = if path == Path::new(":memory:") || !present { None } else { Some(take_shared(path)?) };
         let access = if role.writes() { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
         let flags = (OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE - OpenFlags::SQLITE_OPEN_READ_WRITE) | access;
+        pg_dbfile::configure_sqlite();
         let mut conn = Connection::open_with_flags(db_file(path)?, flags)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
@@ -244,6 +245,7 @@ impl<'a> Prepare<'a> {
             rebuilt = resume(path, set, rules, free_space, progress, mounts.clone(), &owed)?;
             drop(exclusive);
         }
+        pg_dbfile::configure_sqlite();
         let mut conn = Connection::open(db_file(path)?)
             .map_err(|e| Error::step(format!("catalog {}: opening it", path.display()), e))?;
         pg_dbfile::install_progress(&mut conn, None)?;
@@ -462,6 +464,7 @@ fn rebuild_owed(
     current: i64,
     current_schema: &Schema,
 ) -> Result<bool> {
+    pg_dbfile::configure_sqlite();
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| Error::step(format!("catalog {}: opening it to judge it", path.display()), e))?;
     register(&conn, rules)?;

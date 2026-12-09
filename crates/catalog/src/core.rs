@@ -210,12 +210,32 @@ impl Catalog {
         self.conn.pragma_update(None, "cache_size", -i64::from(kib))?;
         Ok(BoundedCache { catalog: self, app })
     }
+
+    /// Raise this connection's page cache to at least `kib` KiB until the guard is dropped, which restores and gives back
+    /// as [`Catalog::bounded_cache`] does; a cache already that large is left as it is. A walk holds it (`pg_scan`): its
+    /// batches insert into the tables' and indexes' pages across the catalog, which a writer's small cache keeps reading
+    /// again and spilling (FAST_FIRST_IMPORT_PLAN step K). A fixed size chosen for speed, held only for the walk.
+    pub fn cache_at_least(&mut self, kib: u32) -> Result<BoundedCache<'_>> {
+        let app: i64 = self.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        // `cache_size` is in KiB when negative, in pages when positive.
+        let app_kib = if app < 0 {
+            app.saturating_neg()
+        } else {
+            let page: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            app.saturating_mul(page) / 1024
+        };
+        if app_kib < i64::from(kib) {
+            self.conn.pragma_update(None, "cache_size", -i64::from(kib))?;
+        }
+        Ok(BoundedCache { catalog: self, app })
+    }
 }
 
 /// A read-only connection to the catalog's `file` with a cache of `cache_kib` KiB: a [`Reader`]'s. It has the catalog's
 /// functions (its reads seek and order by the name key), under the catalog's `rules`.
 pub(crate) fn read_only(file: &str, rules: PathRules, cache_kib: u32) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    pg_dbfile::configure_sqlite();
     let mut conn =
         Connection::open_with_flags(file, flags).map_err(|e| Error::step(format!("catalog {file}: opening it"), e))?;
     pg_dbfile::install_progress(&mut conn, None)?;

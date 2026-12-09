@@ -30,8 +30,11 @@ use crate::transaction::{checkpoint_truncate_by, write_transaction};
 use crate::types::SCAN_LEASE_SECS;
 
 /// The indexes a first import sets aside: written in near-random order per new row, and read by no statement of the walk
-/// (each reader is gated, [`gate`]). Measured at 1M files (FAST_FIRST_IMPORT_PLAN, Results).
-pub(crate) const DEFERRABLE: &[&str] = &["files_to_import", "files_present_order", "files_seq", "links_name"];
+/// (each reader is gated, [`gate`]). Measured at 1M files (FAST_FIRST_IMPORT_PLAN, Results): each of these two saved the
+/// walk about 2.4 s for a 0.8 s build; `files_seq` saved 0.3 s for a 0.4 s build and `links_name` none for 0.8 s, so those
+/// stay live (step N). The gates name what each read needs, whatever is set aside: a row an older set left is still made
+/// again from its statement.
+pub(crate) const DEFERRABLE: &[&str] = &["files_to_import", "files_present_order"];
 
 /// What the import's list reads (`cursors::import_cursor`): the pending files by volume and place.
 pub(crate) const IMPORT_NEEDS: &[&str] = &["files_to_import"];
@@ -86,6 +89,9 @@ impl ScanLease<'_> {
         let tx = write_transaction(&self.conn)?;
         self.held().hold(&tx)?;
         let empty: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM files)", [], |r| r.get(0))?;
+        // The walk of an empty catalog reads no rows by identity (`ScanLease::prior_states`), whether or not it sets
+        // anything aside.
+        self.began_empty.set(empty);
         let listed: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM deferred_ddl)", [], |r| r.get(0))?;
         if !empty || listed {
             span.record("set_aside", 0);
@@ -182,6 +188,27 @@ fn owed(conn: &Connection, scan: Option<i64>) -> Result<Vec<String>> {
 /// and its time.
 fn build(conn: &Connection, scan: Option<i64>) -> Result<Vec<String>> {
     let names = owed(conn, scan)?;
+    if names.is_empty() {
+        return Ok(names);
+    }
+    // The builds' sorts run on [`BUILD_THREADS`] helper threads of SQLite's (`PRAGMA threads`), and the connection is set
+    // back to what it had however the builds end.
+    let before: i64 = conn.query_row("PRAGMA threads", [], |r| r.get(0))?;
+    conn.pragma_update(None, "threads", BUILD_THREADS)?;
+    let built = build_each(conn, names);
+    let restored = conn.pragma_update(None, "threads", before);
+    let built = built?;
+    restored?;
+    Ok(built)
+}
+
+/// The helper threads an index build's sort may use (`PRAGMA threads`): a build sorts every row of its table, which on a
+/// large catalog runs as sorted runs merged at the end, and the runs are sorted and merged on these threads beside the
+/// connection's own. A fixed count chosen for speed; each thread's buffer is the connection's cache size at most.
+const BUILD_THREADS: i64 = 4;
+
+/// [`build`]'s loop: each of `names` made in a transaction of its own, then the WAL emptied.
+fn build_each(conn: &Connection, names: Vec<String>) -> Result<Vec<String>> {
     let mut built = Vec::new();
     for name in names {
         let span = pg_span::pg_span!(tracing::Level::INFO, "scan.index", index = %name, ms = tracing::field::Empty);

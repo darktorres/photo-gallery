@@ -17,13 +17,12 @@ instrumented = []
 # is before anything is written to it, the lock that orders the processes changing its layout and the holds on an open
 # file, its move aside and deletion with its sidecars, whose renames never replace a file (`pg-platform`), and the progress
 # handler every connection installs (the statement ticks of `pg-span`, and the cancel check), with the statement profile
-# (`trace_v2`, plan F11: each finished statement's time and rows go to `pg_span::sql_stat`) and the WAL marks.
+# (SQLite's `sqlite3_trace_v2`, plan F11: each finished statement's time and rows go to `pg_span::sql_stat`) and the WAL
+# marks.
 [dependencies]
 pg-platform = { path = "../platform" }
 pg-span = { path = "../span" }
-# `trace`: the fork's `trace_v2` (`rusqlite::trace`), for the statement profile every connection installs. On in every
-# build, the app's included (plan §5, Q8).
-rusqlite = { workspace = true, features = ["trace"] }
+rusqlite.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

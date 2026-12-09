@@ -17,8 +17,9 @@ use crate::writers::{AnalysisWriter, BordersWriter, LedgerWriter, PairsWriter, P
 
 /// The write of a scan batch's staged new rows at its commit (`writers::flush_staged`: an `INSERT … SELECT` from
 /// `temp.scan_new`, with the triggers it fires), credited to the nearest scope as the walk's other batch steps are. A
-/// nested step: it runs inside the walk's batch write, and its commit is `catalog.tx.commit`.
-const CLASS_BATCH_FLUSH: Class = Class::nested("scan.batch_flush").rollup();
+/// nested step: it runs inside the walk's `scan.batch_flush` (this write and the commit after it, `catalog.tx.commit`),
+/// so it has a name of its own, which a summary does not add to that one's.
+const CLASS_BATCH_FLUSH: Class = Class::nested("scan.flush_staged").rollup();
 
 /// A transaction on the catalog. It hands out the writers of the scan, the import, the borders and the failure
 /// ledger, so a batch of their writes commits together, with `commit`.
@@ -91,7 +92,7 @@ impl Tx<'_> {
         let Tx { inner, marks, seen, staged, .. } = self;
         if staged.get() {
             let _flush = pg_span::tally_timer(CLASS_BATCH_FLUSH);
-            let _statement = pg_span::in_statement("scan.batch_flush");
+            let _statement = pg_span::in_statement("scan.flush_staged");
             crate::writers::flush_staged(&inner, &marks)?;
         }
         inner.commit()?;

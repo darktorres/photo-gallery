@@ -446,6 +446,7 @@ fn building_ready(building: &Path) -> Result<bool> {
     if !building.try_exists()? {
         return Ok(false);
     }
+    pg_dbfile::configure_sqlite();
     let Ok(conn) = Connection::open_with_flags(building, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return Ok(false);
     };

@@ -2,15 +2,18 @@
 //! hold in the catalog. The walk's other methods are in the modules of their concern (`seen` for the identity set and
 //! the probes, `roots` for the folder's rows and the sweeps, `pair` for the pairing), each an `impl ScanLease` there.
 
+use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 
 use rusqlite::Connection;
 
-use pg_model::ids::ScanId;
+use pg_model::ids::{FileIdentity, ScanId};
 use pg_model::location::Location;
+use pg_model::name::Name;
 
 use crate::core::Catalog;
 use crate::error::Result;
+use crate::types::{FolderRows, Prior};
 use crate::lease::HeldLease;
 use crate::seen_count::SeenCount;
 
@@ -31,11 +34,23 @@ pub struct ScanLease<'c> {
     scan: ScanId,
     /// The folder walked.
     root: Location,
+    /// The catalog had no files when the walk began (a first import), as [`ScanLease::set_aside_indexes`] found it.
+    pub(crate) began_empty: Cell<bool>,
 }
 
 impl<'c> ScanLease<'c> {
     pub(crate) fn new(catalog: &'c mut Catalog, scan: ScanId, root: Location) -> ScanLease<'c> {
-        ScanLease { catalog, scan, root }
+        ScanLease { catalog, scan, root, began_empty: Cell::new(false) }
+    }
+
+    /// The rows the walk's batch compares the files of a folder with ([`Catalog::prior_states`]). On a walk that began on
+    /// a catalog with no files, the rows by identity are not read: the only rows there are now are the walk's own (the
+    /// other names of hard links, which a batch stages without a prior) and those another writer made since, and for
+    /// either `None` is the answer that never overwrites a row (the file is only marked seen, and the next walk records
+    /// it). The batch's own lookup in its transaction (`ScanWriter::record_file`) still finds every row
+    /// (FAST_FIRST_IMPORT_PLAN step L: a first import read each new file's identity twice, both misses).
+    pub fn prior_states(&self, rows: &FolderRows, listed: &[(FileIdentity, &Name)]) -> Result<Vec<Option<Prior>>> {
+        self.catalog.prior_states_with(rows, listed, !self.began_empty.get())
     }
 
     /// The walk's `scans` row, which its writes are stamped with.

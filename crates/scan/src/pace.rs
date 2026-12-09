@@ -9,6 +9,12 @@ use pg_model::rules::Path as RulePath;
 /// folder larger than this is one batch of its own).
 pub(crate) const BATCH: usize = 10_000;
 
+/// KiB of page cache a walk holds on its catalog connection, at least (`Catalog::cache_at_least`), given back when the
+/// walk ends. A batch inserts into the pages of `files`, `links`, `folders` and their indexes across the catalog, which the
+/// lane's 8 MiB kept reading again and spilling (FAST_FIRST_IMPORT_PLAN step K); the set aside indexes' builds sort in
+/// it too. A fixed size chosen for speed: the cache holds at most this many pages, whatever the library's size.
+pub const WALK_CACHE_KIB: u32 = 64 * 1024;
+
 /// How often a walk renews its lease while it is held up (a pause, a slow listing): well inside
 /// `pg_catalog::SCAN_LEASE_SECS`, so a live walk's lease never expires.
 pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(20);

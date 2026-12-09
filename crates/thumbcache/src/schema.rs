@@ -218,6 +218,7 @@ fn judge(path: &Path, catalog_id: &str) -> Result<Found> {
         return Ok(Found::New);
     }
     let expected = expected()?;
+    pg_dbfile::configure_sqlite();
     let mut conn = Connection::open(path)?;
     pg_dbfile::install_progress(&mut conn, None)?;
     match read_found(&conn, catalog_id, expected) {
@@ -500,6 +501,7 @@ pub(crate) fn hold_shared(path: &Path) -> Result<pg_dbfile::Live> {
 /// A connection to the cache file, made with its layout if it is new (for catalog `catalog_id`), and the cap set if one
 /// is given and the file has the table for it. The file was judged by [`judge`] first, so only a new one is made here.
 fn open_file(path: &Path, catalog_id: &str, cap_bytes: Option<i64>) -> Result<Connection> {
+    pg_dbfile::configure_sqlite();
     let mut conn = Connection::open(path)?;
     pg_dbfile::install_progress(&mut conn, None)?;
     // Every connection to the cache waits this long for another's lock (`pg_dbfile::BUSY_TIMEOUT`): the writer's

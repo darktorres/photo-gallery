@@ -20,7 +20,7 @@ use crate::error::{Error, ScanError, lost, out_of_space, removed};
 use crate::holds::Unknown;
 use crate::holds::{Holds, OnDisk};
 use crate::listing::{Listing, open_folder};
-use crate::pace::{BATCH, Pacing, RENEW_EVERY, Start};
+use crate::pace::{BATCH, Pacing, RENEW_EVERY, Start, WALK_CACHE_KIB};
 use crate::place::RootAt;
 use crate::pool::AHEAD_ENTRIES;
 use crate::refusal;
@@ -156,6 +156,9 @@ pub(crate) fn walk_paced<L: Listing>(
     // The setup: the root opened and its volume read, the lease taken (its temporary sets cleared, each a named statement),
     // and the walk's identity set emptied.
     let setup = pg_span::pg_span!(tracing::Level::INFO, "scan.setup", folder = %rules.display(full)).entered();
+    // The walk's page cache, held to its end and given back then ([`WALK_CACHE_KIB`]).
+    let mut walk_cache = catalog.cache_at_least(WALK_CACHE_KIB).map_err(ScanError::from)?;
+    let catalog: &mut Catalog = &mut walk_cache;
     let root_dir =
         open_folder(lister, rules, full).map_err(|e| Error::step(format!("can't open {}", rules.display(full)), e))?;
     let root_device = lister.device(&root_dir);

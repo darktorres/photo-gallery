@@ -460,6 +460,7 @@ impl ThumbCache {
         let _live = hold_shared(path)?;
         // Read-write, as the other connections are: a read-only one can't merge the WAL when it closes last, and
         // would leave the WAL and its index behind.
+        pg_dbfile::configure_sqlite();
         let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         pg_dbfile::install_progress(&mut conn, None)?;
         conn.busy_timeout(pg_dbfile::BUSY_TIMEOUT)?;

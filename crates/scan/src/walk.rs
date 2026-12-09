@@ -696,10 +696,11 @@ struct BatchCx<'b> {
 /// making renews the lease. Nothing is written for an empty batch. A failure (a full disk included) drops the transaction,
 /// which rolls the batch back.
 ///
-/// The batch's steps are nested in `scan.write_batch`: the wait for the write lock (`scan.batch_tx`), each folder's entry
+/// The batch's steps are nested in `scan.write_batch`: the wait to begin its transaction (`scan.batch_tx`: the WAL held
+/// under its ceiling, `catalog.wal_ceiling`, then the write lock), each folder's entry
 /// (`scan.batch_enter`), each file's record (`scan.batch_record`, batched per file), the disk's answers to whether a
 /// folder's or a file's old place still holds it (`scan.holds`, inside those two) and the commit with its staged rows
-/// (`scan.batch_flush`). The batch's record names its number in the walk, its change
+/// (`scan.batch_flush`: the staged rows' write, the catalog's `scan.flush_staged`, then the commit). The batch's record names its number in the walk, its change
 /// number, the scan, and the new files and links it staged; it is info when the batch took [`SLOW_BATCH`] or more.
 fn write_batch(
     lease: &mut ScanLease<'_>,
@@ -738,7 +739,7 @@ fn write_batch(
                 waited_ms = millis(waited),
                 entries = count(entries),
                 batch = number,
-                "a batch waited for the catalog's write lock"
+                "a batch waited to begin its write (the WAL's checkpoint under its ceiling, or the catalog's write lock)"
             );
         }
     }

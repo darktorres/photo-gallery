@@ -97,6 +97,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration { steps: &[Step::Sql(include_str!("migrations/v2_placeholder_marks.sql"))], rebuilds_tables: false },
     // 3: the objects a walk set aside (FAST_FIRST_IMPORT_PLAN step 1), a new table.
     Migration { steps: &[Step::Sql(include_str!("migrations/v3_deferred_ddl.sql"))], rebuilds_tables: false },
+    // 4: the link triggers with no sort and the unparking ones guarded (FAST_FIRST_IMPORT_PLAN step T), triggers only.
+    Migration { steps: &[Step::Sql(include_str!("migrations/v4_link_triggers_unsorted.sql"))], rebuilds_tables: false },
 ];
 
 /// What a caller watches while a catalog is brought to a version: the progress its steps are reported to. The fault
@@ -508,9 +510,9 @@ mod tests {
         ("files_listing_changed", "schema::each_listed_column_stamps_its_file"),
         ("links_listing_changed", "schema::each_listed_column_stamps_its_file"),
         ("links_removed_log", "schema::a_removal_and_a_rename_are_logged"),
-        ("links_file_inserted", "schema::a_file_takes_its_values_from_its_present_links"),
-        ("links_file_updated", "schema::a_file_takes_its_values_from_its_present_links"),
-        ("links_file_deleted", "schema::a_file_takes_its_values_from_its_present_links"),
+        ("links_file_inserted", "schema::the_unsorted_link_triggers_keep_the_sorted_ones_rules"),
+        ("links_file_updated", "schema::the_unsorted_link_triggers_keep_the_sorted_ones_rules"),
+        ("links_file_deleted", "schema::the_unsorted_link_triggers_keep_the_sorted_ones_rules"),
         ("analysis_listing_changed", "schema::each_listed_column_stamps_its_file"),
         ("files_pending_stamp", "schema::a_pending_change_stamps_its_file"),
         ("files_borders_stamp", "schema::a_borders_due_turning_on_stamps_its_file"),
@@ -807,6 +809,111 @@ mod tests {
         assert_eq!(file(), (1, 9, 99), "its last present link deleted: missing");
         conn.execute("UPDATE links SET missing = 0 WHERE id = 1", []).unwrap();
         assert_eq!(file(), (0, 1, 1), "present again, at its first link's values");
+    }
+
+    /// The two-file catalog of [`fresh_with_two_files`] at `version` of this build's schema, with a second folder and a
+    /// write queued for each file.
+    fn two_files_at(version: i64) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        let below = usize::try_from(version - BASELINE_SCHEMA).unwrap();
+        let set = SchemaSet { baseline: BASELINE, migrations: &MIGRATIONS[..below] };
+        bring_to(&conn, &set, pg_platform::native::PATH_RULES, version, &Hooks::none()).unwrap();
+        conn.execute_batch(&format!(
+            "{ONE_FOLDER}
+             INSERT INTO folders(id, parent_id, name, name_key, volume, path, path_key, mid)
+                 VALUES (2, 1, x'02', x'02', 1, x'02', x'02', 1);
+             INSERT INTO files(id, volume, file_ref, kind, size, mtime, missing, pending, seq, changed, content_gen)
+                 VALUES (1, 1, 1, 0, 1, 1, 0, 1, 0, 0, 1), (2, 1, 2, 0, 1, 1, 0, 1, 0, 0, 1);
+             INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (1, 1, 1, 1, x'61', 0, 1, 1, 0, 0), (2, 2, 1, 1, x'62', 0, 1, 1, 0, 0);
+             INSERT INTO file_writes(file_id, kind, value, queued, parked_folder)
+                 VALUES (1, 'rating', 3, 0, 1), (2, 'rating', 4, 0, NULL);"
+        ))
+        .unwrap();
+        conn
+    }
+
+    /// The link triggers of version 4 keep the rules of version 3's (`v4_link_triggers_unsorted.sql`): over random
+    /// inserts, edits, moves, presence flips and deletes of links, and writes parked and unparked, every file's values,
+    /// stamps and content generation and every write's parking are the same after each step. Sizes and times come from
+    /// a few values, so ties in mtime (the size decides) and in both are common.
+    #[test]
+    fn the_unsorted_link_triggers_keep_the_sorted_ones_rules() {
+        let state = |conn: &Connection| -> Vec<String> {
+            let mut rows = Vec::new();
+            for sql in [
+                "SELECT id, missing, size, mtime, content_gen, changed, seq, pending FROM files ORDER BY id",
+                "SELECT file_id, kind, parked_folder FROM file_writes ORDER BY file_id, kind",
+                "SELECT id, file_id, folder_id, size, mtime, missing, changed FROM links ORDER BY id",
+            ] {
+                let mut st = conn.prepare(sql).unwrap();
+                let n = st.column_count();
+                let mut q = st.query([]).unwrap();
+                while let Some(r) = q.next().unwrap() {
+                    rows.push((0..n).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join(" "));
+                }
+            }
+            rows
+        };
+        for seed in 0..200u64 {
+            let (sorted, unsorted) = (two_files_at(3), two_files_at(current_version().unwrap()));
+            let mut rng = pg_testrng::Rng::new(seed);
+            let mut next_link = 3i64;
+            for step in 0..40 {
+                let pick = |rng: &mut pg_testrng::Rng, n: usize| i64::try_from(rng.below(n)).unwrap();
+                let (file, folder) = (1 + pick(&mut rng, 2), 1 + pick(&mut rng, 2));
+                let (size, mtime, missing) = (1 + pick(&mut rng, 3), 1 + pick(&mut rng, 3), pick(&mut rng, 2));
+                let links: Vec<i64> = {
+                    let mut st = sorted.prepare("SELECT id FROM links ORDER BY id").unwrap();
+                    st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+                };
+                let link = links.get(rng.below(links.len().max(1))).copied().unwrap_or(0);
+                let (sql, values): (&str, Vec<i64>) = match rng.below(7) {
+                    0 => {
+                        next_link += 1;
+                        (
+                            "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                             VALUES (?1, ?2, ?3, 1, CAST(?1 AS BLOB), 0, ?4, ?5, ?6, 0)",
+                            vec![next_link, file, folder, size, mtime, missing],
+                        )
+                    }
+                    1 => ("UPDATE links SET size = ?2, mtime = ?3 WHERE id = ?1", vec![link, size, mtime]),
+                    2 => ("UPDATE links SET missing = ?2 WHERE id = ?1", vec![link, missing]),
+                    3 => ("UPDATE links SET folder_id = ?2 WHERE id = ?1", vec![link, folder]),
+                    4 => ("UPDATE links SET file_id = ?2 WHERE id = ?1", vec![link, file]),
+                    5 => ("DELETE FROM links WHERE id = ?1", vec![link]),
+                    _ => ("UPDATE file_writes SET parked_folder = ?2 WHERE file_id = ?1", vec![file, folder]),
+                };
+                for conn in [&sorted, &unsorted] {
+                    conn.execute(sql, rusqlite::params_from_iter(&values)).unwrap();
+                }
+                assert_eq!(state(&unsorted), state(&sorted), "seed {seed}, step {step}: {sql} {values:?}");
+            }
+        }
+    }
+
+    /// The link triggers sort nothing for a row (step T): an insert, an edit and a delete of a link run with no sort at
+    /// version 4, counted by SQLite across the statement and the trigger programs it runs (`SQLITE_STMTSTATUS_SORT`). At
+    /// version 3 the same statements sorted, which shows the count reaches the triggers.
+    #[test]
+    fn a_links_write_sorts_nothing_in_its_triggers() {
+        let sorts = |conn: &Connection| -> Vec<i32> {
+            [
+                "INSERT INTO links(id, file_id, folder_id, mid, name, ext, size, mtime, missing, changed)
+                 VALUES (3, 1, 1, 1, x'63', 0, 5, 9, 0, 0)",
+                "UPDATE links SET mtime = 10 WHERE id = 3",
+                "DELETE FROM links WHERE id = 3",
+            ]
+            .iter()
+            .map(|sql| {
+                let mut st = conn.prepare(sql).unwrap();
+                st.raw_execute().unwrap();
+                st.get_status(rusqlite::StatementStatus::Sort)
+            })
+            .collect()
+        };
+        assert!(sorts(&two_files_at(3)).iter().all(|&n| n > 0), "version 3 sorted: {:?}", sorts(&two_files_at(3)));
+        assert_eq!(sorts(&two_files_at(current_version().unwrap())), [0, 0, 0]);
     }
 
     /// A file that becomes due (`pending` from 0) is stamped as changed at a new change number (`files_pending_stamp`, D8);

@@ -23,15 +23,24 @@
 //! recompiles since the statement's last run ([`Recompiles`]), which `pg_span::sql_reprepared` counts.
 //!
 //! Cost per statement run: one clock read at each end, a push and a pop on a stack allocated once per connection, the
-//! text's length and UTF-8 check at each end (the start's is rusqlite's own), and the counter's read and a lookup in a
-//! bounded ordered map at the end; per row, one counter. Nothing is allocated per run here (the map takes an entry per
-//! statement it first sees); what `sql_stat` keeps is its own.
+//! text's length and UTF-8 check at the end, and the counter's read and a lookup in a bounded ordered map at the end; per
+//! row, one counter. Nothing is allocated per run here (the map takes an entry per statement it first sees); what
+//! `sql_stat` keeps is its own.
+//!
+//! The hook is SQLite's C callback itself, not rusqlite's `trace_v2`, which turns each start's text into a `str` (a lossy
+//! conversion) before its closure can look at it: a trigger program's start (`-- TRIGGER …`) comes once per row and per
+//! trigger, so a walk's batch of 10,000 links paid that conversion tens of thousands of times for starts the hook then
+//! drops (FAST_FIRST_IMPORT_PLAN step H: 7.9% of a first import's CPU). Here a start is dropped on its first two bytes,
+//! and the end reads the statement's text (`sqlite3_sql`) and recompile counter from SQLite directly. The hook's state is
+//! the connection's client data, which SQLite frees when the connection closes or the hook is installed again.
+
+#![expect(unsafe_code, reason = "SQLite's trace callback and client data, which rusqlite wraps only with a lossy conversion")]
 
 use std::collections::BTreeMap;
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::time::{Duration, Instant};
 
-use rusqlite::trace::{TraceEvent, TraceEventCodes};
-use rusqlite::{Connection, StatementStatus};
+use rusqlite::{Connection, ffi};
 
 /// The runs one connection keeps open at most. Deeper runs are not timed by the hook (their end falls back to SQLite's
 /// time); the oldest open run makes room for a new one, since a run left open that long is one whose end was missed.
@@ -61,35 +70,97 @@ pub(crate) fn install_profile(conn: &mut Connection) -> rusqlite::Result<()> {
     })
 }
 
+/// The name the hook's state is kept under in the connection's client data.
+const CLIENT_DATA: &CStr = c"pg_dbfile.profile";
+
+/// The hook's state on one connection: its open runs, its recompile counts and its sink.
+struct Hook<F> {
+    runs: Runs,
+    recompiles: Recompiles,
+    sink: F,
+}
+
+impl<F: FnMut(&str, Finished)> Hook<F> {
+    /// A run starts: `text` is the statement's text as SQLite passes it, a trigger program's or a nested statement's a
+    /// `-- ` comment, which is not a run of its own.
+    fn start(&mut self, text: &[u8]) {
+        if !text.starts_with(b"--") {
+            self.runs.start(text.as_ptr().addr(), Instant::now());
+        }
+    }
+
+    /// A run ends: `text` is the statement's own text (`sqlite3_sql`), `sqlite_time` SQLite's time for it and `reprepares`
+    /// its recompile counter.
+    fn end(&mut self, text: &[u8], sqlite_time: Duration, reprepares: i32) {
+        let key = text.as_ptr().addr();
+        let (time, rows) = self.runs.end(key, Instant::now(), sqlite_time);
+        let recompiles = self.recompiles.since(key, reprepares);
+        let finished = Finished { time, rows, recompiles };
+        // SQLite keeps the text it was given, and every statement is prepared from a Rust string: the lossy form is for a
+        // text that is not UTF-8 after all, and never runs otherwise.
+        match std::str::from_utf8(text) {
+            Ok(sql) => (self.sink)(sql, finished),
+            Err(_) => (self.sink)(&String::from_utf8_lossy(text), finished),
+        }
+    }
+}
+
+/// SQLite's trace callback (`sqlite3_trace_v2`), with the connection's [`Hook`] as its context.
+unsafe extern "C" fn trace_callback<F: FnMut(&str, Finished)>(
+    event: c_uint,
+    context: *mut c_void,
+    p: *mut c_void,
+    x: *mut c_void,
+) -> c_int {
+    let hook = context.cast::<Hook<F>>();
+    // A panic must not cross the C frame; a sink that panics loses its statement, as rusqlite's own callback does.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `context` is the `Hook<F>` this module put in the connection's client data, alive until the
+        // connection closes; SQLite calls back on the thread running the connection's statement, so no other reference
+        // to it exists. For a start, `x` is the statement's text, NUL-terminated; for an end, `p` is the statement and `x`
+        // its time in nanoseconds; both are valid for the call.
+        unsafe {
+            match event {
+                ffi::SQLITE_TRACE_STMT => (*hook).start(CStr::from_ptr(x.cast::<c_char>()).to_bytes()),
+                ffi::SQLITE_TRACE_ROW => (*hook).runs.row(),
+                ffi::SQLITE_TRACE_PROFILE => {
+                    let stmt = p.cast::<ffi::sqlite3_stmt>();
+                    let text = ffi::sqlite3_sql(stmt);
+                    if !text.is_null() {
+                        let nanos = u64::try_from(*x.cast::<i64>()).unwrap_or(0);
+                        let reprepares = ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_REPREPARE, 0);
+                        (*hook).end(CStr::from_ptr(text).to_bytes(), Duration::from_nanos(nanos), reprepares);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }));
+    ffi::SQLITE_OK
+}
+
+/// Frees a connection's [`Hook`] (SQLite's client-data destructor).
+unsafe extern "C" fn drop_hook<F>(hook: *mut c_void) {
+    // SAFETY: SQLite calls this once, with the pointer `install_profile_with` gave it from `Box::into_raw`.
+    drop(unsafe { Box::from_raw(hook.cast::<Hook<F>>()) });
+}
+
 /// Installs the statement profile on `conn`, handing each finished statement's text and run ([`Finished`]) to `sink`.
-pub(crate) fn install_profile_with<F>(conn: &mut Connection, mut sink: F) -> rusqlite::Result<()>
+pub(crate) fn install_profile_with<F>(conn: &mut Connection, sink: F) -> rusqlite::Result<()>
 where
     F: FnMut(&str, Finished) + Send + 'static,
 {
-    let mut runs = Runs::new();
-    let mut recompiles = Recompiles::new();
-    let mask =
-        TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_ROW | TraceEventCodes::SQLITE_TRACE_PROFILE;
-    conn.trace_v2(
-        mask,
-        Some(move |event: TraceEvent<'_>| match event {
-            TraceEvent::Stmt(_, text) => {
-                if !text.starts_with("--") {
-                    runs.start(text.as_ptr().addr(), Instant::now());
-                }
-            }
-            TraceEvent::Row(_) => runs.row(),
-            TraceEvent::Profile(stmt, sqlite_time) => {
-                let sql = stmt.sql();
-                let text: &str = &sql;
-                let key = text.as_ptr().addr();
-                let (time, rows) = runs.end(key, Instant::now(), sqlite_time);
-                let recompiled = recompiles.since(key, stmt.get_status(StatementStatus::RePrepare));
-                sink(text, Finished { time, rows, recompiles: recompiled });
-            }
-            _ => {}
-        }),
-    )
+    let hook = Box::into_raw(Box::new(Hook { runs: Runs::new(), recompiles: Recompiles::new(), sink }));
+    let mask = ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_ROW | ffi::SQLITE_TRACE_PROFILE;
+    // SAFETY: the handle is `conn`'s, open and used on this thread. The callback is pointed at the new hook before the
+    // client data takes it, which frees the hook installed before (its destructor), so the callback never sees a freed
+    // one; SQLite frees the new one when the connection closes.
+    let rc = unsafe {
+        let db = conn.handle();
+        let _ = ffi::sqlite3_trace_v2(db, mask, Some(trace_callback::<F>), hook.cast::<c_void>());
+        ffi::sqlite3_set_clientdata(db, CLIENT_DATA.as_ptr(), hook.cast::<c_void>(), Some(drop_hook::<F>))
+    };
+    if rc == ffi::SQLITE_OK { Ok(()) } else { Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None)) }
 }
 
 /// One statement run the hook saw start: its text's address, its start, and the rows it has returned so far.

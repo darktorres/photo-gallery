@@ -74,6 +74,7 @@ impl Expected {
         if let Some(schema) = self.schema.get() {
             return Ok(schema);
         }
+        crate::config::configure_sqlite();
         let conn = Connection::open_in_memory()?;
         (self.make_layout)(&conn)?;
         let schema = Schema::read(&conn, self.seeds)?;

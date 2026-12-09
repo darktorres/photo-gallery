@@ -414,6 +414,17 @@ impl Catalog {
     /// is `None` too: the file is only marked seen, and the next walk records it. An import or a rating in that
     /// window bumps the number as well, and recording the file's move waits for the next walk; nothing is lost.
     pub fn prior_states(&self, rows: &FolderRows, listed: &[(FileIdentity, &Name)]) -> Result<Vec<Option<Prior>>> {
+        self.prior_states_with(rows, listed, true)
+    }
+
+    /// [`Catalog::prior_states`], with the reads by identity only when `by_identity`: without them, a name new to the
+    /// folder is `None`, the answer that never overwrites a row (`crate::scan_lease::ScanLease::prior_states`).
+    pub(crate) fn prior_states_with(
+        &self,
+        rows: &FolderRows,
+        listed: &[(FileIdentity, &Name)],
+        by_identity: bool,
+    ) -> Result<Vec<Option<Prior>>> {
         let key = |identity: &FileIdentity| (identity_to_sql(identity.volume), identity_to_sql(identity.file_index));
         let mut out: Vec<Option<Prior>> = listed
             .iter()
@@ -421,10 +432,10 @@ impl Catalog {
                 rows.rows.get(&link_key(name.as_bytes(), *identity)).map(|r| Prior { size: r.size, mtime: r.mtime })
             })
             .collect();
-        let identities: Vec<FileIdentity> = listed.iter().map(|(identity, _)| *identity).collect();
-        if out.iter().all(Option::is_some) {
+        if !by_identity || out.iter().all(Option::is_some) {
             return Ok(out);
         }
+        let identities: Vec<FileIdentity> = listed.iter().map(|(identity, _)| *identity).collect();
         let snapshot = self.conn.unchecked_transaction()?;
         {
             // The file's link (`file_link!`): the one a batch moves when the file is listed at a new name. Its change

@@ -1,7 +1,8 @@
 //! What a catalog connection is for (BOUNDED_MEMORY_PLAN D3). Every connection the catalog opens says its [`Role`], so the
 //! verification harness can label its census and the authorizer can allow its statements. Each role starts with a fixed
 //! page cache: a constant chosen for speed, not a share of a budget and not derived from installed RAM (§1.2). The
-//! cache is set when the connection opens and changes only where its holder asks (the grid reader, the pairing pass).
+//! cache is set when the connection opens and changes only where its holder asks (the grid reader, the pairing pass, and
+//! a walk, which holds a larger one for its run: `pg_scan::WALK_CACHE_KIB`).
 
 /// What a connection is for. The catalog's connections (`Catalog::open`, `Catalog::reader`) each take one; the thumbnail
 /// cache's own connections (`pg_thumbcache`) are named here too, so the census has one list of roles.

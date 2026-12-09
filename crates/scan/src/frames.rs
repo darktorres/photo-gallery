@@ -787,6 +787,69 @@ mod tests {
         }
     }
 
+    /// Every offer names its folder as the walk takes it: over a tree of several levels walked as the walk does (each
+    /// popped folder's subfolders pushed, its offer taken or withdrawn), at every RAM limit and window, each key offered is
+    /// a folder the walk pops later, with the same path. A wrong parent for a frame would offer a key the walk never takes,
+    /// and its listing would be held for good.
+    #[test]
+    fn every_offer_is_a_folder_the_walk_takes_with_its_path() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        // Each folder's subfolder count, by its path below the root.
+        let mut children: std::collections::BTreeMap<Vec<String>, u64> = std::collections::BTreeMap::new();
+        let mut open = vec![Vec::<String>::new()];
+        while let Some(path) = open.pop() {
+            let n = if path.len() >= 5 { 0 } else { next(7) };
+            for i in 0..n {
+                let mut child = path.clone();
+                child.push(format!("d{i}"));
+                open.push(child);
+            }
+            children.insert(path, n);
+        }
+        for limit in [1, 2, 3, 5, 8, 100] {
+            for window in [1, 3, 1_024] {
+                let pool = Pool::new(AHEAD_ENTRIES);
+                let mut frames: Frames<()> = Frames::new(limit, window, None);
+                frames.push_root(root());
+                let mut offered: std::collections::BTreeMap<Key, Vec<String>> = std::collections::BTreeMap::new();
+                let mut taken: std::collections::BTreeMap<Key, Vec<String>> = std::collections::BTreeMap::new();
+                let below_root =
+                    |job: &Job| job.path.parts.iter().skip(1).map(|n| n.display().into_owned()).collect::<Vec<_>>();
+                let note = |pool: &Pool, offered: &mut std::collections::BTreeMap<Key, Vec<String>>| {
+                    for (key, job) in &pool.lock().pending {
+                        offered.insert(key.clone(), below_root(job));
+                    }
+                };
+                while let Some(frame) = frames.pop(&pool).unwrap() {
+                    note(&pool, &mut offered);
+                    // The walk takes the folder: its offer leaves the pool.
+                    pool.withdraw(std::slice::from_ref(&frame.job.key));
+                    let path = below_root(&frame.job);
+                    taken.insert(frame.job.key.clone(), path.clone());
+                    for i in 0..children[&path] {
+                        let id = 1_000 + next(1_000_000);
+                        frames.push(&pool, Child { pooled: i % 4 != 3, ..child(&format!("d{i}"), id, i) }).unwrap();
+                        note(&pool, &mut offered);
+                    }
+                }
+                assert_eq!(taken.len(), children.len(), "limit {limit}, window {window}: every folder taken once");
+                for (key, path) in &offered {
+                    assert_eq!(
+                        taken.get(key),
+                        Some(path),
+                        "limit {limit}, window {window}: offer {key:?} is taken as offered"
+                    );
+                }
+            }
+        }
+    }
+
     /// A relist that did not fail leaves its children, whatever spilled while it ran.
     #[test]
     fn an_ended_relist_keeps_its_children() {

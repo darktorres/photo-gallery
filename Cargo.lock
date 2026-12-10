@@ -1372,9 +1372,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mft"
-version = "0.10.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "debabf578276b643f5f93c5a78327db6168ca40a55895678f35841d1dc6fb6e3"
+checksum = "807b99c73333781075a69f00ad1fba1bcc2a35f69f87874acd32876c0bcd35d8"
 dependencies = [
  "bitflags",
  "byteorder",

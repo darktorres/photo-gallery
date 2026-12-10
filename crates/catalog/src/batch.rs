@@ -157,14 +157,27 @@ pub(crate) fn background_transaction(conn: &Connection) -> Result<WriteTx<'_>> {
     Ok(write_transaction(conn)?)
 }
 
-/// The WAL ceiling the background batches hold: [`WAL_CEILING`], or a test's own on its thread (`with_ceiling`, in test builds only).
+/// The WAL ceiling the background batches hold: [`WAL_CEILING`], or a test's own on its thread (`with_ceiling`, in test
+/// builds only), or a probe's for the process (`PROBE_CEILING`, where `fixture` is built).
 fn ceiling() -> u64 {
     #[cfg(test)]
     if let Some(ceiling) = TEST_CEILING.get() {
         return ceiling;
     }
+    #[cfg(any(test, feature = "fixture"))]
+    {
+        let probe = PROBE_CEILING.load(std::sync::atomic::Ordering::Relaxed);
+        if probe != 0 {
+            return probe;
+        }
+    }
     WAL_CEILING
 }
+
+/// A probe's WAL ceiling for the whole process, in bytes (0: [`WAL_CEILING`]): `fixture::set_wal_ceiling`. Built where
+/// `fixture` is (`cfg(any(test, feature = "fixture"))`), so its one writer always has it.
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) static PROBE_CEILING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {

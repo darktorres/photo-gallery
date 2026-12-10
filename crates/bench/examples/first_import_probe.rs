@@ -16,6 +16,9 @@
 //! - `notrig`: the INSERT triggers on `files` and `links` are dropped for the walk (a reference: the catalog is left
 //!   without their state) and put back after it.
 //! - `droptrig=NAME,...`: these triggers alone are dropped for the walk and put back after it, as `notrig` does.
+//! - `batch=N`: the walk writes a batch once it holds N entries (today 10,000; `pg_scan::scan_with_batch`).
+//! - `ceiling=MB`: the WAL ceiling the walk's batches hold (today 512; `pg_catalog::fixture::set_wal_ceiling`). One the
+//!   walk never reaches measures it without its checkpoints (the WAL then grows to the catalog's size).
 //! - `rebuild`: after the walk, every index on `files` and `links` is dropped and built again, one at a time, each timed
 //!   with the WAL it wrote; then the set-based recomputes a bulk load would need are timed.
 //! - `nodefer`: the walk keeps its indexes live (V2 off): one file row on another volume, with no link, is written
@@ -81,7 +84,7 @@ fn abort_in(seconds: u64) {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: first_import_probe <files> <run folder> [cache=KIB] [drop=NAME,...] [notrig] \
-                 [droptrig=NAME,...] [nodefer] [rebuild] \
+                 [droptrig=NAME,...] [nodefer] [batch=N] [ceiling=MB] [rebuild] \
                  [abort=walk:S|build:S]\n       first_import_probe resume <files> <run folder>";
     if args.get(1).map(String::as_str) == Some("resume") {
         let files: u64 = args.get(2).ok_or(usage)?.replace('_', "").parse()?;
@@ -100,6 +103,12 @@ fn main() -> Result<()> {
             Some(("cache", kib)) => opts.cache_kib = Some(kib.parse::<u32>()?),
             Some(("drop", names)) => opts.drop.extend(names.split(',').map(str::to_string)),
             Some(("droptrig", names)) => opts.drop_triggers.extend(names.split(',').map(str::to_string)),
+            Some(("batch", n)) => opts.batch = Some(n.replace('_', "").parse()?),
+            Some(("ceiling", mb)) => {
+                let mb: u64 = mb.parse()?;
+                opts.ceiling_mb = Some(mb);
+                pg_catalog::fixture::set_wal_ceiling(mb.saturating_mul(1024 * 1024));
+            }
             Some(("rescan", pct)) => opts.rescan_pct = Some(pct.parse()?),
             Some(("second", n)) => opts.second = Some(n.replace('_', "").parse()?),
             Some(("abort", at)) => {
@@ -215,6 +224,8 @@ struct Opts {
     pairq: bool,
     nodefer: bool,
     drop_triggers: Vec<String>,
+    batch: Option<usize>,
+    ceiling_mb: Option<u64>,
 }
 
 fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
@@ -312,7 +323,10 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     };
     let before = pg_platform::process::stats();
     let t = Instant::now();
-    let stats = pg_scan::scan_with(&mut catalog, &location, &root, &ctl, &mut tree)?;
+    let stats = match opts.batch {
+        Some(batch) => pg_scan::scan_with_batch(&mut catalog, &location, &root, &ctl, &mut tree, batch)?,
+        None => pg_scan::scan_with(&mut catalog, &location, &root, &ctl, &mut tree)?,
+    };
     let walk = t.elapsed().as_secs_f64();
     let after = pg_platform::process::stats();
     sampling.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -321,12 +335,14 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     drop_conn(tree);
     let dropped: Vec<&str> = drop.iter().chain(&opts.drop_triggers).map(String::as_str).collect();
     say(format!(
-        "RESULT walk {walk:.1} s, {:.0} files/s; {} files, {} folders, complete {}; cache {} KiB; dropped {}{}{}; WAL peak {} MB",
+        "RESULT walk {walk:.1} s, {:.0} files/s; {} files, {} folders, complete {}; cache {} KiB; batch {}; ceiling {} MB; dropped {}{}{}; WAL peak {} MB",
         size(stats.files) / walk,
         stats.files,
         stats.folders,
         stats.complete,
         cache_kib.unwrap_or(8 * 1024).max(pg_scan::WALK_CACHE_KIB),
+        opts.batch.map_or_else(|| "10000".to_string(), |b| b.to_string()),
+        opts.ceiling_mb.unwrap_or(512),
         if dropped.is_empty() { "-".to_string() } else { dropped.join(",") },
         if notrig { "; INSERT triggers off" } else { "" },
         if opts.nodefer { "; indexes kept live" } else { "" },

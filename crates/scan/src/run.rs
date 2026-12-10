@@ -97,6 +97,19 @@ pub fn scan_with<L: Listing>(
     walk(catalog, root, full, ctl, lister, &mut Unknown)
 }
 
+/// [`scan_with`] writing a batch once it holds `batch_size` entries, in place of the walk's own `BATCH`: a probe's knob.
+#[cfg(feature = "bench")]
+pub fn scan_with_batch<L: Listing>(
+    catalog: &mut Catalog,
+    root: &Location,
+    full: &RulePath,
+    ctl: &Control,
+    lister: &mut L,
+    batch_size: usize,
+) -> Result<ScanStats, ScanError> {
+    walk_paced(catalog, root, full, ctl, lister, &mut Unknown, pacing_of(batch_size, RENEW_EVERY))
+}
+
 /// The walk of `root` at the full path `full`, over any listing: [`scan`] after its check. The root is opened and the
 /// lease taken; then the walk itself.
 pub(crate) fn walk<L: Listing>(

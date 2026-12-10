@@ -274,6 +274,13 @@ pub fn set_state(catalog: &Catalog, id: FileId, size: i64, mtime: i64) -> Result
     Ok(())
 }
 
+/// Sets the WAL ceiling every background batch of this process holds (D18) to `bytes`, in place of the catalog's own
+/// (`batch::WAL_CEILING`); 0 sets it back. A probe's knob: a ceiling the walk never reaches measures the walk without
+/// its checkpoints.
+pub fn set_wal_ceiling(bytes: u64) {
+    crate::batch::PROBE_CEILING.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// A read-write connection to the catalog file at `path`, with the catalog's own settings (`apply_settings`: the busy
 /// timeout, the connection pragmas, `wal_autocheckpoint = 0`) and its functions registered for `rules`: what a catalog
 /// connection is. A probe opens through this and sets only what it varies, and says so.

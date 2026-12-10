@@ -16,7 +16,7 @@ design), and the run's figures it rests on (Findings). Nothing here is started.
 
 The run's files are `D:\PhotoGallery\logs\20261210-124336-083-101516.log` and `.trace`; they are not in the repo (V6).
 Times are on the app's clock (seconds from the start; the walk began at 17.5 s). Line citations are at `856bea70`, except
-the driver's working-tree files named in V5. "Estimate" marks a figure not measured; "inferred" marks what was not read
+the driver's files named in V5, committed after it. "Estimate" marks a figure not measured; "inferred" marks what was not read
 from the code or a measurement. Other plans' rows and decisions are named with their plan (`FAST_FIRST_IMPORT_PLAN.md`
 R4, `BOUNDED_MEMORY_PLAN.md` D18); bare IDs are this plan's. Rows owned by another plan name it; when a row here is
 built, that plan's row is updated with it. "sqlite3.c" is the SQLite 3.54.1 source this build compiles (the rusqlite
@@ -25,7 +25,7 @@ fork at `6f5c6da`, `libsqlite3-sys/sqlite3/sqlite3.c`).
 The figures come from `pg-driver log summary`, `open`, `units`, `steps`, `log trace --summary`, `log trace` piped
 through filters (gap measurements), targeted reads of the log's records, two read-only Windows queries (last boot, the
 System event log), query plans from sqlite3 3.54.1 on a scratch copy of the schema, and two readers added for this
-analysis (uncommitted, V5): `log windows` (one row per snapshot) and `log trace --course SECONDS` (the trace in time
+analysis (V5): `log windows` (one row per snapshot) and `log trace --course SECONDS` (the trace in time
 buckets).
 
 ## The design
@@ -181,7 +181,7 @@ the table and not reused.
 | V2 | `FAST_FIRST_IMPORT_PLAN.md` rows 6 (tracing and docs) and 7 (verification) | Not started | Both "Not started" (`:39-40`) while that plan's R1–R3 and R6 are built | State each row's scope (row 6's tracing is this plan's O rows and V5; row 7's verification is V3), record it in rows 6 and 7 and close them with pointers, or do what remains |
 | V3 | CI's checks for `856bea70`, run on the commit the work builds on | Not started | The commit message records no test runs; in the analysis session `desktop-gallery` and `desktop` were compiled only (not re-checked); `856bea70` changed `desktop`, `desktop-gallery`, `desktop-core`, `desktop-shared`, `catalog`, `scan`, `span`, `log`, `jobs` and `library`; lint, clippy and Linux were not run (standing rule: only when asked). `.github/workflows/ci.yml`'s Windows job runs `just lint` (format, clippy, boundaries, QML lint), cargo-deny, `just modgraph`, the whole workspace's tests, `test-qt`, `qmltest`, the tools and eval tests and the screenshot comparison; its Linux job runs lint, deny, modgraph, the workspace tests, the eval decoders check, the QML tests and the tools tests. The branch has unpushed commits, so CI has not run on them | The user's call (Decisions): CI's list on HEAD, the Linux steps in the pg-dev container; record the commands, the commit and the result |
 | V4 | The time of `a_rebuild_stopped_at_every_point_resumes_to_the_same_catalog` (`pg-catalog`, `crates/catalog/src/rebuild.rs:3078`) | Not started | Taken in the analysis session, not recorded elsewhere: 1,104 s at `41071774` (a detached worktree), 1,254 s with `856bea70` while a release build shared the machine. `rebuild.rs` and `rebuild/` are unchanged between the two, but the test calls `transaction::checkpoint_truncate`, which `856bea70` changed (`crates/catalog/src/transaction.rs:207-247`; every truncate recorded at info, `:247`), and `Catalog::prepare`, whose `open.rs` and `deferred_ddl.rs` changed too | Time it again on an idle machine at both commits |
-| V5 | Commit the driver's `log windows` and `log trace --course`, with the course's mean over every listing | Not started | Uncommitted (`crates/driver/src/main.rs`, `crates/log/src/pipeline/reports.rs`, `crates/log/src/pipeline/trace.rs`); tests `the_windows_report_gives_each_window_its_rate_tallies_gauges_and_waits` (`reports.rs:435`) and `the_course_buckets_the_records_by_time` (`trace.rs:1057`), run in this session. The course prints each event's mean apart: `scan.worker_inline`, and `scan.worker_streamed`, whose 16,387 is a streamed folder's first piece; Findings' "Mean entries (all listings)" is their count-weighted mean, computed by hand. It also prints a meaningless mean for `scan.file` (file references) and `scan.ahead_offer` | Print one mean per bucket over every worker listing, naming the streamed value a first piece; a mean only for events whose value is a count; commit when the user asks |
+| V5 | Commit the driver's `log windows` and `log trace --course`, with the course's mean over every listing | Built 2026-12-10 | `pg-driver log windows` (one row per snapshot) and `log trace --course SECONDS` (`crates/driver/src/main.rs`, `crates/log/src/pipeline/reports.rs`, `crates/log/src/pipeline/trace.rs`). The course prints a `listings` row per bucket, the mean entries over every worker listing however it ended (`WORKER_LISTINGS`; a streamed one counts its first piece, named so on its own row), and no mean for an event whose value is not a count (`VALUE_NOT_A_COUNT`: `scan.file`, `scan.ahead_offer`). Tests: `the_windows_report_gives_each_window_its_rate_tallies_gauges_and_waits`, `the_course_buckets_the_records_by_time`, `the_course_means_every_worker_listing_and_only_counts`; `cargo test -p pg-log` passes. On this run's trace (`--course 120`) the row gives 96.7, 261.4 and 656.0 at 0, 600 and 1,200 s, Findings' "Mean entries (all listings)" | — |
 | V6 | Both runs' `.log` and `.trace` kept where the app's cleanup, a fresh import or a reboot cannot remove them | Not started | This run's files exist only in `D:\PhotoGallery\logs`, which the user cleared before this run, and which the app's own cleanup trims: traces for the newest 5 runs (`KEEP_SIDE_FILES`, `crates/log/src/pipeline/file.rs:52`), logs for the newest 20 (`KEEP_NEWEST`, `:48`), so five ordinary runs remove this trace. The 2026-12-09 files exist only as a partial copy in the analysis session's scratch (`eimport\run.log` to 628 s, `run.trace`), which a reboot or routine cleanup can remove. L9's baseline, M6 and M8 rest on them | The user chooses a durable folder; copy them there and name it in M6, M8 and the intro, before the app's next start (Order step 1) |
 
 ### Other
@@ -913,8 +913,8 @@ step in the snapshots (O26). The trace's sums equal the tallies (`write_batch` 8
 
 ## Order
 
-1. Ask D10, D11 and D12 together; D13; D14; L3's cold runs; V3; the E: catalog. Records: V1, V2, V5 (its code is
-   written; committed when the user asks), V6 (before the app's next start), C3's corrections (1.4.6 split, 1.4.7's
+1. Ask D10, D11 and D12 together; D13; D14; L3's cold runs; V3; the E: catalog. Records: V1, V2, V6 (before the
+   app's next start), C3's corrections (1.4.6 split, 1.4.7's
    citation, D18, `FAST_FIRST_IMPORT_PLAN.md` row W), X2.
 2. Before the app's next start on E: (it continues the import for hours, then builds over ~97.6M files): C15 (with
    C8), C10, then C5; C6 with C11 and C13 (and D13's round step); C12; R2's interim (adds-work stops do not stop a walk;

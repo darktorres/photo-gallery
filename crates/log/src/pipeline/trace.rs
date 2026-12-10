@@ -568,6 +568,24 @@ const AHEAD_NEED: &str = "scan.ahead_need";
 /// See [`AHEAD_OFFER`].
 const WAIT_LISTING: &str = "scan.wait_listing";
 
+/// A scan worker's listing, one event per listing by how it ended (`pg_scan`'s `worker_outcome`), its value the entries
+/// it read: all of a folder's for an inline listing, the first piece's for a streamed one (the walk lists the rest).
+const WORKER_LISTINGS: [&str; 6] = [
+    "scan.worker_inline",
+    "scan.worker_streamed",
+    "scan.worker_unreadable",
+    "scan.worker_failed",
+    "scan.worker_panicked",
+    "scan.worker_stopped",
+];
+
+/// The worker listing whose value is only its first piece's entries (see [`WORKER_LISTINGS`]).
+const WORKER_STREAMED: &str = "scan.worker_streamed";
+
+/// Events whose value is not a count, so a mean of it means nothing: a listed file's file reference (`scan.file`), and
+/// an offer, whose value is always 0.
+const VALUE_NOT_A_COUNT: [&str; 2] = ["scan.file", AHEAD_OFFER];
+
 /// How the walk found a folder as it came to it, as the summary sorts the needs: by the code the walk wrote
 /// (`scan.ahead_need`: 0 never offered, 1 ready, 2 being listed, 3 offered and not taken, 4 not in the look-ahead), a
 /// wait for a listing split by whether the folder's listing was dropped before (a listing made, dropped and made again).
@@ -824,6 +842,118 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
     Ok(())
 }
 
+/// One bucket of [`course_of_trace`]: per timed name (a step or a unit's end), its tally; per event name, its count and
+/// the sum of its values; and the look-ahead's needs by the code the walk wrote.
+#[derive(Default)]
+struct Bucket {
+    timed: BTreeMap<(&'static str, u32), Tally>,
+    events: BTreeMap<u32, (u64, u64)>,
+    needs: BTreeMap<u64, u64>,
+}
+
+/// The course of a run's trace stream (`<run>.trace` beside `path`), in buckets of `bucket_s` seconds on the app's
+/// clock: per bucket, each step's and unit's count, total, mean and quantiles (so a latency that changes over the run
+/// shows: a disk's listings, the walk's waits); each event's count, and its mean value where the value is a count
+/// ([`VALUE_NOT_A_COUNT`]); the mean entries over every worker listing, however it ended ([`WORKER_LISTINGS`]; a streamed
+/// listing counts its first piece); and the walk's needs of folders by how it found them (`scan.ahead_need`). One pass;
+/// the memory is the buckets', a few per minute of the run, never the records'.
+pub fn course_of_trace(path: &Path, bucket_s: u64, out: &mut dyn Write) -> io::Result<()> {
+    let path = trace_path(path);
+    let names = read_trace_names(&path)?;
+    let code_of = |name: &str| names.iter().find(|(_, n)| n.as_str() == name).map(|(code, _)| *code);
+    let need = code_of(AHEAD_NEED);
+    let listings: Vec<u32> = WORKER_LISTINGS.iter().filter_map(|n| code_of(n)).collect();
+    let streamed = code_of(WORKER_STREAMED);
+    let not_counts: Vec<u32> = VALUE_NOT_A_COUNT.iter().filter_map(|n| code_of(n)).collect();
+    let bucket_us = bucket_s.max(1).saturating_mul(1_000_000);
+    let mut buckets: BTreeMap<u64, Bucket> = BTreeMap::new();
+    for_each_trace(&path, &mut |line| {
+        let r = &line.record;
+        let bucket = buckets.entry(r.mono_us / bucket_us).or_default();
+        match r.op {
+            TraceOp::Step | TraceOp::UnitEnd => {
+                bucket.timed.entry((r.op.as_str(), r.name)).or_insert_with(Tally::new).add(true, r.value);
+            }
+            TraceOp::Event if Some(r.name) == need => *bucket.needs.entry(r.value).or_default() += 1,
+            TraceOp::Event => {
+                let slot = bucket.events.entry(r.name).or_insert((0, 0));
+                slot.0 += 1;
+                slot.1 = slot.1.saturating_add(r.value);
+            }
+            _ => {}
+        }
+    })?;
+    if buckets.is_empty() {
+        writeln!(out, "no records")?;
+        return Ok(());
+    }
+    let name_of = |code: u32| names.get(&code).cloned().unwrap_or_else(|| format!("#{code}"));
+    writeln!(
+        out,
+        "{:>8}  {:<10} {:<28} {:>10} {:>9} {:>9} {:>8} {:>8} {:>8}",
+        "from s", "op", "name", "count", "total s", "mean ms", "p50 ≤ms", "p90 ≤ms", "p99 ≤ms"
+    )?;
+    for (index, bucket) in &buckets {
+        let from = index.saturating_mul(bucket_s.max(1));
+        let mut rows: Vec<_> = bucket.timed.iter().collect();
+        rows.sort_by(|a, b| b.1.total_us.cmp(&a.1.total_us));
+        for ((op, code), t) in rows {
+            let mean_ms = pg_model::num::size(t.total_us) / pg_model::num::size(t.count.max(1)) / 1000.0;
+            writeln!(
+                out,
+                "{from:>8}  {op:<10} {:<28} {:>10} {:>9.1} {:>9.2} {:>8.2} {:>8.2} {:>8.2}",
+                name_of(*code),
+                t.count,
+                pg_model::num::size(t.total_us) / 1_000_000.0,
+                mean_ms,
+                t.quantile_ms(0.5),
+                t.quantile_ms(0.9),
+                t.quantile_ms(0.99)
+            )?;
+        }
+        let mean = |sum: u64, count: u64| pg_model::num::size(sum) / pg_model::num::size(count.max(1));
+        let (mut listed, mut entries) = (0u64, 0u64);
+        for (code, (count, sum)) in &bucket.events {
+            let name = name_of(*code);
+            if not_counts.contains(code) {
+                writeln!(out, "{from:>8}  {:<10} {name:<28} {count:>10}", "event")?;
+                continue;
+            }
+            let what = if Some(*code) == streamed {
+                "(mean entries of the first piece)"
+            } else if listings.contains(code) {
+                "(mean entries)"
+            } else {
+                "(mean value)"
+            };
+            if listings.contains(code) {
+                listed += count;
+                entries = entries.saturating_add(*sum);
+            }
+            writeln!(out, "{from:>8}  {:<10} {name:<28} {count:>10} {:>9} {:>9.1}  {what}", "event", "", mean(*sum, *count))?;
+        }
+        if listed > 0 {
+            writeln!(
+                out,
+                "{from:>8}  {:<10} {:<28} {listed:>10} {:>9} {:>9.1}  (mean entries; a streamed one its first piece)",
+                "listings",
+                "every worker listing",
+                "",
+                mean(entries, listed)
+            )?;
+        }
+        if !bucket.needs.is_empty() {
+            let classes: Vec<String> = bucket
+                .needs
+                .iter()
+                .map(|(code, n)| format!("{} {n}", NEED_CLASSES.get(need_class(*code, false)).copied().unwrap_or("?")))
+                .collect();
+            writeln!(out, "{from:>8}  needs: {}", classes.join("; "))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -969,6 +1099,65 @@ mod tests {
         let mut out = Vec::new();
         summarize_trace(&path, Some("file:99"), 5, &mut out).expect("the unit's summary");
         assert!(String::from_utf8_lossy(&out).starts_with("1 records"), "the unit's one record");
+    }
+
+    /// The course puts each record in its bucket of the app's clock: the steps and units timed there, the events counted
+    /// with their mean value, the walk's needs by how it found the folder.
+    #[test]
+    fn the_course_buckets_the_records_by_time() {
+        let path = scratch("trace-course");
+        let mut out = Vec::new();
+        course_of_trace(&path, 1, &mut out).expect("the course");
+        let text = String::from_utf8_lossy(&out);
+        let rows = |from: &str| -> Vec<String> {
+            text.lines().filter(|l| l.split_whitespace().next() == Some(from)).map(str::to_owned).collect()
+        };
+        let first = rows("1");
+        assert!(first.iter().any(|l| l.contains("scan.hash") && l.contains("1.50")), "a 1.5 ms step at 1 s: {text}");
+        assert!(first.iter().any(|l| l.contains("import.sample") && l.contains("42.0")), "the event's value: {text}");
+        let third = rows("3");
+        assert!(third.iter().any(|l| l.contains("scan.list") && l.contains("2.00")), "the worker's listing: {text}");
+        assert!(third.iter().any(|l| l.contains("scan.worker_folder") && l.contains("2.50")), "its unit: {text}");
+        let fourth = rows("4");
+        assert!(fourth.iter().any(|l| l.contains("scan.wait_listing") && l.contains("4.00")), "the walk's wait: {text}");
+        assert!(fourth.iter().any(|l| l.contains("needs: waited: first listing 1")), "the need's class: {text}");
+        assert!(!fourth.iter().any(|l| l.contains("scan.ahead_need")), "a need is a class, not an event row: {text}");
+        let mut out = Vec::new();
+        course_of_trace(&path, 10, &mut out).expect("the course");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.lines().skip(1).all(|l| l.starts_with("       0")), "one bucket of 10 s: {text}");
+    }
+
+    /// The course gives one mean over every worker listing however it ended, names a streamed listing's value its first
+    /// piece, and prints no mean for an event whose value is not a count (a file reference, an offer's 0).
+    #[test]
+    fn the_course_means_every_worker_listing_and_only_counts() {
+        const NAMES: [(u32, &str); 3] = [(1, "scan.worker_inline"), (2, "scan.worker_streamed"), (3, "scan.file")];
+        let listing = Unit::Listing(5);
+        let mut writer = TraceWriter::new(Vec::new());
+        writer.header().expect("a header");
+        let mut records = Vec::new();
+        records.extend(raw(0, 1, TraceOp::Event, Some(listing), 100));
+        records.extend(raw(10, 1, TraceOp::Event, Some(listing), 300));
+        records.extend(raw(10, 2, TraceOp::Event, Some(listing), 16_387));
+        records.extend(raw(10, 3, TraceOp::Event, Some(Unit::Folder(1)), 562_950_033_132_351));
+        writer.chunk(1, 101, 0, &records).expect("a chunk");
+        writer.end_block().expect("a block");
+        writer.names(&NAMES).expect("the names");
+        let dir = pg_platform::testing::run_folder("scratch_log", "trace-course-listings").expect("a scratch folder");
+        let path = dir.join("20200101-000000-000-1.trace");
+        std::fs::write(&path, writer.into_inner().expect("the bytes")).expect("the trace file");
+
+        let mut out = Vec::new();
+        course_of_trace(&path, 60, &mut out).expect("the course");
+        let text = String::from_utf8_lossy(&out);
+        let row = |name: &str| text.lines().find(|l| l.contains(name)).unwrap_or_default().to_owned();
+        assert!(row("scan.worker_inline").contains("200.0  (mean entries)"), "{text}");
+        assert!(row("scan.worker_streamed").contains("16387.0  (mean entries of the first piece)"), "{text}");
+        let every = row("every worker listing");
+        assert!(every.contains(" 3 ") && every.contains("5595.7"), "three listings, one mean: {text}");
+        let file = row("scan.file");
+        assert!(file.trim_end().ends_with(" 1") && !file.contains("mean"), "a file reference has no mean: {text}");
     }
 
     /// A timed tally's quantiles are the bounds of the buckets that reach them.

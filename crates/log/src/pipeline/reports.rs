@@ -1,4 +1,4 @@
-//! The readers `pg-driver log steps` and `pg-driver log units` print (F14): a run file read as a stream, reduced to a
+//! The readers `pg-driver log steps`, `log units` and `log windows` print (F14): a run file read as a stream, reduced to a
 //! text. Each keeps what is bounded by its own output (the newest snapshot, the newest stack samplings, the slowest units
 //! asked for, one total per unit class), never the file.
 //!
@@ -9,6 +9,8 @@
 //! - [`units_report`]: the slow units the run reported (`unit` records, one per unit that took at least its class's
 //!   outlier threshold, its user's pauses left out): a total per class, then the slowest, each with its label, time, CPU,
 //!   pauses and step breakdown.
+//! - [`windows_report`]: a span's course over the run, one row per snapshot: its rate over the window, the process's
+//!   CPU, memory and I/O, the tallies and gauges asked for, and its threads' waits. It keeps one number between rows.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -257,6 +259,105 @@ pub fn units_report(path: &Path, top: usize) -> io::Result<String> {
     Ok(out)
 }
 
+/// The windows report of the run file at `path`: one row per snapshot in which a span named `span` was open, its
+/// window's figures. Each row has the window's end on the app's clock, the span's items and their rate over the window
+/// (its items are a running total, so the rate is the difference over the window's length), the process's CPU cores
+/// and private memory, its I/O over the window, and the span's threads' active time in the window with the part no
+/// exclusive step covered (`unaccounted`). Then each of `tallies` over the window: a step's or a nested
+/// tally's seconds, or a flow's items (a snapshot's tallies are the window's own). Then each of `gauges` as the snapshot
+/// read it. Last, the reasons the span's waiting threads gave, with how many gave each. Spans of the same name in one
+/// snapshot (two lanes' walks) are summed. A window with no such span is left out.
+pub fn windows_report(path: &Path, span: &str, tallies: &[String], gauges: &[String]) -> io::Result<String> {
+    let mut out = format!(
+        "{:>8} {:>6} {:>12} {:>8} {:>6} {:>7} {:>7} {:>8} {:>8}",
+        "t s", "dt s", "items", "rate/s", "cores", "priv MB", "io MB", "active s", "unacct s"
+    );
+    for name in tallies.iter().chain(gauges) {
+        let _ = write!(out, " {:>w$}", name, w = name.len().max(9));
+    }
+    out.push_str("  waits\n");
+    let mut last_items: Option<u64> = None;
+    let mut rows = 0;
+    for_each_record(path, &mut |record| {
+        if kind(&record) != Some("snapshot") {
+            return;
+        }
+        let f = fields(&record);
+        let empty = Vec::new();
+        let spans = f.get("spans").and_then(Value::as_array).unwrap_or(&empty);
+        let ours: Vec<&Value> = spans.iter().filter(|s| text(s, "name") == span).collect();
+        if ours.is_empty() {
+            return;
+        }
+        let dt_s = num(f, "dt_ms") / 1000.0;
+        let items: u64 = ours.iter().map(|s| int(s, "items")).sum();
+        let rate = match last_items {
+            Some(before) if dt_s > 0.0 => pg_model::num::size(items.saturating_sub(before)) / dt_s,
+            _ => 0.0,
+        };
+        last_items = Some(items);
+        let process = f.get("process").unwrap_or(&Value::Null);
+        let mb = |bytes: u64| pg_model::num::size(bytes) / 1_000_000.0;
+        // The span's threads' active time in the window, and the part of it no exclusive step covered.
+        let active_s: f64 = ours.iter().map(|s| num(s, "active_ms")).sum::<f64>() / 1000.0;
+        let unaccounted_s: f64 = ours.iter().map(|s| num(s, "unaccounted_ms")).sum::<f64>() / 1000.0;
+        let _ = write!(
+            out,
+            "{:>8.1} {:>6.1} {:>12} {:>8.0} {:>6.2} {:>7.0} {:>7.0} {:>8.1} {:>8.1}",
+            num(&record, "mono_ms") / 1000.0,
+            dt_s,
+            items,
+            rate,
+            num(process, "cpu_cores"),
+            mb(int(process, "private_bytes")),
+            mb(int(process, "io_delta")),
+            active_s,
+            unaccounted_s,
+        );
+        for name in tallies {
+            let mut value = 0.0;
+            for s in &ours {
+                let Some(tally) = s.get("tallies").and_then(|t| t.get(name)) else { continue };
+                value += if text(tally, "kind") == "flow" {
+                    pg_model::num::size(int(tally, "items"))
+                } else {
+                    num(tally, "total_ms") / 1000.0
+                };
+            }
+            let _ = write!(out, " {:>w$.1}", value, w = name.len().max(9));
+        }
+        let read = f.get("gauges").unwrap_or(&Value::Null);
+        for name in gauges {
+            let _ = write!(out, " {:>w$.0}", num(read, name), w = name.len().max(9));
+        }
+        // The reasons this span's threads waited for, as the snapshot found them.
+        let sids: Vec<u64> = ours.iter().map(|s| int(s, "sid")).collect();
+        let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+        for thread in f.get("threads").and_then(Value::as_array).unwrap_or(&empty) {
+            let inside = thread
+                .get("frames")
+                .and_then(Value::as_array)
+                .is_some_and(|frames| frames.iter().filter_map(Value::as_u64).any(|sid| sids.contains(&sid)));
+            if !inside {
+                continue;
+            }
+            let reason = text(thread, "reason");
+            let wait = text(thread, "wait");
+            let said = if reason.is_empty() { wait } else { reason };
+            if !said.is_empty() {
+                *reasons.entry(said.to_string()).or_default() += 1;
+            }
+        }
+        let waits: Vec<String> = reasons.iter().map(|(reason, n)| format!("{reason} x{n}")).collect();
+        let _ = writeln!(out, "  {}", waits.join(", "));
+        rows += 1;
+    })?;
+    if rows == 0 {
+        return Ok(format!("no snapshot has a span named {span}\n"));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +426,31 @@ mod tests {
         let text = units_report(&path, 3).expect("the report");
         let line = text.lines().find(|l| l.contains("folder:7")).expect("the unit's line");
         assert!(line.trim_start().starts_with("1500.0") && line.contains("(paused 232.7 s more)"), "{line}");
+    }
+
+    /// A window's row has the span's rate over the window (its items a running total), its tallies as the window's own
+    /// (a step's seconds, a flow's items), the gauges read, and its threads' reasons; a snapshot without the span is no
+    /// row.
+    #[test]
+    fn the_windows_report_gives_each_window_its_rate_tallies_gauges_and_waits() {
+        let path = run(
+            "windows",
+            &[
+                r#"{"kind":"snapshot","mono_ms":1000,"fields":{"dt_ms":1000,"spans":[],"threads":[]}}"#,
+                r#"{"kind":"snapshot","mono_ms":31000,"fields":{"dt_ms":30000,"process":{"cpu_cores":0.5,"private_bytes":300000000,"io_delta":2000000},"gauges":{"scan.pool_held":1200},"spans":[{"sid":9,"name":"scan.walk","items":1000,"active_ms":29000,"unaccounted_ms":1500,"tallies":{"scan.wait_listing":{"kind":"step","count":4,"total_ms":12000.0},"scan.files":{"kind":"flow","count":2,"items":1000}}}],"threads":[{"tid":1,"frames":[9],"wait":"idle","reason":"walk paused"},{"tid":2,"frames":[9],"wait":"idle","reason":"walk paused"},{"tid":3,"frames":[4],"wait":"idle","reason":"wake"}]}}"#,
+                r#"{"kind":"snapshot","mono_ms":61000,"fields":{"dt_ms":30000,"process":{"cpu_cores":1.0},"spans":[{"sid":9,"name":"scan.walk","items":61000,"tallies":{"scan.wait_listing":{"kind":"step","count":1,"total_ms":3000.0}}}],"threads":[]}}"#,
+            ],
+        );
+        let tallies = vec!["scan.wait_listing".to_string(), "scan.files".to_string()];
+        let text = windows_report(&path, "scan.walk", &tallies, &["scan.pool_held".to_string()]).expect("the report");
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "the snapshot without the span is no row: {text}");
+        let first: Vec<&str> = rows[0].split_whitespace().collect();
+        assert_eq!(&first[..4], ["31.0", "30.0", "1000", "0"], "no rate before a window to take it from: {text}");
+        assert_eq!(&first[7..9], ["29.0", "1.5"], "the span's active time and the part no step covered: {text}");
+        assert_eq!(&first[9..12], ["12.0", "1000.0", "1200"], "a step's seconds, a flow's items, a gauge: {text}");
+        assert!(rows[0].ends_with("walk paused x2"), "the span's threads' reasons, not another's: {text}");
+        let second: Vec<&str> = rows[1].split_whitespace().collect();
+        assert_eq!((second[3], second[9]), ("2000", "3.0"), "60,000 items over 30 s: {text}");
     }
 }

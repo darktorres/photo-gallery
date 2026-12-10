@@ -27,6 +27,24 @@ const ABOUT: &str = concat!("pg-driver ", env!("CARGO_PKG_VERSION"));
 /// The most records a `log tail` prints by default.
 const TAIL_RECORDS: usize = 200;
 
+/// The walk's tallies a `log windows` of `scan.walk` shows when none is asked for: where the walk's thread spent the
+/// window (waiting for a listing, listing itself, consuming, relisting a big folder, writing, the WAL ceiling's waits
+/// inside the batches) and the workers' listing and idle time.
+const WALK_TALLIES: &[&str] = &[
+    "scan.wait_listing",
+    "scan.list_here",
+    "scan.consume",
+    "scan.relist",
+    "scan.write_batch",
+    "scan.worker_list",
+    "scan.worker_idle",
+    "scan.listed_by_walk",
+    "scan.ahead_dropped",
+];
+
+/// The gauges a `log windows` of `scan.walk` shows when none is asked for: the look-ahead's and the WAL's.
+const WALK_GAUGES: &[&str] = &["scan.pool_held", "scan.pool_pending", "catalog.wal_bytes"];
+
 /// The most bytes a `log tail` or `log open` reads from the end of a run file.
 const TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -178,6 +196,23 @@ enum LogCommand {
         #[arg(long, default_value_t = 50, value_name = "N")]
         top: usize,
     },
+    /// A span's course over a run file, one row per snapshot: its rate over the window, the process's CPU cores, private
+    /// memory and I/O, the tallies and gauges asked for (a step's seconds or a flow's items in the window), and the
+    /// reasons its threads waited for.
+    Windows {
+        /// The run file.
+        file: PathBuf,
+        /// The span followed.
+        #[arg(long, default_value = "scan.walk", value_name = "NAME")]
+        span: String,
+        /// A tally of the span to show, repeated for more; for `scan.walk` with none given, the walk's main steps and
+        /// flows.
+        #[arg(long = "tally", value_name = "NAME")]
+        tallies: Vec<String>,
+        /// A gauge to show, repeated for more; for `scan.walk` with none given, the pool's and the WAL's.
+        #[arg(long = "gauge", value_name = "NAME")]
+        gauges: Vec<String>,
+    },
     /// The trace stream of a run (`<run>.trace` beside the run file), one record per line: its time, thread, op, name,
     /// unit and value.
     Trace {
@@ -198,6 +233,12 @@ enum LogCommand {
         /// With `--summary`, the slowest units to list.
         #[arg(long, default_value_t = 20, value_name = "N")]
         top: usize,
+        /// The run's course instead of the records, in buckets of this many seconds on the app's clock, read in one
+        /// pass: per bucket each step's and unit's count, total, mean and quantiles, each event's count (and its mean
+        /// value where the value is a count), the mean entries over every worker listing (a streamed one counts its
+        /// first piece), and how the walk found the folders it needed. Shows a latency that changes over the run.
+        #[arg(long, value_name = "SECONDS", conflicts_with_all = ["summary", "unit"])]
+        course: Option<u64>,
     },
 }
 
@@ -408,9 +449,22 @@ fn log_command(command: LogCommand) -> Result<()> {
             let text = reports::units_report(&file, top).with_context(|| format!("reading {}", file.display()))?;
             print_lines(&text)
         }
-        LogCommand::Trace { file, unit, summary, top } => {
+        LogCommand::Windows { file, span, mut tallies, mut gauges } => {
+            if span == "scan.walk" && tallies.is_empty() {
+                tallies = WALK_TALLIES.iter().map(|t| (*t).to_string()).collect();
+            }
+            if span == "scan.walk" && gauges.is_empty() {
+                gauges = WALK_GAUGES.iter().map(|g| (*g).to_string()).collect();
+            }
+            let text = reports::windows_report(&file, &span, &tallies, &gauges)
+                .with_context(|| format!("reading {}", file.display()))?;
+            print_lines(&text)
+        }
+        LogCommand::Trace { file, unit, summary, top, course } => {
             let mut out = io::BufWriter::new(io::stdout().lock());
-            if summary {
+            if let Some(bucket_s) = course {
+                trace::course_of_trace(&file, bucket_s, &mut out)
+            } else if summary {
                 trace::summarize_trace(&file, unit.as_deref(), top, &mut out)
             } else {
                 trace::print_trace(&file, unit.as_deref(), &mut out).map(|_| ())

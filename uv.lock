@@ -119,7 +119,7 @@ name = "cppimport"
 version = "26.4.17"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "filelock", version = "4.3.2", source = { registry = "https://pypi.org/simple" } },
+    { name = "filelock" },
     { name = "mako" },
     { name = "pybind11" },
     { name = "setuptools" },
@@ -239,25 +239,8 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.3.2"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "platform_machine == 'AMD64' and sys_platform == 'win32'",
-    "platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
-sdist = { url = "https://files.pythonhosted.org/packages/b2/de/99f4266dc2b97503fe35af46d4bf54ea4d434bc322992103145c9de7da95/filelock-4.3.2.tar.gz", hash = "sha256:4f0a21c70447782453c06bb20a9863ee385ead1abaef22049af79289496851b3", size = 744182, upload-time = "2026-11-27T22:58:32.45Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/d7/4f/6429bb372197194e65bb33885cd112c7008c2b9cf7496285874aa274e506/filelock-4.3.2-py3-none-any.whl", hash = "sha256:02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b", size = 244905, upload-time = "2026-11-27T22:58:31.01Z" },
-]
-
-[[package]]
-name = "filelock"
 version = "4.3.3"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "platform_machine == 'AMD64' and sys_platform == 'win32'",
-    "platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
 sdist = { url = "https://files.pythonhosted.org/packages/40/b8/a74f3f881abc18a1c5a79db682eeaef2913703dc9c1b7abb39b880285f5b/filelock-4.3.3.tar.gz", hash = "sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f", size = 746439, upload-time = "2026-12-04T18:20:48.789Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/89/27/26e0ff3ad56081f0b33527ca308ff7ca75bbb6783013f63ba4f1f6cfa894/filelock-4.3.3-py3-none-any.whl", hash = "sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3", size = 245561, upload-time = "2026-12-04T18:20:47.249Z" },
@@ -346,7 +329,7 @@ version = "2.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
-    { name = "filelock", version = "4.3.3", source = { registry = "https://pypi.org/simple" } },
+    { name = "filelock" },
     { name = "fsspec" },
     { name = "hf-xet" },
     { name = "httpx2" },
@@ -718,7 +701,7 @@ dependencies = [
     { name = "pulp" },
     { name = "pydantic" },
     { name = "pyyaml" },
-    { name = "regex", version = "2026.11.30", source = { registry = "https://pypi.org/simple" } },
+    { name = "regex" },
     { name = "rich" },
     { name = "safetensors" },
     { name = "scipy" },
@@ -737,12 +720,12 @@ onnx = [
     { name = "cupy-cuda13x", marker = "sys_platform != 'win32'" },
     { name = "lief" },
     { name = "ml-dtypes" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "onnx-graphsurgeon" },
     { name = "onnxconverter-common" },
-    { name = "onnxruntime-gpu", version = "1.22.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnxruntime-gpu", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnxruntime-gpu", version = "1.22.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnxruntime-gpu", version = "1.30.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "onnxscript" },
     { name = "onnxslim" },
     { name = "polygraphy" },
@@ -882,8 +865,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/35/da/aae4506866bdd18612be95bdd95150714dc14c70ed9d83561b00bc7bd29f/onnx_graphsurgeon-0.6.1-py2.py3-none-any.whl", hash = "sha256:fabc53fc60909dd032cfd889016dd5d4139ab566af4a9039002818f552c73547", size = 59337, upload-time = "2026-04-08T19:29:29.678Z" },
@@ -896,8 +879,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "packaging" },
     { name = "sympy" },
     { name = "typing-extensions" },
@@ -913,8 +896,8 @@ version = "1.16.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "packaging" },
     { name = "protobuf" },
 ]
@@ -989,8 +972,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "onnx-ir" },
     { name = "packaging" },
     { name = "typing-extensions" },
@@ -1007,8 +990,8 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "colorama" },
     { name = "ml-dtypes" },
-    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
-    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' or extra == 'group-13-photo-gallery-eval') and extra == 'group-13-photo-gallery-quant'" },
+    { name = "onnx", version = "1.21.0", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
+    { name = "onnx", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "packaging" },
     { name = "sympy" },
 ]
@@ -1024,7 +1007,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ftfy" },
     { name = "huggingface-hub" },
-    { name = "regex", version = "2026.12.2", source = { registry = "https://pypi.org/simple" } },
+    { name = "regex" },
     { name = "safetensors" },
     { name = "tiktoken" },
     { name = "timm" },
@@ -1107,7 +1090,7 @@ eval = [
     { name = "click" },
     { name = "colorama" },
     { name = "faiss-cpu" },
-    { name = "filelock", version = "4.3.3", source = { registry = "https://pypi.org/simple" } },
+    { name = "filelock" },
     { name = "flatbuffers" },
     { name = "fsspec" },
     { name = "ftfy" },
@@ -1144,7 +1127,7 @@ eval = [
     { name = "pyvips" },
     { name = "pyvips-binary" },
     { name = "pyyaml" },
-    { name = "regex", version = "2026.12.2", source = { registry = "https://pypi.org/simple" } },
+    { name = "regex" },
     { name = "rich" },
     { name = "safetensors" },
     { name = "scipy" },
@@ -1268,7 +1251,7 @@ eval = [
     { name = "pyvips", specifier = "==3.2.0" },
     { name = "pyvips-binary", specifier = "==8.18.8" },
     { name = "pyyaml", specifier = "==6.0.4" },
-    { name = "regex", specifier = "==2026.12.2" },
+    { name = "regex", specifier = "==2026.12.6" },
     { name = "rich", specifier = "==15.0.0" },
     { name = "safetensors", specifier = "==0.8.0" },
     { name = "scipy", specifier = "==1.18.1" },
@@ -1523,32 +1506,13 @@ wheels = [
 
 [[package]]
 name = "regex"
-version = "2026.11.30"
+version = "2026.12.6"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "platform_machine == 'AMD64' and sys_platform == 'win32'",
-    "platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/60/19b5ec2ec57aeebbbe885ef4ee4722e135397b682380ecaf5e17fcbad068/regex-2026.11.30.tar.gz", hash = "sha256:6f40525f29f780b384f85511d83c4be4ae3832ed1a5eb786cc13cf3d62a7fef4", size = 424184, upload-time = "2026-11-30T11:44:57.247Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c6/ce/00ee9dca7b505c0a7a75f887f45d85869d1f38c136ee6ef40c1da2939235/regex-2026.12.6.tar.gz", hash = "sha256:5844feca8f9f11013f4a518acfea6898a3407889fd66f830b7dc75e90456849c", size = 427756, upload-time = "2026-12-06T18:03:28.758Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/96/c40b9f3939f11dcb5e9ca2b5d17298e5d057a6474852ade3fbabe454e1f6/regex-2026.11.30-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9318839b4b73b2a487aeab3c9f4533ad427e06c66edfc373d247c48a6380ef6b", size = 821043, upload-time = "2026-11-30T11:43:22.214Z" },
-    { url = "https://files.pythonhosted.org/packages/dd/6a/336284c9f744a5844546696cd53c7ceb79d5da24b9958710a520f87dd856/regex-2026.11.30-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:9d0bf57f64aaee0ef852ea705bb81dc2e99225cdadc6d6c663932b23fa9941a3", size = 808179, upload-time = "2026-11-30T11:43:29.937Z" },
-    { url = "https://files.pythonhosted.org/packages/be/72/600131d4dfafeb4b5d25660ce3d2f1c16ebe87bf353ceb9443303408a457/regex-2026.11.30-cp313-cp313-win_amd64.whl", hash = "sha256:0dcdf2884a4a001623fe82ce07e17c4417ed2506189d305a9f8202a6992a8041", size = 282630, upload-time = "2026-11-30T11:43:32.021Z" },
-]
-
-[[package]]
-name = "regex"
-version = "2026.12.2"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "platform_machine == 'AMD64' and sys_platform == 'win32'",
-    "platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a3/50/bb8d8b1a075eaa627f45adea2e24d3b353fb1f0905914617daa742e68b15/regex-2026.12.2.tar.gz", hash = "sha256:1d7cb427e5d86beb77bfa298a648f6079a31b261baec467b15b134b33c31fed1", size = 425405, upload-time = "2026-12-02T21:25:51.971Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e3/5f/f2220c47f6007150f86492d6803106c575cc03e6243c40cd638343d9fb28/regex-2026.12.2-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6bcc7d206a1f28730167d7802f43408788c020281035cf15bec2f29289d64907", size = 821917, upload-time = "2026-12-02T21:24:08.398Z" },
-    { url = "https://files.pythonhosted.org/packages/c5/46/487d971de03a91921bb1bc3f66f8497c03ff871dbc32e6beb00fb8db7a4d/regex-2026.12.2-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:c3943b2ee9733e5e2daceba470c9defcaa4a3a0b444fe7f9f10067850df63966", size = 809058, upload-time = "2026-12-02T21:24:16.951Z" },
-    { url = "https://files.pythonhosted.org/packages/d4/cd/c0546fa551fdeee9db79262e122f507e171b51ab60858c6dbd41dd428990/regex-2026.12.2-cp313-cp313-win_amd64.whl", hash = "sha256:644d49c31e2af56176bf8f1e7936696924b254e25169a78c66605287fbe09d99", size = 283480, upload-time = "2026-12-02T21:24:19.855Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/86/4b9351f7a16db7d915bac11c3f14047978c509f17271c79e493d926a1a58/regex-2026.12.6-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d5f93800cdaf10a108db13b0aaca7f9c3da749755e94f39bb527e80830f79a4e", size = 822757, upload-time = "2026-12-06T18:01:40.597Z" },
+    { url = "https://files.pythonhosted.org/packages/24/7b/b5c90c8ed88fed4e8bfc90e1d2288a6c46573b5105c49aed017cbd0a969e/regex-2026.12.6-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:a5d4adf036f558653a48cdea44acc6970269e1fa6759edd5a8fc10a4ba550234", size = 809898, upload-time = "2026-12-06T18:01:49.676Z" },
+    { url = "https://files.pythonhosted.org/packages/89/08/2c87e0a062b804698de56387a295962957253aa8bde09e13bb298010f346/regex-2026.12.6-cp313-cp313-win_amd64.whl", hash = "sha256:a108575c0700af8e112efe9e439b688c07189af57288fbffc4a215cda77933b4", size = 284338, upload-time = "2026-12-06T18:01:51.975Z" },
 ]
 
 [[package]]
@@ -1701,7 +1665,7 @@ name = "tiktoken"
 version = "0.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "regex", version = "2026.12.2", source = { registry = "https://pypi.org/simple" } },
+    { name = "regex" },
     { name = "requests" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/66/62/167a842aa0429d45f5e797354fd4343a96f6043d67d0513c675c7b8d36e6/tiktoken-0.14.0.tar.gz", hash = "sha256:231dec90efcdccf1b565a1416107736f1e09b1a08fe736ef9d6363e626d03874", size = 38898, upload-time = "2026-08-17T19:49:49.514Z" }
@@ -1756,10 +1720,9 @@ version = "2.15.0+cu134"
 source = { registry = "https://download.pytorch.org/whl/cu134" }
 dependencies = [
     { name = "cuda-bindings", marker = "sys_platform != 'win32'" },
-    { name = "cuda-toolkit", extra = ["cudart", "cufft", "cufile", "cupti", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "sys_platform != 'win32' and (extra == 'group-13-photo-gallery-eval' or extra == 'group-13-photo-gallery-quant') or extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant'" },
+    { name = "cuda-toolkit", extra = ["cudart", "cufft", "cufile", "cupti", "cusparse", "nvjitlink", "nvrtc", "nvtx"], marker = "(sys_platform != 'win32' and extra == 'group-13-photo-gallery-eval') or (sys_platform != 'win32' and extra == 'group-13-photo-gallery-quant') or (extra == 'group-13-photo-gallery-eval' and extra == 'group-13-photo-gallery-quant')" },
     { name = "cupti-python", marker = "sys_platform != 'win32'" },
-    { name = "filelock", version = "4.3.2", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-13-photo-gallery-quant'" },
-    { name = "filelock", version = "4.3.3", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'group-13-photo-gallery-eval'" },
+    { name = "filelock" },
     { name = "fsspec" },
     { name = "jinja2" },
     { name = "networkx" },
@@ -1815,7 +1778,7 @@ dependencies = [
     { name = "numpy" },
     { name = "packaging" },
     { name = "pyyaml" },
-    { name = "regex", version = "2026.12.2", source = { registry = "https://pypi.org/simple" } },
+    { name = "regex" },
     { name = "safetensors" },
     { name = "tokenizers" },
     { name = "tqdm" },

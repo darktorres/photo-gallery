@@ -100,7 +100,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clang-cl did not run at $clang" }
           "CLANG_CL=$clang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           # Pinned in the Justfile: a new release of these can change what the lint reports. `just lint` checks the same versions.
           tool: ${{ env.TAIKI_TOOLS }}
@@ -288,7 +288,7 @@ jobs:
           python3 tools/ci/github_files.py env PG_DESKTOP_SEARCH_CONTENT_KEY "${{ hashFiles('crates/desktop-search/**') }}"
           python3 tools/ci/github_files.py env PG_DESKTOP_LIBRARY_CONTENT_KEY "${{ hashFiles('crates/desktop-library/**') }}"
 
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           # Pinned (see the Windows job): `just lint` checks these versions too.
           tool: ${{ env.TAIKI_TOOLS }}

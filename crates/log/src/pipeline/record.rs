@@ -299,7 +299,8 @@ pub(crate) fn num(x: f64) -> Value {
 }
 
 /// A unit of work as the records and the trace reader write it: `file:<id>`, `identity:<volume>:<file ref>`,
-/// `folder:<id>`, `batch:<n>` or `other:<n>`. `log trace --unit` takes the same text ([`parse_unit`]).
+/// `folder:<id>`, `batch:<n>`, `other:<n>` or `listing:<id>` (a folder listed ahead of the walk, by the scan's id of its
+/// key). `log trace --unit` takes the same text ([`parse_unit`]).
 pub fn unit_text(unit: &pg_span::Unit) -> String {
     match unit {
         pg_span::Unit::File(id) => format!("file:{id}"),
@@ -307,6 +308,7 @@ pub fn unit_text(unit: &pg_span::Unit) -> String {
         pg_span::Unit::Folder(id) => format!("folder:{id}"),
         pg_span::Unit::Batch(n) => format!("batch:{n}"),
         pg_span::Unit::Other(n) => format!("other:{n}"),
+        pg_span::Unit::Listing(id) => format!("listing:{id}"),
     }
 }
 
@@ -322,7 +324,7 @@ pub fn parse_unit(text: &str) -> Option<(&str, u64, u64)> {
         (_, Some(_)) => return None,
         (_, None) => 0,
     };
-    if parts.next().is_some() || !matches!(kind, "file" | "identity" | "folder" | "batch" | "other") {
+    if parts.next().is_some() || !matches!(kind, "file" | "identity" | "folder" | "batch" | "other" | "listing") {
         return None;
     }
     Some((kind, first, second))
@@ -443,6 +445,7 @@ mod tests {
         assert_eq!(line_of(&record)["unit"], json!("identity:3:4096"));
         assert_eq!(parse_unit("identity:3:4096"), Some(("identity", 3, 4096)));
         assert_eq!(parse_unit(&unit_text(&pg_span::Unit::File(12))), Some(("file", 12, 0)));
+        assert_eq!(parse_unit(&unit_text(&pg_span::Unit::Listing(u64::MAX))), Some(("listing", u64::MAX, 0)));
         assert_eq!(parse_unit("identity:3"), None);
         assert_eq!(parse_unit("file:1:2"), None);
         assert_eq!(parse_unit("planet:1"), None);

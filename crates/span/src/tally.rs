@@ -533,6 +533,8 @@ pub struct Timer<'a> {
     items: u64,
     step: Option<StepToken>,
     done: bool,
+    /// Time kept out of the occurrence's (a unit's pause, [`Timer::exclude`]).
+    excluded: Duration,
 }
 
 impl<'a> Timer<'a> {
@@ -543,12 +545,18 @@ impl<'a> Timer<'a> {
         let step = start
             .filter(|_| class.timed)
             .and_then(|at| pulse::push_step(names::code(class.name), class.kind, clock::us_of(at), unit));
-        Timer { owner, class, start, cpu_start, items: 0, step, done: false }
+        Timer { owner, class, start, cpu_start, items: 0, step, done: false, excluded: Duration::ZERO }
     }
 
     /// The timer's class.
     pub(crate) fn class(&self) -> Class {
         self.class
+    }
+
+    /// Keeps `d` out of the occurrence's time (a unit's pause): its tally, its step's close and its caller see the time
+    /// less `d`.
+    pub(crate) fn exclude(&mut self, d: Duration) {
+        self.excluded = self.excluded.saturating_add(d);
     }
 
     /// The timer's step, if it pushed one.
@@ -562,7 +570,7 @@ impl<'a> Timer<'a> {
             return Finished::default();
         }
         self.done = true;
-        let dur = self.start.map(|s| s.elapsed());
+        let dur = self.start.map(|s| s.elapsed().saturating_sub(self.excluded));
         let cpu_ns = self.cpu_start.and_then(|s| clock::thread_cpu_ns().map(|e| e.saturating_sub(s)));
         if let Some(token) = self.step {
             pulse::pop_step(token);

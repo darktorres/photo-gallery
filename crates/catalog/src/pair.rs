@@ -2676,6 +2676,128 @@ mod tests {
         );
     }
 
+    /// A first import of D:\x stopped partway and the walk that continues it, made from `rng`, all on the root's volume
+    /// `on`: what each lists, in order. The disk holds files at some of four names in each of four folders, listed folder
+    /// by folder, and the first walk stops after any of them. While the app is closed, files are saved over (a new
+    /// identity at the name, its creation time kept or not), given another creation time (a displace when both are
+    /// known), moved to a free name of any folder, deleted, and made at free names; the continued walk lists the disk as
+    /// it is then, folder by folder, so it also reaches the folders the first walk never did.
+    fn random_continued_import(rng: &mut pg_testrng::Rng, on: u64) -> (Vec<Listed>, Vec<Listed>) {
+        const FOLDERS: [&str; 4] = [r"D:\x", r"D:\x\a", r"D:\x\a\b", r"D:\x\c"];
+        const NAMES: [&str; 4] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"];
+        const CREATED: [Option<i64>; 3] = [None, Some(5), Some(6)];
+        let mut last = 0;
+        let mut new_file = || {
+            last += 1;
+            last
+        };
+        let mut disk: Vec<Listed> = Vec::new();
+        for folder in FOLDERS {
+            for name in NAMES {
+                if rng.below(2) == 0 {
+                    let (size, created) = ([10, 20][rng.below(2)], CREATED[rng.below(CREATED.len())]);
+                    disk.push((folder, on, new_file(), name, size, created));
+                }
+            }
+        }
+        let stopped = disk[..rng.below(disk.len() + 1)].to_vec();
+        for entry in &mut disk {
+            match rng.below(8) {
+                0 => {
+                    entry.2 = new_file();
+                    if rng.below(2) == 0 {
+                        entry.5 = CREATED[rng.below(CREATED.len())];
+                    }
+                }
+                1 => entry.5 = CREATED[rng.below(CREATED.len())],
+                _ => {}
+            }
+        }
+        for at in 0..disk.len() {
+            if rng.below(8) == 0 {
+                let (folder, name) = (FOLDERS[rng.below(FOLDERS.len())], NAMES[rng.below(NAMES.len())]);
+                if !disk.iter().any(|e| e.0 == folder && e.3 == name) {
+                    (disk[at].0, disk[at].3) = (folder, name);
+                }
+            }
+        }
+        disk.retain(|_| rng.below(8) != 0);
+        for folder in FOLDERS {
+            for name in NAMES {
+                if rng.below(4) == 0 && !disk.iter().any(|e| e.0 == folder && e.3 == name) {
+                    let (size, created) = ([10, 20][rng.below(2)], CREATED[rng.below(CREATED.len())]);
+                    disk.push((folder, on, new_file(), name, size, created));
+                }
+            }
+        }
+        disk.sort_by_key(|e| (FOLDERS.iter().position(|f| *f == e.0), e.3));
+        (stopped, disk)
+    }
+
+    /// The first import `stopped` of D:\x (a library folder: a continuation's rule asks for one) into a new catalog,
+    /// settled as a first walk is, and its pairing, stopped; then the walk `continued` that continues it, settled as
+    /// `begin_scan` chooses (`test_support::begin`) or left to the pairing, and its complete pairing. Also the rule the
+    /// continued walk began with, and the rows it marked settled.
+    fn continued_import(
+        rules: PathRules,
+        stopped: &[Listed],
+        continued: &[Listed],
+        settled: bool,
+    ) -> (Catalog, Pairing, crate::seen_count::Settling, i64) {
+        let mut c = catalog(rules);
+        c.add_root(&p(rules, r"D:\x")).unwrap();
+        let first = begin(&mut c);
+        for &(folder, volume, file, name, size, created) in stopped {
+            found_in(&mut c, first, folder, Found { volume, file, name, size, created });
+        }
+        pair(&mut c, first, false);
+        let again = if settled { begin(&mut c) } else { begin_unsettled(&mut c) };
+        let settling = c.seen.settling();
+        for &(folder, volume, file, name, size, created) in continued {
+            found_in(&mut c, again, folder, Found { volume, file, name, size, created });
+        }
+        let marked = c
+            .conn
+            .query_row(
+                "SELECT count(*) FROM temp.scan_seen WHERE unpaired = ?1",
+                [crate::seen_count::SETTLED],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let pairing = pair(&mut c, again, true);
+        (c, pairing, settling, marked)
+    }
+
+    /// A first import stopped partway and continued after the app was closed ends as the continuation whose rows the
+    /// pairing decides. The walk that continues it settles the new rows of the folders the stopped walk never reached
+    /// (`Settling::NewFolders`) and leaves the others to the pairing, so a file saved over while the app was closed still
+    /// replaces the row the stopped walk wrote for it. Both catalogs' stopped walks settle, as a first walk does, and
+    /// only the continuation differs: the two leave the same rows and the same pairing.
+    #[test]
+    fn a_continued_first_import_ends_as_the_one_the_pairing_decides() {
+        // The continuations under the per-row rule, the rows they settled, and the replacements the pairing made: the
+        // property covers each.
+        let (mut per_row, mut settled_rows, mut replaced) = (0, 0, 0);
+        for rules in [PathRules::Windows, PathRules::Posix] {
+            let on = p(rules, r"D:\x").volume();
+            for seed in 0..150u64 {
+                let mut rng = pg_testrng::Rng::new(seed);
+                let (stopped, continued) = random_continued_import(&mut rng, on);
+                let (settled, got, settling, marked) = continued_import(rules, &stopped, &continued, true);
+                let (reference, want, _, _) = continued_import(rules, &stopped, &continued, false);
+                let case = format!("{rules:?}, seed {seed}: {stopped:?}, then {continued:?}");
+                if matches!(settling, crate::seen_count::Settling::NewFolders { .. }) {
+                    per_row += 1;
+                }
+                settled_rows += marked;
+                replaced += want.replaced;
+                assert_eq!(got, want, "the pairing, {case}");
+                assert_eq!(rows_after(&settled, &[]), rows_after(&reference, &[]), "{case}");
+            }
+        }
+        assert!(per_row > 150 && settled_rows > 100 && replaced > 20, "{per_row}, {settled_rows}, {replaced}");
+    }
+
     /// The pairing of the second walk of [`two_walks`] skips `D:\x\locked` (its files were not listed).
     fn locked_skip(rules: PathRules) -> Vec<crate::types::Skip> {
         vec![crate::types::Skip { location: p(rules, r"D:\x\locked"), reason: crate::types::SkipReason::Unreadable }]

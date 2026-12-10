@@ -60,11 +60,16 @@ fn beat(now: u64) {
 }
 
 /// The gauge `ui.lag_ms` at `now`: the latest beat since the last read, or the beat overdue now when it is later (a GUI
-/// thread blocked in one event has not beaten, and its lag grows with each read). Taking it starts the next period.
+/// thread blocked in one event has not beaten, and its lag grows with each read), or the longest a dispatched handler
+/// held the thread since the last read, when longer (`pump::take_longest_held_ms`): a stall that ends between two beats
+/// delays neither, so the beats alone miss it. Taking it starts the next period.
 fn lag_now(now: u64) -> u64 {
     let last = LAST_BEAT_MS.load(Ordering::Relaxed);
     let overdue = if last == 0 { 0 } else { lateness(last, now) };
-    WORST_LAG_MS.swap(0, Ordering::Relaxed).max(overdue)
+    WORST_LAG_MS
+        .swap(0, Ordering::Relaxed)
+        .max(overdue)
+        .max(pg_desktop_core::pump::take_longest_held_ms())
 }
 
 /// Takes the trace's anchor before the first stage.

@@ -50,7 +50,21 @@ impl ScanLease<'_> {
     /// hard link's other name written in the window, and a file new to the catalog (no row, so the batch inserts it).
     /// The inline path (a folder of at most `INLINE_ENTRIES` rows and entries) keeps its folder's rows, read before the
     /// listing, as before.
+    ///
+    /// **A walk that began on a catalog with no files reads nothing** (FAST_FIRST_IMPORT_PLAN row R2, as row L does for
+    /// `ScanLease::prior_states`): every entry is `Changed` with no prior, and the batch's own lookup in its transaction
+    /// (`ScanWriter::record_file`) stays the authority. A first import's probes all missed, one read each (8.85M of them,
+    /// 40.4 s, on E:). The rows such a walk can find are its own and those written since it began. Its own row at the
+    /// listed folder and name can't be (a folder is decided once a walk), so its own row is another name of the file (a
+    /// hard link, or a file moved under the walk): the batch stages a new link whatever the prior, which guards only a
+    /// write over an existing link. A row written since, by another walk, gets `None`, the prior that never overwrites a
+    /// row: the file is marked seen and the next walk records it, as `prior_states` does there. Not on a walk that
+    /// continues a first import (`deferred_ddl::first_walk_continues`): an earlier walk's row of a file changed while the
+    /// app was closed needs its prior, or its change would wait for the next walk.
     pub fn probe(&self, relist: &Relist, f: &ScannedFile<'_>) -> Result<Probe> {
+        if self.began_empty.get() {
+            return Ok(Probe::Changed { prior: None });
+        }
         let key = (identity_to_sql(f.identity.volume), identity_to_sql(f.identity.file_index));
         // The file's link at the listed folder and name if it has one, else the link it is read through (`file_link!`),
         // which the batch moves; the change number is the greater of the link's and the file's.

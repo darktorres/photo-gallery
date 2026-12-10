@@ -82,10 +82,13 @@ pub(super) fn publish_shown(file: Option<FileId>) {
 /// turn, list, border marks) and the thumbnail height come through here, and only the window's thread makes them. The
 /// model registers itself when Qt makes it (`Initialize`), before the window sends it anything. A reply from another
 /// thread goes to the Qt thread directly (`pump::deliver`), not through here. So a `post` with no model, or from another
-/// thread, is a bug: it is logged at error, with the thread's name, and dropped.
+/// thread, is a bug: it is logged at error, with the thread's name, and dropped. The dispatch is named by `post`'s
+/// caller, not by this function.
+#[track_caller]
 pub fn post(run: impl FnOnce(Pin<&mut qobject::GalleryModel>) + Send + 'static) {
+    let call = std::panic::Location::caller();
     MODEL.with(|model| match model.borrow().as_ref() {
-        Some(thread) => pg_desktop_core::pump::deliver(thread, run),
+        Some(thread) => pg_desktop_core::pump::deliver_from(call, thread, run),
         None => tracing::error!(
             thread = ?std::thread::current().name(),
             "a command reached the grid model off the window's thread, or before it was made; it wasn't carried out"

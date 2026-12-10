@@ -201,24 +201,37 @@ impl Drop for GateTurn {
 }
 
 /// Merges the whole write-ahead log of `conn` into its file and empties the log (the one truncate checkpoint), recorded as
-/// [`checkpoint`] records it, with the current span's name as its caller ([`caller_here`]). A merge that did not finish
-/// is [`Error::WalNotMerged`], and the file is whole regardless (its changes stay in the log).
+/// [`checkpoint`] records it, with the current span's name as its caller ([`caller_here`]). A merge that left frames in
+/// the log is [`Error::WalNotMerged`], and the file is whole regardless (its changes stay in the log). A merge that moved
+/// every frame but could not empty the log, because another connection was still reading it, is a merge ([`merged`]).
 pub(crate) fn checkpoint_truncate(conn: &Connection) -> Result<()> {
     checkpoint_truncate_by(conn, caller_here())
 }
 
 /// [`checkpoint_truncate`], recorded with `caller` as its caller.
 pub(crate) fn checkpoint_truncate_by(conn: &Connection, caller: &str) -> Result<()> {
-    if checkpoint(conn, CheckpointMode::Truncate, caller)?.busy {
+    if !merged(&checkpoint(conn, CheckpointMode::Truncate, caller)?) {
         return Err(Error::WalNotMerged { path: conn.path().unwrap_or_default().to_string() });
     }
     Ok(())
 }
 
+/// Whether the checkpoint `done` left the file holding every change of the log. SQLite says `busy` for a truncate (or
+/// restart) that moved every frame and then could not wait out a reader to reset the log: the file is whole then, and
+/// only the log's reset is left to a later checkpoint. So `busy` is a merge that did not finish only when frames were left
+/// (`ckpt_frames < log_frames`), or when the checkpoint could not start at all (SQLite gives -1 frames then: another
+/// connection held the checkpoint's lock). The close at 2026-12-09 had `ckpt_frames == log_frames` and `busy`, and was
+/// reported as not merged.
+fn merged(done: &Checkpoint) -> bool {
+    !done.busy || (done.log_frames >= 0 && done.frames_left() == 0)
+}
+
 /// Runs a checkpoint of `conn`'s catalog in `mode` (`pg_dbfile::checkpoint`: the named statement `wal_checkpoint(<mode>)`
 /// on the calling thread, its result row, and the log file's size around it) and records it as the event
 /// `catalog.checkpoint`, with `caller`, the code that asked for it (a lane's round, a removal, the close). The record is
-/// `info` when the log held anything or the checkpoint could not finish, `debug` for one that found the log empty.
+/// `info` when the log held anything, the checkpoint could not finish, or it is a truncate (`debug` for a passive one that
+/// found the log empty): a truncate is rare (the close, a migration, an index build) and its outcome is the account of
+/// that step, as the close's is of the app's last write.
 pub(crate) fn checkpoint(conn: &Connection, mode: CheckpointMode, caller: &str) -> rusqlite::Result<Checkpoint> {
     let done = pg_dbfile::checkpoint(conn, mode)?;
     record_checkpoint(&done, caller);
@@ -231,7 +244,7 @@ fn record_checkpoint(done: &Checkpoint, caller: &str) {
     let (mode, busy, log_frames, ckpt_frames) = (done.mode.key(), done.busy, done.log_frames, done.ckpt_frames);
     let (wal_bytes_before, wal_bytes_after) = (done.wal_bytes_before, done.wal_bytes_after);
     let frames_left = done.frames_left();
-    if done.log_frames > 0 || done.busy {
+    if done.log_frames > 0 || done.busy || done.mode == CheckpointMode::Truncate {
         tracing::info!(
             caller,
             mode,
@@ -674,6 +687,58 @@ mod tests {
         let truncate = ours.get(1).unwrap();
         assert_eq!(truncate.field("mode"), Some("truncate"));
         assert_eq!(truncate.field("wal_bytes_after"), Some("0"));
+    }
+
+    /// A truncate that moved every frame but could not empty the log, because a reader still held its snapshot (one
+    /// taken after every write), is a merge: SQLite says `busy`, yet the file holds every change (the close of 2026-12-09:
+    /// `ckpt_frames == log_frames`, reported as not merged). A reader whose snapshot is older keeps frames back, and that
+    /// is still not a merge.
+    #[test]
+    fn a_truncate_that_moved_every_frame_is_a_merge_though_a_reader_kept_the_log() {
+        pg_testkit::capture(|| {
+            let (_setup, reader, mine) = two_connections("checkpoint-busy-merged");
+            for i in 0..20 {
+                mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap();
+            }
+            reader.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
+            let done = checkpoint(&mine, CheckpointMode::Truncate, "test.busy-merged").unwrap();
+            assert!(done.busy && done.log_frames > 0 && done.frames_left() == 0, "{done:?}");
+            assert!(merged(&done));
+            checkpoint_truncate_by(&mine, "test.busy-merged").expect("every frame is in the file: a merge");
+            reader.execute_batch("COMMIT").unwrap();
+
+            // The reader's snapshot comes before the writes now: the frames after it stay in the log.
+            reader.execute_batch("BEGIN; SELECT count(*) FROM t;").unwrap();
+            for i in 0..20 {
+                mine.execute("INSERT INTO t (x) VALUES (?1)", [i]).unwrap();
+            }
+            let err = checkpoint_truncate_by(&mine, "test.busy-merged").unwrap_err();
+            assert!(matches!(err, Error::WalNotMerged { .. }), "{err}");
+            reader.execute_batch("COMMIT").unwrap();
+        });
+    }
+
+    /// A truncate's record is `info` even when it found the log empty: the close's result is in the log at the level the
+    /// app writes, where a passive checkpoint that found nothing stays `debug`.
+    #[test]
+    fn a_truncate_is_recorded_at_info_when_the_log_was_empty() {
+        let ((), records) = pg_testkit::capture(|| {
+            let (_setup, _holder, mine) = two_connections("checkpoint-empty-truncate");
+            // The table's creation is in the log: a first truncate empties it.
+            checkpoint_truncate_by(&mine, "test.empty-first").unwrap();
+            checkpoint_truncate_by(&mine, "test.empty-truncate").unwrap();
+            checkpoint(&mine, CheckpointMode::Passive, "test.empty-truncate").unwrap();
+        });
+        let ours: Vec<_> = records
+            .iter()
+            .filter(|r| r.field("message") == Some("catalog.checkpoint"))
+            .filter(|r| r.field("caller") == Some("test.empty-truncate"))
+            .collect();
+        assert_eq!(ours.len(), 2, "{records:?}");
+        let (truncate, passive) = (ours[0], ours[1]);
+        assert_eq!((truncate.field("mode"), truncate.field("log_frames")), (Some("truncate"), Some("0")));
+        assert_eq!(truncate.level, tracing::Level::INFO, "the truncate's outcome is said");
+        assert_eq!((passive.field("mode"), passive.level), (Some("passive"), tracing::Level::DEBUG));
     }
 
     /// The caller of a record whose caller did not say is the current span's name, and `unnamed` outside every span.

@@ -5,7 +5,7 @@
 //! caller's. Uses `types`, `ledger::failure`, `error`, the lease (`HeldLease`, the scan's hold), `current` (whether a file
 //! is current) and `lifecycle` (the held extensions); its SQL macros are from `sql`.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -34,91 +34,260 @@ use crate::types::{
     SET_RATING, ScannedFile, SeenRow, Subtree, WorkItem, covering_root, under_params,
 };
 use pg_model::ledger::FolderFailure;
+use pg_span::Class;
 
 // The passes' writes: one writer per transaction. The statements are cached on the connection (`prepare_cached`; the
 // connection's cache is sized to hold them all, `schema::register`), so a writer made for each batch reuses them rather
 // than preparing them again. A writer borrows its transaction, so it is dropped before the transaction commits.
 
-/// The batch's new rows, staged in the walk's `temp.scan_new` ([`crate::roots::ensure_seen`]) by the scan writer and
-/// written when the batch's transaction commits ([`flush_staged`], called by `Tx::commit`): one `INSERT … SELECT` of the
-/// new files and one of the new links, so a batch is one statement (and one statement journal) per table, the triggers
-/// included, not two per new file. A staged row is a new file at its first link (`new_file` 1), or another link of a file
-/// (`new_file` 0): a known file's, or one staged earlier in the batch (a second name of a new file). Its file is found by
-/// its identity (`volume`, the interned id, and `file_ref`) when its link is written.
-const STAGE: &str =
-    "INSERT INTO temp.scan_new(new_file, volume, file_ref, created, kind, folder_id, mid, name, ext, size,
-         mtime, change)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
-/// Whether the identity (`?1` the interned volume, `?2` the reference) is staged as a new file in this batch.
-const STAGED_FILE: &str = "SELECT 1 FROM temp.scan_new WHERE volume = ?1 AND file_ref = ?2 AND new_file = 1";
+/// The batch's new rows, held by its transaction as the scan writer stages them ([`Stage`]) and written when the
+/// transaction commits ([`flush_staged`], called by `Tx::commit`): the stage goes to the walk's `temp.scan_new`
+/// ([`crate::roots::ensure_seen`]) in multi-row inserts ([`STAGE_ROWS`]), then one `INSERT … SELECT` of the new files and
+/// one of the new links, so a batch is one statement (and one statement journal) per table, the triggers included, not two
+/// per new file. A staged row is a new file at its first link (`new_file` 1), or another link of a file (`new_file` 0): a
+/// known file's, or one staged earlier in the batch (a second name of a new file). Its file is found by its identity
+/// (`volume`, the interned id, and `file_ref`) when its link is written. The columns, in the order a row binds them
+/// ([`StagedRow::bind`]); the rows' parameters follow.
+const STAGE_INTO: &str =
+    "INSERT INTO temp.scan_new(new_file, volume, file_ref, created, kind, folder_id, mid, name, ext, size, mtime, change)
+     VALUES ";
+/// One staged row's parameters in a stage insert ([`STAGE_INTO`]), and how many they are.
+const STAGE_ROW: &str = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+const STAGE_PARAMS: usize = 12;
+/// The rows of the stage's inserts, largest first: a batch's rows go in inserts of 64, the rest in inserts of 8, then of
+/// 1. Three cached statements, a statement per 64 rows where it was one per row, and each under the 999 parameters an
+/// older SQLite binds at most (64 rows of 12 are 768).
+const STAGE_ROWS: [usize; 3] = [64, 8, 1];
 
-/// The staged new files (`STAGE`): unpaired (`?1` 1: the pairing at the end of the scan decides what each is) or, for a
-/// walk that settles (`?1` 0, `seen_count`), settled; pending (no analysis, so due), changed at their batch's number,
-/// which the insert sets itself (no trigger does), and at their first content generation. The identities were looked up
-/// in this transaction, so the insert cannot conflict. A file's values are its first link's, which the link's insert then
-/// keeps (`links_file_inserted`).
+/// The stage insert of `rows` rows ([`STAGE_INTO`]).
+fn stage_insert(rows: usize) -> String {
+    format!("{STAGE_INTO}{}", vec![STAGE_ROW; rows].join(", "))
+}
+
+/// A transaction's staged new rows ([`STAGE_INTO`]), held in memory until it commits: the scan writers made in it stage
+/// here ([`ScanWriter::record_file`]), `Tx::commit` writes them ([`flush_staged`]), and a dropped transaction drops them
+/// with the rest. A transaction is one batch of the walk, so the stage is bounded by the batch, never by the library (a
+/// folder of a million files is several batches, each committed with its own stage).
+#[derive(Debug, Default)]
+pub(crate) struct Stage {
+    /// The rows, in the order they were staged: the order the inserts keep (`temp.scan_new.n`), and so the new files'
+    /// and links' ids.
+    rows: Vec<StagedRow>,
+    /// The identities staged as new files, `(volume, file_ref)` with the volume interned: a later name of one in the
+    /// batch is a link of it ([`Staging::is_staged`]). Only this transaction's rows are staged, so the set is exactly
+    /// what `temp.scan_new`'s new files would be while the batch is written.
+    new_files: BTreeSet<(i64, i64)>,
+    /// The stored serials of the interned volumes the rows are on, for the trace stream's link of each new file's
+    /// identity to its id (`link_identity`). One or a few per batch.
+    serials: BTreeMap<i64, i64>,
+    /// The oracle of the tests: the stage written as the writer wrote it before (each row inserted, and each new row
+    /// marked seen, by a statement of its own), to compare the set-based write with.
+    #[cfg(test)]
+    row_by_row: bool,
+}
+
+impl Stage {
+    /// Whether nothing was staged.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// The stage is written row by row when its transaction commits (`row_by_row`, the tests' oracle).
+    #[cfg(test)]
+    pub(crate) fn row_by_row(&mut self) {
+        self.row_by_row = true;
+    }
+}
+
+/// A staged new row: `temp.scan_new`'s columns ([`STAGE_INTO`]).
+#[derive(Debug)]
+struct StagedRow {
+    new_file: bool,
+    volume: i64,
+    file_ref: i64,
+    created: Option<i64>,
+    kind: i64,
+    folder_id: i64,
+    mid: i64,
+    name: Box<[u8]>,
+    ext: i64,
+    size: u64,
+    mtime: i64,
+    change: i64,
+}
+
+impl StagedRow {
+    /// Binds the row's columns, in [`STAGE_INTO`]'s order, to `insert`'s parameters from `first` (counted from 1).
+    fn bind(&self, insert: &mut Statement<'_>, first: usize) -> rusqlite::Result<()> {
+        insert.raw_bind_parameter(first, self.new_file)?;
+        insert.raw_bind_parameter(first + 1, self.volume)?;
+        insert.raw_bind_parameter(first + 2, self.file_ref)?;
+        insert.raw_bind_parameter(first + 3, self.created)?;
+        insert.raw_bind_parameter(first + 4, self.kind)?;
+        insert.raw_bind_parameter(first + 5, self.folder_id)?;
+        insert.raw_bind_parameter(first + 6, self.mid)?;
+        insert.raw_bind_parameter(first + 7, &*self.name)?;
+        insert.raw_bind_parameter(first + 8, self.ext)?;
+        insert.raw_bind_parameter(first + 9, self.size)?;
+        insert.raw_bind_parameter(first + 10, self.mtime)?;
+        insert.raw_bind_parameter(first + 11, self.change)?;
+        Ok(())
+    }
+}
+
+/// Writes the staged `rows` to `temp.scan_new`, in their order: inserts of [`STAGE_ROWS`] rows, the largest that fit.
+fn write_stage(conn: &Connection, rows: &[StagedRow]) -> Result<()> {
+    let mut rest = rows;
+    for size in STAGE_ROWS {
+        if rest.len() < size {
+            continue;
+        }
+        let mut insert = conn.prepare_cached(&stage_insert(size))?;
+        let chunks = rest.chunks_exact(size);
+        let tail = chunks.remainder();
+        for chunk in chunks {
+            for (k, row) in chunk.iter().enumerate() {
+                row.bind(&mut insert, k * STAGE_PARAMS + 1)?;
+            }
+            insert.raw_execute()?;
+        }
+        rest = tail;
+    }
+    Ok(())
+}
+
+/// The staged new files (`temp.scan_new`): each unpaired (the pairing at the end of the scan decides what it is) or
+/// settled by the walk's rule (`seen_count::Settling::params`: `?1` whether any row settles, then one whose first link's
+/// folder is above `?2`, on the volume `?3` or any when NULL); pending (no analysis, so due), changed at their batch's
+/// number, which the insert sets itself (no trigger does), and at their first content generation. The identities were
+/// looked up in this transaction, so the insert cannot conflict. A file's values are its first link's, which the link's
+/// insert then keeps (`links_file_inserted`). The new ids come back, each with whether it is unpaired, for the walk's
+/// marks and the trace stream.
 const FLUSH_FILES: &str =
     "INSERT INTO files(volume, file_ref, created, kind, size, mtime, unpaired, pending, seq, changed, content_gen)
-     SELECT volume, file_ref, created, kind, size, mtime, ?1, 1, change, change, 1 FROM temp.scan_new WHERE new_file = 1
+     SELECT volume, file_ref, created, kind, size, mtime,
+            NOT (?1 AND folder_id > ?2 AND (?3 IS NULL OR volume = ?3)), 1, change, change, 1
+     FROM temp.scan_new WHERE new_file = 1
      ORDER BY n
-     RETURNING id, volume, file_ref";
+     RETURNING id, volume, file_ref, unpaired";
 /// The staged links, each of the file its identity names now (a new file's row is written by `FLUSH_FILES` first). Another
 /// file's link that holds the same name stays until the walk's sweep, which the pairing's replacement tier reads first.
-const FLUSH_LINKS: &str =
-    "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
-     SELECT f.id, s.folder_id, s.mid, s.name, s.ext, s.size, s.mtime, s.created, 0, s.change
-     FROM temp.scan_new s CROSS JOIN files f ON f.volume = s.volume AND f.file_ref = s.file_ref
-     ORDER BY s.n
-     RETURNING id";
+macro_rules! flush_links {
+    () => {
+        "INSERT INTO links(file_id, folder_id, mid, name, ext, size, mtime, created, missing, changed)
+         SELECT f.id, s.folder_id, s.mid, s.name, s.ext, s.size, s.mtime, s.created, 0, s.change
+         FROM temp.scan_new s CROSS JOIN files f ON f.volume = s.volume AND f.file_ref = s.file_ref
+         ORDER BY s.n"
+    };
+}
+const FLUSH_LINKS: &str = flush_links!();
+/// The largest link id before the batch's links are written (NULL for none): theirs are the ids above it (see
+/// `MARK_LINKS`). A bare `max` of the rowid, so SQLite reads it from the table's last row, not by a scan.
+const LAST_LINK: &str = "SELECT max(id) FROM links";
+/// The walk's marks of the batch's new files (`?1`, ids `FLUSH_FILES` returned, as a `rarray`), each `?2` (fresh, or
+/// [`SETTLED`]): one statement for the batch's unpaired files and one for its settled ones. `INSERT OR IGNORE` takes no
+/// id the set has, so its count of rows is the sum of the row-by-row marks' counts.
+const MARK_FILES: &str = "INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) SELECT value, ?2 FROM rarray(?1)";
+/// The walk's marks of the batch's new links: the links above `?1` ([`LAST_LINK`], read just before `FLUSH_LINKS`). Exact,
+/// without the ids coming back: `links.id` is AUTOINCREMENT, so a new id is above every id the table held, and the batch's
+/// transaction is the catalog's only writer and inserts no other link between the read and the mark (no trigger inserts
+/// one). One range of the table's rowid, one statement.
+const MARK_LINKS: &str = "INSERT OR IGNORE INTO temp.scan_seen_links(id) SELECT id FROM links WHERE id > ?1";
 
-/// Writes the batch's staged rows (`STAGE`), on the transaction that staged them, and marks them seen by the walk: the new
-/// files (unpaired, or settled when the transaction settles, `Marks::settles`) and every new link; a known file's own
-/// mark was made when its link was staged. The stage is emptied. `marks` counts the files the set took, as the
-/// transaction's other marks are counted.
+/// Writes the batch's staged rows (`stage`), on the transaction that staged them, and marks them seen by the walk: the new
+/// files (each unpaired, or settled by the transaction's rule, `Marks::settling`, as `FLUSH_FILES` returned it) and every
+/// new link, set-based (`MARK_FILES` once for the unpaired files and once for the settled ones, `MARK_LINKS`); a known
+/// file's own mark was made when its link was staged. `temp.scan_new` is emptied. `marks` counts the files the set took,
+/// as the transaction's other marks are counted.
 ///
 /// Each statement is named for the watchdog (`in_statement`: the two inserts run the tables' triggers over the whole
 /// batch). Each new file's identity is linked to its new id in the trace stream (`pg_span::link_units`), so a file the
 /// scan traced by its identity is followed by its id from here on.
-pub(crate) fn flush_staged(conn: &Connection, marks: &Marks) -> Result<()> {
-    let settles = marks.settles();
-    let files: Vec<(i64, i64, i64)> = {
+pub(crate) fn flush_staged(conn: &Connection, marks: &Marks, stage: &Stage) -> Result<()> {
+    #[cfg(test)]
+    if stage.row_by_row {
+        return flush_row_by_row(conn, marks, stage);
+    }
+    {
+        let _statement = pg_span::in_statement("scan.flush_stage");
+        write_stage(conn, &stage.rows)?;
+    }
+    let (settles, above, volume) = marks.settling().params();
+    let files: Vec<(i64, i64, i64, bool)> = {
         let _statement = pg_span::in_statement("scan.flush_files");
         conn.prepare_cached(FLUSH_FILES)?
-            .query_map([i64::from(!settles)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![settles, above, volume], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let links: Vec<i64> = {
+    let last_link: i64 = conn.prepare_cached(LAST_LINK)?.query_row([], |r| r.get::<_, Option<i64>>(0))?.unwrap_or(0);
+    {
         let _statement = pg_span::in_statement("scan.flush_links");
-        conn.prepare_cached(FLUSH_LINKS)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-    };
+        conn.prepare_cached(FLUSH_LINKS)?.execute([])?;
+    }
     {
         let _statement = pg_span::in_statement("scan.flush_seen");
-        // The volumes' serials by their interned ids, read once per volume of the batch (a batch has one or a few).
-        let mut serials: BTreeMap<i64, i64> = BTreeMap::new();
-        let mut serial_of = conn.prepare_cached("SELECT serial FROM volumes WHERE id = ?1")?;
-        let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
-        let mark = if settles { SETTLED } else { 1 };
-        for (file, volume, file_ref) in files {
-            marks.count(seen.execute([file, mark])?, !settles);
-            let serial = match serials.get(&volume) {
-                Some(&serial) => serial,
-                None => {
-                    let serial: i64 = serial_of.query_row([volume], |r| r.get(0))?;
-                    serials.insert(volume, serial);
-                    serial
-                }
-            };
-            link_identity(serial, file_ref, file);
+        let (mut fresh, mut settled) = (Vec::new(), Vec::new());
+        for &(file, _, _, unpaired) in &files {
+            let ids = if unpaired { &mut fresh } else { &mut settled };
+            ids.push(Value::Integer(file));
         }
-        let mut seen_link = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
-        for link in links {
-            seen_link.execute([link])?;
+        let mut mark = conn.prepare_cached(MARK_FILES)?;
+        for (ids, unpaired) in [(fresh, true), (settled, false)] {
+            if !ids.is_empty() {
+                let value = if unpaired { 1 } else { SETTLED };
+                marks.count(mark.execute(params![Rc::new(ids), value])?, unpaired);
+            }
+        }
+        conn.prepare_cached(MARK_LINKS)?.execute([last_link])?;
+    }
+    for (file, volume, file_ref, _) in files {
+        // Every staged row's volume has its serial in the stage.
+        if let Some(&serial) = stage.serials.get(&volume) {
+            link_identity(serial, file_ref, file);
         }
     }
     {
         let _statement = pg_span::in_statement("DELETE FROM temp.scan_new");
         conn.execute("DELETE FROM temp.scan_new", [])?;
     }
+    Ok(())
+}
+
+/// The tests' oracle of [`flush_staged`] (`Stage::row_by_row`): the stage written as the writer wrote it before, each row
+/// inserted by a statement of its own, the inserts' ids returned, and each new row marked seen by a statement of its own.
+/// Whether each new row is settled is checked against the walk's rule written again in Rust (`Settling::settles`, on the
+/// staged row's folder and volume).
+#[cfg(test)]
+fn flush_row_by_row(conn: &Connection, marks: &Marks, stage: &Stage) -> Result<()> {
+    let mut insert = conn.prepare_cached(&stage_insert(1))?;
+    for row in &stage.rows {
+        row.bind(&mut insert, 1)?;
+        insert.raw_execute()?;
+    }
+    let settling = marks.settling();
+    let (settles, above, volume) = settling.params();
+    let files: Vec<(i64, i64, i64, bool)> = conn
+        .prepare_cached(FLUSH_FILES)?
+        .query_map(params![settles, above, volume], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &(_, volume, file_ref, unpaired) in &files {
+        let row = stage.rows.iter().find(|row| row.new_file && row.volume == volume && row.file_ref == file_ref);
+        let row = row.expect("a new file is a staged new file");
+        assert_eq!(unpaired, !settling.settles(row.folder_id, row.volume), "{row:?} under {settling:?}");
+    }
+    let links: Vec<i64> = conn
+        .prepare_cached(concat!(flush_links!(), " RETURNING id"))?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut seen = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen(id, unpaired) VALUES (?1, ?2)")?;
+    for (file, _, _, unpaired) in files {
+        marks.count(seen.execute([file, if unpaired { 1 } else { SETTLED }])?, unpaired);
+    }
+    let mut seen_link = conn.prepare_cached("INSERT OR IGNORE INTO temp.scan_seen_links(id) VALUES (?1)")?;
+    for link in links {
+        seen_link.execute([link])?;
+    }
+    conn.execute("DELETE FROM temp.scan_new", [])?;
     Ok(())
 }
 
@@ -148,44 +317,53 @@ fn link_identity(serial: i64, file_ref: i64, file: i64) {
     );
 }
 
-/// The statements a batch's new rows are staged with ([`ScanWriter::record_file`]), and the transaction's flag that it
-/// has staged rows to write when it commits.
-struct LinkStatements<'tx> {
-    stage: CachedStatement<'tx>,
-    staged_file: CachedStatement<'tx>,
-    staged: &'tx Cell<bool>,
+/// The scan writer's side of its transaction's [`Stage`] ([`ScanWriter::record_file`]): staging a row is a push, and no
+/// statement runs until the transaction commits.
+struct Staging<'tx> {
+    stage: &'tx RefCell<Stage>,
     /// The new files and the new links this writer staged, for the batch's record ([`ScanWriter::staged_counts`]).
     files: u64,
     links: u64,
 }
 
-impl LinkStatements<'_> {
+/// A volume as the writer names it: its stored serial (`identity_to_sql`) and its interned id ([`Volumes::id`]).
+#[derive(Clone, Copy)]
+struct Volume {
+    serial: i64,
+    id: i64,
+}
+
+impl Staging<'_> {
     /// Stages a new file (`new_file`) at its first link at `folder`, or a new link of a file already there or staged, at
-    /// the batch's change number `change` ([`change_number`]). `volume` is the volume's interned id ([`Volumes::id`]).
-    fn stage(&mut self, new_file: bool, f: &ScannedFile, folder: &Folder, volume: i64, change: i64) -> Result<()> {
+    /// the batch's change number `change` ([`change_number`]).
+    fn stage(&mut self, new_file: bool, f: &ScannedFile, folder: &Folder, volume: Volume, change: i64) {
         self.files = self.files.saturating_add(u64::from(new_file));
         self.links = self.links.saturating_add(1);
-        self.stage.execute(params![
+        let file_ref = identity_to_sql(f.identity.file_index);
+        let mut stage = self.stage.borrow_mut();
+        if new_file {
+            stage.new_files.insert((volume.id, file_ref));
+        }
+        stage.serials.entry(volume.id).or_insert(volume.serial);
+        stage.rows.push(StagedRow {
             new_file,
-            volume,
-            identity_to_sql(f.identity.file_index),
-            f.created,
-            f.ext.kind().code(),
-            folder.id.get(),
-            folder.mid,
-            f.name.as_bytes(),
-            f.ext.code(),
-            f.size,
-            f.mtime,
-            change
-        ])?;
-        self.staged.set(true);
-        Ok(())
+            volume: volume.id,
+            file_ref,
+            created: f.created,
+            kind: f.ext.kind().code(),
+            folder_id: folder.id.get(),
+            mid: folder.mid,
+            name: f.name.as_bytes().into(),
+            ext: f.ext.code(),
+            size: f.size,
+            mtime: f.mtime,
+            change,
+        });
     }
 
     /// Whether the identity (`volume` interned) is staged as a new file in this batch.
-    fn is_staged(&mut self, volume: i64, f: &ScannedFile) -> Result<bool> {
-        Ok(self.staged_file.exists(params![volume, identity_to_sql(f.identity.file_index)])?)
+    fn is_staged(&self, volume: Volume, f: &ScannedFile) -> bool {
+        self.stage.borrow().new_files.contains(&(volume.id, identity_to_sql(f.identity.file_index)))
     }
 }
 
@@ -330,6 +508,16 @@ impl<'tx> Volumes<'tx> {
     }
 }
 
+/// The references of `?2` (a `rarray`) that no file on the volume whose stored serial is `?1` has: one seek of
+/// `files_identity` each, in one statement ([`ScanWriter::classify`]). A volume the catalog has no row for has no file.
+const UNKNOWN_IDENTITIES: &str = "SELECT r.value FROM rarray(?2) r
+     WHERE NOT EXISTS (SELECT 1 FROM files f
+                       WHERE f.volume = (SELECT id FROM volumes WHERE serial = ?1) AND f.file_ref = r.value)";
+
+/// The classification of a batch's files ([`ScanWriter::classify`]), credited to the nearest scope as the walk's batch
+/// steps are: a nested step of the walk's `scan.write_batch`, beside its `scan.batch_record`.
+const CLASS_CLASSIFY: Class = Class::nested("scan.classify").rollup();
+
 /// The batch's change number: the next `meta.seq`, taken by the batch's first new row and kept for the rest of the
 /// batch (`ScanWriter::bump`). One number per batch: its rows become visible in one commit, and the readers compare
 /// change numbers, never count them.
@@ -362,9 +550,13 @@ pub struct ScanWriter<'tx> {
     /// A file whose listed extension is of another kind takes the kind.
     set_kind: CachedStatement<'tx>,
     unseen_links: CachedStatement<'tx>,
-    /// A new file's row and a new link (`write_new`, `write_link`); a known link's changed fields, a moved link and a
-    /// displaced row are written by `execute_write`.
-    links: LinkStatements<'tx>,
+    /// New files and new links, staged in the transaction's stage and written when it commits; a known link's changed
+    /// fields, a moved link and a displaced row are written by `execute_write`.
+    links: Staging<'tx>,
+    /// The identities, `(serial, file_ref)` as stored, that the catalog had no row for when the batch was classified
+    /// ([`ScanWriter::classify`]): their records skip the lookup (`known`), which could find none either. Bounded by the
+    /// batch.
+    unknown: BTreeSet<(i64, i64)>,
     /// The next change number (`change_number`), and this batch's once taken.
     bump: CachedStatement<'tx>,
     change: Option<i64>,
@@ -389,7 +581,7 @@ impl<'tx> ScanWriter<'tx> {
         rules: PathRules,
         root: &Location,
         marks: &'tx Marks,
-        staged: &'tx Cell<bool>,
+        stage: &'tx RefCell<Stage>,
     ) -> Result<ScanWriter<'tx>> {
         crate::lease::HeldLease { scan, rules, root }.hold(tx)?;
         crate::lifecycle::stamp_held_exts(tx)?;
@@ -420,13 +612,8 @@ impl<'tx> ScanWriter<'tx> {
             backfill: tx.prepare_cached("UPDATE files SET created = ?2 WHERE id = ?1 AND created IS NULL")?,
             set_kind: tx.prepare_cached("UPDATE files SET kind = ?2 WHERE id = ?1 AND kind <> ?2")?,
             unseen_links: tx.prepare_cached(UNSEEN_LINKS)?,
-            links: LinkStatements {
-                stage: tx.prepare_cached(STAGE)?,
-                staged_file: tx.prepare_cached(STAGED_FILE)?,
-                staged,
-                files: 0,
-                links: 0,
-            },
+            links: Staging { stage, files: 0, links: 0 },
+            unknown: BTreeSet::new(),
             bump: tx.prepare_cached(BUMP_SEQ)?,
             folder_failed: tx.prepare_cached(FOLDER_FAILED)?,
             change: None,
@@ -565,6 +752,36 @@ impl<'tx> ScanWriter<'tx> {
         Ok(false)
     }
 
+    /// Classify a batch's files before they are recorded: the identities of `files` the catalog has no row for, read in
+    /// one statement per volume (`UNKNOWN_IDENTITIES`), whose records then skip their own lookup ([`Self::record_file`]).
+    /// On a first import that is every file, and the batch's lookups are one join instead of one statement each.
+    ///
+    /// **Why a skipped lookup finds what it would have.** A row takes an identity only when the writer's transaction
+    /// commits (`flush_staged` writes the staged new files then), and the transaction is the catalog's only writer, so an
+    /// identity with no row at the classification has none at its record either: the lookup would have found nothing. An
+    /// identity with a row is still looked up when its file is recorded, since what the records before it did decide what
+    /// it finds (a displace frees an identity, a link moves, a second name is staged). Optional: a record of a file not
+    /// classified looks it up. The set is the batch's identities at most, and goes with the writer.
+    pub fn classify(&mut self, files: impl IntoIterator<Item = FileIdentity>) -> Result<()> {
+        let _timer = pg_span::tally_timer(CLASS_CLASSIFY);
+        let _statement = pg_span::in_statement("scan.classify");
+        let mut by_volume: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+        for identity in files {
+            by_volume
+                .entry(identity_to_sql(identity.volume))
+                .or_default()
+                .push(Value::Integer(identity_to_sql(identity.file_index)));
+        }
+        let mut read = self.conn.prepare_cached(UNKNOWN_IDENTITIES)?;
+        for (serial, refs) in by_volume {
+            let mut rows = read.query(params![serial, Rc::new(refs)])?;
+            while let Some(r) = rows.next()? {
+                self.unknown.insert((serial, r.get(0)?));
+            }
+        }
+        Ok(())
+    }
+
     /// Record a file the scan found at `folder`, by identity: every name of a file is a link of it, so a file listed at
     /// a name it has no link at either moved there or has another name there (a hard link). A file moved or renamed
     /// keeps its row, and so does one whose `created` is unknown on either side; the link whose place no longer holds it
@@ -575,9 +792,11 @@ impl<'tx> ScanWriter<'tx> {
     /// hit whose `created` differs is a different file: the row is displaced (it keeps its id, its links as missing, its
     /// ratings and content, and loses its identity), and a new row is made for the identity; on a walk that settles, the
     /// displace un-settles the walk's rows (`unsettle`). A new row is `unpaired` until the pairing at the end of the scan,
-    /// or settled when the walk settles (`seen_count`). New files and new links are staged, and written when the batch's
+    /// or settled when the walk's rule settles it (`seen_count::Settling`). New files and new links are staged, and written when the batch's
     /// transaction commits (`flush_staged`). A link that changed since the folder was listed (`f.prior`), or whose
-    /// file the app is writing into, is only marked seen ([`Recorded::Same`]): the listing is older than the row.
+    /// file the app is writing into, is only marked seen ([`Recorded::Same`]): the listing is older than the row. A file
+    /// [`Self::classify`] found no row for is staged in memory, with no statement of its own (the batch's change number
+    /// and its volume's id are taken once).
     pub fn record_file(
         &mut self,
         folder: &Folder,
@@ -599,44 +818,50 @@ impl<'tx> ScanWriter<'tx> {
             bump,
             change,
             volumes,
+            unknown,
             ..
         } = self;
         let (volume, file_ref) = (identity_to_sql(f.identity.volume), identity_to_sql(f.identity.file_index));
         let kind = f.ext.kind().code();
-        let hit = known
-            .query_row(
-                params![
-                    volume,
-                    file_ref,
-                    kind,
-                    folder.id.get(),
-                    f.name.as_bytes(),
-                    f.ext.code(),
-                    f.size,
-                    f.mtime,
-                    folder.mid
-                ],
-                |r| {
-                    let link: Option<i64> = r.get(4)?;
-                    Ok(Hit {
-                        id: r.get(0)?,
-                        created: r.get(1)?,
-                        unpaired: r.get::<_, i64>(2)? != 0,
-                        kind_same: r.get::<_, i64>(3)? != 0,
-                        link: match link {
-                            Some(id) => Some(HitLink { id, same: r.get::<_, i64>(5)? != 0 }),
-                            None => None,
-                        },
-                    })
-                },
-            )
-            .optional()?;
+        // An identity the batch's classification found no row for has none now: it is not looked up.
+        let hit = if unknown.contains(&(volume, file_ref)) {
+            None
+        } else {
+            known
+                .query_row(
+                    params![
+                        volume,
+                        file_ref,
+                        kind,
+                        folder.id.get(),
+                        f.name.as_bytes(),
+                        f.ext.code(),
+                        f.size,
+                        f.mtime,
+                        folder.mid
+                    ],
+                    |r| {
+                        let link: Option<i64> = r.get(4)?;
+                        Ok(Hit {
+                            id: r.get(0)?,
+                            created: r.get(1)?,
+                            unpaired: r.get::<_, i64>(2)? != 0,
+                            kind_same: r.get::<_, i64>(3)? != 0,
+                            link: match link {
+                                Some(id) => Some(HitLink { id, same: r.get::<_, i64>(5)? != 0 }),
+                                None => None,
+                            },
+                        })
+                    },
+                )
+                .optional()?
+        };
         let Some(hit) = hit else {
             // A new file, or another name of one staged earlier in this batch: staged, written and marked seen when the
             // batch commits (`flush_staged`).
-            let volume = volumes.id(volume)?;
-            let new_file = !links.is_staged(volume, f)?;
-            links.stage(new_file, f, folder, volume, change_number(bump, change)?)?;
+            let volume = Volume { serial: volume, id: volumes.id(volume)? };
+            let new_file = !links.is_staged(volume, f);
+            links.stage(new_file, f, folder, volume, change_number(bump, change)?);
             return Ok(Recorded::Changed);
         };
         // A file of another library folder is a file of this one too when the walk lists a name of it here: its links
@@ -655,8 +880,8 @@ impl<'tx> ScanWriter<'tx> {
                 unsettle(conn, marks)?;
             }
             // The identity is free now: a new file takes it, staged as above.
-            let volume = volumes.id(volume)?;
-            links.stage(true, f, folder, volume, change_number(bump, change)?)?;
+            let volume = Volume { serial: volume, id: volumes.id(volume)? };
+            links.stage(true, f, folder, volume, change_number(bump, change)?);
             return Ok(Recorded::Changed);
         }
         // The identity is this file's: linked to its id in the trace stream (a new file's is linked when it is written).
@@ -685,8 +910,8 @@ impl<'tx> ScanWriter<'tx> {
                 // the walk saw them all already. The link is staged (written and marked seen when the batch commits), the
                 // file is marked seen now.
                 None => {
-                    let volume = volumes.id(volume)?;
-                    links.stage(false, f, folder, volume, change_number(bump, change)?)?;
+                    let volume = Volume { serial: volume, id: volumes.id(volume)? };
+                    links.stage(false, f, folder, volume, change_number(bump, change)?);
                     marks.count(insert_seen.execute(params![hit.id, hit.unpaired])?, hit.unpaired);
                     true
                 }
@@ -1406,7 +1631,7 @@ fn file_ids_json(files: &[FileId]) -> Result<String> {
 mod tests {
     use crate::browse::fixtures::{spelled, under_both_rules};
     use crate::fixture::{self, raw};
-    use crate::seen_count::SETTLED;
+    use crate::seen_count::{SETTLED, Settling};
     use crate::test_support::*;
     use crate::writers::PairsWritten;
     use crate::{Catalog, PairingWork, PairsBatch, Recorded, ScannedFile, WorkItem, queue};
@@ -1852,6 +2077,49 @@ mod tests {
         a_displace_unsettles_the_walks_rows_and_ends_its_settling_posix
     );
 
+    /// A walk that continues a stopped first import (`test_support::begin` chooses its rule as `begin_scan` does) writes
+    /// settled only the new files in the folders it makes, on the walked folder's volume. A new file in a folder the
+    /// stopped walk wrote (here a file saved over `a.jpg` while the app was closed) is unpaired, for the pairing to match
+    /// with the row it replaced; so is one on another volume.
+    fn a_continued_first_import_settles_only_the_new_files_of_the_folders_it_makes(rules: PathRules) {
+        let mut c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+        let root = p(rules, &spelled(rules, r"D:\x"));
+        let made = root.child(&Name::from("n"));
+        c.add_root(&root).unwrap();
+        let on_root = |index| FileIdentity::new(root.volume(), index);
+        let record = |c: &mut Catalog, scan: ScanId, folder: &Location, files: &[(FileIdentity, &str)]| {
+            let tx = c.tx().unwrap();
+            let mut writer = tx.scan_writer(scan, &root).unwrap();
+            let folder = writer.folder(folder).unwrap();
+            for &(identity, text) in files {
+                let name = Name::from(text);
+                let ext = Ext::of_name(text).unwrap();
+                let file = ScannedFile { identity, name: &name, ext, size: 10, mtime: 100, created: None, prior: None };
+                writer.record_file(&folder, &file, &mut crate::test_support::left).unwrap();
+            }
+            drop(writer);
+            tx.commit().unwrap();
+        };
+        let first = begin(&mut c, &root);
+        record(&mut c, first, &root, &[(on_root(1), "a.jpg")]);
+        // Stopped: the walk finished nothing, so the next one continues it.
+        let again = begin(&mut c, &root);
+        assert!(matches!(c.seen.settling(), Settling::NewFolders { .. }), "{:?}", c.seen.settling());
+        record(&mut c, again, &root, &[(on_root(2), "a.jpg")]);
+        let elsewhere = FileIdentity::new(root.volume() + 1, 4);
+        record(&mut c, again, &made, &[(on_root(3), "c.jpg"), (elsewhere, "d.jpg")]);
+        let unpaired: Vec<i64> = new_row_columns(&c).iter().map(|r| r.1).collect();
+        assert_eq!(unpaired, vec![0, 1, 0, 1], "settled by the first walk; saved over; made; another volume");
+        assert_eq!(set_marks(&c), vec![(2, 1), (3, SETTLED), (4, 1)]);
+        assert_eq!((c.seen.seen(), c.seen.fresh()), (3, 2));
+    }
+
+    under_both_rules!(
+        a_continued_first_import_settles_only_the_new_files_of_the_folders_it_makes,
+        a_continued_first_import_settles_only_the_new_files_of_the_folders_it_makes_windows,
+        a_continued_first_import_settles_only_the_new_files_of_the_folders_it_makes_posix
+    );
+
     /// The same identity with another creation time is another file: its row is displaced (it keeps its id and loses
     /// its identity, and that is a change of its `missing`), and a new row is made for the identity. The new row takes
     /// the batch's number, the newest, as any new row of the batch does.
@@ -1882,6 +2150,283 @@ mod tests {
         a_displaced_files_new_row_takes_the_batch_number,
         a_displaced_files_new_row_takes_the_batch_number_windows,
         a_displaced_files_new_row_takes_the_batch_number_posix
+    );
+
+    /// A file a planned batch lists ([`planned_walks`]): in the walked folder or its subfolder `s`, by its identity, at a
+    /// name, as listed.
+    #[derive(Clone, Debug)]
+    struct Listing {
+        sub: bool,
+        identity: FileIdentity,
+        name: &'static str,
+        size: u64,
+        mtime: i64,
+        created: Option<i64>,
+    }
+
+    /// A planned batch: its files, in the order they are recorded; the names whose places the disk says the file left
+    /// (every other place still holds it); and whether it commits or is dropped.
+    #[derive(Clone, Debug)]
+    struct PlannedBatch {
+        files: Vec<Listing>,
+        left: Vec<&'static str>,
+        commit: bool,
+    }
+
+    /// What a batch did, as the walk sees it: each record's result, the new files and links staged, the batch's change
+    /// number, the rows its commit added to `files` and `links`, and then the walk's count of its marks (seen, fresh) and
+    /// which of its new rows it still settles.
+    type BatchDid = (Vec<Recorded>, (u64, u64), Option<i64>, (i64, i64), (u64, u64, Settling));
+
+    /// How a planned walk begins: as `begin_scan` does (`test_support::begin`: settling every new row when its folder
+    /// holds no link), with its new rows left to the pairing (`begin_unsettled`), or settling the new rows on volume 1 in
+    /// the folders above the greatest folder id less `back` (a continued first import's rule, `Settling::NewFolders`, here
+    /// on a folder that may hold another root's rows: the writer applies the rule it is given).
+    #[derive(Clone, Copy, Debug)]
+    enum Begins {
+        AsBeginScan,
+        Unsettled,
+        NewFolders { back: i64 },
+    }
+
+    /// The names a planned batch lists: of both kinds (a file listed as a video after an image takes the kind).
+    const PLANNED_NAMES: [&str; 6] = ["a.jpg", "b.jpg", "c.jpg", "d.png", "e.mp4", "f.jpg"];
+
+    /// Walks of `D:\x` for the writer's differential test, made from `seed`: each walk begins as [`Begins`] picks, and
+    /// lists batches of files. A file is one of six identities of volume 1 met again and again (so at several names in a
+    /// batch and across batches, moved, and with another creation time, displaced), one of the two files of the other
+    /// root `D:\y`, a file of volume 2, or a new identity; a quarter of the batches are longer than one stage insert of 64
+    /// rows. Some batches are dropped.
+    fn planned_walks(seed: u64) -> Vec<(Begins, Vec<PlannedBatch>)> {
+        let mut mix = Rng::new(seed);
+        let mut fresh = 1000_u64;
+        let mut pick = |mix: &mut Rng| -> FileIdentity {
+            match mix.below(16) {
+                k @ 0..=5 => FileIdentity::new(1, u64::try_from(k).unwrap() + 1),
+                6 => FileIdentity::new(1, 100),
+                7 => FileIdentity::new(1, 101),
+                8 => FileIdentity::new(2, 1),
+                _ => {
+                    fresh += 1;
+                    FileIdentity::new(1, fresh)
+                }
+            }
+        };
+        (0..2 + mix.below(2))
+            .map(|_| {
+                let begins = match mix.below(4) {
+                    0 | 1 => Begins::AsBeginScan,
+                    2 => Begins::Unsettled,
+                    _ => Begins::NewFolders { back: i64::try_from(mix.below(2)).unwrap() },
+                };
+                let batches = (0..1 + mix.below(4))
+                    .map(|_| {
+                        let n = if mix.below(4) == 0 { 64 + mix.below(80) } else { 1 + mix.below(12) };
+                        let files = (0..n)
+                            .map(|_| Listing {
+                                sub: mix.below(3) == 0,
+                                identity: pick(&mut mix),
+                                name: PLANNED_NAMES[mix.below(PLANNED_NAMES.len())],
+                                size: [10, 11][mix.below(2)],
+                                mtime: [100, 101][mix.below(2)],
+                                created: [None, Some(5), Some(6)][mix.below(3)],
+                            })
+                            .collect();
+                        let left = PLANNED_NAMES.iter().copied().filter(|_| mix.below(2) == 0).collect();
+                        PlannedBatch { files, left, commit: mix.below(5) != 0 }
+                    })
+                    .collect();
+                (begins, batches)
+            })
+            .collect()
+    }
+
+    /// Writes `batch` of the walk `scan` of `root` in a transaction of its own: set-based (the batch classified first, as
+    /// the walk does, and the stage written by `flush_staged`), or by the oracle (no classification, and the stage written
+    /// and marked row by row, `Tx::row_by_row`). Each file's prior is read before the batch, as a walk reads its folder's
+    /// rows before it lists them.
+    fn write_planned(c: &mut Catalog, scan: ScanId, root: &Location, batch: &PlannedBatch, set_based: bool) -> BatchDid {
+        let sub = root.child(&Name::from("s"));
+        let names: Vec<Name> = batch.files.iter().map(|l| Name::from(l.name)).collect();
+        let mut priors = vec![None; batch.files.len()];
+        for (in_sub, folder) in [(false, root), (true, &sub)] {
+            let at: Vec<usize> = (0..batch.files.len()).filter(|&i| batch.files[i].sub == in_sub).collect();
+            let listing: Vec<(FileIdentity, &str)> =
+                at.iter().map(|&i| (batch.files[i].identity, batch.files[i].name)).collect();
+            for (&i, prior) in at.iter().zip(listed(c, folder, &listing)) {
+                priors[i] = prior;
+            }
+        }
+        fn count(c: &Catalog, sql: &str) -> i64 {
+            c.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        }
+        let before = (count(c, "SELECT count(*) FROM files"), count(c, "SELECT count(*) FROM links"));
+        let tx = c.tx().unwrap();
+        if !set_based {
+            tx.row_by_row();
+        }
+        let mut writer = tx.scan_writer(scan, root).unwrap();
+        if set_based {
+            writer.classify(batch.files.iter().map(|l| l.identity)).unwrap();
+        }
+        let left: Vec<Name> = batch.left.iter().map(|name| Name::from(*name)).collect();
+        let mut holds = |place: &Location, _: FileIdentity| !place.parts().last().is_some_and(|n| left.contains(n));
+        let mut recorded = Vec::new();
+        for ((l, name), prior) in batch.files.iter().zip(&names).zip(priors) {
+            let folder = writer.folder(if l.sub { &sub } else { root }).unwrap();
+            let ext = Ext::of_name(l.name).unwrap();
+            let file = ScannedFile {
+                identity: l.identity,
+                name,
+                ext,
+                size: l.size,
+                mtime: l.mtime,
+                created: l.created,
+                prior,
+            };
+            recorded.push(writer.record_file(&folder, &file, &mut holds).unwrap());
+        }
+        let (staged, change) = (writer.staged_counts(), writer.change_number());
+        drop(writer);
+        if batch.commit {
+            tx.commit().unwrap();
+        } else {
+            drop(tx);
+        }
+        let added = (count(c, "SELECT count(*) FROM files") - before.0, count(c, "SELECT count(*) FROM links") - before.1);
+        (recorded, staged, change, added, (c.seen.seen(), c.seen.fresh(), c.seen.settling()))
+    }
+
+    /// The rows a batch writes or reads after it, each table read whole in a fixed order: the files and links, the
+    /// folders they count, the volumes, the log, the counters, the change number, the AUTOINCREMENT high marks, the walk's
+    /// sets, and the stage (empty between batches). Not the walk's own rows (`scans`, `scan_leases`), which hold times.
+    fn catalog_dump(c: &Catalog) -> Vec<(&'static str, Vec<Vec<rusqlite::types::Value>>)> {
+        const READS: [&str; 12] = [
+            "SELECT * FROM files ORDER BY id",
+            "SELECT * FROM links ORDER BY id",
+            "SELECT * FROM folders ORDER BY id",
+            "SELECT * FROM mfolders ORDER BY id",
+            "SELECT * FROM volumes ORDER BY id",
+            "SELECT * FROM files_log ORDER BY seq",
+            "SELECT * FROM counts",
+            "SELECT value FROM meta WHERE key = 'seq'",
+            "SELECT name, seq FROM sqlite_sequence WHERE name IN ('files', 'links') ORDER BY name",
+            "SELECT * FROM temp.scan_seen ORDER BY id",
+            "SELECT * FROM temp.scan_seen_links ORDER BY id",
+            "SELECT * FROM temp.scan_new ORDER BY n",
+        ];
+        READS
+            .iter()
+            .map(|&sql| {
+                let mut stmt = c.conn.prepare(sql).unwrap();
+                let columns = stmt.column_count();
+                let rows = stmt
+                    .query_map([], |r| {
+                        (0..columns).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                (sql, rows)
+            })
+            .collect()
+    }
+
+    /// The batch writer writes what the row-by-row writer did: on 32 seeds of planned walks ([`planned_walks`]), each batch
+    /// written set-based (classified first, staged rows inserted 64, 8 and 1 at a time, new rows marked seen by one
+    /// statement per set) on one catalog and by the oracle (no classification, rows inserted and marked one at a time)
+    /// on a copy, the two catalogs hold the same rows after every batch, committed or dropped: files, links, folders and
+    /// their counts, the log, the change numbers, the walk's sets. Each batch also says the same to the walk (each
+    /// record's result, its staged counts and change number, the walk's marks and settling), and balances: a committed
+    /// batch adds the files and links it staged, a dropped one none. A walk settles its new rows as `begin_scan` would, or
+    /// none, or per row by a continued first import's rule, which the oracle checks each new row against ([`Begins`]).
+    /// The other root's walk (`D:\y`) goes first; between walks some files go missing, as a sweep leaves them.
+    fn the_batch_writer_writes_what_the_row_by_row_writer_did(rules: PathRules) {
+        let (x, y) = (p(rules, r"D:\x"), p(rules, r"D:\y"));
+        let other_root = PlannedBatch {
+            files: [(100, "y1.jpg"), (101, "y2.jpg")]
+                .map(|(index, name)| Listing {
+                    sub: false,
+                    identity: FileIdentity::new(1, index),
+                    name,
+                    size: 10,
+                    mtime: 100,
+                    created: Some(5),
+                })
+                .to_vec(),
+            left: Vec::new(),
+            commit: true,
+        };
+        // The batches of walks under `Settling::NewFolders` after which the walk's set held both settled and unpaired
+        // marks: the per-row rule's split, which the property must cover.
+        let mut per_row = 0;
+        for seed in 0..32 {
+            let walks = planned_walks(seed);
+            let made = || {
+                let c = Catalog::prepare(Path::new(":memory:"), versions(), rules).unwrap();
+                c.add_root(&x).unwrap();
+                c.add_root(&y).unwrap();
+                c
+            };
+            let (mut new, mut old) = (made(), made());
+            for (c, set_based) in [(&mut new, true), (&mut old, false)] {
+                let scan = begin(c, &y);
+                write_planned(c, scan, &y, &other_root, set_based);
+            }
+            let mut mix = Rng::new(seed ^ 0x5eed);
+            for (w, (begins, batches)) in walks.iter().enumerate() {
+                if w > 0 {
+                    let gone: Vec<i64> =
+                        (0..mix.below(3)).map(|_| i64::try_from(mix.below(12) + 1).unwrap()).collect();
+                    for c in [&mut new, &mut old] {
+                        for &id in &gone {
+                            raw::set_missing(c, FileId::new(id));
+                        }
+                    }
+                }
+                let begin_walk = |c: &mut Catalog| match *begins {
+                    Begins::AsBeginScan => begin(c, &x),
+                    Begins::Unsettled => begin_unsettled(c, &x),
+                    Begins::NewFolders { back } => {
+                        let last: i64 = c.conn.query_row("SELECT max(id) FROM folders", [], |r| r.get(0)).unwrap();
+                        let volume = c.conn.query_row("SELECT id FROM volumes WHERE serial = 1", [], |r| r.get(0));
+                        let settling = Settling::NewFolders { above: last - back, volume: volume.unwrap() };
+                        begin_settling(c, &x, settling)
+                    }
+                };
+                let (scan_new, scan_old) = (begin_walk(&mut new), begin_walk(&mut old));
+                for (b, batch) in batches.iter().enumerate() {
+                    let did = write_planned(&mut new, scan_new, &x, batch, true);
+                    let oracle = write_planned(&mut old, scan_old, &x, batch, false);
+                    let context = format!("seed {seed}, walk {w}, batch {b}: {batch:?}");
+                    assert_eq!(did, oracle, "{context}");
+                    let (_, staged, _, added, _) = &did;
+                    let expected = if batch.commit {
+                        (i64::try_from(staged.0).unwrap(), i64::try_from(staged.1).unwrap())
+                    } else {
+                        (0, 0)
+                    };
+                    assert_eq!(*added, expected, "{context}: the rows written are the rows staged");
+                    assert_eq!(catalog_dump(&new), catalog_dump(&old), "{context}");
+                    if matches!(begins, Begins::NewFolders { .. }) {
+                        let marked = |mark: i64| -> i64 {
+                            let sql = "SELECT count(*) FROM temp.scan_seen WHERE unpaired = ?1";
+                            new.conn.query_row(sql, [mark], |r| r.get(0)).unwrap()
+                        };
+                        if marked(SETTLED) > 0 && marked(1) > 0 {
+                            per_row += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(per_row > 0, "no walk under the continued first import's rule marked rows of both kinds");
+    }
+
+    under_both_rules!(
+        the_batch_writer_writes_what_the_row_by_row_writer_did,
+        the_batch_writer_writes_what_the_row_by_row_writer_did_windows,
+        the_batch_writer_writes_what_the_row_by_row_writer_did_posix
     );
 
     fn thumb_sources_is_the_analysed_files_with_their_folders(rules: PathRules) {

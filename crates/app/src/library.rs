@@ -7,7 +7,7 @@
 //! operations are on [`LibraryService`]: they work on the catalog whether or not the job has started.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use pg_jobs::NoticeSink;
@@ -289,12 +289,18 @@ impl Library {
     /// Stop the writer, then the job, which stops after the file (or batch) it has. Returns false when the job was still
     /// running after the wait.
     pub(crate) fn stop(&self) -> bool {
+        self.stop_within(JOB_STOP_WAIT)
+    }
+
+    /// [`Library::stop`], waiting at most `wait` for the writer and then `wait` for the job. Idempotent: after a stop that
+    /// timed out, another asks again and waits again for the threads still running (`Duration::ZERO` only looks).
+    pub(crate) fn stop_within(&self, wait: Duration) -> bool {
         if let Some(mut slot) = self.writer() {
             slot.stopping = true;
             // A writer still in a copy is finished from its temp at the next start: its wait isn't in the result.
-            slot.writer.stop(JOB_STOP_WAIT);
+            slot.writer.stop(wait);
         }
-        self.runner.stop(JOB_STOP_WAIT)
+        self.runner.stop(wait)
     }
 
     /// The drives changed: the writer looks again at the rows parked on a drive that is connected now (a wake; nothing is
@@ -406,6 +412,28 @@ impl Library {
 
 /// How long an add of a folder on a volume the table doesn't know waits for the drives to be read again.
 const ADD_WAIT: Duration = Duration::from_secs(15);
+
+/// Wakes the mount watch's records worker at each walk that changed the catalog (`Change::Scanned`), on a thread of its
+/// own: a walk can make a volume's row (a mount below a library folder is walked onto its own volume), and a volume with
+/// no row is not retried on a timer, so the walk's end is what gets its name written (VOLUME_OFFLINE 4.10). A walk's end
+/// is rare, and the records pass it brings reads the volume rows and writes only a name that differs. The thread ends
+/// when the job's bus goes, or at the first walk after the watch has gone; a thread that can't start is logged, and the
+/// names then wait for the next folder add or change of the drives.
+pub(crate) fn watch_walks(changes: &Bus<Change>, watch: Weak<MountWatch>) {
+    let walks = changes.subscribe();
+    let spawned = std::thread::Builder::new().name("walk-volumes".into()).spawn(move || {
+        while let Some(change) = walks.recv() {
+            if !matches!(change, Change::Scanned) {
+                continue;
+            }
+            let Some(watch) = watch.upgrade() else { return };
+            watch.volume_rows_changed();
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "the thread that wakes the volume records at a walk's end could not start");
+    }
+}
 
 /// The library's service: the job and the writer, started on first use, and the folder operations, which work on the catalog
 /// whether or not the job has started.
@@ -552,6 +580,7 @@ impl LibraryService {
         let running = self.cell.get_or_init(|| library);
         // A table change that came before the job was in its cell was not heard: the coordinator compares its lanes again now.
         running.runner.mounts_changed();
+        watch_walks(&running.changes, Arc::downgrade(&self.mount_watch));
         Ok(running)
     }
 
@@ -650,6 +679,11 @@ impl LibraryService {
             }
             result => result?,
         };
+        // A new folder's root may be the first location on its volume, which makes the volume's row: the records worker
+        // writes the drive's name into it now, as nothing else would (a volume with no row is not retried).
+        if added.new {
+            self.mount_watch.volume_rows_changed();
+        }
         // The scan is asked for in the catalog before the job is asked: a scan the app quits before it finishes is walked at
         // the next start. A request that can't be kept is said, and the scan still runs now.
         if let Err(e) = self.record_scans(std::slice::from_ref(&added.location)) {
@@ -853,6 +887,13 @@ impl LibraryService {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the job's threads have all ended, after a [`LibraryService::stop`]: the stop is asked again with no wait,
+    /// so it only looks (a job not started has ended). Called before anything shuts under the job only: on a running job
+    /// it is a stop.
+    pub(crate) fn ended(&self) -> bool {
+        self.running().is_none_or(|library| library.stop_within(Duration::ZERO))
     }
 }
 

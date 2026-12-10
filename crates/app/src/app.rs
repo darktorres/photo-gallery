@@ -1,7 +1,9 @@
 //! The application: the composition root of the app's services. It opens them in dependency order and owns them, and it is
 //! the one place that orders their shutdown: background work first ([`App::stop`]), then the thumbnail cache and what it
 //! still tells, then the inbox, then the catalog connections with the keeper last ([`App::shutdown`]). The last connection to a catalog file deletes its WAL, so
-//! the keeper is the one that must close last. The front end holds one `App` for the process; nothing here is a `static`.
+//! the keeper is the one that must close last. A job the stop left running keeps the log in use, so then the connections
+//! close without their merge, which could not finish. The front end holds one `App` for the process; nothing here is a
+//! `static`.
 //!
 //! The services are reached through the accessors: [`App::inbox`], [`App::catalogs`], [`App::prefs`], [`App::images`],
 //! [`App::reading`], [`App::point`], [`App::views`], [`App::edit`], [`App::thumbs`], [`App::library`] and [`App::yandex`].
@@ -71,6 +73,9 @@ pub struct App {
     yandex: Yandex,
     /// [`App::shutdown`] has run: a second one (the drop's) does nothing.
     shut: AtomicBool,
+    /// [`App::stop`] left the library's job running past its wait: [`App::shutdown`] then closes the catalog connections
+    /// without the merge that would wait on the job's own connections (IMPORT_FAILURES row B).
+    job_left_running: AtomicBool,
 }
 
 /// The log line for a caution about the catalog's folder (`pg_platform::dir::folder_caution`).
@@ -257,6 +262,7 @@ impl App {
             library,
             yandex,
             shut: AtomicBool::new(false),
+            job_left_running: AtomicBool::new(false),
         })
     }
 
@@ -328,28 +334,54 @@ impl App {
     /// lane, which answers each request still waiting with an error. Waits for each to end (a Yandex search request only
     /// a while: it is left to end with the process; a download is cut short between its reads). After this nothing runs
     /// on its own, so the front end can drop what borrows the app and then [`App::shutdown`]. An error says the job was
-    /// still running after its wait (its last changes are merged at the next open).
+    /// still running after its wait (its last changes are merged at the next open); the app keeps that too, and its
+    /// shutdown closes the catalog connections accordingly.
+    ///
+    /// The calling thread waits here by design (the window's main thread, once its event loop has ended): it is parked
+    /// for the watchdog (`app.stop`), so a main thread that no longer ticks is not reported, and its note names the step
+    /// it waits on, in place of whatever it last said (a note from the start).
     pub fn stop(&self) -> Result<()> {
+        let _parked = pg_span::parked_for("app.stop");
+        pg_span::note("app.stop: the search and the catalog reader");
         if !self.yandex.stop() {
             tracing::warn!("a search, a save or a fetch was still running at the stop");
         }
         self.reading.stop();
+        pg_span::note("app.stop: the library's writer and job");
         let stopped = self.library.stop();
+        self.job_left_running.store(stopped.is_err(), Ordering::Release);
+        pg_span::note("app.stop: the point lane");
         self.point.stop();
+        pg_span::note("app.stop: stopped");
         stopped
+    }
+
+    /// Whether the library's job was left running by [`App::stop`] and is running still: a stop that timed out is asked
+    /// again with no wait, since the job may have ended while the front end let go of the app.
+    fn job_still_running(&self) -> bool {
+        self.job_left_running.load(Ordering::Acquire) && !self.library.ended()
     }
 
     /// The end, after [`App::stop`] and once nothing borrows the app's images (so the front end may keep it in a `static`):
     /// the thumbnail cache writes what it holds and merges its WAL; then the catalog connections close, the keeper last,
     /// so the last connection to the file deletes its WAL. Afterwards the app has no connections; it must not be used.
     /// Idempotent: the first call does it, and dropping the app calls it too.
+    ///
+    /// When [`App::stop`] left the library's job running (and it runs still), the catalog connections close without their
+    /// merge: the job's own connections keep the log in use, so the merge could not finish and would only wait out the
+    /// busy timeout on each connection (5.9 s at a close on 2026-12-09); the job's last changes are merged at the next
+    /// open, as its stop said. Like the stop, the calling thread is parked meanwhile (`app.shutdown`), with its note
+    /// naming the step.
     pub fn shutdown(&self) {
         if self.shut.swap(true, Ordering::AcqRel) {
             return;
         }
+        let _parked = pg_span::parked_for("app.shutdown");
         // The drives stop first: their workers write the catalog's names and post notices, so they end before the inbox and
         // the catalog connections close.
+        pg_span::note("app.shutdown: the drives");
         self.mount_watch.stop();
+        pg_span::note("app.shutdown: the thumbnail cache");
         self.thumbs.close();
         // The cache's last events are posted before the inbox writes what it has queued and stops.
         if let Some(forwarder) = self.forwarder.lock().unwrap_or_else(PoisonError::into_inner).take()
@@ -357,8 +389,13 @@ impl App {
         {
             tracing::error!("the thumbnail events' thread panicked");
         }
+        pg_span::note("app.shutdown: the inbox");
         self.inbox.close();
-        if let Some(e) = self.catalogs.close() {
+        pg_span::note("app.shutdown: the catalog connections");
+        let job_running = self.job_still_running();
+        let closed = self.catalogs.close(job_running);
+        pg_span::note("app.shutdown: closed");
+        if let Some(e) = closed {
             // The inbox has closed: the log is all that hears it.
             let notice = Notice::CatalogNotClosed { error: error_text(&e) };
             tracing::warn!(notice = %crate::inbox::log_line(&notice), "the catalog didn't close");
@@ -499,6 +536,25 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    // The stop and the shutdown say what the calling thread is doing: the note it kept from the start (here one the test
+    // sets, as the catalog's open leaves "the catalog is prepared") is replaced by each step's, and the thread is no
+    // longer parked once each returns (it is parked while they wait, so a main thread that no longer ticks is not judged).
+    #[test]
+    fn the_stop_and_the_shutdown_replace_the_start_note_with_their_steps() {
+        let dir = pg_testkit::run_folder("scratch_app", "stop-notes").unwrap();
+        let app = App::open(Config::in_home(&dir)).unwrap();
+        pg_span::note("setting the version marks");
+        let pulse = pg_span::current().expect("the test thread has a pulse");
+        app.stop().unwrap();
+        assert_eq!(pulse.note().as_deref(), Some("app.stop: stopped"));
+        assert!(!pulse.is_parked(), "the park ends with the stop");
+        app.shutdown();
+        assert_eq!(pulse.note().as_deref(), Some("app.shutdown: closed"));
+        assert!(!pulse.is_parked(), "the park ends with the shutdown");
+        drop(app);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // A folder on a drive the table doesn't know yet is added once the drives are read again: the add waits for that read
     // (the ticket) and then locates the folder. Its drive comes into the listing only once the test asks, so the add's first
     // try (against the table as it was) is refused and the second is not.
@@ -546,10 +602,9 @@ mod tests {
         assert_eq!(added.location.volume(), 77, "the folder is on the drive the read found");
         assert!(added.new);
 
-        // The add made the volume's row, after the read that found the drive: a request for the records writes its name
-        // (the label and the GUID path the drive gave), and the records then hold it.
-        app.mount_watch().request_records();
-        // The records worker writes the drive's name into its row (it panics with the wait if it doesn't).
+        // The add made the volume's row, after the read that found the drive, and woke the records worker: it writes the
+        // drive's name into the row (the label and the GUID path the drive gave), with no request for it (the wait panics
+        // if it doesn't).
         pg_testkit::wait_until(
             std::time::Duration::from_secs(10),
             || "the drive's name in the records",
@@ -568,10 +623,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // A mounted volume whose catalog row does not exist yet is owed its name: the records worker retries on its timer, so
-    // the name is written once the row exists, with no request or table change to wake the worker in between.
+    // A mounted volume whose catalog row does not exist yet owes nothing (no write, no timer), and its name is written once a
+    // walk makes the row: the walk's end (`Change::Scanned` on the job's bus) wakes the records worker, with no request or
+    // change of the drives in between.
     #[test]
-    fn a_name_owed_to_a_volume_with_no_row_is_written_once_the_row_exists() {
+    fn a_volume_with_no_row_is_named_once_a_walk_makes_its_row() {
         use pg_model::location::Location;
         use pg_platform::mounts::{Identify, Identity, Listed, Listing, MountPoint, Probe, ReadKey, SystemReader};
 
@@ -606,14 +662,20 @@ mod tests {
                 .map(|rows| rows.iter().any(|r| r.serial == 77 && r.label == "Photos" && r.guid_path == guid))
                 .unwrap_or(false)
         };
+        // The job's bus, as the library's start hands it to the thread that watches the walks (not started here: its lanes
+        // would probe the test's drive).
+        let job = pg_jobs::events::Bus::new(8);
+        crate::library::watch_walks(&job, Arc::downgrade(app.mount_watch()));
         assert!(!named(&app), "the start's pass found no row, so nothing is written yet");
-        // The row is made, as a folder's add makes it on the volume; nothing wakes the records worker.
+        // The row is made, as a walk's first folder on the volume makes it (`volume_id`), and the walk's end is announced.
         app.catalogs().with_catalog(|c| c.add_root(&Location::volume_root(77)).map(|_| ())).unwrap();
+        job.publish(pg_model::job::Change::Scanned);
         pg_testkit::wait_until(
-            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(10),
             || "the volume's name in the records",
             || named(&app),
         );
+        drop(job);
         app.shutdown();
         drop(app);
         std::fs::remove_dir_all(&dir).unwrap();

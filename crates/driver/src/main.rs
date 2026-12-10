@@ -170,7 +170,7 @@ enum LogCommand {
         older_ms: u64,
     },
     /// The slow units of a run file (the `unit` records): a total per unit class, then the slowest units with their
-    /// labels, times and step breakdowns.
+    /// labels, times (the user's pauses left out, and named apart) and step breakdowns.
     Units {
         /// The run file.
         file: PathBuf,
@@ -183,12 +183,16 @@ enum LogCommand {
     Trace {
         /// The run file, or its `.trace` file.
         file: PathBuf,
-        /// Only the records of this unit (`file:12`, `identity:3:77`, `folder:5`, `batch:2`), and of the units linked to
-        /// it (an identity and the file id it became).
+        /// Only the records of this unit (`file:12`, `identity:3:77`, `folder:5`, `batch:2`, `listing:<id>`), and of the
+        /// units linked to it (an identity and the file id it became; a walk's folder and its listing ahead of the walk,
+        /// a scan worker's, with the look-ahead's events about it).
         #[arg(long, value_name = "KIND:ID")]
         unit: Option<String>,
-        /// A summary instead of the records, read in one pass: per op and name its records and, for steps and units, their
-        /// total, longest and quantiles; per thread its steps' time; and the slowest units.
+        /// A summary instead of the records, read in one pass: the threads (and those with steps, a scan worker's
+        /// listings among them); per op and name its records and, for steps and units, their total, longest and
+        /// quantiles; per thread its steps' time; the scan's look-ahead (folders offered, listings dropped, and how the
+        /// walk found each folder it needed, its waits split into first listings and listings made again after a drop);
+        /// and the slowest units.
         #[arg(long)]
         summary: bool,
         /// With `--summary`, the slowest units to list.

@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use pg_model::refusal::RefusedReason;
 use pg_model::rules::PathRules;
@@ -61,6 +63,12 @@ pub struct TreeListing {
     failing: Arc<BTreeMap<Vec<Unit>, usize>>,
     /// The listing of each folder that fails after giving all its entries, by its number.
     failing_after: Arc<BTreeMap<Vec<Unit>, usize>>,
+    /// The folders whose every listing fails once it has given this many entries.
+    failing_at: Arc<BTreeMap<Vec<Unit>, usize>>,
+    /// How long each open takes (a disk's seek): none by default.
+    open_delay: Duration,
+    /// The entries given by every listing so far (shared by the forks).
+    given: Arc<AtomicU64>,
 }
 
 impl TreeListing {
@@ -77,7 +85,29 @@ impl TreeListing {
             listings: Arc::default(),
             failing: Arc::default(),
             failing_after: Arc::default(),
+            failing_at: Arc::default(),
+            open_delay: Duration::ZERO,
+            given: Arc::default(),
         }
+    }
+
+    /// The same tree, with every listing of the folder at `rel` failing once it has given `entries` entries (an I/O
+    /// error part-way through a directory's read).
+    pub fn failing_after_entries(mut self, rel: &str, entries: usize) -> TreeListing {
+        let folder = at(self.rules, rel);
+        Arc::make_mut(&mut self.failing_at).insert(folder, entries);
+        self
+    }
+
+    /// The same tree, each open of a folder taking `delay` (as a disk's seek does), on whichever thread lists it.
+    pub fn slow_opens(mut self, delay: Duration) -> TreeListing {
+        self.open_delay = delay;
+        self
+    }
+
+    /// The entries every listing of the tree has given so far, the forks' included.
+    pub fn entries_given(&self) -> u64 {
+        self.given.load(Ordering::Relaxed)
     }
 
     /// The same tree, with the `nth` listing of the folder at `rel` failing after it gave all its entries (an error at
@@ -121,7 +151,8 @@ impl TreeListing {
         self
     }
 
-    /// The same tree, running `hook` once the folder at `rel` has been listed (all its entries given).
+    /// The same tree, running `hook` once the folder at `rel` has been listed (all its entries given): not after a
+    /// listing that broke off (a stop, or a first listing that stopped past the inline bound, `walk::gather`).
     pub fn after_listing(mut self, rel: &str, hook: impl FnMut() + Send + 'static) -> TreeListing {
         let folder = at(self.rules, rel);
         let hook: Hook = Arc::new(Mutex::new(hook));
@@ -177,6 +208,9 @@ impl Listing for TreeListing {
     type Dir = Vec<Unit>;
 
     fn open(&mut self, path: &[Unit]) -> io::Result<Self::Dir> {
+        if !self.open_delay.is_zero() {
+            std::thread::sleep(self.open_delay);
+        }
         self.folders.get_key_value(path).map(|(folder, _)| folder.clone()).ok_or_else(unopenable)
     }
 
@@ -222,7 +256,12 @@ impl Listing for TreeListing {
             return Err(io::Error::other("the fake listing fails here"));
         }
         run(self.before.get(dir));
-        for e in entries {
+        let fails_at = self.failing_at.get(dir).copied();
+        for (i, e) in entries.iter().enumerate() {
+            if fails_at == Some(i) {
+                return Err(io::Error::other("the fake listing fails part-way"));
+            }
+            self.given.fetch_add(1, Ordering::Relaxed);
             let flow = each(Entry {
                 name: &e.name,
                 folder: e.folder,

@@ -48,7 +48,8 @@
 //!   dropped (a stop, an error, a panic). A refused walk is `ScanError::Busy`: the job puts it back on its queue and tries
 //!   again after 5 s (`BUSY_RETRY`); a scan that finds another process scanning fails, or is retried (`BUSY_RETRY`).
 //! - Workers list folders ahead of the walk (`worker`), each with a read-only connection of its own that reads a folder's
-//!   rows and nothing else: they hold no lock, and their listings are consumed by the walk in walk order.
+//!   rows and nothing else: they hold no lock, and their listings are consumed by the walk in walk order. A worker's
+//!   listing offers its folder's nearest subfolders, so the workers list ahead of the walk down the tree (`pool`).
 //! - **Every write transaction of a walk holds the lease first**: the batches', the pairing's and the missing marks'.
 //!   Removing the library folder takes the leases of the walks under it, in the transaction that marks its files missing
 //!   (`Catalog::remove_root`), in any process; the walk's next write then writes nothing, and the walk ends as

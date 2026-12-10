@@ -952,6 +952,10 @@ unelevated. It keeps the rules of `docs/plans/SCAN_OPTIMIZATION_PLAN.md` (Phases
     link's triggers and, through `links_file_updated`, the file's. Changed rows are few, so it stays per row.
 - **UPDATEs and seen marks stay per row** (same probe): a seen mark costs 1–4 ms per 4,000 rows either way, and a changed row's
   guarded UPDATE 86–103 ms per 4,000, but changed rows are few (a first scan has none, a rescan is a journal pass).
+  *Changed 2026-12-10 for the stage's new rows (`FAST_FIRST_IMPORT_PLAN.md` row R3):* the flush marks the batch's new files
+  and links seen in one statement per set (files by the ids its INSERT returns, links by `id` above the batch's first), and
+  the stage is held in memory until the commit, written in multi-row inserts; the marks of known rows and the UPDATEs stay per
+  row. A 12.65M first import spent 11.6 s on the new rows' marks (`FAST_FIRST_IMPORT_PLAN.md` Results: M6).
 - **The writer says what it means.** A new file or link is a plain INSERT; a changed one is an UPDATE of the known row by its id,
   with the listing's guard (size and mtime as listed, and no write of the app's in progress); no upsert. The known lookup also
   returns whether the row's folder is under the root. `seq` and `changed` take one change number per batch. UPDATE triggers stay

@@ -54,7 +54,7 @@ use crate::ledger::failure::kept_error;
 use crate::removal::overlapping_marker;
 use crate::scan_lease::ScanLease;
 use crate::seen::folder_rows_upto_on;
-use crate::seen_count::Marks;
+use crate::seen_count::{Marks, Settling};
 use crate::subtree::{FOLDER_PAGE, FolderPages, SkipMerge, SkipSet, note_skips};
 use crate::transaction::{durable_transaction, write_transaction};
 use crate::tree;
@@ -173,7 +173,8 @@ impl Catalog {
     /// `label` is `None` when it could not be read, which keeps the stored label: an unreadable label is not an empty one.
     /// An empty `guid_path` is "not known" and keeps the stored GUID path for the same reason. The write runs in a write
     /// transaction, like every other writer's, and the result is the number of rows changed: a volume's row exists only
-    /// once a location or a file on it is written (`volume_id`), so before that nothing changes and the caller retries.
+    /// once a location or a file on it is written (`volume_id`), so before that nothing changes. The caller skips the
+    /// volumes with no row (the app's mount watch, `names_due`) and names one in the pass that follows its row's making.
     pub fn name_volume(&self, serial: u64, label: Option<&str>, guid_path: &str) -> Result<usize> {
         let tx = write_transaction(&self.conn)?;
         let changed = tx.execute(
@@ -241,7 +242,8 @@ impl Catalog {
     /// A walk of a folder that holds no link when it begins (a first import, or a library folder added beside others)
     /// writes its new rows settled (`seen_count`): no tier of the pairing can match one, since every tier's candidate is
     /// a row with a link in the folder that the walk did not see, or a row it displaced. Only walks write links there,
-    /// and the lease keeps every other walk of the folder out meanwhile.
+    /// and the lease keeps every other walk of the folder out meanwhile. A walk that continues a stopped first import
+    /// writes settled the new rows of the folders it makes, and leaves the others to the pairing ([`settling`]).
     pub fn begin_scan(&mut self, root: &Location) -> Result<ScanLease<'_>> {
         let rules = self.rules;
         ensure_seen(&self.conn)?;
@@ -268,7 +270,7 @@ impl Catalog {
                 return Err(Error::ScanBusy { root: other, holder });
             }
         }
-        let settles = holds_no_link(&tx, rules, root)?;
+        let settling = settling(&tx, rules, root)?;
         let scan = open_walk(&tx, rules, root, &lease_holder())?;
         // A walk starts with no rows seen (the set is the walk's, and a walk that ended emptied it already). Its skip set and
         // the pairing's position and ambiguous rows are the walk's too, and go with it. Each clear is named for the
@@ -288,7 +290,7 @@ impl Catalog {
             tx.commit()?;
         }
         self.seen.reset();
-        self.seen.begin_settling(settles);
+        self.seen.begin_settling(settling);
         Ok(ScanLease::new(self, scan, root.clone()))
     }
 
@@ -535,13 +537,13 @@ pub(crate) fn ensure_seen(conn: &Connection) -> Result<()> {
         "CREATE TEMP TABLE IF NOT EXISTS scan_seen(id INTEGER PRIMARY KEY, unpaired INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS temp.scan_seen_unpaired ON scan_seen(id) WHERE unpaired = 1;
          CREATE TEMP TABLE IF NOT EXISTS scan_seen_links(id INTEGER PRIMARY KEY);
-         -- A batch's new files and links, staged by the scan writer and written when its transaction commits
-         -- (`writers::flush_staged`), which empties it; the identity index finds a file staged earlier in the batch.
+         -- A batch's new files and links, staged in memory by the scan writer and written here when its transaction
+         -- commits (`writers::flush_staged`), which then writes them on and empties it. No index: the writer finds a
+         -- file staged earlier in the batch in its stage, and the flush reads the table in order.
          CREATE TEMP TABLE IF NOT EXISTS scan_new(n INTEGER PRIMARY KEY, new_file INTEGER NOT NULL,
              volume INTEGER NOT NULL, file_ref INTEGER NOT NULL, created INTEGER, kind INTEGER NOT NULL,
              folder_id INTEGER NOT NULL, mid INTEGER NOT NULL, name BLOB NOT NULL, ext INTEGER NOT NULL,
              size INTEGER NOT NULL, mtime INTEGER NOT NULL, change INTEGER NOT NULL);
-         CREATE INDEX IF NOT EXISTS temp.scan_new_identity ON scan_new(volume, file_ref) WHERE new_file = 1;
          -- The walk's skip list (`subtree::note_skips`): one row per skipped folder, by its path key; `failure` is 1 for the
          -- two reasons a ledger row records (unreadable, mount-refused), 0 for a reparse folder.
          CREATE TEMP TABLE IF NOT EXISTS scan_skips(path_key BLOB PRIMARY KEY, volume INTEGER NOT NULL, path BLOB NOT NULL,
@@ -585,6 +587,30 @@ impl ScanLease<'_> {
 /// Who holds a lease this process takes, for the words of another's refusal.
 fn lease_holder() -> String {
     format!("process {}", std::process::id())
+}
+
+/// Which of its new rows the walk of `root` that begins now writes settled (`Catalog::begin_scan`, `seen_count`): every
+/// one when no link is in `root` or below it ([`holds_no_link`]); those of the folders it makes, on `root`'s volume, when
+/// it continues a stopped first import (`deferred_ddl::first_walk_continues`: every old row is then on that volume, with
+/// its links in folders that exist now, which no new row of a new folder can be a tier's match for); else none.
+pub(crate) fn settling(conn: &Connection, rules: PathRules, root: &Location) -> Result<Settling> {
+    if holds_no_link(conn, rules, root)? {
+        return Ok(Settling::All);
+    }
+    if !crate::deferred_ddl::first_walk_continues(conn, rules, root)? {
+        return Ok(Settling::None);
+    }
+    // A bare `max` of the rowid: read from the table's last row. `folders.id` is AUTOINCREMENT, so every folder made
+    // from here has an id above it.
+    let above: Option<i64> = conn.prepare_cached("SELECT max(id) FROM folders")?.query_row([], |r| r.get(0))?;
+    let volume: Option<i64> = conn
+        .prepare_cached("SELECT id FROM volumes WHERE serial = ?1")?
+        .query_row([identity_to_sql(root.volume())], |r| r.get(0))
+        .optional()?;
+    Ok(match (above, volume) {
+        (Some(above), Some(volume)) => Settling::NewFolders { above, volume },
+        _ => Settling::None,
+    })
 }
 
 /// Whether no link is in `root` or below it, on `conn`: a walk that begins on such a folder writes its new rows settled

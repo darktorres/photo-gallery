@@ -25,8 +25,8 @@
 //!   `pg_span::decode_trace` reads them.
 //!
 //! A block is at most about a mebibyte uncompressed. A file cut short by a crash ends in a partial block, which the reader
-//! stops at. Memory: the drain's buffer is one block; the reader's is one block, the name table, and for `--unit` the set
-//! of units linked to the one asked about.
+//! stops at. Memory: the drain's buffer is one block; the reader's is one block, the name table, for `--unit` the set
+//! of units linked to the one asked about, and for `--summary` the scan's folders in its look-ahead at once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -434,7 +434,8 @@ impl PartialOrd for UnitKey {
     }
 }
 
-/// A unit from its text as the records write it (`file:12`, `identity:3:77`, `folder:5`, `batch:2`, `other:9`).
+/// A unit from its text as the records write it (`file:12`, `identity:3:77`, `folder:5`, `batch:2`, `other:9`,
+/// `listing:81985529216486895`).
 pub fn unit_of_text(text: &str) -> Option<Unit> {
     let (kind, a, b) = super::record::parse_unit(text)?;
     let code = match kind {
@@ -443,6 +444,7 @@ pub fn unit_of_text(text: &str) -> Option<Unit> {
         "folder" => 3,
         "batch" => 4,
         "other" => 5,
+        "listing" => 6,
         _ => return None,
     };
     Unit::from_parts(code, a, b)
@@ -555,11 +557,161 @@ fn timed(op: TraceOp) -> bool {
     matches!(op, TraceOp::Step | TraceOp::UnitEnd)
 }
 
+/// The scan's look-ahead events (F19), each tagged with a folder's listing unit: a folder offered to the workers, a
+/// listing dropped to make room, the walk's need of the folder (its value how the walk found it), and the walk's wait
+/// for a worker's listing (a step of the walk's folder unit, after the need on the same thread).
+const AHEAD_OFFER: &str = "scan.ahead_offer";
+/// See [`AHEAD_OFFER`].
+const AHEAD_DROP: &str = "scan.ahead_drop";
+/// See [`AHEAD_OFFER`].
+const AHEAD_NEED: &str = "scan.ahead_need";
+/// See [`AHEAD_OFFER`].
+const WAIT_LISTING: &str = "scan.wait_listing";
+
+/// How the walk found a folder as it came to it, as the summary sorts the needs: by the code the walk wrote
+/// (`scan.ahead_need`: 0 never offered, 1 ready, 2 being listed, 3 offered and not taken, 4 not in the look-ahead), a
+/// wait for a listing split by whether the folder's listing was dropped before (a listing made, dropped and made again).
+const NEED_CLASSES: [&str; 7] = [
+    "never offered: the walk lists it",
+    "listing ready",
+    "waited: first listing",
+    "waited: listed again after a drop",
+    "offered, not taken: the walk lists it",
+    "not in the look-ahead: the walk lists it",
+    "unknown code",
+];
+
+/// The class in [`NEED_CLASSES`] of a need of code `code`, for a folder whose listing was dropped before or not.
+fn need_class(code: u64, dropped: bool) -> usize {
+    match code {
+        0 => 0,
+        1 => 1,
+        2 if dropped => 3,
+        2 => 2,
+        3 => 4,
+        4 => 5,
+        _ => 6,
+    }
+}
+
+/// A folder in the look-ahead, from its first offer to the walk's need of it: when it was first offered, and the
+/// listings of it dropped.
+#[derive(Debug, Clone, Copy, Default)]
+struct Flight {
+    offered_us: Option<u64>,
+    drops: u64,
+}
+
+/// The needs of one class: their count, the offer-to-need time summed over those offered, and the walk's waits after
+/// them (count and time).
+#[derive(Debug, Clone, Copy, Default)]
+struct NeedTally {
+    count: u64,
+    aged: u64,
+    age_us: u64,
+    waits: u64,
+    wait_us: u64,
+}
+
+/// The look-ahead's events read in one pass: the offers and drops, the folders between their offer and their need, the
+/// needs by class, and per thread the class of its last need, whose wait step follows. Bounded by the folders in the
+/// look-ahead at once (a need takes its folder out; what a stopped walk leaves is at most its pool) and by the threads,
+/// never by the records.
+#[derive(Debug, Default)]
+struct LookAhead {
+    codes: [Option<u32>; 4],
+    offers: u64,
+    drops: u64,
+    flights: BTreeMap<u64, Flight>,
+    needs: [NeedTally; 7],
+    awaiting: BTreeMap<u64, usize>,
+}
+
+impl LookAhead {
+    /// The reader of the trace whose names are `names` (codes of the look-ahead's names, when the trace has them).
+    fn new(names: &BTreeMap<u32, String>) -> LookAhead {
+        let code = |wanted: &str| names.iter().find(|(_, name)| name.as_str() == wanted).map(|(code, _)| *code);
+        LookAhead { codes: [AHEAD_OFFER, AHEAD_DROP, AHEAD_NEED, WAIT_LISTING].map(code), ..LookAhead::default() }
+    }
+
+    /// Reads one record of thread `tid`.
+    fn add(&mut self, tid: u64, r: &pg_span::TraceRecord) {
+        let [offer, dropped, need, wait] = self.codes;
+        let is = |code: Option<u32>| code == Some(r.name);
+        if r.op == TraceOp::Step && is(wait) {
+            if let Some(class) = self.awaiting.remove(&tid)
+                && let Some(tally) = self.needs.get_mut(class)
+            {
+                tally.waits += 1;
+                tally.wait_us = tally.wait_us.saturating_add(r.value);
+            }
+            return;
+        }
+        let (TraceOp::Event, Some(Unit::Listing(folder))) = (r.op, r.unit) else { return };
+        if is(offer) {
+            self.offers += 1;
+            let flight = self.flights.entry(folder).or_default();
+            flight.offered_us = flight.offered_us.or(Some(r.mono_us));
+        } else if is(dropped) {
+            self.drops += 1;
+            self.flights.entry(folder).or_default().drops += 1;
+        } else if is(need) {
+            let flight = self.flights.remove(&folder).unwrap_or_default();
+            let class = need_class(r.value, flight.drops > 0);
+            if let Some(tally) = self.needs.get_mut(class) {
+                tally.count += 1;
+                if let Some(offered) = flight.offered_us {
+                    tally.aged += 1;
+                    tally.age_us = tally.age_us.saturating_add(r.mono_us.saturating_sub(offered));
+                }
+            }
+            // A folder never offered has no wait; any other's wait step closes next on this thread.
+            if r.value == 0 {
+                let _ = self.awaiting.remove(&tid);
+            } else {
+                let _ = self.awaiting.insert(tid, class);
+            }
+        }
+    }
+
+    /// Writes the look-ahead's section, if the trace had any of its events.
+    fn write(&self, out: &mut dyn Write) -> io::Result<()> {
+        let needs: u64 = self.needs.iter().map(|t| t.count).sum();
+        if self.offers == 0 && self.drops == 0 && needs == 0 {
+            return Ok(());
+        }
+        writeln!(out)?;
+        writeln!(
+            out,
+            "look-ahead: {} folders offered, {} listings dropped, {needs} folders needed by the walk:",
+            self.offers, self.drops
+        )?;
+        writeln!(out, "  {:<40} {:>9} {:>17} {:>9} {:>10}", "found", "folders", "offer→need avg ms", "waits", "wait s")?;
+        for (class, tally) in NEED_CLASSES.iter().zip(&self.needs).filter(|(_, t)| t.count > 0) {
+            let age = if tally.aged > 0 {
+                format!("{:.1}", pg_model::num::size(tally.age_us) / pg_model::num::size(tally.aged) / 1000.0)
+            } else {
+                "-".to_string()
+            };
+            writeln!(
+                out,
+                "  {class:<40} {:>9} {age:>17} {:>9} {:>10.1}",
+                tally.count,
+                tally.waits,
+                pg_model::num::size(tally.wait_us) / 1_000_000.0
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Writes a summary of the trace file of `path` (a run file or its `.trace`) to `out`, read in one pass; with `unit`, of
-/// that unit's records and its linked units' only. The summary: the records, threads and time span; per op and name, the
-/// records and, for steps and units, their total, longest and quantile bounds; per thread, its steps' time; and the `top`
-/// slowest units. Memory: the name table, a tally per op and name, one per thread and step, and `top` units: none grows
-/// with the records.
+/// that unit's records and its linked units' only. The summary: the records, threads (those with steps among them: a
+/// scan's workers' listings are units of their own, so their steps count) and time span; per op and name, the records
+/// and, for steps and units, their total, longest and quantile bounds; per thread, its steps' time; the scan's look-ahead
+/// (F19: its offers and drops, and how the walk found each folder it needed, its waits for a listing split into a first
+/// listing and one made again after a drop); and the `top` slowest units. Memory: the name table, a tally per op and
+/// name, one per thread and step, the folders in the look-ahead at once, and `top` units: none grows with the records.
 pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dyn Write) -> io::Result<()> {
     let path = trace_path(path);
     let names = read_trace_names(&path)?;
@@ -574,6 +726,8 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
     };
     let mut tallies: BTreeMap<(&'static str, u32), Tally> = BTreeMap::new();
     let mut per_thread: BTreeMap<(u64, u32), (u64, u64)> = BTreeMap::new();
+    let mut ahead = LookAhead::new(&names);
+    let mut all_threads: BTreeSet<u64> = BTreeSet::new();
     // The slowest units: (time, unit, name code), the smallest first, at most `top`.
     let mut slowest: std::collections::BinaryHeap<std::cmp::Reverse<(u64, (u8, u64, u64), u32)>> =
         std::collections::BinaryHeap::new();
@@ -589,6 +743,8 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
         first = first.min(r.mono_us);
         last = last.max(r.mono_us);
         tallies.entry((r.op.as_str(), r.name)).or_insert_with(Tally::new).add(timed(r.op), r.value);
+        ahead.add(line.tid, r);
+        let _ = all_threads.insert(line.tid);
         if r.op == TraceOp::Step {
             let slot = per_thread.entry((line.tid, r.name)).or_insert((0, 0));
             slot.0 += 1;
@@ -616,9 +772,10 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
     let threads: BTreeSet<u64> = per_thread.keys().map(|(tid, _)| *tid).collect();
     writeln!(
         out,
-        "{records} records, from {:.1} s to {:.1} s; {} threads with steps",
+        "{records} records, from {:.1} s to {:.1} s; {} threads, {} with steps",
         secs(first),
         secs(last),
+        all_threads.len(),
         threads.len()
     )?;
     writeln!(out)?;
@@ -653,6 +810,7 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
     for ((tid, code), (count, total)) in by_thread {
         writeln!(out, "  tid {tid:<7} {:<28} {count:>11} {:>10.1} s", name_of(*code), secs(*total))?;
     }
+    ahead.write(out)?;
     if !slowest.is_empty() {
         writeln!(out)?;
         writeln!(out, "the {} slowest units:", slowest.len())?;
@@ -683,10 +841,28 @@ mod tests {
         out
     }
 
-    /// A synthetic trace file: two threads, a unit that becomes another through a link, and the names after the records.
+    /// The names of the synthetic trace, by code.
+    const SYNTHETIC_NAMES: [(u32, &str); 9] = [
+        (1, "scan.file"),
+        (2, "scan.hash"),
+        (3, "import.sample"),
+        (4, "scan.worker_folder"),
+        (5, "scan.list"),
+        (6, "scan.ahead_offer"),
+        (7, "scan.ahead_drop"),
+        (8, "scan.ahead_need"),
+        (9, "scan.wait_listing"),
+    ];
+
+    /// A synthetic trace file: two threads, a unit that becomes another through a link; a scan worker's listing (a unit
+    /// of its folder's listing id, with a step); the walk's look-ahead events for that folder (offered, its listing
+    /// dropped, needed while it was being listed again), its wait and its link to the walk's folder unit; and the names
+    /// after the records. 15 records on four threads, three of them with steps.
     fn synthetic() -> Vec<u8> {
         let identity = Unit::Identity { volume: 3, file_ref: 77 };
         let file = Unit::File(12);
+        let listing = Unit::Listing(5);
+        let folder = Unit::Folder(1);
         let mut writer = TraceWriter::new(Vec::new());
         writer.header().expect("a header");
         let mut first = Vec::new();
@@ -698,9 +874,22 @@ mod tests {
         writer.chunk(1, 101, 1_000_000, &first).expect("a chunk");
         let second = raw(3, 3, TraceOp::Event, Some(Unit::File(99)), 7);
         writer.chunk(2, 102, 2_000_000, &second).expect("a chunk");
+        let mut worker = Vec::new();
+        worker.extend(raw(0, 4, TraceOp::UnitBegin, Some(listing), 0));
+        worker.extend(raw(2_000, 5, TraceOp::Step, Some(listing), 2_000));
+        worker.extend(raw(500, 4, TraceOp::UnitEnd, Some(listing), 2_500));
+        writer.chunk(3, 103, 3_000_000, &worker).expect("a chunk");
+        let mut walk = Vec::new();
+        walk.extend(raw(0, 6, TraceOp::Event, Some(listing), 0));
+        walk.extend(raw(10, 7, TraceOp::Event, Some(listing), 11));
+        walk.extend(raw(20, 8, TraceOp::Event, Some(listing), 2));
+        walk.extend(raw(4_000, 9, TraceOp::Step, Some(folder), 4_000));
+        walk.extend(raw(1, 0, TraceOp::LinkFrom, Some(listing), 0));
+        walk.extend(raw(0, 0, TraceOp::LinkTo, Some(folder), 0));
+        writer.chunk(4, 104, 4_000_000, &walk).expect("a chunk");
         writer.end_block().expect("a block");
-        writer.names(&[(1, "scan.file"), (2, "scan.hash"), (3, "import.sample")]).expect("the names");
-        writer.names(&[(1, "scan.file"), (2, "scan.hash"), (3, "import.sample")]).expect("no new names");
+        writer.names(&SYNTHETIC_NAMES).expect("the names");
+        writer.names(&SYNTHETIC_NAMES).expect("no new names");
         writer.into_inner().expect("the bytes")
     }
 
@@ -717,15 +906,21 @@ mod tests {
         let path = scratch("trace-read");
         let names = read_trace_names(&path).expect("the names");
         assert_eq!(names.get(&2).map(String::as_str), Some("scan.hash"));
-        assert_eq!(names.len(), 3, "a name is written once");
+        assert_eq!(names.len(), SYNTHETIC_NAMES.len(), "a name is written once");
         let mut lines = Vec::new();
         for_each_trace(&path, &mut |line| lines.push(line)).expect("the records");
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 15);
         assert_eq!(lines[1].record.mono_us, 1_000_010, "the deltas add to the chunk's base");
         assert_eq!(lines[1].record.op, TraceOp::Step);
         assert_eq!(lines[5].tid, 102);
         let text = line_text(&lines[1], &names);
         assert!(text.contains("scan.hash") && text.contains("identity:3:77") && text.contains("1.500 ms"), "{text}");
+        // A worker's listing is a unit of its own, whose step reads back under it.
+        assert_eq!((lines[7].tid, lines[7].record.op), (103, TraceOp::Step));
+        assert_eq!(lines[7].record.unit, Some(Unit::Listing(5)));
+        let text = line_text(&lines[7], &names);
+        assert!(text.contains("scan.list") && text.contains("listing:5") && text.contains("2.000 ms"), "{text}");
+        assert_eq!(unit_of_text("listing:5"), Some(Unit::Listing(5)));
     }
 
     #[test]
@@ -739,21 +934,38 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(print_trace(&path, Some("file:12"), &mut out).expect("the trace"), 5, "the link goes both ways");
         assert!(print_trace(&path, Some("nonsense"), &mut Vec::new()).is_err(), "a unit that is not one is refused");
+        // A folder's listing unit and the walk's unit of the folder, joined by the walk's link: the worker's listing and
+        // the walk's events and wait.
+        let mut out = Vec::new();
+        assert_eq!(print_trace(&path, Some("folder:1"), &mut out).expect("the trace"), 9, "{}", String::from_utf8_lossy(&out));
     }
 
-    /// The summary counts every record by op and name, times the steps, and with a unit counts only its linked records.
+    /// The summary counts every record by op and name, times the steps, counts the threads with steps (a worker's
+    /// listing's among them), reads the look-ahead (a folder needed while it was listed again after a drop, and the wait
+    /// after it), lists the slowest units (the worker's listing among them), and with a unit counts only its linked
+    /// records.
     #[test]
     fn a_summary_counts_and_times_the_records_by_op_and_name() {
         let path = scratch("trace-summary");
         let mut out = Vec::new();
         summarize_trace(&path, None, 5, &mut out).expect("the summary");
         let text = String::from_utf8_lossy(&out);
-        assert!(text.starts_with("6 records"), "{text}");
+        assert!(text.starts_with("15 records"), "{text}");
+        assert!(text.lines().next().is_some_and(|l| l.ends_with("4 threads, 3 with steps")), "{text}");
         let step = text.lines().find(|l| l.starts_with("step") && l.contains("scan.hash")).expect("the step's row");
         assert!(step.contains(" 1 ") && step.contains("1.5"), "one step of 1.5 ms: {step}");
         let event = text.lines().find(|l| l.starts_with("event") && l.contains("import.sample")).expect("the events' row");
         assert!(event.trim_end().ends_with('2'), "two events: {event}");
         assert!(text.contains("tid 101") && text.contains("scan.hash"), "the step under its thread: {text}");
+        assert!(text.contains("tid 103") && text.contains("scan.list"), "the worker's step under its thread: {text}");
+        assert!(text.contains("1 folders offered, 1 listings dropped, 1 folders needed"), "{text}");
+        let again =
+            text.lines().find(|l| l.contains("waited: listed again after a drop")).expect("the need's class");
+        let figures: Vec<&str> = again.split_whitespace().rev().take(4).collect();
+        assert_eq!(figures, ["0.0", "1", "0.0", "1"], "one folder, offered 0.03 ms before, one wait of 4 ms: {again}");
+        assert!(!text.contains("waited: first listing"), "no class without a need: {text}");
+        let slowest = text.split("slowest units:").nth(1).unwrap_or_default();
+        assert!(slowest.contains("scan.worker_folder") && slowest.contains("listing:5"), "{text}");
         let mut out = Vec::new();
         summarize_trace(&path, Some("file:99"), 5, &mut out).expect("the unit's summary");
         assert!(String::from_utf8_lossy(&out).starts_with("1 records"), "the unit's one record");
@@ -780,7 +992,7 @@ mod tests {
         std::fs::write(&path, &bytes).expect("the torn file");
         let mut count = 0;
         for_each_trace(&path, &mut |_| count += 1).expect("a torn file reads");
-        assert_eq!(count, 6, "the records block is whole; only the names block is cut");
+        assert_eq!(count, 15, "the records block is whole; only the names block is cut");
         let mut other = synthetic();
         other[8] = 9;
         std::fs::write(&path, &other).expect("another version");

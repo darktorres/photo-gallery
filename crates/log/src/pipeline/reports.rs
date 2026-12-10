@@ -7,7 +7,8 @@
 //!   exclusive step covered (`unaccounted`); then the newest stack samplings (`stacks` records) with their top stack and
 //!   where the full one is in `<run>.stacks`.
 //! - [`units_report`]: the slow units the run reported (`unit` records, one per unit that took at least its class's
-//!   outlier threshold): a total per class, then the slowest, each with its label, time, CPU and step breakdown.
+//!   outlier threshold, its user's pauses left out): a total per class, then the slowest, each with its label, time, CPU,
+//!   pauses and step breakdown.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -220,8 +221,11 @@ pub fn units_report(path: &Path, top: usize) -> io::Result<String> {
         total.max_ms = total.max_ms.max(ms);
         let cpu =
             f.get("cpu_ms").and_then(Value::as_f64).map_or_else(|| format!("{:>9}", "-"), |c| format!("{c:>9.1}"));
+        // A unit's time leaves out the user's pauses inside it (F21); they are named apart, when there were any.
+        let paused = num(f, "paused_ms");
+        let paused = if paused > 0.0 { format!(" (paused {:.1} s more)", paused / 1000.0) } else { String::new() };
         let line = format!(
-            "{:>10.1} {cpu}  {:<24} {:<24} {}  [{}]",
+            "{:>10.1} {cpu}  {:<24} {:<24} {}{paused}  [{}]",
             ms,
             class,
             unit_of(f),
@@ -306,5 +310,20 @@ mod tests {
         assert_eq!(listed.len(), 3, "{text}");
         assert!(listed[0].contains("folder:10") && listed[2].contains("folder:8"), "the slowest first: {text}");
         assert!(text.lines().any(|l| l.starts_with("scan.folder.slow") && l.contains(" 10 ")), "{text}");
+        assert!(!text.contains("paused"), "no pause named where there was none: {text}");
+    }
+
+    /// A slow unit the user paused in names its pauses apart from its time (F21).
+    #[test]
+    fn the_units_report_names_a_units_pauses_apart() {
+        let path = run(
+            "units-paused",
+            &[
+                r#"{"kind":"unit","msg":"scan.folder.slow","fields":{"unit_kind":"folder","unit":7,"unit2":0,"label":"D:/p/7","ms":1500.0,"cpu_ms":null,"paused_ms":232700.0,"steps":"scan.relist=1400.0"}}"#,
+            ],
+        );
+        let text = units_report(&path, 3).expect("the report");
+        let line = text.lines().find(|l| l.contains("folder:7")).expect("the unit's line");
+        assert!(line.trim_start().starts_with("1500.0") && line.contains("(paused 232.7 s more)"), "{line}");
     }
 }

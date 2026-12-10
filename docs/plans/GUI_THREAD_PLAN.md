@@ -1527,6 +1527,17 @@ fresh-connection cost on each request. The point lane keeps its page cache, so t
 Nothing in this plan is built: Parts 1 to 6 are designed, with their tests under Part 2 and [Tests](#tests). This
 section is what is not settled, and what was checked.
 
+### Dispatch stalls named (built 2026-12-09, outside the Parts)
+
+The E: import of 2026-12-09 (`FAST_FIRST_IMPORT_PLAN.md` M6) had two `ui.dispatch_slow` on `Library`, 823 ms and
+144 ms, that named no call, while `ui.lag_ms` read 0–1 ms: the heartbeat is a 1 s QML timer and the gauge measures how
+late a beat is, so a stall that ends between two beats delays neither. Now `pump::deliver` and `pump::start` are
+`#[track_caller]` and `ui.dispatch` and `ui.dispatch_slow` carry the `call` (file, line, column); wrappers pass theirs
+through `deliver_from` (`Shell::later`, the grid's `post`). Each handler's run time feeds `pump::take_longest_held_ms`,
+which `ui.lag_ms` folds in (`desktop-shared/src/trace.rs`). Test
+`a_slow_handler_names_its_call_and_is_the_longest_hold_the_gauge_takes`. What the 823 ms handler was is still unknown: the
+next slow record names it.
+
 ### Decisions the code has not made yet
 
 - **The preparer's lock has no stop.** Until 2026-12-04 `Lock::take` waited at most the busy timeout (5 s) and then refused

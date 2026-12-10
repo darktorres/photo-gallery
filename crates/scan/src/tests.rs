@@ -517,11 +517,11 @@ fn a_stop_mid_walk_keeps_what_it_listed_and_marks_nothing_missing() {
     assert_eq!((complete.changed, complete.missing), (1, 1));
 }
 
-/// A first import sets aside the indexes its batches would keep in order, and makes them again when it ends, complete
-/// or stopped: while it walks, another connection's walks of the present files are gated; after it, nothing is owed and
-/// the reads that need the indexes open.
+/// A first import sets aside the indexes its batches would keep in order, and makes them again when it ends complete:
+/// while it walks, another connection's walks of the present files are gated; after it, nothing is owed and the reads
+/// that need the indexes open. A stopped one leaves them owed, for the walk that continues it (R6).
 #[test]
-fn a_first_import_sets_its_indexes_aside_and_makes_them_again_however_it_ends() {
+fn a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped() {
     for stop in [false, true] {
         let path = on_disk(if stop { "first-import-stopped" } else { "first-import" });
         let mut c = open(&path);
@@ -538,9 +538,13 @@ fn a_first_import_sets_its_indexes_aside_and_makes_them_again_however_it_ends() 
         let walked = walk(&mut c, &fake_root(), &ctl, &mut lister).unwrap();
         assert_eq!(walked.complete, !stop);
         assert_eq!(*gated.lock().unwrap(), Some(true), "stop {stop}: set aside while it walked");
-        assert!(c.walks_ready().is_ok(), "stop {stop}: made again");
-        assert!(c.import_cursor(&pg_catalog::VolumeSet::All).is_ok(), "stop {stop}: the import's list opens");
-        assert!(c.indexes_built() > 0, "stop {stop}: by this walk");
+        assert_eq!(c.walks_ready().is_ok(), !stop, "stop {stop}: made again only when complete");
+        assert_eq!(
+            c.import_cursor(&pg_catalog::VolumeSet::All).is_ok(),
+            !stop,
+            "stop {stop}: the import's list opens only when complete"
+        );
+        assert_eq!(c.indexes_built() > 0, !stop, "stop {stop}: built by this walk only when complete");
     }
 }
 
@@ -1124,9 +1128,10 @@ fn a_full_bound_of_held_listings_still_lets_the_walk_take_its_next_folder() {
 }
 
 /// With a look-ahead bound far below the tree's listings, the workers' listings of far folders are dropped for nearer
-/// ones and listed again as the walk comes near them: the walk's judgments and rows are still a single-threaded walk's.
+/// ones and listed again once the walk is within reach of them, each folder's at most once: the walk's judgments and rows
+/// are still a single-threaded walk's.
 #[test]
-fn a_small_look_ahead_drops_far_listings_and_judges_as_the_walk_alone() {
+fn a_small_look_ahead_drops_each_far_listing_at_most_once_and_judges_as_the_walk_alone() {
     // Six siblings, each with six files and four subfolders of three files: far more than a bound of 8 entries.
     let mut tree: Vec<(String, Vec<TreeEntry>)> = Vec::new();
     let mut next_id = 1_000u64;
@@ -1149,11 +1154,142 @@ fn a_small_look_ahead_drops_far_listings_and_judges_as_the_walk_alone() {
     tree.push((String::new(), root));
     let small = |workers| Pacing { ahead_entries: 8, ..paced(workers) };
     let (a, af, am) = walk_with("ahead-alone", &tree, small(0));
-    let (w, wf, wm) = walk_with("ahead-small", &tree, small(4));
+    let ((w, wf, wm), records) = pg_testkit::capture_records(|| walk_with("ahead-small", &tree, small(4)));
     assert!(a.complete && w.complete);
     assert_eq!((a.folders, a.files, a.changed), (w.folders, w.files, w.changed), "the same judgments");
     assert_eq!((af, am), (wf, wm), "the same rows");
     assert_eq!((af, am), (6 * 6 + 6 * 4 * 3, 0));
+    let dropped = walk_flow(&records, "scan.ahead_dropped");
+    assert!(dropped <= 6 + 6 * 4, "{dropped} listings dropped for 30 folders below the root: none twice");
+    assert!(!records_mention(&records, "flow imbalance"), "the flows balance");
+}
+
+/// A worker's listing offers the subfolders the walk will push as frames a worker may list, the nearest (the last) first,
+/// under the keys and paths the walk gives them: not a file, a reparse point, a folder on another device, one skipped by
+/// its name, or one on its own path (a loop).
+#[test]
+fn a_listing_offers_the_nearest_subfolders_the_walk_will_push() {
+    use crate::job::Job;
+    use crate::listing::DirEntry;
+    let job = Job { key: vec![u64::MAX - 4], path: fake_root(), device: Some(1), volume: 1, chain: vec![(1, 20)] };
+    let entry = |name: &str, file_id: u64| DirEntry {
+        name: Name::from(name),
+        ext: Ext::of_name_bytes(name.as_bytes()),
+        file_id,
+        size: 0,
+        mtime: 1,
+        reparse: false,
+        device: None,
+        created: None,
+    };
+    let entries = vec![
+        entry("a", 30),
+        entry("x.jpg", 31),
+        DirEntry { reparse: true, ..entry("rp", 32) },
+        DirEntry { device: Some(2), ..entry("mnt", 33) },
+        entry("back", 20),
+        entry("$RECYCLE.BIN", 34),
+        entry("b", 35),
+        entry("c", 36),
+    ];
+    let offered = |n| -> Vec<(Vec<u64>, RulePath, Vec<(u64, u64)>)> {
+        crate::walk::children_ahead(PATH_RULES, &job, &entries, n)
+            .into_iter()
+            .map(|child| (child.key, child.path, child.chain))
+            .collect()
+    };
+    let under = |name: &str| fake_root().child(&Name::from(name));
+    assert_eq!(
+        offered(2),
+        vec![
+            (vec![u64::MAX - 4, u64::MAX - 7], under("c"), vec![(1, 20), (1, 36)]),
+            (vec![u64::MAX - 4, u64::MAX - 6], under("b"), vec![(1, 20), (1, 35)]),
+        ],
+        "the two nearest, as the walk keys them"
+    );
+    let all: Vec<RulePath> = offered(64).into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(all, vec![under("c"), under("b"), under("a")], "the folders the walk pushes for a worker, and no others");
+}
+
+/// The flow `name` of the calling test's own walks in `records` (their `scan.walk` spans' end records): its items, 0
+/// when it never moved.
+fn walk_flow(records: &[serde_json::Value], name: &str) -> u64 {
+    pg_testkit::own_records(records)
+        .iter()
+        .filter(|r| r.get("kind").and_then(serde_json::Value::as_str) == Some("end"))
+        .filter(|r| r.get("msg").and_then(serde_json::Value::as_str) == Some("scan.walk"))
+        .filter_map(|r| r.get("flows")?.get(name)?.get("items")?.as_u64())
+        .sum()
+}
+
+/// A deep, narrow tree (`deep`, a chain of 20 folders each with a leaf folder beside the next), listed slowly (each open
+/// a disk's seek), under a root whose other folder `s` the walk takes first and is held in (its relist) until a worker
+/// has listed the whole deep tree, or for 10 s. Each worker's listing offers its subfolders, so the one worker started
+/// lists the tree ahead of the walk, down every level: the walk then takes every deep folder from a worker, waiting for
+/// none and listing none itself, and no listing is dropped. Before, a folder's subfolders were offered only when the walk
+/// took the folder, so the walk listed (or waited for) each folder it stepped down into.
+#[test]
+fn the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level() {
+    const DEPTH: usize = 20;
+    let mut tree: Vec<(String, Vec<TreeEntry>)> = vec![
+        (String::new(), vec![folder("deep", 10), folder("s", 11)]),
+        ("s".into(), (0..9).map(|i| file(&format!("s{i}.jpg"), 100 + i, 1)).collect()),
+    ];
+    let mut deep_folders = vec!["deep".to_string()];
+    let mut here = "deep".to_string();
+    for level in 0..DEPTH {
+        let id = 1_000 + 10 * u64::try_from(level).unwrap();
+        let mut entries = vec![file(&format!("x{level}.jpg"), id, 1)];
+        if level + 1 < DEPTH {
+            entries.push(folder("leaf", id + 1));
+            entries.push(folder("next", id + 2));
+            let leaf = format!("{here}/leaf");
+            tree.push((leaf.clone(), vec![file(&format!("y{level}.jpg"), id + 3, 1)]));
+            deep_folders.push(leaf);
+        }
+        tree.push((here.clone(), entries));
+        here = format!("{here}/next");
+        if level + 1 < DEPTH {
+            deep_folders.push(here.clone());
+        }
+    }
+    let total = u64::try_from(deep_folders.len()).unwrap();
+    let by_workers = Arc::new(AtomicU64::new(0));
+    let mut lister = fake_listing(1, &tree).slow_opens(Duration::from_millis(2));
+    for rel in &deep_folders {
+        let counted = Arc::clone(&by_workers);
+        lister = lister.on_listing(rel, move || {
+            if std::thread::current().name().is_some_and(|n| n.contains("scan-worker")) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+    // `s` has nine files over the inline bound of eight: its second listing is the walk's relist.
+    let s_listings = Arc::new(AtomicU64::new(0));
+    let (listings, seen) = (Arc::clone(&s_listings), Arc::clone(&by_workers));
+    lister = lister.on_listing("s", move || {
+        if listings.fetch_add(1, Ordering::SeqCst) == 1 {
+            let bound = Instant::now() + Duration::from_secs(10);
+            while seen.load(Ordering::SeqCst) < total && Instant::now() < bound {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let pacing = Pacing { inline_entries: 8, ..paced(4) };
+    let path = on_disk("deep-ahead");
+    let (stats, records) = pg_testkit::capture_records(|| {
+        walk_paced(&mut open(&path), &fake_root(), &Control::new(), &mut lister, pacing).unwrap()
+    });
+    assert!(stats.complete);
+    let alone = walk_with("deep-alone", &tree, Pacing { inline_entries: 8, ..paced(0) });
+    assert_eq!((stats.folders, stats.files), (alone.0.folders, alone.0.files), "a single-threaded walk's judgments");
+    assert_eq!(by_workers.load(Ordering::SeqCst), total, "a worker listed every deep folder, once");
+    let from_worker = walk_flow(&records, "scan.from_worker");
+    let by_walk = walk_flow(&records, "scan.listed_by_walk");
+    assert!(from_worker >= total, "the walk took {from_worker} folders from the workers, of {total} deep ones");
+    assert!(by_walk <= 2, "the walk listed {by_walk} folders itself: the root, and `s` at most");
+    assert_eq!(walk_flow(&records, "scan.ahead_dropped"), 0, "no listing was dropped");
+    assert!(!records_mention(&records, "flow imbalance"), "the flows balance");
 }
 
 /// The walk's per-entry loop bumps the calling thread's pulse (Stall diagnosis, item 1): the walk runs on this thread
@@ -1236,7 +1372,8 @@ fn a_no_change_rescan_of_streamed_folders_changes_no_row() {
     assert_eq!((second.files, second.changed, second.missing), (10, 0, 0));
 }
 
-/// A validating listing that fails leaves its folder unreadable: nothing of it is recorded, and nothing below it is walked.
+/// A first listing that fails within the inline bound leaves its folder unreadable: nothing of it is recorded, and nothing
+/// below it is walked.
 #[test]
 fn a_validating_listing_that_fails_leaves_its_folder_unreadable() {
     let mut lister = fake_listing(1, &streamed_tree()).failing_listing("s", 1);
@@ -1291,6 +1428,83 @@ fn a_relist_that_fails_after_its_subfolders_drops_them_whatever_spilled() {
         assert_eq!(c.status().unwrap().files, 3, "frames_ram {frames_ram}");
         assert!(!records_mention(&records, "flow imbalance"), "frames_ram {frames_ram}: the flows balance");
     }
+}
+
+/// A folder `big` of six media files under the root, its files' IDs 1 to 6 but the fourth's `fourth`, and a folder
+/// `other` of one file (7), which the walk takes first: with two folders offered after the root, a worker starts, and
+/// may list `big` before the walk comes to it.
+fn big_folder(fourth: u64) -> Vec<(&'static str, Vec<TreeEntry>)> {
+    let ids = [1, 2, 3, fourth, 5, 6];
+    let files = ids.iter().enumerate().map(|(i, &id)| file(&format!("f{i}.jpg"), id, 1)).collect();
+    vec![
+        ("", vec![folder("big", 50), folder("other", 51)]),
+        ("big", files),
+        ("other", vec![file("o.jpg", 7, 1)]),
+    ]
+}
+
+/// The walk of `lister`'s tree with `workers` workers and folders of more than two entries streamed, in a catalog of its
+/// own: its stats, the catalog's files, and the records it made.
+fn walk_streamed(prefix: &str, lister: &mut TreeListing, workers: usize) -> (ScanStats, u64, Vec<serde_json::Value>) {
+    let path = on_disk(prefix);
+    let mut c = open(&path);
+    let (stats, records) = pg_testkit::capture_records(|| {
+        walk_paced(&mut c, &fake_root(), &Control::new(), lister, streamed(workers, FRAMES_RAM)).unwrap()
+    });
+    let files = c.status().unwrap().files;
+    (stats, files, records)
+}
+
+/// An entry with no file ID past the inline bound (the fourth of six, over a bound of two) is the relist's to meet
+/// (3.1.4c, D9): the first listing stops at the third entry, the relist records the three before it and then fails, so
+/// the folder ends partly recorded and unreadable (`relist_no_id`), with nothing marked missing; the same whether a worker
+/// or the walk listed the folder first.
+#[test]
+fn an_entry_with_no_file_id_past_the_inline_bound_ends_its_folder_partly_recorded() {
+    for workers in [0, 4] {
+        let mut lister = fake_listing(1, &big_folder(0));
+        let (stats, files, records) = walk_streamed(&format!("no-id-past-bound-{workers}"), &mut lister, workers);
+        assert!(stats.complete, "workers {workers}");
+        // big's first three files, and other's.
+        assert_eq!((stats.errors, stats.files, files, stats.missing), (1, 4, 4, 0), "workers {workers}");
+        assert_eq!(unreadable_reasons(&records), ["relist_no_id"], "workers {workers}: the relist's failure");
+        assert!(!records_mention(&records, "flow imbalance"), "workers {workers}: the flows balance");
+    }
+}
+
+/// A listing that fails part-way past the inline bound (after four of six entries, over a bound of two) is the relist's
+/// to meet: the first listing stops before the failure, and the relist records the four entries before it, then records
+/// the folder unreadable (`relist_list`); the same whether a worker or the walk listed the folder first.
+#[test]
+fn a_listing_that_fails_past_the_inline_bound_ends_its_folder_partly_recorded() {
+    for workers in [0, 4] {
+        let mut lister = fake_listing(1, &big_folder(4)).failing_after_entries("big", 4);
+        let (stats, files, records) = walk_streamed(&format!("fails-past-bound-{workers}"), &mut lister, workers);
+        assert!(stats.complete, "workers {workers}");
+        // big's first four files, and other's.
+        assert_eq!((stats.errors, stats.files, files, stats.missing), (1, 5, 5, 0), "workers {workers}");
+        assert_eq!(unreadable_reasons(&records), ["relist_list"], "workers {workers}: the relist's failure");
+    }
+}
+
+/// A streamed folder's first listing reads one entry past the inline bound, not the whole folder; and a folder whose
+/// rows are past the bound (on its rescan) is not listed first at all: only its relist reads it.
+#[test]
+fn a_streamed_folders_first_listing_reads_one_entry_past_the_inline_bound() {
+    let tree = vec![
+        ("", vec![folder("big", 50)]),
+        ("big", (0..50).map(|i| file(&format!("b{i}.jpg"), 100 + i, 1)).collect()),
+    ];
+    let path = on_disk("first-pass-short");
+    let mut c = open(&path);
+    let mut first = fake_listing(1, &tree);
+    let stats = walk_paced(&mut c, &fake_root(), &Control::new(), &mut first, streamed(0, FRAMES_RAM)).unwrap();
+    assert_eq!(stats.files, 50);
+    assert_eq!(first.entries_given(), 1 + 3 + 50, "the root's entry, big's first listing to its third, and its relist");
+    let mut again = fake_listing(1, &tree);
+    let rescan = walk_paced(&mut c, &fake_root(), &Control::new(), &mut again, streamed(0, FRAMES_RAM)).unwrap();
+    assert_eq!((rescan.files, rescan.changed), (50, 0));
+    assert_eq!(again.entries_given(), 1 + 50, "big's 50 rows stream it: its relist alone lists it");
 }
 
 /// Frames past their RAM limit spill and come back in walk order: the same walk, with the limit at two and at the
@@ -1378,6 +1592,20 @@ fn coverage_pacing() -> Pacing {
 /// running meanwhile is not read) holds `text`.
 fn records_mention(records: &[serde_json::Value], text: &str) -> bool {
     pg_testkit::own_records(records).iter().any(|r| r.to_string().contains(text))
+}
+
+/// The reasons of the unreadable-folder warnings the calling test's thread logged in `records`, in order. An event
+/// carries no span id (`own_records` keeps span records), so its thread names whose it is; a folder's failure is
+/// recorded on the walk's thread, the test's.
+fn unreadable_reasons(records: &[serde_json::Value]) -> Vec<String> {
+    let me = std::thread::current().name().map(str::to_string);
+    records
+        .iter()
+        .filter(|r| r.get("kind").and_then(serde_json::Value::as_str) == Some("event"))
+        .filter(|r| r.get("thread").and_then(serde_json::Value::as_str).map(str::to_string) == me)
+        .filter(|r| r.pointer("/fields/class").and_then(serde_json::Value::as_str) == Some("unreadable"))
+        .filter_map(|r| r.pointer("/fields/reason").and_then(serde_json::Value::as_str).map(str::to_string))
+        .collect()
 }
 
 /// The walk's exclusive steps cover its thread's active time, a streamed folder's relist included: what the log can't

@@ -196,12 +196,14 @@ pub(crate) fn walk_paced<L: Listing>(
     })?;
     let scan_id = lease.id();
     pass.record("scan_id", scan_id.get());
-    // The indexes a crashed walk set aside are made first, once its lease has expired (the app may have started again
-    // within it, when `prepare` left them to that walk). Then a first import (a catalog with no files) sets the indexes
-    // its batches would keep in order aside for the walk, and makes them again when it ends (`pg_catalog`'s `deferred`).
-    // A walk that can't do either writes nothing.
-    lease.build_orphaned().map_err(ScanError::from)?;
+    // A first import (a catalog with no files, or a library folder's first walk continued after a stop or a crash) sets
+    // the indexes its batches would keep in order aside for the walk, and makes them again when it ends (`pg_catalog`'s
+    // `deferred`); a continued one first takes over those its cut-short walk left owed, so they stay set aside. Then the
+    // indexes another walk left owed, its lease gone (a crash, once its lease has expired, or a stop before its builds),
+    // are made: the walk's own stop ends that build too. A walk that can't do either writes nothing.
+    let stop = || ctl.stop_requested();
     let set_aside = lease.set_aside_indexes().map_err(ScanError::from)?;
+    lease.build_orphaned(&stop).map_err(ScanError::from)?;
     drop(setup);
     // The lease is given back when it is dropped, however the walk ends (a complete walk gave it back already, in its
     // last transaction).
@@ -222,13 +224,16 @@ pub(crate) fn walk_paced<L: Listing>(
         &mut partial,
     )
     .map_err(|error| classify(error, Box::new(std::mem::take(&mut partial))));
-    // The indexes set aside are made again however the walk ended (complete, stopped or failed), so a preemption never
-    // leaves them owed: the Import pass after it reads them. A build that fails fails a walk that didn't, and is said
-    // after one that did; `Catalog::prepare` makes what is left at the next start.
+    // The indexes set aside are made again however the walk ended (complete or failed), unless it was stopped (the app
+    // closing, a preemption: R6). A stop stops the builds, the running one too, and leaves them owed: the walk that
+    // continues the import takes them over and keeps them aside, and when none will (a complete walk, another folder's
+    // walk next), the next walk to begin or `Catalog::prepare` at the next start makes them. A build of 100M rows outlasts
+    // the app's close, which would cut it off and lose it all the same. A build that fails fails a walk that didn't, and
+    // is said after one that did; `Catalog::prepare` makes what is left at the next start.
     let walked = if set_aside.is_empty() {
         walked
     } else {
-        match (walked, lease.build_set_aside(scan_id)) {
+        match (walked, lease.build_set_aside(scan_id, &stop)) {
             (walked, Ok(_)) => walked,
             (Ok(mut stats), Err(e)) => Err(classify(Error::Catalog(e), Box::new(std::mem::take(&mut stats.pairing)))),
             (Err(walk_error), Err(e)) => {
@@ -276,5 +281,200 @@ fn classify(error: Error, pairing: Box<Pairing>) -> ScanError {
     } else {
         tracing::info!(class = "failed", error = %error, "scan failed");
         ScanError::Failed { error, pairing }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use pg_catalog::fixture::{open_raw, state};
+    use pg_catalog::{Role, Versions};
+    use pg_platform::native::PATH_RULES;
+
+    use super::*;
+    use crate::fake::{self, TreeEntry, TreeListing};
+
+    /// The volume of the fake tree's root and files.
+    const VOLUME: u64 = 1;
+
+    fn entry(name: &str, folder: bool, file_id: u64) -> TreeEntry {
+        let size = u64::from(!folder);
+        TreeEntry { name: units_of(name.as_bytes()), folder, reparse: false, file_id, size, mtime: 1, device: None }
+    }
+
+    fn file(name: &str, file_id: u64) -> TreeEntry {
+        entry(name, false, file_id)
+    }
+
+    fn folder(name: &str, file_id: u64) -> TreeEntry {
+        entry(name, true, file_id)
+    }
+
+    fn fake_root() -> RulePath {
+        PATH_RULES.parse(&fake::path_of(PATH_RULES, "")).unwrap()
+    }
+
+    fn root_at() -> Location {
+        Location::new(VOLUME, fake_root().parts)
+    }
+
+    /// A new catalog file in a run folder of its own, prepared, with the fake root a library folder.
+    fn on_disk(name: &str) -> PathBuf {
+        let dir = pg_testkit::run_folder("scratch_scan", name).unwrap();
+        let path = dir.join("catalog.sqlite");
+        let c = Catalog::prepare(&path, Versions::current(), PATH_RULES).unwrap();
+        assert!(c.add_root(&root_at()).unwrap());
+        path
+    }
+
+    fn open(path: &Path) -> Catalog {
+        Catalog::open(path, PATH_RULES, Role::Keeper).unwrap()
+    }
+
+    /// [`walk_paced`] of the fake root over `lister`, the tree answering for the disk.
+    fn walk_fake(c: &mut Catalog, ctl: &Control, lister: &mut TreeListing, pacing: Pacing) -> ScanStats {
+        let root = fake_root();
+        let mut holds = lister.holds();
+        walk_paced(c, &root_at(), &root, ctl, lister, &mut holds, pacing).unwrap()
+    }
+
+    /// The catalog's rows of the fake volume's files and links, by identity and place, with their change numbers counted
+    /// from `since` (two catalogs number from where each stood when the walk began).
+    fn rows(path: &Path, since: i64) -> Vec<String> {
+        let raw = open_raw(path, PATH_RULES).unwrap();
+        let mut out: Vec<String> = raw
+            .prepare(
+                "SELECT f.file_ref, f.kind, f.size, f.mtime, f.missing, f.pending, f.unpaired, f.seq - ?1,
+                        f.changed - ?1, f.content_gen
+                 FROM files f JOIN volumes v ON v.id = f.volume WHERE v.serial = ?2 ORDER BY f.file_ref",
+            )
+            .unwrap()
+            .query_map((since, VOLUME.cast_signed()), |r| {
+                let values: Vec<i64> = (0..10).map(|i| r.get(i)).collect::<Result<_, _>>()?;
+                Ok(format!("file {values:?}"))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let links: Vec<String> = raw
+            .prepare(
+                "SELECT f.file_ref, d.path, l.name, l.size, l.mtime, l.missing, l.changed - ?1
+                 FROM links l JOIN files f ON f.id = l.file_id JOIN volumes v ON v.id = f.volume
+                 JOIN folders d ON d.id = l.folder_id
+                 WHERE v.serial = ?2 ORDER BY f.file_ref, d.path, l.name",
+            )
+            .unwrap()
+            .query_map((since, VOLUME.cast_signed()), |r| {
+                let (file_ref, path, name): (i64, Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                let values: Vec<i64> = (3..7).map(|i| r.get(i)).collect::<Result<_, _>>()?;
+                Ok(format!("link {file_ref} {path:?} {name:?} {values:?}"))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        out.extend(links);
+        out
+    }
+
+    fn seq(path: &Path) -> i64 {
+        let raw = open_raw(path, PATH_RULES).unwrap();
+        raw.query_row("SELECT value FROM meta WHERE key = 'seq'", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A first import's relist reads no row per entry (R2), and writes the rows a walk that probes each entry writes. The
+    /// tree's streamed folder (`big`, over the lowered inline bound) holds a hard link's two names on either side of a
+    /// batch commit (the relist writes its batch every 1,024 entries), and another name of a file the walk recorded in an
+    /// earlier folder, which the app rewrites as `big` is listed (a write-back mid-walk). The reference walk begins on a
+    /// catalog that holds one file of another volume (no link, so the folder still settles): not empty, so it probes.
+    #[test]
+    fn a_first_import_skips_the_relists_probes_and_writes_the_rows_a_probing_walk_writes() {
+        let mut big: Vec<TreeEntry> = vec![file("h1.jpg", 9)];
+        big.extend((0..1_100).map(|i| file(&format!("b{i:04}.jpg"), 100 + i)));
+        big.push(file("h2.jpg", 9));
+        big.push(file("q.jpg", 7));
+        let tree = vec![("", vec![folder("big", 20), folder("a", 21)]), ("a", vec![file("p.jpg", 7)]), ("big", big)];
+        let pacing = Pacing {
+            batch: 1,
+            renew_every: RENEW_EVERY,
+            workers: 0,
+            frames_ram: FRAMES_RAM,
+            inline_entries: 100,
+            ahead_entries: AHEAD_ENTRIES,
+        };
+        let walked = |name: &str, probes: bool| {
+            let path = on_disk(name);
+            if probes {
+                open_raw(&path, PATH_RULES)
+                    .unwrap()
+                    .execute_batch(
+                        "INSERT INTO volumes(serial) VALUES (424242);
+                         INSERT INTO files(volume, file_ref, kind, size, mtime, pending, seq, changed, content_gen)
+                         VALUES ((SELECT id FROM volumes WHERE serial = 424242), 1, 1, 1, 1, 1, 0, 0, 1);",
+                    )
+                    .unwrap();
+            }
+            let since = seq(&path);
+            let hook_path = path.clone();
+            let mut lister = TreeListing::under(PATH_RULES, VOLUME, &tree).on_listing("big", move || {
+                let other = open(&hook_path);
+                let p = state::file_id(&other, "p.jpg").unwrap();
+                state::change_mtime(&other, p, 999).unwrap();
+            });
+            let mut c = open(&path);
+            let stats = walk_fake(&mut c, &Control::new(), &mut lister, pacing);
+            assert!(stats.complete);
+            drop(c);
+            ((stats.files, stats.changed), rows(&path, since))
+        };
+        let (skipped, skipped_rows) = walked("first-import-no-probes", false);
+        let (probed, probed_rows) = walked("first-import-probes", true);
+        assert_eq!(skipped, probed);
+        assert_eq!(skipped_rows, probed_rows);
+        assert!(skipped_rows.iter().any(|r| r.starts_with("link 7 ") && r.contains("999")), "the write-back is kept");
+        assert_eq!(skipped_rows.iter().filter(|r| r.starts_with("link 9 ")).count(), 2, "both names of the hard link");
+    }
+
+    /// A first import stopped as the app closes leaves the indexes it set aside owed (R6: its builds stop with it), the
+    /// next start leaves them to the walk that continues the import (its folder's scan is asked for), and that walk keeps
+    /// them aside while it walks and makes them at its end.
+    #[test]
+    fn a_stopped_first_import_leaves_its_indexes_to_the_walk_that_continues_it() {
+        let path = on_disk("first-import-stopped-continued");
+        open(&path).request_scan(&root_at()).unwrap();
+        let tree = vec![
+            ("", vec![folder("a", 20), folder("b", 21), folder("c", 22)]),
+            ("a", vec![file("a.jpg", 1)]),
+            ("b", vec![file("b.jpg", 2)]),
+            ("c", vec![file("c.jpg", 3)]),
+        ];
+        let mut c = open(&path);
+        let ctl = Arc::new(Control::new());
+        let stopping = ctl.clone();
+        let mut lister = TreeListing::under(PATH_RULES, VOLUME, &tree).on_listing("b", move || stopping.request_stop());
+        let stopped = walk_fake(&mut c, &ctl, &mut lister, pacing_of(BATCH, RENEW_EVERY));
+        assert!(!stopped.complete);
+        assert!(c.walks_ready().is_err(), "owed: the stop stopped the builds");
+        assert_eq!(c.indexes_built(), 0);
+        drop(c);
+
+        let prepared = Catalog::prepare(&path, Versions::current(), PATH_RULES).unwrap();
+        assert!(prepared.walks_ready().is_err(), "the start leaves them to the walk that continues the import");
+        drop(prepared);
+
+        let gated = Arc::new(std::sync::Mutex::new(None));
+        let (gated_in, path_in) = (gated.clone(), path.clone());
+        let mut lister = TreeListing::under(PATH_RULES, VOLUME, &tree)
+            .on_listing("b", move || *gated_in.lock().unwrap() = Some(open(&path_in).walks_ready().is_err()));
+        let mut c = open(&path);
+        let complete = walk_fake(&mut c, &Control::new(), &mut lister, pacing_of(BATCH, RENEW_EVERY));
+        assert!(complete.complete);
+        assert_eq!(*gated.lock().unwrap(), Some(true), "still set aside while the import continued");
+        assert!(c.walks_ready().is_ok(), "made at the import's end");
+        assert!(c.indexes_built() > 0);
+        let raw = open_raw(&path, PATH_RULES).unwrap();
+        let owed: i64 = raw.query_row("SELECT count(*) FROM deferred_ddl", [], |r| r.get(0)).unwrap();
+        assert_eq!(owed, 0);
     }
 }

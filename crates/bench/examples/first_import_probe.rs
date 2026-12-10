@@ -9,10 +9,17 @@
 //! (`Role::Lane`), so the walk writes through the lane's own settings. The run's log is the app's (`pg_log`), attached
 //! to the run folder: `pg-driver log summary` and `log steps` on it give the walk's steps and statements.
 //!
+//! The library folder's scan is asked for before the walk (`Catalog::request_scan`), as the app asks for it, and its
+//! request is done only when a complete walk ends (`resume` does it): so a walk cut short leaves what the app's would, a
+//! request that the next start's preparation and walk continue the first import for (FAST_FIRST_IMPORT_PLAN R1, R6).
+//!
 //! Options, each a change from today's path:
 //! - `cache=KIB`: the lane connection's page cache, in KiB (today 8,192). The walk raises it to at least
 //!   `pg_scan::WALK_CACHE_KIB` for its run, so only a larger size changes the walk's.
 //! - `drop=NAME,...`: these indexes are dropped before the walk and built after it, each timed with the WAL it wrote.
+//!   `drop=links_mn` is the walk without the name index (M7): its expression calls `path_name_key` per new link, and no
+//!   statement of a first import's walk reads it (the pairing's tiers that name it read fresh rows, which a settled first
+//!   import has none of), so it needs no option of its own.
 //! - `notrig`: the INSERT triggers on `files` and `links` are dropped for the walk (a reference: the catalog is left
 //!   without their state) and put back after it.
 //! - `droptrig=NAME,...`: these triggers alone are dropped for the walk and put back after it, as `notrig` does.
@@ -34,8 +41,13 @@
 //! - `second=N`: after the walk, a second library folder (another volume) of N files is imported into that catalog.
 //! - `pairq`: after everything, the pairing's page query is timed in today's shape and in a join shape.
 //! - `abort=walk:S` or `abort=build:S`: the process ends itself as a crash would, S seconds into the walk or into the
-//!   builds after it (M5). `first_import_probe resume <files> <run folder>` then opens that catalog as the app does at
-//!   startup, checks it, and walks the same tree again, each timed.
+//!   builds after it (M5).
+//! - `stop=walk:S`: the walk is stopped through its control S seconds in, as the app's close stops it: it commits what it
+//!   has, makes none of the indexes it set aside (they stay owed, R6), and the probe ends.
+//!
+//! `first_import_probe resume <files> <run folder>` then opens that catalog as the app does at startup (after `abort=`,
+//! a crash; after `stop=`, a clean stop), checks it, says what it holds and what is owed, and walks the same tree again,
+//! each timed: the continued first import (R1), which takes the owed indexes over and makes them at its end.
 //!
 //! The run folder must not exist (except for `resume`). Nothing outside it is written.
 
@@ -85,7 +97,7 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let usage = "usage: first_import_probe <files> <run folder> [cache=KIB] [drop=NAME,...] [notrig] \
                  [droptrig=NAME,...] [nodefer] [batch=N] [ceiling=MB] [rebuild] \
-                 [abort=walk:S|build:S]\n       first_import_probe resume <files> <run folder>";
+                 [abort=walk:S|build:S] [stop=walk:S]\n       first_import_probe resume <files> <run folder>";
     if args.get(1).map(String::as_str) == Some("resume") {
         let files: u64 = args.get(2).ok_or(usage)?.replace('_', "").parse()?;
         let dir = PathBuf::from(args.get(3).ok_or(usage)?);
@@ -116,6 +128,12 @@ fn main() -> Result<()> {
                     Some(("walk", s)) => Abort::Walk(s.parse()?),
                     Some(("build", s)) => Abort::Build(s.parse()?),
                     _ => return Err(format!("{option}: unknown abort\n{usage}").into()),
+                });
+            }
+            Some(("stop", at)) => {
+                opts.stop_walk = Some(match at.split_once(':') {
+                    Some(("walk", s)) => s.parse()?,
+                    _ => return Err(format!("{option}: unknown stop\n{usage}").into()),
                 });
             }
             None if option == "notrig" => opts.notrig = true,
@@ -163,13 +181,17 @@ fn resume(files: u64, dir: &Path) -> Result<()> {
         raw.query_row("SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM links)", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?;
-    let objects: i64 = raw.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE tbl_name IN ('files', 'links') AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+    let (objects, owed, asked): (i64, i64, i64) = raw.query_row(
+        "SELECT (SELECT count(*) FROM sqlite_schema WHERE tbl_name IN ('files', 'links') AND type IN ('index', 'trigger')
+                 AND sql IS NOT NULL),
+                (SELECT count(*) FROM deferred_ddl),
+                (SELECT count(*) FROM scan_requests)",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     say(format!(
-        "RESUME holds {files_now} files, {links_now} links; {objects} indexes and triggers on files and links"
+        "RESUME holds {files_now} files, {links_now} links; {objects} indexes and triggers on files and links; \
+         {owed} owed; {asked} scans asked for"
     ))?;
     drop_conn(raw);
     let (mut tree, _, _) = generate(&root, files, VOLUME, 0)?;
@@ -191,9 +213,13 @@ fn resume(files: u64, dir: &Path) -> Result<()> {
         stats.changed,
         stats.complete
     ))?;
+    if stats.complete {
+        // As the app's lane does once a complete walk of the library folder ends.
+        catalog.finish_scan_request(&location)?;
+    }
     drop_conn(catalog);
-    // After that walk: the indexes a crashed first import set aside are back (the walk makes them as it begins, once the
-    // dead walk's lease has expired), and none is owed.
+    // After that walk: the indexes the cut-short first import left owed are back (the walk took them over as it began,
+    // once the dead walk's lease had expired, and made them at its end), and none is owed.
     let raw = pg_catalog::fixture::open_raw(&path, RULES)?;
     let (objects, owed): (i64, i64) = raw.query_row(
         "SELECT (SELECT count(*) FROM sqlite_schema WHERE tbl_name IN ('files', 'links') AND type IN ('index', 'trigger')
@@ -219,6 +245,8 @@ struct Opts {
     notrig: bool,
     rebuild: bool,
     abort: Option<Abort>,
+    /// `stop=walk:S`: the walk stopped through its control S seconds in.
+    stop_walk: Option<u64>,
     rescan_pct: Option<u64>,
     second: Option<u64>,
     pairq: bool,
@@ -237,6 +265,8 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     {
         let catalog = Catalog::prepare(&path, Versions::current(), RULES)?;
         catalog.add_root(&location)?;
+        // Asked for as the app asks for it: kept until a complete walk ends (`resume` ends it).
+        catalog.request_scan(&location)?;
     }
     if let Some(pct) = opts.rescan_pct {
         // The first import, of the tree less `pct` percent of its files; the timed walk below is the rescan that finds them.
@@ -304,9 +334,18 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
     }
     drop_conn(raw);
 
-    let ctl = Control::new();
+    let ctl = std::sync::Arc::new(Control::new());
     if let Some(Abort::Walk(seconds)) = abort {
         abort_in(seconds);
+    }
+    if let Some(seconds) = opts.stop_walk {
+        // The app's close: a stop through the walk's control, which ends the walk at its next checkpoint.
+        let stopping = ctl.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            let _ = writeln!(std::io::stdout(), "STOP now");
+            stopping.request_stop();
+        });
     }
     // The WAL's peak during the walk, sampled from its file's size.
     let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -376,9 +415,15 @@ fn run(files: u64, dir: &Path, opts: &Opts) -> Result<()> {
         Ok(())
     };
     exec("PRAGMA wal_checkpoint(TRUNCATE)")?;
-    say(format!("after the walk: catalog {} MB", mb(file_len(&path))))?;
+    let owed: i64 = raw.query_row("SELECT count(*) FROM deferred_ddl", [], |r| r.get(0))?;
+    say(format!("after the walk: catalog {} MB; {owed} indexes owed", mb(file_len(&path))))?;
     for (name, sql) in &held {
         build(&exec, &path, name, sql)?;
+    }
+    if opts.stop_walk.is_some() && !stats.complete {
+        // Stopped as the app's close stops it: what it left is `resume`'s to continue.
+        say("STOPPED: `first_import_probe resume` continues this first import".to_string())?;
+        return Ok(());
     }
     if rebuild {
         let mut st = raw.prepare(

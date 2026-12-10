@@ -4,8 +4,9 @@
 //! A [`UnitScope`] sets the thread's current unit, so the subscriber can tag the thread's events with it and the trace
 //! stream can tag its records, and opens a breakdown of the steps closed under it (`breakdown`). When the scope closes,
 //! its class has `outlier_ms` above zero and the unit took at least that long, one `info` event is emitted (target
-//! `pg_span::unit`, message `<class>.slow`) with the unit, its label, its time, its CPU time and the breakdown. The label
-//! closure runs only then, so a fast unit costs no formatting.
+//! `pg_span::unit`, message `<class>.slow`) with the unit, its label, its time, its CPU time, its pauses and the
+//! breakdown. The label closure runs only then, so a fast unit costs no formatting. A unit's time leaves out the user's
+//! pauses its thread waited on while it was open ([`unit_paused`]).
 
 use std::time::Duration;
 
@@ -15,6 +16,14 @@ use crate::names;
 use crate::tally::{Class, Owner, TallyHandle, Timer};
 use crate::trace::{self, TraceOp};
 use crate::unit::{self, Unit};
+
+/// The calling thread waited `dur` on a user's pause: kept out of the time of every unit open on it (F21). The unit's
+/// tally, its trace record and its outlier check see its time less its pauses, and a slow unit's record names them
+/// (`paused_ms`), so a folder the user paused in is not reported slow for the pause. The caller still counts the pause
+/// where it belongs (the walk's `scan.paused`).
+pub fn unit_paused(dur: Duration) {
+    breakdown::paused(clock::ns_of(dur));
+}
 
 /// Records that the unit `from` became `to` (the scan's identity of a file became its catalog id): one pair of trace
 /// records, so a reader can follow a file from its listing to its thumbnail. Nothing when the trace stream is off.
@@ -76,6 +85,9 @@ impl Drop for UnitScope<'_> {
         let breakdown = breakdown::close_frame(self.previous_level);
         unit::replace_current(self.previous);
         let class = self.timer.class();
+        // The pauses inside the unit are not its time (`unit_paused`).
+        let paused = Duration::from_nanos(breakdown.as_ref().map_or(0, Frame::paused_ns));
+        self.timer.exclude(paused);
         let finished = self.timer.finish();
         let Some(dur) = finished.dur else { return };
         if trace::enabled() {
@@ -87,7 +99,7 @@ impl Drop for UnitScope<'_> {
     }
 }
 
-/// The outlier event of a slow unit.
+/// The outlier event of a slow unit: its time is without its pauses, which are given apart (`paused_ms`).
 fn report_slow(
     class: Class,
     unit: Unit,
@@ -98,6 +110,7 @@ fn report_slow(
 ) {
     let label = label();
     let steps = breakdown.map(Frame::text).unwrap_or_default();
+    let paused_ms = clock::ms_of_ns(breakdown.map_or(0, Frame::paused_ns));
     let (_, id, id2) = unit.parts();
     let ms = dur.as_secs_f64() * 1000.0;
     // Not measured (the class does not read CPU, or the platform cannot): NaN, which the record writes as null.
@@ -110,6 +123,7 @@ fn report_slow(
         label = label.as_str(),
         ms,
         cpu_ms,
+        paused_ms,
         steps = steps.as_str(),
         "{}.slow",
         class.name

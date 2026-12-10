@@ -31,6 +31,7 @@ This ledger is the status record for the plan. One row per step; a step that is 
 | 4.7 | `MountWatch::legend` | Not done | absent at HEAD | — |
 | 4.8 | `stop` joins the add-folder thread | Not done | the thread is detached, so `stop` does not join it (not re-checked at HEAD) | — |
 | 4.9 | A test of the desktop "off the GUI thread" assertion | Not done | untested | — |
+| 4.10 | A mounted volume with no catalog row is not named and not owed; the names pass is woken when a walk may have made its row | Done 2026-12-09 | The E: import of 2026-12-09 (`FAST_FIRST_IMPORT_PLAN.md` M6): 98 write transactions in 14 min naming 5 volumes with no row (`rows: 0`), retried every 60 s. `names_due` (`crates/app/src/mount_watch.rs`) leaves such a volume out; a write that changes no row of an existing volume owes nothing; `MountWatch::volume_rows_changed`, called by `add_folder` and by a `watch_walks` thread on each `Change::Scanned`; tests `a_mounted_volume_with_no_row_has_no_name_due_and_a_row_that_differs_has`, `a_volume_with_no_row_is_named_once_a_walk_makes_its_row` | A library hook for a new volume row, in place of the thread |
 | 4.10 | A test of the activation refresh | Not done | untested | — |
 | 4.11 | The reachability and writeback texts as keys in `text.ftl` | Not done | not keys in `text.ftl` | — |
 | **5 Consumers re-render on a drive change** | | | | |

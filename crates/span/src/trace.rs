@@ -334,6 +334,21 @@ pub fn trace(name: &'static str, value: u64) {
     }
 }
 
+/// One trace record on the calling thread: `name` with `value`, tagged with `unit` rather than the thread's current unit
+/// (an event about a unit the thread is not working in: a folder offered, or a listing dropped, by the scan's look-ahead).
+/// A no-op while the stream is off. When the thread's ring is full, waits for the drain (see the module notes).
+pub fn trace_unit(name: &'static str, unit: Unit, value: u64) {
+    if enabled() {
+        emit(TraceOp::Event, names::code(name), Some(unit), value);
+    }
+}
+
+/// Whether the trace stream is on: one relaxed load, for an emitter to skip the work of a record (an id to compute)
+/// while it is off.
+pub fn trace_enabled() -> bool {
+    enabled()
+}
+
 /// Turns the trace stream on or off. Off releases every writer waiting on a full ring.
 pub fn set_trace_enabled(on: bool) {
     ENABLED.store(on, Ordering::SeqCst);

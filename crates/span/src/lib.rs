@@ -16,10 +16,12 @@
 //!   fixed-depth stack while it runs, so the watchdog sees a long step before it ends. Waits name their reason
 //!   ([`idle_for`], [`parked_for`]).
 //! - Units ([`UnitScope`], [`unit_here`], [`current_unit`], [`link_units`]): the file, folder or batch a thread works
-//!   on, its step breakdown, and the outlier event of a slow one.
+//!   on, its step breakdown, and the outlier event of a slow one. A user's pause ([`unit_paused`]) is kept out of a
+//!   unit's time.
 //! - [`live()`]: a span's `items`, `bytes`, `failed` and `total` as cheap atomic adds the watchdog reads while it runs.
 //! - Flows ([`Class::flow`], [`balance`]): counts through a stage, with a balance the subscriber checks at close.
-//! - The trace stream ([`trace()`], [`drain_traces`]): fixed-width binary records per file, in per-thread rings.
+//! - The trace stream ([`trace()`], [`trace_unit`], [`drain_traces`]): fixed-width binary records per file, in
+//!   per-thread rings.
 //! - [`sql_stat`]: the per-statement SQL profile, as nested tallies; [`sql_reprepared`]: the recompiles before a run, as
 //!   flows.
 //!
@@ -63,10 +65,10 @@ pub use tally::{
 };
 pub use trace::{
     RING_RECORDS, TRACE_RECORD_BYTES, TraceChunk, TraceOp, TraceRecord, TraceRecords, decode_trace, drain_traces,
-    set_trace_enabled, trace, trace_names, trace_waits, wait_traces,
+    set_trace_enabled, trace, trace_enabled, trace_names, trace_unit, trace_waits, wait_traces,
 };
 pub use unit::{Unit, current_unit};
-pub use unit_scope::{UnitScope, link_units, unit_here};
+pub use unit_scope::{UnitScope, link_units, unit_here, unit_paused};
 
 /// Declares a span with the standard counters (`items`, `bytes`, `failed`, `paused_ms`, `total`) as Empty fields, then
 /// the caller's fields. The level may be a runtime value, as `tracing`'s macros accept.
@@ -321,6 +323,44 @@ mod integration {
         let ms: f64 = event.field("ms").unwrap().parse().unwrap();
         assert!(ms >= 20.0);
         assert_eq!(event.field("cpu_ms"), Some("NaN"), "a class that does not read CPU has no CPU time");
+    }
+
+    /// A user's pause inside a unit is not the unit's time (F21): a unit whose time is mostly a pause is not reported
+    /// slow, its tally leaves the pause out, and an outer unit leaves it out too; a slow unit names its pauses apart.
+    #[test]
+    fn a_pause_inside_a_unit_is_kept_out_of_its_time() {
+        const UNIT: Class = Class::nested("test.pause.folder").outlier_ms(40);
+        const OUTER: Class = Class::nested("test.pause.outer").outlier_ms(1_000);
+        let pause = Duration::from_millis(80);
+        let events = with_layer(|| {
+            let pass = tracing::info_span!("test.pause.pass", tally_scope = true);
+            let _entered = pass.enter();
+            {
+                let _outer = unit_here(OUTER, Unit::Batch(1), &String::new);
+                let _paused = unit_here(UNIT, Unit::Folder(1), &String::new);
+                let began = std::time::Instant::now();
+                std::thread::sleep(pause);
+                unit_paused(began.elapsed());
+            }
+            {
+                let _slow = unit_here(UNIT, Unit::Folder(2), &String::new);
+                std::thread::sleep(pause);
+                unit_paused(Duration::from_millis(20));
+            }
+            let paused = totals_of(&pass, "test.pause.folder").unwrap();
+            assert_eq!(paused.count, 2);
+            // The slow unit is the longest (60 ms of work at least), so the other is the total less the longest.
+            assert!(paused.total_ms - paused.max_ms < 40.0, "the paused unit's time leaves its pause out: {paused:?}");
+            let outer = totals_of(&pass, "test.pause.outer").unwrap();
+            assert!(outer.total_ms < 40.0, "the outer unit leaves the inner one's pause out too: {outer:?}");
+        });
+        let slow: Vec<&Seen> = events.iter().filter(|e| e.target == "pg_span::unit").collect();
+        assert_eq!(slow.len(), 1, "only the unit that worked 60 ms is slow: {events:?}");
+        assert_eq!(slow[0].field("unit"), Some("2"));
+        let paused_ms: f64 = slow[0].field("paused_ms").unwrap().parse().unwrap();
+        assert!((paused_ms - 20.0).abs() < 1e-6, "its pause is given apart: {paused_ms}");
+        let ms: f64 = slow[0].field("ms").unwrap().parse().unwrap();
+        assert!(ms >= 40.0, "its time is its work: {ms}");
     }
 
     #[test]

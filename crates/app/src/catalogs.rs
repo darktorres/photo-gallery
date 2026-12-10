@@ -81,9 +81,25 @@ impl Catalogs {
     /// Close the pooled connections, then the keeper, so the last connection to the file deletes its WAL. Returns the
     /// keeper's error when it could not close (the pooled connections' errors are not reported). After this every
     /// [`Catalogs::with_catalog`] is refused.
-    pub(crate) fn close(&self) -> Option<pg_catalog::Error> {
+    ///
+    /// `job_running`: the library's job outlived its stop and still has its own connections open. Each close's merge would
+    /// then wait out the busy timeout on the job's readers and still not finish (IMPORT_FAILURES row B), so the
+    /// connections are dropped without it, and the log is merged by the job's own end or at the next open. Said once
+    /// (`catalog.close`, info).
+    pub(crate) fn close(&self, job_running: bool) -> Option<pg_catalog::Error> {
         let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
         *open = false;
+        if job_running {
+            let pooled = self.pool.drain().len();
+            let keeper = self.keeper.lock().unwrap_or_else(PoisonError::into_inner).take().is_some();
+            tracing::info!(
+                pooled,
+                keeper,
+                "catalog.close: the job is still running, so the connections closed without merging the log (the merge \
+                 would wait on the job's connections); the next open merges it"
+            );
+            return None;
+        }
         for catalog in self.pool.drain() {
             if let Err(e) = catalog.close() {
                 pg_platform::diag::failure("pooled_catalog_not_closed", &e.to_string());
@@ -91,5 +107,45 @@ impl Catalogs {
         }
         let keeper = self.keeper.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         keeper.close().err()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use pg_platform::native::PATH_RULES;
+
+    use super::*;
+
+    // A close beside a job that outlived its stop does not wait on the job's connection for a merge it could not finish: it
+    // returns well within the busy timeout the merge would wait out, borrows are refused after it, and what was written is
+    // kept (the log is merged at the next open).
+    #[test]
+    fn a_close_beside_a_running_job_does_not_wait_on_its_connections() {
+        let (dir, layout) = crate::test_support::catalog_home("close-beside-job");
+        let path = layout.catalog_path();
+        let mounts = pg_platform::mounts::Mounts::fixed(MountTable::empty(PATH_RULES));
+        let keeper = Catalog::open_for(&path, PATH_RULES, Role::Pool, "test.keeper").unwrap();
+        let catalogs = Catalogs::new(path.clone(), keeper, mounts);
+        catalogs.with_catalog(|c| c.add_root(&Location::volume_root(7)).map(|_| ())).unwrap();
+        // The job's connection holds a read snapshot: a truncate merge would wait for it to end.
+        let job = pg_catalog::fixture::open_raw(&path, PATH_RULES).unwrap();
+        job.execute_batch("BEGIN; SELECT count(*) FROM volumes;").unwrap();
+        let began = Instant::now();
+        assert!(catalogs.close(true).is_none(), "the close beside the job reports nothing to the user");
+        // Half the catalog's busy timeout (5 s), which the merge would wait out on the job's snapshot.
+        assert!(
+            began.elapsed() < std::time::Duration::from_millis(2500),
+            "the close did not wait on the job: {:?}",
+            began.elapsed()
+        );
+        assert!(catalogs.with_catalog(|c| c.volume_records()).is_err(), "the closed catalog refuses a borrow");
+        job.execute_batch("COMMIT;").unwrap();
+        drop(job);
+        let reopened = Catalog::open_for(&path, PATH_RULES, Role::Pool, "test.reopen").unwrap();
+        assert!(reopened.volume_records().unwrap().iter().any(|r| r.serial == 7), "the write is kept");
+        reopened.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

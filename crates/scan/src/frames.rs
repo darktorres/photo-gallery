@@ -17,10 +17,13 @@
 //! it, and the frame under the top is there to offer; a frame is written to the spill about once or twice.
 //!
 //! **Offers.** The workers' look-ahead (`pool::Pool`) holds jobs for the frames nearest the top of the RAM part only: a
-//! pooled frame is offered when it is pushed and withdrawn once `window` newer offers sit above it, and the frames below
-//! are offered downward as the window frees up, frames loaded back from the spill included (D-1). A spill withdraws the
-//! offers of the frames it moves (none while the window lies in the newer half). The walk takes frames in the same order
-//! whoever lists them: the pool only changes who lists a folder.
+//! pooled frame is offered when it is pushed, and the oldest offers are withdrawn while more than `window` of them wait
+//! for a worker; the frames below are offered downward as the window frees up, frames loaded back from the spill
+//! included (D-1). The window counts the offers still waiting, not those a worker has taken: a frame a worker is listing,
+//! or has listed, leaves room for the next one down, so the workers are not held to the `window` frames nearest the top
+//! while the bound on their listings has room. A spill withdraws the offers of the frames it moves (none while the window
+//! lies in the newer half). The walk takes frames in the same order whoever lists them: the pool only changes who lists
+//! a folder.
 //!
 //! **Relist mark.** A relist pushes its folder's children as it streams the folder; if it fails, they are dropped
 //! ([`Frames::truncate_to`]). The mark it takes first ([`Frames::relist_mark`]) makes a spill close its block at the mark,
@@ -174,12 +177,11 @@ pub(crate) struct Frames<D> {
     ram: Vec<Child>,
     /// The most frames held in RAM before they spill.
     limit: usize,
-    /// The most pooled frames offered to the workers at once (the look-ahead window).
+    /// The most offers of pooled frames waiting for a worker at once (the look-ahead window).
     window: usize,
-    /// The lowest RAM index that is offered: every pooled frame at or above it is in the pool, and none below it is.
+    /// The lowest RAM index that is offered: every pooled frame at or above it was offered to the pool (its offer is
+    /// waiting, or a worker took it), and none below it is.
     lo: usize,
-    /// The pooled frames at or above `lo`: the offers the pool holds for this walk's RAM part.
-    offered: usize,
     /// The spilled frames' blocks, made on the first spill (`stack`).
     spilled: Option<SpillStack>,
     /// The frames in the spilled blocks.
@@ -206,7 +208,6 @@ impl<D> Frames<D> {
             limit: limit.max(1),
             window,
             lo: 0,
-            offered: 0,
             spilled: None,
             spilled_frames: 0,
             relist: None,
@@ -255,8 +256,8 @@ impl<D> Frames<D> {
     }
 
     /// Pushes `child` on the top, a child of the folder the walk is in (the deepest ancestor). A full RAM part spills its
-    /// older half first. A pooled frame is offered to the pool at once, as the new top, and the oldest offer past the
-    /// window is withdrawn.
+    /// older half first. A pooled frame is offered to the pool at once, as the new top, and the oldest offers are
+    /// withdrawn while more than the window wait.
     pub(crate) fn push(&mut self, pool: &Pool, child: Child) -> Result<()> {
         if self.ram.len() >= self.limit {
             self.spill_older_half(pool)?;
@@ -268,7 +269,6 @@ impl<D> Frames<D> {
         self.counts.pushed = self.counts.pushed.saturating_add(1);
         if let Some(job) = offer {
             pool.add(vec![job]);
-            self.offered += 1;
             self.trim(pool);
         }
         Ok(())
@@ -285,10 +285,6 @@ impl<D> Frames<D> {
         }
         while self.ram.len() <= self.low_water() && self.refill()? {}
         let Some(child) = self.ram.pop() else { return Ok(None) };
-        // The popped frame sat at the index the RAM part now has as its length.
-        if child.pooled && self.ram.len() >= self.lo {
-            self.offered = self.offered.saturating_sub(1);
-        }
         self.lo = self.lo.min(self.ram.len());
         while self.ancestors.last().is_some_and(|a| a.pending == 0) {
             self.ancestors.pop();
@@ -344,7 +340,6 @@ impl<D> Frames<D> {
             }
         }
         self.lo = self.lo.min(self.ram.len());
-        self.offered = self.ram.get(self.lo..).unwrap_or(&[]).iter().filter(|c| c.pooled).count();
         let parent = self.ancestors.last_mut().ok_or_else(no_parent)?;
         parent.pending = parent.pending.saturating_sub(dropped);
         pool.discard_children(&parent.job.key);
@@ -376,32 +371,39 @@ impl<D> Frames<D> {
         Some(self.ram.get(index)?.key_under(self.parent_of(index)?))
     }
 
-    /// Withdraws the oldest offers while more than `window` are held: the pooled frame nearest `lo` is no longer offered.
+    /// Withdraws the oldest offers while more than `window` wait for a worker: the pooled frame nearest `lo` is no longer
+    /// offered (one a worker has taken keeps its listing, and the next is withdrawn in its place).
     fn trim(&mut self, pool: &Pool) {
-        while self.offered > self.window {
+        let mut over = pool.offers_waiting().saturating_sub(self.window);
+        while over > 0 {
             let Some(at) = (self.lo..self.ram.len()).find(|&i| self.ram.get(i).is_some_and(|f| f.pooled)) else {
                 break;
             };
             if let Some(key) = self.key_at(at) {
-                pool.withdraw(std::slice::from_ref(&key));
+                over = over.saturating_sub(pool.withdraw(std::slice::from_ref(&key)));
             }
-            self.offered = self.offered.saturating_sub(1);
             self.lo = at + 1;
         }
     }
 
-    /// Offers the pooled frames below `lo`, downward, until the window holds `window` offers or no frame is left in RAM.
+    /// Offers the pooled frames below `lo`, downward, until `window` offers wait for a worker or no frame is left in RAM.
+    /// A frame a worker has listed already is passed over (the pool keeps its listing), and the next one offered.
     fn grow(&mut self, pool: &Pool) {
-        while self.offered < self.window && self.lo > 0 {
-            self.lo -= 1;
-            let job = match (self.ram.get(self.lo), self.parent_of(self.lo)) {
-                (Some(child), Some(parent)) if child.pooled => Some(child.job_under(parent)),
-                _ => None,
-            };
-            if let Some(job) = job {
-                pool.add(vec![job]);
-                self.offered += 1;
+        loop {
+            let room = self.window.saturating_sub(pool.offers_waiting());
+            if room == 0 || self.lo == 0 {
+                return;
             }
+            let mut jobs = Vec::new();
+            while jobs.len() < room && self.lo > 0 {
+                self.lo -= 1;
+                if let (Some(child), Some(parent)) = (self.ram.get(self.lo), self.parent_of(self.lo))
+                    && child.pooled
+                {
+                    jobs.push(child.job_under(parent));
+                }
+            }
+            pool.add(jobs);
         }
     }
 
@@ -443,7 +445,6 @@ impl<D> Frames<D> {
             .filter_map(|i| self.key_at(i))
             .collect();
         pool.withdraw(&keys);
-        self.offered = self.offered.saturating_sub(keys.len());
         self.lo = self.lo.saturating_sub(half);
         // Where the relist's mark falls in the frames moved, if it does: the block closes there.
         let boundary = self
@@ -587,7 +588,8 @@ fn narrow(units: Vec<u16>) -> Result<Vec<Unit>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pool::AHEAD_ENTRIES;
+    use crate::job::{Listed, Outcome};
+    use crate::pool::{AHEAD_ENTRIES, OFFER_WINDOW, Reached};
     use pg_model::rules::Path as RulePath;
 
     /// The root's frame: D:\r, on volume 3, device 7.
@@ -737,7 +739,7 @@ mod tests {
         pool.withdraw(&[vec![u64::MAX - 1], vec![u64::MAX - 2], vec![u64::MAX - 3]]);
         let (taken, _) = pool.claim(&control).expect("a folder is offered");
         assert_eq!(taken.key, f0);
-        pool.deliver(taken, crate::job::Outcome::Streamed);
+        pool.deliver(taken, crate::job::Outcome::Streamed, Vec::new());
         for i in 4..9u64 {
             frames.push(&pool, child(&format!("f{i}"), 100 + i, i)).unwrap();
         }
@@ -773,7 +775,7 @@ mod tests {
             let (taken, _) = pool.claim(&control).expect("a child is offered");
             assert!(taken.key.starts_with(&relisted.job.key));
             frames.truncate_to(&pool, mark).unwrap();
-            pool.deliver(taken, crate::job::Outcome::Streamed);
+            pool.deliver(taken, crate::job::Outcome::Streamed, Vec::new());
             assert_eq!(frames.count(), 1, "limit {limit}");
             assert_eq!(frames.counts().dropped, 12);
             let c = frames.counts();
@@ -857,6 +859,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An inline listing of `entries` entries: it weighs `entries + 1`.
+    fn listing(entries: usize) -> Outcome {
+        let entry = |i: usize| DirEntry {
+            name: Name::from(format!("e{i}").as_str()),
+            ext: None,
+            file_id: 1,
+            size: 0,
+            mtime: 0,
+            reparse: false,
+            device: None,
+            created: None,
+        };
+        Outcome::Inline(Listed {
+            rows: pg_catalog::FolderRows::default(),
+            entries: (0..entries).map(entry).collect(),
+            ignored: 0,
+        })
+    }
+
+    /// Under a folder of 100,000 subfolders, the look-ahead stays bounded however many frames are pending and spilled.
+    /// The walk takes the subfolders while workers list ahead of it between its folders, each listing of a subfolder
+    /// offering three of its own, which the walk never takes (the folder changed after its listing): the offers waiting
+    /// stay within the window of each kind, the listings held within the bound, and the workers' listings are the walk's
+    /// for most subfolders.
+    #[test]
+    fn the_look_ahead_stays_bounded_under_a_folder_of_100_000_subfolders() {
+        const SUBFOLDERS: u64 = 100_000;
+        const AHEAD: usize = 2_000;
+        const WEIGHT: usize = 5;
+        let pool = Pool::new(AHEAD);
+        let mut frames = walking(&pool, 16_384, OFFER_WINDOW);
+        frames.push(&pool, child("big", 10, 0)).unwrap();
+        let big = frames.pop(&pool).unwrap().unwrap();
+        pool.withdraw(std::slice::from_ref(&big.job.key));
+        let bounded = |pool: &Pool, at: &str| {
+            let st = pool.lock();
+            assert!(st.pending.len() <= OFFER_WINDOW, "{at}: {} of the walk's offers wait", st.pending.len());
+            assert!(st.found.len() <= OFFER_WINDOW, "{at}: {} of the workers' offers wait", st.found.len());
+            assert!(st.held < AHEAD + WEIGHT, "{at}: the listings held weigh {}", st.held);
+        };
+        for i in 0..SUBFOLDERS {
+            frames.push(&pool, child(&format!("d{i}"), 100 + i, i)).unwrap();
+            if i % 1_000 == 0 {
+                bounded(&pool, "pushing");
+            }
+        }
+        assert!(frames.spilled_len() > 0, "the subfolders spilled");
+        let mut from_workers = 0u64;
+        while let Some(frame) = frames.pop(&pool).unwrap() {
+            for _ in 0..6 {
+                let Some((job, _)) = pool.try_claim() else { break };
+                let found = if job.key.len() == 2 {
+                    (0..3).map(|at| child(&format!("p{at}"), 1, at).job_under(&job)).collect()
+                } else {
+                    Vec::new()
+                };
+                pool.deliver(job, listing(WEIGHT - 1), found);
+            }
+            bounded(&pool, "walking");
+            match pool.lock().reach(&frame.job.key, &frame.job.path) {
+                Reached::Listed(_) => from_workers += 1,
+                Reached::Here => {}
+                Reached::Listing(_) => panic!("no listing is in progress"),
+            }
+        }
+        assert_eq!(frames.counts().popped, SUBFOLDERS + 2, "the root, the folder and its subfolders");
+        assert!(from_workers > SUBFOLDERS / 2, "the workers listed {from_workers} subfolders ahead of the walk");
     }
 
     /// A relist that did not fail leaves its children, whatever spilled while it ran.

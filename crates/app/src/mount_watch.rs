@@ -680,8 +680,9 @@ impl MountWorker {
 /// into the rows that differ.
 fn records_run(shared: &Shared, waker: &Waker) {
     let backoff = Backoff::default();
-    // The writes a pass owed (a name whose row does not exist yet, or whose write failed) wait on this timer, so a later pass
-    // makes them; each wait is twice the last, as the mounts worker's retries are.
+    // The work a pass owed (rows it could not read, a name whose write failed) waits on this timer, so a later pass makes it;
+    // each wait is twice the last, as the mounts worker's retries are. A volume with no row is not owed (`names_due`): the
+    // wake when a row may have been made brings its pass.
     let mut owed: Option<Instant> = None;
     let mut failures = 0;
     loop {
@@ -714,7 +715,8 @@ fn records_run(shared: &Shared, waker: &Waker) {
 }
 
 /// One pass of the records worker: loads the catalog's volume rows (publishing them when they changed), and writes the names
-/// the mounted volumes carry. `true` when nothing is owed, that is every name that differs was written.
+/// the mounted volumes carry into their rows. `true` when nothing is owed, that is every name due was written (a mounted
+/// volume with no row has nothing due, and takes no write).
 fn records_pass(shared: &Shared, catalogs: &Catalogs) -> bool {
     let rows = match catalogs.with_catalog(|c| c.volume_records()) {
         Ok(rows) => rows,
@@ -749,33 +751,48 @@ fn records_pass(shared: &Shared, catalogs: &Catalogs) -> bool {
     !owed
 }
 
-/// Writes the name of each mounted volume whose catalog row differs from it (its label, which is empty when it could not
-/// be read, and its GUID path, which is empty when not known). Returns whether a row changed, and whether a name is owed:
-/// a row the catalog does not have yet (the write changes nothing), or a write that failed (`BUSY` among them). An owed
-/// name is written by a later pass.
+/// A name the records worker writes into a volume's row: the volume's serial, its label (`None` when the drive gave none),
+/// and its GUID path (empty when not known).
+type Naming<'t> = (u64, Option<&'t str>, &'t str);
+
+/// The names due: each mounted volume whose catalog row differs from what the drive carries (its label, which is empty
+/// when it could not be read, and its GUID path, which is empty when not known). A volume the catalog has no row for is
+/// not due and not owed: its write would change nothing, yet take the write lock each time (VOLUME_OFFLINE 4.10: 98 write
+/// transactions in 14 minutes for 5 such volumes, retried on the backoff). Its name is written by the pass that follows
+/// the row's making: a folder's add and a walk that changed the catalog wake the records worker
+/// ([`MountWatch::volume_rows_changed`]).
+fn names_due<'t>(table: &'t MountTable, records: &VolumeRecords) -> Vec<Naming<'t>> {
+    let mut due = Vec::new();
+    for mount in table.mounts() {
+        let Some(record) = records.by_serial(mount.volume) else { continue };
+        let label: Option<&str> = (!mount.label.is_empty()).then_some(mount.label.as_str());
+        let guid = mount.guid_path.as_str();
+        let label_differs = label.is_some_and(|l| record.label != l);
+        let guid_differs = !guid.is_empty() && record.guid_path != guid;
+        if label_differs || guid_differs {
+            due.push((mount.volume, label, guid));
+        }
+    }
+    due
+}
+
+/// Writes the names due ([`names_due`]). Returns whether a row changed, and whether a name is owed: a write that failed
+/// (`BUSY` among them), which a later pass makes, on the worker's backoff. A write that changed no row owes nothing: the
+/// row was there when loaded and rows are not deleted, so another writer named it between the load and the write.
 fn name_pass(catalogs: &Catalogs, table: &MountTable, records: &VolumeRecords) -> (bool, bool) {
     let mut wrote = false;
     let mut owed = false;
-    for mount in table.mounts() {
-        let record = records.by_serial(mount.volume);
-        let label: Option<&str> = (!mount.label.is_empty()).then_some(mount.label.as_str());
-        let guid = mount.guid_path.as_str();
-        let label_differs = label.is_some_and(|l| record.is_none_or(|r| r.label != l));
-        let guid_differs = !guid.is_empty() && record.is_none_or(|r| r.guid_path != guid);
-        if !label_differs && !guid_differs {
-            continue;
-        }
-        match catalogs.with_catalog(|c| c.name_volume(mount.volume, label, guid)) {
+    for (volume, label, guid) in names_due(table, records) {
+        match catalogs.with_catalog(|c| c.name_volume(volume, label, guid)) {
             Ok(changed) => {
                 tracing::info!(
-                    volume = mount.volume,
+                    volume,
                     label = label.unwrap_or_default(),
                     guid,
                     rows = changed,
                     "mounts.name: a volume's name was written to its row"
                 );
                 wrote |= changed > 0;
-                owed |= changed == 0;
             }
             Err(e) => {
                 owed = true;
@@ -964,8 +981,20 @@ impl MountWatch {
 
     /// Asks the records worker to load the volume rows again.
     pub fn request_records(&self) {
+        self.wake_records("records_asked");
+    }
+
+    /// A volume's row may have been made: a folder was added (its root's volume), or a walk changed the catalog (a mount
+    /// below a library folder is walked onto its own volume). The records worker loads the rows again and writes the names
+    /// of the mounted volumes that now have one; a volume with no row is not retried on a timer (`names_due`), so this
+    /// wake is what names it.
+    pub fn volume_rows_changed(&self) {
+        self.wake_records("volume_rows");
+    }
+
+    fn wake_records(&self, by: &'static str) {
         if let Some(svc) = lock(&self.records_svc).as_ref() {
-            svc.wake_by("records_asked");
+            svc.wake_by(by);
         }
     }
 
@@ -1163,6 +1192,50 @@ mod tests {
         assert_eq!(table.volume_name(7), "Photos 0007");
         assert_eq!(table.volume_name(0x1234_5678), "Photos 5678");
         assert_eq!(table.volume_name(9), "Backup", "a label that is alone keeps its name");
+    }
+
+    // A mounted volume the catalog has no row for has no name due, so the pass takes no write for it and owes nothing; a
+    // row that differs from the drive is due, and one that matches it (or a drive that gave nothing) is not.
+    #[test]
+    fn a_mounted_volume_with_no_row_has_no_name_due_and_a_row_that_differs_has() {
+        let rules = pg_platform::native::PATH_RULES;
+        // Each mount at its own point (a mount with none is not mounted): `Q:`.. on Windows, `/q`.. elsewhere.
+        let mount = |volume: u64, label: &str, guid: &str| {
+            let letter = char::from(b'p' + u8::try_from(volume).unwrap());
+            let at = if cfg!(windows) { format!("{letter}:") } else { format!("/{letter}") };
+            pg_platform::mounts::Mount {
+                volume,
+                label: label.to_string(),
+                guid_path: guid.to_string(),
+                points: vec![pg_platform::mounts::MountPoint::whole(rules.parse(&at).unwrap())],
+            }
+        };
+        let row = |id, serial, label: &str, guid: &str| VolumeRecord {
+            id,
+            serial,
+            label: label.to_string(),
+            guid_path: guid.to_string(),
+        };
+        let table = MountTable::new(
+            rules,
+            vec![
+                mount(5, "No row", r"\\?\Volume{5}\"),
+                mount(7, "Photos", r"\\?\Volume{7}\"),
+                mount(8, "Same", r"\\?\Volume{8}\"),
+                mount(9, "", ""),
+            ],
+        );
+        let records = VolumeRecords::new(vec![
+            row(1, 7, "Old", r"\\?\Volume{7}\"),
+            row(2, 8, "Same", r"\\?\Volume{8}\"),
+            row(3, 9, "Kept", r"\\?\Volume{9}\"),
+        ]);
+        let due = names_due(&table, &records);
+        assert_eq!(due, vec![(7, Some("Photos"), r"\\?\Volume{7}\")], "only the row that differs is due");
+        assert!(
+            names_due(&table, &VolumeRecords::default()).is_empty(),
+            "with no rows at all nothing is due, so nothing is written or owed"
+        );
     }
 
     /// A source whose sink the test holds: the test reports events through it.

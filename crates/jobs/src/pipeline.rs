@@ -546,11 +546,15 @@ impl Flight {
     }
 }
 
-/// The number a unit is named by in a window's record: a file's or a folder's id, a batch's number, or an identity's file
-/// reference.
+/// The number a unit is named by in a window's record: a file's or a folder's id, a batch's number, a worker listing's
+/// key hash, or an identity's file reference.
 fn unit_number(unit: &pg_span::Unit) -> u64 {
     match unit {
-        pg_span::Unit::File(n) | pg_span::Unit::Folder(n) | pg_span::Unit::Batch(n) | pg_span::Unit::Other(n) => *n,
+        pg_span::Unit::File(n)
+        | pg_span::Unit::Folder(n)
+        | pg_span::Unit::Batch(n)
+        | pg_span::Unit::Listing(n)
+        | pg_span::Unit::Other(n) => *n,
         pg_span::Unit::Identity { file_ref, .. } => *file_ref,
     }
 }

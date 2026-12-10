@@ -34,7 +34,10 @@ pub struct ScanLease<'c> {
     scan: ScanId,
     /// The folder walked.
     root: Location,
-    /// The catalog had no files when the walk began (a first import), as [`ScanLease::set_aside_indexes`] found it.
+    /// The catalog had no files when the walk began (a first import), as [`ScanLease::set_aside_indexes`] found it: the
+    /// walk then reads no row by identity for a name new to an inline folder ([`ScanLease::prior_states`], row L) and
+    /// probes no entry of a relist (`ScanLease::probe`, row R2). Not set on a walk that continues a first import: the
+    /// rows an earlier walk wrote are older than this walk's listings, so their priors are read.
     pub(crate) began_empty: Cell<bool>,
 }
 
@@ -120,4 +123,47 @@ pub(crate) fn release_lease(conn: &Connection, seen: &SeenCount, scan: ScanId) -
         conn.prepare_cached("DELETE FROM scan_leases WHERE id = ?1")?.execute([scan.get()])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use pg_model::ids::FileIdentity;
+    use pg_model::media::Ext;
+    use pg_model::name::Name;
+    use pg_model::rules::PathRules;
+
+    use crate::core::Catalog;
+    use crate::seen::Probe;
+    use crate::test_support::{begin, lease, p, scanned, versions};
+    use crate::types::ScannedFile;
+
+    const RULES: PathRules = pg_platform::native::PATH_RULES;
+
+    /// A first import's relist reads nothing per entry (row R2): where a probe that reads finds the listed file's row and
+    /// says it is unchanged, the walk that began on an empty catalog answers `Changed` with no prior, so it read no row
+    /// (the batch's lookup decides). A walk that did not begin empty reads.
+    #[test]
+    fn a_first_imports_probe_reads_no_row() {
+        let mut c = Catalog::prepare(Path::new(":memory:"), versions(), RULES).unwrap();
+        let root = p(RULES, r"D:\x");
+        let scan = begin(&mut c, &root);
+        assert!(scanned(&mut c, scan, "a.jpg", 10, 100), "the file is recorded");
+        let walk = lease(&mut c, scan, &root);
+        let relist = walk.relist(&root).unwrap();
+        let name = Name::from("a.jpg");
+        let listed = ScannedFile {
+            identity: FileIdentity::new(1, 7),
+            name: &name,
+            ext: Ext::of_name("a.jpg").unwrap(),
+            size: 10,
+            mtime: 100,
+            created: None,
+            prior: None,
+        };
+        assert!(matches!(walk.probe(&relist, &listed).unwrap(), Probe::Unchanged(_)), "a probe that reads finds it");
+        walk.began_empty.set(true);
+        assert_eq!(walk.probe(&relist, &listed).unwrap(), Probe::Changed { prior: None }, "nothing read");
+    }
 }

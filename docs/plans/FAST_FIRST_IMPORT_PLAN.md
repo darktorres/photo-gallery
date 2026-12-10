@@ -38,7 +38,14 @@ in the row.
 | N | The deferred set narrowed to `files_to_import` and `files_present_order` | Built 2026-12-09; measured with T–L | `deferred_ddl::DEFERRABLE`; the gates unchanged (they name what each read needs); the builds' sorts on 4 helper threads (`PRAGMA threads`, `BUILD_THREADS`), set back after | — |
 | 6 | Tracing and docs | Not started | — | — |
 | 7 | Verification | Not started | — | — |
-| M6 | Real E: run with the chosen variant | Not started | — | The user's to start |
+| M6 | Real E: run with the chosen variant | Measured 2026-12-09 (partial: paused, then stopped by closing the app at 12,654,803 of E:'s ~97.6M files) | Run log `D:\PhotoGallery\logs\20261210-004640-694-92672.log` (not in the repo); Results: M6 | A complete run, the user's to start |
+| R1 | A stopped first import continues on its fast path (user decision D7) | Built 2026-12-10; measured | `deferred_ddl::first_walk_continues`: the root has no finished walk, no folder outside it holds a link, and every file is on its volume. Then its next walk takes the stopped walk's owed indexes over (`adopt_orphaned`) and keeps them set aside, and writes settled the new files of the folders it makes (`seen_count::Settling::NewFolders`, chosen by `roots::settling`; `FLUSH_FILES` decides each row's `unpaired`), so its end pairing reads only the rest. L and R2 stay off on a continued walk: a row the stopped walk wrote needs its prior. Tests `pair::a_continued_first_import_ends_as_the_one_the_pairing_decides`, `writers::a_continued_first_import_settles_only_the_new_files_of_the_folders_it_makes`, the `deferred.rs` and `run.rs` tests; Results: the E: proposals | — |
+| R2 | A walk that began on an empty catalog skips the relist's per-entry probe | Built 2026-12-10; measured | `ScanLease::probe` answers `Changed { prior: None }` with no read when the walk began empty (as row L does for `prior_states`); tests `scan_lease.rs` (no row read), `run.rs` (a streamed folder with a hard-link pair across a batch commit and a write-back mid-listing, the same rows with and without probes); Results: the E: proposals | — |
+| R3 | Staging set-based, bounded by the batch | Built 2026-12-10; measured | The stage is held in memory by the transaction and written at the commit in multi-row inserts; `ScanWriter::classify` finds a batch's new identities in one statement per volume, so their records read nothing; a second name of a new file is found in memory; the flush's seen marks are one statement per set. Reopens `NTFS_MFT_SCAN_PLAN.md`'s "seen marks stay per row" for the new rows (recorded there). Test `the_batch_writer_writes_what_the_row_by_row_writer_did` (32 seeds, both path rules); Results: the E: proposals | — |
+| M7 | The inserts' split: the INSERT triggers and `links_mn`, three alternating 1M runs each | Measured 2026-12-10 | Results: the E: proposals (`first_import_probe` `notrig` and `drop=links_mn`) | D8 |
+| R4 | A first import's INSERT-trigger work once per batch | Not started | M7: the triggers are 3.8–5.2 s of a 1M walk of 20–21 s | D8, the user's |
+| R5 | A pipelined writer: the walk decides batch N+1 while batch N commits | Not started | Phase 2 of the E: import ran 32k–42k files/s on one core (Results: M6); blocked today by `temp.scan_seen` being one connection's and `ScanLease` holding the catalog by `&mut` | Judged after R4 (decided 2026-12-09: later) |
+| R6 | A walk stopped for the app's close makes no index; a running build is interrupted | Built 2026-12-10 | `deferred_ddl` runs each build with a watcher that interrupts it at the stop (`sqlite3_interrupt`; the transaction rolls back and the row stays owed); `pg_scan::run` builds only when the walk completed; Prepare (D4) leaves owed rows to a pending walk that continues a first import (R1), and otherwise builds them; test `a_stop_interrupts_the_running_build_and_leaves_it_owed`, `a_first_import_sets_its_indexes_aside_and_makes_them_again_unless_stopped`; `IMPORT_FAILURES_PLAN.md` row B for the close | A preempted complete walk can leave Import gated until the next walk begins |
 
 ## Context
 
@@ -57,8 +64,9 @@ sweep reads E: in 7.8 minutes, so keeping pace with it means about 210k records/
 
 **Measured.**
 
-- **The real import of E:** 2,000–6,500 files/s over 5.4M files, bound by `scan.write_batch`, with link inserts at
-  12–28 µs/row. Run log `D:\PhotoGallery\logs\20261208-181433-720-59472.log` (not in the repo).
+- **The real import of E:** 2,000–6,500 files/s over the first 5.4M files of a run that did not finish, bound by
+  `scan.write_batch`, with link inserts at 12–28 µs/row. Run log `D:\PhotoGallery\logs\20261208-181433-720-59472.log`
+  (not in the repo). The 2026-12-09 run: Results, M6.
 - **Bench A** (DATABASE.md §9): one SQLite file loaded in rowid order without secondary indexes, then the 10 indexes,
   then the triggers. 25M in 179 s; 100M in 604 s (166k rec/s). Each CREATE INDEX runs on one core at about 440 ns/row,
   and tuning the sorter gained at most 9%.
@@ -416,6 +424,80 @@ would be about 820 s in the app's settings (inferred).
   at 100M. Integrity was clean afterwards, and the next walk was a 9.6 s rescan. So step 1 is required before any
   deferral.
 
+### M6, the E: import
+
+A first import of E: (a 24 TB SATA HDD, ST24000NM001H) into an empty catalog, 2026-12-09, paused at 592 s, then stopped
+by closing the app. Run log `D:\PhotoGallery\logs\20261210-004640-694-92672.log` (the name is UTC), with its `.trace`
+and `.stacks` (not in the repo), read with `pg-driver log summary|steps|units|open` and `log trace --summary`. Citations
+in this section and in rows R1–R6 and M7 are at `41071774`. Times are the app's clock.
+
+- **The run.** The walk ran from 8.2 s to the pause at 592.3 s (584 s); its 816.9 s include 232.7 s paused. 12,654,803
+  files in 27,435 folders, of E:'s ~97.6M (`NTFS_MFT_SCAN_PLAN.md:138`). The close stopped it at a folder boundary,
+  nothing marked missing. The two set-aside indexes were built during the close (`files_present_order` 6.9 s,
+  `files_to_import` 6.2 s), both committed; the close's checkpoint merged every frame (no WAL left).
+- **Phase 1, to 335 s: listing.** 3.3M files at 2.3k–19.4k/s, 0.23–1.04 cores. Of its 327 s the walk waited 178.6 s
+  for a listing, listed 76.7 s itself (3,054 folders) and wrote 66.1 s. About 140–156 s fell in windows with every
+  worker busy on cold listings (20–250 ms each, opens 6–34 ms: the disk seeking); about 99 s in windows where workers sat
+  idle or listed folders again that the look-ahead had dropped (from the cache, 1.1–1.4 ms each).
+- **Phase 2, 335–592 s: the writer, on one core.** 9.0M files at 32k–42k/s (0.93–1.15 cores; batch writes 18.7–24.0 s
+  of each 30), against the ~210k records/s goal (Context). The walk held the write lock 242 s of its 584 s.
+- **Per row,** as in the probe: links 7.6 µs, files 3.6 µs (the probe 3.6–3.9), staging 4.4 µs (`scan.batch_record`;
+  the probe 4.6–4.8): `scan_new` insert 15.6 s, identity lookup 13.8 s, staged check 6.1 s, 19.6 s outside SQL; seen
+  marks 11.6 s; 8,854,998 relist probes, every one a miss, 40.4 s. The catalog was 4.49 GB at 609 s, before the index
+  builds: ≈355 B per file, against ≈229 B in the probe measured the same way; the cause is not tested.
+- **The look-ahead** (`BOUNDED_MEMORY_PLAN.md` 3.1.4a): 118,421 worker listings for 24,381 used, 93,991 dropped
+  (`scan.ahead_dropped`, published only at the walk's end), 47.7M entries read for 12.7M; 121,591 folder opens, 297.8 s;
+  27,434 waits for a listing (p90 ≤33 ms, longest 4.8 s). 117 folders over `INLINE_ENTRIES` (8.85M entries) were
+  listed twice; Wallhaven (1,031,053 entries) held a worker about 73 s from 9 s, though the walk never waited on that
+  listing. Slow folders: Wallhaven 28.5 s, `E:\Wow!™\Wallha` 14.1 s, Tumblr and Instagram folders 5–8 s, and 14 of
+  3–5 s with no name in the log (three of them waiting on a listing).
+- **WAL:** 67–496 MB in the snapshots; 8 ceiling waits (537–544 MB, from 240 s), 7.3 s; the writeback drain's
+  checkpoints cost 1.1–1.5 s each in phase 2 (12.55 s).
+- **Sound:** private memory 292–351 MB from minute 2 while the catalog grew to 4.5 GB; the pause took effect within
+  0.2 s.
+- **Elsewhere:** two `ui.dispatch_slow` on `Library` (823 ms at 96 s, 144 ms at 186 s) while `ui.lag_ms` read 0–1 ms
+  (`GUI_THREAD_PLAN.md`); 98 volume-name write transactions that changed no row (`VOLUME_OFFLINE_PLAN.md` 4.10); six
+  warnings: the three ceiling waits, "main thread not ticking", "background job still running at exit" and
+  `pooled_catalog_not_closed` (the close: row R6 and `IMPORT_FAILURES_PLAN.md` row B).
+- **What the next start does:** it walks `E:\` again from the top on a catalog that is no longer empty, so every
+  first-import speedup is off (V2, L, step 3, the skipped pairing): ≈1.9 h for the remaining ~85M at the probe's rates
+  against ≈39 min. Row R1.
+- **The 2026-12-08 "5.4M files"** (Context) was a partial run: another that day was stopped at 14.0M
+  (`IMPORT_TRACING_PLAN.md:102-105`).
+- **Not proposed:** the worker count on an HDD (`MULTI_DRIVE_LANES_PLAN.md` N2, open) and the MFT read (its own plan:
+  the cost rule picks it for E: only where the helper elevates, after its probe walk). The walk stays for first scans
+  without elevation, the 3.9 fallback, verification walks, detachable volumes and Linux, and both sources share the
+  write path.
+
+### The E: proposals, measured (2026-12-10, 1M, idle machine)
+
+`first_import_probe` at 1M, HEAD `41071774` (`D:\pg-measure\fip\bin-41071774`) against the build with R1–R3, R6,
+`BOUNDED_MEMORY_PLAN.md` 3.1.4b–c and the tracing rows, alternating (`D:\pg-measure\fip\r10`, `r10b`, `r10c`).
+
+| Run | Walk, s | Notes |
+|---|---|---|
+| First import, HEAD | 27.3, 25.1, 26.4, 26.8, 25.0, 25.1 | |
+| First import, new | 21.1, 20.1, 20.3, 21.0, 21.0, 19.8 | −5 s (−20%) |
+| New, `notrig` (M7) | 16.0, 15.8, 16.0 | the triggers: 3.8–5.2 s |
+| New, `drop=links_mn` (M7) | 18.8, 18.6, 18.8 | the index: 1.0–2.4 s; catalog 220 MB against 253 |
+
+- **Where the 5 s went** (one run each, the walk's steps): staging (`scan.batch_record`) 4.46 → 0.65 s and
+  `scan.write_batch` 20.6 → 17.4 s (R3); the relist's probes 1.40 → 0.02 s and the relist 1.62 → 0.18 s (R2); the walk's
+  waits for a listing 0.34 → 0.04 s and the folders it listed itself 139 → 25 (3.1.4b).
+- **A first try of 3.1.4b was 6 s slower than HEAD** (30.4–33.5 s): the workers' own offers made room like the walk's, so
+  a guess ahead of the walk dropped listings it would take (1,862 at 1M, none at HEAD), and the parked folders made every
+  worker's claim read them under the pool's lock; the walk's `scan.pop` took 4.3 s and `scan.consume` 3.1 s. Only the
+  walk's offers make room now (`PoolState::make_room`).
+- **A first import cut short 12 s in, then continued (R1)**, two runs each. HEAD, after a crash: the next walk wrote the
+  rest (462,758 files) in 12.3 s of batches and paired them in 12.6 s (53.7 µs per file), after the dead walk's lease
+  (60 s). New, after the app's close (`stop=walk:12`): the indexes were left owed (R6), and the next walk wrote the rest
+  (286,559) in 5.4 s with no pairing (18.8 µs per file, as a first import's 17.3), 11.9–12.3 s in all with the 718,441
+  files it found again; after a crash, 17.3 µs per file, after the lease. E:'s remaining ~85M at these rates: about 26 min
+  of writing instead of about 76 (synthetic; the walk lists no disk).
+- **Not measured here:** the look-ahead on a disk (the synthetic listing waits on nothing; the deep-tree test
+  `the_workers_list_a_deep_tree_ahead_of_the_walk_down_every_level` is its evidence so far), and the close (R6, row B of
+  `IMPORT_FAILURES_PLAN.md`) in the app.
+
 ### WAL
 
 The walk and the pairing don't hold the WAL under D18's ceiling: only `WriteBatch` does (`batch.rs:134`; used by the
@@ -677,7 +759,7 @@ on an idle machine.
   `sqlite.rs:174-178`), against A's 179 s.
 - **M5:** kill the process (`taskkill`) at each phase at 1M. Record the time to resume, `integrity_check`, the counts
   oracle and what the UI shows.
-- **M6:** the real E: with the chosen variant behind a developer flag. The user starts it.
+- **M6:** the real E: with the chosen variant. The user starts it. Run 2026-12-09, partly (Results: M6).
 
 ## Verification
 
@@ -712,18 +794,31 @@ on an idle machine.
 - **D1:** V1 or V2. *Decided 2026-12-09: V2, built with W.*
 - **D2:** when the mode engages: only on an empty catalog, or from a size estimate from `FSCTL_GET_NTFS_VOLUME_DATA`
   (validated, `NTFS_MFT_SCAN_PLAN.md` row 7.4). *Decided 2026-12-09: only on an empty catalog (a build covers the
-  whole table).*
+  whole table).* Widened by D7: also for a root whose first walk never finished, when its files are the catalog's only
+  ones (row R1).
 - **D3 (V1):** finish or truncate after a crash.
 - **D4:** whether owed builds run in Prepare or in the background. *Decided 2026-12-09: in Prepare.*
 - **The builds and D18** (the Risks' first item). *Decided 2026-12-09: an exception for the owed builds, each followed
   by a TRUNCATE checkpoint; the ceiling holds for every walk, pairing and sweep batch.*
 - **D5 (V1):** how hard links are handled.
 - **D6 (V1):** whether the walk can be preempted.
+- **D7 (R1):** how a stopped first import keeps its fast path: D2 widened to a root whose first walk never completed, or
+  a resume frontier (`NTFS_MFT_SCAN_PLAN.md` row 3.12, not built). D2 was decided on the build's cost alone. *Decided
+  2026-12-09: widen D2.*
+- **D8 (R4):** whether a first import does its INSERT-trigger work once per batch, reversing "the INSERT triggers stay"
+  (decided 2026-12-02: `NTFS_MFT_SCAN_PLAN.md:936`, D1 and V2 above, `DATABASE.md:444`). The basis so far: the INSERT
+  statements' own time, 3.7–5.0 s per million with the triggers against without, an upper bound of ≈47–63 s at 12.65M;
+  whole-walk differences ranged 1.6–10.2 s per million, too noisy to decide on. *Decided 2026-12-09: measure first
+  (M7); the triggers stay meanwhile.* M7, 2026-12-10: 3.8–5.2 s of a 1M walk of 20–21 s (Results: the E: proposals).
+  The decision is owed again.
+- **D9 (`BOUNDED_MEMORY_PLAN.md` 3.1.4c):** whether a folder's first listing stops after `INLINE_ENTRIES + 1` entries, so
+  a folder that fails later ends partly recorded, as a failing relist already does, instead of unreadable with no row.
+  *Decided 2026-12-09: accepted.*
 
 ## Not verified
 
-- How much of the real E: run's 2–6.5k files/s the synthetic results explain. The synthetic walk lists no disk, and the
-  real run was not a first import into an empty catalog throughout.
+- How much of a real run's listing time the synthetic results explain: the synthetic walk lists no disk. The 2026-12-09
+  run's writer phase matches the probe's per-row costs; its listing phase does not compare (Results: M6).
 - The identity re-join's share (M2 (d)): it needs a code change to measure.
 - The 100M figures in Results, which are scaled from 1M and 5M, not measured.
 - Which index the planner takes for the `known` and `probe` subqueries.

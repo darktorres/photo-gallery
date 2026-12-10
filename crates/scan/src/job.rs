@@ -53,10 +53,11 @@ pub(crate) struct Listed {
 pub(crate) enum Outcome {
     /// The folder's rows and entries, both within the inline bound.
     Inline(Listed),
-    /// The folder is too big to keep: it was listed to check it, and the walk relists it.
+    /// The folder is too big to keep: its listing stopped at the first entry past the inline bound (or it was not listed,
+    /// its rows being past the bound), and the walk relists it, meeting any failure after that itself.
     Streamed,
     /// The folder can't be opened or listed: it is unreadable, and the walk records it, with the step that failed (`open`,
-    /// `list`, or `no_id` for an entry with no file ID).
+    /// `list`, or `no_id` for an entry with no file ID), met within the inline bound.
     Unreadable(io::Error, &'static str),
     /// The catalog couldn't be read for the folder: the walk fails.
     Failed(Error),

@@ -249,8 +249,8 @@ impl Pass<Cx<'_>> for Scans {
                 drop(prelude);
                 pg_scan::scan(cx.catalog, &path, &table, &cx.inner.ctl)
             };
-            // A first import's walk made again the indexes it set aside, however it ended: the passes the other lanes
-            // skipped meanwhile can run.
+            // A first import's walk made again the indexes it set aside (at its end, unless it was stopped), or the walk
+            // made those a gone walk left owed (as it began): the passes the other lanes skipped meanwhile can run.
             if cx.catalog.indexes_built() > built_before {
                 cx.inner.hand(Handed::IndexesBuilt);
             }

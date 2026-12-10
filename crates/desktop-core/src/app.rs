@@ -116,7 +116,9 @@ pub fn session() -> pg_app::Session {
     get().reading().session()
 }
 
-/// Stop the background work and say what it couldn't stop. Call after the event loop.
+/// Stop the background work and say what it couldn't stop. Call after the event loop. The app keeps the outcome too: a
+/// job left running makes [`shutdown`] close the catalog connections without the merge it would wait for in vain
+/// (`App::shutdown`). The main thread is parked while it waits here (`App::stop`).
 pub fn stop() {
     if let Some(app) = APP.get()
         && let Err(e) = app.stop()

@@ -1,7 +1,7 @@
 //! A transaction on the catalog ([`Tx`]), which hands out the writers of the scan, the import, the borders, the pairing and
 //! the failure ledger, so a batch of their writes commits together.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use pg_model::ids::ScanId;
 use pg_model::location::Location;
@@ -13,12 +13,13 @@ use crate::core::Catalog;
 use crate::error::Result;
 use crate::seen_count::{Marks, SeenCount};
 use crate::transaction::WriteTx;
-use crate::writers::{AnalysisWriter, BordersWriter, LedgerWriter, PairsWriter, PlaceholderWriter, ScanWriter};
+use crate::writers::{AnalysisWriter, BordersWriter, LedgerWriter, PairsWriter, PlaceholderWriter, ScanWriter, Stage};
 
-/// The write of a scan batch's staged new rows at its commit (`writers::flush_staged`: an `INSERT … SELECT` from
-/// `temp.scan_new`, with the triggers it fires), credited to the nearest scope as the walk's other batch steps are. A
-/// nested step: it runs inside the walk's `scan.batch_flush` (this write and the commit after it, `catalog.tx.commit`),
-/// so it has a name of its own, which a summary does not add to that one's.
+/// The write of a scan batch's staged new rows at its commit (`writers::flush_staged`: the stage's multi-row inserts into
+/// `temp.scan_new`, then an `INSERT … SELECT` per table with the triggers it fires, and the walk's marks of the new rows),
+/// credited to the nearest scope as the walk's other batch steps are. A nested step: it runs inside the walk's
+/// `scan.batch_flush` (this write and the commit after it, `catalog.tx.commit`), so it has a name of its own, which a
+/// summary does not add to that one's.
 const CLASS_BATCH_FLUSH: Class = Class::nested("scan.flush_staged").rollup();
 
 /// A transaction on the catalog. It hands out the writers of the scan, the import, the borders and the failure
@@ -31,8 +32,8 @@ pub struct Tx<'c> {
     marks: Marks,
     /// The connection's count of its walk's marks.
     seen: &'c SeenCount,
-    /// Whether a scan writer staged new rows (`temp.scan_new`), which `commit` writes first.
-    staged: Cell<bool>,
+    /// The new rows the scan writers staged ([`Stage`], held in memory: one batch's), which `commit` writes first.
+    stage: RefCell<Stage>,
 }
 
 impl Catalog {
@@ -45,7 +46,7 @@ impl Catalog {
             rules: self.rules,
             marks: Marks::of_walk(&self.seen),
             seen: &self.seen,
-            staged: Cell::new(false),
+            stage: RefCell::new(Stage::default()),
         })
     }
 }
@@ -55,7 +56,14 @@ impl Tx<'_> {
     /// of each batch the walk writes), which must still be the walk's ([`crate::error::Error::RootRemoved`],
     /// [`crate::error::Error::LeaseLost`]), and resolves the library folder that holds `root`, once, for the folder ledger.
     pub fn scan_writer(&self, scan: ScanId, root: &Location) -> Result<ScanWriter<'_>> {
-        ScanWriter::new(&self.inner, scan, self.rules, root, &self.marks, &self.staged)
+        ScanWriter::new(&self.inner, scan, self.rules, root, &self.marks, &self.stage)
+    }
+
+    /// The tests' oracle of the scan writer's commit: this transaction writes its staged rows, and marks them, row by row
+    /// (`Stage::row_by_row`).
+    #[cfg(test)]
+    pub(crate) fn row_by_row(&self) {
+        self.stage.borrow_mut().row_by_row();
     }
 
     /// The writer of the failure ledger, in this transaction: what a batch failed on is stored with what it made, or
@@ -89,12 +97,14 @@ impl Tx<'_> {
     /// (`writers::flush_staged`: a dropped transaction takes them back with the rest). The walk's marks they made are
     /// counted once it has committed (a transaction that fails or is dropped counts none).
     pub fn commit(self) -> Result<()> {
-        let Tx { inner, marks, seen, staged, .. } = self;
-        if staged.get() {
+        let Tx { inner, marks, seen, stage, .. } = self;
+        let stage = stage.into_inner();
+        if !stage.is_empty() {
             let _flush = pg_span::tally_timer(CLASS_BATCH_FLUSH);
             let _statement = pg_span::in_statement("scan.flush_staged");
-            crate::writers::flush_staged(&inner, &marks)?;
+            crate::writers::flush_staged(&inner, &marks, &stage)?;
         }
+        drop(stage);
         inner.commit()?;
         seen.add(&marks);
         Ok(())

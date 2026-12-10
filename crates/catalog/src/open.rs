@@ -364,12 +364,15 @@ impl<'a> Prepare<'a> {
         });
         drop(migrate);
         brought?;
-        // The indexes a first import's walk set aside and did not make again, its lease gone (a crash): made now, before
-        // the catalog opens (D4). A live walk's are left to it, and the schema check passes them as owed.
-        if !crate::deferred_ddl::orphaned(&conn)?.is_empty() {
+        // The indexes a first import's walk set aside and did not make again, its lease gone (a crash, or a walk stopped
+        // before its builds): made now, before the catalog opens (D4). A live walk's are left to it, and so are those a
+        // walk asked for will take over as it continues the first import (`deferred_ddl::left_to_a_continuation`, R6):
+        // the schema check passes them as owed.
+        let owed = !crate::deferred_ddl::orphaned(&conn)?.is_empty();
+        if owed && !crate::deferred_ddl::left_to_a_continuation(&conn, rules)? {
             progress.phase(PreparePhase::Index);
             pg_span::note("making the indexes a walk set aside");
-            crate::deferred_ddl::build_orphaned(&conn).map_err(|e| {
+            crate::deferred_ddl::build_orphaned(&conn, &|| false).map_err(|e| {
                 Error::step(format!("catalog {}: making the indexes a walk set aside", path.display()), e)
             })?;
         }
@@ -398,13 +401,16 @@ impl<'a> Prepare<'a> {
         apply_settings(&conn)?;
         conn.release_memory()?;
         // The change is made: the catalog's own shared hold takes the exclusive one's place (no other holder can have
-        // come in meanwhile, since the preparer's lock is still held).
+        // come in meanwhile, since the preparer's lock is still held). The note moves on from the marks' step, which is
+        // done: the thread's note outlives the open, and the watchdog would show a later stall of it as that step's.
+        pg_span::note("taking the catalog's shared hold");
         drop(exclusive);
         let live = if memory { None } else { Some(take_shared(path)?) };
         register_gauges();
         register_cache_gauge();
         register_wal_gauge(conn.path());
         let cache = CacheTally::new(&conn);
+        pg_span::note("the catalog is prepared");
         Ok(Catalog {
             _cache: cache,
             conn,

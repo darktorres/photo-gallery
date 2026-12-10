@@ -1019,6 +1019,8 @@ impl qobject::Shell {
 
     /// Emit a signal after this call. Its handler in Main.qml calls back into the shell (the list, the layout, the
     /// selection), which it cannot do inside the call that emitted the signal; so the emission waits for the event loop.
+    /// Its `ui.dispatch` names the call of `later` (`#[track_caller]`), not this one.
+    #[track_caller]
     fn later(self: Pin<&mut Self>, emit: impl FnOnce(Pin<&mut Self>) + Send + 'static) {
         pg_desktop_core::pump::deliver(&self.qt_thread(), emit);
     }

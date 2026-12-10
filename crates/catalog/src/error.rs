@@ -164,11 +164,12 @@ pub enum Error {
         /// What was being done, in words.
         what: &'static str,
     },
-    /// The write-ahead log of the catalog at `path` could not be merged into the file on close, because another connection
-    /// has pages of it open. Its changes stay in the log, which a later checkpoint merges.
+    /// The write-ahead log of the catalog at `path` could not be merged whole into the file: another connection's reads or
+    /// checkpoint kept some of its frames from being moved. Its changes stay in the log, which a later checkpoint merges.
+    /// (A merge that moved every frame and only could not empty the log is not this error.)
     #[error(
-        "catalog {path}: its write-ahead log could not be merged into the file (another connection has it open): its \
-         changes stay in the log"
+        "catalog {path}: part of its write-ahead log could not be merged into the file (another connection was reading \
+         it or merging it): those changes stay in the log, and a later checkpoint merges them"
     )]
     WalNotMerged {
         /// The catalog's path.

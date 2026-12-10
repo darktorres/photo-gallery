@@ -8,10 +8,12 @@
 //! - **Inline** (a folder of at most [`INLINE_ENTRIES`] rows and entries). Its rows are read before its listing, as
 //!   SCAN_OPTIMIZATION Phase F does (`ScanLease::folder_rows_upto`), and its listing is kept in a Vec. The walk decides
 //!   each entry in listing order against those rows: the rows are the folder's state from before the listing.
-//! - **Streamed** (more rows than that, or more entries). The folder is listed twice. The first listing (`gather`, the
-//!   *validate* pass) keeps no entry: its state is O(1), an overflow flag and the no-ID flag, and its I/O result is the
-//!   folder's unreadable result, as today. The second, the *relist*, streams each entry through the per-entry decision in
-//!   listing order (`Walker::relist`), with an identity probe per entry (`ScanLease::probe`) in place of the folder's rows.
+//! - **Streamed** (more rows than that, or more entries). A folder with more rows is not listed first. One with more
+//!   entries is found so by its first listing (`gather`), which stops at the first kept entry past the bound and keeps
+//!   none of them (3.1.4c): a failure it meets before then (an I/O error, an entry with no file ID) leaves the folder
+//!   unreadable, as for an inline folder, and one after it is the relist's. The *relist* streams each entry through the
+//!   per-entry decision in listing order (`Walker::relist`), with an identity probe per entry (`ScanLease::probe`) in
+//!   place of the folder's rows.
 //!
 //! ## Why the per-entry probe keeps Phase F's guarantee
 //!
@@ -29,8 +31,10 @@
 //! ## Failures, stops and pauses
 //!
 //! A relist that fails after it has recorded some entries keeps those rows (deviation 3.1(a)): the batch takes the entries
-//! already streamed, the folder is recorded as unreadable, and the frames the relist pushed are dropped (`truncate_to`), so
-//! there is no descent below it. A stop inside a relist leaves part of the folder recorded (3.1(b)): the batch is written at
+//! already streamed, the folder is recorded as unreadable (`relist_list`, `relist_no_id`), and the frames the relist
+//! pushed are dropped (`truncate_to`), so there is no descent below it and nothing is marked missing. As the first
+//! listing stops past the inline bound, that is how a folder fails after its first [`INLINE_ENTRIES`] entries, whichever
+//! thread listed it first (D9). A stop inside a relist leaves part of the folder recorded (3.1(b)): the batch is written at
 //! the checkpoint, and the walk ends without marking anything missing. Out of space is typed (3.1(c)): see `ScanError`.
 //! A stop also breaks the workers' listings (D-8): a worker's listing reads the pool's stop per entry, so the walk's end
 //! does not wait for a listing it will not take.
@@ -53,8 +57,15 @@
 //!   spill. A worker's
 //!   thread has its own exclusive steps (`scan.worker_open`, `scan.worker_list`), and waits idle with a reason.
 //! - **Units.** Each folder the walk takes is a unit (`scan.folder`, `Unit::Folder` of the walk's ordinal of the folder),
-//!   reported when it took 5 s or more, with its mode, its entries and its path. Each media file is a trace record
-//!   (`scan.file`, its file reference), tagged with its folder's unit.
+//!   reported when it took [`SLOW_FOLDER_MS`] or more (its pauses left out), with its mode, its entries and its path.
+//!   Each media file is a trace record (`scan.file`, its file reference), tagged with its folder's unit. A worker's
+//!   listing is a unit too (`scan.worker_folder`, `Unit::Listing` of the folder's key, `pool::listing_unit`), so its
+//!   steps reach the trace, with its outcome and entries (`scan.worker_inline`, `scan.worker_streamed`, ...).
+//! - **The look-ahead in the trace** (F19). The pool's events, tagged with the folder's listing unit: a folder offered
+//!   (`scan.ahead_offer`), a listing dropped to make room (`scan.ahead_drop`, its weight), and the walk's need of the
+//!   folder (`scan.ahead_need`, how it found it: [`Need`]), after which the walk links the listing unit to its folder
+//!   unit. A wait for a listing (`scan.wait_listing`) then reads as a folder just offered or one dropped and listed
+//!   again (`pg-driver log trace --summary`).
 //! - **Flows.** What the walk counts is a flow of the walk's span, published per folder and every [`CHECK_EVERY`] entries
 //!   of a relist, with its balances declared at the walk's end ([`declare_balances`]): every listed entry is kept, ignored
 //!   or has no ID; every kept entry ends one way; every file is unchanged or in a batch; and so on.
@@ -98,7 +109,7 @@ use crate::pace::{
     BATCH, LOCK_WAIT_WARN, LOCK_WAITS_WARNED, LONG_WAIT, Pacing, RENEW_EVERY, SLOW_BATCH, Start, WARNED_FOLDERS, millis,
 };
 use crate::place::RootAt;
-use crate::pool::{OFFER_WINDOW, Pool};
+use crate::pool::{AHEAD_NEED, CHILDREN_AHEAD, OFFER_WINDOW, Pool, Reached, listing_unit};
 use crate::skip::skipped_name;
 use crate::stats::{RefusedMount, SEEN_ROWS, ScanStats, SeenCount};
 
@@ -121,8 +132,13 @@ const MARK_EVERY: usize = 1_024;
 /// How often the walk, waiting for a worker's listing, looks at its progress.
 const POLL: Duration = Duration::from_millis(100);
 
-/// A folder (`scan.folder`) that took this long is reported with its steps, as a unit outlier.
-const SLOW_FOLDER_MS: u32 = 5_000;
+/// A folder (`scan.folder`) that took this long is reported with its steps and its path, as a unit outlier (F22). One
+/// second: the trace names a folder only by its ordinal, so the folders of 1–5 s, under the first threshold of 5 s, went
+/// unnamed (14 of 3–5 s on E:, 2026-12-09). The trace's folder times there (p90 ≤ 33 ms, p99 ≤ 262 ms over 27k folders)
+/// put at most 1% of the folders (about 270) over 262 ms, so tens of records over 1 s. The log stays bounded whatever the
+/// library: the walk takes its folders one at a time on one thread, and a user's pause is not a folder's time
+/// (`pg_span::unit_paused`), so there is at most one record per second of the walk's work.
+const SLOW_FOLDER_MS: u32 = 1_000;
 
 /// A media file a listing gave, with the catalog's row for its identity as it was then (`prior`).
 struct ListedFile {
@@ -167,8 +183,9 @@ impl Batch {
     }
 }
 
-/// What one listing pass found: the entries (within the inline bound) with the count of the entries it ignored, that the
-/// folder is too big, that an entry has no file ID (the folder can't be read), or that it was stopped.
+/// What a folder's first listing found ([`gather`]): the entries (within the inline bound) with the count of the entries
+/// it ignored, that the folder is too big (the listing stopped at the first kept entry past the bound), that an entry
+/// within the bound has no file ID (the folder can't be read), or that it was stopped.
 pub(crate) enum Gathered {
     Entries { entries: Vec<DirEntry>, ignored: u64 },
     Overflow,
@@ -216,9 +233,12 @@ fn count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// Lists a folder's entries, keeping them up to [`INLINE_ENTRIES`]: past that the folder is only checked (an overflow),
-/// which keeps O(1) state (the no-ID flag and the count of the entries the walk would keep). `beat` runs before each entry
-/// (the lease's renewal and the progress); it breaks the listing when the walk is stopped.
+/// Lists a folder's entries, keeping them up to `inline` ([`INLINE_ENTRIES`] in production). The listing stops at the
+/// first kept entry past that (an overflow: the folder is streamed, and its relist lists it whole), and at the first entry
+/// with no file ID (the folder can't be read): either decides the folder, so reading on would only find what the relist
+/// finds itself (3.1.4c, D9). So a folder's first listing reads at most `inline + 1` kept entries, and a failure past them
+/// (an I/O error, an entry with no file ID) is the relist's, which keeps the rows it recorded before it. `beat` runs before
+/// each entry (the lease's renewal and the progress); it breaks the listing when the walk is stopped.
 pub(crate) fn gather<L: Listing>(
     lister: &mut L,
     dir: &L::Dir,
@@ -227,35 +247,29 @@ pub(crate) fn gather<L: Listing>(
 ) -> io::Result<Gathered> {
     let mut entries: Vec<DirEntry> = Vec::new();
     let mut ignored: u64 = 0;
-    let mut overflow = false;
-    let mut no_id = false;
+    let mut ended: Option<Gathered> = None;
     let flow = lister.each(dir, |e| {
         if beat().is_break() {
+            ended = Some(Gathered::Stopped);
             return ControlFlow::Break(());
         }
         match kept(e) {
-            Kept::NoId => no_id = true,
+            Kept::NoId => {
+                ended = Some(Gathered::NoId);
+                return ControlFlow::Break(());
+            }
             Kept::Ignored => ignored = ignored.saturating_add(1),
-            Kept::Entry(entry) => {
-                if !overflow {
-                    if entries.len() < inline {
-                        entries.push(entry);
-                    } else {
-                        overflow = true;
-                        entries.clear();
-                    }
-                }
+            Kept::Entry(entry) if entries.len() < inline => entries.push(entry),
+            Kept::Entry(_) => {
+                ended = Some(Gathered::Overflow);
+                return ControlFlow::Break(());
             }
         }
         ControlFlow::Continue(())
     })?;
-    if flow.is_break() {
-        return Ok(Gathered::Stopped);
-    }
-    if no_id {
-        return Ok(Gathered::NoId);
-    }
-    Ok(if overflow { Gathered::Overflow } else { Gathered::Entries { entries, ignored } })
+    // Each break says why (`ended`); a listing that ran to its end kept its entries.
+    debug_assert!(flow.is_continue() || ended.is_some(), "a listing broke with no reason");
+    Ok(ended.unwrap_or(Gathered::Entries { entries, ignored }))
 }
 
 /// The error of a folder an entry of which has no file ID.
@@ -282,8 +296,9 @@ impl ListTallies {
 }
 
 /// Lists folder `job`, opened already as `dir` or opened here: its rows, read before the listing when they are within
-/// the inline bound (`rows`), and its entries. What the walk consumes. The open, the rows and the listing are timed in
-/// `tallies` (the listing's items are the entries it gave).
+/// the inline bound (`rows`), and its entries. What the walk consumes. A folder whose rows are past the bound is streamed
+/// whatever its listing holds, and its relist meets its failures itself (3.1.4c), so it is neither opened nor listed here.
+/// The open, the rows and the listing are timed in `tallies` (the listing's items are the entries it gave).
 #[expect(clippy::too_many_arguments, reason = "the listing's state: each part is its own argument")]
 fn unit<L: Listing>(
     lister: &mut L,
@@ -295,6 +310,14 @@ fn unit<L: Listing>(
     beat: &mut dyn FnMut() -> ControlFlow<()>,
     tallies: &ListTallies,
 ) -> Outcome {
+    let rows = {
+        let _rows = tallies.folder_rows.timer();
+        match rows(&job.path) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return Outcome::Streamed,
+            Err(e) => return Outcome::Failed(e),
+        }
+    };
     let dir = match dir {
         Some(dir) => dir,
         None => {
@@ -306,13 +329,6 @@ fn unit<L: Listing>(
                 Ok(dir) => dir,
                 Err(e) => return Outcome::Unreadable(e, "open"),
             }
-        }
-    };
-    let rows = {
-        let _rows = tallies.folder_rows.timer();
-        match rows(&job.path) {
-            Ok(rows) => rows,
-            Err(e) => return Outcome::Failed(e),
         }
     };
     let mut listed: u64 = 0;
@@ -327,10 +343,7 @@ fn unit<L: Listing>(
         gathered
     };
     match gathered {
-        Ok(Gathered::Entries { entries, ignored }) => match rows {
-            Some(rows) => Outcome::Inline(Listed { rows, entries, ignored }),
-            None => Outcome::Streamed,
-        },
+        Ok(Gathered::Entries { entries, ignored }) => Outcome::Inline(Listed { rows, entries, ignored }),
         Ok(Gathered::Overflow) => Outcome::Streamed,
         Ok(Gathered::NoId) => Outcome::Unreadable(no_id_error(), "no_id"),
         Ok(Gathered::Stopped) => Outcome::Stopped,
@@ -345,6 +358,22 @@ struct PoolStop<'a>(&'a Pool);
 impl Drop for PoolStop<'_> {
     fn drop(&mut self) {
         self.0.stop();
+    }
+}
+
+/// Publishes the look-ahead's drops to the walk's flow `scan.ahead_dropped` however the walk leaves (F18): a walk that
+/// fails leaves through its error before [`Walker::finish`], and its flow still ends at the pool's count. The pool is
+/// stopped first (as `PoolStop` does after), so no worker drops another listing after the count is read. Declared after
+/// the walk's span, so it publishes while the span is open; after a walk that ended, it adds nothing.
+struct DropsAtExit<'a> {
+    pool: &'a Pool,
+    tallies: &'a WalkTallies,
+}
+
+impl Drop for DropsAtExit<'_> {
+    fn drop(&mut self) {
+        self.pool.stop();
+        self.tallies.publish_drops(self.pool.lock().dropped);
     }
 }
 
@@ -385,6 +414,37 @@ enum Taken {
     Stopped,
 }
 
+/// How the walk found a folder as it came to it, in the look-ahead: the value of the trace's `scan.ahead_need` (F19),
+/// which `pg-driver log trace --summary` reads by the same codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// The folder's frame was never offered (the root, or a frame the walk took below the offer window): the walk lists
+    /// it itself.
+    Unpooled,
+    /// A worker's listing was held: the walk takes it at once.
+    Ready,
+    /// A worker was listing it: the walk waits for the listing.
+    Listing,
+    /// Offered (by the walk, or by a worker's listing of its parent), and no worker had taken it: the walk withdraws the
+    /// offer and lists it itself.
+    Offered,
+    /// Neither offered, listed nor held (its offer withdrawn, or let go): the walk lists it itself.
+    Absent,
+}
+
+impl Need {
+    /// The code the trace records: 0 unpooled, 1 ready, 2 listing, 3 offered, 4 absent.
+    fn code(self) -> u64 {
+        match self {
+            Need::Unpooled => 0,
+            Need::Ready => 1,
+            Need::Listing => 2,
+            Need::Offered => 3,
+            Need::Absent => 4,
+        }
+    }
+}
+
 /// The walk's wait for a worker's listing (see [`take`]): recorded at debug when it lasted over [`LONG_WAIT`], with the
 /// folder and how far the worker had got. Recorded on every exit from the wait.
 struct ListingWait<'a> {
@@ -408,8 +468,9 @@ impl Drop for ListingWait<'_> {
     }
 }
 
-/// The listing of folder `key` as a worker makes it, waited for; or `Inline`, when no worker has taken it. While the walk
-/// waits, the lease is renewed each `renew_every` in which the listing moved, so a listing that hangs lets the lease
+/// The listing of folder `key` (at `path`) as a worker makes it, waited for; or `Inline`, when no worker has taken it, or
+/// the listing held under its key is another path's (`PoolState::reach`, which also lets go of whatever the pool holds
+/// behind the folder). While the walk waits, the lease is renewed each `renew_every` in which the listing moved, so a listing that hangs lets the lease
 /// expire, as the walk's own listing would (`list_here`). The wait is idle, with its reason.
 fn take(
     pool: &Pool,
@@ -423,23 +484,36 @@ fn take(
     // Declared before the pool's lock, so it is recorded after the lock is given up.
     let mut waited = ListingWait { rules: lease.rules(), folder: path, since: Instant::now(), worker_progress: 0 };
     let mut st = pool.lock();
+    // The trace's look-ahead event (F19): how the walk found the folder as it came to it, before the pool's state moves.
+    if pg_span::trace_enabled() {
+        let need = if st.results.contains_key(key) {
+            Need::Ready
+        } else if st.taken.contains_key(key) {
+            Need::Listing
+        } else if st.pending.contains_key(key) || st.found.contains_key(key) {
+            Need::Offered
+        } else {
+            Need::Absent
+        };
+        pg_span::trace_unit(AHEAD_NEED, listing_unit(key), need.code());
+    }
     let mut renewed_at: Option<u64> = None;
     let mut checked = Instant::now();
     loop {
-        if let Some(outcome) = st.take_result(key) {
-            st.publish();
-            drop(st);
-            // Room under the bound: a worker waiting on a full look-ahead may take a folder now.
-            pool.changed.notify_all();
-            return Ok(Taken::Listed(outcome));
-        }
-        if st.pending.remove(key).is_some() {
-            st.publish();
-            return Ok(Taken::Inline);
-        }
-        // Neither offered nor being listed: the walk never offered it (it lies below the window), so it lists it itself.
-        let Some(progress) = st.taken.get(key).map(|p| p.load(Ordering::Relaxed)) else {
-            return Ok(Taken::Inline);
+        // What lies behind the folder goes, and its listing is taken if a worker made it of its path; an offer no worker
+        // took is withdrawn, and a folder never offered (below the window) is listed by the walk itself.
+        let progress = match st.reach(key, path) {
+            Reached::Listing(progress) => progress,
+            reached => {
+                st.publish();
+                drop(st);
+                // Room under the bound, and folders within reach: a waiting worker may take a folder now.
+                pool.changed.notify_all();
+                return Ok(match reached {
+                    Reached::Listed(outcome) => Taken::Listed(outcome),
+                    Reached::Here | Reached::Listing(_) => Taken::Inline,
+                });
+            }
         };
         waited.worker_progress = progress;
         if ctl.stop_requested() {
@@ -497,7 +571,14 @@ fn list_here<L: Listing>(
             // The checkpoint, every CHECK_EVERY entries: a stop ends the listing, and a pause is waited out with the lease
             // renewed, holding no lock.
             loop {
-                match ctl.checkpoint_within(renewal.every) {
+                let was_paused = ctl.is_paused();
+                let began = Instant::now();
+                let decided = ctl.checkpoint_within(renewal.every);
+                // A user's pause is not the folder's time (F21): kept out of its unit.
+                if was_paused || matches!(decided, Checkpoint::Paused) {
+                    pg_span::unit_paused(began.elapsed());
+                }
+                match decided {
                     Checkpoint::Go => return ControlFlow::Continue(()),
                     Checkpoint::Stop => return ControlFlow::Break(()),
                     Checkpoint::Paused => {
@@ -521,12 +602,13 @@ fn list_here<L: Listing>(
 }
 
 /// A worker's tallies, of the walk's span (which the worker adopts): its exclusive steps (the reader's open, each
-/// folder's listing), its wait for a folder (nested: the thread is idle there), its listing's nested steps, and its
-/// lister's counts (`dir.*`).
+/// folder's listing), its wait for a folder (nested: the thread is idle there), each listing as a unit, its listing's
+/// nested steps, and its lister's counts (`dir.*`).
 struct WorkerTallies {
     open_reader: TallyHandle,
     list: TallyHandle,
     idle: TallyHandle,
+    folder: TallyHandle,
     listing: ListTallies,
     flows: FlowTallies,
 }
@@ -537,9 +619,22 @@ impl WorkerTallies {
             open_reader: pg_span::tally_handle(walk, WORKER_OPEN),
             list: pg_span::tally_handle(walk, WORKER_LIST),
             idle: pg_span::tally_handle(walk, WORKER_IDLE),
+            folder: pg_span::tally_handle(walk, WORKER_FOLDER),
             listing: ListTallies::new(walk),
             flows: FlowTallies::new(walk),
         }
+    }
+}
+
+/// The trace's name of a worker's listing's outcome (F19), recorded in its unit with the entries it listed.
+fn worker_outcome(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Inline(_) => "scan.worker_inline",
+        Outcome::Streamed => "scan.worker_streamed",
+        Outcome::Unreadable(..) => "scan.worker_unreadable",
+        Outcome::Failed(_) => "scan.worker_failed",
+        Outcome::Panicked(_) => "scan.worker_panicked",
+        Outcome::Stopped => "scan.worker_stopped",
     }
 }
 
@@ -594,6 +689,9 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
         pg_span::note(&format!("scan.worker_list {}", rules.display(&job.path)));
         let outcome = {
             let mut step = tallies.list.timer();
+            // The listing is a unit (F19), of the folder's id in the look-ahead: its open, rows and listing reach the
+            // trace as its steps, on this thread.
+            let mut listing = tallies.folder.unit(listing_unit(&job.key), &String::new);
             let rows = |folder: &RulePath| -> Result<Option<FolderRows>> {
                 reader.folder_rows_upto(&at.of(folder), inline).map_err(Error::from)
             };
@@ -609,17 +707,52 @@ fn worker<L: Listing>(lister: &mut L, cx: &WorkerCx<'_>) {
             let run = panics::catch(AssertUnwindSafe(|| {
                 unit(lister, rules, &job, None, inline, &rows, &mut beat, &tallies.listing)
             }));
-            step.items(progress.load(Ordering::Relaxed));
-            match run {
+            let entries = progress.load(Ordering::Relaxed);
+            step.items(entries);
+            let outcome = match run {
                 Ok(outcome) => outcome,
                 Err(payload) => Outcome::Panicked(payload),
-            }
+            };
+            // The listing's outcome and entries, in its unit (one trace record; nothing while the trace is off).
+            listing.items(entries);
+            pg_span::trace(worker_outcome(&outcome), entries);
+            drop(listing);
+            outcome
         };
         flow.set_dir(lister.counts(), ListCounts::default());
         tallies.flows.publish(&flow, &mut published);
-        pool.deliver(job, outcome);
+        // The listing offers its folder's nearest subfolders, so the workers list ahead down the tree (`pool`).
+        let found = match &outcome {
+            Outcome::Inline(listed) => children_ahead(rules, &job, &listed.entries, CHILDREN_AHEAD),
+            _ => Vec::new(),
+        };
+        pool.deliver(job, outcome, found);
     }
     tracing::debug!(worker = index, folders = listed, "scan worker ended");
+}
+
+/// The subfolders of `job`'s inline listing (`entries`) that a worker offers ahead of the walk: the nearest `n` (the last
+/// in the listing, which the walk takes first) of those the walk will push as frames a worker may list, each with the job
+/// the walk will give it. The same rules as [`Walker::entry`]'s: a folder on the folder's own device (one on another is
+/// the walk's to check, in walk order), not a reparse point, not skipped by its name, and not one on its own path (a
+/// loop); its key from its place in `entries`, as the walk's consume numbers it ([`Child::key_under`]). A folder the walk
+/// does not push after all (its listing changed before the walk's) is an offer the walk never takes: the pool lets it go
+/// once the walk passes it.
+pub(crate) fn children_ahead(rules: PathRules, job: &Job, entries: &[DirEntry], n: usize) -> Vec<Job> {
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, e)| {
+            e.ext.is_none()
+                && !e.reparse
+                && !other_device(e, job.device)
+                && !skipped_name(rules, e.name.as_bytes())
+                && !job.chain.contains(&(job.volume, e.file_id))
+        })
+        .take(n)
+        .map(|(at, e)| Child::of(job, e, count(at), job.volume, true).job_under(job))
+        .collect()
 }
 
 /// A worker's thread name: `scan-worker-N`, after its lane's (`lane-K-scan-worker-N`) when the walk runs on a lane's
@@ -752,6 +885,8 @@ fn write_batch(
         for identity in &batch.reparse {
             writer.seen_identity(*identity)?;
         }
+        // The batch's identities with no row, found in one read: their records stage them with no lookup each.
+        writer.classify(batch.folders.iter().flat_map(|listed| listed.files.iter().map(|f| f.identity)))?;
         let mut record = tallies.batch_record.batched();
         for listed in &batch.folders {
             let folder = {
@@ -904,6 +1039,12 @@ const BATCH_FLUSH: Class = Class::nested("scan.batch_flush");
 const WORKER_IDLE: Class = Class::nested("scan.worker_idle");
 /// Each folder the walk takes, as a unit: reported with its steps when it took [`SLOW_FOLDER_MS`] or more.
 const FOLDER: Class = Class::nested("scan.folder").outlier_ms(SLOW_FOLDER_MS).cpu();
+/// Each worker's listing of a folder, as a unit (F19), inside `scan.worker_list`: in the trace, never reported as an
+/// outlier (a slow listing the walk waited for shows in its folder's unit, `scan.wait_listing`).
+const WORKER_FOLDER: Class = Class::nested("scan.worker_folder");
+/// The listings dropped to make room for nearer offers (F18): a flow of its own, published from the pool's count
+/// ([`WalkTallies::publish_drops`]), not from a counter of the walk's.
+const AHEAD_DROPPED: Class = Class::flow("scan.ahead_dropped");
 
 /// Declares the walk's flow: a plain counter per class ([`FlowCounts`], bumped per entry with no shared write), and a
 /// `Class::flow` tally per class ([`FlowTallies`]) that [`FlowTallies::publish`] adds what moved to, at most once per
@@ -979,7 +1120,6 @@ flows! {
     spill_left => "scan.spill_left",
     spill_dropped => "scan.spill_dropped",
     spills => "scan.spills",
-    ahead_dropped => "scan.ahead_dropped",
     dir_opens => "dir.opens",
     dir_reads => "dir.reads",
     dir_entries => "dir.entries",
@@ -1074,6 +1214,9 @@ pub(crate) struct WalkTallies {
     batch_flush: TallyHandle,
     folder: TallyHandle,
     flows: FlowTallies,
+    /// The flow `scan.ahead_dropped` (F18), and the pool's drops it has been given so far.
+    ahead_dropped: TallyHandle,
+    drops_published: Cell<u64>,
 }
 
 impl WalkTallies {
@@ -1108,6 +1251,20 @@ impl WalkTallies {
             batch_flush: handle(BATCH_FLUSH),
             folder: handle(FOLDER),
             flows: FlowTallies::new(walk),
+            ahead_dropped: handle(AHEAD_DROPPED),
+            drops_published: Cell::new(0),
+        }
+    }
+
+    /// Publishes the pool's drops (`dropped`, its count so far) to the flow `scan.ahead_dropped`: what moved since the
+    /// last time (F18). Each window reads the pool's published count (`Pool::dropped`, no lock), the walk's end and a walk
+    /// that fails read it under the lock once the pool has stopped ([`DropsAtExit`]), so the flow ends at the pool's own
+    /// count however the walk ends. Never down: a count read late is never below one read earlier.
+    fn publish_drops(&self, dropped: u64) {
+        let moved = dropped.saturating_sub(self.drops_published.get());
+        if moved > 0 {
+            self.ahead_dropped.add(None, moved);
+            self.drops_published.set(dropped);
         }
     }
 
@@ -1270,9 +1427,9 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
         }
     }
 
-    /// Publishes the walk's progress: its flow (with the lister's counts, when the caller can read them), its files to the
-    /// walk span's live items, and the frames' gauges. At most once per folder, and every [`CHECK_EVERY`] entries of a
-    /// relist.
+    /// Publishes the walk's progress: its flow (with the lister's counts, when the caller can read them, and the
+    /// look-ahead's drops), its files to the walk span's live items, and the frames' gauges. At most once per folder, and
+    /// every [`CHECK_EVERY`] entries of a relist.
     fn publish(&mut self, lister: Option<ListCounts>) {
         self.flow.files = self.stats.files;
         self.flow.loops = self.stats.loops;
@@ -1289,6 +1446,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             self.flow.set_dir(counts, self.dir_base);
         }
         self.tallies.flows.publish(&self.flow, &mut self.published);
+        // The look-ahead's drops, as the pool last published them (F18): no lock.
+        self.tallies.publish_drops(self.pool.dropped());
         let files = self.stats.files;
         let moved = files.saturating_sub(self.live_files);
         if moved > 0 {
@@ -1319,6 +1478,10 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             self.write_batch()?;
             self.renewal.renewed();
         }
+        if paused {
+            // The workers waiting for a folder name the pause as their reason from now (F20), not the one they began with.
+            self.pool.kick();
+        }
         loop {
             let began = Instant::now();
             let decided = self.ctl.checkpoint_within(self.renewal.every);
@@ -1326,6 +1489,8 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             if paused || matches!(decided, Checkpoint::Paused) {
                 tallies.paused.add(Some(took), 0);
                 self.paused = self.paused.saturating_add(took);
+                // Not the open folder's time (F21): a folder the user paused in is not slow for it.
+                pg_span::unit_paused(took);
             } else {
                 tallies.checkpoint.add(Some(took), 0);
             }
@@ -1348,7 +1513,9 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
                         folder = %self.lease.rules().display(self.root),
                         "scan still paused: its batch is written and its lease renewed"
                     );
-                    // A pause set after the look above: what is built is written now, not held over the pause.
+                    // A pause set after the look above: what is built is written now, not held over the pause, and the
+                    // workers are woken to name it (F20).
+                    self.pool.kick();
                     self.write_batch()?;
                     {
                         let _step = tallies.checkpoint.timer();
@@ -1915,8 +2082,9 @@ impl<'a, 'c, L: Listing> Walker<'a, 'c, L> {
             );
         }
         self.flow.frames_left = self.frames.count();
-        // The workers' listings dropped to make room for nearer folders, listed again when the walk came near them.
-        self.flow.ahead_dropped = self.pool.lock().dropped;
+        // The workers' listings dropped to make room for nearer folders, listed again when the walk came near them: the
+        // pool's own count, read under its lock now that it has stopped (F18).
+        self.tallies.publish_drops(self.pool.lock().dropped);
         self.flow.spill_left = self.frames.spilled_len();
         self.publish(Some(lister));
         self.per_entry.flush();
@@ -2025,6 +2193,8 @@ pub(crate) fn walk_leased<L: Listing>(
         .entered();
         log_config(scan_id.get(), pacing);
         let tallies = WalkTallies::new(&walk);
+        // The look-ahead's drops reach the walk's flow however it leaves (F18), a walk that fails too: before its span.
+        let _drops = DropsAtExit { pool: &pool, tallies: &tallies };
         let walk_began = Instant::now();
         let mut walker: Walker<'_, '_, L> =
             Walker::new(lease, (root, at), ctl, &pool, &tallies, holds, pacing, &walk, lister.counts());
@@ -2054,6 +2224,15 @@ pub(crate) fn walk_leased<L: Listing>(
             let entries: Cell<u64> = Cell::new(0);
             let label = || format!("mode={} entries={} path={}", mode.get(), entries.get(), rules.display(&job.path));
             let _unit = tallies.folder.unit(Unit::Folder(ordinal), &label);
+            // The folder's unit in the look-ahead is joined to this one (F19), so the trace follows a worker's listing of
+            // it to the walk's use of it; a frame never offered says so (an offered one is told in `take`).
+            if pg_span::trace_enabled() {
+                let listing = listing_unit(&job.key);
+                if !pooled {
+                    pg_span::trace_unit(AHEAD_NEED, listing, Need::Unpooled.code());
+                }
+                pg_span::link_units(listing, Unit::Folder(ordinal));
+            }
             // The status line shows the folder the walk is on: the one it takes up here.
             ctl.set_scan_folder(at.of(&job.path));
             pg_span::note(&format!("scan.folder {}", rules.display(&job.path)));
@@ -2196,4 +2375,232 @@ pub(crate) fn walk_leased<L: Listing>(
         stats.scan = Some(scan_id);
         Ok(stats)
     })
+}
+
+/// The walk's tracing of its look-ahead (IMPORT_TRACING_PLAN F18, F19): the drops published while the walk runs, and the
+/// workers' listings in the trace stream.
+#[cfg(test)]
+mod look_ahead_tracing {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use pg_catalog::{Catalog, Role};
+    use pg_jobs::control::Control;
+    use pg_model::location::Location;
+    use pg_platform::names::units_of;
+    use pg_platform::native::PATH_RULES;
+    use pg_span::{TraceOp, TraceRecord, Unit};
+
+    use crate::fake::{self, TreeEntry, TreeListing};
+    use crate::pace::{Pacing, RENEW_EVERY};
+    use crate::pool::AHEAD_ENTRIES;
+    use crate::run;
+    use crate::stats::ScanStats;
+
+    fn entry(name: &str, folder: bool, file_id: u64) -> TreeEntry {
+        TreeEntry { name: units_of(name.as_bytes()), folder, reparse: false, file_id, size: 1, mtime: 1, device: None }
+    }
+
+    /// `siblings` folders under the root, each with six files and four subfolders (`c0`..`c3`); each subfolder with three
+    /// files and two subfolders (`g0`, `g1`) of three files. A sibling's listing gives 10 entries and weighs 11, a
+    /// subfolder's 5, the deepest 3.
+    fn tree(siblings: u64) -> Vec<(String, Vec<TreeEntry>)> {
+        let mut next = 1_000u64;
+        let mut id = || {
+            next += 1;
+            next
+        };
+        let mut tree = Vec::new();
+        let mut root = Vec::new();
+        for s in 0..siblings {
+            let sibling = format!("s{s}");
+            root.push(entry(&sibling, true, id()));
+            let mut entries: Vec<TreeEntry> = (0..6).map(|f| entry(&format!("f{f}.jpg"), false, id())).collect();
+            for c in 0..4 {
+                let child = format!("{sibling}/c{c}");
+                entries.push(entry(&format!("c{c}"), true, id()));
+                let mut files: Vec<TreeEntry> = (0..3).map(|f| entry(&format!("h{f}.jpg"), false, id())).collect();
+                for g in 0..2 {
+                    files.push(entry(&format!("g{g}"), true, id()));
+                    let deepest = (0..3).map(|f| entry(&format!("k{f}.jpg"), false, id())).collect();
+                    tree.push((format!("{child}/g{g}"), deepest));
+                }
+                tree.push((child, files));
+            }
+            tree.push((sibling, entries));
+        }
+        tree.push((String::new(), root));
+        tree
+    }
+
+    /// The pacing of the tests' walks: batches of 4 entries, `workers` workers, a look-ahead of `ahead_entries`.
+    fn pacing(workers: usize, ahead_entries: usize) -> Pacing {
+        Pacing { workers, ahead_entries, ..run::pacing_of(4, RENEW_EVERY) }
+    }
+
+    /// The walk of `lister`'s tree with `pacing`, into a catalog of its own on disk (the workers need its file).
+    fn walk(prefix: &str, lister: &mut TreeListing, pacing: Pacing) -> ScanStats {
+        let dir = pg_testkit::run_folder("scratch_scan", prefix).unwrap();
+        let path = dir.join("catalog.sqlite");
+        let root = PATH_RULES.parse(&fake::path_of(PATH_RULES, "")).unwrap();
+        let at = Location::new(1, root.parts.clone());
+        {
+            let c = Catalog::prepare(&path, pg_catalog::Versions::current(), PATH_RULES).unwrap();
+            assert!(c.add_root(&at).unwrap());
+        }
+        let mut c = Catalog::open(&path, PATH_RULES, Role::Keeper).unwrap();
+        let mut holds = lister.holds();
+        run::walk_paced(&mut c, &at, &root, &Control::new(), lister, &mut holds, pacing).unwrap()
+    }
+
+    /// The flow `scan.ahead_dropped` of the walk the calling thread is in (a worker adopts the walk's span), as its scope
+    /// holds it now.
+    fn dropped_now() -> Option<u64> {
+        let scope = pg_span::scope_of(&tracing::Span::current())?;
+        scope.all().into_iter().find(|t| t.class().name == "scan.ahead_dropped").map(|t| t.snapshot().items)
+    }
+
+    /// The flow `scan.ahead_dropped` (F18) is published as the walk goes, not only at its end. With a look-ahead bound
+    /// of about one sibling's listing and four workers, a worker lists a later sibling while another is still listing a
+    /// nearer subfolder (made slow here), whose own subfolders then fill the bound nearer than the sibling: its listing
+    /// is dropped. Read from the walk's scope while the deepest folders are listed, the flow is above 0 before the walk
+    /// ends, never goes down, and the walk's end record holds at least the last reading.
+    #[test]
+    fn the_look_aheads_drops_are_published_while_the_walk_runs() {
+        let tree = tree(20);
+        let readings: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let mut lister = TreeListing::under(PATH_RULES, 1, &tree);
+        for (rel, _) in &tree {
+            let readings = Arc::clone(&readings);
+            let deepest = rel.matches('/').count() == 2;
+            let slow = rel.ends_with("/c0");
+            lister = lister.on_listing(rel, move || {
+                if slow && std::thread::current().name().is_some_and(|name| name.contains("scan-worker")) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if deepest {
+                    // Read under the lock, so the readings are in the order they were made, whichever thread made them.
+                    let mut readings = readings.lock().unwrap();
+                    if let Some(dropped) = dropped_now() {
+                        readings.push(dropped);
+                    }
+                }
+            });
+        }
+        let (stats, records) = pg_testkit::capture_records(|| walk("ahead-dropped-live", &mut lister, pacing(4, 12)));
+        assert!(stats.complete);
+        let readings = readings.lock().unwrap().clone();
+        assert!(!readings.is_empty(), "the listings read the walk's flow");
+        assert!(readings.windows(2).all(|w| w[0] <= w[1]), "the flow never goes down: {readings:?}");
+        let last = readings.last().copied().unwrap_or(0);
+        assert!(last > 0, "drops were published before the walk ended: {readings:?}");
+        let end = pg_testkit::own_records(&records)
+            .into_iter()
+            .find(|r| r["kind"] == "end" && r["msg"] == "scan.walk")
+            .expect("the walk's end record");
+        let total = end["flows"]["scan.ahead_dropped"]["items"].as_u64().expect("the flow in the end record");
+        assert!(total >= last, "the end holds every drop published before it: {total} < {last}");
+    }
+
+    /// Switches the trace stream off when dropped (a failed test's too), so no thread of another test waits on a ring
+    /// that nobody drains.
+    struct TraceOn;
+
+    impl Drop for TraceOn {
+        fn drop(&mut self) {
+            pg_span::set_trace_enabled(false);
+        }
+    }
+
+    /// The workers' listings reach the trace (F19): each is a unit of its folder's id in the look-ahead
+    /// (`scan.worker_folder`), whose steps (its open, rows and listing) are traced on the worker's thread, from two
+    /// workers at least, with its outcome and entries; and the walk tells how it found each folder (`scan.ahead_need`) and
+    /// links the folder's listing unit to its own.
+    #[test]
+    fn a_walk_with_workers_traces_their_listings_from_their_threads() {
+        let tree = tree(12);
+        // The threads that listed a folder as workers, by their OS ids (the trace's).
+        let workers: Arc<Mutex<BTreeSet<u64>>> = Arc::default();
+        let mut lister = TreeListing::under(PATH_RULES, 1, &tree);
+        for (rel, _) in &tree {
+            let workers = Arc::clone(&workers);
+            lister = lister.on_listing(rel, move || {
+                if std::thread::current().name().is_some_and(|name| name.contains("scan-worker")) {
+                    workers.lock().unwrap().insert(pg_platform::process::current_thread_id());
+                    // A listing that takes a moment, so the folders spread over the workers.
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            });
+        }
+        let on = TraceOn;
+        pg_span::set_trace_enabled(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        // The drain, on a thread of its own (a draining thread's own records are no-ops): the look-ahead's records, by
+        // the thread that wrote them. It drains once more after the stop.
+        let drain = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut records: Vec<(u64, TraceRecord)> = Vec::new();
+                loop {
+                    let last = stop.load(Ordering::SeqCst);
+                    pg_span::wait_traces(Duration::from_millis(20));
+                    pg_span::drain_traces(&mut |chunk| {
+                        for record in chunk.decode() {
+                            if matches!(record.unit, Some(Unit::Listing(_))) {
+                                records.push((chunk.tid, record));
+                            }
+                        }
+                    });
+                    if last {
+                        return records;
+                    }
+                }
+            })
+        };
+        let stats = walk("trace-workers", &mut lister, pacing(4, AHEAD_ENTRIES));
+        let walker = pg_platform::process::current_thread_id();
+        drop(on);
+        stop.store(true, Ordering::SeqCst);
+        let records = drain.join().unwrap();
+        assert!(stats.complete);
+
+        let names: BTreeMap<u32, &str> = pg_span::trace_names().into_iter().collect();
+        let name = |code: u32| names.get(&code).copied().unwrap_or("");
+        let workers = workers.lock().unwrap().clone();
+        let (records, workers) = (&records, &workers);
+        let by_workers =
+            move || records.iter().filter(move |(tid, _)| workers.contains(tid)).map(|(tid, r)| (*tid, r));
+        let mut steps: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
+        for (tid, r) in by_workers().filter(|(_, r)| r.op == TraceOp::Step) {
+            steps.entry(tid).or_default().insert(name(r.name));
+        }
+        assert!(steps.len() >= 2, "worker steps from two threads at least: {steps:?}");
+        assert!(
+            steps.values().all(|names| names.contains("scan.list") && names.contains("scan.folder_rows")),
+            "each worker's listings have their steps: {steps:?}"
+        );
+        let count = |op: TraceOp, wanted: &str| by_workers().filter(|(_, r)| r.op == op && name(r.name) == wanted).count();
+        let begun = count(TraceOp::UnitBegin, "scan.worker_folder");
+        assert!(begun > 0);
+        assert_eq!(begun, count(TraceOp::UnitEnd, "scan.worker_folder"), "each listing's unit closes");
+        let outcomes: Vec<u64> = by_workers()
+            .filter(|(_, r)| r.op == TraceOp::Event && name(r.name) == "scan.worker_inline")
+            .map(|(_, r)| r.value)
+            .collect();
+        assert_eq!(outcomes.len(), begun, "each listing's outcome, in its unit");
+        assert!(
+            outcomes.iter().all(|&n| [3, 5, 10].contains(&n)),
+            "a listing's entries, a sibling's 10, a subfolder's 5, the deepest's 3: {outcomes:?}"
+        );
+
+        // The walk's side, on this thread: one need and one link per folder it took, and the offers it made.
+        let walked = |op: TraceOp, wanted: &str| {
+            records.iter().filter(|(tid, r)| *tid == walker && r.op == op && name(r.name) == wanted).count()
+        };
+        assert_eq!(walked(TraceOp::Event, "scan.ahead_need"), tree.len(), "each folder's need");
+        assert_eq!(walked(TraceOp::LinkFrom, ""), tree.len(), "each folder's listing unit joined to its unit");
+        assert!(walked(TraceOp::Event, "scan.ahead_offer") > 0, "the folders offered");
+    }
 }

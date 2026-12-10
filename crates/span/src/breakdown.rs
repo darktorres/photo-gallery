@@ -1,6 +1,8 @@
 //! A unit's breakdown (F8): while a unit scope is open, every step that closes as its direct child (one level below it
 //! on the thread's step stack) is summed by name; nested unit scopes keep their own breakdowns. The tallies' timers hand
-//! each closed step here ([`child_closed`]), which also writes it to the trace stream as the unit's step.
+//! each closed step here ([`child_closed`]), which also writes it to the trace stream as the unit's step. The time the
+//! thread waited on a user's pause while a unit was open is kept with its breakdown too ([`paused`]), for the unit's
+//! close to take out of its time (F21: a pause is not the unit's work, and made a paused folder look slow).
 //!
 //! The breakdown lives in a fixed per-thread array ([`UNIT_DEPTH`] nested units, [`BREAKDOWN`] step names each, the rest
 //! summed as `other`), so a unit never allocates until it is reported.
@@ -46,10 +48,17 @@ pub(crate) struct Frame {
     steps: [StepSum; BREAKDOWN],
     /// The steps of the names past the array.
     other: StepSum,
+    /// The time the thread waited on a user's pause while the unit was open ([`paused`]), kept out of the unit's time.
+    paused_ns: u64,
 }
 
 impl Frame {
-    const EMPTY: Frame = Frame { steps: [StepSum::EMPTY; BREAKDOWN], other: StepSum::EMPTY };
+    const EMPTY: Frame = Frame { steps: [StepSum::EMPTY; BREAKDOWN], other: StepSum::EMPTY, paused_ns: 0 };
+
+    /// The time the thread waited on a user's pause while the unit was open.
+    pub(crate) fn paused_ns(&self) -> u64 {
+        self.paused_ns
+    }
 
     fn add(&mut self, code: u32, ns: u64) {
         for slot in &mut self.steps {
@@ -123,6 +132,20 @@ pub(crate) fn child_closed(level: u32, code: u32, ns: u64) {
     if trace::enabled() {
         trace::emit(TraceOp::Step, code, current_unit(), ns / 1000);
     }
+}
+
+/// The thread waited `ns` on a user's pause: added to every open unit's paused time (an outer unit's too, since the
+/// pause is inside it as well), which its close takes out of its time. A unit nested past [`UNIT_DEPTH`] keeps no frame,
+/// so its own time keeps the pause.
+pub(crate) fn paused(ns: u64) {
+    let _ = UNITS.try_with(|units| {
+        if let Ok(mut units) = units.try_borrow_mut() {
+            let open = units.depth.min(UNIT_DEPTH);
+            for frame in units.frames.iter_mut().take(open) {
+                frame.paused_ns = frame.paused_ns.saturating_add(ns);
+            }
+        }
+    });
 }
 
 /// Opens a breakdown whose children close at `child_level`. Returns the previous child level, for the close.

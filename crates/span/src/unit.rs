@@ -23,10 +23,15 @@ pub enum Unit {
     Batch(u64),
     /// Anything else, by an id its emitter defines.
     Other(u64),
+    /// A folder listed ahead of the one that consumes it, by an id its emitter defines (the scan: its hash of the
+    /// folder's key, the same for every listing of the folder and for the look-ahead's events about it). A worker's
+    /// listing of a folder is this unit; the consumer's own unit of the folder is another, linked to it
+    /// ([`link_units`](crate::link_units)) when it takes the folder.
+    Listing(u64),
 }
 
 impl Unit {
-    /// The unit's kind in the records: `file`, `identity`, `folder`, `batch` or `other`.
+    /// The unit's kind in the records: `file`, `identity`, `folder`, `batch`, `other` or `listing`.
     pub fn kind_name(self) -> &'static str {
         match self {
             Unit::File(_) => "file",
@@ -34,11 +39,13 @@ impl Unit {
             Unit::Folder(_) => "folder",
             Unit::Batch(_) => "batch",
             Unit::Other(_) => "other",
+            Unit::Listing(_) => "listing",
         }
     }
 
-    /// The unit as its kind code (1 file, 2 identity, 3 folder, 4 batch, 5 other; 0 is "no unit" in the trace
-    /// stream), its first id and its second id (the file reference of an identity, else 0).
+    /// The unit as its kind code (1 file, 2 identity, 3 folder, 4 batch, 5 other, 6 listing; 0 is "no unit" in the
+    /// trace stream, and the stream keeps 4 bits of it), its first id and its second id (the file reference of an
+    /// identity, else 0).
     pub fn parts(self) -> (u8, u64, u64) {
         match self {
             Unit::File(id) => (1, id, 0),
@@ -46,6 +53,7 @@ impl Unit {
             Unit::Folder(id) => (3, id, 0),
             Unit::Batch(id) => (4, id, 0),
             Unit::Other(id) => (5, id, 0),
+            Unit::Listing(id) => (6, id, 0),
         }
     }
 
@@ -57,6 +65,7 @@ impl Unit {
             3 => Some(Unit::Folder(a)),
             4 => Some(Unit::Batch(a)),
             5 => Some(Unit::Other(a)),
+            6 => Some(Unit::Listing(a)),
             _ => None,
         }
     }
@@ -89,10 +98,14 @@ mod tests {
             Unit::Folder(1),
             Unit::Batch(2),
             Unit::Other(9),
+            Unit::Listing(u64::MAX - 4),
         ] {
             let (kind, a, b) = unit.parts();
+            assert!(kind < 16, "the trace stream keeps 4 bits of the kind: {unit:?}");
             assert_eq!(Unit::from_parts(kind, a, b), Some(unit));
         }
+        assert_eq!(Unit::Listing(3).kind_name(), "listing");
         assert_eq!(Unit::from_parts(0, 1, 2), None);
+        assert_eq!(Unit::from_parts(15, 1, 2), None, "a kind this version does not know");
     }
 }

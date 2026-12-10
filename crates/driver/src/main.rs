@@ -187,6 +187,13 @@ enum LogCommand {
         /// it (an identity and the file id it became).
         #[arg(long, value_name = "KIND:ID")]
         unit: Option<String>,
+        /// A summary instead of the records, read in one pass: per op and name its records and, for steps and units, their
+        /// total, longest and quantiles; per thread its steps' time; and the slowest units.
+        #[arg(long)]
+        summary: bool,
+        /// With `--summary`, the slowest units to list.
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        top: usize,
     },
 }
 
@@ -397,10 +404,14 @@ fn log_command(command: LogCommand) -> Result<()> {
             let text = reports::units_report(&file, top).with_context(|| format!("reading {}", file.display()))?;
             print_lines(&text)
         }
-        LogCommand::Trace { file, unit } => {
+        LogCommand::Trace { file, unit, summary, top } => {
             let mut out = io::BufWriter::new(io::stdout().lock());
-            trace::print_trace(&file, unit.as_deref(), &mut out)
-                .with_context(|| format!("reading the trace of {}", file.display()))?;
+            if summary {
+                trace::summarize_trace(&file, unit.as_deref(), top, &mut out)
+            } else {
+                trace::print_trace(&file, unit.as_deref(), &mut out).map(|_| ())
+            }
+            .with_context(|| format!("reading the trace of {}", file.display()))?;
             out.flush()?;
             Ok(())
         }

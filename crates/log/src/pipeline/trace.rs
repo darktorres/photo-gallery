@@ -507,6 +507,165 @@ pub fn print_trace(path: &Path, unit: Option<&str>, out: &mut dyn Write) -> io::
     }
 }
 
+/// The tally of one op and name in a trace's summary ([`summarize_trace`]): its records, and for the timed ops (a step, a
+/// unit's end) their total, their longest and a histogram of their times by power of two (bucket `b` holds the times
+/// under `2^b` µs), from which the quantiles are read as bounds.
+#[derive(Debug, Clone)]
+struct Tally {
+    count: u64,
+    total_us: u64,
+    max_us: u64,
+    buckets: [u64; 65],
+}
+
+impl Tally {
+    fn new() -> Tally {
+        Tally { count: 0, total_us: 0, max_us: 0, buckets: [0; 65] }
+    }
+
+    fn add(&mut self, timed: bool, us: u64) {
+        self.count += 1;
+        if timed {
+            self.total_us = self.total_us.saturating_add(us);
+            self.max_us = self.max_us.max(us);
+            let bucket = usize::try_from(u64::BITS - us.leading_zeros()).unwrap_or(64);
+            if let Some(slot) = self.buckets.get_mut(bucket) {
+                *slot += 1;
+            }
+        }
+    }
+
+    /// The bound under which the fraction `q` of the times fall, in ms: the upper end of the bucket that reaches it.
+    fn quantile_ms(&self, q: f64) -> f64 {
+        let wanted = (pg_model::num::size(self.count) * q).ceil();
+        let mut seen = 0u64;
+        for (bucket, n) in self.buckets.iter().enumerate() {
+            seen += n;
+            if pg_model::num::size(seen) >= wanted && seen > 0 {
+                let exp = i32::try_from(bucket).unwrap_or(64);
+                return 2f64.powi(exp) / 1000.0;
+            }
+        }
+        pg_model::num::size(self.max_us) / 1000.0
+    }
+}
+
+/// Whether `op`'s value is a time (µs).
+fn timed(op: TraceOp) -> bool {
+    matches!(op, TraceOp::Step | TraceOp::UnitEnd)
+}
+
+/// Writes a summary of the trace file of `path` (a run file or its `.trace`) to `out`, read in one pass; with `unit`, of
+/// that unit's records and its linked units' only. The summary: the records, threads and time span; per op and name, the
+/// records and, for steps and units, their total, longest and quantile bounds; per thread, its steps' time; and the `top`
+/// slowest units. Memory: the name table, a tally per op and name, one per thread and step, and `top` units: none grows
+/// with the records.
+pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dyn Write) -> io::Result<()> {
+    let path = trace_path(path);
+    let names = read_trace_names(&path)?;
+    let wanted: Option<BTreeSet<UnitKey>> = match unit {
+        Some(text) => {
+            let unit = unit_of_text(text).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("not a unit: {text} (kind:id, as file:12)"))
+            })?;
+            Some(linked_units(&path, unit)?.into_iter().map(UnitKey).collect())
+        }
+        None => None,
+    };
+    let mut tallies: BTreeMap<(&'static str, u32), Tally> = BTreeMap::new();
+    let mut per_thread: BTreeMap<(u64, u32), (u64, u64)> = BTreeMap::new();
+    // The slowest units: (time, unit, name code), the smallest first, at most `top`.
+    let mut slowest: std::collections::BinaryHeap<std::cmp::Reverse<(u64, (u8, u64, u64), u32)>> =
+        std::collections::BinaryHeap::new();
+    let (mut records, mut first, mut last) = (0u64, u64::MAX, 0u64);
+    for_each_trace(&path, &mut |line| {
+        if let Some(set) = &wanted
+            && !line.record.unit.is_some_and(|u| set.contains(&UnitKey(u)))
+        {
+            return;
+        }
+        let r = &line.record;
+        records += 1;
+        first = first.min(r.mono_us);
+        last = last.max(r.mono_us);
+        tallies.entry((r.op.as_str(), r.name)).or_insert_with(Tally::new).add(timed(r.op), r.value);
+        if r.op == TraceOp::Step {
+            let slot = per_thread.entry((line.tid, r.name)).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 = slot.1.saturating_add(r.value);
+        }
+        if r.op == TraceOp::UnitEnd
+            && top > 0
+            && let Some(u) = r.unit
+        {
+            slowest.push(std::cmp::Reverse((r.value, u.parts(), r.name)));
+            if slowest.len() > top {
+                let _ = slowest.pop();
+            }
+        }
+    })?;
+    let name_of = |code: u32| match code {
+        0 => String::new(),
+        code => names.get(&code).cloned().unwrap_or_else(|| format!("#{code}")),
+    };
+    let secs = |us: u64| pg_model::num::size(us) / 1_000_000.0;
+    if records == 0 {
+        writeln!(out, "no records")?;
+        return Ok(());
+    }
+    let threads: BTreeSet<u64> = per_thread.keys().map(|(tid, _)| *tid).collect();
+    writeln!(
+        out,
+        "{records} records, from {:.1} s to {:.1} s; {} threads with steps",
+        secs(first),
+        secs(last),
+        threads.len()
+    )?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "{:<10} {:<28} {:>11} {:>10} {:>10} {:>9} {:>9} {:>9}",
+        "op", "name", "records", "total s", "max ms", "p50 ≤ms", "p90 ≤ms", "p99 ≤ms"
+    )?;
+    let mut rows: Vec<_> = tallies.iter().collect();
+    rows.sort_by(|a, b| b.1.total_us.cmp(&a.1.total_us).then(b.1.count.cmp(&a.1.count)));
+    for ((op, code), t) in rows {
+        if t.total_us > 0 || t.max_us > 0 {
+            writeln!(
+                out,
+                "{op:<10} {:<28} {:>11} {:>10.1} {:>10.1} {:>9.2} {:>9.2} {:>9.2}",
+                name_of(*code),
+                t.count,
+                secs(t.total_us),
+                pg_model::num::size(t.max_us) / 1000.0,
+                t.quantile_ms(0.5),
+                t.quantile_ms(0.9),
+                t.quantile_ms(0.99)
+            )?;
+        } else {
+            writeln!(out, "{op:<10} {:<28} {:>11}", name_of(*code), t.count)?;
+        }
+    }
+    writeln!(out)?;
+    writeln!(out, "steps per thread:")?;
+    let mut by_thread: Vec<_> = per_thread.iter().collect();
+    by_thread.sort_by(|a, b| a.0.0.cmp(&b.0.0).then(b.1.1.cmp(&a.1.1)));
+    for ((tid, code), (count, total)) in by_thread {
+        writeln!(out, "  tid {tid:<7} {:<28} {count:>11} {:>10.1} s", name_of(*code), secs(*total))?;
+    }
+    if !slowest.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "the {} slowest units:", slowest.len())?;
+        let mut units: Vec<_> = slowest.into_iter().map(|std::cmp::Reverse(u)| u).collect();
+        units.sort_by(|a, b| b.0.cmp(&a.0));
+        for (us, (kind, a, b), code) in units {
+            let text = Unit::from_parts(kind, a, b).map(|u| unit_text(&u)).unwrap_or_default();
+            writeln!(out, "  {:>10.1} ms  {:<20} {}", pg_model::num::size(us) / 1000.0, name_of(code), text)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +739,36 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(print_trace(&path, Some("file:12"), &mut out).expect("the trace"), 5, "the link goes both ways");
         assert!(print_trace(&path, Some("nonsense"), &mut Vec::new()).is_err(), "a unit that is not one is refused");
+    }
+
+    /// The summary counts every record by op and name, times the steps, and with a unit counts only its linked records.
+    #[test]
+    fn a_summary_counts_and_times_the_records_by_op_and_name() {
+        let path = scratch("trace-summary");
+        let mut out = Vec::new();
+        summarize_trace(&path, None, 5, &mut out).expect("the summary");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("6 records"), "{text}");
+        let step = text.lines().find(|l| l.starts_with("step") && l.contains("scan.hash")).expect("the step's row");
+        assert!(step.contains(" 1 ") && step.contains("1.5"), "one step of 1.5 ms: {step}");
+        let event = text.lines().find(|l| l.starts_with("event") && l.contains("import.sample")).expect("the events' row");
+        assert!(event.trim_end().ends_with('2'), "two events: {event}");
+        assert!(text.contains("tid 101") && text.contains("scan.hash"), "the step under its thread: {text}");
+        let mut out = Vec::new();
+        summarize_trace(&path, Some("file:99"), 5, &mut out).expect("the unit's summary");
+        assert!(String::from_utf8_lossy(&out).starts_with("1 records"), "the unit's one record");
+    }
+
+    /// A timed tally's quantiles are the bounds of the buckets that reach them.
+    #[test]
+    fn a_tallys_quantiles_are_bucket_bounds() {
+        let mut t = Tally::new();
+        for us in [1_000, 1_000, 1_000, 100_000] {
+            t.add(true, us);
+        }
+        assert!((t.quantile_ms(0.5) - 1.024).abs() < 1e-9, "1 ms falls under 2^10 µs");
+        assert!((t.quantile_ms(0.99) - 131.072).abs() < 1e-9, "100 ms falls under 2^17 µs");
+        assert_eq!((t.count, t.total_us, t.max_us), (4, 103_000, 100_000));
     }
 
     #[test]

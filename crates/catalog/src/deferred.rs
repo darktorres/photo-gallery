@@ -28,7 +28,7 @@ use crate::scan_lease::ScanLease;
 use crate::transaction::write_transaction;
 
 impl ScanLease<'_> {
-    /// Sets aside the indexes of [`DEFERRABLE`] for this walk, when the catalog has no files (D2): each
+    /// Sets aside the indexes of `DEFERRABLE` (`deferred_ddl`) for this walk, when the catalog has no files (D2): each
     /// one's statement is saved in `deferred_ddl` under the walk's scan and the index dropped, in one transaction. The
     /// names set aside; none on a catalog with files, or with an index already set aside (another walk's, or a crashed
     /// one's that `prepare` has not made yet).

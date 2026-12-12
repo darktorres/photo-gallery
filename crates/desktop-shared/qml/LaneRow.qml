@@ -69,9 +69,9 @@ RowLayout {
         font.underline: laneRow.failedLinked
         Accessible.role: laneRow.failedLinked ? Accessible.Link : Accessible.StaticText
         Accessible.name: laneRow.failedLinked ? words.text("ui-inbox-show-files") : laneRow.failed
-        Accessible.description: laneRow.failedLinked ? "" : words.text("ui-failed-not-recorded")
+        Accessible.description: laneRow.failedLinked ? "" : words.text("ui-failed-not-listed")
         ToolTip.visible: failedHover.hovered && !laneRow.failedLinked && laneRow.failed.length > 0
-        ToolTip.text: words.text("ui-failed-not-recorded")
+        ToolTip.text: words.text("ui-failed-not-listed")
         HoverHandler {
             id: failedHover
             cursorShape: laneRow.failedLinked ? Qt.PointingHandCursor : Qt.ArrowCursor

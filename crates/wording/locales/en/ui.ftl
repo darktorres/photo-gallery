@@ -120,8 +120,8 @@ ui-inbox-more = The newest { $other } of { $text } files
 ui-inbox-more-folders = { $other } of { $text } folders
 # A ledger's list when it couldn't be read ($text: why); while it is read, the shared ui-loading
 ui-inbox-unreadable = The list couldn't be read: { $text }
-# The pass's "N failed" when the inbox lists nothing of it yet (its failures aren't recorded yet): plain text, this its tooltip
-ui-failed-not-recorded = Not recorded in the inbox yet
+# The pass's "N failed" when the inbox doesn't list its ledger (not yet recorded, or dismissed): plain text, this its tooltip
+ui-failed-not-listed = Not listed in the inbox
 # The log view (dev mode): its button in the status bar, which is also its title, and what it shows with no record
 ui-log = Log
 ui-log-empty = Nothing logged yet

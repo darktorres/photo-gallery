@@ -40,9 +40,9 @@ mod probe {
     use pg_model::query::{Query, Sort};
     use pg_model::rules::{Merged, PathRules};
     use rusqlite::functions::FunctionFlags;
-    use rusqlite::{params, Connection};
+    use rusqlite::{Connection, params};
     use windows_sys::Win32::Globalization::{
-        GetUserDefaultLocaleName, LCMapStringEx, LCMAP_SORTKEY, NORM_IGNORECASE, SORT_DIGITSASNUMBERS,
+        GetUserDefaultLocaleName, LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS,
     };
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -97,8 +97,9 @@ mod probe {
             return Err(std::io::Error::last_os_error());
         }
         let mut units = vec![0u16; (bytes as usize).div_ceil(2)];
-        let written =
-            unsafe { LCMapStringEx(locale_ptr(locale), KEY_FLAGS, src, len, units.as_mut_ptr(), bytes, null(), null(), 0) };
+        let written = unsafe {
+            LCMapStringEx(locale_ptr(locale), KEY_FLAGS, src, len, units.as_mut_ptr(), bytes, null(), null(), 0)
+        };
         if written <= 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -133,11 +134,10 @@ mod probe {
     fn ram(db: &str, locale: &Locale) -> Result<(), Box<dyn Error>> {
         let conn = pg_catalog::fixture::open_read_only(db, PathRules::Windows, 65_536)?;
         println!("ram: user locale {}", user_locale());
-        let (count, total): (i64, i64) = conn.query_row(
-            "SELECT count(*), sum(length(name)) FROM links WHERE missing = 0",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (count, total): (i64, i64) =
+            conn.query_row("SELECT count(*), sum(length(name)) FROM links WHERE missing = 0", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
         let n = count as usize;
         println!("  {n} names, {:.1} GiB of name bytes", total as f64 / (1u64 << 30) as f64);
 
@@ -190,7 +190,11 @@ mod probe {
         order.sort_unstable_by(|&a, &b| item(&lkeys, &lends, a as usize).cmp(item(&lkeys, &lends, b as usize)));
         report("locale", "keys", lkey_time);
         report("locale", "sort", started.elapsed());
-        println!("  locale keys: {:.1} GiB; peak working set after the locale sort: {:.0} MiB", lkeys.len() as f64 / (1u64 << 30) as f64, peak_mib());
+        println!(
+            "  locale keys: {:.1} GiB; peak working set after the locale sort: {:.0} MiB",
+            lkeys.len() as f64 / (1u64 << 30) as f64,
+            peak_mib()
+        );
         Ok(())
     }
 
@@ -250,9 +254,7 @@ mod probe {
             [mid],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let folder: Merged = PathRules::Windows
-            .parse_merged(&path)
-            .ok_or("the folder's stored path does not parse")?;
+        let folder: Merged = PathRules::Windows.parse_merged(&path).ok_or("the folder's stored path does not parse")?;
         println!("grid: merged folder {mid} ({} parts), {links} present links", folder.parts().len());
 
         // The app's grid: the catalog's own list, in its own connection.
@@ -274,7 +276,9 @@ mod probe {
         register_locale_key(&conn)?;
 
         // The same links ordered by SQL: the upcase index, then the locale index.
-        for (label, order) in [("SQL upcase index", "path_name_key(l.name)"), ("SQL locale index", "locale_key(l.name)")] {
+        for (label, order) in
+            [("SQL upcase index", "path_name_key(l.name)"), ("SQL locale index", "locale_key(l.name)")]
+        {
             let sql = format!("SELECT l.id FROM links l WHERE l.mid = ?1 AND l.missing = 0 ORDER BY {order}");
             let started = Instant::now();
             let mut stmt = conn.prepare(&sql)?;
@@ -393,7 +397,11 @@ mod probe {
         println!("  {n} folders read in {:.0} ms", ms(read));
         println!("  locale keys: {:.0} ms, {:.1} MiB", ms(keyed), keys.len() as f64 / (1u64 << 20) as f64);
         println!("  sibling sort by (parent, locale key): {:.0} ms", ms(sorted));
-        println!("  pre-order walk: {:.0} ms, {walked} of {n} folders reached, {} parents with children, widest {widest}", ms(walk), runs.len());
+        println!(
+            "  pre-order walk: {:.0} ms, {walked} of {n} folders reached, {} parents with children, widest {widest}",
+            ms(walk),
+            runs.len()
+        );
         println!("  client-side total (keys + sort + walk, no read): {:.0} ms", ms(keyed + sorted + walk));
         println!("  peak working set: {:.0} MiB", peak_mib());
         Ok(())

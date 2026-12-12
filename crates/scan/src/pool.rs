@@ -227,9 +227,10 @@ impl PoolState {
         // A listing over half the bound has no room beside anything nearer: it waits for nothing nearer to be held.
         let reach = (self.ahead / 2).saturating_sub(weight);
         let held = self.results.range::<Key, _>(..key).map(|(_, held)| held.outcome.weight());
-        let listing = self.taken.range::<Key, _>(..key).map(|(_, t)| {
-            usize::try_from(t.progress.load(Ordering::Relaxed).saturating_add(1)).unwrap_or(usize::MAX)
-        });
+        let listing = self
+            .taken
+            .range::<Key, _>(..key)
+            .map(|(_, t)| usize::try_from(t.progress.load(Ordering::Relaxed).saturating_add(1)).unwrap_or(usize::MAX));
         let mut nearer: usize = 0;
         for w in held.chain(listing) {
             nearer = nearer.saturating_add(w);

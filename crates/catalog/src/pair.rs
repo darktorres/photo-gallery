@@ -2758,11 +2758,9 @@ mod tests {
         }
         let marked = c
             .conn
-            .query_row(
-                "SELECT count(*) FROM temp.scan_seen WHERE unpaired = ?1",
-                [crate::seen_count::SETTLED],
-                |r| r.get(0),
-            )
+            .query_row("SELECT count(*) FROM temp.scan_seen WHERE unpaired = ?1", [crate::seen_count::SETTLED], |r| {
+                r.get(0)
+            })
             .unwrap();
         let pairing = pair(&mut c, again, true);
         (c, pairing, settling, marked)

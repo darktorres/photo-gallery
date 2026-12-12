@@ -66,10 +66,7 @@ fn beat(now: u64) {
 fn lag_now(now: u64) -> u64 {
     let last = LAST_BEAT_MS.load(Ordering::Relaxed);
     let overdue = if last == 0 { 0 } else { lateness(last, now) };
-    WORST_LAG_MS
-        .swap(0, Ordering::Relaxed)
-        .max(overdue)
-        .max(pg_desktop_core::pump::take_longest_held_ms())
+    WORST_LAG_MS.swap(0, Ordering::Relaxed).max(overdue).max(pg_desktop_core::pump::take_longest_held_ms())
 }
 
 /// Takes the trace's anchor before the first stage.

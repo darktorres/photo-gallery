@@ -196,7 +196,8 @@ mod tests {
         let mut writer = tx.scan_writer(scan, root).unwrap();
         let folder = writer.folder(root).unwrap();
         let ext = Ext::of_name(name).unwrap();
-        let file = ScannedFile { identity, name: &Name::from(name), ext, size: 1, mtime: 1, created: None, prior: None };
+        let file =
+            ScannedFile { identity, name: &Name::from(name), ext, size: 1, mtime: 1, created: None, prior: None };
         writer.record_file(&folder, &file, &mut left).unwrap();
         drop(writer);
         tx.commit().unwrap();
@@ -437,7 +438,11 @@ mod tests {
         let stopped = || stop.load(Ordering::SeqCst);
         let began = std::time::Instant::now();
         assert!(c.build_set_aside(scan, &stopped).unwrap().is_empty(), "stopped: nothing made");
-        assert!(began.elapsed() < std::time::Duration::from_secs(30), "interrupted, not run out: {:?}", began.elapsed());
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(30),
+            "interrupted, not run out: {:?}",
+            began.elapsed()
+        );
         assert!(!has_index(&c), "the interrupted build rolled back");
         let owed: i64 =
             c.conn.query_row("SELECT count(*) FROM deferred_ddl WHERE name = 't_trip'", [], |r| r.get(0)).unwrap();

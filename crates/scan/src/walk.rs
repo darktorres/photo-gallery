@@ -2570,8 +2570,7 @@ mod look_ahead_tracing {
         let name = |code: u32| names.get(&code).copied().unwrap_or("");
         let workers = workers.lock().unwrap().clone();
         let (records, workers) = (&records, &workers);
-        let by_workers =
-            move || records.iter().filter(move |(tid, _)| workers.contains(tid)).map(|(tid, r)| (*tid, r));
+        let by_workers = move || records.iter().filter(move |(tid, _)| workers.contains(tid)).map(|(tid, r)| (*tid, r));
         let mut steps: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
         for (tid, r) in by_workers().filter(|(_, r)| r.op == TraceOp::Step) {
             steps.entry(tid).or_default().insert(name(r.name));
@@ -2581,7 +2580,8 @@ mod look_ahead_tracing {
             steps.values().all(|names| names.contains("scan.list") && names.contains("scan.folder_rows")),
             "each worker's listings have their steps: {steps:?}"
         );
-        let count = |op: TraceOp, wanted: &str| by_workers().filter(|(_, r)| r.op == op && name(r.name) == wanted).count();
+        let count =
+            |op: TraceOp, wanted: &str| by_workers().filter(|(_, r)| r.op == op && name(r.name) == wanted).count();
         let begun = count(TraceOp::UnitBegin, "scan.worker_folder");
         assert!(begun > 0);
         assert_eq!(begun, count(TraceOp::UnitEnd, "scan.worker_folder"), "each listing's unit closes");

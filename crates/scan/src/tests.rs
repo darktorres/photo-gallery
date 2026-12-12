@@ -1208,7 +1208,11 @@ fn a_listing_offers_the_nearest_subfolders_the_walk_will_push() {
         "the two nearest, as the walk keys them"
     );
     let all: Vec<RulePath> = offered(64).into_iter().map(|(_, path, _)| path).collect();
-    assert_eq!(all, vec![under("c"), under("b"), under("a")], "the folders the walk pushes for a worker, and no others");
+    assert_eq!(
+        all,
+        vec![under("c"), under("b"), under("a")],
+        "the folders the walk pushes for a worker, and no others"
+    );
 }
 
 /// The flow `name` of the calling test's own walks in `records` (their `scan.walk` spans' end records): its items, 0
@@ -1436,11 +1440,7 @@ fn a_relist_that_fails_after_its_subfolders_drops_them_whatever_spilled() {
 fn big_folder(fourth: u64) -> Vec<(&'static str, Vec<TreeEntry>)> {
     let ids = [1, 2, 3, fourth, 5, 6];
     let files = ids.iter().enumerate().map(|(i, &id)| file(&format!("f{i}.jpg"), id, 1)).collect();
-    vec![
-        ("", vec![folder("big", 50), folder("other", 51)]),
-        ("big", files),
-        ("other", vec![file("o.jpg", 7, 1)]),
-    ]
+    vec![("", vec![folder("big", 50), folder("other", 51)]), ("big", files), ("other", vec![file("o.jpg", 7, 1)])]
 }
 
 /// The walk of `lister`'s tree with `workers` workers and folders of more than two entries streamed, in a catalog of its
@@ -1491,10 +1491,8 @@ fn a_listing_that_fails_past_the_inline_bound_ends_its_folder_partly_recorded() 
 /// rows are past the bound (on its rescan) is not listed first at all: only its relist reads it.
 #[test]
 fn a_streamed_folders_first_listing_reads_one_entry_past_the_inline_bound() {
-    let tree = vec![
-        ("", vec![folder("big", 50)]),
-        ("big", (0..50).map(|i| file(&format!("b{i}.jpg"), 100 + i, 1)).collect()),
-    ];
+    let tree =
+        vec![("", vec![folder("big", 50)]), ("big", (0..50).map(|i| file(&format!("b{i}.jpg"), 100 + i, 1)).collect())];
     let path = on_disk("first-pass-short");
     let mut c = open(&path);
     let mut first = fake_listing(1, &tree);

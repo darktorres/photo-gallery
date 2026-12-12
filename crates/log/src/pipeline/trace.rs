@@ -704,7 +704,11 @@ impl LookAhead {
             "look-ahead: {} folders offered, {} listings dropped, {needs} folders needed by the walk:",
             self.offers, self.drops
         )?;
-        writeln!(out, "  {:<40} {:>9} {:>17} {:>9} {:>10}", "found", "folders", "offer→need avg ms", "waits", "wait s")?;
+        writeln!(
+            out,
+            "  {:<40} {:>9} {:>17} {:>9} {:>10}",
+            "found", "folders", "offer→need avg ms", "waits", "wait s"
+        )?;
         for (class, tally) in NEED_CLASSES.iter().zip(&self.needs).filter(|(_, t)| t.count > 0) {
             let age = if tally.aged > 0 {
                 format!("{:.1}", pg_model::num::size(tally.age_us) / pg_model::num::size(tally.aged) / 1000.0)
@@ -930,7 +934,13 @@ pub fn course_of_trace(path: &Path, bucket_s: u64, out: &mut dyn Write) -> io::R
                 listed += count;
                 entries = entries.saturating_add(*sum);
             }
-            writeln!(out, "{from:>8}  {:<10} {name:<28} {count:>10} {:>9} {:>9.1}  {what}", "event", "", mean(*sum, *count))?;
+            writeln!(
+                out,
+                "{from:>8}  {:<10} {name:<28} {count:>10} {:>9} {:>9.1}  {what}",
+                "event",
+                "",
+                mean(*sum, *count)
+            )?;
         }
         if listed > 0 {
             writeln!(
@@ -1067,7 +1077,12 @@ mod tests {
         // A folder's listing unit and the walk's unit of the folder, joined by the walk's link: the worker's listing and
         // the walk's events and wait.
         let mut out = Vec::new();
-        assert_eq!(print_trace(&path, Some("folder:1"), &mut out).expect("the trace"), 9, "{}", String::from_utf8_lossy(&out));
+        assert_eq!(
+            print_trace(&path, Some("folder:1"), &mut out).expect("the trace"),
+            9,
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
     }
 
     /// The summary counts every record by op and name, times the steps, counts the threads with steps (a worker's
@@ -1084,13 +1099,13 @@ mod tests {
         assert!(text.lines().next().is_some_and(|l| l.ends_with("4 threads, 3 with steps")), "{text}");
         let step = text.lines().find(|l| l.starts_with("step") && l.contains("scan.hash")).expect("the step's row");
         assert!(step.contains(" 1 ") && step.contains("1.5"), "one step of 1.5 ms: {step}");
-        let event = text.lines().find(|l| l.starts_with("event") && l.contains("import.sample")).expect("the events' row");
+        let event =
+            text.lines().find(|l| l.starts_with("event") && l.contains("import.sample")).expect("the events' row");
         assert!(event.trim_end().ends_with('2'), "two events: {event}");
         assert!(text.contains("tid 101") && text.contains("scan.hash"), "the step under its thread: {text}");
         assert!(text.contains("tid 103") && text.contains("scan.list"), "the worker's step under its thread: {text}");
         assert!(text.contains("1 folders offered, 1 listings dropped, 1 folders needed"), "{text}");
-        let again =
-            text.lines().find(|l| l.contains("waited: listed again after a drop")).expect("the need's class");
+        let again = text.lines().find(|l| l.contains("waited: listed again after a drop")).expect("the need's class");
         let figures: Vec<&str> = again.split_whitespace().rev().take(4).collect();
         assert_eq!(figures, ["0.0", "1", "0.0", "1"], "one folder, offered 0.03 ms before, one wait of 4 ms: {again}");
         assert!(!text.contains("waited: first listing"), "no class without a need: {text}");
@@ -1119,7 +1134,10 @@ mod tests {
         assert!(third.iter().any(|l| l.contains("scan.list") && l.contains("2.00")), "the worker's listing: {text}");
         assert!(third.iter().any(|l| l.contains("scan.worker_folder") && l.contains("2.50")), "its unit: {text}");
         let fourth = rows("4");
-        assert!(fourth.iter().any(|l| l.contains("scan.wait_listing") && l.contains("4.00")), "the walk's wait: {text}");
+        assert!(
+            fourth.iter().any(|l| l.contains("scan.wait_listing") && l.contains("4.00")),
+            "the walk's wait: {text}"
+        );
         assert!(fourth.iter().any(|l| l.contains("needs: waited: first listing 1")), "the need's class: {text}");
         assert!(!fourth.iter().any(|l| l.contains("scan.ahead_need")), "a need is a class, not an event row: {text}");
         let mut out = Vec::new();

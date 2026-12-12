@@ -2245,7 +2245,13 @@ mod tests {
     /// the walk does, and the stage written by `flush_staged`), or by the oracle (no classification, and the stage written
     /// and marked row by row, `Tx::row_by_row`). Each file's prior is read before the batch, as a walk reads its folder's
     /// rows before it lists them.
-    fn write_planned(c: &mut Catalog, scan: ScanId, root: &Location, batch: &PlannedBatch, set_based: bool) -> BatchDid {
+    fn write_planned(
+        c: &mut Catalog,
+        scan: ScanId,
+        root: &Location,
+        batch: &PlannedBatch,
+        set_based: bool,
+    ) -> BatchDid {
         let sub = root.child(&Name::from("s"));
         let names: Vec<Name> = batch.files.iter().map(|l| Name::from(l.name)).collect();
         let mut priors = vec![None; batch.files.len()];
@@ -2293,7 +2299,8 @@ mod tests {
         } else {
             drop(tx);
         }
-        let added = (count(c, "SELECT count(*) FROM files") - before.0, count(c, "SELECT count(*) FROM links") - before.1);
+        let added =
+            (count(c, "SELECT count(*) FROM files") - before.0, count(c, "SELECT count(*) FROM links") - before.1);
         (recorded, staged, change, added, (c.seen.seen(), c.seen.fresh(), c.seen.settling()))
     }
 
@@ -2322,7 +2329,9 @@ mod tests {
                 let columns = stmt.column_count();
                 let rows = stmt
                     .query_map([], |r| {
-                        (0..columns).map(|i| r.get::<_, rusqlite::types::Value>(i)).collect::<rusqlite::Result<Vec<_>>>()
+                        (0..columns)
+                            .map(|i| r.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
                     })
                     .unwrap()
                     .collect::<rusqlite::Result<Vec<_>>>()
@@ -2376,8 +2385,7 @@ mod tests {
             let mut mix = Rng::new(seed ^ 0x5eed);
             for (w, (begins, batches)) in walks.iter().enumerate() {
                 if w > 0 {
-                    let gone: Vec<i64> =
-                        (0..mix.below(3)).map(|_| i64::try_from(mix.below(12) + 1).unwrap()).collect();
+                    let gone: Vec<i64> = (0..mix.below(3)).map(|_| i64::try_from(mix.below(12) + 1).unwrap()).collect();
                     for c in [&mut new, &mut old] {
                         for &id in &gone {
                             raw::set_missing(c, FileId::new(id));

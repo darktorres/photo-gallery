@@ -40,10 +40,10 @@ mod windows_probe {
     use pg_model::name::Name;
     use pg_model::rules::PathRules;
     use rusqlite::functions::FunctionFlags;
-    use rusqlite::{params, Connection};
+    use rusqlite::{Connection, params};
     use windows_sys::Win32::Globalization::{
-        CompareStringEx, GetUserDefaultLocaleName, LCMapStringEx, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
-        LCMAP_SORTKEY, NORM_IGNORECASE, SORT_DIGITSASNUMBERS,
+        CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringEx, GetUserDefaultLocaleName, LCMAP_SORTKEY,
+        LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS,
     };
     use windows_sys::Win32::UI::Shell::StrCmpLogicalW;
 
@@ -90,8 +90,9 @@ mod windows_probe {
             return Err(last_error());
         }
         let mut units = vec![0u16; (bytes as usize).div_ceil(2)];
-        let written =
-            unsafe { LCMapStringEx(locale_ptr(locale), KEY_FLAGS, src, len, units.as_mut_ptr(), bytes, null(), null(), 0) };
+        let written = unsafe {
+            LCMapStringEx(locale_ptr(locale), KEY_FLAGS, src, len, units.as_mut_ptr(), bytes, null(), null(), 0)
+        };
         if written <= 0 {
             return Err(last_error());
         }
@@ -146,9 +147,37 @@ mod windows_probe {
     }
 
     const WORDS: &[&str] = &[
-        "Holiday", "holiday", "Zoë", "Ärger", "_archive", "_Old", "Ångström", "apple", "Zebra", "beta", "Éclair", "naïve",
-        "[misc]", "~temp", "Ωmega", "straße", "Photos", "photos", "IMG", "img", "DSC", "dsc", "-draft", "copy", "Copy",
-        "ß", "a.b", "x y", "Ünïcode", "ñandú", "ǅ",
+        "Holiday",
+        "holiday",
+        "Zoë",
+        "Ärger",
+        "_archive",
+        "_Old",
+        "Ångström",
+        "apple",
+        "Zebra",
+        "beta",
+        "Éclair",
+        "naïve",
+        "[misc]",
+        "~temp",
+        "Ωmega",
+        "straße",
+        "Photos",
+        "photos",
+        "IMG",
+        "img",
+        "DSC",
+        "dsc",
+        "-draft",
+        "copy",
+        "Copy",
+        "ß",
+        "a.b",
+        "x y",
+        "Ünïcode",
+        "ñandú",
+        "ǅ",
     ];
     const CHARS: &[char] = &['a', 'B', 'c', 'D', 'e', '_', '-', ' ', '0', '1', '9', 'é', 'Ö', '.'];
     const SUFFIXES: &[&str] = &["", ".jpg", ".JPG", "_c.png"];
@@ -301,7 +330,9 @@ mod windows_probe {
         let reindex = started.elapsed();
 
         let plan: String = conn
-            .prepare("EXPLAIN QUERY PLAN SELECT id FROM files WHERE mid = ?1 AND missing = 0 ORDER BY locale_key(name)")?
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM files WHERE mid = ?1 AND missing = 0 ORDER BY locale_key(name)",
+            )?
             .query_map([3], |r| r.get::<_, String>(3))?
             .collect::<Result<Vec<_>, _>>()?
             .join("; ");

@@ -243,7 +243,7 @@ impl Catalog {
     /// writes its new rows settled (`seen_count`): no tier of the pairing can match one, since every tier's candidate is
     /// a row with a link in the folder that the walk did not see, or a row it displaced. Only walks write links there,
     /// and the lease keeps every other walk of the folder out meanwhile. A walk that continues a stopped first import
-    /// writes settled the new rows of the folders it makes, and leaves the others to the pairing ([`settling`]).
+    /// writes settled the new rows of the folders it makes, and leaves the others to the pairing (`settling`).
     pub fn begin_scan(&mut self, root: &Location) -> Result<ScanLease<'_>> {
         let rules = self.rules;
         ensure_seen(&self.conn)?;

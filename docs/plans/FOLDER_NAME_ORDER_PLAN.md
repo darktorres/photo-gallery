@@ -1,5 +1,7 @@
 # Folder and file name order, as Windows shows it
 
+> Record: content as of commit `b8ade9ab`, 2026-12-12.
+
 Date: 2026-12-11. Related: `docs/plans/CATALOG_SIZE_PLAN.md` (D1, the name key), `crates/model/src/rules.rs` (the key),
 `crates/client/src/tree.rs` (the folder pane's rows), `crates/platform/src/collate.rs` (the Windows sort key).
 
@@ -53,6 +55,7 @@ unit at a time, compared as bytes. So in the folder pane `_archive` sorts after 
 - `crates/desktop-library/src/folders.rs`: the tree is built with `Tree::with_order` when `name_key()` is `Some`.
 
 Tests:
+
 - `pg-client`: `siblings_show_in_the_name_order_and_each_row_is_found_by_its_folder` (inverted key: `e` before `a`, `a\d`
   before `a\b`; toggles; `row_of` for every row; closing takes the rows below) and
   `without_a_name_order_siblings_show_in_the_tree_order`. All 119 unit tests and the integration tests pass.
@@ -113,6 +116,7 @@ Measured costs are above: about 6 to 7 minutes to build for the whole library, 9
 change. Reading in locale order costs about 0.4 s more than the upcase order on a 9.2M-link folder.
 
 Blockers and open issues, to decide before building it:
+
 1. **Writers stall during the build.** `CREATE INDEX` holds SQLite's write lock for its whole run. Scans and other writers
    would wait for minutes. This is standard SQLite behavior; it was not measured under concurrent writes.
 2. **Two ways around the stall:**
@@ -142,6 +146,7 @@ Blockers and open issues, to decide before building it:
 ## Issues and open items
 
 Option 1:
+
 1. `desktop-library` is not compiled here; the Qt build is not run.
 2. The folder pane has not been run or looked at.
 3. The Linux and macOS branch (`name_key` returns `None`) is not compiled on those platforms here.
@@ -158,6 +163,7 @@ Deferred (grid):
 12. The index is 9.2 GiB and keys average about 81 bytes per name.
 
 Measurement tools (uncommitted, in `crates/bench`):
+
 - `examples/name_order_probe.rs` (synthetic names; collation and SQLite index numbers).
 - `examples/catalog_order_probe.rs` (`ram`, `sqlite`, `grid`, `tree` modes on a copy of a catalog).
 - `crates/bench/Cargo.toml`: dev-dependencies `rusqlite` and `windows-sys` with the probe's features.

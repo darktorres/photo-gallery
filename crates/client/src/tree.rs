@@ -214,13 +214,14 @@ impl Tree {
         {
             let mut keys = self.keys.borrow_mut();
             for &c in &children {
-                if keys[c].is_none() {
-                    keys[c] = Some(order(self.tree.name(c).as_bytes()));
+                if let Some(slot) = keys.get_mut(c).filter(|slot| slot.is_none()) {
+                    *slot = Some(order(self.tree.name(c).as_bytes()));
                 }
             }
         }
         let keys = self.keys.borrow();
-        children.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then_with(|| self.tree.key(a).cmp(self.tree.key(b))));
+        let key = |c: usize| keys.get(c).and_then(Option::as_deref);
+        children.sort_by(|&a, &b| key(a).cmp(&key(b)).then_with(|| self.tree.key(a).cmp(self.tree.key(b))));
         children
     }
 

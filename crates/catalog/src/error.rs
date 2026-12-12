@@ -369,15 +369,15 @@ mod tests {
 
     #[test]
     fn busy_is_found_under_any_context_and_locked_is_not_busy() {
-        let failure = |code| {
-            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error { code, extended_code: 0 }, Some("locked".into()))
+        let failure = |raw: std::ffi::c_int| {
+            rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(raw), Some("locked".into()))
         };
-        let busy: Error = failure(rusqlite::ErrorCode::DatabaseBusy).into();
+        let busy: Error = failure(rusqlite::ffi::SQLITE_BUSY).into();
         assert!(busy.is_busy());
         let wrapped =
-            Error::step("the inbox", Error::step("posting", Error::from(failure(rusqlite::ErrorCode::DatabaseBusy))));
+            Error::step("the inbox", Error::step("posting", Error::from(failure(rusqlite::ffi::SQLITE_BUSY))));
         assert!(wrapped.is_busy(), "{wrapped}");
-        assert!(!Error::from(failure(rusqlite::ErrorCode::DatabaseLocked)).is_busy());
+        assert!(!Error::from(failure(rusqlite::ffi::SQLITE_LOCKED)).is_busy());
         assert!(!Error::Interrupted.is_busy());
     }
 
@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn a_step_error_keeps_its_cause_in_a_notice() {
         let cause = Error::from(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error { code: rusqlite::ErrorCode::DatabaseBusy, extended_code: 0 },
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("locked".into()),
         ));
         let words = cause.to_string();

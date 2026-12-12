@@ -188,7 +188,7 @@ fn walk<'a>(
         volumes,
         examined: 0,
     };
-    let feed = Owed::new(cache, height, ctl, shared, Reading::Walk(walker), rows);
+    let feed = Owed::new(cache, height, ctl, shared, Reading::Walk(Box::new(walker)), rows);
     Ok(Pending { feed, snapshot, needed: None })
 }
 
@@ -685,7 +685,7 @@ impl Walker {
 
 /// What a feed reads from: a walk, or the sorted changes (or the changes held in RAM, which are read all at once).
 enum Reading {
-    Walk(Walker),
+    Walk(Box<Walker>),
     Changes(Stored),
 }
 
@@ -725,7 +725,7 @@ impl<'a> Owed<'a> {
         rows: usize,
     ) -> Owed<'a> {
         let (walk, sorted, finished, ready) = match reading {
-            Reading::Walk(walker) => (Some(walker), None, false, VecDeque::new()),
+            Reading::Walk(walker) => (Some(*walker), None, false, VecDeque::new()),
             Reading::Changes(Stored::Memory(items)) => (None, None, true, VecDeque::from(items)),
             Reading::Changes(Stored::Sorted(sorted)) => (None, Some(sorted), false, VecDeque::new()),
         };

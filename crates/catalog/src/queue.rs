@@ -1045,7 +1045,7 @@ mod tests {
             let skip = Rc::new(Vec::<Value>::new());
             Ok(self
                 .conn
-                .query_row(NEXT_READY_REFERENCE, params![MAX_ATTEMPTS, settle_secs, skip], |r| self.job_at(r))
+                .query_row(NEXT_READY_REFERENCE, (MAX_ATTEMPTS, settle_secs, skip), |r| self.job_at(r))
                 .optional()?)
         }
     }

@@ -751,8 +751,8 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
     let mut ahead = LookAhead::new(&names);
     let mut all_threads: BTreeSet<u64> = BTreeSet::new();
     // The slowest units: (time, unit, name code), the smallest first, at most `top`.
-    let mut slowest: std::collections::BinaryHeap<std::cmp::Reverse<(u64, (u8, u64, u64), u32)>> =
-        std::collections::BinaryHeap::new();
+    type Slowest = std::collections::BinaryHeap<std::cmp::Reverse<(u64, (u8, u64, u64), u32)>>;
+    let mut slowest: Slowest = std::collections::BinaryHeap::new();
     let (mut records, mut first, mut last) = (0u64, u64::MAX, 0u64);
     for_each_trace(&path, &mut |line| {
         if let Some(set) = &wanted
@@ -837,7 +837,7 @@ pub fn summarize_trace(path: &Path, unit: Option<&str>, top: usize, out: &mut dy
         writeln!(out)?;
         writeln!(out, "the {} slowest units:", slowest.len())?;
         let mut units: Vec<_> = slowest.into_iter().map(|std::cmp::Reverse(u)| u).collect();
-        units.sort_by(|a, b| b.0.cmp(&a.0));
+        units.sort_by_key(|u| std::cmp::Reverse(u.0));
         for (us, (kind, a, b), code) in units {
             let text = Unit::from_parts(kind, a, b).map(|u| unit_text(&u)).unwrap_or_default();
             writeln!(out, "  {:>10.1} ms  {:<20} {}", pg_model::num::size(us) / 1000.0, name_of(code), text)?;
@@ -858,7 +858,7 @@ struct Bucket {
 /// The course of a run's trace stream (`<run>.trace` beside `path`), in buckets of `bucket_s` seconds on the app's
 /// clock: per bucket, each step's and unit's count, total, mean and quantiles (so a latency that changes over the run
 /// shows: a disk's listings, the walk's waits); each event's count, and its mean value where the value is a count
-/// ([`VALUE_NOT_A_COUNT`]); the mean entries over every worker listing, however it ended ([`WORKER_LISTINGS`]; a streamed
+/// (`VALUE_NOT_A_COUNT`); the mean entries over every worker listing, however it ended (`WORKER_LISTINGS`; a streamed
 /// listing counts its first piece); and the walk's needs of folders by how it found them (`scan.ahead_need`). One pass;
 /// the memory is the buckets', a few per minute of the run, never the records'.
 pub fn course_of_trace(path: &Path, bucket_s: u64, out: &mut dyn Write) -> io::Result<()> {
@@ -900,7 +900,7 @@ pub fn course_of_trace(path: &Path, bucket_s: u64, out: &mut dyn Write) -> io::R
     for (index, bucket) in &buckets {
         let from = index.saturating_mul(bucket_s.max(1));
         let mut rows: Vec<_> = bucket.timed.iter().collect();
-        rows.sort_by(|a, b| b.1.total_us.cmp(&a.1.total_us));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.total_us));
         for ((op, code), t) in rows {
             let mean_ms = pg_model::num::size(t.total_us) / pg_model::num::size(t.count.max(1)) / 1000.0;
             writeln!(

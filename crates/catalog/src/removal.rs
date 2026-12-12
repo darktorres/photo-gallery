@@ -570,7 +570,7 @@ fn drive_one(
                 }
                 let deleted = {
                     let _named = pg_span::in_statement("removal.delete");
-                    tx.prepare_cached(DELETE_LINKS)?.execute(params![Rc::new(values(&links)), folder])?;
+                    tx.prepare_cached(DELETE_LINKS)?.execute((Rc::new(values(&links)), folder))?;
                     tx.prepare_cached(DELETE_UNLINKED)?.execute([Rc::new(values(&files))])?
                 };
                 tx.commit()?;

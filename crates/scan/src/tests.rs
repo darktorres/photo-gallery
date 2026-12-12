@@ -1192,7 +1192,8 @@ fn a_listing_offers_the_nearest_subfolders_the_walk_will_push() {
         entry("b", 35),
         entry("c", 36),
     ];
-    let offered = |n| -> Vec<(Vec<u64>, RulePath, Vec<(u64, u64)>)> {
+    type Offered = Vec<(Vec<u64>, RulePath, Vec<(u64, u64)>)>;
+    let offered = |n| -> Offered {
         crate::walk::children_ahead(PATH_RULES, &job, &entries, n)
             .into_iter()
             .map(|child| (child.key, child.path, child.chain))

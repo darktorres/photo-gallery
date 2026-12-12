@@ -515,6 +515,7 @@ root).
 - Cons: a folder pushed but not yet written has no row to derive it from. Rejected.
 
 **Recommendation:** A, with D12's option A, and the A-interim now (Order step 2).
+
 ### D8 (`FAST_FIRST_IMPORT_PLAN.md`), narrowed: two aggregate triggers stand down during the batch's flush
 
 Once W2 is in, whether `counts_files_inserted` and `folders_present_insert` stand down for the flush's two inserts,
@@ -854,7 +855,7 @@ waited on a listing dropped and made again. 2,938 folders offered were never nee
 112,998 worker listings for 112,615 used (at most 86 discarded behind the walk or left at the stop, O8). 2026-12-09:
 93,991 drops, 118,421 listings for 24,381 used (`FAST_FIRST_IMPORT_PLAN.md:448`).
 
-### The write path
+### The write path, measured
 
 `scan.write_batch` 885.98 s for 55,799,522 files.
 

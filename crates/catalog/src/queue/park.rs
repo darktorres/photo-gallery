@@ -376,13 +376,14 @@ impl Catalog {
         }
         let list: Rc<Vec<Value>> = Rc::new(serials.iter().map(|serial| Value::Integer(*serial)).collect());
         let pending: bool =
-            self.conn.query_row(ANY_RELEASE, params![UNTIL_RELEASED, list, ROOT_ABSENT], |r| r.get(0))?;
+            self.conn.query_row(ANY_RELEASE, (UNTIL_RELEASED, Rc::clone(&list), ROOT_ABSENT), |r| r.get(0))?;
         if !pending {
             return Ok(0);
         }
-        let roots = self.in_chunks(|c| c.execute(RELEASE_ROOTS, params![UNTIL_RELEASED, list, ROOT_ABSENT, CHUNK]))?;
+        let roots =
+            self.in_chunks(|c| c.execute(RELEASE_ROOTS, (UNTIL_RELEASED, Rc::clone(&list), ROOT_ABSENT, CHUNK)))?;
         let folders =
-            self.in_chunks(|c| c.execute(RELEASE_FOLDERS, params![UNTIL_RELEASED, list, ROOT_ABSENT, CHUNK]))?;
+            self.in_chunks(|c| c.execute(RELEASE_FOLDERS, (UNTIL_RELEASED, Rc::clone(&list), ROOT_ABSENT, CHUNK)))?;
         Ok(roots + folders)
     }
 

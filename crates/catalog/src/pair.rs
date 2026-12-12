@@ -367,17 +367,17 @@ impl PairScan<'_> {
                             let query = queries.timer();
                             let candidates: Vec<(i64, i64, Vec<u8>)> = moved
                                 .query_map(
-                                    params![
-                                        under.key,
-                                        under.upper,
+                                    (
+                                        &under.key,
+                                        &under.upper,
                                         std::rc::Rc::clone(unseen),
                                         f.file_ref,
                                         f.size,
                                         f.mtime,
                                         f.ext.code(),
                                         f.created,
-                                        f.id
-                                    ],
+                                        f.id,
+                                    ),
                                     |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?)),
                                 )?
                                 .collect::<rusqlite::Result<_>>()?;
@@ -2008,7 +2008,7 @@ mod tests {
         found(&mut c, scan, 1, 7, "a.jpg", 10, Some(5));
         let unseen = Rc::new(vec![Value::Integer(1), Value::Integer(2)]);
         let jpg = Ext::of("jpg").unwrap().code();
-        let plan = raw::query_plan(&c, MOVED, params![b"".to_vec(), None::<Vec<u8>>, unseen, 7, 10, 100, jpg, 5, 0]);
+        let plan = raw::query_plan(&c, MOVED, (b"".to_vec(), None::<Vec<u8>>, unseen, 7, 10, 100, jpg, 5, 0));
         assert!(plan.contains("(volume=? AND file_ref=?)") && !plan.contains("SCAN files"), "{plan}");
         // The subtree is the candidate's folder, by its id: no list of the root's folders built on each run (the plan's one
         // list is the unseen volumes' `rarray`).
@@ -2428,17 +2428,17 @@ mod tests {
                 for f in fresh {
                     let candidates: Vec<(i64, i64, i64)> = moved
                         .query_map(
-                            params![
-                                under.key,
-                                under.upper,
+                            (
+                                &under.key,
+                                &under.upper,
                                 std::rc::Rc::clone(unseen),
                                 f.file_ref,
                                 f.size,
                                 f.mtime,
                                 f.ext.code(),
                                 f.created,
-                                f.id
-                            ],
+                                f.id,
+                            ),
                             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )?
                         .collect::<rusqlite::Result<_>>()?;

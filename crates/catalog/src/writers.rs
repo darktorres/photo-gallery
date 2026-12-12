@@ -54,9 +54,9 @@ const STAGE_INTO: &str =
 /// One staged row's parameters in a stage insert ([`STAGE_INTO`]), and how many they are.
 const STAGE_ROW: &str = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 const STAGE_PARAMS: usize = 12;
-/// The rows of the stage's inserts, largest first: a batch's rows go in inserts of 64, the rest in inserts of 8, then of
-/// 1. Three cached statements, a statement per 64 rows where it was one per row, and each under the 999 parameters an
-/// older SQLite binds at most (64 rows of 12 are 768).
+/// The rows of the stage's inserts, largest first: a batch's rows go in inserts of 64, the rest in inserts of 8, then in
+/// inserts of one. Three cached statements, a statement per 64 rows where it was one per row, and each under the 999
+/// parameters an older SQLite binds at most (64 rows of 12 are 768).
 const STAGE_ROWS: [usize; 3] = [64, 8, 1];
 
 /// The stage insert of `rows` rows ([`STAGE_INTO`]).
@@ -235,7 +235,7 @@ pub(crate) fn flush_staged(conn: &Connection, marks: &Marks, stage: &Stage) -> R
         for (ids, unpaired) in [(fresh, true), (settled, false)] {
             if !ids.is_empty() {
                 let value = if unpaired { 1 } else { SETTLED };
-                marks.count(mark.execute(params![Rc::new(ids), value])?, unpaired);
+                marks.count(mark.execute((Rc::new(ids), value))?, unpaired);
             }
         }
         conn.prepare_cached(MARK_LINKS)?.execute([last_link])?;
@@ -774,7 +774,7 @@ impl<'tx> ScanWriter<'tx> {
         }
         let mut read = self.conn.prepare_cached(UNKNOWN_IDENTITIES)?;
         for (serial, refs) in by_volume {
-            let mut rows = read.query(params![serial, Rc::new(refs)])?;
+            let mut rows = read.query((serial, Rc::new(refs)))?;
             while let Some(r) = rows.next()? {
                 self.unknown.insert((serial, r.get(0)?));
             }
@@ -1314,8 +1314,8 @@ impl<'tx> PairsWriter<'tx> {
         }
         let ids = Rc::new(work.malformed.iter().map(|id| Value::Integer(id.get())).collect::<Vec<Value>>());
         let bytes = i64::try_from(pg_model::pdq::BLOB_BYTES).unwrap_or(i64::MAX);
-        self.conn.prepare_cached(UNOWE_MALFORMED)?.execute(params![ids.clone(), bytes])?;
-        Ok(self.conn.prepare_cached(REPEND_MALFORMED)?.execute(params![ids, bytes])?)
+        self.conn.prepare_cached(UNOWE_MALFORMED)?.execute((ids.clone(), bytes))?;
+        Ok(self.conn.prepare_cached(REPEND_MALFORMED)?.execute((ids, bytes))?)
     }
 
     /// The batch's pictures (owners and partners) whose analysis is the one the load read, by index, sorted. An

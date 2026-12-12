@@ -48,17 +48,24 @@ mod windows {
         if text.is_empty() {
             return Vec::new();
         }
-        let (src, len) = (text.as_ptr(), text.len() as i32);
+        // A name of more than i32::MAX units is not a key the call can take: it ties, like a failed call.
+        let Ok(len) = i32::try_from(text.len()) else { return Vec::new() };
+        let src = text.as_ptr();
+        // SAFETY: a null locale name is the user's default locale, and `src` points at `len` u16 units of `text`, which
+        // lives across the call. With a null destination, the call only sizes the key and writes nothing.
         let bytes = unsafe { LCMapStringEx(null(), FLAGS, src, len, null_mut(), 0, null(), null(), 0) };
-        if bytes <= 0 {
+        let Ok(size) = usize::try_from(bytes) else { return Vec::new() };
+        if size == 0 {
             return Vec::new();
         }
-        let mut units = vec![0u16; (bytes as usize).div_ceil(2)];
+        let mut units = vec![0u16; size.div_ceil(2)];
+        // SAFETY: as above, and `units` holds `size.div_ceil(2)` u16 units, so `size` bytes fit in its buffer.
         let written = unsafe { LCMapStringEx(null(), FLAGS, src, len, units.as_mut_ptr(), bytes, null(), null(), 0) };
-        if written <= 0 {
+        let Ok(written) = usize::try_from(written) else { return Vec::new() };
+        if written == 0 {
             return Vec::new();
         }
-        units.iter().flat_map(|u| u.to_le_bytes()).take(written as usize).collect()
+        units.iter().flat_map(|u| u.to_le_bytes()).take(written).collect()
     }
 
     #[cfg(test)]

@@ -13,7 +13,7 @@ set -u
 set -f # no globbing: the lavfi expressions below contain '*'
 
 [ $# -eq 1 ] || { echo "usage: $0 OUT_DIR" >&2; exit 2; }
-FFMPEG=${PG_FFMPEG:-/d/PhotoGallery/tools/ffmpeg-9.0/bin/ffmpeg.exe}
+FFMPEG=${PG_FFMPEG:-/d/PhotoGallery/tools/ffmpeg-9.1/bin/ffmpeg.exe}
 FFPROBE=$(dirname "$FFMPEG")/ffprobe$(case $FFMPEG in *.exe) echo .exe;; esac)
 DOVI=${PG_DOVI_TOOL:-}
 mkdir -p "$1" && cd "$1" || exit 2

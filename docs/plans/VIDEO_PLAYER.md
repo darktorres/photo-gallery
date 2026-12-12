@@ -89,7 +89,7 @@ libraries (Option A uses the raw `ffmpeg-sys-next` bindings); they differ in who
 
 ## Option A: our own playback engine on our FFmpeg 9
 
-We write the player on top of the FFmpeg 9.0 we already pin (BtbN `gpl-shared`, `FFMPEG_DIR`).
+We write the player on top of the FFmpeg 9.1 we pin (BtbN `gpl-shared`, `FFMPEG_DIR`).
 
 References, for design ideas only:
 

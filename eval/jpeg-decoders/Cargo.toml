@@ -20,8 +20,8 @@ jpeg-decoder = { version = "0.3", default-features = false }
 pg-model = { path = "../../crates/model" }
 turbojpeg = { version = "1", features = ["cmake"] }
 # The app's zune fork at the app's rev (the root Cargo.toml's [patch.crates-io] pins), the decoder the app uses.
-zune-core = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }
-zune-jpeg = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }
+zune-core = { git = "https://github.com/darktorres/zune-image", rev = "df26ca99fc1bb602e8f2ce4a3a012ce48ee02529" }
+zune-jpeg = { git = "https://github.com/darktorres/zune-image", rev = "df26ca99fc1bb602e8f2ce4a3a012ce48ee02529" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gungraun = "0.20"
@@ -37,4 +37,4 @@ debug = "line-tables-only"
 # dependency above, or its ZCursor and reader traits are another crate's types and the decoder does not compile.
 [patch.crates-io]
 turbojpeg-sys = { git = "https://github.com/darktorres/rust-turbojpeg", rev = "28b8b86af795d5e6f1402c978e62facd61952da2" }
-zune-core = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }
+zune-core = { git = "https://github.com/darktorres/zune-image", rev = "df26ca99fc1bb602e8f2ce4a3a012ce48ee02529" }

@@ -176,7 +176,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
- "miniz_oxide 0.9.1",
+ "miniz_oxide",
  "zlib-rs",
 ]
 
@@ -250,8 +250,8 @@ dependencies = [
 
 [[package]]
 name = "image-webp"
-version = "0.2.4"
-source = "git+https://github.com/darktorres/image-webp?rev=1e9023c914f8f0793544a34b2c02525ff183863e#1e9023c914f8f0793544a34b2c02525ff183863e"
+version = "0.2.5"
+source = "git+https://github.com/darktorres/image-webp?rev=d2968f78c99d7e94f640109cc0798f074f21e31a#d2968f78c99d7e94f640109cc0798f074f21e31a"
 dependencies = [
  "byteorder-lite",
  "quick-error",
@@ -320,16 +320,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "miniz_oxide"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
-dependencies = [
- "adler2",
- "simd-adler32",
-]
 
 [[package]]
 name = "miniz_oxide"
@@ -439,7 +429,7 @@ dependencies = [
 name = "pg-metadata"
 version = "0.1.0-dev"
 dependencies = [
- "miniz_oxide 0.9.1",
+ "miniz_oxide",
  "pg-container",
  "pg-model",
  "pg-platform",
@@ -492,13 +482,12 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "png"
 version = "0.18.1"
-source = "git+https://github.com/darktorres/image-png?rev=2f176edb0a07b488d2b0236685f9ec184b91434e#2f176edb0a07b488d2b0236685f9ec184b91434e"
+source = "git+https://github.com/darktorres/image-png?rev=0ca39082965c6cfb13d19fee1a337a069f6eac63#0ca39082965c6cfb13d19fee1a337a069f6eac63"
 dependencies = [
  "bitflags",
  "crc32fast",
  "fdeflate",
  "flate2",
- "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -936,13 +925,13 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"
-version = "0.5.3"
-source = "git+https://github.com/darktorres/zune-image?rev=b4f668c817204c60f38e8416064902dea8a9441d#b4f668c817204c60f38e8416064902dea8a9441d"
+version = "0.5.4"
+source = "git+https://github.com/darktorres/zune-image?rev=df26ca99fc1bb602e8f2ce4a3a012ce48ee02529#df26ca99fc1bb602e8f2ce4a3a012ce48ee02529"
 
 [[package]]
 name = "zune-jpeg"
 version = "0.5.15"
-source = "git+https://github.com/darktorres/zune-image?rev=b4f668c817204c60f38e8416064902dea8a9441d#b4f668c817204c60f38e8416064902dea8a9441d"
+source = "git+https://github.com/darktorres/zune-image?rev=df26ca99fc1bb602e8f2ce4a3a012ce48ee02529#df26ca99fc1bb602e8f2ce4a3a012ce48ee02529"
 dependencies = [
  "zune-core",
 ]

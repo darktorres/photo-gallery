@@ -10,12 +10,12 @@ set dotenv-load := true
 # single quotes quote nothing: a recipe line takes neither (comments go above it, arguments in double quotes).
 set windows-shell := ["cmd.exe", "/d", "/c"]
 
-# The pinned third-party build `just setup` fetches: BtbN's GPL shared build of FFmpeg 9.0 (the release's asset, and its
+# The pinned third-party build `just setup` fetches: BtbN's GPL shared build of FFmpeg 9.1 (the release's asset, and its
 # SHA-256 as GitHub's digest). CI runs `just setup` too, so these are the only place the pin is written. BtbN keeps only
 # the last build of each month, for two years, so the pin is a month-end build (`just lint` checks it: tools/check_ffmpeg_pin.py),
 # and it is the commit tools/build_static_ffmpeg.py builds from.
-ffmpeg_url := "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-gpl-shared-9.0.zip"
-ffmpeg_sha256 := "1d9823c35c7a7e2f54d1438cf61030d6efabe3278de01c191309d1e828bb74df"
+ffmpeg_url := "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip"
+ffmpeg_sha256 := "65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4"
 
 # rustup's installer for x86_64 Linux, from static.rust-lang.org, checked against this SHA-256 (the published .sha256 of the
 # same file) before it runs. The container (docker/Dockerfile) and CI's setup (tools/profiling/ci_setup.py) both use it.
@@ -172,16 +172,17 @@ _lint-tools:
 lint: _qt _lint-tools && lint-qml
     {{ py }} tools/lint.py
 
-# The dependencies' advisories, licences and sources (cargo-deny). Not in `lint`: it fetches the advisory database from
-# GitHub, so a network failure is not a lint failure. CI runs it as its own step, which retries the fetch.
+# The dependencies' advisories, bans and sources (cargo-deny). Licences are not checked (no allow-list until the legal
+# review). Not in `lint`: it fetches the advisory database from GitHub, so a network failure is not a lint failure. CI runs
+# it as its own step, which retries the fetch.
 # The workspaces outside the root have their own lockfiles, so each is checked with its own policy: the root's deny.toml,
 # narrowed to what that workspace's graph reaches (fuzz/deny.toml, eval/<harness>/deny.toml). The comment is here, not in
 # the recipe, because cmd (the Windows shell) would run a `#` line as a command.
 deny: _lint-tools
-    cargo deny check
-    cargo deny --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml check
-    cargo deny --config eval/jpeg-decoders/deny.toml --manifest-path eval/jpeg-decoders/Cargo.toml check
-    cargo deny --config eval/png-decoders/deny.toml --manifest-path eval/png-decoders/Cargo.toml check
+    cargo deny check advisories bans sources
+    cargo deny --config fuzz/deny.toml --manifest-path fuzz/Cargo.toml check advisories bans sources
+    cargo deny --config eval/jpeg-decoders/deny.toml --manifest-path eval/jpeg-decoders/Cargo.toml check advisories bans sources
+    cargo deny --config eval/png-decoders/deny.toml --manifest-path eval/png-decoders/Cargo.toml check advisories bans sources
 
 # The module-cycle check: the compiler's module graph of each library crate on this
 # machine's target (tools/modgraph/compiler_graph.py), and the text scan (tools/modgraph/module_graph.py), which sees the

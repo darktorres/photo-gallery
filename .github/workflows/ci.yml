@@ -9,7 +9,7 @@
 # Inputs from outside the repository, and what each one is pinned to:
 #   - Qt (the Justfile's qt_version; msvc2022_64 on Windows), installed by jurplel/install-qt-action under QT_INSTALL_ROOT.
 #     The pins step sets PG_QT_DIR to that kit, as a developer's .env does.
-#   - FFmpeg 9.0 shared build, GPL (BtbN's month-end autobuild, the Justfile's ffmpeg_url): pinned in the Justfile, which `just setup` fetches and
+#   - FFmpeg 9.1 shared build, GPL (BtbN's month-end autobuild, the Justfile's ffmpeg_url): pinned in the Justfile, which `just setup` fetches and
 #     checks against its SHA-256 (GitHub's digest of the release asset). The Windows job runs that recipe.
 #   - ExifTool at the Justfile's pins (exiftool_version), installed by tools/install_exiftool.py from the release's archive,
 #     checked by SHA-256: the Windows package (exiftool_windows_*) on Windows, the source archive (exiftool_source_*) on
@@ -196,7 +196,7 @@ jobs:
       - name: Lint (every check, as on Linux, and the QML)
         run: just lint
 
-      - name: "Dependencies (cargo-deny: advisories, licences, sources)"
+      - name: "Dependencies (cargo-deny: advisories, bans, sources)"
         # Its own step, outside `just lint`: it fetches the advisory database from GitHub, so it is retried, three times.
         run: |
           for attempt in 1 2 3; do
@@ -349,7 +349,7 @@ jobs:
       - name: Lint (every check, and the QML)
         run: just lint
 
-      - name: "Dependencies (cargo-deny: advisories, licences, sources)"
+      - name: "Dependencies (cargo-deny: advisories, bans, sources)"
         # Its own step, outside `just lint`: it fetches the advisory database from GitHub, so it is retried, three times.
         run: |
           for attempt in 1 2 3; do

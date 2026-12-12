@@ -87,10 +87,10 @@ bench = false
 fast_image_resize = { git = "https://github.com/darktorres/fast_image_resize", rev = "32516f40454e1b227e24d7834cba5ca51076b921" }
 fdeflate = { git = "https://github.com/darktorres/fdeflate", rev = "0994863ac0a3728982885e0b32521c1d88266820" }
 gif = { git = "https://github.com/darktorres/image-gif", rev = "c79564c1cdf86e674b281f232aeffd706c325623" }
-image-webp = { git = "https://github.com/darktorres/image-webp", rev = "1e9023c914f8f0793544a34b2c02525ff183863e" }
-png = { git = "https://github.com/darktorres/image-png", rev = "2f176edb0a07b488d2b0236685f9ec184b91434e" }
+image-webp = { git = "https://github.com/darktorres/image-webp", rev = "d2968f78c99d7e94f640109cc0798f074f21e31a" }
+png = { git = "https://github.com/darktorres/image-png", rev = "0ca39082965c6cfb13d19fee1a337a069f6eac63" }
 quick-xml = { git = "https://github.com/darktorres/quick-xml", rev = "eb2fa71d72e974bbd9e7fa6723326a8933b62dbd" }
 tiff = { git = "https://github.com/darktorres/image-tiff", rev = "7157618eaabddd2245223d5ec1899a624e005476" }
 turbojpeg-sys = { git = "https://github.com/darktorres/rust-turbojpeg", rev = "28b8b86af795d5e6f1402c978e62facd61952da2" }
-zune-core = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }
-zune-jpeg = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }
+zune-core = { git = "https://github.com/darktorres/zune-image", rev = "df26ca99fc1bb602e8f2ce4a3a012ce48ee02529" }
+zune-jpeg = { git = "https://github.com/darktorres/zune-image", rev = "df26ca99fc1bb602e8f2ce4a3a012ce48ee02529" }

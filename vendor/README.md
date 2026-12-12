@@ -8,6 +8,12 @@ this README): a fork is built and tested from a checkout of it at its pinned `re
 describe each local change, and each
 fork's history shows it against the upstream.
 
+**How the forks are kept:** each fork's default branch (`main`, `master` or `dev`) holds the upstream code at a
+release plus our changes, as one commit or a few on top of that release. To update a fork, port our changes onto the
+new release by hand (not by merge or patch), commit on the default branch, push it, and change the `rev` in the root
+`Cargo.toml`, `fuzz/Cargo.toml` and any `eval/` manifest that pins it. Where the default branch has been force-pushed, the
+previous pin is reachable only by its commit SHA. Where a section below says "rebase" or names a `photo-gallery-*` branch, read it as this rule.
+
 Every Monday, `.github/workflows/fork-updates.yml` runs `tools/fork-updates.py`, which compares each fork's locked version
 in `Cargo.lock` with the newest crates.io release of that crate. While one is newer, an open issue lists it.
 
@@ -30,7 +36,7 @@ in `qt_metatypes`, the helper it calls (both in `src/lib.rs`), and in `QtToolQml
   not written with Rust's `escape_default`, so a `&` or `<` in a path or alias no longer makes the file invalid
   (photo-gallery, RV-0960; the commit `f2884366`, which the root `Cargo.toml` pins).
 
-To update: rebase the fork's commits onto the new release and keep the four changes, or drop them once upstream does
+To update: port the changes by hand onto the new release and keep the four changes, or drop them once upstream does
 them; then change the `rev` of `cxx-qt-build` and `qt-build-utils` in the root `Cargo.toml`.
 
 ## cxx-qt-build
@@ -56,7 +62,7 @@ a hash of `crates/desktop` (`.github/workflows/ci.yml`), so it changes exactly w
 the lines are emitted as before, so local builds are unchanged. The key is per builder, so `cxx-qt-lib`'s build script,
 which uses the same crate, keeps its mtime rules.
 
-To update: rebase both commits onto the new release (`git rebase --onto <tag> 4d0065a2`, or the cxx-qt tag for it), keep
+To update: port both commits' changes by hand onto the new release (the cxx-qt tag for it; the old commit is `4d0065a2`), keep
 `content_key_env`, and change the `rev` of `cxx-qt-build` and `qt-build-utils` in the root `Cargo.toml`.
 
 ## turbojpeg-sys
@@ -92,22 +98,20 @@ Keep the `WITH_CRT_DLL` line and the optimized flags in `build.rs`.
 
 ## rusqlite
 
-Fork of `rusqlite/rusqlite` (`darktorres/rusqlite`, branch `photo-gallery-0.43.0`), pinned by rev in the root `Cargo.toml`:
-rusqlite 0.43.0 (libsqlite3-sys 0.40.0) with two local commits, both marked `photo-gallery`:
+Fork of `rusqlite/rusqlite` (`darktorres/rusqlite`, default branch `master`), pinned by rev in the root `Cargo.toml`:
+rusqlite 0.44.0 (libsqlite3-sys 0.41.0) with local changes in one commit (`5fc63db`), marked `photo-gallery`:
 
 - `StatementCache::get` in `src/cache.rs` sets a statement's cache key only when it prepares the statement. A statement
   taken from the cache still carries the key it was cached under, yet `get` set a new one on every call, copying the SQL
   into a new `Arc<str>` for each `prepare_cached` hit: one allocation per query, hit or miss (found by dhat's profile of
   the import, 2026-11-01). A test there (`test_cache_hit_keeps_key`) checks that a hit keeps the key; it fails without
   the change. Upstream still has it, in 0.43.0 and on master.
-- The `photo-gallery-defaults` feature of `libsqlite3-sys` (with `bundled`): `SQLITE_DEFAULT_MEMSTATUS=0` and
-  `SQLITE_DEFAULT_LOOKASIDE=1200,200`, applied before `LIBSQLITE3_FLAGS`.
+- The `photo-gallery-defaults` feature of `libsqlite3-sys` (with `bundled`): `SQLITE_DEFAULT_MEMSTATUS=0`,
+  `SQLITE_DEFAULT_LOOKASIDE=1200,200` and `SQLITE_TEMP_STORE=0`, applied before `LIBSQLITE3_FLAGS`. FTS5 is not
+  compiled into this feature's build (other builds keep it); a build that needs it adds it through `LIBSQLITE3_FLAGS`.
 
-The bundled SQLite is 3.54.1, which upstream's 0.43.0 already bundles (the 0.41.1 fork's own bump to it is dropped).
-
-To update: rebase the two commits onto the new release tag (`git rebase --onto <tag> v0.43.0 photo-gallery-0.43.0`, or
-cherry-pick them onto the tag, as in 0.43.0), push the branch, change the `rev` and the `version` requirement in the root
-`Cargo.toml`, then build and test. The fork's tests run from the fork: `cargo test --features bundled` and
+To update: port the changes by hand onto the new release tag (on `master`), push it, change the `rev` and the `version`
+requirement in the root `Cargo.toml`, then build and test. The fork's tests run from the fork: `cargo test --features bundled` and
 `cargo test --features bundled,photo-gallery-defaults --lib`.
 
 Measurement: not yet measured against current upstream; the `photo-gallery-defaults` flags have no measurement recorded here.
@@ -135,7 +139,7 @@ and with alpha, noise and gradients) hash identically through the free function,
 RGB entry point; their hashes and 200,000 random byte strings of 0–40 bytes decode identically, errors included. A
 test in `src/lib.rs` keeps the RGB and reuse cases.
 
-To update: rebase the fork's changes onto the new release, then change the `rev` in the root `Cargo.toml`.
+To update: port the changes by hand onto the new release, then change the `rev` in the root `Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`): not exercised by it. The import does not
 compute thumbhash placeholders; they are made in the thumbnail pass (`crates/render/src/maker.rs`), which this sample did not
@@ -144,9 +148,9 @@ run. To measure, run the thumbnail pass over a sample.
 ## fast_image_resize
 
 Fork of `fast_image_resize` 6.2.0 (MIT OR Apache-2.0), pinned by rev in the root `Cargo.toml` and
-`fuzz/Cargo.toml`. The fork's branch is `photo-gallery-6.2.0`, and its commit is the change ported by hand onto upstream's
-6.2.0 tag (not a rebase of the old fork: its whole-tree commit, `0ea7089`, is still on the fork's `main`, and is what the
-6.1.0 measurements below were taken with). The local changes, marked `photo-gallery`, are in how the convolution holds its
+`fuzz/Cargo.toml`. The fork's `main` is the change (`32516f4`), ported by hand onto upstream's 6.2.0 tag (not a rebase
+of the old fork: its whole-tree commit, `0ea7089`, is no longer on `main`, and is what the 6.1.0 measurements below were
+taken with). The local changes, marked `photo-gallery`, are in how the convolution holds its
 coefficients; the arithmetic, and so every resized pixel, is upstream's:
 
 - `Resizer` keeps the last coefficients of each axis (`AxisCoefficients` in `src/resizer.rs`), with what they were
@@ -175,7 +179,7 @@ For the 6.2.0 port: the crate's own tests pass (13 unit and 36 integration tests
 `tests/coefficient_reuse.rs` checks that repeated, changed, cropped and shifted resizes give a fresh resizer's pixels. The
 harness above was not run on 6.2.0.
 
-To update: port the change by hand onto the new release's tag (on the fork's branch), then change the `rev` in the root
+To update: port the change by hand onto the new release's tag (on the fork's `main`), then change the `rev` in the root
 `Cargo.toml` and `fuzz/Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described here): the old fork's coefficient reuse makes 20 allocations (16.6 MB)
@@ -188,7 +192,7 @@ codec and metadata call sites on upstream's API, fresh decoders per image, metad
 MB in 14,657 blocks with the forks, 1,023.2 MB in 367,669 blocks without; the total at exit is the same (497,856 bytes in
 1,476 blocks). Per crate, the attribution is by the first frame of each program point that names the crate.
 
-Measurement of the 6.2.0 port (2026-11-23, the same group run and sample, the fork's branch commit `32516f4`): with the
+Measurement of the 6.2.0 port (2026-11-23, the same group run and sample, the fork's `main` commit `32516f4`): with the
 port, `fast_image_resize` makes 20 allocations, as the old fork does. The total is 716.3 MB in 14,598 blocks (the old fork:
 715.6 MB in 14,657); the live peak is 537.9 MB in 1,680 blocks (the old fork: 538.3 MB in 2,795). The comparison tree is
 pinned to 6.1.0, so its 334,121 allocations above are the 6.1.0 figure.
@@ -212,7 +216,7 @@ of its own (`src/reader/ns_reader.rs`, `photo_gallery`): readers in kept buffers
 document, malformed ones included; and duplicates are found on both sides of the inline names, at the positions
 upstream reports. Its tests run in a checkout of the fork: `cargo test`.
 
-To update: rebase the fork's changes onto the new release, then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
+To update: port the changes by hand onto the new release, then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`): 34 allocations (7 KB) with the fork,
 1,154 (121 KB) with upstream's `from_str`.
@@ -245,15 +249,15 @@ chunks, an APNG, and damaged copies, decode in one kept scratch exactly as in ne
 with every transformation and under limits; and the limits count a kept chunk buffer as a new one. Its tests
 run in a checkout of the fork, with the `../fdeflate` sibling beside it: `cargo test`.
 
-A second commit, `2f176ed` (the pinned head; `f7129d3` before it is the vendored-tree import), "Expand tRNS with
-fixed-size pixel and key compares", changes only `src/decoder/transform.rs`. `expand_trns_line` and
+The tRNS change, "Expand tRNS with fixed-size pixel and key compares" (a separate commit, `2f176ed`, before the port;
+it is part of `0ca3908`, the fork's `master`), changes only `src/decoder/transform.rs`. `expand_trns_line` and
 `expand_trns_line16` copied each pixel and compared it with the tRNS key through variable-length slice calls;
 `expand_trns_fixed<N, A>` makes both fixed-size, and `expand_trns_row` picks the instance for the colour type
 and bit depth. It is a speed change, not a bug fix, and its output is identical. Its commit message reports,
 not re-measured here, decode rates about 1.8 times as fast on an 8-bit RGB file with tRNS, about 2.7 times on
 8-bit grey, and about 1.2 times on a 16-bit colour photograph.
 
-To update: rebase the fork's commits onto the new release, then change the `rev` in the root `Cargo.toml`,
+To update: port the changes by hand onto the new release (on `master`), then change the `rev` in the root `Cargo.toml`,
 `fuzz/Cargo.toml` and `eval/png-decoders/Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`): 546 allocations (53.2 MB) with the fork,
@@ -271,7 +275,7 @@ a new one's state, field by field, and decodes streams of every kind, damaged an
 a new one, whatever it decoded before. Its tests give the registry copy's results plus that one (15 passed).
 They run in a checkout of the fork: `cargo test`.
 
-To update: rebase the fork's change onto the new release, then change the `rev` in the root `Cargo.toml`,
+To update: port the change by hand onto the new release, then change the `rev` in the root `Cargo.toml`,
 `fuzz/Cargo.toml` and `eval/png-decoders/Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`): 315 allocations (2.8 MB) with the fork,
@@ -279,7 +283,9 @@ Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`
 
 ## image-webp
 
-Fork of `image-webp` 0.2.4 (MIT OR Apache-2.0), pinned by rev in the root `Cargo.toml` and `fuzz/Cargo.toml`.
+Fork of `image-webp` 0.2.5 (MIT OR Apache-2.0), pinned by rev in the root `Cargo.toml` and `fuzz/Cargo.toml`. The port is
+`d2968f7` on the fork's `main`, ported by hand onto the 0.2.5 release (the 0.2.4 port, `1e9023c`, is no longer on
+`main`); the VP8 and lossless code is now under `src/lossy/` and `src/lossless/`.
 The local changes, marked `photo-gallery`, let a decoder keep what it
 allocates from one image to the next; every pixel, every frame and every error is upstream's:
 
@@ -311,7 +317,7 @@ disposed or not, with and without alpha and a background colour; a raw alpha pla
 headers; and damaged copies of each, cut short or with bytes changed. Its test no longer prints its file counts
 on every run; its asserts are unchanged. Its tests run in a checkout of the fork: `cargo test`.
 
-To update: rebase the fork's changes onto the new release, then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
+To update: port the changes by hand onto the new release (on `main`), then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`): 219 allocations (20.5 MB) with the fork,
 15,841 (184.0 MB) with upstream's decoder over the 51 WebP files.
@@ -355,7 +361,7 @@ kept whole, trimmed to nothing and trimmed at 600 bytes after each file, reads e
 reader, whether over the file or in 5-byte pieces. Its test no longer prints its tallies of partial pixels and end codes on
 every run; they were never asserted. Its tests run in a checkout of the fork: `cargo test`.
 
-To update: rebase the fork's changes onto the new release, then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
+To update: port the changes by hand onto the new release, then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`): not exercised by it. The sample has no
 GIF files. To measure, add GIFs to a sample and rerun the group comparison.
@@ -412,14 +418,14 @@ and BigTIFF, with both predictors, and damaged copies) exactly as new decoders d
 whole, trimmed to nothing and to 600 bytes. Without weezl's reset, or with the kept extra samples not emptied, that
 test fails. Its tests run in a checkout of the fork: `cargo test --no-fail-fast`.
 
-To update: rebase the fork's changes onto the new release, then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
+To update: port the changes by hand onto the new release, then change the `rev` in the root `Cargo.toml` and `fuzz/Cargo.toml`.
 
 Measurement (2026-11-23, dhat, the group run described in `## fast_image_resize`): not exercised by it. The sample has no
 TIFF files. To measure, add TIFFs to a sample and rerun the group comparison.
 
 ## zune-core
 
-Fork of `zune-core` 0.5.3 (MIT OR Apache-2.0 OR Zlib), in the `darktorres/zune-image` fork with zune-jpeg (one
+Fork of `zune-core` 0.5.4 (MIT OR Apache-2.0 OR Zlib), in the `darktorres/zune-image` fork with zune-jpeg (one
 rev in the root `Cargo.toml` and `fuzz/Cargo.toml`), the byte readers of zune-jpeg (the JPEGs libjpeg-turbo
 rejects). The local changes, marked `photo-gallery`:
 
@@ -437,7 +443,7 @@ start, offset and length around the ends of the source, the bytes or the error a
 `ZCursor`, which lends every peek, and over a 4-byte `BufReader`, which lends some and copies the others. Its tests
 run in a checkout of the fork: `cargo test`, and again with `--features std`.
 
-To update: rebase the fork's commit onto the new zune-image release, then change the `rev` of `zune-core` and
+To update: port the changes by hand onto the new zune-image release (on `dev`), then change the `rev` of `zune-core` and
 `zune-jpeg` (they share one rev) in the root `Cargo.toml` and `fuzz/Cargo.toml`.
 
 Measurement (2026-11-23, dhat): see `zune-jpeg`.
@@ -482,7 +488,7 @@ passes in shuffled orders through one kept scratch, against a new registry decod
 decodes: dimensions, colour spaces, pixels, errors, and the metadata without the skip. Decoded by pg-core itself, the
 fallback and synthetic files give the same pixels and errors as before the change.
 
-To update: rebase the fork's commit onto the new zune-image release, keeping `rustfmt.toml` and
+To update: port the changes by hand onto the new zune-image release (on `dev`), keeping `rustfmt.toml` and
 `tests/photo_gallery`, then change the `rev` of `zune-core` and `zune-jpeg` in the root `Cargo.toml` and
 `fuzz/Cargo.toml`.
 

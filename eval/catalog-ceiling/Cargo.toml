@@ -8,7 +8,7 @@ description = "Write ceilings of catalog engines for a fresh import of a 100M-fi
 
 # The SQLite is the gallery's own build: the same rusqlite fork, revision and `photo-gallery-defaults` features.
 [dependencies]
-rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "6f5c6dabe091ff96a521670f0f831ee8689743ba", features = ["bundled", "photo-gallery-defaults", "functions", "load_extension"] }
+rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8", features = ["bundled", "photo-gallery-defaults", "functions", "load_extension"] }
 rocksdb = "0.25"
 pg-spill = { path = "../../crates/spill" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

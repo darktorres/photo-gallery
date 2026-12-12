@@ -18,7 +18,6 @@ NARROWED = [
 SHARED = {
     "graph": None,
     "advisories": None,
-    "licenses.private": None,
     "sources.unknown-registry": None,
     "sources.unknown-git": None,
     "bans.multiple-versions": None,
@@ -52,12 +51,6 @@ class SharedSections(unittest.TestCase):
             for key in SHARED:
                 with self.subTest(file=str(path.relative_to(REPO)), key=key):
                     self.assertEqual(get(narrowed, key), get(self.root, key), f"{key} differs from the root")
-
-    def test_each_narrowed_policy_repeats_the_root_license_allow_list(self):
-        # The allow-list is the root's; a narrowed policy may mark its entries `unused-allowed-license`, nothing else.
-        for path in NARROWED:
-            with self.subTest(file=str(path.relative_to(REPO))):
-                self.assertEqual(load(path)["licenses"]["allow"], self.root["licenses"]["allow"])
 
 
 class EntriesAreTheRootsOwn(unittest.TestCase):

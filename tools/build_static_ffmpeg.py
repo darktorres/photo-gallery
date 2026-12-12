@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds FFmpeg 9.0 as static libraries with MSVC, for pg-video and Qt Multimedia's FFmpeg backend. Windows only; it was
+"""Builds FFmpeg 9.1 as static libraries with MSVC, for pg-video and Qt Multimedia's FFmpeg backend. Windows only; it was
 build-static-ffmpeg.ps1.
 
 Reproducible: the inputs are pinned below (the FFmpeg commit, the MSVC toolset and Windows SDK, the MSYS2 packages), and each
@@ -45,8 +45,8 @@ HERE = Path(__file__).resolve().parent
 
 # ---- Pins. Change them here, and note the reason beside each one.
 FFMPEG_URL = "https://github.com/FFmpeg/FFmpeg.git"
-FFMPEG_COMMIT = "7adfbe40dcde598f93a6963d2f7b22cd75202ccc"  # n9.0.2-39-g7adfbe40dc, the commit the pinned build came from
-FFMPEG_RELEASE = "9.0.2"  # the RELEASE file at that commit
+FFMPEG_COMMIT = "b19b76de5528db185d0887a931957afbb16d3194"  # n9.1-7-gb19b76de55, the commit the pinned build came from
+FFMPEG_RELEASE = "9.1"  # the RELEASE file at that commit
 WINDOWS_SDK = "10.0.26100.0"
 # The MSYS2 packages the configure and make use, each as its version and the SHA-256 of its package file in MSYS2's
 # repository. A missing one is downloaded from that exact file, checked against the hash, and installed with `pacman -U`

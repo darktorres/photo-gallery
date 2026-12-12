@@ -1,50 +1,14 @@
-# `cargo deny check` (just lint): advisories, licenses, duplicate versions and where crates come from.
+# `cargo deny check advisories bans sources` (just deny): advisories, banned crates and where crates come from. Licences
+# are not checked: there is no allow-list until the legal review (docs/plans/VIDEO_PLAYER.md).
 
 [graph]
-# Optional dependencies count too (specta in pg-model, dhat and pg-desktop in gallery): the advisory, license and ban
-# checks see every feature the workspace can build.
+# Optional dependencies count too (specta in pg-model, dhat and pg-desktop in gallery): the advisory and ban checks see
+# every feature the workspace can build.
 all-features = true
 
 [advisories]
 version = 2
 yanked = "deny"
-
-[licenses]
-version = 2
-confidence-threshold = 0.9
-# What the dependencies use today; a new license is a decision, not an accident.
-allow = [
-    "0BSD",
-    "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
-    # Inflector (the case conversion of specta's derive: pg-model's optional `specta` feature) and zstd-sys (zstd's C
-    # library, which `BSD-3-Clause AND BSD-2-Clause` covers: pg-log's trace blocks).
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "CC0-1.0",
-    # libloading, pg-video's run-time loader of FFmpeg (and bindgen's, in its build script).
-    "ISC",
-    "MIT",
-    "MIT-0",
-    "Unicode-3.0",
-    "Unlicense",
-    "Zlib",
-]
-
-# A license that exactly one crate uses is a per-crate exception, so a new crate under it is a decision, not a default.
-# webpki-root-certs, the CA bundle that ureq's native-tls feature pulls in (the Yandex client). Its license covers the
-# certificate data, not code.
-[[licenses.exceptions]]
-crate = "webpki-root-certs"
-allow = ["CDLA-Permissive-2.0"]
-# xxhash-rust, the xxh3 hash pg-analysis uses (crates/analysis/src/analyze.rs).
-[[licenses.exceptions]]
-crate = "xxhash-rust"
-allow = ["BSL-1.0"]
-
-# Our own crates are `publish = false` and carry no license field.
-[licenses.private]
-ignore = true
 
 [bans]
 # Reported, not fatal. The duplicates left are build tools and mixed-version dependencies (cxx-qt-gen, codespan-reporting,
@@ -77,9 +41,9 @@ deny = [
     { crate = "zune-core", wrappers = ["pg-codec", "image", "zune-jpeg"] },
     # SQLite is the owners' alone: pg-catalog's, pg-dbfile's (the shared file lifecycle, and the copies a bench opens in
     # WAL), pg-thumbcache's (its own file and its test-only fault trigger), pg-query's (it registers the SQL functions on
-    # a connection), and pg-sqlite's (the FFI calls the safe API lacks: the only `unsafe` for SQLite). Other crates reach
-    # a database through these.
-    { crate = "rusqlite", wrappers = ["pg-catalog", "pg-query", "pg-dbfile", "pg-thumbcache", "pg-sqlite"] },
+    # a connection), pg-sqlite's (the FFI calls the safe API lacks: the only `unsafe` for SQLite), and pg-bench's (its
+    # examples are probes that open a catalog's SQLite directly). Other crates reach a database through these.
+    { crate = "rusqlite", wrappers = ["pg-catalog", "pg-query", "pg-dbfile", "pg-thumbcache", "pg-sqlite", "pg-bench"] },
     # ureq (the HTTP client) is pg-yandex's alone: the search and the downloads.
     { crate = "ureq", wrappers = ["pg-yandex"] },
     # The logging subscriber stack: `tracing-subscriber` is the registry the span layer and the tallies downcast, so

@@ -47,7 +47,7 @@ proptest = "1"
 tree-sitter = "0.26.13"
 tree-sitter-qmljs = "0.3.1"
 quick-xml = "0.42"
-rusqlite = { version = "0.43", features = ["array", "bundled", "collation", "fallible_uint", "functions", "hooks", "photo-gallery-defaults"] }
+rusqlite = { version = "0.44", features = ["array", "bundled", "collation", "fallible_uint", "functions", "hooks", "photo-gallery-defaults"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 specta = { version = "=2.0.0-rc.28", features = ["derive"] } # exact: a release candidate; the web client's types (pg-model)
@@ -166,15 +166,15 @@ incremental = true
 fast_image_resize = { git = "https://github.com/darktorres/fast_image_resize", rev = "32516f40454e1b227e24d7834cba5ca51076b921" }
 fdeflate = { git = "https://github.com/darktorres/fdeflate", rev = "0994863ac0a3728982885e0b32521c1d88266820" }
 gif = { git = "https://github.com/darktorres/image-gif", rev = "c79564c1cdf86e674b281f232aeffd706c325623" }
-image-webp = { git = "https://github.com/darktorres/image-webp", rev = "1e9023c914f8f0793544a34b2c02525ff183863e" }
-png = { git = "https://github.com/darktorres/image-png", rev = "2f176edb0a07b488d2b0236685f9ec184b91434e" }
+image-webp = { git = "https://github.com/darktorres/image-webp", rev = "d2968f78c99d7e94f640109cc0798f074f21e31a" }
+png = { git = "https://github.com/darktorres/image-png", rev = "0ca39082965c6cfb13d19fee1a337a069f6eac63" }
 cxx-qt-build = { git = "https://github.com/darktorres/cxx-qt", rev = "427a4e65da1a848084f129e2c57c8b31c5a86552" }
 cxx-qt-gen = { git = "https://github.com/darktorres/cxx-qt", rev = "427a4e65da1a848084f129e2c57c8b31c5a86552" }
 qt-build-utils = { git = "https://github.com/darktorres/cxx-qt", rev = "427a4e65da1a848084f129e2c57c8b31c5a86552" }
 quick-xml = { git = "https://github.com/darktorres/quick-xml", rev = "eb2fa71d72e974bbd9e7fa6723326a8933b62dbd" }
-rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "6f5c6dabe091ff96a521670f0f831ee8689743ba" }
+rusqlite = { git = "https://github.com/darktorres/rusqlite", rev = "5fc63db15abf03df2a9a8a9894800cc8b4a9a7e8" }
 thumbhash = { git = "https://github.com/darktorres/thumbhash", rev = "a7bc11b868583c513ab3a5f0a1a37b93668adcbf" }
 tiff = { git = "https://github.com/darktorres/image-tiff", rev = "7157618eaabddd2245223d5ec1899a624e005476" }
 turbojpeg-sys = { git = "https://github.com/darktorres/rust-turbojpeg", rev = "28b8b86af795d5e6f1402c978e62facd61952da2" }
-zune-core = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }
-zune-jpeg = { git = "https://github.com/darktorres/zune-image", rev = "b4f668c817204c60f38e8416064902dea8a9441d" }
+zune-core = { git = "https://github.com/darktorres/zune-image", rev = "df26ca99fc1bb602e8f2ce4a3a012ce48ee02529" }
+zune-jpeg = { git = "https://github.com/darktorres/zune-image", rev = "df26ca99fc1bb602e8f2ce4a3a012ce48ee02529" }

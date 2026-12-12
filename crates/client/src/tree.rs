@@ -1,11 +1,13 @@
 //! The folder tree's expansion: the rows the folder pane shows, of a tree whose folders open and close. Row 0 is "All"
 //! (the merged folder `""` with its subfolders); row 1 is "Drive roots" (`""` without them: the files directly in a
-//! drive root, which no folder holds) when there are such files; the other rows are the tree's nodes in its pre-order,
-//! the visible ones: a node is shown when every folder above it is open. Recursion is the listing's one toggle, so the
+//! drive root, which no folder holds) when there are such files; the other rows are the tree's nodes, the visible ones,
+//! in the order their siblings show in: the tree's pre-order, or with a name order ([`Tree::with_order`]) the siblings
+//! sorted by it. A node is shown when every folder above it is open. Recursion is the listing's one toggle, so the
 //! two first rows are the pairs (`""`, recursive) and (`""`, not recursive). The desktop wraps this in its list model
 //! and does the Qt part (the insert and remove signals); the rows it inserts or removes come from here, before the
 //! change, so the signals say what changed.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -14,8 +16,11 @@ use core::ops::Range;
 use pg_model::rules::{Merged, PathRules};
 use pg_model::tree::FolderTree;
 
-/// A visible row. The order is the rows' order (All, then Drive roots, then the nodes in pre-order), which
-/// [`Tree::row_of`] searches by.
+/// A folder name's sort key: siblings show in the order of their keys, ties broken by the folders' own keys. The desktop
+/// makes it from the user's locale's collation (`pg_platform::collate`).
+pub type NameKey = Box<dyn Fn(&[u8]) -> Vec<u8>>;
+
+/// A visible row. [`Tree::row_of`] finds a folder's row by searching the rows, which are in the order they show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Visible {
     /// Every folder, with the subfolders: the folder `""`, recursive.
@@ -44,17 +49,29 @@ pub struct Tree {
     visible: Vec<Visible>,
     /// A folder key being looked up, kept from one lookup to the next.
     key: RefCell<Vec<u8>>,
+    /// The order siblings show in, when the tree has one (`with_order`); `None`: the tree's own order.
+    order: Option<NameKey>,
+    /// Per node, the sort key of its name, made when a row first needs it (only the open folders' children need one).
+    keys: RefCell<Vec<Option<Vec<u8>>>>,
 }
 
 impl Tree {
-    /// Only "All", until the first tree, whose paths follow `rules`.
+    /// Only "All", until the first tree, whose paths follow `rules`. Siblings show in the tree's own order.
     pub fn new(rules: PathRules) -> Tree {
         Tree {
             tree: FolderTree::empty(rules),
             expanded: Vec::new(),
             visible: vec![Visible::All],
             key: RefCell::default(),
+            order: None,
+            keys: RefCell::default(),
         }
+    }
+
+    /// [`Tree::new`], with siblings shown in the order of `order`'s keys of their names, ties broken by the folders' keys
+    /// (the catalog's order, so two folders never tie in the rows).
+    pub fn with_order(rules: PathRules, order: NameKey) -> Tree {
+        Tree { order: Some(order), ..Tree::new(rules) }
     }
 }
 
@@ -92,6 +109,7 @@ impl Tree {
             }
         }
         (self.tree, self.expanded) = (tree, expanded);
+        *self.keys.borrow_mut() = vec![None; self.tree.len()];
         if !any {
             let mut parent = None;
             loop {
@@ -127,7 +145,7 @@ impl Tree {
     /// the listing shows none). Recursion makes no other folder's row.
     pub fn row_of(&self, folder: &Merged, recursive: bool) -> Option<usize> {
         let row = self.shown_as(folder, recursive)?;
-        self.visible.binary_search(&row).ok()
+        self.visible.iter().position(|v| *v == row)
     }
 
     /// What toggling the folder on `row` would do, without doing it: `None` for "All", for "Drive roots" and for a
@@ -137,7 +155,7 @@ impl Tree {
         if !self.tree.has_children(n) {
             return None;
         }
-        let below = self.visible_count(n + 1..self.tree.subtree_end(n));
+        let below = self.shown_below(n);
         let at = row + 1;
         Some(Toggle { expand: !self.is_expanded(n), rows: at..at + below })
     }
@@ -151,7 +169,7 @@ impl Tree {
         if plan.expand {
             // The rows shown under `n` when it is open (its children's own expansion is remembered).
             let mut below = Vec::with_capacity(plan.rows.len());
-            self.visible_in(n + 1..self.tree.subtree_end(n), &mut below);
+            self.visible_under(Some(n), &mut below);
             self.visible.splice(plan.rows.start..plan.rows.start, below);
         } else {
             self.visible.drain(plan.rows);
@@ -184,31 +202,44 @@ impl Tree {
         if self.tree.root_files() > 0 {
             visible.push(Visible::DriveRoots);
         }
-        self.visible_in(0..self.tree.len(), &mut visible);
+        self.visible_under(None, &mut visible);
         self.visible = visible;
     }
 
-    /// The nodes of a range of whole subtrees that show, in order: each one, and below the open ones their visible
-    /// descendants.
-    fn visible_in(&self, nodes: Range<usize>, out: &mut Vec<Visible>) {
-        let mut n = nodes.start;
-        while n < nodes.end {
-            let Some(&open) = self.expanded.get(n) else { break };
-            out.push(Visible::Folder(n));
-            n = if open { n + 1 } else { self.tree.subtree_end(n) };
+    /// The folders shown under `parent` (`None`: the top level), in the order their rows show: the tree's own order, or
+    /// with a name order the keys of their names, ties broken by the folders' keys.
+    fn shown_children(&self, parent: Option<usize>) -> Vec<usize> {
+        let mut children: Vec<usize> = self.tree.children(parent).collect();
+        let Some(order) = &self.order else { return children };
+        {
+            let mut keys = self.keys.borrow_mut();
+            for &c in &children {
+                if keys[c].is_none() {
+                    keys[c] = Some(order(self.tree.name(c).as_bytes()));
+                }
+            }
+        }
+        let keys = self.keys.borrow();
+        children.sort_by(|&a, &b| keys[a].cmp(&keys[b]).then_with(|| self.tree.key(a).cmp(self.tree.key(b))));
+        children
+    }
+
+    /// The rows under `parent` (`None`: the top level): each folder, then, when it is open, the rows under it.
+    fn visible_under(&self, parent: Option<usize>, out: &mut Vec<Visible>) {
+        for c in self.shown_children(parent) {
+            out.push(Visible::Folder(c));
+            if self.is_expanded(c) {
+                self.visible_under(Some(c), out);
+            }
         }
     }
 
-    /// How many of a range of nodes show: [`Tree::visible_in`] without the rows.
-    fn visible_count(&self, nodes: Range<usize>) -> usize {
-        let mut n = nodes.start;
-        let mut count = 0;
-        while n < nodes.end {
-            let Some(&open) = self.expanded.get(n) else { break };
-            count += 1;
-            n = if open { n + 1 } else { self.tree.subtree_end(n) };
-        }
-        count
+    /// How many rows lie under `n` as [`Tree::visible_under`] gives them, at the folders' current opening.
+    fn shown_below(&self, n: usize) -> usize {
+        self.shown_children(Some(n))
+            .into_iter()
+            .map(|c| 1 + if self.is_expanded(c) { self.shown_below(c) } else { 0 })
+            .sum()
     }
 }
 
@@ -390,5 +421,39 @@ mod tests {
         let opened = t.folders().merged(node);
         assert_eq!(opened, Merged::from(vec![odd]));
         assert_eq!(t.reveal(&opened, true), Some(1));
+    }
+
+    /// With a name order, siblings show in its keys' order (here inverted, so `e` before `a` and `a\d` before `a\b`), the
+    /// rows under a folder follow it, and each folder's row is found by the folder.
+    #[test]
+    fn siblings_show_in_the_name_order_and_each_row_is_found_by_its_folder() {
+        let inverted: NameKey = Box::new(|name: &[u8]| name.iter().map(|b| 255 - b).collect());
+        let mut t = Tree::with_order(PathRules::Windows, inverted);
+        t.replace(tree());
+        assert_eq!(shown(&t), ["", "e", "a"]);
+        // Opening `a` (row 2) shows its children in the order too.
+        t.toggle(2);
+        assert_eq!(shown(&t), ["", "e", "a", r"a\d", r"a\b"]);
+        // Opening `a\b` (row 4) shows `a\b\c` beneath it, and `a\d` stays a leaf.
+        t.toggle(4);
+        assert_eq!(shown(&t), ["", "e", "a", r"a\d", r"a\b", r"a\b\c"]);
+        for (row, text) in [(1, r"D:\e"), (2, r"D:\a"), (3, r"D:\a\d"), (4, r"D:\a\b"), (5, r"D:\a\b\c")] {
+            assert_eq!(t.row_of(&folder(text), false), Some(row), "{text}");
+        }
+        // Closing `a` takes its three rows below it, whatever order they showed in.
+        let plan = t.plan_toggle(2).unwrap();
+        assert_eq!((plan.expand, plan.rows.clone()), (false, 3..6));
+        t.toggle(2);
+        assert_eq!(shown(&t), ["", "e", "a"]);
+    }
+
+    /// With the same tree and no name order, the rows are the tree's own pre-order, as before.
+    #[test]
+    fn without_a_name_order_siblings_show_in_the_tree_order() {
+        let mut t = Tree::new(PathRules::Windows);
+        t.replace(tree());
+        assert_eq!(shown(&t), ["", "a", "e"]);
+        t.toggle(1);
+        assert_eq!(shown(&t), ["", "a", r"a\b", r"a\d", "e"]);
     }
 }

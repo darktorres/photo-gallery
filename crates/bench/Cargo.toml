@@ -42,6 +42,9 @@ pg-testrng = { path = "../testrng" }
 # triggers around the walk (`fixture::open_raw`), and the app's log, which records the walk's steps and statements.
 pg-catalog = { path = "../catalog", features = ["fixture"] }
 pg-log = { path = "../log" }
+# The name-order probe (examples/name_order_probe.rs): SQLite for its indexes, and Windows' collation and shell compare.
+rusqlite.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Globalization", "Win32_UI_Shell"] }
 
 [[bench]]
 name = "ir"

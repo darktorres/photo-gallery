@@ -1645,6 +1645,8 @@ dependencies = [
  "pg-testrng",
  "pg-thumbcache",
  "pg-thumbs",
+ "rusqlite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

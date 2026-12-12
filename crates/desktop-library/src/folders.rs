@@ -47,7 +47,11 @@ pub const KIND_FOLDER: i32 = 2;
 thread_local! {
     /// The folder tree as shown: which folders are open, and the rows that follow (GUI thread only, beside the
     /// controller). Each borrow is one read or one change; none calls back into another.
-    static TREE: RefCell<Tree> = RefCell::new(Tree::new(pg_platform::native::PATH_RULES));
+    /// Siblings show in the user's name order (Windows' collation), where there is one; elsewhere in the tree's own.
+    static TREE: RefCell<Tree> = RefCell::new(match pg_platform::collate::name_key() {
+        Some(order) => Tree::with_order(pg_platform::native::PATH_RULES, order),
+        None => Tree::new(pg_platform::native::PATH_RULES),
+    });
 }
 
 /// The tree as shown, read.

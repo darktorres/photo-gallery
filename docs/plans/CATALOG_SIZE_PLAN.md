@@ -130,6 +130,9 @@ byte is kept as bytes, and two names are equal exactly when their bytes are.
   comparison; Posix = exact bytes (`IMG.jpg` and `img.jpg` are two files); macOS and ext4 casefold become new rules later.
 - **Order** is the catalog's canonical name order: the byte order of the equivalence key, then the exact name bytes, the volume and the file reference, not the row id (decided 2026-12-07). Locale-aware,
   natural-number order (ICU4X) is a presentation feature for the view layer, not part of storage and not in this plan.
+  **Update (2026-12-11):** the folder tree shows siblings in the user's Windows collation (a display order, the upcase key
+  still breaks ties). The grid stays in storage order; a locale-keyed grid index is deferred. See
+  `docs/plans/FOLDER_NAME_ORDER_PLAN.md`.
 
 **Mechanism: an expression index on a registered deterministic function.** `files.name` stays `BLOB` (exact bytes). A
 function `path_name_key(name BLOB) -> BLOB`, built per `PathRules`, is registered on every catalog connection beside

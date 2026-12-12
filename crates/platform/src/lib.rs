@@ -6,6 +6,7 @@ pub mod args;
 pub mod audio;
 pub mod backoff;
 pub mod clock;
+pub mod collate;
 pub mod diag;
 pub mod dir;
 pub mod dirs;
